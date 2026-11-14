@@ -55,6 +55,8 @@ internal static unsafe partial class VulkanVideoPresenter
             _bufferCache.AsyncReadback?.Dispose();
             _bufferCache.AsyncReadback = null;
             _bufferCache.Dispose();
+            _backingImport?.Dispose();
+            _backingImport = null;
             PerfOverlay.SetGuestCacheStatistics(0, 0, _deviceInfo.LiveAllocations, _deviceInfo.PeakAllocations);
             _hostBufferPool.Dispose();
             foreach (var guestImageVersion in _guestImageVersions.Values)

@@ -142,7 +142,10 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
 
     // One shared instance so the live allocation counter spans every buffer and image of a test.
     private bool MemoryBudgetSupported { get; init; }
-    public GpuDeviceInfo DeviceInfo => _deviceInfo ??= new GpuDeviceInfo(Vk, Physical, Device) { MemoryBudgetSupported = MemoryBudgetSupported };
+    public GpuDeviceInfo DeviceInfo => _deviceInfo ??= new GpuDeviceInfo(Vk, Physical, Device) { MemoryBudgetSupported = MemoryBudgetSupported, HostPointerImportAlignment = HostPointerImportAlignment };
+
+    // minImportedHostPointerAlignment when VK_EXT_external_memory_host was enabled on the device; 0 otherwise.
+    public ulong HostPointerImportAlignment { get; private init; }
 
     public string DeviceName
     {
@@ -586,6 +589,8 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             vulkan13Features.PNext = &maintenance;
             extensionNames.AddRange(names);
         }
+        var hostImport = HasDeviceExtensions(vk, physical, [GpuDeviceInfo.ExternalMemoryHostExtensionName]);
+        if (hostImport) extensionNames.Add(GpuDeviceInfo.ExternalMemoryHostExtensionName);
         var deviceExtensions = extensionNames.Count > 0 ? SilkMarshal.StringArrayToPtr(extensionNames.ToArray()) : 0;
         var deviceInfo = new DeviceCreateInfo
         {
@@ -624,6 +629,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             RobustBufferAccess2 = robustBufferAccess2,
             SupportsNullDescriptor = nullDescriptor,
             NativeFloat16Conversions = nativeFloat16,
+            HostPointerImportAlignment = hostImport ? GpuDeviceInfo.ReadHostPointerImportAlignment(vk, physical) : 0,
         };
         if (sparseTable)
         {

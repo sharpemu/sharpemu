@@ -32,6 +32,12 @@ public interface IGuestBackedSpace
 
     object? BackingAliasSnapshot => null;
 
+    // The host mirror of the whole backing (its first byte) and the backing's size; 0 without a backing.
+    // The mirror lives as long as the space, so the GPU side may import ranges of it.
+    ulong BackingAliasBase => 0;
+
+    ulong BackingSize => 0;
+
     bool TryEnterBackingAliasAccess() => false;
 
     void ExitBackingAliasAccess()

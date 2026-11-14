@@ -43,6 +43,25 @@ public sealed unsafe class GpuDeviceInfo : IImageFormatSupport
     // VK_EXT_image_view_min_lod is enabled, so a view can clamp to a texture descriptor's MIN_LOD.
     public bool ImageViewMinLodSupported { get; init; }
 
+    public const string ExternalMemoryHostExtensionName = "VK_EXT_external_memory_host";
+
+    // VK_EXT_external_memory_host is enabled: host memory can be imported as a buffer (ImportedHostBuffer).
+    // The pointer and the size of an import must be multiples of this (minImportedHostPointerAlignment);
+    // 0 when the extension is not enabled, and then nothing is imported.
+    public ulong HostPointerImportAlignment { get; init; }
+
+    // The device's minImportedHostPointerAlignment. Only valid to ask when the physical device exposes the extension.
+    public static ulong ReadHostPointerImportAlignment(Vk vk, PhysicalDevice physicalDevice)
+    {
+        var hostProperties = new PhysicalDeviceExternalMemoryHostPropertiesEXT
+        {
+            SType = StructureType.PhysicalDeviceExternalMemoryHostPropertiesExt,
+        };
+        var properties = new PhysicalDeviceProperties2 { SType = StructureType.PhysicalDeviceProperties2, PNext = &hostProperties };
+        vk.GetPhysicalDeviceProperties2(physicalDevice, &properties);
+        return hostProperties.MinImportedHostPointerAlignment;
+    }
+
     public GpuDeviceInfo(Vk vk, PhysicalDevice physicalDevice, Device device)
     {
         Vk = vk;
