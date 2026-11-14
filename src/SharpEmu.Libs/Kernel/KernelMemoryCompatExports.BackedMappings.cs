@@ -118,6 +118,7 @@ public static partial class KernelMemoryCompatExports
             foreach (var region in _mappedRegions.Values)
                 GuestGpuMemoryHook.NoteUnmapped(region.Address, region.Length);
             _mappedRegions.Clear();
+            GuestGpuMappingRegistry.Shared.Clear();
             _mappedRegionNames.Clear();
             _directAllocations.Reset();
             _flexibleBacking.Reset();
@@ -151,6 +152,32 @@ public static partial class KernelMemoryCompatExports
         if ((value & OrbisProtCpuExec) != 0)
             protection |= GuestPageProtection.Execute;
         return true;
+    }
+
+    private static GpuMappingAccess DecodeGpuAccess(int protection) =>
+        ((protection & OrbisProtGpuRead) != 0 ? GpuMappingAccess.Read : GpuMappingAccess.None) |
+        ((protection & OrbisProtGpuWrite) != 0 ? GpuMappingAccess.Write : GpuMappingAccess.None);
+
+    private static long _gpuMappingsWithoutBacking;
+    private static int _gpuMappingWithoutBackingLogged;
+
+    /// <summary>Number of mappings that asked for GPU access without sitting on the shared backing.</summary>
+    internal static long GpuMappingsWithoutBacking => Interlocked.Read(ref _gpuMappingsWithoutBacking);
+
+    // Mirrors one tracked region into the GPU mapping registry; reserved and non-GPU ranges leave it.
+    private static void SyncGpuMappingLocked(MappedRegion region)
+    {
+        var access = region.IsReserved ? GpuMappingAccess.None : DecodeGpuAccess(region.Protection);
+        if (access != GpuMappingAccess.None && !region.IsDirect && !region.IsFlexible)
+        {
+            Interlocked.Increment(ref _gpuMappingsWithoutBacking);
+            if (Interlocked.Exchange(ref _gpuMappingWithoutBackingLogged, 1) == 0)
+                Console.Error.WriteLine(
+                    $"[KERNEL][INFO] GPU mapping without shared backing address=0x{region.Address:X} size=0x{region.Length:X} protection=0x{region.Protection:X}; the GPU cannot read it through the backing");
+            access = GpuMappingAccess.None;
+        }
+
+        GuestGpuMappingRegistry.Shared.Map(region.Address, region.Length, region.BackingOffset, access);
     }
 
     private static bool IsValidMapRange(ulong length, ulong alignment) =>
