@@ -295,4 +295,22 @@ public sealed class BackingImportTests
         // The page would end past the last piece: no entry.
         Assert.Equal(0UL, Entries(fallback, 0x20_0003_0000, 1)[0]);
     }
+
+    [Fact]
+    public void Fallback_ClassifiesAFaultByMappingAndByWhenItsPieceWasInstalled()
+    {
+        var registry = new GuestGpuMappingRegistry();
+        using var worker = PieceWorker(Piece);
+        var fallback = new BackingFallback(registry, worker, Piece);
+        registry.Map(0x20_0000_0000, PageSize, 0x8000, GpuMappingAccess.Read);
+        var beforeInstall = fallback.InstallSequence;
+        Assert.Equal(DeviceAddressFaultKind.Unmapped, fallback.NoteFault(0x40_0000_0000, beforeInstall));
+        Assert.Equal(DeviceAddressFaultKind.Pending, fallback.NoteFault(0x20_0000_0000, beforeInstall));
+
+        PumpUntilImported(fallback, 1);
+        // Work recorded before the piece's entries were installed may still fault; work recorded after may not.
+        Assert.Equal(DeviceAddressFaultKind.Pending, fallback.NoteFault(0x20_0000_0000, beforeInstall));
+        Assert.Equal(DeviceAddressFaultKind.Mapped, fallback.NoteFault(0x20_0000_0000, fallback.InstallSequence));
+        Assert.Equal("fault_pending=2 fault_mapped=1 fault_unmapped=1", fallback.FaultSummary());
+    }
 }

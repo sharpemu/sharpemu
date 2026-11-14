@@ -164,7 +164,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 Console.Error.WriteLine($"[LOADER][PERF] {ShaderCacheCounters.Summary()}");
                 Console.Error.WriteLine(_backingImport is null
                     ? "[LOADER][PERF] bda_import pieces=0 bytes=0 failed=0 ms=0 unsupported=1"
-                    : $"[LOADER][PERF] {_backingImport.Summary()} fallback_pages={_bufferCache.FallbackPagesInstalled} zero_pages={_bufferCache.FallbackPagesCleared}");
+                    : $"[LOADER][PERF] {_backingImport.Summary()} fallback_pages={_bufferCache.FallbackPagesInstalled} zero_pages={_bufferCache.FallbackPagesCleared} {_bufferCache.Fallback?.FaultSummary()}");
                 _relay.StopAcceptingWork();
                 _relay.RunPendingCommands();
                 try

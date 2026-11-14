@@ -21,6 +21,9 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
     private static long _reportedFaults;
     private static long _unlinkedCalls;
     private static readonly bool StrictCompute = Environment.GetEnvironmentVariable("SHARPEMU_STRICT_COMPUTE") != "0";
+    // A fault on a GPU-mapped page whose fallback entry was already installed is a bug of the page table; strict stops on it.
+    private static readonly bool StrictDeviceAddress = Environment.GetEnvironmentVariable("SHARPEMU_STRICT_DEVICE_ADDRESS") == "1";
+    private long _lastScanInstallSequence;
     private readonly GpuDeviceInfo _device;
     private readonly SubmissionScheduler _scheduler;
     private readonly GuestBufferCache _cache;
@@ -237,6 +240,10 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
 
         var area = _currentArea;
         var scanTick = _scheduler.CurrentTick;
+        // The scan covers the work recorded since the previous scan: the fallback entries installed by then were in place for it.
+        var fallback = _cache.Fallback;
+        var windowStart = _lastScanInstallSequence;
+        _lastScanInstallSequence = fallback?.InstallSequence ?? 0;
         if (_traceDownloadBuffer is not null)
         {
             _traceDownloadBuffer.CopyFrom(_scheduler.Current, _faultBuffer, _faultBufferSize, area * 256UL, 64,
@@ -277,9 +284,17 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
                     SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.Trace(faults[index], _pageSize,
                         $"device-address-fault scan_tick={scanTick} callback_tick={_scheduler.CurrentTick} registered={_cache.IsRegionRegistered(faults[index], _pageSize)} reported_count={(uint)faults[0]} retained_count={count}");
                 var reported = Interlocked.Increment(ref _reportedFaults);
+                var kind = fallback?.NoteFault(faults[index], windowStart);
+                if (kind == DeviceAddressFaultKind.Mapped && StrictDeviceAddress)
+                {
+                    throw SubmissionScheduler.Fatal(
+                        $"A shader faulted on GPU-mapped memory at 0x{faults[index]:X16} whose imported backing was in the page table before the work was recorded.");
+                }
+
                 if (reported <= 16 || (reported & (reported - 1)) == 0)
                 {
-                    Console.Error.WriteLine($"[GPU][INFO] Accessed non-GPU cached memory at 0x{faults[index]:X16} count={reported}");
+                    var detail = kind is { } known ? $" kind={known.ToString().ToLowerInvariant()}" : string.Empty;
+                    Console.Error.WriteLine($"[GPU][INFO] Accessed non-GPU cached memory at 0x{faults[index]:X16} count={reported}{detail}");
                 }
             }
 

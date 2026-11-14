@@ -5,6 +5,13 @@ using SharpEmu.HLE.GpuMemory;
 
 namespace SharpEmu.Libs.Gpu.Buffers;
 
+public enum DeviceAddressFaultKind : byte
+{
+    Pending,
+    Mapped,
+    Unmapped,
+}
+
 // What the device-address page table holds for a GPU-mapped guest page that no cache buffer covers: the
 // imported backing piece the page maps, at the page's backing offset. On PS5 memory is unified, so a page
 // mapped with a GPU protection bit is readable by the GPU from the moment it is mapped; the imported
@@ -24,7 +31,13 @@ public sealed class BackingFallback
     private readonly BackingImportWorker _worker;
     private readonly ulong _backingSize;
     private readonly List<GpuMappingChange> _changes = [];
+    // Install sequence of each piece whose entries are written; read by fault completions.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<int, long> _installedAt = new();
     private long _seenGeneration = -1;
+    private long _installSequence;
+    private long _pendingFaults;
+    private long _mappedFaults;
+    private long _unmappedFaults;
 
     public BackingFallback(GuestGpuMappingRegistry registry, BackingImportWorker worker, ulong backingSize)
     {
@@ -65,10 +78,54 @@ public sealed class BackingFallback
         while (_worker.TryTakeReady(out var index, out var ready))
         {
             _registry.ForEachGuestRangeInBacking(BackingPieces.Offset(index), ready.Size, (address, length, _) => refresh(address, length));
+            // Work recorded from now on sees the piece's entries.
+            _installedAt[index] = Interlocked.Increment(ref _installSequence);
         }
 
         return drained;
     }
+
+    // How many pieces have their entries installed; a fault scan records it to date the work it covers.
+    public long InstallSequence => Volatile.Read(ref _installSequence);
+
+    public long PendingFaults => Volatile.Read(ref _pendingFaults);
+
+    public long MappedFaults => Volatile.Read(ref _mappedFaults);
+
+    public long UnmappedFaults => Volatile.Read(ref _unmappedFaults);
+
+    // Classifies a device-address fault on the page at address, raised by work recorded after the install
+    // sequence was windowStart, and counts it:
+    // - Pending: the page is GPU-mapped and its piece was not installed yet: the import window, tolerated.
+    // - Mapped: the page is GPU-mapped and its piece was installed before the work was recorded. The entry
+    //   should have been there; this is a bug of the fallback.
+    // - Unmapped: no GPU mapping covers the page: the guest or the shader translation used a wrong address.
+    public DeviceAddressFaultKind NoteFault(ulong address, long windowStart)
+    {
+        DeviceAddressFaultKind kind;
+        if (!_registry.TryGetBackingOffset(address, out var offset))
+        {
+            kind = DeviceAddressFaultKind.Unmapped;
+            Interlocked.Increment(ref _unmappedFaults);
+        }
+        else if (offset < _backingSize &&
+            _installedAt.TryGetValue((int)(offset / BackingPieces.PieceBytes), out var installed) && installed <= windowStart &&
+            Entry(offset) != 0)
+        {
+            kind = DeviceAddressFaultKind.Mapped;
+            Interlocked.Increment(ref _mappedFaults);
+        }
+        else
+        {
+            kind = DeviceAddressFaultKind.Pending;
+            Interlocked.Increment(ref _pendingFaults);
+        }
+
+        return kind;
+    }
+
+    public string FaultSummary() =>
+        FormattableString.Invariant($"fault_pending={PendingFaults} fault_mapped={MappedFaults} fault_unmapped={UnmappedFaults}");
 
     // Writes in entries[0, count) the fallback entry of each page from address (a page boundary): the
     // imported piece's device address at the page's backing offset, or 0 when no GPU mapping covers the page
