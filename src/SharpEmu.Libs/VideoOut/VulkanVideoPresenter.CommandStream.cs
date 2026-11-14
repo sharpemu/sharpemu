@@ -527,12 +527,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _scheduler.SubmitDeferred();
         }
 
-        // Runs on the command thread, once per slice: asks the import worker for the backing pieces new GPU mappings cover.
-        private SliceResult RunCommandSlice()
-        {
-            _backingImportFeed?.Pump();
-            return _commandStream.ProcessOne();
-        }
+        private SliceResult RunCommandSlice() => _commandStream.ProcessOne();
 
         private void RunDeferredWork(AgcExports.DeferredWork work)
         {

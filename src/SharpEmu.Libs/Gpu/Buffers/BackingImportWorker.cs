@@ -162,10 +162,11 @@ public sealed class BackingImportWorker : IDisposable
                     continue;
                 }
 
+                // Queued before the counters move: a reader that sees the count also finds the piece ready.
                 _pieces[index] = piece;
-                Interlocked.Increment(ref _piecesImported);
-                Interlocked.Add(ref _bytesImported, (long)piece.Size);
                 _ready.Enqueue(index);
+                Interlocked.Add(ref _bytesImported, (long)piece.Size);
+                Interlocked.Increment(ref _piecesImported);
             }
         }
     }

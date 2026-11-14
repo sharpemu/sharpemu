@@ -22,6 +22,18 @@ public sealed class PageCoverage
 
     internal Block? BlockAt(ulong block) => _blocks[block];
 
+    // Whether the tracker page holding vaddr is covered.
+    public bool Covers(ulong vaddr)
+    {
+        if (!new GuestSpan(vaddr, 1).IsValid)
+        {
+            return false;
+        }
+
+        var block = _blocks[vaddr / TrackerLayout.BlockBytes];
+        return block is not null && block.Pages.Get((int)(vaddr % TrackerLayout.BlockBytes / TrackerLayout.PageBytes));
+    }
+
     public void Set(ulong vaddr, ulong size, bool covered)
     {
         if (size == 0 || !new GuestSpan(vaddr, size).IsValid)

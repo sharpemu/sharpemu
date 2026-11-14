@@ -1748,6 +1748,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     public void Shutdown()
     {
         var drained = false;
+        // No work reads the page table after teardown: retiring buffers need not write fallback entries.
+        Fallback = null;
         try
         {
             AbandonEagerReadbacks();
@@ -2728,7 +2730,16 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             _registry.BeginRetirement(bufferIdentifier);
             buffer.CacheIdentifier = ResourceSlotIdentifier.Invalid;
             _unregistrations++;
-            _bdaPageTable.Fill(first * sizeof(ulong), sizePages * sizeof(ulong), 0);
+            if (Fallback is not null)
+            {
+                // Work recorded from now on reads the guest backing. A buffer holding GPU-modified bytes is
+                // downloaded before it retires, or merged into its replacement before more work is recorded.
+                WriteFallbackEntries(first, sizePages);
+            }
+            else
+            {
+                _bdaPageTable.Fill(first * sizeof(ulong), sizePages * sizeof(ulong), 0);
+            }
         }
     }
 

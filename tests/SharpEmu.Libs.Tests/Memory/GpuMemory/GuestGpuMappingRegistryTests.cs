@@ -12,6 +12,42 @@ public sealed class GuestGpuMappingRegistryTests
     private const GpuMappingAccess Rw = GpuMappingAccess.Read | GpuMappingAccess.Write;
 
     [Fact]
+    public void ForEachIntervalInGuestRangeClipsEachIntervalAndGivesTheOffsetOfItsClippedStart()
+    {
+        var registry = new GuestGpuMappingRegistry();
+        registry.Map(0x1000_0000, 2 * Page, 0x40_0000, Rw);
+        registry.Map(0x1000_0000 + 3 * Page, Page, 0x10_0000, GpuMappingAccess.Read);
+        registry.Map(0x1000_0000 + 8 * Page, Page, 0x20_0000, GpuMappingAccess.Read);
+
+        var hits = new List<(ulong, ulong, ulong)>();
+        registry.ForEachIntervalInGuestRange(0x1000_0000 + Page / 2, 4 * Page, (a, l, o) => hits.Add((a, l, o)));
+        Assert.Equal(
+        [
+            (0x1000_0000 + Page / 2, 3 * Page / 2, 0x40_0000 + Page / 2),
+            (0x1000_0000 + 3 * Page, Page, 0x10_0000UL),
+        ], hits);
+
+        hits.Clear();
+        registry.ForEachIntervalInGuestRange(0x1000_0000 + 4 * Page, 4 * Page, (a, l, o) => hits.Add((a, l, o)));
+        Assert.Empty(hits);
+    }
+
+    [Fact]
+    public void PageCoverageCoversExactlyTheTrackerPagesThatWereSet()
+    {
+        var coverage = new PageCoverage();
+        coverage.Set(0x1000_0000, Page, covered: true);
+        Assert.True(coverage.Covers(0x1000_0000));
+        Assert.True(coverage.Covers(0x1000_0000 + Page - 1));
+        Assert.False(coverage.Covers(0x1000_0000 + Page));
+        Assert.False(coverage.Covers(0x0FFF_FFFF));
+        coverage.Set(0x1000_0000, 0x1000, covered: false);
+        Assert.False(coverage.Covers(0x1000_0000));
+        Assert.True(coverage.Covers(0x1000_1000));
+        Assert.False(coverage.Covers(ulong.MaxValue));
+    }
+
+    [Fact]
     public void MapAnswersForwardLookupsPerPageAndReverseLookups()
     {
         var registry = new GuestGpuMappingRegistry();

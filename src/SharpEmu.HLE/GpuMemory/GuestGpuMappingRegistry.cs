@@ -201,6 +201,35 @@ public sealed class GuestGpuMappingRegistry
             visit(address, length, offset);
     }
 
+    /// <summary>
+    /// Calls back once per registered interval that overlaps [address, address + length), clipped to it, with
+    /// the backing offset of the clipped start. The callback runs on a snapshot, without the lock.
+    /// </summary>
+    public void ForEachIntervalInGuestRange(ulong address, ulong length, Action<ulong, ulong, ulong> visit)
+    {
+        if (length == 0 || address > ulong.MaxValue - length)
+            return;
+        var end = address + length;
+        List<(ulong Address, ulong Length, ulong Offset)>? hits = null;
+        lock (_gate)
+        {
+            for (var index = LowerBound(address); index < _intervals.Count; index++)
+            {
+                var interval = _intervals[index];
+                if (interval.Address >= end)
+                    break;
+                var start = Math.Max(interval.Address, address);
+                var stop = Math.Min(interval.End, end);
+                (hits ??= []).Add((start, stop - start, interval.BackingOffset + (start - interval.Address)));
+            }
+        }
+
+        if (hits is null)
+            return;
+        foreach (var (start, size, offset) in hits)
+            visit(start, size, offset);
+    }
+
     /// <summary>Moves every pending change, oldest first, to <paramref name="destination"/>.</summary>
     public int DrainChanges(List<GpuMappingChange> destination)
     {

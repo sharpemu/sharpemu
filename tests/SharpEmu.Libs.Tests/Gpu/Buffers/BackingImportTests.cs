@@ -56,11 +56,11 @@ public sealed class BackingImportTests
         Assert.False(BackingPieces.TryGetRange(ulong.MaxValue - 1, 4096, Piece, out _, out _));
     }
 
-    private sealed class FakePiece(ulong size) : IBackingPiece
+    private sealed class FakePiece(ulong size, ulong deviceAddress = 0x1000_0000) : IBackingPiece
     {
         public bool Disposed;
 
-        public ulong DeviceAddress => 0x1000_0000;
+        public ulong DeviceAddress => deviceAddress;
 
         public ulong Size => size;
 
@@ -154,46 +154,145 @@ public sealed class BackingImportTests
         Assert.False(worker.IsRequested(1));
     }
 
+    private const ulong PageSize = BackingFallback.PageBytes;
+
+    // The device address the fake importer gives piece i: far apart, so an entry names its piece.
+    private static ulong PieceAddress(int index) => 0x7000_0000_0000UL + (ulong)index * 0x1_0000_0000UL;
+
+    private static BackingImportWorker PieceWorker(ulong backingSize, List<int>? requested = null) =>
+        new((int index, out string failure) =>
+        {
+            failure = string.Empty;
+            if (requested is not null) lock (requested) requested.Add(index);
+            return new FakePiece(BackingPieces.Size(index, backingSize, 1), PieceAddress(index));
+        });
+
+    // Pumps until the worker imported the given number of pieces and every ready piece was reported.
+    private static List<(ulong Address, ulong Length)> PumpUntilImported(BackingFallback fallback, long pieces)
+    {
+        var refreshed = new List<(ulong, ulong)>();
+        Assert.True(WaitFor(() =>
+        {
+            var imported = fallback.Worker.PiecesImported >= pieces;
+            fallback.Pump((address, length) => refreshed.Add((address, length)));
+            return imported;
+        }));
+        return refreshed;
+    }
+
+    private static ulong[] Entries(BackingFallback fallback, ulong address, int count)
+    {
+        var entries = new ulong[count];
+        fallback.FillEntries(address, entries, count);
+        return entries;
+    }
+
     [Fact]
-    public void Feed_RequestsEveryPieceAMappedRangeCoversAndIgnoresUnmaps()
+    public void Fallback_RequestsEveryPieceAMappedRangeCovers_AndReportsEveryChangedRange()
     {
         var registry = new GuestGpuMappingRegistry();
         var requested = new List<int>();
-        using var worker = new BackingImportWorker((int index, out string failure) =>
-        {
-            failure = string.Empty;
-            lock (requested) requested.Add(index);
-            return new FakePiece(Piece);
-        });
-        // A mapping made before the feed exists is still in the registry's feed.
+        using var worker = PieceWorker(3 * Piece, requested);
+        // A mapping made before the fallback exists is still in the registry's feed.
         registry.Map(0x20_0000_0000, 0x8000, Piece - 0x4000, GpuMappingAccess.Read);
-        var feed = new BackingImportFeed(registry, worker, 3 * Piece);
-        Assert.Equal(1, feed.Pump());
-        Assert.True(WaitFor(() => worker.PiecesImported == 2));
+        var fallback = new BackingFallback(registry, worker, 3 * Piece);
+        var refreshed = new List<(ulong Address, ulong Length)>();
+        Assert.Equal(1, fallback.Pump((address, length) => refreshed.Add((address, length))));
+        Assert.Contains((0x20_0000_0000UL, 0x8000UL), refreshed);
+
+        // Each finished piece reports the guest ranges that map it.
+        refreshed.AddRange(PumpUntilImported(fallback, 2));
+        Assert.Contains((0x20_0000_0000UL, 0x4000UL), refreshed);
+        Assert.Contains((0x20_0000_4000UL, 0x4000UL), refreshed);
 
         registry.Map(0x30_0000_0000, 0x4000, 2 * Piece + 0x10000, GpuMappingAccess.Read | GpuMappingAccess.Write);
         registry.Unmap(0x20_0000_0000, 0x8000);
-        Assert.Equal(2, feed.Pump());
+        refreshed.Clear();
+        Assert.Equal(2, fallback.Pump((address, length) => refreshed.Add((address, length))));
+        Assert.Contains((0x30_0000_0000UL, 0x4000UL), refreshed);
+        Assert.Contains((0x20_0000_0000UL, 0x8000UL), refreshed);
         Assert.True(WaitFor(() => worker.PiecesImported == 3));
-        Assert.Equal(0, feed.Pump());
         lock (requested) Assert.Equal([0, 1, 2], requested.OrderBy(static index => index).ToArray());
     }
 
     [Fact]
-    public void Feed_DoesNotImportAMappingWithoutGpuAccess()
+    public void Fallback_DoesNotImportAMappingWithoutGpuAccess()
     {
         var registry = new GuestGpuMappingRegistry();
-        var imports = 0;
-        using var worker = new BackingImportWorker((int index, out string failure) =>
-        {
-            Interlocked.Increment(ref imports);
-            failure = string.Empty;
-            return new FakePiece(Piece);
-        });
+        var requested = new List<int>();
+        using var worker = PieceWorker(Piece, requested);
         registry.Map(0x20_0000_0000, 0x4000, 0, GpuMappingAccess.None);
-        var feed = new BackingImportFeed(registry, worker, Piece);
-        feed.Pump();
+        var fallback = new BackingFallback(registry, worker, Piece);
+        fallback.Pump(static (_, _) => { });
         Thread.Sleep(30);
-        Assert.Equal(0, imports);
+        lock (requested) Assert.Empty(requested);
+        Assert.Equal([0UL], Entries(fallback, 0x20_0000_0000, 1));
+    }
+
+    [Fact]
+    public void Fallback_EntryIsTheImportedPieceAtThePageBackingOffset()
+    {
+        var registry = new GuestGpuMappingRegistry();
+        using var worker = PieceWorker(2 * Piece);
+        var fallback = new BackingFallback(registry, worker, 2 * Piece);
+        registry.Map(0x20_0000_0000, 2 * PageSize, Piece + 0x8000, GpuMappingAccess.Read);
+
+        // Until the piece is imported the page has no entry, and the page after the mapping never has one.
+        Assert.Equal([0UL, 0UL, 0UL], Entries(fallback, 0x20_0000_0000, 3));
+        PumpUntilImported(fallback, 1);
+        Assert.Equal([PieceAddress(1) + 0x8000, PieceAddress(1) + 0x8000 + PageSize, 0UL], Entries(fallback, 0x20_0000_0000, 3));
+    }
+
+    [Fact]
+    public void Fallback_AliasesOfOneBackingOffsetShareTheirEntry()
+    {
+        var registry = new GuestGpuMappingRegistry();
+        using var worker = PieceWorker(Piece);
+        var fallback = new BackingFallback(registry, worker, Piece);
+        registry.Map(0x20_0000_0000, PageSize, 0x40000, GpuMappingAccess.Read);
+        registry.Map(0x31_0000_0000, PageSize, 0x40000, GpuMappingAccess.Read | GpuMappingAccess.Write);
+        PumpUntilImported(fallback, 1);
+        Assert.Equal(PieceAddress(0) + 0x40000, Entries(fallback, 0x20_0000_0000, 1)[0]);
+        Assert.Equal(PieceAddress(0) + 0x40000, Entries(fallback, 0x31_0000_0000, 1)[0]);
+    }
+
+    [Fact]
+    public void Fallback_UnmapClearsTheEntry_AndARemapGivesTheNewOffset()
+    {
+        var registry = new GuestGpuMappingRegistry();
+        using var worker = PieceWorker(2 * Piece);
+        var fallback = new BackingFallback(registry, worker, 2 * Piece);
+        registry.Map(0x20_0000_0000, PageSize, 0x4000, GpuMappingAccess.Read);
+        PumpUntilImported(fallback, 1);
+        Assert.Equal(PieceAddress(0) + 0x4000, Entries(fallback, 0x20_0000_0000, 1)[0]);
+
+        registry.Unmap(0x20_0000_0000, PageSize);
+        Assert.Equal(0UL, Entries(fallback, 0x20_0000_0000, 1)[0]);
+
+        registry.Map(0x20_0000_0000, PageSize, Piece + 0xC000, GpuMappingAccess.Read);
+        Assert.Equal(0UL, Entries(fallback, 0x20_0000_0000, 1)[0]);
+        PumpUntilImported(fallback, 2);
+        Assert.Equal(PieceAddress(1) + 0xC000, Entries(fallback, 0x20_0000_0000, 1)[0]);
+    }
+
+    [Fact]
+    public void Fallback_APartialPageMappingExtendsItsOffsetsLinearly_AndAPageOutsideThePieceHasNoEntry()
+    {
+        var registry = new GuestGpuMappingRegistry();
+        // The last piece is 0x6000 bytes: one whole 16 KiB page.
+        var backingSize = Piece + 0x6000;
+        using var worker = PieceWorker(backingSize);
+        var fallback = new BackingFallback(registry, worker, backingSize);
+        registry.Map(0x20_0000_1000, 0x1000, 0x5000, GpuMappingAccess.Read);
+        registry.Map(0x20_0001_0000 + 0x2000, 0x1000, 0x1000, GpuMappingAccess.Read);
+        registry.Map(0x20_0002_0000, PageSize, Piece, GpuMappingAccess.Read);
+        registry.Map(0x20_0003_0000, PageSize, Piece + 0x4000, GpuMappingAccess.Read);
+        PumpUntilImported(fallback, 2);
+        Assert.Equal(PieceAddress(0) + 0x4000, Entries(fallback, 0x20_0000_0000, 1)[0]);
+        // The page would start before the backing: no entry.
+        Assert.Equal(0UL, Entries(fallback, 0x20_0001_0000, 1)[0]);
+        Assert.Equal(PieceAddress(1), Entries(fallback, 0x20_0002_0000, 1)[0]);
+        // The page would end past the last piece: no entry.
+        Assert.Equal(0UL, Entries(fallback, 0x20_0003_0000, 1)[0]);
     }
 }
