@@ -49,8 +49,10 @@ internal static unsafe partial class StagedRecording
 
     private const int ChunkBytes = 1 << 20;
     private const int MaxFreeChunks = 16;
-    // Records published before the producer checks whether the record thread sleeps (a submission always checks).
-    private const int WakeBatch = 64;
+    // Bytes written before the producer makes them visible to the record thread and checks whether it sleeps. A record
+    // that must not wait (a submission) and every wait publish at once. Publishing each record would move the cache line
+    // the record thread polls between the two cores for every call.
+    private const int PublishBytes = 4096;
     // How long the record thread spins for more work before it sleeps.
     private static readonly long SpinTicks = Stopwatch.Frequency / 20_000;
 
@@ -258,34 +260,39 @@ internal static unsafe partial class StagedRecording
         public void Free() => NativeMemory.AlignedFree(Data);
     }
 
-    // One producer (the thread that owns the scheduler's recording state) and one consumer (the record thread).
+    // One producer (the thread that owns the scheduler's recording state) and one consumer (the record thread). The
+    // counters each side writes often live on their own cache lines (_lines): a shared line would move between the two
+    // cores on every record.
     private sealed class Recorder
     {
+        private const int LineLongs = 16;
+        // Producer: bytes used in the tail chunk, bytes of it published, records written, the last record that begins or
+        // ends a staged buffer (the record thread touches the pool until it is past it).
+        private const int TailUsed = 0;
+        private const int TailPublished = 1;
+        private const int Written = 2;
+        private const int LastPoolRecord = 3;
+        // Record thread: bytes read in the head chunk, records made.
+        private const int HeadRead = LineLongs;
+        private const int Processed = LineLongs + 1;
+        // Set by the record thread while it sleeps.
+        private const int Sleeping = 2 * LineLongs;
+
+        private readonly long* _lines = (long*)NativeMemory.AlignedAlloc(3 * LineLongs * sizeof(long), LineLongs * sizeof(long));
         private readonly ConcurrentQueue<Action> _actions = new();
         private readonly ConcurrentBag<Chunk> _freeChunks = new();
         private readonly SemaphoreSlim _wake = new(0);
         private readonly object _idle = new();
         private readonly Thread _thread;
-
-        // Producer side.
         private Chunk _tail;
-        private int _tailUsed;
-        private long _published;
-        private long _sinceWakeCheck;
-        // The last record that begins or ends a staged buffer: the record thread touches the pool until it is past it.
-        private long _lastPoolRecord;
-
-        // Consumer side.
         private Chunk _head;
-        private int _headRead;
-        private long _processed;
-        private int _sleeping;
         private int _idleWaiters;
         private volatile bool _stopping;
         private volatile string? _failure;
 
         public Recorder()
         {
+            NativeMemory.Clear(_lines, 3 * LineLongs * sizeof(long));
             _tail = _head = new Chunk(ChunkBytes);
             _thread = new Thread(Run) { IsBackground = true, Name = "SharpEmu GPU record" };
             _thread.Start();
@@ -303,16 +310,19 @@ internal static unsafe partial class StagedRecording
         public byte* Reserve(Op op, nint command, int payloadBytes)
         {
             var size = (sizeof(Header) + payloadBytes + 7) & ~7;
-            if (_tailUsed + size > _tail.Capacity)
+            if (_lines[TailUsed] + size > _tail.Capacity)
             {
+                // Everything in the full chunk is published with the seal; the record thread then moves on.
                 var next = RentChunk(size);
+                Volatile.Write(ref _tail.Published, (int)_lines[TailUsed]);
                 Volatile.Write(ref _tail.Next, next);
                 Volatile.Write(ref _tail.Sealed, true);
                 _tail = next;
-                _tailUsed = 0;
+                _lines[TailUsed] = 0;
+                _lines[TailPublished] = 0;
             }
 
-            var record = _tail.Data + _tailUsed;
+            var record = _tail.Data + _lines[TailUsed];
             var header = (Header*)record;
             header->Size = size;
             header->Op = op;
@@ -320,28 +330,35 @@ internal static unsafe partial class StagedRecording
             return record;
         }
 
-        // Makes the record just reserved visible to the record thread.
+        // Completes the record just reserved. It reaches the record thread with the next publication: once PublishBytes
+        // have gathered, at once when urgent, and before any wait.
         public void Publish(bool urgent, bool poolAccess = false)
         {
-            var header = (Header*)(_tail.Data + _tailUsed);
-            _tailUsed += header->Size;
-            Volatile.Write(ref _tail.Published, _tailUsed);
-            _published++;
+            var used = _lines[TailUsed] + ((Header*)(_tail.Data + _lines[TailUsed]))->Size;
+            _lines[TailUsed] = used;
+            var written = ++_lines[Written];
             if (poolAccess)
             {
-                _lastPoolRecord = _published;
+                _lines[LastPoolRecord] = written;
             }
 
-            if (urgent || ++_sinceWakeCheck >= WakeBatch)
+            if (urgent || used - _lines[TailPublished] >= PublishBytes)
             {
-                _sinceWakeCheck = 0;
-                // Pairs with the record thread's exchange before it sleeps: one of the two sees the other's write.
-                Interlocked.MemoryBarrier();
-                if (Volatile.Read(ref _sleeping) != 0 && Interlocked.Exchange(ref _sleeping, 0) != 0)
-                {
-                    Interlocked.Increment(ref _reportWakes);
-                    _wake.Release();
-                }
+                Flush();
+            }
+        }
+
+        private void Flush()
+        {
+            var used = _lines[TailUsed];
+            _lines[TailPublished] = used;
+            Volatile.Write(ref _tail.Published, (int)used);
+            // Pairs with the record thread's exchange before it sleeps: one of the two sees the other's write.
+            Interlocked.MemoryBarrier();
+            if (Volatile.Read(ref _lines[Sleeping]) != 0 && Interlocked.Exchange(ref _lines[Sleeping], 0) != 0)
+            {
+                Interlocked.Increment(ref _reportWakes);
+                _wake.Release();
             }
         }
 
@@ -354,43 +371,39 @@ internal static unsafe partial class StagedRecording
 
         public void WaitForPool()
         {
-            if (Volatile.Read(ref _processed) < _lastPoolRecord)
+            var target = _lines[LastPoolRecord];
+            if (Volatile.Read(ref _lines[Processed]) < target)
             {
-                WaitFor(_lastPoolRecord);
+                WaitFor(target);
             }
         }
 
-        public void WaitIdle() => WaitFor(_published);
+        public void WaitIdle() => WaitFor(_lines[Written]);
 
         private void WaitFor(long target)
         {
-            if (Volatile.Read(ref _processed) >= target)
+            if (Volatile.Read(ref _lines[Processed]) >= target)
             {
                 return;
             }
 
             var started = Stopwatch.GetTimestamp();
             Interlocked.Increment(ref _reportWaits);
-            Interlocked.MemoryBarrier();
-            if (Interlocked.Exchange(ref _sleeping, 0) != 0)
-            {
-                _wake.Release();
-            }
-
+            Flush();
             var spin = new SpinWait();
-            while (Volatile.Read(ref _processed) < target && !spin.NextSpinWillYield)
+            while (Volatile.Read(ref _lines[Processed]) < target && !spin.NextSpinWillYield)
             {
                 spin.SpinOnce();
             }
 
-            if (Volatile.Read(ref _processed) < target)
+            if (Volatile.Read(ref _lines[Processed]) < target)
             {
                 lock (_idle)
                 {
                     _idleWaiters++;
                     try
                     {
-                        while (Volatile.Read(ref _processed) < target && _thread.IsAlive)
+                        while (Volatile.Read(ref _lines[Processed]) < target && _thread.IsAlive)
                         {
                             Monitor.Wait(_idle, 1);
                         }
@@ -407,6 +420,7 @@ internal static unsafe partial class StagedRecording
 
         public void Stop()
         {
+            Flush();
             _stopping = true;
             _wake.Release();
             _thread.Join();
@@ -419,6 +433,8 @@ internal static unsafe partial class StagedRecording
             {
                 free.Free();
             }
+
+            NativeMemory.AlignedFree(_lines);
         }
 
         private Chunk RentChunk(int size)
@@ -453,7 +469,12 @@ internal static unsafe partial class StagedRecording
             while (true)
             {
                 var busyStart = Stopwatch.GetTimestamp();
-                var ran = ProcessAvailable();
+                int ran;
+                using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
+                {
+                    ran = ProcessAvailable();
+                }
+
                 if (ran != 0)
                 {
                     lastWork = Stopwatch.GetTimestamp();
@@ -482,61 +503,65 @@ internal static unsafe partial class StagedRecording
 
                 using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.Idle))
                 {
-                    Interlocked.Exchange(ref _sleeping, 1);
+                    Interlocked.Exchange(ref _lines[Sleeping], 1);
                     if (!HasRecord())
                     {
-                        // The timeout only bounds a wake the producer chose not to send (fewer than WakeBatch records,
-                        // none of them a submission).
+                        // The timeout only bounds the wait for records the producer has not published yet.
                         _wake.Wait(1);
                     }
 
-                    Volatile.Write(ref _sleeping, 0);
+                    Volatile.Write(ref _lines[Sleeping], 0);
                 }
             }
         }
 
         private bool HasRecord() =>
-            _headRead < Volatile.Read(ref _head.Published) || Volatile.Read(ref _head.Sealed);
+            _lines[HeadRead] < Volatile.Read(ref _head.Published) || Volatile.Read(ref _head.Sealed);
 
-        // Makes the calls of every record published so far; returns how many it made.
+        // Makes the calls of every record published so far; returns how many it made. The count of records made is
+        // published once per batch, not per record.
         private int ProcessAvailable()
         {
-            var count = 0;
-            var bytes = 0L;
+            var made = 0;
+            var read = (int)_lines[HeadRead];
             while (true)
             {
+                var count = 0;
+                var bytes = 0L;
                 var published = Volatile.Read(ref _head.Published);
-                if (_headRead < published)
+                while (read < published)
                 {
-                    var header = (Header*)(_head.Data + _headRead);
+                    var header = (Header*)(_head.Data + read);
                     Execute(header);
-                    _headRead += header->Size;
+                    read += header->Size;
                     bytes += header->Size;
                     count++;
-                    Volatile.Write(ref _processed, _processed + 1);
-                    continue;
+                }
+
+                _lines[HeadRead] = read;
+                if (count != 0)
+                {
+                    Volatile.Write(ref _lines[Processed], _lines[Processed] + count);
+                    Interlocked.Add(ref _reportRecords, count);
+                    Interlocked.Add(ref _reportBytes, bytes);
+                    made += count;
                 }
 
                 if (!Volatile.Read(ref _head.Sealed))
                 {
-                    if (count != 0)
-                    {
-                        Interlocked.Add(ref _reportRecords, count);
-                        Interlocked.Add(ref _reportBytes, bytes);
-                    }
-
-                    return count;
+                    return made;
                 }
 
-                // The producer sealed the chunk after its last record: re-read what it published before moving on.
-                if (_headRead < Volatile.Read(ref _head.Published))
+                // The producer published all of the chunk before it sealed it: re-read before moving on.
+                if (read < Volatile.Read(ref _head.Published))
                 {
                     continue;
                 }
 
                 var done = _head;
                 _head = Volatile.Read(ref done.Next)!;
-                _headRead = 0;
+                read = 0;
+                _lines[HeadRead] = 0;
                 ReturnChunk(done);
             }
         }
@@ -553,11 +578,7 @@ internal static unsafe partial class StagedRecording
                         SType = StructureType.CommandBufferBeginInfo,
                         Flags = (CommandBufferUsageFlags)args[0],
                     };
-                    Result result;
-                    using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
-                    {
-                        result = ((delegate* unmanaged<CommandBuffer, CommandBufferBeginInfo*, Result>)s_real[(int)Op.Begin])(new CommandBuffer(header->Command), &info);
-                    }
+                    var result = ((delegate* unmanaged<CommandBuffer, CommandBufferBeginInfo*, Result>)s_real[(int)Op.Begin])(new CommandBuffer(header->Command), &info);
 
                     if (result != Result.Success)
                     {
@@ -569,11 +590,7 @@ internal static unsafe partial class StagedRecording
 
                 case Op.End:
                 {
-                    Result result;
-                    using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
-                    {
-                        result = ((delegate* unmanaged<CommandBuffer, Result>)s_real[(int)Op.End])(new CommandBuffer(header->Command));
-                    }
+                    var result = ((delegate* unmanaged<CommandBuffer, Result>)s_real[(int)Op.End])(new CommandBuffer(header->Command));
 
                     if (result != Result.Success)
                     {
@@ -608,11 +625,7 @@ internal static unsafe partial class StagedRecording
                 }
 
                 default:
-                    using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
-                    {
-                        Replay(header);
-                    }
-
+                    Replay(header);
                     break;
             }
         }
