@@ -14,12 +14,15 @@ internal sealed unsafe class VulkanCommandPool : IGpuCommandBufferSource, IDispo
     private readonly Device _device;
     private readonly CommandPool _pool;
     private readonly VulkanCommandProfile? _profile;
+    // SHARPEMU_STAGED_RECORD: the scheduler's own pool; StagedRecording records, begins and ends its buffers.
+    private readonly bool _staged;
 
-    public VulkanCommandPool(Vk vk, Device device, uint queueFamilyIndex, VulkanCommandProfile? profile)
+    public VulkanCommandPool(Vk vk, Device device, uint queueFamilyIndex, VulkanCommandProfile? profile, bool staged = false)
     {
         _vk = vk;
         _device = device;
         _profile = profile;
+        _staged = staged;
         var poolInfo = new CommandPoolCreateInfo
         {
             SType = StructureType.CommandPoolCreateInfo,
@@ -31,6 +34,11 @@ internal sealed unsafe class VulkanCommandPool : IGpuCommandBufferSource, IDispo
 
     public nint[] AllocateBuffers(int count)
     {
+        if (_staged)
+        {
+            StagedRecording.BeforeDirectPoolAccess();
+        }
+
         var allocateInfo = new CommandBufferAllocateInfo
         {
             SType = StructureType.CommandBufferAllocateInfo,
@@ -55,20 +63,37 @@ internal sealed unsafe class VulkanCommandPool : IGpuCommandBufferSource, IDispo
 
     public void FreeBuffer(nint buffer)
     {
+        if (_staged)
+        {
+            StagedRecording.BeforeDirectPoolAccess();
+        }
+
         var command = new CommandBuffer(buffer);
         _vk.FreeCommandBuffers(_device, _pool, 1, &command);
     }
 
-    public void Trim() => _vk.TrimCommandPool(_device, _pool, 0);
+    public void Trim()
+    {
+        if (_staged)
+        {
+            StagedRecording.BeforeDirectPoolAccess();
+        }
+
+        _vk.TrimCommandPool(_device, _pool, 0);
+    }
 
     public void BeginBuffer(nint buffer)
     {
-        var beginInfo = new CommandBufferBeginInfo
+        if (!_staged || !StagedRecording.BeginBuffer(buffer, CommandBufferUsageFlags.OneTimeSubmitBit))
         {
-            SType = StructureType.CommandBufferBeginInfo,
-            Flags = CommandBufferUsageFlags.OneTimeSubmitBit,
-        };
-        VulkanTickDevice.RequireSuccess(_vk.BeginCommandBuffer(new CommandBuffer(buffer), &beginInfo), "vkBeginCommandBuffer(scheduler)");
+            var beginInfo = new CommandBufferBeginInfo
+            {
+                SType = StructureType.CommandBufferBeginInfo,
+                Flags = CommandBufferUsageFlags.OneTimeSubmitBit,
+            };
+            VulkanTickDevice.RequireSuccess(_vk.BeginCommandBuffer(new CommandBuffer(buffer), &beginInfo), "vkBeginCommandBuffer(scheduler)");
+        }
+
         _profile?.BeginBuffer(new CommandBuffer(buffer));
     }
 
@@ -88,7 +113,10 @@ internal sealed unsafe class VulkanCommandPool : IGpuCommandBufferSource, IDispo
                 1, &barrier, 0, null, 0, null, BarrierSource.HostRead);
         }
 
-        VulkanTickDevice.RequireSuccess(_vk.EndCommandBuffer(command), "vkEndCommandBuffer(scheduler)");
+        if (!_staged || !StagedRecording.EndBuffer(buffer))
+        {
+            VulkanTickDevice.RequireSuccess(_vk.EndCommandBuffer(command), "vkEndCommandBuffer(scheduler)");
+        }
     }
 
     public void Dispose() => _vk.DestroyCommandPool(_device, _pool, null);
@@ -105,9 +133,11 @@ internal sealed unsafe class VulkanTickDevice : IGpuTickDevice
     private readonly List<VulkanCommandPool> _pools = new();
     private readonly VkSemaphore _timeline;
 
-    public VulkanTickDevice(Vk vk, Device device, Queue queue, uint queueFamilyIndex, object queueGate, PhysicalDevice profilePhysicalDevice = default)
+    public VulkanTickDevice(Vk vk, Device device, Queue queue, uint queueFamilyIndex, object queueGate, PhysicalDevice profilePhysicalDevice = default,
+        bool? staged = null)
     {
         _vk = vk;
+        Staged = staged ?? StagedRecording.Requested;
         _device = device;
         _queue = queue;
         _queueFamilyIndex = queueFamilyIndex;
@@ -126,7 +156,21 @@ internal sealed unsafe class VulkanTickDevice : IGpuTickDevice
         RequireSuccess(_vk.CreateSemaphore(_device, &createInfo, null, out _timeline), "vkCreateSemaphore(scheduler timeline)");
         if (profilePhysicalDevice.Handle != 0)
             CommandProfile = new VulkanCommandProfile(vk, profilePhysicalDevice, device, queueFamilyIndex);
-        _pool = new VulkanCommandPool(vk, device, queueFamilyIndex, CommandProfile);
+        _pool = new VulkanCommandPool(vk, device, queueFamilyIndex, CommandProfile, Staged);
+    }
+
+    // SHARPEMU_STAGED_RECORD: the scheduler's pool is recorded by StagedRecording's thread, which also makes every
+    // submission, in stream order. Its Vk must come from StagedRecording.Wrap.
+    internal bool Staged { get; }
+
+    // Returns once every submission handed over so far has reached vkQueueSubmit2. Anything else that submits to or
+    // presents on this queue calls it first, outside QueueGate.
+    public void WaitForSubmits()
+    {
+        if (Staged)
+        {
+            StagedRecording.WaitIdle();
+        }
     }
 
     public VulkanCommandProfile? CommandProfile { get; }
@@ -200,6 +244,48 @@ internal sealed unsafe class VulkanTickDevice : IGpuTickDevice
 
     public bool TrySubmit(ReadOnlySpan<nint> buffers, SubmitBundle bundle, out string failure)
     {
+        if (Staged && !StagedRecording.OnRecordThread)
+        {
+            return StageSubmit(buffers, bundle, out failure);
+        }
+
+        return SubmitNow(buffers, bundle, out failure);
+    }
+
+    // The record thread submits once it has recorded and ended everything before this point of the stream. A
+    // submission counts as made for its caller once queued, and after a failure nothing later reaches the queue; the
+    // failure is reported by the next submission.
+    private bool StageSubmit(ReadOnlySpan<nint> buffers, SubmitBundle bundle, out string failure)
+    {
+        if (StagedRecording.Failure is { } failed)
+        {
+            failure = failed;
+            return false;
+        }
+
+        var queuedBuffers = buffers.ToArray();
+        var queuedBundle = new SubmitBundle(bundle);
+        StagedRecording.Run(() =>
+        {
+            if (StagedRecording.Failure is not null)
+            {
+                return;
+            }
+
+            lock (QueueGate)
+            {
+                if (!SubmitNow(queuedBuffers, queuedBundle, out var error))
+                {
+                    throw new InvalidOperationException($"vkQueueSubmit2(staged) failed: {error}");
+                }
+            }
+        });
+        failure = Result.Success.ToString();
+        return true;
+    }
+
+    private bool SubmitNow(ReadOnlySpan<nint> buffers, SubmitBundle bundle, out string failure)
+    {
         fixed (ulong* waitSemaphores = bundle.WaitSemaphores)
         fixed (ulong* waitTicks = bundle.WaitTicks)
         fixed (uint* waitStages = bundle.WaitStages)
@@ -272,6 +358,11 @@ internal sealed unsafe class VulkanTickDevice : IGpuTickDevice
 
     public void Dispose()
     {
+        if (Staged)
+        {
+            StagedRecording.Stop();
+        }
+
         CommandProfile?.Dispose();
         _vk.DestroySemaphore(_device, _timeline, null);
         _pool.Dispose();

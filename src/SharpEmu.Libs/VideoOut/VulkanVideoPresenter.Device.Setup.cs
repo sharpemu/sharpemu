@@ -1912,6 +1912,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
                 _deviceConfigurationSignature = DeviceConfigurationSignature(extensions, extensionCount, _streamline);
                 Check(_vk.CreateDevice(_physicalDevice, &createInfo, null, out _device), "vkCreateDevice");
+                // SHARPEMU_STAGED_RECORD: everything created from here on records through the staged entry points.
+                _vk = Gpu.Vulkan.StagedRecording.Wrap(_vk, _device);
                 if (reportDeviceFaults)
                     SharpEmu.Libs.Gpu.Vulkan.DeviceFaultReport.Attach(_vk, _device, faultFeatures.DeviceFaultVendorBinary);
                 else if (SharpEmu.Libs.Gpu.Vulkan.DeviceFaultReport.Requested || SharpEmu.Libs.Gpu.Vulkan.GpuHangReport.Enabled)
