@@ -263,8 +263,20 @@ internal static unsafe partial class StagedRecording
             }
 
             var target = (T*)_next;
-            var bytes = (long)sizeof(T) * count;
-            System.Buffer.MemoryCopy(source, target, bytes, bytes);
+            // Most arrays hold one to a few elements: element copies cost less than a memmove call.
+            if (count <= 8)
+            {
+                for (var index = 0u; index < count; index++)
+                {
+                    target[index] = source[index];
+                }
+            }
+            else
+            {
+                var bytes = (long)sizeof(T) * count;
+                System.Buffer.MemoryCopy(source, target, bytes, bytes);
+            }
+
             _next += Bytes<T>(count);
             return target;
         }
@@ -766,11 +778,12 @@ internal static unsafe partial class StagedRecording
         Publish();
     }
 
-    private static bool AnyNext<T>(T* items, uint count, delegate*<T*, void*> next) where T : unmanaged
+    // Every extensible Vulkan structure starts with sType and pNext, so pNext is the pointer at offset 8.
+    private static bool AnyNext<T>(T* items, uint count) where T : unmanaged
     {
         for (var index = 0u; items != null && index < count; index++)
         {
-            if (next(items + index) != null)
+            if (*(void**)((byte*)(items + index) + sizeof(nint)) != null)
             {
                 return true;
             }
@@ -779,15 +792,6 @@ internal static unsafe partial class StagedRecording
         return false;
     }
 
-    private static void* NextOf(MemoryBarrier* barrier) => barrier->PNext;
-    private static void* NextOf(BufferMemoryBarrier* barrier) => barrier->PNext;
-    private static void* NextOf(ImageMemoryBarrier* barrier) => barrier->PNext;
-    private static void* NextOf(MemoryBarrier2* barrier) => barrier->PNext;
-    private static void* NextOf(BufferMemoryBarrier2* barrier) => barrier->PNext;
-    private static void* NextOf(ImageMemoryBarrier2* barrier) => barrier->PNext;
-    private static void* NextOf(RenderingAttachmentInfo* attachment) => attachment->PNext;
-    private static void* NextOf(WriteDescriptorSet* write) => write->PNext;
-
     [UnmanagedCallersOnly]
     private static void CmdPipelineBarrier(CommandBuffer command, PipelineStageFlags sourceStages, PipelineStageFlags destinationStages, DependencyFlags dependencyFlags,
         uint memoryBarrierCount, MemoryBarrier* memoryBarriers, uint bufferBarrierCount, BufferMemoryBarrier* bufferBarriers,
@@ -795,7 +799,7 @@ internal static unsafe partial class StagedRecording
     {
         var staged = Staged(command);
         if (staged &&
-            (AnyNext(memoryBarriers, memoryBarrierCount, &NextOf) || AnyNext(bufferBarriers, bufferBarrierCount, &NextOf) || AnyNext(imageBarriers, imageBarrierCount, &NextOf)))
+            (AnyNext(memoryBarriers, memoryBarrierCount) || AnyNext(bufferBarriers, bufferBarrierCount) || AnyNext(imageBarriers, imageBarrierCount)))
         {
             Drain();
             staged = false;
@@ -966,8 +970,8 @@ internal static unsafe partial class StagedRecording
     private static void CmdPipelineBarrier2(CommandBuffer command, DependencyInfo* info)
     {
         var staged = Staged(command);
-        if (staged && (info->PNext != null || AnyNext(info->PMemoryBarriers, info->MemoryBarrierCount, &NextOf) ||
-            AnyNext(info->PBufferMemoryBarriers, info->BufferMemoryBarrierCount, &NextOf) || AnyNext(info->PImageMemoryBarriers, info->ImageMemoryBarrierCount, &NextOf)))
+        if (staged && (info->PNext != null || AnyNext(info->PMemoryBarriers, info->MemoryBarrierCount) ||
+            AnyNext(info->PBufferMemoryBarriers, info->BufferMemoryBarrierCount) || AnyNext(info->PImageMemoryBarriers, info->ImageMemoryBarrierCount)))
         {
             Drain();
             staged = false;
@@ -1010,8 +1014,8 @@ internal static unsafe partial class StagedRecording
     private static void CmdBeginRendering(CommandBuffer command, RenderingInfo* info)
     {
         var staged = Staged(command);
-        if (staged && (info->PNext != null || AnyNext(info->PColorAttachments, info->ColorAttachmentCount, &NextOf) ||
-            AnyNext(info->PDepthAttachment, 1, &NextOf) || AnyNext(info->PStencilAttachment, 1, &NextOf)))
+        if (staged && (info->PNext != null || AnyNext(info->PColorAttachments, info->ColorAttachmentCount) ||
+            AnyNext(info->PDepthAttachment, 1) || AnyNext(info->PStencilAttachment, 1)))
         {
             Drain();
             staged = false;
@@ -1079,17 +1083,17 @@ internal static unsafe partial class StagedRecording
         var infoBytes = 0;
         if (staged)
         {
-            for (var index = 0u; index < writeCount && staged; index++)
+            for (var index = 0u; index < writeCount; index++)
             {
                 var bytes = InfoBytes(writes + index);
-                staged = bytes >= 0;
-                infoBytes += bytes;
-            }
+                if (bytes < 0 || writes[index].PNext != null)
+                {
+                    Drain();
+                    staged = false;
+                    break;
+                }
 
-            if (!staged || AnyNext(writes, writeCount, &NextOf))
-            {
-                Drain();
-                staged = false;
+                infoBytes += bytes;
             }
         }
 
