@@ -495,6 +495,8 @@ public sealed partial class GuestImageCache
             var plane = _slots[id];
             if (plane.DepthOwner != depthId || plane.Description.Data != range || !plane.IsGpuModified ||
                 plane.IsDefinitelyCpuDirty || plane.IsBufferModified || plane.RawWriteAfterGpuWrite) continue;
+            // The release of the depth copies the plane into this proxy's own image (KeepStencilPlanesInProxies).
+            if (ProxyHoldsStencilNatively(plane, depth)) continue;
 
             var info = StencilPlaneDescription(plane, depth);
             info.PixelFormat = Format.R8Uint;
