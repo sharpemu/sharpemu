@@ -111,7 +111,7 @@ public sealed class DispatchChainTests : IDisposable
 
         // A first member that writes storage starts the chain with a barrier; the image reader writes nothing.
         Assert.Equal(hiddenFirst ? 2 : 1, HazardBarriers);
-        Assert.Equal("write_hazard_barrier", _host.Calls[_host.Calls.LastIndexOf("checked_begin") - 1]);
+        Assert.True(_host.Calls.LastIndexOf("write_hazard_barrier") > _host.Calls.IndexOf("checked_end"));
     }
 
     // Their buffer accesses are ordered by the guest like any other member's.
@@ -208,6 +208,18 @@ public sealed class DispatchChainTests : IDisposable
         Dispatch(2, [Read, Written], [BufferDescriptor(BufferA + 0x20, 4, 4), BufferDescriptor(BufferB, 4, 4)]);
 
         Assert.Equal(2, HazardBarriers);
+    }
+
+    // The preparation records its own ordered native commands (uploads, copies, sweeps) and would flush a pending guest
+    // barrier on its own; a hazard barrier requested before it joins that barrier instead of following it.
+    [Fact]
+    public void TheHazardBarrierIsRequestedBeforeThePreparation()
+    {
+        Dispatch(1, [Written], [BufferDescriptor(BufferA, 4, 16)]);
+
+        var hazard = _host.Calls.IndexOf("write_hazard_barrier");
+        Assert.True(hazard >= 0);
+        Assert.True(hazard < _host.Calls.FindIndex(call => call.StartsWith("bind_resources", StringComparison.Ordinal)));
     }
 
     [Fact]

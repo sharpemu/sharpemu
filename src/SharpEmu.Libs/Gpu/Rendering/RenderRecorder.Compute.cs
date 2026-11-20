@@ -146,6 +146,15 @@ internal sealed partial class RenderRecorder
         _dispatchReplayValid = false;
         _host.TraceComputeInputs(input.Stage, record.IndirectArgumentsAddress, record.GroupsX, record.GroupsY, record.GroupsZ);
         {
+            // Decided before the preparation, so the hazard barrier joins a guest barrier the preparation would
+            // otherwise record on its own. The native commands the preparation records order themselves.
+            var chain = _dispatchChain ??= new DispatchChain();
+            var stage = input.Stage;
+            if (chain.NeedsHazardBarrier(record, in stage, _host.DeferredBarrierPromotions))
+            {
+                _host.ShaderWriteHazardBarrier();
+            }
+
             // The indirect arguments are registered before the resources bind, so acquiring them merges no owner the
             // dispatch already bound.
             using var arguments = record.FetchedArguments is { } fetched ? _host.PrepareFetchedDispatchArguments(fetched)
@@ -184,13 +193,6 @@ internal sealed partial class RenderRecorder
                 : default;
             Span<IPreparedBindings> stages = [bindings];
             _host.CommitBindings(PipelineBindPoint.Compute, in pipeline, stages);
-            var chain = _dispatchChain ??= new DispatchChain();
-            var stage = input.Stage;
-            if (chain.NeedsHazardBarrier(record, in stage, _host.DeferredBarrierPromotions))
-            {
-                _host.ShaderWriteHazardBarrier();
-            }
-
             _host.BeginCheckedDispatch();
             _host.BindPipeline(PipelineBindPoint.Compute, in pipeline);
             if (threadDispatch is not null)
