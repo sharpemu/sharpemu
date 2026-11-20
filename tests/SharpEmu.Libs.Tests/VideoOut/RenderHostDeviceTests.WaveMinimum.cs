@@ -89,7 +89,6 @@ public sealed unsafe partial class RenderHostDeviceTests
             WaveSize = waveSize,
             PixelOutputs = [new Gen5PixelOutputBinding(0, 0, Gen5PixelOutputKind.Float)],
             EnableGraphicsSubgroupOperations = true,
-            GraphicsPartialSubgroupLanes = true,
         };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
         var provider = new FixedProgramProvider((IShaderPipelineHost)presenter.Instance, vertices,
@@ -125,14 +124,12 @@ public sealed unsafe partial class RenderHostDeviceTests
     [Theory]
     [InlineData(32u, "dpp", 0x00u, 0x55u)]
     [InlineData(64u, "dpp", 0x00u, 0x55u)]
-    [InlineData(32u, "dpp", 0x00u, 0x55u, false)]
     [InlineData(32u, "dpp", 0xA0u, 0xF5u)]
     [InlineData(64u, "ds", 0x8000u, 0x8055u)]
-    [InlineData(64u, "ds", 0x8000u, 0x8055u, false)]
     [InlineData(32u, "ds", 0x001Eu, 0x003Eu)]
     [InlineData(32u, "ds", 0x804Eu, 0x801Bu)]
     public void QuadDerivative_ReadsHelperLanesOfAPartialFragmentSubgroup(
-        uint waveSize, string operation, uint left, uint right, bool partial = true)
+        uint waveSize, string operation, uint left, uint right)
     {
         if (!Ready()) return;
         using var presenter = new PresenterUnderTest(_vulkan!);
@@ -175,7 +172,6 @@ public sealed unsafe partial class RenderHostDeviceTests
             PixelInputEnable = 1u << 8,
             PixelOutputs = [new Gen5PixelOutputBinding(0, 0, Gen5PixelOutputKind.Float)],
             EnableGraphicsSubgroupOperations = true,
-            GraphicsPartialSubgroupLanes = partial,
             FragmentSubgroupQuad = nativeQuad,
         };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
