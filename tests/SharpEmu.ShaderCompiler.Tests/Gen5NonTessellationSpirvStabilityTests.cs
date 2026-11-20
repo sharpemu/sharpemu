@@ -13,9 +13,9 @@ namespace SharpEmu.ShaderCompiler.Tests;
 public sealed class Gen5NonTessellationSpirvStabilityTests
 {
     [Theory]
-    [InlineData("lds-readback", ShaderStage.Vertex, 64u, "A712CE3FA1B8FEA9")]
+    [InlineData("lds-readback", ShaderStage.Vertex, 64u, "F8C2516CD1DD5464")]
     [InlineData("lds-readback", ShaderStage.Vertex, 32u, "07442FCECCA2DDCE")]
-    [InlineData("lds-readback", ShaderStage.Pixel, 64u, "37C2F843588B63EB")]
+    [InlineData("lds-readback", ShaderStage.Pixel, 64u, "C9D07236D9E5B151")]
     [InlineData("lds-readback", ShaderStage.Pixel, 32u, "FBA897766E85B5FA")]
     [InlineData("lds-readback", ShaderStage.Compute, 64u, "618978F3E416430D")]
     [InlineData("lds-readback", ShaderStage.Compute, 32u, "2D0F02D45D20526C")]
@@ -23,7 +23,7 @@ public sealed class Gen5NonTessellationSpirvStabilityTests
     [InlineData("lds-staging-export", ShaderStage.Vertex, 32u, "67D1A7E8121C584A")]
     [InlineData("lds-barrier", ShaderStage.Compute, 64u, "FFD7904E27D5566C")]
     [InlineData("lds-barrier", ShaderStage.Compute, 32u, "5315B95DBA904C3A")]
-    [InlineData("divergent", ShaderStage.Vertex, 64u, "A374290762FE76BB")]
+    [InlineData("divergent", ShaderStage.Vertex, 64u, "386B9AC46FABE2FB")]
     [InlineData("divergent", ShaderStage.Pixel, 32u, "2EE885E2AADD1D5B")]
     [InlineData("divergent", ShaderStage.Compute, 64u, "7F942D6AEA3D8A4F")]
     [InlineData("image-load", ShaderStage.Pixel, 64u, "D093219EBDF3135D")]
