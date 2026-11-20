@@ -202,6 +202,62 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
         });
     }
 
+    // Multiply-adds whose product is not an f16: rounding the product first gives another half (here 0), so the native f16 Fma
+    // must round once as the round-to-odd form does. Each (a, b, c) is one 32-byte row: the inputs, then V_FMA_F16 and both
+    // lanes of V_PK_FMA_F16 and V_PK_FMAC_F16 on the pairs (a, a), (b, b), (c, c).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void HalfMultiplyAddsRoundOnce(bool preserveNan)
+    {
+        if (!Ready()) return;
+        (ushort A, ushort B, ushort C, ushort Fused)[] cases =
+        [
+            (0x3C01, 0x3C01, 0xBC02, 0x0010), // (1 + 2^-10)^2 - (1 + 2^-9) = 2^-20
+            (0x3BFF, 0x3BFF, 0xBBFE, 0x0004), // (1 - 2^-11)^2 - (1 - 2^-10) = 2^-22
+            (0xBC01, 0x3C01, 0x3C02, 0x8010),
+            (0x4001, 0x4001, 0xC402, 0x0040), // (2 + 2^-9)^2 - (4 + 2^-7) = 2^-18
+        ];
+        var program = Program(Numbered(
+        [
+            Vop2(0, "VAddU32", 1, Gen5Operand.Scalar(8), Gen5Operand.Vector(0)),
+            Vop2(0, "VLshlrevB32", 7, Operand(5), Gen5Operand.Vector(1)),
+            BufferAccess(0, "BufferLoadDwordx3", 4, dwords: 3, vectorData: 8, offsetEnabled: true, vectorAddress: 7),
+            .. Enumerable.Range(0, 3).SelectMany(index => new[]
+            {
+                Vop2(0, "VLshlrevB32", 30 + (uint)index, Operand(16), Gen5Operand.Vector(8 + (uint)index)),
+                Vop2(0, "VOrB32", 30 + (uint)index, Gen5Operand.Vector(8 + (uint)index), Gen5Operand.Vector(30 + (uint)index)),
+            }),
+            MoveVector(0, 11, 0),
+            Vop3(0, "VFmaF16", 11, Gen5Operand.Vector(8), Gen5Operand.Vector(9), Gen5Operand.Vector(10)),
+            Mix("VPkFmaF16", 12, [Gen5Operand.Vector(30), Gen5Operand.Vector(31), Gen5Operand.Vector(32)], new Gen5Vop3pControl(0, 7, 0, 0, false)),
+            Vop1(0, "VMovB32", 13, Gen5Operand.Vector(32)),
+            Vop2(0, "VPkFmacF16", 13, Gen5Operand.Vector(30), Gen5Operand.Vector(31)),
+            BufferAccess(0, "BufferStoreDwordx3", 4, offset: 16, dwords: 3, vectorData: 11, offsetEnabled: true, vectorAddress: 7),
+        ]));
+        const int rowBytes = 32;
+        var rows = new byte[Lanes * rowBytes];
+        for (var row = 0; row < cases.Length; row++)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(rows.AsSpan(row * rowBytes), cases[row].A);
+            BinaryPrimitives.WriteUInt32LittleEndian(rows.AsSpan(row * rowBytes + 4), cases[row].B);
+            BinaryPrimitives.WriteUInt32LittleEndian(rows.AsSpan(row * rowBytes + 8), cases[row].C);
+        }
+
+        using var pair = new KernelPair(fixture.Vulkan!, program, rows, preserveNan);
+        pair.Dispatch(0, 1);
+        var (integer, native) = pair.Read();
+        AssertSame(integer, native, word => $"row {word / (rowBytes / 4)} result {word % (rowBytes / 4) - 4}");
+        for (var row = 0; row < cases.Length; row++)
+        {
+            var fused = cases[row].Fused;
+            var results = native.AsSpan(row * rowBytes + 16, 12);
+            Assert.Equal(fused, BinaryPrimitives.ReadUInt32LittleEndian(results) & 0xFFFF);
+            Assert.Equal(fused | (uint)fused << 16, BinaryPrimitives.ReadUInt32LittleEndian(results[4..]));
+            Assert.Equal(fused | (uint)fused << 16, BinaryPrimitives.ReadUInt32LittleEndian(results[8..]));
+        }
+    }
+
     // Every ordered pair of halves, 2^28 per part in 64 dispatches of 4,096 groups: a in the low half of v1 and b in the high
     // half. The words are V_ADD_F16, V_SUB_F16, V_MUL_F16 and V_MAX_F16 of (a, b) (VOP3, b through op_sel), then V_PK_ADD_F16,
     // V_PK_MUL_F16, V_PK_MAX_F16 and V_PK_MIN_F16 of the pairs (a, b) and (b, a). The 16 parts take several minutes on a

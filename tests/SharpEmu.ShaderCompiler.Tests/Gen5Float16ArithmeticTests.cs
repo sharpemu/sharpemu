@@ -182,6 +182,52 @@ public sealed class Gen5Float16ArithmeticTests
         Assert.Contains((ushort)SpirvCapability.Float16, ReadCapabilities(shader.Spirv));
     }
 
+    // With NativeFloat16Conversions v_fma_f16, v_pk_fma_f16 and v_pk_fmac_f16 are one f16 Fma, without the conversions and
+    // the round-to-odd sequence of the f32 form; without SignedZeroInfNanPreserve for 32 bits they keep the f32 form.
+    [Theory]
+    [InlineData("VFmaF16", true)]
+    [InlineData("VPkFmaF16", true)]
+    [InlineData("VPkFmacF16", true)]
+    [InlineData("VFmaF16", false)]
+    [InlineData("VPkFmaF16", false)]
+    public void NativeFloat16MultiplyAddIsOneFma(string opcode, bool preserveNan)
+    {
+        var a = Gen5Operand.Vector(1);
+        var b = Gen5Operand.Vector(2);
+        var c = Gen5Operand.Vector(3);
+        Gen5ShaderInstruction instruction = opcode switch
+        {
+            "VFmaF16" => ResourceTestProgram.Vop3(0, opcode, 4, a, b, c),
+            "VPkFmaF16" => new(0, Gen5ShaderEncoding.Vop3p, opcode, [0u, 0u], [a, b, c], [Gen5Operand.Vector(4)],
+                new Gen5Vop3pControl(0, 7, 0, 0, false)),
+            _ => ResourceTestProgram.Vop2(0, opcode, 4, a, b),
+        };
+        var (plan, resources, layout) = ResourceTestProgram.Prepare(
+            ResourceTestProgram.Program(instruction, ResourceTestProgram.EndProgram(8)), userDataCount: 0);
+        var request = new ShaderCompileRequest(plan, resources, layout)
+        {
+            NativeFloat16Conversions = true, ShaderSignedZeroInfNanPreserveFloat32Supported = preserveNan,
+        };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var opcodes = ReadOpcodes(shader.Spirv);
+        Assert.Equal(preserveNan, !opcodes.Contains((ushort)SpirvOp.FConvert));
+        Assert.Equal(preserveNan ? 1 : 0, CountGlslFma(shader.Spirv));
+    }
+
+    private static int CountGlslFma(byte[] spirv)
+    {
+        var count = 0;
+        for (var offset = 5 * sizeof(uint); offset < spirv.Length;)
+        {
+            var header = BinaryPrimitives.ReadUInt32LittleEndian(spirv.AsSpan(offset));
+            if ((ushort)header == (ushort)SpirvOp.ExtInst &&
+                BinaryPrimitives.ReadUInt32LittleEndian(spirv.AsSpan(offset + 4 * sizeof(uint))) == 50) count++;
+            offset += (int)(header >> 16) * sizeof(uint);
+        }
+
+        return count;
+    }
+
     [Theory]
     [InlineData(0x54u, "VRcpF16")]
     [InlineData(0x55u, "VSqrtF16")]
