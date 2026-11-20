@@ -1452,19 +1452,8 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             EndRendering();
-            if (DeferGlobalBarriers && BatchBarriers)
-            {
-                // A guest cache flush inside this scope may be deferred to its end; this keeps
-                // everything recorded before the scope ordered before its draws either way.
-                RequestGuestMemoryBarrier(GlobalMemoryBarrier);
-            }
-
             var command = BeginBatchedGuestCommands();
             _commandBuffer = command;
-            if (DeferGlobalBarriers && !BatchBarriers)
-            {
-                _presenter.RecordGlobalBarrier(command);
-            }
 
             _renderingWritesMemory = _nextDrawWritesMemory;
             _nextDrawWritesMemory = false;

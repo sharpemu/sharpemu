@@ -1087,8 +1087,10 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
             // Inside a rendering scope whose draws only wrote attachments, the barrier matters only
-            // to what runs after the scope: everything before the scope is ordered by the barrier
-            // BeginRendering records, and a draw that stores to memory ends a deferred scope first.
+            // to what runs after the scope, and a draw that stores to memory ends a deferred scope first.
+            // Everything before the scope is already ordered before its draws: opening the scope promotes the
+            // deferred dispatch barrier, storing draws and transfers record their own barriers, and image
+            // transitions order attachments and textures.
             if (RecordingHost.DeferGlobalBarriers && Recording._renderingActive && !Recording._renderingWritesMemory)
             {
                 Recording._globalBarrierAfterRendering = true;
