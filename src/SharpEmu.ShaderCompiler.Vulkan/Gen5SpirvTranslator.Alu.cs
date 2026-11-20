@@ -845,6 +845,13 @@ public static partial class Gen5SpirvTranslator
                 case "VFmaMkF16":
                 case "VFmaAkF16":
                 {
+                    // The f16 Fma rounds once, as TryEmitNativePackedF16's V_PK_FMA_F16.
+                    if (TryGetNativeHalfSources(instruction, 3, selects: false, out var fmaHalves))
+                    {
+                        result = EmitNativeHalfResult(instruction, destination, Ext(50, _halfType, fmaHalves[0], fmaHalves[1], fmaHalves[2]));
+                        break;
+                    }
+
                     var fusedBits = EmitPackedF16FusedMultiplyAdd(
                         GetFloat16Source(instruction, 0),
                         GetFloat16Source(instruction, 1),
@@ -2314,6 +2321,16 @@ public static partial class Gen5SpirvTranslator
             uint destination)
         {
             var accumulator = LoadV(destination);
+            if (instruction.Control is null && _request.NativeFloat16Conversions && _request.ShaderSignedZeroInfNanPreserveFloat32Supported)
+            {
+                // Its sources are plain pairs, the low half feeding the low lane: TryEmitNativePackedF16's V_PK_FMA_F16.
+                var pairs = new Gen5Vop3pControl(0, 3, 0, 0, false);
+                if (TryGetNativeHalfPair(instruction, pairs, 0, out var left) && TryGetNativeHalfPair(instruction, pairs, 1, out var right))
+                {
+                    return NativeHalfPairResult(Ext(50, _half2Type, left, right, Bitcast(_half2Type, accumulator)), clamp: false);
+                }
+            }
+
             var low = EmitPackedF16FmacLane(instruction, accumulator, highLane: false);
             var high = EmitPackedF16FmacLane(instruction, accumulator, highLane: true);
             return BitwiseOr(low, ShiftLeftLogical(high, UInt(16)));
@@ -2806,7 +2823,8 @@ public static partial class Gen5SpirvTranslator
 
         // With NativeFloat16Conversions the f16 add, subtract, multiply, maximum and median are f16 ops where they give the
         // bits of the f32 forms: one f16 rounding equals the f32 rounding followed by the narrowing (24 >= 2 * 11 + 2
-        // significand bits), and the maximum and median select one of their inputs in either width. The f32 forms must keep
+        // significand bits), the multiply-add rounds once as the round-to-odd form does, and the maximum and median select one
+        // of their inputs in either width. The f32 forms must keep
         // signed zero and NaN (SignedZeroInfNanPreserve for 32 bits), and the abs and neg modifiers are bit operations: an
         // NVIDIA driver's f16 negation of a NaN can lose its sign, and its compiler folds x + -x of f16 pairs to -0. A maximum or
         // median with a negated operand keeps the f32 forms, whose NaN result takes the sign of the negation or not as the
@@ -2902,16 +2920,19 @@ public static partial class Gen5SpirvTranslator
                 bits));
         }
 
-        // TryEmitPackedF16 on f16 pairs under the rules of TryGetNativeHalfSources; V_PK_FMA_F16 keeps its f32 form. A NaN
-        // lane becomes 0x7E00 with its sign, as the narrowing of the lane makes it.
+        // TryEmitPackedF16 on f16 pairs under the rules of TryGetNativeHalfSources. V_PK_FMA_F16 is the f16 Fma of the pairs:
+        // the f16 multiply-add of the hosts (NVIDIA HFMA2, AMD v_pk_fma_f16) rounds once, as the round-to-odd sequence of
+        // EmitPackedF16FusedMultiplyAdd does (NativeFloat16ConversionDeviceTests compare the two, cancellations included).
+        // A NaN lane becomes 0x7E00 with its sign, as the narrowing of the lane makes it.
         private bool TryEmitNativePackedF16(Gen5ShaderInstruction instruction, Gen5Vop3pControl control, out uint result)
         {
             result = 0;
+            var addend = 0u;
             if (!_request.NativeFloat16Conversions || !_request.ShaderSignedZeroInfNanPreserveFloat32Supported ||
-                instruction.Opcode == "VPkFmaF16" ||
                 (instruction.Opcode is "VPkMaxF16" or "VPkMinF16" && ((control.NegLoMask | control.NegHiMask) & 3) != 0) ||
                 !TryGetNativeHalfPair(instruction, control, 0, out var left) ||
-                !TryGetNativeHalfPair(instruction, control, 1, out var right))
+                !TryGetNativeHalfPair(instruction, control, 1, out var right) ||
+                (instruction.Opcode == "VPkFmaF16" && !TryGetNativeHalfPair(instruction, control, 2, out addend)))
             {
                 return false;
             }
@@ -2921,13 +2942,22 @@ public static partial class Gen5SpirvTranslator
             {
                 "VPkAddF16" => _module.AddInstruction(SpirvOp.FAdd, _half2Type, left, right),
                 "VPkMulF16" => _module.AddInstruction(SpirvOp.FMul, _half2Type, left, right),
+                "VPkFmaF16" => Ext(50, _half2Type, left, right, addend),
                 _ => EmitPackedF16MinMax(left, right, instruction.Opcode == "VPkMaxF16", _half2Type, bool2),
             };
-            if (control.Clamp)
+            result = NativeHalfPairResult(value, control.Clamp);
+            return true;
+        }
+
+        // The bits of a native f16 pair result: clamped as EmitClampToUnitInterval does, or with each NaN lane made 0x7E00 with
+        // its sign.
+        private uint NativeHalfPairResult(uint value, bool clamp)
+        {
+            var bool2 = _module.TypeVector(_boolType, 2);
+            if (clamp)
             {
-                result = Bitcast(_uintType, ClampHalvesToUnitInterval(value, _half2Type, bool2,
+                return Bitcast(_uintType, ClampHalvesToUnitInterval(value, _half2Type, bool2,
                     Bitcast(_half2Type, UInt(0)), Bitcast(_half2Type, UInt(0x3C00_3C00))));
-                return true;
             }
 
             var bits = Bitcast(_uintType, value);
@@ -2936,8 +2966,7 @@ public static partial class Gen5SpirvTranslator
                 SelectU(_module.AddInstruction(SpirvOp.CompositeExtract, _boolType, nan, 0u), UInt(0x0000_FFFF), UInt(0)),
                 SelectU(_module.AddInstruction(SpirvOp.CompositeExtract, _boolType, nan, 1u), UInt(0xFFFF_0000), UInt(0)));
             var quiet = BitwiseOr(BitwiseAnd(bits, UInt(0x8000_8000)), UInt(0x7E00_7E00));
-            result = BitwiseXor(bits, BitwiseAnd(BitwiseXor(bits, quiet), lanes));
-            return true;
+            return BitwiseXor(bits, BitwiseAnd(BitwiseXor(bits, quiet), lanes));
         }
 
         // A packed source as an f16 pair: op_sel and op_sel_hi pick the half of each lane and neg_lo and neg_hi flip its sign,
