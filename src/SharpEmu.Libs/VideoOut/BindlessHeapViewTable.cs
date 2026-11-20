@@ -254,6 +254,7 @@ internal sealed class BindlessHeapViewTable(uint capacity)
     // Records of the same stride, field and descriptor size: a view's record count is not part of its shape.
     private static bool SameShape(Region candidate, in BindlessHeapDescriptor heap, HeapView shape) =>
         candidate.Heap.Sampler == heap.Sampler && candidate.Heap.R128 == heap.R128 &&
+        candidate.Heap.PointeeOffset == heap.PointeeOffset &&
         candidate.View with { First = 0, Records = 0 } == shape with { Records = 0 };
 
     // A view's first run is as long as its records. A view longer than a run of its shape belongs to a table whose count

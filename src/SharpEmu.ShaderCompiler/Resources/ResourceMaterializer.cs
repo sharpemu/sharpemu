@@ -1483,6 +1483,7 @@ public static partial class ResourceMaterializer
             heaps[index] = BindlessHeapDescriptor.FromWords(view.Sampler, words[index].Dwords, view.Immediate, view.R128) with
             {
                 Demand = HeapViewDemand(plan.Hash, index),
+                PointeeOffset = view.PointeeOffset,
             };
         }
 
