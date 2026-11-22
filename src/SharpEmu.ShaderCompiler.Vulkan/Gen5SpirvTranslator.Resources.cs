@@ -1488,12 +1488,16 @@ public static partial class Gen5SpirvTranslator
         private uint LoadDeviceBufferWord(uint baseAddress, uint size64, uint byteOffset, bool volatileAccess = false)
             => LoadDeviceBufferWord(baseAddress, size64, byteOffset, _module.ConstantBool(true), volatileAccess);
 
-        private uint LoadDeviceBufferWord(uint baseAddress, uint size64, uint byteOffset, uint accessAllowed, bool volatileAccess = false)
+        // bytesInRange: how many of the dword's first bytes must lie in the buffer for it to be read. A formatted element
+        // is checked on its own bytes, so its dwords need only their first byte (1): an element in the buffer's last,
+        // partial dword reads its bytes. A raw dword needs all four.
+        private uint LoadDeviceBufferWord(uint baseAddress, uint size64, uint byteOffset, uint accessAllowed, bool volatileAccess = false,
+            uint bytesInRange = sizeof(uint))
         {
             var alignedOffset = BitwiseAnd(byteOffset, UInt(~3u));
             var inRange = LogicalAnd(
                 accessAllowed,
-                IsDeviceBufferByteRangeInRange(size64, alignedOffset, sizeof(uint)));
+                IsDeviceBufferByteRangeInRange(size64, alignedOffset, bytesInRange));
             var address = And64(
                 IAdd64(baseAddress, Widen(alignedOffset)),
                 ULong(DeviceAddressMask & ~3ul));
@@ -1509,7 +1513,8 @@ public static partial class Gen5SpirvTranslator
 
         // Consecutive dwords of one buffer element or scalar load in a compact program, each with its own bounds check; a
         // refused dword reads zero.
-        private uint[] LoadDeviceBufferWords(uint baseAddress, uint size64, uint byteOffset, int count, IReadOnlyList<uint>? allowed = null)
+        private uint[] LoadDeviceBufferWords(uint baseAddress, uint size64, uint byteOffset, int count, IReadOnlyList<uint>? allowed = null,
+            uint bytesInRange = sizeof(uint))
         {
             var alignedOffset = BitwiseAnd(byteOffset, UInt(~3u));
             var address = And64(
@@ -1519,7 +1524,7 @@ public static partial class Gen5SpirvTranslator
             for (var index = 0; index < count; index++)
             {
                 var dwordOffset = index == 0 ? alignedOffset : IAdd(alignedOffset, UInt((uint)index * sizeof(uint)));
-                var fits = IsDeviceBufferByteRangeInRange(size64, dwordOffset, sizeof(uint));
+                var fits = IsDeviceBufferByteRangeInRange(size64, dwordOffset, bytesInRange);
                 inRange[index] = allowed is null ? fits : LogicalAnd(allowed[index], fits);
             }
 

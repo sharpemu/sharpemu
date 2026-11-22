@@ -5333,8 +5333,8 @@ public static partial class Gen5SpirvTranslator
                 inRange);
             var packed = SpliceUnalignedWord(
                 componentAddress,
-                LoadDeviceBufferWord(baseAddress, size, componentAddress, accessAllowed),
-                LoadDeviceBufferWord(baseAddress, size, IAdd(componentAddress, UInt(sizeof(uint))), accessAllowed));
+                LoadDeviceBufferWord(baseAddress, size, componentAddress, accessAllowed, bytesInRange: 1),
+                LoadDeviceBufferWord(baseAddress, size, IAdd(componentAddress, UInt(sizeof(uint))), accessAllowed, bytesInRange: 1));
 
             var raw = _module.AddInstruction(SpirvOp.BitFieldUExtract, _uintType, packed, bitOffset, bitCount);
             var converted = ConvertGfx10BufferComponent(raw, bitCount, numberFormat, dataFormat);
@@ -5371,7 +5371,7 @@ public static partial class Gen5SpirvTranslator
                 needed[index] = _module.AddInstruction(SpirvOp.ULessThan, _boolType, UInt((uint)index * sizeof(uint)), elementEnd);
             }
 
-            var words = LoadDeviceBufferWords(baseAddress, size, byteAddress, needed.Length, needed);
+            var words = LoadDeviceBufferWords(baseAddress, size, byteAddress, needed.Length, needed, bytesInRange: 1);
             uint[] values;
             if (_module.TryGetConstantValue(descriptorWord3, out _))
             {
