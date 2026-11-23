@@ -9,20 +9,26 @@ public static partial class Gen5SpirvTranslator
 {
     private sealed partial class CompilationContext
     {
-        // A wave32 row reduction (MIN, MAX, OR, AND, XOR or ADD) computed with a DPP scan and read at the end of a row:
+        // A row reduction (MIN, MAX, OR, AND, XOR or ADD) computed with a DPP scan and read at the end of a row:
         //   S_AND_B32 mask, x, entry            entry holds a subset of the entry EXEC (IsEntryExecSubset)
         //   S_ORN2_SAVEEXEC_B32 saved, x        EXEC = x | ~EXEC, every lane (x holds EXEC)
         //   V_CNDMASK_B32 v, identity, value, mask   (VOP3)
         //   V_<op> v, v, v                      DPP row_shr:1, 2, 4 and 8, full masks, FI and BOUND_CTRL clear
         //   [S_MOV_B32 exec_lo, saved]
         //   V_READLANE_B32 s, v, 15 and/or V_READLANE_B32 s, v, 31
+        // The wave64 form (the _B64 scalar operations) may combine the two rows of each half before the reads,
+        //   V_PERMLANEX16_B32 t, v, -1, -1      every lane reads lane 15 of the other row of its half
+        //   V_<op> v, v, t
+        // and then reads lanes 31 and 63: the operation over lanes 0-31 and over lanes 32-63.
         // On the PS5 every lane of the wave exists, and V_CNDMASK gives each lane outside mask the identity, so lane 15 (31)
         // holds the operation over row 0 (1). A host subgroup can lack invocations (a fragment warp that is not full), and
-        // a pixel shader's V_READLANE reads its own lane. Each read is replaced by a subgroup reduction of the V_CNDMASK
-        // result over its row, the other rows taking the identity. mask selects only lanes of the entry EXEC, so a lane
-        // missing from the host subgroup takes the identity on the PS5 too and leaving it out changes nothing.
+        // a scan step that reads a missing lane also loses what that lane carries from the step before (row_shr:2 of
+        // lane 5 reads lane 3, which holds lanes 2 and 3 after row_shr:1). Each read is replaced by a subgroup reduction
+        // of the V_CNDMASK result over the rows it covers, the other rows taking the identity. mask selects only lanes of
+        // the entry EXEC, so a lane missing from the host subgroup takes the identity on the PS5 too and leaving it out
+        // changes nothing. A wave64 translated as wave32 has no lanes 32-63: a read of that half is the identity.
         // The scan itself is emitted unchanged.
-        private readonly record struct WaveReduction(int CndmaskIndex, uint Vector, SpirvOp Operation, uint Identity, int Row);
+        private readonly record struct WaveReduction(int CndmaskIndex, uint Vector, SpirvOp Operation, uint Identity, uint Rows);
 
         // VCC_LO: SGPRs from here on (VCC, trap registers, M0, NULL, EXEC) are written by instructions that do not name them.
         private const uint FirstSpecialScalarRegister = 106;
@@ -56,7 +62,7 @@ public static partial class Gen5SpirvTranslator
                 return;
             }
 
-            if (reduction.Row < 0)
+            if (reduction.Rows == 0)
             {
                 _waveReductionValues[reduction.CndmaskIndex] = LoadV(reduction.Vector);
                 return;
@@ -67,25 +73,29 @@ public static partial class Gen5SpirvTranslator
                 return;
             }
 
-            var inRow = _module.AddInstruction(
-                SpirvOp.IEqual,
-                _boolType,
-                ShiftRightLogical(GuestWaveLane(), UInt(4)),
-                UInt((uint)reduction.Row));
-            var contribution = _module.AddInstruction(SpirvOp.Select, _uintType, inRow, value, UInt(reduction.Identity));
+            var destination = _request.Program.Instructions[index].Destinations[0].Value;
+            if ((reduction.Rows & 3) == 0)
+            {
+                StoreS(destination, UInt(reduction.Identity));
+                return;
+            }
+
+            var inRows = IsNotZero(BitwiseAnd(
+                ShiftLeftLogical(UInt(1), ShiftRightLogical(GuestWaveLane(), UInt(4))),
+                UInt(reduction.Rows)));
+            var contribution = _module.AddInstruction(SpirvOp.Select, _uintType, inRows, value, UInt(reduction.Identity));
             _module.AddCapability(SpirvCapability.GroupNonUniform);
             _module.AddCapability(SpirvCapability.GroupNonUniformArithmetic);
-            StoreS(
-                _request.Program.Instructions[index].Destinations[0].Value,
-                _module.AddInstruction(reduction.Operation, _uintType, UInt(3), 0u, contribution));
+            StoreS(destination, _module.AddInstruction(reduction.Operation, _uintType, UInt(3), 0u, contribution));
         }
 
-        // index names the S_ORN2_SAVEEXEC_B32 of a reduction.
+        // index names the S_ORN2_SAVEEXEC_B32 (_B64) of a reduction.
         private void TryMatchWaveReduction(ShaderBlock block, int index, ref Dictionary<int, WaveReduction>? found)
         {
             var instructions = _request.Program.Instructions;
             var saveexec = instructions[index];
-            if (saveexec.Opcode != "SOrn2SaveexecB32" ||
+            var wave64 = saveexec.Opcode == "SOrn2SaveexecB64";
+            if (saveexec.Opcode is not ("SOrn2SaveexecB32" or "SOrn2SaveexecB64") ||
                 saveexec.Destinations is not [{ Kind: Gen5OperandKind.ScalarRegister } saved] ||
                 saveexec.Sources is not [{ Kind: Gen5OperandKind.ScalarRegister } execSource] ||
                 !HoldsExec(block, index, execSource.Value))
@@ -143,27 +153,39 @@ public static partial class Gen5SpirvTranslator
             }
 
             at++;
-            if (at < block.EndIndex && instructions[at] is { Opcode: "SMovB32" } restore &&
+            var halves = wave64 && IsRowExchange(block, at, vector, scan!);
+            if (halves)
+            {
+                at += 2;
+            }
+
+            if (at < block.EndIndex && instructions[at] is { Opcode: "SMovB32" or "SMovB64" } restore &&
                 restore.Destinations is [{ Kind: Gen5OperandKind.ScalarRegister, Value: 126 }] &&
                 restore.Sources is [{ Kind: Gen5OperandKind.ScalarRegister } restored] && restored.Value == saved.Value)
             {
                 at++;
             }
 
-            var reads = new List<(int Index, int Row)>();
-            for (; at < block.EndIndex && reads.Count < 2; at++)
+            // Each read covers its row (a bit per row of 16 lanes), or its half once the rows of each half are combined.
+            var reads = new List<(int Index, uint Rows)>();
+            for (; at < block.EndIndex && reads.Count < (wave64 ? 4 : 2); at++)
             {
                 if (instructions[at] is not { Opcode: "VReadlaneB32" } readlane ||
                     readlane.Destinations is not [{ Kind: Gen5OperandKind.ScalarRegister }] ||
                     readlane.Sources.Count < 2 ||
                     readlane.Sources[0] is not { Kind: Gen5OperandKind.VectorRegister } source || source.Value != vector ||
-                    !TryGetFixedLane(readlane.Sources[1], out var lane) || lane is not (15 or 31) ||
-                    reads.Exists(read => read.Row == (int)(lane >> 4)))
+                    !TryGetGuestLane(readlane.Sources[1], out var lane) || (lane & 15) != 15 || lane >= (wave64 ? 64u : 32u))
                 {
                     break;
                 }
 
-                reads.Add((at, (int)(lane >> 4)));
+                var rows = halves ? 3u << (int)(lane >> 5 << 1) : 1u << (int)(lane >> 4);
+                if (reads.Exists(read => read.Rows == rows))
+                {
+                    break;
+                }
+
+                reads.Add((at, rows));
             }
 
             if (reads.Count == 0)
@@ -172,11 +194,56 @@ public static partial class Gen5SpirvTranslator
             }
 
             found ??= new Dictionary<int, WaveReduction>();
-            found[cndmaskIndex] = new WaveReduction(cndmaskIndex, vector, operation, identity, -1);
-            foreach (var (readIndex, row) in reads)
+            found[cndmaskIndex] = new WaveReduction(cndmaskIndex, vector, operation, identity, 0);
+            foreach (var (readIndex, rows) in reads)
             {
-                found[readIndex] = new WaveReduction(cndmaskIndex, vector, operation, identity, row);
+                found[readIndex] = new WaveReduction(cndmaskIndex, vector, operation, identity, rows);
             }
+        }
+
+        // V_PERMLANEX16_B32 t, v, -1, -1 (every lane reads lane 15 of the other row of its half; FI and BOUND_CTRL do
+        // not matter with every lane on) followed by V_<scan> v, v, t in either order.
+        private bool IsRowExchange(ShaderBlock block, int at, uint vector, string scan)
+        {
+            var instructions = _request.Program.Instructions;
+            if (at + 1 >= block.EndIndex ||
+                instructions[at] is not { Opcode: "VPermlanex16B32" } exchange ||
+                exchange.Destinations is not [{ Kind: Gen5OperandKind.VectorRegister } exchanged] || exchanged.Value == vector ||
+                exchange.Sources is not [{ Kind: Gen5OperandKind.VectorRegister } exchangeSource, var low, var high] ||
+                exchangeSource.Value != vector ||
+                !TryGetConstantOperand(low, out var lowSelect) || lowSelect != uint.MaxValue ||
+                !TryGetConstantOperand(high, out var highSelect) || highSelect != uint.MaxValue ||
+                exchange.Control is not Gen5Vop3Control { AbsoluteMask: 0, NegateMask: 0, OutputModifier: 0, Clamp: false } ||
+                instructions[at + 1] is not { Control: null } combine || combine.Opcode != scan ||
+                combine.Destinations is not [{ Kind: Gen5OperandKind.VectorRegister } combined] || combined.Value != vector ||
+                combine.Sources is not [{ Kind: Gen5OperandKind.VectorRegister } left, { Kind: Gen5OperandKind.VectorRegister } right])
+            {
+                return false;
+            }
+
+            return left.Value == vector && right.Value == exchanged.Value ||
+                   left.Value == exchanged.Value && right.Value == vector;
+        }
+
+        // The lane a V_READLANE selects, 0-63 (TryGetFixedLane folds it into the translated wave size).
+        private static bool TryGetGuestLane(Gen5Operand operand, out uint lane)
+        {
+            lane = operand.Value;
+            if (operand.Kind == Gen5OperandKind.EncodedConstant && operand.Value is >= 128 and <= 192)
+            {
+                lane -= 128;
+            }
+            else if (operand.Kind == Gen5OperandKind.EncodedConstant && operand.Value is >= 193 and <= 208)
+            {
+                lane = unchecked(192u - operand.Value);
+            }
+            else if (operand.Kind != Gen5OperandKind.LiteralConstant)
+            {
+                return false;
+            }
+
+            lane &= 63;
+            return true;
         }
 
         // Whether the scalar register holds EXEC when the instruction at index runs: it is EXEC itself, or the last
@@ -215,7 +282,7 @@ public static partial class Gen5SpirvTranslator
         }
 
         // Whether the SGPR mask that V_CNDMASK reads at cndmaskIndex selects only lanes of the wave's entry EXEC: its last
-        // write in the block is S_AND_B32 mask, x, entry (in either order), entry holding a subset of the entry EXEC.
+        // write in the block is S_AND_B32 (_B64) mask, x, entry (in either order), entry holding a subset of the entry EXEC.
         private bool SelectsEntryLanes(ShaderBlock block, int cndmaskIndex, uint mask)
         {
             if (mask >= FirstSpecialScalarRegister)
@@ -229,7 +296,7 @@ public static partial class Gen5SpirvTranslator
                 var instruction = instructions[at];
                 if (MayWriteScalar(instruction, mask))
                 {
-                    return instruction is { Opcode: "SAndB32", Sources: [var left, var right] } &&
+                    return instruction is { Opcode: "SAndB32" or "SAndB64", Sources: [var left, var right] } &&
                         (IsEntryExecSubset(left, at) || IsEntryExecSubset(right, at));
                 }
             }
@@ -238,8 +305,9 @@ public static partial class Gen5SpirvTranslator
         }
 
         // Whether the operand is an SGPR that holds a subset of the wave's entry EXEC when the instruction at useIndex runs.
-        // Its one copy S_MOV_B32 register, exec_lo comes before useIndex, in the entry block (which no branch reaches) and
-        // before any EXEC write; every other write of it is S_AND_B32 or S_ANDN2_B32 of itself, which keeps a subset.
+        // Its one copy S_MOV_B32 register, exec_lo (S_MOV_B64 register, exec) comes before useIndex, in the entry block
+        // (which no branch reaches) and before any EXEC write; every other write of it is S_AND_B32 or S_ANDN2_B32 of
+        // itself, which keeps a subset.
         private bool IsEntryExecSubset(Gen5Operand operand, int useIndex)
         {
             if (operand.Kind != Gen5OperandKind.ScalarRegister || operand.Value >= FirstSpecialScalarRegister)
@@ -255,7 +323,7 @@ public static partial class Gen5SpirvTranslator
             for (var at = 0; at < instructions.Count; at++)
             {
                 var instruction = instructions[at];
-                if (instruction is { Opcode: "SMovB32", Sources: [{ Kind: Gen5OperandKind.ScalarRegister, Value: 126 }] } &&
+                if (instruction is { Opcode: "SMovB32" or "SMovB64", Sources: [{ Kind: Gen5OperandKind.ScalarRegister, Value: 126 }] } &&
                     instruction.Destinations is [{ Kind: Gen5OperandKind.ScalarRegister } destination] &&
                     destination.Value == register)
                 {
@@ -301,14 +369,15 @@ public static partial class Gen5SpirvTranslator
             return true;
         }
 
-        // S_AND_B32 register, register, x (either order) and S_ANDN2_B32 register, register, x keep a subset of register.
+        // S_AND_B32 register, register, x (either order) and S_ANDN2_B32 register, register, x (and the _B64 forms) keep a
+        // subset of register.
         private static bool KeepsSubset(Gen5ShaderInstruction instruction, uint register) =>
             instruction.Destinations is [{ Kind: Gen5OperandKind.ScalarRegister } destination] &&
             destination.Value == register &&
             instruction switch
             {
-                { Opcode: "SAndB32", Sources: [var left, var right] } => IsScalar(left, register) || IsScalar(right, register),
-                { Opcode: "SAndn2B32", Sources: [var left, _] } => IsScalar(left, register),
+                { Opcode: "SAndB32" or "SAndB64", Sources: [var left, var right] } => IsScalar(left, register) || IsScalar(right, register),
+                { Opcode: "SAndn2B32" or "SAndn2B64", Sources: [var left, _] } => IsScalar(left, register),
                 _ => false,
             };
 
