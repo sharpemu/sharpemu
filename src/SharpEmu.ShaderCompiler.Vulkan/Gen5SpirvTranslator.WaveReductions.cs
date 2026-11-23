@@ -10,7 +10,8 @@ public static partial class Gen5SpirvTranslator
     private sealed partial class CompilationContext
     {
         // A row reduction (MIN, MAX, OR, AND, XOR or ADD) computed with a DPP scan and read at the end of a row:
-        //   S_AND_B32 mask, x, entry            entry holds a subset of the entry EXEC (IsEntryExecSubset)
+        //   S_AND_B32 mask, x, entry            entry holds a subset of the entry EXEC (IsEntryExecSubset), or the entry
+        //                                       EXEC read back from where the shader spilled it (IsSpilledEntryExec)
         //   S_ORN2_SAVEEXEC_B32 saved, x        EXEC = x | ~EXEC, every lane (x holds EXEC)
         //   V_CNDMASK_B32 v, identity, value, mask   (VOP3)
         //   V_<op> v, v, v                      DPP row_shr:1, 2, 4 and 8, full masks, FI and BOUND_CTRL clear
@@ -282,7 +283,8 @@ public static partial class Gen5SpirvTranslator
         }
 
         // Whether the SGPR mask that V_CNDMASK reads at cndmaskIndex selects only lanes of the wave's entry EXEC: its last
-        // write in the block is S_AND_B32 (_B64) mask, x, entry (in either order), entry holding a subset of the entry EXEC.
+        // write in the block is S_AND_B32 (_B64) mask, x, entry (in either order), entry holding a subset of the entry EXEC
+        // or (both registers of a _B64 entry) the entry EXEC restored from a lane spill.
         private bool SelectsEntryLanes(ShaderBlock block, int cndmaskIndex, uint mask)
         {
             if (mask >= FirstSpecialScalarRegister)
@@ -297,12 +299,19 @@ public static partial class Gen5SpirvTranslator
                 if (MayWriteScalar(instruction, mask))
                 {
                     return instruction is { Opcode: "SAndB32" or "SAndB64", Sources: [var left, var right] } &&
-                        (IsEntryExecSubset(left, at) || IsEntryExecSubset(right, at));
+                        (IsEntryExec(block, left, at, instruction.Opcode == "SAndB64") ||
+                         IsEntryExec(block, right, at, instruction.Opcode == "SAndB64"));
                 }
             }
 
             return false;
         }
+
+        private bool IsEntryExec(ShaderBlock block, Gen5Operand operand, int useIndex, bool pair) =>
+            IsEntryExecSubset(operand, useIndex) ||
+            operand.Kind == Gen5OperandKind.ScalarRegister &&
+            IsSpilledEntryExec(block, operand.Value, useIndex, 0) &&
+            (!pair || IsSpilledEntryExec(block, operand.Value + 1, useIndex, 1));
 
         // Whether the operand is an SGPR that holds a subset of the wave's entry EXEC when the instruction at useIndex runs.
         // Its one copy S_MOV_B32 register, exec_lo (S_MOV_B64 register, exec) comes before useIndex, in the entry block
@@ -318,7 +327,6 @@ public static partial class Gen5SpirvTranslator
             var register = operand.Value;
             var instructions = _request.Program.Instructions;
             var copy = -1;
-            var inEntryBlock = true;
             var execWritten = false;
             for (var at = 0; at < instructions.Count; at++)
             {
@@ -327,7 +335,7 @@ public static partial class Gen5SpirvTranslator
                     instruction.Destinations is [{ Kind: Gen5OperandKind.ScalarRegister } destination] &&
                     destination.Value == register)
                 {
-                    if (copy >= 0 || !inEntryBlock || execWritten)
+                    if (copy >= 0 || execWritten)
                     {
                         return false;
                     }
@@ -340,16 +348,108 @@ public static partial class Gen5SpirvTranslator
                 }
 
                 execWritten |= MayWriteExec(instruction);
-                inEntryBlock &= !IsBranch(instruction.Opcode) && instruction.Opcode is not ("SEndpgm" or "SBarrier") &&
-                    instruction.Control is not ShaderCallEntryControl;
             }
 
-            if (copy < 0 || copy >= useIndex)
+            return copy >= 0 && copy < useIndex && RunsOnceAtEntry(copy);
+        }
+
+        // Whether the SGPR holds half (0 exec_lo, 1 exec_hi) of the entry EXEC when the instruction at useIndex runs, read
+        // back from a lane spill: its last write in the block is V_READLANE_B32 register, v, lane with a constant lane, so
+        // it reads the spill slot of (v, lane), which only V_WRITELANE_B32 v, s, lane writes. The one such write runs once
+        // at entry, before the read, and stores s, whose last write before it is S_MOV_B64 (S_MOV_B32 for exec_lo) of
+        // EXEC with no EXEC write before that copy. No other V_WRITELANE of v selects that lane or a lane chosen at run
+        // time.
+        private bool IsSpilledEntryExec(ShaderBlock block, uint register, int useIndex, uint half)
+        {
+            if (register >= FirstSpecialScalarRegister)
             {
                 return false;
             }
 
-            // A branch into the entry block would run the copy again, after EXEC may have changed.
+            var instructions = _request.Program.Instructions;
+            var read = LastScalarWrite(block.StartIndex, useIndex, register);
+            if (read < 0 || instructions[read] is not { Opcode: "VReadlaneB32" } readlane ||
+                readlane.Sources is not [{ Kind: Gen5OperandKind.VectorRegister } slot, ..] ||
+                !TryGetConstantLane(readlane, out var lane) || !_laneSpillSlots.ContainsKey((slot.Value, lane)))
+            {
+                return false;
+            }
+
+            var spill = -1;
+            for (var at = 0; at < instructions.Count; at++)
+            {
+                var instruction = instructions[at];
+                if (instruction.Opcode != "VWritelaneB32" || !TryGetVectorDestination(instruction, out var written) ||
+                    written != slot.Value)
+                {
+                    continue;
+                }
+
+                if (!TryGetConstantLane(instruction, out var writtenLane) || writtenLane == lane && spill >= 0)
+                {
+                    return false;
+                }
+
+                if (writtenLane == lane)
+                {
+                    spill = at;
+                }
+            }
+
+            if (spill < 0 || spill >= read || !RunsOnceAtEntry(spill) ||
+                instructions[spill].Sources is not [{ Kind: Gen5OperandKind.ScalarRegister } stored, ..])
+            {
+                return false;
+            }
+
+            var copy = LastScalarWrite(0, spill, stored.Value);
+            if (copy < 0 ||
+                instructions[copy] is not { Sources: [{ Kind: Gen5OperandKind.ScalarRegister, Value: 126 }] } move ||
+                move.Destinations is not [{ Kind: Gen5OperandKind.ScalarRegister } destination] ||
+                !(move.Opcode == "SMovB64" && stored.Value == destination.Value + half ||
+                  move.Opcode == "SMovB32" && half == 0 && stored.Value == destination.Value))
+            {
+                return false;
+            }
+
+            for (var at = 0; at < copy; at++)
+            {
+                if (MayWriteExec(instructions[at]))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        // The index of the last instruction in [start, end) that may write the SGPR register, or -1.
+        private int LastScalarWrite(int start, int end, uint register)
+        {
+            for (var at = end - 1; at >= start; at--)
+            {
+                if (MayWriteScalar(_request.Program.Instructions[at], register))
+                {
+                    return at;
+                }
+            }
+
+            return -1;
+        }
+
+        // Whether the instructions 0 to index run once, in order, before any other: none before index branches, ends the
+        // program, waits at a barrier or is a call entry, and no branch reaches one of them.
+        private bool RunsOnceAtEntry(int index)
+        {
+            var instructions = _request.Program.Instructions;
+            for (var at = 0; at < index; at++)
+            {
+                if (EndsEntryBlock(instructions[at]))
+                {
+                    return false;
+                }
+            }
+
             for (var at = 0; at < instructions.Count; at++)
             {
                 if (!IsBranch(instructions[at].Opcode) || !TryGetBranchTargetPc(instructions[at], out var target))
@@ -357,7 +457,7 @@ public static partial class Gen5SpirvTranslator
                     continue;
                 }
 
-                for (var entry = 0; entry <= copy; entry++)
+                for (var entry = 0; entry <= index; entry++)
                 {
                     if (instructions[entry].Pc == target)
                     {
@@ -368,6 +468,10 @@ public static partial class Gen5SpirvTranslator
 
             return true;
         }
+
+        private static bool EndsEntryBlock(Gen5ShaderInstruction instruction) =>
+            IsBranch(instruction.Opcode) || instruction.Opcode is "SEndpgm" or "SBarrier" ||
+            instruction.Control is ShaderCallEntryControl;
 
         // S_AND_B32 register, register, x (either order) and S_ANDN2_B32 register, register, x (and the _B64 forms) keep a
         // subset of register.

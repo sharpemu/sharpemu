@@ -21,6 +21,7 @@ namespace SharpEmu.Libs.Tests.VideoOut;
 // when it is 255, and the lanes that hold it consume every layer with that ID. On the PS5 every pixel takes part in as
 // many iterations as it holds distinct IDs. In a host fragment subgroup that is not full, the scan loses the IDs that
 // missing lanes would have carried, so the wave minimum is wrong and the loop can end with IDs left (wrong pixels).
+// 6C695EF81EF7FFA5 (pc 0x4E4-0x678, back edge 0xEC4) runs the same loop with its mask from an SGPR spill.
 public sealed unsafe partial class RenderHostDeviceTests
 {
     // 0x3F4..0x564 of the game shader. The branches that leave the copied range are patched below.
@@ -40,10 +41,38 @@ public sealed unsafe partial class RenderHostDeviceTests
         0xDAC40500, 0x00000000, 0xBEFC031A, 0xBF8CC07F, 0x3E0C0300,
     ];
 
+    // 0x4E4..0x678 of 6C695EF81EF7FFA5: the same loop with the layers in v10, v13, v11, v12. Its mask is the entry EXEC
+    // copy that the shader spilled to lanes 7 and 8 of v33 at entry and reads back at the loop header.
+    private static readonly uint[] SpilledMaskMaterialLoopWords =
+    [
+        0x360C16FF, 0x000000FF, 0x360A18FF, 0x000000FF, 0x26001AF9, 0x0000060A, 0xD760001E, 0x00010F21,
+        0xD760001F, 0x00011121, 0x360E1AFF, 0x000000FF, 0xD5530008, 0x041A0105, 0x879E1E7E, 0xBEEA287E,
+        0xD5010001, 0x007A10C1, 0x260202FA, 0xFF011101, 0x260202FA, 0xFF011201, 0x260202FA, 0xFF011401,
+        0x260202FA, 0xFF011801, 0xD7781000, 0x03058301, 0x26020101, 0xBEFE046A, 0xD760001E, 0x00013F01,
+        0xD760001F, 0x00017F01, 0xBF8CC07F, 0x83CF1F1E, 0x7D8A10F9, 0x06869E4F, 0x7D8A9EF9, 0x8600000A,
+        0xB64F00FF, 0xBF85024F, 0xBE9E371E, 0xD7610021, 0x0001221F, 0xD7610021, 0x0001141E, 0xBF880243,
+        0x7E020280, 0xBEEA376A, 0xBF88000A, 0x7E02230E, 0x2C141488, 0x2C1C1C88, 0xBE9E037C, 0xB07C0000,
+        0xDAC40100, 0x00000000, 0xBEFC031E, 0xBF8CC07F, 0x10020101, 0xBEFE046A, 0x7DA40E4F, 0xBF88000A,
+        0x7E0E2311, 0x2C1A1A88, 0x2C222288, 0xBE9E037C, 0xB07C0000, 0xDAC40200, 0x00000000, 0xBEFC031E,
+        0xBF8CC07F, 0x3E020F00, 0xBEFE046A, 0x7DA40C4F, 0xBF88000A, 0x7E0C230F, 0x2C161688, 0x2C1E1E88,
+        0xBE9E037C, 0xB07C0000, 0xDAC40300, 0x00000000, 0xBEFC031E, 0xBF8CC07F, 0x3E020D00, 0xBEFE046A,
+        0xBED0046A, 0x7DA40A4F, 0xBF88000A, 0x7E0A2310, 0x2C181888, 0x2C202088, 0xBE9E037C, 0xB07C0000,
+        0xDAC40400, 0x00000000, 0xBEFC031E, 0xBF8CC07F, 0x3E020B00, 0xBEFE0450,
+    ];
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void MaterialLoop_EveryPixelFinishesAfterItsDistinctMaterials(bool smallTriangle)
+    public void MaterialLoop_EveryPixelFinishesAfterItsDistinctMaterials(bool smallTriangle) =>
+        AssertMaterialLoopFinishes(MaterialLoopProgram(), smallTriangle);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SpilledMaskMaterialLoop_EveryPixelFinishesAfterItsDistinctMaterials(bool smallTriangle) =>
+        AssertMaterialLoopFinishes(SpilledMaskMaterialLoopProgram(), smallTriangle);
+
+    private void AssertMaterialLoopFinishes(Gen5ShaderProgram program, bool smallTriangle)
     {
         if (!Ready()) return;
         using var presenter = new PresenterUnderTest(_vulkan!);
@@ -56,7 +85,7 @@ public sealed unsafe partial class RenderHostDeviceTests
             ? Triangle(-0.5f, -0.5f, 0.1f, -0.5f, -0.5f, 0.2f)
             : Triangle(-1f, -1f, 3f, -1f, -1f, 3f));
 
-        var (plan, resources, layout) = Prepare(MaterialLoopProgram(), ShaderStage.Pixel, userDataCount: 0);
+        var (plan, resources, layout) = Prepare(program, ShaderStage.Pixel, userDataCount: 0);
         var request = new ShaderCompileRequest(plan, resources, layout)
         {
             WaveSize = 32,
@@ -96,39 +125,69 @@ public sealed unsafe partial class RenderHostDeviceTests
         _vulkan!.AssertNoValidationMessages();
     }
 
-    // The four material IDs of pixel (x, y), one per layer register v8, v9, v10, v11.
+    // The four material IDs of pixel (x, y), one per layer register.
     private static uint[] Materials(uint x, uint y) =>
         [(x ^ y) & 63, ((x >> 1) ^ y) & 63, ((y >> 1) ^ x) & 63, (x ^ (y << 1)) & 63];
 
     private static uint DistinctMaterials(uint x, uint y) => (uint)Materials(x, y).Distinct().Count();
+
+    // A SOPP branch at word index from to word index to.
+    private static uint LoopBranch(uint opcode, int from, int to) => opcode | (ushort)(short)(to - from - 1);
 
     private static Gen5ShaderProgram MaterialLoopProgram()
     {
         // Copied range, then 0xD58 S_MOV_B64 exec, s88; 0xD5C V_ADD v24, 1, v24; 0xD90 S_MOV_B64 exec, s86;
         // S_BRANCH to the header; the exit block (0xD98 in the game) ends the program.
         var loop = new List<uint>(MaterialLoopWords) { 0xBEFE0458, 0x4A303081, 0xBEFE0456 };
-        const uint header = 0x3F4;
-        uint PcOf(int wordIndex) => header + (uint)wordIndex * 4;
-        uint Branch(uint opcode, uint pc, uint target) => opcode | (ushort)(short)(((int)target - (int)(pc + 4)) / 4);
         var back = loop.Count;
-        loop.Add(Branch(0xBF820000, PcOf(back), header));
-        var exit = PcOf(loop.Count);
-        var restore = PcOf(back - 1);
-        loop[loop.IndexOf(0xBF850243)] = Branch(0xBF850000, 0x488, exit);
-        loop[loop.IndexOf(0xBF88023F)] = Branch(0xBF880000, 0x490, restore);
+        loop.Add(LoopBranch(0xBF820000, back, 0));
+        var scc = loop.IndexOf(0xBF850243);
+        loop[scc] = LoopBranch(0xBF850000, scc, loop.Count);
+        var execz = loop.IndexOf(0xBF88023F);
+        loop[execz] = LoopBranch(0xBF880000, execz, back - 1);
 
+        // s96 = the entry EXEC, EXEC = WQM, as the game shader has them at the loop.
+        return MaterialLoopProgram(loop, [8, 9, 10, 11], idLeft: 16,
+            [Sop1(0, "SMovB64", 96, Gen5Operand.Scalar(126)), Sop1(0, "SWqmB64", 126, Gen5Operand.Scalar(126))]);
+    }
+
+    private static Gen5ShaderProgram SpilledMaskMaterialLoopProgram()
+    {
+        // The entry of the game shader: 0x10 S_MOV_B64 s[30:31], exec; 0x14 S_WQM_B64 exec, exec; 0x44 V_WRITELANE
+        // v33, s31, 8; 0x68 V_WRITELANE v33, s30, 7; s30 is then reused (here S_MOV_B32 s30, 0). Then the copied range,
+        // V_ADD v24, 1, v24 and the latch 0xEB0: V_READLANE s30, v33, 10; V_READLANE s31, v33, 17; S_MOV_B64 exec,
+        // s[30:31]; S_BRANCH to the header; the exit block (0xEC8 in the game) ends the program.
+        var loop = new List<uint> { 0xBE9E047E, 0xBEFE0A7E, 0xD7610021, 0x0001101F, 0xD7610021, 0x00010E1E, 0xBE9E0380 };
+        var header = loop.Count;
+        loop.AddRange(SpilledMaskMaterialLoopWords);
+        loop.Add(0x4A303081);
+        var latch = loop.Count;
+        loop.AddRange([0xD760001E, 0x00011521, 0xD760001F, 0x00012321, 0xBEFE041E]);
+        loop.Add(LoopBranch(0xBF820000, loop.Count, header));
+        var scc = loop.IndexOf(0xBF85024F);
+        loop[scc] = LoopBranch(0xBF850000, scc, loop.Count);
+        var execz = loop.IndexOf(0xBF880243);
+        loop[execz] = LoopBranch(0xBF880000, execz, latch);
+        return MaterialLoopProgram(loop, [10, 13, 11, 12], idLeft: 8, []);
+    }
+
+    // Prologue: v0/v1 = pixel position; layers = 0xFFFFFF00 | ID (weights in layer + 4 = 1), v24 = 0, M0 = 0, then
+    // entry. The loop words follow (decoded from pc 0; their branches count word indices); the program ends after them.
+    // Exit: R = the iterations in which the pixel consumed its minimum (v24), G = the smallest ID it has left (idLeft,
+    // 0xFF when none), B = A = 1.
+    private static Gen5ShaderProgram MaterialLoopProgram(
+        List<uint> loop, uint[] layerRegisters, uint idLeft, Gen5ShaderInstruction[] entry)
+    {
         var memory = new FakeCpuMemory(0x1_0000_0000, 0x2000);
         var context = new CpuContext(memory, Generation.Gen5);
         Gen5ShaderAtomicDecodeTests.WriteProgram(memory, 0x1_0000_0000, [.. loop]);
         Assert.True(Gen5ShaderTranslator.TryDecodeProgram(context, 0x1_0000_0000, out var decoded, out var error), error);
 
-        // Prologue: v0/v1 = pixel position; layers v8..v11 = 0xFFFFFF00 | ID (weights v12..v15 = 1), v24 = 0,
-        // s96 = the entry EXEC, EXEC = WQM, M0 = 0, as the game shader has them at the loop.
-        var prologue = new List<Gen5ShaderInstruction>();
+        var instructions = new List<Gen5ShaderInstruction>();
         uint pc = 0;
         void Add(Gen5ShaderInstruction instruction)
         {
-            prologue.Add(instruction with { Pc = pc });
+            instructions.Add(instruction with { Pc = pc });
             pc += 8;
         }
 
@@ -141,45 +200,38 @@ public sealed unsafe partial class RenderHostDeviceTests
         Add(Vop2(0, "VXorB32", 6, Gen5Operand.Vector(6), Gen5Operand.Vector(2)));
         Add(Vop2(0, "VLshlrevB32", 7, Operand(1), Gen5Operand.Vector(3)));
         Add(Vop2(0, "VXorB32", 7, Gen5Operand.Vector(7), Gen5Operand.Vector(2)));
-        (uint Id, uint Layer)[] layers = [(4, 8), (5, 9), (6, 10), (7, 11)];
-        foreach (var (id, layer) in layers)
+        for (var layer = 0; layer < 4; layer++)
         {
+            var id = 4u + (uint)layer;
             Add(Vop2(0, "VAndB32", id, Operand(63), Gen5Operand.Vector(id)));
-            Add(Vop2(0, "VOrB32", layer, Operand(0xFFFFFF00), Gen5Operand.Vector(id)));
-            Add(MoveVector(0, layer + 4, 1));
+            Add(Vop2(0, "VOrB32", layerRegisters[layer], Operand(0xFFFFFF00), Gen5Operand.Vector(id)));
+            Add(MoveVector(0, layerRegisters[layer] + 4, 1));
         }
 
         Add(MoveVector(0, 24, 0));
         Add(MoveScalar(0, 124, 0));
-        Add(Sop1(0, "SMovB64", 96, Gen5Operand.Scalar(126)));
-        Add(Sop1(0, "SWqmB64", 126, Gen5Operand.Scalar(126)));
-        // The decoded words start at pc 0 (the game's 0x3F4); they follow the prologue.
+        foreach (var instruction in entry)
+        {
+            Add(instruction);
+        }
+
         var start = pc;
-        var instructions = new List<Gen5ShaderInstruction>(prologue);
         foreach (var instruction in decoded.Instructions)
         {
             if (instruction.Opcode == "SEndpgm") break;
             instructions.Add(instruction with { Pc = instruction.Pc + start });
         }
 
-        // Exit: R = the iterations in which the pixel consumed its minimum (v24), G = the smallest ID it has left
-        // (v16, 0xFF when none), B = A = 1.
-        pc = exit - header + start;
-        void AddExit(Gen5ShaderInstruction instruction)
-        {
-            instructions.Add(instruction with { Pc = pc });
-            pc += 8;
-        }
-
-        AddExit(Vop1(0, "VCvtF32U32", 2, Gen5Operand.Vector(24)));
-        AddExit(Vop2(0, "VMulF32", 2, Operand(0x3B808081), Gen5Operand.Vector(2)));
-        AddExit(Vop1(0, "VCvtF32U32", 4, Gen5Operand.Vector(16)));
-        AddExit(Vop2(0, "VMulF32", 4, Operand(0x3B808081), Gen5Operand.Vector(4)));
-        AddExit(MoveVector(0, 3, 0x3F800000));
-        AddExit(new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Exp, "Exp", [],
+        pc = start + (uint)loop.Count * 4;
+        Add(Vop1(0, "VCvtF32U32", 2, Gen5Operand.Vector(24)));
+        Add(Vop2(0, "VMulF32", 2, Operand(0x3B808081), Gen5Operand.Vector(2)));
+        Add(Vop1(0, "VCvtF32U32", 4, Gen5Operand.Vector(idLeft)));
+        Add(Vop2(0, "VMulF32", 4, Operand(0x3B808081), Gen5Operand.Vector(4)));
+        Add(MoveVector(0, 3, 0x3F800000));
+        Add(new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Exp, "Exp", [],
             [Gen5Operand.Vector(2), Gen5Operand.Vector(4), Gen5Operand.Vector(3), Gen5Operand.Vector(3)],
             [], new Gen5ExportControl(0, 15, false, true, true)));
-        AddExit(EndProgram(0));
+        Add(EndProgram(0));
         return Program([.. instructions]);
     }
 }
