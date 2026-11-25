@@ -643,6 +643,42 @@ public sealed class BindlessHeapTests
         Assert.Equal(ImageNumericClass.Float, ResourceMaterializer.HeapImageNumericClass(extended, r128: true));
     }
 
+    // A shader that loads only the four words of an R128 T# leaves other values in the registers after it (Yotei's decal
+    // pass keeps its constant samplers there). The T# is still a heap record, with no null image in its place, and its
+    // four loads stay on the host.
+    [Fact]
+    public void AnR128ImageWhoseFourWordsAreLoadedIsAHeapRecord()
+    {
+        var program = ResourceTrackerTests.LaneIndexedImageProgram(r128: true, loadedWords: 4);
+
+        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, 0, 0, 64, bindlessNullDescriptors: true, bindlessHeap: true);
+
+        Assert.Empty(plan.NullBindlessDescriptorPcs);
+        var record = Assert.Single(plan.HeapRecords);
+        Assert.False(record.Sampler);
+        Assert.Equal(40u, plan.Memory[plan.DescriptorSources[(int)record.Source].Heap!.KeyMemoryIndex].Pc);
+        Assert.True(Assert.Single(plan.HeapRecordSources).R128);
+        for (var component = 0u; component < 4; component++)
+        {
+            Assert.True(plan.Memory.TryGetIndex(40, component, out var index));
+            Assert.True(plan.Memory[index].PlanningOnly);
+        }
+
+        var module = Compile(Request(program, bindlessHeap: true));
+        Assert.Equal([0u, BindlessHeap.FeedbackBinding], module.SetOneBindings);
+    }
+
+    // A whole T# needs its eight words: a table of which only four are loaded is no heap record.
+    [Fact]
+    public void AWholeImageWhoseFourWordsAreLoadedIsNotAHeapRecord()
+    {
+        var plan = ShaderResourcePlan.Extract(ResourceTrackerTests.LaneIndexedImageProgram(loadedWords: 4), ShaderStage.Compute, 0, 0, 64,
+            bindlessNullDescriptors: true, bindlessHeap: true);
+
+        Assert.Empty(plan.HeapRecords);
+        Assert.Equal([48u], plan.NullBindlessDescriptorPcs);
+    }
+
     // A load of a heap record reads the texel's bits whatever the texture's format, so it has a float, an unsigned and a
     // signed declaration of its array, all at the array's binding. Each reads the record's element only when the host
     // says the element holds a view of its numeric class (the class words after the mark bitsets), and the null element
