@@ -448,4 +448,72 @@ public sealed class BindlessHeapViewTableTests
         table.ReleaseIdle(idleBefore: 449, completedTick: 700, released.Add, idleBeforeFrame: 22);
         Assert.Equal([view], released);
     }
+
+    // A view that elements cannot be found for, whatever the idle views give up, leaves them theirs: they would read null
+    // until their shaders mark them again, for nothing.
+    [Fact]
+    public void AViewWithoutRoomTakesNoElementsOfOtherViews()
+    {
+        var table = new BindlessHeapViewTable(100);
+        var tiles = table.Acquire(Table(0x1000, 10), tick: 1, completedTick: 0, Unreleased, out _)!;
+        var pending = table.Acquire(Table(0x2000, 80, stride: 96), tick: 5, completedTick: 0, Unreleased, out _)!;
+
+        Assert.Null(table.Acquire(Table(0x3000, 40, stride: 136), tick: 6, completedTick: 4, Unreleased, out _));
+
+        Assert.Equal([tiles, pending], table.Regions);
+        // Once the pending view's commands completed, its elements are enough.
+        var released = new List<BindlessHeapViewTable.Region>();
+        Assert.NotNull(table.Acquire(Table(0x3000, 40, stride: 136), tick: 7, completedTick: 5, released.Add, out _));
+        Assert.Equal([pending], released);
+    }
+
+    // A title's whole texture heap and a table of a few packed descriptors are one shape, but not one table at two
+    // addresses: the small table's commands would leave the heap without its elements.
+    [Fact]
+    public void ASmallTableDoesNotTakeOverTheRunOfAWholeTextureHeap()
+    {
+        var table = new BindlessHeapViewTable(BindlessHeap.CallRecordFirstIndex);
+        var heap = new BindlessHeapDescriptor(false, 0x10000, 46158, 32);
+        var run = table.Acquire(heap, tick: 1, completedTick: 0, Unreleased, out _)!;
+
+        var small = table.Acquire(new BindlessHeapDescriptor(false, 0x8000, 8, 32), tick: 3, completedTick: 2, Unreleased, out var moved)!;
+
+        Assert.False(moved);
+        Assert.Equal(8u, small.Length);
+        Assert.Equal(0u, small.Slots);
+        Assert.Same(run, table.Acquire(heap, tick: 4, completedTick: 2, Unreleased, out moved));
+        Assert.False(moved);
+        Assert.Equal(new HeapView(0, 32, 0, 46158), run.View);
+    }
+
+    // The tables of a Ghost of Yōtei frame (its terrain tiles, a per-frame table of pointer records the grass cull reads, a table of 8
+    // packed descriptors and the 46158-record texture heap its smoke reads), with the small table's last commands pending
+    // while the heap's have completed. The small table took the heap's run, which was a quarter too long as well, so the
+    // elements after the pointer tables and that run were 74 short of another run for the heap, and every idle view,
+    // the terrain's with it, was released for a run that still did not fit: the ground vanished each frame.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AWholeTextureHeapBesidePointerTablesLeavesTheOtherViewsTheirElements(bool pointerTables)
+    {
+        var table = new BindlessHeapViewTable(BindlessHeap.CallRecordFirstIndex);
+        var heap = new BindlessHeapDescriptor(false, 0x100000, 46158, 32);
+        var tiles = table.Acquire(Table(0x1000, 59), tick: 1, completedTick: 0, Unreleased, out _)!;
+        table.Acquire(Table(0x2000, 4957, stride: 96), tick: 1, completedTick: 0, Unreleased, out _);
+        table.Acquire(new BindlessHeapDescriptor(false, 0x3000, 8, 32), tick: 1, completedTick: 0, Unreleased, out _);
+        if (pointerTables)
+        {
+            table.Acquire(Table(0x4000, 2588, stride: 632) with { PointeeOffset = 1368 }, tick: 1, completedTick: 0, Unreleased, out _);
+            table.Acquire(Table(0x5000, 2600, stride: 632) with { PointeeOffset = 1368 }, tick: 2, completedTick: 0, Unreleased, out _);
+        }
+
+        var run = table.Acquire(heap, tick: 9, completedTick: 0, Unreleased, out _)!;
+        Assert.Equal(pointerTables ? 10876u : 5024u, run.View.First);
+        table.Acquire(new BindlessHeapDescriptor(false, 0x3000, 8, 32), tick: 11, completedTick: 10, Unreleased, out _);
+        table.Acquire(new BindlessHeapDescriptor(false, 0x6000, 8, 32), tick: 12, completedTick: 10, Unreleased, out _);
+
+        Assert.Equal(46158u, table.Acquire(heap, tick: 13, completedTick: 11, Unreleased, out _)!.View.Records);
+
+        Assert.Same(tiles, table.Find(0));
+    }
 }

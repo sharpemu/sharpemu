@@ -12,8 +12,8 @@ namespace SharpEmu.Libs.VideoOut;
 // frame's table has a few records more or less (a terrain's tile list grows and shrinks while the camera moves). A view longer than every run of
 // its shape gets a longer run, so the counts that follow fit in it. A packed heap is one view at any count (a texture heap the guest
 // streams more textures into): when it outgrows its run it takes a longer one, and the old run stays for the commands that read it.
-// Otherwise it takes free elements, then the elements of the views no pending command reads, least recently used first,
-// and at last shares the run of a view of its shape that is still read, as one heap that moved (a title's whole texture
+// Otherwise it takes free elements, then the elements of neighboring views no pending command reads, least recently used first,
+// when those are enough, and at last shares the run of a view of its shape that is still read, as one heap that moved (a title's whole texture
 // heap, kept in two copies, is larger than half of set 1).
 internal sealed class BindlessHeapViewTable(uint capacity)
 {
@@ -75,7 +75,7 @@ internal sealed class BindlessHeapViewTable(uint capacity)
 
     // The run of the heap view. A view without one takes over a run long enough for it of a view of its shape last used at or
     // before completedTick (moved: the run holds this heap's records from now on, and its elements are to be compared with them),
-    // or free elements, or those of the least recently used views no pending command reads (released sees each one before
+    // or free elements, or those of neighboring views no pending command reads when they are enough (released sees each one before
     // its elements are taken), or shares the run of a view of its shape that is still read (moved). Null when the view has
     // no records or the table has no room for it.
     public Region? Acquire(in BindlessHeapDescriptor descriptor, ulong tick, ulong completedTick, Action<Region> released, out bool moved, long frame = 0) =>
@@ -174,19 +174,9 @@ internal sealed class BindlessHeapViewTable(uint capacity)
         var slots = grownFrom?.Slots ?? LatestShape(heap, shape)?.Slots ?? 0;
         int position;
         uint first;
-        while (!TryFindGap(length, out position, out first))
+        if (!TryFindGap(length, out position, out first))
         {
-            Region? oldest = null;
-            foreach (var candidate in _regions)
-            {
-                if (candidate != grownFrom && candidate.LastUsedTick <= completedTick && candidate.LastUsedTick < tick &&
-                    (oldest is null || candidate.LastUsedTick < oldest.LastUsedTick))
-                {
-                    oldest = candidate;
-                }
-            }
-
-            if (oldest is null)
+            if (FindReleasable(length, tick, completedTick, grownFrom) is not { } idleRuns)
             {
                 if (grownFrom is not null)
                 {
@@ -210,7 +200,12 @@ internal sealed class BindlessHeapViewTable(uint capacity)
                 return Move(shared, heap, records, tick, frame);
             }
 
-            Release(oldest, released);
+            foreach (var idleRun in idleRuns)
+            {
+                Release(idleRun, released);
+            }
+
+            _ = TryFindGap(length, out position, out first);
         }
 
         region = new Region { Heap = heap, View = HeapView.Of(heap, first, records), Length = length, Slots = slots, LastUsedTick = tick, LastUsedFrame = frame };
@@ -219,13 +214,45 @@ internal sealed class BindlessHeapViewTable(uint capacity)
         return region;
     }
 
+    // The neighboring runs no pending command reads that make room for this many elements when they are released, the
+    // least recently used ones; null when no such runs do (no view gives its elements up for nothing).
+    private Region[]? FindReleasable(uint records, ulong tick, ulong completedTick, Region? kept)
+    {
+        Region[]? found = null;
+        var foundNewest = ulong.MaxValue;
+        for (var start = 0; start < _regions.Count; start++)
+        {
+            var first = start == 0 ? 0 : _regions[start - 1].View.First + _regions[start - 1].Length;
+            var newest = 0ul;
+            for (var end = start; end < _regions.Count; end++)
+            {
+                var candidate = _regions[end];
+                newest = Math.Max(newest, candidate.LastUsedTick);
+                if (candidate == kept || candidate.LastUsedTick > completedTick || candidate.LastUsedTick >= tick || newest > foundNewest)
+                {
+                    break;
+                }
+
+                if ((end + 1 < _regions.Count ? _regions[end + 1].View.First : capacity) - first >= records &&
+                    (found is null || newest < foundNewest || end + 1 - start < found.Length))
+                {
+                    found = [.. _regions[start..(end + 1)]];
+                    foundNewest = newest;
+                    break;
+                }
+            }
+        }
+
+        return found;
+    }
+
     // The least recently used run long enough for a view of this shape last used before tick and at or before completedTick.
     private Region? FindShape(in BindlessHeapDescriptor heap, HeapView shape, ulong tick, ulong completedTick)
     {
         Region? found = null;
         foreach (var candidate in _regions)
         {
-            if (SameShape(candidate, heap, shape) && candidate.Length >= shape.Records &&
+            if (SameShape(candidate, heap, shape) && candidate.Length >= shape.Records && ComparableCounts(candidate.Length, shape.Records) &&
                 candidate.LastUsedTick <= completedTick && candidate.LastUsedTick < tick &&
                 (found is null || candidate.LastUsedTick < found.LastUsedTick))
             {
@@ -257,6 +284,15 @@ internal sealed class BindlessHeapViewTable(uint capacity)
         candidate.Heap.PointeeOffset == heap.PointeeOffset &&
         candidate.View with { First = 0, Records = 0 } == shape with { Records = 0 };
 
+    // Whether a table whose record count changes can have had both counts. A few packed descriptors are not a title's whole
+    // texture heap at another address, though their shape is the same: in the heap's run they would leave it without its
+    // elements.
+    private static bool ComparableCounts(uint length, uint records) =>
+        Math.Max(length, records) <= MaximumCountedRecords || Math.Max(length, records) / CountRatio <= Math.Min(length, records);
+
+    private const uint MaximumCountedRecords = 1024;
+    private const uint CountRatio = 4;
+
     // A view's first run is as long as its records. A view longer than a run of its shape belongs to a table whose count
     // changes from frame to frame: its run gets a quarter more, rounded up to RunGranularity, when free elements allow,
     // so the next counts fit in it instead of taking a new run each time the count grows.
@@ -267,7 +303,7 @@ internal sealed class BindlessHeapViewTable(uint capacity)
         var records = shape.Records;
         foreach (var candidate in _regions)
         {
-            if (SameShape(candidate, heap, shape) && candidate.Length < records)
+            if (SameShape(candidate, heap, shape) && candidate.Length < records && ComparableCounts(candidate.Length, records))
             {
                 var grown = ((ulong)records + records / 4 + RunGranularity - 1) / RunGranularity * RunGranularity;
                 return (uint)Math.Min(grown, capacity);
