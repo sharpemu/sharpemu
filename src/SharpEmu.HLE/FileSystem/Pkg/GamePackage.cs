@@ -13,9 +13,9 @@ public static class GamePackage
     public static IGamePackage Open(string path)
     {
         Span<byte> magic = stackalloc byte[4];
-        using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+        using (var handle = InheritedFiles.OpenReadHandle(path))
         {
-            if (stream.Read(magic) != 4)
+            if (RandomAccess.Read(handle, magic, 0) != 4)
             {
                 throw new InvalidDataException("This file is too short to be a PKG package.");
             }

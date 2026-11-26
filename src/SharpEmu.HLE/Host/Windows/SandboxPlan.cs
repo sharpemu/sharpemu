@@ -261,12 +261,13 @@ public sealed record SandboxPlan(
         if (!string.IsNullOrWhiteSpace(inputs.EbootPath))
         {
             var ebootPath = System.IO.Path.GetFullPath(inputs.EbootPath);
-            if (ZArchive.IsArchivePath(ebootPath))
+            if (ZArchive.IsArchivePath(ebootPath) || ZArchiveCache.IsPackageFile(ebootPath))
             {
-                // The launcher opens the archive and the child reads it through the inherited handle: no ACE, so it
-                // works on any drive. The runtime mounts it at a folder under user/zar-cache beside the executable.
+                // The launcher opens the archive (or PS5 package) and the child reads it through the inherited handle:
+                // no ACE, so it works on any drive. The runtime mounts it at a folder under user/zar-cache beside the
+                // executable, and names its scratch folder after that one.
                 inheritedFiles.Add(ebootPath);
-                archiveName = System.IO.Path.GetFileNameWithoutExtension(ebootPath);
+                archiveName = System.IO.Path.GetFileName(ZArchiveCache.GetCacheRoot(ebootPath));
                 builder.Add(System.IO.Path.Combine(executableDirectory, "user", "zar-cache"), SandboxAccess.ReadWrite, "archive cache");
             }
             else if (System.IO.Path.GetDirectoryName(ebootPath) is { Length: > 0 } gameDirectory)

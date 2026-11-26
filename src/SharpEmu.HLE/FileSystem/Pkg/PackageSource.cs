@@ -22,9 +22,15 @@ internal sealed class PackageSource : IDisposable
     private long _frontier;
 
     public PackageSource(string path)
-        : this(File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, FileOptions.RandomAccess), null)
+        : this(OpenHandle(path), null)
     {
     }
+
+    // In the sandbox the game reads its package through the handle the launcher passed.
+    private static SafeFileHandle OpenHandle(string path) =>
+        InheritedFiles.TryGet(path, out var inherited)
+            ? InheritedFiles.OpenRead(inherited)
+            : File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, FileOptions.RandomAccess);
 
     private PackageSource(SafeFileHandle handle, long? originalLength)
     {

@@ -311,6 +311,23 @@ public sealed class SandboxPlanTests : IDisposable
     }
 
     [Fact]
+    public void Build_PassesAPackageAsAnInheritedFileLikeAnArchive()
+    {
+        var data = Folder("data");
+        var emulator = Folder("emulator");
+        var package = Path.Combine(_root, "game.pkg");
+        File.WriteAllBytes(package, SharpEmu.Libs.Tests.FileSystem.Ps5PkgTests.BuildSamplePackage().Bytes);
+        var plan = SandboxPlan.Build(Inputs(emulator, data, package));
+
+        // The child gets the package as a handle, never an ACE on the folder holding it.
+        Assert.Contains(Path.GetFullPath(package), plan.InheritedFiles);
+        Assert.False(Reaches(plan, Path.Combine(_root, "other.bin")));
+        Assert.Equal(SandboxAccess.ReadWrite, Find(plan, Path.Combine(emulator, "user", "zar-cache")).Access);
+        // The runtime names the scratch folder after the package's cache folder.
+        Assert.Equal(SandboxAccess.ReadWrite, Find(plan, Path.Combine(data, "user", "temp", "game-pkg")).Access);
+    }
+
+    [Fact]
     public void TitleId_ReadsParamJsonAndRejectsUnusableNames()
     {
         Assert.Equal("PPSA00001", SandboxTitleId.FromJson("﻿{\"titleId\":\" PPSA00001 \"}"u8.ToArray()));

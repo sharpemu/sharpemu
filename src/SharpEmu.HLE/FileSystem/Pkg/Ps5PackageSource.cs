@@ -115,21 +115,13 @@ public sealed class Ps5PackageSource : IApp0Source
     // True for a readable .pkg file with the PS5 ("\x7FFIH") magic.
     public static bool IsPackagePath(string? path)
     {
-        if (path is null || !string.Equals(System.IO.Path.GetExtension(path), ".pkg", StringComparison.OrdinalIgnoreCase) || !File.Exists(path))
+        if (path is null || !string.Equals(System.IO.Path.GetExtension(path), ".pkg", StringComparison.OrdinalIgnoreCase) || !InheritedFiles.Exists(path))
         {
             return false;
         }
 
-        try
-        {
-            Span<byte> magic = stackalloc byte[4];
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            return stream.Read(magic) == 4 && magic.SequenceEqual<byte>([0x7F, 0x46, 0x49, 0x48]);
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            return false;
-        }
+        Span<byte> magic = stackalloc byte[4];
+        return InheritedFiles.TryReadHeader(path, magic) && magic.SequenceEqual<byte>([0x7F, 0x46, 0x49, 0x48]);
     }
 
     // Opens a PS5 base game package for mounting. PS4 packages, patches and DLC are refused with a
