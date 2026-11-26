@@ -3,6 +3,7 @@
 
 using System.Text.Json;
 using SharpEmu.HLE.FileSystem;
+using SharpEmu.HLE.FileSystem.Pkg;
 
 namespace SharpEmu.HLE.Host.Windows;
 
@@ -25,7 +26,14 @@ public static class SandboxTitleId
         {
             if (!string.IsNullOrWhiteSpace(ebootPath) && ZArchive.IsArchivePath(System.IO.Path.GetFullPath(ebootPath)))
             {
-                return FromJson(ReadArchiveParam(System.IO.Path.GetFullPath(ebootPath)));
+                using var archive = ZArchive.Open(System.IO.Path.GetFullPath(ebootPath));
+                return FromJson(ReadParam(archive));
+            }
+
+            if (!string.IsNullOrWhiteSpace(ebootPath) && Ps5PackageSource.IsPackagePath(System.IO.Path.GetFullPath(ebootPath)))
+            {
+                using var package = Ps5PackageSource.Open(System.IO.Path.GetFullPath(ebootPath));
+                return FromJson(ReadParam(package));
             }
 
             var directories = new List<string>();
@@ -55,7 +63,7 @@ public static class SandboxTitleId
                 }
             }
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or InvalidDataException)
         {
         }
 
@@ -109,9 +117,9 @@ public static class SandboxTitleId
         new([.. titleId.Trim().Select(character =>
             char.IsAsciiLetterOrDigit(character) || character is '-' or '_' ? char.ToUpperInvariant(character) : '_')]);
 
-    private static byte[]? ReadArchiveParam(string archivePath)
+    // The param.json of a mounted game: a .zar or a PS5 package read in place.
+    private static byte[]? ReadParam(IApp0Source? archive)
     {
-        using var archive = ZArchive.Open(archivePath);
         if (archive is null)
         {
             return null;
