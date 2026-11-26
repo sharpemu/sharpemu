@@ -2303,6 +2303,11 @@ public static partial class KernelMemoryCompatExports
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentOutOfRangeException)
         {
+            if (exception is UnauthorizedAccessException)
+            {
+                SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked(hostPath);
+            }
+
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_PERMISSION_DENIED;
         }
 
@@ -5442,6 +5447,11 @@ public static partial class KernelMemoryCompatExports
                 // verified, treat it as an escape rather than let the exception
                 // crash the syscall (ResolveGuestPath runs outside the callers'
                 // try blocks).
+                if (ex is UnauthorizedAccessException)
+                {
+                    SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked(current);
+                }
+
                 return true;
             }
         }
@@ -7107,6 +7117,11 @@ public static partial class KernelMemoryCompatExports
                 {
                     size = -1;
                 }
+                catch (UnauthorizedAccessException)
+                {
+                    SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked(hostPath);
+                    size = -1;
+                }
             }
 
             LogIoTrace("fstat", hostPath!, $"fd={fd} size={size} dir={(isDirectory ? 1 : 0)}");
@@ -7199,6 +7214,11 @@ public static partial class KernelMemoryCompatExports
             _aprFileSizeCache.TryAdd(cachePath, size);
             return true;
         }
+        catch (UnauthorizedAccessException)
+        {
+            SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked(cachePath);
+            return false;
+        }
         catch
         {
             return false;
@@ -7220,6 +7240,11 @@ public static partial class KernelMemoryCompatExports
             var creationUtc = File.GetCreationTimeUtc(hostPath);
             var size = isDirectory ? 65536L : new FileInfo(hostPath).Length;
             return TryWriteKernelStat(ctx, statAddress, isDirectory, size, lastAccessUtc, lastWriteUtc, creationUtc, hostPath);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked(hostPath);
+            return false;
         }
         catch
         {
@@ -7385,9 +7410,19 @@ public static partial class KernelMemoryCompatExports
         // sent GTA's fiWriteAsyncDataWorker down a path that treated the fd as
         // a pointer (AV at 0xB1 on /download0/cloudcache/).
         // Under an app0 mounted from an archive the listing is the union of the cache folder and the archive.
-        var onDisk = Directory.Exists(hostPath)
-            ? Directory.EnumerateFileSystemEntries(hostPath).Select(Path.GetFileName)
-            : [];
+        IEnumerable<string?> onDisk = [];
+        try
+        {
+            if (Directory.Exists(hostPath))
+            {
+                onDisk = Directory.EnumerateFileSystemEntries(hostPath).Select(Path.GetFileName).ToArray();
+            }
+        }
+        catch (UnauthorizedAccessException)
+        {
+            SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked(hostPath);
+        }
+
         var children = onDisk
             .Concat(GameFileOverlay.List(hostPath))
             .Concat(App0Archive.List(hostPath).Select(static entry => entry.Name))
