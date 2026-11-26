@@ -55,7 +55,8 @@ public static partial class GnmRuntime
 
     private static bool UsesGnmMode(string path)
     {
-        if (!InheritedFiles.Exists(path))
+        // Only a PS5 package runs in place, and a PS5 game never needs GNM mode; PS4 packages must be installed.
+        if (!InheritedFiles.Exists(path) || ZArchiveCache.IsPackageFile(path))
             return false;
         if (ZArchive.IsArchivePath(path))
         {
