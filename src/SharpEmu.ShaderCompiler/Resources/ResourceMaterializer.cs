@@ -2033,6 +2033,39 @@ public static partial class ResourceMaterializer
         return false;
     }
 
+    // A candidate whose format has no depth equivalent is compared in the shader (EmulatedCompareFunction), so its place
+    // in the table shapes the module. That place only follows the order the descriptors were found in, which moves from
+    // frame to frame: put those candidates last and let the key mapping follow, so the same set of candidates stays one
+    // variant. Candidate 0 keeps its place: a key the mapping lacks reads it.
+    private static void MoveShaderComparedCandidatesLast(IndirectImageTable table)
+    {
+        var descriptors = table.Descriptors;
+        var order = Enumerable.Range(1, descriptors.Count - 1)
+            .OrderBy(index => ComparesInShader(descriptors[index].Dwords))
+            .Prepend(0)
+            .ToArray();
+        var moved = new uint[order.Length];
+        for (var index = 0; index < order.Length; index++)
+        {
+            moved[order[index]] = (uint)index;
+        }
+
+        table.Descriptors = order.Select(index => descriptors[index]).ToList();
+        table.Candidates = table.Candidates.Select(candidate => moved[candidate]).ToList();
+
+        static bool ComparesInShader(uint[] words)
+        {
+            if (NullImageDescriptor(words))
+            {
+                return false;
+            }
+
+            var format = GuestImageFormat.FormatOf(words);
+            return !GuestImageFormat.HasDepthEquivalent(format) &&
+                GuestImageFormat.SampledNumericClass(format) != ImageNumericClass.Unsupported;
+        }
+    }
+
     private static bool BuildSpecialization(
         ShaderResourcePlan plan,
         MaterializedSnapshot snapshot,
@@ -2079,6 +2112,11 @@ public static partial class ResourceMaterializer
 
         foreach (var table in snapshot.IndirectImages)
         {
+            if (info.Images[(int)table.Resource] is { DepthCompare: true, ResourceClass: ImageResourceClass.Sampled })
+            {
+                MoveShaderComparedCandidatesLast(table);
+            }
+
             var rootImage = images[(int)table.Resource];
             for (var candidate = 1; candidate < table.Descriptors.Count; candidate++)
             {
