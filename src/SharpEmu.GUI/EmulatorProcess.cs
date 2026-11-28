@@ -59,6 +59,20 @@ internal sealed class EmulatorProcess : IDisposable
         }
     }
 
+    // The running emulator's process id, or 0 when none runs.
+    public int ProcessId
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return !_running ? 0
+                    : _processHandle != 0 ? (int)GetProcessId(_processHandle)
+                    : _fallbackProcess?.Id ?? 0;
+            }
+        }
+    }
+
     public void Start(string exePath, IReadOnlyList<string> arguments, string? workingDirectory,
         IReadOnlyDictionary<string, string?>? environment = null)
     {
@@ -627,6 +641,9 @@ internal sealed class EmulatorProcess : IDisposable
         public nuint PeakProcessMemoryUsed;
         public nuint PeakJobMemoryUsed;
     }
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetProcessId(nint process);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

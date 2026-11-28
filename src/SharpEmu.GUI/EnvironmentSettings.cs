@@ -66,6 +66,7 @@ public static class EnvironmentSettings
         Choice("MovieClock", "SHARPEMU_MOVIE_CLOCK", EnvironmentSettingGroup.Compatibility, "audio",
             [new("audio"), new("wall")]),
         Toggle("IgnoreGuestExceptions", "SHARPEMU_IGNORE_GUEST_EXCEPTIONS", EnvironmentSettingGroup.Compatibility, enabled: false),
+        Toggle("HoldSleepsDuringCompiles", "SHARPEMU_HOLD_SLEEPS_DURING_COMPILES", EnvironmentSettingGroup.Compatibility, enabled: true),
 
         // Audio.
         Choice("AudioLatency", "SHARPEMU_AUDIO_LATENCY_MS", EnvironmentSettingGroup.Audio, "60",
