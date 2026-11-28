@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.Libs.VideoOut;
@@ -360,6 +361,7 @@ public sealed partial class RenderExecutor
             _linkedCompileWaits.TryAdd(program.Hash, (waiting, knownSlow));
             var bound = knownSlow ? Math.Min(LinkedCompileWait, KnownSlowLinkedCompileWait) : LinkedCompileWait;
             using (VideoOut.RenderPhaseProfile.MeasureDetail(VideoOut.RenderPhaseProfile.Phase.ComputePipelineWait))
+            using (HostCompileStall.Shared.Begin())
             {
                 ready = WaitForLinkedModule(() => _pipelines.TryCreateComputePipeline(input, handle, out _),
                     () => _pipelines.GetComputePipelineCompletion(handle), bound);

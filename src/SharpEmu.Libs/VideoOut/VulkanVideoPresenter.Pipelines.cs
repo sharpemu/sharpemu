@@ -5,6 +5,7 @@ namespace SharpEmu.Libs.VideoOut;
 
 using System.Diagnostics;
 using System.Collections.Concurrent;
+using SharpEmu.HLE;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu;
 using SharpEmu.Libs.Gpu.GpuCommands;
@@ -1272,6 +1273,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             using var waitScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.GraphicsPipelineDriver);
+            using var stall = HostCompileStall.Shared.Begin();
             try
             {
                 pending.Compile.Wait();
