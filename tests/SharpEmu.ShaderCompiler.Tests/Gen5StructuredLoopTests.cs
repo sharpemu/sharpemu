@@ -65,7 +65,7 @@ public sealed class Gen5StructuredLoopTests
     }
 
     [Fact]
-    public void SecondBackEdgeToTheHeaderFallsBackToGuardedBlocks()
+    public void SecondBackEdgeToTheHeaderBecomesAContinue()
     {
         var spirv = Compile(
             MoveFour, SubtractOne, CompareTwo,
@@ -74,10 +74,59 @@ public sealed class Gen5StructuredLoopTests
             0xBF85FFFB, // s_cbranch_scc1 0x04
             EndProgram);
 
-        // Declined by the structurer; the guarded in-order blocks still emit the loop structured.
         var opcodes = Opcodes(spirv);
         Assert.Contains(SpirvOp.LoopMerge, opcodes);
         Assert.DoesNotContain(SpirvOp.Switch, opcodes);
+        ValidateWhenAvailable(spirv);
+    }
+
+    // s0 = 4; s1 = 0; do { s0--; s1 += 1; if (s0 == 2) continue; s1 += 16; } while (s0 != 0); where the continue is
+    // taken on SCC clear, so the latch condition (SCC set) does not hold on that path.
+    [Fact]
+    public void AContinueUnderAConditionalLatchGoesBackToTheHeader()
+    {
+        var spirv = Compile(
+            MoveFour,
+            0xBE810380, // s_mov_b32 s1, 0
+            SubtractOne, // loop:
+            0x80018101, // s_add_u32 s1, s1, 1
+            0xBF078200, // s_cmp_lg_u32 s0, 2
+            0xBF84FFFC, // s_cbranch_scc0 loop
+            0x80019001, // s_add_u32 s1, s1, 16
+            CompareNotZero,
+            0xBF85FFF9, // s_cbranch_scc1 loop
+            EndProgram);
+
+        Assert.True(Opcodes(spirv).Count(opcode => opcode == SpirvOp.SelectionMerge) <= 5);
+        var executor = new Resources.SpirvExecutor(spirv);
+        executor.Run(_ => 0, (_, _) => { });
+        Assert.Equal(52ul, executor.ReadVariable("s1", string.Empty));
+        ValidateWhenAvailable(spirv);
+    }
+
+    // s0 = 4; s1 = 0; for (;;) { if (s0 == 0) break; s0--; if (s0 == 2) { s1 += 16; continue; } s1 += 1; } where both
+    // back edges are unconditional s_branch instructions.
+    [Fact]
+    public void AnUnconditionalContinueInsideAnIfIsStructured()
+    {
+        var spirv = Compile(
+            MoveFour,
+            0xBE810380, // s_mov_b32 s1, 0
+            CompareZero, // loop:
+            0xBF850007, // s_cbranch_scc1 exit
+            SubtractOne,
+            CompareTwo,
+            0xBF840002, // s_cbranch_scc0 else
+            0x80019001, // s_add_u32 s1, s1, 16
+            0xBF82FFF9, // s_branch loop
+            0x80018101, // else: s_add_u32 s1, s1, 1
+            0xBF82FFF7, // s_branch loop
+            EndProgram); // exit
+
+        Assert.True(Opcodes(spirv).Count(opcode => opcode == SpirvOp.SelectionMerge) <= 5);
+        var executor = new Resources.SpirvExecutor(spirv);
+        executor.Run(_ => 0, (_, _) => { });
+        Assert.Equal(19ul, executor.ReadVariable("s1", string.Empty));
         ValidateWhenAvailable(spirv);
     }
 

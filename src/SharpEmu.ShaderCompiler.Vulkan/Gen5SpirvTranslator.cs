@@ -2090,8 +2090,20 @@ public static partial class Gen5SpirvTranslator
 
                 if (terminator.Opcode == "SBranch")
                 {
-                    if (!TryResolveBranchBlock(blocks, terminator, out var branchTarget) ||
-                        !(branchTarget == next || (next == end && branchTarget == leave)))
+                    var resolved = TryResolveBranchBlock(blocks, terminator, out var branchTarget);
+                    if (resolved && _structuredLoopHeader >= 0 && branchTarget == _structuredLoopHeader &&
+                        terminator.Control is not ShaderCallFaultControl)
+                    {
+                        if (!TryContinueLoop(terminator, conditional: false, emit, out error))
+                        {
+                            return false;
+                        }
+
+                        index = next;
+                        continue;
+                    }
+
+                    if (!resolved || !(branchTarget == next || (next == end && branchTarget == leave)))
                     {
                         if (branchTarget > next && !(latch >= 0 && branchTarget >= end) &&
                             terminator.Control is not ShaderCallFaultControl)
@@ -2121,6 +2133,18 @@ public static partial class Gen5SpirvTranslator
 
                 if (!terminator.Opcode.StartsWith("SCbranch", StringComparison.Ordinal))
                 {
+                    index = next;
+                    continue;
+                }
+
+                if (IsStructuredCondition(terminator.Opcode) && _structuredLoopHeader >= 0 &&
+                    TryResolveBranchBlock(blocks, terminator, out var continued) && continued == _structuredLoopHeader)
+                {
+                    if (!TryContinueLoop(terminator, conditional: true, emit, out error))
+                    {
+                        return false;
+                    }
+
                     index = next;
                     continue;
                 }
@@ -2361,6 +2385,58 @@ public static partial class Gen5SpirvTranslator
         private int _structuredLoopExit = -1;
         private uint _structuredLoopMerge;
 
+        // The innermost structured loop's header block and continue label, for a branch back to the header before
+        // its latch, and the skips pending when its body began. Under a conditional latch such a continue sets
+        // _structuredLoopContinued, so the continue block goes back to the header whatever the latch condition.
+        private int _structuredLoopHeader = -1;
+        private uint _structuredLoopContinue;
+        private int _structuredLoopSkips;
+        private bool _structuredLoopLatchConditional;
+        private uint _structuredLoopContinued;
+
+        // continue; or if (taken) continue; -- a branch back to the innermost loop's header before its latch.
+        private bool TryContinueLoop(Gen5ShaderInstruction terminator, bool conditional, bool emit, out string error)
+        {
+            error = string.Empty;
+            if (_pendingSkips.Count != _structuredLoopSkips)
+            {
+                error = $"a forward branch is pending at the loop continue at 0x{terminator.Pc:X}";
+                return false;
+            }
+
+            if (!emit)
+            {
+                return true;
+            }
+
+            var stayLabel = 0u;
+            if (conditional)
+            {
+                TryGetBranchCondition(terminator.Opcode, out var taken);
+                var continueLabel = _module.AllocateId();
+                stayLabel = _module.AllocateId();
+                _module.AddStatement(SpirvOp.SelectionMerge, stayLabel, 0);
+                _module.AddStatement(SpirvOp.BranchConditional, taken, continueLabel, stayLabel);
+                _module.AddLabel(continueLabel);
+            }
+
+            if (_structuredLoopLatchConditional)
+            {
+                if (_structuredLoopContinued == 0)
+                {
+                    _structuredLoopContinued = DeclarePrivateValue(_boolType);
+                    _module.AddName(_structuredLoopContinued, "loopContinued");
+                }
+
+                Store(_structuredLoopContinued, _module.ConstantBool(true));
+            }
+
+            _module.AddStatement(SpirvOp.Branch, _structuredLoopContinue);
+            // The rest of an unconditional continue's block is unreachable; it still closes its constructs.
+            _module.AddLabel(conditional ? stayLabel : _module.AllocateId());
+            return true;
+        }
+
         // The last block in [header, end) that branches back to header, unconditionally or on a
         // wave-uniform condition.
         private bool TryFindLoopLatch(IReadOnlyList<ShaderBlock> blocks, int header, int end, out int latch)
@@ -2387,6 +2463,11 @@ public static partial class Gen5SpirvTranslator
         {
             var outerExit = _structuredLoopExit;
             var outerMerge = _structuredLoopMerge;
+            var outerHeader = _structuredLoopHeader;
+            var outerContinue = _structuredLoopContinue;
+            var outerSkips = _structuredLoopSkips;
+            var outerLatchConditional = _structuredLoopLatchConditional;
+            var outerContinued = _structuredLoopContinued;
             try
             {
                 return TryStructureLoopCore(blocks, header, latch, emit, out error);
@@ -2395,15 +2476,25 @@ public static partial class Gen5SpirvTranslator
             {
                 _structuredLoopExit = outerExit;
                 _structuredLoopMerge = outerMerge;
+                _structuredLoopHeader = outerHeader;
+                _structuredLoopContinue = outerContinue;
+                _structuredLoopSkips = outerSkips;
+                _structuredLoopLatchConditional = outerLatchConditional;
+                _structuredLoopContinued = outerContinued;
             }
         }
 
         private bool TryStructureLoopCore(IReadOnlyList<ShaderBlock> blocks, int header, int latch, bool emit, out string error)
         {
             _structuredLoopExit = latch + 1;
+            _structuredLoopHeader = header;
+            _structuredLoopSkips = _pendingSkips.Count;
+            _structuredLoopLatchConditional = _request.Program.Instructions[blocks[latch].EndIndex - 1].Opcode != "SBranch";
+            _structuredLoopContinued = 0;
             if (!emit)
             {
                 _structuredLoopMerge = 0;
+                _structuredLoopContinue = 0;
                 return TryStructureRange(blocks, header, latch + 1, latch + 1, emit: false, out error, latch);
             }
 
@@ -2412,6 +2503,7 @@ public static partial class Gen5SpirvTranslator
             var continueLabel = _module.AllocateId();
             var mergeLabel = _module.AllocateId();
             _structuredLoopMerge = mergeLabel;
+            _structuredLoopContinue = continueLabel;
             var loopGuard = _maxDispatcherSteps > 0 ? NewLoopGuard() : 0u;
             if (loopGuard != 0)
             {
@@ -2436,6 +2528,13 @@ public static partial class Gen5SpirvTranslator
             if (terminator.Opcode != "SBranch")
             {
                 TryGetBranchCondition(terminator.Opcode, out again);
+            }
+
+            if (_structuredLoopContinued != 0)
+            {
+                var continued = Load(_boolType, _structuredLoopContinued);
+                Store(_structuredLoopContinued, _module.ConstantBool(false));
+                again = _module.AddInstruction(SpirvOp.LogicalOr, _boolType, again, continued);
             }
 
             if (_maxDispatcherSteps > 0)
