@@ -9942,6 +9942,28 @@ public static partial class Gen5SpirvTranslator
             return _execFullPcs.Contains(pc);
         }
 
+        private Ir.Gen5ExecSubsetAnalysis? _execSubsets;
+
+        // Whether a vector register write at writePc set the register in every lane active at readPc: EXEC is full at the
+        // write, or EXEC at the read is a subset of EXEC at the write, and no lane outside EXEC (a paired half or a pixel
+        // helper) can become active. Unlike IsExecKnownFull it does not depend on guard elision being enabled.
+        private bool VectorWriteCoversRead(uint writePc, uint readPc)
+        {
+            if (_pairedLanes || _pixelExecExcludesHelpers)
+            {
+                return false;
+            }
+
+            _execFullPcs ??= Ir.Gen5ExecFullAnalysis.Analyze(AnalysisProgram, wave32: _waveLaneCount == 32);
+            if (_execFullPcs.Contains(writePc))
+            {
+                return true;
+            }
+
+            _execSubsets ??= new Ir.Gen5ExecSubsetAnalysis(AnalysisProgram, wave32: _waveLaneCount == 32);
+            return _execSubsets.Covers(writePc, readPc);
+        }
+
         private static readonly bool ExecSelectElimination = !string.Equals(
             Environment.GetEnvironmentVariable("SHARPEMU_EXEC_SELECT_ELIMINATION"), "0", StringComparison.Ordinal);
 

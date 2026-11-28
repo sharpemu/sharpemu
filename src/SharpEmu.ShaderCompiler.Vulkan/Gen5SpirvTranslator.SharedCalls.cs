@@ -554,7 +554,7 @@ public static partial class Gen5SpirvTranslator
         // The M0 values a relative move may see; in a body that serves several sites, those of every site's copy.
         private bool TryGetMoveRelativeOffsets(uint pc, out uint[] offsets)
         {
-            _moveRelativeOffsets ??= Ir.Gen5MoveRelativeOffsets.Analyze(AnalysisProgram);
+            _moveRelativeOffsets ??= Ir.Gen5MoveRelativeOffsets.Analyze(AnalysisProgram, VectorWriteCoversRead);
             if (!_moveRelativeOffsets.TryGetValue(pc, out var own))
             {
                 offsets = [];
