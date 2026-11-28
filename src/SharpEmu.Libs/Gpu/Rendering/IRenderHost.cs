@@ -373,6 +373,9 @@ public interface IRenderHost
 
     bool ClearMetadata(ulong address);
 
+    // A dispatch read and rewrote these bytes in place: a registered HTile they cover is cleared.
+    bool ClearRewrittenHtile(ulong address, ulong size);
+
     bool TryClearImageFromBuffer(ulong address, ulong size, uint packedClear);
 
     bool TryAbsorbDccFill(ulong address, ulong size, uint fillValue);

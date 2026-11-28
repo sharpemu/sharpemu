@@ -621,6 +621,37 @@ public sealed class RenderExecutorComputeTests : IDisposable
         AssertDispatched(4, 1, 1);
     }
 
+    // Ghost of Yotei clears the HTile of each water shadow map with a kernel that reads and rewrites it in place
+    // (cs 0xB25B01FF1361E795). The kernel runs; the clear goes to the next bind of the depth target. Without it the
+    // shadow depth was never cleared and the stale casters darkened a band of the lake (capture 6, ulake3).
+    [Fact]
+    public void MetadataClear_RecordsAnHtileReadModifyWriteAndStillDispatches()
+    {
+        _host.MetadataAddresses.Add(MetadataAddress);
+        _host.ClearableMetadata.Add(MetadataAddress);
+        var readWrite = new BufferResourceInfo(true, true, false, false, false, 4);
+        _pipelines.Compute = ComputeProgram(Stage(Program(ShaderStageKind.Compute, buffers: [readWrite]), buffers: [BufferDescriptor(MetadataAddress, 4, 16)]));
+        _executor.Dispatch(1, Banks(), 4, 1, 1, 0x41);
+
+        Assert.Contains($"clear_rewritten_htile {MetadataAddress:X} 40", _host.Calls);
+        AssertDispatched(4, 1, 1);
+    }
+
+    [Fact]
+    public void MetadataClear_TakesNoRewriteThatAlsoWritesAnotherBuffer()
+    {
+        _host.MetadataAddresses.Add(MetadataAddress);
+        _host.ClearableMetadata.Add(MetadataAddress);
+        var readWrite = new BufferResourceInfo(true, true, false, false, false, 4);
+        var written = new BufferResourceInfo(false, true, false, false, false, 4);
+        _pipelines.Compute = ComputeProgram(Stage(Program(ShaderStageKind.Compute, buffers: [readWrite, written]),
+            buffers: [BufferDescriptor(MetadataAddress, 4, 16), BufferDescriptor(MetadataAddress + 0x1000, 4, 16)]));
+        _executor.Dispatch(1, Banks(), 4, 1, 1, 0x41);
+
+        Assert.DoesNotContain(_host.Calls, c => c.StartsWith("clear_rewritten_htile", StringComparison.Ordinal));
+        AssertDispatched(4, 1, 1);
+    }
+
     [Fact]
     public void MetadataClear_RefusesAProgramWithBitwiseExclusiveOr()
     {

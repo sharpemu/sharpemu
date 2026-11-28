@@ -548,6 +548,12 @@ internal sealed class RecordingRenderHost : IRenderHost
         return MetadataHost?.ClearMetadata(address) ?? ClearableMetadata.Contains(address);
     }
 
+    public bool ClearRewrittenHtile(ulong address, ulong size)
+    {
+        Calls.Add($"clear_rewritten_htile {address:X} {size:X}");
+        return ClearableMetadata.Contains(address);
+    }
+
     public bool TryClearImageFromBuffer(ulong address, ulong size, uint packedClear)
     {
         Calls.Add($"clear_image {address:X} {size:X} {packedClear:X8}");

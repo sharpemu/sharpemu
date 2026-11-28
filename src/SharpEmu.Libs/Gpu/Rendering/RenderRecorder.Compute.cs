@@ -357,10 +357,14 @@ internal sealed partial class RenderRecorder
 
     private bool TryConsume(ResolvedDispatch record, ShaderProgramInfo program)
     {
-        if (record.MetadataClear is { } probes &&
-            TryClearMetadata(probes, record.MetadataClearHasExclusiveOr, program.Frontend is not null && program.StoresUniformValues))
+        if (record.MetadataClear is { } probes)
         {
-            return true;
+            if (TryClearMetadata(probes, record.MetadataClearHasExclusiveOr, program.Frontend is not null && program.StoresUniformValues))
+            {
+                return true;
+            }
+
+            RecordHtileRewrite(probes, record.MetadataClearHasExclusiveOr, program);
         }
 
         if (record.ConstantFill is { } fill)
@@ -471,6 +475,20 @@ internal sealed partial class RenderRecorder
         }
 
         return false;
+    }
+
+    // AGC clears a depth surface's HTile with a kernel that reads it and stores it back masked with constants (Ghost of
+    // Yotei's water shadow maps, cs 0xB25B01FF1361E795). Such a kernel touches one buffer and nothing else; it still runs,
+    // and the host records the clear for the next bind of the depth target when the buffer covers a registered HTile.
+    private void RecordHtileRewrite(MetadataBufferProbe[] probes, bool hasExclusiveOr, ShaderProgramInfo program)
+    {
+        if (hasExclusiveOr || probes is not [{ Written: true, Read: true } probe] || program.Images.Length != 0 ||
+            program.SamplerCount != 0 || program.UsesDeviceAddresses || !_host.IsMetadata(probe.Address))
+        {
+            return;
+        }
+
+        _ = _host.ClearRewrittenHtile(probe.Address, probe.Size);
     }
 
     private bool TryDispatchIndirect(ResolvedDispatch record, IIndirectDispatchArguments? arguments, ComputeInputInfo input) =>

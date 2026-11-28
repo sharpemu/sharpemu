@@ -2241,6 +2241,17 @@ internal static unsafe partial class VulkanVideoPresenter
             return _imageCache.ClearMetadata(address);
         }
 
+        public bool ClearRewrittenHtile(ulong address, ulong size)
+        {
+            if (_worker)
+            {
+                return _imageCache.PeekSurfaceMetadataKind(address) == SurfaceMetadataKind.HTile ? throw Serial("htile rewrite clear") : false;
+            }
+
+            EnsureBatchedGuestCommands();
+            return _imageCache.ClearRewrittenHtile(address, size);
+        }
+
         public bool TryClearImageFromBuffer(ulong address, ulong size, uint packedClear)
         {
             if (_worker)

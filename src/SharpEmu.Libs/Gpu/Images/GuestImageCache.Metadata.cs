@@ -797,6 +797,30 @@ public sealed partial class GuestImageCache
         return true;
     }
 
+    // A dispatch read and rewrote these bytes in place. Over the whole HTile of a depth surface without stencil that is a
+    // clear (AGC clears the HTile of Ghost of Yotei's water shadow maps so): the cache keeps no per-tile HTile state, so it
+    // records the clear for the next depth-target bind as a write-only clear does. A rewrite of part of the HTile (one layer
+    // of several) is not taken, nor one of a surface with stencil, which may keep the depth and clear the stencil only.
+    public bool ClearRewrittenHtile(ulong address, ulong size)
+    {
+        if (SubmissionScheduler.ReadOnlyThread)
+        {
+            throw SubmissionScheduler.ReadOnlyViolation("metadata clear");
+        }
+
+        using var held = _lock.Hold();
+        if (!_surfaceMetadata.TryGetValue(address, out var found) || found.Invalidated || found.Kind != SurfaceMetadataKind.HTile ||
+            found.HasStencil || found.RangeSize == 0 || size < found.RangeSize)
+        {
+            return false;
+        }
+
+        RecordMetadataEvent("htile-rewrite-clear", address, size);
+        found.ClearMask = uint.MaxValue;
+        NoteMetadataChange(address, clearOnly: true);
+        return true;
+    }
+
     public bool TryAbsorbDccFill(ulong address, ulong size, uint fillValue)
     {
         if (SubmissionScheduler.ReadOnlyThread)
