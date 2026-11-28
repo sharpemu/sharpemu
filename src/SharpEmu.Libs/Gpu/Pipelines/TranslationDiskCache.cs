@@ -133,11 +133,25 @@ internal static class TranslationDiskCache
     internal static bool AddressSelectsTranslation(string name) =>
         Array.IndexOf(AddressSelectingVariables, name.ToUpperInvariant()) >= 0;
 
-    // Paths, dumps, logs and profiles never change a translation; neither does this cache's own mode.
+    // Switches that only the CPU backend, fault reports, compile scheduling or dispatch recording read; none reaches a
+    // translation, and changing one (a skipped fault address, say) would otherwise miss every entry of the game.
+    private static readonly string[] RuntimeOnlyVariables =
+    [
+        "SHARPEMU_DIAG_SKIP_FAULT_RIP",
+        "SHARPEMU_DIAG_SKIP_COMPUTE_HASH",
+        "SHARPEMU_IGNORE_INT41",
+        "SHARPEMU_GPU_CHECKPOINTS",
+        "SHARPEMU_DEVICE_FAULT_REPORT",
+        "SHARPEMU_LINKED_COMPILE_MARGIN_GB",
+        "SHARPEMU_SHADER_PREWARM_WAIT",
+        "SHARPEMU_STRICT_COMPUTE",
+    ];
+
+    // Paths, dumps, logs, profiles and runtime-only switches never change a translation; neither does this cache's own mode.
     internal static bool IgnoredVariable(string name)
     {
         var upper = name.ToUpperInvariant();
-        return upper == "SHARPEMU_TRANSLATION_CACHE" ||
+        return upper == "SHARPEMU_TRANSLATION_CACHE" || Array.IndexOf(RuntimeOnlyVariables, upper) >= 0 ||
             upper.EndsWith("_PATH", StringComparison.Ordinal) || upper.EndsWith("_FILE", StringComparison.Ordinal) ||
             upper.EndsWith("_DIR", StringComparison.Ordinal) || upper.EndsWith("_FOLDER", StringComparison.Ordinal) ||
             upper.Contains("DUMP", StringComparison.Ordinal) ||
