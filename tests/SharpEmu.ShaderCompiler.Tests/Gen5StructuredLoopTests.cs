@@ -81,6 +81,42 @@ public sealed class Gen5StructuredLoopTests
         ValidateWhenAvailable(spirv);
     }
 
+    // if (s0 == 0) s1 = 10; else if (s0 == 1) { if (s3 == 0) s1 = 20; else s1 = 30; } else s1 = 40; where the
+    // inner then-branch jumps straight to the outer join, as compilers emit an else-if chain.
+    [Theory]
+    [InlineData(0u, 0u, 10ul)]
+    [InlineData(1u, 0u, 20ul)]
+    [InlineData(1u, 1u, 30ul)]
+    [InlineData(2u, 0u, 40ul)]
+    public void ABranchToTheEnclosingJoinStaysStructured(uint first, uint second, ulong expected)
+    {
+        var spirv = Compile(
+            0xBE800380 | first,  // s_mov_b32 s0, first
+            0xBE830380 | second, // s_mov_b32 s3, second
+            0xBE810380,          // s_mov_b32 s1, 0
+            0xBF068000,          // s_cmp_eq_u32 s0, 0
+            0xBF840002,          // s_cbranch_scc0 else-if
+            0xBE81038A,          // s_mov_b32 s1, 10
+            0xBF820009,          // s_branch join
+            0xBF068100,          // else-if: s_cmp_eq_u32 s0, 1
+            0xBF840006,          // s_cbranch_scc0 else
+            0xBF068003,          // s_cmp_eq_u32 s3, 0
+            0xBF840002,          // s_cbranch_scc0 inner-else
+            0xBE810394,          // s_mov_b32 s1, 20
+            0xBF820003,          // s_branch join, past the inner join
+            0xBE81039E,          // inner-else: s_mov_b32 s1, 30
+            0xBF820001,          // s_branch join
+            0xBE8103A8,          // else: s_mov_b32 s1, 40
+            EndProgram);         // join
+
+        // One selection per condition and the bounds check, not one guard per block.
+        Assert.True(Opcodes(spirv).Count(opcode => opcode == SpirvOp.SelectionMerge) <= 5);
+        var executor = new Resources.SpirvExecutor(spirv);
+        executor.Run(_ => 0, (_, _) => { });
+        Assert.Equal(expected, executor.ReadVariable("s1", string.Empty));
+        ValidateWhenAvailable(spirv);
+    }
+
     private static byte[] Compile(params uint[] words)
     {
         var context = new CpuContext(new InstructionMemory(words), Generation.Gen5);

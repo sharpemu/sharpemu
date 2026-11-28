@@ -2107,6 +2107,39 @@ public static partial class Gen5SpirvTranslator
                     continue;
                 }
 
+                // Outside a loop body, the last block of a range always exits to leave, so a branch there from inside
+                // the range is one past its end: if (!taken) { the rest of the range }.
+                var exitsAtLeave = latch < 0 && leave != end;
+                if (exitsAtLeave && target == leave)
+                {
+                    if (!emit)
+                    {
+                        if (!TryStructureRange(blocks, next, end, leave, emit: false, out error))
+                        {
+                            return false;
+                        }
+                    }
+                    else
+                    {
+                        TryGetBranchCondition(terminator.Opcode, out var skips);
+                        var restLabel = _module.AllocateId();
+                        var skipLabel = _module.AllocateId();
+                        _module.AddStatement(SpirvOp.SelectionMerge, skipLabel, 0);
+                        _module.AddStatement(SpirvOp.BranchConditional, skips, skipLabel, restLabel);
+                        _module.AddLabel(restLabel);
+                        if (!TryStructureRange(blocks, next, end, leave, emit: true, out error))
+                        {
+                            return false;
+                        }
+
+                        _module.AddStatement(SpirvOp.Branch, skipLabel);
+                        _module.AddLabel(skipLabel);
+                    }
+
+                    index = end;
+                    continue;
+                }
+
                 if (target > end || (latch >= 0 && target == end))
                 {
                     error = $"unstructured {terminator.Opcode} at 0x{terminator.Pc:X}";
@@ -2119,16 +2152,19 @@ public static partial class Gen5SpirvTranslator
                     continue;
                 }
 
-                // if/else: the skipped range ends with an s_branch over the taken range.
+                // if/else: the skipped range ends with an s_branch over the taken range. An s_branch to leave joins
+                // at the end of this range, which exits there too; the taken range then runs to that end.
                 var thenLast = instructions[blocks[target - 1].EndIndex - 1];
                 if (target < blocks.Count && target - 1 > index && thenLast.Opcode == "SBranch" &&
-                    TryResolveBranchBlock(blocks, thenLast, out var joinTarget) && joinTarget > target && joinTarget <= end &&
-                    !(latch >= 0 && joinTarget == end))
+                    TryResolveBranchBlock(blocks, thenLast, out var joinTarget) &&
+                    ((joinTarget > target && joinTarget <= end && !(latch >= 0 && joinTarget == end)) ||
+                     (exitsAtLeave && joinTarget == leave)))
                 {
+                    var elseEnd = joinTarget <= end ? joinTarget : end;
                     if (!emit)
                     {
                         if (!TryStructureRange(blocks, next, target, joinTarget, emit: false, out error) ||
-                            !TryStructureRange(blocks, target, joinTarget, joinTarget, emit: false, out error))
+                            !TryStructureRange(blocks, target, elseEnd, joinTarget, emit: false, out error))
                         {
                             return false;
                         }
@@ -2149,7 +2185,7 @@ public static partial class Gen5SpirvTranslator
 
                         _module.AddStatement(SpirvOp.Branch, joinLabel);
                         _module.AddLabel(elseLabel);
-                        if (!TryStructureRange(blocks, target, joinTarget, joinTarget, emit: true, out error))
+                        if (!TryStructureRange(blocks, target, elseEnd, joinTarget, emit: true, out error))
                         {
                             return false;
                         }
@@ -2158,7 +2194,7 @@ public static partial class Gen5SpirvTranslator
                         _module.AddLabel(joinLabel);
                     }
 
-                    index = joinTarget;
+                    index = elseEnd;
                     continue;
                 }
 
