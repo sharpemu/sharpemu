@@ -185,6 +185,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
         bool IShaderPipelineHost.SupportsBindlessHeap => _bindlessHeapSupported;
 
+        bool IShaderPipelineHost.NonUniformSampledImageIndexingEnabled => _nonUniformSampledImageIndexing;
+
         MeshShaderLimits IShaderPipelineHost.MeshLimits => _meshShaderLimits;
         uint IShaderPipelineHost.MeshSubgroupSize => checked((uint)Volatile.Read(ref _nativeSubgroupSize));
         bool IShaderPipelineHost.ShaderDrawParametersSupported => _supportsShaderDrawParameters;

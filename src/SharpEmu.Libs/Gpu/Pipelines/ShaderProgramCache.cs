@@ -1899,6 +1899,7 @@ internal sealed partial class ShaderProgramCache
         var bufferInt64Atomics = _host.BufferInt64AtomicsEnabled;
         var robustBufferAccess2 = _host.RobustBufferAccess2Enabled;
         var nativeFloat16 = _host.NativeFloat16Conversions;
+        var nonUniformImages = _host.NonUniformSampledImageIndexingEnabled;
         var subgroup32 = _host.ComputeRunsOn32LaneSubgroups(current);
         var usesBufferLengths = source.Registered.Frontend?.RequiresExplicitBufferLengths ?? false;
         var tessellationHull = options.TessellationHull;
@@ -1910,7 +1911,8 @@ internal sealed partial class ShaderProgramCache
                 usesBufferLengths: usesBufferLengths, usesTessellationData: usesTessellationData);
             var request = BuildComputeRequest(plan, resources, layout, info, systemRegisters, sharedInt64Atomics, execGuardElision,
                 signedZeroInfNanPreserve, wave64Native, subgroup32, imageInt64Atomics, bufferInt64Atomics: bufferInt64Atomics,
-                robustBufferAccess2: robustBufferAccess2, nativeFloat16Conversions: nativeFloat16, tessellationHull: tessellationHull);
+                robustBufferAccess2: robustBufferAccess2, nativeFloat16Conversions: nativeFloat16, tessellationHull: tessellationHull,
+                nonUniformSampledImageIndexing: nonUniformImages);
             var translated = TranslationDiskCache.TryTranslate(compiler, request,
                 TranslationDiskCache.Key(key, userDataBase, specialization, pushDataCursor, request), out var compiled, out var error);
             return new DeferredTranslation(resources, layout, request, translated, compiled, error);
@@ -2209,6 +2211,7 @@ internal sealed partial class ShaderProgramCache
             SupportsImageInt64Atomics = host.ImageInt64AtomicsEnabled,
             SupportsBufferInt64Atomics = host.BufferInt64AtomicsEnabled,
             SupportsShaderDeviceClock = host.ShaderDeviceClockEnabled,
+            SupportsNonUniformSampledImageIndexing = host.NonUniformSampledImageIndexingEnabled,
             ShaderSignedZeroInfNanPreserveFloat32Supported = host.ShaderSignedZeroInfNanPreserveFloat32Supported,
             RobustBufferAccess2 = host.RobustBufferAccess2Enabled,
             NativeFloat16Conversions = host.NativeFloat16Conversions,
@@ -2247,6 +2250,7 @@ internal sealed partial class ShaderProgramCache
             SupportsImageInt64Atomics = host.ImageInt64AtomicsEnabled,
             SupportsBufferInt64Atomics = host.BufferInt64AtomicsEnabled,
             SupportsShaderDeviceClock = host.ShaderDeviceClockEnabled,
+            SupportsNonUniformSampledImageIndexing = host.NonUniformSampledImageIndexingEnabled,
             RobustBufferAccess2 = host.RobustBufferAccess2Enabled,
             NativeFloat16Conversions = host.NativeFloat16Conversions,
             RequiredVertexOutputCount = options.RequiredVertexOutputCount,
@@ -2287,6 +2291,7 @@ internal sealed partial class ShaderProgramCache
             SupportsImageInt64Atomics = host.ImageInt64AtomicsEnabled,
             SupportsBufferInt64Atomics = host.BufferInt64AtomicsEnabled,
             SupportsShaderDeviceClock = host.ShaderDeviceClockEnabled,
+            SupportsNonUniformSampledImageIndexing = host.NonUniformSampledImageIndexingEnabled,
             ShaderSignedZeroInfNanPreserveFloat32Supported = host.ShaderSignedZeroInfNanPreserveFloat32Supported,
             RobustBufferAccess2 = host.RobustBufferAccess2Enabled,
             NativeFloat16Conversions = host.NativeFloat16Conversions,
@@ -2332,7 +2337,8 @@ internal sealed partial class ShaderProgramCache
                 return BuildComputeRequest(entry.Plan, resources, layout, options.ComputeInfo!, options.ComputeSystemRegisters,
                     sharedInt64Atomics, _host.ExecGuardElisionEnabled, signedZeroInfNanPreserve, _host.ComputeWave64SubgroupNative,
                     _host.ComputeRunsOn32LaneSubgroups(options.ComputeInfo!), imageInt64Atomics, shaderDeviceClock,
-                    bufferInt64Atomics, _host.RobustBufferAccess2Enabled, _host.NativeFloat16Conversions, options.TessellationHull);
+                    bufferInt64Atomics, _host.RobustBufferAccess2Enabled, _host.NativeFloat16Conversions, options.TessellationHull,
+                    _host.NonUniformSampledImageIndexingEnabled);
         }
     }
 
@@ -2362,7 +2368,8 @@ internal sealed partial class ShaderProgramCache
         ComputeInputInfo info, Gen5ComputeSystemRegisters? systemRegisters, bool sharedInt64Atomics, bool execGuardElision,
         bool signedZeroInfNanPreserve, bool hostWave64Supported = false, bool hostComputeSubgroup32 = false,
         bool imageInt64Atomics = false, bool shaderDeviceClock = false, bool bufferInt64Atomics = false,
-        bool robustBufferAccess2 = false, bool nativeFloat16Conversions = false, Gen5TessellationHullInfo? tessellationHull = null) =>
+        bool robustBufferAccess2 = false, bool nativeFloat16Conversions = false, Gen5TessellationHullInfo? tessellationHull = null,
+        bool nonUniformSampledImageIndexing = false) =>
         new(plan, resources, layout)
         {
             WaveSize = info.WaveSize,
@@ -2378,6 +2385,7 @@ internal sealed partial class ShaderProgramCache
             SupportsImageInt64Atomics = imageInt64Atomics,
             SupportsBufferInt64Atomics = bufferInt64Atomics,
             SupportsShaderDeviceClock = shaderDeviceClock,
+            SupportsNonUniformSampledImageIndexing = nonUniformSampledImageIndexing,
             ShaderSignedZeroInfNanPreserveFloat32Supported = signedZeroInfNanPreserve,
             RobustBufferAccess2 = robustBufferAccess2,
             NativeFloat16Conversions = nativeFloat16Conversions,
@@ -2393,7 +2401,8 @@ internal sealed partial class ShaderProgramCache
         out BindingLayout? layout, out string error, bool hostWave64Supported = false, bool hostComputeSubgroup32 = false,
         bool imageInt64Atomics = false, bool shaderDeviceClock = false, bool bindlessHeap = false,
         StableImageDescriptorLimits stableImageLimits = default, bool bufferInt64Atomics = false, bool robustBufferAccess2 = false,
-        bool nativeFloat16Conversions = false, bool tableBlocks = false, Func<ulong, IShaderFrontend?>? frontendOf = null)
+        bool nativeFloat16Conversions = false, bool tableBlocks = false, Func<ulong, IShaderFrontend?>? frontendOf = null,
+        bool nonUniformSampledImageIndexing = false)
     {
         compiled = null;
         layout = null;
@@ -2452,7 +2461,8 @@ internal sealed partial class ShaderProgramCache
                 tableBlocks: tableBlocks);
             var request = BuildComputeRequest(plan, resources, layout, record.Info, record.SystemRegisters,
                 sharedInt64Atomics, execGuardElision, signedZeroInfNanPreserve, hostWave64Supported, hostComputeSubgroup32,
-                imageInt64Atomics, shaderDeviceClock, bufferInt64Atomics, robustBufferAccess2, nativeFloat16Conversions);
+                imageInt64Atomics, shaderDeviceClock, bufferInt64Atomics, robustBufferAccess2, nativeFloat16Conversions,
+                nonUniformSampledImageIndexing: nonUniformSampledImageIndexing);
             return compiler.TryCompileProgram(request, out compiled, out error) && compiled is not null;
         }
         catch (Exception exception)

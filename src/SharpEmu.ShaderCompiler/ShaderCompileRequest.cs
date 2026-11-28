@@ -345,6 +345,11 @@ public sealed class ShaderCompileRequest
     // The device has a shader-readable device clock (shaderDeviceClock), which S_MEMTIME and
     // S_MEMREALTIME read.
     public bool SupportsShaderDeviceClock { get; init; }
+
+    // The device indexes arrays of sampled images with values that differ between lanes
+    // (shaderSampledImageArrayNonUniformIndexing), so an access over several candidate descriptors
+    // of one binding class reads its element at run time instead of testing every candidate.
+    public bool SupportsNonUniformSampledImageIndexing { get; init; }
     public bool ShaderSignedZeroInfNanPreserveFloat32Supported { get; init; }
 
     // The device bounds every storage buffer access by its descriptor's range and reads zero past it (robustBufferAccess2),

@@ -156,6 +156,9 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         private bool _bindlessHeapSupported;
+
+        // shaderSampledImageArrayNonUniformIndexing as enabled on the device; it stays enabled when the heap layout is refused.
+        private bool _nonUniformSampledImageIndexing;
         private DescriptorSetLayout _heapSetLayout;
         private DescriptorPool _heapPool;
         private DescriptorSet _heapSet;
