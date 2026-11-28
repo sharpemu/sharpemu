@@ -211,10 +211,10 @@ public static class Gen5ExecFullAnalysis
                 }
             }
         }
-        else if (execFull && opcode is "SMovB64" or "SMovB32" && destinations.Count == 1 &&
-                 destinations[0].Kind == Gen5OperandKind.ScalarRegister && sources.Count == 1 && IsExec(sources[0]))
+        else if (opcode is "SMovB64" or "SMovB32" && destinations.Count == 1 &&
+                 destinations[0].Kind == Gen5OperandKind.ScalarRegister && sources.Count == 1 && IsFullCopy(sources[0], copies, execFull, wide))
         {
-            // A saved copy of the full EXEC.
+            // A saved copy of the full EXEC, or a copy of one: it holds the full mask whatever EXEC is now.
             nextCopies |= Bit(destinations[0].Value);
             if (wide)
             {

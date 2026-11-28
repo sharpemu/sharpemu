@@ -158,6 +158,34 @@ public sealed class Gen5ExecFullAnalysisTests
     }
 
     [Fact]
+    public void RestoringACopyOfASavedFullExec_MakesItFullAgain()
+    {
+        Scalar("SMovB64", 22, Gen5Operand.Scalar(Exec));
+        Kill();
+        Scalar("SMovB64", 0, Gen5Operand.Scalar(22));
+        Kill();
+        var masked = VectorAdd();
+        Scalar("SMovB64", Exec, Gen5Operand.Scalar(0));
+        var restored = VectorAdd();
+
+        var full = Analyze();
+        Assert.DoesNotContain(masked, full);
+        Assert.Contains(restored, full);
+    }
+
+    [Fact]
+    public void ACopyOfAPartialExec_DoesNotCount()
+    {
+        Kill();
+        Scalar("SMovB64", 22, Gen5Operand.Scalar(Exec));
+        Scalar("SMovB64", 0, Gen5Operand.Scalar(22));
+        Scalar("SMovB64", Exec, Gen5Operand.Scalar(0));
+        var after = VectorAdd();
+
+        Assert.DoesNotContain(after, Analyze());
+    }
+
+    [Fact]
     public void ACopyOverwrittenBeforeTheRestore_DoesNotCount()
     {
         Scalar("SMovB64", 40, Gen5Operand.Scalar(Exec));
