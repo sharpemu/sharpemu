@@ -31,6 +31,26 @@ public sealed class Gen5DeviceBufferFormatStoreTests
         Gen5MipStatisticsTests.ValidateWhenAvailable(shader.Spirv);
     }
 
+    // The branches of the possible formats share one store. Each store instruction once repeated the merge of its dwords
+    // in every branch (52 compare-exchange loops for one X store), which the driver took seconds longer to compile.
+    [Theory]
+    [InlineData(1u)]
+    [InlineData(4u)]
+    public void AFormattedStoreThroughARuntimeDescriptorMergesItsDwordsOnce(uint components)
+    {
+        var program = Program(
+            ReadFirstLane(0, 12, 0),
+            MoveScalar(4, 13, 0),
+            ScalarLoad(8, 12, 16, count: 4),
+            BufferStore(16, 16, dwords: components, formatted: true),
+            EndProgram(24));
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(Request(program), out var shader, out var error), error);
+        var merges = new SpirvModuleInspector(shader.Spirv).Opcodes.Count(op => op == (ushort)SpirvOp.AtomicCompareExchange);
+
+        // One merge per dword the widest element touches, and one more for the carry of an unaligned element.
+        Assert.InRange(merges, 1, (int)components + 1);
+    }
+
     // A typed load through a runtime descriptor converts with the instruction format, not the descriptor's.
     [Theory]
     [InlineData(1u)]
