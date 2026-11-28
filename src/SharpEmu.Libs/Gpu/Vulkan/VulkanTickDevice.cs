@@ -137,7 +137,7 @@ internal sealed unsafe class VulkanTickDevice : IGpuTickDevice
         bool? staged = null)
     {
         _vk = vk;
-        Staged = staged ?? StagedRecording.Requested;
+        Staged = staged ?? StagedRecording.IsWrapped(vk);
         _device = device;
         _queue = queue;
         _queueFamilyIndex = queueFamilyIndex;

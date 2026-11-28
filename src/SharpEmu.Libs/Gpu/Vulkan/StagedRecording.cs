@@ -11,7 +11,7 @@ using Silk.NET.Vulkan;
 
 namespace SharpEmu.Libs.Gpu.Vulkan;
 
-// SHARPEMU_STAGED_RECORD (default off; =1 on; =ab only in the on periods of SHARPEMU_AB_TOGGLE_S): the render thread
+// Staged recording (on by default; SHARPEMU_STAGED_RECORD=0 turns it off for A/B on dev builds): the render thread
 // no longer makes the driver calls that record the scheduler's command buffers. It stays the only thread that decides
 // what is recorded (guest order, caches, hazards and barriers), but every vkCmd* call on such a buffer is copied into an
 // ordered stream at the call, pointed-to arrays included, and the record thread makes the driver calls, begins and ends
@@ -37,9 +37,8 @@ internal static unsafe partial class StagedRecording
 
     internal static int ParseMode(string? text) => text switch
     {
-        "1" or "on" => 1,
-        "ab" => 2,
-        _ => 0,
+        "0" or "off" => 0,
+        _ => 1,
     };
 
     internal static bool Requested => Mode != 0;
@@ -76,10 +75,16 @@ internal static unsafe partial class StagedRecording
         }
 
         var wrapped = Stage(real, device);
+        s_wrapped = wrapped;
         Console.Error.WriteLine(
-            $"[LOADER][INFO] SHARPEMU_STAGED_RECORD={(Mode == 2 ? "ab" : "1")}: the record thread makes the vkCmd* calls of the scheduler's command buffers and submits them; {_boundCommands} commands staged");
+            $"[LOADER][INFO] Staged recording: the record thread makes the vkCmd* calls of the scheduler's command buffers and submits them; {_boundCommands} commands staged");
         return wrapped;
     }
+
+    // The Vk Wrap returned: only a tick device created over it stages its pool.
+    private static Vk? s_wrapped;
+
+    internal static bool IsWrapped(Vk vk) => Requested && ReferenceEquals(vk, s_wrapped);
 
     internal static Vk Stage(Vk real, Device device)
     {
