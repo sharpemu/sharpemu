@@ -155,6 +155,13 @@ public sealed unsafe class StagedRecordingReplayTests : IDisposable
         Expect("vkCmdSetDepthWriteEnable", 1);
         vk.CmdSetDepthBiasEnable(command, false);
         Expect("vkCmdSetDepthBiasEnable", 0);
+        vk.CmdSetDepthBoundsTestEnable(command, true);
+        Expect("vkCmdSetDepthBoundsTestEnable", 1);
+        vk.CmdSetStencilTestEnable(command, true);
+        Expect("vkCmdSetStencilTestEnable", 1);
+        vk.CmdSetStencilOp(command, StencilFaceFlags.FaceBackBit, StencilOp.Replace, StencilOp.IncrementAndWrap, StencilOp.Invert, CompareOp.GreaterOrEqual);
+        Expect("vkCmdSetStencilOp", (ulong)StencilFaceFlags.FaceBackBit, (ulong)StencilOp.Replace, (ulong)StencilOp.IncrementAndWrap,
+            (ulong)StencilOp.Invert, (ulong)CompareOp.GreaterOrEqual);
 
         var enables = stackalloc Bool32[] { true, false, true };
         ((delegate* unmanaged<CommandBuffer, uint, Bool32*, void>)Thunk("vkCmdSetColorWriteEnableEXT"))(command, 3, enables);
@@ -276,6 +283,9 @@ public sealed unsafe class StagedRecordingReplayTests : IDisposable
             "vkCmdEndRendering" => (nint)(delegate* unmanaged<CommandBuffer, void>)&EndRendering,
             "vkCmdSetDepthWriteEnable" => (nint)(delegate* unmanaged<CommandBuffer, Bool32, void>)&SetDepthWriteEnable,
             "vkCmdSetDepthBiasEnable" => (nint)(delegate* unmanaged<CommandBuffer, Bool32, void>)&SetDepthBiasEnable,
+            "vkCmdSetDepthBoundsTestEnable" => (nint)(delegate* unmanaged<CommandBuffer, Bool32, void>)&SetDepthBoundsTestEnable,
+            "vkCmdSetStencilTestEnable" => (nint)(delegate* unmanaged<CommandBuffer, Bool32, void>)&SetStencilTestEnable,
+            "vkCmdSetStencilOp" => (nint)(delegate* unmanaged<CommandBuffer, StencilFaceFlags, StencilOp, StencilOp, StencilOp, CompareOp, void>)&SetStencilOp,
             "vkCmdSetColorWriteEnableEXT" => (nint)(delegate* unmanaged<CommandBuffer, uint, Bool32*, void>)&SetColorWriteEnable,
             "vkCmdDrawMeshTasksEXT" => (nint)(delegate* unmanaged<CommandBuffer, uint, uint, uint, void>)&DrawMeshTasks,
             "vkCmdDrawMeshTasksIndirectEXT" => (nint)(delegate* unmanaged<CommandBuffer, VkBuffer, ulong, uint, uint, void>)&DrawMeshTasksIndirect,
@@ -488,6 +498,16 @@ public sealed unsafe class StagedRecordingReplayTests : IDisposable
 
         [UnmanagedCallersOnly]
         private static void SetDepthBiasEnable(CommandBuffer command, Bool32 enable) => Note("vkCmdSetDepthBiasEnable", command, enable.Value);
+
+        [UnmanagedCallersOnly]
+        private static void SetDepthBoundsTestEnable(CommandBuffer command, Bool32 enable) => Note("vkCmdSetDepthBoundsTestEnable", command, enable.Value);
+
+        [UnmanagedCallersOnly]
+        private static void SetStencilTestEnable(CommandBuffer command, Bool32 enable) => Note("vkCmdSetStencilTestEnable", command, enable.Value);
+
+        [UnmanagedCallersOnly]
+        private static void SetStencilOp(CommandBuffer command, StencilFaceFlags faces, StencilOp fail, StencilOp pass, StencilOp depthFail, CompareOp compare) =>
+            Note("vkCmdSetStencilOp", command, (ulong)faces, (ulong)fail, (ulong)pass, (ulong)depthFail, (ulong)compare);
 
         [UnmanagedCallersOnly]
         private static void SetColorWriteEnable(CommandBuffer command, uint count, Bool32* enables)

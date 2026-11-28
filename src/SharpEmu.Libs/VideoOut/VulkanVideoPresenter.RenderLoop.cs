@@ -491,6 +491,8 @@ internal static unsafe partial class VulkanVideoPresenter
             Result presentResult;
             using (RenderPhaseProfile.Measure(RenderPhaseProfile.Phase.QueuePresent))
             {
+                // The presentation's submission signals renderFinished; a staged one must reach the queue first.
+                Gpu.Vulkan.StagedRecording.WaitIdle();
                 lock (_queueGate)
                 {
                     presentResult = QueuePresentThroughHooks(&presentInfo);

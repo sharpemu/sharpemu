@@ -76,6 +76,9 @@ internal static unsafe partial class StagedRecording
         InsertDebugLabel,
         EndDebugLabel,
         SetCheckpoint,
+        SetDepthBoundsTestEnable,
+        SetStencilTestEnable,
+        SetStencilOp,
         Count,
     }
 
@@ -140,6 +143,9 @@ internal static unsafe partial class StagedRecording
         (Op.InsertDebugLabel, "vkCmdInsertDebugUtilsLabelEXT", (nint)(delegate* unmanaged<CommandBuffer, DebugUtilsLabelEXT*, void>)&CmdInsertDebugLabel),
         (Op.EndDebugLabel, "vkCmdEndDebugUtilsLabelEXT", (nint)(delegate* unmanaged<CommandBuffer, void>)&CmdEndDebugLabel),
         (Op.SetCheckpoint, "vkCmdSetCheckpointNV", (nint)(delegate* unmanaged<CommandBuffer, void*, void>)&CmdSetCheckpoint),
+        (Op.SetDepthBoundsTestEnable, "vkCmdSetDepthBoundsTestEnable", (nint)(delegate* unmanaged<CommandBuffer, Bool32, void>)&CmdSetDepthBoundsTestEnable),
+        (Op.SetStencilTestEnable, "vkCmdSetStencilTestEnable", (nint)(delegate* unmanaged<CommandBuffer, Bool32, void>)&CmdSetStencilTestEnable),
+        (Op.SetStencilOp, "vkCmdSetStencilOp", (nint)(delegate* unmanaged<CommandBuffer, StencilFaceFlags, StencilOp, StencilOp, StencilOp, CompareOp, void>)&CmdSetStencilOp),
     ];
 
     private static readonly Dictionary<string, Op> OpsByName = Entries.ToDictionary(entry => entry.Name, entry => entry.Op);
@@ -1064,6 +1070,31 @@ internal static unsafe partial class StagedRecording
     [UnmanagedCallersOnly]
     private static void CmdSetDepthCompareOp(CommandBuffer command, CompareOp compare) => Value32(Op.SetDepthCompareOp, command, compare);
 
+    [UnmanagedCallersOnly]
+    private static void CmdSetDepthBoundsTestEnable(CommandBuffer command, Bool32 enable) => Value32(Op.SetDepthBoundsTestEnable, command, enable);
+
+    [UnmanagedCallersOnly]
+    private static void CmdSetStencilTestEnable(CommandBuffer command, Bool32 enable) => Value32(Op.SetStencilTestEnable, command, enable);
+
+    [UnmanagedCallersOnly]
+    private static void CmdSetStencilOp(CommandBuffer command, StencilFaceFlags faces, StencilOp fail, StencilOp pass, StencilOp depthFail, CompareOp compare)
+    {
+        if (!Staged(command))
+        {
+            ((delegate* unmanaged<CommandBuffer, StencilFaceFlags, StencilOp, StencilOp, StencilOp, CompareOp, void>)s_real[(int)Op.SetStencilOp])(
+                command, faces, fail, pass, depthFail, compare);
+            return;
+        }
+
+        var args = Args(Op.SetStencilOp, command, 5);
+        args[0] = (ulong)faces;
+        args[1] = (ulong)fail;
+        args[2] = (ulong)pass;
+        args[3] = (ulong)depthFail;
+        args[4] = (ulong)compare;
+        Publish();
+    }
+
     // The array a descriptor write reads, by its type: images, texel buffer views or buffers. Types that carry their data
     // in pNext (inline uniform blocks, acceleration structures) are not staged.
     private static int InfoBytes(WriteDescriptorSet* write) => write->DescriptorType switch
@@ -1351,8 +1382,13 @@ internal static unsafe partial class StagedRecording
             case Op.BeginRendering:
                 ((delegate* unmanaged<CommandBuffer, RenderingInfo*, void>)real)(command, (RenderingInfo*)a[0]);
                 break;
-            case Op.SetDepthTestEnable or Op.SetDepthWriteEnable or Op.SetDepthBiasEnable or Op.SetDepthCompareOp:
+            case Op.SetDepthTestEnable or Op.SetDepthWriteEnable or Op.SetDepthBiasEnable or Op.SetDepthCompareOp or
+                Op.SetDepthBoundsTestEnable or Op.SetStencilTestEnable:
                 ((delegate* unmanaged<CommandBuffer, uint, void>)real)(command, (uint)a[0]);
+                break;
+            case Op.SetStencilOp:
+                ((delegate* unmanaged<CommandBuffer, StencilFaceFlags, StencilOp, StencilOp, StencilOp, CompareOp, void>)real)(
+                    command, (StencilFaceFlags)a[0], (StencilOp)a[1], (StencilOp)a[2], (StencilOp)a[3], (CompareOp)a[4]);
                 break;
             case Op.PushDescriptorSet:
                 ((delegate* unmanaged<CommandBuffer, PipelineBindPoint, PipelineLayout, uint, uint, WriteDescriptorSet*, void>)real)(
