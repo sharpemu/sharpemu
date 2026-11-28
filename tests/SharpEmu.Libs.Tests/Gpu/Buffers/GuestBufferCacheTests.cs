@@ -76,23 +76,27 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         Assert.Equal(GuestBufferCache.BdaPageTableSize, table.Size);
         Assert.Equal(buffer.DeviceAddress, BitConverter.ToUInt64(harness.ReadBack(table, offset, 8)));
         Assert.Equal(0UL, BitConverter.ToUInt64(harness.ReadBack(table, table.Size - 8, 8)));
-        harness.Worker.Run(() =>
+        var device = _vulkan.DeviceInfo;
+        var live = harness.Worker.Run(() => device.LiveAllocations);
+        var sparse = harness.Worker.Run(() => SparseAddressTable.TryCreate(device, harness.Scheduler));
+        if (sparse is null)
         {
-            var device = _vulkan.DeviceInfo;
-            var live = device.LiveAllocations;
-            var sparse = SparseAddressTable.TryCreate(device, harness.Scheduler);
-            if (sparse is null) return;
-            try
-            {
-                Assert.Equal(live, device.LiveAllocations);
-                sparse.Cover(0, 8);
-                Assert.Equal(live + 1, device.LiveAllocations);
-                sparse.Cover(8, 8);
-                Assert.Equal(live + 1, device.LiveAllocations);
-            }
-            finally { sparse.Dispose(); }
-            Assert.Equal(live, device.LiveAllocations);
-        });
+            harness.Shutdown();
+            return;
+        }
+
+        try
+        {
+            // Every block starts on one shared zeroed block, so an uncovered entry reads as missing.
+            Assert.Equal(live + 1, device.LiveAllocations);
+            Assert.Equal(0UL, BitConverter.ToUInt64(harness.ReadBack(sparse.Buffer, sparse.Buffer.Size - 8, 8)));
+            harness.Worker.Run(() => sparse.Cover(0, 8));
+            Assert.Equal(live + 2, device.LiveAllocations);
+            harness.Worker.Run(() => sparse.Cover(8, 8));
+            Assert.Equal(live + 2, device.LiveAllocations);
+        }
+        finally { harness.Worker.Run(sparse.Dispose); }
+        Assert.Equal(live, device.LiveAllocations);
         harness.Shutdown();
     }
 
