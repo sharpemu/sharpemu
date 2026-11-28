@@ -214,6 +214,22 @@ public sealed class TextureTransferLayoutTests
         Assert.All(fatal.Messages, message => Assert.Contains("render-target format combination is not supported", message));
     }
 
+    // A pipeline writes a packed 16-bit target through the attachment format and swizzle its image was created with.
+    [Theory]
+    [InlineData(ChannelLayout.Bits5_5_5_1)]
+    [InlineData(ChannelLayout.Bits1_5_5_5)]
+    [InlineData(ChannelLayout.Bits4_4_4_4)]
+    public void PackedSixteenBitTargets_HaveTheAttachmentFormatAndSwizzleInThePipeline(ChannelLayout layout)
+    {
+        for (var order = 0u; order < 4; order++)
+        {
+            var target = TextureTransferLayout.RenderTargetFormat(layout, ChannelType.UNorm, (ChannelOrder)order);
+            Assert.True(SharpEmu.Libs.VideoOut.VulkanVideoPresenter.TryDecodeRenderTargetFormat((uint)layout, (uint)ChannelType.UNorm, order, out var output));
+            Assert.Equal((target.HostFormat, target.ExportMapping.Packed), (output.Format, output.ExportMapping.Packed));
+            Assert.Equal(SharpEmu.ShaderCompiler.Gen5PixelOutputKind.Float, output.OutputKind);
+        }
+    }
+
     [Fact]
     public void SurfaceFormats_RemapAndReportTheConversion()
     {
