@@ -13,10 +13,10 @@ using static SharpEmu.ShaderCompiler.Tests.Resources.ResourceTestProgram;
 
 namespace SharpEmu.Libs.Tests.Gpu.Vulkan;
 
-// A formatted store through a run-time V# branches on the V#'s format; the formats of one store shape share a branch. Each
-// format must still store its own encoding: 8 (1), 8_8 (14) and 8_8_8_8 (56) UNORM share the X store's branch, 8 SNORM (2),
-// 16 FLOAT (13) and 32 FLOAT (22) do not. Four lanes store 0.5, 1, -1 and NaN, one dword apart, into a page of 0xCC bytes;
-// only each element's bytes change.
+// A formatted store through a run-time V# converts the registers for every store shape and stores the bits of the V#'s
+// format. Each format must still store its own encoding: 8 (1), 8_8 (14) and 8_8_8_8 (56) UNORM share the X store's shape,
+// 8 SNORM (2), 16 FLOAT (13) and 32 FLOAT (22) do not. Four lanes store 0.5, 1, -1 and NaN, one dword apart, into a page of
+// 0xCC bytes; only each element's bytes change.
 public sealed class DeviceFormatStoreDeviceTests(HeadlessVulkanFixture fixture, ITestOutputHelper output) : IClassFixture<HeadlessVulkanFixture>
 {
     private const ulong PageSize = Gen5SpirvTranslator.DeviceAddressPageSize;
@@ -35,8 +35,45 @@ public sealed class DeviceFormatStoreDeviceTests(HeadlessVulkanFixture fixture, 
     [InlineData(22u, new uint[] { 0x3F000000, 0x3F800000, 0xBF800000, 0x7FC00000 }, 4)]
     public void FormatsStoreTheirOwnEncodingThroughARuntimeDescriptor(uint format, uint[] expected, int elementBytes)
     {
+        if (Run(format, byteOffset: 0) is not { } stored) return;
+        for (var lane = 0; lane < expected.Length; lane++)
+        {
+            var dword = BinaryPrimitives.ReadUInt32LittleEndian(stored.AsSpan(StoreOffset + lane * 4));
+            var elementMask = elementBytes == 4 ? uint.MaxValue : (1u << (elementBytes * 8)) - 1;
+            Assert.Equal(expected[lane], dword & elementMask);
+            Assert.Equal(0xCCCCCCCCu & ~elementMask, dword & ~elementMask);
+        }
+
+        output.WriteLine($"Verified format {format} on {fixture.Vulkan!.DeviceName}.");
+    }
+
+    // A format without a store shape (0, invalid) stores nothing.
+    [Fact]
+    public void AFormatWithoutAStoreShapeStoresNothing()
+    {
+        if (Run(format: 0, byteOffset: 0) is not { } stored) return;
+        Assert.All(stored.AsSpan(StoreOffset, Values.Length * 4).ToArray(), value => Assert.Equal(0xCC, value));
+    }
+
+    // A 16 FLOAT element three bytes into its dword puts its low byte there and carries its high byte into the next dword.
+    [Fact]
+    public void AnUnalignedElementCarriesIntoTheNextDword()
+    {
+        if (Run(format: 13, byteOffset: 3) is not { } stored) return;
+        uint[] expected = [0x3800, 0x3C00, 0xBC00];
+        for (var lane = 0; lane < expected.Length; lane++)
+        {
+            var element = StoreOffset + lane * 4 + 3;
+            Assert.Equal(0xCC, stored[element - 1]);
+            Assert.Equal(expected[lane], BinaryPrimitives.ReadUInt16LittleEndian(stored.AsSpan(element)));
+        }
+    }
+
+    // Lane i stores Values[i] at byte StoreOffset + 4i + byteOffset of the page; null without the device prerequisites.
+    private byte[]? Run(uint format, int byteOffset)
+    {
         var vulkan = fixture.Vulkan;
-        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return null;
         var program = Program(
             Vop2(0, "VAddU32", 2, Operand((uint)GuestBase), Gen5Operand.Vector(0)),
             ReadFirstLane(4, 12, 2),
@@ -44,7 +81,7 @@ public sealed class DeviceFormatStoreDeviceTests(HeadlessVulkanFixture fixture, 
             ScalarLoad(12, 12, 20, count: 4),
             Vop2(20, "VLshlrevB32", 5, Operand(2), Gen5Operand.Vector(0)),
             GlobalMemory(24, "GlobalLoadDword", 0, 5, 8, 8, offset: SourceOffset),
-            BufferAccess(32, "BufferStoreFormatX", 20, dwords: 1, vectorData: 8, offsetEnabled: true, vectorAddress: 5),
+            BufferAccess(32, "BufferStoreFormatX", 20, offset: byteOffset, dwords: 1, vectorData: 8, offsetEnabled: true, vectorAddress: 5),
             EndProgram(40));
         var (plan, resources, layout) = Prepare(program);
         var request = new ShaderCompileRequest(plan, resources, layout) { LocalSizeX = 4, ThreadCountX = 4, ScratchDwords = 32 };
@@ -75,14 +112,6 @@ public sealed class DeviceFormatStoreDeviceTests(HeadlessVulkanFixture fixture, 
             }, 1, flattenedTable: new uint[Math.Max(plan.FlattenedTableReservedCount, 1)]));
         var stored = runner.ReadBack(pageBuffer, 0, PageSize);
         harness.AssertNoValidationMessages();
-        for (var lane = 0; lane < expected.Length; lane++)
-        {
-            var dword = BinaryPrimitives.ReadUInt32LittleEndian(stored.AsSpan(StoreOffset + lane * 4));
-            var elementMask = elementBytes == 4 ? uint.MaxValue : (1u << (elementBytes * 8)) - 1;
-            Assert.Equal(expected[lane], dword & elementMask);
-            Assert.Equal(0xCCCCCCCCu & ~elementMask, dword & ~elementMask);
-        }
-
-        output.WriteLine($"Verified format {format} on {vulkan!.DeviceName}.");
+        return stored;
     }
 }

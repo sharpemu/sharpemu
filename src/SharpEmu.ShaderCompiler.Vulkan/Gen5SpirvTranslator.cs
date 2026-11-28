@@ -5547,9 +5547,10 @@ public static partial class Gen5SpirvTranslator
             return true;
         }
 
-        // A runtime V# names its format only when the shader runs, so each buffer format stores through its own
-        // branch, converting the registers as a formatted store through a bound buffer does. A branch depends only on
-        // its format's store shape (DeviceFormatStoreShape), so the formats of one shape share one branch.
+        // A runtime V# names its format only when the shader runs, so the registers are converted for every store shape
+        // (DeviceFormatStoreShape) as a formatted store through a bound buffer does, and the shape of the V#'s format selects
+        // the bits and mask of each dword. The formats are disjoint, so at most one shape is selected; with none, every mask
+        // is zero and nothing is stored. One masked store per dword then serves every format.
         private void EmitDeviceBufferFormatStore(
             uint baseAddress,
             uint size,
@@ -5577,6 +5578,18 @@ public static partial class Gen5SpirvTranslator
                 }
             }
 
+            var dwords = 0u;
+            foreach (var (shape, _) in shapes)
+            {
+                dwords = Math.Max(dwords, (shape.ElementBytes + 3) / 4);
+            }
+
+            var stored = new (uint Value, uint Mask)[dwords];
+            for (var index = 0; index < stored.Length; index++)
+            {
+                stored[index] = (UInt(0), UInt(0));
+            }
+
             foreach (var (shape, formats) in shapes)
             {
                 uint matches = 0;
@@ -5587,37 +5600,47 @@ public static partial class Gen5SpirvTranslator
                 }
 
                 var selected = LogicalAnd(matches, IsDeviceBufferByteRangeInRange(size, byteAddress, shape.ElementBytes));
-                EmitConditional(selected, () =>
+                var element = new (uint Value, uint Mask)[(shape.ElementBytes + 3) / 4];
+                for (var index = 0; index < element.Length; index++)
                 {
-                    var element = new (uint Value, uint Mask)[(shape.ElementBytes + 3) / 4];
-                    for (var index = 0; index < element.Length; index++)
+                    element[index] = (UInt(0), 0);
+                }
+
+                for (var component = 0; component < shape.Components.Length; component++)
+                {
+                    var (byteOffset, bitOffset, bitCount, numberFormat, miniFloat) = shape.Components[component];
+                    var register = LoadV(control.VectorData + (uint)component);
+                    var dword = (int)(byteOffset / 4);
+                    if (bitCount == 32)
                     {
-                        element[index] = (UInt(0), 0);
+                        // Dword components keep their register bits.
+                        element[dword] = (register, uint.MaxValue);
+                        continue;
                     }
 
-                    for (var component = 0; component < shape.Components.Length; component++)
-                    {
-                        var (byteOffset, bitOffset, bitCount, numberFormat, miniFloat) = shape.Components[component];
-                        var register = LoadV(control.VectorData + (uint)component);
-                        var dword = (int)(byteOffset / 4);
-                        if (bitCount == 32)
-                        {
-                            // Dword components keep their register bits.
-                            element[dword] = (register, uint.MaxValue);
-                            continue;
-                        }
+                    var encoded = EncodeGfx10BufferComponent(register, bitCount, numberFormat, miniFloat);
+                    var bit = ((byteOffset & 3) * 8) + bitOffset;
+                    var (value, mask) = element[dword];
+                    element[dword] = (
+                        BitwiseOr(value, bit == 0 ? encoded : ShiftLeftLogical(encoded, UInt(bit))),
+                        mask | (((1u << (int)bitCount) - 1) << (int)bit));
+                }
 
-                        var encoded = EncodeGfx10BufferComponent(register, bitCount, numberFormat, miniFloat);
-                        var bit = ((byteOffset & 3) * 8) + bitOffset;
-                        var (value, mask) = element[dword];
-                        element[dword] = (
-                            BitwiseOr(value, bit == 0 ? encoded : ShiftLeftLogical(encoded, UInt(bit))),
-                            mask | (((1u << (int)bitCount) - 1) << (int)bit));
+                for (var index = 0; index < element.Length; index++)
+                {
+                    var (value, mask) = element[index];
+                    if (mask == 0)
+                    {
+                        continue;
                     }
 
-                    StoreDeviceElementBits(baseAddress, byteAddress, element);
-                });
+                    stored[index] = (
+                        _module.AddInstruction(SpirvOp.Select, _uintType, selected, BitwiseAnd(value, UInt(mask)), stored[index].Value),
+                        _module.AddInstruction(SpirvOp.Select, _uintType, selected, UInt(mask), stored[index].Mask));
+                }
             }
+
+            StoreDeviceElementBits(baseAddress, byteAddress, stored);
         }
 
         // What a device store's branch for one format depends on: the bytes its element spans, and for each stored component
@@ -5660,7 +5683,8 @@ public static partial class Gen5SpirvTranslator
             return true;
         }
 
-        // The device form of StoreBufferElementBits: each dword the element touches takes its masked bits.
+        // The device form of StoreBufferElementBits: each dword the element touches takes its masked bits. Each value
+        // holds only its mask's bits; values and masks are ids.
         private void StoreDeviceElementBits(uint baseAddress, uint byteAddress, IReadOnlyList<(uint Value, uint Mask)> element)
         {
             var alignment = BitwiseAnd(byteAddress, UInt(3));
@@ -5677,8 +5701,8 @@ public static partial class Gen5SpirvTranslator
                 if (index < element.Count)
                 {
                     var (elementValue, elementMask) = element[index];
-                    value = ShiftLeftLogical(BitwiseAnd(elementValue, UInt(elementMask)), shift);
-                    mask = ShiftLeftLogical(UInt(elementMask), shift);
+                    value = ShiftLeftLogical(elementValue, shift);
+                    mask = ShiftLeftLogical(elementMask, shift);
                 }
 
                 if (index > 0)
@@ -5692,7 +5716,7 @@ public static partial class Gen5SpirvTranslator
                             _uintType,
                             aligned,
                             UInt(0),
-                            ShiftRightLogical(BitwiseAnd(previousValue, UInt(previousMask)), carryShift)));
+                            ShiftRightLogical(previousValue, carryShift)));
                     mask = BitwiseOr(
                         mask,
                         _module.AddInstruction(
@@ -5700,7 +5724,7 @@ public static partial class Gen5SpirvTranslator
                             _uintType,
                             aligned,
                             UInt(0),
-                            ShiftRightLogical(UInt(previousMask), carryShift)));
+                            ShiftRightLogical(previousMask, carryShift)));
                 }
 
                 StoreDeviceMaskedWord(
