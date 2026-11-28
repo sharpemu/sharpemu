@@ -2440,6 +2440,7 @@ public static partial class ResourceMaterializer
             }
         }
 
+        CanonicalizeIndirectCandidates(snapshot, images);
         if (!BuildSamplerPlan(info, images, out var samplerPlan))
         {
             return Fail("specialized sampler layout exceeds its resource limit");
@@ -2535,6 +2536,83 @@ public static partial class ResourceMaterializer
         specializedSnapshot = snapshot;
         return true;
     }
+
+    // A table's candidates come in the order the game's descriptor table held them when the draw was first seen, which
+    // differs between sessions; the module only needs each candidate's class, and the key-to-candidate mapping is shader
+    // data. So the candidates after the root are put in order of their specialization (and the mapping renumbered), and
+    // the same set of candidates makes the same module in every session instead of a new driver compile. The root keeps
+    // its place: direct accesses read it.
+    private static void CanonicalizeIndirectCandidates(MaterializedSnapshot snapshot, List<ImageSpecialization> images)
+    {
+        for (var rootIndex = 0; rootIndex < images.Count; rootIndex++)
+        {
+            var root = images[rootIndex];
+            if (root.IndirectRoot != rootIndex || root.IndirectSearchIterations == 0)
+            {
+                continue;
+            }
+
+            // Candidate 0 is the root; the others follow in index order (Gen5SpirvTranslator reads IndirectResources so).
+            var slots = new List<int> { rootIndex };
+            for (var index = 0; index < images.Count; index++)
+            {
+                if (index != rootIndex && images[index].IndirectRoot == rootIndex)
+                {
+                    slots.Add(index);
+                }
+            }
+
+            if (slots.Count < 3)
+            {
+                continue;
+            }
+
+            var order = Enumerable.Range(1, slots.Count - 1)
+                .OrderBy(candidate => CandidateClass(images[slots[candidate]]), StringComparer.Ordinal)
+                .ToArray();
+            var renumber = new uint[slots.Count];
+            var moved = false;
+            for (var position = 0; position < order.Length; position++)
+            {
+                renumber[order[position]] = (uint)position + 1;
+                moved |= order[position] != position + 1;
+            }
+
+            if (!moved)
+            {
+                continue;
+            }
+
+            var descriptors = slots.Select(slot => snapshot.Images[slot]).ToArray();
+            var specializations = slots.Select(slot => images[slot]).ToArray();
+            for (var position = 0; position < order.Length; position++)
+            {
+                var slot = slots[position + 1];
+                snapshot.Images[slot] = descriptors[order[position]];
+                images[slot] = specializations[order[position]] with
+                {
+                    IndirectRoot = images[slot].IndirectRoot,
+                    IndirectMappingOffset = images[slot].IndirectMappingOffset,
+                    IndirectSearchIterations = images[slot].IndirectSearchIterations,
+                };
+            }
+
+            var offset = (int)root.IndirectMappingOffset;
+            var keyCount = (int)snapshot.FlattenedTable[offset];
+            for (var entry = 0; entry < keyCount; entry++)
+            {
+                ref var candidate = ref snapshot.FlattenedTable[offset + 2 + entry * 2];
+                if (candidate != 0 && candidate < renumber.Length)
+                {
+                    candidate = renumber[candidate];
+                }
+            }
+        }
+    }
+
+    private static string CandidateClass(ImageSpecialization image) =>
+        $"{(int)image.NumericClass},{(int)image.Dimension},{image.MipCount},{image.ConversionFormat},{image.ShaderSwizzle}," +
+        $"{image.Cube},{image.EmulatedCompareFunction},{image.MipStatistics}";
 
     // The format a bound buffer is specialized with when only typed accesses read it; any valid format does, since the
     // module does not decode it.
