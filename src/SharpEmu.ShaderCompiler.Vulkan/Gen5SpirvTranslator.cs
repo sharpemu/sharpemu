@@ -385,7 +385,7 @@ public static partial class Gen5SpirvTranslator
                     if (!TryEmitDirectMeshBlocks(blocks, out error)) return false;
                 }
                 else if (_stage != Gen5SpirvStage.Mesh && StructuredControlFlow && blocks.Count > 0 &&
-                    TryStructureRange(blocks, 0, blocks.Count, blocks.Count, emit: false, out _))
+                    TryStructureProgram(blocks, emit: false, out _))
                 {
                     // As the dispatcher does before its first block: an out-of-bounds invocation runs nothing.
                     var runLabel = _module.AllocateId();
@@ -394,7 +394,7 @@ public static partial class Gen5SpirvTranslator
                     _module.AddStatement(SpirvOp.SelectionMerge, doneLabel, 0);
                     _module.AddStatement(SpirvOp.BranchConditional, isActive, runLabel, doneLabel);
                     _module.AddLabel(runLabel);
-                    if (!TryStructureRange(blocks, 0, blocks.Count, blocks.Count, emit: true, out error))
+                    if (!TryStructureProgram(blocks, emit: true, out error))
                     {
                         return false;
                     }
@@ -2012,8 +2012,33 @@ public static partial class Gen5SpirvTranslator
             error = string.Empty;
             var instructions = _request.Program.Instructions;
             var index = begin;
+            var skipsAtEntry = _pendingSkips.Count;
             while (index < end)
             {
+                // A skip lands on a block this range runs in order; one from an enclosing range cannot land inside.
+                var landed = false;
+                for (var skip = _pendingSkips.Count - 1; skip >= skipsAtEntry; skip--)
+                {
+                    if (_pendingSkips[skip] == index)
+                    {
+                        _pendingSkips.RemoveAt(skip);
+                        landed = true;
+                    }
+                }
+
+                if (_pendingSkips.IndexOf(index) >= 0)
+                {
+                    error = $"a forward branch enters the construct at 0x{blocks[index].StartPc:X}";
+                    return false;
+                }
+
+                if (landed && emit)
+                {
+                    Store(SkipPending(), UInt(0));
+                }
+
+                using var skipGuard = GuardPendingSkips(emit, skipsAtEntry);
+
                 // A loop body starts at its own header, which must not open the loop again.
                 if (!(latch >= 0 && index == begin) && index != latch &&
                     TryFindLoopLatch(blocks, index, end, out var loopLatch))
@@ -2035,6 +2060,12 @@ public static partial class Gen5SpirvTranslator
 
                 if (index == latch)
                 {
+                    if (_pendingSkips.Count != skipsAtEntry)
+                    {
+                        error = $"a forward branch leaves the loop ending at 0x{blocks[latch].StartPc:X}";
+                        return false;
+                    }
+
                     return true;
                 }
 
@@ -2062,6 +2093,19 @@ public static partial class Gen5SpirvTranslator
                     if (!TryResolveBranchBlock(blocks, terminator, out var branchTarget) ||
                         !(branchTarget == next || (next == end && branchTarget == leave)))
                     {
+                        if (branchTarget > next && !(latch >= 0 && branchTarget >= end) &&
+                            terminator.Control is not ShaderCallFaultControl)
+                        {
+                            if (emit)
+                            {
+                                Store(SkipPending(), UInt((uint)branchTarget + 1));
+                            }
+
+                            _pendingSkips.Add(branchTarget);
+                            index = next;
+                            continue;
+                        }
+
                         error = $"unstructured s_branch at 0x{terminator.Pc:X}";
                         return false;
                     }
@@ -2142,6 +2186,21 @@ public static partial class Gen5SpirvTranslator
 
                 if (target > end || (latch >= 0 && target == end))
                 {
+                    if (latch < 0 && target > end)
+                    {
+                        // Past the enclosing structure: a skip, which lands where an enclosing range reaches target.
+                        if (emit)
+                        {
+                            TryGetBranchCondition(terminator.Opcode, out var skips);
+                            Store(SkipPending(), _module.AddInstruction(SpirvOp.Select, _uintType, skips,
+                                UInt((uint)target + 1), UInt(0)));
+                        }
+
+                        _pendingSkips.Add(target);
+                        index = next;
+                        continue;
+                    }
+
                     error = $"unstructured {terminator.Opcode} at 0x{terminator.Pc:X}";
                     return false;
                 }
@@ -2226,7 +2285,76 @@ public static partial class Gen5SpirvTranslator
                 index = target;
             }
 
+            // A skip from this range that is still pending lands after it, where an enclosing range runs, unless its
+            // target lies inside a construct here or it would leave a loop body.
+            for (var skip = skipsAtEntry; skip < _pendingSkips.Count; skip++)
+            {
+                if (_pendingSkips[skip] < end || latch >= 0)
+                {
+                    error = _pendingSkips[skip] < blocks.Count
+                        ? $"a forward branch enters the construct at 0x{blocks[_pendingSkips[skip]].StartPc:X}"
+                        : "a forward branch leaves a loop";
+                    return false;
+                }
+            }
+
             return true;
+        }
+
+        private bool TryStructureProgram(IReadOnlyList<ShaderBlock> blocks, bool emit, out string error)
+        {
+            _pendingSkips.Clear();
+            return TryStructureRange(blocks, 0, blocks.Count, blocks.Count, emit, out error);
+        }
+
+        // Forward branches past the structure they are in ("skips"): the branch stores its target block (plus one)
+        // in skipPending, and the blocks walked before an enclosing range reaches the target run only while it is
+        // zero, which the target stores again. _pendingSkips holds the target block of each skip not landed yet.
+        private readonly List<int> _pendingSkips = [];
+        private uint _skipPending;
+
+        private uint SkipPending()
+        {
+            if (_skipPending == 0)
+            {
+                _skipPending = _module.AddGlobalVariable(_privateUintPointer, SpirvStorageClass.Private, _module.Constant(_uintType, 0));
+                _interfaces.Add(_skipPending);
+                _module.AddName(_skipPending, "skipPending");
+            }
+
+            return _skipPending;
+        }
+
+        // Opens if (skipPending == 0) around the next block and its construct while a skip from this range is
+        // pending; disposing it closes the selection.
+        private SkipGuard GuardPendingSkips(bool emit, int skipsAtEntry)
+        {
+            if (!emit || _pendingSkips.Count == skipsAtEntry)
+            {
+                return default;
+            }
+
+            var runLabel = _module.AllocateId();
+            var mergeLabel = _module.AllocateId();
+            var none = _module.AddInstruction(SpirvOp.IEqual, _boolType, Load(_uintType, SkipPending()), UInt(0));
+            _module.AddStatement(SpirvOp.SelectionMerge, mergeLabel, 0);
+            _module.AddStatement(SpirvOp.BranchConditional, none, runLabel, mergeLabel);
+            _module.AddLabel(runLabel);
+            return new SkipGuard(_module, mergeLabel);
+        }
+
+        private readonly struct SkipGuard(SpirvModuleBuilder? module, uint mergeLabel) : IDisposable
+        {
+            public void Dispose()
+            {
+                if (module is null)
+                {
+                    return;
+                }
+
+                module.AddStatement(SpirvOp.Branch, mergeLabel);
+                module.AddLabel(mergeLabel);
+            }
         }
 
         // The innermost structured loop's exit block and merge label, for its breaks; -1 outside loops.

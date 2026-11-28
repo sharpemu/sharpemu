@@ -117,6 +117,36 @@ public sealed class Gen5StructuredLoopTests
         ValidateWhenAvailable(spirv);
     }
 
+    // if (s0 == 0) { if (s3 == 0) goto after; s1 = 10; } else s1 = 20; s1 += 1; after: s1 += 64; where the skip
+    // leaves the if/else and passes the code after its join, as compilers emit an s_cbranch_execz around both.
+    [Theory]
+    [InlineData(0u, 0u, 64ul)]
+    [InlineData(0u, 1u, 75ul)]
+    [InlineData(1u, 0u, 85ul)]
+    public void ABranchPastTheEnclosingJoinSkipsToItsTarget(uint first, uint second, ulong expected)
+    {
+        var spirv = Compile(
+            0xBE800380 | first,  // s_mov_b32 s0, first
+            0xBE830380 | second, // s_mov_b32 s3, second
+            0xBE810380,          // s_mov_b32 s1, 0
+            0xBF068000,          // s_cmp_eq_u32 s0, 0
+            0xBF840004,          // s_cbranch_scc0 else
+            0xBF068003,          // s_cmp_eq_u32 s3, 0
+            0xBF850004,          // s_cbranch_scc1 after, past the join
+            0xBE81038A,          // s_mov_b32 s1, 10
+            0xBF820001,          // s_branch join
+            0xBE810394,          // else: s_mov_b32 s1, 20
+            0x80018101,          // join: s_add_u32 s1, s1, 1
+            0x8001C001,          // after: s_add_u32 s1, s1, 64
+            EndProgram);
+
+        Assert.True(Opcodes(spirv).Count(opcode => opcode == SpirvOp.SelectionMerge) <= 5);
+        var executor = new Resources.SpirvExecutor(spirv);
+        executor.Run(_ => 0, (_, _) => { });
+        Assert.Equal(expected, executor.ReadVariable("s1", string.Empty));
+        ValidateWhenAvailable(spirv);
+    }
+
     private static byte[] Compile(params uint[] words)
     {
         var context = new CpuContext(new InstructionMemory(words), Generation.Gen5);
