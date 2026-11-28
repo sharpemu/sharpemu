@@ -4999,6 +4999,7 @@ public static partial class KernelMemoryCompatExports
         string.Concat(
             Environment.GetEnvironmentVariable("SHARPEMU_APP0_DIR"), "|",
             Environment.GetEnvironmentVariable("SHARPEMU_HOSTAPP_DIR"), "|",
+            Environment.GetEnvironmentVariable("SHARPEMU_HOST_DIR"), "|",
             Environment.GetEnvironmentVariable("SHARPEMU_DEVLOG_APP_DIR"), "|",
             Environment.GetEnvironmentVariable("SHARPEMU_TEMP0_DIR"), "|",
             Environment.GetEnvironmentVariable("SHARPEMU_DOWNLOAD0_DIR"), "|",
@@ -5094,6 +5095,24 @@ public static partial class KernelMemoryCompatExports
             string.Equals(guestPath, "download0", StringComparison.OrdinalIgnoreCase))
         {
             return ResolveDownload0Root();
+        }
+
+        if (guestPath.StartsWith("/host/", StringComparison.OrdinalIgnoreCase))
+        {
+            var relative = NormalizeMountRelativePath(guestPath["/host/".Length..]);
+            return CombineWithinMount(ResolveHostRoot(), relative);
+        }
+
+        if (guestPath.StartsWith("host/", StringComparison.OrdinalIgnoreCase))
+        {
+            var relative = NormalizeMountRelativePath(guestPath["host/".Length..]);
+            return CombineWithinMount(ResolveHostRoot(), relative);
+        }
+
+        if (string.Equals(guestPath, "/host", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(guestPath, "host", StringComparison.OrdinalIgnoreCase))
+        {
+            return ResolveHostRoot();
         }
 
         if (guestPath.StartsWith("/hostapp/", StringComparison.OrdinalIgnoreCase))
@@ -5525,6 +5544,24 @@ public static partial class KernelMemoryCompatExports
         Directory.CreateDirectory(root);
         Interlocked.CompareExchange(ref _cachedDownload0Root, root, null);
         return _cachedDownload0Root;
+    }
+
+    private static string ResolveHostRoot()
+    {
+        const string hostVariableName = "SHARPEMU_HOST_DIR";
+        var configuredRoot = Environment.GetEnvironmentVariable(hostVariableName);
+        string root;
+        if (!string.IsNullOrWhiteSpace(configuredRoot))
+        {
+            root = Path.GetFullPath(configuredRoot);
+        }
+        else
+        {
+            root = Path.Combine(ResolveGameLogRoot(), "host");
+        }
+
+        Directory.CreateDirectory(root);
+        return root;
     }
 
     private static string ResolveHostappRoot()

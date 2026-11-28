@@ -71,6 +71,7 @@ public sealed record SandboxPlan(
         ("SHARPEMU_TEMP0_DIR", "/temp0"),
         ("SHARPEMU_DOWNLOAD0_DIR", "/download0"),
         ("SHARPEMU_HOSTAPP_DIR", "/hostapp"),
+        ("SHARPEMU_HOST_DIR", "/host"),
         ("SHARPEMU_DEVLOG_APP_DIR", "/devlog/app"),
         ("SHARPEMU_SHADER_ANALYSIS_CACHE_PATH", "shader analysis cache"),
         ("SHARPEMU_AMPR_INDEX_CACHE", "APR index cache"),
