@@ -290,7 +290,7 @@ public sealed class ShaderProgramCacheTests : IDisposable
     [Fact]
     public void ConcurrentLookups_BuildOneEntryAndOneCompilePerKey()
     {
-        _guest.RegisterProgram(CodeA, HeaderA, PipelineTestGuest.FormatLoadProgram);
+        _guest.RegisterProgram(CodeA, HeaderA, PipelineTestGuest.FormatStoreProgram);
         var descriptors = new[]
         {
             PipelineTestGuest.BufferDescriptor(DataBase, 16, 4, Format32x4Uint),
@@ -350,7 +350,7 @@ public sealed class ShaderProgramCacheTests : IDisposable
     [Fact]
     public void SpecializationChange_IsANewPermutationOfTheSameEntry()
     {
-        _guest.RegisterProgram(CodeA, HeaderA, PipelineTestGuest.FormatLoadProgram);
+        _guest.RegisterProgram(CodeA, HeaderA, PipelineTestGuest.FormatStoreProgram);
 
         var first = Compile(CodeA, PipelineTestGuest.BufferDescriptor(DataBase, 16, 4, Format32x4Uint));
         var same = Compile(CodeA, PipelineTestGuest.BufferDescriptor(DataBase + 0x100, 16, 8, Format32x4Uint));
