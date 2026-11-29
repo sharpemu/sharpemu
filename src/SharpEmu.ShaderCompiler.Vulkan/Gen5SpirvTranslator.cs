@@ -505,6 +505,7 @@ public static partial class Gen5SpirvTranslator
 
                 // After every function that may call it.
                 EmitTypedElementDecoder();
+                EmitPackedF16FusedMultiplyAddFunction();
                 EmitCallRecordSearch();
                 EmitDeviceRangeFunctions();
                 EmitDeviceDwordFunction();
