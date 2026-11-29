@@ -457,7 +457,7 @@ public sealed unsafe class GuestStubTests
         return bytes;
     }
 
-    private sealed class RegionMemory(byte* pointer, int length) : ICpuMemory
+    internal sealed class RegionMemory(byte* pointer, int length) : ICpuMemory
     {
         public bool TryRead(ulong virtualAddress, Span<byte> destination)
         {

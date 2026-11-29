@@ -50,11 +50,11 @@ public sealed unsafe class GuestMutexStubTests
 
         public bool Usable => TlsIndex < DirectExecutionBackend.WindowsTlsMaximumSlots;
 
-        public ulong BindCurrentThread()
+        public ulong BindCurrentThread(bool hostThread = false)
         {
             var handle = KernelPthreadState.GetCurrentThreadHandle();
             var block = (nint)NativeMemory.AllocZeroed(64);
-            *(ulong*)(block + GuestFastPath.BlockSelfHandleOffset) = handle;
+            *(ulong*)(block + GuestFastPath.BlockSelfHandleOffset) = hostThread ? 0 : handle;
             *(ulong*)(block + GuestFastPath.BlockOwnerHandleOffset) = handle;
             lock (_blocks)
             {
@@ -149,6 +149,32 @@ public sealed unsafe class GuestMutexStubTests
         Assert.Equal(Sentinel, fixture.Lock.Call(uninitialized, 0, 0, 0, 0));
         Assert.Equal(0, fixture.Dispatch(MutexDestroyNid, mutex));
         Assert.Equal(Sentinel, fixture.Lock.Call(mutex, 0, 0, 0, 0));
+    }
+
+    [Fact]
+    public void AHostThreadWithoutAGuestThreadHoldsTheMutexUnderItsOwnHandle()
+    {
+        if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        {
+            return;
+        }
+
+        using var fixture = new Fixture();
+        if (!fixture.Usable)
+        {
+            return;
+        }
+
+        var host = fixture.BindCurrentThread(hostThread: true);
+        var mutex = fixture.CreateMutex();
+        Assert.Equal(0UL, fixture.Lock.Call(mutex, 0, 0, 0, 0));
+        Assert.Equal(host, Owner(mutex));
+        Assert.Equal(0, fixture.Dispatch(MutexUnlockNid, mutex));
+        Assert.Equal(0, fixture.Dispatch(MutexLockNid, mutex));
+        Assert.Equal(host, Owner(mutex));
+        Assert.Equal(0UL, fixture.Unlock.Call(mutex, 0, 0, 0, 0));
+        Assert.Equal(0UL, Owner(mutex));
+        Assert.Equal(0, fixture.Dispatch(MutexDestroyNid, mutex));
     }
 
     [Fact]
