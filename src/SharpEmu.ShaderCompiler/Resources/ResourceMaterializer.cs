@@ -2488,7 +2488,10 @@ public static partial class ResourceMaterializer
         var source = plan.Info;
         if (plan.StableImageBindings != specialization.StableImageBindings ||
             (plan.StableImageBindings && specialization.ImageDescriptorGroups.Count != 0))
-            throw new ResourcePlanException("shader image binding policy does not match the plan");
+            throw new ResourcePlanException(
+                $"shader image binding policy does not match the plan: hash=0x{plan.Hash:X16} stage={plan.Stage} " +
+                $"plan_stable={plan.StableImageBindings} specialization_stable={specialization.StableImageBindings} " +
+                $"descriptor_groups={specialization.ImageDescriptorGroups.Count} images={source.Images.Count}");
         if (source.Buffers.Count != specialization.BaseBufferCount || source.Images.Count > specialization.Images.Count)
         {
             throw new ResourcePlanException(
