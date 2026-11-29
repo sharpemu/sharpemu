@@ -86,6 +86,11 @@ public sealed unsafe partial class DirectExecutionBackend
 			return _threadStubsReady ? EmitGuestThreadStub(nid, _guestFastPathTlsIndex, fallbackTrampoline) : null;
 		}
 
+		if (IsQueryStubImport(nid))
+		{
+			return FastPathStubsEnabled ? TryEmitGuestQueryStub(nid, fallbackTrampoline) : null;
+		}
+
 		return null;
 	}
 
