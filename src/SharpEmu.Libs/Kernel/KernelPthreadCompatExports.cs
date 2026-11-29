@@ -57,24 +57,57 @@ public static class KernelPthreadCompatExports
     private static int _pthreadFastPathTraceWritten;
     private static readonly ConcurrentDictionary<ulong, byte> _pthreadFastPathBusyTraced = new();
 
-    private sealed class PthreadMutexState
+    internal const int NativeMutexOwnerOffset = 0xC0;
+    internal const int NativeMutexRecursionOffset = 0xC8;
+    internal const int NativeMutexMagicOffset = 0xD0;
+    internal const ulong NativeMutexMagic = 0x5845_544D_5545_4D53UL;
+    internal const ulong NativeMutexWaitersBit = 1UL << 63;
+
+    private static volatile bool _nativeMutexWords;
+
+    internal static bool NativeMutexStubsAllowed =>
+        !_tracePthreads && !_tracePthreadFastPath && _tracePthreadMutexFilter is not { Count: > 0 } && !MutexHandoffProfile.Enabled;
+
+    internal static void EnableNativeMutexWords() => _nativeMutexWords = true;
+
+    private sealed unsafe class PthreadMutexState
     {
+        private const long WaitersBit = unchecked((long)NativeMutexWaitersBit);
+
         public long ProfileIdentity { get; } = MutexHandoffProfile.CreateIdentity();
-        private long _ownerThreadId;
-        private int _recursionCount;
+        private long _ownerWord;
+        private int _recursionWord;
+        private long* _nativeOwner;
+        private int* _nativeRecursion;
+        private ulong _nativeObject;
         private int _queuedWaiterCount;
+
+        private ref long OwnerWord => ref _nativeOwner != null ? ref *_nativeOwner : ref _ownerWord;
+
+        private ref int RecursionWord => ref _nativeRecursion != null ? ref *_nativeRecursion : ref _recursionWord;
 
         public Lock SyncRoot { get; } = new();
         public ulong OwnerThreadId
         {
-            get => unchecked((ulong)Volatile.Read(ref _ownerThreadId));
-            set => Volatile.Write(ref _ownerThreadId, unchecked((long)value));
+            get => unchecked((ulong)(Volatile.Read(ref OwnerWord) & ~WaitersBit));
+            set
+            {
+                ref var word = ref OwnerWord;
+                while (true)
+                {
+                    var current = Volatile.Read(ref word);
+                    if (Interlocked.CompareExchange(ref word, (current & WaitersBit) | unchecked((long)value), current) == current)
+                    {
+                        return;
+                    }
+                }
+            }
         }
 
         public int RecursionCount
         {
-            get => Volatile.Read(ref _recursionCount);
-            set => Volatile.Write(ref _recursionCount, value);
+            get => Volatile.Read(ref RecursionWord);
+            set => Volatile.Write(ref RecursionWord, value);
         }
 
         public int QueuedWaiterCount => Volatile.Read(ref _queuedWaiterCount);
@@ -94,16 +127,21 @@ public static class KernelPthreadCompatExports
 
         public bool TryAcquireOwner(ulong threadId)
         {
-            if (Interlocked.CompareExchange(
-                    ref _ownerThreadId,
-                    unchecked((long)threadId),
-                    0) != 0)
+            ref var word = ref OwnerWord;
+            while (true)
             {
-                return false;
-            }
+                var current = Volatile.Read(ref word);
+                if ((current & ~WaitersBit) != 0)
+                {
+                    return false;
+                }
 
-            Volatile.Write(ref _recursionCount, 1);
-            return true;
+                if (Interlocked.CompareExchange(ref word, (current & WaitersBit) | unchecked((long)threadId), current) == current)
+                {
+                    Volatile.Write(ref RecursionWord, 1);
+                    return true;
+                }
+            }
         }
 
         public bool TryReleaseUncontended(ulong threadId)
@@ -113,26 +151,85 @@ public static class KernelPthreadCompatExports
                 return false;
             }
 
-            Volatile.Write(ref _recursionCount, 0);
+            ref var recursion = ref RecursionWord;
+            Volatile.Write(ref recursion, 0);
             if (Interlocked.CompareExchange(
-                    ref _ownerThreadId,
+                    ref OwnerWord,
                     0,
                     unchecked((long)threadId)) == unchecked((long)threadId))
             {
                 return true;
             }
 
-            Volatile.Write(ref _recursionCount, 1);
+            Volatile.Write(ref recursion, 1);
             return false;
         }
 
-        public int IncrementRecursion() => Interlocked.Increment(ref _recursionCount);
+        public int IncrementRecursion() => Interlocked.Increment(ref RecursionWord);
 
-        public int DecrementRecursion() => Interlocked.Decrement(ref _recursionCount);
+        public int DecrementRecursion() => Interlocked.Decrement(ref RecursionWord);
 
-        public void WaiterAddedLocked() => Interlocked.Increment(ref _queuedWaiterCount);
+        public void WaiterAddedLocked()
+        {
+            if (Interlocked.Increment(ref _queuedWaiterCount) == 1)
+            {
+                SetWaitersBit(true);
+            }
+        }
 
-        public void WaiterRemovedLocked() => Interlocked.Decrement(ref _queuedWaiterCount);
+        public void WaiterRemovedLocked()
+        {
+            if (Interlocked.Decrement(ref _queuedWaiterCount) == 0)
+            {
+                SetWaitersBit(false);
+            }
+        }
+
+        private void SetWaitersBit(bool waiters)
+        {
+            ref var word = ref OwnerWord;
+            while (true)
+            {
+                var current = Volatile.Read(ref word);
+                var next = waiters ? current | WaitersBit : current & ~WaitersBit;
+                if (next == current || Interlocked.CompareExchange(ref word, next, current) == current)
+                {
+                    return;
+                }
+            }
+        }
+
+        public void BindNativeWords(ulong objectAddress)
+        {
+            if (!_nativeMutexWords || _nativeOwner != null)
+            {
+                return;
+            }
+
+            var owner = (long*)(objectAddress + NativeMutexOwnerOffset);
+            var recursion = (int*)(objectAddress + NativeMutexRecursionOffset);
+            Volatile.Write(ref *owner, Volatile.Read(ref _ownerWord));
+            Volatile.Write(ref *recursion, Volatile.Read(ref _recursionWord));
+            _nativeObject = objectAddress;
+            _nativeRecursion = recursion;
+            _nativeOwner = owner;
+            Volatile.Write(ref *(ulong*)(objectAddress + NativeMutexMagicOffset), NativeMutexMagic);
+        }
+
+        public void UnbindNativeWords()
+        {
+            if (_nativeOwner == null)
+            {
+                return;
+            }
+
+            Volatile.Write(ref *(ulong*)(_nativeObject + NativeMutexMagicOffset), 0UL);
+            _ownerWord = Volatile.Read(ref *_nativeOwner);
+            _recursionWord = Volatile.Read(ref *_nativeRecursion);
+            _nativeOwner = null;
+            _nativeRecursion = null;
+            _nativeObject = 0;
+        }
     }
 
     private sealed class PthreadMutexWaiter
@@ -898,6 +995,7 @@ public static class KernelPthreadCompatExports
         {
             _mutexStates.TryRemove(mutexAddress, out _);
             _mutexStates.TryRemove(handle, out _);
+            state.UnbindNativeWords();
             FreeOpaqueObject(ctx, handle);
 
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
@@ -938,6 +1036,7 @@ public static class KernelPthreadCompatExports
             }
 
             _ = KernelMemoryCompatExports.TryWriteUInt64Compat(ctx, mutexAddress, 0);
+            state.UnbindNativeWords();
             FreeOpaqueObject(ctx, allocationAddress);
         }
 
@@ -1799,9 +1898,21 @@ public static class KernelPthreadCompatExports
         }
     }
 
-    private static bool InitializeMutexObject(CpuContext ctx, ulong address, PthreadMutexState state) =>
-        TryWriteUInt32(ctx, address + 0x20, unchecked((uint)state.Type)) &&
-        TryWriteUInt32(ctx, address + 0x3C, unchecked((uint)state.Protocol));
+    private static bool InitializeMutexObject(CpuContext ctx, ulong address, PthreadMutexState state)
+    {
+        if (!TryWriteUInt32(ctx, address + 0x20, unchecked((uint)state.Type)) ||
+            !TryWriteUInt32(ctx, address + 0x3C, unchecked((uint)state.Protocol)))
+        {
+            return false;
+        }
+
+        if (HostAddressableMemory.Is(ctx.Memory))
+        {
+            state.BindNativeWords(address);
+        }
+
+        return true;
+    }
 
     private static bool WriteMutexAttrObject(CpuContext ctx, ulong address, PthreadMutexAttrState state) =>
         TryWriteUInt32(ctx, address, unchecked((uint)state.Type)) &&
@@ -2673,6 +2784,7 @@ public static class KernelPthreadCompatExports
         {
             if (_mutexStates.TryGetValue(mutexAddress, out state))
             {
+                createdState.UnbindNativeWords();
                 FreeOpaqueObject(ctx, handle);
                 resolvedAddress = mutexAddress;
                 return true;
@@ -2680,6 +2792,7 @@ public static class KernelPthreadCompatExports
 
             if (_mutexStates.TryGetValue(handle, out state))
             {
+                createdState.UnbindNativeWords();
                 FreeOpaqueObject(ctx, handle);
                 resolvedAddress = handle;
                 return true;
@@ -2693,6 +2806,7 @@ public static class KernelPthreadCompatExports
         {
             _mutexStates.TryRemove(mutexAddress, out _);
             _mutexStates.TryRemove(handle, out _);
+            createdState.UnbindNativeWords();
             FreeOpaqueObject(ctx, handle);
 
             resolvedAddress = 0;
