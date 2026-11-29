@@ -85,6 +85,66 @@ public sealed class MeshIndexAssemblyTests
             MeshIndexAssembly.ExpandTriangles([1, 2, 3], new uint[2], 1, 0, false, false, 0));
     }
 
+    [Theory]
+    [InlineData(2u)]
+    [InlineData(4u)]
+    public void LongTriangleListsKeepTheElementOrderAndDropThePartialTriangle(uint width)
+    {
+        var values = Values(101);
+        var restartIndex = width == 2 ? ushort.MaxValue : uint.MaxValue;
+        var expected = values.Take(99).Select(value => unchecked(value - 3u)).ToArray();
+        Assert.Equal(expected, ExpandTriangles(Encode(values, width), width, -3, false, true, restartIndex));
+        Assert.Equal(expected, ExpandTriangles(Encode(values, width), width, -3, false, false, 0));
+    }
+
+    [Theory]
+    [InlineData(2u)]
+    [InlineData(4u)]
+    public void LongTriangleListsRestartAtTheRestartIndex(uint width)
+    {
+        var values = Values(64);
+        values[39] = width == 2 ? ushort.MaxValue : uint.MaxValue;
+        var expected = values.Take(39).Concat(values.Skip(40)).Select(value => value + 5u).ToArray();
+        Assert.Equal(expected, ExpandTriangles(Encode(values, width), width, 5, false, true, values[39]));
+    }
+
+    [Theory]
+    [InlineData(2u)]
+    [InlineData(4u)]
+    public void LongPointListsSkipOnlyRestartIndices(uint width)
+    {
+        var values = Values(50);
+        var restartIndex = width == 2 ? ushort.MaxValue : uint.MaxValue;
+        var output = new uint[values.Length];
+        Assert.Equal(values.Length, MeshIndexAssembly.ExpandPoints(Encode(values, width), output, width, 2, true, restartIndex));
+        Assert.Equal(values.Select(value => value + 2u).ToArray(), output);
+        values[7] = restartIndex;
+        values[33] = restartIndex;
+        var count = MeshIndexAssembly.ExpandPoints(Encode(values, width), output, width, 2, true, restartIndex);
+        Assert.Equal(values.Where(value => value != restartIndex).Select(value => value + 2u).ToArray(), output.AsSpan(0, count).ToArray());
+    }
+
+    private static uint[] Values(int count) =>
+        Enumerable.Range(0, count).Select(index => (uint)(index * 7919 % 60000)).ToArray();
+
+    private static byte[] Encode(uint[] values, uint width)
+    {
+        var bytes = new byte[values.Length * width];
+        for (var index = 0; index < values.Length; index++)
+        {
+            if (width == 2)
+            {
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(index * 2), (ushort)values[index]);
+            }
+            else
+            {
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(index * 4), values[index]);
+            }
+        }
+
+        return bytes;
+    }
+
     private static uint[] ExpandTriangles(ReadOnlySpan<byte> indices, uint elementSize,
         int baseVertex, bool triangleStrip, bool restartEnabled, uint restartIndex,
         bool provokingVertexLast = true)
