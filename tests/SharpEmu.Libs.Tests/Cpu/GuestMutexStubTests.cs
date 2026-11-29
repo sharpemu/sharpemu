@@ -55,6 +55,7 @@ public sealed unsafe class GuestMutexStubTests
             var handle = KernelPthreadState.GetCurrentThreadHandle();
             var block = (nint)NativeMemory.AllocZeroed(64);
             *(ulong*)(block + GuestFastPath.BlockSelfHandleOffset) = handle;
+            *(ulong*)(block + GuestFastPath.BlockOwnerHandleOffset) = handle;
             lock (_blocks)
             {
                 _blocks.Add(block);

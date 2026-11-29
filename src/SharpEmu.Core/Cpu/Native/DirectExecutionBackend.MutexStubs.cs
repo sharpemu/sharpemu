@@ -99,7 +99,7 @@ public sealed unsafe partial class DirectExecutionBackend
 
 		a.test(r10, r10);
 		a.jz(slow);
-		a.mov(r10, __qword_ptr[r10 + GuestFastPath.BlockSelfHandleOffset]);
+		a.mov(r10, __qword_ptr[r10 + GuestFastPath.BlockOwnerHandleOffset]);
 		a.test(r10, r10);
 		a.jz(slow);
 		a.mov(r11, rax);
