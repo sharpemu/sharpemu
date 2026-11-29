@@ -119,6 +119,44 @@ public sealed class StableImageBindingTests
         Assert.Equal(versions[0].Images, versions[1].Images);
     }
 
+    // A prewarm record written while equal descriptors still shared a binding names groups the session no longer builds
+    // for a plan that gives each image its own binding: canonicalized, it is the session's one specialization. A compact
+    // plan keeps the record's groups, which still shape its module.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ARecordedGroupingCanonicalizesOnlyForUngroupedPlans(bool ungrouped)
+    {
+        var plan = Plan(ungrouped ? new StableImageDescriptorLimits(64, 64, 0, 64, 256) : Limits with { SampledImages = 15 });
+        Assert.Equal(ungrouped, plan.UngroupedImageBindings);
+        Assert.False(plan.StableImageBindings);
+        var memory = new TestWordMemory { Words = new uint[0x10000 / 4] };
+        for (var index = 0; index < 16; index++)
+        {
+            ResourceTrackerTests.WriteImage(memory, 0x1000 + (ulong)index * 32, ResourceTrackerTests.ImageDescriptor());
+        }
+
+        var snapshot = new ResourceSnapshot();
+        var session = new ResourceSpecialization();
+        Assert.True(ResourceMaterializer.Materialize(plan, Inputs([0x1000, 0], memory.Read, memory.Read), ref snapshot, ref session));
+        var recorded = session.Clone();
+        recorded.ImageDescriptorGroups.Clear();
+        recorded.ImageDescriptorGroups.AddRange(Enumerable.Repeat(0u, 16));
+
+        var canonical = ResourceMaterializer.CanonicalImageGroups(plan, recorded);
+        if (ungrouped)
+        {
+            Assert.Equal(session, canonical);
+            ResourceMaterializer.ApplyTo(plan, canonical);
+        }
+        else
+        {
+            Assert.Same(recorded, canonical);
+        }
+
+        Assert.Same(session, ResourceMaterializer.CanonicalImageGroups(plan, session));
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

@@ -2675,6 +2675,22 @@ public static partial class ResourceMaterializer
         $"{(int)image.NumericClass},{(int)image.Dimension},{image.MipCount},{image.ConversionFormat},{image.ShaderSwizzle}," +
         $"{image.Cube},{image.EmulatedCompareFunction},{image.MipStatistics}";
 
+    // A recorded specialization (a prewarm record written while equal image descriptors still shared a binding) without
+    // its image groups when the plan gives each image its own binding (ShaderResourcePlan.UngroupedImageBindings), as
+    // DescriptorBindingAliases.GroupImages leaves them now: such a record names a module the session never builds. The
+    // same instance when nothing changes.
+    public static ResourceSpecialization CanonicalImageGroups(ShaderResourcePlan plan, ResourceSpecialization specialization)
+    {
+        if (!(plan.UngroupedImageBindings || plan.StableImageBindings) || specialization.ImageDescriptorGroups.Count == 0)
+        {
+            return specialization;
+        }
+
+        var canonical = specialization.Clone();
+        canonical.ImageDescriptorGroups.Clear();
+        return canonical;
+    }
+
     // A recorded specialization (a prewarm record written with the bound formats baked in) with every buffer whose format
     // is shader data, null ones included, set to RuntimeBufferFormat, as BuildSpecialization keeps it; the same instance
     // when nothing changes.
