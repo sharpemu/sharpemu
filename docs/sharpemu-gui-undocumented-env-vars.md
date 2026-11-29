@@ -106,7 +106,7 @@ result filters, mutex warning sampling, and diagnostic selection.
 | GnmMode | 5 (plus 2 shared switches listed below; trophy key also exposed in GUI) |
 | Audio and video | 6 |
 | Input | 5 |
-| Memory and CPU | 25 |
+| Memory and CPU | 26 |
 | Loader | 11 |
 | Debugger | 1 |
 | Log channels | 76 |
@@ -299,9 +299,10 @@ These variables apply to guest memory and guest code execution.
 | `SHARPEMU_LAZY_RESERVE_PRIME_MB` | number | Sets the number of megabytes that the emulator commits at the start of each reserve-only memory region. The default is 64 and the maximum is 4096. The value 0 turns the initial commit off. | `PhysicalVirtualMemory.cs` |
 | `SHARPEMU_NATIVE_WORKER_MAX_CONCURRENT` | number | Sets the maximum number of native guest worker runs that execute at the same time. The default is 2. The emulator limits the value to the range 1 to 64. | `DirectExecutionBackend.NativeWorker.cs`, `DirectExecutionBackend.cs` |
 | `SHARPEMU_GUEST_AFFINITY` | `1` | Applies the guest thread affinity to the host threads. The default leaves host threads unpinned, because pinning let spinning guest workers starve the render thread. | `DirectExecutionBackend.cs` |
+| `SHARPEMU_GUEST_TSC` | `0` | Gives the guest the host time stamp counter rate. By default the guest reads a counter at the console rate of 1594023850 Hz: `sceKernelReadTsc` and `sceKernelGetTscFrequency` use it, and the loader rewrites guest `RDTSC` and `RDTSCP` instructions to scale the host counter. Titles that convert TSC ticks with a compiled-in console frequency run too fast without it. The log shows `Guest TSC: ...` at start and the `RDTSC/RDTSCP guest TSC rewrite` count for each module. The guest TSC needs a host with BMI2 and an RDTSC host counter; otherwise the guest reads the host counter. | `KernelRuntimeCompatExports.cs`, `RdtscRewrite.cs`, `GuestRedZonePatcher.cs`, `DirectExecutionBackend.cs` |
 | `SHARPEMU_RENDER_CORE` | `0` | `0` turns off the render core reservation. On Windows hosts with 8 to 64 logical processors, the default gives the render thread the last physical core of the fastest efficiency class with a high priority, and keeps guest threads off that core. | `HostLaneReservation.cs`, `VulkanVideoPresenter.Present.cs`, `DirectExecutionBackend.cs` |
 | `SHARPEMU_RESERVED_HOST_LANES` | number | Set the number of host logical processors that guest thread affinity does not use. The emulator keeps these processors for its own threads. The default is three eighths of the processor count, with a minimum of 2. It has an effect only with `SHARPEMU_GUEST_AFFINITY=1`. | `DirectExecutionBackend.cs` |
-| `SHARPEMU_TSC_FREQ_HZ` | number (Hz, minimum 1000000) | Sets the TSC frequency that the kernel library reports to the guest. When unset, the emulator uses the calibrated RDTSC frequency, then the CPUID frequency, then the host stopwatch frequency. | `KernelRuntimeCompatExports.cs` |
+| `SHARPEMU_TSC_FREQ_HZ` | number (Hz, minimum 1000000) | Sets the frequency of the host counter. The guest TSC scales the host counter from this frequency; with `SHARPEMU_GUEST_TSC=0` the kernel library reports it to the guest. When unset, the emulator uses the calibrated RDTSC frequency, then the CPUID frequency, then the host stopwatch frequency. | `KernelRuntimeCompatExports.cs` |
 | `SHARPEMU_WATCH_BULK_DEST_HI` | hex number | Limits the `SHARPEMU_WATCH_BULK_TORN` scan to writes whose upper 32 address bits equal this value. When unset, the scan uses the direct-memory address band. | `GuestWriteWatch.cs` |
 | `SHARPEMU_WATCH_BULK_TORN` | `1` | Examines each aligned 8-byte value in managed bulk writes to guest memory. It reports torn values and shifted pointer values with a stack trace. It writes a maximum of 64 reports for each kind. | `GuestWriteWatch.cs` |
 | `SHARPEMU_WATCH_POOL_HEADER` | `1` | Monitors the header slot at offset 0x40 of each pool mapping with size 0x10000 and protection 0xF2. It reports each managed write to a monitored slot with a stack trace. It monitors a maximum of 64 slots. | `GuestWriteWatch.cs` |

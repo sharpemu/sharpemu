@@ -16,6 +16,7 @@ using SharpEmu.Core.Loader;
 using SharpEmu.Core.Memory;
 using SharpEmu.HLE;
 using SharpEmu.Libs.Diagnostics;
+using SharpEmu.Libs.Kernel;
 
 namespace SharpEmu.Core.Cpu.Native;
 
@@ -1526,13 +1527,25 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 			return false;
 		}
 
+		var tscMultiplier = KernelRuntimeCompatExports.GuestTscMultiplier;
 		ReadOnlySpan<byte> code = nid switch
 		{
+			"-2IRUCO--PM" when !KernelRuntimeCompatExports.HostTscIsRdtsc => default,
+			"-2IRUCO--PM" when tscMultiplier == 0 =>
+			[
+				0x0F, 0x31,
+				0x48, 0xC1, 0xE2, 0x20,
+				0x48, 0x09, 0xD0,
+				0xC3,
+			],
 			"-2IRUCO--PM" =>
 			[
 				0x0F, 0x31,
 				0x48, 0xC1, 0xE2, 0x20,
 				0x48, 0x09, 0xD0,
+				0x48, 0xB9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+				0x48, 0xF7, 0xE1,
+				0x48, 0x0F, 0xAC, 0xD0, 0x20,
 				0xC3,
 			],
 			"fgxnMeTNUtY" =>
@@ -1776,6 +1789,10 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 		if (nid == "fgxnMeTNUtY")
 		{
 			*(nint*)((byte*)memory + 11) = _queryPerformanceCounterAddress;
+		}
+		else if (nid == "-2IRUCO--PM" && tscMultiplier != 0)
+		{
+			*(ulong*)((byte*)memory + 11) = tscMultiplier;
 		}
 		uint oldProtect = 0;
 		if (!VirtualProtect(memory, intrinsicAllocationSize, 32u, &oldProtect))

@@ -42,6 +42,7 @@ public static partial class KernelRuntimeCompatExports
     private const ulong GuestExecutableAddressCeiling = 0x0000000880000000UL;
     private const ulong HostUnwindBoundarySize = 0x10_0000UL;
     private const ulong DefaultKernelTscFrequency = 10_000_000UL;
+    internal const ulong GuestTscFrequency = 1_594_023_850UL;
     private const ulong PrtAreaStartAddress = 0x0000001000000000UL;
     private const ulong PrtAreaSize = 0x000000EC00000000UL;
     private const int AioInitParamSize = 0x3C;
@@ -51,7 +52,9 @@ public static partial class KernelRuntimeCompatExports
     private static readonly object _stateGate = new();
     private static readonly long _processStartCounter = Stopwatch.GetTimestamp();
     private static readonly RdtscDelegate? _rdtscReader = CreateRdtscReader();
-    private static readonly ulong _kernelTscFrequency = ResolveKernelTscFrequency();
+    private static readonly ulong _hostTscFrequency = ResolveKernelTscFrequency();
+    private static readonly ulong _guestTscMultiplier = ResolveGuestTscMultiplier(_hostTscFrequency);
+    private static readonly ulong _kernelTscFrequency = _guestTscMultiplier != 0 ? GuestTscFrequency : _hostTscFrequency;
     private static readonly ulong _stackChkGuardValue = 0xC0DEC0DECAFEBA00UL;
     private static readonly nint _stackChkGuardObjectAddress =
         HleDataSymbols.TryGetAddress("f7uOxY9mM1U", out var stackChkGuardAddress)
@@ -353,8 +356,39 @@ public static partial class KernelRuntimeCompatExports
 
     internal static ulong TscFrequency => _kernelTscFrequency;
 
-    internal static ulong ReadTscCounter() =>
-        TryReadHostTsc(out var counter) ? counter : unchecked((ulong)Math.Max(0, Stopwatch.GetTimestamp()));
+    internal static ulong GuestTscMultiplier => _guestTscMultiplier;
+
+    internal static bool HostTscIsRdtsc => _rdtscReader is not null;
+
+    internal static ulong ReadTscCounter() => ScaleTsc(
+        TryReadHostTsc(out var counter) ? counter : unchecked((ulong)Math.Max(0, Stopwatch.GetTimestamp())),
+        _guestTscMultiplier);
+
+    internal static ulong ScaleTsc(ulong hostCounter, ulong multiplier) =>
+        multiplier == 0 ? hostCounter : unchecked((ulong)(((UInt128)hostCounter * multiplier) >> 32));
+
+    internal static ulong SelectGuestTscMultiplier(string? setting, bool hostHasBmi2, ulong hostFrequency, ulong guestFrequency)
+    {
+        if (string.Equals(setting, "0", StringComparison.Ordinal) || !hostHasBmi2 || hostFrequency == 0 || guestFrequency == 0)
+        {
+            return 0;
+        }
+
+        var multiplier = (((UInt128)guestFrequency << 32) + hostFrequency / 2) / hostFrequency;
+        return multiplier == UInt128.Zero || multiplier > ulong.MaxValue ? 0 : (ulong)multiplier;
+    }
+
+    private static ulong ResolveGuestTscMultiplier(ulong hostFrequency)
+    {
+        var setting = Environment.GetEnvironmentVariable("SHARPEMU_GUEST_TSC");
+        var multiplier = SelectGuestTscMultiplier(setting, Bmi2.X64.IsSupported, hostFrequency, GuestTscFrequency);
+        Console.Error.WriteLine(multiplier != 0
+            ? $"[LOADER][INFO] Guest TSC: {GuestTscFrequency} Hz from the host counter at {hostFrequency} Hz."
+            : string.Equals(setting, "0", StringComparison.Ordinal)
+                ? $"[LOADER][INFO] Guest TSC off (SHARPEMU_GUEST_TSC=0): titles read the host counter at {hostFrequency} Hz."
+                : $"[LOADER][WARN] Guest TSC unavailable (host BMI2={Bmi2.X64.IsSupported}): titles read the host counter at {hostFrequency} Hz.");
+        return multiplier;
+    }
 
     [SysAbiExport(
         Nid = "1j3S3n-tTW4",
