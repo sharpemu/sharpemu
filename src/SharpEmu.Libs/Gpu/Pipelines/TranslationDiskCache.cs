@@ -136,7 +136,7 @@ internal static class TranslationDiskCache
     private static bool RuntimeOnlyVariable(string upper) => upper is
         "SHARPEMU_DIAG_SKIP_FAULT_RIP" or "SHARPEMU_DIAG_SKIP_COMPUTE_HASH" or "SHARPEMU_IGNORE_INT41" or
         "SHARPEMU_GPU_CHECKPOINTS" or "SHARPEMU_DEVICE_FAULT_REPORT" or "SHARPEMU_LINKED_COMPILE_MARGIN_GB" or
-        "SHARPEMU_SHADER_PREWARM_WAIT" or "SHARPEMU_STRICT_COMPUTE";
+        "SHARPEMU_SHADER_PREWARM_WAIT" or "SHARPEMU_STRICT_COMPUTE" or "SHARPEMU_SKIP_RT";
 
     internal static bool AddressSelectsTranslation(string name) =>
         Array.IndexOf(AddressSelectingVariables, name.ToUpperInvariant()) >= 0;
