@@ -15,6 +15,8 @@ public sealed unsafe partial class DirectExecutionBackend
 {
 	internal const string MutexLockStubNid = "9UK1vLZQft4";
 	internal const string MutexUnlockStubNid = "tn3VlD0hG60";
+	internal const string PosixMutexLockStubNid = "7H0iTOciTLo";
+	internal const string PosixMutexUnlockStubNid = "2Z+PpY6CaJg";
 	internal const uint WindowsTebTlsSlotsOffset = 0x1480;
 	internal const uint WindowsTebTlsExpansionSlotsOffset = 0x1780;
 	internal const uint WindowsTebTlsSlotCount = 64;
@@ -26,7 +28,8 @@ public sealed unsafe partial class DirectExecutionBackend
 	private uint _guestFastPathTlsIndex = uint.MaxValue;
 	private bool _mutexStubsReady;
 
-	internal static bool IsMutexStubImport(string nid) => nid is MutexLockStubNid or MutexUnlockStubNid;
+	internal static bool IsMutexStubImport(string nid) =>
+		nid is MutexLockStubNid or MutexUnlockStubNid or PosixMutexLockStubNid or PosixMutexUnlockStubNid;
 
 	private void ConfigureGuestStubs()
 	{
@@ -61,8 +64,8 @@ public sealed unsafe partial class DirectExecutionBackend
 
 	internal static List<byte> EmitGuestMutexStub(string nid, uint blockTlsIndex, nint fallbackTrampoline) => nid switch
 	{
-		MutexLockStubNid => EmitGuestMutexLockStub(blockTlsIndex, fallbackTrampoline),
-		MutexUnlockStubNid => EmitGuestMutexUnlockStub(blockTlsIndex, fallbackTrampoline),
+		MutexLockStubNid or PosixMutexLockStubNid => EmitGuestMutexLockStub(blockTlsIndex, fallbackTrampoline),
+		MutexUnlockStubNid or PosixMutexUnlockStubNid => EmitGuestMutexUnlockStub(blockTlsIndex, fallbackTrampoline),
 		_ => throw new InvalidOperationException("The import has no mutex stub: " + nid),
 	};
 
