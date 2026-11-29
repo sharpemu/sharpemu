@@ -131,6 +131,20 @@ public sealed class DescriptorBindingAliasTests
         Assert.Equal(new uint[] { 0, 1, 1 }, DescriptorBindingAliases.Group(descriptors, [flat, volume, volume]));
     }
 
+    // Images that Apply would keep apart, being used differently, form no group: a dispatch whose sampled and storage images
+    // happen to share a descriptor keys the same program, and so the same module, as one whose images differ.
+    [Fact]
+    public void EqualWordsUnderDifferentUsesFormNoGroup()
+    {
+        uint[] words = [1, 2, 3, 4, 5, 6, 7, 8];
+        uint[][] descriptors = [[9, 9, 9, 9, 9, 9, 9, 9], words, [.. words]];
+        var view = default(ImageSpecialization) with { IndirectRoot = DescriptorConstants.NoIndex };
+        ImageResource sampled = new() { ResourceClass = ImageResourceClass.Sampled, Read = true };
+        ImageResource storage = new() { ResourceClass = ImageResourceClass.Storage, Written = true };
+        Assert.Empty(DescriptorBindingAliases.Group(descriptors, [view, view, view], [sampled, sampled, storage]));
+        Assert.Equal(new uint[] { 0, 1, 1 }, DescriptorBindingAliases.Group(descriptors, [view, view, view], [storage, sampled, sampled]));
+    }
+
     [Fact]
     public void EqualWordsKeepDifferentViewsAndSamplerModesSeparate()
     {
