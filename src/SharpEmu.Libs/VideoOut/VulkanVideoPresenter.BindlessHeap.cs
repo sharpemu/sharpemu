@@ -793,8 +793,19 @@ internal static unsafe partial class VulkanVideoPresenter
                 WriteHeapImage(entry.Slot, entry.Index, view);
             }
 
-            // A deleted image is freed once no element of the heap names its view.
-            released?.Invoke();
+            // A deleted image is freed once no element of the heap names its view and no recorded user of set 1 can
+            // still sample it: the guest may rewrite a record (revalidation) while earlier work reading it is pending.
+            if (released is not null)
+            {
+                if (_scheduler.IsTickComplete(_heapLastBoundTick))
+                {
+                    released();
+                }
+                else
+                {
+                    _scheduler.QueueCompletionAction(released);
+                }
+            }
         }
 
         // The numeric class of the view an array of this slot holds for the record, or Unsupported when it holds none:
