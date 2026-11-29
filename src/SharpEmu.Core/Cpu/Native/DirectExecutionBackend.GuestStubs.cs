@@ -76,6 +76,11 @@ public sealed unsafe partial class DirectExecutionBackend
 			return MemoryStubsEnabled ? EmitGuestMemoryStub(nid, fallbackTrampoline) : null;
 		}
 
+		if (IsMutexStubImport(nid))
+		{
+			return _mutexStubsReady ? EmitGuestMutexStub(nid, _guestFastPathTlsIndex, fallbackTrampoline) : null;
+		}
+
 		return null;
 	}
 

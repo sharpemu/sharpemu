@@ -1,0 +1,146 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Iced.Intel;
+using SharpEmu.HLE;
+using SharpEmu.Libs.Kernel;
+using static Iced.Intel.AssemblerRegisters;
+
+namespace SharpEmu.Core.Cpu.Native;
+
+public sealed unsafe partial class DirectExecutionBackend
+{
+	internal const string MutexLockStubNid = "9UK1vLZQft4";
+	internal const string MutexUnlockStubNid = "tn3VlD0hG60";
+	internal const uint WindowsTebTlsSlotsOffset = 0x1480;
+	internal const uint WindowsTebTlsExpansionSlotsOffset = 0x1780;
+	internal const uint WindowsTebTlsSlotCount = 64;
+	internal const uint WindowsTlsMaximumSlots = 1088;
+
+	private static readonly bool MutexStubsEnabled =
+		!string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_HLE_FAST_MUTEX"), "0", StringComparison.Ordinal);
+
+	private uint _guestFastPathTlsIndex = uint.MaxValue;
+	private bool _mutexStubsReady;
+
+	internal static bool IsMutexStubImport(string nid) => nid is MutexLockStubNid or MutexUnlockStubNid;
+
+	private void ConfigureGuestStubs()
+	{
+		_mutexStubsReady = false;
+		if (!OperatingSystem.IsWindows() ||
+			RuntimeInformation.ProcessArchitecture != Architecture.X64 ||
+			!MutexStubsEnabled ||
+			_logAllImports ||
+			!string.IsNullOrEmpty(_importFilter) ||
+			!KernelPthreadCompatExports.NativeMutexStubsAllowed)
+		{
+			return;
+		}
+
+		if (_guestFastPathTlsIndex == uint.MaxValue)
+		{
+			_guestFastPathTlsIndex = TlsAlloc();
+		}
+
+		if (_guestFastPathTlsIndex >= WindowsTlsMaximumSlots)
+		{
+			Console.Error.WriteLine("[LOADER][WARN] Native mutex stubs disabled: no TLS slot for the guest fast-path block.");
+			return;
+		}
+
+		var tlsIndex = _guestFastPathTlsIndex;
+		GuestFastPath.Enable(block => TlsSetValue(tlsIndex, block));
+		KernelPthreadCompatExports.EnableNativeMutexWords();
+		_mutexStubsReady = true;
+		Console.Error.WriteLine($"[LOADER][INFO] Native mutex stubs enabled: TLS slot {tlsIndex}.");
+	}
+
+	internal static List<byte> EmitGuestMutexStub(string nid, uint blockTlsIndex, nint fallbackTrampoline) => nid switch
+	{
+		MutexLockStubNid => EmitGuestMutexLockStub(blockTlsIndex, fallbackTrampoline),
+		MutexUnlockStubNid => EmitGuestMutexUnlockStub(blockTlsIndex, fallbackTrampoline),
+		_ => throw new InvalidOperationException("The import has no mutex stub: " + nid),
+	};
+
+	private static void EmitGuestMutexEntry(Assembler a, uint blockTlsIndex, Label slow)
+	{
+		if (blockTlsIndex >= WindowsTlsMaximumSlots)
+		{
+			throw new ArgumentOutOfRangeException(nameof(blockTlsIndex));
+		}
+
+		a.test(rdi, rdi);
+		a.jz(slow);
+		EmitGuestUserPointerCheck(a, rdi, slow);
+		a.mov(rax, __qword_ptr[rdi]);
+		EmitGuestUserPointerCheck(a, rax, slow);
+		a.mov(r10, KernelPthreadCompatExports.NativeMutexMagic);
+		a.cmp(__qword_ptr[rax + KernelPthreadCompatExports.NativeMutexMagicOffset], r10);
+		a.jne(slow);
+		a.db(0x65, 0x4C, 0x8B, 0x14, 0x25);
+		if (blockTlsIndex < WindowsTebTlsSlotCount)
+		{
+			a.dd(WindowsTebTlsSlotsOffset + blockTlsIndex * 8);
+		}
+		else
+		{
+			a.dd(WindowsTebTlsExpansionSlotsOffset);
+			a.test(r10, r10);
+			a.jz(slow);
+			a.mov(r10, __qword_ptr[r10 + (int)((blockTlsIndex - WindowsTebTlsSlotCount) * 8)]);
+		}
+
+		a.test(r10, r10);
+		a.jz(slow);
+		a.mov(r10, __qword_ptr[r10 + GuestFastPath.BlockSelfHandleOffset]);
+		a.test(r10, r10);
+		a.jz(slow);
+		a.mov(r11, rax);
+	}
+
+	internal static List<byte> EmitGuestMutexLockStub(uint blockTlsIndex, nint fallbackTrampoline)
+	{
+		var a = new Assembler(64);
+		var slow = a.CreateLabel();
+		EmitGuestMutexEntry(a, blockTlsIndex, slow);
+		a.xor(eax, eax);
+		a.@lock.cmpxchg(__qword_ptr[r11 + KernelPthreadCompatExports.NativeMutexOwnerOffset], r10);
+		a.jne(slow);
+		a.mov(__dword_ptr[r11 + KernelPthreadCompatExports.NativeMutexRecursionOffset], 1);
+		a.xor(eax, eax);
+		a.ret();
+
+		a.Label(ref slow);
+		EmitGuestStubFallback(a, fallbackTrampoline);
+		return AssembleGuestStub(a);
+	}
+
+	internal static List<byte> EmitGuestMutexUnlockStub(uint blockTlsIndex, nint fallbackTrampoline)
+	{
+		var a = new Assembler(64);
+		var slow = a.CreateLabel();
+		var restore = a.CreateLabel();
+		EmitGuestMutexEntry(a, blockTlsIndex, slow);
+		a.cmp(__qword_ptr[r11 + KernelPthreadCompatExports.NativeMutexOwnerOffset], r10);
+		a.jne(slow);
+		a.cmp(__dword_ptr[r11 + KernelPthreadCompatExports.NativeMutexRecursionOffset], 1);
+		a.jne(slow);
+		a.mov(__dword_ptr[r11 + KernelPthreadCompatExports.NativeMutexRecursionOffset], 0);
+		a.mov(rax, r10);
+		a.xor(r10d, r10d);
+		a.@lock.cmpxchg(__qword_ptr[r11 + KernelPthreadCompatExports.NativeMutexOwnerOffset], r10);
+		a.jne(restore);
+		a.xor(eax, eax);
+		a.ret();
+
+		a.Label(ref restore);
+		a.mov(__dword_ptr[r11 + KernelPthreadCompatExports.NativeMutexRecursionOffset], 1);
+		a.Label(ref slow);
+		EmitGuestStubFallback(a, fallbackTrampoline);
+		return AssembleGuestStub(a);
+	}
+}
