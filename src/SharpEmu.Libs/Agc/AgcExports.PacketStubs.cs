@@ -218,6 +218,30 @@ public static partial class AgcExports
 
     private const string GetDataPacketPayloadAddressNid = "V++UgBtQhn0";
 
+    internal const int ShRegistersStubMaxRegisters = 256;
+
+    internal const int ShRegistersStubMaxSortedRegisters = 16;
+
+    private const string CreatePrimStateNid = "D9sr1xGUriE";
+
+    public static bool TryGetPrimStateStub(string nid) => nid == CreatePrimStateNid;
+
+    internal const int PrimStateShaderTypeOffset = (int)ShaderTypeOffset;
+    internal const int PrimStateSpecialsOffset = (int)ShaderSpecialsOffset;
+    internal const int PrimStateGsShaderType = GsShaderType;
+    internal const int PrimStateGsBackShaderType = GsBackShaderType;
+    internal const int PrimStateHsShaderType = HsShaderType;
+    internal const int PrimStateStagesOffset = (int)ShaderSpecialVgtShaderStagesEnOffset;
+    internal const uint PrimStateGsEnableBit = VgtShaderStagesGsEnableBit;
+    internal const int PrimStateGsOutOffset = (int)ShaderSpecialVgtGsOutPrimTypeOffset;
+    internal const uint PrimStateGsOutRegister = VgtGsOutPrimType;
+    internal const int PrimStateGeCntlOffset = (int)ShaderSpecialGeCntlOffset;
+    internal const int PrimStateGeUserVgprEnOffset = (int)ShaderSpecialGeUserVgprEnOffset;
+    internal const uint PrimStatePrimitiveTypeRegister = VgtPrimitiveType;
+    internal const int PrimStateMappedPrimitiveTypes = 64;
+
+    internal static uint PrimStateGsOut(uint primitiveType) => AgcPrimitiveHelpers.PrimitiveTypeToGsOut(primitiveType);
+
     /// <summary>The header bits sceAgcGetDataPacketPayloadAddress tests for a type-0 packet (its count field).</summary>
     public const uint PayloadAddressCountMask = 0x3FFF_0000u;
 

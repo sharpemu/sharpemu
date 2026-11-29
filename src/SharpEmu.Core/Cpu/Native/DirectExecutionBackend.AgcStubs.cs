@@ -17,7 +17,8 @@ public sealed unsafe partial class DirectExecutionBackend
 
 	internal static bool IsAgcStubImport(string nid) =>
 		AgcExports.TryGetPacketStubSpec(nid, out _) || AgcExports.TryGetVariablePacketStub(nid, out _) ||
-		AgcExports.TryGetRegIndirectPatchStub(nid, out _) || AgcExports.TryGetPayloadAddressStub(nid);
+		AgcExports.TryGetRegIndirectPatchStub(nid, out _) || AgcExports.TryGetPayloadAddressStub(nid) ||
+		AgcExports.TryGetPrimStateStub(nid);
 
 	internal static bool IsAgcStubAllowed(string nid, bool packetStubsEnabled, bool patchStubsEnabled, IModuleManager exports)
 	{
@@ -31,7 +32,7 @@ public sealed unsafe partial class DirectExecutionBackend
 			return patchStubsEnabled && exports.TryGetExport(nid, out _);
 		}
 
-		if (AgcExports.TryGetPayloadAddressStub(nid))
+		if (AgcExports.TryGetPayloadAddressStub(nid) || AgcExports.TryGetPrimStateStub(nid))
 		{
 			return exports.TryGetExport(nid, out _);
 		}
@@ -42,10 +43,14 @@ public sealed unsafe partial class DirectExecutionBackend
 	internal static List<byte> EmitGuestAgcStub(string nid, nint fallbackTrampoline) =>
 		AgcExports.TryGetPayloadAddressStub(nid)
 			? EmitGuestAgcPayloadAddressStub(fallbackTrampoline)
+			: AgcExports.TryGetPrimStateStub(nid)
+			? EmitGuestAgcPrimStateStub(fallbackTrampoline)
 			: AgcExports.TryGetRegIndirectPatchStub(nid, out var patchSpec)
 			? EmitGuestAgcRegIndirectPatchStub(patchSpec, fallbackTrampoline)
 			: AgcExports.TryGetVariablePacketStub(nid, out var variableKind)
-			? EmitGuestAgcVariablePacketStub(variableKind, fallbackTrampoline)
+			? variableKind == AgcVariablePacketStub.ShRegisters
+				? EmitGuestAgcShRegistersStub(fallbackTrampoline)
+				: EmitGuestAgcVariablePacketStub(variableKind, fallbackTrampoline)
 			: AgcExports.TryGetPacketStubSpec(nid, out var packetSpec)
 			? EmitGuestAgcPacketStub(packetSpec, fallbackTrampoline)
 			: throw new InvalidOperationException("The import has no AGC stub: " + nid);
