@@ -10,21 +10,27 @@ namespace SharpEmu.HLE;
 // ends the game. While the host compiles a pipeline a frame waits for (Begin), and for a short grace after the last such
 // wait ends (one frame waits on several compiles in a row), a long guest sleep that has run its time does not return
 // (HoldLongSleep), so the watchdog sees one long sleep instead of many checks. Short sleeps, which pace audio and frames,
-// are left alone. SHARPEMU_HOLD_SLEEPS_DURING_COMPILES=0 turns this off. When the first sleep starts being held and
-// when the last held one returns, a line is written (HostCompileStallLog) so the launcher can show it over the game.
-internal sealed class HostCompileStall(TimeSpan longSleep, TimeSpan grace, bool enabled, Action<bool>? held = null)
+// are left alone. A wait counts once it has lasted minimumWait: a pipeline the host loads from its cache keeps the frame
+// for a few milliseconds, which a watchdog never notices, and holding sleeps (and their grace) for each of the many loads
+// of a scene would slow the game and report compiles that do not happen. SHARPEMU_HOLD_SLEEPS_DURING_COMPILES=0 turns
+// this off. When the first sleep starts being held and when the last held one returns, a line is written
+// (HostCompileStallLog) so the launcher can show it over the game.
+internal sealed class HostCompileStall(TimeSpan longSleep, TimeSpan grace, bool enabled, Action<bool>? held = null,
+    TimeSpan minimumWait = default)
 {
     public static HostCompileStall Shared { get; } = new(
         TimeSpan.FromMilliseconds(100),
         TimeSpan.FromMilliseconds(500),
         Environment.GetEnvironmentVariable("SHARPEMU_HOLD_SLEEPS_DURING_COMPILES") != "0",
-        static holding => Console.Error.WriteLine(holding ? HostCompileStallLog.HeldLine : HostCompileStallLog.ReleasedLine));
+        static holding => Console.Error.WriteLine(holding ? HostCompileStallLog.HeldLine : HostCompileStallLog.ReleasedLine),
+        TimeSpan.FromMilliseconds(50));
 
     private readonly object _gate = new();
-    private int _active;
+    // The Stopwatch timestamps the waits in progress started at.
+    private readonly List<long> _starts = [];
     // Sleeps waiting in HoldLongSleep.
     private int _holding;
-    // The Stopwatch timestamp the last stall ended at; 0 before the first.
+    // The Stopwatch timestamp the last wait of at least minimumWait ended at; 0 before the first.
     private long _lastEnd;
 
     // Marks a wait for a host compile until the scope is disposed.
@@ -35,12 +41,13 @@ internal sealed class HostCompileStall(TimeSpan longSleep, TimeSpan grace, bool 
             return default;
         }
 
+        var start = Stopwatch.GetTimestamp();
         lock (_gate)
         {
-            _active++;
+            _starts.Add(start);
         }
 
-        return new Scope(this);
+        return new Scope(this, start);
     }
 
     // Returns once no compile has held a frame for the grace period. A sleep shorter than longSleep returns at once.
@@ -58,19 +65,26 @@ internal sealed class HostCompileStall(TimeSpan longSleep, TimeSpan grace, bool 
             {
                 while (true)
                 {
-                    var remaining = Timeout.InfiniteTimeSpan;
-                    if (_active == 0)
+                    // A wait that has not lasted minimumWait yet holds nothing until it has.
+                    var untilCounted = Timeout.InfiniteTimeSpan;
+                    var counted = false;
+                    if (_starts.Count != 0)
                     {
-                        if (_lastEnd == 0)
+                        var oldest = Stopwatch.GetElapsedTime(_starts.Min());
+                        counted = oldest >= minimumWait;
+                        untilCounted = counted ? Timeout.InfiniteTimeSpan : minimumWait - oldest;
+                    }
+
+                    var remaining = Timeout.InfiniteTimeSpan;
+                    if (!counted)
+                    {
+                        var graceLeft = _lastEnd == 0 ? TimeSpan.Zero : grace - Stopwatch.GetElapsedTime(_lastEnd);
+                        if (graceLeft <= TimeSpan.Zero)
                         {
                             return;
                         }
 
-                        remaining = grace - Stopwatch.GetElapsedTime(_lastEnd);
-                        if (remaining <= TimeSpan.Zero)
-                        {
-                            return;
-                        }
+                        remaining = untilCounted == Timeout.InfiniteTimeSpan || graceLeft < untilCounted ? graceLeft : untilCounted;
                     }
 
                     if (!holding)
@@ -96,12 +110,16 @@ internal sealed class HostCompileStall(TimeSpan longSleep, TimeSpan grace, bool 
         }
     }
 
-    private void End()
+    private void End(long start)
     {
         lock (_gate)
         {
-            _active--;
-            _lastEnd = Stopwatch.GetTimestamp();
+            _starts.Remove(start);
+            if (Stopwatch.GetElapsedTime(start) >= minimumWait)
+            {
+                _lastEnd = Stopwatch.GetTimestamp();
+            }
+
             Monitor.PulseAll(_gate);
         }
     }
@@ -109,10 +127,15 @@ internal sealed class HostCompileStall(TimeSpan longSleep, TimeSpan grace, bool 
     public readonly struct Scope : IDisposable
     {
         private readonly HostCompileStall? _owner;
+        private readonly long _start;
 
-        internal Scope(HostCompileStall owner) => _owner = owner;
+        internal Scope(HostCompileStall owner, long start)
+        {
+            _owner = owner;
+            _start = start;
+        }
 
-        public void Dispose() => _owner?.End();
+        public void Dispose() => _owner?.End(_start);
     }
 }
 

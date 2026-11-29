@@ -14,6 +14,7 @@ public sealed class HostCompileStallTests
     private static readonly TimeSpan LongSleep = TimeSpan.FromMilliseconds(100);
     private static readonly TimeSpan Grace = TimeSpan.FromMilliseconds(200);
     private static readonly TimeSpan Quick = TimeSpan.FromMilliseconds(50);
+    private static readonly TimeSpan MinimumWait = TimeSpan.FromMilliseconds(100);
 
     [Fact]
     public void ALongSleepWithNoStallReturnsAtOnce()
@@ -113,6 +114,40 @@ public sealed class HostCompileStallTests
         sleeper.Start();
         Assert.True(started.Wait(TimeSpan.FromSeconds(5)));
         return (sleeper, () => Volatile.Read(ref returned));
+    }
+
+    // A pipeline loaded from the host's cache keeps its frame for milliseconds: neither the wait nor the grace after it
+    // holds a sleep.
+    [Fact]
+    public void AWaitShorterThanTheMinimumHoldsNothing()
+    {
+        var reports = new List<bool>();
+        var stall = new HostCompileStall(LongSleep, Grace, enabled: true, held => reports.Add(held), MinimumWait);
+        using (stall.Begin())
+        {
+            Assert.True(Elapsed(() => stall.HoldLongSleep(TimeSpan.FromSeconds(1))) < Quick);
+        }
+
+        Assert.True(Elapsed(() => stall.HoldLongSleep(TimeSpan.FromSeconds(1))) < Quick);
+        Assert.Empty(reports);
+    }
+
+    [Fact]
+    public void AWaitHoldsSleepsOnceItHasLastedTheMinimum()
+    {
+        var stall = new HostCompileStall(LongSleep, Grace, enabled: true, minimumWait: MinimumWait);
+        var compile = stall.Begin();
+        Thread.Sleep(MinimumWait + Quick);
+        var (sleeper, returned) = StartSleeper(stall);
+
+        Thread.Sleep(Quick);
+        Assert.True(sleeper.IsAlive);
+        var ended = Stopwatch.GetTimestamp();
+        compile.Dispose();
+
+        Assert.True(sleeper.Join(TimeSpan.FromSeconds(5)));
+        var held = Stopwatch.GetElapsedTime(ended, returned());
+        Assert.True(held >= Grace - TimeSpan.FromMilliseconds(10), $"returned {held.TotalMilliseconds} ms after the stall");
     }
 
     [Fact]
