@@ -99,7 +99,11 @@ internal sealed unsafe class LayoutComputeRunner : IDisposable
                 SType = StructureType.PipelineShaderStageRequiredSubgroupSizeCreateInfo,
                 RequiredSubgroupSize = 32,
             };
-            var pinSubgroup32 = !IsMesh && request.HostComputeSubgroup32 && harness.Vulkan.CanRequireComputeSubgroup32;
+            // As the presenter does (ComputeRequiredSubgroupSize): a guest wave32 maps to one 32-lane host
+            // subgroup (NativeWave32Lowering), so its pipeline is pinned to 32 lanes whatever the request asks
+            // of a wave64; a driver left to choose runs compute in 64-lane subgroups on RDNA.
+            var pinSubgroup32 = !IsMesh && (request.WaveSize == 32 || request.HostComputeSubgroup32) &&
+                harness.Vulkan.CanRequireComputeSubgroup32;
             var stage = new PipelineShaderStageCreateInfo
             {
                 SType = StructureType.PipelineShaderStageCreateInfo,
