@@ -383,6 +383,8 @@ public unsafe class GpuBuffer : IDisposable
             native, GetAccessStage(sourceBefore | destinationBefore), PipelineStageFlags.TransferBit, DependencyFlags.ByRegionBit,
             0, null, 2, before, 0, null, BarrierSource.Copy);
         var copy = new BufferCopy(sourceOffset, destinationOffset, size);
+        if (GpuCheckpoints.Enabled && Usage == GpuBufferUsage.Download)
+            GpuCheckpoints.RecordReadbackCopy(native, command.Owner.CurrentTick, sourceOffset, destinationOffset, size);
         using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
         {
             vk.CmdCopyBuffer(native, source.Handle, Handle, 1, &copy);

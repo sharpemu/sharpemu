@@ -510,6 +510,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 };
                 using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
                 {
+                    if (Gpu.Vulkan.GpuCheckpoints.Enabled)
+                        Gpu.Vulkan.GpuCheckpoints.Record(_commandBuffer, Gpu.Scheduling.RecordedOperation.PresentCopy,
+                            _scheduler.CurrentTick, sourceWidth, sourceHeight, destinationWidth, destinationHeight, 0);
                     _vk.CmdCopyImage(
                         _commandBuffer,
                         source.Image,
@@ -524,6 +527,9 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
                 {
+                    if (Gpu.Vulkan.GpuCheckpoints.Enabled)
+                        Gpu.Vulkan.GpuCheckpoints.Record(_commandBuffer, Gpu.Scheduling.RecordedOperation.PresentBlit,
+                            _scheduler.CurrentTick, sourceWidth, sourceHeight, destinationWidth, destinationHeight, 0);
                     _vk.CmdBlitImage(
                         _commandBuffer,
                         source.Image,
@@ -663,6 +669,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 };
                 using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
                 {
+                    if (Gpu.Vulkan.GpuCheckpoints.Enabled)
+                        Gpu.Vulkan.GpuCheckpoints.Record(_commandBuffer, Gpu.Scheduling.RecordedOperation.ImageReadback,
+                            _scheduler.CurrentTick, _extent.Width, _extent.Height, 1, 0, 0);
                     _vk.CmdCopyImageToBuffer(
                         _commandBuffer,
                         presentationTarget,

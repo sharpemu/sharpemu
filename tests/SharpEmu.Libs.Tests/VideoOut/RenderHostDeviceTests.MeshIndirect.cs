@@ -84,7 +84,7 @@ public sealed unsafe partial class RenderHostDeviceTests
                 var command = new CommandBuffer(scheduler.Current.Handle);
                 uint* words = stackalloc uint[4] { count, instances, 0, 0 };
                 _vulkan.Vk.CmdUpdateBuffer(command, arguments.Handle, 0, 16, words);
-                prepared.Record(command);
+                prepared.Record(command, scheduler.CurrentTick);
                 scheduler.Finish();
                 return prepared.ReadStatus();
             }
@@ -133,7 +133,7 @@ public sealed unsafe partial class RenderHostDeviceTests
                 var command = new CommandBuffer(scheduler.Current.Handle);
                 uint* words = stackalloc uint[4] { count, instances, 9, 5 };
                 _vulkan.Vk.CmdUpdateBuffer(command, arguments.Handle, 0, 16, words);
-                prepared.Record(command);
+                prepared.Record(command, scheduler.CurrentTick);
                 var barrier = new MemoryBarrier
                 {
                     SType = StructureType.MemoryBarrier, SrcAccessMask = AccessFlags.ShaderWriteBit,
@@ -223,7 +223,7 @@ public sealed unsafe partial class RenderHostDeviceTests
                     else BinaryPrimitives.WriteUInt32LittleEndian(destination, (uint)(index + 1));
                 }
                 fixed (byte* data = indexBytes) _vulkan.Vk.CmdUpdateBuffer(command, indices.Handle, 0, 36, data);
-                prepared.Record(command);
+                prepared.Record(command, scheduler.CurrentTick);
                 var barrier = new MemoryBarrier
                 {
                     SType = StructureType.MemoryBarrier, SrcAccessMask = AccessFlags.ShaderWriteBit,

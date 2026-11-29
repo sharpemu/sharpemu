@@ -258,6 +258,8 @@ internal sealed unsafe class VulkanTickDevice : IGpuTickDevice
             }
 
             var result = _vk.QueueSubmit2(_queue, 1, &submitInfo, default);
+            if (result == Result.ErrorDeviceLost)
+                GpuCheckpoints.DumpOnce();
             if (result == Result.Success && CommandProfile is { } profile)
             {
                 foreach (var buffer in buffers)

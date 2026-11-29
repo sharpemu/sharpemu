@@ -131,7 +131,7 @@ internal static unsafe partial class VulkanVideoPresenter
             public void Record(Silk.NET.Vulkan.CommandBuffer command)
             {
                 _recorded = true;
-                _resources!.Record(command);
+                _resources!.Record(command, owner._scheduler.CurrentTick);
             }
 
             public void Dispatch()

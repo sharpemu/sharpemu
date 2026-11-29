@@ -84,6 +84,8 @@ public sealed unsafe class GpuTiler : IDisposable
     private readonly Func<ulong, GpuRingBuffer> _getStream;
     private readonly TickDescriptorPools _pools;
     private readonly Pipeline[] _pipelines = new Pipeline[PipelineCount];
+    private readonly ulong[]? _checkpointBlockHashes = GpuCheckpoints.Enabled ? new ulong[PipelineCount] : null;
+    private ulong _d16ToD24Hash, _d16ToD32Hash, _d24ToD16Hash, _d32ToD16Hash, _swapBgra16Hash;
     private DescriptorSetLayout _descriptorLayout;
     private PipelineLayout _pipelineLayout;
     private Pipeline _d16ToD24;
@@ -347,6 +349,8 @@ public sealed unsafe class GpuTiler : IDisposable
         var kindIndex = (slot / ElementSizeCount) % KindCount;
         var spirv = TilerShaders.CreateBlockCopy((TilerBlockShape)kindIndex, 1u << (int)elementIndex, directionIndex != 0);
         _pipelines[slot] = CreateComputePipeline(spirv, $"tiler kind={kindIndex} bytes={1u << (int)elementIndex} tile={directionIndex}");
+        if (_checkpointBlockHashes is not null)
+            _checkpointBlockHashes[slot] = GpuCheckpoints.HashProgram(spirv);
         return _pipelines[slot];
     }
 
@@ -640,7 +644,12 @@ public sealed unsafe class GpuTiler : IDisposable
             Vulkan.NativeBindingEpoch.Advance();
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
             {
-                vk.CmdDispatch(command, (dispatch.Arguments.Width + 7) / 8, (dispatch.Arguments.Height + 7) / 8, dispatch.Arguments.Depth);
+                var groupsX = (dispatch.Arguments.Width + 7) / 8;
+                var groupsY = (dispatch.Arguments.Height + 7) / 8;
+                if (_checkpointBlockHashes is not null)
+                    GpuCheckpoints.Record(command, RecordedOperation.TileTransfer, _scheduler.CurrentTick, groupsX, groupsY,
+                        dispatch.Arguments.Depth, dispatch.PipelineSlot, dispatch.ArgumentsOffset, cs: _checkpointBlockHashes[dispatch.PipelineSlot]);
+                vk.CmdDispatch(command, groupsX, groupsY, dispatch.Arguments.Depth);
             }
         }
 
@@ -770,10 +779,14 @@ public sealed unsafe class GpuTiler : IDisposable
     public void ConvertDepth16(TilerBufferSpan source, TilerBufferSpan target, DepthConversionDirection direction, bool useFloat32Depth, in DepthConversionLayout layout)
     {
         ref var pipeline = ref (direction == DepthConversionDirection.Widen ? ref (useFloat32Depth ? ref _d16ToD32 : ref _d16ToD24) : ref (useFloat32Depth ? ref _d32ToD16 : ref _d24ToD16));
+        ref var hash = ref (direction == DepthConversionDirection.Widen
+            ? ref (useFloat32Depth ? ref _d16ToD32Hash : ref _d16ToD24Hash)
+            : ref (useFloat32Depth ? ref _d32ToD16Hash : ref _d24ToD16Hash));
         if (pipeline.Handle == 0)
         {
             var spirv = direction == DepthConversionDirection.Widen ? TilerShaders.CreateDepthWiden(useFloat32Depth) : TilerShaders.CreateDepthNarrow(useFloat32Depth);
             pipeline = CreateComputePipeline(spirv, $"depth16 {direction} d32={useFloat32Depth}");
+            hash = GpuCheckpoints.HashProgram(spirv);
         }
 
         var sourceElement = direction == DepthConversionDirection.Widen ? 2UL : 4UL;
@@ -867,6 +880,9 @@ public sealed unsafe class GpuTiler : IDisposable
                 });
                 using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
                 {
+                    if (GpuCheckpoints.Enabled)
+                        GpuCheckpoints.Record(command, RecordedOperation.TileDepthConversion, _scheduler.CurrentTick,
+                            (uint)groupsX, rows, 1, (uint)direction, sourceRelative, cs: hash);
                     vk.CmdDispatch(command, (uint)groupsX, rows, 1);
                 }
                 row += rows;
@@ -882,7 +898,9 @@ public sealed unsafe class GpuTiler : IDisposable
     {
         if (_swapBgra16.Handle == 0)
         {
-            _swapBgra16 = CreateComputePipeline(TilerShaders.CreateBgra16Swap(), "bgra16 swap");
+            var spirv = TilerShaders.CreateBgra16Swap();
+            _swapBgra16 = CreateComputePipeline(spirv, "bgra16 swap");
+            _swapBgra16Hash = GpuCheckpoints.HashProgram(spirv);
         }
 
         if (pixels == 0)
@@ -912,7 +930,11 @@ public sealed unsafe class GpuTiler : IDisposable
         PushArguments(command, new TileTransferArguments { SourceBase = inputBinding.Base, DestinationBase = outputBinding.Base, Width = pixels });
         using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
         {
-            vk.CmdDispatch(command, (pixels + 63) / 64, 1, 1);
+            var groupsX = (pixels + 63) / 64;
+            if (GpuCheckpoints.Enabled)
+                GpuCheckpoints.Record(command, RecordedOperation.TileSwapBgra16, _scheduler.CurrentTick,
+                    groupsX, 1, 1, pixels, 0, cs: _swapBgra16Hash);
+            vk.CmdDispatch(command, groupsX, 1, 1);
         }
         barriers[1].SrcAccessMask = AccessFlags2.ShaderWriteBit;
         barriers[1].DstAccessMask = AccessFlags2.TransferReadBit;

@@ -238,7 +238,7 @@ internal static unsafe partial class VulkanVideoPresenter
                             $"arguments=0x{argumentsAddress:X16} capacity={capacity}.");
                 });
                 _recorded = true;
-                resources.Record(command);
+                resources.Record(command, _tick);
             }
 
             public void Draw()

@@ -545,6 +545,19 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     private void SetDrawDebugPhase(ulong submitId, in DrawCall draw, uint phase) =>
         _host.SetDebugInformation(draw.Operation, submitId, phase, draw.Count, 0, draw.InstanceCount, draw.FirstInstance);
 
+    private void RecordDrawCheckpoint(ResolvedDraw record, in DrawState state)
+    {
+        ref readonly var draw = ref record.Draw;
+        var indirect = record.Emission.IndirectArgumentsAddress;
+        var operation = indirect == 0 ? draw.Operation
+            : record.Emission.Indexed ? RecordedOperation.DrawIndexedIndirect : RecordedOperation.DrawAutoIndirect;
+        var firstVertex = record.Emission.Indexed ? unchecked((uint)record.Emission.VertexOffset) : record.Emission.FirstVertex;
+        _host.RecordCheckpoint(operation, record.SubmitId, draw.Count, draw.InstanceCount,
+            firstVertex, record.Emission.FirstInstance, indirect != 0 ? indirect : record.Index.Address,
+            state.Programs.VertexInput.Stage.Program?.Hash ?? 0,
+            state.PixelActive ? state.Programs.PixelInput.Stage.Program?.Hash ?? 0 : 0);
+    }
+
     private IPreparedBindings PrepareBindings(in ShaderStageResources stage)
     {
         var bindings = _host.PrepareBindings(stage);
@@ -826,6 +839,9 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         {
             _host.InsertDrawTraceMarker(IndexedDrawTrace.CreateLabel(trace, submitId, record.PacketAddress));
         }
+
+        if (Vulkan.GpuCheckpoints.Enabled)
+            RecordDrawCheckpoint(record, in state);
 
         if (indirectMesh is not null)
         {
@@ -1188,6 +1204,9 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         {
             SetDrawDebugPhase(submitId, in draw, 0x500);
         }
+
+        if (Vulkan.GpuCheckpoints.Enabled)
+            RecordDrawCheckpoint(record, in state);
 
         if (emission.IndirectArgumentsAddress != 0 && emission.Indexed)
         {

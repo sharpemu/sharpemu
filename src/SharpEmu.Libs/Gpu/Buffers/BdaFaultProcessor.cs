@@ -38,6 +38,7 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
     private readonly DescriptorSetLayout _layout;
     private readonly PipelineLayout _pipelineLayout;
     private readonly Pipeline _pipeline;
+    private readonly ulong _shaderHash;
     private readonly DescriptorPool _pool;
     private uint _currentArea;
 
@@ -76,6 +77,7 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
         RequireSuccess(vk.CreateDescriptorSetLayout(device.Device, &layoutInfo, null, out _layout), "Fault-buffer descriptor layout creation");
 
         var spirv = SpirvFixedShaders.CreateFaultBufferProcess();
+        _shaderHash = GpuCheckpoints.HashProgram(spirv);
         ShaderModule module;
         fixed (byte* code = spirv)
         {
@@ -229,7 +231,11 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
         var threads = _pageCount / 32;
         using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
         {
-            vk.CmdDispatch(command, (uint)((threads + 63) / 64), 1, 1);
+            var groupsX = (uint)((threads + 63) / 64);
+            if (GpuCheckpoints.Enabled)
+                GpuCheckpoints.Record(command, RecordedOperation.ProcessBdaFaults, _scheduler.CurrentTick,
+                    groupsX, 1, 1, 0, threads, cs: _shaderHash);
+            vk.CmdDispatch(command, groupsX, 1, 1);
         }
         VulkanSynchronization.PipelineBarrier(vk,
             command, PipelineStageFlags.ComputeShaderBit, PipelineStageFlags.AllCommandsBit, DependencyFlags.ByRegionBit,

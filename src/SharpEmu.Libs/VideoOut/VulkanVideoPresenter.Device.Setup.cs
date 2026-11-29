@@ -1449,10 +1449,14 @@ internal static unsafe partial class VulkanVideoPresenter
             var deviceFaultExtension = (byte*)SilkMarshal.StringToPtr("VK_EXT_device_fault");
             var streamlineDeviceExtensions = _streamline?.DeviceExtensions ?? [];
             var dynamicExtensionPointers = new List<nint>();
+            var checkpointsAvailable = Gpu.Vulkan.GpuCheckpoints.Requested && IsDeviceExtensionAvailable(Gpu.Vulkan.GpuCheckpoints.ExtensionName);
+            var checkpointExtension = checkpointsAvailable ? (byte*)SilkMarshal.StringToPtr(Gpu.Vulkan.GpuCheckpoints.ExtensionName) : null;
             try
             {
-                var extensions = stackalloc byte*[26 + FsrDeviceFeatures.ExtensionCount + streamlineDeviceExtensions.Count + (_xess?.DeviceExtensions.Count ?? 0)];
+                var extensions = stackalloc byte*[27 + FsrDeviceFeatures.ExtensionCount + streamlineDeviceExtensions.Count + (_xess?.DeviceExtensions.Count ?? 0)];
                 var extensionCount = 0u;
+                if (checkpointsAvailable)
+                    extensions[extensionCount++] = checkpointExtension;
                 extensions[extensionCount++] = swapchainExtension;
                 if (useMemoryBudget)
                     extensions[extensionCount++] = memoryBudgetExtension;
@@ -1886,6 +1890,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     SilkMarshal.Free(pointer);
                 }
+                if (checkpointExtension != null)
+                    SilkMarshal.Free((nint)checkpointExtension);
             }
 
             _vk.GetDeviceQueue(_device, _queueFamilyIndex, 0, out _queue);
@@ -1904,6 +1910,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 _deviceInfo.SharedQueueFamilies = [_queueFamilyIndex, readbackQueueFamily];
                 Console.Error.WriteLine($"[LOADER][INFO] Vulkan async readback queue: family={readbackQueueFamily} (main family={_queueFamilyIndex})");
             }
+            if (Gpu.Vulkan.GpuCheckpoints.Requested)
+                Gpu.Vulkan.GpuCheckpoints.Initialize(_vk, _device, checkpointsAvailable, _queue,
+                    _readbackQueueFamilyIndex.HasValue ? _readbackQueue : default);
             CreateScheduler();
             CreateBufferCache();
             CreateImageCache();

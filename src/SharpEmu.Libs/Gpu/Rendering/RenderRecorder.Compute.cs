@@ -4,6 +4,7 @@
 using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Pipelines;
+using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.ShaderCompiler.Vulkan;
 using Silk.NET.Vulkan;
 
@@ -192,12 +193,13 @@ internal sealed partial class RenderRecorder
             _host.BindPipeline(PipelineBindPoint.Compute, in pipeline);
             if (threadDispatch is not null)
             {
+                if (Vulkan.GpuCheckpoints.Enabled)
+                    RecordIndirectDispatchCheckpoint(record, program.Hash);
                 threadDispatch.Dispatch();
             }
-            else if (record.IndirectArgumentsAddress == 0 || !TryDispatchIndirect(record, arguments, input))
+            else if (record.IndirectArgumentsAddress == 0 || !TryDispatchIndirect(record, arguments, input, program))
             {
-                var (groupsX, groupsY, groupsZ) = PhysicalGroups(input, record);
-                _host.Dispatch(groupsX, groupsY, groupsZ);
+                DispatchDirect(record, input, program);
             }
 
             _host.EndCheckedDispatch();
@@ -313,8 +315,7 @@ internal sealed partial class RenderRecorder
 
         _host.BeginCheckedDispatch();
         _host.BindPipeline(PipelineBindPoint.Compute, in pipeline);
-        var (groupsX, groupsY, groupsZ) = PhysicalGroups(input, record);
-        _host.Dispatch(groupsX, groupsY, groupsZ);
+        DispatchDirect(record, input, stage.Program!);
         _host.EndCheckedDispatch();
         chain.Commit(_host.TryDeferShaderAccessBarrier(), _host.DeferredBarrierPromotions);
         if (computeProgram.KnownWrite is { } known)
@@ -471,10 +472,27 @@ internal sealed partial class RenderRecorder
         return false;
     }
 
-    private bool TryDispatchIndirect(ResolvedDispatch record, IIndirectDispatchArguments? arguments, ComputeInputInfo input) =>
-        arguments is not null
+    private bool TryDispatchIndirect(ResolvedDispatch record, IIndirectDispatchArguments? arguments, ComputeInputInfo input, ShaderProgramInfo program)
+    {
+        if (Vulkan.GpuCheckpoints.Enabled)
+            RecordIndirectDispatchCheckpoint(record, program.Hash);
+        return arguments is not null
             ? _host.TryDispatchIndirect(arguments, GroupAxisOrder(input))
             : _host.TryDispatchIndirect(record.IndirectArgumentsAddress, GroupAxisOrder(input));
+    }
+
+    private void RecordIndirectDispatchCheckpoint(ResolvedDispatch record, ulong hash) =>
+        _host.RecordCheckpoint(RecordedOperation.DispatchIndirect, record.SubmitId, 0, 0, 0,
+            record.Debug.Argument3, record.IndirectArgumentsAddress, cs: hash);
+
+    private void DispatchDirect(ResolvedDispatch record, ComputeInputInfo input, ShaderProgramInfo program)
+    {
+        var (groupsX, groupsY, groupsZ) = PhysicalGroups(input, record);
+        if (Vulkan.GpuCheckpoints.Enabled)
+            _host.RecordCheckpoint(RecordedOperation.DispatchDirect, record.SubmitId, groupsX, groupsY, groupsZ,
+                record.Debug.Argument3, record.ShaderAddress, cs: program.Hash);
+        _host.Dispatch(groupsX, groupsY, groupsZ);
+    }
 
     private static int[] GroupAxisOrder(ComputeInputInfo input) =>
         Gen5SpirvTranslator.ComputeGroupAxisOrder(input.ThreadsX, input.ThreadsY, input.ThreadsZ, input.GroupIdX, input.GroupIdY, input.GroupIdZ);

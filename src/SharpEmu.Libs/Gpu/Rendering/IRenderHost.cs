@@ -136,6 +136,9 @@ public interface IRenderHost
 
     void SetDebugInformation(RecordedOperation operation, ulong submitId, uint argument0, uint argument1, uint argument2, uint argument3, ulong argument4);
 
+    void RecordCheckpoint(RecordedOperation operation, ulong submitId, uint arg0, uint arg1, uint arg2, uint arg3, ulong arg4,
+        ulong vs = 0, ulong ps = 0, ulong cs = 0) { }
+
     bool TryReadGuest(ulong address, Span<byte> destination);
 
     // The part of the range that is mapped from its start; zero when the start is unmapped.

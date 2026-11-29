@@ -179,13 +179,16 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
     // Report the fatal error, then return an exception to stop the caller.
     internal static Exception Fatal(string message)
     {
+        var deviceLost = message.Contains("DeviceLost", StringComparison.Ordinal);
+        if (deviceLost)
+            Vulkan.GpuCheckpoints.DumpOnce();
         if (ThrowOnFatal)
         {
             throw new AbandonedWorkException(message);
         }
 
         Console.Error.WriteLine($"[GPU][FATAL] {message}");
-        if (message.Contains("DeviceLost", StringComparison.Ordinal))
+        if (deviceLost)
         {
             SharpEmu.Libs.Gpu.Vulkan.DeviceFaultReport.Write();
         }

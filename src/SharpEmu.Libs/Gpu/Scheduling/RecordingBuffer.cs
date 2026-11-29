@@ -56,6 +56,21 @@ public enum RecordedOperation : uint
     EopWriteBackFlip,
     EopOnlyFlip,
     Unknown,
+    DispatchIndirect,
+    DrawIndexedIndirect,
+    DrawAutoIndirect,
+    TileTransfer,
+    TileDepthConversion,
+    TileSwapBgra16,
+    ColorToMultisampleDepthBlit,
+    ReadbackCopy,
+    DispatchThreadCounts,
+    PrepareIndirectMesh,
+    OcclusionSum,
+    ProcessBdaFaults,
+    ImageReadback,
+    PresentCopy,
+    PresentBlit,
 }
 
 public sealed class RecordingBuffer
@@ -305,6 +320,16 @@ public sealed class RecordingBuffer
         DebugArg2 = arg2;
         DebugArg3 = arg3;
         DebugArg4 = arg4;
+    }
+
+    internal void RecordCheckpoint(RecordedOperation operation, ulong submitId, uint arg0, uint arg1, uint arg2,
+        uint arg3, ulong arg4, ulong vs = 0, ulong ps = 0, ulong cs = 0)
+    {
+        if (!IsInvalid && !Ended && operation != RecordedOperation.Unknown)
+        {
+            _handleWasRequested = true;
+            Vulkan.GpuCheckpoints.Record(new CommandBuffer(Buffer), operation, submitId, arg0, arg1, arg2, arg3, arg4, vs, ps, cs);
+        }
     }
 
     public void EndRendering()
