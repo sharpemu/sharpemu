@@ -106,7 +106,7 @@ result filters, mutex warning sampling, and diagnostic selection.
 | GnmMode | 4 (plus 2 shared switches listed below; trophy key also exposed in GUI) |
 | Audio and video | 6 |
 | Input | 5 |
-| Memory and CPU | 20 |
+| Memory and CPU | 24 |
 | Loader | 11 |
 | Debugger | 1 |
 | Log channels | 76 |
@@ -282,11 +282,15 @@ These variables apply to guest memory and guest code execution.
 
 | Variable | Value | Function | Code that reads it |
 | --- | --- | --- | --- |
+| `SHARPEMU_AGC_PACKET_STUBS` | `0` | Keeps the sceAgc command builders on their managed exports. By default each of these imports gets a native x86-64 stub in the guest: the register, index, draw and dispatch packet builders, `sceAgcCbSetShRegistersDirect`, `sceAgcCbSetShRegisterRangeDirect`, the register-indirect patchers, `sceAgcGetDataPacketPayloadAddress` and `sceAgcCreatePrimState`. A stub writes what the export writes and jumps to the export for every case it does not cover, including a command buffer without room. The emulator does not install the stubs while import logging, an import filter, AGC tracing or the guest write watch is active. | `AgcExports.PacketStubs.cs`, `DirectExecutionBackend.AgcStubs.cs`, `DirectExecutionBackend.AgcStateStubs.cs`, `DirectExecutionBackend.GuestStubs.cs` |
+| `SHARPEMU_AGC_PATCH_STUBS` | `0` | Keeps only the register-indirect patchers (`sceAgcSet{Cx,Sh,Uc}RegIndirectPatch*`) on their managed exports. `SHARPEMU_AGC_PACKET_STUBS=0` turns them off too. | `AgcExports.PacketStubs.cs` |
 | `SHARPEMU_DISABLE_GUEST_ALLOCATOR_HOLE_RECOVERY` | `1` | Stops the Windows fault recovery for a guest allocator that reads an empty pool node. The default recovers the fault and continues at the allocator fallback code. | `DirectExecutionBackend.Exceptions.cs` |
 | `SHARPEMU_DISABLE_MITIGATION_RELAUNCH` | `1` | Stops the Windows relaunch of the emulator as a child process with Control Flow Guard and CET shadow stacks off. The default starts the child process. | `Program.cs`, `SelfLoader.cs` |
 | `SHARPEMU_DISABLE_NATIVE_GUEST_WORKERS` | `1` | Stops the use of native worker threads for guest thread execution on Windows. The default uses the native workers. | `DirectExecutionBackend.NativeWorker.cs` |
 | `SHARPEMU_DISABLE_POSIX_SIGNALS` | `1` | Does not install the POSIX signal handlers on Linux. The emulator then cannot recover guest faults. | `DirectExecutionBackend.PosixSignals.cs` |
 | `SHARPEMU_DISABLE_RAW_HANDLER` | `1` | Does not install the raw vectored exception handler on Windows. On POSIX hosts it stops the raw sentinel recovery. The default keeps the two functions on. | `DirectExecutionBackend.Exceptions.cs`, `DirectExecutionBackend.PosixSignals.cs` |
+| `SHARPEMU_HLE_FAST_MEMCPY` | `0` | Keeps `memcpy`, `memmove` and `memset` on their managed exports. By default native stubs in the guest copy and fill guest memory. A copy whose destination starts inside its source, a copy of 2 GiB or more, a fill larger than 1 MiB and an address below 0x10000 or above the user range take the export. | `DirectExecutionBackend.MemoryStubs.cs` |
+| `SHARPEMU_HLE_FAST_MUTEX` | `0` | Keeps `scePthreadMutexLock` and `scePthreadMutexUnlock` on their managed exports. By default on Windows x64, native stubs take a free mutex and release a single-level hold. The owner and recursion words are in the guest mutex object, and a waiters bit in the owner word sends every contended, recursive or queued case to the export. The log shows `Native mutex stubs enabled: TLS slot N` at start. The emulator does not install the stubs with pthread tracing or the mutex hand-off profile. | `DirectExecutionBackend.MutexStubs.cs`, `KernelPthreadCompatExports.cs` |
 | `SHARPEMU_HOST_WORKER_PRIORITY` | `0` | `0` leaves the emulator's render, resolve, GPU priority and staging copy worker threads at normal priority without an affinity mask. The default raises them above normal priority and keeps them off the render core when the render core reservation is active, so spinning guest threads do not delay them. | `HostLaneReservation.cs` |
 | `SHARPEMU_IGNORE_INT41` | `0` or `false` | The fault handler skips guest `int 0x41` instructions and continues at the next instruction by default. Set `0` or `false` to stop this recovery. The emulator shows a warning for the first 16 traps and then for each 65536th trap. | `DirectExecutionBackend.cs`, `DirectExecutionBackend.Exceptions.cs` |
 | `SHARPEMU_IGNORE_STACK_CHK` | `1` | Recovers from a guest stack-protector failure call (NID `Ou3iL1abvng`) when a UD2 instruction follows the call. The emulator sets the return address to the function epilogue 20 bytes before. It does this only when the code bytes match the known pattern. | `DirectExecutionBackend.Imports.cs` |
