@@ -180,6 +180,12 @@ internal sealed unsafe partial class VulkanOcclusionQueries(Vk vulkan, Device de
     }
 
     // Which of the block's queries have no result, for the report of a block read before its queries ran.
+    // Every tick is reserved before the work that signals it is submitted, so a completed tick past the last reserved
+    // one was not signaled by that work: a driver that has lost the device can report its timeline so without an error.
+    internal static string DescribeTimeline(ulong completed, ulong current) => completed >= current
+        ? $"The timeline passed its last reserved tick (completed={completed} current={current}): the device is lost ({nameof(Result.ErrorDeviceLost)})."
+        : $"completed_tick={completed} current_tick={current}";
+
     private string DescribeUnavailable(Block block)
     {
         Span<ulong> pairs = stackalloc ulong[(int)block.Count * 2];
@@ -232,13 +238,13 @@ internal sealed unsafe partial class VulkanOcclusionQueries(Vk vulkan, Device de
                 if (block.Groups[index] is { } group) group.SubmittedTick = scheduler.CurrentTick;
             var submitted = block;
             block.SubmittedTick = scheduler.CurrentTick;
-            scheduler.QueueCompletionAction(() => Complete(submitted));
+            scheduler.QueueCompletionAction(() => Complete(submitted, scheduler));
         }
         _recorded.Clear();
         _current = null;
     }
 
-    private void Complete(Block block)
+    private void Complete(Block block, SubmissionScheduler scheduler)
     {
         Span<ulong> results = stackalloc ulong[(int)block.Count];
         fixed (ulong* data = results)
@@ -246,7 +252,8 @@ internal sealed unsafe partial class VulkanOcclusionQueries(Vk vulkan, Device de
             var status = vulkan.GetQueryPoolResults(device, block.Pool, 0, block.Count,
                 (nuint)(results.Length * sizeof(ulong)), data, sizeof(ulong), QueryResultFlags.Result64Bit);
             if (status != Result.Success)
-                throw SubmissionScheduler.Fatal($"Cannot read a completed occlusion query: {status}. {DescribeUnavailable(block)}");
+                throw SubmissionScheduler.Fatal($"Cannot read a completed occlusion query: {status}. {DescribeUnavailable(block)} " +
+                    DescribeTimeline(scheduler.CompletedTick, scheduler.CurrentTick));
         }
 
         for (var index = 0; index < results.Length; index++)
