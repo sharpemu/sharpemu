@@ -642,6 +642,8 @@ internal sealed partial class ShaderProgramCache
                 {
                     try
                     {
+                        // The draw waits while its program is planned, as it waits for a pipeline compile.
+                        using var stall = HostCompileStall.Shared.Begin();
                         entry = CreateEntry(source, options);
                     }
                     catch (ShaderProgramRejectedException exception)
@@ -1091,9 +1093,18 @@ internal sealed partial class ShaderProgramCache
             }
 
             var programKey = key ?? KeyFor(source, options);
-            var permutation = deferTranslation && source.Stage == ShaderStage.Compute && !CompiledShaderDump.ShouldWrite(source.Address, source.Hash)
-                ? TakeDeferredPermutation(source, options, entry, specialization, pushDataCursor, programKey, sourceWasCached, snapshot)
-                : CompilePermutation(source, options, entry, specialization, pushDataCursor, programKey, sourceWasCached, snapshot);
+            ProgramPermutation permutation;
+            if (deferTranslation && source.Stage == ShaderStage.Compute && !CompiledShaderDump.ShouldWrite(source.Address, source.Hash))
+            {
+                permutation = TakeDeferredPermutation(source, options, entry, specialization, pushDataCursor, programKey, sourceWasCached, snapshot);
+            }
+            else
+            {
+                // The draw waits while its permutation is translated, as it waits for a pipeline compile.
+                using var stall = HostCompileStall.Shared.Begin();
+                permutation = CompilePermutation(source, options, entry, specialization, pushDataCursor, programKey, sourceWasCached, snapshot);
+            }
+
             entry.AddPermutation(permutation);
             ShaderCacheCounters.CountPermutation();
             if (RenderTrace.Enabled && RenderTrace.Pipeline())
