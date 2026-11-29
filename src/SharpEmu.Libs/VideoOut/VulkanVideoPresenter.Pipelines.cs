@@ -1299,10 +1299,12 @@ internal static unsafe partial class VulkanVideoPresenter
                 return TryTakeGraphicsPipeline(description, pending, out handle);
             }
 
-            // Rectangle lists build their pipelines at draw time.
+            // Rectangle lists build their pipelines at draw time. The draw waits for that compile as it waits for an
+            // asynchronous one (WaitForGraphicsPipeline), and a scene can ask for dozens in a row.
             if (!_asyncGraphicsPipelines ||
                 (description.Tessellation is null && description.StaticParameters.Topology == PrimitiveTopology.PatchList))
             {
+                using var stall = HostCompileStall.Shared.Begin();
                 handle = CreateGraphicsPipeline(description);
                 return true;
             }
