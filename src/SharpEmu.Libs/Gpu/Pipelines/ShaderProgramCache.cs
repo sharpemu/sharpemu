@@ -206,6 +206,7 @@ internal sealed partial class ShaderProgramCache
     private readonly IGuestGpuBackend _compiler;
     private readonly IShaderPipelineHost _host;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<ProgramKey, ProgramSourceEntry> _programs = new(ProgramKeyComparer.Instance);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, byte> _degenerateCullingReported = new();
     // A plan depends only on its key, and planning a large program takes seconds, so a rejected key stays rejected.
     private readonly System.Collections.Concurrent.ConcurrentDictionary<ProgramKey, string> _rejectedPrograms = new(ProgramKeyComparer.Instance);
     private readonly Dictionary<(ProgramKey Key, string Library), ProgramSourceEntry> _linkedPrograms = new();
@@ -1992,11 +1993,26 @@ internal sealed partial class ShaderProgramCache
             if ((ulong)outputLocations * 4 > limits.MaxOutputComponents)
                 throw new ShaderProgramRejectedException($"The mesh output exceeds the device component limit: " +
                     $"components={outputLocations * 4} limit={limits.MaxOutputComponents}.");
-            var outputBytes = mesh.OutputMemoryBytes(parameterCount,
-                limits.OutputPerVertexGranularity, limits.OutputPerPrimitiveGranularity, auxiliaryVertexLocations, writesLayer);
             // A task-launched program's payload counts in the payload-and-output limit.
             var payloadBytes = mesh.TaskLaunched ? SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.PayloadWordCount * 4 : 0u;
-            if (outputBytes > limits.MaxOutputMemoryBytes || outputBytes + payloadBytes > limits.MaxPayloadAndOutputMemoryBytes)
+            ulong OutputBytes(MeshShaderConfiguration configuration) => configuration.OutputMemoryBytes(parameterCount,
+                limits.OutputPerVertexGranularity, limits.OutputPerPrimitiveGranularity, auxiliaryVertexLocations, writesLayer);
+            bool Fits(ulong bytes) => bytes <= limits.MaxOutputMemoryBytes && bytes + payloadBytes <= limits.MaxPayloadAndOutputMemoryBytes;
+            var outputBytes = OutputBytes(mesh);
+            if (!Fits(outputBytes) && !mesh.CullsByDegenerateIndices &&
+                mesh with { CullsByDegenerateIndices = true } is var degenerate && Fits(OutputBytes(degenerate)))
+            {
+                // A Vulkan mesh shader reserves its whole declared output; without the per-primitive cull output
+                // (culled primitives made degenerate instead) the program fits the device's limit.
+                var cullOutputBytes = outputBytes;
+                request = request.WithMesh(degenerate);
+                mesh = degenerate;
+                outputBytes = OutputBytes(mesh);
+                if (_degenerateCullingReported.TryAdd(source.Hash, 0))
+                    Console.Error.WriteLine($"[GPU][INFO] The mesh program culls by degenerate indices to fit the device's output memory: " +
+                        $"hash=0x{source.Hash:X16} bytes={cullOutputBytes} degenerate_bytes={outputBytes} output_limit={limits.MaxOutputMemoryBytes}.");
+            }
+            if (!Fits(outputBytes))
                 throw new ShaderProgramRejectedException($"The mesh output exceeds device memory limits: bytes={outputBytes} payload={payloadBytes} " +
                     $"output_limit={limits.MaxOutputMemoryBytes} payload_output_limit={limits.MaxPayloadAndOutputMemoryBytes}.");
         }

@@ -831,6 +831,64 @@ public sealed class Gen5MeshShaderTests
         Assert.DoesNotContain((20u, 10u), fields);
     }
 
+    // A program that culls by degenerate indices declares no CullPrimitiveEXT output, which is what keeps it within the
+    // device's output memory, and stays valid SPIR-V; the default keeps the output.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DegenerateCullingDeclaresNoCullPrimitiveOutput(bool degenerate)
+    {
+        var program = new Gen5ShaderProgram(0,
+        [
+            new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Sop1, "SMovB32", [0],
+                [Gen5Operand.Source(131)], [Gen5Operand.Scalar(124)], null),
+            new Gen5ShaderInstruction(4, Gen5ShaderEncoding.Sopp, "SSendmsg", [0xBF900009],
+                [], [], null),
+            new Gen5ShaderInstruction(8, Gen5ShaderEncoding.Exp, "Exp", [0, 0],
+                [Gen5Operand.Vector(0), Gen5Operand.Vector(1),
+                    Gen5Operand.Vector(2), Gen5Operand.Vector(3)], [],
+                new Gen5ExportControl(12, 15, false, false, false)),
+            new Gen5ShaderInstruction(16, Gen5ShaderEncoding.Exp, "Exp", [0, 0],
+                [Gen5Operand.Vector(4), Gen5Operand.Vector(4),
+                    Gen5Operand.Vector(4), Gen5Operand.Vector(4)], [],
+                new Gen5ExportControl(20, 1, false, true, false)),
+            new Gen5ShaderInstruction(24, Gen5ShaderEncoding.Sopp, "SEndpgm", [0xBF810000],
+                [], [], null),
+        ]);
+        var (plan, resources, layout) = ResourceTestProgram.Prepare(
+            program, ShaderStage.Mesh, userDataCount: 0);
+        var request = new ShaderCompileRequest(plan, resources, layout)
+        {
+            WaveSize = 32,
+            LocalSizeX = 32,
+            Mesh = new MeshShaderConfiguration(32, 16, 0, 8, 24, 0, CullsByDegenerateIndices: degenerate),
+        };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+
+        var words = new uint[shader.Spirv.Length / 4];
+        Buffer.BlockCopy(shader.Spirv, 0, words, 0, shader.Spirv.Length);
+        var cullOutput = false;
+        for (var index = 5; index < words.Length; index += (int)(words[index] >> 16))
+        {
+            if ((SpirvOp)(words[index] & 0xFFFF) == SpirvOp.Decorate && words[index] >> 16 == 4 &&
+                words[index + 2] == (uint)SpirvDecoration.BuiltIn && words[index + 3] == (uint)SpirvBuiltIn.CullPrimitiveExt)
+                cullOutput = true;
+        }
+
+        Assert.Equal(!degenerate, cullOutput);
+        ValidateWithInstalledSdk(shader.Spirv);
+    }
+
+    // Without the cull output a primitive location goes: 16 bytes per primitive less.
+    [Fact]
+    public void DegenerateCullingLeavesTheCullOutputOutOfTheOutputMemory()
+    {
+        var mesh = new MeshShaderConfiguration(128, 128, 0, 1, 1, 0);
+        Assert.Equal(34816ul, mesh.OutputMemoryBytes(14, 32, 32, auxiliaryVertexLocations: 1, writesLayer: false));
+        Assert.Equal(32768ul, (mesh with { CullsByDegenerateIndices = true })
+            .OutputMemoryBytes(14, 32, 32, auxiliaryVertexLocations: 1, writesLayer: false));
+    }
+
     private sealed class MeshFixtureTheoryAttribute : TheoryAttribute
     {
         public MeshFixtureTheoryAttribute()
