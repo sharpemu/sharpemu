@@ -7287,7 +7287,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 				{
 					lastPeriodicSnapshot = Stopwatch.GetTimestamp();
 					Console.Error.WriteLine("[LOADER][ERROR] --- periodic snapshot ---");
-					LogStallWatchdogSnapshot();
+					LogStallWatchdogSnapshot("ERROR");
 					Console.Error.Flush();
 				}
 				long num2 = Stopwatch.GetTimestamp() - Volatile.Read(ref _lastProgressTimestamp);
@@ -7299,7 +7299,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 				{
 					Console.Error.WriteLine(
 						$"[LOADER][WARN] No import progress for {stallWatchdogSeconds}s, but a guest thread is ready; dispatcher will resume it.");
-					LogStallWatchdogSnapshot();
+					LogStallWatchdogSnapshot("WARN");
 					Console.Error.Flush();
 					MarkExecutionProgress();
 					continue;
@@ -7308,7 +7308,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 				{
 					Console.Error.WriteLine(
 						$"[LOADER][WARN] No import progress for {stallWatchdogSeconds}s while waiting in {blockingName} ({blockingNid}); continuing.");
-					LogStallWatchdogSnapshot();
+					LogStallWatchdogSnapshot("WARN");
 					Console.Error.Flush();
 					MarkExecutionProgress();
 					continue;
@@ -7317,7 +7317,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 				{
 					Console.Error.WriteLine(
 						$"[LOADER][WARN] No import progress for {stallWatchdogSeconds}s, but every live guest thread is parked in an expected blocking primitive; continuing.");
-					LogStallWatchdogSnapshot();
+					LogStallWatchdogSnapshot("WARN");
 					Console.Error.Flush();
 					MarkExecutionProgress();
 					continue;
@@ -7328,7 +7328,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 				}
 				LastError = $"Execution stalled with no import progress for {stallWatchdogSeconds}s (imports={Volatile.Read(ref _importDispatchCount)}).";
 				Console.Error.WriteLine("[LOADER][ERROR] " + LastError);
-				LogStallWatchdogSnapshot();
+				LogStallWatchdogSnapshot("ERROR");
 				Console.Error.Flush();
 				Environment.Exit(4);
 			}
@@ -7627,7 +7627,8 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 		return false;
 	}
 
-	private void LogStallWatchdogSnapshot()
+	// Logged at the level of the report it follows: a wait the watchdog recognizes as expected warns, a stall is an error.
+	private void LogStallWatchdogSnapshot(string level)
 	{
 		try
 		{
@@ -7637,7 +7638,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 				return;
 			}
 			ulong rsp = cpuContext[CpuRegister.Rsp];
-			Console.Error.WriteLine($"[LOADER][ERROR] Stall snapshot: rip=0x{cpuContext.Rip:X16} rsp=0x{rsp:X16} rbp=0x{cpuContext[CpuRegister.Rbp]:X16} rax=0x{cpuContext[CpuRegister.Rax]:X16} rbx=0x{cpuContext[CpuRegister.Rbx]:X16} rcx=0x{cpuContext[CpuRegister.Rcx]:X16} rdx=0x{cpuContext[CpuRegister.Rdx]:X16} rsi=0x{cpuContext[CpuRegister.Rsi]:X16} rdi=0x{cpuContext[CpuRegister.Rdi]:X16}");
+			Console.Error.WriteLine($"[LOADER][{level}] Stall snapshot: rip=0x{cpuContext.Rip:X16} rsp=0x{rsp:X16} rbp=0x{cpuContext[CpuRegister.Rbp]:X16} rax=0x{cpuContext[CpuRegister.Rax]:X16} rbx=0x{cpuContext[CpuRegister.Rbx]:X16} rcx=0x{cpuContext[CpuRegister.Rcx]:X16} rdx=0x{cpuContext[CpuRegister.Rdx]:X16} rsi=0x{cpuContext[CpuRegister.Rsi]:X16} rdi=0x{cpuContext[CpuRegister.Rdi]:X16}");
 			ulong num = cpuContext.Rip & 0xFFFFFFFFFFFFFFF0uL;
 			for (int i = 0; i < _importEntries.Length; i++)
 			{
@@ -7648,29 +7649,29 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 				string text = _importEntries[i].Nid;
 				if (_moduleManager.TryGetExport(text, out ExportedFunction export))
 				{
-					Console.Error.WriteLine($"[LOADER][ERROR] Stall import-stub: rip=0x{num:X16} nid={text} -> {export.LibraryName}:{export.Name}");
+					Console.Error.WriteLine($"[LOADER][{level}] Stall import-stub: rip=0x{num:X16} nid={text} -> {export.LibraryName}:{export.Name}");
 				}
 				else
 				{
-					Console.Error.WriteLine($"[LOADER][ERROR] Stall import-stub: rip=0x{num:X16} nid={text}");
+					Console.Error.WriteLine($"[LOADER][{level}] Stall import-stub: rip=0x{num:X16} nid={text}");
 				}
 				break;
 			}
 			Span<byte> destination = stackalloc byte[16];
 			if (cpuContext.Memory.TryRead(cpuContext.Rip, destination))
 			{
-				Console.Error.WriteLine($"[LOADER][ERROR] Stall bytes @rip: {BitConverter.ToString(destination.ToArray()).Replace("-", " ")}");
+				Console.Error.WriteLine($"[LOADER][{level}] Stall bytes @rip: {BitConverter.ToString(destination.ToArray()).Replace("-", " ")}");
 			}
 			else if (cpuContext.Memory.TryRead(num, destination))
 			{
-				Console.Error.WriteLine($"[LOADER][ERROR] Stall bytes @rip_align: {BitConverter.ToString(destination.ToArray()).Replace("-", " ")}");
+				Console.Error.WriteLine($"[LOADER][{level}] Stall bytes @rip_align: {BitConverter.ToString(destination.ToArray()).Replace("-", " ")}");
 			}
 			if (rsp != 0 && cpuContext.TryReadUInt64(rsp, out var value) && cpuContext.TryReadUInt64(rsp + 8, out var value2))
 			{
-				Console.Error.WriteLine($"[LOADER][ERROR] Stall stack: [rsp]=0x{value:X16} [rsp+8]=0x{value2:X16}");
+				Console.Error.WriteLine($"[LOADER][{level}] Stall stack: [rsp]=0x{value:X16} [rsp+8]=0x{value2:X16}");
 			}
 
-			LogMainThreadStallContext();
+			LogMainThreadStallContext(level);
 			var threads = SnapshotGuestThreads();
 			if (threads.Length != 0)
 			{
@@ -7692,7 +7693,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 					}
 
 					Console.Error.WriteLine(
-						$"[LOADER][ERROR] Stall guest-thread: handle=0x{thread.ThreadHandle:X16} name='{thread.Name}' " +
+						$"[LOADER][{level}] Stall guest-thread: handle=0x{thread.ThreadHandle:X16} name='{thread.Name}' " +
 						$"state={thread.State} imports={Interlocked.Read(ref thread.ImportCount)} " +
 						$"nid={Volatile.Read(ref thread.LastImportNid) ?? "none"} ret=0x{Volatile.Read(ref thread.LastReturnRip):X16} " +
 						$"rdi=0x{Volatile.Read(ref thread.LastImportRdi):X16} rsi=0x{Volatile.Read(ref thread.LastImportRsi):X16} " +
@@ -7700,7 +7701,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 					logged++;
 					if (logged >= 48 && threads.Length > logged)
 					{
-						Console.Error.WriteLine($"[LOADER][ERROR] Stall guest-thread: ... {threads.Length - logged} more");
+						Console.Error.WriteLine($"[LOADER][{level}] Stall guest-thread: ... {threads.Length - logged} more");
 						break;
 					}
 				}

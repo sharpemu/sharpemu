@@ -131,15 +131,15 @@ public sealed unsafe partial class DirectExecutionBackend
         return instructions.ToArray();
     }
 
-    private void LogMainThreadStallContext()
+    private void LogMainThreadStallContext(string level)
     {
         if (!TryCaptureThreadContext(Volatile.Read(ref _mainExecutionThreadHandle), out var context)) return;
 
-        Console.Error.WriteLine($"[LOADER][ERROR] Live hardware context (main thread {context.ThreadId}):");
-        Console.Error.WriteLine($"[LOADER][ERROR]   RIP=0x{context.Rip:X16} RSP=0x{context.Rsp:X16} RBP=0x{context.Rbp:X16}");
-        Console.Error.WriteLine($"[LOADER][ERROR]   RAX=0x{context.Rax:X16} RBX=0x{context.Rbx:X16} RCX=0x{context.Rcx:X16} RDX=0x{context.Rdx:X16}");
-        Console.Error.WriteLine($"[LOADER][ERROR]   RSI=0x{context.Rsi:X16} RDI=0x{context.Rdi:X16} R8=0x{context.R8:X16} R9=0x{context.R9:X16}");
-        Console.Error.WriteLine($"[LOADER][ERROR]   R10=0x{context.R10:X16} R11=0x{context.R11:X16} R12=0x{context.R12:X16} R13=0x{context.R13:X16} R14=0x{context.R14:X16} R15=0x{context.R15:X16}");
+        Console.Error.WriteLine($"[LOADER][{level}] Live hardware context (main thread {context.ThreadId}):");
+        Console.Error.WriteLine($"[LOADER][{level}]   RIP=0x{context.Rip:X16} RSP=0x{context.Rsp:X16} RBP=0x{context.Rbp:X16}");
+        Console.Error.WriteLine($"[LOADER][{level}]   RAX=0x{context.Rax:X16} RBX=0x{context.Rbx:X16} RCX=0x{context.Rcx:X16} RDX=0x{context.Rdx:X16}");
+        Console.Error.WriteLine($"[LOADER][{level}]   RSI=0x{context.Rsi:X16} RDI=0x{context.Rdi:X16} R8=0x{context.R8:X16} R9=0x{context.R9:X16}");
+        Console.Error.WriteLine($"[LOADER][{level}]   R10=0x{context.R10:X16} R11=0x{context.R11:X16} R12=0x{context.R12:X16} R13=0x{context.R13:X16} R14=0x{context.R14:X16} R15=0x{context.R15:X16}");
 
         var modules = Array.Empty<(ulong Start, ulong Size, string Name)>();
         try
@@ -158,22 +158,22 @@ public sealed unsafe partial class DirectExecutionBackend
             return $"0x{address:X16}";
         }
 
-        Console.Error.WriteLine($"[LOADER][ERROR]   RIP location: {DescribeAddress(context.Rip)}");
+        Console.Error.WriteLine($"[LOADER][{level}]   RIP location: {DescribeAddress(context.Rip)}");
         // The thread has resumed. These bytes are best-effort observations, not an atomic snapshot.
         var instructionBytes = new byte[48];
         if (context.Rip >= 32 && TryReadHostBytes(context.Rip - 32, instructionBytes))
-            Console.Error.WriteLine($"[LOADER][ERROR]   Live bytes @[RIP-32..RIP+16]: {Convert.ToHexString(instructionBytes)}");
+            Console.Error.WriteLine($"[LOADER][{level}]   Live bytes @[RIP-32..RIP+16]: {Convert.ToHexString(instructionBytes)}");
         var currentInstruction = new byte[16];
         if (TryReadHostBytes(context.Rip, currentInstruction))
-            Console.Error.WriteLine($"[LOADER][ERROR]   Live bytes @RIP: {Convert.ToHexString(currentInstruction)}");
+            Console.Error.WriteLine($"[LOADER][{level}]   Live bytes @RIP: {Convert.ToHexString(currentInstruction)}");
 
-        Console.Error.WriteLine("[LOADER][ERROR]   Live stack pointer candidates:");
+        Console.Error.WriteLine($"[LOADER][{level}]   Live stack pointer candidates:");
         for (var offset = 0; offset < 256; offset += sizeof(ulong))
         {
             var address = context.Rsp + (ulong)offset;
             if (address < context.Rsp || !TryReadDiagnosticHostQword(address, out var value)) break;
             if (value != 0)
-                Console.Error.WriteLine($"[LOADER][ERROR]     [rsp+0x{offset:X2}] = 0x{value:X16} ({DescribeAddress(value)})");
+                Console.Error.WriteLine($"[LOADER][{level}]     [rsp+0x{offset:X2}] = 0x{value:X16} ({DescribeAddress(value)})");
         }
     }
 
