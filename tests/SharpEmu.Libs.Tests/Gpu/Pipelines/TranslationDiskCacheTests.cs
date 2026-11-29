@@ -38,6 +38,9 @@ public sealed class TranslationDiskCacheTests : IDisposable
     [InlineData("sharpemu_log_agc", true)]
     [InlineData("SHARPEMU_DIAG_SKIP_FAULT_RIP", true)]
     [InlineData("SHARPEMU_GPU_CHECKPOINTS", true)]
+    [InlineData("SHARPEMU_SANDBOX", true)]
+    [InlineData("SHARPEMU_SANDBOX_FILES", true)]
+    [InlineData("SHARPEMU_SANDBOX_REPORT", true)]
     [InlineData("SHARPEMU_SHADER_OPTIMIZATIONS", false)]
     [InlineData("SHARPEMU_BRANCHES_WITH_WRITES", false)]
     public void PathsDumpsLogsAndProfilesStayOutOfTheKey(string name, bool ignored) =>

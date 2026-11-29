@@ -141,7 +141,8 @@ internal static class TranslationDiskCache
     internal static bool AddressSelectsTranslation(string name) =>
         Array.IndexOf(AddressSelectingVariables, name.ToUpperInvariant()) >= 0;
 
-    // Paths, dumps, logs, profiles and runtime-only switches never change a translation; neither does this cache's own mode.
+    // Paths, dumps, logs, profiles, the sandbox and runtime-only switches never change a translation; neither does this cache's
+    // own mode.
     internal static bool IgnoredVariable(string name)
     {
         var upper = name.ToUpperInvariant();
@@ -150,6 +151,9 @@ internal static class TranslationDiskCache
             upper.EndsWith("_DIR", StringComparison.Ordinal) || upper.EndsWith("_FOLDER", StringComparison.Ordinal) ||
             upper.Contains("DUMP", StringComparison.Ordinal) ||
             upper.StartsWith("SHARPEMU_PROFILE", StringComparison.Ordinal) ||
+            // The sandbox isolates the process and never reaches a shader; its file list carries the launch's handle
+            // values, which differ in every launch from a drive without ACLs, so it would miss every entry each time.
+            upper.StartsWith("SHARPEMU_SANDBOX", StringComparison.Ordinal) ||
             upper.StartsWith("SHARPEMU_LOG", StringComparison.Ordinal);
     }
 
