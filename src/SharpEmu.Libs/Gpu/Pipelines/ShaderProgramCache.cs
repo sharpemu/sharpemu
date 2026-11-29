@@ -2463,7 +2463,15 @@ internal sealed partial class ShaderProgramCache
                 sharedInt64Atomics, execGuardElision, signedZeroInfNanPreserve, hostWave64Supported, hostComputeSubgroup32,
                 imageInt64Atomics, shaderDeviceClock, bufferInt64Atomics, robustBufferAccess2, nativeFloat16Conversions,
                 nonUniformSampledImageIndexing: nonUniformSampledImageIndexing);
-            return compiler.TryCompileProgram(request, out compiled, out error) && compiled is not null;
+            // Keyed as the session keys the program (BuildProgramKey), so a later session loads it instead of translating it.
+            var options = new StageCompileOptions { ComputeInfo = record.Info };
+            var state = new List<uint>();
+            BuildStaticState(ShaderStage.Compute, record.DeviceRecordCounts ? options : options.WithoutDeviceRecordCounts(), state);
+            var key = new ProgramKey(ShaderStage.Compute, record.Hash, record.UserDataCount, record.CodeSize,
+                record.ContinuationAddressOffset, [.. state]);
+            return TranslationDiskCache.TryTranslate(compiler, request,
+                    TranslationDiskCache.Key(key, record.UserDataBase, specialization, record.PushDataCursor, request),
+                    out compiled, out error) && compiled is not null;
         }
         catch (Exception exception)
         {
