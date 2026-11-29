@@ -67,9 +67,9 @@ A selection of games tested with SharpEmu. This is not an exhaustive list of sup
 | :------------------------------------------------------------------------: | :------------------------------------------------------------------: |
 | ![Astro's Playroom](./.github/images/astros-playroom.jpg) | ![GT7](./.github/images/gt7.jpg) |
 
-|                  God of War: Sons of Sparta                    |                 Tomb Raider V Remastered                    |
+|                  God of War: Sons of Sparta                    |                 Silent Hill: The Short Message               |
 | :------------------------------------------------------------------------: | :------------------------------------------------------------------: |
-| ![GoW SOS](./.github/images/gow-sos.jpg) | ![Tomb Raider V](./.github/images/tomb-raider-v-remastered.jpg) |
+| ![GoW SOS](./.github/images/gow-sos.jpg) | ![Tomb Raider V](./.github/images/sh-tsm.jpg) |
 
 <p align="center">
   <a href="https://sharpemu.app/compatibility/" target="_blank"><strong><i>And more..</i></strong></a>
