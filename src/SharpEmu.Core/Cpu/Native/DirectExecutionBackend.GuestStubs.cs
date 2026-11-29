@@ -19,6 +19,8 @@ public sealed unsafe partial class DirectExecutionBackend
 
 	private int _guestStubCount;
 
+	private Func<string, nint, List<byte>?>? _modeGuestStubs;
+
 	private bool TryCreateGuestStub(string nid, nint fallbackTrampoline, out nint address)
 	{
 		address = 0;
@@ -64,6 +66,11 @@ public sealed unsafe partial class DirectExecutionBackend
 
 	private List<byte>? TryEmitGuestStub(string nid, nint fallbackTrampoline)
 	{
+		if (_modeGuestStubs?.Invoke(nid, fallbackTrampoline) is { } modeStub)
+		{
+			return modeStub;
+		}
+
 		if (IsAgcStubImport(nid))
 		{
 			return !AgcExports.PacketStubsBlockedByTracing && IsAgcStubAllowed(nid, AgcPacketStubsEnabled, AgcPatchStubsEnabled, _moduleManager)

@@ -1203,6 +1203,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 		_entryPoint = entryPoint;
 		_cpuContext = context;
 		_debugHook = executionOptions.DebugHook;
+		_modeGuestStubs = executionOptions.ModeGuestStubs;
 		_returnFallbackTarget = context[CpuRegister.Rsi];
 		Volatile.Write(ref _globalFallbackTarget, _returnFallbackTarget);
 		Volatile.Write(ref _globalUnresolvedReturnStub, (ulong)_unresolvedReturnStub);
