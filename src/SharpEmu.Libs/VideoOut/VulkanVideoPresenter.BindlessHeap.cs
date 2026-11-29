@@ -162,6 +162,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private DescriptorSetLayout _heapSetLayout;
         private DescriptorPool _heapPool;
         private DescriptorSet _heapSet;
+        private ulong _heapLastBoundTick;
         private GpuBuffer? _heapFeedback;
         private GpuBuffer? _heapFeedbackReadback;
         private Action? _heapFeedbackCopyCompleted;
@@ -396,6 +397,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _heapFeedback = null;
             _heapFeedbackReadback = null;
             _heapFeedbackCopyCompleted = null;
+            _heapLastBoundTick = 0;
             Volatile.Write(ref _heapFeedbackReady, 0);
             Volatile.Write(ref _heapFeedbackCopyPending, 0);
             if (_heapPool.Handle != 0)
@@ -583,6 +585,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             _vk.CmdBindDescriptorSets(command, bindPoint, layout, BindlessHeap.DescriptorSet, 1, &set, 0, null);
+            _heapLastBoundTick = _scheduler.CurrentTick;
         }
 
         // Takes the marks of the last completed copy and starts the next copy; one copy is in flight at a time.
@@ -1012,6 +1015,19 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (!image.Registered || image.DepthOwner.IsValid || image.Binding.NeedsRebind ||
                     !_imageCache.TryGetImage(first.ImageIdentifier, out var found) || !ReferenceEquals(found, image))
                 {
+                    // A backing change can affect entries in several runs and in call records. Keep their descriptors
+                    // and image holds intact until all recorded users of set 1 have completed.
+                    var lastReader = _heapLastBoundTick;
+                    if (!_scheduler.IsTickComplete(lastReader))
+                    {
+                        if (lastReader == _scheduler.CurrentTick)
+                        {
+                            FlushBatchedGuestCommands();
+                        }
+
+                        _scheduler.Wait(lastReader);
+                    }
+
                     foreach (var entry in entries.ToArray())
                     {
                         ResolveHeapEntry(entry);
