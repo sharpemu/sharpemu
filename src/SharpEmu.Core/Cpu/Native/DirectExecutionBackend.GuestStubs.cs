@@ -71,6 +71,11 @@ public sealed unsafe partial class DirectExecutionBackend
 				: null;
 		}
 
+		if (IsMemoryStubImport(nid))
+		{
+			return MemoryStubsEnabled ? EmitGuestMemoryStub(nid, fallbackTrampoline) : null;
+		}
+
 		return null;
 	}
 
