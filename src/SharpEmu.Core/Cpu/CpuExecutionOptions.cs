@@ -25,4 +25,6 @@ public readonly struct CpuExecutionOptions
     /// runtime cost.
     /// </summary>
     public ICpuDebugHook? DebugHook { get; init; }
+
+    public Func<string, nint, List<byte>?>? ModeGuestStubs { get; init; }
 }

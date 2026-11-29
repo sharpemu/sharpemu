@@ -1124,6 +1124,8 @@ public static class LibcStdioExports
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
 
+    internal static nint CtypeTableAddress => EnsureCtypeTable();
+
     private static unsafe nint EnsureCtypeTable()
     {
         lock (_ctypeTableGate)

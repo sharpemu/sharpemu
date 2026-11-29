@@ -87,6 +87,7 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
             ImportTraceLimit = Math.Max(0, cpuExecutionOptions.ImportTraceLimit),
             DebugHook = cpuExecutionOptions.DebugHook,
             ProcessArguments = cpuExecutionOptions.ProcessArguments,
+            ModeGuestStubs = cpuExecutionOptions.ModeGuestStubs,
         };
         _fileSystem = fileSystem ?? new PhysicalFileSystem();
         _systemLanguage = systemLanguage;
