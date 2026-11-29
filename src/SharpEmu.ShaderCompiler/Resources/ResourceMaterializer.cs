@@ -2191,11 +2191,13 @@ public static partial class ResourceMaterializer
         }
 
         // A buffer only read by untyped formatted loads converts with the format and select the draw binds, which shader
-        // data carries (BindingLayout.BufferFormatsDword): one specialization serves every format.
+        // data carries (BindingLayout.BufferFormatsDword): one specialization serves every format. A null V# is one of them:
+        // its word 3 has format 0, which the run-time decode reads as the format-0 specialization does (no component, so
+        // zero, or one for W and a select of 1), so a slot that a pass leaves null compiles no second module.
         var runtimeFormat = RuntimeFormatted(plan);
         for (var index = 0; index < runtimeFormat.Length; index++)
         {
-            if (runtimeFormat[index] && buffers[index].DescriptorFormat != DescriptorConstants.InvalidFormat)
+            if (runtimeFormat[index])
             {
                 buffers[index] = new BufferSpecialization(DescriptorConstants.RuntimeBufferFormat, DescriptorConstants.IdentityDestinationSelect);
             }
@@ -2673,9 +2675,9 @@ public static partial class ResourceMaterializer
         $"{(int)image.NumericClass},{(int)image.Dimension},{image.MipCount},{image.ConversionFormat},{image.ShaderSwizzle}," +
         $"{image.Cube},{image.EmulatedCompareFunction},{image.MipStatistics}";
 
-    // A recorded specialization (a prewarm record written with the bound formats baked in) with every bound buffer whose
-    // format is shader data set to RuntimeBufferFormat, as BuildSpecialization keeps it; the same instance when nothing
-    // changes.
+    // A recorded specialization (a prewarm record written with the bound formats baked in) with every buffer whose format
+    // is shader data, null ones included, set to RuntimeBufferFormat, as BuildSpecialization keeps it; the same instance
+    // when nothing changes.
     public static ResourceSpecialization CanonicalBufferFormats(ShaderResourcePlan plan, ResourceSpecialization specialization)
     {
         var runtimeFormat = RuntimeFormatted(plan);
@@ -2684,7 +2686,7 @@ public static partial class ResourceMaterializer
         for (var index = 0; index < count; index++)
         {
             var buffer = specialization.Buffers[index];
-            if (!runtimeFormat[index] || buffer.DescriptorFormat is DescriptorConstants.InvalidFormat or DescriptorConstants.RuntimeBufferFormat)
+            if (!runtimeFormat[index] || buffer.DescriptorFormat == DescriptorConstants.RuntimeBufferFormat)
             {
                 continue;
             }
