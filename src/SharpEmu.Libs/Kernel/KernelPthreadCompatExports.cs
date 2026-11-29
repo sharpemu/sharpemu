@@ -68,6 +68,8 @@ public static class KernelPthreadCompatExports
     internal static bool NativeMutexStubsAllowed =>
         !_tracePthreads && !_tracePthreadFastPath && _tracePthreadMutexFilter is not { Count: > 0 } && !MutexHandoffProfile.Enabled;
 
+    internal static bool NativeThreadStubsAllowed => !_tracePthreads;
+
     internal static void EnableNativeMutexWords() => _nativeMutexWords = true;
 
     private sealed unsafe class PthreadMutexState

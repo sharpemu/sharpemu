@@ -27,6 +27,7 @@ public sealed unsafe partial class DirectExecutionBackend
 
 	private uint _guestFastPathTlsIndex = uint.MaxValue;
 	private bool _mutexStubsReady;
+	private bool _threadStubsReady;
 
 	internal static bool IsMutexStubImport(string nid) =>
 		nid is MutexLockStubNid or MutexUnlockStubNid or PosixMutexLockStubNid or PosixMutexUnlockStubNid;
@@ -34,12 +35,18 @@ public sealed unsafe partial class DirectExecutionBackend
 	private void ConfigureGuestStubs()
 	{
 		_mutexStubsReady = false;
+		_threadStubsReady = false;
 		if (!OperatingSystem.IsWindows() ||
 			RuntimeInformation.ProcessArchitecture != Architecture.X64 ||
-			!MutexStubsEnabled ||
 			_logAllImports ||
-			!string.IsNullOrEmpty(_importFilter) ||
-			!KernelPthreadCompatExports.NativeMutexStubsAllowed)
+			!string.IsNullOrEmpty(_importFilter))
+		{
+			return;
+		}
+
+		var mutexStubs = MutexStubsEnabled && KernelPthreadCompatExports.NativeMutexStubsAllowed;
+		var threadStubs = FastPathStubsEnabled && KernelPthreadCompatExports.NativeThreadStubsAllowed;
+		if (!mutexStubs && !threadStubs)
 		{
 			return;
 		}
@@ -51,15 +58,24 @@ public sealed unsafe partial class DirectExecutionBackend
 
 		if (_guestFastPathTlsIndex >= WindowsTlsMaximumSlots)
 		{
-			Console.Error.WriteLine("[LOADER][WARN] Native mutex stubs disabled: no TLS slot for the guest fast-path block.");
+			Console.Error.WriteLine("[LOADER][WARN] Native mutex and thread stubs disabled: no TLS slot for the guest fast-path block.");
 			return;
 		}
 
 		var tlsIndex = _guestFastPathTlsIndex;
 		GuestFastPath.Enable(block => TlsSetValue(tlsIndex, block));
-		KernelPthreadCompatExports.EnableNativeMutexWords();
-		_mutexStubsReady = true;
-		Console.Error.WriteLine($"[LOADER][INFO] Native mutex stubs enabled: TLS slot {tlsIndex}.");
+		if (mutexStubs)
+		{
+			KernelPthreadCompatExports.EnableNativeMutexWords();
+			_mutexStubsReady = true;
+			Console.Error.WriteLine($"[LOADER][INFO] Native mutex stubs enabled: TLS slot {tlsIndex}.");
+		}
+
+		if (threadStubs)
+		{
+			_threadStubsReady = true;
+			Console.Error.WriteLine($"[LOADER][INFO] Native pthread_self and pthread_getspecific stubs enabled: TLS slot {tlsIndex}.");
+		}
 	}
 
 	internal static List<byte> EmitGuestMutexStub(string nid, uint blockTlsIndex, nint fallbackTrampoline) => nid switch
@@ -68,6 +84,30 @@ public sealed unsafe partial class DirectExecutionBackend
 		MutexUnlockStubNid or PosixMutexUnlockStubNid => EmitGuestMutexUnlockStub(blockTlsIndex, fallbackTrampoline),
 		_ => throw new InvalidOperationException("The import has no mutex stub: " + nid),
 	};
+
+	internal static void EmitGuestFastPathBlockLoad(Assembler a, uint blockTlsIndex, Label slow)
+	{
+		if (blockTlsIndex >= WindowsTlsMaximumSlots)
+		{
+			throw new ArgumentOutOfRangeException(nameof(blockTlsIndex));
+		}
+
+		a.db(0x65, 0x4C, 0x8B, 0x14, 0x25);
+		if (blockTlsIndex < WindowsTebTlsSlotCount)
+		{
+			a.dd(WindowsTebTlsSlotsOffset + blockTlsIndex * 8);
+		}
+		else
+		{
+			a.dd(WindowsTebTlsExpansionSlotsOffset);
+			a.test(r10, r10);
+			a.jz(slow);
+			a.mov(r10, __qword_ptr[r10 + (int)((blockTlsIndex - WindowsTebTlsSlotCount) * 8)]);
+		}
+
+		a.test(r10, r10);
+		a.jz(slow);
+	}
 
 	private static void EmitGuestMutexEntry(Assembler a, uint blockTlsIndex, Label slow)
 	{
@@ -84,21 +124,7 @@ public sealed unsafe partial class DirectExecutionBackend
 		a.mov(r10, KernelPthreadCompatExports.NativeMutexMagic);
 		a.cmp(__qword_ptr[rax + KernelPthreadCompatExports.NativeMutexMagicOffset], r10);
 		a.jne(slow);
-		a.db(0x65, 0x4C, 0x8B, 0x14, 0x25);
-		if (blockTlsIndex < WindowsTebTlsSlotCount)
-		{
-			a.dd(WindowsTebTlsSlotsOffset + blockTlsIndex * 8);
-		}
-		else
-		{
-			a.dd(WindowsTebTlsExpansionSlotsOffset);
-			a.test(r10, r10);
-			a.jz(slow);
-			a.mov(r10, __qword_ptr[r10 + (int)((blockTlsIndex - WindowsTebTlsSlotCount) * 8)]);
-		}
-
-		a.test(r10, r10);
-		a.jz(slow);
+		EmitGuestFastPathBlockLoad(a, blockTlsIndex, slow);
 		a.mov(r10, __qword_ptr[r10 + GuestFastPath.BlockOwnerHandleOffset]);
 		a.test(r10, r10);
 		a.jz(slow);
