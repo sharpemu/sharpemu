@@ -186,6 +186,11 @@ public static class LibcStdioExports
         catch (Exception ex) when (
             ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
+            if (ex is UnauthorizedAccessException)
+            {
+                SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked(hostPath);
+            }
+
             if (_traceStdio)
             {
                 Console.Error.WriteLine(
@@ -1093,6 +1098,11 @@ public static class LibcStdioExports
         catch (Exception ex) when (
             ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
+            if (ex is UnauthorizedAccessException)
+            {
+                SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked(hostPath);
+            }
+
             if (_traceStdio)
             {
                 Console.Error.WriteLine(
@@ -1113,6 +1123,8 @@ public static class LibcStdioExports
         ctx[CpuRegister.Rax] = unchecked((ulong)EnsureCtypeTable());
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
+
+    internal static nint CtypeTableAddress => EnsureCtypeTable();
 
     private static unsafe nint EnsureCtypeTable()
     {

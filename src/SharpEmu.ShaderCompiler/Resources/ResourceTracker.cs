@@ -596,30 +596,50 @@ public sealed partial class ResourceTracker
             (_plan.ValidateRuntimeValue(dword) || DependsOnScalarMemoryWord(dword))) &&
         handle.Operands.Any(DependsOnScalarMemoryWord);
 
-    private bool HasDeviceRecordCount(ScalarValue? handle) =>
-        handle is { Kind: ScalarValueKind.BufferHandle, Operands.Length: 4 } &&
-        !_plan.ValidateRuntimeValue(handle.Operands[2]) &&
-        IsLaneDerivedRecordCount(handle.Operands[2]) &&
-        _plan.ValidateRuntimeValue(handle.Operands[0]) &&
-        _plan.ValidateRuntimeValue(handle.Operands[1]) &&
-        _plan.ValidateRuntimeValue(handle.Operands[3]);
+    private bool IsLaneDerivedBufferHandle(ScalarValue? handle)
+    {
+        if (handle is not { Kind: ScalarValueKind.BufferHandle, Operands.Length: 4 })
+        {
+            return false;
+        }
 
-    private bool IsLaneDerivedRecordCount(ScalarValue value)
+        Span<bool> fromLane = stackalloc bool[4];
+        for (var index = 0; index < fromLane.Length; index++)
+        {
+            var word = handle.Operands[index];
+            if (word.Type != ScalarValueType.U32)
+            {
+                return false;
+            }
+
+            fromLane[index] = !_plan.ValidateRuntimeValue(word);
+            if (fromLane[index] && !IsLaneDerivedDescriptorWord(word))
+            {
+                return false;
+            }
+        }
+
+        // Track a lane-built address as a pair. A descriptor with a host address
+        // can also take its record count from the lanes.
+        return !fromLane[3] && fromLane[0] == fromLane[1] && (fromLane[0] || fromLane[2]);
+    }
+
+    private bool IsLaneDerivedDescriptorWord(ScalarValue value)
     {
         var pending = new Stack<ScalarValue>();
         var visited = new HashSet<ScalarValue>();
         var grounded = new HashSet<ScalarValue>();
-        var merges = new List<ScalarValue>();
+        var derivedValues = new List<ScalarValue>();
         var hasLaneValue = false;
         pending.Push(value);
         while (pending.TryPop(out var current))
         {
             if (!visited.Add(current)) continue;
-            if (current.Type != ScalarValueType.U32) return false;
-            if (current.Kind == ScalarValueKind.Phi)
+            if (current.Kind == ScalarValueKind.Phi ||
+                (current.Kind == ScalarValueKind.Operation && RuntimeValueValidator.IsUniformOperation(current.Operation)))
             {
                 if (current.Operands.Length == 0) return false;
-                merges.Add(current);
+                derivedValues.Add(current);
                 foreach (var incoming in current.Operands) pending.Push(incoming);
             }
             else if (current.Kind == ScalarValueKind.FirstLane)
@@ -637,16 +657,22 @@ public sealed partial class ResourceTracker
             }
         }
 
-        // A loop must have an incoming value, not only a cycle of merge nodes.
+        // A loop must have an incoming value. Scalar operations also need every input to be defined.
         bool changed;
         do
         {
             changed = false;
-            foreach (var merge in merges)
-                if (!grounded.Contains(merge) && merge.Operands.Any(grounded.Contains))
-                    changed |= grounded.Add(merge);
+            foreach (var derived in derivedValues)
+            {
+                if (!grounded.Contains(derived) && (derived.Kind == ScalarValueKind.Phi
+                    ? derived.Operands.Any(grounded.Contains)
+                    : derived.Operands.All(grounded.Contains)))
+                {
+                    changed |= grounded.Add(derived);
+                }
+            }
         } while (changed);
-        return hasLaneValue && merges.All(grounded.Contains);
+        return hasLaneValue && derivedValues.All(grounded.Contains);
     }
 
     private bool DependsOnScalarMemoryWord(ScalarValue value)
@@ -1096,6 +1122,17 @@ public sealed partial class ResourceTracker
 
     // ---- collection ----
 
+    // This access goes through the device-address page table. A store or an atomic through it can land on any
+    // mapped guest page, and no host-side range says where.
+    private void NoteDeviceAddresses(MemoryAccessInfo memory)
+    {
+        _info.UsesDeviceAddresses = true;
+        if (memory.Access is MemoryAccess.Write or MemoryAccess.Atomic)
+        {
+            _info.WritesDeviceAddresses = true;
+        }
+    }
+
     private void Collect(int index)
     {
         var memory = _plan.Memory[index];
@@ -1107,7 +1144,7 @@ public sealed partial class ResourceTracker
         {
             // BVH nodes are read through the device-address page table: traversal
             // reaches bottom-level trees whose bases only exist in guest memory.
-            _info.UsesDeviceAddresses = true;
+            NoteDeviceAddresses(memory);
             return;
         }
 
@@ -1121,7 +1158,7 @@ public sealed partial class ResourceTracker
             if (access?.Handle is not { Kind: ScalarValueKind.BufferHandle, Operands.Length: 4 })
                 throw Failure(memory.Pc, "linked function buffer has no descriptor handle");
             memory.DeviceDescriptor = true;
-            _info.UsesDeviceAddresses = true;
+            NoteDeviceAddresses(memory);
             return;
         }
 
@@ -1180,7 +1217,7 @@ public sealed partial class ResourceTracker
                         Provenance = BufferDescriptorProvenance.Runtime,
                     };
                     memory.DeviceDescriptor = deviceFormatStore;
-                    _info.UsesDeviceAddresses = true;
+                    NoteDeviceAddresses(memory);
                     return;
                 }
             }
@@ -1217,7 +1254,7 @@ public sealed partial class ResourceTracker
                 if (deviceFormatStore || (memory.Kind == MemoryResourceKind.Buffer && IsDeviceLoadedBufferHandle(access.Handle)))
                 {
                     memory.DeviceDescriptor = true;
-                    _info.UsesDeviceAddresses = true;
+                    NoteDeviceAddresses(memory);
                     return;
                 }
 
@@ -1225,18 +1262,19 @@ public sealed partial class ResourceTracker
                 {
                     Provenance = BufferDescriptorProvenance.Runtime,
                 };
-                _info.UsesDeviceAddresses = true;
+                NoteDeviceAddresses(memory);
                 return;
             }
 
-            // Scalar loads can address buffers that have no host descriptor binding, while
-            // vector buffer descriptors loaded from scalar-buffer data must stay device-side.
+            // The GPU can read V# words from its SGPRs when memory loads or lane-derived
+            // arithmetic produce the descriptor during execution.
             if ((memory.Kind == MemoryResourceKind.ScalarBuffer && !IsHostBufferHandle(access.Handle)) ||
                 (memory.Kind == MemoryResourceKind.Buffer &&
-                    (IsDeviceLoadedBufferHandle(access.Handle) || HasDeviceRecordCount(access.Handle))))
+                    (IsDeviceLoadedBufferHandle(access.Handle) ||
+                     (!memory.Opcode.StartsWith("TBuffer", StringComparison.Ordinal) && IsLaneDerivedBufferHandle(access.Handle)))))
             {
                 memory.DeviceDescriptor = true;
-                _info.UsesDeviceAddresses = true;
+                NoteDeviceAddresses(memory);
                 return;
             }
 
@@ -1252,7 +1290,7 @@ public sealed partial class ResourceTracker
                  access.Handle.Operands.Any(DependsOnLoopCarriedRead)))
             {
                 memory.DeviceDescriptor = true;
-                _info.UsesDeviceAddresses = true;
+                NoteDeviceAddresses(memory);
                 return;
             }
 
@@ -1276,7 +1314,7 @@ public sealed partial class ResourceTracker
                 }
 
                 memory.DeviceDescriptor = true;
-                _info.UsesDeviceAddresses = true;
+                NoteDeviceAddresses(memory);
                 return;
             }
 
@@ -1311,7 +1349,7 @@ public sealed partial class ResourceTracker
                 throw Failure(memory.Pc, "an address handle must have two address dwords");
             }
 
-            _info.UsesDeviceAddresses = true;
+            NoteDeviceAddresses(memory);
             return;
         }
 

@@ -71,6 +71,42 @@ public sealed class Gen5DataShareLaneSlotTests
     }
 
     [Fact]
+    public void AConditionalBranchKeepsTheBaseOnItsFallThrough()
+    {
+        uint[] words =
+        [
+            SetM0ToZero,
+            0x7E1402FF, 0x3F800000,
+            0xDAC00100, 0x00000A00,
+            0xBF880002,
+            0xDAC40100, 0x04000000,
+            0xBF810000,
+        ];
+        var names = CompileNames(Decode(words), ShaderStage.Pixel);
+
+        Assert.Contains("ldsLane64", names);
+        Assert.DoesNotContain("lds", names);
+    }
+
+    [Fact]
+    public void SlotsCloserThanALaneSpanKeepTheLdsArray()
+    {
+        uint[] words =
+        [
+            SetM0ToZero,
+            0x7E1402FF, 0x3F800000,
+            0xDAC00000, 0x00000A00,
+            0xDAC00004, 0x00000A00,
+            0xDAC40000, 0x04000000,
+            0xBF810000,
+        ];
+        var names = CompileNames(Decode(words), ShaderStage.Pixel);
+
+        Assert.Contains("lds", names);
+        Assert.DoesNotContain(names, name => name.StartsWith("ldsLane", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void ComputeKeepsSharedLds()
     {
         var names = CompileNames(SpillProgram(SetM0ToZero), ShaderStage.Compute);

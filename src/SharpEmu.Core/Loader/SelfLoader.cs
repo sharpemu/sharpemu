@@ -177,8 +177,9 @@ public sealed class SelfLoader : ISelfLoader
             throw new InvalidDataException("Input image is empty.");
         }
 
+        bool supportsPs5Pro = false;
         var applicationInfo = readParamJson
-            ? TryLoadParamJson(fs, mountRoot)
+            ? TryLoadParamJson(fs, mountRoot, out supportsPs5Pro)
             : default;
 
         if (clearVirtualMemory)
@@ -384,13 +385,18 @@ public sealed class SelfLoader : ISelfLoader
             tlsInfo.MemorySize,
             tlsInfo.StaticOffset,
             importedModuleNames,
-            applicationInfo.ConceptId);
+            applicationInfo.ConceptId)
+        {
+            SupportsPs5Pro = supportsPs5Pro,
+        };
     }
 
     private static (string? Title, string? TitleId, string? Version, string? ConceptId) TryLoadParamJson(
         IFileSystem? fs,
-        string? mountRoot)
+        string? mountRoot,
+        out bool supportsPs5Pro)
     {
+        supportsPs5Pro = false;
         if (fs == null)
         {
             Console.WriteLine("[LOADER] param.json not found (no filesystem provided).");
@@ -417,7 +423,7 @@ public sealed class SelfLoader : ISelfLoader
             return default;
         }
 
-        var applicationInfo = Ps5ParamJsonReader.TryReadPs5Param(fs, foundPath);
+        var applicationInfo = Ps5ParamJsonReader.TryReadPs5Param(fs, foundPath, out supportsPs5Pro);
         Console.WriteLine($"[LOADER] Loading param.json at {foundPath}");
         Console.WriteLine(
             $"[LOADER] Title: {applicationInfo.Title ?? "(unknown)"}, " +
@@ -2195,14 +2201,26 @@ public sealed class SelfLoader : ISelfLoader
             preferredBase = searchStart;
         }
 
-        for (var attempt = 0; attempt < 256; attempt++)
-        {
-            var candidate = AlignUp(preferredBase + ((ulong)attempt * ModulePlacementStep), (ulong)PageSize);
-            if (candidate + alignedSize > searchEnd)
-            {
-                break;
-            }
+        // Walk the whole range: from the preferred base to the end, then the gaps below it. A host mapping can
+        // sit right after the guest's last module and run past half a gigabyte, and giving up after a fixed number
+        // of steps let the host place the module below the range the return-address checks treat as code.
+        return TryAllocateModuleBetween(physicalVm, preferredBase, searchEnd, searchEnd, alignedSize, out allocatedBase) ||
+            TryAllocateModuleBetween(physicalVm, searchStart, preferredBase, searchEnd, alignedSize, out allocatedBase);
+    }
 
+    // Tries every ModulePlacementStep from start for a module that begins before end and ends by searchEnd.
+    private static bool TryAllocateModuleBetween(
+        PhysicalVirtualMemory physicalVm,
+        ulong start,
+        ulong end,
+        ulong searchEnd,
+        ulong alignedSize,
+        out ulong allocatedBase)
+    {
+        for (var candidate = AlignUp(start, (ulong)PageSize);
+            candidate < end && candidate + alignedSize <= searchEnd;
+            candidate += ModulePlacementStep)
+        {
             if (physicalVm.TryAllocateAtExact(candidate, alignedSize, executable: true, out allocatedBase))
             {
                 return true;

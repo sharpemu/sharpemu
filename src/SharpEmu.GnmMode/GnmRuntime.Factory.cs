@@ -38,6 +38,7 @@ public static partial class GnmRuntime
                     ImportTraceLimit = options.ImportTraceLimit,
                     DebugHook = options.DebugHook,
                     ProcessArguments = session?.Startup?.Arguments,
+                    ModeGuestStubs = Libraries.Gnm.GnmGuestStubs.TryEmit,
                 }, new PhysicalFileSystem(), gpuMemory, options.SystemLanguage ?? 1,
                 executableRelativePath: session?.Startup?.Executable,
                 modsDirectory: options.ModsDirectory);
