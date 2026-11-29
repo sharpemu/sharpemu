@@ -69,6 +69,7 @@ public sealed partial class GuestImageCache
 
         _totalUsedMemory -= accounted;
         image.Registered = false;
+        InvalidateLookups(image.Description.Data.Address, image.Description.Data.End);
         image.HeapChanged?.Invoke(image);
     }
 
