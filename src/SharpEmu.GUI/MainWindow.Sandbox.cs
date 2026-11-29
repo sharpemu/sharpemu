@@ -36,6 +36,7 @@ public partial class MainWindow
         if (SandboxToggle.IsChecked == true)
         {
             _settings.RunInSandbox = true;
+            _settings.RunInSandboxChosenByUser = true;
             ScheduleSettingsSave();
             return;
         }

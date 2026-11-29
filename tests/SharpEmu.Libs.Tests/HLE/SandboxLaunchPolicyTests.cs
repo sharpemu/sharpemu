@@ -9,10 +9,28 @@ namespace SharpEmu.Libs.Tests.HLE;
 public sealed class SandboxLaunchPolicyTests
 {
     [Fact]
-    public void TheGuiSettingDefaultsToOn()
+    public void TheGuiSettingDefaultsToOff()
     {
-        Assert.True(SandboxLaunchPolicy.GuiDefault);
-        Assert.True(new SharpEmu.GUI.GuiSettings().RunInSandbox);
+        Assert.False(SandboxLaunchPolicy.GuiDefault);
+        Assert.False(new SharpEmu.GUI.GuiSettings().RunInSandbox);
+    }
+
+    [Theory]
+    [InlineData("""{ "RunInSandbox": true }""", false)]
+    [InlineData("""{ "RunInSandbox": true, "RunInSandboxChosenByUser": false }""", false)]
+    [InlineData("""{ "RunInSandbox": true, "RunInSandboxChosenByUser": true }""", true)]
+    [InlineData("""{ "RunInSandbox": false, "RunInSandboxChosenByUser": true }""", false)]
+    public void ASandboxSavedByTheOldDefaultTurnsOffUntilTheUserChoosesIt(string json, bool expected) =>
+        Assert.Equal(expected, SharpEmu.GUI.GuiSettings.NormalizeFromJson(json).RunInSandbox);
+
+    [Fact]
+    public void ASandboxTheUserTurnedOnSurvivesASave()
+    {
+        var settings = new SharpEmu.GUI.GuiSettings { RunInSandbox = true, RunInSandboxChosenByUser = true };
+
+        var restored = SharpEmu.GUI.GuiSettings.NormalizeFromJson(System.Text.Json.JsonSerializer.Serialize(settings));
+
+        Assert.True(restored.RunInSandbox);
     }
 
     [Theory]

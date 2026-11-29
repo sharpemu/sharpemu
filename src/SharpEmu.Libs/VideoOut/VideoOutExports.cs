@@ -467,6 +467,11 @@ public static partial class VideoOutExports
         {
             port.FlipRate = rate;
         }
+
+        if (_traceVideoOut)
+        {
+            TraceVideoOut($"videoout.set_flip_rate handle={handle} rate={rate}");
+        }
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
 

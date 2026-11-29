@@ -1925,6 +1925,80 @@ public static partial class KernelMemoryCompatExports
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
 
+    // ForEach variant of the with-prefix resolver: (prefix, paths, count, ids,
+    // sizes, results). Unlike the with-prefix resolver it does not stop at the
+    // first miss: r9 is a per-path int32 results[] array that receives 0 or the
+    // kernel error for each path, and the return value is the number of paths
+    // that resolved.
+    [SysAbiExport(
+        Nid = "C+Khtbbx2g8",
+        ExportName = "sceKernelAprResolveFilepathsWithPrefixToIdsAndFileSizesForEach",
+        Target = Generation.Gen5,
+        LibraryName = "libKernel")]
+    public static int KernelAprResolveFilepathsWithPrefixToIdsAndFileSizesForEach(CpuContext ctx)
+    {
+        var prefixAddress = ctx[CpuRegister.Rdi];
+        var pathListAddress = ctx[CpuRegister.Rsi];
+        var count = ctx[CpuRegister.Rdx];
+        var idsAddress = ctx[CpuRegister.Rcx];
+        var sizesAddress = ctx[CpuRegister.R8];
+        var resultsAddress = ctx[CpuRegister.R9];
+        if (pathListAddress == 0 || count == 0 || sizesAddress == 0 || count > 1024)
+        {
+            KernelRuntimeCompatExports.TrySetErrno(ctx, Einval);
+            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
+        }
+
+        var prefix = string.Empty;
+        if (prefixAddress != 0)
+        {
+            _ = TryReadNullTerminatedUtf8(ctx, prefixAddress, MaxGuestStringLength, out prefix);
+        }
+
+        var resolvedCount = 0;
+        for (ulong i = 0; i < count; i++)
+        {
+            if (!TryResolveAprFilepath(ctx, pathListAddress, i, out var relativePath))
+            {
+                KernelRuntimeCompatExports.TrySetErrno(ctx, Efault);
+                return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+            }
+
+            var guestPath = CombineAprPrefixedPath(prefix, relativePath);
+            var hostPath = ResolveGuestPath(guestPath);
+            uint fileId;
+            ulong fileSize;
+            int result;
+            if (TryGetAprFileSize(hostPath, out fileSize))
+            {
+                fileId = AmprFileRegistry.RegisterAprResolvedPath(guestPath, hostPath);
+                result = (int)OrbisGen2Result.ORBIS_GEN2_OK;
+                resolvedCount++;
+                LogIoTrace("apr_resolve_with_prefix_foreach", guestPath, $"host='{hostPath}' index={i} count={count} id=0x{fileId:X8} size={fileSize}");
+            }
+            else
+            {
+                fileId = uint.MaxValue;
+                fileSize = 0;
+                result = (int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_FOUND;
+                LogIoTrace("apr_resolve_with_prefix_foreach", guestPath, $"host='{hostPath}' index={i} count={count} result=not_found");
+            }
+
+            if ((idsAddress != 0 &&
+                 !TryWriteUInt32Compat(ctx, idsAddress + (i * sizeof(uint)), fileId)) ||
+                !TryWriteUInt64Compat(ctx, sizesAddress + (i * sizeof(ulong)), fileSize) ||
+                (resultsAddress != 0 &&
+                 !TryWriteUInt32Compat(ctx, resultsAddress + (i * sizeof(int)), unchecked((uint)result))))
+            {
+                KernelRuntimeCompatExports.TrySetErrno(ctx, Efault);
+                return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+            }
+        }
+
+        ctx[CpuRegister.Rax] = (ulong)resolvedCount;
+        return resolvedCount;
+    }
+
     private static string CombineAprPrefixedPath(string prefix, string relative)
     {
         if (string.IsNullOrEmpty(prefix))
@@ -4999,6 +5073,7 @@ public static partial class KernelMemoryCompatExports
         string.Concat(
             Environment.GetEnvironmentVariable("SHARPEMU_APP0_DIR"), "|",
             Environment.GetEnvironmentVariable("SHARPEMU_HOSTAPP_DIR"), "|",
+            Environment.GetEnvironmentVariable("SHARPEMU_HOST_DIR"), "|",
             Environment.GetEnvironmentVariable("SHARPEMU_DEVLOG_APP_DIR"), "|",
             Environment.GetEnvironmentVariable("SHARPEMU_TEMP0_DIR"), "|",
             Environment.GetEnvironmentVariable("SHARPEMU_DOWNLOAD0_DIR"), "|",
@@ -5094,6 +5169,24 @@ public static partial class KernelMemoryCompatExports
             string.Equals(guestPath, "download0", StringComparison.OrdinalIgnoreCase))
         {
             return ResolveDownload0Root();
+        }
+
+        if (guestPath.StartsWith("/host/", StringComparison.OrdinalIgnoreCase))
+        {
+            var relative = NormalizeMountRelativePath(guestPath["/host/".Length..]);
+            return CombineWithinMount(ResolveHostRoot(), relative);
+        }
+
+        if (guestPath.StartsWith("host/", StringComparison.OrdinalIgnoreCase))
+        {
+            var relative = NormalizeMountRelativePath(guestPath["host/".Length..]);
+            return CombineWithinMount(ResolveHostRoot(), relative);
+        }
+
+        if (string.Equals(guestPath, "/host", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(guestPath, "host", StringComparison.OrdinalIgnoreCase))
+        {
+            return ResolveHostRoot();
         }
 
         if (guestPath.StartsWith("/hostapp/", StringComparison.OrdinalIgnoreCase))
@@ -5525,6 +5618,24 @@ public static partial class KernelMemoryCompatExports
         Directory.CreateDirectory(root);
         Interlocked.CompareExchange(ref _cachedDownload0Root, root, null);
         return _cachedDownload0Root;
+    }
+
+    private static string ResolveHostRoot()
+    {
+        const string hostVariableName = "SHARPEMU_HOST_DIR";
+        var configuredRoot = Environment.GetEnvironmentVariable(hostVariableName);
+        string root;
+        if (!string.IsNullOrWhiteSpace(configuredRoot))
+        {
+            root = Path.GetFullPath(configuredRoot);
+        }
+        else
+        {
+            root = Path.Combine(ResolveGameLogRoot(), "host");
+        }
+
+        Directory.CreateDirectory(root);
+        return root;
     }
 
     private static string ResolveHostappRoot()

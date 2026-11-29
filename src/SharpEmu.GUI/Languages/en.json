@@ -620,7 +620,7 @@
   "Sandbox.VolumeMessage": "The sandbox can't open games on exFAT drives (external drives, USB keys). Convert the game to .zar to play it from this drive.",
   "Sandbox.VolumeConvert": "Convert to .zar",
   "Sandbox.VolumePlayWithout": "Play without sandbox",
-  "Options.Sandbox.Label": "Run games in a sandbox (recommended)",
+  "Options.Sandbox.Label": "Run games in a sandbox",
   "Options.Sandbox.Desc": "Keeps a modified game from reading your files, using the internet or starting programs. Windows only.",
   "Options.SandboxCleanup.Label": "Remove sandbox permissions",
   "Options.SandboxCleanup.Desc": "Removes the folder permissions the sandbox added, for example before uninstalling. They are added again at the next sandboxed launch.",

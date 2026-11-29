@@ -135,6 +135,51 @@ public sealed class KernelRuntimeCompatExportsTests
         Assert.Equal("qpc", source);
     }
 
+    [Theory]
+    [InlineData(3_400_045_549UL)]
+    [InlineData(1_594_023_850UL)]
+    [InlineData(4_999_999_000UL)]
+    [InlineData(10_000_000UL)]
+    public void GuestTsc_AdvancesAtTheConsoleRateFromAnyHostCounter(ulong hostFrequency)
+    {
+        var multiplier = KernelRuntimeCompatExports.SelectGuestTscMultiplier(
+            null, hostHasBmi2: true, hostFrequency, KernelRuntimeCompatExports.GuestTscFrequency);
+
+        Assert.NotEqual(0UL, multiplier);
+        var start = 0x0000_1234_5678_9ABCUL;
+        var oneHostSecondLater = start + hostFrequency;
+        var guestTicks = KernelRuntimeCompatExports.ScaleTsc(oneHostSecondLater, multiplier) -
+            KernelRuntimeCompatExports.ScaleTsc(start, multiplier);
+        Assert.InRange((long)guestTicks - (long)KernelRuntimeCompatExports.GuestTscFrequency, -2, 2);
+    }
+
+    [Theory]
+    [InlineData("0", true, 3_400_045_549UL)]
+    [InlineData(null, false, 3_400_045_549UL)]
+    [InlineData(null, true, 0UL)]
+    public void GuestTsc_IsOffWhenDisabledOrUnsupported(string? setting, bool hostHasBmi2, ulong hostFrequency)
+    {
+        var multiplier = KernelRuntimeCompatExports.SelectGuestTscMultiplier(
+            setting, hostHasBmi2, hostFrequency, KernelRuntimeCompatExports.GuestTscFrequency);
+
+        Assert.Equal(0UL, multiplier);
+        Assert.Equal(0x0123_4567_89AB_CDEFUL, KernelRuntimeCompatExports.ScaleTsc(0x0123_4567_89AB_CDEFUL, multiplier));
+    }
+
+    [Fact]
+    public void GuestTsc_ReadAndFrequencyDescribeTheSameClock()
+    {
+        var frequency = KernelRuntimeCompatExports.TscFrequency;
+        var first = KernelRuntimeCompatExports.ReadTscCounter();
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        System.Threading.Thread.Sleep(200);
+        var second = KernelRuntimeCompatExports.ReadTscCounter();
+        var elapsedSeconds = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds;
+
+        var measured = (second - first) / elapsedSeconds;
+        Assert.InRange(measured / frequency, 0.9, 1.1);
+    }
+
     [Fact]
     public void ConvertUtcToLocaltime_AllowsNullLocalOutputAndWritesTimesec()
     {

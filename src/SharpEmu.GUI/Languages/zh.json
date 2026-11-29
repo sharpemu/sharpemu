@@ -543,7 +543,7 @@
   "Options.GnmMode.TrophyKey.Desc": "用于解密奖杯名称和说明的 PS4 奖杯密钥。供 GnmMode 奖杯列表和解锁通知使用。保存在本地；更改后请重启正在运行的游戏。",
   "Options.GnmMode.TrophyKey.Placeholder": "32 个十六进制字符",
   "Options.GnmMode.TrophyKey.Invalid": "请输入恰好 32 个十六进制字符（0–9、A–F），或清空此字段以移除密钥。输入有效值之前，将保留上一个有效密钥。",
-  "Options.Sandbox.Label": "在沙盒中运行游戏（推荐）",
+  "Options.Sandbox.Label": "在沙盒中运行游戏",
   "Options.Sandbox.Desc": "阻止被修改的游戏读取你的文件、使用互联网或启动程序。仅限 Windows。",
   "Options.SandboxCleanup.Label": "移除沙盒权限",
   "Options.SandboxCleanup.Desc": "移除沙盒添加的文件夹权限，例如在卸载之前。下次在沙盒中启动时会重新添加。",

@@ -526,7 +526,7 @@
   "Options.GnmMode.TrophyKey.Desc": "Şifreli kupa adları ve açıklamaları için PS4 kupa anahtarı. GnmMode kupa listelerinde ve kazanma bildirimlerinde kullanılır. Yerel olarak kaydedilir; değiştirdikten sonra çalışan oyunu yeniden başlatın.",
   "Options.GnmMode.TrophyKey.Placeholder": "32 onaltılık karakter",
   "Options.GnmMode.TrophyKey.Invalid": "Tam 32 onaltılık karakter (0–9, A–F) girin veya anahtarı kaldırmak için alanı temizleyin. Giriş geçerli olana kadar önceki geçerli anahtar korunur.",
-  "Options.Sandbox.Label": "Oyunları korumalı alanda çalıştır (önerilir)",
+  "Options.Sandbox.Label": "Oyunları korumalı alanda çalıştır",
   "Options.Sandbox.Desc": "Değiştirilmiş bir oyunun dosyalarını okumasını, internete erişmesini veya program başlatmasını engeller. Yalnızca Windows.",
   "Options.SandboxCleanup.Label": "Korumalı alan izinlerini kaldır",
   "Options.SandboxCleanup.Desc": "Korumalı alanın eklediği klasör izinlerini kaldırır; örneğin kaldırma işleminden önce. Bir sonraki korumalı alan başlatmasında yeniden eklenir.",
