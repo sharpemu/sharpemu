@@ -15,6 +15,7 @@ public sealed class HostCompileStallTests
     private static readonly TimeSpan Grace = TimeSpan.FromMilliseconds(200);
     private static readonly TimeSpan Quick = TimeSpan.FromMilliseconds(50);
     private static readonly TimeSpan MinimumWait = TimeSpan.FromMilliseconds(100);
+    private static readonly TimeSpan JoinGap = TimeSpan.FromMilliseconds(50);
 
     [Fact]
     public void ALongSleepWithNoStallReturnsAtOnce()
@@ -148,6 +149,60 @@ public sealed class HostCompileStallTests
         Assert.True(sleeper.Join(TimeSpan.FromSeconds(5)));
         var held = Stopwatch.GetElapsedTime(ended, returned());
         Assert.True(held >= Grace - TimeSpan.FromMilliseconds(10), $"returned {held.TotalMilliseconds} ms after the stall");
+    }
+
+    // A frame that prepares many programs waits a few milliseconds for each, one after another: together they hold sleeps
+    // once they have lasted the minimum.
+    [Fact]
+    public void WaitsThatFollowOneAnotherHoldSleepsTogether()
+    {
+        var stall = new HostCompileStall(LongSleep, Grace, enabled: true, minimumWait: MinimumWait, joinGap: JoinGap);
+        stall.Begin().Dispose();
+        using (stall.Begin())
+        {
+            Thread.Sleep(MinimumWait / 2);
+        }
+
+        // Alone this wait has not lasted the minimum yet, so only the waits before it can make the sleep wait.
+        var compile = stall.Begin();
+        Thread.Sleep(MinimumWait / 2 + Quick / 2);
+        var (sleeper, _) = StartSleeper(stall);
+
+        Thread.Sleep(Quick / 5);
+        Assert.True(sleeper.IsAlive);
+        compile.Dispose();
+        Assert.True(sleeper.Join(TimeSpan.FromSeconds(5)));
+    }
+
+    [Fact]
+    public void WaitsFartherApartThanTheJoinGapHoldNothing()
+    {
+        var stall = new HostCompileStall(LongSleep, Grace, enabled: true, minimumWait: MinimumWait, joinGap: JoinGap);
+        using (stall.Begin())
+        {
+            Thread.Sleep(MinimumWait / 2 + Quick / 2);
+        }
+
+        Thread.Sleep(JoinGap + Quick);
+        using (stall.Begin())
+        {
+            Thread.Sleep(MinimumWait / 2 + Quick / 2);
+            Assert.True(Elapsed(() => stall.HoldLongSleep(TimeSpan.FromSeconds(1))) < Quick);
+        }
+    }
+
+    // A stall of minutes still lets each held sleep return after maxHold, so the guest's own long sleepers move on.
+    [Fact]
+    public void AHeldSleepReturnsAfterTheLongestHoldEvenDuringAStall()
+    {
+        var maxHold = TimeSpan.FromMilliseconds(150);
+        var stall = new HostCompileStall(LongSleep, Grace, enabled: true, maxHold: maxHold);
+        using var compile = stall.Begin();
+        var (sleeper, _) = StartSleeper(stall);
+
+        Thread.Sleep(Quick);
+        Assert.True(sleeper.IsAlive);
+        Assert.True(sleeper.Join(TimeSpan.FromSeconds(5)));
     }
 
     [Fact]
