@@ -131,6 +131,52 @@ public sealed class AgcAcquireMemTests
         return ctx[CpuRegister.Rax];
     }
 
+    // A 5-dword COND_EXEC header: count field = PM4 count (dwords - 2), opcode 0x22.
+    private const uint CondExecHeader = 0xC0002200u | (3u << 16);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CondExecPatchSetEnd_StoresTheDwordsBetweenThePacketAndTheEnd(bool async)
+    {
+        var (memory, ctx) = CreateContext();
+        WriteUInt64(memory, PacketAddress, CondExecHeader);
+        WriteUInt64(memory, PacketAddress + 16, 0xABCD_0000u);
+        ctx[CpuRegister.Rdi] = PacketAddress;
+        ctx[CpuRegister.Rsi] = PacketAddress + 20 + 7 * sizeof(uint);
+
+        Assert.Equal(0, async ? AgcExports.AsyncCondExecPatchSetEnd(ctx) : AgcExports.CondExecPatchSetEnd(ctx));
+        Assert.Equal(0xABCD_0007u, ReadUInt32(memory, PacketAddress + 16));
+    }
+
+    [Fact]
+    public void CondExecPatchSetEnd_RejectsAnEndBeforeThePacketBodyOrAnotherPacket()
+    {
+        var (memory, ctx) = CreateContext();
+        WriteUInt64(memory, PacketAddress, CondExecHeader);
+        ctx[CpuRegister.Rdi] = PacketAddress;
+        ctx[CpuRegister.Rsi] = PacketAddress + 8;
+        Assert.Equal(unchecked((int)0x8A6C000C), AgcExports.CondExecPatchSetEnd(ctx));
+
+        WriteUInt64(memory, PacketAddress, PacketHeader.Make(8, PacketOpcode.Nop));
+        ctx[CpuRegister.Rsi] = PacketAddress + 40;
+        Assert.Equal(unchecked((int)0x8A6C000C), AgcExports.CondExecPatchSetEnd(ctx));
+        Assert.Equal(0u, ReadUInt32(memory, PacketAddress + 16));
+    }
+
+    [Fact]
+    public void CondExecPatchSetCommandAddress_WritesThePredicateAddress()
+    {
+        var (memory, ctx) = CreateContext();
+        WriteUInt64(memory, PacketAddress, CondExecHeader);
+        ctx[CpuRegister.Rdi] = PacketAddress;
+        ctx[CpuRegister.Rsi] = 0x12_3456_7890;
+
+        Assert.Equal(0, AgcExports.CondExecPatchSetCommandAddress(ctx));
+        Assert.Equal(0x3456_7890u, ReadUInt32(memory, PacketAddress + 4));
+        Assert.Equal(0x12u, ReadUInt32(memory, PacketAddress + 8));
+    }
+
     private static (FakeCpuMemory Memory, CpuContext Context) CreateContext()
     {
         var memory = new FakeCpuMemory(BaseAddress, 0x1000);

@@ -257,6 +257,14 @@ public static class SystemServiceExports
             : ctx.SetReturn((int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
     }
 
+    // Keeps the console from dimming or sleeping while the title runs (cutscenes, loading); the host has nothing to keep awake.
+    [SysAbiExport(
+        Nid = "XbbJC3E+L5M",
+        ExportName = "sceSystemServicePowerTick",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libSceSystemService")]
+    public static int SystemServicePowerTick(CpuContext ctx) => ctx.SetReturn(0);
+
     [SysAbiExport(
         Nid = "Vo5V8KAwCmk",
         ExportName = "sceSystemServiceHideSplashScreen",
