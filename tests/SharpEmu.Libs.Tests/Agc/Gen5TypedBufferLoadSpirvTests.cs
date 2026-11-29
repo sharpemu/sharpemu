@@ -24,15 +24,16 @@ public sealed class Gen5TypedBufferLoadSpirvTests
     }
 
     [Fact]
-    public void FormattedUntypedLoad_SpecializesOnTheDescriptorFormat()
+    public void FormattedUntypedLoad_TakesItsFormatAtRunTime()
     {
         var request = CreateCompileRequest("BufferLoadFormatXyzw", typed: false, typedFormat: 0, dwordCount: 4);
-        Assert.Equal(77u, Assert.Single(request.Resources.Info.Buffers).DescriptorFormat);
+        Assert.Equal(DescriptorConstants.RuntimeBufferFormat, Assert.Single(request.Resources.Info.Buffers).DescriptorFormat);
+        Assert.Equal(1u, request.Bindings.BufferFormatCount);
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
 
-        // The specialized format is a translation-time constant, so it decodes on the host and
-        // the module needs no run-time format lookup table at all.
-        Assert.DoesNotContain(DescriptorFormatTableName, ModuleNames(shader.Spirv));
+        // A load-only buffer reads its format from shader data, so one module serves every bound format and decodes it
+        // with the run-time format table.
+        Assert.Contains(DescriptorFormatTableName, ModuleNames(shader.Spirv));
     }
 
     [Fact]

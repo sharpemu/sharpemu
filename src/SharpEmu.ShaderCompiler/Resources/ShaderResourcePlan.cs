@@ -52,6 +52,7 @@ public sealed partial class ShaderResourcePlan
 
     // Per buffer, whether its formatted accesses are all typed (see ResourceMaterializer.TypedOnlyFormatted).
     internal bool[]? TypedOnlyFormattedBuffers;
+    internal bool[]? RuntimeFormattedBuffers;
     public uint UserDataBase => Graph.UserDataBase;
     public uint UserDataCount => Graph.UserDataCount;
     public MemoryAccessTable Memory => Graph.Memory;

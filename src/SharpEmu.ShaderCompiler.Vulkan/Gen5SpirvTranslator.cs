@@ -4200,7 +4200,12 @@ public static partial class Gen5SpirvTranslator
             var specialized = info.Buffers[bindingIndex];
             var descriptorFormat = specialized.DescriptorFormat;
             var descriptorSwizzle = specialized.DescriptorSwizzle;
-            var descriptorWord3 = UInt((specialized.DescriptorFormat << 12) | (specialized.DescriptorSwizzle & 0xFFF));
+            // A run-time format (RuntimeBufferFormat) is the bound V#'s word 3 from shader data; only untyped formatted loads
+            // read such a buffer (ResourceMaterializer.RuntimeFormatted), and they convert with the value as it is.
+            var descriptorWord3 = descriptorFormat == DescriptorConstants.RuntimeBufferFormat &&
+                (uint)bindingIndex < _request.Bindings.BufferFormatCount
+                ? LoadShaderDataDword(UInt(_request.Bindings.BufferFormatsDword + (uint)bindingIndex))
+                : UInt((specialized.DescriptorFormat << 12) | (specialized.DescriptorSwizzle & 0xFFF));
 
             var scalarOffset = instruction.Sources.Count > 2
                 ? GetRawSource(instruction, 2)

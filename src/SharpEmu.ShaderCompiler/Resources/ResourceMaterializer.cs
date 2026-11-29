@@ -2181,6 +2181,17 @@ public static partial class ResourceMaterializer
             PredictNullFormattedBuffers(info, snapshot.Buffers, buffers);
         }
 
+        // A buffer only read by untyped formatted loads converts with the format and select the draw binds, which shader
+        // data carries (BindingLayout.BufferFormatsDword): one specialization serves every format.
+        var runtimeFormat = RuntimeFormatted(plan);
+        for (var index = 0; index < runtimeFormat.Length; index++)
+        {
+            if (runtimeFormat[index] && buffers[index].DescriptorFormat != DescriptorConstants.InvalidFormat)
+            {
+                buffers[index] = new BufferSpecialization(DescriptorConstants.RuntimeBufferFormat, DescriptorConstants.IdentityDestinationSelect);
+            }
+        }
+
         for (var index = 0; index < images.Count; index++)
         {
             var descriptor = snapshot.Images[index];
@@ -2613,6 +2624,71 @@ public static partial class ResourceMaterializer
     private static string CandidateClass(ImageSpecialization image) =>
         $"{(int)image.NumericClass},{(int)image.Dimension},{image.MipCount},{image.ConversionFormat},{image.ShaderSwizzle}," +
         $"{image.Cube},{image.EmulatedCompareFunction},{image.MipStatistics}";
+
+    // A recorded specialization (a prewarm record written with the bound formats baked in) with every bound buffer whose
+    // format is shader data set to RuntimeBufferFormat, as BuildSpecialization keeps it; the same instance when nothing
+    // changes.
+    public static ResourceSpecialization CanonicalBufferFormats(ShaderResourcePlan plan, ResourceSpecialization specialization)
+    {
+        var runtimeFormat = RuntimeFormatted(plan);
+        ResourceSpecialization? canonical = null;
+        var count = Math.Min(runtimeFormat.Length, specialization.Buffers.Count);
+        for (var index = 0; index < count; index++)
+        {
+            var buffer = specialization.Buffers[index];
+            if (!runtimeFormat[index] || buffer.DescriptorFormat is DescriptorConstants.InvalidFormat or DescriptorConstants.RuntimeBufferFormat)
+            {
+                continue;
+            }
+
+            canonical ??= specialization.Clone();
+            canonical.Buffers[index] = new BufferSpecialization(DescriptorConstants.RuntimeBufferFormat, DescriptorConstants.IdentityDestinationSelect);
+        }
+
+        return canonical ?? specialization;
+    }
+
+    // The buffers whose formatted accesses are untyped loads only (BUFFER_LOAD_FORMAT_*), outside mesh programs: their
+    // conversion reads the format and select from shader data at run time, so the bound format does not shape the module.
+    // A formatted store (it drops on format 0 and packs per format) or a typed access keeps the exact specialization.
+    private static bool[] RuntimeFormatted(ShaderResourcePlan plan)
+    {
+        var cached = Volatile.Read(ref plan.RuntimeFormattedBuffers);
+        if (cached is not null)
+        {
+            return cached;
+        }
+
+        var loads = new bool[plan.Info.Buffers.Count];
+        var other = new bool[loads.Length];
+        if (plan.Stage != ShaderStage.Mesh)
+        {
+            foreach (var memory in plan.Memory.Entries)
+            {
+                if (memory.Kind != MemoryResourceKind.Buffer || !memory.Formatted || memory.Resource >= (uint)loads.Length)
+                {
+                    continue;
+                }
+
+                if (!memory.Typed && memory.Access == MemoryAccess.Read)
+                {
+                    loads[memory.Resource] = true;
+                }
+                else
+                {
+                    other[memory.Resource] = true;
+                }
+            }
+        }
+
+        for (var index = 0; index < loads.Length; index++)
+        {
+            loads[index] &= !other[index];
+        }
+
+        Interlocked.CompareExchange(ref plan.RuntimeFormattedBuffers, loads, null);
+        return plan.RuntimeFormattedBuffers!;
+    }
 
     // The format a bound buffer is specialized with when only typed accesses read it; any valid format does, since the
     // module does not decode it.

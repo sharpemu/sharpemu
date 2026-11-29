@@ -38,6 +38,9 @@ public static class DescriptorConstants
     public const uint IdentityDestinationSelect = 4 | (5 << 3) | (6 << 6) | (7 << 9);
     public const uint IdentityImageSwizzle = 0xFAC;
     public const uint InvalidFormat = 0;
+    // A buffer specialization whose format and select come from shader data at run time (BindingLayout.BufferFormatsDword);
+    // past the 7-bit format field, so no V# names it.
+    public const uint RuntimeBufferFormat = 0x80;
     public const uint NoIndex = uint.MaxValue;
 }
 

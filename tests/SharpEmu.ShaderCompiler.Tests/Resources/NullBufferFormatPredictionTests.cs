@@ -14,7 +14,9 @@ public sealed class NullBufferFormatPredictionCollection;
 public sealed class NullBufferFormatPredictionTests
 {
     private const uint FormattedWord3 = (20u << 12) | 516u;
-    private static readonly BufferSpecialization Sibling = new(20, 516);
+    // Both buffers are only read by untyped formatted loads, so a bound one converts with the format from shader data.
+    private static readonly BufferSpecialization Sibling =
+        new(DescriptorConstants.RuntimeBufferFormat, DescriptorConstants.IdentityDestinationSelect);
     private static readonly BufferSpecialization Unformatted = new(0, 0);
 
     [Theory]

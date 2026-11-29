@@ -782,7 +782,8 @@ public sealed class GcnShaderTests
         {
             var inputs = new ResourceRuntimeInputs { UserData = userData };
             Assert.True(cache.Materialize(plan, inputs, Resident, ref snapshot, ref specialization, out var failure), failure.ToString());
-            Assert.Equal(77u, Assert.Single(specialization.Buffers).DescriptorFormat);
+            // A load-only formatted buffer converts with the snapshot's (normalized) word 3 at run time.
+            Assert.Equal(DescriptorConstants.RuntimeBufferFormat, Assert.Single(specialization.Buffers).DescriptorFormat);
             Assert.Equal(77u, (Assert.Single(snapshot.Buffers)[3] >> 12) & 127);
             Assert.Equal(original, snapshot.UserData);
         }
@@ -791,7 +792,7 @@ public sealed class GcnShaderTests
         userData[7] = (14u << 15) | (4u << 12) | 0xFAC;
         Assert.True(cache.Materialize(plan, new ResourceRuntimeInputs { UserData = userData }, Resident,
             ref snapshot, ref specialization, out _));
-        Assert.Equal(75u, Assert.Single(specialization.Buffers).DescriptorFormat);
+        Assert.Equal(75u, (Assert.Single(snapshot.Buffers)[3] >> 12) & 127);
         Assert.Equal(119u, (original[7] >> 12) & 127);
     }
 
