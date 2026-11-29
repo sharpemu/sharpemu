@@ -108,6 +108,12 @@ internal static unsafe partial class VulkanVideoPresenter
             _runtimeComputeIdentities = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
 
             Volatile.Write(ref _shaderPrewarmList, list);
+            // Every indirect image table starts at the largest layout the recorded sessions reached (IndirectTableHistory).
+            foreach (var (record, _) in list.LoadedComputes())
+            {
+                SharpEmu.ShaderCompiler.Resources.IndirectTableHistory.Note(record.Hash, record.Specialization);
+            }
+
             var compiler = GuestGpu.Current;
             var buildStamp = ShaderPrewarmStamp(compiler);
             // Whole pipelines serve a device that creates whole pipelines. With pipeline libraries the session links the parts
@@ -137,6 +143,15 @@ internal static unsafe partial class VulkanVideoPresenter
             _loadedPrewarmCache = [];
             IReadOnlyList<(ComputePrewarmRecord Record, ShaderCodeCapture Code, float StartBy)> pending = list.LoadedComputeStarts();
             var missingCode = list.LoadedComputeCount - pending.Count;
+            // A record with a table smaller than its program's largest recorded layout is one this session never asks for.
+            var outgrown = pending.Where(static item =>
+                SharpEmu.ShaderCompiler.Resources.IndirectTableHistory.Outgrown(item.Record.Hash, item.Record.Specialization)).ToList();
+            if (outgrown.Count != 0)
+            {
+                pending = pending.Except(outgrown).ToList();
+                Console.Error.WriteLine($"[LOADER][INFO] Shader prewarm skips {outgrown.Count} compute records outgrown by a larger table layout.");
+            }
+
             if (PrewarmLinked != "all")
             {
                 var plain = pending.Where(static item => item.Record.Linked is null).ToList();

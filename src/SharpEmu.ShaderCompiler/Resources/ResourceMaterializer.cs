@@ -1804,6 +1804,14 @@ public static partial class ResourceMaterializer
             neededKeys = Math.Max(neededKeys, table.Keys.Count);
         }
 
+        // A table starts at the largest layout recorded sessions reached (IndirectTableHistory), not at the smallest.
+        foreach (var resource in shared)
+        {
+            var seed = IndirectTableHistory.Seed(plan.Hash, (uint)resource);
+            neededCandidates = Math.Max(neededCandidates, seed.Candidates);
+            neededKeys = Math.Max(neededKeys, seed.Keys);
+        }
+
         var candidateCapacity = Grow(ref plan.SharedImageCandidates, SizeClass(neededCandidates, MinSharedCandidates, MaxSharedCandidates));
         var keyCapacity = Grow(ref plan.SharedImageKeys, SizeClass(neededKeys, MinSharedKeyCapacity, MaxSharedKeyCapacity));
         foreach (var resource in shared)
@@ -1871,9 +1879,10 @@ public static partial class ResourceMaterializer
 
             var layout = LayoutOf(plan);
             var resource = (int)table.Resource;
+            var seed = IndirectTableHistory.Seed(plan.Hash, table.Resource);
             var candidateCapacity = Grow(ref layout.Candidates[resource], SizeClass(
-                table.Descriptors.Count - 1, MinVariableCandidates, ShaderResourceInfo.MaxIndirectImageCandidates - 1));
-            var keyCapacity = Grow(ref layout.Keys[resource], SizeClass(table.Keys.Count, MinSharedKeyCapacity, MaxSharedKeyCapacity));
+                Math.Max(table.Descriptors.Count - 1, seed.Candidates), MinVariableCandidates, ShaderResourceInfo.MaxIndirectImageCandidates - 1));
+            var keyCapacity = Grow(ref layout.Keys[resource], SizeClass(Math.Max(table.Keys.Count, seed.Keys), MinSharedKeyCapacity, MaxSharedKeyCapacity));
             table.KeyCapacity = keyCapacity;
             table.FixedLayout = true;
             while (table.Descriptors.Count < candidateCapacity + 1)
@@ -2619,6 +2628,45 @@ public static partial class ResourceMaterializer
                 }
             }
         }
+    }
+
+    // A recorded specialization (a prewarm record from a session that kept candidates in descriptor order) with each
+    // table's candidates after the root in the order CanonicalizeIndirectCandidates gives them; a record has no key
+    // mapping to renumber. The same instance when nothing moves.
+    public static ResourceSpecialization CanonicalCandidateOrder(ResourceSpecialization specialization)
+    {
+        ResourceSpecialization? canonical = null;
+        var images = specialization.Images;
+        for (var rootIndex = 0; rootIndex < images.Count; rootIndex++)
+        {
+            if (images[rootIndex].IndirectRoot != rootIndex || images[rootIndex].IndirectSearchIterations == 0)
+            {
+                continue;
+            }
+
+            var slots = new List<int>();
+            for (var index = 0; index < images.Count; index++)
+            {
+                if (index != rootIndex && images[index].IndirectRoot == rootIndex)
+                {
+                    slots.Add(index);
+                }
+            }
+
+            var ordered = slots.Select(slot => images[slot]).OrderBy(CandidateClass, StringComparer.Ordinal).ToArray();
+            for (var position = 0; position < slots.Count; position++)
+            {
+                if (ordered[position] == images[slots[position]])
+                {
+                    continue;
+                }
+
+                canonical ??= specialization.Clone();
+                canonical.Images[slots[position]] = ordered[position];
+            }
+        }
+
+        return canonical ?? specialization;
     }
 
     private static string CandidateClass(ImageSpecialization image) =>
