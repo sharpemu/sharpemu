@@ -95,13 +95,28 @@ public static partial class Gen5SpirvTranslator
                     m0 = KnownM0Write(instruction);
                 }
 
-                if (IsLaneLdsBranch(instruction))
+                if (instruction.Opcode.StartsWith("SBranch", StringComparison.Ordinal))
                 {
                     m0 = null;
                 }
             }
 
-            return keys.Count == 0 ? null : keys;
+            return keys.Count == 0 || !LaneLdsSlotsApart(keys.Values) ? null : keys;
+        }
+
+        private static bool LaneLdsSlotsApart(IEnumerable<uint> slots)
+        {
+            const uint LaneSpanDwords = 64;
+            var ordered = slots.Distinct().Order().ToArray();
+            for (var index = 1; index < ordered.Length; index++)
+            {
+                if (ordered[index] - ordered[index - 1] < LaneSpanDwords)
+                {
+                    return false;
+                }
+            }
+
+            return ordered.Length < 2 || ordered[0] + PrivateLdsDwordCount - ordered[^1] >= LaneSpanDwords;
         }
 
         private static bool IsLaneLdsBranch(Gen5ShaderInstruction instruction) =>
