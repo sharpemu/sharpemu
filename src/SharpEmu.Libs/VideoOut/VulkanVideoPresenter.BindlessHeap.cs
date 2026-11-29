@@ -273,6 +273,8 @@ internal static unsafe partial class VulkanVideoPresenter
         private DescriptorSetLayout _heapSetLayout;
         private DescriptorPool _heapPool;
         private DescriptorSet _heapSet;
+        // The tick of the last command that bound set 1: an image the heap releases may still be sampled until it completes.
+        private ulong _heapLastBoundTick;
         private GpuBuffer? _heapFeedback;
         // Copies of the marks in flight, taken in the order they were started: a record a draw marks is resolved after the
         // next copy that starts behind it completes. With one copy at a time a record marked in a frame waited for the
@@ -649,6 +651,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _heapFeedbackCopyCompleted = null;
             _heapFeedbackStates = null;
             _heapFeedbackOrder = null;
+            _heapLastBoundTick = 0;
             if (_heapPool.Handle != 0)
             {
                 _vk.DestroyDescriptorPool(_device, _heapPool, null);
@@ -1167,6 +1170,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             _vk.CmdBindDescriptorSets(command, bindPoint, layout, BindlessHeap.DescriptorSet, 1, &set, 0, null);
+            _heapLastBoundTick = _scheduler.CurrentTick;
         }
 
         // Takes the marks of the completed copies in the order they started, then starts another copy when a slot is free
@@ -1674,7 +1678,19 @@ internal static unsafe partial class VulkanVideoPresenter
                 released += retired;
             }
 
-            released?.Invoke();
+            // No recorded user of set 1 may still sample the image when it is freed: the guest can rewrite a record
+            // (revalidation) while earlier work reading it is pending.
+            if (released is not null)
+            {
+                if (_scheduler.IsTickComplete(_heapLastBoundTick))
+                {
+                    released();
+                }
+                else
+                {
+                    _scheduler.QueueCompletionAction(released);
+                }
+            }
         }
 
         // The image cache asks before it exchanges the backing of an image set 1 holds (GuestImageCache.MigrateSystemMemory-
