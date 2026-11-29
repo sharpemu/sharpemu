@@ -154,13 +154,13 @@ public sealed class WindowsThreadContextCaptureTests
         try
         {
             Console.SetError(output);
-            log.Invoke(backend, null);
-            Assert.Contains("Live hardware context", output.ToString());
+            log.Invoke(backend, ["WARN"]);
+            Assert.Contains("[LOADER][WARN] Live hardware context", output.ToString());
             Assert.Contains("R15=0x", output.ToString());
             Assert.Contains("Live stack pointer candidates", output.ToString());
             output.GetStringBuilder().Clear();
             field.SetValue(backend, null);
-            log.Invoke(backend, null);
+            log.Invoke(backend, ["WARN"]);
             Assert.Equal(string.Empty, output.ToString());
         }
         finally
