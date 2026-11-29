@@ -4502,6 +4502,12 @@ public static partial class Gen5SpirvTranslator
                     if (_stage == Gen5SpirvStage.Mesh && TryEmitSpecializedMeshBufferLoad(bindingIndex,
                         byteAddress, descriptorFormat, descriptorSwizzle, control.VectorData, control.DwordCount))
                         return true;
+                    if (descriptorFormat == DescriptorConstants.RuntimeBufferFormat)
+                    {
+                        EmitRuntimeFormatBufferLoad(bindingIndex, byteAddress, descriptorWord3, control.VectorData, control.DwordCount);
+                        return true;
+                    }
+
                     EmitBufferFormatLoad(
                         bindingIndex,
                         byteAddress,
@@ -5364,6 +5370,57 @@ public static partial class Gen5SpirvTranslator
         {
             BufferFormatLoadValues(bindingIndex, byteAddress, descriptorWord3, componentCount,
                 (destination, value) => StoreV(vectorData + destination, value));
+        }
+
+        // A formatted untyped load of a buffer whose format is shader data (RuntimeBufferFormat): the element's first five
+        // dwords go to the shared decoder (EmitTypedElementDecoder), which the driver compiles once for the module, instead
+        // of a decode for every format inline at each load. A word past the binding reads zero, and the element is bounded
+        // by the binding's size.
+        private void EmitRuntimeFormatBufferLoad(int bindingIndex, uint byteAddress, uint descriptorWord3, uint vectorData, uint componentCount)
+        {
+            var dwordAddress = ShiftRightLogical(byteAddress, UInt(2));
+            var words = new uint[5];
+            for (var index = 0; index < words.Length; index++)
+            {
+                words[index] = LoadBufferWord(bindingIndex, index == 0 ? dwordAddress : IAdd(dwordAddress, UInt((uint)index)));
+            }
+
+            if (_typedElementDecoder == 0)
+            {
+                _typedElementDecoder = _module.AllocateId();
+            }
+
+            var decoded = _module.AddInstruction(SpirvOp.FunctionCall, _uvec4Type, _typedElementDecoder,
+                words[0], words[1], words[2], words[3], words[4], byteAddress, BufferByteSize(bindingIndex), descriptorWord3,
+                UInt(componentCount));
+            for (uint destination = 0; destination < componentCount; destination++)
+            {
+                StoreV(vectorData + destination, _module.AddInstruction(SpirvOp.CompositeExtract, _uintType, decoded, destination));
+            }
+        }
+
+        // A binding's size in bytes as IsBufferWordInRange bounds it; an unknown length (zero from OpArrayLength) is unbounded.
+        private uint BufferByteSize(int binding)
+        {
+            uint dwords;
+            if (_request.Bindings.UsesTableBlock)
+            {
+                dwords = TableBufferLength(binding);
+            }
+            else if (_request.Bindings.UsesBufferLengths)
+            {
+                dwords = LoadShaderDataDword(UInt(_request.Bindings.BufferLengthsDword + (uint)binding));
+            }
+            else
+            {
+                var buffer = _module.AddInstruction(SpirvOp.AccessChain, _storageBlockPointer, _globalBuffers, UInt((uint)binding));
+                var length = _module.AddInstruction(SpirvOp.ArrayLength, _uintType, buffer, 0);
+                return _module.AddInstruction(SpirvOp.Select, _ulongType,
+                    _module.AddInstruction(SpirvOp.IEqual, _boolType, length, UInt(0)),
+                    ULong(ulong.MaxValue), ShiftLeftLogical64(Widen(length), ULong(2)));
+            }
+
+            return ShiftLeftLogical64(Widen(dwords), ULong(2));
         }
 
         // The destination registers of a formatted untyped load, converted with the descriptor format and swizzle; store,
