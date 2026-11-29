@@ -4789,7 +4789,7 @@ public static partial class Gen5SpirvTranslator
                         return;
                     }
 
-                    if (instruction.Opcode == "BufferStoreDwordx2" && control.Glc && _globalBufferPairs != 0)
+                    if (instruction.Opcode == "BufferStoreDwordx2" && control.Glc && (_globalBufferPairs != 0 || UsesTablePairs))
                     {
                         StoreBufferPair(bindingIndex, dwordAddress, LoadV(control.VectorData), LoadV(control.VectorData + 1));
                         return;
@@ -4872,7 +4872,7 @@ public static partial class Gen5SpirvTranslator
                 }
             }
 
-            if (instruction.Opcode == "BufferLoadDwordx2" && control.Glc && _globalBufferPairs != 0)
+            if (instruction.Opcode == "BufferLoadDwordx2" && control.Glc && (_globalBufferPairs != 0 || UsesTablePairs))
             {
                 LoadBufferPair(bindingIndex, dwordAddress, control.VectorData);
                 return true;
@@ -10965,6 +10965,25 @@ public static partial class Gen5SpirvTranslator
         // A GLC DWORDX2 access: one 64-bit access when it is aligned and inside the pair view, else two dword accesses.
         private void LoadBufferPair(int binding, uint dwordAddress, uint register)
         {
+            if (_request.Bindings.UsesTableBlock)
+            {
+                var address = TableBufferByteAddress(binding, dwordAddress);
+                EmitConditional(
+                    IsTablePairInRange(binding, dwordAddress, address),
+                    () =>
+                    {
+                        var pair = _module.AddInstruction(SpirvOp.Load, _uvec2Type, TablePairPointer(address), 2u, 8u);
+                        StoreV(register, _module.AddInstruction(SpirvOp.CompositeExtract, _uintType, pair, 0));
+                        StoreV(register + 1, _module.AddInstruction(SpirvOp.CompositeExtract, _uintType, pair, 1));
+                    },
+                    () =>
+                    {
+                        StoreV(register, LoadBufferWord(binding, dwordAddress));
+                        StoreV(register + 1, LoadBufferWord(binding, IAdd(dwordAddress, UInt(1))));
+                    });
+                return;
+            }
+
             var pairIndex = ShiftRightLogical(dwordAddress, UInt(1));
             EmitConditional(
                 IsBufferPairInRange(binding, dwordAddress, pairIndex),
@@ -10983,6 +11002,24 @@ public static partial class Gen5SpirvTranslator
 
         private void StoreBufferPair(int binding, uint dwordAddress, uint low, uint high)
         {
+            if (_request.Bindings.UsesTableBlock)
+            {
+                var address = TableBufferByteAddress(binding, dwordAddress);
+                EmitConditional(
+                    IsTablePairInRange(binding, dwordAddress, address),
+                    () =>
+                    {
+                        _module.AddStatement(SpirvOp.Store, TablePairPointer(address),
+                            _module.AddInstruction(SpirvOp.CompositeConstruct, _uvec2Type, low, high), 2u, 8u);
+                    },
+                    () =>
+                    {
+                        StoreBufferWord(binding, dwordAddress, low);
+                        StoreBufferWord(binding, IAdd(dwordAddress, UInt(1)), high);
+                    });
+                return;
+            }
+
             var pairIndex = ShiftRightLogical(dwordAddress, UInt(1));
             EmitConditional(
                 IsBufferPairInRange(binding, dwordAddress, pairIndex),
