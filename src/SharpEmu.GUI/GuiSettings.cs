@@ -102,6 +102,8 @@ public sealed class GuiSettings
     /// </summary>
     public bool RunInSandbox { get; set; }
 
+    public bool RunInSandboxChosenByUser { get; set; }
+
     /// <summary>
     /// Discord application ID used for Rich Presence; the default is the
     /// SharpEmu application. Override to rebrand what Discord shows as
@@ -151,6 +153,7 @@ public sealed class GuiSettings
             ? trophyKey : string.Empty;
         settings.DefaultProfile = NormalizeDefaultProfile(settings.DefaultProfile);
         settings.DiscordClientId ??= "1525606762248540221";
+        settings.RunInSandbox &= settings.RunInSandboxChosenByUser;
         settings.LibraryLayout = NormalizeChoice(settings.LibraryLayout, "Carousel", "Grid");
         settings.TitleMusicVolume = double.IsFinite(settings.TitleMusicVolume)
             ? Math.Clamp(settings.TitleMusicVolume, 0.0, 1.0)
