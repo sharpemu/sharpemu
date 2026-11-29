@@ -1123,6 +1123,11 @@ internal sealed partial class ShaderProgramCache
         return BuildProgramKey(source);
     }
 
+    // The components a program's parameter exports write at one location, as an EXP enable mask.
+    private static uint ExportedComponents(Gen5ShaderProgram program, uint location) =>
+        program.Instructions.Select(instruction => instruction.Control).OfType<Gen5ExportControl>()
+            .Where(export => export.Target == 32 + location).Aggregate(0u, (mask, export) => mask | export.EnableMask);
+
     private static ProgramPermutation? FindPermutation(ProgramSourceEntry entry, ResourceSpecialization specialization, uint pushDataCursor)
     {
         using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramPermutationLookup))
@@ -2014,7 +2019,12 @@ internal sealed partial class ShaderProgramCache
             }
             if (!Fits(outputBytes))
                 throw new ShaderProgramRejectedException($"The mesh output exceeds device memory limits: bytes={outputBytes} payload={payloadBytes} " +
-                    $"output_limit={limits.MaxOutputMemoryBytes} payload_output_limit={limits.MaxPayloadAndOutputMemoryBytes}.");
+                    $"output_limit={limits.MaxOutputMemoryBytes} payload_output_limit={limits.MaxPayloadAndOutputMemoryBytes} " +
+                    $"hash=0x{source.Hash:X16} vertices={mesh.OutputVertexCapacity} primitives={mesh.OutputPrimitiveCapacity} " +
+                    $"parameters={parameterCount} auxiliary={auxiliaryVertexLocations} layer={writesLayer} " +
+                    $"input_primitives={mesh.InputPrimitiveCountPerWorkgroup} input_vertices={mesh.InputVertexCountPerWorkgroup} lds_dwords={mesh.LocalDataShareDwords} " +
+                    $"auxiliary_outputs={SharpEmu.ShaderCompiler.Vulkan.Gen5SpirvTranslator.DescribeMeshAuxiliaryOutputs(request)} " +
+                    $"parameter_components=[{string.Join(' ', parameterLocations.Select(location => $"{location}:{ExportedComponents(request.Program, location):X}"))}].");
         }
         var permutationDump = ShaderPermutationDump.WriteInputs(
             source, key, sourceWasCached, _programs.Keys, entry.Permutations,

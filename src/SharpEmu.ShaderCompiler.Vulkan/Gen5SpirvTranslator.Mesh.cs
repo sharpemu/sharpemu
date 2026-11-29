@@ -7,6 +7,9 @@ namespace SharpEmu.ShaderCompiler.Vulkan;
 
 public static partial class Gen5SpirvTranslator
 {
+    public static (bool Layer, bool PointSize, uint Clip, uint Cull) DescribeMeshAuxiliaryOutputs(ShaderCompileRequest request) =>
+        CompilationContext.DescribeMeshAuxiliaryOutputs(request);
+
     public static (int VertexLocations, bool HasLayer) MeshAuxiliaryOutputs(ShaderCompileRequest request)
     {
         var outputs = CompilationContext.DescribeMeshAuxiliaryOutputs(request);
