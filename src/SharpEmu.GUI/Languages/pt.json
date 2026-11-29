@@ -522,7 +522,7 @@
   "Options.GnmMode.TrophyKey.Desc": "Chave de troféus da PS4 para nomes e descrições de troféus encriptados. Utilizada nas listas de troféus e notificações de desbloqueio do GnmMode. Guardada localmente; reinicie o jogo em execução após a alterar.",
   "Options.GnmMode.TrophyKey.Placeholder": "32 carateres hexadecimais",
   "Options.GnmMode.TrophyKey.Invalid": "Introduza exatamente 32 carateres hexadecimais (0–9, A–F) ou esvazie o campo para remover a chave. A chave válida anterior é mantida até que o valor introduzido seja válido.",
-  "Options.Sandbox.Label": "Executar os jogos numa sandbox (recomendado)",
+  "Options.Sandbox.Label": "Executar os jogos numa sandbox",
   "Options.Sandbox.Desc": "Impede que um jogo modificado leia os seus ficheiros, use a internet ou inicie programas. Apenas Windows.",
   "Options.SandboxCleanup.Label": "Remover as permissões da sandbox",
   "Options.SandboxCleanup.Desc": "Remove as permissões de pasta que a sandbox adicionou, por exemplo antes de desinstalar. São adicionadas de novo no próximo arranque com sandbox.",

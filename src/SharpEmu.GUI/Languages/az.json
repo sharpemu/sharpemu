@@ -501,7 +501,7 @@
   "Dialog.LogFiles": "Jurnal faylları",
 
   "Options.About": "Haqqında",
-  "Options.Sandbox.Label": "Oyunları qum qutusunda işə sal (tövsiyə olunur)",
+  "Options.Sandbox.Label": "Oyunları qum qutusunda işə sal",
   "Options.Sandbox.Desc": "Dəyişdirilmiş oyunun fayllarını oxumasına, internetdən istifadə etməsinə və proqram başlatmasına mane olur. Yalnız Windows.",
   "Options.SandboxCleanup.Label": "Qum qutusu icazələrini sil",
   "Options.SandboxCleanup.Desc": "Qum qutusunun qovluqlara əlavə etdiyi icazələri silir, məsələn, proqramı silməzdən əvvəl. Növbəti qum qutusu başlanğıcında yenidən əlavə olunur.",

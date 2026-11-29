@@ -522,7 +522,7 @@
   "Options.GnmMode.TrophyKey.Desc": "PS4-trófeakulcs a titkosított trófeanevekhez és leírásokhoz. A GnmMode trófealistái és feloldási értesítései használják. Helyben kerül mentésre; módosítás után indítsd újra a futó játékot.",
   "Options.GnmMode.TrophyKey.Placeholder": "32 hexadecimális karakter",
   "Options.GnmMode.TrophyKey.Invalid": "Adj meg pontosan 32 hexadecimális karaktert (0–9, A–F), vagy ürítsd ki a mezőt a kulcs eltávolításához. Az előző érvényes kulcs megmarad, amíg a bevitt érték nem érvényes.",
-  "Options.Sandbox.Label": "Játékok futtatása sandboxban (ajánlott)",
+  "Options.Sandbox.Label": "Játékok futtatása sandboxban",
   "Options.Sandbox.Desc": "Megakadályozza, hogy egy módosított játék olvassa a fájljaidat, használja az internetet vagy programokat indítson. Csak Windows.",
   "Options.SandboxCleanup.Label": "Sandbox-engedélyek eltávolítása",
   "Options.SandboxCleanup.Desc": "Eltávolítja a sandbox által hozzáadott mappaengedélyeket, például eltávolítás előtt. A következő sandboxos indításkor újra hozzáadódnak.",

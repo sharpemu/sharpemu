@@ -500,7 +500,7 @@
   "Dialog.LogFiles": "Logifailid",
 
   "Options.About": "Teave",
-  "Options.Sandbox.Label": "Käivita mängud liivakastis (soovitatav)",
+  "Options.Sandbox.Label": "Käivita mängud liivakastis",
   "Options.Sandbox.Desc": "Takistab muudetud mängul sinu faile lugemast, internetti kasutamast või programme käivitamast. Ainult Windows.",
   "Options.SandboxCleanup.Label": "Eemalda liivakasti õigused",
   "Options.SandboxCleanup.Desc": "Eemaldab kaustaõigused, mille liivakast lisas, näiteks enne desinstallimist. Need lisatakse uuesti järgmisel liivakastis käivitamisel.",

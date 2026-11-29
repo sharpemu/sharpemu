@@ -521,7 +521,7 @@
   "Options.GnmMode.TrophyKey.Desc": "PS4-trofeesleutel voor versleutelde trofeenamen en beschrijvingen. Gebruikt door de trofeelijsten en ontgrendelingsmeldingen van GnmMode. Wordt lokaal opgeslagen; herstart een actief spel na een wijziging.",
   "Options.GnmMode.TrophyKey.Placeholder": "32 hexadecimale tekens",
   "Options.GnmMode.TrophyKey.Invalid": "Voer precies 32 hexadecimale tekens (0–9, A–F) in of wis het veld om de sleutel te verwijderen. De vorige geldige sleutel blijft behouden totdat de invoer geldig is.",
-  "Options.Sandbox.Label": "Games in een sandbox uitvoeren (aanbevolen)",
+  "Options.Sandbox.Label": "Games in een sandbox uitvoeren",
   "Options.Sandbox.Desc": "Voorkomt dat een aangepaste game je bestanden leest, internet gebruikt of programma's start. Alleen Windows.",
   "Options.SandboxCleanup.Label": "Sandboxrechten verwijderen",
   "Options.SandboxCleanup.Desc": "Verwijdert de maprechten die de sandbox heeft toegevoegd, bijvoorbeeld voor het verwijderen van SharpEmu. Ze worden opnieuw toegevoegd bij de volgende start in de sandbox.",

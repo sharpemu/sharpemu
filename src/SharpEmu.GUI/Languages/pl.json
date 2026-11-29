@@ -500,7 +500,7 @@
   "Dialog.LogFiles": "Pliki logów",
 
   "Options.About": "O programie",
-  "Options.Sandbox.Label": "Uruchamiaj gry w piaskownicy (zalecane)",
+  "Options.Sandbox.Label": "Uruchamiaj gry w piaskownicy",
   "Options.Sandbox.Desc": "Uniemożliwia zmodyfikowanej grze czytanie twoich plików, korzystanie z internetu i uruchamianie programów. Tylko Windows.",
   "Options.SandboxCleanup.Label": "Usuń uprawnienia piaskownicy",
   "Options.SandboxCleanup.Desc": "Usuwa uprawnienia do folderów dodane przez piaskownicę, na przykład przed odinstalowaniem. Zostaną dodane ponownie przy następnym uruchomieniu w piaskownicy.",

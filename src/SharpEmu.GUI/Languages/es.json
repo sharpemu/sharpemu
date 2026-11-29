@@ -522,7 +522,7 @@
   "Options.GnmMode.TrophyKey.Desc": "Clave de trofeos de PS4 para nombres y descripciones de trofeos cifrados. Se usa en las listas de trofeos y las notificaciones de desbloqueo de GnmMode. Se guarda localmente; reinicia el juego en ejecución después de cambiarla.",
   "Options.GnmMode.TrophyKey.Placeholder": "32 caracteres hexadecimales",
   "Options.GnmMode.TrophyKey.Invalid": "Introduce exactamente 32 caracteres hexadecimales (0–9, A–F) o vacía el campo para eliminar la clave. La clave válida anterior se conserva hasta que la entrada sea válida.",
-  "Options.Sandbox.Label": "Ejecutar los juegos en un sandbox (recomendado)",
+  "Options.Sandbox.Label": "Ejecutar los juegos en un sandbox",
   "Options.Sandbox.Desc": "Impide que un juego modificado lea tus archivos, use internet o inicie programas. Solo en Windows.",
   "Options.SandboxCleanup.Label": "Quitar los permisos del sandbox",
   "Options.SandboxCleanup.Desc": "Quita los permisos de carpeta que añadió el sandbox, por ejemplo antes de desinstalar. Se vuelven a añadir en el siguiente inicio con sandbox.",

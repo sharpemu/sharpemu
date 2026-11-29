@@ -521,7 +521,7 @@
   "Options.GnmMode.TrophyKey.Desc": "PS4-trofænøgle til krypterede trofænavne og beskrivelser. Bruges af trofælister og oplåsningsnotifikationer i GnmMode. Gemmes lokalt; genstart et kørende spil efter ændring.",
   "Options.GnmMode.TrophyKey.Placeholder": "32 hexadecimale tegn",
   "Options.GnmMode.TrophyKey.Invalid": "Indtast præcis 32 hexadecimale tegn (0–9, A–F), eller ryd feltet for at fjerne nøglen. Den tidligere gyldige nøgle beholdes, indtil indtastningen er gyldig.",
-  "Options.Sandbox.Label": "Kør spil i en sandkasse (anbefalet)",
+  "Options.Sandbox.Label": "Kør spil i en sandkasse",
   "Options.Sandbox.Desc": "Forhindrer et ændret spil i at læse dine filer, bruge internettet eller starte programmer. Kun Windows.",
   "Options.SandboxCleanup.Label": "Fjern sandkassens tilladelser",
   "Options.SandboxCleanup.Desc": "Fjerner de mappetilladelser, sandkassen har tilføjet, for eksempel før afinstallation. De tilføjes igen ved næste start i sandkassen.",

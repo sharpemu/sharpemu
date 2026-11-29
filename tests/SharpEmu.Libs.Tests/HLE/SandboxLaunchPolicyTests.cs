@@ -9,10 +9,10 @@ namespace SharpEmu.Libs.Tests.HLE;
 public sealed class SandboxLaunchPolicyTests
 {
     [Fact]
-    public void TheGuiSettingDefaultsToOn()
+    public void TheGuiSettingDefaultsToOff()
     {
-        Assert.True(SandboxLaunchPolicy.GuiDefault);
-        Assert.True(new SharpEmu.GUI.GuiSettings().RunInSandbox);
+        Assert.False(SandboxLaunchPolicy.GuiDefault);
+        Assert.False(new SharpEmu.GUI.GuiSettings().RunInSandbox);
     }
 
     [Theory]

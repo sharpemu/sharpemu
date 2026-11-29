@@ -589,7 +589,7 @@
   "Sandbox.VolumeMessage": "Le bac à sable ne peut pas ouvrir de jeu sur un disque exFAT (disque externe, clé USB). Convertissez le jeu en .zar pour y jouer depuis ce disque.",
   "Sandbox.VolumeConvert": "Convertir en .zar",
   "Sandbox.VolumePlayWithout": "Jouer sans bac à sable",
-  "Options.Sandbox.Label": "Exécuter les jeux dans un bac à sable (recommandé)",
+  "Options.Sandbox.Label": "Exécuter les jeux dans un bac à sable",
   "Options.Sandbox.Desc": "Empêche un jeu modifié de lire vos fichiers, d’utiliser internet ou de lancer des programmes. Windows uniquement.",
   "Options.SandboxCleanup.Label": "Retirer les autorisations du bac à sable",
   "Options.SandboxCleanup.Desc": "Retire les autorisations que le bac à sable a ajoutées sur vos dossiers, par exemple avant de désinstaller. Elles sont remises au prochain lancement avec bac à sable.",
