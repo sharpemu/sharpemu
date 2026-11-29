@@ -220,4 +220,7 @@ internal interface IShaderPipelineHost
         handle = CreateComputePipeline(description);
         return true;
     }
+
+    // Whether TryCreateComputePipeline returns while the compile runs on another thread.
+    bool CompilesComputePipelinesAsynchronously => false;
 }

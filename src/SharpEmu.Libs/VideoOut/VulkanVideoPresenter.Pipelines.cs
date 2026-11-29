@@ -2006,6 +2006,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 "0",
                 StringComparison.Ordinal);
 
+        public bool CompilesComputePipelinesAsynchronously => _asyncComputePipelines;
+
         public bool TryCreateComputePipeline(ComputePipelineDescription description, out PipelineHandle handle)
         {
             lock (_pendingComputePipelines)
