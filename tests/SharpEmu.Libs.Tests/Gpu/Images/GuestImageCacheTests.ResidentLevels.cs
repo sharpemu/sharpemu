@@ -44,6 +44,30 @@ public sealed partial class GuestImageCacheTests
         Assert.True(image.AccountedSize >= layout.MipLayout[1].Size);
     }
 
+    // The levels a streamed texture does not hold lie in memory its neighbours own: writes there leave
+    // it clean, while a write to its resident levels makes it dirty.
+    [Fact]
+    public void StreamedTexture_IgnoresWritesToTheLevelsItDoesNotHold()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var layout = StreamedTexture(0x1_0000_0000, 1).Description;
+        var resident = layout.MipLayout[0].Offset / harness.Granularity * harness.Granularity;
+        var address = harness.MapBackedPrefix(layout.Data.Size, resident);
+
+        var request = StreamedTexture(address, 1);
+        var image = harness.Images.Owner(harness.Find(ref request))!;
+        var held = image.Description.HeldGuestRange;
+        Assert.True(held.End < image.Description.Data.End);
+        image.RefreshComplete();
+        Assert.False(image.IsCpuDirty);
+
+        image.InvalidateCpuWrite(image.Description.Data.End - 4, 4);
+        Assert.False(image.IsCpuDirty);
+        image.InvalidateCpuWrite(held.Address, 4);
+        Assert.True(image.IsDefinitelyCpuDirty);
+    }
+
     // When the whole chain is mapped (or another image holds it), the request for resident levels
     // is a view of the chain's image from the descriptor's base level, not a second image.
     [Fact]

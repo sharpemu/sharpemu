@@ -37,6 +37,20 @@ public sealed class ImageDescriptionTests
         return container;
     }
 
+    // An image of resident levels holds only the span of those levels, not the chain before them.
+    [Fact]
+    public void HeldGuestRange_IsTheSpanOfTheResidentLevels()
+    {
+        var whole = MipContainer();
+        Assert.Equal(whole.Data, whole.HeldGuestRange);
+
+        var resident = MipContainer();
+        resident.FirstLevel = 1;
+        resident.Resources = new SubresourceCount(2, 1);
+        Assert.Equal(new GuestSpan(Base + 16384, 5120), resident.HeldGuestRange);
+        Assert.Equal(5120UL, resident.HeldGuestSize);
+    }
+
     [Fact]
     public void FindMatchingMipLevel_FindsTheLevelByAddressAndExtent()
     {
