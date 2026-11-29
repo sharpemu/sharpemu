@@ -228,6 +228,73 @@ public sealed class AprStreamingContractTests
     }
 
     [Fact]
+    public void ResolveFilepathsWithPrefixForEach_ContinuesPastMissesAndReturnsResolvedCount()
+    {
+        // The ForEach variant fills a per-path results[] array through r9,
+        // keeps resolving after a miss and returns how many paths resolved.
+        const ulong memoryBase = 0x1_0000_0000;
+        const ulong prefixAddress = memoryBase + 0x80;
+        const ulong pathListAddress = memoryBase + 0x100;
+        const ulong missingPathAddress = memoryBase + 0x200;
+        const ulong pathAddress = memoryBase + 0x300;
+        const ulong idsAddress = memoryBase + 0x800;
+        const ulong sizesAddress = memoryBase + 0x880;
+        const ulong resultsAddress = memoryBase + 0x900;
+        byte[] fileContents = [7, 8, 9];
+        var mountRoot = Path.Combine(
+            Path.GetTempPath(),
+            $"sharpemu-apr-foreach-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(mountRoot);
+        var mountPoint = $"/sharpemu_apr_foreach_mnt_{Guid.NewGuid():N}";
+        const string fileName = "asset.bin";
+        var hostPath = Path.Combine(mountRoot, fileName);
+
+        try
+        {
+            File.WriteAllBytes(hostPath, fileContents);
+            KernelMemoryCompatExports.RegisterGuestPathMount(mountPoint, mountRoot);
+            var memory = new FakeCpuMemory(memoryBase, 0x4000);
+            var context = new CpuContext(memory, Generation.Gen5);
+            memory.WriteCString(prefixAddress, mountPoint);
+            memory.WriteCString(missingPathAddress, "missing.bin");
+            memory.WriteCString(pathAddress, fileName);
+            WriteUInt64(memory, pathListAddress, missingPathAddress);
+            WriteUInt64(memory, pathListAddress + sizeof(ulong), pathAddress);
+            WriteUInt64(memory, sizesAddress, 0xDEAD_BEEF);
+
+            context[CpuRegister.Rdi] = prefixAddress;
+            context[CpuRegister.Rsi] = pathListAddress;
+            context[CpuRegister.Rdx] = 2;
+            context[CpuRegister.Rcx] = idsAddress;
+            context[CpuRegister.R8] = sizesAddress;
+            context[CpuRegister.R9] = resultsAddress;
+
+            Assert.Equal(
+                1,
+                KernelMemoryCompatExports.KernelAprResolveFilepathsWithPrefixToIdsAndFileSizesForEach(context));
+            Assert.Equal(1ul, context[CpuRegister.Rax]);
+
+            Assert.Equal(uint.MaxValue, ReadUInt32(memory, idsAddress));
+            Assert.Equal(0ul, ReadUInt64(memory, sizesAddress));
+            Assert.Equal(
+                unchecked((uint)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_FOUND),
+                ReadUInt32(memory, resultsAddress));
+
+            Assert.NotEqual(uint.MaxValue, ReadUInt32(memory, idsAddress + sizeof(uint)));
+            Assert.Equal((ulong)fileContents.Length, ReadUInt64(memory, sizesAddress + sizeof(ulong)));
+            Assert.Equal(0u, ReadUInt32(memory, resultsAddress + sizeof(uint)));
+        }
+        finally
+        {
+            KernelMemoryCompatExports.UnregisterGuestPathMount(mountPoint);
+            if (Directory.Exists(mountRoot))
+            {
+                Directory.Delete(mountRoot, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
     public void ResolveFilepathsWithPrefixToIdsAndFileSizes_MissingFile_FailsFastWithErrorIndex()
     {
         const ulong memoryBase = 0x1_0000_0000;

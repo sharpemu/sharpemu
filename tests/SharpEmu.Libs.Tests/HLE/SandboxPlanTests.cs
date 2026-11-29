@@ -75,17 +75,19 @@ public sealed class SandboxPlanTests : IDisposable
         var saves = Folder("saves");
         var temp0 = Folder("temp0");
         var download = Folder("download0");
+        var host = Folder("host");
         var caches = Folder("caches");
         var plan = SandboxPlan.Build(Inputs(Folder("emulator"), Folder("data"), null, variables: new()
         {
             ["SHARPEMU_SAVEDATA_DIR"] = saves,
             ["SHARPEMU_TEMP0_DIR"] = temp0,
             ["SHARPEMU_DOWNLOAD0_DIR"] = download,
+            ["SHARPEMU_HOST_DIR"] = host,
             ["SHARPEMU_VK_PIPELINE_CACHE_PATH"] = Path.Combine(caches, "vulkan-pipeline-cache.bin"),
             ["SHARPEMU_SHADER_ANALYSIS_CACHE_PATH"] = "0",
         }));
 
-        foreach (var folder in new[] { saves, temp0, download, caches })
+        foreach (var folder in new[] { saves, temp0, download, host, caches })
         {
             Assert.Equal(SandboxAccess.ReadWrite, Find(plan, folder).Access);
         }
