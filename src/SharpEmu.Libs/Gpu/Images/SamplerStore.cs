@@ -57,7 +57,7 @@ public enum SamplerFilterMode : uint
 public sealed unsafe class SamplerStore : IDisposable
 {
     private readonly GpuDeviceInfo _device;
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<(uint, uint, uint, uint, bool, bool), Sampler> _samplers = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<(uint, uint, uint, uint, bool, bool, bool), Sampler> _samplers = new();
     private readonly object _gate = new();
 
     public SamplerStore(GpuDeviceInfo device) => _device = device;
@@ -65,13 +65,15 @@ public sealed unsafe class SamplerStore : IDisposable
     public int Count => _samplers.Count;
 
     // The render thread and the render workers look samplers up for every binding: a lookup reads the concurrent map
-    // without a lock, and only the creation of a new sampler takes the gate.
-    public Sampler GetSampler(in SamplerDescriptorWords words, bool integerView, bool? depthCompare = null) =>
-        GetSamplerCore(in words, integerView, depthCompare ?? words.DepthCompareFunction != 0);
+    // without a lock, and only the creation of a new sampler takes the gate. minmaxFilterable: every view the sampler
+    // reads has a format that can be min/max filtered (SAMPLED_IMAGE_FILTER_MINMAX); a reduction over another format is
+    // undefined, so it stays a blend.
+    public Sampler GetSampler(in SamplerDescriptorWords words, bool integerView, bool? depthCompare = null, bool minmaxFilterable = true) =>
+        GetSamplerCore(in words, integerView, depthCompare ?? words.DepthCompareFunction != 0, minmaxFilterable);
 
-    private Sampler GetSamplerCore(in SamplerDescriptorWords words, bool integerView, bool depthCompare)
+    private Sampler GetSamplerCore(in SamplerDescriptorWords words, bool integerView, bool depthCompare, bool minmaxFilterable)
     {
-        var key = (words[0], words[1], words[2], words[3], integerView, depthCompare);
+        var key = (words[0], words[1], words[2], words[3], integerView, depthCompare, minmaxFilterable);
         // Every sampler binding of every draw asks; only the first of each kind creates.
         if (_samplers.TryGetValue(key, out var found))
         {
@@ -85,7 +87,7 @@ public sealed unsafe class SamplerStore : IDisposable
                 return existing;
             }
 
-            var sampler = CreateSampler(words, integerView, depthCompare);
+            var sampler = CreateSampler(words, integerView, depthCompare, minmaxFilterable);
             _samplers[key] = sampler;
             return sampler;
         }
@@ -145,6 +147,7 @@ public sealed unsafe class SamplerStore : IDisposable
         };
 
     private static int _reportedUnsupportedReduction;
+    private static int _reportedUnfilterableMinmaxFormat;
     private static int _reportedDegamma;
 
     // FORCE_DEGAMMA reads the texels as sRGB whatever the view's format, and SKIP_DEGAMMA reads an sRGB view without its
@@ -171,7 +174,7 @@ public sealed unsafe class SamplerStore : IDisposable
             $"[GPU][WARN] A sampler asks for {DegammaRequest(words)}, which is not applied: words={words[0]:x8},{words[1]:x8},{words[2]:x8},{words[3]:x8}.");
     }
 
-    private Sampler CreateSampler(in SamplerDescriptorWords words, bool integerView, bool depthCompare)
+    private Sampler CreateSampler(in SamplerDescriptorWords words, bool integerView, bool depthCompare, bool minmaxFilterable)
     {
         if ((SamplerBorderColor)words.BorderColorType == SamplerBorderColor.FromTable)
         {
@@ -187,7 +190,15 @@ public sealed unsafe class SamplerStore : IDisposable
         };
         if (reduction.ReductionMode != SamplerReductionMode.WeightedAverage)
         {
-            if (_device.SamplerFilterMinmaxSupported)
+            if (_device.SamplerFilterMinmaxSupported && !minmaxFilterable)
+            {
+                if (Interlocked.Exchange(ref _reportedUnfilterableMinmaxFormat, 1) == 0)
+                {
+                    Console.Error.WriteLine(
+                        $"[GPU][WARN] A minimum or maximum sampler is filtered as a weighted average: a view it reads has a format that cannot be min/max filtered: words={words[0]:x8},{words[1]:x8},{words[2]:x8},{words[3]:x8}.");
+                }
+            }
+            else if (_device.SamplerFilterMinmaxSupported)
             {
                 info.PNext = &reduction;
             }
