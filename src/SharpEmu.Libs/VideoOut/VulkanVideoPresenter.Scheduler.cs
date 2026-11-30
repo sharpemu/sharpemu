@@ -64,6 +64,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 PrepareSubmission,
                 CompleteGuestSubmission,
                 _ => WakeRenderThread());
+            if (DeviceFaultReport.Requested)
+                DeviceFaultReport.SetScheduler(_device, _scheduler);
         }
 
         private void PrepareSubmission(SubmitBundle bundle)

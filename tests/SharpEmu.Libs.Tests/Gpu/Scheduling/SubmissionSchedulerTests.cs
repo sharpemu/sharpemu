@@ -92,6 +92,7 @@ public sealed class SubmissionSchedulerTests
         Assert.Empty(_device.Submits);
         Assert.Equal(2UL, scheduler.FlushDeferred([]));
         Assert.Empty(_device.Submits);
+        Assert.Equal(0UL, scheduler.LastSubmittedTickInLedger(scheduler.CurrentTick));
 
         Assert.Equal(3UL, scheduler.Flush());
         var submit = Assert.Single(_device.Submits);
@@ -99,10 +100,12 @@ public sealed class SubmissionSchedulerTests
         Assert.Equal(3UL, submit.Tick);
 
         Assert.Equal(4UL, scheduler.FlushDeferred([]));
+        Assert.Equal(3UL, scheduler.LastSubmittedTickInLedger(scheduler.CurrentTick));
         scheduler.Wait(4UL);
         Assert.Equal(2, _device.Submits.Count);
         Assert.Equal(new[] { "b3" }, _device.Submits[1].Buffers.Select(_device.Name));
         Assert.Equal(4UL, _device.Submits[1].Tick);
+        Assert.Equal(4UL, scheduler.LastSubmittedTickInLedger(scheduler.CurrentTick));
     }
 
     [Fact]

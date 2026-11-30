@@ -348,8 +348,13 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
     private Result ReadTimeline(ulong* value)
     {
         var result = _device.Vk.GetSemaphoreCounterValue(_device.Device, _timeline, value);
-        if (result == Result.ErrorDeviceLost && GpuCheckpoints.Enabled)
-            GpuCheckpoints.DumpOnce();
+        if (result == Result.ErrorDeviceLost)
+        {
+            if (GpuCheckpoints.Enabled)
+                GpuCheckpoints.DumpOnce();
+            if (DeviceFaultReport.Requested)
+                DeviceFaultReport.Write();
+        }
         return result;
     }
 

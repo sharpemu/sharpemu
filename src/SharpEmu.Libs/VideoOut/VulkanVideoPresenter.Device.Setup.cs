@@ -1451,9 +1451,12 @@ internal static unsafe partial class VulkanVideoPresenter
             var dynamicExtensionPointers = new List<nint>();
             var checkpointsAvailable = Gpu.Vulkan.GpuCheckpoints.Requested && IsDeviceExtensionAvailable(Gpu.Vulkan.GpuCheckpoints.ExtensionName);
             var checkpointExtension = checkpointsAvailable ? (byte*)SilkMarshal.StringToPtr(Gpu.Vulkan.GpuCheckpoints.ExtensionName) : null;
+            // With the fault report enabled, ask NVIDIA drivers to track resources and shader debug info for the vendor binary.
+            var diagnosticsConfigAvailable = SharpEmu.Libs.Gpu.Vulkan.DeviceFaultReport.Requested && IsDeviceExtensionAvailable("VK_NV_device_diagnostics_config");
+            var diagnosticsConfigExtension = diagnosticsConfigAvailable ? (byte*)SilkMarshal.StringToPtr("VK_NV_device_diagnostics_config") : null;
             try
             {
-                var extensions = stackalloc byte*[27 + FsrDeviceFeatures.ExtensionCount + streamlineDeviceExtensions.Count + (_xess?.DeviceExtensions.Count ?? 0)];
+                var extensions = stackalloc byte*[28 + FsrDeviceFeatures.ExtensionCount + streamlineDeviceExtensions.Count + (_xess?.DeviceExtensions.Count ?? 0)];
                 var extensionCount = 0u;
                 if (checkpointsAvailable)
                     extensions[extensionCount++] = checkpointExtension;
@@ -1722,12 +1725,18 @@ internal static unsafe partial class VulkanVideoPresenter
                     };
                     renderingChain = &graphicsPipelineLibraryFeatures;
                 }
-                var faultFeatures = new PhysicalDeviceFaultFeaturesEXT { SType = StructureType.PhysicalDeviceFaultFeaturesExt };
                 if (usePriority)
                 {
                     pageable.PNext = renderingChain;
                     renderingChain = &memoryPriority;
                 }
+                var faultFeatures = new PhysicalDeviceFaultFeaturesEXT { SType = StructureType.PhysicalDeviceFaultFeaturesExt };
+                var diagnosticsFeatures = new PhysicalDeviceDiagnosticsConfigFeaturesNV { SType = StructureType.PhysicalDeviceDiagnosticsConfigFeaturesNV };
+                var diagnosticsConfig = new DeviceDiagnosticsConfigCreateInfoNV
+                {
+                    SType = StructureType.DeviceDiagnosticsConfigCreateInfoNV,
+                    Flags = (DeviceDiagnosticsConfigFlagsNV)0x3, // SHADER_DEBUG_INFO | RESOURCE_TRACKING
+                };
                 var reportDeviceFaults = false;
                 if (SharpEmu.Libs.Gpu.Vulkan.DeviceFaultReport.Requested && IsDeviceExtensionAvailable("VK_EXT_device_fault"))
                 {
@@ -1744,6 +1753,19 @@ internal static unsafe partial class VulkanVideoPresenter
                         extensions[extensionCount++] = deviceFaultExtension;
                         faultFeatures.PNext = renderingChain;
                         renderingChain = &faultFeatures;
+                        if (diagnosticsConfigAvailable)
+                        {
+                            var diagnosticsSupport = new PhysicalDeviceFeatures2 { SType = StructureType.PhysicalDeviceFeatures2, PNext = &diagnosticsFeatures };
+                            _vk.GetPhysicalDeviceFeatures2(_physicalDevice, &diagnosticsSupport);
+                            if (diagnosticsFeatures.DiagnosticsConfig)
+                            {
+                                extensions[extensionCount++] = diagnosticsConfigExtension;
+                                diagnosticsFeatures.PNext = renderingChain;
+                                diagnosticsConfig.PNext = &diagnosticsFeatures;
+                                renderingChain = &diagnosticsConfig;
+                                Console.Error.WriteLine("[GPU][FAULT] VK_NV_device_diagnostics_config resource tracking + shader debug info");
+                            }
+                        }
                     }
                 }
 
@@ -1892,6 +1914,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
                 if (checkpointExtension != null)
                     SilkMarshal.Free((nint)checkpointExtension);
+                if (diagnosticsConfigExtension != null)
+                    SilkMarshal.Free((nint)diagnosticsConfigExtension);
             }
 
             _vk.GetDeviceQueue(_device, _queueFamilyIndex, 0, out _queue);

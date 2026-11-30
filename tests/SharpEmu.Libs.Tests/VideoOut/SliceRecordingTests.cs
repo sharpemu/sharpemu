@@ -464,6 +464,9 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         var device = new FakeTickDevice { CompleteOnSubmit = true };
         using var scheduler = NewActiveScheduler(device);
         var ran = new List<string>();
+        var worker = scheduler.CreateRecordingBuffer(new RecordingRenderingState());
+        scheduler.BeginRecording(worker);
+        scheduler.EndRecording(worker);
 
         var generation = scheduler.BeginSliceCut();
         scheduler.QueueCompletionAction(() => ran.Add("parked"));
@@ -471,8 +474,10 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         scheduler.RunCompletedOperations();
         Assert.Empty(ran);
 
+        var heldTick = scheduler.FlushDeferred([worker]);
         scheduler.NoteSliceJoined(generation);
         scheduler.RunCompletedOperations();
+        Assert.False(scheduler.IsTickComplete(heldTick));
         Assert.Empty(ran);
         scheduler.Flush();
         scheduler.RunCompletedOperations();

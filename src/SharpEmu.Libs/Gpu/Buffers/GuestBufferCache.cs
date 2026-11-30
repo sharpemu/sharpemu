@@ -1722,7 +1722,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             else
             {
                 _tracker.UntrackMemory(buffer.CpuAddress, buffer.Size);
-                DeleteBuffer(bufferIdentifier);
+                DeleteBuffer(bufferIdentifier, DeviceFaultReport.ReleaseReason.CollectionClean);
             }
 
             return ++retireCount == retirement.MaximumBufferCount;
@@ -1740,7 +1740,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         DownloadBufferMemory(copies);
         foreach (var bufferIdentifier in dirtyBuffers)
         {
-            ReleaseDownloaded(bufferIdentifier);
+            ReleaseDownloaded(bufferIdentifier, DeviceFaultReport.ReleaseReason.CollectionDownloaded);
         }
     }
 
@@ -1776,14 +1776,14 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
             foreach (var bufferIdentifier in dirtyBuffers)
             {
-                ReleaseDownloaded(bufferIdentifier);
+                ReleaseDownloaded(bufferIdentifier, DeviceFaultReport.ReleaseReason.ShutdownDownloaded);
             }
 
             foreach (var bufferIdentifier in _registry.SnapshotRegisteredIdentifiers())
             {
                 var buffer = _registry.GetBuffer(bufferIdentifier);
                 _tracker.UntrackMemory(buffer.CpuAddress, buffer.Size);
-                Unregister(bufferIdentifier);
+                Unregister(bufferIdentifier, DeviceFaultReport.ReleaseReason.Shutdown);
                 _registry.CompleteRetirement(bufferIdentifier);
             }
 
@@ -2653,7 +2653,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             });
     }
 
-    private void ReleaseDownloaded(ResourceSlotIdentifier bufferIdentifier)
+    private void ReleaseDownloaded(ResourceSlotIdentifier bufferIdentifier, DeviceFaultReport.ReleaseReason reason)
     {
         var buffer = _registry.GetBuffer(bufferIdentifier);
         _tracker.ClearGpuDirtyPages(buffer.CpuAddress, buffer.Size);
@@ -2663,7 +2663,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
 
         _tracker.UntrackMemory(buffer.CpuAddress, buffer.Size);
-        Unregister(bufferIdentifier);
+        Unregister(bufferIdentifier, reason);
         CompleteRetirementAfterSubmittedWork(bufferIdentifier);
     }
 
@@ -2675,6 +2675,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             var chunk = (int)Math.Min((ulong)source.Length, staging.Size);
             var offset = staging.Copy(source[..chunk], 4);
             buffer.CopyFrom(_scheduler.Current, staging, offset, buffer.Offset(address), (ulong)chunk, AccessFlags.HostWriteBit);
+            if (DeviceFaultReport.Requested && ReferenceEquals(buffer, _bdaPageTable))
+                DeviceFaultReport.NoteBdaWrite(address / sizeof(ulong), (ulong)chunk / sizeof(ulong),
+                    MemoryMarshal.Read<ulong>(source), _scheduler.CurrentTick);
             source = source[chunk..];
             address += (ulong)chunk;
         }
@@ -2682,7 +2685,12 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     private void Register(ResourceSlotIdentifier bufferIdentifier) => UpdateRegistration(bufferIdentifier, insert: true);
 
-    private void Unregister(ResourceSlotIdentifier bufferIdentifier) => UpdateRegistration(bufferIdentifier, insert: false);
+    private void Unregister(ResourceSlotIdentifier bufferIdentifier, DeviceFaultReport.ReleaseReason reason)
+    {
+        UpdateRegistration(bufferIdentifier, insert: false);
+        if (DeviceFaultReport.Requested)
+            DeviceFaultReport.MarkRetirement(_registry.GetBuffer(bufferIdentifier).DeviceAddress, reason, _scheduler.CurrentTick);
+    }
 
     private void UpdateRegistration(ResourceSlotIdentifier bufferIdentifier, bool insert)
     {
@@ -2729,6 +2737,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             buffer.CacheIdentifier = ResourceSlotIdentifier.Invalid;
             _unregistrations++;
             _bdaPageTable.Fill(first * sizeof(ulong), sizePages * sizeof(ulong), 0);
+            if (DeviceFaultReport.Requested)
+                DeviceFaultReport.NoteBdaWrite(first, sizePages, 0, _scheduler.CurrentTick);
         }
     }
 
@@ -2747,14 +2757,14 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         _registry.MarkBufferUsed(identifier, _retirementPolicy.CurrentTick);
     }
 
-    private void DeleteBuffer(ResourceSlotIdentifier bufferIdentifier)
+    private void DeleteBuffer(ResourceSlotIdentifier bufferIdentifier, DeviceFaultReport.ReleaseReason reason)
     {
         if (_registry.TryGetRegisteredBuffer(bufferIdentifier) == null)
         {
             return;
         }
 
-        Unregister(bufferIdentifier);
+        Unregister(bufferIdentifier, reason);
         CompleteRetirementAfterSubmittedWork(bufferIdentifier);
     }
 
@@ -3259,7 +3269,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
 
         newBuffer.CopyFrom(_scheduler.Current, overlap, 0, overlap.CpuAddress - newBuffer.CpuAddress, overlap.Size);
-        DeleteBuffer(overlappingBufferIdentifier);
+        DeleteBuffer(overlappingBufferIdentifier, DeviceFaultReport.ReleaseReason.OverlapMerge);
     }
 
     private ResourceSlotIdentifier CreateBuffer(ulong guestAddress, ulong size)

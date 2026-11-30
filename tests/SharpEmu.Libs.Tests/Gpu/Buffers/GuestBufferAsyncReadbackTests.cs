@@ -79,6 +79,8 @@ public sealed class GuestBufferAsyncReadbackTests(HeadlessVulkanFixture fixture)
             harness.Scheduler.Finish();
         });
         Assert.Equal(0UL, buffer.Handle.Handle);
+        var slot = (dirty >> GuestBufferCache.CachingPageBits) * sizeof(ulong);
+        Assert.Equal(0UL, BitConverter.ToUInt64(harness.ReadBack(harness.Cache.BdaPageTableBuffer, slot, sizeof(ulong))));
         Assert.Equal(0x0BADF00Du, BitConverter.ToUInt32(harness.Read(dirty + 0xFC, 4)));
         Detach(harness);
         harness.Shutdown();

@@ -67,7 +67,7 @@ internal static unsafe class GpuCheckpoints
     private static delegate* unmanaged<CommandBuffer, void*, void> _setCheckpoint;
     private static delegate* unmanaged<Queue, uint*, CheckpointDataNV*, void> _getCheckpointData;
     private static CheckpointRing? _ring;
-    private static (string Name, Queue Queue)[] _queues = [];
+    private static (string Name, Queue Queue)[]? _queues;
     private static bool _dumped;
 
     internal static void Initialize(Vk vk, Device device, bool available, Queue main, Queue readback)
@@ -107,7 +107,7 @@ internal static unsafe class GpuCheckpoints
         {
             _enabled = false;
             _ring = null;
-            _queues = [];
+            _queues = null;
         }
     }
 
@@ -150,6 +150,8 @@ internal static unsafe class GpuCheckpoints
         try
         {
             Console.Error.WriteLine($"[GPU][ERROR] checkpoints newest_seq={_ring!.NewestSequence}");
+            if (_queues is null)
+                return;
             foreach (var (name, queue) in _queues)
             {
                 try
@@ -192,6 +194,16 @@ internal static unsafe class GpuCheckpoints
                             var last = Math.Min(highest + 8, first + 63);
                             for (var sequence = first; sequence <= last; sequence++)
                                 Console.Error.WriteLine($"[GPU][ERROR] checkpoint_window queue={name} {_ring.Describe(sequence)}");
+                            // A compute dispatch recorded before the last finished marker may still be in flight
+                            // without an intervening barrier; list prior compute dispatches as well.
+                            var listed = 0;
+                            for (var sequence = first - 1; sequence > 0 && first - sequence <= 16384 && listed < 48; sequence--)
+                            {
+                                if (_ring.Decode(sequence) is not { Cs: not 0 })
+                                    continue;
+                                listed++;
+                                Console.Error.WriteLine($"[GPU][ERROR] checkpoint_prior_compute queue={name} {_ring.Describe(sequence)}");
+                            }
                         }
                     }
                 }

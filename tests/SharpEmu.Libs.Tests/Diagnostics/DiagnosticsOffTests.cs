@@ -6,6 +6,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
 using SharpEmu.Libs.Diagnostics;
 using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.Libs.Gpu.Vulkan;
 using SharpEmu.Libs.VideoOut;
 using Silk.NET.Vulkan;
 using Xunit;
@@ -72,6 +73,49 @@ public sealed class DiagnosticsOffTests
             });
 
         Assert.Equal(0, allocated);
+    }
+
+    [Fact]
+    public void Cold_device_fault_report_initialization_allocates_nothing_when_off()
+    {
+        if (Environment.GetEnvironmentVariable("SHARPEMU_DEVICE_FAULT_REPORT") != "1")
+        {
+            Assert.Equal(0, MeasureColdInitialization(typeof(DeviceFaultReport)));
+        }
+    }
+
+    [Fact]
+    public void Cold_gpu_checkpoints_initialization_allocates_nothing_when_off()
+    {
+        if (Environment.GetEnvironmentVariable("SHARPEMU_VK_CHECKPOINTS") != "1")
+        {
+            Assert.Equal(0, MeasureColdInitialization(typeof(GpuCheckpoints)));
+        }
+    }
+
+    [Fact]
+    public void Device_fault_report_and_checkpoints_are_off_and_no_op_by_default()
+    {
+        if (Environment.GetEnvironmentVariable("SHARPEMU_DEVICE_FAULT_REPORT") != "1")
+        {
+            Assert.False(DeviceFaultReport.Requested);
+            var allocated = AllocationMeasurement.SteadyState(
+                () => DeviceFaultReport.Write(),
+                () =>
+                {
+                    for (var index = 0; index < 1_000; index++)
+                    {
+                        DeviceFaultReport.Write();
+                    }
+                });
+            Assert.Equal(0, allocated);
+        }
+
+        if (Environment.GetEnvironmentVariable("SHARPEMU_VK_CHECKPOINTS") != "1")
+        {
+            Assert.False(GpuCheckpoints.Requested);
+            Assert.False(GpuCheckpoints.Enabled);
+        }
     }
 
     private static long MeasureColdInitialization(Type type, params string[] helperMethodNames)

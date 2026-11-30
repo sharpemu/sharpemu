@@ -182,7 +182,7 @@ public unsafe class GpuBuffer : IDisposable
                 throw SubmissionScheduler.Fatal("The buffer device address is unavailable.");
             }
             if (DeviceFaultReport.Requested)
-                DeviceFaultReport.Track(_deviceAddress, Size, usage.ToString(), cpuAddress);
+                DeviceFaultReport.Track(_deviceAddress, Size, usage, cpuAddress, scheduler);
         }
 
         // A dedicated allocation arrives zeroed; keep that for a block another buffer used.
@@ -612,7 +612,8 @@ public unsafe class GpuBuffer : IDisposable
             }
         }
 
-        DeviceFaultReport.Untrack(_deviceAddress);
+        if (DeviceFaultReport.Requested && _deviceAddress != 0)
+            DeviceFaultReport.Untrack(_deviceAddress, _scheduler);
         _device.InvalidateDescriptorResources();
         if (_inSystemMemory)
         {

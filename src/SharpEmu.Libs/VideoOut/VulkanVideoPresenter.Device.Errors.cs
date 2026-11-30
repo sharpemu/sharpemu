@@ -16,6 +16,8 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 if (Gpu.Vulkan.GpuCheckpoints.Enabled)
                     Gpu.Vulkan.GpuCheckpoints.DumpOnce();
+                if (Gpu.Vulkan.DeviceFaultReport.Requested)
+                    Gpu.Vulkan.DeviceFaultReport.Write();
                 throw new VulkanDeviceLostException(operation);
             }
 
@@ -42,6 +44,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
             if (Gpu.Vulkan.GpuCheckpoints.Enabled)
                 Gpu.Vulkan.GpuCheckpoints.DumpOnce();
+            if (Gpu.Vulkan.DeviceFaultReport.Requested)
+                Gpu.Vulkan.DeviceFaultReport.Write();
             _deviceLost = true;
             if (!_deviceLostLogged)
             {

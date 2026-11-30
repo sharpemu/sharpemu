@@ -87,6 +87,19 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
 
     public long SubmittedAt(ulong tick) => Volatile.Read(ref _ledgerTicks[tick % TickLedgerSize]) == tick ? Volatile.Read(ref _submittedAt[tick % TickLedgerSize]) : 0;
 
+    // Fault reporting reads the existing ledger on demand. Reserved deferred ticks have no submission timestamp.
+    internal ulong LastSubmittedTickInLedger(ulong currentTick)
+    {
+        var oldest = currentTick > TickLedgerSize ? currentTick - TickLedgerSize : 1;
+        for (var tick = currentTick - 1; tick >= oldest; tick--)
+        {
+            if (SubmittedAt(tick) != 0)
+                return tick;
+        }
+
+        return 0;
+    }
+
     private void NoteReserved(ulong tick, long now, bool submitted)
     {
         var slot = tick % TickLedgerSize;
