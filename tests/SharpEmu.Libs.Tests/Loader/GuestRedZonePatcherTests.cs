@@ -578,6 +578,48 @@ public sealed class GuestRedZonePatcherTests
         }
     }
 
+    // The table address reaches the load through a register copy of the one LEA that defines the copied register.
+    [Fact]
+    public unsafe void ResolvesASwitchWhoseTableAddressIsCopiedFromAnotherRegister()
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            return;
+
+        var function = BuildFarBaseSwitchFunction(SelectorShape.Copy32, TableBase.CopiedFromOneLea);
+        using var image = PatchedImage.Create(function.Code, [(0x2100, 100u)], (SwitchTableOffset, function.Table));
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        Assert.Equal(1, image.Result.RedZoneFunctions);
+        Assert.Equal(0, image.Result.IndirectBranchRefusals);
+        Assert.Equal(0, image.Result.UnrelocatableSites);
+        Assert.Equal(0, image.Result.FailedSites);
+        var call = (delegate* unmanaged<ulong, ulong, ulong>)image.Base;
+        for (var selector = 0UL; selector < 4; selector++)
+        {
+            Assert.Equal(101UL + selector, call(selector, image.Base + 0x2100));
+        }
+
+        Assert.Equal(0UL, call(7, image.Base + 0x2100));
+    }
+
+    // A copy of a register that two LEAs of different addresses reach, or that holds an unknown value, names no table.
+    [Theory]
+    [InlineData(TableBase.CopiedFromTwoOtherLeas)]
+    [InlineData(TableBase.CopiedFromUnknown)]
+    public void KeepsRefusingASwitchWhoseCopiedTableAddressIsNotOneKnownAddress(TableBase tableBase)
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            return;
+
+        var function = BuildFarBaseSwitchFunction(SelectorShape.Copy32, tableBase);
+        using var image = PatchedImage.Create(function.Code, [(0x2100, 100u)], (SwitchTableOffset, function.Table));
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.True(image.Result.IndirectBranchRefusals >= 4);
+        }
+    }
+
     public enum SelectorShape
     {
         Copy32,
@@ -592,6 +634,9 @@ public sealed class GuestRedZonePatcherTests
         Single,
         RepeatedSameAddress,
         RepeatedOtherAddress,
+        CopiedFromOneLea,
+        CopiedFromTwoOtherLeas,
+        CopiedFromUnknown,
     }
 
     // switch (ecx) { case 0..3: return *rdx + ecx + 1; default: return 0; } with the table address in r8 loaded more than sixteen
@@ -600,10 +645,11 @@ public sealed class GuestRedZonePatcherTests
     {
         var code = new List<byte>();
         var leaOffsets = new List<int>();
-        void AddLea(int tableDelta)
+        // 'destination' 0 is r8, 1 is r11 (the register a later 'mov r8, r11' copies from).
+        void AddLea(int tableDelta, int destination = 0)
         {
             leaOffsets.Add(code.Count);
-            code.AddRange([0x4C, 0x8D, 0x05, 0, 0, 0, 0]);          // lea r8, [rip + table]
+            code.AddRange(destination == 0 ? [0x4C, 0x8D, 0x05, 0, 0, 0, 0] : [0x4C, 0x8D, 0x1D, 0, 0, 0, 0]); // lea r8/r11, [rip + table]
             BinaryPrimitives.WriteInt32LittleEndian(
                 CollectionsMarshal.AsSpan(code).Slice(code.Count - 4),
                 SwitchTableOffset + tableDelta - code.Count);
@@ -612,6 +658,25 @@ public sealed class GuestRedZonePatcherTests
         if (tableBase == TableBase.Single)
         {
             AddLea(0);
+        }
+        else if (tableBase == TableBase.CopiedFromOneLea)
+        {
+            AddLea(0, 1);
+            code.AddRange([0x4D, 0x89, 0xD8]);                      // mov r8, r11
+        }
+        else if (tableBase == TableBase.CopiedFromTwoOtherLeas)
+        {
+            code.AddRange([0x48, 0x85, 0xD2]);                      // test rdx, rdx
+            code.AddRange([0x74, 0x09]);                            // je second
+            AddLea(0, 1);
+            code.AddRange([0xEB, 0x07]);                            // jmp join
+            AddLea(16, 1);
+            code.AddRange([0x4D, 0x89, 0xD8]);                      // join: mov r8, r11
+        }
+        else if (tableBase == TableBase.CopiedFromUnknown)
+        {
+            code.AddRange([0x49, 0x89, 0xD3]);                      // mov r11, rdx
+            code.AddRange([0x4D, 0x89, 0xD8]);                      // mov r8, r11
         }
         else
         {

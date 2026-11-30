@@ -862,6 +862,7 @@ internal static partial class GuestRedZonePatcher
         }
 
         Dictionary<ulong, int>? index = null;
+        ulong tableAddress;
         var leaIndex = FindDefinition(decoded, loadIndex - 1, tableRegister, Register.None, knownBranchTargets, factory);
         if (leaIndex < 0 && bounded && resolvedJumps is not null)
         {
@@ -871,22 +872,28 @@ internal static partial class GuestRedZonePatcher
                 index[decoded[position].Instruction.IP] = position;
             }
 
-            leaIndex = FindReachingDefinition(decoded, index, loadIndex, tableRegister, jumpIndex, null, resolvedJumps, factory);
+            if (!TryFindReachingTableAddress(decoded, index, loadIndex, tableRegister, jumpIndex, null, resolvedJumps, factory, out tableAddress))
+            {
+                return false;
+            }
         }
-
-        if (leaIndex < 0)
+        else
         {
-            return false;
+            if (leaIndex < 0)
+            {
+                return false;
+            }
+
+            var lea = decoded[leaIndex].Instruction;
+            if (lea.Mnemonic != Mnemonic.Lea || lea.OpCount != 2 || !lea.IsIPRelativeMemoryOperand ||
+                lea.GetOpRegister(0) != tableRegister)
+            {
+                return false;
+            }
+
+            tableAddress = lea.IPRelativeMemoryAddress;
         }
 
-        var lea = decoded[leaIndex].Instruction;
-        if (lea.Mnemonic != Mnemonic.Lea || lea.OpCount != 2 || !lea.IsIPRelativeMemoryOperand ||
-            lea.GetOpRegister(0) != tableRegister)
-        {
-            return false;
-        }
-
-        var tableAddress = lea.IPRelativeMemoryAddress;
         var firstTarget = targets.Count;
         Span<byte> entry = stackalloc byte[sizeof(int)];
         for (var entryIndex = 0; entryIndex < entryLimit; entryIndex++)
@@ -911,8 +918,8 @@ internal static partial class GuestRedZonePatcher
         }
 
         if (index is not null &&
-            FindReachingDefinition(decoded, index, loadIndex, tableRegister, jumpIndex, targets.GetRange(firstTarget, targets.Count - firstTarget),
-                resolvedJumps!, factory) != leaIndex)
+            (!TryFindReachingTableAddress(decoded, index, loadIndex, tableRegister, jumpIndex, targets.GetRange(firstTarget, targets.Count - firstTarget),
+                resolvedJumps!, factory, out var confirmedAddress) || confirmedAddress != tableAddress))
         {
             targets.RemoveRange(firstTarget, targets.Count - firstTarget);
             return false;
@@ -1053,13 +1060,15 @@ internal static partial class GuestRedZonePatcher
         return TryReadSelectorBound(compare, store.GetOpRegister(1).GetFullRegister(), sizeof(int), out entryCount);
     }
 
-    // The one instruction whose write of 'register' reaches 'use' on every path, or -1. Paths follow fall-through and
-    // direct branches inside the function; a resolved jump table reaches its targets, and every other indirect jump
-    // (the one at 'jumpIndex' too when 'jumpTargets' is null) may reach any instruction. The function entry, and any
-    // other instruction that neither direct flow nor a known table reaches, brings in an unknown value; when
-    // 'jumpTargets' is null that is only the entry, which can name the definition but not confirm it. A call ends a
-    // caller-saved register's value.
-    private static int FindReachingDefinition(
+    // The address that 'register' holds at 'use' on every path, or false. A forward data-flow over the 16 general registers:
+    // a full-width LEA of a fixed address gives its register that address, a full-width register copy hands the
+    // source's value on, and every other write makes the register unknown. Paths follow fall-through and direct branches
+    // inside the function; a resolved jump table reaches its targets. With 'jumpTargets' (the confirming pass) every
+    // other indirect jump may reach any instruction, and so does any instruction that neither direct flow nor a known
+    // table reaches, which brings in unknown values. Without it (the naming pass) the unresolved jumps are ignored and
+    // only the entry is unknown: the pass can name the address but not confirm it. A call ends the caller-saved
+    // registers' values.
+    private static bool TryFindReachingTableAddress(
         IReadOnlyList<DecodedInstruction> decoded,
         IReadOnlyDictionary<ulong, int> index,
         int use,
@@ -1067,49 +1076,71 @@ internal static partial class GuestRedZonePatcher
         int jumpIndex,
         IReadOnlyList<ulong>? jumpTargets,
         IReadOnlyDictionary<int, List<ulong>> resolvedJumps,
-        InstructionInfoFactory factory)
+        InstructionInfoFactory factory,
+        out ulong address)
     {
-        const int MaximumDefinitions = 63;
+        const int Registers = 16;
+        const int Empty = -2;
+        const int Unknown = -1;
         const int MaximumPasses = 128;
-        var fullRegister = register.GetFullRegister();
-        var callerSaved = fullRegister is Register.RAX or Register.RCX or Register.RDX or Register.RSI or Register.RDI or
-            Register.R8 or Register.R9 or Register.R10 or Register.R11;
+        address = 0;
+        var tracked = register.GetFullRegister() - Register.RAX;
+        if (tracked < 0 || tracked >= Registers)
+        {
+            return false;
+        }
+
+        const ushort CallerSavedMask = 1 << 0 | 1 << 1 | 1 << 2 | 1 << 6 | 1 << 7 | 1 << 8 | 1 << 9 | 1 << 10 | 1 << 11;
         var count = decoded.Count;
-        var definition = new int[count];
-        var definitions = new List<int> { -1 };
+        var writes = new ushort[count];
+        var leaDestination = new sbyte[count];
+        var leaClass = new int[count];
+        var copyDestination = new sbyte[count];
+        var copySource = new sbyte[count];
+        var addresses = new List<ulong>();
         var classOfAddress = new Dictionary<ulong, int>();
         var reached = new bool[count];
         for (var position = 0; position < count; position++)
         {
             var instruction = decoded[position].Instruction;
-            definition[position] = -1;
+            leaDestination[position] = -1;
+            copyDestination[position] = -1;
+            foreach (var used in factory.GetInfo(instruction).GetUsedRegisters())
+            {
+                if (used.Access is OpAccess.Write or OpAccess.CondWrite or OpAccess.ReadWrite or OpAccess.ReadCondWrite)
+                {
+                    var written = used.Register.GetFullRegister() - Register.RAX;
+                    if (written >= 0 && written < Registers)
+                    {
+                        writes[position] |= (ushort)(1 << written);
+                    }
+                }
+            }
+
             if (instruction.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
             {
-                if (callerSaved) definition[position] = 0;
+                writes[position] |= CallerSavedMask;
             }
-            else if (WritesRegister(instruction, fullRegister, factory))
+            else if (instruction.Mnemonic == Mnemonic.Lea && instruction.OpCount == 2 &&
+                instruction.GetOpKind(0) == OpKind.Register && instruction.IsIPRelativeMemoryOperand &&
+                instruction.GetOpRegister(0).GetSize() == sizeof(ulong) &&
+                instruction.GetOpRegister(0).GetFullRegister() - Register.RAX is >= 0 and < Registers)
             {
-                // Only a full-width LEA of a fixed address names a value; every other write is an unknown one, and
-                // LEAs of the same address are the same definition, however many the function repeats.
-                if (instruction.Mnemonic == Mnemonic.Lea && instruction.OpCount == 2 &&
-                    instruction.GetOpKind(0) == OpKind.Register && instruction.IsIPRelativeMemoryOperand &&
-                    instruction.GetOpRegister(0).GetSize() == sizeof(ulong) &&
-                    instruction.GetOpRegister(0).GetFullRegister() == fullRegister)
+                var addressOfLea = instruction.IPRelativeMemoryAddress;
+                if (!classOfAddress.TryGetValue(addressOfLea, out var definitionClass))
                 {
-                    if (!classOfAddress.TryGetValue(instruction.IPRelativeMemoryAddress, out var definitionClass))
-                    {
-                        if (definitions.Count > MaximumDefinitions) return -1;
-                        definitionClass = definitions.Count;
-                        definitions.Add(position);
-                        classOfAddress[instruction.IPRelativeMemoryAddress] = definitionClass;
-                    }
+                    definitionClass = addresses.Count;
+                    addresses.Add(addressOfLea);
+                    classOfAddress[addressOfLea] = definitionClass;
+                }
 
-                    definition[position] = definitionClass;
-                }
-                else
-                {
-                    definition[position] = 0;
-                }
+                leaDestination[position] = (sbyte)(instruction.GetOpRegister(0).GetFullRegister() - Register.RAX);
+                leaClass[position] = definitionClass;
+            }
+            else if (TryGetFullWidthCopy(instruction, out var destination, out var source))
+            {
+                copyDestination[position] = (sbyte)(destination - Register.RAX);
+                copySource[position] = (sbyte)(source - Register.RAX);
             }
 
             if (instruction.FlowControl is FlowControl.Next or FlowControl.ConditionalBranch or FlowControl.Call or
@@ -1125,8 +1156,10 @@ internal static partial class GuestRedZonePatcher
             }
         }
 
-        var input = new ulong[count];
-        input[0] = 1;
+        // input[position * Registers + r]: the value of register r on entering the instruction.
+        var input = new int[count * Registers];
+        Array.Fill(input, Empty);
+        Array.Fill(input, Unknown, 0, Registers);
         if (jumpTargets is not null)
         {
             foreach (var targets in resolvedJumps.Values)
@@ -1139,48 +1172,68 @@ internal static partial class GuestRedZonePatcher
                 var instruction = decoded[position].Instruction;
                 if (!reached[position] && instruction.Mnemonic is not (Mnemonic.Nop or Mnemonic.Int3))
                 {
-                    input[position] = 1;
+                    Array.Fill(input, Unknown, position * Registers, Registers);
                 }
             }
         }
 
-        var anywhere = 0UL;
+        var anywhere = new int[Registers];
+        Array.Fill(anywhere, Empty);
+        var output = new int[Registers];
         for (var pass = 0; ; pass++)
         {
-            if (pass == MaximumPasses) return -1;
+            if (pass == MaximumPasses) return false;
             var changed = false;
             for (var position = 0; position < count; position++)
             {
                 var instruction = decoded[position].Instruction;
-                var output = definition[position] >= 0 ? 1UL << definition[position] : input[position] | anywhere;
+                for (var r = 0; r < Registers; r++)
+                {
+                    output[r] = Join(input[position * Registers + r], anywhere[r]);
+                }
+
+                var copied = copyDestination[position] >= 0 ? output[copySource[position]] : Unknown;
+                for (var r = 0; r < Registers; r++)
+                {
+                    if ((writes[position] & (1 << r)) != 0) output[r] = Unknown;
+                }
+
+                if (leaDestination[position] >= 0) output[leaDestination[position]] = leaClass[position];
+                else if (copyDestination[position] >= 0) output[copyDestination[position]] = copied;
+
                 switch (instruction.FlowControl)
                 {
                     case FlowControl.Next:
                     case FlowControl.Call:
                     case FlowControl.IndirectCall:
-                        Flow(position + 1, output);
+                        Flow(position + 1);
                         break;
                     case FlowControl.ConditionalBranch:
-                        Flow(position + 1, output);
-                        FlowTo(instruction, output);
+                        Flow(position + 1);
+                        FlowTo(instruction);
                         break;
                     case FlowControl.UnconditionalBranch:
-                        FlowTo(instruction, output);
+                        FlowTo(instruction);
                         break;
                     case FlowControl.IndirectBranch:
                         var targets = position == jumpIndex ? jumpTargets : resolvedJumps.GetValueOrDefault(position);
                         if (targets is null)
                         {
-                            if ((anywhere | output) != anywhere)
+                            // Naming ignores the unresolved jumps: the confirming pass sees them.
+                            for (var r = 0; r < Registers && jumpTargets is not null; r++)
                             {
-                                anywhere |= output;
-                                changed = true;
+                                var joined = Join(anywhere[r], output[r]);
+                                if (joined != anywhere[r])
+                                {
+                                    anywhere[r] = joined;
+                                    changed = true;
+                                }
                             }
                         }
                         else
                         {
                             foreach (var target in targets)
-                                if (index.TryGetValue(target, out var targetIndex)) Flow(targetIndex, output);
+                                if (index.TryGetValue(target, out var targetIndex)) Flow(targetIndex);
                         }
 
                         break;
@@ -1189,23 +1242,54 @@ internal static partial class GuestRedZonePatcher
 
             if (!changed) break;
 
-            void Flow(int target, ulong mask)
+            void Flow(int target)
             {
-                if (target >= count || (input[target] | mask) == input[target]) return;
-                input[target] |= mask;
-                changed = true;
+                if (target >= count) return;
+                for (var r = 0; r < Registers; r++)
+                {
+                    var joined = Join(input[target * Registers + r], output[r]);
+                    if (joined != input[target * Registers + r])
+                    {
+                        input[target * Registers + r] = joined;
+                        changed = true;
+                    }
+                }
             }
 
-            void FlowTo(in Instruction branch, ulong mask)
+            void FlowTo(in Instruction branch)
             {
                 if (TryGetNearBranchTarget(branch, out var target) && index.TryGetValue(target, out var targetIndex))
-                    Flow(targetIndex, mask);
+                    Flow(targetIndex);
             }
         }
 
-        var reaching = input[use] | anywhere;
-        if (reaching == 0 || (reaching & 1) != 0 || (reaching & (reaching - 1)) != 0) return -1;
-        return definitions[System.Numerics.BitOperations.TrailingZeroCount(reaching)];
+        var value = Join(input[use * Registers + tracked], anywhere[tracked]);
+        if (value < 0)
+        {
+            return false;
+        }
+
+        address = addresses[value];
+        return true;
+
+        static int Join(int left, int right) => left == Empty ? right : right == Empty || left == right ? left : Unknown;
+    }
+
+    // 'mov d, s' between two 64-bit general registers.
+    private static bool TryGetFullWidthCopy(in Instruction instruction, out Register destination, out Register source)
+    {
+        destination = source = Register.None;
+        if (instruction.Mnemonic != Mnemonic.Mov || instruction.OpCount != 2 ||
+            instruction.GetOpKind(0) != OpKind.Register || instruction.GetOpKind(1) != OpKind.Register ||
+            instruction.GetOpRegister(0).GetSize() != sizeof(ulong) || instruction.GetOpRegister(1).GetSize() != sizeof(ulong) ||
+            instruction.GetOpRegister(0) - Register.RAX is < 0 or >= 16 || instruction.GetOpRegister(1) - Register.RAX is < 0 or >= 16)
+        {
+            return false;
+        }
+
+        destination = instruction.GetOpRegister(0);
+        source = instruction.GetOpRegister(1);
+        return true;
     }
 
     private static bool WritesRegister(in Instruction instruction, Register fullRegister, InstructionInfoFactory factory)
