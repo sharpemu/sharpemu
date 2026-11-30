@@ -66,7 +66,11 @@ public sealed partial class GpuCommandInterpreter
         }
         if (count < 2) return 0;
         var args = new DrawIndexedArguments(packet.PacketAddress, packet.Opcode, indexCount, IndexBaseAddress,
-            IndexTypeAndSize, 1, 0, 0, DrawOffsetSource.IndirectArguments, first, IndexBufferSize == 0, instance, BaseVertexUserData: vertex);
+            IndexTypeAndSize, 1, 0, 0, DrawOffsetSource.IndirectArguments, first, IndexBufferSize == 0, instance, BaseVertexUserData: vertex)
+        {
+            IndexBaseAddress = IndexBaseAddress,
+            IndexBufferSize = IndexBufferSize,
+        };
         var windowReads = IndirectArguments;
         if (windowReads is { MayHaveSavedReads: true })
             for (var i = 0; i < count; i++)
@@ -98,7 +102,8 @@ public sealed partial class GpuCommandInterpreter
     };
 
     internal void DrawIndexed(ulong packetAddress, uint opcode, uint indexCount, ulong indexAddress, uint instanceCount = 0, int baseVertex = 0, uint firstInstance = 0, DrawOffsetSource offsetSource = DrawOffsetSource.Packet,
-        bool baseVertexInRegister = false, bool firstInstanceInRegister = false, int startInstanceUserData = -1, int baseVertexUserData = -1)
+        bool baseVertexInRegister = false, bool firstInstanceInRegister = false, int startInstanceUserData = -1, int baseVertexUserData = -1,
+        uint firstIndex = 0)
     {
         if (instanceCount == 0)
         {
@@ -114,13 +119,20 @@ public sealed partial class GpuCommandInterpreter
             trace.DrawIssued(TypedRegisters, SubmitId, QueueId, packetAddress);
         _host.DrawIndexed(SubmitId, new DrawIndexedArguments(packetAddress, opcode, indexCount, indexAddress, IndexTypeAndSize, instanceCount, baseVertex, firstInstance, offsetSource,
             StartInstanceUserData: startInstanceUserData, BaseVertexInRegister: baseVertexInRegister, FirstInstanceInRegister: firstInstanceInRegister,
-            BaseVertexUserData: baseVertexUserData));
+            BaseVertexUserData: baseVertexUserData)
+        {
+            FirstIndex = firstIndex,
+            IndexBaseAddress = opcode == PacketOpcode.DrawIndexOffset2 || offsetSource == DrawOffsetSource.IndirectArguments
+                ? IndexBaseAddress : indexAddress,
+            IndexBufferSize = IndexBufferSize,
+        });
     }
 
     internal void DrawIndexedOffset(ulong packetAddress, uint indexOffset, uint indexCount)
     {
         DrawIndexOffset = indexOffset;
-        DrawIndexed(packetAddress, PacketOpcode.DrawIndexOffset2, indexCount, IndexBaseAddress + (indexOffset * IndexElementSize));
+        DrawIndexed(packetAddress, PacketOpcode.DrawIndexOffset2, indexCount, IndexBaseAddress + (indexOffset * IndexElementSize),
+            firstIndex: indexOffset);
     }
 
     internal void DrawAuto(ulong packetAddress, uint opcode, uint vertexCount, uint instanceCount = 0, uint firstVertex = 0, uint firstInstance = 0, DrawOffsetSource offsetSource = DrawOffsetSource.Packet,
@@ -288,7 +300,11 @@ public sealed partial class GpuCommandInterpreter
             _host.DrawIndexed(SubmitId, new DrawIndexedArguments(
                 packetAddress, opcode, gpuIndexCount, IndexBaseAddress, IndexTypeAndSize, 1, 0, 0,
                 DrawOffsetSource.IndirectArguments, argumentsAddress, UnboundedIndexBuffer: IndexBufferSize == 0,
-                StartInstanceUserData: startInstanceUserData, BaseVertexUserData: baseVertexUserData));
+                StartInstanceUserData: startInstanceUserData, BaseVertexUserData: baseVertexUserData)
+            {
+                IndexBaseAddress = IndexBaseAddress,
+                IndexBufferSize = IndexBufferSize,
+            });
             return;
         }
 
@@ -310,7 +326,7 @@ public sealed partial class GpuCommandInterpreter
         DrawIndexed(packetAddress, opcode, indexCount, indexAddress, indexedInstanceCount,
             vertexInRegister ? 0 : unchecked((int)baseVertex),
             instanceInRegister ? 0 : indexedStartInstance, DrawOffsetSource.IndirectArguments, vertexInRegister, instanceInRegister,
-            startInstanceUserData, baseVertexUserData);
+            startInstanceUserData, baseVertexUserData, firstIndex: startIndex);
     }
 
     private void WriteDrawRegisters(DrawRegisterLocations locations, uint baseVertex, uint startInstance, uint drawIndex, bool vertexInRegister,

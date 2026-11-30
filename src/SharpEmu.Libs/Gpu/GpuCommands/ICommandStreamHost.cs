@@ -38,7 +38,13 @@ public readonly record struct DrawIndexedArguments(
     bool FirstInstanceInRegister = false,
     // The vertex program's user data index the indirect packet names for the base vertex, or -1 (StartInstanceUserData
     // likewise): the draw passes BaseVertex and the program stores it there.
-    int BaseVertexUserData = -1);
+    int BaseVertexUserData = -1)
+{
+    // The original index selection for diagnostics, before the draw folds firstIndex into IndexAddress.
+    internal uint FirstIndex { get; init; }
+    internal ulong IndexBaseAddress { get; init; }
+    internal uint IndexBufferSize { get; init; }
+}
 
 // Arguments of a non-indexed draw as the packet stream describes them.
 public readonly record struct DrawAutoArguments(
