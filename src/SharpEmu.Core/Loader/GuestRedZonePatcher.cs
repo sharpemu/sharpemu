@@ -102,8 +102,9 @@ internal static partial class GuestRedZonePatcher
         var large = executableBytes >= LargeExecutableBytes;
         var cachePath = imageData.IsEmpty ? null : PatchCachePath(imageData, appliedPatchIds, protectRedZone, cacheDirectory);
         List<PatchSite> sites = [];
+        List<TscTrapSite> trapSites = [];
         var scan = default(PatchResult);
-        var cached = cachePath is not null && TryReadPatchCache(cachePath, memory, programHeaders, imageBase, imageSize, out sites, out scan);
+        var cached = cachePath is not null && TryReadPatchCache(cachePath, memory, programHeaders, imageBase, imageSize, out sites, out trapSites, out scan);
         if (!cached)
         {
             if (!TryDecodeFunctionStarts(memory, programHeaders, imageBase, out var functionStarts))
@@ -121,25 +122,21 @@ internal static partial class GuestRedZonePatcher
 
             sites = CollectPatchSites(
                 memory, programHeaders, imageBase, functionStarts, protectRedZone, rewriteInstructions, out scan,
-                large ? new Progress(hostName, "scan", functionStarts.Length) : null);
+                out trapSites, large ? new Progress(hostName, "scan", functionStarts.Length) : null);
             sites.Sort(static (left, right) => left.Address.CompareTo(right.Address));
             if (cachePath is not null)
-                WritePatchCache(cachePath, imageBase, sites, scan);
+                WritePatchCache(cachePath, imageBase, sites, trapSites, scan);
         }
         var cacheStatus = cachePath is null ? "off" : cached ? "hit" : "miss";
+        // A read that no relocation span covers traps in place and is emulated when it faults.
+        var trapped = ApplyTscTraps(memory, trapSites);
         if (sites.Count == 0)
         {
             Console.Error.WriteLine(
                 $"[LOADER] {hostName} red-zone scan: functions={scan.Functions} red_zone={scan.RedZoneFunctions} " +
                 $"sites=0 unrelocatable={scan.UnrelocatableSites} cache={cacheStatus}.");
-            if (RdtscRewrite.IsRequired && scan.TscCandidates != 0)
-            {
-                Console.Error.WriteLine(
-                    $"[LOADER][WARN] {hostName} RDTSC/RDTSCP guest TSC rewrite: patched=0 candidates={scan.TscCandidates}; " +
-                    "the unpatched reads return the host counter rate.");
-            }
-
-            return scan;
+            LogTscRewrite(hostName, 0, trapped, scan.TscCandidates);
+            return scan with { TscTrapped = trapped };
         }
 
         var requiredBytes = PageSize;
@@ -163,7 +160,7 @@ internal static partial class GuestRedZonePatcher
         {
             Console.Error.WriteLine(
                 $"[LOADER][WARN] {hostName} red-zone patch skipped: no nearby trampoline range for {sites.Count} sites.");
-            return scan with { FailedSites = sites.Count };
+            return scan with { FailedSites = sites.Count, TscTrapped = trapped };
         }
 
         var trampolineCursor = trampolineBase;
@@ -217,6 +214,7 @@ internal static partial class GuestRedZonePatcher
             TrampolineBytes = trampolineCursor - trampolineBase,
             Sse4aRewrites = sse4aRewrites,
             TscRewrites = tscRewrites,
+            TscTrapped = trapped,
         };
         Console.Error.WriteLine(
             $"[LOADER] {hostName} red-zone patch: functions={result.Functions} red_zone={result.RedZoneFunctions} " +
@@ -234,13 +232,7 @@ internal static partial class GuestRedZonePatcher
                 $"[LOADER] {hostName} SSE4a EXTRQ/INSERTQ rewrite: patched={sse4aRewrites} candidates={result.Sse4aCandidates}.");
         }
 
-        if (RdtscRewrite.IsRequired && result.TscCandidates != 0)
-        {
-            Console.Error.WriteLine(
-                $"[LOADER]{(tscRewrites < result.TscCandidates ? "[WARN]" : string.Empty)} {hostName} RDTSC/RDTSCP guest TSC rewrite: " +
-                $"patched={tscRewrites} candidates={result.TscCandidates}" +
-                (tscRewrites < result.TscCandidates ? "; the unpatched reads return the host counter rate." : "."));
-        }
+        LogTscRewrite(hostName, tscRewrites, trapped, result.TscCandidates);
 
         return result;
     }
@@ -253,9 +245,12 @@ internal static partial class GuestRedZonePatcher
         bool protectRedZone,
         bool rewriteInstructions,
         out PatchResult result,
+        out List<TscTrapSite> trapSites,
         Progress? progress = null)
     {
         var sites = new List<PatchSite>();
+        trapSites = [];
+        var trapped = trapSites;
         var scannedFunctions = 0;
         var functionCount = 0;
         var redZoneFunctionCount = 0;
@@ -380,6 +375,7 @@ internal static partial class GuestRedZonePatcher
                     TryBuildEnclosingPatchSpan(decoded, instructionIndex, branchTargets, out span);
                 if (!forward && !backward)
                 {
+                    TrapUncoveredTscRead(trapped, instruction);
                     unrelocatableSites++;
                     refusalCounts[(int)refusal]++;
                     continue;
@@ -388,6 +384,7 @@ internal static partial class GuestRedZonePatcher
                 // A backward span must not replace bytes already covered by an earlier jump.
                 if (span.Address < lastSiteEnd)
                 {
+                    TrapUncoveredTscRead(trapped, instruction);
                     unrelocatableSites++;
                     refusalCounts[(int)SpanRefusal.TooShort]++;
                     continue;
@@ -409,6 +406,7 @@ internal static partial class GuestRedZonePatcher
             }
         }
 
+        RemoveTrapsInsideSpans(trapped, sites);
         result = new PatchResult
         {
             Functions = functionCount,
@@ -2207,6 +2205,8 @@ internal static partial class GuestRedZonePatcher
         public int TscInstructionCount { get; init; }
 
         public int TscRewrites { get; init; }
+
+        public int TscTrapped { get; init; }
 
         public int PatchedSites { get; init; }
 

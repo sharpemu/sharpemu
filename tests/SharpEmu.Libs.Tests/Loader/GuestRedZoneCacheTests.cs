@@ -216,7 +216,7 @@ public sealed class GuestRedZoneCacheTests : IDisposable
 
     public void Dispose() => _directory.Delete(recursive: true);
 
-    private sealed unsafe class Image : IDisposable
+    internal sealed unsafe class Image : IDisposable
     {
         private readonly PhysicalVirtualMemory _memory = new();
         private readonly ProgramHeader[] _headers;
