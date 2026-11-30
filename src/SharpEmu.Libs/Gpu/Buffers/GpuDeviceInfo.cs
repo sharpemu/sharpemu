@@ -204,6 +204,10 @@ public sealed unsafe class GpuDeviceInfo : IImageFormatSupport
         }
     }
 
+    // Whether a sampler with a min or max reduction may read an optimally tiled view of the format.
+    public bool SupportsMinmaxFiltering(Format format) =>
+        (GetFormatProperties(format).OptimalTilingFeatures & FormatFeatureFlags.SampledImageFilterMinmaxBit) != 0;
+
     public FormatProperties GetFormatProperties(Format format)
     {
         if (!_formatProperties.TryGetValue(format, out var properties))

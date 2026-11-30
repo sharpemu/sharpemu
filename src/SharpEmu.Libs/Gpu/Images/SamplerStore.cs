@@ -55,24 +55,26 @@ public enum SamplerBorderColor : uint
 public sealed unsafe class SamplerStore : IDisposable
 {
     private readonly GpuDeviceInfo _device;
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<(uint, uint, uint, uint, bool), Sampler> _samplers = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<(uint, uint, uint, uint, bool, bool), Sampler> _samplers = new();
     private readonly object _gate = new();
 
     public SamplerStore(GpuDeviceInfo device) => _device = device;
 
     public int Count => _samplers.Count;
 
-    public Sampler GetSampler(in SamplerDescriptorWords words, bool integerView)
+    // minmaxFilterable: every view the sampler reads has a format that can be min/max filtered
+    // (SAMPLED_IMAGE_FILTER_MINMAX); a reduction over another format is undefined, so it stays a blend.
+    public Sampler GetSampler(in SamplerDescriptorWords words, bool integerView, bool minmaxFilterable = true)
     {
         lock (_samplers)
         {
-            return GetSamplerCore(in words, integerView);
+            return GetSamplerCore(in words, integerView, minmaxFilterable);
         }
     }
 
-    private Sampler GetSamplerCore(in SamplerDescriptorWords words, bool integerView)
+    private Sampler GetSamplerCore(in SamplerDescriptorWords words, bool integerView, bool minmaxFilterable)
     {
-        var key = (words[0], words[1], words[2], words[3], integerView);
+        var key = (words[0], words[1], words[2], words[3], integerView, minmaxFilterable);
         // Every sampler binding of every draw asks; only the first of each kind creates.
         if (_samplers.TryGetValue(key, out var found))
         {
@@ -86,7 +88,7 @@ public sealed unsafe class SamplerStore : IDisposable
                 return existing;
             }
 
-            var sampler = CreateSampler(words, integerView);
+            var sampler = CreateSampler(words, integerView, minmaxFilterable);
             _samplers[key] = sampler;
             return sampler;
         }
@@ -120,9 +122,10 @@ public sealed unsafe class SamplerStore : IDisposable
     };
 
     private static int _reportedMissingFilterMinmax;
+    private static int _reportedUnfilterableMinmaxFormat;
 
-    // Reduction needs samplerFilterMinmax; without it the sampler stays a weighted blend.
-    private SamplerReductionMode? ReductionMode(uint filterMode)
+    // Reduction needs samplerFilterMinmax and views whose format supports it; otherwise the sampler stays a weighted blend.
+    private SamplerReductionMode? ReductionMode(uint filterMode, bool minmaxFilterable)
     {
         var mode = (SamplerFilterMode)filterMode switch
         {
@@ -131,6 +134,16 @@ public sealed unsafe class SamplerStore : IDisposable
             // Blend, and the reserved value 3.
             _ => (SamplerReductionMode?)null,
         };
+        if (mode is not null && _device.SamplerFilterMinmaxSupported && !minmaxFilterable)
+        {
+            if (Interlocked.Exchange(ref _reportedUnfilterableMinmaxFormat, 1) == 0)
+            {
+                Console.Error.WriteLine("[LOADER][WARN] A min/max sampler reads a view whose format cannot be min/max filtered; blend is used.");
+            }
+
+            return null;
+        }
+
         if (mode is null || _device.SamplerFilterMinmaxSupported)
         {
             return mode;
@@ -158,7 +171,7 @@ public sealed unsafe class SamplerStore : IDisposable
         return 16.0f;
     }
 
-    private Sampler CreateSampler(in SamplerDescriptorWords words, bool integerView)
+    private Sampler CreateSampler(in SamplerDescriptorWords words, bool integerView, bool minmaxFilterable)
     {
         var magnify = integerView ? (uint)SamplerFilter.Point : words.MagnifyFilter;
         var minify = integerView ? (uint)SamplerFilter.Point : words.MinifyFilter;
@@ -242,7 +255,7 @@ public sealed unsafe class SamplerStore : IDisposable
         }
 
         // Integer views are point filtered, so a reduction has nothing to reduce.
-        var reduction = integerView ? null : ReductionMode(words.FilterMode);
+        var reduction = integerView ? null : ReductionMode(words.FilterMode, minmaxFilterable);
         var reductionInfo = new SamplerReductionModeCreateInfo
         {
             SType = StructureType.SamplerReductionModeCreateInfo,
