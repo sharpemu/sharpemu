@@ -2418,7 +2418,8 @@ public static partial class Gen5SpirvTranslator
             out string error,
             (uint Resource, uint Element)? fixedElement = null,
             bool heapVolumeLayers = false,
-            ImageNumericClass heapNumericClass = ImageNumericClass.Float)
+            ImageNumericClass heapNumericClass = ImageNumericClass.Float,
+            uint dynamicElement = 0)
         {
             error = string.Empty;
             resource = default;
@@ -2507,9 +2508,15 @@ public static partial class Gen5SpirvTranslator
             }
             else
             {
-                var elementIndex = UInt(fixedElement?.Element ?? (uint)element);
+                // A dynamic element is picked at run time among candidates that share the fixed element's class and form.
+                var elementIndex = dynamicElement != 0 ? dynamicElement : UInt(fixedElement?.Element ?? (uint)element);
                 elementPointer = _module.AddInstruction(SpirvOp.AccessChain, imageClass.ElementPointer, imageClass.Variable, elementIndex);
                 imageValue = Load(imageClass.ImageType, elementPointer);
+                if (dynamicElement != 0)
+                {
+                    _module.AddDecoration(elementPointer, SpirvDecoration.NonUniform);
+                    _module.AddDecoration(imageValue, SpirvDecoration.NonUniform);
+                }
             }
 
             uint objectType;
@@ -2554,7 +2561,7 @@ public static partial class Gen5SpirvTranslator
 
                 objectType = _module.TypeSampledImage(imageClass.ImageType);
                 imageObject = _module.AddInstruction(SpirvOp.SampledImage, objectType, imageValue, sampler);
-                if (fromHeap)
+                if (fromHeap || dynamicElement != 0)
                 {
                     _module.AddDecoration(imageObject, SpirvDecoration.NonUniform);
                 }

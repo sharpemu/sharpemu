@@ -124,4 +124,15 @@ public sealed class OrderedOcclusionDumpTests
         Assert.Empty(device.Submits);
         Assert.Throws<SchedulerFatalException>(() => scheduler.QueueMemoryPublication(() => { }, scheduler.CurrentTick + 1));
     }
+
+    [Theory]
+    [InlineData(16183UL, 16190UL, false)]
+    [InlineData(16190UL, 16190UL, true)]
+    [InlineData(ulong.MaxValue, 16190UL, true)]
+    public void UnavailableQueryReportsATimelinePastItsReservedTicksAsADeviceLoss(ulong completed, ulong current, bool lost)
+    {
+        var description = VulkanOcclusionQueries.DescribeTimeline(completed, current);
+        Assert.Equal(lost, description.Contains("ErrorDeviceLost", StringComparison.Ordinal));
+        Assert.Contains($"completed{(lost ? "=" : "_tick=")}{completed}", description);
+    }
 }

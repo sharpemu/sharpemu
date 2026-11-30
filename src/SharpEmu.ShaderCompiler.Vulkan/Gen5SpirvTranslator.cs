@@ -385,7 +385,7 @@ public static partial class Gen5SpirvTranslator
                     if (!TryEmitDirectMeshBlocks(blocks, out error)) return false;
                 }
                 else if (_stage != Gen5SpirvStage.Mesh && StructuredControlFlow && blocks.Count > 0 &&
-                    TryStructureRange(blocks, 0, blocks.Count, blocks.Count, emit: false, out _))
+                    TryStructureProgram(blocks, emit: false, out _))
                 {
                     // As the dispatcher does before its first block: an out-of-bounds invocation runs nothing.
                     var runLabel = _module.AllocateId();
@@ -394,7 +394,7 @@ public static partial class Gen5SpirvTranslator
                     _module.AddStatement(SpirvOp.SelectionMerge, doneLabel, 0);
                     _module.AddStatement(SpirvOp.BranchConditional, isActive, runLabel, doneLabel);
                     _module.AddLabel(runLabel);
-                    if (!TryStructureRange(blocks, 0, blocks.Count, blocks.Count, emit: true, out error))
+                    if (!TryStructureProgram(blocks, emit: true, out error))
                     {
                         return false;
                     }
@@ -505,6 +505,7 @@ public static partial class Gen5SpirvTranslator
 
                 // After every function that may call it.
                 EmitTypedElementDecoder();
+                EmitPackedF16FusedMultiplyAddFunction();
                 EmitCallRecordSearch();
                 EmitDeviceRangeFunctions();
                 EmitDeviceDwordFunction();
@@ -2012,8 +2013,33 @@ public static partial class Gen5SpirvTranslator
             error = string.Empty;
             var instructions = _request.Program.Instructions;
             var index = begin;
+            var skipsAtEntry = _pendingSkips.Count;
             while (index < end)
             {
+                // A skip lands on a block this range runs in order; one from an enclosing range cannot land inside.
+                var landed = false;
+                for (var skip = _pendingSkips.Count - 1; skip >= skipsAtEntry; skip--)
+                {
+                    if (_pendingSkips[skip] == index)
+                    {
+                        _pendingSkips.RemoveAt(skip);
+                        landed = true;
+                    }
+                }
+
+                if (_pendingSkips.IndexOf(index) >= 0)
+                {
+                    error = $"a forward branch enters the construct at 0x{blocks[index].StartPc:X}";
+                    return false;
+                }
+
+                if (landed && emit)
+                {
+                    Store(SkipPending(), UInt(0));
+                }
+
+                using var skipGuard = GuardPendingSkips(emit, skipsAtEntry);
+
                 // A loop body starts at its own header, which must not open the loop again.
                 if (!(latch >= 0 && index == begin) && index != latch &&
                     TryFindLoopLatch(blocks, index, end, out var loopLatch))
@@ -2035,6 +2061,12 @@ public static partial class Gen5SpirvTranslator
 
                 if (index == latch)
                 {
+                    if (_pendingSkips.Count != skipsAtEntry)
+                    {
+                        error = $"a forward branch leaves the loop ending at 0x{blocks[latch].StartPc:X}";
+                        return false;
+                    }
+
                     return true;
                 }
 
@@ -2059,9 +2091,34 @@ public static partial class Gen5SpirvTranslator
 
                 if (terminator.Opcode == "SBranch")
                 {
-                    if (!TryResolveBranchBlock(blocks, terminator, out var branchTarget) ||
-                        !(branchTarget == next || (next == end && branchTarget == leave)))
+                    var resolved = TryResolveBranchBlock(blocks, terminator, out var branchTarget);
+                    if (resolved && _structuredLoopHeader >= 0 && branchTarget == _structuredLoopHeader &&
+                        terminator.Control is not ShaderCallFaultControl)
                     {
+                        if (!TryContinueLoop(terminator, conditional: false, emit, out error))
+                        {
+                            return false;
+                        }
+
+                        index = next;
+                        continue;
+                    }
+
+                    if (!resolved || !(branchTarget == next || (next == end && branchTarget == leave)))
+                    {
+                        if (branchTarget > next && !(latch >= 0 && branchTarget >= end) &&
+                            terminator.Control is not ShaderCallFaultControl)
+                        {
+                            if (emit)
+                            {
+                                Store(SkipPending(), UInt((uint)branchTarget + 1));
+                            }
+
+                            _pendingSkips.Add(branchTarget);
+                            index = next;
+                            continue;
+                        }
+
                         error = $"unstructured s_branch at 0x{terminator.Pc:X}";
                         return false;
                     }
@@ -2077,6 +2134,18 @@ public static partial class Gen5SpirvTranslator
 
                 if (!terminator.Opcode.StartsWith("SCbranch", StringComparison.Ordinal))
                 {
+                    index = next;
+                    continue;
+                }
+
+                if (IsStructuredCondition(terminator.Opcode) && _structuredLoopHeader >= 0 &&
+                    TryResolveBranchBlock(blocks, terminator, out var continued) && continued == _structuredLoopHeader)
+                {
+                    if (!TryContinueLoop(terminator, conditional: true, emit, out error))
+                    {
+                        return false;
+                    }
+
                     index = next;
                     continue;
                 }
@@ -2107,8 +2176,56 @@ public static partial class Gen5SpirvTranslator
                     continue;
                 }
 
+                // Outside a loop body, the last block of a range always exits to leave, so a branch there from inside
+                // the range is one past its end: if (!taken) { the rest of the range }.
+                var exitsAtLeave = latch < 0 && leave != end;
+                if (exitsAtLeave && target == leave)
+                {
+                    if (!emit)
+                    {
+                        if (!TryStructureRange(blocks, next, end, leave, emit: false, out error))
+                        {
+                            return false;
+                        }
+                    }
+                    else
+                    {
+                        TryGetBranchCondition(terminator.Opcode, out var skips);
+                        var restLabel = _module.AllocateId();
+                        var skipLabel = _module.AllocateId();
+                        _module.AddStatement(SpirvOp.SelectionMerge, skipLabel, 0);
+                        _module.AddStatement(SpirvOp.BranchConditional, skips, skipLabel, restLabel);
+                        _module.AddLabel(restLabel);
+                        if (!TryStructureRange(blocks, next, end, leave, emit: true, out error))
+                        {
+                            return false;
+                        }
+
+                        _module.AddStatement(SpirvOp.Branch, skipLabel);
+                        _module.AddLabel(skipLabel);
+                    }
+
+                    index = end;
+                    continue;
+                }
+
                 if (target > end || (latch >= 0 && target == end))
                 {
+                    if (latch < 0 && target > end)
+                    {
+                        // Past the enclosing structure: a skip, which lands where an enclosing range reaches target.
+                        if (emit)
+                        {
+                            TryGetBranchCondition(terminator.Opcode, out var skips);
+                            Store(SkipPending(), _module.AddInstruction(SpirvOp.Select, _uintType, skips,
+                                UInt((uint)target + 1), UInt(0)));
+                        }
+
+                        _pendingSkips.Add(target);
+                        index = next;
+                        continue;
+                    }
+
                     error = $"unstructured {terminator.Opcode} at 0x{terminator.Pc:X}";
                     return false;
                 }
@@ -2119,16 +2236,19 @@ public static partial class Gen5SpirvTranslator
                     continue;
                 }
 
-                // if/else: the skipped range ends with an s_branch over the taken range.
+                // if/else: the skipped range ends with an s_branch over the taken range. An s_branch to leave joins
+                // at the end of this range, which exits there too; the taken range then runs to that end.
                 var thenLast = instructions[blocks[target - 1].EndIndex - 1];
                 if (target < blocks.Count && target - 1 > index && thenLast.Opcode == "SBranch" &&
-                    TryResolveBranchBlock(blocks, thenLast, out var joinTarget) && joinTarget > target && joinTarget <= end &&
-                    !(latch >= 0 && joinTarget == end))
+                    TryResolveBranchBlock(blocks, thenLast, out var joinTarget) &&
+                    ((joinTarget > target && joinTarget <= end && !(latch >= 0 && joinTarget == end)) ||
+                     (exitsAtLeave && joinTarget == leave)))
                 {
+                    var elseEnd = joinTarget <= end ? joinTarget : end;
                     if (!emit)
                     {
                         if (!TryStructureRange(blocks, next, target, joinTarget, emit: false, out error) ||
-                            !TryStructureRange(blocks, target, joinTarget, joinTarget, emit: false, out error))
+                            !TryStructureRange(blocks, target, elseEnd, joinTarget, emit: false, out error))
                         {
                             return false;
                         }
@@ -2149,7 +2269,7 @@ public static partial class Gen5SpirvTranslator
 
                         _module.AddStatement(SpirvOp.Branch, joinLabel);
                         _module.AddLabel(elseLabel);
-                        if (!TryStructureRange(blocks, target, joinTarget, joinTarget, emit: true, out error))
+                        if (!TryStructureRange(blocks, target, elseEnd, joinTarget, emit: true, out error))
                         {
                             return false;
                         }
@@ -2158,7 +2278,7 @@ public static partial class Gen5SpirvTranslator
                         _module.AddLabel(joinLabel);
                     }
 
-                    index = joinTarget;
+                    index = elseEnd;
                     continue;
                 }
 
@@ -2190,12 +2310,133 @@ public static partial class Gen5SpirvTranslator
                 index = target;
             }
 
+            // A skip from this range that is still pending lands after it, where an enclosing range runs, unless its
+            // target lies inside a construct here or it would leave a loop body.
+            for (var skip = skipsAtEntry; skip < _pendingSkips.Count; skip++)
+            {
+                if (_pendingSkips[skip] < end || latch >= 0)
+                {
+                    error = _pendingSkips[skip] < blocks.Count
+                        ? $"a forward branch enters the construct at 0x{blocks[_pendingSkips[skip]].StartPc:X}"
+                        : "a forward branch leaves a loop";
+                    return false;
+                }
+            }
+
             return true;
+        }
+
+        private bool TryStructureProgram(IReadOnlyList<ShaderBlock> blocks, bool emit, out string error)
+        {
+            _pendingSkips.Clear();
+            return TryStructureRange(blocks, 0, blocks.Count, blocks.Count, emit, out error);
+        }
+
+        // Forward branches past the structure they are in ("skips"): the branch stores its target block (plus one)
+        // in skipPending, and the blocks walked before an enclosing range reaches the target run only while it is
+        // zero, which the target stores again. _pendingSkips holds the target block of each skip not landed yet.
+        private readonly List<int> _pendingSkips = [];
+        private uint _skipPending;
+
+        private uint SkipPending()
+        {
+            if (_skipPending == 0)
+            {
+                _skipPending = _module.AddGlobalVariable(_privateUintPointer, SpirvStorageClass.Private, _module.Constant(_uintType, 0));
+                _interfaces.Add(_skipPending);
+                _module.AddName(_skipPending, "skipPending");
+            }
+
+            return _skipPending;
+        }
+
+        // Opens if (skipPending == 0) around the next block and its construct while a skip from this range is
+        // pending; disposing it closes the selection.
+        private SkipGuard GuardPendingSkips(bool emit, int skipsAtEntry)
+        {
+            if (!emit || _pendingSkips.Count == skipsAtEntry)
+            {
+                return default;
+            }
+
+            var runLabel = _module.AllocateId();
+            var mergeLabel = _module.AllocateId();
+            var none = _module.AddInstruction(SpirvOp.IEqual, _boolType, Load(_uintType, SkipPending()), UInt(0));
+            _module.AddStatement(SpirvOp.SelectionMerge, mergeLabel, 0);
+            _module.AddStatement(SpirvOp.BranchConditional, none, runLabel, mergeLabel);
+            _module.AddLabel(runLabel);
+            return new SkipGuard(_module, mergeLabel);
+        }
+
+        private readonly struct SkipGuard(SpirvModuleBuilder? module, uint mergeLabel) : IDisposable
+        {
+            public void Dispose()
+            {
+                if (module is null)
+                {
+                    return;
+                }
+
+                module.AddStatement(SpirvOp.Branch, mergeLabel);
+                module.AddLabel(mergeLabel);
+            }
         }
 
         // The innermost structured loop's exit block and merge label, for its breaks; -1 outside loops.
         private int _structuredLoopExit = -1;
         private uint _structuredLoopMerge;
+
+        // The innermost structured loop's header block and continue label, for a branch back to the header before
+        // its latch, and the skips pending when its body began. Under a conditional latch such a continue sets
+        // _structuredLoopContinued, so the continue block goes back to the header whatever the latch condition.
+        private int _structuredLoopHeader = -1;
+        private uint _structuredLoopContinue;
+        private int _structuredLoopSkips;
+        private bool _structuredLoopLatchConditional;
+        private uint _structuredLoopContinued;
+
+        // continue; or if (taken) continue; -- a branch back to the innermost loop's header before its latch.
+        private bool TryContinueLoop(Gen5ShaderInstruction terminator, bool conditional, bool emit, out string error)
+        {
+            error = string.Empty;
+            if (_pendingSkips.Count != _structuredLoopSkips)
+            {
+                error = $"a forward branch is pending at the loop continue at 0x{terminator.Pc:X}";
+                return false;
+            }
+
+            if (!emit)
+            {
+                return true;
+            }
+
+            var stayLabel = 0u;
+            if (conditional)
+            {
+                TryGetBranchCondition(terminator.Opcode, out var taken);
+                var continueLabel = _module.AllocateId();
+                stayLabel = _module.AllocateId();
+                _module.AddStatement(SpirvOp.SelectionMerge, stayLabel, 0);
+                _module.AddStatement(SpirvOp.BranchConditional, taken, continueLabel, stayLabel);
+                _module.AddLabel(continueLabel);
+            }
+
+            if (_structuredLoopLatchConditional)
+            {
+                if (_structuredLoopContinued == 0)
+                {
+                    _structuredLoopContinued = DeclarePrivateValue(_boolType);
+                    _module.AddName(_structuredLoopContinued, "loopContinued");
+                }
+
+                Store(_structuredLoopContinued, _module.ConstantBool(true));
+            }
+
+            _module.AddStatement(SpirvOp.Branch, _structuredLoopContinue);
+            // The rest of an unconditional continue's block is unreachable; it still closes its constructs.
+            _module.AddLabel(conditional ? stayLabel : _module.AllocateId());
+            return true;
+        }
 
         // The last block in [header, end) that branches back to header, unconditionally or on a
         // wave-uniform condition.
@@ -2223,6 +2464,11 @@ public static partial class Gen5SpirvTranslator
         {
             var outerExit = _structuredLoopExit;
             var outerMerge = _structuredLoopMerge;
+            var outerHeader = _structuredLoopHeader;
+            var outerContinue = _structuredLoopContinue;
+            var outerSkips = _structuredLoopSkips;
+            var outerLatchConditional = _structuredLoopLatchConditional;
+            var outerContinued = _structuredLoopContinued;
             try
             {
                 return TryStructureLoopCore(blocks, header, latch, emit, out error);
@@ -2231,15 +2477,25 @@ public static partial class Gen5SpirvTranslator
             {
                 _structuredLoopExit = outerExit;
                 _structuredLoopMerge = outerMerge;
+                _structuredLoopHeader = outerHeader;
+                _structuredLoopContinue = outerContinue;
+                _structuredLoopSkips = outerSkips;
+                _structuredLoopLatchConditional = outerLatchConditional;
+                _structuredLoopContinued = outerContinued;
             }
         }
 
         private bool TryStructureLoopCore(IReadOnlyList<ShaderBlock> blocks, int header, int latch, bool emit, out string error)
         {
             _structuredLoopExit = latch + 1;
+            _structuredLoopHeader = header;
+            _structuredLoopSkips = _pendingSkips.Count;
+            _structuredLoopLatchConditional = _request.Program.Instructions[blocks[latch].EndIndex - 1].Opcode != "SBranch";
+            _structuredLoopContinued = 0;
             if (!emit)
             {
                 _structuredLoopMerge = 0;
+                _structuredLoopContinue = 0;
                 return TryStructureRange(blocks, header, latch + 1, latch + 1, emit: false, out error, latch);
             }
 
@@ -2248,6 +2504,7 @@ public static partial class Gen5SpirvTranslator
             var continueLabel = _module.AllocateId();
             var mergeLabel = _module.AllocateId();
             _structuredLoopMerge = mergeLabel;
+            _structuredLoopContinue = continueLabel;
             var loopGuard = _maxDispatcherSteps > 0 ? NewLoopGuard() : 0u;
             if (loopGuard != 0)
             {
@@ -2272,6 +2529,13 @@ public static partial class Gen5SpirvTranslator
             if (terminator.Opcode != "SBranch")
             {
                 TryGetBranchCondition(terminator.Opcode, out again);
+            }
+
+            if (_structuredLoopContinued != 0)
+            {
+                var continued = Load(_boolType, _structuredLoopContinued);
+                Store(_structuredLoopContinued, _module.ConstantBool(false));
+                again = _module.AddInstruction(SpirvOp.LogicalOr, _boolType, again, continued);
             }
 
             if (_maxDispatcherSteps > 0)
@@ -5284,9 +5548,10 @@ public static partial class Gen5SpirvTranslator
             return true;
         }
 
-        // A runtime V# names its format only when the shader runs, so each buffer format stores through its own
-        // branch, converting the registers as a formatted store through a bound buffer does. A branch depends only on
-        // its format's store shape (DeviceFormatStoreShape), so the formats of one shape share one branch.
+        // A runtime V# names its format only when the shader runs, so the registers are converted for every store shape
+        // (DeviceFormatStoreShape) as a formatted store through a bound buffer does, and the shape of the V#'s format selects
+        // the bits and mask of each dword. The formats are disjoint, so at most one shape is selected; with none, every mask
+        // is zero and nothing is stored. One masked store per dword then serves every format.
         private void EmitDeviceBufferFormatStore(
             uint baseAddress,
             uint size,
@@ -5314,6 +5579,18 @@ public static partial class Gen5SpirvTranslator
                 }
             }
 
+            var dwords = 0u;
+            foreach (var (shape, _) in shapes)
+            {
+                dwords = Math.Max(dwords, (shape.ElementBytes + 3) / 4);
+            }
+
+            var stored = new (uint Value, uint Mask)[dwords];
+            for (var index = 0; index < stored.Length; index++)
+            {
+                stored[index] = (UInt(0), UInt(0));
+            }
+
             foreach (var (shape, formats) in shapes)
             {
                 uint matches = 0;
@@ -5324,37 +5601,47 @@ public static partial class Gen5SpirvTranslator
                 }
 
                 var selected = LogicalAnd(matches, IsDeviceBufferByteRangeInRange(size, byteAddress, shape.ElementBytes));
-                EmitConditional(selected, () =>
+                var element = new (uint Value, uint Mask)[(shape.ElementBytes + 3) / 4];
+                for (var index = 0; index < element.Length; index++)
                 {
-                    var element = new (uint Value, uint Mask)[(shape.ElementBytes + 3) / 4];
-                    for (var index = 0; index < element.Length; index++)
+                    element[index] = (UInt(0), 0);
+                }
+
+                for (var component = 0; component < shape.Components.Length; component++)
+                {
+                    var (byteOffset, bitOffset, bitCount, numberFormat, miniFloat) = shape.Components[component];
+                    var register = LoadV(control.VectorData + (uint)component);
+                    var dword = (int)(byteOffset / 4);
+                    if (bitCount == 32)
                     {
-                        element[index] = (UInt(0), 0);
+                        // Dword components keep their register bits.
+                        element[dword] = (register, uint.MaxValue);
+                        continue;
                     }
 
-                    for (var component = 0; component < shape.Components.Length; component++)
-                    {
-                        var (byteOffset, bitOffset, bitCount, numberFormat, miniFloat) = shape.Components[component];
-                        var register = LoadV(control.VectorData + (uint)component);
-                        var dword = (int)(byteOffset / 4);
-                        if (bitCount == 32)
-                        {
-                            // Dword components keep their register bits.
-                            element[dword] = (register, uint.MaxValue);
-                            continue;
-                        }
+                    var encoded = EncodeGfx10BufferComponent(register, bitCount, numberFormat, miniFloat);
+                    var bit = ((byteOffset & 3) * 8) + bitOffset;
+                    var (value, mask) = element[dword];
+                    element[dword] = (
+                        BitwiseOr(value, bit == 0 ? encoded : ShiftLeftLogical(encoded, UInt(bit))),
+                        mask | (((1u << (int)bitCount) - 1) << (int)bit));
+                }
 
-                        var encoded = EncodeGfx10BufferComponent(register, bitCount, numberFormat, miniFloat);
-                        var bit = ((byteOffset & 3) * 8) + bitOffset;
-                        var (value, mask) = element[dword];
-                        element[dword] = (
-                            BitwiseOr(value, bit == 0 ? encoded : ShiftLeftLogical(encoded, UInt(bit))),
-                            mask | (((1u << (int)bitCount) - 1) << (int)bit));
+                for (var index = 0; index < element.Length; index++)
+                {
+                    var (value, mask) = element[index];
+                    if (mask == 0)
+                    {
+                        continue;
                     }
 
-                    StoreDeviceElementBits(baseAddress, byteAddress, element);
-                });
+                    stored[index] = (
+                        _module.AddInstruction(SpirvOp.Select, _uintType, selected, BitwiseAnd(value, UInt(mask)), stored[index].Value),
+                        _module.AddInstruction(SpirvOp.Select, _uintType, selected, UInt(mask), stored[index].Mask));
+                }
             }
+
+            StoreDeviceElementBits(baseAddress, byteAddress, stored);
         }
 
         // What a device store's branch for one format depends on: the bytes its element spans, and for each stored component
@@ -5397,7 +5684,8 @@ public static partial class Gen5SpirvTranslator
             return true;
         }
 
-        // The device form of StoreBufferElementBits: each dword the element touches takes its masked bits.
+        // The device form of StoreBufferElementBits: each dword the element touches takes its masked bits. Each value
+        // holds only its mask's bits; values and masks are ids.
         private void StoreDeviceElementBits(uint baseAddress, uint byteAddress, IReadOnlyList<(uint Value, uint Mask)> element)
         {
             var alignment = BitwiseAnd(byteAddress, UInt(3));
@@ -5414,8 +5702,8 @@ public static partial class Gen5SpirvTranslator
                 if (index < element.Count)
                 {
                     var (elementValue, elementMask) = element[index];
-                    value = ShiftLeftLogical(BitwiseAnd(elementValue, UInt(elementMask)), shift);
-                    mask = ShiftLeftLogical(UInt(elementMask), shift);
+                    value = ShiftLeftLogical(elementValue, shift);
+                    mask = ShiftLeftLogical(elementMask, shift);
                 }
 
                 if (index > 0)
@@ -5429,7 +5717,7 @@ public static partial class Gen5SpirvTranslator
                             _uintType,
                             aligned,
                             UInt(0),
-                            ShiftRightLogical(BitwiseAnd(previousValue, UInt(previousMask)), carryShift)));
+                            ShiftRightLogical(previousValue, carryShift)));
                     mask = BitwiseOr(
                         mask,
                         _module.AddInstruction(
@@ -5437,7 +5725,7 @@ public static partial class Gen5SpirvTranslator
                             _uintType,
                             aligned,
                             UInt(0),
-                            ShiftRightLogical(UInt(previousMask), carryShift)));
+                            ShiftRightLogical(previousMask, carryShift)));
                 }
 
                 StoreDeviceMaskedWord(
@@ -6352,6 +6640,11 @@ public static partial class Gen5SpirvTranslator
             {
                 if (TryGetImageElementCases(instruction, image, out var selector, out var elements, out error))
                 {
+                    if (TryEmitIndexedImageCases(instruction, image, selector, elements, out var indexed, out error))
+                    {
+                        return indexed;
+                    }
+
                     // One case per descriptor over a constant element, like a switch on the selector.
                     var emitted = true;
                     var caseError = string.Empty;
@@ -6409,6 +6702,90 @@ public static partial class Gen5SpirvTranslator
             }
 
             return EmitImageOperation(instruction, image, resource, imageObject, dstSelect, mipLevel, out error);
+        }
+
+        // Indirect candidates that are sampled images of one class, read and converted alike, differ only in their element: the
+        // access reads the selector's element with one non-uniform index instead of one case per candidate, which a large
+        // candidate table would multiply into thousands of image operations. A selector past the candidates does nothing, as
+        // no case matches it. Returns false, emitting nothing, when the candidates differ or the device cannot index so.
+        private bool TryEmitIndexedImageCases(Gen5ShaderInstruction instruction, Gen5ImageControl image, uint selector,
+            IReadOnlyList<(uint Resource, uint Element)> elements, out bool emitted, out string error)
+        {
+            emitted = false;
+            error = string.Empty;
+            if (!_request.SupportsNonUniformSampledImageIndexing || elements.Count < 2 ||
+                (_stage == Gen5SpirvStage.Pixel && _mipStatistics != 0))
+            {
+                return false;
+            }
+
+            var info = _request.Resources.Info;
+            var first = info.Images[(int)elements[0].Resource];
+            var kind = ImageDescriptorBinding.ForImage(first);
+            if (kind is null || !_imageClasses.TryGetValue(kind.Value, out var imageClass) || imageClass.IsStorage)
+            {
+                return false;
+            }
+
+            int SwizzleSlot(uint resource) =>
+                _request.Bindings.StorageImageSwizzleCount == 0 ? -1 : RuntimeImageSwizzle.Slot(info.Images, (int)resource);
+            var firstSwizzleSlot = SwizzleSlot(elements[0].Resource);
+            var contiguous = true;
+            for (var index = 0; index < elements.Count; index++)
+            {
+                var candidate = info.Images[(int)elements[index].Resource];
+                if (ImageDescriptorBinding.ForImage(candidate) != kind ||
+                    candidate.ConversionFormat != first.ConversionFormat ||
+                    candidate.ShaderSwizzle != first.ShaderSwizzle ||
+                    candidate.EmulatedCompareFunction != first.EmulatedCompareFunction ||
+                    SwizzleSlot(elements[index].Resource) != firstSwizzleSlot)
+                {
+                    return false;
+                }
+
+                contiguous &= elements[index].Element == elements[0].Element + (uint)index;
+            }
+
+            _module.AddCapability(SpirvCapability.ShaderNonUniform);
+            _module.AddCapability(SpirvCapability.SampledImageArrayNonUniformIndexing);
+            var ok = true;
+            var caseError = string.Empty;
+            var inRange = _module.AddInstruction(SpirvOp.ULessThan, _boolType, selector, UInt((uint)elements.Count));
+            EmitConditional(inRange, () =>
+            {
+                uint element;
+                if (contiguous)
+                {
+                    element = IAdd(selector, UInt(elements[0].Element));
+                }
+                else
+                {
+                    var tableType = _module.TypeArray(_uintType, (uint)elements.Count);
+                    var table = _module.AddGlobalVariable(
+                        _module.TypePointer(SpirvStorageClass.Private, tableType),
+                        SpirvStorageClass.Private,
+                        _module.ConstantComposite(tableType, elements.Select(candidate => UInt(candidate.Element)).ToArray()));
+                    element = Load(_uintType, _module.AddInstruction(SpirvOp.AccessChain, _privateUintPointer, table, selector));
+                }
+
+                _module.AddDecoration(element, SpirvDecoration.NonUniform);
+                if (!TryResolveLayoutImage(instruction, image, out var resource, out var imageObject, out var dstSelect, out caseError,
+                        elements[0], dynamicElement: element))
+                {
+                    ok = false;
+                    return;
+                }
+
+                // A sampled mip load keeps its mip operand.
+                var mipLevel = instruction.Opcode == "ImageLoadMip"
+                    ? LoadImageIntegerAddress(image, (int)ImageCoordinateComponentCount(resource))
+                    : UInt(0);
+                ok = EmitImageOperation(instruction, image, resource, imageObject, dstSelect, mipLevel, out caseError);
+            });
+
+            emitted = ok;
+            error = caseError;
+            return true;
         }
 
         // A heap record can hold an integer texture, which shaders read with loads and size queries: the instruction is the
@@ -9940,6 +10317,28 @@ public static partial class Gen5SpirvTranslator
 
             _execFullPcs ??= Ir.Gen5ExecFullAnalysis.Analyze(AnalysisProgram, wave32: _waveLaneCount == 32);
             return _execFullPcs.Contains(pc);
+        }
+
+        private Ir.Gen5ExecSubsetAnalysis? _execSubsets;
+
+        // Whether a vector register write at writePc set the register in every lane active at readPc: EXEC is full at the
+        // write, or EXEC at the read is a subset of EXEC at the write, and no lane outside EXEC (a paired half or a pixel
+        // helper) can become active. Unlike IsExecKnownFull it does not depend on guard elision being enabled.
+        private bool VectorWriteCoversRead(uint writePc, uint readPc)
+        {
+            if (_pairedLanes || _pixelExecExcludesHelpers)
+            {
+                return false;
+            }
+
+            _execFullPcs ??= Ir.Gen5ExecFullAnalysis.Analyze(AnalysisProgram, wave32: _waveLaneCount == 32);
+            if (_execFullPcs.Contains(writePc))
+            {
+                return true;
+            }
+
+            _execSubsets ??= new Ir.Gen5ExecSubsetAnalysis(AnalysisProgram, wave32: _waveLaneCount == 32);
+            return _execSubsets.Covers(writePc, readPc);
         }
 
         private static readonly bool ExecSelectElimination = !string.Equals(

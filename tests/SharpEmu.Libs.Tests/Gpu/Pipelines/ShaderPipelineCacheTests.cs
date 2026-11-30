@@ -205,6 +205,7 @@ public sealed class ShaderPipelineCacheTests : IDisposable
     [InlineData(false, "output")]
     [InlineData(false, "payload-output")]
     [InlineData(false, "exact-output")]
+    [InlineData(false, "output-beyond-degenerate")]
     [InlineData(false, "components")]
     [InlineData(false, "", true)]
     [InlineData(true, "", true)]
@@ -225,6 +226,7 @@ public sealed class ShaderPipelineCacheTests : IDisposable
             "output" => guest.Host.MeshLimits with { MaxOutputMemoryBytes = 1023 },
             "payload-output" => guest.Host.MeshLimits with { MaxPayloadAndOutputMemoryBytes = 1023 },
             "exact-output" => guest.Host.MeshLimits with { MaxOutputMemoryBytes = 1024, MaxPayloadAndOutputMemoryBytes = 1024 },
+            "output-beyond-degenerate" => guest.Host.MeshLimits with { MaxOutputMemoryBytes = 511 },
             _ => guest.Host.MeshLimits,
         };
         var cache = new ShaderPipelineCache(guest.Context, guest.Host, guest.Compiler, guest.Registry);
@@ -248,7 +250,9 @@ public sealed class ShaderPipelineCacheTests : IDisposable
             Assert.Contains("device component limit", error.Message);
             return;
         }
-        if (limit is "output" or "payload-output")
+        // 1024 bytes with the cull output: the "output" limits take the program without it (512 bytes), with
+        // culled primitives made degenerate; below that the program is rejected.
+        if (limit is "output-beyond-degenerate")
         {
             var error = Assert.Throws<SchedulerFatalException>(() => Prepare());
             Assert.Contains("mesh output exceeds device memory limits", error.Message);
@@ -270,6 +274,8 @@ public sealed class ShaderPipelineCacheTests : IDisposable
         Assert.Equal(ShaderStageKind.Mesh, programs.VertexInput.Stage.Program!.Stage);
         Assert.Equal(ShaderStageKind.Pixel, programs.PixelInput.Stage.Program!.Stage);
         Assert.Equal(2, guest.Compiler.Compilations);
+        var meshRequest = Assert.Single(guest.Compiler.Requests, request => request.Mesh is not null);
+        Assert.Equal(limit is "output" or "payload-output", meshRequest.Mesh!.Value.CullsByDegenerateIndices);
         Assert.Equal(depthBound ? 0 : 1, guest.Compiler.Requests[0].PixelOutputs.Count);
         Assert.Null(programs.SolidClear);
     }

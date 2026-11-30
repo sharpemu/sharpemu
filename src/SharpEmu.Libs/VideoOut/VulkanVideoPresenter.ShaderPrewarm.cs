@@ -475,6 +475,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     imageInt64Atomics: ImageInt64AtomicsEnabled,
                     shaderDeviceClock: ShaderDeviceClockEnabled,
                     bindlessHeap: _bindlessHeapSupported,
+                    nonUniformSampledImageIndexing: _nonUniformSampledImageIndexing,
                     stableImageLimits: ((IShaderPipelineHost)this).ComputeImageDescriptorLimits,
                     bufferInt64Atomics: BufferInt64AtomicsEnabled,
                     robustBufferAccess2: _robustBufferAccess2Enabled,
@@ -783,6 +784,7 @@ internal static unsafe partial class VulkanVideoPresenter
             public RenderHostLimits Limits => _inner.Limits;
             public bool SupportsDualSourceBlend => _inner.SupportsDualSourceBlend;
             public bool SupportsBindlessHeap => _inner.SupportsBindlessHeap;
+            public bool NonUniformSampledImageIndexingEnabled => _inner.NonUniformSampledImageIndexingEnabled;
             public SampleCountFlags NoAttachmentSampleCounts => _inner.NoAttachmentSampleCounts;
 
             public bool TryResolveColorOutput(uint dataFormat, uint numberType, uint componentSwap, out Gen5PixelOutputKind outputKind,

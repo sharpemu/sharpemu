@@ -109,13 +109,17 @@ public struct ImageDescription
     // The bytes of the guest range the image's levels occupy: the whole range, or for an image of
     // resident levels only the span of those levels (the levels before FirstLevel are not part of
     // the image and take no memory in the working-set accounting).
-    public readonly ulong HeldGuestSize
+    public readonly ulong HeldGuestSize => HeldGuestRange.Size;
+
+    // The guest range the image's levels occupy (HeldGuestSize). A streamed texture's missing levels
+    // lie in memory that other resources may own, so only this range holds the image's data.
+    public readonly GuestSpan HeldGuestRange
     {
         get
         {
             if (FirstLevel == 0)
             {
-                return Data.Size;
+                return Data;
             }
 
             var begin = ulong.MaxValue;
@@ -127,7 +131,7 @@ public struct ImageDescription
                 end = Math.Max(end, layout.Offset + layout.Size);
             }
 
-            return end > begin && end <= Data.Size ? end - begin : Data.Size;
+            return end > begin && end <= Data.Size ? new GuestSpan(Data.Address + begin, end - begin) : Data;
         }
     }
 

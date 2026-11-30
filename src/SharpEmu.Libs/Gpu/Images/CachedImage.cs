@@ -417,10 +417,13 @@ public sealed unsafe partial class CachedImage : IDisposable
     internal ulong LastCpuWriteAddress { get; private set; }
     internal ulong LastCpuWriteSize { get; private set; }
 
-    // A byte overlap makes the image definitely dirty; a page-only overlap makes it maybe dirty.
+    // A byte overlap makes the image definitely dirty; a page-only overlap makes it maybe dirty. Only
+    // the range the image's levels occupy counts: a streamed texture's missing levels lie in memory
+    // that neighbouring textures own, and their writes do not change it.
     public void InvalidateCpuWrite(ulong address, ulong size)
     {
-        if (GuestRangeOverlap.Bytes(Description.Data.Address, Description.Data.Size, address, size))
+        var held = Description.HeldGuestRange;
+        if (GuestRangeOverlap.Bytes(held.Address, held.Size, address, size))
         {
             if (SharpEmu.Libs.VideoOut.RenderPhaseProfile.Enabled)
             {
@@ -431,7 +434,7 @@ public sealed unsafe partial class CachedImage : IDisposable
             _maybeCpuDirty = false;
             _maybeHashValid = false;
         }
-        else if (GuestRangeOverlap.Pages(Description.Data.Address, Description.Data.Size, address, size))
+        else if (GuestRangeOverlap.Pages(held.Address, held.Size, address, size))
         {
             _maybeCpuDirty = true;
         }

@@ -5,6 +5,7 @@ namespace SharpEmu.Libs.VideoOut;
 
 using System.Diagnostics;
 using System.Collections.Concurrent;
+using SharpEmu.HLE;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu;
 using SharpEmu.Libs.Gpu.GpuCommands;
@@ -184,6 +185,8 @@ internal static unsafe partial class VulkanVideoPresenter
         bool IShaderPipelineHost.MeshShadersSupported => _supportsMeshShader;
 
         bool IShaderPipelineHost.SupportsBindlessHeap => _bindlessHeapSupported;
+
+        bool IShaderPipelineHost.NonUniformSampledImageIndexingEnabled => _nonUniformSampledImageIndexing;
 
         MeshShaderLimits IShaderPipelineHost.MeshLimits => _meshShaderLimits;
         uint IShaderPipelineHost.MeshSubgroupSize => checked((uint)Volatile.Read(ref _nativeSubgroupSize));
@@ -1270,6 +1273,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             using var waitScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.GraphicsPipelineDriver);
+            using var stall = HostCompileStall.Shared.Begin();
             try
             {
                 pending.Compile.Wait();
@@ -1295,10 +1299,12 @@ internal static unsafe partial class VulkanVideoPresenter
                 return TryTakeGraphicsPipeline(description, pending, out handle);
             }
 
-            // Rectangle lists build their pipelines at draw time.
+            // Rectangle lists build their pipelines at draw time (BindRectangleListVariant, BindNativeRectangleList). Without
+            // asynchronous compiles, the draw waits for this one as it waits for an asynchronous one.
             if (!_asyncGraphicsPipelines ||
                 (description.Tessellation is null && description.StaticParameters.Topology == PrimitiveTopology.PatchList))
             {
+                using var stall = HostCompileStall.Shared.Begin();
                 handle = CreateGraphicsPipeline(description);
                 return true;
             }
@@ -2001,6 +2007,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 Environment.GetEnvironmentVariable("SHARPEMU_ASYNC_COMPUTE_PIPELINES"),
                 "0",
                 StringComparison.Ordinal);
+
+        public bool CompilesComputePipelinesAsynchronously => _asyncComputePipelines;
 
         public bool TryCreateComputePipeline(ComputePipelineDescription description, out PipelineHandle handle)
         {

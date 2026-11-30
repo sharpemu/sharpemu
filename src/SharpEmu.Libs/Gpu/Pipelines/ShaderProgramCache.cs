@@ -206,6 +206,7 @@ internal sealed partial class ShaderProgramCache
     private readonly IGuestGpuBackend _compiler;
     private readonly IShaderPipelineHost _host;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<ProgramKey, ProgramSourceEntry> _programs = new(ProgramKeyComparer.Instance);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, byte> _degenerateCullingReported = new();
     // A plan depends only on its key, and planning a large program takes seconds, so a rejected key stays rejected.
     private readonly System.Collections.Concurrent.ConcurrentDictionary<ProgramKey, string> _rejectedPrograms = new(ProgramKeyComparer.Instance);
     private readonly Dictionary<(ProgramKey Key, string Library), ProgramSourceEntry> _linkedPrograms = new();
@@ -642,6 +643,8 @@ internal sealed partial class ShaderProgramCache
                 {
                     try
                     {
+                        // The draw waits while its program is planned, as it waits for a pipeline compile.
+                        using var stall = HostCompileStall.Shared.Begin();
                         entry = CreateEntry(source, options);
                     }
                     catch (ShaderProgramRejectedException exception)
@@ -1091,9 +1094,18 @@ internal sealed partial class ShaderProgramCache
             }
 
             var programKey = key ?? KeyFor(source, options);
-            var permutation = deferTranslation && source.Stage == ShaderStage.Compute && !CompiledShaderDump.ShouldWrite(source.Address, source.Hash)
-                ? TakeDeferredPermutation(source, options, entry, specialization, pushDataCursor, programKey, sourceWasCached, snapshot)
-                : CompilePermutation(source, options, entry, specialization, pushDataCursor, programKey, sourceWasCached, snapshot);
+            ProgramPermutation permutation;
+            if (deferTranslation && source.Stage == ShaderStage.Compute && !CompiledShaderDump.ShouldWrite(source.Address, source.Hash))
+            {
+                permutation = TakeDeferredPermutation(source, options, entry, specialization, pushDataCursor, programKey, sourceWasCached, snapshot);
+            }
+            else
+            {
+                // The draw waits while its permutation is translated, as it waits for a pipeline compile.
+                using var stall = HostCompileStall.Shared.Begin();
+                permutation = CompilePermutation(source, options, entry, specialization, pushDataCursor, programKey, sourceWasCached, snapshot);
+            }
+
             entry.AddPermutation(permutation);
             ShaderCacheCounters.CountPermutation();
             if (RenderTrace.Enabled && RenderTrace.Pipeline())
@@ -1110,6 +1122,11 @@ internal sealed partial class ShaderProgramCache
         BuildStaticState(source.Stage, options);
         return BuildProgramKey(source);
     }
+
+    // The components a program's parameter exports write at one location, as an EXP enable mask.
+    private static uint ExportedComponents(Gen5ShaderProgram program, uint location) =>
+        program.Instructions.Select(instruction => instruction.Control).OfType<Gen5ExportControl>()
+            .Where(export => export.Target == 32 + location).Aggregate(0u, (mask, export) => mask | export.EnableMask);
 
     private static ProgramPermutation? FindPermutation(ProgramSourceEntry entry, ResourceSpecialization specialization, uint pushDataCursor)
     {
@@ -1899,6 +1916,7 @@ internal sealed partial class ShaderProgramCache
         var bufferInt64Atomics = _host.BufferInt64AtomicsEnabled;
         var robustBufferAccess2 = _host.RobustBufferAccess2Enabled;
         var nativeFloat16 = _host.NativeFloat16Conversions;
+        var nonUniformImages = _host.NonUniformSampledImageIndexingEnabled;
         var subgroup32 = _host.ComputeRunsOn32LaneSubgroups(current);
         var usesBufferLengths = source.Registered.Frontend?.RequiresExplicitBufferLengths ?? false;
         var tessellationHull = options.TessellationHull;
@@ -1910,7 +1928,8 @@ internal sealed partial class ShaderProgramCache
                 usesBufferLengths: usesBufferLengths, usesTessellationData: usesTessellationData);
             var request = BuildComputeRequest(plan, resources, layout, info, systemRegisters, sharedInt64Atomics, execGuardElision,
                 signedZeroInfNanPreserve, wave64Native, subgroup32, imageInt64Atomics, bufferInt64Atomics: bufferInt64Atomics,
-                robustBufferAccess2: robustBufferAccess2, nativeFloat16Conversions: nativeFloat16, tessellationHull: tessellationHull);
+                robustBufferAccess2: robustBufferAccess2, nativeFloat16Conversions: nativeFloat16, tessellationHull: tessellationHull,
+                nonUniformSampledImageIndexing: nonUniformImages);
             var translated = TranslationDiskCache.TryTranslate(compiler, request,
                 TranslationDiskCache.Key(key, userDataBase, specialization, pushDataCursor, request), out var compiled, out var error);
             return new DeferredTranslation(resources, layout, request, translated, compiled, error);
@@ -1979,13 +1998,33 @@ internal sealed partial class ShaderProgramCache
             if ((ulong)outputLocations * 4 > limits.MaxOutputComponents)
                 throw new ShaderProgramRejectedException($"The mesh output exceeds the device component limit: " +
                     $"components={outputLocations * 4} limit={limits.MaxOutputComponents}.");
-            var outputBytes = mesh.OutputMemoryBytes(parameterCount,
-                limits.OutputPerVertexGranularity, limits.OutputPerPrimitiveGranularity, auxiliaryVertexLocations, writesLayer);
             // A task-launched program's payload counts in the payload-and-output limit.
             var payloadBytes = mesh.TaskLaunched ? SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.PayloadWordCount * 4 : 0u;
-            if (outputBytes > limits.MaxOutputMemoryBytes || outputBytes + payloadBytes > limits.MaxPayloadAndOutputMemoryBytes)
+            ulong OutputBytes(MeshShaderConfiguration configuration) => configuration.OutputMemoryBytes(parameterCount,
+                limits.OutputPerVertexGranularity, limits.OutputPerPrimitiveGranularity, auxiliaryVertexLocations, writesLayer);
+            bool Fits(ulong bytes) => bytes <= limits.MaxOutputMemoryBytes && bytes + payloadBytes <= limits.MaxPayloadAndOutputMemoryBytes;
+            var outputBytes = OutputBytes(mesh);
+            if (!Fits(outputBytes) && !mesh.CullsByDegenerateIndices &&
+                mesh with { CullsByDegenerateIndices = true } is var degenerate && Fits(OutputBytes(degenerate)))
+            {
+                // A Vulkan mesh shader reserves its whole declared output; without the per-primitive cull output
+                // (culled primitives made degenerate instead) the program fits the device's limit.
+                var cullOutputBytes = outputBytes;
+                request = request.WithMesh(degenerate);
+                mesh = degenerate;
+                outputBytes = OutputBytes(mesh);
+                if (_degenerateCullingReported.TryAdd(source.Hash, 0))
+                    Console.Error.WriteLine($"[GPU][INFO] The mesh program culls by degenerate indices to fit the device's output memory: " +
+                        $"hash=0x{source.Hash:X16} bytes={cullOutputBytes} degenerate_bytes={outputBytes} output_limit={limits.MaxOutputMemoryBytes}.");
+            }
+            if (!Fits(outputBytes))
                 throw new ShaderProgramRejectedException($"The mesh output exceeds device memory limits: bytes={outputBytes} payload={payloadBytes} " +
-                    $"output_limit={limits.MaxOutputMemoryBytes} payload_output_limit={limits.MaxPayloadAndOutputMemoryBytes}.");
+                    $"output_limit={limits.MaxOutputMemoryBytes} payload_output_limit={limits.MaxPayloadAndOutputMemoryBytes} " +
+                    $"hash=0x{source.Hash:X16} vertices={mesh.OutputVertexCapacity} primitives={mesh.OutputPrimitiveCapacity} " +
+                    $"parameters={parameterCount} auxiliary={auxiliaryVertexLocations} layer={writesLayer} " +
+                    $"input_primitives={mesh.InputPrimitiveCountPerWorkgroup} input_vertices={mesh.InputVertexCountPerWorkgroup} lds_dwords={mesh.LocalDataShareDwords} " +
+                    $"auxiliary_outputs={SharpEmu.ShaderCompiler.Vulkan.Gen5SpirvTranslator.DescribeMeshAuxiliaryOutputs(request)} " +
+                    $"parameter_components=[{string.Join(' ', parameterLocations.Select(location => $"{location}:{ExportedComponents(request.Program, location):X}"))}].");
         }
         var permutationDump = ShaderPermutationDump.WriteInputs(
             source, key, sourceWasCached, _programs.Keys, entry.Permutations,
@@ -2209,6 +2248,7 @@ internal sealed partial class ShaderProgramCache
             SupportsImageInt64Atomics = host.ImageInt64AtomicsEnabled,
             SupportsBufferInt64Atomics = host.BufferInt64AtomicsEnabled,
             SupportsShaderDeviceClock = host.ShaderDeviceClockEnabled,
+            SupportsNonUniformSampledImageIndexing = host.NonUniformSampledImageIndexingEnabled,
             ShaderSignedZeroInfNanPreserveFloat32Supported = host.ShaderSignedZeroInfNanPreserveFloat32Supported,
             RobustBufferAccess2 = host.RobustBufferAccess2Enabled,
             NativeFloat16Conversions = host.NativeFloat16Conversions,
@@ -2247,6 +2287,7 @@ internal sealed partial class ShaderProgramCache
             SupportsImageInt64Atomics = host.ImageInt64AtomicsEnabled,
             SupportsBufferInt64Atomics = host.BufferInt64AtomicsEnabled,
             SupportsShaderDeviceClock = host.ShaderDeviceClockEnabled,
+            SupportsNonUniformSampledImageIndexing = host.NonUniformSampledImageIndexingEnabled,
             RobustBufferAccess2 = host.RobustBufferAccess2Enabled,
             NativeFloat16Conversions = host.NativeFloat16Conversions,
             RequiredVertexOutputCount = options.RequiredVertexOutputCount,
@@ -2287,6 +2328,7 @@ internal sealed partial class ShaderProgramCache
             SupportsImageInt64Atomics = host.ImageInt64AtomicsEnabled,
             SupportsBufferInt64Atomics = host.BufferInt64AtomicsEnabled,
             SupportsShaderDeviceClock = host.ShaderDeviceClockEnabled,
+            SupportsNonUniformSampledImageIndexing = host.NonUniformSampledImageIndexingEnabled,
             ShaderSignedZeroInfNanPreserveFloat32Supported = host.ShaderSignedZeroInfNanPreserveFloat32Supported,
             RobustBufferAccess2 = host.RobustBufferAccess2Enabled,
             NativeFloat16Conversions = host.NativeFloat16Conversions,
@@ -2332,7 +2374,8 @@ internal sealed partial class ShaderProgramCache
                 return BuildComputeRequest(entry.Plan, resources, layout, options.ComputeInfo!, options.ComputeSystemRegisters,
                     sharedInt64Atomics, _host.ExecGuardElisionEnabled, signedZeroInfNanPreserve, _host.ComputeWave64SubgroupNative,
                     _host.ComputeRunsOn32LaneSubgroups(options.ComputeInfo!), imageInt64Atomics, shaderDeviceClock,
-                    bufferInt64Atomics, _host.RobustBufferAccess2Enabled, _host.NativeFloat16Conversions, options.TessellationHull);
+                    bufferInt64Atomics, _host.RobustBufferAccess2Enabled, _host.NativeFloat16Conversions, options.TessellationHull,
+                    _host.NonUniformSampledImageIndexingEnabled);
         }
     }
 
@@ -2362,7 +2405,8 @@ internal sealed partial class ShaderProgramCache
         ComputeInputInfo info, Gen5ComputeSystemRegisters? systemRegisters, bool sharedInt64Atomics, bool execGuardElision,
         bool signedZeroInfNanPreserve, bool hostWave64Supported = false, bool hostComputeSubgroup32 = false,
         bool imageInt64Atomics = false, bool shaderDeviceClock = false, bool bufferInt64Atomics = false,
-        bool robustBufferAccess2 = false, bool nativeFloat16Conversions = false, Gen5TessellationHullInfo? tessellationHull = null) =>
+        bool robustBufferAccess2 = false, bool nativeFloat16Conversions = false, Gen5TessellationHullInfo? tessellationHull = null,
+        bool nonUniformSampledImageIndexing = false) =>
         new(plan, resources, layout)
         {
             WaveSize = info.WaveSize,
@@ -2378,6 +2422,7 @@ internal sealed partial class ShaderProgramCache
             SupportsImageInt64Atomics = imageInt64Atomics,
             SupportsBufferInt64Atomics = bufferInt64Atomics,
             SupportsShaderDeviceClock = shaderDeviceClock,
+            SupportsNonUniformSampledImageIndexing = nonUniformSampledImageIndexing,
             ShaderSignedZeroInfNanPreserveFloat32Supported = signedZeroInfNanPreserve,
             RobustBufferAccess2 = robustBufferAccess2,
             NativeFloat16Conversions = nativeFloat16Conversions,
@@ -2393,7 +2438,8 @@ internal sealed partial class ShaderProgramCache
         out BindingLayout? layout, out string error, bool hostWave64Supported = false, bool hostComputeSubgroup32 = false,
         bool imageInt64Atomics = false, bool shaderDeviceClock = false, bool bindlessHeap = false,
         StableImageDescriptorLimits stableImageLimits = default, bool bufferInt64Atomics = false, bool robustBufferAccess2 = false,
-        bool nativeFloat16Conversions = false, bool tableBlocks = false, Func<ulong, IShaderFrontend?>? frontendOf = null)
+        bool nativeFloat16Conversions = false, bool tableBlocks = false, Func<ulong, IShaderFrontend?>? frontendOf = null,
+        bool nonUniformSampledImageIndexing = false)
     {
         compiled = null;
         layout = null;
@@ -2452,8 +2498,17 @@ internal sealed partial class ShaderProgramCache
                 tableBlocks: tableBlocks);
             var request = BuildComputeRequest(plan, resources, layout, record.Info, record.SystemRegisters,
                 sharedInt64Atomics, execGuardElision, signedZeroInfNanPreserve, hostWave64Supported, hostComputeSubgroup32,
-                imageInt64Atomics, shaderDeviceClock, bufferInt64Atomics, robustBufferAccess2, nativeFloat16Conversions);
-            return compiler.TryCompileProgram(request, out compiled, out error) && compiled is not null;
+                imageInt64Atomics, shaderDeviceClock, bufferInt64Atomics, robustBufferAccess2, nativeFloat16Conversions,
+                nonUniformSampledImageIndexing: nonUniformSampledImageIndexing);
+            // Keyed as the session keys the program (BuildProgramKey), so a later session loads it instead of translating it.
+            var options = new StageCompileOptions { ComputeInfo = record.Info };
+            var state = new List<uint>();
+            BuildStaticState(ShaderStage.Compute, record.DeviceRecordCounts ? options : options.WithoutDeviceRecordCounts(), state);
+            var key = new ProgramKey(ShaderStage.Compute, record.Hash, record.UserDataCount, record.CodeSize,
+                record.ContinuationAddressOffset, [.. state]);
+            return TranslationDiskCache.TryTranslate(compiler, request,
+                    TranslationDiskCache.Key(key, record.UserDataBase, specialization, record.PushDataCursor, request),
+                    out compiled, out error) && compiled is not null;
         }
         catch (Exception exception)
         {

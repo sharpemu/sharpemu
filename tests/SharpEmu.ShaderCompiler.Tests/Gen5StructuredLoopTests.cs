@@ -65,7 +65,7 @@ public sealed class Gen5StructuredLoopTests
     }
 
     [Fact]
-    public void SecondBackEdgeToTheHeaderFallsBackToGuardedBlocks()
+    public void SecondBackEdgeToTheHeaderBecomesAContinue()
     {
         var spirv = Compile(
             MoveFour, SubtractOne, CompareTwo,
@@ -74,10 +74,125 @@ public sealed class Gen5StructuredLoopTests
             0xBF85FFFB, // s_cbranch_scc1 0x04
             EndProgram);
 
-        // Declined by the structurer; the guarded in-order blocks still emit the loop structured.
         var opcodes = Opcodes(spirv);
         Assert.Contains(SpirvOp.LoopMerge, opcodes);
         Assert.DoesNotContain(SpirvOp.Switch, opcodes);
+        ValidateWhenAvailable(spirv);
+    }
+
+    // s0 = 4; s1 = 0; do { s0--; s1 += 1; if (s0 == 2) continue; s1 += 16; } while (s0 != 0); where the continue is
+    // taken on SCC clear, so the latch condition (SCC set) does not hold on that path.
+    [Fact]
+    public void AContinueUnderAConditionalLatchGoesBackToTheHeader()
+    {
+        var spirv = Compile(
+            MoveFour,
+            0xBE810380, // s_mov_b32 s1, 0
+            SubtractOne, // loop:
+            0x80018101, // s_add_u32 s1, s1, 1
+            0xBF078200, // s_cmp_lg_u32 s0, 2
+            0xBF84FFFC, // s_cbranch_scc0 loop
+            0x80019001, // s_add_u32 s1, s1, 16
+            CompareNotZero,
+            0xBF85FFF9, // s_cbranch_scc1 loop
+            EndProgram);
+
+        Assert.True(Opcodes(spirv).Count(opcode => opcode == SpirvOp.SelectionMerge) <= 5);
+        var executor = new Resources.SpirvExecutor(spirv);
+        executor.Run(_ => 0, (_, _) => { });
+        Assert.Equal(52ul, executor.ReadVariable("s1", string.Empty));
+        ValidateWhenAvailable(spirv);
+    }
+
+    // s0 = 4; s1 = 0; for (;;) { if (s0 == 0) break; s0--; if (s0 == 2) { s1 += 16; continue; } s1 += 1; } where both
+    // back edges are unconditional s_branch instructions.
+    [Fact]
+    public void AnUnconditionalContinueInsideAnIfIsStructured()
+    {
+        var spirv = Compile(
+            MoveFour,
+            0xBE810380, // s_mov_b32 s1, 0
+            CompareZero, // loop:
+            0xBF850007, // s_cbranch_scc1 exit
+            SubtractOne,
+            CompareTwo,
+            0xBF840002, // s_cbranch_scc0 else
+            0x80019001, // s_add_u32 s1, s1, 16
+            0xBF82FFF9, // s_branch loop
+            0x80018101, // else: s_add_u32 s1, s1, 1
+            0xBF82FFF7, // s_branch loop
+            EndProgram); // exit
+
+        Assert.True(Opcodes(spirv).Count(opcode => opcode == SpirvOp.SelectionMerge) <= 5);
+        var executor = new Resources.SpirvExecutor(spirv);
+        executor.Run(_ => 0, (_, _) => { });
+        Assert.Equal(19ul, executor.ReadVariable("s1", string.Empty));
+        ValidateWhenAvailable(spirv);
+    }
+
+    // if (s0 == 0) s1 = 10; else if (s0 == 1) { if (s3 == 0) s1 = 20; else s1 = 30; } else s1 = 40; where the
+    // inner then-branch jumps straight to the outer join, as compilers emit an else-if chain.
+    [Theory]
+    [InlineData(0u, 0u, 10ul)]
+    [InlineData(1u, 0u, 20ul)]
+    [InlineData(1u, 1u, 30ul)]
+    [InlineData(2u, 0u, 40ul)]
+    public void ABranchToTheEnclosingJoinStaysStructured(uint first, uint second, ulong expected)
+    {
+        var spirv = Compile(
+            0xBE800380 | first,  // s_mov_b32 s0, first
+            0xBE830380 | second, // s_mov_b32 s3, second
+            0xBE810380,          // s_mov_b32 s1, 0
+            0xBF068000,          // s_cmp_eq_u32 s0, 0
+            0xBF840002,          // s_cbranch_scc0 else-if
+            0xBE81038A,          // s_mov_b32 s1, 10
+            0xBF820009,          // s_branch join
+            0xBF068100,          // else-if: s_cmp_eq_u32 s0, 1
+            0xBF840006,          // s_cbranch_scc0 else
+            0xBF068003,          // s_cmp_eq_u32 s3, 0
+            0xBF840002,          // s_cbranch_scc0 inner-else
+            0xBE810394,          // s_mov_b32 s1, 20
+            0xBF820003,          // s_branch join, past the inner join
+            0xBE81039E,          // inner-else: s_mov_b32 s1, 30
+            0xBF820001,          // s_branch join
+            0xBE8103A8,          // else: s_mov_b32 s1, 40
+            EndProgram);         // join
+
+        // One selection per condition and the bounds check, not one guard per block.
+        Assert.True(Opcodes(spirv).Count(opcode => opcode == SpirvOp.SelectionMerge) <= 5);
+        var executor = new Resources.SpirvExecutor(spirv);
+        executor.Run(_ => 0, (_, _) => { });
+        Assert.Equal(expected, executor.ReadVariable("s1", string.Empty));
+        ValidateWhenAvailable(spirv);
+    }
+
+    // if (s0 == 0) { if (s3 == 0) goto after; s1 = 10; } else s1 = 20; s1 += 1; after: s1 += 64; where the skip
+    // leaves the if/else and passes the code after its join, as compilers emit an s_cbranch_execz around both.
+    [Theory]
+    [InlineData(0u, 0u, 64ul)]
+    [InlineData(0u, 1u, 75ul)]
+    [InlineData(1u, 0u, 85ul)]
+    public void ABranchPastTheEnclosingJoinSkipsToItsTarget(uint first, uint second, ulong expected)
+    {
+        var spirv = Compile(
+            0xBE800380 | first,  // s_mov_b32 s0, first
+            0xBE830380 | second, // s_mov_b32 s3, second
+            0xBE810380,          // s_mov_b32 s1, 0
+            0xBF068000,          // s_cmp_eq_u32 s0, 0
+            0xBF840004,          // s_cbranch_scc0 else
+            0xBF068003,          // s_cmp_eq_u32 s3, 0
+            0xBF850004,          // s_cbranch_scc1 after, past the join
+            0xBE81038A,          // s_mov_b32 s1, 10
+            0xBF820001,          // s_branch join
+            0xBE810394,          // else: s_mov_b32 s1, 20
+            0x80018101,          // join: s_add_u32 s1, s1, 1
+            0x8001C001,          // after: s_add_u32 s1, s1, 64
+            EndProgram);
+
+        Assert.True(Opcodes(spirv).Count(opcode => opcode == SpirvOp.SelectionMerge) <= 5);
+        var executor = new Resources.SpirvExecutor(spirv);
+        executor.Run(_ => 0, (_, _) => { });
+        Assert.Equal(expected, executor.ReadVariable("s1", string.Empty));
         ValidateWhenAvailable(spirv);
     }
 

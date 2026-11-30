@@ -300,7 +300,13 @@ internal static partial class VulkanVideoPresenter
             Enqueue(item);
             var previous = _producerState;
             _producerState = ProducerRunWait;
-            WaitFor(item);
+            // The frame waits for everything queued before the call, as it waits for a pipeline compile: a scene that
+            // creates and uploads thousands of images keeps it for many seconds.
+            using (HostCompileStall.Shared.Begin())
+            {
+                WaitFor(item);
+            }
+
             _producerState = previous;
             var elapsed = Stopwatch.GetTimestamp() - started;
             Diagnostics.PacketHandlerTally.WaitedTicks += elapsed;
@@ -675,6 +681,8 @@ internal static partial class VulkanVideoPresenter
             var started = Stopwatch.GetTimestamp();
             try
             {
+                // The frame waits for the render thread to catch up, as it waits in Run.
+                using var stall = HostCompileStall.Shared.Begin();
                 WaitForSpaceTimed();
             }
             finally

@@ -73,6 +73,7 @@ public sealed partial class ResourceTracker
         _preferHeapRecords = preferHeapRecords && bindlessHeap;
         _callRecordsEnabled = callRecords;
         _graph = plan.Graph;
+        _loopCarriedReads = new LoopCarriedReads(Dependencies);
         var roots = new List<ScalarValue>();
         foreach (var access in plan.Accesses)
         {
@@ -701,49 +702,11 @@ public sealed partial class ResourceTracker
         return false;
     }
 
+    private readonly LoopCarriedReads _loopCarriedReads;
+
     // A value that a loop recomputes from memory it read on the previous iteration (a
     // pointer walk) differs per iteration even when its phis look structurally invariant.
-    private bool DependsOnLoopCarriedRead(ScalarValue value)
-    {
-        var phis = new HashSet<ScalarValue>();
-        var pending = new Stack<ScalarValue>();
-        var visited = new HashSet<ScalarValue>();
-        pending.Push(value);
-        while (pending.TryPop(out var current))
-        {
-            if (!visited.Add(current))
-                continue;
-            if (current.Kind == ScalarValueKind.Phi)
-                phis.Add(current);
-            foreach (var operand in Dependencies(current))
-                pending.Push(operand);
-        }
-
-        foreach (var phi in phis)
-        {
-            // Look for the phi again below a memory read reached from its own operands.
-            var stack = new Stack<(ScalarValue Value, bool ThroughRead)>();
-            var seen = new HashSet<(ScalarValue, bool)>();
-            foreach (var operand in phi.Operands)
-                stack.Push((operand, false));
-            while (stack.TryPop(out var entry))
-            {
-                if (!seen.Add(entry))
-                    continue;
-                if (ReferenceEquals(entry.Value, phi) && entry.ThroughRead)
-                    return true;
-                if (ReferenceEquals(entry.Value, phi))
-                    continue;
-                var throughRead = entry.ThroughRead ||
-                    entry.Value.Kind is ScalarValueKind.ScalarAddressWord or ScalarValueKind.ScalarBufferWord or
-                        ScalarValueKind.ResourceTableWord;
-                foreach (var operand in Dependencies(entry.Value))
-                    stack.Push((operand, throughRead));
-            }
-        }
-
-        return false;
-    }
+    private bool DependsOnLoopCarriedRead(ScalarValue value) => _loopCarriedReads.DependsOn(value);
 
     // A resource-table word stands for the flattened read it names.
     private IEnumerable<ScalarValue> Dependencies(ScalarValue value) =>

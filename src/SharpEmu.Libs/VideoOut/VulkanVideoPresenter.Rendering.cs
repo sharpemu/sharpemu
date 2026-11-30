@@ -1454,6 +1454,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 ref var slot = ref strip ? ref entry.StripVariant : ref entry.ListVariant;
                 if (slot.Handle == 0)
                 {
+                    // The draw waits for this compile as it waits for an asynchronous one.
+                    using var stall = HostCompileStall.Shared.Begin();
                     slot = _presenter.CreateRenderPipeline(entry.Description!, strip ? PrimitiveTopology.TriangleStrip : PrimitiveTopology.TriangleList, entry.Layout);
                 }
 
@@ -1470,6 +1472,8 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 if (entry.RectangleVariant.Handle == 0)
                 {
+                    // The draw waits for this compile as it waits for an asynchronous one.
+                    using var stall = HostCompileStall.Shared.Begin();
                     entry.RectangleVariant = _presenter.CreateRenderPipeline(entry.Description!, PrimitiveTopology.TriangleList,
                         entry.Layout, _presenter._supportsFillRectangle ? PolygonMode.FillRectangleNV : PolygonMode.Fill,
                         expandRectangles: !_presenter._supportsFillRectangle);

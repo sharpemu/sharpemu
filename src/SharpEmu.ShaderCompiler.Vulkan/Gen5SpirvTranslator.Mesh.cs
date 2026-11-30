@@ -7,6 +7,9 @@ namespace SharpEmu.ShaderCompiler.Vulkan;
 
 public static partial class Gen5SpirvTranslator
 {
+    public static (bool Layer, bool PointSize, uint Clip, uint Cull) DescribeMeshAuxiliaryOutputs(ShaderCompileRequest request) =>
+        CompilationContext.DescribeMeshAuxiliaryOutputs(request);
+
     public static (int VertexLocations, bool HasLayer) MeshAuxiliaryOutputs(ShaderCompileRequest request)
     {
         var outputs = CompilationContext.DescribeMeshAuxiliaryOutputs(request);
@@ -133,8 +136,9 @@ public static partial class Gen5SpirvTranslator
             }
             _meshPrimitiveIndicesOutput = DeclareMeshOutput(_uvec3Type, mesh.OutputPrimitiveCapacity,
                 SpirvBuiltIn.PrimitiveTriangleIndicesExt, perPrimitive: true);
-            _meshCullOutput = DeclareMeshOutput(_boolType, mesh.OutputPrimitiveCapacity,
-                SpirvBuiltIn.CullPrimitiveExt, perPrimitive: true);
+            if (!mesh.CullsByDegenerateIndices)
+                _meshCullOutput = DeclareMeshOutput(_boolType, mesh.OutputPrimitiveCapacity,
+                    SpirvBuiltIn.CullPrimitiveExt, perPrimitive: true);
 
             var locations = MeshShaderConfiguration.ParameterLocations(_request);
             foreach (var location in locations)
@@ -717,6 +721,13 @@ public static partial class Gen5SpirvTranslator
             primitives = _module.AddInstruction(SpirvOp.Select, _uintType,
                 _module.AddInstruction(SpirvOp.ULessThan, _boolType,
                     primitives, UInt(mesh.OutputPrimitiveCapacity)), primitives, UInt(mesh.OutputPrimitiveCapacity));
+            if (mesh.CullsByDegenerateIndices)
+            {
+                // Every index of a primitive is invalid without vertices, so all of them are culled: none is output,
+                // as a degenerate primitive needs vertex 0.
+                primitives = _module.AddInstruction(SpirvOp.Select, _uintType,
+                    _module.AddInstruction(SpirvOp.IEqual, _boolType, vertices, UInt(0)), UInt(0), primitives);
+            }
             _module.AddStatement(SpirvOp.SetMeshOutputsExt, vertices, primitives);
 
             var halves = _pairedMeshLanes ? 2 : 1;
@@ -755,8 +766,7 @@ public static partial class Gen5SpirvTranslator
                     _uintType, packed, UInt(bit), UInt(9));
                 var indices = _module.AddInstruction(SpirvOp.CompositeConstruct, _uvec3Type,
                     Vertex(0), Vertex(10), Vertex(20));
-                Store(MeshArrayElement(_meshPrimitiveIndicesOutput, _uvec3Type, lane,
-                    SpirvStorageClass.Output), indices);
+                var indicesOutput = MeshArrayElement(_meshPrimitiveIndicesOutput, _uvec3Type, lane, SpirvStorageClass.Output);
                 var isCulled = _module.AddInstruction(SpirvOp.INotEqual, _boolType,
                     BitwiseAnd(packed, UInt(0x80000000)), UInt(0));
                 var provoking = _module.AddInstruction(SpirvOp.CompositeExtract,
@@ -772,10 +782,19 @@ public static partial class Gen5SpirvTranslator
                     validIndices = LogicalAnd(validIndices,
                         _module.AddInstruction(SpirvOp.ULessThan, _boolType, index, vertices));
                 }
-                Store(MeshArrayElement(_meshCullOutput, _boolType, lane,
-                    SpirvStorageClass.Output), _module.AddInstruction(SpirvOp.LogicalOr,
-                        _boolType, isCulled,
-                        _module.AddInstruction(SpirvOp.LogicalNot, _boolType, validIndices)));
+                var culled = _module.AddInstruction(SpirvOp.LogicalOr, _boolType, isCulled,
+                    _module.AddInstruction(SpirvOp.LogicalNot, _boolType, validIndices));
+                if (mesh.CullsByDegenerateIndices)
+                {
+                    // A primitive whose three indices name one vertex has no area and covers no sample.
+                    Store(indicesOutput, _module.AddInstruction(SpirvOp.Select, _uvec3Type, culled,
+                        _module.ConstantNull(_uvec3Type), indices));
+                }
+                else
+                {
+                    Store(indicesOutput, indices);
+                    Store(MeshArrayElement(_meshCullOutput, _boolType, lane, SpirvStorageClass.Output), culled);
+                }
                 if (_meshLayerOutput != 0)
                 {
                     var layerOutput = MeshArrayElement(_meshLayerOutput, _uintType, lane, SpirvStorageClass.Output);

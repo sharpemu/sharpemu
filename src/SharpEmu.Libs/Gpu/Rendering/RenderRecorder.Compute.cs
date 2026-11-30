@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE;
 using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.ShaderCompiler.Vulkan;
@@ -101,6 +102,7 @@ internal sealed partial class RenderRecorder
                     while (!_pipelines.TryCreateComputePipeline(input, computeProgram.Program, out pipeline))
                     {
                         using var waitScope = VideoOut.RenderPhaseProfile.MeasureDetail(VideoOut.RenderPhaseProfile.Phase.ComputePipelineWait);
+                        using var stall = HostCompileStall.Shared.Begin();
                         if (_pipelines.GetComputePipelineCompletion(computeProgram.Program) is { } completion)
                         {
                             completion.GetAwaiter().GetResult();

@@ -475,7 +475,7 @@ public static partial class ResourceMaterializer
             {
                 if (candidate is SpecializationMemo entry && MatchesOutput(entry, output, bufferCount, imageCount, samplerCount, out statisticsDiffer) &&
                     (!statisticsDiffer || entry.Specialization.ImageDescriptorGroups.SequenceEqual(
-                        OutputImageGroups(output, bufferCount, imageCount, entry.Specialization.Images))))
+                        OutputImageGroups(output, bufferCount, imageCount, entry.Specialization.Images, info.Images))))
                 {
                     memo = entry;
                     break;
@@ -542,7 +542,7 @@ public static partial class ResourceMaterializer
     }
 
     private static List<uint> OutputImageGroups(MaterializationProgram.Output output, int bufferCount, int imageCount,
-        IReadOnlyList<ImageSpecialization> views)
+        IReadOnlyList<ImageSpecialization> views, IReadOnlyList<ImageResource> uses)
     {
         var images = new uint[imageCount][];
         for (var index = 0; index < imageCount; index++)
@@ -550,7 +550,7 @@ public static partial class ResourceMaterializer
             images[index] = output.Source(bufferCount + index).ToArray();
         }
 
-        return DescriptorBindingAliases.Group(images, views);
+        return DescriptorBindingAliases.Group(images, views, uses);
     }
 
     private static bool MatchesOutput(SpecializationMemo memo, MaterializationProgram.Output output, int bufferCount, int imageCount, int samplerCount,
@@ -637,7 +637,7 @@ public static partial class ResourceMaterializer
             {
                 if (candidate is SpecializationMemo entry && MatchesMemo(entry, materialized, out statisticsDiffer) &&
                     (!statisticsDiffer || entry.Specialization.ImageDescriptorGroups.SequenceEqual(
-                        DescriptorBindingAliases.Group(materialized.Images, entry.Specialization.Images))))
+                        DescriptorBindingAliases.Group(materialized.Images, entry.Specialization.Images, plan.Info.Images))))
                 {
                     memo = entry;
                     break;
@@ -2357,7 +2357,7 @@ public static partial class ResourceMaterializer
             Buffers = buffers,
             Images = images,
             BufferCandidateTables = candidateTables,
-            ImageDescriptorGroups = plan.StableImageBindings ? [] : DescriptorBindingAliases.Group(snapshot.Images, images),
+            ImageDescriptorGroups = plan.StableImageBindings ? [] : DescriptorBindingAliases.Group(snapshot.Images, images, info.Images),
             SamplerDescriptorGroups = DescriptorBindingAliases.Group(snapshot.Samplers.Take(info.Samplers.Count).ToArray()),
         };
         specializedSnapshot = snapshot;
@@ -2488,7 +2488,10 @@ public static partial class ResourceMaterializer
         var source = plan.Info;
         if (plan.StableImageBindings != specialization.StableImageBindings ||
             (plan.StableImageBindings && specialization.ImageDescriptorGroups.Count != 0))
-            throw new ResourcePlanException("shader image binding policy does not match the plan");
+            throw new ResourcePlanException(
+                $"shader image binding policy does not match the plan: hash=0x{plan.Hash:X16} stage={plan.Stage} " +
+                $"plan_stable={plan.StableImageBindings} specialization_stable={specialization.StableImageBindings} " +
+                $"descriptor_groups={specialization.ImageDescriptorGroups.Count} images={source.Images.Count}");
         if (source.Buffers.Count != specialization.BaseBufferCount || source.Images.Count > specialization.Images.Count)
         {
             throw new ResourcePlanException(

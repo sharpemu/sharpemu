@@ -98,6 +98,7 @@ public static partial class KernelRuntimeCompatExports
     public static int KernelUsleep(CpuContext ctx)
     {
         var micros = ctx[CpuRegister.Rdi];
+        var requested = TimeSpan.FromMicroseconds(micros);
         TraceUsleepSpin(ctx, micros);
         if (micros == 0)
         {
@@ -148,6 +149,7 @@ public static partial class KernelRuntimeCompatExports
             micros -= step;
         }
 
+        HostCompileStall.Shared.HoldLongSleep(requested);
         ctx[CpuRegister.Rax] = 0;
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
@@ -157,6 +159,7 @@ public static partial class KernelRuntimeCompatExports
     public static int KernelSleep(CpuContext ctx)
     {
         var remaining = (ulong)(uint)ctx[CpuRegister.Rdi] * 1000;
+        var requested = TimeSpan.FromMilliseconds(remaining);
         if (remaining != 0)
             GuestThreadExecution.Scheduler?.Pump(ctx, "sceKernelSleep");
         while (remaining != 0)
@@ -165,6 +168,7 @@ public static partial class KernelRuntimeCompatExports
             Thread.Sleep(milliseconds);
             remaining -= (uint)milliseconds;
         }
+        HostCompileStall.Shared.HoldLongSleep(requested);
         return ctx.SetReturn(0);
     }
 
@@ -2169,6 +2173,7 @@ public static partial class KernelRuntimeCompatExports
         {
             Thread.Sleep(TimeSpan.FromMilliseconds(int.MaxValue));
         }
+        HostCompileStall.Shared.HoldLongSleep(TimeSpan.FromTicks(totalTicks));
 
         WriteRemainingTime(ctx, remainAddress, 0, 0);
         ctx[CpuRegister.Rax] = 0;

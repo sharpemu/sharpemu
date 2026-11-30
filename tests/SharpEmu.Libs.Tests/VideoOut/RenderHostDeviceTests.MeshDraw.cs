@@ -48,8 +48,19 @@ public sealed unsafe partial class RenderHostDeviceTests
     public void TaskLaunchedIndirectMeshDrawRendersGuestInputs(uint waveSize, bool gpuArguments)
         => RenderMeshDraw(waveSize, false, indirect: true, taskLaunched: true, gpuArguments: gpuArguments);
 
+    // A primitive the guest culls (bit 31 of its export) draws nothing, whether it is culled through CullPrimitiveEXT or,
+    // when that output would not fit the device's output memory, through degenerate indices; one it keeps covers the target.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void MeshDrawCullsThePrimitivesTheGuestCulls(bool culled, bool degenerateCulling) =>
+        RenderMeshDraw(32, indexed: false, culled: culled, degenerateCulling: degenerateCulling);
+
     private void RenderMeshDraw(uint waveSize, bool indexed, ulong? traceShaderAddress = null,
-        bool indirect = false, bool wideIndices = false, bool taskLaunched = false, bool gpuArguments = false)
+        bool indirect = false, bool wideIndices = false, bool taskLaunched = false, bool gpuArguments = false,
+        bool culled = false, bool degenerateCulling = false)
     {
         if (!GatePrerequisites.Ready(_vulkan, shaderInt64: true)) return;
         if (!_vulkan.SupportsMeshShaders || !_vulkan.SupportsDynamicRendering || _vulkan.SubgroupSize != 32 ||
@@ -82,7 +93,7 @@ public sealed unsafe partial class RenderHostDeviceTests
         var banks = Banks(words);
         if (traceShaderAddress is { } shaderAddress) banks.Shader.Vertex.ExportAddress = shaderAddress;
         banks.Context.ShaderStages = 0x20;
-        var provider = new MeshFrameProgramProvider((IShaderPipelineHost)presenter.Instance, waveSize, taskLaunched);
+        var provider = new MeshFrameProgramProvider((IShaderPipelineHost)presenter.Instance, waveSize, taskLaunched, culled, degenerateCulling);
         var executor = new RenderExecutor(presenter.RenderHost, provider);
         if (indexed)
         {
@@ -135,11 +146,15 @@ public sealed unsafe partial class RenderHostDeviceTests
         if (indexed && !indirect) Assert.Equal(16UL, presenter.HostBuffers.CachedBytes);
         var pixels = harness.ReadImageBytes(TargetImage(presenter, words));
         Assert.All(Enumerable.Range(0, (int)(Size * Size)), index =>
-            Assert.Equal(Red, BitConverter.ToUInt32(pixels, index * 4)));
+        {
+            if (culled) Assert.NotEqual(Red, BitConverter.ToUInt32(pixels, index * 4));
+            else Assert.Equal(Red, BitConverter.ToUInt32(pixels, index * 4));
+        });
         harness.Shutdown();
     }
 
-    private sealed class MeshFrameProgramProvider(IShaderPipelineHost host, uint waveSize, bool taskLaunched = false) : IShaderPipelineProvider
+    private sealed class MeshFrameProgramProvider(IShaderPipelineHost host, uint waveSize, bool taskLaunched = false, bool culled = false,
+        bool degenerateCulling = false) : IShaderPipelineProvider
     {
         public bool MeshShadersSupported => true;
 
@@ -157,7 +172,7 @@ public sealed unsafe partial class RenderHostDeviceTests
             Add(new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Exp, "Exp", [0, 0],
                 [Gen5Operand.Vector(10), Gen5Operand.Vector(11), Gen5Operand.Vector(12), Gen5Operand.Vector(13)], [],
                 new Gen5ExportControl(12, 15, false, false, false)));
-            Add(MoveVector(0, 14, (1u << 10) | (2u << 20)));
+            Add(MoveVector(0, 14, (1u << 10) | (2u << 20) | (culled ? 0x80000000u : 0u)));
             Add(new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Exp, "Exp", [0, 0],
                 [Gen5Operand.Vector(14), Gen5Operand.Vector(14), Gen5Operand.Vector(14), Gen5Operand.Vector(14)], [],
                 new Gen5ExportControl(20, 1, false, true, false)));
@@ -171,7 +186,8 @@ public sealed unsafe partial class RenderHostDeviceTests
             var request = new ShaderCompileRequest(plan, resources, layout)
             {
                 WaveSize = waveSize, LocalSizeX = waveSize,
-                Mesh = new MeshShaderConfiguration(3, 1, 0, 1, 3, 0, false, 32, TaskLaunched: taskLaunched),
+                Mesh = new MeshShaderConfiguration(3, 1, 0, 1, 3, 0, false, 32, TaskLaunched: taskLaunched,
+                    CullsByDegenerateIndices: degenerateCulling),
             };
             Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var compiled, out var error), error);
             var meshProgram = new ShaderProgram(1, host.CreateShaderModule(

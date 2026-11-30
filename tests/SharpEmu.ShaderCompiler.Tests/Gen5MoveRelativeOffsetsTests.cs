@@ -33,10 +33,97 @@ public sealed class Gen5MoveRelativeOffsetsTests
     private uint Branch(string opcode, uint targetPc) =>
         Add(opcode, Gen5ShaderEncoding.Sopp, [], [], 0xBF820000u | (ushort)(short)((int)(targetPc - _pc - 4) / 4));
 
-    private IReadOnlyDictionary<uint, uint[]> Analyze() =>
-        Gen5MoveRelativeOffsets.Analyze(new Gen5ShaderProgram(0x1000, _program));
+    private IReadOnlyDictionary<uint, uint[]> Analyze(Func<uint, uint, bool>? writeCoversRead = null) =>
+        Gen5MoveRelativeOffsets.Analyze(new Gen5ShaderProgram(0x1000, _program), writeCoversRead);
 
     private static Gen5Operand Constant(uint encoded) => new(Gen5OperandKind.EncodedConstant, encoded);
+
+    private const uint Two = 130;
+    private const uint Three = 131;
+    private const uint Four = 132;
+
+    private uint Vector(string opcode, uint destination, params Gen5Operand[] sources) =>
+        Add(opcode, sources.Length == 3 ? Gen5ShaderEncoding.Vop3 : Gen5ShaderEncoding.Vop2, [Gen5Operand.Vector(destination)], sources);
+
+    // v11 = 3 * bfe(v5, 4, 2), then a waterfall loop: M0 = readfirstlane(v11), V_CMPX narrows EXEC to the lanes with
+    // that value, the relative move runs for them, and the loop repeats while lanes remain. Returns the move's pc.
+    private uint WaterfallOverAPerLaneIndex(Action? body = null)
+    {
+        Vector("VBfeU32", 10, Gen5Operand.Vector(5), Constant(Four), Constant(Two));
+        Vector("VMulU32U24", 11, Constant(Three), Gen5Operand.Vector(10));
+        Scalar("SMovB64", 2, Gen5Operand.Scalar(126));
+        var head = Add("VReadfirstlaneB32", Gen5ShaderEncoding.Vop1, [Gen5Operand.Scalar(4)], [Gen5Operand.Vector(11)]);
+        Add("VCmpxEqU32", Gen5ShaderEncoding.Vopc, [], [Gen5Operand.Scalar(4), Gen5Operand.Vector(11)]);
+        Scalar("SMovB32", M0, Gen5Operand.Scalar(4));
+        var move = MoveRelative();
+        body?.Invoke();
+        Scalar("SAndn2B64", 2, Gen5Operand.Scalar(2), Gen5Operand.Scalar(126));
+        Scalar("SMovB64", 126, Gen5Operand.Scalar(2));
+        var pc = _pc;
+        Add("SCbranchScc1", Gen5ShaderEncoding.Sopp, [], [], 0xBF850000u | (ushort)(short)((int)(head - pc - 4) / 4));
+        return move;
+    }
+
+    [Fact]
+    public void AWaterfallOverAFullyWrittenIndex_GivesItsValues()
+    {
+        var move = WaterfallOverAPerLaneIndex();
+
+        Assert.Equal(new uint[] { 0, 3, 6, 9 }, Analyze((_, _) => true)[move]);
+    }
+
+    [Fact]
+    public void AnIndexWrittenWithAPartialExec_StaysUnbounded()
+    {
+        var move = WaterfallOverAPerLaneIndex();
+        var write = _program.Single(instruction => instruction.Opcode == "VMulU32U24").Pc;
+
+        Assert.False(Analyze((pc, _) => pc != write).ContainsKey(move));
+        Assert.False(Analyze().ContainsKey(move));
+    }
+
+    [Fact]
+    public void AWaterfallUnderAPartialExec_GivesItsValuesWhenTheLoopOnlyNarrowsExec()
+    {
+        // An earlier V_CMPX leaves EXEC partial at the index write, but the loop only narrows EXEC from there, so
+        // every lane the read sees wrote the index.
+        Add("VCmpxLtF32", Gen5ShaderEncoding.Vopc, [], [Gen5Operand.Vector(0), Gen5Operand.Vector(1)]);
+        var move = WaterfallOverAPerLaneIndex();
+        var subsets = new Gen5ExecSubsetAnalysis(new Gen5ShaderProgram(0x1000, _program), wave32: false);
+
+        Assert.Equal(new uint[] { 0, 3, 6, 9 }, Analyze(subsets.Covers)[move]);
+    }
+
+    [Fact]
+    public void ALoopThatRewritesTheIndex_StaysUnbounded()
+    {
+        var move = WaterfallOverAPerLaneIndex(() => Vector("VAddU32", 11, Gen5Operand.Vector(11), Constant(Three)));
+
+        Assert.False(Analyze((_, _) => true).ContainsKey(move));
+    }
+
+    [Fact]
+    public void ARelativeWriteThatCanReachTheIndex_StaysUnbounded()
+    {
+        // V_MOVRELD writes v[8 + M0] with M0 in {0, 3, 6, 9}: v11 is one of them.
+        var move = WaterfallOverAPerLaneIndex(() =>
+            Add("VMovreldB32", Gen5ShaderEncoding.Vop1, [Gen5Operand.Vector(8)], [Gen5Operand.Vector(40)]));
+
+        Assert.False(Analyze((_, _) => true).ContainsKey(move));
+    }
+
+    [Fact]
+    public void ARelativeWriteThatMissesTheIndex_KeepsItBounded()
+    {
+        // V_MOVRELD writes v[20 + M0], never v11, so both moves see the index's values.
+        var write = 0u;
+        var move = WaterfallOverAPerLaneIndex(() =>
+            write = Add("VMovreldB32", Gen5ShaderEncoding.Vop1, [Gen5Operand.Vector(20)], [Gen5Operand.Vector(40)]));
+
+        var offsets = Analyze((_, _) => true);
+        Assert.Equal(new uint[] { 0, 3, 6, 9 }, offsets[move]);
+        Assert.Equal(new uint[] { 0, 3, 6, 9 }, offsets[write]);
+    }
 
     [Fact]
     public void BitFieldTimesAConstant_GivesEveryMultiple()

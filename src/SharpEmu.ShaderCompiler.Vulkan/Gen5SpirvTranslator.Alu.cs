@@ -2259,26 +2259,25 @@ public static partial class Gen5SpirvTranslator
             Gen5Vop3pControl control,
             bool highLane)
         {
-            var left = EmitPackedF16Operand(instruction, control, 0, highLane);
-            var right = EmitPackedF16Operand(instruction, control, 1, highLane);
-            uint value;
             if (instruction.Opcode == "VPkFmaF16")
             {
-                var addend = EmitPackedF16Operand(instruction, control, 2, highLane);
-                value = EmitPackedF16FusedMultiplyAdd(left, right, addend);
-            }
-            else
-            {
-                value = Bitcast(_uintType, instruction.Opcode switch
-                {
-                    "VPkAddF16" => _module.AddInstruction(SpirvOp.FAdd, _floatType, left, right),
-                    "VPkMulF16" => _module.AddInstruction(SpirvOp.FMul, _floatType, left, right),
-                    "VPkMinF16" => EmitPackedF16MinMax(left, right, isMax: false),
-                    "VPkMaxF16" => EmitPackedF16MinMax(left, right, isMax: true),
-                    _ => left,
-                });
+                return CallPackedF16FusedMultiplyAdd(
+                    EmitPackedF16OperandBits(instruction, control, 0, highLane),
+                    EmitPackedF16OperandBits(instruction, control, 1, highLane),
+                    EmitPackedF16OperandBits(instruction, control, 2, highLane),
+                    control.Clamp);
             }
 
+            var left = EmitPackedF16Operand(instruction, control, 0, highLane);
+            var right = EmitPackedF16Operand(instruction, control, 1, highLane);
+            var value = Bitcast(_uintType, instruction.Opcode switch
+            {
+                "VPkAddF16" => _module.AddInstruction(SpirvOp.FAdd, _floatType, left, right),
+                "VPkMulF16" => _module.AddInstruction(SpirvOp.FMul, _floatType, left, right),
+                "VPkMinF16" => EmitPackedF16MinMax(left, right, isMax: false),
+                "VPkMaxF16" => EmitPackedF16MinMax(left, right, isMax: true),
+                _ => left,
+            });
             if (control.Clamp)
             {
                 value = EmitClampToUnitInterval(value);
@@ -2305,11 +2304,87 @@ public static partial class Gen5SpirvTranslator
             uint accumulator,
             bool highLane)
         {
-            var left = EmitPackedF16Half(GetPackedF16Source(instruction, 0), highLane);
-            var right = EmitPackedF16Half(GetPackedF16Source(instruction, 1), highLane);
-            var addend = EmitPackedF16Half(accumulator, highLane);
-            return EmitFloatToHalf(
-                EmitPackedF16FusedMultiplyAdd(left, right, addend));
+            uint Half(uint raw) => highLane ? ShiftRightLogical(raw, UInt(16)) : raw;
+            return CallPackedF16FusedMultiplyAdd(
+                Half(GetPackedF16Source(instruction, 0)),
+                Half(GetPackedF16Source(instruction, 1)),
+                Half(accumulator),
+                clamp: false);
+        }
+
+        private uint _packedF16FusedMultiplyAdd;
+
+        // One lane of a packed f16 fused multiply-add: the f16 result, in the low 16 bits, of three f16 sources in the
+        // low 16 bits of their words (the high bits are ignored). Every lane calls one DontInline function
+        // (EmitPackedF16FusedMultiplyAddFunction): its exact widening, round-to-odd sum and narrowing are some hundred
+        // instructions, written once instead of at each of thousands of lanes (a fifth of the module of a program made of
+        // them). The AMD driver still inlines the calls.
+        private uint CallPackedF16FusedMultiplyAdd(uint left, uint right, uint addend, bool clamp)
+        {
+            if (_packedF16FusedMultiplyAdd == 0)
+            {
+                _packedF16FusedMultiplyAdd = _module.AllocateId();
+            }
+
+            return _module.AddInstruction(SpirvOp.FunctionCall, _uintType, _packedF16FusedMultiplyAdd,
+                left, right, addend, UInt(clamp ? 1u : 0u));
+        }
+
+        // The body CallPackedF16FusedMultiplyAdd calls, after every function that may call it. The clamp argument
+        // saturates the round-to-odd value before it narrows (see EmitPackedF16Lane).
+        private void EmitPackedF16FusedMultiplyAddFunction()
+        {
+            if (_packedF16FusedMultiplyAdd == 0)
+            {
+                return;
+            }
+
+            const uint dontInline = 2;
+            var functionType = _module.TypeFunction(_uintType, _uintType, _uintType, _uintType, _uintType);
+            _module.BeginFunction(_uintType, functionType, dontInline, _packedF16FusedMultiplyAdd);
+            _module.AddName(_packedF16FusedMultiplyAdd, "packedF16FusedMultiplyAdd");
+            var left = _module.AddFunctionParameter(_uintType);
+            var right = _module.AddFunctionParameter(_uintType);
+            var addend = _module.AddFunctionParameter(_uintType);
+            var clamp = _module.AddFunctionParameter(_uintType);
+            _module.AddLabel();
+            var value = EmitPackedF16FusedMultiplyAdd(
+                EmitPackedF16Half(left, highLane: false),
+                EmitPackedF16Half(right, highLane: false),
+                EmitPackedF16Half(addend, highLane: false));
+            value = SelectU(IsNotZero(clamp), EmitClampToUnitInterval(value), value);
+            _module.AddStatement(SpirvOp.ReturnValue, EmitFloatToHalfBranched(value));
+            _module.EndFunction();
+        }
+
+        // EmitFloatToHalf with the values that narrow to a normal f16 or overflow to Inf on a short path of their own:
+        // |value| in [2^-14, 2^16), an exponent the narrowing rebiases by 112, rounds to nearest even at bit 13 and may
+        // carry into Inf (31 << 10). The rest (zero, subnormal results, Inf, NaN, larger values) takes the full sequence.
+        // Both paths give the same bits. The branch also ends the block at each inlined call: a program of hundreds of fused
+        // multiply-adds is otherwise one block, which the AMD compiler takes superlinear time on (448 lanes: 15 s, split: 6 s).
+        private uint EmitFloatToHalfBranched(uint bits)
+        {
+            var absolute = BitwiseAnd(bits, UInt(0x7FFF_FFFF));
+            var normal = UCmp(SpirvOp.ULessThan, ISubU(absolute, UInt(0x3880_0000)), UInt(0x4780_0000 - 0x3880_0000));
+            var normalLabel = _module.AllocateId();
+            var generalLabel = _module.AllocateId();
+            var mergeLabel = _module.AllocateId();
+            _module.AddStatement(SpirvOp.SelectionMerge, mergeLabel, 0);
+            _module.AddStatement(SpirvOp.BranchConditional, normal, normalLabel, generalLabel);
+
+            _module.AddLabel(normalLabel);
+            var nearestEven = IAdd(BitwiseAnd(ShiftRightLogical(absolute, UInt(13)), UInt(1)), UInt(unchecked(0xFFFu - (112u << 23))));
+            var normalHalf = BitwiseOr(
+                ShiftRightLogical(IAdd(absolute, nearestEven), UInt(13)),
+                BitwiseAnd(ShiftRightLogical(bits, UInt(16)), UInt(0x8000)));
+            _module.AddStatement(SpirvOp.Branch, mergeLabel);
+
+            _module.AddLabel(generalLabel);
+            var generalHalf = EmitFloatToHalf(bits);
+            _module.AddStatement(SpirvOp.Branch, mergeLabel);
+
+            _module.AddLabel(mergeLabel);
+            return _module.AddInstruction(SpirvOp.Phi, _uintType, normalHalf, normalLabel, generalHalf, generalLabel);
         }
 
         // A source of a packed f16 instruction is a pair of halves. A float inline constant is its f16 value in the low half
@@ -2434,6 +2509,25 @@ public static partial class Gen5SpirvTranslator
             }
 
             return value;
+        }
+
+        // EmitPackedF16Operand as f16 bits in the low 16 bits (the high bits are not cleared): the negate modifier flips the
+        // sign bit, as negating the exactly widened value does.
+        private uint EmitPackedF16OperandBits(
+            Gen5ShaderInstruction instruction,
+            Gen5Vop3pControl control,
+            int index,
+            bool highLane)
+        {
+            var raw = GetPackedF16Source(instruction, index);
+            var selectMask = highLane ? control.OpSelHiMask : control.OpSelMask;
+            if (((selectMask >> index) & 1) != 0)
+            {
+                raw = ShiftRightLogical(raw, UInt(16));
+            }
+
+            var negateMask = highLane ? control.NegHiMask : control.NegLoMask;
+            return ((negateMask >> index) & 1) != 0 ? BitwiseXor(raw, UInt(0x8000)) : raw;
         }
 
         // fminnum_like / fmaxnum_like: if one operand is NaN return the other; if both
@@ -4779,6 +4873,20 @@ public static partial class Gen5SpirvTranslator
 
         private uint ApplyDppSource(Gen5DppControl control, uint value)
         {
+            if (ReadsQuadPermThroughQuadOperations(control))
+            {
+                GetDppSourceLane(control, out var quadTarget, out _);
+                var quadIndex = BitwiseAnd(quadTarget, UInt(3));
+                var quadValue = QuadLaneRead(value, quadIndex);
+                if (control.FetchInactive)
+                {
+                    return quadValue;
+                }
+
+                return _module.AddInstruction(
+                    SpirvOp.Select, _uintType, IsQuadLaneActive(quadIndex), quadValue, UInt(0));
+            }
+
             if (HostSubgroupMayBePartial)
             {
                 GetDppSourceLane(control, out var targetLane, out var inRange);
@@ -4811,6 +4919,40 @@ public static partial class Gen5SpirvTranslator
                 shuffled,
                 UInt(0));
         }
+
+        // A quad_perm source lies in the reading lane's own quad. In a pixel shader that quad can hold helper
+        // invocations, which the guest wave runs with EXEC set (they are how derivatives are taken), but Vulkan
+        // leaves it to the implementation whether helpers take part in a shuffle or a ballot: AMD's do not, so a
+        // quad DPP read of a helper read as an invalid source (zero). Quad operations do include helpers.
+        private bool ReadsQuadPermThroughQuadOperations(Gen5DppControl control) =>
+            control.Control <= 0xFF && _stage == Gen5SpirvStage.Pixel && _subgroupInvocationIdInput != 0 &&
+            !_pairedLanes && !_pairedMeshLanes;
+
+        // The value of the given lane (0 to 3) of the reading invocation's quad.
+        private uint QuadLaneRead(uint value, uint quadIndex)
+        {
+            _module.AddCapability(SpirvCapability.GroupNonUniformQuad);
+            uint Broadcast(uint index) => _module.AddInstruction(
+                SpirvOp.GroupNonUniformQuadBroadcast, _uintType, UInt(3), value, UInt(index));
+            var result = Broadcast(3);
+            for (var index = 2; index >= 0; index--)
+            {
+                result = _module.AddInstruction(
+                    SpirvOp.Select,
+                    _uintType,
+                    _module.AddInstruction(SpirvOp.IEqual, _boolType, quadIndex, UInt((uint)index)),
+                    Broadcast((uint)index),
+                    result);
+            }
+
+            return result;
+        }
+
+        // Whether that quad lane is active in the guest (its EXEC bit).
+        private uint IsQuadLaneActive(uint quadIndex) =>
+            IsNotZero(QuadLaneRead(
+                _module.AddInstruction(SpirvOp.Select, _uintType, Load(_boolType, _exec), UInt(1), UInt(0)),
+                quadIndex));
 
         // DPP16: the lane src0 is read from (the reading lane itself when the source is invalid) and whether the source is
         // valid: in range, and active in the guest unless FI (fetch inactive) is set. An invalid source reads as zero;
@@ -5035,7 +5177,16 @@ public static partial class Gen5SpirvTranslator
                 UInt(control.BankMask),
                 ShiftLeftLogical(UInt(1), bank)));
             var sourceAllowsWrite = _module.ConstantBool(true);
-            if (!control.BoundControl && HostSubgroupMayBePartial)
+            if (!control.BoundControl && ReadsQuadPermThroughQuadOperations(control))
+            {
+                // A quad_perm source is always in range; without FI a disabled one keeps the old destination.
+                if (!control.FetchInactive)
+                {
+                    GetDppSourceLane(control, out var quadTarget, out _);
+                    sourceAllowsWrite = IsQuadLaneActive(BitwiseAnd(quadTarget, UInt(3)));
+                }
+            }
+            else if (!control.BoundControl && HostSubgroupMayBePartial)
             {
                 // ISA: with BOUND_CTRL clear, a lane whose source is out of range or disabled keeps its
                 // old destination. A graphics source lane the host never launched is disabled unless

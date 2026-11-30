@@ -1324,6 +1324,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var supportsRobustImageAccess2 = robustness2Features.RobustImageAccess2;
             var supportsNullDescriptor = robustness2Features.NullDescriptor;
             _bindlessHeapSupported = BindlessHeapSupported(in vulkan12Features, supportsNullDescriptor);
+            _nonUniformSampledImageIndexing = _bindlessHeapSupported;
             var supportsRobustness2 = supportsRobustImageAccess2 || supportsNullDescriptor;
             _canRequireComputeSubgroup32 &= vulkan13Features.SubgroupSizeControl;
             _canRequireComputeSubgroup64 &= vulkan13Features.SubgroupSizeControl;

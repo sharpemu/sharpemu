@@ -75,7 +75,11 @@ public readonly record struct MeshShaderConfiguration(
     bool InputLineList = false,
     // The task stage of an automatic draw launches the groups and passes the draw parameters in
     // its payload (SpirvMeshTask), in place of the shader data.
-    bool TaskLaunched = false)
+    bool TaskLaunched = false,
+    // A culled primitive gets the degenerate indices (0, 0, 0), which cover no sample, instead of a
+    // CullPrimitiveEXT output: chosen when that output's storage is all that keeps the program over the
+    // device's output memory limit.
+    bool CullsByDegenerateIndices = false)
 {
     public static uint[] ParameterLocations(Gen5ShaderProgram program, int requiredOutputCount) =>
         program.Instructions.Select(instruction => instruction.Control).OfType<Gen5ExportControl>()
@@ -96,10 +100,11 @@ public readonly record struct MeshShaderConfiguration(
             throw new ArgumentOutOfRangeException(nameof(vertexGranularity));
         var vertices = ((ulong)OutputVertexCapacity + vertexGranularity - 1) / vertexGranularity * vertexGranularity;
         var primitives = ((ulong)OutputPrimitiveCapacity + primitiveGranularity - 1) / primitiveGranularity * primitiveGranularity;
-        // Position and each parameter use one location. CullPrimitive and an optional Layer use one each.
-        // Primitive indices do not count toward output storage.
+        // Position and each parameter use one location. CullPrimitive (unless culled primitives are made
+        // degenerate) and an optional Layer use one each. Primitive indices do not count toward output storage.
+        var primitiveLocations = (CullsByDegenerateIndices ? 0ul : 1ul) + (writesLayer ? 1ul : 0ul);
         return checked(((ulong)parameterCount + (ulong)auxiliaryVertexLocations + 1) * 16 * vertices +
-            (writesLayer ? 32ul : 16ul) * primitives);
+            primitiveLocations * 16 * primitives);
     }
 }
 
@@ -192,6 +197,14 @@ public sealed class ShaderCompileRequest
     {
         var copy = (ShaderCompileRequest)MemberwiseClone();
         copy.Program = program;
+        return copy;
+    }
+
+    // The same request with another mesh output configuration.
+    public ShaderCompileRequest WithMesh(MeshShaderConfiguration mesh)
+    {
+        var copy = (ShaderCompileRequest)MemberwiseClone();
+        copy._mesh = mesh;
         return copy;
     }
     public ShaderStage Stage { get; }
@@ -345,6 +358,11 @@ public sealed class ShaderCompileRequest
     // The device has a shader-readable device clock (shaderDeviceClock), which S_MEMTIME and
     // S_MEMREALTIME read.
     public bool SupportsShaderDeviceClock { get; init; }
+
+    // The device indexes arrays of sampled images with values that differ between lanes
+    // (shaderSampledImageArrayNonUniformIndexing), so an access over several candidate descriptors
+    // of one binding class reads its element at run time instead of testing every candidate.
+    public bool SupportsNonUniformSampledImageIndexing { get; init; }
     public bool ShaderSignedZeroInfNanPreserveFloat32Supported { get; init; }
 
     // The device bounds every storage buffer access by its descriptor's range and reads zero past it (robustBufferAccess2),
@@ -380,7 +398,8 @@ public sealed class ShaderCompileRequest
     // counts its vertex index from it, so the draw can leave its arguments on the GPU.
     public int BaseVertexUserData { get; init; } = -1;
     public ShaderClipSpaceTransform ClipSpace { get; init; }
-    public MeshShaderConfiguration? Mesh { get; init; }
+    public MeshShaderConfiguration? Mesh { get => _mesh; init => _mesh = value; }
+    private MeshShaderConfiguration? _mesh;
 
     // The LDS the dispatch allocates (COMPUTE_PGM_RSRC2.LDS_SIZE), 0 when unknown.
     public uint LocalDataShareDwords { get; init; }

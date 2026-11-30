@@ -5,27 +5,39 @@ namespace SharpEmu.ShaderCompiler.Resources;
 
 internal static class DescriptorBindingAliases
 {
-    private sealed class WordComparer : IEqualityComparer<(uint[] Words, ImageSpecialization View)>
+    // What Apply needs equal, besides the group and the view, for two images to share a binding.
+    private readonly record struct ImageUse(ImageResourceClass Class, ImageMipMode Mip, bool Read, bool Written, bool Atomic,
+        bool Depth, bool R128)
     {
-        public bool Equals((uint[] Words, ImageSpecialization View) left, (uint[] Words, ImageSpecialization View) right) =>
-            left.View.Equals(right.View) &&
+        public static ImageUse Of(ImageResource image) => new(image.ResourceClass, image.MipMode, image.Read, image.Written,
+            image.Atomic, image.DepthCompare, image.R128);
+    }
+
+    private sealed class WordComparer : IEqualityComparer<(uint[] Words, ImageSpecialization View, ImageUse Use)>
+    {
+        public bool Equals((uint[] Words, ImageSpecialization View, ImageUse Use) left, (uint[] Words, ImageSpecialization View, ImageUse Use) right) =>
+            left.View.Equals(right.View) && left.Use.Equals(right.Use) &&
             (ReferenceEquals(left.Words, right.Words) || left.Words.AsSpan().SequenceEqual(right.Words));
 
-        public int GetHashCode((uint[] Words, ImageSpecialization View) key)
+        public int GetHashCode((uint[] Words, ImageSpecialization View, ImageUse Use) key)
         {
             var hash = new HashCode();
             hash.Add(key.View);
+            hash.Add(key.Use);
             foreach (var word in key.Words) hash.Add(word);
             return hash.ToHashCode();
         }
     }
 
     // Images of an indirect table keep their own bindings (see Apply), so they take no part in a group: a table that pads
-    // its candidates with null images does not change the specialization of its program.
-    public static List<uint> Group(IReadOnlyList<uint[]> descriptors, IReadOnlyList<ImageSpecialization>? images = null)
+    // its candidates with null images does not change the specialization of its program. Images that share a descriptor
+    // but not their use (uses) keep their own bindings too, so they do not group either: grouping them would key a second
+    // program whose module is the same.
+    public static List<uint> Group(IReadOnlyList<uint[]> descriptors, IReadOnlyList<ImageSpecialization>? images = null,
+        IReadOnlyList<ImageResource>? uses = null)
     {
         if (descriptors.Count < 2) return [];
-        var groups = new Dictionary<(uint[] Words, ImageSpecialization View), uint>(new WordComparer());
+        var groups = new Dictionary<(uint[] Words, ImageSpecialization View, ImageUse Use), uint>(new WordComparer());
         var result = new List<uint>(descriptors.Count);
         var ungrouped = 0;
         for (var index = 0; index < descriptors.Count; index++)
@@ -37,7 +49,8 @@ internal static class DescriptorBindingAliases
                 continue;
             }
 
-            var key = (descriptors[index], images is null ? default : images[index]);
+            var key = (descriptors[index], images is null ? default : images[index],
+                uses is not null && index < uses.Count ? ImageUse.Of(uses[index]) : default);
             if (!groups.TryGetValue(key, out var group))
             {
                 group = (uint)index;

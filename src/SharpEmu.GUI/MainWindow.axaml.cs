@@ -3276,6 +3276,7 @@ public partial class MainWindow : Window
             return;
         FlushPendingConsoleLines();
         FlushAllPendingConsoleLines();
+        CompileNotice.Dismiss();
         _isRunning = false;
         _isStopping = false;
         _emulator?.Dispose();
@@ -3410,6 +3411,11 @@ public partial class MainWindow : Window
         {
             var ebootPath = _runningEbootPath;
             Dispatcher.UIThread.Post(() => ShowTrophyToast(notice, ebootPath));
+        }
+
+        if (SharpEmu.HLE.HostCompileStallLog.TryParse(line, out var held))
+        {
+            Dispatcher.UIThread.Post(() => CompileNotice.Set(held, () => _emulator?.ProcessId ?? 0));
         }
     }
 

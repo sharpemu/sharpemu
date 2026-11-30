@@ -72,6 +72,20 @@ internal sealed class EmulatorProcess : IDisposable
         }
     }
 
+    // The running emulator's process id, or 0 when none runs.
+    public int ProcessId
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return !_running ? 0
+                    : _processHandle != 0 ? (int)GetProcessId(_processHandle)
+                    : _fallbackProcess?.Id ?? 0;
+            }
+        }
+    }
+
     /// <summary>
     /// The launcher's choice for the next start: the "Run games in a sandbox" setting, or false for a one-off launch
     /// without it. An explicit SHARPEMU_SANDBOX=0/1 in the environment overrides it (<see cref="SandboxLaunchPolicy"/>).
@@ -795,6 +809,9 @@ internal sealed class EmulatorProcess : IDisposable
         public nuint PeakProcessMemoryUsed;
         public nuint PeakJobMemoryUsed;
     }
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetProcessId(nint process);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
