@@ -21,8 +21,7 @@ public sealed class Atrac9ConfigTests
         Assert.Equal(0, config.IndependentBlockSuperframeBytes);
     }
 
-    // Ghost of Yotei plays controller-vibration streams with channel config 6 and 7 (New Game, after the graphics
-    // mode choice); a rejected config made the game divide by the channel count it never got.
+    // Standard PS5 haptics configurations encode one or two mono blocks.
     [Theory]
     [InlineData(new byte[] { 0xFE, 0x7E, 0x03, 0xF0 }, 2)]
     [InlineData(new byte[] { 0xFE, 0x7C, 0x03, 0xF0 }, 1)]

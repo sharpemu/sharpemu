@@ -27,7 +27,7 @@ namespace SharpEmu.Libs.Tests.VideoOut;
 public sealed unsafe partial class RenderHostDeviceTests
 {
     [Fact]
-    public void IndirectGuardPipeline_ClampsDispatchDrawIndexedAndDrawAutoOnGpuAndLogsClamps()
+    public void IndirectGuardPipeline_ClampsDispatchDrawIndexedAndDrawAutoOnGpu()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         Assert.True(_vulkan!.Vk.TryGetDeviceExtension(_vulkan.Instance, _vulkan.Device, out KhrPushDescriptor pushDescriptors));
@@ -38,50 +38,40 @@ public sealed unsafe partial class RenderHostDeviceTests
             scheduler.Begin(new SubmissionContext { QueueName = "indirect-guard.test", SubmissionId = 1 });
             using var src = new GpuBuffer(_vulkan.DeviceInfo, scheduler, GpuBufferUsage.DeviceLocal, 0, GpuBuffer.AllFlags, 512);
             using var download = new GpuBuffer(_vulkan.DeviceInfo, scheduler, GpuBufferUsage.Download, 0, GpuBuffer.AllFlags, 512);
-            using var pipeline = new IndirectGuardPipeline(_vulkan.DeviceInfo, scheduler, pushDescriptors, logEnabled: true);
+            using var pipeline = new IndirectGuardPipeline(_vulkan.DeviceInfo, scheduler, pushDescriptors);
             try
             {
                 var command = new CommandBuffer(scheduler.Current.Handle);
-                var max = _vulkan.DeviceInfo.MaxComputeWorkGroupCount;
+                var overDispatchLimit = checked(_vulkan.DeviceInfo.MaxComputeWorkGroupCount.Z + 1);
+                const uint vertexLimit = 1u << 25;
+                const uint instanceLimit = 1u << 20;
 
-                // Layout in src buffer (128 uint32 words = 512 bytes):
-                // [1..3]   Dispatch valid permuted [2,0,1]: (10, 20, 3) -> phys (20, 3, 10)
-                // [5..7]   Dispatch poison: (0x81818181, 0x81818181, 0x81818181) -> (0, 0, 0)
-                // [10..14] DrawIndexed valid: (22536, 1, 1000, -7, 2) with bound=24576 -> unchanged
-                // [15..19] DrawIndexed overflow indexCount: (0x81818181, 3, 4000, 11, 5) with bound=24576 -> idx=20576
-                // [20..24] DrawIndexed past-end + bad instances: (500, 0x3F800000, 30000, 0, 0) with bound=24576 -> idx=0, inst=0, first=0
-                // [30..33] DrawAuto valid: (1024, 4, 12, 1) -> unchanged
-                // [35..38] DrawAuto poison: (0x81818181, 0x3F800000, 9, 2) -> vtx=0, inst=0, firstVtx=9, firstInst=2
-                var input = new uint[40];
-                input[0] = 0xDEAD0000u;
-                input[1] = 10u; input[2] = 20u; input[3] = 3u;
-                input[5] = 0x81818181u; input[6] = 0x81818181u; input[7] = 0x81818181u;
-                input[10] = 22536u; input[11] = 1u; input[12] = 1000u; input[13] = unchecked((uint)-7); input[14] = 2u;
-                input[15] = 0x81818181u; input[16] = 3u; input[17] = 4000u; input[18] = 11u; input[19] = 5u;
-                input[20] = 500u; input[21] = 0x3F800000u; input[22] = 30000u; input[23] = 0u; input[24] = 0u;
-                input[30] = 1024u; input[31] = 4u; input[32] = 12u; input[33] = 1u;
-                input[35] = 0x81818181u; input[36] = 0x3F800000u; input[37] = 9u; input[38] = 2u;
+                uint[] input =
+                [
+                    0xDEAD0000u, 10u, 20u, 3u, 0u, // Word 1: valid permuted dispatch
+                    overDispatchLimit, 1u, 1u, 0u, 0u, // Word 5: logical X exceeds physical Z limit
+                    23576u, instanceLimit, 1000u, unchecked((uint)-7), 2u, // Word 10: at index and instance limits
+                    0x81818181u, 3u, 4000u, 11u, 5u, // Word 15: index count exceeds remaining capacity
+                    500u, 0x3F800000u, 30000u, 0u, 0u, // Word 20: first index past end and too many instances
+                    100u, 1u, 24576u, 6u, 3u, // Word 25: first index equal to bound
+                    vertexLimit, instanceLimit, 12u, 1u, 0u, // Word 30: auto draw at both limits
+                    vertexLimit + 1, 4u, 9u, 2u, 0u, // Word 35: auto draw over vertex limit only
+                    120u, instanceLimit + 1, 10u, 20u, // Word 40: auto draw over instance limit only
+                ];
 
                 fixed (uint* ptr = input)
                 {
                     _vulkan.Vk.CmdUpdateBuffer(command, src.Handle, 0, (ulong)(input.Length * sizeof(uint)), ptr);
                 }
 
-                // 1. Valid permuted dispatch at unaligned byte offset 4
-                var outDispatchValid = pipeline.RecordDispatch(command, new BufferBinding(src.Handle.Handle, 4),
-                    0x5000_0004ul, [2, 0, 1], 0x1111_0001ul);
-                // 2. Poison 0x81818181 dispatch (Ghost of Yotei decal compute hash)
-                var outDispatchPoison = pipeline.RecordDispatch(command, new BufferBinding(src.Handle.Handle, 20),
-                    0x500C_E23724ul, [0, 1, 2], 0x65B99CF24AE86926ul);
-                // 3. Multi-draw run of 3 indexed draws starting at byte offset 40 (offsets 0, 20, 40)
-                var outIndexedRun = pipeline.RecordDrawIndexed(command, new BufferBinding(src.Handle.Handle, 40),
-                    0x5010_0000ul, 24576u, [0u, 20u, 40u], 0x1806C6378F627531ul);
-                // 4. Valid auto draw
-                var outAutoValid = pipeline.RecordDrawAuto(command, new BufferBinding(src.Handle.Handle, 120),
-                    0x5020_0000ul, 0x2222_0001ul);
-                // 5. Poison auto draw
-                var outAutoPoison = pipeline.RecordDrawAuto(command, new BufferBinding(src.Handle.Handle, 140),
-                    0x5020_0014ul, 0x2222_0002ul);
+                BufferBinding Source(uint word) => new(src.Handle.Handle, word * sizeof(uint));
+
+                var outDispatchValid = pipeline.RecordDispatch(command, Source(1), [2, 0, 1]);
+                var outDispatchOverLimit = pipeline.RecordDispatch(command, Source(5), [2, 0, 1]);
+                var outIndexedRun = pipeline.RecordDrawIndexed(command, Source(10), 24576u, [0u, 20u, 40u, 60u]);
+                var outAutoValid = pipeline.RecordDrawAuto(command, Source(30));
+                var outAutoOverVertexLimit = pipeline.RecordDrawAuto(command, Source(35));
+                var outAutoOverInstanceLimit = pipeline.RecordDrawAuto(command, Source(40));
 
                 var toTransfer = new MemoryBarrier
                 {
@@ -92,15 +82,17 @@ public sealed unsafe partial class RenderHostDeviceTests
                 _vulkan.Vk.CmdPipelineBarrier(command, PipelineStageFlags.ComputeShaderBit,
                     PipelineStageFlags.TransferBit, 0, 1, &toTransfer, 0, null, 0, null);
 
-                var copies = stackalloc BufferCopy[7];
+                var copies = stackalloc BufferCopy[9];
                 copies[0] = new BufferCopy(outDispatchValid.Offset, 0, 12);
-                copies[1] = new BufferCopy(outDispatchPoison.Offset, 32, 12);
+                copies[1] = new BufferCopy(outDispatchOverLimit.Offset, 32, 12);
                 copies[2] = new BufferCopy(outIndexedRun.Offset, 64, 20);
                 copies[3] = new BufferCopy(outIndexedRun.Offset + IndirectArgumentGuard.SlotBytes, 96, 20);
                 copies[4] = new BufferCopy(outIndexedRun.Offset + 2 * IndirectArgumentGuard.SlotBytes, 128, 20);
-                copies[5] = new BufferCopy(outAutoValid.Offset, 160, 16);
-                copies[6] = new BufferCopy(outAutoPoison.Offset, 192, 16);
-                _vulkan.Vk.CmdCopyBuffer(command, new VkBuffer(outDispatchValid.Handle), download.Handle, 7, copies);
+                copies[5] = new BufferCopy(outIndexedRun.Offset + 3 * IndirectArgumentGuard.SlotBytes, 160, 20);
+                copies[6] = new BufferCopy(outAutoValid.Offset, 192, 16);
+                copies[7] = new BufferCopy(outAutoOverVertexLimit.Offset, 224, 16);
+                copies[8] = new BufferCopy(outAutoOverInstanceLimit.Offset, 256, 16);
+                _vulkan.Vk.CmdCopyBuffer(command, new VkBuffer(outDispatchValid.Handle), download.Handle, 9, copies);
 
                 var toHost = new MemoryBarrier
                 {
@@ -112,36 +104,18 @@ public sealed unsafe partial class RenderHostDeviceTests
                     PipelineStageFlags.HostBit, 0, 1, &toHost, 0, null, 0, null);
 
                 scheduler.Finish();
-                download.Invalidate(0, 256);
-                var result = MemoryMarshal.Cast<byte, uint>(download.Mapped[..256]);
+                download.Invalidate(0, 288);
+                var result = MemoryMarshal.Cast<byte, uint>(download.Mapped[..288]);
 
-                // Verify dispatch valid permuted: (10,20,3) with axes [2,0,1] -> phys (20, 3, 10)
                 Assert.Equal([20u, 3u, 10u], result.Slice(0, 3).ToArray());
-                // Verify dispatch poison: 0x81818181 > max -> (0, 0, 0)
-                Assert.True(0x81818181u > max.Y || 0x81818181u > max.Z);
                 Assert.Equal([0u, 0u, 0u], result.Slice(8, 3).ToArray());
-                // Verify indexed draw 0 (valid)
-                Assert.Equal([22536u, 1u, 1000u, unchecked((uint)-7), 2u], result.Slice(16, 5).ToArray());
-                // Verify indexed draw 1 (clamped indexCount = 24576 - 4000 = 20576)
+                Assert.Equal([23576u, instanceLimit, 1000u, unchecked((uint)-7), 2u], result.Slice(16, 5).ToArray());
                 Assert.Equal([20576u, 3u, 4000u, 11u, 5u], result.Slice(24, 5).ToArray());
-                // Verify indexed draw 2 (past end + bad instances -> 0, 0, 0)
                 Assert.Equal([0u, 0u, 0u, 0u, 0u], result.Slice(32, 5).ToArray());
-                // Verify auto draw valid
-                Assert.Equal([1024u, 4u, 12u, 1u], result.Slice(40, 4).ToArray());
-                // Verify auto draw poison
-                Assert.Equal([0u, 0u, 9u, 2u], result.Slice(48, 4).ToArray());
-
-                // Verify diagnostic ring buffer captured ONLY the 4 clamped commands (1 dispatch + 2 indexed + 1 auto)
-                var logs = new List<string>();
-                var drained = pipeline.DrainLog(logs.Add);
-                Assert.Equal(4, drained);
-                Assert.Equal(4, logs.Count);
-                Assert.Contains(logs, l => l.Contains("kind=dispatch") && l.Contains("shader=0x65B99CF24AE86926") && l.Contains("0x81818181"));
-                Assert.Contains(logs, l => l.Contains("kind=draw_indexed") && l.Contains("addr=0x0000000050100014") && l.Contains("shader=0x1806C6378F627531"));
-                Assert.Contains(logs, l => l.Contains("kind=draw_indexed") && l.Contains("addr=0x0000000050100028") && l.Contains("first_index_oob") && l.Contains("instance_cap"));
-                Assert.Contains(logs, l => l.Contains("kind=draw_auto") && l.Contains("addr=0x0000000050200014") && l.Contains("shader=0x0000000022220002"));
-                // Second drain returns 0 (nothing re-emitted)
-                Assert.Equal(0, pipeline.DrainLog(logs.Add));
+                Assert.Equal([0u, 1u, 0u, 6u, 3u], result.Slice(40, 5).ToArray());
+                Assert.Equal([vertexLimit, instanceLimit, 12u, 1u], result.Slice(48, 4).ToArray());
+                Assert.Equal([0u, 4u, 9u, 2u], result.Slice(56, 4).ToArray());
+                Assert.Equal([120u, 0u, 10u, 20u], result.Slice(64, 4).ToArray());
             }
             finally
             {
@@ -185,7 +159,7 @@ public sealed unsafe partial class RenderHostDeviceTests
         var stageInfo = new ShaderProgramInfo
         {
             Stage = ShaderStageKind.Compute,
-            Hash = 0x65B99CF24AE86926ul,
+            Hash = 0x1234ul,
             UserDataCount = 4,
             Resources = resources,
             Bindings = layout,

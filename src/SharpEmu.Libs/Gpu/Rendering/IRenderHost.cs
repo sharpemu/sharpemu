@@ -257,11 +257,10 @@ public interface IRenderHost
     bool GuardsIndirectArguments => false;
 
     // Clamps and copies one or more GPU-read indexed indirect draw argument structs into scratch slots before Graphics bindings commit.
-    BufferBinding GuardIndirectIndexedDraw(BufferBinding arguments, ulong argumentsAddress, uint boundIndexRange,
-        ReadOnlySpan<uint> offsets, ulong shaderHash) => arguments;
+    BufferBinding GuardIndirectIndexedDraw(BufferBinding arguments, uint boundIndexRange, ReadOnlySpan<uint> offsets) => arguments;
 
     // Clamps and copies one GPU-read non-indexed indirect draw argument struct into a scratch slot before Graphics bindings commit.
-    BufferBinding GuardIndirectDraw(BufferBinding arguments, ulong argumentsAddress, ulong shaderHash) => arguments;
+    BufferBinding GuardIndirectDraw(BufferBinding arguments) => arguments;
 
     void DrawIndexedIndirect(BufferBinding arguments) =>
         throw new NotSupportedException("The render host does not draw from indirect arguments.");
@@ -279,7 +278,7 @@ public interface IRenderHost
 
     // Clamps and copies GPU-read indirect dispatch arguments into a scratch slot before Compute bindings commit.
     BufferBinding GuardIndirectDispatch(IIndirectDispatchArguments? arguments, ulong argumentsAddress,
-        ReadOnlySpan<int> physicalAxisOfLogical, ulong shaderHash) => default;
+        ReadOnlySpan<int> physicalAxisOfLogical) => default;
 
     // Executes vkCmdDispatchIndirect from pre-guarded scratch arguments.
     void DispatchIndirect(BufferBinding arguments) =>

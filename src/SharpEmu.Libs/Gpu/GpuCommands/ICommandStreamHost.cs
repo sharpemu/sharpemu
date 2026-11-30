@@ -40,10 +40,8 @@ public readonly record struct DrawIndexedArguments(
     // likewise): the draw passes BaseVertex and the program stores it there.
     int BaseVertexUserData = -1)
 {
-    // The original index selection for diagnostics, before the draw folds firstIndex into IndexAddress.
+    // Retained when CPU argument resolution folds firstIndex into IndexAddress.
     internal uint FirstIndex { get; init; }
-    internal ulong IndexBaseAddress { get; init; }
-    internal uint IndexBufferSize { get; init; }
 }
 
 // Arguments of a non-indexed draw as the packet stream describes them.
