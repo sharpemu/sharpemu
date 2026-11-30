@@ -168,7 +168,6 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 using var collectScope = RenderPhaseProfile.Measure(RenderPhaseProfile.Phase.Collect);
                 CollectCompletedGuestSubmissions(waitForOldest: false);
-                DrainIndirectGuardLog();
             }
             var renderWorkDeadline = _renderWorkBudgetTicks > 0
                 ? System.Diagnostics.Stopwatch.GetTimestamp() + _renderWorkBudgetTicks
@@ -525,7 +524,6 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             CollectCompletedGuestSubmissions(waitForOldest: false);
-            DrainIndirectGuardLog();
             _imageInitialized[imageIndex] = true;
             _currentFrameSlot = (frameSlot + 1) % MaxFramesInFlight;
             NoteShaderCacheSplashPresented(shaderCacheProgress is not null && presentation.Pixels is not null);

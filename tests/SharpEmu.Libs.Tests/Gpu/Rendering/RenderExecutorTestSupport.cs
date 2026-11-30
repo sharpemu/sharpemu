@@ -408,30 +408,29 @@ internal sealed class RecordingRenderHost : IRenderHost
     public bool CanShareIndexedBindings(IPreparedBindings stage, ReadOnlySpan<ColorTargetState> colors, in DepthAttachmentState depth) =>
         ShareIndexedBindings;
 
-    public BufferBinding GuardIndirectIndexedDraw(BufferBinding arguments, ulong argumentsAddress, uint boundIndexRange,
-        ReadOnlySpan<uint> offsets, ulong shaderHash)
+    public BufferBinding GuardIndirectIndexedDraw(BufferBinding arguments, uint boundIndexRange, ReadOnlySpan<uint> offsets)
     {
         var count = offsets.IsEmpty ? 1 : offsets.Length;
         var offset = _guardScratchOffset;
         _guardScratchOffset += (ulong)count * IndirectArgumentGuard.SlotBytes;
-        Calls.Add($"guard_indexed addr={argumentsAddress:X} bound={boundIndexRange} count={count} shader={shaderHash:X} src={arguments.Handle:X}:{arguments.Offset:X} -> {GuardScratchHandle:X}:{offset:X}");
+        Calls.Add($"guard_indexed bound={boundIndexRange} count={count} src={arguments.Handle:X}:{arguments.Offset:X} -> {GuardScratchHandle:X}:{offset:X}");
         return new BufferBinding(GuardScratchHandle, offset);
     }
 
-    public BufferBinding GuardIndirectDraw(BufferBinding arguments, ulong argumentsAddress, ulong shaderHash)
+    public BufferBinding GuardIndirectDraw(BufferBinding arguments)
     {
         var offset = _guardScratchOffset;
         _guardScratchOffset += IndirectArgumentGuard.SlotBytes;
-        Calls.Add($"guard_draw addr={argumentsAddress:X} shader={shaderHash:X} src={arguments.Handle:X}:{arguments.Offset:X} -> {GuardScratchHandle:X}:{offset:X}");
+        Calls.Add($"guard_draw src={arguments.Handle:X}:{arguments.Offset:X} -> {GuardScratchHandle:X}:{offset:X}");
         return new BufferBinding(GuardScratchHandle, offset);
     }
 
     public BufferBinding GuardIndirectDispatch(IIndirectDispatchArguments? arguments, ulong argumentsAddress,
-        ReadOnlySpan<int> physicalAxisOfLogical, ulong shaderHash)
+        ReadOnlySpan<int> physicalAxisOfLogical)
     {
         var offset = _guardScratchOffset;
         _guardScratchOffset += IndirectArgumentGuard.SlotBytes;
-        Calls.Add($"guard_dispatch addr={argumentsAddress:X} axes={physicalAxisOfLogical[0]},{physicalAxisOfLogical[1]},{physicalAxisOfLogical[2]} shader={shaderHash:X} -> {GuardScratchHandle:X}:{offset:X}");
+        Calls.Add($"guard_dispatch addr={argumentsAddress:X} axes={physicalAxisOfLogical[0]},{physicalAxisOfLogical[1]},{physicalAxisOfLogical[2]} -> {GuardScratchHandle:X}:{offset:X}");
         return new BufferBinding(GuardScratchHandle, offset);
     }
 
