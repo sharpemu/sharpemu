@@ -922,7 +922,9 @@ internal static partial class GuestRedZonePatcher
     }
 
     // CMP S, N; JA default, then straight-line code that leaves S alone and that no known branch enters, up to the
-    // table load: S indexes N + 1 entries.
+    // table load: S indexes N + 1 entries. The straight-line code may also hand S on: a zero-extending register copy
+    // ('mov r32, r32', or 'mov r64, r64' under a 64-bit compare) leaves the copy as bounded as its source, and a reload
+    // of a stack slot stored right before the compare ('mov [slot], X; cmp X, N; ja; mov S, [slot]') as bounded as X.
     private static bool TryFindSelectorBound(
         IReadOnlyList<DecodedInstruction> decoded,
         int loadIndex,
@@ -932,33 +934,123 @@ internal static partial class GuestRedZonePatcher
         out int entryCount)
     {
         entryCount = 0;
-        var fullSelector = selector.GetFullRegister();
+        var tracked = selector.GetFullRegister();
+        var requiredCompareSize = sizeof(int);
         for (var index = loadIndex - 1; index > 0 && index > loadIndex - MaximumJumpTableSliceInstructions; index--)
         {
             var instruction = decoded[index].Instruction;
             if (instruction.Mnemonic == Mnemonic.Ja)
             {
-                var compare = decoded[index - 1].Instruction;
-                if (compare.Mnemonic != Mnemonic.Cmp || compare.OpCount != 2 || compare.GetOpKind(0) != OpKind.Register ||
-                    compare.GetOpRegister(0).GetFullRegister() != fullSelector ||
-                    compare.GetOpRegister(0).GetSize() < sizeof(int) ||
-                    !TryGetNonNegativeImmediate(compare, 1, out var maximum) || maximum >= MaximumJumpTableEntries)
-                {
-                    return false;
-                }
-
-                entryCount = (int)maximum + 1;
-                return true;
+                // A branch into the JA skips the compare that set its flags.
+                return !knownBranchTargets.Contains(instruction.IP) &&
+                    TryReadSelectorBound(decoded[index - 1].Instruction, tracked, requiredCompareSize, out entryCount);
             }
 
-            if (instruction.FlowControl != FlowControl.Next || knownBranchTargets.Contains(instruction.IP) ||
-                WritesRegister(instruction, fullSelector, factory))
+            if (instruction.FlowControl != FlowControl.Next || knownBranchTargets.Contains(instruction.IP))
             {
                 return false;
             }
+
+            if (!WritesRegister(instruction, tracked, factory))
+            {
+                continue;
+            }
+
+            if (TryGetFullRegisterCopy(instruction, tracked, out var source, out var copySize))
+            {
+                tracked = source;
+                requiredCompareSize = Math.Max(requiredCompareSize, copySize);
+                continue;
+            }
+
+            return TryFindReloadedSlotBound(decoded, index, tracked, knownBranchTargets, out entryCount);
         }
 
         return false;
+    }
+
+    // CMP R, N with R at least 'minimumSize' wide and N a small non-negative constant.
+    private static bool TryReadSelectorBound(in Instruction compare, Register register, int minimumSize, out int entryCount)
+    {
+        entryCount = 0;
+        if (compare.Mnemonic != Mnemonic.Cmp || compare.OpCount != 2 || compare.GetOpKind(0) != OpKind.Register ||
+            compare.GetOpRegister(0).GetFullRegister() != register ||
+            compare.GetOpRegister(0).GetSize() < minimumSize ||
+            !TryGetNonNegativeImmediate(compare, 1, out var maximum) || maximum >= MaximumJumpTableEntries)
+        {
+            return false;
+        }
+
+        entryCount = (int)maximum + 1;
+        return true;
+    }
+
+    // 'mov d, s' between two registers of the same width, 32 or 64 bits: the 32-bit form zero-extends, so the full
+    // destination holds the source's low half and nothing else.
+    private static bool TryGetFullRegisterCopy(in Instruction instruction, Register destination, out Register source, out int size)
+    {
+        source = Register.None;
+        size = 0;
+        if (instruction.Mnemonic != Mnemonic.Mov || instruction.OpCount != 2 ||
+            instruction.GetOpKind(0) != OpKind.Register || instruction.GetOpKind(1) != OpKind.Register)
+        {
+            return false;
+        }
+
+        var from = instruction.GetOpRegister(1);
+        var to = instruction.GetOpRegister(0);
+        if (to.GetFullRegister() != destination || to.GetSize() != from.GetSize() ||
+            to.GetSize() is not (sizeof(int) or sizeof(ulong)) ||
+            from.GetFullRegister().GetSize() != sizeof(ulong))
+        {
+            return false;
+        }
+
+        source = from.GetFullRegister();
+        size = to.GetSize();
+        return true;
+    }
+
+    // mov [slot], X; cmp X, N; ja default; mov S, [slot]: the four instructions in a row, so nothing runs between the store and
+    // the reload but the compare, and S holds the low dword of X when the JA falls through. A branch into the compare,
+    // the JA or the reload would skip the store or the compare; the store itself may be a branch target.
+    private static bool TryFindReloadedSlotBound(
+        IReadOnlyList<DecodedInstruction> decoded,
+        int reloadIndex,
+        Register selector,
+        IReadOnlySet<ulong> knownBranchTargets,
+        out int entryCount)
+    {
+        entryCount = 0;
+        if (reloadIndex < 3)
+        {
+            return false;
+        }
+
+        var reload = decoded[reloadIndex].Instruction;
+        var branch = decoded[reloadIndex - 1].Instruction;
+        var compare = decoded[reloadIndex - 2].Instruction;
+        var store = decoded[reloadIndex - 3].Instruction;
+        if (reload.Mnemonic != Mnemonic.Mov || reload.OpCount != 2 ||
+            reload.GetOpKind(0) != OpKind.Register || reload.GetOpRegister(0).GetSize() != sizeof(int) ||
+            reload.GetOpRegister(0).GetFullRegister() != selector ||
+            reload.GetOpKind(1) != OpKind.Memory || reload.MemorySize.GetSize() != sizeof(int) ||
+            reload.MemoryIndex != Register.None || reload.IsIPRelativeMemoryOperand ||
+            reload.MemoryBase is not (Register.RBP or Register.RSP) ||
+            branch.Mnemonic != Mnemonic.Ja ||
+            store.Mnemonic != Mnemonic.Mov || store.OpCount != 2 ||
+            store.GetOpKind(0) != OpKind.Memory || store.GetOpKind(1) != OpKind.Register ||
+            store.GetOpRegister(1).GetSize() is not (sizeof(int) or sizeof(ulong)) ||
+            store.MemoryBase != reload.MemoryBase || store.MemoryIndex != Register.None ||
+            store.MemoryDisplacement64 != reload.MemoryDisplacement64 ||
+            store.MemorySegment != reload.MemorySegment ||
+            knownBranchTargets.Contains(compare.IP) || knownBranchTargets.Contains(branch.IP) ||
+            knownBranchTargets.Contains(reload.IP))
+        {
+            return false;
+        }
+
+        return TryReadSelectorBound(compare, store.GetOpRegister(1).GetFullRegister(), sizeof(int), out entryCount);
     }
 
     // The one instruction whose write of 'register' reaches 'use' on every path, or -1. Paths follow fall-through and
@@ -985,6 +1077,7 @@ internal static partial class GuestRedZonePatcher
         var count = decoded.Count;
         var definition = new int[count];
         var definitions = new List<int> { -1 };
+        var classOfAddress = new Dictionary<ulong, int>();
         var reached = new bool[count];
         for (var position = 0; position < count; position++)
         {
@@ -996,9 +1089,27 @@ internal static partial class GuestRedZonePatcher
             }
             else if (WritesRegister(instruction, fullRegister, factory))
             {
-                if (definitions.Count > MaximumDefinitions) return -1;
-                definition[position] = definitions.Count;
-                definitions.Add(position);
+                // Only a full-width LEA of a fixed address names a value; every other write is an unknown one, and
+                // LEAs of the same address are the same definition, however many the function repeats.
+                if (instruction.Mnemonic == Mnemonic.Lea && instruction.OpCount == 2 &&
+                    instruction.GetOpKind(0) == OpKind.Register && instruction.IsIPRelativeMemoryOperand &&
+                    instruction.GetOpRegister(0).GetSize() == sizeof(ulong) &&
+                    instruction.GetOpRegister(0).GetFullRegister() == fullRegister)
+                {
+                    if (!classOfAddress.TryGetValue(instruction.IPRelativeMemoryAddress, out var definitionClass))
+                    {
+                        if (definitions.Count > MaximumDefinitions) return -1;
+                        definitionClass = definitions.Count;
+                        definitions.Add(position);
+                        classOfAddress[instruction.IPRelativeMemoryAddress] = definitionClass;
+                    }
+
+                    definition[position] = definitionClass;
+                }
+                else
+                {
+                    definition[position] = 0;
+                }
             }
 
             if (instruction.FlowControl is FlowControl.Next or FlowControl.ConditionalBranch or FlowControl.Call or
