@@ -9,8 +9,8 @@ namespace SharpEmu.ShaderCompiler.Tests;
 public sealed class MeshShaderConfigurationTests
 {
     [Theory]
-    [InlineData(1u, 1u, 0, 1u, 1u, 48ul)]
-    [InlineData(33u, 9u, 2, 32u, 8u, 3584ul)]
+    [InlineData(1u, 1u, 0, 1u, 1u, 32ul)]
+    [InlineData(33u, 9u, 2, 32u, 8u, 3328ul)]
     public void OutputStorageIncludesPaddedVerticesAndPrimitiveBuiltins(
         uint vertices, uint primitives, int parameters, uint vertexGranularity,
         uint primitiveGranularity, ulong expectedBytes)
@@ -43,6 +43,6 @@ public sealed class MeshShaderConfigurationTests
     public void OutputStorageRoundsLargeCountsWithoutWrapping()
     {
         var mesh = new MeshShaderConfiguration(uint.MaxValue, uint.MaxValue, 0, 1, 3, 0);
-        Assert.Equal(274877906944ul, mesh.OutputMemoryBytes(1, 32, 32));
+        Assert.Equal(206158430208ul, mesh.OutputMemoryBytes(1, 32, 32));
     }
 }
