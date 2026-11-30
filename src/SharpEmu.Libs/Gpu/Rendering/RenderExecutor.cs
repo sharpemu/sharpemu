@@ -217,7 +217,6 @@ public sealed partial class RenderExecutor
             InstanceCount = words[1],
             IndexAddress = arguments.IndexAddress + (words[2] * elementSize),
             FirstIndex = words[2],
-            IndexBaseAddress = arguments.IndexAddress,
             BaseVertex = unchecked((int)words[3]),
             FirstInstance = words[4],
             IndirectArgumentsAddress = 0,
@@ -232,12 +231,10 @@ public sealed partial class RenderExecutor
         if (mappedSize == 0 && Volatile.Read(ref _unmappedIndexReports) < MaxUnmappedIndexReports &&
             Interlocked.Increment(ref _unmappedIndexReports) <= MaxUnmappedIndexReports)
         {
-            var firstIndex = arguments.IndirectArgumentsAddress != 0 ? "gpu" : arguments.FirstIndex.ToString();
             Console.Error.WriteLine(
                 $"[GPU][WARN] Skipping indexed draw with an unmapped index start: opcode=0x{arguments.Opcode:X2} " +
                 $"packet=0x{arguments.PacketAddress:X16} indirectArguments=0x{arguments.IndirectArgumentsAddress:X16} " +
-                $"indexCount={arguments.IndexCount} firstIndex={firstIndex} indexBase=0x{arguments.IndexBaseAddress:X16} " +
-                $"INDEX_BUFFER_SIZE={arguments.IndexBufferSize} indexAddress=0x{arguments.IndexAddress:X16} mappingHistory=unavailable");
+                $"indexCount={arguments.IndexCount} indexAddress=0x{arguments.IndexAddress:X16}");
         }
 
         return (uint)(mappedSize / elementSize);

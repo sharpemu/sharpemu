@@ -740,17 +740,12 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                     (pixelBindings is null || _host.CanShareIndexedBindings(pixelBindings, targets, in state.Depth));
                 drawIndirectArguments = _host.GuardIndirectIndexedDraw(
                     indirectArguments,
-                    emission.IndirectArgumentsAddress,
                     draw.Count,
-                    guardedRun ? record.IndirectOffsets : ReadOnlySpan<uint>.Empty,
-                    vertexProgram.Hash);
+                    guardedRun ? record.IndirectOffsets : ReadOnlySpan<uint>.Empty);
             }
             else
             {
-                drawIndirectArguments = _host.GuardIndirectDraw(
-                    indirectArguments,
-                    emission.IndirectArgumentsAddress,
-                    vertexProgram.Hash);
+                drawIndirectArguments = _host.GuardIndirectDraw(indirectArguments);
             }
         }
 

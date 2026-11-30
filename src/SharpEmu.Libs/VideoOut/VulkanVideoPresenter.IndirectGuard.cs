@@ -30,30 +30,20 @@ internal static unsafe partial class VulkanVideoPresenter
                     return existing;
                 }
 
-                var created = new IndirectGuardPipeline(_deviceInfo, _scheduler, _pushDescriptorApi, IndirectArgumentGuard.LogEnabled);
+                var created = new IndirectGuardPipeline(_deviceInfo, _scheduler, _pushDescriptorApi);
                 Volatile.Write(ref _indirectGuardPipeline, created);
                 return created;
-            }
-        }
-
-        internal void DrainIndirectGuardLog()
-        {
-            var pipeline = Volatile.Read(ref _indirectGuardPipeline);
-            if (pipeline is { LogEnabled: true })
-            {
-                pipeline.DrainLog();
             }
         }
     }
 
     private sealed partial class RecordingHost
     {
-        public bool GuardsIndirectArguments =>
-            IndirectArgumentGuard.Enabled && _presenter._pushDescriptorApi is not null;
+        public bool GuardsIndirectArguments => _presenter._pushDescriptorApi is not null;
 
         public BufferBinding GuardIndirectDispatch(
             IIndirectDispatchArguments? arguments, ulong argumentsAddress,
-            ReadOnlySpan<int> physicalAxisOfLogical, ulong shaderHash)
+            ReadOnlySpan<int> physicalAxisOfLogical)
         {
             using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawRecording);
             if (physicalAxisOfLogical is not [0, 1, 2] && _worker)
@@ -78,7 +68,7 @@ internal static unsafe partial class VulkanVideoPresenter
             EndRendering();
             var command = BeginBatchedGuestCommands();
             return _presenter.GetOrCreateIndirectGuardPipeline()
-                .RecordDispatch(command, src, argumentsAddress, physicalAxisOfLogical, shaderHash);
+                .RecordDispatch(command, src, physicalAxisOfLogical);
         }
 
         public void DispatchIndirect(BufferBinding arguments)
@@ -95,24 +85,22 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         public BufferBinding GuardIndirectIndexedDraw(
-            BufferBinding arguments, ulong argumentsAddress, uint boundIndexRange,
-            ReadOnlySpan<uint> offsets, ulong shaderHash)
+            BufferBinding arguments, uint boundIndexRange, ReadOnlySpan<uint> offsets)
         {
             using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawRecording);
             EndRendering();
             var command = BeginBatchedGuestCommands();
             return _presenter.GetOrCreateIndirectGuardPipeline()
-                .RecordDrawIndexed(command, arguments, argumentsAddress, boundIndexRange, offsets, shaderHash);
+                .RecordDrawIndexed(command, arguments, boundIndexRange, offsets);
         }
 
-        public BufferBinding GuardIndirectDraw(
-            BufferBinding arguments, ulong argumentsAddress, ulong shaderHash)
+        public BufferBinding GuardIndirectDraw(BufferBinding arguments)
         {
             using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawRecording);
             EndRendering();
             var command = BeginBatchedGuestCommands();
             return _presenter.GetOrCreateIndirectGuardPipeline()
-                .RecordDrawAuto(command, arguments, argumentsAddress, shaderHash);
+                .RecordDrawAuto(command, arguments);
         }
     }
 }

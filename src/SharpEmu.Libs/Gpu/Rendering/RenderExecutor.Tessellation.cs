@@ -49,8 +49,6 @@ public sealed partial class RenderExecutor
             {
                 IndexAddress = address,
                 IndexCount = count,
-                FirstIndex = firstIndex,
-                IndexBaseAddress = arguments.IndexAddress,
                 IndirectArgumentsAddress = 0,
             };
         }

@@ -1,7 +1,6 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-using System.Runtime.InteropServices;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.Libs.Gpu.Vulkan;
@@ -12,9 +11,7 @@ using VkBuffer = Silk.NET.Vulkan.Buffer;
 
 namespace SharpEmu.Libs.Gpu.Rendering;
 
-// Tiny push-descriptor compute pipeline that copies and clamps GPU-read indirect dispatch/draw arguments
-// into a device-local scratch ring before Vulkan executes the indirect command, and optionally records
-// clamped arguments into a host-visible ring buffer drained by the CPU.
+// Copies and clamps GPU-read indirect arguments into device-local scratch before Vulkan executes the command.
 internal sealed unsafe class IndirectGuardPipeline : IDisposable
 {
     public const int ScratchSlotCount = 16384;
@@ -23,28 +20,22 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
 
     private readonly GpuDeviceInfo _device;
     private readonly KhrPushDescriptor _pushDescriptors;
-    private readonly bool _logEnabled;
     private readonly object _scratchGate = new();
-    private readonly object _drainGate = new();
     private DescriptorSetLayout _setLayout;
     private PipelineLayout _layout;
     private Pipeline _pipeline;
     private GpuBuffer? _scratch;
-    private GpuBuffer? _logBuffer;
-    private IndirectGuardLogDrainer? _drainer;
     private int _nextScratchSlot;
-    private bool _disposed;
 
-    public IndirectGuardPipeline(GpuDeviceInfo device, SubmissionScheduler scheduler, KhrPushDescriptor pushDescriptors, bool logEnabled)
+    public IndirectGuardPipeline(GpuDeviceInfo device, SubmissionScheduler scheduler, KhrPushDescriptor pushDescriptors)
     {
         _device = device;
         _pushDescriptors = pushDescriptors;
-        _logEnabled = logEnabled;
         ShaderModule module = default;
         try
         {
-            var bindings = stackalloc DescriptorSetLayoutBinding[3];
-            for (uint index = 0; index < 3; index++)
+            var bindings = stackalloc DescriptorSetLayoutBinding[2];
+            for (uint index = 0; index < 2; index++)
             {
                 bindings[index] = new DescriptorSetLayoutBinding(index, DescriptorType.StorageBuffer, 1, ShaderStageFlags.ComputeBit);
             }
@@ -53,7 +44,7 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
             {
                 SType = StructureType.DescriptorSetLayoutCreateInfo,
                 Flags = DescriptorSetLayoutCreateFlags.PushDescriptorBitKhr,
-                BindingCount = 3,
+                BindingCount = 2,
                 PBindings = bindings,
             };
             Check(device.Vk.CreateDescriptorSetLayout(device.Device, &setInfo, null, out _setLayout));
@@ -100,13 +91,6 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
             }
 
             _scratch = new GpuBuffer(device, scheduler, GpuBufferUsage.DeviceLocal, 0, GpuBuffer.AllFlags, ScratchBufferBytes);
-            if (logEnabled)
-            {
-                _logBuffer = new GpuBuffer(device, scheduler, GpuBufferUsage.Download, 0, GpuBuffer.AllFlags, IndirectArgumentGuard.LogBufferBytes);
-                _logBuffer.Mapped.Clear();
-                _logBuffer.Flush(0, _logBuffer.Size);
-                _drainer = new IndirectGuardLogDrainer(device.MaxComputeWorkGroupCount);
-            }
         }
         catch
         {
@@ -122,11 +106,8 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
         }
     }
 
-    public bool LogEnabled => _logEnabled;
-
     public BufferBinding RecordDispatch(
-        CommandBuffer command, BufferBinding src, ulong guestAddress,
-        ReadOnlySpan<int> physicalAxisOfLogical, ulong shaderHash)
+        CommandBuffer command, BufferBinding src, ReadOnlySpan<int> physicalAxisOfLogical)
     {
         if ((src.Offset & 3) != 0)
         {
@@ -163,11 +144,6 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
         push[6] = (uint)physicalAxisOfLogical[0];
         push[7] = (uint)physicalAxisOfLogical[1];
         push[8] = (uint)physicalAxisOfLogical[2];
-        push[9] = _logEnabled ? IndirectArgumentGuard.LogRingCapacity : 0u;
-        push[10] = (uint)guestAddress;
-        push[11] = (uint)(guestAddress >> 32);
-        push[12] = (uint)shaderHash;
-        push[13] = (uint)(shaderHash >> 32);
 
         _device.Vk.CmdPushConstants(command, _layout, ShaderStageFlags.ComputeBit, 0, SpirvIndirectGuard.PushWordCount * sizeof(uint), push);
         NativeBindingEpoch.Advance();
@@ -178,8 +154,7 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
     }
 
     public BufferBinding RecordDrawIndexed(
-        CommandBuffer command, BufferBinding src, ulong guestAddress, uint boundIndexRange,
-        ReadOnlySpan<uint> offsets, ulong shaderHash)
+        CommandBuffer command, BufferBinding src, uint boundIndexRange, ReadOnlySpan<uint> offsets)
     {
         if ((src.Offset & 3) != 0)
         {
@@ -222,19 +197,13 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
         push[6] = 0;
         push[7] = 1;
         push[8] = 2;
-        push[9] = _logEnabled ? IndirectArgumentGuard.LogRingCapacity : 0u;
-        push[12] = (uint)shaderHash;
-        push[13] = (uint)(shaderHash >> 32);
 
         NativeBindingEpoch.Advance();
         for (var index = 0; index < count; index++)
         {
             var entryOffset = offsets.IsEmpty ? 0u : offsets[index];
-            var entryGuestAddress = guestAddress + entryOffset;
             push[1] = checked((uint)((srcPrefixBytes + entryOffset) / sizeof(uint)));
             push[2] = checked((uint)((firstSlot + index) * IndirectArgumentGuard.SlotWords));
-            push[10] = (uint)entryGuestAddress;
-            push[11] = (uint)(entryGuestAddress >> 32);
             _device.Vk.CmdPushConstants(command, _layout, ShaderStageFlags.ComputeBit, 0, SpirvIndirectGuard.PushWordCount * sizeof(uint), push);
             _device.Vk.CmdDispatch(command, 1, 1, 1);
         }
@@ -243,8 +212,7 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
         return new BufferBinding(_scratch!.Handle.Handle, scratchOffset);
     }
 
-    public BufferBinding RecordDrawAuto(
-        CommandBuffer command, BufferBinding src, ulong guestAddress, ulong shaderHash)
+    public BufferBinding RecordDrawAuto(CommandBuffer command, BufferBinding src)
     {
         if ((src.Offset & 3) != 0)
         {
@@ -273,11 +241,6 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
         push[6] = 0;
         push[7] = 1;
         push[8] = 2;
-        push[9] = _logEnabled ? IndirectArgumentGuard.LogRingCapacity : 0u;
-        push[10] = (uint)guestAddress;
-        push[11] = (uint)(guestAddress >> 32);
-        push[12] = (uint)shaderHash;
-        push[13] = (uint)(shaderHash >> 32);
 
         _device.Vk.CmdPushConstants(command, _layout, ShaderStageFlags.ComputeBit, 0, SpirvIndirectGuard.PushWordCount * sizeof(uint), push);
         NativeBindingEpoch.Advance();
@@ -285,26 +248,6 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
 
         EmitPostBarrier(command, scratchOffset, SlotBytes);
         return new BufferBinding(_scratch!.Handle.Handle, scratchOffset);
-    }
-
-    public int DrainLog(Action<string>? emit = null)
-    {
-        if (!_logEnabled)
-        {
-            return 0;
-        }
-
-        lock (_drainGate)
-        {
-            if (_disposed || _logBuffer is null || _drainer is null)
-            {
-                return 0;
-            }
-
-            _logBuffer.Invalidate(0, _logBuffer.Size);
-            var words = MemoryMarshal.Cast<byte, uint>(_logBuffer.Mapped);
-            return _drainer.Drain(words, emit ?? WriteStderr);
-        }
     }
 
     private int AllocateScratchSlots(int count)
@@ -335,16 +278,14 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
         }
 
         var scratch = _scratch!;
-        var logBuffer = _logBuffer ?? scratch;
 
         _device.Vk.CmdBindPipeline(command, PipelineBindPoint.Compute, _pipeline);
-        var infos = stackalloc DescriptorBufferInfo[3];
+        var infos = stackalloc DescriptorBufferInfo[2];
         infos[0] = new DescriptorBufferInfo(srcBuffer, srcBase, srcRange);
         infos[1] = new DescriptorBufferInfo(scratch.Handle, 0, scratch.Size);
-        infos[2] = new DescriptorBufferInfo(logBuffer.Handle, 0, logBuffer.Size);
 
-        var writes = stackalloc WriteDescriptorSet[3];
-        for (uint index = 0; index < 3; index++)
+        var writes = stackalloc WriteDescriptorSet[2];
+        for (uint index = 0; index < 2; index++)
         {
             writes[index] = new WriteDescriptorSet
             {
@@ -356,13 +297,12 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
             };
         }
 
-        _pushDescriptors.CmdPushDescriptorSet(command, PipelineBindPoint.Compute, _layout, 0, 3, writes);
+        _pushDescriptors.CmdPushDescriptorSet(command, PipelineBindPoint.Compute, _layout, 0, 2, writes);
     }
 
     private void EmitPreBarrier(CommandBuffer command, VkBuffer srcBuffer, ulong srcOffset, ulong srcSize, ulong scratchOffset, ulong scratchSize)
     {
-        var barriers = stackalloc BufferMemoryBarrier2[3];
-        uint count = 2;
+        var barriers = stackalloc BufferMemoryBarrier2[2];
         // Producer writes (compute/graphics shader, transfer, or host upload) -> guard compute shader read.
         barriers[0] = new BufferMemoryBarrier2
         {
@@ -387,20 +327,6 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
             Offset = scratchOffset,
             Size = scratchSize,
         };
-        if (_logBuffer is { } log)
-        {
-            barriers[count++] = new BufferMemoryBarrier2
-            {
-                SType = StructureType.BufferMemoryBarrier2,
-                SrcAccessMask = AccessFlags2.ShaderWriteBit | AccessFlags2.HostWriteBit,
-                DstAccessMask = AccessFlags2.ShaderReadBit | AccessFlags2.ShaderWriteBit,
-                SrcQueueFamilyIndex = Vk.QueueFamilyIgnored,
-                DstQueueFamilyIndex = Vk.QueueFamilyIgnored,
-                Buffer = log.Handle,
-                Offset = 0,
-                Size = log.Size,
-            };
-        }
 
         VulkanSynchronization.PipelineBarrier(
             _device.Vk,
@@ -410,19 +336,16 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
             0,
             0,
             null,
-            count,
+            2,
             barriers,
             0,
-            null,
-            BarrierSource.IndirectGuard);
+            null);
     }
 
     private void EmitPostBarrier(CommandBuffer command, ulong scratchOffset, ulong scratchSize)
     {
-        var barriers = stackalloc BufferMemoryBarrier2[2];
-        uint count = 1;
         // Guard compute shader write -> Vulkan indirect command processor read.
-        barriers[0] = new BufferMemoryBarrier2
+        var barrier = new BufferMemoryBarrier2
         {
             SType = StructureType.BufferMemoryBarrier2,
             SrcAccessMask = AccessFlags2.ShaderWriteBit,
@@ -433,39 +356,20 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
             Offset = scratchOffset,
             Size = scratchSize,
         };
-        var dstStages = PipelineStageFlags.DrawIndirectBit;
-        if (_logBuffer is { } log)
-        {
-            barriers[count++] = new BufferMemoryBarrier2
-            {
-                SType = StructureType.BufferMemoryBarrier2,
-                SrcAccessMask = AccessFlags2.ShaderWriteBit,
-                DstAccessMask = AccessFlags2.ShaderReadBit | AccessFlags2.ShaderWriteBit | AccessFlags2.HostReadBit,
-                SrcQueueFamilyIndex = Vk.QueueFamilyIgnored,
-                DstQueueFamilyIndex = Vk.QueueFamilyIgnored,
-                Buffer = log.Handle,
-                Offset = 0,
-                Size = log.Size,
-            };
-            dstStages |= PipelineStageFlags.ComputeShaderBit | PipelineStageFlags.HostBit;
-        }
 
         VulkanSynchronization.PipelineBarrier(
             _device.Vk,
             command,
             PipelineStageFlags.ComputeShaderBit,
-            dstStages,
+            PipelineStageFlags.DrawIndirectBit,
             0,
             0,
             null,
-            count,
-            barriers,
+            1,
+            &barrier,
             0,
-            null,
-            BarrierSource.IndirectGuard);
+            null);
     }
-
-    private static void WriteStderr(string line) => Console.Error.WriteLine(line);
 
     private static void Check(Result result)
     {
@@ -477,27 +381,6 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
 
     public void Dispose()
     {
-        lock (_drainGate)
-        {
-            if (!_disposed && _logEnabled && _logBuffer is not null && _drainer is not null)
-            {
-                try
-                {
-                    _logBuffer.Invalidate(0, _logBuffer.Size);
-                    _drainer.Drain(MemoryMarshal.Cast<byte, uint>(_logBuffer.Mapped), WriteStderr);
-                }
-                catch
-                {
-                    // Device may already be lost during teardown.
-                }
-            }
-
-            _disposed = true;
-            _logBuffer?.Dispose();
-            _logBuffer = null;
-            _drainer = null;
-        }
-
         _scratch?.Dispose();
         _scratch = null;
         if (_pipeline.Handle != 0) _device.Vk.DestroyPipeline(_device.Device, _pipeline, null);

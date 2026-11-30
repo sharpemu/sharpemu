@@ -79,7 +79,7 @@ public sealed unsafe class BindlessHeapImageRefreshTests
             var changed = new HashSet<CachedImage>();
             Set("_heapChangedImages", changed);
 
-            Invoke("WriteHeapImage", entry, new ImageView(oldView), nameof(RefreshKeepsADescriptorUntilItsReaderRetires));
+            Invoke("WriteHeapImage", 0, index, new ImageView(oldView));
             var readerTick = scheduler.CurrentTick;
             Invoke("BindBindlessHeap", new CommandBuffer(scheduler.Current.Handle), PipelineBindPoint.Compute, default(PipelineLayout));
             if (deferredSubmission)

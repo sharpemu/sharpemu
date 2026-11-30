@@ -326,7 +326,7 @@ public sealed class RenderExecutorDrawTests : IDisposable
 
         _executor.DrawIndexed(7, Banks(), arguments);
 
-        AssertOrder("obtain 100500000 C written=False", "guard_indexed addr=100600000 bound=6 ",
+        AssertOrder("obtain 100500000 C written=False", "guard_indexed bound=6 ",
             "draw_indexed_indirect", "reset_bindings");
         Assert.Equal(0, _host.GuestReads);
     }
