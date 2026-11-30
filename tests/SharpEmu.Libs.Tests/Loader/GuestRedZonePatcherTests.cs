@@ -493,6 +493,371 @@ public sealed class GuestRedZonePatcherTests
         }
     }
 
+    // A compiler copies the bounded selector into the register that indexes the table; the copy is as bounded as its source, and the
+    // table address, loaded far above the switch, is the one LEA that reaches it.
+    [Theory]
+    [InlineData(SelectorShape.Copy32)]
+    [InlineData(SelectorShape.SelfCopy32)]
+    [InlineData(SelectorShape.StackReload)]
+    public unsafe void ResolvesASwitchWhoseSelectorIsCopiedAfterTheBoundsCheck(SelectorShape shape)
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            return;
+
+        var function = BuildFarBaseSwitchFunction(shape, TableBase.Single);
+        using var image = PatchedImage.Create(function.Code, [(0x2100, 100u)], (SwitchTableOffset, function.Table));
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        Assert.Equal(1, image.Result.RedZoneFunctions);
+        Assert.Equal(0, image.Result.IndirectBranchRefusals);
+        Assert.Equal(0, image.Result.UnrelocatableSites);
+        Assert.Equal(0, image.Result.FailedSites);
+        var call = (delegate* unmanaged<ulong, ulong, ulong>)image.Base;
+        for (var selector = 0UL; selector < 4; selector++)
+        {
+            Assert.Equal(101UL + selector, call(selector, image.Base + 0x2100));
+        }
+
+        Assert.Equal(0UL, call(7, image.Base + 0x2100));
+    }
+
+    // A 64-bit copy keeps the upper half of the selector, which a 32-bit compare did not bound, and a reload from another slot
+    // than the one stored before the compare reads an unbounded value.
+    [Theory]
+    [InlineData(SelectorShape.Copy64UnderCompare32)]
+    [InlineData(SelectorShape.ReloadOtherSlot)]
+    public void KeepsRefusingASwitchWhoseCopiedSelectorIsNotBounded(SelectorShape shape)
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            return;
+
+        var function = BuildFarBaseSwitchFunction(shape, TableBase.Single);
+        using var image = PatchedImage.Create(function.Code, [(0x2100, 100u)], (SwitchTableOffset, function.Table));
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.True(image.Result.IndirectBranchRefusals >= 4);
+        }
+    }
+
+    // The same table address loaded on two paths is one definition, so the function's switch still has a single table.
+    [Fact]
+    public unsafe void ResolvesASwitchWhoseTableAddressIsLoadedOnTwoPaths()
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            return;
+
+        var function = BuildFarBaseSwitchFunction(SelectorShape.Copy32, TableBase.RepeatedSameAddress);
+        using var image = PatchedImage.Create(function.Code, [(0x2100, 100u)], (SwitchTableOffset, function.Table));
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        Assert.Equal(1, image.Result.RedZoneFunctions);
+        Assert.Equal(0, image.Result.IndirectBranchRefusals);
+        Assert.Equal(0, image.Result.UnrelocatableSites);
+        Assert.Equal(0, image.Result.FailedSites);
+        var call = (delegate* unmanaged<ulong, ulong, ulong>)image.Base;
+        for (var selector = 0UL; selector < 4; selector++)
+        {
+            Assert.Equal(101UL + selector, call(selector, image.Base + 0x2100));
+        }
+    }
+
+    // Two different addresses reach the load: the targets depend on the path, so the switch stays unresolved.
+    [Fact]
+    public void KeepsRefusingASwitchWhoseTableAddressDiffersBetweenPaths()
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            return;
+
+        var function = BuildFarBaseSwitchFunction(SelectorShape.Copy32, TableBase.RepeatedOtherAddress);
+        using var image = PatchedImage.Create(function.Code, [(0x2100, 100u)], (SwitchTableOffset, function.Table));
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.True(image.Result.IndirectBranchRefusals >= 4);
+        }
+    }
+
+    // The table address reaches the load through a register copy of the one LEA that defines the copied register.
+    [Fact]
+    public unsafe void ResolvesASwitchWhoseTableAddressIsCopiedFromAnotherRegister()
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            return;
+
+        var function = BuildFarBaseSwitchFunction(SelectorShape.Copy32, TableBase.CopiedFromOneLea);
+        using var image = PatchedImage.Create(function.Code, [(0x2100, 100u)], (SwitchTableOffset, function.Table));
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        Assert.Equal(1, image.Result.RedZoneFunctions);
+        Assert.Equal(0, image.Result.IndirectBranchRefusals);
+        Assert.Equal(0, image.Result.UnrelocatableSites);
+        Assert.Equal(0, image.Result.FailedSites);
+        var call = (delegate* unmanaged<ulong, ulong, ulong>)image.Base;
+        for (var selector = 0UL; selector < 4; selector++)
+        {
+            Assert.Equal(101UL + selector, call(selector, image.Base + 0x2100));
+        }
+
+        Assert.Equal(0UL, call(7, image.Base + 0x2100));
+    }
+
+    // A copy of a register that two LEAs of different addresses reach, or that holds an unknown value, names no table.
+    [Theory]
+    [InlineData(TableBase.CopiedFromTwoOtherLeas)]
+    [InlineData(TableBase.CopiedFromUnknown)]
+    public void KeepsRefusingASwitchWhoseCopiedTableAddressIsNotOneKnownAddress(TableBase tableBase)
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            return;
+
+        var function = BuildFarBaseSwitchFunction(SelectorShape.Copy32, tableBase);
+        using var image = PatchedImage.Create(function.Code, [(0x2100, 100u)], (SwitchTableOffset, function.Table));
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.True(image.Result.IndirectBranchRefusals >= 4);
+        }
+    }
+
+    public enum SelectorShape
+    {
+        Copy32,
+        SelfCopy32,
+        StackReload,
+        Copy64UnderCompare32,
+        ReloadOtherSlot,
+    }
+
+    public enum TableBase
+    {
+        Single,
+        RepeatedSameAddress,
+        RepeatedOtherAddress,
+        CopiedFromOneLea,
+        CopiedFromTwoOtherLeas,
+        CopiedFromUnknown,
+    }
+
+    // switch (ecx) { case 0..3: return *rdx + ecx + 1; default: return 0; } with the table address in r8 loaded more than sixteen
+    // instructions above the jump, and the selector handed to the table load through 'shape' (Windows argument registers).
+    private static (byte[] Code, byte[] Table) BuildFarBaseSwitchFunction(SelectorShape shape, TableBase tableBase)
+    {
+        var code = new List<byte>();
+        var leaOffsets = new List<int>();
+        // 'destination' 0 is r8, 1 is r11 (the register a later 'mov r8, r11' copies from).
+        void AddLea(int tableDelta, int destination = 0)
+        {
+            leaOffsets.Add(code.Count);
+            code.AddRange(destination == 0 ? [0x4C, 0x8D, 0x05, 0, 0, 0, 0] : [0x4C, 0x8D, 0x1D, 0, 0, 0, 0]); // lea r8/r11, [rip + table]
+            BinaryPrimitives.WriteInt32LittleEndian(
+                CollectionsMarshal.AsSpan(code).Slice(code.Count - 4),
+                SwitchTableOffset + tableDelta - code.Count);
+        }
+
+        if (tableBase == TableBase.Single)
+        {
+            AddLea(0);
+        }
+        else if (tableBase == TableBase.CopiedFromOneLea)
+        {
+            AddLea(0, 1);
+            code.AddRange([0x4D, 0x89, 0xD8]);                      // mov r8, r11
+        }
+        else if (tableBase == TableBase.CopiedFromTwoOtherLeas)
+        {
+            code.AddRange([0x48, 0x85, 0xD2]);                      // test rdx, rdx
+            code.AddRange([0x74, 0x09]);                            // je second
+            AddLea(0, 1);
+            code.AddRange([0xEB, 0x07]);                            // jmp join
+            AddLea(16, 1);
+            code.AddRange([0x4D, 0x89, 0xD8]);                      // join: mov r8, r11
+        }
+        else if (tableBase == TableBase.CopiedFromUnknown)
+        {
+            code.AddRange([0x49, 0x89, 0xD3]);                      // mov r11, rdx
+            code.AddRange([0x4D, 0x89, 0xD8]);                      // mov r8, r11
+        }
+        else
+        {
+            code.AddRange([0x48, 0x85, 0xD2]);                      // test rdx, rdx
+            code.AddRange([0x74, 0x09]);                            // je second
+            AddLea(0);
+            code.AddRange([0xEB, 0x07]);                            // jmp join
+            AddLea(tableBase == TableBase.RepeatedOtherAddress ? 16 : 0);
+        }
+
+        code.AddRange(Enumerable.Repeat((byte)0x90, 20));           // join: nop x 20
+        code.AddRange([0x48, 0x89, 0x54, 0x24, 0xD8]);              // mov [rsp-0x28], rdx
+        if (shape is SelectorShape.StackReload or SelectorShape.ReloadOtherSlot)
+        {
+            code.AddRange([0x89, 0x4C, 0x24, 0xC8]);                // mov [rsp-0x38], ecx
+        }
+
+        code.AddRange([0x83, 0xF9, 0x03]);                          // cmp ecx, 3
+        var boundsBranch = code.Count;
+        code.AddRange([0x77, 0x00]);                                // ja default
+        switch (shape)
+        {
+            case SelectorShape.Copy32:
+                code.AddRange([0x41, 0x89, 0xC9]);                  // mov r9d, ecx
+                code.AddRange([0x4B, 0x63, 0x04, 0x88]);            // movsxd rax, [r8 + r9*4]
+                break;
+            case SelectorShape.Copy64UnderCompare32:
+                code.AddRange([0x49, 0x89, 0xC9]);                  // mov r9, rcx
+                code.AddRange([0x4B, 0x63, 0x04, 0x88]);            // movsxd rax, [r8 + r9*4]
+                break;
+            case SelectorShape.SelfCopy32:
+                code.AddRange([0x89, 0xC9]);                        // mov ecx, ecx
+                code.AddRange([0x49, 0x63, 0x04, 0x88]);            // movsxd rax, [r8 + rcx*4]
+                break;
+            case SelectorShape.StackReload:
+                code.AddRange([0x8B, 0x4C, 0x24, 0xC8]);            // mov ecx, [rsp-0x38]
+                code.AddRange([0x49, 0x63, 0x04, 0x88]);            // movsxd rax, [r8 + rcx*4]
+                break;
+            case SelectorShape.ReloadOtherSlot:
+                code.AddRange([0x8B, 0x4C, 0x24, 0xC4]);            // mov ecx, [rsp-0x3C]
+                code.AddRange([0x49, 0x63, 0x04, 0x88]);            // movsxd rax, [r8 + rcx*4]
+                break;
+        }
+
+        code.AddRange([0x4C, 0x01, 0xC0]);                          // add rax, r8
+        code.AddRange([0xFF, 0xE0]);                                // jmp rax
+        var caseOffsets = new int[4];
+        for (var index = 0; index < caseOffsets.Length; index++)
+        {
+            caseOffsets[index] = code.Count;
+            code.AddRange([0x8B, 0x02]);                            // mov eax, [rdx]
+            code.AddRange([0x83, 0xC0, (byte)(index + 1)]);         // add eax, index + 1
+            code.AddRange([0x48, 0x8B, 0x4C, 0x24, 0xD0]);          // mov rcx, [rsp-0x30]
+            code.Add(0xC3);                                         // ret
+        }
+
+        var defaultOffset = code.Count;
+        code.AddRange([0x31, 0xC0, 0xC3]);                          // xor eax, eax; ret
+        code[boundsBranch + 1] = (byte)(defaultOffset - (boundsBranch + 2));
+
+        var table = new byte[caseOffsets.Length * sizeof(int)];
+        for (var index = 0; index < caseOffsets.Length; index++)
+        {
+            BinaryPrimitives.WriteInt32LittleEndian(table.AsSpan(index * sizeof(int)), caseOffsets[index] - SwitchTableOffset);
+        }
+
+        return (code.ToArray(), table);
+    }
+
+    // Two switches alternate over the selector bytes: the cases of each one run into the other's dispatch. The base of each table is
+    // the one LEA before the loop only if the other switch's targets are known, so the two have to be resolved together.
+    [Fact]
+    public unsafe void ResolvesTwoSwitchesWhoseCasesReachEachOther()
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            return;
+
+        var function = BuildMutualSwitchFunction(clobberBase: false);
+        using var image = PatchedImage.Create(function.Code, [(0x2100, 0x0001_0100u), (0x2200, 0u)], (SwitchTableOffset, function.Table));
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        Assert.Equal(1, image.Result.RedZoneFunctions);
+        Assert.Equal(0, image.Result.IndirectBranchRefusals);
+        Assert.Equal(0, image.Result.UnrelocatableSites);
+        Assert.Equal(0, image.Result.FailedSites);
+        var call = (delegate* unmanaged<ulong, ulong, ulong>)image.Base;
+        Assert.Equal(image.Base + 0x2100, call(image.Base + 0x2100, image.Base + 0x2200));
+        Assert.Equal(15u, image.ReadUInt32(0x2200));
+    }
+
+    // A case of one switch that overwrites the other table's base gives its load a second definition: neither switch is resolved.
+    [Fact]
+    public void KeepsRefusingTwoMutualSwitchesWhenACaseWritesATableRegister()
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            return;
+
+        var function = BuildMutualSwitchFunction(clobberBase: true);
+        using var image = PatchedImage.Create(function.Code, [(0x2100, 0x0001_0100u), (0x2200, 0u)], (SwitchTableOffset, function.Table));
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.True(image.Result.IndirectBranchRefusals >= 2);
+        }
+    }
+
+    // for (i = 0; i < 4; i += 1) { switch A (table r9) on sel[i]; i++; switch B (table r10) on sel[i]; i++ }: the cases of A fall into B's
+    // step and the cases of B into A's. Returns sel. Windows argument registers; with 'clobberBase' B's second case writes r9.
+    private static (byte[] Code, byte[] Table) BuildMutualSwitchFunction(bool clobberBase)
+    {
+        var code = new List<byte>();
+        var fixups = new List<(int Position, string Label)>();
+        var labels = new Dictionary<string, int>();
+        void Label(string name) => labels[name] = code.Count;
+        void Branch(byte opcode, string label)
+        {
+            code.AddRange([opcode, 0]);
+            fixups.Add((code.Count - 1, label));
+        }
+
+        var leaTableA = 0;
+        var leaTableB = 0;
+        code.AddRange([0x48, 0x89, 0x4C, 0x24, 0xF8]);              // mov [rsp-8], rcx
+        leaTableA = code.Count;
+        code.AddRange([0x4C, 0x8D, 0x0D, 0, 0, 0, 0]);              // lea r9, [rip + table A]
+        leaTableB = code.Count;
+        code.AddRange([0x4C, 0x8D, 0x15, 0, 0, 0, 0]);              // lea r10, [rip + table B]
+        code.AddRange([0x45, 0x31, 0xC0]);                          // xor r8d, r8d
+        Label("A");
+        code.AddRange([0x42, 0x0F, 0xB6, 0x04, 0x01]);              // movzx eax, byte [rcx + r8]
+        code.AddRange([0x48, 0x83, 0xF8, 0x01]);                    // cmp rax, 1
+        Branch(0x77, "done");                                       // ja done
+        code.AddRange([0x49, 0x63, 0x04, 0x81]);                    // movsxd rax, dword [r9 + rax*4]
+        code.AddRange([0x4C, 0x01, 0xC8]);                          // add rax, r9
+        code.AddRange([0xFF, 0xE0]);                                // jmp rax
+        Label("A0");
+        code.AddRange([0x83, 0x02, 0x01]);                          // add dword [rdx], 1
+        Branch(0xEB, "stepB");
+        Label("A1");
+        code.AddRange([0x83, 0x02, 0x02]);                          // add dword [rdx], 2
+        Branch(0xEB, "stepB");
+        Label("stepB");
+        code.AddRange([0x49, 0xFF, 0xC0]);                          // inc r8
+        code.AddRange([0x49, 0x83, 0xF8, 0x04]);                    // cmp r8, 4
+        Branch(0x73, "done");                                       // jae done
+        code.AddRange([0x42, 0x0F, 0xB6, 0x04, 0x01]);              // movzx eax, byte [rcx + r8]
+        code.AddRange([0x48, 0x83, 0xF8, 0x01]);                    // cmp rax, 1
+        Branch(0x77, "done");                                       // ja done
+        code.AddRange([0x49, 0x63, 0x04, 0x82]);                    // movsxd rax, dword [r10 + rax*4]
+        code.AddRange([0x4C, 0x01, 0xD0]);                          // add rax, r10
+        code.AddRange([0xFF, 0xE0]);                                // jmp rax
+        Label("B0");
+        code.AddRange([0x83, 0x02, 0x04]);                          // add dword [rdx], 4
+        Branch(0xEB, "stepA");
+        Label("B1");
+        code.AddRange(clobberBase ? [0x4D, 0x89, 0xC1] : [0x83, 0x02, 0x08]); // add dword [rdx], 8 (or mov r9, r8)
+        Branch(0xEB, "stepA");
+        Label("stepA");
+        code.AddRange([0x49, 0xFF, 0xC0]);                          // inc r8
+        code.AddRange([0x49, 0x83, 0xF8, 0x04]);                    // cmp r8, 4
+        Branch(0x73, "done");                                       // jae done
+        Branch(0xEB, "A");
+        Label("done");
+        code.AddRange([0x48, 0x8B, 0x44, 0x24, 0xF8]);              // mov rax, [rsp-8]
+        code.Add(0xC3);                                             // ret
+        var bytes = code.ToArray();
+        foreach (var (position, label) in fixups)
+        {
+            bytes[position] = unchecked((byte)(sbyte)(labels[label] - (position + 1)));
+        }
+
+        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(leaTableA + 3), SwitchTableOffset - (leaTableA + 7));
+        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(leaTableB + 3), SwitchTableOffset + 16 - (leaTableB + 7));
+        var table = new byte[16 + 2 * sizeof(int)];
+        BinaryPrimitives.WriteInt32LittleEndian(table.AsSpan(0), labels["A0"] - SwitchTableOffset);
+        BinaryPrimitives.WriteInt32LittleEndian(table.AsSpan(4), labels["A1"] - SwitchTableOffset);
+        BinaryPrimitives.WriteInt32LittleEndian(table.AsSpan(16), labels["B0"] - (SwitchTableOffset + 16));
+        BinaryPrimitives.WriteInt32LittleEndian(table.AsSpan(20), labels["B1"] - (SwitchTableOffset + 16));
+        return (bytes, table);
+    }
+
     // for (i = 0; i < 4; i++) switch (sel[i]) { case n: *acc += 1 << n; } with the table address in r9 from before the loop;
     // returns sel. Windows argument registers; with 'clobberBase' the last case writes r9 instead of its store.
     private static (byte[] Code, byte[] Table) BuildLoopSwitchFunction(bool clobberBase)

@@ -2042,7 +2042,7 @@ public static partial class KernelRuntimeCompatExports
         return frequencyHz != 0;
     }
 
-    private static bool TryReadHostTsc(out ulong counter)
+    internal static bool TryReadHostTsc(out ulong counter)
     {
         counter = 0;
         if (_rdtscReader is null)
