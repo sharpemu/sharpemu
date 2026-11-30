@@ -63,6 +63,7 @@ public sealed class LinkedHeapRecordReplanTests : IDisposable
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
         Assert.NotNull(field);
         field.SetValue(guest.Programs, new ShaderCallUnionStore(path));
+        guest.Programs.ComputeCallFallback = true;
         return guest;
     }
 

@@ -38,6 +38,9 @@ public static class DescriptorConstants
     public const uint IdentityDestinationSelect = 4 | (5 << 3) | (6 << 6) | (7 << 9);
     public const uint IdentityImageSwizzle = 0xFAC;
     public const uint InvalidFormat = 0;
+    // A buffer specialization whose format and select come from shader data at run time (BindingLayout.BufferFormatsDword);
+    // past the 7-bit format field, so no V# names it.
+    public const uint RuntimeBufferFormat = 0x80;
     public const uint NoIndex = uint.MaxValue;
 }
 
@@ -191,6 +194,10 @@ public sealed class ShaderResourceInfo
     // Some image access reads its image or sampler from a bindless heap through descriptor set 1.
     public bool UsesBindlessHeap { get; set; }
 
+    // The host indexes sampled image arrays with a non-uniform index, so an access over several candidate
+    // descriptors of one class can pick its element at run time instead of one case per candidate.
+    public bool NonUniformImageIndexing { get; set; }
+
     // The heap views of those accesses (ShaderResourcePlan.HeapRecordSources); the layout carries where each one's
     // elements are as shader data (BindingLayout.HeapViewsDword).
     public uint HeapViewCount { get; set; }
@@ -231,6 +238,7 @@ public sealed class ShaderResourceInfo
         UsesDeviceAddresses = UsesDeviceAddresses,
         WritesDeviceAddresses = WritesDeviceAddresses,
         UsesBindlessHeap = UsesBindlessHeap,
+        NonUniformImageIndexing = NonUniformImageIndexing,
         HeapViewCount = HeapViewCount,
         UsesCallRecords = UsesCallRecords,
         UsesCallMarks = UsesCallMarks,

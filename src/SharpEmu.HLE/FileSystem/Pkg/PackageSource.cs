@@ -21,8 +21,9 @@ internal sealed class PackageSource : IDisposable
     private (long Offset, byte[] Bytes)[] _snapshot = [];
     private long _frontier;
 
+    // In the sandbox the game reads its package through the handle the launcher passed.
     public PackageSource(string path)
-        : this(File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, FileOptions.RandomAccess), null)
+        : this(InheritedFiles.OpenReadHandle(path), null)
     {
     }
 

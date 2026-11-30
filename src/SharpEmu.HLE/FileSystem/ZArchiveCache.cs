@@ -43,7 +43,7 @@ public static class ZArchiveCache
     public static bool IsMountablePath(string? path) => ZArchive.IsArchivePath(path) || Ps5PackageSource.IsPackagePath(path);
 
     // Any existing .pkg file, PS4 or PS5; the runtime uses it to say a PS4 package must be installed.
-    public static bool IsPackageFile(string? path) => IsPackagePath(path) && File.Exists(path);
+    public static bool IsPackageFile(string? path) => IsPackagePath(path) && InheritedFiles.Exists(path);
 
     private static bool IsPackagePath(string? path) =>
         path is not null && path.EndsWith(".pkg", StringComparison.OrdinalIgnoreCase);

@@ -25,7 +25,6 @@ public static partial class Gen5SpirvTranslator
         private MeshAuxiliaryOutput _meshClipDistances;
         private MeshAuxiliaryOutput _meshCullDistances;
         private uint _meshPrimitiveIndicesOutput;
-        private uint _meshCullOutput;
         private uint _meshPrimitiveValue;
         private uint _meshAllocation;
         private uint _meshBarrierWaiting;
@@ -133,8 +132,6 @@ public static partial class Gen5SpirvTranslator
             }
             _meshPrimitiveIndicesOutput = DeclareMeshOutput(_uvec3Type, mesh.OutputPrimitiveCapacity,
                 SpirvBuiltIn.PrimitiveTriangleIndicesExt, perPrimitive: true);
-            _meshCullOutput = DeclareMeshOutput(_boolType, mesh.OutputPrimitiveCapacity,
-                SpirvBuiltIn.CullPrimitiveExt, perPrimitive: true);
 
             var locations = MeshShaderConfiguration.ParameterLocations(_request);
             foreach (var location in locations)
@@ -717,6 +714,9 @@ public static partial class Gen5SpirvTranslator
             primitives = _module.AddInstruction(SpirvOp.Select, _uintType,
                 _module.AddInstruction(SpirvOp.ULessThan, _boolType,
                     primitives, UInt(mesh.OutputPrimitiveCapacity)), primitives, UInt(mesh.OutputPrimitiveCapacity));
+            // A culled triangle is written as a degenerate one on vertex 0, so without vertices no primitive can be.
+            primitives = _module.AddInstruction(SpirvOp.Select, _uintType,
+                _module.AddInstruction(SpirvOp.IEqual, _boolType, vertices, UInt(0)), UInt(0), primitives);
             _module.AddStatement(SpirvOp.SetMeshOutputsExt, vertices, primitives);
 
             var halves = _pairedMeshLanes ? 2 : 1;
@@ -755,8 +755,6 @@ public static partial class Gen5SpirvTranslator
                     _uintType, packed, UInt(bit), UInt(9));
                 var indices = _module.AddInstruction(SpirvOp.CompositeConstruct, _uvec3Type,
                     Vertex(0), Vertex(10), Vertex(20));
-                Store(MeshArrayElement(_meshPrimitiveIndicesOutput, _uvec3Type, lane,
-                    SpirvStorageClass.Output), indices);
                 var isCulled = _module.AddInstruction(SpirvOp.INotEqual, _boolType,
                     BitwiseAnd(packed, UInt(0x80000000)), UInt(0));
                 var provoking = _module.AddInstruction(SpirvOp.CompositeExtract,
@@ -772,10 +770,14 @@ public static partial class Gen5SpirvTranslator
                     validIndices = LogicalAnd(validIndices,
                         _module.AddInstruction(SpirvOp.ULessThan, _boolType, index, vertices));
                 }
-                Store(MeshArrayElement(_meshCullOutput, _boolType, lane,
-                    SpirvStorageClass.Output), _module.AddInstruction(SpirvOp.LogicalOr,
-                        _boolType, isCulled,
-                        _module.AddInstruction(SpirvOp.LogicalNot, _boolType, validIndices)));
+                // A killed primitive, or one naming a vertex past the output count, becomes the degenerate triangle
+                // (0, 0, 0): it has no area and rasterizes nothing, like CullPrimitiveEXT, without a per-primitive output
+                // that would count toward the mesh output memory.
+                var dropped = _module.AddInstruction(SpirvOp.LogicalOr, _boolType, isCulled,
+                    _module.AddInstruction(SpirvOp.LogicalNot, _boolType, validIndices));
+                Store(MeshArrayElement(_meshPrimitiveIndicesOutput, _uvec3Type, lane, SpirvStorageClass.Output),
+                    _module.AddInstruction(SpirvOp.Select, _uvec3Type, dropped,
+                        _module.ConstantNull(_uvec3Type), indices));
                 if (_meshLayerOutput != 0)
                 {
                     var layerOutput = MeshArrayElement(_meshLayerOutput, _uintType, lane, SpirvStorageClass.Output);

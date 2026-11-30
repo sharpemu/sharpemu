@@ -33,6 +33,8 @@ internal static unsafe partial class VulkanVideoPresenter
         internal int _occlusionQueueId;
         internal GpuDeviceInfo _deviceInfo = null!;
         internal GuestBufferCache _bufferCache = null!;
+        // Imports the guest backing into the device off the render thread; null without VK_EXT_external_memory_host.
+        internal BackingImportWorker? _backingImport;
         internal GuestImageCache _imageCache = null!;
         internal SamplerStore _samplerStore = null!;
 
@@ -101,6 +103,11 @@ internal static unsafe partial class VulkanVideoPresenter
             _guestBacking = backing;
             _bufferCache = new GuestBufferCache(_deviceInfo, _scheduler, _relay, memory.Pages, guest, backing);
             _bufferCache.GpuMemory = memory;
+            _backingImport = BackingImportWorker.Create(_deviceInfo, backing);
+            if (_backingImport is not null)
+            {
+                _bufferCache.Fallback = new BackingFallback(GuestGpuMappingRegistry.Shared, _backingImport, backing.BackingSize);
+            }
             _bufferCache.CompleteGuestPublications = (address, size, access) => CompleteOverlappingPublications(address, size,
                 includeLabels: access == GuestBufferCache.PublicationAccess.Write,
                 skipGpuSlots: access == GuestBufferCache.PublicationAccess.OverlaidRead);
@@ -155,6 +162,9 @@ internal static unsafe partial class VulkanVideoPresenter
                     $"outcome={outcome} fatal=0");
                 SharpEmu.Libs.Gpu.Pipelines.ImageDescriptorTrace.WriteHistory();
                 Console.Error.WriteLine($"[LOADER][PERF] {ShaderCacheCounters.Summary()}");
+                Console.Error.WriteLine(_backingImport is null
+                    ? "[LOADER][PERF] bda_import pieces=0 bytes=0 failed=0 ms=0 unsupported=1"
+                    : $"[LOADER][PERF] {_backingImport.Summary()} fallback_pages={_bufferCache.FallbackPagesInstalled} zero_pages={_bufferCache.FallbackPagesCleared} {_bufferCache.Fallback?.FaultSummary()}");
                 _relay.StopAcceptingWork();
                 _relay.RunPendingCommands();
                 try

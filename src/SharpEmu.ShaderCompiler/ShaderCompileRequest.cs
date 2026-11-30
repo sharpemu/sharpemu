@@ -96,10 +96,10 @@ public readonly record struct MeshShaderConfiguration(
             throw new ArgumentOutOfRangeException(nameof(vertexGranularity));
         var vertices = ((ulong)OutputVertexCapacity + vertexGranularity - 1) / vertexGranularity * vertexGranularity;
         var primitives = ((ulong)OutputPrimitiveCapacity + primitiveGranularity - 1) / primitiveGranularity * primitiveGranularity;
-        // Position and each parameter use one location. CullPrimitive and an optional Layer use one each.
-        // Primitive indices do not count toward output storage.
+        // Position and each parameter use one location; an optional per-primitive Layer uses one. Primitive indices
+        // do not count toward output storage, and a culled triangle is a degenerate one, not a CullPrimitive output.
         return checked(((ulong)parameterCount + (ulong)auxiliaryVertexLocations + 1) * 16 * vertices +
-            (writesLayer ? 32ul : 16ul) * primitives);
+            (writesLayer ? 16ul : 0ul) * primitives);
     }
 }
 

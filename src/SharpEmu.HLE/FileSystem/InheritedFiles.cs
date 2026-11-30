@@ -106,6 +106,29 @@ public static class InheritedFiles
     /// </summary>
     public static SafeFileHandle OpenRead(InheritedFile file) => new(file.Handle, ownsHandle: false);
 
+    /// <summary>
+    /// A random-access read handle on <paramref name="path"/>: the inherited one when the launcher passed it (the
+    /// sandboxed game cannot open the file itself), else a new one. Read it with <see cref="RandomAccess"/> only.
+    /// </summary>
+    public static SafeFileHandle OpenReadHandle(string path) =>
+        TryGet(path, out var inherited)
+            ? OpenRead(inherited)
+            : File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, FileOptions.RandomAccess);
+
+    /// <summary>The first bytes of a file into <paramref name="buffer"/>; false when it is shorter or unreadable.</summary>
+    public static bool TryReadHeader(string path, Span<byte> buffer)
+    {
+        try
+        {
+            using var handle = OpenReadHandle(path);
+            return RandomAccess.Read(handle, buffer, 0) == buffer.Length;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
     /// <summary>Length and write time of a file, from the inherited handle when there is one.</summary>
     public static (long Length, DateTime LastWriteTimeUtc) GetStamp(string path)
     {

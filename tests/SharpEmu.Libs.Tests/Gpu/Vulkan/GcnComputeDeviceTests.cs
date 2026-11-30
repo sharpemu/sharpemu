@@ -114,7 +114,8 @@ public sealed class GcnComputeDeviceTests(HeadlessVulkanFixture fixture) : IClas
         var source = runner.CreateBuffer(sourceBytes);
         var output = runner.CreateBuffer(512);
         harness.Run(() => runner.Dispatch(userData,
-            new Dictionary<DescriptorBindingKind, GpuBuffer[]> { [DescriptorBindingKind.Buffers] = [source, output] }, 1, boundImages: inactiveImages));
+            new Dictionary<DescriptorBindingKind, GpuBuffer[]> { [DescriptorBindingKind.Buffers] = [source, output] }, 1, boundImages: inactiveImages,
+            bufferWord3s: layout.BufferFormatCount != 0 ? [.. snapshot.Buffers.Take((int)layout.BufferFormatCount).Select(words => words[3])] : null));
         Assert.Equal(MemoryMarshal.AsBytes<float>(expected).ToArray(), runner.ReadBack(output, 0, 8));
         harness.AssertNoValidationMessages();
     }

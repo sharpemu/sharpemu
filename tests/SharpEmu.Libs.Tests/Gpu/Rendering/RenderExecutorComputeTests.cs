@@ -22,7 +22,7 @@ public sealed class RenderExecutorComputeTests : IDisposable
     private readonly RenderExecutor _executor;
     private readonly FatalScope _fatal = new();
 
-    public RenderExecutorComputeTests() => _executor = new RenderExecutor(_host, _pipelines);
+    public RenderExecutorComputeTests() => _executor = new RenderExecutor(_host, _pipelines) { SkipsLinkedCompute = true };
 
     public void Dispose() => _fatal.Dispose();
 
@@ -121,6 +121,25 @@ public sealed class RenderExecutorComputeTests : IDisposable
 
         completion.SetResult();
         _executor.Dispatch(6, Banks(), 4, 2, 1, 0x41);
+        AssertDispatched(4, 2, 1);
+    }
+
+    // Without the fallback, a compute dispatch of a linked program waits past every bound and is never skipped.
+    [Fact]
+    public void LinkedComputeProgram_WaitsForItsModuleBeyondTheBound()
+    {
+        _executor.SkipsLinkedCompute = false;
+        _executor.LinkedCompileWait = 0;
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _pipelines.PendingComputeCompletion = completion.Task;
+        var program = new ShaderProgramInfo { Stage = ShaderStageKind.Compute, Hash = 0x123B, Bindings = new BindingLayout { CallTargetCount = 1 } };
+        _pipelines.Compute = ComputeProgram(Stage(program));
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(100);
+            completion.SetResult();
+        });
+        _executor.Dispatch(5, Banks(), 4, 2, 1, 0x41);
         AssertDispatched(4, 2, 1);
     }
 

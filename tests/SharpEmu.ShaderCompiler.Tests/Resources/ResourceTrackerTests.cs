@@ -1182,15 +1182,20 @@ public sealed class ResourceTrackerTests
         var snapshot = new ResourceSnapshot();
         var specialization = new ResourceSpecialization();
         Assert.True(ResourceMaterializer.Materialize(plan, Inputs(userData), ref snapshot, ref specialization));
+        // A buffer only read by untyped formatted loads takes its format and select from shader data: another select
+        // (or format) is the same specialization, and the layout carries the V# word 3 of each buffer.
         var applied = ResourceMaterializer.ApplyTo(plan, specialization);
-        Assert.Equal(swizzle, applied.Info.Buffers[0].DescriptorSwizzle);
-        Assert.Equal(swizzle, specialization.Buffers[0].DescriptorSwizzle);
+        Assert.Equal(DescriptorConstants.RuntimeBufferFormat, applied.Info.Buffers[0].DescriptorFormat);
+        Assert.Equal(DescriptorConstants.RuntimeBufferFormat, specialization.Buffers[0].DescriptorFormat);
+        var layout = BindingLayout.Allocate(applied.Info, [], false, false, false, 0);
+        Assert.Equal(1u, layout.BufferFormatCount);
+        Assert.Equal(layout.BufferFormatsDword + 1, layout.ShaderDataDwordCount);
 
         userData[3] ^= 1u << 9;
         var changedSnapshot = new ResourceSnapshot();
         var changedSpecialization = new ResourceSpecialization();
         Assert.True(ResourceMaterializer.Materialize(plan, Inputs(userData), ref changedSnapshot, ref changedSpecialization));
-        Assert.NotEqual(specialization, changedSpecialization);
+        Assert.Equal(specialization, changedSpecialization);
     }
 
     [Fact]

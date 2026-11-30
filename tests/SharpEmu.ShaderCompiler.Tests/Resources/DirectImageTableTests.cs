@@ -573,6 +573,80 @@ public sealed class DirectImageTableTests
         Assert.Equal(clean.Images.Length, snapshot.Images.Length);
     }
 
+    [Fact]
+    public void ColorCandidateOfAComparedTableIsOneVariantWhereverItSits()
+    {
+        const uint TableStart = 0x1000 + 344;
+        const uint SamplerStart = 0x1000 + 600 + 32 * 32;
+        var program = CreateGuardedProgram();
+        program = program with
+        {
+            Instructions = program.Instructions.Where(instruction => instruction.Pc != 52).Select(instruction => instruction.Pc switch
+            {
+                48 => ScalarLoad(48, 0, 12, 4, immediateOffset: (int)(SamplerStart - 0x1000)),
+                60 => Image(60, "ImageSampleC", 4, samplerRegister: 12, dmask: 1, vectorAddress: 1),
+                _ => instruction,
+            }).ToArray(),
+        };
+        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, Hash, 0, 2);
+        Assert.True(plan.Info.Images[0].DepthCompare);
+
+        (ResourceSnapshot Snapshot, ResourceSpecialization Specialization) Materialize(uint colorRecord)
+        {
+            bool Read(ulong address, out uint word)
+            {
+                word = 0;
+                if (address >= SamplerStart && address < SamplerStart + 16)
+                {
+                    word = address == SamplerStart ? 3u << 12 : 0u;
+                    return true;
+                }
+
+                if (address < TableStart || address >= TableStart + 32 * 32) return false;
+                var record = (address - TableStart) / 32;
+                word = ((address - TableStart) % 32 / 4) switch
+                {
+                    0 => 0x1000u + (uint)record,
+                    1 => (record == colorRecord ? 56u : GuestImageFormat.Format32Float) << 20,
+                    3 => 0xFACu | (9u << 28),
+                    _ => 0,
+                };
+                return true;
+            }
+
+            var snapshot = new ResourceSnapshot();
+            var specialization = new ResourceSpecialization();
+            Assert.True(ResourceMaterializer.Materialize(plan, Inputs([0x1000, 0], Read, Read), ref snapshot, ref specialization,
+                out var failure), $"materialize {failure}");
+            return (snapshot, specialization);
+        }
+
+        var early = Materialize(2);
+        var late = Materialize(17);
+        Assert.Equal(early.Specialization, late.Specialization);
+        Assert.Single(early.Specialization.Images, image => image.EmulatedCompareFunction == 3);
+        Assert.Equal(3, early.Specialization.Images[^1].EmulatedCompareFunction);
+
+        // Every key still reaches the descriptor of its own record.
+        foreach (var (snapshot, colorRecord) in new[] { (early.Snapshot, 2u), (late.Snapshot, 17u) })
+        {
+            var resources = ResourceMaterializer.ApplyTo(plan, early.Specialization);
+            var root = resources.Info.Images[0];
+            var mapping = (int)root.IndirectMappingOffset;
+            var keyCount = snapshot.FlattenedResourceTable[mapping];
+            Assert.Equal(32u, keyCount);
+            for (var entry = 0; entry < keyCount; entry++)
+            {
+                var key = snapshot.FlattenedResourceTable[mapping + 1 + entry * 2];
+                var candidate = (int)snapshot.FlattenedResourceTable[mapping + 2 + entry * 2];
+                var record = (key - 344) / 32;
+                var words = snapshot.Images[(int)root.IndirectResources[candidate]];
+                Assert.Equal(0x1000u + record, words[0]);
+                Assert.Equal(record == colorRecord, words[1] >> 20 == 56u);
+            }
+        }
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]

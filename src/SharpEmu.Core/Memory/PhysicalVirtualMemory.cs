@@ -1288,6 +1288,10 @@ public sealed unsafe class PhysicalVirtualMemory : IVirtualMemory, IGuestMemoryA
 
     public object? BackingAliasSnapshot => _backedSpace?.AliasSnapshot;
 
+    public ulong BackingAliasBase => !_disposed && _backedSpace is { } backed ? backed.AliasBase : 0;
+
+    public ulong BackingSize => !_disposed && _backedSpace is { } backed ? backed.BackingSize : 0;
+
     public bool TryEnterBackingAliasAccess() => !_disposed && _backedSpace is { } backed && backed.TryEnterAliasAccess();
 
     public void ExitBackingAliasAccess() => _backedSpace?.ExitAliasAccess();

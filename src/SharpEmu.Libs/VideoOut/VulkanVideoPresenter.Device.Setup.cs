@@ -1018,6 +1018,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 ShaderClipDistance = supportedFeatures.ShaderClipDistance,
                 ShaderCullDistance = supportedFeatures.ShaderCullDistance,
                 ShaderImageGatherExtended = supportedFeatures.ShaderImageGatherExtended,
+                ShaderSampledImageArrayDynamicIndexing = supportedFeatures.ShaderSampledImageArrayDynamicIndexing,
                 ShaderStorageImageExtendedFormats = supportedFeatures.ShaderStorageImageExtendedFormats,
                 ShaderStorageImageReadWithoutFormat = supportedFeatures.ShaderStorageImageReadWithoutFormat,
                 ShaderStorageImageWriteWithoutFormat = supportedFeatures.ShaderStorageImageWriteWithoutFormat,
@@ -1398,11 +1399,14 @@ internal static unsafe partial class VulkanVideoPresenter
             var pipelineLibraryExtension = (byte*)SilkMarshal.StringToPtr(PipelineLibraryExtensionName);
             var graphicsPipelineLibraryExtension = (byte*)SilkMarshal.StringToPtr(GraphicsPipelineLibraryExtensionName);
             var deviceFaultExtension = (byte*)SilkMarshal.StringToPtr("VK_EXT_device_fault");
+            // Lets the guest backing be imported as buffers (BackingImportWorker); it has no feature bit.
+            var supportsExternalMemoryHost = IsDeviceExtensionAvailable(GpuDeviceInfo.ExternalMemoryHostExtensionName);
+            var externalMemoryHostExtension = (byte*)SilkMarshal.StringToPtr(GpuDeviceInfo.ExternalMemoryHostExtensionName);
             var streamlineDeviceExtensions = _streamline?.DeviceExtensions ?? [];
             var dynamicExtensionPointers = new List<nint>();
             try
             {
-                var extensions = stackalloc byte*[26 + FsrDeviceFeatures.ExtensionCount + streamlineDeviceExtensions.Count + (_xess?.DeviceExtensions.Count ?? 0)];
+                var extensions = stackalloc byte*[27 + FsrDeviceFeatures.ExtensionCount + streamlineDeviceExtensions.Count + (_xess?.DeviceExtensions.Count ?? 0)];
                 var extensionCount = 0u;
                 extensions[extensionCount++] = swapchainExtension;
                 if (useMemoryBudget)
@@ -1463,6 +1467,11 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (_supportsUnifiedImageLayouts)
                 {
                     extensions[extensionCount++] = unifiedImageLayoutsExtension;
+                }
+
+                if (supportsExternalMemoryHost)
+                {
+                    extensions[extensionCount++] = externalMemoryHostExtension;
                 }
 
                 if (_supportsFillRectangle)
@@ -1805,6 +1814,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
             finally
             {
+                SilkMarshal.Free((nint)externalMemoryHostExtension);
                 SilkMarshal.Free((nint)swapchainExtension);
                 if (useMemoryBudget)
                     SilkMarshal.Free((nint)memoryBudgetExtension);
@@ -1847,6 +1857,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 MemoryBudgetSupported = useMemoryBudget,
                 SparseQueueFamily = _queueFamilyIndex,
                 SparseQueue = sparseTable ? _queue : default,
+                HostPointerImportAlignment = supportsExternalMemoryHost
+                    ? GpuDeviceInfo.ReadHostPointerImportAlignment(_vk, _physicalDevice)
+                    : 0,
             };
             _deviceInfo.ConfigureResidency(usePriority);
             if (_readbackQueueFamilyIndex is { } readbackQueueFamily)

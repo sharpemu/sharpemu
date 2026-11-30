@@ -20,9 +20,12 @@ public static partial class ResourceMaterializer
     private const int MaxSharedCandidates = 256;
     private const int MinSharedKeyCapacity = 32;
     private const int MaxSharedKeyCapacity = 1024;
+    // The smallest layout of any other indirect image table; its largest is the table's own limit (see FitVariableImageTables).
+    private const int MinVariableCandidates = 4;
 
     // Written to standard error like every specialization refusal; the host turns it
     // into its fatal.
+
     public static Action<string> SpecializationFailed { get; set; } = message => Console.Error.WriteLine($"shader resource specialization failed: {message}");
 
     private sealed class IndirectImageTable
@@ -36,6 +39,10 @@ public static partial class ResourceMaterializer
         public uint SelectorStride;
         public uint SelectorOffset;
         public bool Shared;
+        // A table whose candidates the shader can index at run time (FitVariableImageTables): not selected by a loop counter.
+        public bool Variable;
+        // The table keeps the plan's fixed layout (KeyCapacity key slots, a padded candidate list).
+        public bool FixedLayout;
         public int KeyCapacity;
         public IndirectSelectorDiagnostic? SelectorDiagnostic;
     }
@@ -475,7 +482,7 @@ public static partial class ResourceMaterializer
             {
                 if (candidate is SpecializationMemo entry && MatchesOutput(entry, output, bufferCount, imageCount, samplerCount, out statisticsDiffer) &&
                     (!statisticsDiffer || entry.Specialization.ImageDescriptorGroups.SequenceEqual(
-                        OutputImageGroups(output, bufferCount, imageCount, entry.Specialization.Images))))
+                        OutputImageGroups(plan, output, bufferCount, imageCount, entry.Specialization.Images))))
                 {
                     memo = entry;
                     break;
@@ -541,7 +548,7 @@ public static partial class ResourceMaterializer
         return SpecializeAndRemember(plan, inputs, materialized, ranges, memos, ref snapshot, ref specialization, out failure);
     }
 
-    private static List<uint> OutputImageGroups(MaterializationProgram.Output output, int bufferCount, int imageCount,
+    private static List<uint> OutputImageGroups(ShaderResourcePlan plan, MaterializationProgram.Output output, int bufferCount, int imageCount,
         IReadOnlyList<ImageSpecialization> views)
     {
         var images = new uint[imageCount][];
@@ -550,7 +557,7 @@ public static partial class ResourceMaterializer
             images[index] = output.Source(bufferCount + index).ToArray();
         }
 
-        return DescriptorBindingAliases.Group(images, views);
+        return DescriptorBindingAliases.GroupImages(plan, images, views);
     }
 
     private static bool MatchesOutput(SpecializationMemo memo, MaterializationProgram.Output output, int bufferCount, int imageCount, int samplerCount,
@@ -637,7 +644,7 @@ public static partial class ResourceMaterializer
             {
                 if (candidate is SpecializationMemo entry && MatchesMemo(entry, materialized, out statisticsDiffer) &&
                     (!statisticsDiffer || entry.Specialization.ImageDescriptorGroups.SequenceEqual(
-                        DescriptorBindingAliases.Group(materialized.Images, entry.Specialization.Images))))
+                        DescriptorBindingAliases.GroupImages(plan, materialized.Images, entry.Specialization.Images))))
                 {
                     memo = entry;
                     break;
@@ -946,6 +953,7 @@ public static partial class ResourceMaterializer
                     if (waveTable.Descriptors.Count > 1)
                     {
                         waveTable.Resource = (uint)imageIndex;
+                        waveTable.Variable = true;
                         snapshot.IndirectImages.Add(waveTable);
                     }
                     continue;
@@ -961,6 +969,7 @@ public static partial class ResourceMaterializer
                     if (denseTable.Descriptors.Count > 1)
                     {
                         denseTable.Resource = (uint)imageIndex;
+                        denseTable.Variable = true;
                         snapshot.IndirectImages.Add(denseTable);
                     }
                     continue;
@@ -985,6 +994,7 @@ public static partial class ResourceMaterializer
                 {
                     indirectTable.Resource = (uint)imageIndex;
                     indirectTable.Shared = indirect.SharedSelector;
+                    indirectTable.Variable = !indirect.SharedSelector;
                     snapshot.IndirectImages.Add(indirectTable);
                 }
             }
@@ -1001,6 +1011,7 @@ public static partial class ResourceMaterializer
         }
 
         FitSharedImageTables(plan, snapshot);
+        FitVariableImageTables(plan, snapshot);
         snapshot.Samplers = new uint[plan.Info.Samplers.Count][];
         for (var index = 0; index < snapshot.Samplers.Length; index++)
             snapshot.Samplers[index] = values[cursor++].Dwords;
@@ -1250,6 +1261,20 @@ public static partial class ResourceMaterializer
         }
     }
 
+    private static readonly HashSet<(uint, uint)> MaterialStrideMismatches = new();
+
+    private static void ReportMaterialStrideMismatch(uint descriptorStride, uint selectorStride)
+    {
+        lock (MaterialStrideMismatches)
+        {
+            if (MaterialStrideMismatches.Add((descriptorStride, selectorStride)))
+            {
+                Console.Error.WriteLine(
+                    $"[GPU][WARN] An indirect image's material table V# has stride {descriptorStride}; the shader steps its records by {selectorStride}.");
+            }
+        }
+    }
+
     private static readonly HashSet<(uint Format, bool Wide)> NulledAtomicFormats = new();
 
     private static void ReportNulledAtomicFormat(uint format, bool wide)
@@ -1458,10 +1483,13 @@ public static partial class ResourceMaterializer
             return false;
         }
 
+        // The shader addresses its material records with its own stride (selector * stride + offset through a scalar
+        // byte offset), which the V# stride field does not take part in: a table whose V# names another stride is
+        // still read with the shader's.
         var materialStride = (material.Dwords[1] >> 16) & 0x3FFF;
         if (materialStride != indirect.SelectorStride)
         {
-            return false;
+            ReportMaterialStrideMismatch(materialStride, indirect.SelectorStride);
         }
 
         var period = 1ul << 32;
@@ -1776,6 +1804,14 @@ public static partial class ResourceMaterializer
             neededKeys = Math.Max(neededKeys, table.Keys.Count);
         }
 
+        // A table starts at the largest layout recorded sessions reached (IndirectTableHistory), not at the smallest.
+        foreach (var resource in shared)
+        {
+            var seed = IndirectTableHistory.Seed(plan.Hash, (uint)resource);
+            neededCandidates = Math.Max(neededCandidates, seed.Candidates);
+            neededKeys = Math.Max(neededKeys, seed.Keys);
+        }
+
         var candidateCapacity = Grow(ref plan.SharedImageCandidates, SizeClass(neededCandidates, MinSharedCandidates, MaxSharedCandidates));
         var keyCapacity = Grow(ref plan.SharedImageKeys, SizeClass(neededKeys, MinSharedKeyCapacity, MaxSharedKeyCapacity));
         foreach (var resource in shared)
@@ -1815,6 +1851,103 @@ public static partial class ResourceMaterializer
         }
     }
 
+    // The tables the loop-selected layout does not cover (a clamped, masked, dense or wave-indexed selector) name the
+    // candidates the heap holds at the time: a frame that binds a few more textures used to give the shader another
+    // image count, another key count and so another variant, each a driver compile. When the translator picks the
+    // candidate at run time (NonUniformImageIndexing: every candidate of the table shares one binding class,
+    // conversion and swizzle), the candidate count does not shape the module, so such a table keeps a layout per
+    // table, the most candidates and keys it has needed so far rounded up to powers of two and never shrinking, and
+    // pads the candidate list with null images. A padded candidate is never mapped to by a key, so no access reads it;
+    // it takes the class of the typed candidates (BuildSpecialization), so it does not add a case or a class. No key
+    // and no candidate is dropped: a table that outgrows the largest layout, or whose candidates mix classes (those
+    // are compiled one case per candidate, where a padded candidate would only add a dead case), keeps its exact shape.
+    private static void FitVariableImageTables(ShaderResourcePlan plan, MaterializedSnapshot snapshot)
+    {
+        if (!plan.Info.NonUniformImageIndexing)
+        {
+            return;
+        }
+
+        foreach (var table in snapshot.IndirectImages)
+        {
+            if (!table.Variable || table.Resource >= plan.Info.Images.Count || table.Keys.Count > MaxSharedKeyCapacity ||
+                table.Descriptors.Count > ShaderResourceInfo.MaxIndirectImageCandidates ||
+                !RunTimeIndexable(plan, plan.Info.Images[(int)table.Resource], table))
+            {
+                continue;
+            }
+
+            var layout = LayoutOf(plan);
+            var resource = (int)table.Resource;
+            var seed = IndirectTableHistory.Seed(plan.Hash, table.Resource);
+            var candidateCapacity = Grow(ref layout.Candidates[resource], SizeClass(
+                Math.Max(table.Descriptors.Count - 1, seed.Candidates), MinVariableCandidates, ShaderResourceInfo.MaxIndirectImageCandidates - 1));
+            var keyCapacity = Grow(ref layout.Keys[resource], SizeClass(Math.Max(table.Keys.Count, seed.Keys), MinSharedKeyCapacity, MaxSharedKeyCapacity));
+            table.KeyCapacity = keyCapacity;
+            table.FixedLayout = true;
+            while (table.Descriptors.Count < candidateCapacity + 1)
+            {
+                table.Descriptors.Add(DescriptorWords.Empty(8));
+            }
+        }
+    }
+
+    // The per-table layouts of a plan, created on first use for every image resource.
+    private static ShaderResourcePlan.ImageTableLayout LayoutOf(ShaderResourcePlan plan)
+    {
+        var layout = Volatile.Read(ref plan.VariableImageLayout);
+        if (layout is null)
+        {
+            Interlocked.CompareExchange(ref plan.VariableImageLayout, new ShaderResourcePlan.ImageTableLayout(plan.Info.Images.Count), null);
+            layout = plan.VariableImageLayout!;
+        }
+
+        return layout;
+    }
+
+    // Whether the translator can index the table's candidates at run time: a sampled color image whose usable
+    // candidates agree on everything the module is built from (dimension, cube, numeric class and, when converted,
+    // the format and swizzle). Mirrors the specialization of BuildSpecialization and the check of
+    // Gen5SpirvTranslator.TryEmitImageOverRuntimeElement.
+    private static bool RunTimeIndexable(ShaderResourcePlan plan, ImageResource baseImage, IndirectImageTable table)
+    {
+        if (baseImage.ResourceClass != ImageResourceClass.Sampled || baseImage.Atomic || baseImage.DepthCompare ||
+            (RecordMipStatistics && plan.Stage == ShaderStage.Pixel))
+        {
+            return false;
+        }
+
+        (ImageDimension Dimension, bool Cube, ImageNumericClass Class, uint Conversion, uint Swizzle)? first = null;
+        foreach (var candidate in table.Descriptors)
+        {
+            var words = candidate.Dwords;
+            if (NullImageDescriptor(words))
+            {
+                continue;
+            }
+
+            var format = GuestImageFormat.FormatOf(words);
+            var numericClass = GuestImageFormat.SampledNumericClass(format);
+            var dimension = DescriptorDimension(words, baseImage);
+            if (numericClass == ImageNumericClass.Unsupported || dimension == ImageDimension.Unknown)
+            {
+                return false;
+            }
+
+            var conversion = ImageConversionFormat(format);
+            var signature = (dimension, GuestImageFormat.ImageTypeOf(words) == GuestImageFormat.ImageTypeCube, numericClass,
+                conversion, conversion != GuestImageFormat.Invalid ? words[3] & 0xFFF : baseImage.ShaderSwizzle);
+            if (first is { } expected && expected != signature)
+            {
+                return false;
+            }
+
+            first = signature;
+        }
+
+        return first is not null;
+    }
+
     // The power of two that holds count, between minimum and maximum.
     private static int SizeClass(int count, int minimum, int maximum) =>
         Math.Clamp((int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(count, 1)), minimum, maximum);
@@ -1837,10 +1970,10 @@ public static partial class ResourceMaterializer
         return current;
     }
 
-    // The words a table's key mapping reserves: a loop-selected table reserves its size class, so neither its search
+    // The words a table's key mapping reserves: a loop-selected or fixed-layout table reserves its size class, so neither its search
     // depth nor the offsets of the tables after it move with each key.
     private static int MappingCapacity(IndirectImageTable table) =>
-        table.Shared ? Math.Max(table.KeyCapacity, table.Keys.Count) : table.Keys.Count;
+        table.Shared || table.FixedLayout ? Math.Max(table.KeyCapacity, table.Keys.Count) : table.Keys.Count;
 
     // ---- specialization ----
 
@@ -1909,6 +2042,39 @@ public static partial class ResourceMaterializer
         return false;
     }
 
+    // A candidate whose format has no depth equivalent is compared in the shader (EmulatedCompareFunction), so its place
+    // in the table shapes the module. That place only follows the order the descriptors were found in, which moves from
+    // frame to frame: put those candidates last and let the key mapping follow, so the same set of candidates stays one
+    // variant. Candidate 0 keeps its place: a key the mapping lacks reads it.
+    private static void MoveShaderComparedCandidatesLast(IndirectImageTable table)
+    {
+        var descriptors = table.Descriptors;
+        var order = Enumerable.Range(1, descriptors.Count - 1)
+            .OrderBy(index => ComparesInShader(descriptors[index].Dwords))
+            .Prepend(0)
+            .ToArray();
+        var moved = new uint[order.Length];
+        for (var index = 0; index < order.Length; index++)
+        {
+            moved[order[index]] = (uint)index;
+        }
+
+        table.Descriptors = order.Select(index => descriptors[index]).ToList();
+        table.Candidates = table.Candidates.Select(candidate => moved[candidate]).ToList();
+
+        static bool ComparesInShader(uint[] words)
+        {
+            if (NullImageDescriptor(words))
+            {
+                return false;
+            }
+
+            var format = GuestImageFormat.FormatOf(words);
+            return !GuestImageFormat.HasDepthEquivalent(format) &&
+                GuestImageFormat.SampledNumericClass(format) != ImageNumericClass.Unsupported;
+        }
+    }
+
     private static bool BuildSpecialization(
         ShaderResourcePlan plan,
         MaterializedSnapshot snapshot,
@@ -1955,6 +2121,11 @@ public static partial class ResourceMaterializer
 
         foreach (var table in snapshot.IndirectImages)
         {
+            if (info.Images[(int)table.Resource] is { DepthCompare: true, ResourceClass: ImageResourceClass.Sampled })
+            {
+                MoveShaderComparedCandidatesLast(table);
+            }
+
             var rootImage = images[(int)table.Resource];
             for (var candidate = 1; candidate < table.Descriptors.Count; candidate++)
             {
@@ -1999,6 +2170,16 @@ public static partial class ResourceMaterializer
             }
 
             var formatted = info.Buffers[index].Formatted;
+            if (formatted && TypedOnlyFormatted(plan)[index])
+            {
+                // Every formatted access names its own format; the module reads only whether the descriptor is bound
+                // (IsDescriptorBound), so a real format and swizzle do not shape it: one bound specialization.
+                buffers.Add(new BufferSpecialization(
+                    ((words[3] >> 12) & 0x7F) != DescriptorConstants.InvalidFormat ? BoundTypedBufferFormat : DescriptorConstants.InvalidFormat,
+                    DescriptorConstants.IdentityDestinationSelect));
+                continue;
+            }
+
             buffers.Add(new BufferSpecialization(
                 formatted ? (words[3] >> 12) & 0x7F : DescriptorConstants.InvalidFormat,
                 formatted ? words[3] & 0xFFF : DescriptorConstants.IdentityDestinationSelect));
@@ -2007,6 +2188,19 @@ public static partial class ResourceMaterializer
         if (PredictNullBufferFormats && plan.Stage != ShaderStage.Mesh)
         {
             PredictNullFormattedBuffers(info, snapshot.Buffers, buffers);
+        }
+
+        // A buffer only read by untyped formatted loads converts with the format and select the draw binds, which shader
+        // data carries (BindingLayout.BufferFormatsDword): one specialization serves every format. A null V# is one of them:
+        // its word 3 has format 0, which the run-time decode reads as the format-0 specialization does (no component, so
+        // zero, or one for W and a select of 1), so a slot that a pass leaves null compiles no second module.
+        var runtimeFormat = RuntimeFormatted(plan);
+        for (var index = 0; index < runtimeFormat.Length; index++)
+        {
+            if (runtimeFormat[index])
+            {
+                buffers[index] = new BufferSpecialization(DescriptorConstants.RuntimeBufferFormat, DescriptorConstants.IdentityDestinationSelect);
+            }
         }
 
         for (var index = 0; index < images.Count; index++)
@@ -2268,6 +2462,7 @@ public static partial class ResourceMaterializer
             }
         }
 
+        CanonicalizeIndirectCandidates(snapshot, images);
         if (!BuildSamplerPlan(info, images, out var samplerPlan))
         {
             return Fail("specialized sampler layout exceeds its resource limit");
@@ -2357,11 +2552,252 @@ public static partial class ResourceMaterializer
             Buffers = buffers,
             Images = images,
             BufferCandidateTables = candidateTables,
-            ImageDescriptorGroups = plan.StableImageBindings ? [] : DescriptorBindingAliases.Group(snapshot.Images, images),
+            ImageDescriptorGroups = DescriptorBindingAliases.GroupImages(plan, snapshot.Images, images),
             SamplerDescriptorGroups = DescriptorBindingAliases.Group(snapshot.Samplers.Take(info.Samplers.Count).ToArray()),
         };
         specializedSnapshot = snapshot;
         return true;
+    }
+
+    // A table's candidates come in the order the game's descriptor table held them when the draw was first seen, which
+    // differs between sessions; the module only needs each candidate's class, and the key-to-candidate mapping is shader
+    // data. So the candidates after the root are put in order of their specialization (and the mapping renumbered), and
+    // the same set of candidates makes the same module in every session instead of a new driver compile. The root keeps
+    // its place: direct accesses read it.
+    private static void CanonicalizeIndirectCandidates(MaterializedSnapshot snapshot, List<ImageSpecialization> images)
+    {
+        for (var rootIndex = 0; rootIndex < images.Count; rootIndex++)
+        {
+            var root = images[rootIndex];
+            if (root.IndirectRoot != rootIndex || root.IndirectSearchIterations == 0)
+            {
+                continue;
+            }
+
+            // Candidate 0 is the root; the others follow in index order (Gen5SpirvTranslator reads IndirectResources so).
+            var slots = new List<int> { rootIndex };
+            for (var index = 0; index < images.Count; index++)
+            {
+                if (index != rootIndex && images[index].IndirectRoot == rootIndex)
+                {
+                    slots.Add(index);
+                }
+            }
+
+            if (slots.Count < 3)
+            {
+                continue;
+            }
+
+            var order = Enumerable.Range(1, slots.Count - 1)
+                .OrderBy(candidate => CandidateClass(images[slots[candidate]]), StringComparer.Ordinal)
+                .ToArray();
+            var renumber = new uint[slots.Count];
+            var moved = false;
+            for (var position = 0; position < order.Length; position++)
+            {
+                renumber[order[position]] = (uint)position + 1;
+                moved |= order[position] != position + 1;
+            }
+
+            if (!moved)
+            {
+                continue;
+            }
+
+            var descriptors = slots.Select(slot => snapshot.Images[slot]).ToArray();
+            var specializations = slots.Select(slot => images[slot]).ToArray();
+            for (var position = 0; position < order.Length; position++)
+            {
+                var slot = slots[position + 1];
+                snapshot.Images[slot] = descriptors[order[position]];
+                images[slot] = specializations[order[position]] with
+                {
+                    IndirectRoot = images[slot].IndirectRoot,
+                    IndirectMappingOffset = images[slot].IndirectMappingOffset,
+                    IndirectSearchIterations = images[slot].IndirectSearchIterations,
+                };
+            }
+
+            var offset = (int)root.IndirectMappingOffset;
+            var keyCount = (int)snapshot.FlattenedTable[offset];
+            for (var entry = 0; entry < keyCount; entry++)
+            {
+                ref var candidate = ref snapshot.FlattenedTable[offset + 2 + entry * 2];
+                if (candidate != 0 && candidate < renumber.Length)
+                {
+                    candidate = renumber[candidate];
+                }
+            }
+        }
+    }
+
+    // A recorded specialization (a prewarm record from a session that kept candidates in descriptor order) with each
+    // table's candidates after the root in the order CanonicalizeIndirectCandidates gives them; a record has no key
+    // mapping to renumber. The same instance when nothing moves.
+    public static ResourceSpecialization CanonicalCandidateOrder(ResourceSpecialization specialization)
+    {
+        ResourceSpecialization? canonical = null;
+        var images = specialization.Images;
+        for (var rootIndex = 0; rootIndex < images.Count; rootIndex++)
+        {
+            if (images[rootIndex].IndirectRoot != rootIndex || images[rootIndex].IndirectSearchIterations == 0)
+            {
+                continue;
+            }
+
+            var slots = new List<int>();
+            for (var index = 0; index < images.Count; index++)
+            {
+                if (index != rootIndex && images[index].IndirectRoot == rootIndex)
+                {
+                    slots.Add(index);
+                }
+            }
+
+            var ordered = slots.Select(slot => images[slot]).OrderBy(CandidateClass, StringComparer.Ordinal).ToArray();
+            for (var position = 0; position < slots.Count; position++)
+            {
+                if (ordered[position] == images[slots[position]])
+                {
+                    continue;
+                }
+
+                canonical ??= specialization.Clone();
+                canonical.Images[slots[position]] = ordered[position];
+            }
+        }
+
+        return canonical ?? specialization;
+    }
+
+    private static string CandidateClass(ImageSpecialization image) =>
+        $"{(int)image.NumericClass},{(int)image.Dimension},{image.MipCount},{image.ConversionFormat},{image.ShaderSwizzle}," +
+        $"{image.Cube},{image.EmulatedCompareFunction},{image.MipStatistics}";
+
+    // A recorded specialization (a prewarm record written while equal image descriptors still shared a binding) without
+    // its image groups when the plan gives each image its own binding (ShaderResourcePlan.UngroupedImageBindings), as
+    // DescriptorBindingAliases.GroupImages leaves them now: such a record names a module the session never builds. The
+    // same instance when nothing changes.
+    public static ResourceSpecialization CanonicalImageGroups(ShaderResourcePlan plan, ResourceSpecialization specialization)
+    {
+        if (!(plan.UngroupedImageBindings || plan.StableImageBindings) || specialization.ImageDescriptorGroups.Count == 0)
+        {
+            return specialization;
+        }
+
+        var canonical = specialization.Clone();
+        canonical.ImageDescriptorGroups.Clear();
+        return canonical;
+    }
+
+    // A recorded specialization (a prewarm record written with the bound formats baked in) with every buffer whose format
+    // is shader data, null ones included, set to RuntimeBufferFormat, as BuildSpecialization keeps it; the same instance
+    // when nothing changes.
+    public static ResourceSpecialization CanonicalBufferFormats(ShaderResourcePlan plan, ResourceSpecialization specialization)
+    {
+        var runtimeFormat = RuntimeFormatted(plan);
+        ResourceSpecialization? canonical = null;
+        var count = Math.Min(runtimeFormat.Length, specialization.Buffers.Count);
+        for (var index = 0; index < count; index++)
+        {
+            var buffer = specialization.Buffers[index];
+            if (!runtimeFormat[index] || buffer.DescriptorFormat == DescriptorConstants.RuntimeBufferFormat)
+            {
+                continue;
+            }
+
+            canonical ??= specialization.Clone();
+            canonical.Buffers[index] = new BufferSpecialization(DescriptorConstants.RuntimeBufferFormat, DescriptorConstants.IdentityDestinationSelect);
+        }
+
+        return canonical ?? specialization;
+    }
+
+    // The buffers whose formatted accesses are untyped loads only (BUFFER_LOAD_FORMAT_*), outside mesh programs: their
+    // conversion reads the format and select from shader data at run time, so the bound format does not shape the module.
+    // A formatted store (it drops on format 0 and packs per format) or a typed access keeps the exact specialization.
+    private static bool[] RuntimeFormatted(ShaderResourcePlan plan)
+    {
+        var cached = Volatile.Read(ref plan.RuntimeFormattedBuffers);
+        if (cached is not null)
+        {
+            return cached;
+        }
+
+        var loads = new bool[plan.Info.Buffers.Count];
+        var other = new bool[loads.Length];
+        if (plan.Stage != ShaderStage.Mesh)
+        {
+            foreach (var memory in plan.Memory.Entries)
+            {
+                if (memory.Kind != MemoryResourceKind.Buffer || !memory.Formatted || memory.Resource >= (uint)loads.Length)
+                {
+                    continue;
+                }
+
+                if (!memory.Typed && memory.Access == MemoryAccess.Read)
+                {
+                    loads[memory.Resource] = true;
+                }
+                else
+                {
+                    other[memory.Resource] = true;
+                }
+            }
+        }
+
+        for (var index = 0; index < loads.Length; index++)
+        {
+            loads[index] &= !other[index];
+        }
+
+        Interlocked.CompareExchange(ref plan.RuntimeFormattedBuffers, loads, null);
+        return plan.RuntimeFormattedBuffers!;
+    }
+
+    // The format a bound buffer is specialized with when only typed accesses read it; any valid format does, since the
+    // module does not decode it.
+    private const uint BoundTypedBufferFormat = 1;
+
+    // The buffers whose formatted accesses are all typed (TBUFFER_*: the instruction carries the format) and so read
+    // nothing of the descriptor's format and swizzle but whether it is bound. An untyped formatted load or store
+    // (BUFFER_*_FORMAT_*) converts with the descriptor's format and swizzle, and drops its store on format 0, so a buffer
+    // with one keeps its exact specialization. A buffer no access names stays exact too.
+    private static bool[] TypedOnlyFormatted(ShaderResourcePlan plan)
+    {
+        var cached = Volatile.Read(ref plan.TypedOnlyFormattedBuffers);
+        if (cached is not null)
+        {
+            return cached;
+        }
+
+        var typed = new bool[plan.Info.Buffers.Count];
+        var untyped = new bool[typed.Length];
+        foreach (var memory in plan.Memory.Entries)
+        {
+            if (memory.Kind != MemoryResourceKind.Buffer || !memory.Formatted || memory.Resource >= (uint)typed.Length)
+            {
+                continue;
+            }
+
+            if (memory.Typed)
+            {
+                typed[memory.Resource] = true;
+            }
+            else
+            {
+                untyped[memory.Resource] = true;
+            }
+        }
+
+        for (var index = 0; index < typed.Length; index++)
+        {
+            typed[index] &= !untyped[index];
+        }
+
+        Interlocked.CompareExchange(ref plan.TypedOnlyFormattedBuffers, typed, null);
+        return typed;
     }
 
     private sealed class SamplerPlan

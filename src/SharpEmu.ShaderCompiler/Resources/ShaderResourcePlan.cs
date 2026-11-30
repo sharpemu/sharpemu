@@ -39,6 +39,20 @@ public sealed partial class ShaderResourcePlan
     // them has needed so far (see ResourceMaterializer.FitSharedImageTables).
     internal int SharedImageCandidates;
     internal int SharedImageKeys;
+
+    // The layout of each other indirect image table of this plan, by image resource: the candidates and keys it has
+    // needed so far (see ResourceMaterializer.FitVariableImageTables).
+    internal sealed class ImageTableLayout(int resources)
+    {
+        public readonly int[] Candidates = new int[resources];
+        public readonly int[] Keys = new int[resources];
+    }
+
+    internal ImageTableLayout? VariableImageLayout;
+
+    // Per buffer, whether its formatted accesses are all typed (see ResourceMaterializer.TypedOnlyFormatted).
+    internal bool[]? TypedOnlyFormattedBuffers;
+    internal bool[]? RuntimeFormattedBuffers;
     public uint UserDataBase => Graph.UserDataBase;
     public uint UserDataCount => Graph.UserDataCount;
     public MemoryAccessTable Memory => Graph.Memory;
@@ -59,6 +73,9 @@ public sealed partial class ShaderResourcePlan
     public ShaderResourceInfo Info { get; private set; } = new();
 
     public bool StableImageBindings { get; private set; }
+
+    // Not stable, yet every image fits the host's limits with its own binding: equal descriptors form no group.
+    public bool UngroupedImageBindings { get; private set; }
 
     internal RawReadPrefetchPlan? RawReadPrefetch { get; set; }
     private readonly object _compileGate = new();
@@ -300,6 +317,7 @@ public sealed partial class ShaderResourcePlan
         var tracked = ResourceTracker.Track(plan, bindlessNullDescriptors, bindlessHeap, callRecords, preferHeapRecords);
         plan.DescriptorSources = tracked.Sources;
         plan.Info = tracked.Info;
+        plan.Info.NonUniformImageIndexing = bindlessHeap;
         plan.NullBindlessDescriptorPcs = tracked.NullBindlessDescriptorPcs;
         plan.PreferredHeapRecords = preferHeapRecords && bindlessHeap;
         plan.HeapRecords = tracked.HeapRecords;
@@ -402,6 +420,7 @@ public sealed partial class ShaderResourcePlan
 
         plan.WrittenRangeSlotByHandle = writtenSlots;
         plan.StableImageBindings = stableImageLimits.Fits(plan);
+        plan.UngroupedImageBindings = !plan.StableImageBindings && stableImageLimits.FitsEachImage(plan);
         return plan;
     }
 

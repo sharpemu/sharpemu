@@ -1659,6 +1659,8 @@ internal static unsafe partial class VulkanVideoPresenter
             if (!_worker)
             {
                 _bufferCache.BeginUploadBatch();
+                // Page-table entries of guest mappings and imported pieces that changed since the last bind.
+                _bufferCache.RefreshFallbackEntries();
             }
 
             try
@@ -1943,6 +1945,15 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             WriteBufferStrides(prepared, shaderData);
+            // Each buffer's format and select, for the buffers whose module takes them at run time (RuntimeBufferFormat).
+            if (layout.BufferFormatCount != 0)
+            {
+                for (var index = 0; index < layout.BufferFormatCount; index++)
+                {
+                    shaderData[layout.BufferFormatsDword + (uint)index] = prepared.BufferSources[index].Descriptor.Word3;
+                }
+            }
+
             // Each written image's store channel map, from its bound T# (RuntimeImageSwizzle).
             RuntimeImageSwizzle.WriteStoreMaps(shaderData, layout, info.Images, snapshot.Images);
             if (layout.MipStatisticsCount != 0)

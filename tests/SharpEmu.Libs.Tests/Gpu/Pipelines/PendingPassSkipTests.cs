@@ -64,6 +64,7 @@ public sealed class PendingPassSkipTests : IDisposable
             unchecked((uint)Callee), (uint)(Callee >> 32), 0x6000, 0);
         UseIsolatedCallUnion(guest, false, false, [28, 60]);
         guest.Programs.ReuseCallDispatch = true;
+        guest.Programs.ComputeCallFallback = true;
         guest.Programs.SkipPendingPass = true;
         guest.Programs.SkipPendingPassEarly = true;
         var ready = new HashSet<ulong>();
@@ -239,6 +240,7 @@ public sealed class PendingPassSkipTests : IDisposable
         const ulong argument = 0x3000;
         guest.WriteWords(Table, unchecked((uint)Callee), (uint)(Callee >> 32), unchecked((uint)argument), (uint)(argument >> 32));
         UseIsolatedCallUnion(guest, skip, middle);
+        guest.Programs.ComputeCallFallback = true;
         guest.Programs.SkipPendingPass = skip;
         guest.Programs.SkipPendingPassEarly = early;
         guest.Programs.ReuseCallDispatch = reuseDispatch;

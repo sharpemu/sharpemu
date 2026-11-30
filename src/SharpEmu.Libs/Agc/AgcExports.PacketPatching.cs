@@ -39,6 +39,83 @@ public static partial class AgcExports
             : SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
     }
 
+    // A COND_EXEC packet (sceAgcDcbCondExec, 5 dwords) skips the dwords that follow it when its predicate is zero.
+    // SetEnd stores how many dwords that is: from the end of the packet to the given address.
+    [SysAbiExport(Nid = "ORWsxIbk4TE", ExportName = "sceAgcCondExecPatchSetEnd",
+        Target = Generation.Gen5, LibraryName = "libSceAgc")]
+    public static int CondExecPatchSetEnd(CpuContext ctx) => PatchCondExecEnd(ctx);
+
+    [SysAbiExport(Nid = "k-JpyR2dYAM", ExportName = "sceAgcAsyncCondExecPatchSetEnd",
+        Target = Generation.Gen5, LibraryName = "libSceAgc")]
+    public static int AsyncCondExecPatchSetEnd(CpuContext ctx) => PatchCondExecEnd(ctx);
+
+    // SetCommandAddress points the packet at its predicate dword.
+    [SysAbiExport(Nid = "YWTKOju587o", ExportName = "sceAgcCondExecPatchSetCommandAddress",
+        Target = Generation.Gen5, LibraryName = "libSceAgc")]
+    public static int CondExecPatchSetCommandAddress(CpuContext ctx) => PatchCondExecPredicate(ctx);
+
+    [SysAbiExport(Nid = "3ZWa3AoyWZQ", ExportName = "sceAgcAsyncCondExecPatchSetCommandAddress",
+        Target = Generation.Gen5, LibraryName = "libSceAgc")]
+    public static int AsyncCondExecPatchSetCommandAddress(CpuContext ctx) => PatchCondExecPredicate(ctx);
+
+    private const uint CondExecPacketDwords = 5;
+    private const uint CondExecCountMask = 0x3FFF;
+
+    private static int PatchCondExecEnd(CpuContext ctx)
+    {
+        var packetAddress = ctx[CpuRegister.Rdi];
+        var endAddress = ctx[CpuRegister.Rsi];
+        if (!IsCondExecPacket(ctx, packetAddress, out var result))
+        {
+            return SetReturn(ctx, result);
+        }
+
+        var bodyAddress = packetAddress + CondExecPacketDwords * sizeof(uint);
+        if (endAddress < bodyAddress || ((endAddress - bodyAddress) & (sizeof(uint) - 1)) != 0 ||
+            (endAddress - bodyAddress) / sizeof(uint) > CondExecCountMask)
+        {
+            return SetReturn(ctx, InvalidAcquireMemPacketResult);
+        }
+
+        var count = (uint)((endAddress - bodyAddress) / sizeof(uint));
+        return TryPatchUInt32Bits(ctx, packetAddress + 4 * sizeof(uint), CondExecCountMask, count)
+            ? SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_OK)
+            : SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    }
+
+    private static int PatchCondExecPredicate(CpuContext ctx)
+    {
+        var packetAddress = ctx[CpuRegister.Rdi];
+        var predicateAddress = ctx[CpuRegister.Rsi];
+        if (!IsCondExecPacket(ctx, packetAddress, out var result))
+        {
+            return SetReturn(ctx, result);
+        }
+
+        return TryPatchUInt32Bits(ctx, packetAddress + sizeof(uint), ~3u, (uint)predicateAddress) &&
+               TryWriteUInt32(ctx, packetAddress + 2 * sizeof(uint), (uint)(predicateAddress >> 32))
+            ? SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_OK)
+            : SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    }
+
+    // Packet errors return the SDK's invalid-packet code (0x8A6C000C), as AcquireMemSetEngine does.
+    private static bool IsCondExecPacket(CpuContext ctx, ulong packetAddress, out OrbisGen2Result result)
+    {
+        result = InvalidAcquireMemPacketResult;
+        if (packetAddress == 0 || (packetAddress & (sizeof(uint) - 1)) != 0)
+        {
+            return false;
+        }
+
+        if (!TryGetPacketIdentity(ctx, packetAddress, out var opcode, out _))
+        {
+            result = OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+            return false;
+        }
+
+        return opcode == ItCondExec;
+    }
+
     // Uncatalogued name; the NID and import library identify this AGC export.
     // Observed ABI: packet, cache policy, next-buffer address, length in dwords.
     // The caller patches the previous DcbJump after allocating its continuation.

@@ -226,7 +226,8 @@ internal sealed unsafe class LayoutComputeRunner : IDisposable
         ulong[]? callTargets = null,
         uint[]? bufferStrides = null,
         IReadOnlyList<uint[]>? imageDescriptors = null,
-        uint[]? tessellationData = null)
+        uint[]? tessellationData = null,
+        uint[]? bufferWord3s = null)
     {
         var vk = _harness.Vk;
         var device = _harness.Device.Device;
@@ -269,6 +270,13 @@ internal sealed unsafe class LayoutComputeRunner : IDisposable
             if (bufferStrides?.Length != layout.BufferStrideCount) throw new InvalidOperationException("The dispatch requires its buffer strides.");
             for (var index = 0; index < bufferStrides.Length; index++)
                 shaderData[layout.BufferStridesDword + (uint)index / 2] |= (bufferStrides[index] & 0x3FFF) << (index % 2 * 16);
+        }
+
+        // Each buffer's V# word 3, as BindBuffers writes it, for buffers that take their format at run time.
+        if (layout.BufferFormatCount != 0)
+        {
+            if (bufferWord3s?.Length != layout.BufferFormatCount) throw new InvalidOperationException("The dispatch requires its buffer formats.");
+            bufferWord3s.CopyTo(shaderData, (int)layout.BufferFormatsDword);
         }
 
         // Each written image's store channel map, as BindBuffers writes it from the bound T#s.

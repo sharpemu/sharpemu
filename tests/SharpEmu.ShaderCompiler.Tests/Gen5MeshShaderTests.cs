@@ -234,9 +234,9 @@ public sealed class Gen5MeshShaderTests
     }
 
     [Theory]
-    [InlineData(null, 11, 41984ul)]
-    [InlineData(1501u, 8, 32768ul)]
-    [InlineData(0u, 0, 8192ul)]
+    [InlineData(null, 11, 39424ul)]
+    [InlineData(1501u, 8, 30208ul)]
+    [InlineData(0u, 0, 5632ul)]
     public void MeshOutputDeclarationsMatchTheConsumerMask(uint? mask, int count, ulong bytes)
     {
         var instructions = new List<Gen5ShaderInstruction>();
@@ -262,6 +262,10 @@ public sealed class Gen5MeshShaderTests
             if ((words[offset] & 65535) == (uint)SpirvOp.Decorate && words[offset + 2] == 30)
                 declared.Add(words[offset + 3]);
         Assert.Equal(locations, declared.Order().ToArray());
+        // A killed triangle is written as a degenerate one, so no CullPrimitiveEXT output takes per-primitive storage.
+        for (var offset = 5; offset < words.Length; offset += (int)(words[offset] >> 16))
+            Assert.False((words[offset] & 65535) == (uint)SpirvOp.Decorate && words[offset + 2] == (uint)SpirvDecoration.BuiltIn &&
+                words[offset + 3] == (uint)SpirvBuiltIn.CullPrimitiveExt);
         ValidateWithInstalledSdk(shader.Spirv);
     }
 

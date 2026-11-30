@@ -3,7 +3,10 @@
 
 using System.Collections;
 using System.Reflection;
+using SharpEmu.Libs.Gpu.Buffers;
+using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using SharpEmu.ShaderCompiler.Resources;
 using Xunit;
@@ -74,6 +77,59 @@ public sealed unsafe partial class RenderHostDeviceTests
         var before = (long)proven.GetValue(null)!;
         Assert.Equal(first, BindOneImage(presenter, program, words, 0x1000));
         Assert.Equal(before + 1, (long)proven.GetValue(null)!);
+        Assert.Empty(fatal.Messages);
+        presenter.Harness.Shutdown();
+    }
+
+    // A memo proven in this window must not outlive the removal of an image it names: the slot is erased once the tick
+    // completes, and binding it again would be fatal.
+    [Fact]
+    public void StagePreparation_ADeletedImageIsNotServedFromAProvenMemo()
+    {
+        if (!Ready()) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        using var fatal = new FatalScope();
+        presenter.LoadRenderingCommands();
+        var program = FixedProgramProvider.EmptyProgram(ShaderStageKind.Compute, 0xB8,
+            new ShaderResourceInfo { Images = [SampledImage] });
+        var address = presenter.Harness.MapBacked(0x10000, ImageCacheTestSupport.ReadWrite);
+        var words = RegisterWords.Texture(address, GuestPixelFormat.Bits8_8_8_8UNorm, 64, 64);
+
+        ResourceSlotIdentifier Bind() => presenter.Run(() =>
+        {
+            presenter.RenderHost.ResetBindings();
+            using var preparation = presenter.RenderHost.BeginPreparation();
+            var prepared = presenter.RenderHost.PrepareBindings(
+                new ShaderStageResources(program, new ResourceSnapshot { Images = [words] }, 0x1000));
+            presenter.RenderHost.BindResources(prepared);
+            var textures = (Array)prepared.GetType().GetProperty("Textures", HostMembers)!.GetValue(prepared)!;
+            var texture = textures.GetValue(0)!;
+            return (ResourceSlotIdentifier)texture.GetType().GetField("ImageIdentifier", HostMembers)!.GetValue(texture)!;
+        });
+
+        var first = Bind();
+        Assert.Equal(first, Bind());
+        var proven = PresenterUnderTest.RecordingHostType.GetField("_stageMemoProven", BindingFlags.Static | BindingFlags.NonPublic)!;
+        Assert.True(presenter.Run(() => presenter.Harness.Images.TryGetImage(first, out _)));
+        var provenBefore = (long)proven.GetValue(null)!;
+        Assert.Equal(first, Bind());
+        Assert.True((long)proven.GetValue(null)! > provenBefore);
+
+        presenter.Run(() =>
+        {
+            var images = presenter.Harness.Images;
+            typeof(GuestImageCache)
+                .GetMethod("DeleteImage", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(images, [first, false]);
+            presenter.Harness.Scheduler.Finish();
+            presenter.Harness.Scheduler.WaitForAllPriorityOperations();
+        });
+        Assert.False(presenter.Run(() => presenter.Harness.Images.TryGetImage(first, out _)));
+
+        var provenAfterDelete = (long)proven.GetValue(null)!;
+        var second = Bind();
+        Assert.NotEqual(first, second);
+        Assert.Equal(provenAfterDelete, (long)proven.GetValue(null)!);
         Assert.Empty(fatal.Messages);
         presenter.Harness.Shutdown();
     }

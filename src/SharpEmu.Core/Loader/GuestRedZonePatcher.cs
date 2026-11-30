@@ -90,7 +90,8 @@ internal static partial class GuestRedZonePatcher
 
         var protectRedZone = OperatingSystem.IsWindows() &&
             !string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_DISABLE_RED_ZONE_PATCH"), "1", StringComparison.Ordinal);
-        var rewriteInstructions = ShaInstructionRewrite.IsRequired || Sse4aRewrite.IsRequired || RdtscRewrite.IsRequired;
+        var rewriteInstructions = ShaInstructionRewrite.IsRequired || Sse4aRewrite.IsRequired || RdtscRewrite.IsRequired ||
+            CacheLineRewrite.IsRequired;
         if (!protectRedZone && !rewriteInstructions)
         {
             return default;
@@ -152,7 +153,8 @@ internal static partial class GuestRedZonePatcher
         requiredBytes = AlignUp(checked(requiredBytes +
             (ulong)scan.ShaInstructionCount * ShaInstructionRewrite.MaximumExpansionBytes +
             (ulong)scan.Sse4aCandidates * Sse4aRewrite.MaximumExpansionBytes +
-            (ulong)scan.TscInstructionCount * RdtscRewrite.MaximumExpansionBytes), PageSize);
+            (ulong)scan.TscInstructionCount * RdtscRewrite.MaximumExpansionBytes +
+            (ulong)scan.CacheLineCandidates * CacheLineRewrite.MaximumExpansionBytes), PageSize);
         if (!TryAllocateTrampolines(
                 physicalMemory,
                 imageBase,
@@ -172,6 +174,7 @@ internal static partial class GuestRedZonePatcher
         var failed = 0;
         var sse4aRewrites = 0;
         var tscRewrites = 0;
+        var cacheLineRewrites = 0;
         var previousEnd = 0UL;
         var patchProgress = large ? new Progress(hostName, "patch", sites.Count) : null;
         foreach (var site in sites)
@@ -201,6 +204,8 @@ internal static partial class GuestRedZonePatcher
                 Sse4aRewrite.IsRequired && Sse4aRewrite.CanRewrite(instruction));
             tscRewrites += site.Instructions.Count(static instruction =>
                 RdtscRewrite.IsRequired && RdtscRewrite.CanRewrite(instruction));
+            cacheLineRewrites += site.Instructions.Count(static instruction =>
+                CacheLineRewrite.IsRequired && CacheLineRewrite.CanRewrite(instruction));
         }
 
         var result = scan with
@@ -217,6 +222,7 @@ internal static partial class GuestRedZonePatcher
             TrampolineBytes = trampolineCursor - trampolineBase,
             Sse4aRewrites = sse4aRewrites,
             TscRewrites = tscRewrites,
+            CacheLineRewrites = cacheLineRewrites,
         };
         Console.Error.WriteLine(
             $"[LOADER] {hostName} red-zone patch: functions={result.Functions} red_zone={result.RedZoneFunctions} " +
@@ -240,6 +246,12 @@ internal static partial class GuestRedZonePatcher
                 $"[LOADER]{(tscRewrites < result.TscCandidates ? "[WARN]" : string.Empty)} {hostName} RDTSC/RDTSCP guest TSC rewrite: " +
                 $"patched={tscRewrites} candidates={result.TscCandidates}" +
                 (tscRewrites < result.TscCandidates ? "; the unpatched reads return the host counter rate." : "."));
+        }
+
+        if (CacheLineRewrite.IsRequired && result.CacheLineCandidates != 0)
+        {
+            Console.Error.WriteLine(
+                $"[LOADER] {hostName} CLZERO/CLWB rewrite: patched={cacheLineRewrites} candidates={result.CacheLineCandidates}.");
         }
 
         return result;
@@ -266,6 +278,7 @@ internal static partial class GuestRedZonePatcher
         var sse4aCandidates = 0;
         var tscCandidates = 0;
         var tscInstructionCount = 0;
+        var cacheLineCandidates = 0;
         var branchTargets = new HashSet<ulong>();
         var candidateFunctions = new List<(List<DecodedInstruction> Instructions, bool UsesRedZone, bool CanBorrowFollowingInstructions)>();
 
@@ -355,6 +368,8 @@ internal static partial class GuestRedZonePatcher
         {
             sse4aCandidates += decoded.Count(static entry =>
                 Sse4aRewrite.IsRequired && Sse4aRewrite.CanRewrite(entry.Instruction));
+            cacheLineCandidates += decoded.Count(static entry =>
+                CacheLineRewrite.IsRequired && CacheLineRewrite.CanRewrite(entry.Instruction));
             // An unresolved indirect jump can enter the middle of a span.
             var groupInstructions = !decoded.Any(static entry => entry.Instruction.FlowControl == FlowControl.IndirectBranch);
             var lastSiteEnd = 0UL;
@@ -425,6 +440,7 @@ internal static partial class GuestRedZonePatcher
             Sse4aCandidates = sse4aCandidates,
             TscCandidates = tscCandidates,
             TscInstructionCount = tscInstructionCount,
+            CacheLineCandidates = cacheLineCandidates,
         };
         return sites;
     }
@@ -1586,7 +1602,8 @@ internal static partial class GuestRedZonePatcher
     internal static bool CanRewriteInstruction(in Instruction instruction) =>
         (ShaInstructionRewrite.IsRequired && ShaInstructionRewrite.CanRewrite(instruction)) ||
         (Sse4aRewrite.IsRequired && Sse4aRewrite.CanRewrite(instruction)) ||
-        (RdtscRewrite.IsRequired && RdtscRewrite.CanRewrite(instruction));
+        (RdtscRewrite.IsRequired && RdtscRewrite.CanRewrite(instruction)) ||
+        (CacheLineRewrite.IsRequired && CacheLineRewrite.CanRewrite(instruction));
 
     private static IList<Instruction> ExpandRewrites(IList<Instruction> instructions)
     {
@@ -1600,7 +1617,12 @@ internal static partial class GuestRedZonePatcher
             instructions = Sse4aRewrite.Expand(instructions);
         }
 
-        return RdtscRewrite.IsRequired ? RdtscRewrite.Expand(instructions) : instructions;
+        if (RdtscRewrite.IsRequired)
+        {
+            instructions = RdtscRewrite.Expand(instructions);
+        }
+
+        return CacheLineRewrite.IsRequired ? CacheLineRewrite.Expand(instructions) : instructions;
     }
 
     private static bool IsRelocatableDirectBranch(in Instruction instruction) =>
@@ -1905,6 +1927,8 @@ internal static partial class GuestRedZonePatcher
         public int ShaInstructionCount { get; init; }
 
         public int Sse4aCandidates { get; init; }
+        public int CacheLineCandidates { get; init; }
+        public int CacheLineRewrites { get; init; }
 
         public int Sse4aRewrites { get; init; }
 

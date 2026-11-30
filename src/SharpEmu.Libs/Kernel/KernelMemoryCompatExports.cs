@@ -6403,7 +6403,7 @@ public static partial class KernelMemoryCompatExports
                 AddMappedRegionSliceLocked(region, region.Address, protectStart, region.Protection);
             }
 
-            AddMappedRegionSliceLocked(region, protectStart, protectEnd, protection);
+            AddMappedRegionSliceLocked(region, protectStart, protectEnd, protection, syncGpu: true);
 
             if (protectEnd < regionEnd)
             {
@@ -6447,6 +6447,7 @@ public static partial class KernelMemoryCompatExports
             return;
         }
 
+        SyncGpuMappingLocked(replacement);
         var start = replacement.Address;
         if (_mappedRegions.TryGetValue(start, out var existing) && existing.Length == replacement.Length)
         {
@@ -6500,7 +6501,8 @@ public static partial class KernelMemoryCompatExports
         MappedRegion source,
         ulong start,
         ulong end,
-        int protection)
+        int protection,
+        bool syncGpu = false)
     {
         if (end <= start)
         {
@@ -6511,7 +6513,7 @@ public static partial class KernelMemoryCompatExports
             ? unchecked(source.DirectStart + (start - source.Address))
             : 0UL;
 
-        _mappedRegions[start] = source with
+        var slice = source with
         {
             Address = start,
             Length = end - start,
@@ -6520,6 +6522,9 @@ public static partial class KernelMemoryCompatExports
             BackingOffset = source.IsDirect || source.IsFlexible
                 ? source.BackingOffset + start - source.Address : 0,
         };
+        _mappedRegions[start] = slice;
+        if (syncGpu)
+            SyncGpuMappingLocked(slice);
     }
 
     private static bool TryFindDirectAllocationLocked(ulong directStart, out DirectMemoryAllocationMap.Allocation allocation)

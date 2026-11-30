@@ -130,18 +130,30 @@ internal static class TranslationDiskCache
         return current;
     }
 
+    // Switches that only the CPU backend, fault reports, compile scheduling or dispatch recording read; none reaches a
+    // translation, and changing one (a skipped fault address, say) would otherwise miss every entry of the game. A method,
+    // not an array field: the Variables initializer, which runs first, already asks IgnoredVariable.
+    private static bool RuntimeOnlyVariable(string upper) => upper is
+        "SHARPEMU_DIAG_SKIP_FAULT_RIP" or "SHARPEMU_DIAG_SKIP_COMPUTE_HASH" or "SHARPEMU_IGNORE_INT41" or
+        "SHARPEMU_GPU_CHECKPOINTS" or "SHARPEMU_DEVICE_FAULT_REPORT" or "SHARPEMU_LINKED_COMPILE_MARGIN_GB" or
+        "SHARPEMU_SHADER_PREWARM_WAIT" or "SHARPEMU_STRICT_COMPUTE" or "SHARPEMU_SKIP_RT";
+
     internal static bool AddressSelectsTranslation(string name) =>
         Array.IndexOf(AddressSelectingVariables, name.ToUpperInvariant()) >= 0;
 
-    // Paths, dumps, logs and profiles never change a translation; neither does this cache's own mode.
+    // Paths, dumps, logs, profiles, the sandbox and runtime-only switches never change a translation; neither does this cache's
+    // own mode.
     internal static bool IgnoredVariable(string name)
     {
         var upper = name.ToUpperInvariant();
-        return upper == "SHARPEMU_TRANSLATION_CACHE" ||
+        return upper == "SHARPEMU_TRANSLATION_CACHE" || RuntimeOnlyVariable(upper) ||
             upper.EndsWith("_PATH", StringComparison.Ordinal) || upper.EndsWith("_FILE", StringComparison.Ordinal) ||
             upper.EndsWith("_DIR", StringComparison.Ordinal) || upper.EndsWith("_FOLDER", StringComparison.Ordinal) ||
             upper.Contains("DUMP", StringComparison.Ordinal) ||
             upper.StartsWith("SHARPEMU_PROFILE", StringComparison.Ordinal) ||
+            // The sandbox isolates the process and never reaches a shader; its file list carries the launch's handle
+            // values, which differ in every launch from a drive without ACLs, so it would miss every entry each time.
+            upper.StartsWith("SHARPEMU_SANDBOX", StringComparison.Ordinal) ||
             upper.StartsWith("SHARPEMU_LOG", StringComparison.Ordinal);
     }
 

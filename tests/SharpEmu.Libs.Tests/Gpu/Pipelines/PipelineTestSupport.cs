@@ -360,6 +360,10 @@ internal sealed class PipelineTestGuest
     // buffer_load_format_x v0, off, s[0:3], 0 then s_endpgm: one formatted buffer from the user data.
     public static readonly uint[] FormatLoadProgram = [0xE0000000, 0x80000000, 0xBF810000];
 
+    // buffer_store_format_x v0, off, s[0:3], 0 then s_endpgm: a formatted store converts with the bound format, so each
+    // format is its own specialization (a load-only buffer takes its format at run time).
+    public static readonly uint[] FormatStoreProgram = [0xE0100000, 0x80000000, 0xBF810000];
+
     private readonly Dictionary<ulong, ulong> _headers = new();
 
     public PipelineTestGuest(Func<ShaderCompileRequest, byte[]>? compile = null)
