@@ -39,6 +39,14 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             _deviceLost = true;
+            try
+            {
+                DrainIndirectGuardLog();
+            }
+            catch
+            {
+                // Ignore readback errors after device loss.
+            }
             if (!_deviceLostLogged)
             {
                 _deviceLostLogged = true;
