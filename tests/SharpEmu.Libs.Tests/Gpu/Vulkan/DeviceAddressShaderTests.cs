@@ -755,6 +755,41 @@ public sealed class DeviceAddressShaderTests(HeadlessVulkanFixture fixture, ITes
         run.Finish(output, nameof(StoreThroughAMappedEntry_MarksItsPageInTheStoreBitmapAndALoadDoesNot));
     }
 
+    // One subgroup marks a page once for the lanes that share it, so lanes storing to other pages than the first lane's
+    // must still mark theirs: lane n stores to page n % 4.
+    [Fact]
+    public void StoresOfOneSubgroupToSeveralPages_MarkEveryPage()
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true))
+        {
+            return;
+        }
+
+        var program = Program(
+            Vop2(0, "VAndB32", 4, Operand(3), Gen5Operand.Vector(0)),
+            Vop2(4, "VLshlrevB32", OffsetRegister, Operand(Gen5SpirvTranslator.DeviceAddressPageBits), Gen5Operand.Vector(4)),
+            MoveVector(8, 1, 0xCAFE_F00D),
+            GlobalMemory(16, "GlobalStoreDword", AddressLow, OffsetRegister, 1, 1, 8),
+            EndProgram(24));
+        var run = new Run(vulkan, program, threadCount: 32);
+        for (ulong page = 0; page < 4; page++)
+        {
+            run.MapPage(GuestBase + page * PageSize, new byte[64]);
+        }
+
+        run.Dispatch(GuestBase, writtenRange: (GuestBase, 4 * PageSize));
+        var bits = 0u;
+        for (ulong page = 0; page < 4; page++)
+        {
+            Assert.Equal(0xCAFE_F00Du, run.PageWord(GuestBase + page * PageSize, 8));
+            bits |= 1u << (int)(((GuestBase + page * PageSize) >> Gen5SpirvTranslator.DeviceAddressPageBits) & 31);
+        }
+
+        Assert.Equal(bits, run.StoreWord(GuestBase));
+        run.Finish(output, nameof(StoresOfOneSubgroupToSeveralPages_MarkEveryPage));
+    }
+
     [Fact]
     public void AtomicThroughAMappedEntry_MarksItsPageInTheStoreBitmap()
     {

@@ -1223,8 +1223,30 @@ public static partial class Gen5SpirvTranslator
             var bit = ShiftLeftLogical(UInt(1), BitwiseAnd(pageIndex, UInt(31)));
             var inBitmap = _module.AddInstruction(SpirvOp.ULessThan, _boolType, word,
                 _module.AddInstruction(SpirvOp.ISub, _uintType, StorageBlockLength(_faultBuffer), UInt(16)));
-            EmitConditional(inBitmap, () =>
-                _module.AddInstruction(SpirvOp.AtomicOr, _uintType, BlockWordPointer(_faultBuffer, word), UInt(1), UInt(0), bit));
+            // The lanes of a store mostly write one page, so the first active lane marks it for every lane on the same page
+            // and only the lanes on other pages mark their own: one atomic per subgroup instead of one per lane. The elected
+            // lane is the one whose page the broadcast returns.
+            void Mark()
+            {
+                _module.AddCapability(SpirvCapability.GroupNonUniform);
+                _module.AddCapability(SpirvCapability.GroupNonUniformBallot);
+                var firstPage = _module.AddInstruction(SpirvOp.GroupNonUniformBroadcastFirst, _uintType, UInt(3), pageIndex);
+                var marks = LogicalOr(
+                    _module.AddInstruction(SpirvOp.GroupNonUniformElect, _boolType, UInt(3)),
+                    _module.AddInstruction(SpirvOp.INotEqual, _boolType, pageIndex, firstPage));
+                EmitConditional(LogicalAnd(inBitmap, marks), () =>
+                    _module.AddInstruction(SpirvOp.AtomicOr, _uintType, BlockWordPointer(_faultBuffer, word), UInt(1), UInt(0), bit));
+            }
+
+            if (_request.Stage != ShaderStage.Pixel)
+            {
+                Mark();
+                return;
+            }
+
+            // A helper invocation's stores and atomics have no effect, and it may be the lane a subgroup elects: elected for
+            // a page the other lanes stored to, it would leave that page unmarked. Helpers take no part in the election.
+            EmitConditional(_module.AddInstruction(SpirvOp.LogicalNot, _boolType, Load(_boolType, HelperInvocationInput())), Mark);
         }
 
         private void StoreDeviceDword(uint address64, uint value, uint allowed)
