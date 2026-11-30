@@ -349,10 +349,34 @@ public sealed partial class RenderExecutor
         }
     }
 
+    // A compute dispatch of a linked program is never skipped unless SHARPEMU_COMPUTE_CALL_FALLBACK=1, as the program
+    // cache never serves it a program short of a callee (ShaderProgramCache.CompletesCalls): a skipped builder leaves
+    // the structure it builds unwritten for every later pass that reads it. It waits for its module however long the
+    // compile takes, holding the queue behind it.
+    internal bool SkipsLinkedCompute = Environment.GetEnvironmentVariable("SHARPEMU_COMPUTE_CALL_FALLBACK") == "1";
+
     private bool SkipWhileLinkedModuleCompiles(ComputeInputInfo input, ShaderProgram handle, ShaderProgramInfo program)
     {
         if (program.Bindings is not { CallTargetCount: not 0 }) return false;
         var ready = _pipelines.TryCreateComputePipeline(input, handle, out _);
+        if (!ready && !SkipsLinkedCompute)
+        {
+            var waiting = System.Diagnostics.Stopwatch.GetTimestamp();
+            using (VideoOut.RenderPhaseProfile.MeasureDetail(VideoOut.RenderPhaseProfile.Phase.ComputePipelineWait))
+            {
+                while (!WaitForLinkedModule(() => _pipelines.TryCreateComputePipeline(input, handle, out _),
+                           () => _pipelines.GetComputePipelineCompletion(handle), 10 * System.Diagnostics.Stopwatch.Frequency))
+                {
+                    var compilingMs = (System.Diagnostics.Stopwatch.GetTimestamp() - waiting) * 1000 / System.Diagnostics.Stopwatch.Frequency;
+                    Console.Error.WriteLine($"[GPU][INFO][LINKED_COMPILE] A compute dispatch still waits for its linked module: hash=0x{program.Hash:X16} waited_ms={compilingMs}.");
+                }
+            }
+
+            var waitedMs = (System.Diagnostics.Stopwatch.GetTimestamp() - waiting) * 1000 / System.Diagnostics.Stopwatch.Frequency;
+            Console.Error.WriteLine($"[GPU][INFO][LINKED_COMPILE] A dispatch waited {waitedMs} ms for its linked module: hash=0x{program.Hash:X16}.");
+            return false;
+        }
+
         if (!ready && LinkedCompileWait > 0 && !_linkedCompileSlow.ContainsKey(program.Hash))
         {
             var waiting = System.Diagnostics.Stopwatch.GetTimestamp();
