@@ -105,12 +105,15 @@ namespace LibAtrac9
             }
             else
             {
-                if (ChannelConfigIndex >= Tables.ChannelConfig.Length)
+                // PS5 controller-vibration (haptics) streams use channel config 6 (one channel) and 7 (two
+                // channels); their blocks are coded like the mono (0) and dual-mono (1) layouts.
+                var layout = ChannelConfigIndex >= HapticsChannelConfigBase ? ChannelConfigIndex - HapticsChannelConfigBase : ChannelConfigIndex;
+                if (layout >= Tables.ChannelConfig.Length)
                 {
                     throw new InvalidDataException("ATRAC9 Config Data is invalid");
                 }
 
-                ChannelConfig = Tables.ChannelConfig[ChannelConfigIndex];
+                ChannelConfig = Tables.ChannelConfig[layout];
                 FrameBytes = c;
             }
 
@@ -155,6 +158,7 @@ namespace LibAtrac9
         }
 
         private const int StandardHeader = 0xFE;
+        private const int HapticsChannelConfigBase = 6;
         private const int IndependentMonoHeader = 0x30;
     }
 }

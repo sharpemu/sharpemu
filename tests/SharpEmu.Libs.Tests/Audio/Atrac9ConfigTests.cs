@@ -21,6 +21,23 @@ public sealed class Atrac9ConfigTests
         Assert.Equal(0, config.IndependentBlockSuperframeBytes);
     }
 
+    // Ghost of Yotei plays controller-vibration streams with channel config 6 and 7 (New Game, after the graphics
+    // mode choice); a rejected config made the game divide by the channel count it never got.
+    [Theory]
+    [InlineData(new byte[] { 0xFE, 0x7E, 0x03, 0xF0 }, 2)]
+    [InlineData(new byte[] { 0xFE, 0x7C, 0x03, 0xF0 }, 1)]
+    public void HapticsConfigIsParsedAsMonoBlocks(byte[] configData, int channels)
+    {
+        var config = new Atrac9Config(configData);
+
+        Assert.Equal(channels, config.ChannelCount);
+        Assert.All(config.ChannelConfig.BlockTypes, type => Assert.Equal(BlockType.Mono, type));
+        Assert.Equal(48000, config.SampleRate);
+        Assert.Equal(32, config.FrameBytes);
+        Assert.Equal(4, config.FramesPerSuperframe);
+        Assert.Equal(128, config.SuperframeBytes);
+    }
+
     // Demon's Souls ships first-, second- and third-order ambisonic streams
     // (4, 9 and 16 channels) with a 0x30 config header.
     [Theory]
@@ -43,7 +60,7 @@ public sealed class Atrac9ConfigTests
 
     [Theory]
     [InlineData(new byte[] { 0x31, 0x73, 0xC1, 0x7E })]
-    [InlineData(new byte[] { 0xFE, 0x7C, 0x0B, 0xF0 })]
+    [InlineData(new byte[] { 0xFD, 0x74, 0x0B, 0xF0 })]
     [InlineData(new byte[] { 0xFE, 0x75, 0x0B, 0xF0 })]
     public void InvalidConfigIsRejected(byte[] configData)
     {
