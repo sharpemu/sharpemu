@@ -294,11 +294,25 @@ internal static unsafe partial class VulkanVideoPresenter
         public void SetDebugInformation(RecordedOperation operation, ulong submitId, uint argument0, uint argument1, uint argument2, uint argument3, ulong argument4) =>
             CurrentRecording().SetDebugInfo((uint)operation, submitId, argument0, argument1, argument2, argument3, argument4);
 
-        // The part of the range that is mapped from its start; unmapped starts are fatal as the executor cannot bind them.
         public ulong ClampMappedSize(ulong address, ulong size)
             => ClampMappedSize(address, size, null, -1);
 
-        private ulong ClampMappedSize(ulong address, ulong size, PreparedStageBindings? prepared, int bufferIndex)
+        ulong IRenderHost.ClampMappedIndexSize(ulong address, ulong size)
+        {
+            var mapped = ClampMappedSize(address, size, null, -1, allowUnmappedStart: true);
+            // CanRead can stop at a region boundary even when the next region is mapped.
+            // Extend through adjacent regions until the first actual gap.
+            while (mapped != 0 && mapped < size)
+            {
+                var next = ClampMappedSize(address + mapped, size - mapped, null, -1, allowUnmappedStart: true);
+                if (next == 0) break;
+                mapped += next;
+            }
+            return mapped;
+        }
+
+        private ulong ClampMappedSize(ulong address, ulong size, PreparedStageBindings? prepared, int bufferIndex,
+            bool allowUnmappedStart = false)
         {
             using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.BufferMappedRangeValidation);
             // A whole readable range is the common case and answers for its start too.
@@ -310,6 +324,11 @@ internal static unsafe partial class VulkanVideoPresenter
 
             if (!valid || !_guestMemory.CanRead(address, 1))
             {
+                if (allowUnmappedStart)
+                {
+                    return 0;
+                }
+
                 var context = string.Empty;
                 if (prepared is not null)
                 {

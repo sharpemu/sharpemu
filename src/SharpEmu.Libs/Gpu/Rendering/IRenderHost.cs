@@ -138,8 +138,11 @@ public interface IRenderHost
 
     bool TryReadGuest(ulong address, Span<byte> destination);
 
-    // The part of the range that is mapped from its start; zero when the start is unmapped.
+    // The part of the range that is mapped from its start.
     ulong ClampMappedSize(ulong address, ulong size);
+
+    // Index fetches may be skipped when there is no mapping at the start.
+    internal ulong ClampMappedIndexSize(ulong address, ulong size) => ClampMappedSize(address, size);
 
     ResourceSlotIdentifier FindImage(ref ImageRequest request, bool exactFormat);
 
