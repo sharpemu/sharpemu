@@ -14,6 +14,9 @@ public enum SurfaceMetadataKind : byte
     Dcc,
 }
 
+// A registered metadata range of one surface: what the skip report names when a guest write to it is not taken.
+public readonly record struct SurfaceMetadataRange(SurfaceMetadataKind Kind, ulong Address, ulong Size);
+
 public sealed class SurfaceMetadata
 {
     public SurfaceMetadataKind Kind;

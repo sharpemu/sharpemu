@@ -49,6 +49,11 @@ public sealed partial class RenderExecutor
         }
 
         var unknownBits = dispatchInitiator & ~DispatchInitiatorKnownMask;
+        if (unknownBits != 0 && Diagnostics.SkipReport.Enabled)
+        {
+            Diagnostics.SkipReport.Note(Diagnostics.SkipKind.Unsupported, $"dispatch initiator bits 0x{unknownBits:X8} are ignored", address: compute.Address);
+        }
+
         if (unknownBits != 0 && RenderTrace.Enabled && RenderTrace.UnknownInitiator())
         {
             RenderTrace.Write(
@@ -380,6 +385,7 @@ public sealed partial class RenderExecutor
         }
 
         if (ready) return false;
+        Diagnostics.SkipReport.Note(Diagnostics.SkipKind.DispatchDropped, "dispatch skipped while its linked module compiles", program.Hash);
         var skipped = LinkedCompileSkips.AddOrUpdate(program.Hash, 1, static (_, count) => count + 1);
         if ((skipped & (skipped - 1)) == 0)
             Console.Error.WriteLine($"[GPU][WARN][LINKED_COMPILE] Dispatches of a linked program are skipped while its module compiles: hash=0x{program.Hash:X16} skipped={skipped}.");

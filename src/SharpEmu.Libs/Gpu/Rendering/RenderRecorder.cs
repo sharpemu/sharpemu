@@ -650,6 +650,11 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 throw _host.Fatal(rejection.Message);
             }
 
+            if (Diagnostics.SkipReport.Enabled)
+            {
+                Diagnostics.SkipReport.Note(Diagnostics.SkipKind.DrawDropped, $"image type {(int)rejection.WarningKey.ImageType} cannot back view type {(int)rejection.WarningKey.ViewType}",
+                    rejection.WarningKey.ShaderHash);
+            }
             if (_reportedDrawImageTypeMismatches.Add(rejection.WarningKey))
             {
                 Console.Error.WriteLine($"[GPU][WARN][DRAW_SKIPPED] {rejection.Message} " +

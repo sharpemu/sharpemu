@@ -1930,6 +1930,9 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public bool IsMetadata(ulong address) => _imageCache.IsMetadata(address);
 
+        public bool TryFindMetadata(ulong address, ulong size, out SurfaceMetadataRange metadata) =>
+            _imageCache.TryFindMetadata(address, size, out metadata);
+
         public bool ClearMetadata(ulong address)
         {
             if (_worker)

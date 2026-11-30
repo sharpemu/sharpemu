@@ -321,6 +321,9 @@ public interface IRenderHost
 
     bool IsMetadata(ulong address);
 
+    // The metadata range (HTile, CMask, FMask or DCC bytes) a buffer binding overlaps, when one is registered there.
+    bool TryFindMetadata(ulong address, ulong size, out SurfaceMetadataRange metadata);
+
     // Whether a buffer binding of this size at the address spans the whole metadata surface registered there, as a
     // clear of it does. A small buffer that merely starts where a surface's metadata once lived does not.
     bool CoversMetadata(ulong address, ulong size) => IsMetadata(address);

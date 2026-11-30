@@ -429,6 +429,8 @@ public sealed partial class GuestImageCache
             }
             else
             {
+                Diagnostics.SkipReport.Note(Diagnostics.SkipKind.Unsupported, "cross-format multisample depth overlap: old contents not copied",
+                    address: cachedInfo.Data.Address, size: cachedInfo.Data.Size);
                 Console.Error.WriteLine($"[GPU][WARN] A cross-format multisample depth copy is not supported: cachedFormat={(int)cached.Backing.Format} replacementFormat={(int)replacement.Backing.Format} samples={cached.Backing.Samples}.");
             }
         }
@@ -446,6 +448,8 @@ public sealed partial class GuestImageCache
         }
         else
         {
+            Diagnostics.SkipReport.Note(Diagnostics.SkipKind.Unsupported, "unequal-sample depth overlap: old contents not copied",
+                address: cachedInfo.Data.Address, size: cachedInfo.Data.Size);
             Console.Error.WriteLine($"[GPU][WARN] An unequal-sample depth overlap copy is not supported: cachedSamples={cached.Backing.Samples} replacementSamples={replacement.Backing.Samples}.");
         }
 

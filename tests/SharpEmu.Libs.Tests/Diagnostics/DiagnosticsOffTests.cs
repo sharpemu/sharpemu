@@ -1,0 +1,75 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.Loader;
+using SharpEmu.Libs.Diagnostics;
+using Xunit;
+
+namespace SharpEmu.Libs.Tests.Diagnostics;
+
+// The developer diagnostics are off unless their variable is set; off, a hook must cost nothing on the hot paths.
+[Collection(AllocationMeasurementCollection.Name)]
+public sealed class DiagnosticsOffTests
+{
+    [Fact]
+    public void Cold_skip_report_initialization_allocates_nothing_when_off()
+    {
+        if (SkipReport.Enabled)
+        {
+            return; // the run sets SHARPEMU_SKIP_REPORT: this test covers the default
+        }
+
+        Assert.Equal(0, MeasureColdInitialization(typeof(SkipReport), nameof(SkipReport.ResolveOutputBase)));
+    }
+
+    [Fact]
+    public void A_skip_report_event_allocates_nothing_while_the_report_is_off()
+    {
+        if (SkipReport.Enabled)
+        {
+            return; // the run sets SHARPEMU_SKIP_REPORT: this test covers the default
+        }
+
+        var allocated = AllocationMeasurement.SteadyState(
+            () => SkipReport.Note(SkipKind.DrawDropped, "mesh draw", 0x1234, 0x1000, 0x20),
+            () =>
+            {
+                for (var index = 0; index < 10_000; index++)
+                {
+                    SkipReport.Note(SkipKind.DrawDropped, "mesh draw", (ulong)index, 0x1000, 0x20);
+                }
+            });
+
+        Assert.Equal(0, allocated);
+    }
+
+    private static long MeasureColdInitialization(Type type, params string[] helperMethodNames)
+    {
+        var context = new AssemblyLoadContext("cold diagnostics", isCollectible: true);
+        try
+        {
+            // A fresh type initializer, even if another test has accessed the normal assembly first.
+            var assembly = context.LoadFromAssemblyPath(type.Assembly.Location);
+            var isolated = assembly.GetType(type.FullName!, throwOnError: true)!;
+
+            // Compile the methods without invoking them, so the counter measures the cold initializer's execution.
+            RuntimeHelpers.PrepareMethod(isolated.TypeInitializer!.MethodHandle);
+            foreach (var helperName in helperMethodNames)
+            {
+                if (isolated.GetMethod(helperName, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static) is { } helper)
+                {
+                    RuntimeHelpers.PrepareMethod(helper.MethodHandle);
+                }
+            }
+
+            var handle = isolated.TypeHandle;
+            return AllocationMeasurementCollection.Measure(() => RuntimeHelpers.RunClassConstructor(handle));
+        }
+        finally
+        {
+            context.Unload();
+        }
+    }
+}

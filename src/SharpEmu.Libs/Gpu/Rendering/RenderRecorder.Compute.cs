@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE.Diagnostics;
+using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.ShaderCompiler.Vulkan;
 using Silk.NET.Vulkan;
@@ -83,6 +84,11 @@ internal sealed partial class RenderRecorder
             if (record.GroupsX == 0 || record.GroupsY == 0 || record.GroupsZ == 0)
             {
                 return;
+            }
+
+            if (Diagnostics.SkipReport.Enabled && record.MetadataClear is { } written)
+            {
+                ReportIgnoredMetadataWrites(written, program.Hash);
             }
         }
 
@@ -396,6 +402,28 @@ internal sealed partial class RenderRecorder
         }
 
         return false;
+    }
+
+    // The dispatch runs, but the image cache keeps no HTile, CMask, FMask or DCC bytes: a clear or change the guest
+    // makes through them is lost unless a path above took it.
+    private void ReportIgnoredMetadataWrites(MetadataBufferProbe[] probes, ulong shader)
+    {
+        foreach (var probe in probes)
+        {
+            if (probe.Written && _host.TryFindMetadata(probe.Address, probe.Size, out var metadata))
+            {
+                Diagnostics.SkipReport.Note(Diagnostics.SkipKind.MetadataWriteIgnored, IgnoredMetadataWriteReason(in probe, in metadata), shader,
+                    probe.Address, probe.Size);
+            }
+        }
+    }
+
+    internal static string IgnoredMetadataWriteReason(in MetadataBufferProbe probe, in SurfaceMetadataRange metadata)
+    {
+        var whole = probe.Address <= metadata.Address && probe.Size != 0 && probe.Address + probe.Size >= metadata.Address + metadata.Size;
+        var access = probe.Read ? "rewritten in place" : "written";
+        var extent = whole ? "the whole surface" : "part of the surface";
+        return $"{metadata.Kind} {access} over {extent} by a dispatch; no clear or state change taken";
     }
 
     private bool TryClearMetadata(MetadataBufferProbe[] probes, bool hasExclusiveOr, bool readsOnlyGuardStores)

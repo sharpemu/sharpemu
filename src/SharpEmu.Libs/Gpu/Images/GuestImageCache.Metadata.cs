@@ -613,6 +613,29 @@ public sealed partial class GuestImageCache
         return false;
     }
 
+    // The first registered metadata range the bytes overlap.
+    public bool TryFindMetadata(ulong address, ulong size, out SurfaceMetadataRange found)
+    {
+        found = default;
+        using var held = _lock.Read();
+        var end = address + Math.Max(size, 1UL);
+        for (var index = FirstPossibleMetadataOverlap(address); index < _surfaceMetadata.Count; index++)
+        {
+            var start = _surfaceMetadata.GetKeyAtIndex(index);
+            if (start >= end) break;
+            var metadata = _surfaceMetadata.GetValueAtIndex(index);
+            if (metadata.Invalidated || metadata.Kind == SurfaceMetadataKind.PendingDcc) continue;
+            var extent = Math.Max(1UL, Math.Max(metadata.Size, Math.Max(metadata.RangeSize, metadata.FillSize)));
+            if (start >= address || address - start < extent)
+            {
+                found = new SurfaceMetadataRange(metadata.Kind, start, extent);
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     // A broad clear applies to CMask, FMask and HTile; DCC needs a validated fill value.
     public bool ClearMetadata(ulong address)
     {
