@@ -11,25 +11,46 @@ internal sealed class VideoOutDisplayClock(long openedAt, ulong processCounter, 
     private const int FlipModeAsap = 2;
     private const int FlipModeWindow = 3;
     internal const int FlipModeVsyncMultiple = 4;
+    private long _anchor = openedAt;
+    private ulong _anchorCount;
+    private ulong _anchorProcessCounter = processCounter;
+    private ulong _anchorTimestampCounter = timestampCounter;
     public ulong Count { get; private set; }
     public long LastTimestamp { get; private set; }
     public ulong ProcessCounter { get; private set; }
     public ulong TimestampCounter { get; private set; }
     public ulong ProcessMicroseconds => (ulong)((UInt128)ProcessCounter * 1_000_000 / (ulong)Stopwatch.Frequency);
+    public long Anchor => _anchor;
 
     public void Advance(long timestamp, uint refreshRate)
     {
         var interval = RefreshInterval(refreshRate);
-        var count = (ulong)(Math.Max(0, timestamp - openedAt) / interval);
+        var intervals = (ulong)(Math.Max(0, timestamp - _anchor) / interval);
+        var count = _anchorCount + intervals;
         if (count <= Count) return;
         Count = count;
-        var elapsed = (ulong)interval * count;
-        LastTimestamp = openedAt + (long)elapsed;
-        ProcessCounter = processCounter + elapsed;
-        TimestampCounter = timestampCounter + (ulong)((UInt128)elapsed * timestampFrequency / (ulong)Stopwatch.Frequency);
+        var elapsed = (ulong)interval * intervals;
+        LastTimestamp = _anchor + (long)elapsed;
+        ProcessCounter = _anchorProcessCounter + elapsed;
+        TimestampCounter = _anchorTimestampCounter + (ulong)((UInt128)elapsed * timestampFrequency / (ulong)Stopwatch.Frequency);
     }
 
-    public long NextTimestamp(uint refreshRate) => openedAt + checked((long)(Count + 1) * RefreshInterval(refreshRate));
+    public long NextTimestamp(uint refreshRate) =>
+        _anchor + checked((long)(Count - _anchorCount + 1) * RefreshInterval(refreshRate));
+
+    public void Rebase(long timestamp, uint previousRefreshRate)
+    {
+        Advance(timestamp, previousRefreshRate);
+        if (Count == _anchorCount)
+        {
+            return;
+        }
+
+        _anchor = LastTimestamp;
+        _anchorCount = Count;
+        _anchorProcessCounter = ProcessCounter;
+        _anchorTimestampCounter = TimestampCounter;
+    }
 
     internal static long RefreshInterval(uint refreshRate) => Math.Max(1, Stopwatch.Frequency / Math.Max(1L, refreshRate));
 

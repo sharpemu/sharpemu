@@ -53,10 +53,28 @@ public static partial class VideoOutExports
     // SHARPEMU_GUEST_REFRESH_RATE=<Hz> paces the emulated display (vblanks and flips) at
     // that rate instead of 60 Hz. A game that flips every vblank then runs faster than 60 fps;
     // one whose logic counts frames also runs faster.
-    private static readonly uint GuestRefreshRate =
+    private static readonly uint GuestRefreshRateOverride =
         uint.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_GUEST_REFRESH_RATE"), out var rate) && rate is >= 30 and <= 1000
             ? rate
-            : 60;
+            : 0;
+    private static readonly uint GuestRefreshRate = GuestRefreshRateOverride != 0 ? GuestRefreshRateOverride : 60;
+    private const uint HighOutputRefreshRate = 120;
+    private static int _reportedHighRefreshSupport = -1;
+
+    private static bool IsHighRefreshOutputSupported()
+    {
+        var supported = GuestRefreshRateOverride != 0
+            ? GuestRefreshRateOverride >= 119
+            : HostVideoHost.DisplayRefreshRate >= 119;
+        if (Interlocked.Exchange(ref _reportedHighRefreshSupport, supported ? 1 : 0) != (supported ? 1 : 0))
+        {
+            Console.Error.WriteLine(
+                $"[LOADER][INFO] VideoOut 119.88 Hz output: {(supported ? "supported" : "unsupported")} " +
+                $"(host display {HostVideoHost.DisplayRefreshRate} Hz, SHARPEMU_GUEST_REFRESH_RATE={(GuestRefreshRateOverride == 0 ? "unset" : GuestRefreshRateOverride)}).");
+        }
+
+        return supported;
+    }
 
     private const ulong SceVideoOutRefreshRate59_94Hz = 3;
     private const ulong SceVideoOutRefreshRate119_88Hz = 13;
@@ -417,7 +435,7 @@ public static partial class VideoOutExports
             return OrbisVideoOutErrorUnsupportedOutputMode;
         }
 
-        return mode == SceVideoOutOutputModeDefault || port.RefreshRate >= 119 ? 1 : 0;
+        return mode == SceVideoOutOutputModeDefault || IsHighRefreshOutputSupported() ? 1 : 0;
     }
 
     [SysAbiExport(
@@ -493,10 +511,27 @@ public static partial class VideoOutExports
         }
 
         FlipEventRegistration[] registrations;
+        uint previousRefreshRate;
+        uint refreshRate;
         lock (_stateGate)
         {
             port.OutputMode = mode;
+            previousRefreshRate = port.RefreshRate;
+            refreshRate = GuestRefreshRateOverride != 0 ? GuestRefreshRateOverride
+                : mode == SceVideoOutOutputMode119_88Hz ? HighOutputRefreshRate : GuestRefreshRate;
+            if (refreshRate != previousRefreshRate)
+            {
+                port.DisplayClock.Rebase(Stopwatch.GetTimestamp(), previousRefreshRate);
+                port.OpenTimestamp = port.DisplayClock.Anchor;
+                port.RefreshRate = refreshRate;
+            }
+
             registrations = port.OutputModeEvents.ToArray();
+        }
+
+        if (refreshRate != previousRefreshRate)
+        {
+            Console.Error.WriteLine($"[LOADER][INFO] VideoOut output mode 0x{mode:X}: vblanks now run at {refreshRate} Hz (were {previousRefreshRate} Hz).");
         }
 
         var eventHint = (mode & 0x0000_FFFF_FFFF_FFFFUL) << 16;

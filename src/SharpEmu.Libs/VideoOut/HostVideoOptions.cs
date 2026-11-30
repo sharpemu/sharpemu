@@ -83,8 +83,19 @@ public static class HostVideoHost
 {
     private static HostVideoOptions _currentOptions = HostVideoOptions.Default;
     private static bool _videoConfigured;
+    private static int _displayRefreshRate;
 
     public static HostVideoOptions CurrentOptions => Volatile.Read(ref _currentOptions);
+
+    internal static int DisplayRefreshRate => Volatile.Read(ref _displayRefreshRate);
+
+    internal static void PublishDisplayRefreshRate(int refreshRate)
+    {
+        if (Interlocked.Exchange(ref _displayRefreshRate, refreshRate) != refreshRate)
+        {
+            Console.Error.WriteLine($"[LOADER][INFO] Host display refresh rate: {refreshRate} Hz.");
+        }
+    }
 
     internal static bool IsVideoConfigured => Volatile.Read(ref _videoConfigured);
 

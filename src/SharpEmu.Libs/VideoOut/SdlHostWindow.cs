@@ -108,6 +108,7 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
             $"[LOADER][INFO] SDL3 window ready: mode={_options.WindowMode} " +
             $"size={_options.Width}x{_options.Height} display={_options.DisplayIndex} " +
             $"refresh={(_options.RefreshRate == 0 ? "auto" : _options.RefreshRate)}");
+        PublishDisplayRefreshRate();
         var hdr = HdrState;
         Console.Error.WriteLine(
             $"[LOADER][INFO] SDL3 display HDR: enabled={hdr.Enabled} " +
@@ -155,6 +156,23 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
                     SDL_GetFloatProperty(properties, headroomName, 1f));
             }
         }
+    }
+
+    private void PublishDisplayRefreshRate()
+    {
+        if (_window is null)
+        {
+            return;
+        }
+
+        var display = SDL_GetDisplayForWindow(_window);
+        var mode = display == 0 ? null : SDL_GetCurrentDisplayMode(display);
+        if (mode is null || mode->refresh_rate <= 0)
+        {
+            return;
+        }
+
+        HostVideoHost.PublishDisplayRefreshRate((int)Math.Round(mode->refresh_rate, MidpointRounding.AwayFromZero));
     }
 
     public bool ConsumeSurfaceRestore()
@@ -391,6 +409,12 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
                 case SDL_EventType.SDL_EVENT_WINDOW_DISPLAY_CHANGED:
                 case SDL_EventType.SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
                     _surfaceRestorePending = true;
+                    if (windowEvent.Type is SDL_EventType.SDL_EVENT_WINDOW_DISPLAY_CHANGED or
+                        SDL_EventType.SDL_EVENT_WINDOW_ENTER_FULLSCREEN or SDL_EventType.SDL_EVENT_WINDOW_LEAVE_FULLSCREEN)
+                    {
+                        PublishDisplayRefreshRate();
+                    }
+
                     break;
                 case SDL_EventType.SDL_EVENT_WINDOW_HDR_STATE_CHANGED:
                     _hdrStateChangePending = true;
