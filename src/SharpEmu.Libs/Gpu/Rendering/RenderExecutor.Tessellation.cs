@@ -24,6 +24,7 @@ public sealed partial class RenderExecutor
             (arguments.OffsetSource == DrawOffsetSource.IndirectArguments ? 0 : (int)banks.UserConfig.IndexOffset));
         var firstInstance = arguments.FirstInstance;
         var address = arguments.IndexAddress;
+        var indexArguments = arguments;
         var size = arguments.IndexTypeAndSize switch
         {
             (uint)GuestIndexType.Index8 => 1u,
@@ -44,6 +45,18 @@ public sealed partial class RenderExecutor
             address = checked(address + (ulong)firstIndex * size);
             vertexOffset = BinaryPrimitives.ReadInt32LittleEndian(data[12..]);
             firstInstance = BinaryPrimitives.ReadUInt32LittleEndian(data[16..]);
+            indexArguments = arguments with
+            {
+                IndexAddress = address,
+                IndexCount = count,
+                FirstIndex = firstIndex,
+                IndexBaseAddress = arguments.IndexAddress,
+                IndirectArgumentsAddress = 0,
+            };
+        }
+        if (count != 0 && instances != 0)
+        {
+            count = ClampIndexCount(in indexArguments, size);
         }
         DrawTessellation(submitId, banks, count, instances, address, size, vertexOffset, firstInstance, record);
     }
