@@ -264,6 +264,16 @@ public interface IRenderHost
     // One indexed draw whose counts the GPU reads from the buffer (VkDrawIndexedIndirectCommand layout).
     bool CanShareIndexedBindings(IPreparedBindings stage, ReadOnlySpan<ColorTargetState> colors, in DepthAttachmentState depth) => false;
 
+    // True when the host guards GPU-read indirect draw/dispatch arguments via a compute clamp pass.
+    bool GuardsIndirectArguments => false;
+
+    // Clamps and copies one or more GPU-read indexed indirect draw argument structs into scratch slots before Graphics bindings commit.
+    BufferBinding GuardIndirectIndexedDraw(BufferBinding arguments, ulong argumentsAddress, uint boundIndexRange,
+        ReadOnlySpan<uint> offsets, ulong shaderHash) => arguments;
+
+    // Clamps and copies one GPU-read non-indexed indirect draw argument struct into a scratch slot before Graphics bindings commit.
+    BufferBinding GuardIndirectDraw(BufferBinding arguments, ulong argumentsAddress, ulong shaderHash) => arguments;
+
     void DrawIndexedIndirect(BufferBinding arguments) =>
         throw new NotSupportedException("The render host does not draw from indirect arguments.");
 
@@ -277,6 +287,14 @@ public interface IRenderHost
         throw new NotSupportedException("The render host does not support mesh shaders.");
 
     void Dispatch(uint groupsX, uint groupsY, uint groupsZ);
+
+    // Clamps and copies GPU-read indirect dispatch arguments into a scratch slot before Compute bindings commit.
+    BufferBinding GuardIndirectDispatch(IIndirectDispatchArguments? arguments, ulong argumentsAddress,
+        ReadOnlySpan<int> physicalAxisOfLogical, ulong shaderHash) => default;
+
+    // Executes vkCmdDispatchIndirect from pre-guarded scratch arguments.
+    void DispatchIndirect(BufferBinding arguments) =>
+        throw new NotSupportedException("The render host does not dispatch from indirect arguments.");
 
     // Executes a dispatch from three uint32 group counts in guest memory when the backend can
     // consume the guest buffer directly. Backends without native indirect dispatch return false.
