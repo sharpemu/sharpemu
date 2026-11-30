@@ -12155,9 +12155,12 @@ public static partial class Gen5SpirvTranslator
                     _uintType,
                     UInt(3),
                     value,
-                    _pairedLanes || _waveLowering is HalfWave64Lowering
+                    _pairedLanes || _waveLowering is HalfWave64Lowering || HalvesRunOnOwnSubgroups
                         ? BitwiseAnd(lane, UInt(PairedHalfLaneCount - 1))
                         : lane);
+
+        private bool HalvesRunOnOwnSubgroups =>
+            _waveLowering is EmulatedWave64Lowering && _stage == Gen5SpirvStage.Compute && _request.HostComputeSubgroup32;
 
         // A graphics host subgroup (a fragment one above all) can be partly empty: the lanes past the quads
         // the rasterizer packed into it were never launched. The PS5 wave behind it still has those lanes,
