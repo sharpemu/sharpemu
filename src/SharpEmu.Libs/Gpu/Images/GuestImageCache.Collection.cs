@@ -19,12 +19,13 @@ public sealed partial class GuestImageCache
         RunLockedGarbageCollector(endsFrame);
         if (ReleasePendingStencilPlanes())
         {
-            // The deferred depths no longer hold unsaved planes.
-            RunLockedGarbageCollector(endsFrame: false);
+            // The deferred depths no longer hold unsaved planes. The pass resumes the scan that deferred them, so the
+            // budget's scan throttle (ShouldScanImages), which already let that scan run, does not hold it back.
+            RunLockedGarbageCollector(endsFrame: false, resumesScan: true);
         }
     }
 
-    private void RunLockedGarbageCollector(bool endsFrame)
+    private void RunLockedGarbageCollector(bool endsFrame, bool resumesScan = false)
     {
         using var held = _lock.Hold();
         var tick = endsFrame ? _collectionTick++ : _collectionTick;
@@ -37,7 +38,7 @@ public sealed partial class GuestImageCache
             ManageDeviceMemory(tick);
         }
 
-        if ((_device.Residency is not null || _device.DxgiBudget is not null ||
+        if (!resumesScan && (_device.Residency is not null || _device.DxgiBudget is not null ||
              (_device.MemoryBudgetSupported && _device.LocalBudgetHeap != uint.MaxValue))
             && !ShouldScanImages(tick, endsFrame))
             return;
