@@ -98,7 +98,7 @@ public sealed class LinkedShaderProgramCacheTests
     {
         using var fatal = new FatalScope();
         var guest = CreateGuest();
-        var programs = new ShaderProgramCache(guest.Context, guest.Compiler, guest.Host) { DeferLinking = true };
+        var programs = new ShaderProgramCache(guest.Context, guest.Compiler, guest.Host) { DeferLinking = true, ComputeCallFallback = true };
         var source = guest.Source(CodeAddress, ShaderStage.Compute, PipelineTestGuest.BufferDescriptor(TableAddress, 16, 1, 0));
         var cursor = 0u;
         Assert.False(programs.TryGetProgram(source, PipelineTestGuest.ComputeOptions(32), strict, ref cursor, out _, out _, out var rejection));
@@ -119,6 +119,24 @@ public sealed class LinkedShaderProgramCacheTests
         Assert.DoesNotContain(request.Program.Instructions, instruction => instruction.Opcode == "SSwappcB64");
     }
 
+    // A compute dispatch writes memory later work reads, so a cache that defers linking still links, translates and returns
+    // the complete program for it at once instead of reporting it pending (and the dispatch skipped).
+    [Fact]
+    public void DeferredLinking_ComputeDispatchGetsTheLinkedProgramAtOnce()
+    {
+        using var fatal = new FatalScope();
+        var guest = CreateGuest();
+        var programs = new ShaderProgramCache(guest.Context, guest.Compiler, guest.Host) { DeferLinking = true };
+        var source = guest.Source(CodeAddress, ShaderStage.Compute, PipelineTestGuest.BufferDescriptor(TableAddress, 16, 1, 0));
+        var cursor = 0u;
+        Assert.True(programs.TryGetProgram(source, PipelineTestGuest.ComputeOptions(32), true, ref cursor, out _, out var stage, out var rejection),
+            rejection);
+        Assert.Equal([0x3000ul], stage.CallArguments!);
+        var request = Assert.Single(guest.Compiler.Requests);
+        Assert.DoesNotContain(request.Program.Instructions, instruction => instruction.Opcode == "SSwappcB64");
+        Assert.Contains(request.Program.Instructions, instruction => instruction.Control is ShaderCallEntryControl);
+    }
+
     // The linked program's translation runs on a worker too, and the program stays pending until it is done.
     [Fact]
     public void DeferredLinking_TranslatesTheLinkedProgramOnAWorker()
@@ -133,7 +151,7 @@ public sealed class LinkedShaderProgramCacheTests
             release.Wait(TimeSpan.FromSeconds(30));
             return [];
         });
-        var programs = new ShaderProgramCache(guest.Context, guest.Compiler, guest.Host) { DeferLinking = true };
+        var programs = new ShaderProgramCache(guest.Context, guest.Compiler, guest.Host) { DeferLinking = true, ComputeCallFallback = true };
         var source = guest.Source(CodeAddress, ShaderStage.Compute, PipelineTestGuest.BufferDescriptor(TableAddress, 16, 1, 0));
         bool TryGet(out ShaderStageResources stage, out string rejection)
         {

@@ -137,6 +137,7 @@ public sealed class ShaderPrewarmLinkedReplayTests : IDisposable
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
         Assert.NotNull(field);
         field.SetValue(guest.Programs, new ShaderCallUnionStore(path));
+        guest.Programs.ComputeCallFallback = true;
     }
 
     [Fact]
