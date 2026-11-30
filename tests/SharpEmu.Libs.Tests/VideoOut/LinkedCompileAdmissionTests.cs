@@ -28,6 +28,19 @@ public sealed class LinkedCompileAdmissionTests
         Assert.Equal(LinkedCompileAdmission.Estimate(19 * MiB), reserved);
     }
 
+    // A compile a queue waits for starts with too little free commit while no other linked compile runs, and waits
+    // like any other once one does.
+    [Fact]
+    public void AWaitedCompileStartsAloneWhateverTheFreeCommit()
+    {
+        var admission = WithCommit(() => 3 * GiB);
+        Assert.Equal(Result.Wait, admission.Admit(MiB, out _, out _));
+        Assert.Equal(Result.Admitted, admission.Admit(MiB, out _, out _, Source.WaitedDemand));
+        Assert.Equal(Result.Wait, admission.Admit(MiB, out _, out _, Source.WaitedDemand));
+        admission.Release(MiB);
+        Assert.Equal(Result.Admitted, admission.Admit(MiB, out _, out _, Source.WaitedDemand));
+    }
+
     [Fact]
     public void ALargeCompileWaitsWhileAnotherLargeOneRuns()
     {
