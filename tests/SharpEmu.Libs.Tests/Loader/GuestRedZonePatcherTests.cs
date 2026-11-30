@@ -746,6 +746,118 @@ public sealed class GuestRedZonePatcherTests
         return (code.ToArray(), table);
     }
 
+    // Two switches alternate over the selector bytes: the cases of each one run into the other's dispatch. The base of each table is
+    // the one LEA before the loop only if the other switch's targets are known, so the two have to be resolved together.
+    [Fact]
+    public unsafe void ResolvesTwoSwitchesWhoseCasesReachEachOther()
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            return;
+
+        var function = BuildMutualSwitchFunction(clobberBase: false);
+        using var image = PatchedImage.Create(function.Code, [(0x2100, 0x0001_0100u), (0x2200, 0u)], (SwitchTableOffset, function.Table));
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        Assert.Equal(1, image.Result.RedZoneFunctions);
+        Assert.Equal(0, image.Result.IndirectBranchRefusals);
+        Assert.Equal(0, image.Result.UnrelocatableSites);
+        Assert.Equal(0, image.Result.FailedSites);
+        var call = (delegate* unmanaged<ulong, ulong, ulong>)image.Base;
+        Assert.Equal(image.Base + 0x2100, call(image.Base + 0x2100, image.Base + 0x2200));
+        Assert.Equal(15u, image.ReadUInt32(0x2200));
+    }
+
+    // A case of one switch that overwrites the other table's base gives its load a second definition: neither switch is resolved.
+    [Fact]
+    public void KeepsRefusingTwoMutualSwitchesWhenACaseWritesATableRegister()
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            return;
+
+        var function = BuildMutualSwitchFunction(clobberBase: true);
+        using var image = PatchedImage.Create(function.Code, [(0x2100, 0x0001_0100u), (0x2200, 0u)], (SwitchTableOffset, function.Table));
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.True(image.Result.IndirectBranchRefusals >= 2);
+        }
+    }
+
+    // for (i = 0; i < 4; i += 1) { switch A (table r9) on sel[i]; i++; switch B (table r10) on sel[i]; i++ }: the cases of A fall into B's
+    // step and the cases of B into A's. Returns sel. Windows argument registers; with 'clobberBase' B's second case writes r9.
+    private static (byte[] Code, byte[] Table) BuildMutualSwitchFunction(bool clobberBase)
+    {
+        var code = new List<byte>();
+        var fixups = new List<(int Position, string Label)>();
+        var labels = new Dictionary<string, int>();
+        void Label(string name) => labels[name] = code.Count;
+        void Branch(byte opcode, string label)
+        {
+            code.AddRange([opcode, 0]);
+            fixups.Add((code.Count - 1, label));
+        }
+
+        var leaTableA = 0;
+        var leaTableB = 0;
+        code.AddRange([0x48, 0x89, 0x4C, 0x24, 0xF8]);              // mov [rsp-8], rcx
+        leaTableA = code.Count;
+        code.AddRange([0x4C, 0x8D, 0x0D, 0, 0, 0, 0]);              // lea r9, [rip + table A]
+        leaTableB = code.Count;
+        code.AddRange([0x4C, 0x8D, 0x15, 0, 0, 0, 0]);              // lea r10, [rip + table B]
+        code.AddRange([0x45, 0x31, 0xC0]);                          // xor r8d, r8d
+        Label("A");
+        code.AddRange([0x42, 0x0F, 0xB6, 0x04, 0x01]);              // movzx eax, byte [rcx + r8]
+        code.AddRange([0x48, 0x83, 0xF8, 0x01]);                    // cmp rax, 1
+        Branch(0x77, "done");                                       // ja done
+        code.AddRange([0x49, 0x63, 0x04, 0x81]);                    // movsxd rax, dword [r9 + rax*4]
+        code.AddRange([0x4C, 0x01, 0xC8]);                          // add rax, r9
+        code.AddRange([0xFF, 0xE0]);                                // jmp rax
+        Label("A0");
+        code.AddRange([0x83, 0x02, 0x01]);                          // add dword [rdx], 1
+        Branch(0xEB, "stepB");
+        Label("A1");
+        code.AddRange([0x83, 0x02, 0x02]);                          // add dword [rdx], 2
+        Branch(0xEB, "stepB");
+        Label("stepB");
+        code.AddRange([0x49, 0xFF, 0xC0]);                          // inc r8
+        code.AddRange([0x49, 0x83, 0xF8, 0x04]);                    // cmp r8, 4
+        Branch(0x73, "done");                                       // jae done
+        code.AddRange([0x42, 0x0F, 0xB6, 0x04, 0x01]);              // movzx eax, byte [rcx + r8]
+        code.AddRange([0x48, 0x83, 0xF8, 0x01]);                    // cmp rax, 1
+        Branch(0x77, "done");                                       // ja done
+        code.AddRange([0x49, 0x63, 0x04, 0x82]);                    // movsxd rax, dword [r10 + rax*4]
+        code.AddRange([0x4C, 0x01, 0xD0]);                          // add rax, r10
+        code.AddRange([0xFF, 0xE0]);                                // jmp rax
+        Label("B0");
+        code.AddRange([0x83, 0x02, 0x04]);                          // add dword [rdx], 4
+        Branch(0xEB, "stepA");
+        Label("B1");
+        code.AddRange(clobberBase ? [0x4D, 0x89, 0xC1] : [0x83, 0x02, 0x08]); // add dword [rdx], 8 (or mov r9, r8)
+        Branch(0xEB, "stepA");
+        Label("stepA");
+        code.AddRange([0x49, 0xFF, 0xC0]);                          // inc r8
+        code.AddRange([0x49, 0x83, 0xF8, 0x04]);                    // cmp r8, 4
+        Branch(0x73, "done");                                       // jae done
+        Branch(0xEB, "A");
+        Label("done");
+        code.AddRange([0x48, 0x8B, 0x44, 0x24, 0xF8]);              // mov rax, [rsp-8]
+        code.Add(0xC3);                                             // ret
+        var bytes = code.ToArray();
+        foreach (var (position, label) in fixups)
+        {
+            bytes[position] = unchecked((byte)(sbyte)(labels[label] - (position + 1)));
+        }
+
+        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(leaTableA + 3), SwitchTableOffset - (leaTableA + 7));
+        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(leaTableB + 3), SwitchTableOffset + 16 - (leaTableB + 7));
+        var table = new byte[16 + 2 * sizeof(int)];
+        BinaryPrimitives.WriteInt32LittleEndian(table.AsSpan(0), labels["A0"] - SwitchTableOffset);
+        BinaryPrimitives.WriteInt32LittleEndian(table.AsSpan(4), labels["A1"] - SwitchTableOffset);
+        BinaryPrimitives.WriteInt32LittleEndian(table.AsSpan(16), labels["B0"] - (SwitchTableOffset + 16));
+        BinaryPrimitives.WriteInt32LittleEndian(table.AsSpan(20), labels["B1"] - (SwitchTableOffset + 16));
+        return (bytes, table);
+    }
+
     // for (i = 0; i < 4; i++) switch (sel[i]) { case n: *acc += 1 << n; } with the table address in r9 from before the loop;
     // returns sel. Windows argument registers; with 'clobberBase' the last case writes r9 instead of its store.
     private static (byte[] Code, byte[] Table) BuildLoopSwitchFunction(bool clobberBase)

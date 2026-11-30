@@ -572,6 +572,7 @@ internal static partial class GuestRedZonePatcher
         if (unresolved is not null)
         {
             jumpTargets ??= new();
+            List<int>? stuck = null;
             foreach (var jumpIndex in unresolved)
             {
                 var targets = new List<ulong>();
@@ -588,10 +589,28 @@ internal static partial class GuestRedZonePatcher
                         jumpTargets,
                         targets))
                 {
-                    return false;
+                    (stuck ??= new()).Add(jumpIndex);
+                    continue;
                 }
 
                 jumpTargets[jumpIndex] = targets;
+            }
+
+            // Switches whose case bodies reach each other's table loads each need the other's edges.
+            if (stuck is not null &&
+                !TryResolveJumpTablesJointly(
+                    memory,
+                    programHeaders,
+                    imageBase,
+                    decoded,
+                    functionStart,
+                    functionEnd,
+                    instructionBoundaries!,
+                    branchTargets,
+                    stuck,
+                    jumpTargets))
+            {
+                return false;
             }
         }
 
@@ -604,6 +623,85 @@ internal static partial class GuestRedZonePatcher
         }
 
         return true;
+    }
+
+    // Names every stuck switch's table, each one with the edges of the tables named before it, then re-resolves each one with the other
+    // switches' current tables as edges until no table changes. The result is a fixed point: every table's base has
+    // its one reaching definition in a flow graph that holds all the tables' edges, so by induction on the steps of
+    // an execution each indirect jump lands inside its table. Any switch that fails to confirm fails the whole set.
+    private static bool TryResolveJumpTablesJointly(
+        IVirtualMemory memory,
+        IReadOnlyList<ProgramHeader> programHeaders,
+        ulong imageBase,
+        IReadOnlyList<DecodedInstruction> decoded,
+        ulong functionStart,
+        ulong functionEnd,
+        IReadOnlySet<ulong> instructionBoundaries,
+        IReadOnlySet<ulong> knownBranchTargets,
+        IReadOnlyList<int> stuck,
+        Dictionary<int, List<ulong>> resolvedJumps)
+    {
+        const int MaximumRounds = 4;
+        var tentative = new Dictionary<int, List<ulong>>();
+        var pending = stuck.ToList();
+        while (pending.Count != 0)
+        {
+            var progressed = false;
+            foreach (var jumpIndex in pending.ToArray())
+            {
+                var known = new Dictionary<int, List<ulong>>(resolvedJumps);
+                foreach (var (other, otherTargets) in tentative) known[other] = otherTargets;
+                var targets = new List<ulong>();
+                if (TryResolveSlicedJumpTable(
+                        memory, programHeaders, imageBase, decoded, jumpIndex, functionStart, functionEnd,
+                        instructionBoundaries, knownBranchTargets, known, targets, confirm: false))
+                {
+                    tentative[jumpIndex] = targets;
+                    pending.Remove(jumpIndex);
+                    progressed = true;
+                }
+            }
+
+            if (!progressed)
+            {
+                return false;
+            }
+        }
+
+        for (var round = 0; round < MaximumRounds; round++)
+        {
+            var changed = false;
+            foreach (var jumpIndex in stuck)
+            {
+                var others = new Dictionary<int, List<ulong>>(resolvedJumps);
+                foreach (var (other, otherTargets) in tentative)
+                {
+                    if (other != jumpIndex) others[other] = otherTargets;
+                }
+
+                var targets = new List<ulong>();
+                if (!TryResolveSlicedJumpTable(
+                        memory, programHeaders, imageBase, decoded, jumpIndex, functionStart, functionEnd,
+                        instructionBoundaries, knownBranchTargets, others, targets))
+                {
+                    return false;
+                }
+
+                if (!targets.SequenceEqual(tentative[jumpIndex]))
+                {
+                    tentative[jumpIndex] = targets;
+                    changed = true;
+                }
+            }
+
+            if (!changed)
+            {
+                foreach (var (jumpIndex, targets) in tentative) resolvedJumps[jumpIndex] = targets;
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static bool TryResolveJumpTable(
@@ -789,7 +887,8 @@ internal static partial class GuestRedZonePatcher
         IReadOnlySet<ulong> instructionBoundaries,
         IReadOnlySet<ulong> knownBranchTargets,
         IReadOnlyDictionary<int, List<ulong>>? resolvedJumps,
-        List<ulong> targets)
+        List<ulong> targets,
+        bool confirm = true)
     {
         var jump = decoded[jumpIndex].Instruction;
         if (jump.Mnemonic != Mnemonic.Jmp || jump.OpCount != 1 || jump.GetOpKind(0) != OpKind.Register ||
@@ -917,7 +1016,7 @@ internal static partial class GuestRedZonePatcher
             targets.Add(target);
         }
 
-        if (index is not null &&
+        if (confirm && index is not null &&
             (!TryFindReachingTableAddress(decoded, index, loadIndex, tableRegister, jumpIndex, targets.GetRange(firstTarget, targets.Count - firstTarget),
                 resolvedJumps!, factory, out var confirmedAddress) || confirmedAddress != tableAddress))
         {
