@@ -28,6 +28,9 @@ public static partial class AgcExports
     {
         public virtual bool IsDispatch => false;
 
+        // The guest marker scope the work was issued under, while guest command labels are on.
+        public GuestMarkerScope? GuestMarkerScope { get; set; }
+
         public virtual int CostKind => IsDispatch ? Diagnostics.ItemCostTally.Dispatch : Diagnostics.ItemCostTally.ResolvedDraw;
     }
 
@@ -312,8 +315,22 @@ public static partial class AgcExports
             }
         }
 
+        // The marker scope of the commands this thread records at once, without the stream thread (no Sink).
+        internal void SetGuestMarkerScope(GuestMarkerScope? scope)
+        {
+            if (_recorder is not null)
+            {
+                _recorder.GuestMarkerScope = scope;
+            }
+        }
+
         public void RunDeferred(DeferredWork work)
         {
+            if (GuestCommandLabels.Enabled)
+            {
+                _recorder!.GuestMarkerScope = work.GuestMarkerScope;
+            }
+
             if (work is DeferredDraw deferred)
             {
                 JoinDeferredDraw(deferred);
@@ -331,6 +348,11 @@ public static partial class AgcExports
 
         internal void RunDeferred(DeferredWork work, RenderRecorder recorder)
         {
+            if (GuestCommandLabels.Enabled)
+            {
+                recorder.GuestMarkerScope = work.GuestMarkerScope;
+            }
+
             switch (work)
             {
                 case ResolvedDrawWork draw:

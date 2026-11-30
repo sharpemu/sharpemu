@@ -5,6 +5,9 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
 using SharpEmu.Libs.Diagnostics;
+using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.Libs.VideoOut;
+using Silk.NET.Vulkan;
 using Xunit;
 
 namespace SharpEmu.Libs.Tests.Diagnostics;
@@ -13,6 +16,32 @@ namespace SharpEmu.Libs.Tests.Diagnostics;
 [Collection(AllocationMeasurementCollection.Name)]
 public sealed class DiagnosticsOffTests
 {
+    [Fact]
+    public void First_present_label_allocates_nothing_with_debug_utils_off()
+    {
+        // A presenter with no debug-utils entry points, without creating a window or device.
+        var presenter = typeof(VulkanVideoPresenter).GetNestedType("Presenter", BindingFlags.NonPublic)!;
+        var instance = RuntimeHelpers.GetUninitializedObject(presenter);
+        presenter.GetField("_commandBuffer", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(instance, new CommandBuffer((nint)1));
+        var begin = presenter.GetMethod("BeginPresentDebugLabel", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .CreateDelegate<Action<ulong>>(instance);
+
+        var allocated = AllocationMeasurementCollection.Measure(() => begin(0x1000));
+        Assert.Equal(0, allocated);
+    }
+
+    [Fact]
+    public void Cold_guest_command_labels_initialization_allocates_nothing_when_off()
+    {
+        if (GuestCommandLabels.Enabled)
+        {
+            return; // the run sets SHARPEMU_VK_DEBUG_LABELS=1: this test covers the default
+        }
+
+        Assert.Equal(0, MeasureColdInitialization(typeof(GuestCommandLabels), nameof(GuestCommandLabels.IsEnabled)));
+    }
+
     [Fact]
     public void Cold_skip_report_initialization_allocates_nothing_when_off()
     {

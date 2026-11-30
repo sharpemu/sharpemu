@@ -1523,6 +1523,33 @@ internal static unsafe partial class VulkanVideoPresenter
             _presenter.InsertDebugLabel(command, label);
         }
 
+        // The buffer whose command label is open. Labels record like state (no barrier is flushed for them), so a deferred
+        // barrier still lands next to the command that needs it, inside its label.
+        private nint _commandLabelBuffer;
+
+        void IRenderHost.BeginCommandLabel(GuestMarkerScope? scope, in CommandLabel label)
+        {
+            if (CommandLabelTracker.Active is not { } labels)
+            {
+                return;
+            }
+
+            using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.CommandLabels);
+            Span<byte> name = stackalloc byte[CommandLabel.MaximumBytes];
+            _commandLabelBuffer = BeginBatchedGuestStateCommands().Handle;
+            labels.Begin(_commandLabelBuffer, scope, label.Format(name));
+        }
+
+        void IRenderHost.EndCommandLabel()
+        {
+            if (CommandLabelTracker.Active is { } labels && _commandLabelBuffer != 0)
+            {
+                using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.CommandLabels);
+                labels.End(_commandLabelBuffer);
+                _commandLabelBuffer = 0;
+            }
+        }
+
         void IRenderHost.DrawIndexed(uint indexCount, uint instanceCount, uint firstIndex, int vertexOffset, uint firstInstance)
         {
             using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawRecording);

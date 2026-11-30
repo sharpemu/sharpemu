@@ -17,8 +17,11 @@ internal sealed partial class RenderRecorder
 
     public void Record(ResolvedDispatch record)
     {
+        var labelled = false;
         try
         {
+            labelled = GuestCommandLabels.Enabled && !record.Skipped && BeginCommandLabel(new CommandLabel(CommandLabelKind.Dispatch,
+                record.Program.Input.Stage.Program?.Hash ?? 0, 0, record.Sequence, record.SubmitId));
             RecordDispatch(record);
         }
         finally
@@ -27,6 +30,12 @@ internal sealed partial class RenderRecorder
             if (_returnsRecords)
             {
                 _pool.Return(record);
+            }
+
+            // Last: a failing label call must not skip the release above.
+            if (labelled)
+            {
+                _host.EndCommandLabel();
             }
         }
     }

@@ -88,6 +88,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     _pipelineCache = default;
                 }
                 SharpEmu.Libs.Gpu.Vulkan.DeviceFaultReport.Detach(_device);
+                SharpEmu.Libs.Gpu.Vulkan.CommandLabelTracker.Active = null;
                 _vk.DestroyDevice(_device, null);
                 _device = default;
             }

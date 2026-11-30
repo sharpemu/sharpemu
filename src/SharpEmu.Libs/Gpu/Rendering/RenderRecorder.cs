@@ -315,10 +315,15 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
 
     public long NextSequence() => ++_sequence;
 
+    // The guest marker scope of the next recorded command (GuestCommandLabels); an instant scope labels that command only.
+    internal GuestMarkerScope? GuestMarkerScope { get; set; }
+
     public void Record(ResolvedDraw record)
     {
+        var labelled = false;
         try
         {
+            labelled = GuestCommandLabels.Enabled && BeginCommandLabel(record);
             RecordDraw(record);
         }
         finally
@@ -328,7 +333,45 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             {
                 _pool.Return(record);
             }
+
+            // Last: a failing label call must not skip the release above.
+            if (labelled)
+            {
+                _host.EndCommandLabel();
+            }
         }
+    }
+
+    private bool BeginCommandLabel(ResolvedDraw record)
+    {
+        var programs = record.State.Programs;
+        var label = record.Kind switch
+        {
+            ResolvedDrawKind.Draw or ResolvedDrawKind.Tessellation => new CommandLabel(CommandLabelKind.Draw,
+                programs?.VertexInput.Stage.Program?.Hash ?? 0, record.State.PixelActive ? programs?.PixelInput.Stage.Program?.Hash ?? 0 : 0,
+                record.Sequence, record.SubmitId),
+            ResolvedDrawKind.ClearColorTargets => new CommandLabel(CommandLabelKind.Clear, 0, 0, record.Sequence, record.SubmitId),
+            ResolvedDrawKind.MultisampleResolve => new CommandLabel(CommandLabelKind.Resolve, 0, 0, record.Sequence, record.SubmitId),
+            ResolvedDrawKind.DepthStencilCopy => new CommandLabel(CommandLabelKind.DepthCopy, 0, 0, record.Sequence, record.SubmitId),
+            _ => (CommandLabel?)null,
+        };
+        return label is { } command && BeginCommandLabel(in command);
+    }
+
+    private bool BeginCommandLabel(in CommandLabel label)
+    {
+        if (!_host.IsRecording)
+        {
+            return false;
+        }
+
+        _host.BeginCommandLabel(GuestMarkerScope, in label);
+        if (GuestMarkerScope is { Instant: true } instant)
+        {
+            GuestMarkerScope = instant.Parent;
+        }
+
+        return true;
     }
 
     private void RecordDraw(ResolvedDraw record)

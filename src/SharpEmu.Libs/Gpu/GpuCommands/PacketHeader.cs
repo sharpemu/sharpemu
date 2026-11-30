@@ -93,6 +93,8 @@ public static class PacketCustomCode
     public const uint WaitMemory32 = 0x0A;
     public const uint PushMarker = 0x0B;
     public const uint PopMarker = 0x0C;
+    // SharpEmu's own encoding of sceAgcDcbSetMarker (a point marker); the guest library never writes it.
+    public const uint SetMarker = 0x0D;
     public const uint ShaderRegisterTable = 0x11;
     public const uint ContextRegisterTable = 0x12;
     public const uint UserConfigRegisterTable = 0x13;

@@ -3,6 +3,7 @@
 
 namespace SharpEmu.Libs.VideoOut;
 
+using System.Runtime.CompilerServices;
 using System.Text;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Pipelines;
@@ -318,6 +319,26 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 Console.Error.WriteLine("[LOADER][INFO] Vulkan debug labels enabled.");
             }
+
+            if (SharpEmu.Libs.Gpu.Rendering.GuestCommandLabels.Enabled &&
+                _cmdBeginDebugUtilsLabel is not null &&
+                _cmdInsertDebugUtilsLabel is not null &&
+                _cmdEndDebugUtilsLabel is not null)
+            {
+                SharpEmu.Libs.Gpu.Vulkan.CommandLabelTracker.Active = new(new DebugLabelCommands(this));
+            }
+        }
+
+        // Adapts CommandLabelTracker to the presenter's shared UTF-8 debug-utils label helpers.
+        private sealed class DebugLabelCommands(Presenter presenter) : SharpEmu.Libs.Gpu.Vulkan.IDebugLabelCommands
+        {
+            public void Begin(nint commandBuffer, ReadOnlySpan<byte> label, SharpEmu.Libs.Gpu.Vulkan.LabelColor color) =>
+                presenter.BeginDebugLabel(new CommandBuffer(commandBuffer), label, color);
+
+            public void Insert(nint commandBuffer, ReadOnlySpan<byte> label, SharpEmu.Libs.Gpu.Vulkan.LabelColor color) =>
+                presenter.InsertDebugLabel(new CommandBuffer(commandBuffer), label, color);
+
+            public void End(nint commandBuffer) => presenter.EndDebugLabel(new CommandBuffer(commandBuffer));
         }
 
         internal void SetDebugName(ObjectType objectType, ulong objectHandle, string name)
@@ -343,51 +364,79 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
-        internal void InsertDebugLabel(CommandBuffer commandBuffer, string name)
+        internal void BeginDebugLabel(CommandBuffer commandBuffer, ReadOnlySpan<byte> name, SharpEmu.Libs.Gpu.Vulkan.LabelColor color)
         {
-            if (_cmdInsertDebugUtilsLabel is null || commandBuffer.Handle == 0) return;
-            var bytes = NullTerminatedUtf8(name);
-            fixed (byte* namePointer = bytes)
-            {
-                var label = new DebugUtilsLabelEXT
-                {
-                    SType = StructureType.DebugUtilsLabelExt,
-                    PLabelName = namePointer,
-                };
-                _cmdInsertDebugUtilsLabel(commandBuffer, &label);
-            }
-        }
-
-        private void BeginDebugLabel(CommandBuffer commandBuffer, string name)
-        {
-            if (_cmdBeginDebugUtilsLabel is null ||
-                commandBuffer.Handle == 0)
+            if (_cmdBeginDebugUtilsLabel is null || commandBuffer.Handle == 0)
             {
                 return;
             }
 
-            var bytes = NullTerminatedUtf8(name);
-            fixed (byte* namePointer = bytes)
-            {
-                var label = new DebugUtilsLabelEXT
-                {
-                    SType = StructureType.DebugUtilsLabelExt,
-                    PLabelName = namePointer,
-                };
-                label.Color[0] = 0.20f;
-                label.Color[1] = 0.60f;
-                label.Color[2] = 1.00f;
-                label.Color[3] = 1.00f;
-                _cmdBeginDebugUtilsLabel(commandBuffer, &label);
-            }
+            RecordDebugLabel(_cmdBeginDebugUtilsLabel, commandBuffer, name, color.Red, color.Green, color.Blue, 1.0f);
         }
 
-        private void EndDebugLabel(CommandBuffer commandBuffer)
+        internal void InsertDebugLabel(CommandBuffer commandBuffer, ReadOnlySpan<byte> name, SharpEmu.Libs.Gpu.Vulkan.LabelColor color)
+        {
+            if (_cmdInsertDebugUtilsLabel is null || commandBuffer.Handle == 0)
+            {
+                return;
+            }
+
+            RecordDebugLabel(_cmdInsertDebugUtilsLabel, commandBuffer, name, color.Red, color.Green, color.Blue, 1.0f);
+        }
+
+        internal void InsertDebugLabel(CommandBuffer commandBuffer, string name)
+        {
+            if (_cmdInsertDebugUtilsLabel is null || commandBuffer.Handle == 0)
+            {
+                return;
+            }
+
+            RecordDebugLabel(_cmdInsertDebugUtilsLabel, commandBuffer, NullTerminatedUtf8(name), 0.0f, 0.0f, 0.0f, 0.0f);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void BeginPresentDebugLabel(ulong address)
+        {
+            if (!_vulkanDebugUtilsEnabled || _cmdBeginDebugUtilsLabel is null || _commandBuffer.Handle == 0)
+            {
+                return;
+            }
+
+            var color = SharpEmu.Libs.Gpu.Vulkan.CommandLabelTracker.CommandColor;
+            RecordDebugLabel(_cmdBeginDebugUtilsLabel, _commandBuffer,
+                NullTerminatedUtf8($"SharpEmu present image 0x{address:X16}"), color.Red, color.Green, color.Blue, 1.0f);
+        }
+
+        internal void EndDebugLabel(CommandBuffer commandBuffer)
         {
             if (_cmdEndDebugUtilsLabel is not null &&
                 commandBuffer.Handle != 0)
             {
                 _cmdEndDebugUtilsLabel(commandBuffer);
+            }
+        }
+
+        private static void RecordDebugLabel(
+            delegate* unmanaged<CommandBuffer, DebugUtilsLabelEXT*, void> command,
+            CommandBuffer commandBuffer,
+            ReadOnlySpan<byte> name,
+            float red,
+            float green,
+            float blue,
+            float alpha)
+        {
+            fixed (byte* namePointer = name)
+            {
+                var label = new DebugUtilsLabelEXT
+                {
+                    SType = StructureType.DebugUtilsLabelExt,
+                    PLabelName = namePointer,
+                };
+                label.Color[0] = red;
+                label.Color[1] = green;
+                label.Color[2] = blue;
+                label.Color[3] = alpha;
+                command(commandBuffer, &label);
             }
         }
 

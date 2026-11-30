@@ -250,6 +250,12 @@ public interface IRenderHost
 
     void InsertDrawTraceMarker(string label) { }
 
+    // Debug labels around one guest command (GuestCommandLabels): the recording command buffer first opens and closes guest
+    // marker labels until it runs under scope, then opens the command's own label, which EndCommandLabel closes.
+    void BeginCommandLabel(GuestMarkerScope? scope, in CommandLabel label) { }
+
+    void EndCommandLabel() { }
+
     void DrawMeshTasks(uint groupCountX, uint groupCountY, uint groupCountZ) =>
         throw new NotSupportedException("The render host does not support mesh shaders.");
 

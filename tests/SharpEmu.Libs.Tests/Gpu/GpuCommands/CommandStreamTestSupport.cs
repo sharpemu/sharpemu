@@ -68,6 +68,13 @@ internal sealed class RecordingCommandStreamHost : ICommandStreamHost
 
     public List<string> Calls { get; } = new();
 
+    public bool TracksGuestMarkers { get; init; }
+
+    // Every scope the interpreter set, in order.
+    public List<SharpEmu.Libs.Gpu.Rendering.GuestMarkerScope?> MarkerScopes { get; } = new();
+
+    public void SetGuestMarkerScope(SharpEmu.Libs.Gpu.Rendering.GuestMarkerScope? scope) => MarkerScopes.Add(scope);
+
     public List<(string Operation, ulong Address, ulong Size, byte[] Bytes)> TracedWrites { get; } = new();
 
     public void TraceGuestWrite(string operation, ulong address, ulong size)

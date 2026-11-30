@@ -66,10 +66,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private static readonly bool _vulkanDebugUtilsEnabled =
             SharpEmu.Libs.Gpu.GpuCommands.IndexedDrawTrace.Enabled ||
             _vulkanValidationEnabled ||
-            string.Equals(
-                Environment.GetEnvironmentVariable("SHARPEMU_VK_DEBUG_LABELS"),
-                "1",
-                StringComparison.Ordinal);
+            SharpEmu.Libs.Gpu.Rendering.GuestCommandLabels.Enabled;
         private static readonly string? _traceGuestImagesMode =
             Environment.GetEnvironmentVariable("SHARPEMU_TRACE_GUEST_IMAGES");
         private static readonly bool _traceGuestImagesEnabled =

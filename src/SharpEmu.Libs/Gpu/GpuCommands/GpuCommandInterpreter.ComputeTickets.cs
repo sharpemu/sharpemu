@@ -152,7 +152,8 @@ public sealed partial class GpuCommandInterpreter
                         return true;
                     }
                 }
-                else if (!(custom is PacketCustomCode.Zero or PacketCustomCode.PushMarker or PacketCustomCode.PopMarker or PacketCustomCode.AcquireMemory or
+                else if (!(custom is PacketCustomCode.Zero or PacketCustomCode.PushMarker or PacketCustomCode.PopMarker or PacketCustomCode.SetMarker or
+                    PacketCustomCode.AcquireMemory or
                     PacketCustomCode.WriteData))
                 {
                     // An acquire is a GPU ordering point and a write-data writes memory only: neither changes a register, and a

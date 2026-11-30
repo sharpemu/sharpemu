@@ -270,9 +270,45 @@ public sealed partial class GpuCommandInterpreter
         }
     }
 
-    internal uint PushMarkerPacket(in PacketContext packet, ReadOnlySpan<uint> payload) => packet.Length - 1;
+    internal uint PushMarkerPacket(in PacketContext packet, ReadOnlySpan<uint> payload)
+    {
+        if (_markers is { } markers)
+        {
+            var text = MarkerText(packet, payload);
+            var name = markers.Push(text) ? markers.Current!.Name : Rendering.GuestMarkerScope.NameOf(text);
+            GuestMarkerCensus.Note(GuestMarkerCensus.Event.Push, QueueId, name);
+            _host.SetGuestMarkerScope(markers.Current);
+        }
 
-    internal uint PopMarkerPacket(in PacketContext packet, ReadOnlySpan<uint> payload) => packet.Length - 1;
+        return packet.Length - 1;
+    }
+
+    internal uint PopMarkerPacket(in PacketContext packet, ReadOnlySpan<uint> payload)
+    {
+        if (_markers is { } markers)
+        {
+            GuestMarkerCensus.Note(markers.Pop() ? GuestMarkerCensus.Event.Pop : GuestMarkerCensus.Event.UnmatchedPop, QueueId);
+            _host.SetGuestMarkerScope(markers.Current);
+        }
+
+        return packet.Length - 1;
+    }
+
+    // A point marker labels the next command of the queue; the queue's scope stays as it is.
+    internal uint SetMarkerPacket(in PacketContext packet, ReadOnlySpan<uint> payload)
+    {
+        if (_markers is { } markers)
+        {
+            var marker = Rendering.GuestMarkerScope.Create(markers.Current, MarkerText(packet, payload), instant: true);
+            GuestMarkerCensus.Note(GuestMarkerCensus.Event.Set, QueueId, marker.Name);
+            _host.SetGuestMarkerScope(marker);
+        }
+
+        return packet.Length - 1;
+    }
+
+    private static ReadOnlySpan<uint> MarkerText(in PacketContext packet, ReadOnlySpan<uint> payload) =>
+        payload[..Math.Min(payload.Length, (int)packet.Length - 1)];
 
     internal uint FlipPacket(in PacketContext packet, ReadOnlySpan<uint> payload)
     {

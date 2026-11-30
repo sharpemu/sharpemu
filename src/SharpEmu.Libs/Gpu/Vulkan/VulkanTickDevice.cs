@@ -75,6 +75,7 @@ internal sealed unsafe class VulkanCommandPool : IGpuCommandBufferSource, IDispo
     public void EndBuffer(nint buffer, bool hostRead)
     {
         var command = new CommandBuffer(buffer);
+        CommandLabelTracker.Active?.Close(buffer);
         _profile?.WriteMarker(command, VulkanCommandProfile.IntervalKind.Tail);
         if (hostRead)
         {

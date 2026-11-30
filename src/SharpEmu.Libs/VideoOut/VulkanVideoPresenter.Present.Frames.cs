@@ -293,9 +293,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 (!_tracedPresentedSwapchain ||
                  periodicDumpInterval > 0 && presentedCount % periodicDumpInterval == 0);
             _tracedPresentedSwapchain |= traceDestination;
-            BeginDebugLabel(
-                _commandBuffer,
-                $"SharpEmu present image 0x{source.Address:X16}");
+            BeginPresentDebugLabel(source.Address);
 
             var sourceToTransfer = new ImageMemoryBarrier2
             {
@@ -721,7 +719,10 @@ internal static unsafe partial class VulkanVideoPresenter
                 null,
                 2,
                 barriers);
-            EndDebugLabel(_commandBuffer);
+            if (_vulkanDebugUtilsEnabled)
+            {
+                EndDebugLabel(_commandBuffer);
+            }
         }
 
         private void TraceSwapchainReadback()
