@@ -20,6 +20,7 @@ internal enum BarrierSource
     Upload,
     Sweep,
     IndirectDispatch,
+    IndirectGuard,
     HostRead,
     GlobalDataShare,
     Download,

@@ -2274,6 +2274,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private void DestroyRenderPipelines()
         {
+            _indirectGuardPipeline?.Dispose();
+            _indirectGuardPipeline = null;
             _meshIndirectPipeline?.Dispose();
             _meshIndirectPipeline = null;
             foreach (var entry in _pipelineEntries.Values)
