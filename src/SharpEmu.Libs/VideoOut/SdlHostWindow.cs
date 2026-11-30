@@ -74,6 +74,14 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
             throw new InvalidOperationException($"SDL video initialization failed: {GetError()}");
         }
 
+        if (OperatingSystem.IsWindows())
+        {
+            // A present thread that stops pumping messages for 5 s (blocked behind a long driver compile) gets its window
+            // replaced by a DWM ghost. The ghost never releases the swapchain images, so the next present waits on an
+            // acquire that never signals and the window stays frozen for good.
+            DisableProcessWindowsGhosting();
+        }
+
         var flags = SDL_WindowFlags.SDL_WINDOW_VULKAN |
                     SDL_WindowFlags.SDL_WINDOW_RESIZABLE |
                     SDL_WindowFlags.SDL_WINDOW_HIGH_PIXEL_DENSITY |
@@ -868,6 +876,9 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
             }
         }
     }
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern void DisableProcessWindowsGhosting();
 
     private static SDL_Window* CreateWindow(string title, int width, int height, SDL_WindowFlags flags)
     {
