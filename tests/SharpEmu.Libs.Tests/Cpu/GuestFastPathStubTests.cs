@@ -90,6 +90,48 @@ public sealed unsafe class GuestFastPathStubTests
     }
 
     [Theory]
+    [InlineData(DirectExecutionBackend.PthreadGetthreadidStubNid)]
+    [InlineData(DirectExecutionBackend.PosixPthreadGetthreadidStubNid)]
+    public void TheThreadIdStubAnswersTheIdTheExportPublished(string nid)
+    {
+        if (!NativeWindows)
+        {
+            return;
+        }
+
+        var tlsIndex = TlsAlloc();
+        var block = (byte*)NativeMemory.AllocZeroed(GuestFastPath.BlockSize);
+        try
+        {
+            if (tlsIndex >= DirectExecutionBackend.WindowsTlsMaximumSlots)
+            {
+                return;
+            }
+
+            using var threadId = new GuestStubTests.GuestStubHarness(fallback => DirectExecutionBackend.EmitGuestThreadStub(nid, tlsIndex, fallback));
+            Assert.True(TlsSetValue(tlsIndex, 0));
+            Assert.Equal(Sentinel, threadId.Call(0, 0, 0, 0, 0));
+            Assert.True(TlsSetValue(tlsIndex, (nint)block));
+            *(ulong*)(block + GuestFastPath.BlockOwnerHandleOffset) = KernelPthreadState.GetCurrentThreadHandle();
+            Assert.Equal(Sentinel, threadId.Call(0, 0, 0, 0, 0));
+            var expected = Dispatch(CreateManager(), new GuestMutexStubTests.DirectMemory(), nid, 0);
+            Assert.NotEqual(0UL, expected);
+            *(ulong*)(block + GuestFastPath.BlockThreadUniqueIdOffset) = expected;
+            Assert.Equal(expected, threadId.Call(0, 0, 0, 0, 0));
+        }
+        finally
+        {
+            if (tlsIndex != uint.MaxValue)
+            {
+                TlsSetValue(tlsIndex, 0);
+                TlsFree(tlsIndex);
+            }
+
+            NativeMemory.Free(block);
+        }
+    }
+
+    [Theory]
     [InlineData(DirectExecutionBackend.PthreadGetspecificStubNid)]
     [InlineData(DirectExecutionBackend.PosixPthreadGetspecificStubNid)]
     public void TheGetspecificStubReturnsWhatTheExportReturns(string nid)

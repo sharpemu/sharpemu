@@ -17,6 +17,8 @@ public sealed unsafe partial class DirectExecutionBackend
 	internal const string PosixPthreadSelfStubNid = "EotR8a3ASf4";
 	internal const string PthreadGetspecificStubNid = "eoht7mQOCmo";
 	internal const string PosixPthreadGetspecificStubNid = "0-KXaS70xy4";
+	internal const string PthreadGetthreadidStubNid = "EI-5-jlq2dE";
+	internal const string PosixPthreadGetthreadidStubNid = "3eqs37G74-s";
 	internal const string GettimeofdayStubNid = "n88vx3C5nW8";
 	internal const string GetpctypeStubNid = "sUP1hBaouOw";
 	internal const string StrchrStubNid = "ob5xAW4ln-0";
@@ -30,7 +32,8 @@ public sealed unsafe partial class DirectExecutionBackend
 	private static readonly nint PreciseSystemTimeAddress = ResolvePreciseSystemTime();
 
 	internal static bool IsThreadStubImport(string nid) =>
-		nid is PthreadSelfStubNid or PosixPthreadSelfStubNid or PthreadGetspecificStubNid or PosixPthreadGetspecificStubNid;
+		nid is PthreadSelfStubNid or PosixPthreadSelfStubNid or PthreadGetspecificStubNid or PosixPthreadGetspecificStubNid or
+			PthreadGetthreadidStubNid or PosixPthreadGetthreadidStubNid;
 
 	internal static bool IsQueryStubImport(string nid) =>
 		nid is GettimeofdayStubNid or GetpctypeStubNid or StrchrStubNid or WcschrStubNid;
@@ -47,6 +50,7 @@ public sealed unsafe partial class DirectExecutionBackend
 	{
 		PthreadSelfStubNid or PosixPthreadSelfStubNid => EmitGuestPthreadSelfStub(blockTlsIndex, fallbackTrampoline),
 		PthreadGetspecificStubNid or PosixPthreadGetspecificStubNid => EmitGuestPthreadGetspecificStub(blockTlsIndex, fallbackTrampoline),
+		PthreadGetthreadidStubNid or PosixPthreadGetthreadidStubNid => EmitGuestPthreadGetthreadidStub(blockTlsIndex, fallbackTrampoline),
 		_ => throw new InvalidOperationException("The import has no thread stub: " + nid),
 	};
 
@@ -68,6 +72,22 @@ public sealed unsafe partial class DirectExecutionBackend
 		a.test(r11, r11);
 		a.jz(slow);
 		a.inc(__qword_ptr[r10 + GuestFastPath.BlockSelfHitsOffset]);
+		a.mov(rax, r11);
+		a.ret();
+
+		a.Label(ref slow);
+		EmitGuestStubFallback(a, fallbackTrampoline);
+		return AssembleGuestStub(a);
+	}
+
+	internal static List<byte> EmitGuestPthreadGetthreadidStub(uint blockTlsIndex, nint fallbackTrampoline)
+	{
+		var a = new Assembler(64);
+		var slow = a.CreateLabel();
+		EmitGuestFastPathBlockLoad(a, blockTlsIndex, slow);
+		a.mov(r11, __qword_ptr[r10 + GuestFastPath.BlockThreadUniqueIdOffset]);
+		a.test(r11, r11);
+		a.jz(slow);
 		a.mov(rax, r11);
 		a.ret();
 

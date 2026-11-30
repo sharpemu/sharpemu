@@ -45,10 +45,13 @@ internal static class KernelPthreadState
         var guestThreadHandle = GuestThreadExecution.CurrentGuestThreadHandle;
         if (guestThreadHandle != 0)
         {
-            return EnsureGuestThreadIdentity(guestThreadHandle).UniqueId;
+            var uniqueId = EnsureGuestThreadIdentity(guestThreadHandle).UniqueId;
+            GuestFastPath.PublishThreadUniqueId(guestThreadHandle, uniqueId);
+            return uniqueId;
         }
 
         EnsureCurrentThreadRegistered();
+        GuestFastPath.PublishThreadUniqueId(_currentThreadHandle, _currentThreadUniqueId);
         return _currentThreadUniqueId;
     }
 

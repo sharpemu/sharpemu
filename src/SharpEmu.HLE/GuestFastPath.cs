@@ -50,6 +50,8 @@ public static unsafe class GuestFastPath
 
     public const int BlockOwnerHandleOffset = 24;
 
+    public const int BlockThreadUniqueIdOffset = 40;
+
     /// <summary>Byte offset of the pthread_getspecific fast-path hit counter.</summary>
     public const int BlockGetspecificHitsOffset = 32;
 
@@ -122,6 +124,7 @@ public static unsafe class GuestFastPath
         if (block != 0)
         {
             *(ulong*)(block + BlockSelfHandleOffset) = 0;
+            *(ulong*)(block + BlockThreadUniqueIdOffset) = 0;
             *(ulong*)(block + BlockOwnerHandleOffset) = 0;
             *(nint*)(block + BlockTlsValuesOffset) = 0;
         }
@@ -149,6 +152,7 @@ public static unsafe class GuestFastPath
         // Clear the self handle first so a stub can never answer with a handle
         // that no longer owns this host thread.
         *(ulong*)(block + BlockSelfHandleOffset) = 0;
+        *(ulong*)(block + BlockThreadUniqueIdOffset) = 0;
         *(ulong*)(block + BlockOwnerHandleOffset) = 0;
         var tlsHandle = guestThreadHandle != 0 ? guestThreadHandle : _hostThreadHandle;
         *(nint*)(block + BlockTlsValuesOffset) = tlsHandle == 0 ? 0 : GetOrCreateTable(tlsHandle);
@@ -182,8 +186,24 @@ public static unsafe class GuestFastPath
             return;
         }
 
+        if (*(ulong*)(block + BlockOwnerHandleOffset) != hostThreadHandle)
+        {
+            *(ulong*)(block + BlockThreadUniqueIdOffset) = 0;
+        }
+
         *(nint*)(block + BlockTlsValuesOffset) = GetOrCreateTable(hostThreadHandle);
         *(ulong*)(block + BlockOwnerHandleOffset) = hostThreadHandle;
+    }
+
+    public static void PublishThreadUniqueId(ulong threadHandle, ulong uniqueId)
+    {
+        var block = _block;
+        if (block == 0 || threadHandle == 0 || *(ulong*)(block + BlockOwnerHandleOffset) != threadHandle)
+        {
+            return;
+        }
+
+        *(ulong*)(block + BlockThreadUniqueIdOffset) = uniqueId;
     }
 
     /// <summary>
@@ -197,6 +217,7 @@ public static unsafe class GuestFastPath
         if (block != 0)
         {
             *(ulong*)(block + BlockSelfHandleOffset) = 0;
+            *(ulong*)(block + BlockThreadUniqueIdOffset) = 0;
             *(ulong*)(block + BlockOwnerHandleOffset) = 0;
             *(nint*)(block + BlockTlsValuesOffset) = 0;
         }
