@@ -3,8 +3,10 @@
 """sharpemu-dev: developer tools around SharpEmu's diagnostics (docs/developer-toolkit.md).
 
   sharpemu-dev skips A.json [B.json]        rank / diff skip reports            (SHARPEMU_SKIP_REPORT)
-  sharpemu-dev crash group LOG...           cluster crashed runs by cause
+  sharpemu-dev crash group LOG...           cluster crashed runs by signature
+  sharpemu-dev crash summary LOG            what one crashed run recorded
   sharpemu-dev crash decode DUMP --sdk DLL  decode a GPU crash dump             (SHARPEMU_DEVICE_FAULT_REPORT)
+  sharpemu-dev run --preset P -- CMD...     run CMD with the switches of a preset (crash, render, skips, full)
 
 Each command prints its own help with -h.
 """
@@ -12,7 +14,7 @@ import importlib
 import os
 import sys
 
-COMMANDS = {'skips': 'skips', 'crash': 'crash'}
+COMMANDS = {'skips': 'skips', 'crash': 'crash', 'run': 'run'}
 
 
 def main(argv):

@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 import crash  # noqa: E402
@@ -62,8 +63,17 @@ class CrashLog(unittest.TestCase):
         self.assertEqual((c['kind'], c['site'], c['tick']), ('device_lost', 'vkWaitSemaphores', 103454))
         self.assertEqual(c['vendor_bin'], '/tmp/sharpemu-device-fault-1.bin')
         self.assertEqual(c['fault_addresses'], ['ReadInvalid@0x00000003C6471000'])
-        self.assertEqual(c['checkpoint'], 'DrawIndexAuto seq=7')
+        self.assertEqual(c['checkpoint'], 'graphics: DrawIndexAuto seq=7')
         self.assertEqual(crash.group_of(c), 'lost/vkWaitSemaphores')
+
+    def test_each_queue_keeps_its_own_last_checkpoint_and_extra_fault_lines_are_counted(self):
+        lines = LOG_LOST + [
+            '[GPU][ERROR] checkpoint queue=graphics stage=PipelineStageBottomOfPipeBit seq=9 op=Dispatch submit=2',
+            '[GPU][ERROR] checkpoint queue=compute stage=PipelineStageBottomOfPipeBit seq=3 op=DispatchIndirect submit=1',
+        ] + [f'[GPU][FAULT]   buffer {i}' for i in range(12)]
+        c = crash.parse_log(lines)
+        self.assertEqual(c['checkpoint'], 'graphics: DrawIndexAuto seq=7; compute: DispatchIndirect seq=3')
+        self.assertEqual((len(c['fault_details']), c['fault_details_omitted']), (10, 2))
 
     def test_failfast_groups_with_numbers_masked(self):
         c = crash.parse_log(LOG_FAILFAST)
@@ -99,13 +109,48 @@ class CrashLog(unittest.TestCase):
         self.assertEqual(crash.group_of(c, first), crash.group_of(c, second))
         self.assertEqual(crash.group_of(c, second), 'pagefault-read/AAAA+BBBB')
 
-    def test_decode_rejects_a_truncated_dump_before_loading_the_sdk(self):
+    def test_decoded_dump_group_uses_the_whole_shader_set_and_shortens_only_the_display(self):
+        c = crash.parse_log(LOG_LOST)
+        first = dict(device_state='Error_DMA_PageFault', access='Read Failed', shaders=['A', 'B', 'C', 'D', 'E'])
+        second = dict(first, shaders=['A', 'B', 'C', 'D', 'F'])
+        self.assertNotEqual(crash.group_of(c, first), crash.group_of(c, second))
+        self.assertEqual(crash.group_of(c, first, shown=4), 'pagefault-read/A+B+C+D +1 more')
+
+    def test_decode_rejects_a_bad_dump_before_loading_the_sdk(self):
+        version1 = (8).to_bytes(4, 'little') + (1).to_bytes(4, 'little')
         with tempfile.TemporaryDirectory() as d:
-            for data in (b'', b'\x01\x00', (64).to_bytes(4, 'little') + b'\x00' * 8):
+            for data in (b'', b'\x01\x00', (64).to_bytes(4, 'little') + b'\x00' * 8, version1,
+                         (8).to_bytes(4, 'little') + (2).to_bytes(4, 'little') + b'AFTERMATH',
+                         version1 + b'\x00' * 32):
                 dump = Path(d) / 'bad.bin'
                 dump.write_bytes(data)
-                with self.assertRaises(ValueError):
+                with mock.patch.object(crash, 'MAX_DUMP_BYTES', 32), self.assertRaises(ValueError):
                     crash.decode(dump, sdk=str(Path(d) / 'missing-sdk.dll'))
+
+    def test_failed_sdk_calls_report_no_shader_hash(self):
+        class FakeSdk:
+            info_result = 1
+
+            def GFSDK_Aftermath_GpuCrashDump_GetActiveShadersInfoCount(self, decoder, count):
+                count._obj.value = 2
+                return 1
+
+            def GFSDK_Aftermath_GpuCrashDump_GetActiveShadersInfo(self, decoder, count, infos):
+                infos[0].shaderHash, infos[1].shaderHash = 0xA, 0xB
+                return self.info_result
+
+            def GFSDK_Aftermath_GetShaderHashForShaderInfo(self, decoder, info, h):
+                h._obj.value = info._obj.shaderHash
+                return 1 if info._obj.shaderHash == 0xA else 0xBAD00001
+
+            def GFSDK_Aftermath_GetShaderHashSpirv(self, api, spirv, h):
+                return 0xBAD00001
+
+        sdk = FakeSdk()
+        self.assertEqual(crash._active_shaders(sdk, None), [0xA])
+        sdk.info_result = 0xBAD00001
+        self.assertEqual(crash._active_shaders(sdk, None), [])
+        self.assertIsNone(crash._spirv_hash(sdk, b'\x03\x02\x23\x07'))
 
     def test_decoder_is_destroyed_once_when_decoding_fails(self):
         calls = []
@@ -126,7 +171,7 @@ class CrashLog(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as d:
                 dump = Path(d) / 'vendor.bin'
-                dump.write_bytes((8).to_bytes(4, 'little') + b'\x00' * 4 + b'AFTERMATH')
+                dump.write_bytes((8).to_bytes(4, 'little') + (1).to_bytes(4, 'little') + b'AFTERMATH')
                 with self.assertRaises(OSError):
                     crash.decode(dump, sdk='fake.dll')
         finally:
@@ -152,14 +197,67 @@ class CrashLog(unittest.TestCase):
                 self.assertEqual(crash.main(['group', str(log)]), 0)
             self.assertIn('pagefault-read/A60306257AD72538', output.getvalue())
 
+    def test_summary_prints_the_recorded_facts_of_one_run(self):
+        released = '[GPU][FAULT]   released buffer 0x00000003C6470000 size=0x2000 usage=Storage seq=4..9 reason=Evicted'
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / 'run.log'
+            log.write_text('\n'.join(LOG_LOST + [released]), encoding='utf-8')
+            (Path(d) / 'sharpemu-device-fault-1.bin.summary.json').write_text(json.dumps(
+                dict(device_state='Error_DMA_PageFault', access='Read', fault_va='0x3C6471000', shaders=['A603'])),
+                encoding='utf-8')
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(crash.main(['summary', str(log)]), 0)
+            for fact in ('device lost', 'vkWaitSemaphores', '103454', 'DrawIndexAuto seq=7',
+                         'ReadInvalid@0x00000003C6471000', 'Error_DMA_PageFault', '0x3C6471000', released):
+                self.assertIn(fact, output.getvalue())
+            self.assertRegex(output.getvalue(), r'active at the fault +0xA603')
+
+            (Path(d) / 'sharpemu-device-fault-1.bin').write_bytes(b'dump')
+            decoded = dict(device_state='Error_DMA_Hung', shaders=[], matches=[('m.spv', 'A603')])
+            with mock.patch.object(crash, 'decode', return_value=decoded) as decode, \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(crash.main(['summary', str(log), '--sdk', 'sdk.dll', '--spirv', 'spv']), 0)
+            decode.assert_called_once_with(Path(d) / 'sharpemu-device-fault-1.bin', 'sdk.dll', ['spv'])
+            self.assertIn('Error_DMA_Hung', output.getvalue())
+            self.assertIn('m.spv = 0xA603', output.getvalue())
+
+    def test_summary_of_a_clean_run_fails_with_a_message(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / 'run.log'
+            log.write_text('[LOADER][INFO] started\n', encoding='utf-8')
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(crash.main(['summary', str(log)]), 1)
+            self.assertIn('no lost device', err.getvalue())
+
 
 class Launcher(unittest.TestCase):
-    def test_dispatcher_exposes_only_skips_and_crash(self):
-        self.assertEqual(sorted(sharpemu_dev.COMMANDS), ['crash', 'skips'])
+    def test_dispatcher_exposes_skips_crash_and_run(self):
+        self.assertEqual(sorted(sharpemu_dev.COMMANDS), ['crash', 'run', 'skips'])
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             self.assertEqual(sharpemu_dev.main(['unknown']), 2)
-        self.assertIn('skips, crash', err.getvalue())
+        self.assertIn('skips, crash, run', err.getvalue())
+
+    def test_run_preset_sets_the_switches_for_the_child_only(self):
+        names = ('SHARPEMU_DEVICE_FAULT_REPORT', 'SHARPEMU_VK_CHECKPOINTS', 'SHARPEMU_VK_DEBUG_LABELS', 'SHARPEMU_SKIP_REPORT')
+        expected = {'crash': names[:2], 'render': names[2:3], 'skips': names[3:], 'full': names}
+        child = ('import json, os, sys; json.dump({n: os.environ.get(n) for n in sys.argv[2:]}, open(sys.argv[1], "w")); '
+                 'sys.exit(3)')
+        before = dict(os.environ)
+        for preset, set_names in expected.items():
+            with self.subTest(preset=preset), tempfile.TemporaryDirectory() as d:
+                out = Path(d) / 'env.json'
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    rc = sharpemu_dev.main(['run', '--preset', preset, '--', sys.executable, '-c', child, str(out), *names])
+                self.assertEqual(rc, 3)
+                seen = json.loads(out.read_text(encoding='utf-8'))
+                self.assertEqual(seen, {n: '1' if n in set_names else os.environ.get(n) for n in names})
+                for n in set_names:
+                    self.assertIn(n + '=1', err.getvalue())
+        self.assertEqual(dict(os.environ), before)
 
     def test_launcher_loads_python_user_site(self):
         python = Path(sys._base_executable).resolve()
