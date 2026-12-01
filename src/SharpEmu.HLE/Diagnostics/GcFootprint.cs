@@ -61,7 +61,8 @@ public static class GcFootprint
     private static IEnumerable<(string, string)> Defaults(bool compact)
     {
         // CoreCLR reads these hexadecimal values at startup. gen0size is the minimum budget per heap.
-        yield return ("GCgen0size", compact ? "4000000" : "10000000");
+        yield return ("GCgen0size", "4000000");
+        yield return ("GCgen0MaxBudget", "4000000");
         yield return ("GCGen1MaxBudget", "8000000");
         if (compact) yield return ("GCConserveMemory", "5");
     }

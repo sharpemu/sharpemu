@@ -22,13 +22,14 @@ public sealed class GcFootprintTests
     }
 
     [Theory]
-    [InlineData(false, "10000000")]
+    [InlineData(false, "4000000")]
     [InlineData(true, "4000000")]
     public void SelectsOnlyMissingChildDefaults(bool compact, string gen0)
     {
         var env = new Dictionary<string, string>();
         var selected = GcFootprint.MissingDefaults(compact, env.GetValueOrDefault).ToDictionary();
         Assert.Equal(gen0, selected["DOTNET_GCgen0size"]);
+        Assert.Equal(gen0, selected["DOTNET_GCgen0MaxBudget"]);
         Assert.Equal(compact ? "5" : null, selected.GetValueOrDefault("DOTNET_GCConserveMemory"));
         env["DOTNET_GCgen0size"] = "2000000";
         env["COMPlus_GCConserveMemory"] = "1";
