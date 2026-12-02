@@ -50,14 +50,18 @@ public sealed partial class RenderExecutor
         }
 
         var mode = context.RasterMode;
-        if (mode.FrontPolygonType is not (0 or 2))
+        // The polygon types only apply with the dual mode on; the pipeline carries the one mode Vulkan can express.
+        if (mode.PolygonMode != 0)
         {
-            throw _host.Fatal($"The front polygon type is not supported: type={mode.FrontPolygonType}.");
-        }
+            if (mode.FrontPolygonType > 2 || mode.BackPolygonType > 2)
+            {
+                throw _host.Fatal($"The polygon type is not supported: polyMode={mode.PolygonMode} front={mode.FrontPolygonType} back={mode.BackPolygonType}.");
+            }
 
-        if (mode.BackPolygonType is not (0 or 2))
-        {
-            throw _host.Fatal($"The back polygon type is not supported: type={mode.BackPolygonType}.");
+            if (mode.FrontPolygonType != mode.BackPolygonType && !mode.CullFront && !mode.CullBack)
+            {
+                throw _host.Fatal($"Different front and back polygon types are not supported: polyMode={mode.PolygonMode} front={mode.FrontPolygonType} back={mode.BackPolygonType}.");
+            }
         }
 
         if (mode.ProvokingVertexLast)

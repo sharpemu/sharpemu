@@ -74,6 +74,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private static int _shaderModuleDumpSequence;
         private static int _vertexSwizzleLines;
         private static int _vertexOutOfBoundsLines;
+        private static int _warnedFillModeNonSolid;
 
         // Graphics and compute resolvers can publish modules concurrently; pipeline workers read their metadata too.
         private readonly ConcurrentDictionary<ulong, ShaderModule> _shaderModules = new();
@@ -1811,6 +1812,22 @@ internal static unsafe partial class VulkanVideoPresenter
                         DstAlphaBlendFactor = RecordingHost.ToVkBlendFactor(separateAlpha ? parameters.GetAlphaDestinationBlend(index) : parameters.GetColorDestinationBlend(index)),
                         AlphaBlendOp = RecordingHost.ToVkBlendOp(separateAlpha ? parameters.GetAlphaBlendFunction(index) : parameters.GetColorBlendFunction(index)),
                     };
+                }
+
+                // A caller asking for plain fill takes the guest's polygon mode; rectangle fill stays as asked.
+                if (polygonMode == PolygonMode.Fill)
+                {
+                    polygonMode = parameters.PolygonMode;
+                    if (polygonMode != PolygonMode.Fill && !_supportsFillModeNonSolid)
+                    {
+                        if (Interlocked.Exchange(ref _warnedFillModeNonSolid, 1) == 0)
+                        {
+                            Console.Error.WriteLine(
+                                $"[GPU][WARN] The device lacks fillModeNonSolid; draws with the {polygonMode} polygon mode rasterize filled.");
+                        }
+
+                        polygonMode = PolygonMode.Fill;
+                    }
                 }
 
                 var colorFormats = new Format[colorCount];

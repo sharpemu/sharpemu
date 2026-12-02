@@ -1027,6 +1027,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _supportsShaderCullDistance = supportedFeatures.ShaderCullDistance;
             _supportsFillRectangle = IsDeviceExtensionAvailable(FillRectangleExtensionName);
             _supportsRectangleGeometry = supportedFeatures.GeometryShader;
+            _supportsFillModeNonSolid = supportedFeatures.FillModeNonSolid;
             _supportsTessellation = supportedFeatures.TessellationShader;
             _supportsPreciseOcclusion = supportedFeatures.OcclusionQueryPrecise;
             var sparseTable = SparseAddressTable.CanEnable(_vk, _physicalDevice, _queueFamilyIndex, supportedFeatures);
@@ -1036,6 +1037,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 SparseResidencyBuffer = sparseTable,
                 TessellationShader = supportedFeatures.TessellationShader,
                 DepthBounds = supportedFeatures.DepthBounds,
+                FillModeNonSolid = supportedFeatures.FillModeNonSolid,
                 GeometryShader = supportedFeatures.GeometryShader,
                 OcclusionQueryPrecise = supportedFeatures.OcclusionQueryPrecise,
                 IndependentBlend = supportedFeatures.IndependentBlend,
