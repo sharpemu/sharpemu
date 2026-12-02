@@ -378,8 +378,9 @@ internal sealed partial class ShaderPrewarmList : IDisposable
     private const int RecordHeaderBytes = sizeof(uint) + sizeof(ulong);
     // The pipeline file's kinds besides CodeKind, a numbering of its own. 2: stage records hold their resource
     // specialization in the layout of the compute records (WriteSpecialization) and whether they read device record counts.
+    // 3: graphics records' static parameters end with the polygon mode.
     private const uint GraphicsMagic = 0x47504553;
-    private const uint GraphicsFormatVersion = 2;
+    private const uint GraphicsFormatVersion = 3;
     private const byte StageKind = 3;
     private const byte GraphicsKind = 4;
 

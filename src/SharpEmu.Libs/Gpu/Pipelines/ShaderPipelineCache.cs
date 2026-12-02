@@ -1071,6 +1071,32 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         return count;
     }
 
+    // The polygon mode a draw rasterizes with. The hardware ignores the polygon types while the dual mode is off, and only
+    // triangles have a polygon mode, so rectangle lists and point or line topologies stay filled. Vulkan has one mode for
+    // both faces: with one face culled the other face's type decides (the validation rejects differing types with neither
+    // face culled).
+    internal static PolygonMode ResolvePolygonMode(in RasterModeRegisters mode, PrimitiveTopology topology, bool rectangleList)
+    {
+        if (mode.PolygonMode == 0 || rectangleList || topology is PrimitiveTopology.PointList or PrimitiveTopology.LineList or
+            PrimitiveTopology.LineStrip or PrimitiveTopology.LineListWithAdjacency or PrimitiveTopology.LineStripWithAdjacency)
+        {
+            return PolygonMode.Fill;
+        }
+
+        if (mode.CullFront && mode.CullBack)
+        {
+            return PolygonMode.Fill;
+        }
+
+        var type = mode.CullFront ? mode.BackPolygonType : mode.FrontPolygonType;
+        return type switch
+        {
+            0 => PolygonMode.Point,
+            1 => PolygonMode.Line,
+            _ => PolygonMode.Fill,
+        };
+    }
+
     // SRC_ALPHA / ONE_MINUS_SRC_ALPHA read the dual-source alpha instead.
     private static byte ToDualSourceFactor(byte factor) => factor switch
     {
@@ -1880,6 +1906,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         parameters.CullBack = !rectangleList && mode.CullBack;
         parameters.CullFront = !rectangleList && mode.CullFront;
         parameters.FrontFaceClockwise = mode.FrontFaceClockwise;
+        parameters.PolygonMode = ResolvePolygonMode(in mode, topology, rectangleList);
         for (var index = 0; index < colors.Length; index++)
         {
             var slot = colors[index].Slot;

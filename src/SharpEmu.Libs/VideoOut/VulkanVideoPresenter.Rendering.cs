@@ -50,6 +50,7 @@ internal static unsafe partial class VulkanVideoPresenter
         internal bool _supportsDepthBounds;
         internal bool _supportsShaderDrawParameters;
         internal bool _supportsFillRectangle;
+        internal bool _supportsFillModeNonSolid;
         internal bool _supportsRectangleGeometry;
         internal RenderHostLimits _renderHostLimits;
         internal IGuestBackedSpace _guestBacking = null!;
@@ -77,7 +78,7 @@ internal static unsafe partial class VulkanVideoPresenter
             Console.Error.WriteLine(
                 $"[LOADER][INFO] Vulkan rendering extensions color_write_enable={(supportsColorWriteEnable ? 1 : 0)} " +
                 $"depth_clip_control={(_supportsDepthClipControl ? 1 : 0)} depth_clip_enable={(_supportsDepthClipEnable ? 1 : 0)} " +
-                $"depth_bounds={(_supportsDepthBounds ? 1 : 0)} fill_rectangle={(_supportsFillRectangle ? 1 : 0)}");
+                $"depth_bounds={(_supportsDepthBounds ? 1 : 0)} fill_rectangle={(_supportsFillRectangle ? 1 : 0)} fill_mode_non_solid={(_supportsFillModeNonSolid ? 1 : 0)}");
         }
 
         public bool TryResolveColorOutput(
