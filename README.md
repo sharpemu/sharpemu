@@ -37,6 +37,8 @@ SPDX-License-Identifier: GPL-2.0-or-later
 
 > [!IMPORTANT]
 > **Official channels:** Only **sharpemu.app** and the links listed in this GitHub repository are affiliated with SharpEmu. Any other websites, accounts, or donation pages are unofficial and unauthorized.
+>
+> **Source mirrors** · [GitLab](https://gitlab.com/sharpemu-dev/sharpemu) · [Codeberg](https://codeberg.org/sharpemu/sharpemu)
 
 > [!NOTE]  
 > SharpEmu supports Windows x64 and Linux x64. Windows on ARM devices
