@@ -298,6 +298,23 @@ public sealed class RenderExecutorDrawTests : IDisposable
         Assert.DoesNotContain(_host.Calls, c => c.StartsWith("draw_indexed_indirect", StringComparison.Ordinal));
     }
 
+    // An index buffer over the GPU path's 64 MiB reads its arguments on the CPU; they get the GPU guard's clamps.
+    // Ghost of Yotei (ufree2 7121/7122): fill or torn records drew 2172748161 or 16579847 instances and hung the GPU.
+    [Theory]
+    [InlineData(0x81818181u, 0x81818181u, 0u)]
+    [InlineData(6912u, 0x00FCFD07u, 0u)]
+    [InlineData(6u, 2u, 50815752u)]
+    public void IndirectIndexedDrawReadOnTheCpu_GetsTheGuardClamps(uint indexCount, uint instances, uint firstIndex)
+    {
+        WriteIndirectArguments(indexCount, instances, firstIndex, 0, 0);
+        var arguments = Indexed(50815752, source: DrawOffsetSource.IndirectArguments) with { IndirectArgumentsAddress = IndirectArguments };
+
+        _executor.DrawIndexed(7, Banks(), arguments);
+
+        Assert.Equal(1, _host.GuestReads);
+        Assert.DoesNotContain(_host.Calls, call => call.StartsWith("draw_indexed", StringComparison.Ordinal));
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]

@@ -211,12 +211,14 @@ public sealed partial class RenderExecutor
             GuestIndexType.Index32 => 4ul,
             _ => 1ul,
         };
+        // A record read on the CPU gets the clamps the GPU argument guard gives one the GPU reads.
+        var guarded = IndirectArgumentGuard.ClampDrawIndexed(words, arguments.UnboundedIndexBuffer ? uint.MaxValue : arguments.IndexCount);
         resolved = arguments with
         {
-            IndexCount = arguments.UnboundedIndexBuffer ? words[0] : Math.Min(words[0], arguments.IndexCount),
-            InstanceCount = words[1],
-            IndexAddress = arguments.IndexAddress + (words[2] * elementSize),
-            FirstIndex = words[2],
+            IndexCount = guarded.IndexCount,
+            InstanceCount = guarded.InstanceCount,
+            IndexAddress = arguments.IndexAddress + (guarded.FirstIndex * elementSize),
+            FirstIndex = guarded.FirstIndex,
             BaseVertex = unchecked((int)words[3]),
             FirstInstance = words[4],
             IndirectArgumentsAddress = 0,
