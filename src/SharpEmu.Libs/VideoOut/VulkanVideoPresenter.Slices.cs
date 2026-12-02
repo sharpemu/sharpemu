@@ -226,9 +226,10 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             if (Buffers.Count != 0)
             {
-                if (_bufferSet is null)
+                _bufferSet ??= new();
+                if (_bufferSet.Count == 0)
                 {
-                    _bufferSet = [.. Buffers];
+                    _bufferSet.UnionWith(Buffers);
                 }
 
                 if (!_bufferSet.Add(use))
@@ -336,6 +337,37 @@ internal static unsafe partial class VulkanVideoPresenter
         // mapped span.
         public readonly List<(ulong Start, ulong End)> BdaWindows = new();
         public bool BdaFullSweep;
+
+        public void Reset()
+        {
+            Buffers.Clear();
+            SyncRanges.Clear();
+            Images.Clear();
+            _bufferSet?.Clear();
+            _imageIndex?.Clear();
+            _previousImageUses.Clear();
+            KnownWrites.Clear();
+            Resources.Clear();
+            NeedsBdaSweep = false;
+            NeedsBdaTouch = false;
+            BufferSerial = 0;
+            CleanBufferEpoch = null;
+            ReadsVersion = null;
+            ReadPublications = 0;
+            ReadFrontendVersion = 0;
+            MixedReadsVersions = false;
+            NativeColorUses.Clear();
+            NativeColorEntries.Clear();
+            DepthClears.Clear();
+            DepthClearKeys.Clear();
+            FrontendTextures.Clear();
+            LookupGeneration = 0;
+            MetadataGeneration = 0;
+            BdaSpans = null;
+            BdaMapping = 0;
+            BdaWindows.Clear();
+            BdaFullSweep = false;
+        }
     }
 
     // A depth view with HTILE that a render worker acquired in a segment, and what the render thread's first acquisition of
@@ -359,7 +391,13 @@ internal static unsafe partial class VulkanVideoPresenter
     // Items recorded into one command buffer; the item after them, if any, needs the render thread.
     private sealed class SliceSegment
     {
-        public readonly SliceRequests Requests = new();
+        public SliceSegment() : this(new SliceRequests())
+        {
+        }
+
+        public SliceSegment(SliceRequests requests) => Requests = requests;
+
+        public readonly SliceRequests Requests;
         public int First;
         public int Count;
         public string? SerialReason;
@@ -496,6 +534,37 @@ internal static unsafe partial class VulkanVideoPresenter
         private RenderWorkerPool? _workers;
         internal SliceArenaPool? _arenaPool;
         internal DescriptorPoolStock? _descriptorPoolStock;
+        private ConcurrentQueue<SliceRequests>? _spareSliceRequests;
+        private int _spareSliceRequestCount;
+        private const int MaxSpareSliceRequests = 64;
+
+        internal SliceRequests RentSliceRequests()
+        {
+            if (_spareSliceRequests is not { } spare || !spare.TryDequeue(out var requests))
+            {
+                return new SliceRequests();
+            }
+
+            Interlocked.Decrement(ref _spareSliceRequestCount);
+            requests.Reset();
+            return requests;
+        }
+
+        internal void ReturnSliceRequests(SliceRequests requests)
+        {
+            if (_spareSliceRequests is not { } spare)
+            {
+                return;
+            }
+
+            if (Interlocked.Increment(ref _spareSliceRequestCount) > MaxSpareSliceRequests)
+            {
+                Interlocked.Decrement(ref _spareSliceRequestCount);
+                return;
+            }
+
+            spare.Enqueue(requests);
+        }
 
         private void CreateRenderWorkers()
         {
@@ -507,6 +576,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _scheduler.MemoryBarrierRecorder ??= RecordRequestedMemoryBarrier;
             _arenaPool = new SliceArenaPool(_deviceInfo, _scheduler);
             _descriptorPoolStock ??= new DescriptorPoolStock(_deviceInfo);
+            _spareSliceRequests ??= new ConcurrentQueue<SliceRequests>();
             _workers = new RenderWorkerPool(this, RenderWorkerCount);
             Console.Error.WriteLine($"[LOADER][INFO] Render workers: {RenderWorkerCount} {CommandThread.DescribeQueue()}");
         }
@@ -1056,7 +1126,7 @@ internal static unsafe partial class VulkanVideoPresenter
                             Interlocked.Increment(ref _serialReasons.GetOrAdd(reason, static _ => new StrongBox<long>()).Value);
                             if (segment is null)
                             {
-                                slice.Segments.Enqueue(new SliceSegment { First = index, SerialReason = reason });
+                                slice.Segments.Enqueue(new SliceSegment(_presenter.RentSliceRequests()) { First = index, SerialReason = reason });
                                 slice.Progress.Set();
                             }
                             else
@@ -1189,7 +1259,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private SliceSegment BeginSegment(int first)
         {
-            var segment = new SliceSegment { First = first };
+            var segment = new SliceSegment(_presenter.RentSliceRequests()) { First = first };
             segment.Requests.BufferSerial = _buffers.Serial;
             segment.Requests.CleanBufferEpoch = _bufferCache.CpuDirtyEpoch;
             segment.Requests.LookupGeneration = _imageCache.LookupGeneration;
