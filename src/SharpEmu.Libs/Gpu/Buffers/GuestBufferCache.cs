@@ -4106,6 +4106,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             {
                 // The tracker cleared the pages' dirty state already; this only narrows the bytes of reported pages.
                 _cache._storeDiff.Apply(_buffer.CpuAddress, Copies, ref TotalSize);
+                _cache.StoreDiffAppliedForTest?.Invoke();
                 if (_defer)
                     _cache.DeferSweepUpload(_buffer, _guestAddress, _size, Copies, TotalSize);
                 else
@@ -4141,6 +4142,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     }
 
     [ThreadStatic] private static UploadCollector? _uploadCollector;
+
+    // Tests: runs after the store diff chose an upload's bytes and before they are staged from guest memory.
+    internal Action? StoreDiffAppliedForTest;
 
     // An upload larger than the staging ring goes through the ring in pieces of half its size instead of through a new
     // buffer of the whole size, whose first writes fault in every page. Each piece is recorded before the next one is
@@ -4260,6 +4264,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // and before later reads of it.
     private void RecordUpload(GpuBuffer buffer, GpuBuffer source, Span<BufferCopy> regions, ulong guestAddress, ulong size, ulong totalSize)
     {
+        // The buffer must receive what the store-diff shadows say it holds (StoreDiffUploads.StageFromShadows).
+        _storeDiff.StageFromShadows(buffer.CpuAddress, source, regions);
         foreach (var copy in regions)
         {
             buffer.NoteGpuWrite(copy.DstOffset, copy.Size);

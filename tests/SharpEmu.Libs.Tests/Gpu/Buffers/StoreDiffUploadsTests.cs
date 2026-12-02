@@ -99,5 +99,48 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
         Assert.Equal(8, harness.Cache.DiffBytes);
         harness.Shutdown();
     }
+
+    // The shadow must describe the buffer. The guest CPU writes an indirect draw record's template, and the diff
+    // snapshots it; before the upload stages the page, the guest fills the record (a new allocation) and then writes
+    // the same template again. The buffer must end with the template: the second write equals the shadow, so the
+    // diff sends nothing for it, and the buffer keeps whatever the first upload staged.
+    [Fact]
+    public void ABufferHoldsTheShadowedBytesWhenGuestMemoryChangesBeforeStaging()
+    {
+        if (_vulkan is null) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var record = address + 0x100;
+        byte[] previous = [.. Enumerable.Repeat((byte)5, 20)];
+        byte[] template = [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        byte[] fill = [.. Enumerable.Repeat((byte)0x81, 20)];
+        var (buffer, offset) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+
+        // A shader stored to the page; its first tracked upload makes the shadow with the previous record.
+        harness.Write(record, previous);
+        harness.Cache.InvalidateMemory(record, 20);
+        harness.Worker.Run(() => harness.Cache.NoteDeviceAddressWrites(address, Page));
+        harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+        Assert.Equal(1, harness.Cache.ShadowPages);
+
+        // The template is diffed; the fill lands between the diff and the staging.
+        harness.Write(record, template);
+        harness.Cache.InvalidateMemory(record, 20);
+        harness.Cache.StoreDiffAppliedForTest = () =>
+        {
+            harness.Cache.StoreDiffAppliedForTest = null;
+            harness.Write(record, fill);
+        };
+        harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+        Assert.Null(harness.Cache.StoreDiffAppliedForTest);
+
+        // The fill's write fault, then the template again.
+        harness.Cache.InvalidateMemory(record, 20);
+        harness.Write(record, template);
+        harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+
+        Assert.Equal(template, harness.ReadBack(buffer, offset + 0x100, 20));
+        harness.Shutdown();
+    }
 }
 
