@@ -338,15 +338,23 @@ internal static unsafe partial class VulkanVideoPresenter
     internal static bool IsLinearFloatPresentSource(Format format) =>
         format is Format.R16G16B16A16Sfloat or Format.R32G32B32A32Sfloat;
 
+    // The flip presents the display buffer as the format the guest registered for it.
+    // The cached image at that address may have been created by another writer, such
+    // as a compute pass storing through an R8G8B8A8_UINT view, which holds the same
+    // display bytes but cannot be blitted to the swapchain.  The snapshot copy
+    // reinterprets the bytes when both formats have the same texel size.
+    internal static Format GetFlipSnapshotFormat(Format declaredFormat, Format backingFormat)
+    {
+        var declaredBytes = Gpu.Images.ViewFormatRules.BlockBytes(declaredFormat);
+        var sameTexelSize = declaredBytes != 0 && declaredBytes == Gpu.Images.ViewFormatRules.BlockBytes(backingFormat);
+        return GetPresentationSnapshotFormat(sameTexelSize ? declaredFormat : backingFormat);
+    }
+
     // Keep encoded display bytes in UNORM snapshots so scaling does not decode them.
-    // A display buffer last written through an integer storage view holds the same
-    // display bytes, but an integer image cannot be blitted to a UNORM swapchain.
     internal static Format GetPresentationSnapshotFormat(Format sourceFormat) => sourceFormat switch
     {
-        Format.R8G8B8A8Srgb or Format.R8G8B8A8Uint or Format.R8G8B8A8Sint => Format.R8G8B8A8Unorm,
-        Format.B8G8R8A8Srgb or Format.B8G8R8A8Uint or Format.B8G8R8A8Sint => Format.B8G8R8A8Unorm,
-        Format.A2B10G10R10UintPack32 => Format.A2B10G10R10UnormPack32,
-        Format.A2R10G10B10UintPack32 => Format.A2R10G10B10UnormPack32,
+        Format.R8G8B8A8Srgb => Format.R8G8B8A8Unorm,
+        Format.B8G8R8A8Srgb => Format.B8G8R8A8Unorm,
         _ => sourceFormat,
     };
 
