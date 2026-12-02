@@ -23,8 +23,9 @@ internal sealed record Videodec2DecodedFrame(
 }
 
 /// <summary>
-/// Owns one FFmpeg H.264 decode session for a single sceVideodec2 decoder
-/// handle, feeding it pre-demuxed Annex-B access units from guest memory.
+/// Owns one FFmpeg decode session for a single sceVideodec2 decoder handle,
+/// feeding it pre-demuxed access units from guest memory: Annex-B H.264, or
+/// VP9 frames when the first access unit is a VP9 key frame.
 ///
 /// Three-stage pipeline, none of it on the guest thread:
 ///   Decode() -> AU queue -> decode worker -> frame queue -> scheduler -> Submit
@@ -205,6 +206,60 @@ internal sealed unsafe class Videodec2Decoder : IDisposable
         }
     }
 
+    private bool _codecChosen;
+
+    // A VP9 key frame starts with frame_marker 0b10, the profile bits, show_existing_frame 0,
+    // frame_type 0, then the sync code 0x49 0x83 0x42 (profiles 0 and 1, no reserved bit).
+    internal static bool IsVp9KeyFrame(ReadOnlySpan<byte> accessUnit) =>
+        accessUnit.Length >= 4 &&
+        (accessUnit[0] & 0xC0) == 0x80 &&
+        (accessUnit[0] & 0x10) == 0 &&
+        (accessUnit[0] & 0x08) == 0 &&
+        (accessUnit[0] & 0x04) == 0 &&
+        accessUnit[1] == 0x49 && accessUnit[2] == 0x83 && accessUnit[3] == 0x42;
+
+    // sceVideodec2 serves H.264 and VP9 streams; the decoder opens as H.264 and switches
+    // when the first access unit is a VP9 key frame rather than Annex-B NAL units.
+    private void ChooseCodecLocked(ReadOnlySpan<byte> firstAccessUnit)
+    {
+        if (_codecChosen)
+        {
+            return;
+        }
+
+        _codecChosen = true;
+        if (!IsVp9KeyFrame(firstAccessUnit))
+        {
+            return;
+        }
+
+        var codec = ffmpeg.avcodec_find_decoder(AVCodecID.AV_CODEC_ID_VP9);
+        if (codec == null)
+        {
+            Trace("vp9 stream but no VP9 decoder in FFmpeg");
+            return;
+        }
+
+        var context = ffmpeg.avcodec_alloc_context3(codec);
+        if (context == null)
+        {
+            return;
+        }
+
+        context->flags |= ffmpeg.AV_CODEC_FLAG_COPY_OPAQUE;
+        if (ffmpeg.avcodec_open2(context, codec, null) < 0)
+        {
+            ffmpeg.avcodec_free_context(&context);
+            Trace("vp9 stream but avcodec_open2 rejected the VP9 decoder");
+            return;
+        }
+
+        var previous = _codecContext;
+        _codecContext = context;
+        ffmpeg.avcodec_free_context(&previous);
+        Trace("vp9 stream: switched the session to the VP9 decoder");
+    }
+
     public bool EnqueueAccessUnit(byte[] accessUnit)
     {
         lock (_gate)
@@ -239,6 +294,7 @@ internal sealed unsafe class Videodec2Decoder : IDisposable
                 return false;
             }
 
+            ChooseCodecLocked(accessUnit);
             ffmpeg.av_packet_unref(_packet);
             ffmpeg.av_frame_unref(_frame);
             var packetResult = ffmpeg.av_new_packet(_packet, accessUnit.Length);
@@ -639,6 +695,7 @@ internal sealed unsafe class Videodec2Decoder : IDisposable
                 return false;
             }
 
+            ChooseCodecLocked(accessUnit);
             ffmpeg.av_packet_unref(_packet);
             var buffer = ffmpeg.av_malloc((nuint)accessUnit.Length + (nuint)ffmpeg.AV_INPUT_BUFFER_PADDING_SIZE);
             if (buffer == null)
