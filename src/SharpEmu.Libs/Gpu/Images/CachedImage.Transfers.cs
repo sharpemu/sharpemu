@@ -735,13 +735,14 @@ public sealed unsafe partial class CachedImage
         Transition(ReadyAccess, null, command);
     }
 
-    // Copies a rectangle of the source's first mip into one mip of this image, at its origin.
-    public void CopyRegionFrom(CachedImage source, uint sourceX, uint sourceY, uint mip, uint width, uint height)
+    // Copies a rectangle of the source's first mip into one mip of one layer of this image, at its origin.
+    public void CopyRegionFrom(CachedImage source, uint sourceX, uint sourceY, uint mip, uint layer, uint width, uint height)
     {
-        if (mip >= Backing.MipLevels || sourceX + width > source.Backing.Extent.Width || sourceY + height > source.Backing.Extent.Height)
+        if (mip >= Backing.MipLevels || layer >= Backing.Layers ||
+            sourceX + width > source.Backing.Extent.Width || sourceY + height > source.Backing.Extent.Height)
         {
             throw SubmissionScheduler.Fatal(
-                $"The region copy is out of range: mip={mip} levels={Backing.MipLevels} region={sourceX},{sourceY} {width}x{height} " +
+                $"The region copy is out of range: mip={mip} levels={Backing.MipLevels} layer={layer} layers={Backing.Layers} region={sourceX},{sourceY} {width}x{height} " +
                 $"source={source.Backing.Extent.Width}x{source.Backing.Extent.Height}.");
         }
 
@@ -750,7 +751,7 @@ public sealed unsafe partial class CachedImage
         {
             SrcSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, 0, 0, 1),
             SrcOffset = new Offset3D((int)sourceX, (int)sourceY, 0),
-            DstSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, mip, 0, 1),
+            DstSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, mip, layer, 1),
             Extent = new Extent3D(width, height, 1),
         };
         var command = new CommandBuffer(_scheduler.Current.Handle);
