@@ -6,6 +6,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using SharpEmu.HLE;
+using SharpEmu.Libs.Network;
 
 namespace SharpEmu.Libs.Kernel;
 
@@ -135,9 +136,15 @@ internal static class KernelSocketCompatExports
         int socketRead;
         try
         {
+            if (!GuestSocketWait.WaitUntilReadable(ctx, state.Stream.Socket))
+            {
+                error = OrbisGen2Result.ORBIS_GEN2_ERROR_TRY_AGAIN;
+                return true;
+            }
+
             socketRead = state.Stream.Read(socketBuffer, 0, requested);
         }
-        catch (IOException)
+        catch (Exception exception) when (exception is IOException or SocketException or ObjectDisposedException)
         {
             return false;
         }
@@ -412,6 +419,11 @@ internal static class KernelSocketCompatExports
             {
                 socket.Blocking = false;
                 restoreBlocking = true;
+            }
+
+            if (!GuestSocketWait.WaitUntilReadable(ctx, socket))
+            {
+                return PosixSocketFailure(ctx, 35);
             }
 
             EndPoint endpoint = new IPEndPoint(IPAddress.Any, 0);

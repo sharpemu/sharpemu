@@ -298,6 +298,11 @@ public static class NetExports
                 return SetNetError(ctx, NetErrorWouldBlock, NetErrnoWouldBlock);
             }
 
+            if (!GuestSocketWait.WaitUntilReadable(ctx, socket))
+            {
+                return SetNetError(ctx, NetErrorWouldBlock, NetErrnoWouldBlock);
+            }
+
             var payload = new byte[count];
             IPEndPoint? endpoint = null;
             int received;
@@ -722,6 +727,11 @@ public static class NetExports
 
         try
         {
+            if (!GuestSocketWait.WaitUntilReadable(ctx, socket))
+            {
+                return SetNetError(ctx, NetErrorWouldBlock, NetErrnoWouldBlock);
+            }
+
             var accepted = socket.Accept();
             var acceptedId = AddSocket(accepted);
             if (acceptedId < 0)
