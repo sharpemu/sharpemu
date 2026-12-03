@@ -71,6 +71,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
             DrainFlipSnapshotPool();
             DestroySwapchainResources();
+            DestroySuperResolutionStaging(_superResolutionStaging);
+            _superResolutionStaging = null;
             _superResolution?.Dispose();
             _superResolution = null;
             _streamline = null;
