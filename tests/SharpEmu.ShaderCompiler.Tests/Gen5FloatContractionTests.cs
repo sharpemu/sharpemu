@@ -75,6 +75,25 @@ public sealed class Gen5FloatContractionTests
         Assert.Equal(half ? 0x3F7FE000u : 0x3F7FFFFFu, Constant(select.Operands[3]));
     }
 
+    // V_FRACT_F64 bounds its fraction the same way: a tiny negative input rounds x - floor(x) to exactly 1, which the
+    // hardware returns as the largest double below one. An ordered compare and a select keep NaN unchanged.
+    [Fact]
+    public void Float64FractionIsBoundBelowOne()
+    {
+        var (plan, resources, layout) = Prepare(Program(Vop1(0, "VFractF64", 0, Gen5Operand.Vector(2)), EndProgram(4)));
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(new ShaderCompileRequest(plan, resources, layout), out var shader, out var error), error);
+        var module = ReadInstructions(shader.Spirv);
+        ulong? Constant(uint id) => module.Where(instruction => instruction.Opcode == SpirvOp.Constant && instruction.Operands[1] == id &&
+                instruction.Operands.Length == 4)
+            .Select(instruction => (ulong?)(instruction.Operands[2] | ((ulong)instruction.Operands[3] << 32))).SingleOrDefault();
+        var fraction = Assert.Single(module, instruction => instruction.Opcode == SpirvOp.ExtInst && instruction.Operands[3] == 10).Operands[1];
+        var compare = Assert.Single(module, instruction => instruction.Opcode == SpirvOp.FOrdGreaterThan && instruction.Operands[2] == fraction);
+        Assert.Equal(0x3FEFFFFFFFFFFFFFul, Constant(compare.Operands[3]));
+        var select = Assert.Single(module, instruction => instruction.Opcode == SpirvOp.Select && instruction.Operands[2] == compare.Operands[1]);
+        Assert.Equal(compare.Operands[3], select.Operands[3]);
+        Assert.Equal(fraction, select.Operands[4]);
+    }
+
     private static string Literal(ReadOnlySpan<uint> words)
     {
         var bytes = new byte[words.Length * sizeof(uint)];
