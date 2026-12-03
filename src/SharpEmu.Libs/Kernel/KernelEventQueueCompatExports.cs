@@ -1081,18 +1081,14 @@ public static class KernelEventQueueCompatExports
         _pendingEvents.TryGetValue(handle, out var events) &&
         events.Count != 0;
 
+    private static readonly Lazy<ShortTimerThread> _shortHrTimers =
+        new(() => new ShortTimerThread("SharpEmu HR timers"));
+
     private static void ScheduleHrTimer(HrTimerState timerState, long totalNanoseconds)
     {
         if (totalNanoseconds < 1_200_000)
         {
-            ThreadPool.UnsafeQueueUserWorkItem(
-                static state =>
-                {
-                    var (timer, nanoseconds) = ((HrTimerState Timer, long Nanoseconds))state!;
-                    global::SharpEmu.Libs.HostTiming.SleepMicroseconds((nanoseconds + 999) / 1000);
-                    FireHrTimer(timer);
-                },
-                (timerState, totalNanoseconds));
+            _shortHrTimers.Value.Schedule(totalNanoseconds, () => FireHrTimer(timerState));
             return;
         }
 
