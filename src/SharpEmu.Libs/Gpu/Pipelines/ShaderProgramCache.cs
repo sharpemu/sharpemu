@@ -132,6 +132,7 @@ internal sealed class ProgramKeyComparer : IEqualityComparer<ProgramKey>, IAlter
 // One compiled module of a program entry for one specialization and push-data start.
 internal sealed class ProgramPermutation
 {
+    public required ShaderResourcePlan Plan { get; init; }
     public required ResourceSpecialization Specialization { get; init; }
     public required ShaderProgramInfo Program { get; init; }
     public required ShaderProgram Handle { get; init; }
@@ -345,8 +346,8 @@ internal sealed partial class ShaderProgramCache
     private sealed record DeferredTranslation(SpecializedResourceInfo Resources, BindingLayout Layout, ShaderCompileRequest Request,
         bool Translated, IGuestCompiledShader? Compiled, string Error);
 
-    private sealed record PendingTranslation(ProgramSourceEntry Entry, ResourceSpecialization Specialization, uint PushDataCursor,
-        Task<DeferredTranslation> Translation);
+    private sealed record PendingTranslation(ProgramSourceEntry Entry, ShaderResourcePlan Plan, ResourceSpecialization Specialization,
+        uint PushDataCursor, Task<DeferredTranslation> Translation);
     private ulong _nextProgramId;
 
     private static List<uint> StaticState => _threadStaticState ??= new List<uint>(StageStaticKey.MaxWords);
@@ -817,17 +818,19 @@ internal sealed partial class ShaderProgramCache
 
     private ShaderProgram CompleteProgram(ProgramSourceEntry entry, bool sourceWasCached, ProgramKey? key, ShaderSource source, StageCompileOptions options,
         ref uint pushDataCursor, out ShaderStageResources stage, bool deferLinking, bool canRefuse, out bool refused, ProgramSourceEntry? runtimeFallback = null,
-        CallDispatchPreparation? preparation = null)
+        CallDispatchPreparation? preparation = null, bool replanRetry = false)
     {
         refused = false;
+        var sourceEntry = entry;
         if (runtimeFallback is null)
         {
             _lastEntry = entry;
         }
 
         var callPreparation = preparation;
-        var inputs = preparation?.Inputs ?? InputsFor(entry.Plan, source, options);
-        if (entry.Plan.DeviceRecordCounts is { } counts && !counts.SupportsDescriptors(entry.Plan, inputs))
+        var materializedPlan = entry.Plan;
+        var inputs = preparation?.Inputs ?? InputsFor(materializedPlan, source, options);
+        if (materializedPlan.DeviceRecordCounts is { } counts && !counts.SupportsDescriptors(materializedPlan, inputs))
         {
             if (_speculative)
             {
@@ -874,22 +877,22 @@ internal sealed partial class ShaderProgramCache
                 var started = System.Diagnostics.Stopwatch.GetTimestamp();
                 bool materialized;
                 MaterializationTally.Outcome outcome;
-                if (captureIndirectImageFailure is null && ResourceMaterializer.CanMaterializeFast(entry.Plan))
+                if (captureIndirectImageFailure is null && ResourceMaterializer.CanMaterializeFast(materializedPlan))
                 {
-                    materialized = ResourceMaterializer.MaterializeFast(entry.Plan, inputs, ref snapshot, ref specialization, out materializationFailure,
+                    materialized = ResourceMaterializer.MaterializeFast(materializedPlan, inputs, ref snapshot, ref specialization, out materializationFailure,
                         canRefuse, out var readRefused);
                     if (readRefused) return RefuseProgram(out stage, out refused);
                     outcome = ResourceMaterializer.LastFastOutcome;
                 }
                 else if (Materializations is { } materializations && captureIndirectImageFailure is null)
                 {
-                    materialized = materializations.Materialize(entry.Plan, inputs, _readResidentGuestBytes, ref snapshot, ref specialization,
+                    materialized = materializations.Materialize(materializedPlan, inputs, _readResidentGuestBytes, ref snapshot, ref specialization,
                         out materializationFailure);
                     outcome = MaterializationTally.FromCache(materializations.LastOutcome);
                 }
                 else
                 {
-                    materialized = ResourceMaterializer.Materialize(entry.Plan, inputs, ref snapshot, ref specialization, out materializationFailure,
+                    materialized = ResourceMaterializer.Materialize(materializedPlan, inputs, ref snapshot, ref specialization, out materializationFailure,
                         captureIndirectImageFailure);
                     outcome = MaterializationTally.Outcome.Full;
                 }
@@ -900,8 +903,8 @@ internal sealed partial class ShaderProgramCache
                     // The table binds every image it can select, and this one selects more than a draw may bind. The
                     // heap records of the new plan read their descriptors at run time instead.
                     outcome = MaterializationTally.Outcome.Full;
-                    materialized = ResourceMaterializer.Materialize(entry.Plan, inputs, ref snapshot, ref specialization, out materializationFailure,
-                        captureIndirectImageFailure);
+                    materialized = ResourceMaterializer.Materialize(materializedPlan = entry.Plan, inputs, ref snapshot, ref specialization,
+                        out materializationFailure, captureIndirectImageFailure);
                 }
 
                 if (!materialized && materializationFailure == ResourceMaterializationFailure.IncompatibleImageCandidates &&
@@ -913,9 +916,10 @@ internal sealed partial class ShaderProgramCache
                     Console.Error.WriteLine(
                         $"[GPU][INFO] Shader reads the images of another kind in its image table as null: stage={source.Label} " +
                         $"hash=0x{source.Hash:X16} shader=0x{source.Address:X16}.");
-                    entry.Plan.NullIncompatibleImageCandidates = true;
+                    materializedPlan = entry.Plan;
+                    materializedPlan.NullIncompatibleImageCandidates = true;
                     outcome = MaterializationTally.Outcome.Full;
-                    materialized = ResourceMaterializer.Materialize(entry.Plan, inputs, ref snapshot, ref specialization, out materializationFailure,
+                    materialized = ResourceMaterializer.Materialize(materializedPlan, inputs, ref snapshot, ref specialization, out materializationFailure,
                         captureIndirectImageFailure);
                 }
 
@@ -926,8 +930,8 @@ internal sealed partial class ShaderProgramCache
                 {
                     Interlocked.Increment(ref HeapRecordTableReplans);
                     outcome = MaterializationTally.Outcome.Full;
-                    materialized = ResourceMaterializer.Materialize(entry.Plan, inputs, ref snapshot, ref specialization, out materializationFailure,
-                        captureIndirectImageFailure);
+                    materialized = ResourceMaterializer.Materialize(materializedPlan = entry.Plan, inputs, ref snapshot, ref specialization,
+                        out materializationFailure, captureIndirectImageFailure);
                 }
 
                 if (materialized && source.Stage != ShaderStage.Compute && snapshot.CompactImageSpecialization is not null &&
@@ -935,8 +939,8 @@ internal sealed partial class ShaderProgramCache
                     PreferHeapRecords(source, options, entry, "its image table layout changes between draws"))
                 {
                     outcome = MaterializationTally.Outcome.Full;
-                    materialized = ResourceMaterializer.Materialize(entry.Plan, inputs, ref snapshot, ref specialization, out materializationFailure,
-                        captureIndirectImageFailure);
+                    materialized = ResourceMaterializer.Materialize(materializedPlan = entry.Plan, inputs, ref snapshot, ref specialization,
+                        out materializationFailure, captureIndirectImageFailure);
                 }
 
                 MaterializationTally.Note(materialized ? outcome : MaterializationTally.Outcome.Failed,
@@ -1107,15 +1111,16 @@ internal sealed partial class ShaderProgramCache
                         callTargets = Gen5ShaderCallLinker.CallTargets(library.Calls);
                     }
 
-                    if (!linked.RuntimeCallRecords && entry.Plan.Graph.CallArgumentRegisters != 0 &&
-                        entry.Plan.Graph.CallArgumentRegisters != library.Arguments.Length * 2)
+                    materializedPlan = entry.Plan;
+                    if (!linked.RuntimeCallRecords && materializedPlan.Graph.CallArgumentRegisters != 0 &&
+                        materializedPlan.Graph.CallArgumentRegisters != library.Arguments.Length * 2)
                         throw new InvalidOperationException("The linked plan reads a different number of call arguments than the tables hold.");
-                    var linkedInputs = entry.Plan.Graph.CallArgumentRegisters != 0
+                    var linkedInputs = materializedPlan.Graph.CallArgumentRegisters != 0
                         ? inputs.WithCallArguments(source.UserDataBase, library.Arguments) : inputs;
                     // A linked plan holds every record's resources; the cache revalidates their reads instead of walking them again.
                     var linkedMaterialized = Materializations is { } linkedMaterializations && captureIndirectImageFailure is null
-                        ? linkedMaterializations.Materialize(entry.Plan, linkedInputs, _readResidentGuestBytes, ref snapshot, ref specialization, out _)
-                        : ResourceMaterializer.Materialize(entry.Plan, linkedInputs, ref snapshot, ref specialization);
+                        ? linkedMaterializations.Materialize(materializedPlan, linkedInputs, _readResidentGuestBytes, ref snapshot, ref specialization, out _)
+                        : ResourceMaterializer.Materialize(materializedPlan, linkedInputs, ref snapshot, ref specialization);
                     if (!linkedMaterialized)
                         throw new InvalidOperationException("The linked shader resources could not be materialized.");
                     if (runtimeFallback is null && linked.PendingPipeline is { } pending && SkipPendingPass &&
@@ -1137,7 +1142,7 @@ internal sealed partial class ShaderProgramCache
                     }
 
                     if (linked.RuntimeCallRecords)
-                        (callRecords, callRecordRanges) = CallRecordRanges(entry.Plan, callRecords!, callTargets, linkedInputs, source.UserDataBase);
+                        (callRecords, callRecordRanges) = CallRecordRanges(materializedPlan, callRecords!, callTargets, linkedInputs, source.UserDataBase);
                 }
                 catch (Exception exception) when (exception is InvalidOperationException or ResourcePlanException)
                 {
@@ -1152,11 +1157,12 @@ internal sealed partial class ShaderProgramCache
             }
         }
 
-        _imageDescriptorTrace.Record(source, entry.Plan, snapshot);
-        var permutation = Volatile.Read(ref entry.LastPermutation) is { } last && ReferenceEquals(last.Specialization, specialization) &&
-            StartsAt(last.Bindings, pushDataCursor)
+        _imageDescriptorTrace.Record(source, materializedPlan, snapshot);
+        var canRetryReplan = preparation is null && !replanRetry;
+        var permutation = Volatile.Read(ref entry.LastPermutation) is { } last && ReferenceEquals(last.Plan, materializedPlan) &&
+            ReferenceEquals(last.Specialization, specialization) && StartsAt(last.Bindings, pushDataCursor)
             ? last
-            : FindPermutation(entry, specialization, pushDataCursor);
+            : FindPermutation(entry, materializedPlan, specialization, pushDataCursor);
         if (permutation is null)
         {
             // A ready program serves while this one is prepared; it is never translated again for another specialization.
@@ -1171,8 +1177,8 @@ internal sealed partial class ShaderProgramCache
             {
                 // Layout, translation and module of a new permutation: the guest clock stands still while the stream waits.
                 using var clockHold = GuestClockHold.Scope.Begin();
-                permutation = MakePermutation(source, options, entry, specialization, pushDataCursor, key, sourceWasCached, snapshot,
-                    deferTranslation: hasShaderCalls && deferLinking);
+                permutation = MakePermutation(source, options, entry, materializedPlan, specialization, pushDataCursor, key, sourceWasCached,
+                    snapshot, deferTranslation: hasShaderCalls && deferLinking);
             }
             catch (ShaderProgramPendingException) when (entry.RuntimeCallRecords)
             {
@@ -1187,6 +1193,16 @@ internal sealed partial class ShaderProgramCache
         {
             RenderTrace.Write($"ProgramCache hit stage={source.Label} hash=0x{source.Hash:X16} id=0x{permutation.Handle.Id:X16}");
         }
+
+        // A concurrent replan may have replaced the plan that materialized this snapshot. The plan changes only once.
+        if (canRetryReplan && (permutation is null || !ReferenceEquals(materializedPlan, entry.Plan)))
+        {
+            return CompleteProgram(sourceEntry, sourceWasCached, key, source, options, ref pushDataCursor, out stage, deferLinking,
+                canRefuse, out refused, runtimeFallback, preparation, replanRetry: true);
+        }
+
+        if (permutation is null)
+            throw new ShaderProgramPendingException();
 
         if (ReferenceEquals(permutation.Specialization, specialization))
         {
@@ -1221,12 +1237,19 @@ internal sealed partial class ShaderProgramCache
 
     // The permutation another thread added meanwhile, else one compiled under _gate; a deferred translation of a compute
     // program with shader calls leaves the program pending until its worker is done.
-    private ProgramPermutation MakePermutation(ShaderSource source, StageCompileOptions options, ProgramSourceEntry entry,
-        ResourceSpecialization specialization, uint pushDataCursor, ProgramKey? key, bool sourceWasCached, ResourceSnapshot snapshot, bool deferTranslation)
+    private ProgramPermutation? MakePermutation(ShaderSource source, StageCompileOptions options, ProgramSourceEntry entry,
+        ShaderResourcePlan materializedPlan, ResourceSpecialization specialization, uint pushDataCursor, ProgramKey? key, bool sourceWasCached,
+        ResourceSnapshot snapshot, bool deferTranslation)
     {
         lock (_gate)
         {
-            if (FindPermutation(entry, specialization, pushDataCursor) is { } found)
+            // The specialization belongs to the snapshot's plan. Rematerialize it before compiling against the new plan.
+            if (!ReferenceEquals(materializedPlan, entry.Plan))
+            {
+                return null;
+            }
+
+            if (FindPermutation(entry, materializedPlan, specialization, pushDataCursor) is { } found)
             {
                 return found;
             }
@@ -1266,13 +1289,14 @@ internal sealed partial class ShaderProgramCache
         program.Instructions.Select(instruction => instruction.Control).OfType<Gen5ExportControl>()
             .Where(export => export.Target == 32 + location).Aggregate(0u, (mask, export) => mask | export.EnableMask);
 
-    private static ProgramPermutation? FindPermutation(ProgramSourceEntry entry, ResourceSpecialization specialization, uint pushDataCursor)
+    private static ProgramPermutation? FindPermutation(ProgramSourceEntry entry, ShaderResourcePlan plan,
+        ResourceSpecialization specialization, uint pushDataCursor)
     {
         using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramPermutationLookup))
         {
             foreach (var candidate in entry.Permutations)
             {
-                if (Selects(candidate, pushDataCursor, specialization))
+                if (ReferenceEquals(candidate.Plan, plan) && Selects(candidate, pushDataCursor, specialization))
                 {
                     return candidate;
                 }
@@ -2046,6 +2070,7 @@ internal sealed partial class ShaderProgramCache
     private ProgramPermutation TakeDeferredPermutation(ShaderSource source, StageCompileOptions options, ProgramSourceEntry entry,
         ResourceSpecialization specialization, uint pushDataCursor, ProgramKey key, bool sourceWasCached, ResourceSnapshot snapshot)
     {
+        var plan = entry.Plan;
         if (_pendingTranslations.TryGetValue(source.Hash, out var pending))
         {
             if (!pending.Translation.IsCompleted)
@@ -2054,7 +2079,7 @@ internal sealed partial class ShaderProgramCache
             }
 
             _pendingTranslations.Remove(source.Hash);
-            if (ReferenceEquals(pending.Entry, entry) && pending.Specialization.Equals(specialization) &&
+            if (ReferenceEquals(pending.Entry, entry) && ReferenceEquals(pending.Plan, plan) && pending.Specialization.Equals(specialization) &&
                 pending.PushDataCursor == pushDataCursor)
             {
                 DeferredTranslation translation;
@@ -2071,7 +2096,7 @@ internal sealed partial class ShaderProgramCache
             }
         }
 
-        var (plan, program, compiler) = (entry.Plan, entry.Program, _compiler);
+        var (program, compiler) = (entry.Program, _compiler);
         var (userDataBase, userDataCount) = (source.UserDataBase, (uint)source.UserData.Length);
         var current = options.ComputeInfo!;
         // The fields the request and the layout read, taken now: the dispatch may change its info once it moves on.
@@ -2100,7 +2125,7 @@ internal sealed partial class ShaderProgramCache
         var usesBufferLengths = source.Registered.Frontend?.RequiresExplicitBufferLengths ?? false;
         var tessellationHull = options.TessellationHull;
         var usesTessellationData = options.Tessellation is not null || tessellationHull is not null;
-        _pendingTranslations[source.Hash] = new(entry, specialization, pushDataCursor, Task.Run(() =>
+        _pendingTranslations[source.Hash] = new(entry, plan, specialization, pushDataCursor, Task.Run(() =>
         {
             var resources = ResourceMaterializer.ApplyTo(plan, specialization);
             var layout = AllocateLayout(program, plan, resources, userDataBase, userDataCount, pushDataCursor, info.DispatchThreadDimensions,
@@ -2414,6 +2439,7 @@ internal sealed partial class ShaderProgramCache
 
         return new ProgramPermutation
         {
+            Plan = plan,
             Specialization = specialization,
             Program = info,
             Handle = new ShaderProgram(id, module),
