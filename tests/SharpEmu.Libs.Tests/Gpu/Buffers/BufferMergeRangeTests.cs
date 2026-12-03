@@ -73,4 +73,51 @@ public sealed class BufferMergeRangeTests
         Assert.False(range.IncludeBuffer(203 * PageSize, 205 * PageSize, 17));
         Assert.Equal(205 * PageSize, range.End);
     }
+
+    [Fact]
+    public void RequestRunningPastLargeBufferGrowsByAQuarter()
+    {
+        const ulong mib = 1UL << 20;
+        var range = new BufferMergeRange(0x100_0000_0000 + 63 * mib, 0x100_0000_0000 + 67 * mib);
+        Assert.False(range.IncludeBuffer(0x100_0000_0000, 0x100_0000_0000 + 64 * mib, 0));
+        Assert.Equal(0x100_0000_0000UL, range.Begin);
+        Assert.Equal(0x100_0000_0000 + 67 * mib + 16 * mib, range.End);
+    }
+
+    [Fact]
+    public void LargeBufferGrowthIsClampedAndSmallBuffersDoNotGrow()
+    {
+        const ulong mib = 1UL << 20;
+        var large = new BufferMergeRange(0x100_0000_0000 + 799 * mib, 0x100_0000_0000 + 803 * mib);
+        large.IncludeBuffer(0x100_0000_0000, 0x100_0000_0000 + 800 * mib, 0);
+        Assert.Equal(0x100_0000_0000 + 803 * mib + 64 * mib, large.End);
+
+        var small = new BufferMergeRange(200 * PageSize, 400 * PageSize);
+        small.IncludeBuffer(100 * PageSize, 300 * PageSize, 0);
+        Assert.Equal(400 * PageSize, small.End);
+    }
+
+    [Fact]
+    public void LargeBufferGrowthKeepsPageAlignment()
+    {
+        // 8 MiB + 3 pages: a quarter of it is not a whole number of pages.
+        var bufferEnd = 0x100_0000_0000 + (8UL << 20) + 3 * PageSize;
+        var range = new BufferMergeRange(bufferEnd - PageSize, bufferEnd + PageSize);
+        range.IncludeBuffer(0x100_0000_0000, bufferEnd, 0);
+        Assert.Equal(0UL, range.End % PageSize);
+        Assert.True(range.End > bufferEnd + PageSize);
+    }
+
+    [Fact]
+    public void RequestRunningBelowLargeBufferGrowsItDownwards()
+    {
+        const ulong mib = 1UL << 20;
+        const ulong baseAddress = 0x100_0000_0000;
+        // The guest fills downwards: the request starts 16 KiB below a 512 MiB buffer and ends inside it.
+        var range = new BufferMergeRange(baseAddress - 4 * PageSize, baseAddress + PageSize);
+        Assert.True(range.IncludeBuffer(baseAddress, baseAddress + 512 * mib, 0));
+        Assert.Equal(baseAddress - 4 * PageSize - 64 * mib, range.Begin);
+        Assert.Equal(baseAddress + 512 * mib, range.End);
+        Assert.Equal(0UL, range.Begin % PageSize);
+    }
 }
