@@ -34,6 +34,14 @@ public static class UserServiceExports
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
 
+    // Gen4 titles get this NID from the GnmMode override table.
+    [SysAbiExport(
+        Nid = "az-0R6eviZ0",
+        ExportName = "sceUserServiceInitialize2",
+        Target = Generation.Gen5,
+        LibraryName = "libSceUserService")]
+    public static int UserServiceInitialize2(CpuContext ctx) => UserServiceInitialize(ctx);
+
     [SysAbiExport(
         Nid = "bwFjS+bX9mA",
         ExportName = "sceUserServiceTerminate",
