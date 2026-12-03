@@ -1637,10 +1637,7 @@ public static partial class ResourceMaterializer
             Enumerable.Range(0, (int)indirect.KeyBound)
                 .Select(index => unchecked(indirect.DynamicOffsetBase + ((uint)index << 5))),
             out result,
-            out failure,
-            // A dense table can name more images than a draw binds; the entries past the first distinct ones read the
-            // first, like keys the table lacks, instead of failing the whole draw.
-            dropExtraCandidates: true);
+            out failure);
     }
 
     private static bool MaterializeWaveIndexedImage(
@@ -1716,8 +1713,7 @@ public static partial class ResourceMaterializer
         IEnumerable<uint> keys,
         out IndirectImageTable result,
         out ResourceMaterializationFailure failure,
-        bool keepFirstCandidates = false,
-        bool dropExtraCandidates = false)
+        bool keepFirstCandidates = false)
     {
         failure = ResourceMaterializationFailure.Other;
         result = new IndirectImageTable();
@@ -1732,7 +1728,7 @@ public static partial class ResourceMaterializer
                 // A table selected by a loop counter may name up to its largest layout (see FitSharedImageTables).
                 if (result.Descriptors.Count >= (keepFirstCandidates ? MaxSharedCandidates + 1 : ShaderResourceInfo.MaxIndirectImageCandidates))
                 {
-                    if (keepFirstCandidates || dropExtraCandidates)
+                    if (keepFirstCandidates)
                     {
                         // The key is left out of the mapping and reads the first candidate, like any key the table lacks.
                         continue;

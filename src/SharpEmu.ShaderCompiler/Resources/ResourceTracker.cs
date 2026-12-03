@@ -1644,6 +1644,11 @@ public sealed partial class ResourceTracker
         var first = ScalarReadMemory(reads[0], out _);
         if (first is null)
         {
+            if (!sampler)
+            {
+                TryPlanAddressHeapRecord(handle, reads, pc);
+            }
+
             return;
         }
 
@@ -1678,11 +1683,87 @@ public sealed partial class ResourceTracker
             return;
         }
 
+        AddHeapRecord(handle, sampler, pc, heapSource, first.Offset, width, memoryIndices, reads, suppress);
+    }
+
+    // A T# table read through a 64-bit address (s_load from user data) rather than a V#: the address and the table's
+    // length make a raw V# over it, whose packed 32-byte records the shader picks by the dynamic offset of its load.
+    // The table ends at the samplers the program loads past it; one with none spans the most entries a dense table may.
+    private void TryPlanAddressHeapRecord(ScalarValue handle, ScalarValue[] reads, uint pc)
+    {
+        const int width = 8;
+        var head = reads[0];
+        if (head.Kind != ScalarValueKind.ScalarAddressWord || head.MemoryIndex < 0 || head.MemoryIndex >= _plan.Memory.Count)
+        {
+            return;
+        }
+
+        var first = _plan.Memory[head.MemoryIndex];
+        var heapHandle = head.Operands[0];
+        var offset = head.Operands[1];
+        if (first.Kind != MemoryResourceKind.ScalarAddress || first.DataBits != 32 || first.DataDwords != 1 ||
+            heapHandle.Kind != ScalarValueKind.AddressHandle || heapHandle.Operands.Length != 2 || _plan.ValidateRuntimeValue(offset))
+        {
+            return;
+        }
+
+        var address = heapHandle.Operands.Select(word => _graph.ResolveInvariantPhi(word)).ToArray();
+        if (address.Any(word => word is null || word.Type != ScalarValueType.U32 || !_plan.ValidateRuntimeValue(word)))
+        {
+            return;
+        }
+
+        var users = DenseSiblingHandles(handle, reads);
+        var memoryIndices = new int[width];
+        var suppress = true;
+        for (var dword = 0; dword < width; dword++)
+        {
+            var read = reads[dword];
+            if (read.Kind != ScalarValueKind.ScalarAddressWord || read.MemoryIndex < 0 || read.MemoryIndex >= _plan.Memory.Count)
+            {
+                return;
+            }
+
+            var memory = _plan.Memory[read.MemoryIndex];
+            if (memory.Kind != MemoryResourceKind.ScalarAddress || memory.DataBits != 32 || memory.DataDwords != 1 ||
+                memory.Offset != first.Offset + (uint)dword * sizeof(uint) ||
+                !SameAddressHandle(read.Operands[0], heapHandle) || !_graph.Equivalent(read.Operands[1], offset))
+            {
+                return;
+            }
+
+            memoryIndices[dword] = read.MemoryIndex;
+            suppress = suppress && MemoryIndexBelongsTo(read.MemoryIndex, read) && UsesOnly(read, users) &&
+                HasOnlyImageConsumers(memory, handle);
+        }
+
+        var entries = BoundBySamplerLoads(0, heapHandle, first.Offset, out _);
+        if (entries == 0)
+        {
+            entries = MaxDenseIndirectImageEntries;
+        }
+
+        var bytes = (ulong)first.Offset + (ulong)entries * BindlessHeap.ImageRecordBytes;
+        var heapView = new DescriptorSource
+        {
+            Dwords = [address[0]!, address[1]!, _graph.Constant((uint)Math.Min(bytes, uint.MaxValue)), _graph.Constant(0u)],
+        };
+        if (!ValidateSource(heapView, out _))
+        {
+            return;
+        }
+
+        AddHeapRecord(handle, sampler: false, pc, InternSource(heapView), first.Offset, width, memoryIndices, reads, suppress);
+    }
+
+    private void AddHeapRecord(ScalarValue handle, bool sampler, uint pc, uint heapSource, uint immediate, int width,
+        int[] memoryIndices, ScalarValue[] reads, bool suppress)
+    {
         var instruction = _graph.Program.Instructions.FirstOrDefault(candidate => candidate.Pc == pc);
         var source = InternSource(new DescriptorSource
         {
             Dwords = Enumerable.Repeat(_graph.Constant(0u), width).ToArray(),
-            Heap = new HeapRecordSelector(heapSource, memoryIndices[0], first.Offset, (uint)width * sizeof(uint))
+            Heap = new HeapRecordSelector(heapSource, memoryIndices[0], immediate, (uint)width * sizeof(uint))
             {
                 Cube = !sampler && instruction?.Control is Gen5ImageControl { Dimension: 3 },
                 R128 = !sampler && instruction is { Control: Gen5ImageControl, Words.Count: > 0 } && ((instruction.Words[0] >> 15) & 1) != 0,
