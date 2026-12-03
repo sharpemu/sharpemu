@@ -113,6 +113,8 @@ public interface IRenderHost
 
     void EndComputeImageSnapshot(int sequence, IPreparedBindings bindings) { }
 
+    void TraceComputeInputs(in ShaderStageResources stage, ulong indirectArguments, uint groupsX, uint groupsY, uint groupsZ) { }
+
     void EndImageSnapshot(int sequence, ReadOnlySpan<ColorTargetState> targets) { }
 
     // Records a draw's color-target base for the image-clear trace; see docs/image-clear-tracing.md.

@@ -101,7 +101,7 @@ result filters, mutex warning sampling, and diagnostic selection.
 
 | Group | Variables |
 | --- | --- |
-| Behavior switches | 20 |
+| Behavior switches | 21 |
 | GPU and Vulkan | 65 |
 | GnmMode | 5 (plus 2 shared switches listed below; trophy key also exposed in GUI) |
 | Audio and video | 6 |
@@ -110,7 +110,7 @@ result filters, mutex warning sampling, and diagnostic selection.
 | Loader | 11 |
 | Debugger | 1 |
 | Log channels | 76 |
-| Traces | 31 |
+| Traces | 34 |
 | Data dumps | 15 |
 | Performance measurement | 20 |
 | Internal | 1 |
@@ -124,6 +124,7 @@ These variables change how the emulator operates.
 | --- | --- | --- | --- |
 | `SHARPEMU_AGC_VERSION13_DEFAULTS` | text (`legacy`, `generic` or `0`) | Selects the register defaults for AGC version 13 requests. The default uses the version 11 compact tables. The values `legacy`, `generic` and `0` use the older generic layout. | `AgcExports.Init.cs` |
 | `SHARPEMU_APR_ASYNC` | `0` | APR submissions run on their queue worker by default. File reads, writes and completion events execute in queue order. Set to `0` to let an idle APR queue execute on the submitting thread until a wait is unmet. | `AmprExports.Queues.cs` |
+| `SHARPEMU_DIAG_SKIP_COMPUTE` | list of hex shader hashes or hex `start-end` shader address ranges | Skips each compute dispatch whose shader hash is in the list or whose shader address is in a range. A range includes the start and excludes the end. Separate entries with a comma or a semicolon. At start the emulator writes a `[GPU][DIAG] Compute skip filter` line, and then one `[GPU][DIAG] Skipping compute dispatches` line for each skipped hash. Use it only to find a faulty shader by bisection: the work of the skipped dispatches is missing. Default is off. | `DiagnosticComputeSkip.cs`, `RenderRecorder.Compute.cs` |
 | `SHARPEMU_DISABLE_LLE_LIBC` | `1` | Stops the use of the guest libc module for libc exports. The emulator then uses its HLE handlers for these exports. | `DirectExecutionBackend.cs` |
 | `SHARPEMU_HOLD_FIRST_FLIP_MS` | number | Stops the thread that submits the flip for this number of milliseconds on one guest flip. The range is 0 to 60000 and the default is 0 (off). `SHARPEMU_HOLD_FLIP_NUMBER` selects the flip. | `VideoOutExports.cs` |
 | `SHARPEMU_HOLD_FLIP_NUMBER` | number | Selects the guest flip that `SHARPEMU_HOLD_FIRST_FLIP_MS` holds. The minimum is 1 and the default is 1 (the first flip). | `VideoOutExports.cs` |
@@ -430,6 +431,9 @@ Each variable records a detailed sequence of events. Traces can be large.
 
 | Variable | Value | Function | Code that reads it |
 | --- | --- | --- | --- |
+| `SHARPEMU_DIAG_TRACE_COMPUTE` | list of hex shader hashes | For the first 4 dispatches of each listed compute shader, writes `[GPU][DIAG] ComputeInputs` lines: the group counts, the indirect argument address and bytes, the user data, 128 bytes at each user-data pointer with up to 512 bytes of each buffer descriptor found there, the bound buffers and the device-address ranges. The emulator reads the bytes after it synchronizes GPU writes back to guest memory, and each line shows whether the pages were GPU-dirty. A matching dispatch is recorded on the serial path. Separate hashes with a comma or a semicolon. Default is off. | `VulkanVideoPresenter.ComputeInputTrace.cs`, `RenderRecorder.Compute.cs` |
+| `SHARPEMU_DIAG_WATCH_ADDRESS` | list of hex addresses | Before each compute dispatch, reads 16 bytes at each address after GPU writes are synchronized back. When the bytes changed, writes a `[GPU][DIAG] Watch` line with the old and new bytes, the hash and shader address of this dispatch and of the previous one, the scheduler tick and whether the page was GPU-dirty. While a watch is active, every compute dispatch is recorded on the serial path. Guest addresses can move between runs; `SHARPEMU_DIAG_WATCH_USER_DATA` finds them while the game runs. Default is off. | `VulkanVideoPresenter.ComputeInputTrace.cs` |
+| `SHARPEMU_DIAG_WATCH_USER_DATA` | `hash,high,low` (hex hash, two decimal user-data indices) | When the compute shader with this hash is dispatched, adds the address `(user_data[high] << 32) \| user_data[low]` to the `SHARPEMU_DIAG_WATCH_ADDRESS` list and writes a `[GPU][DIAG] Watch added` line. It watches up to 64 addresses. Example: `85C061E737DAD569,0,3`. Default is off. | `VulkanVideoPresenter.ComputeInputTrace.cs` |
 | `SHARPEMU_LOG_IMPORT_FILTER` | text | Writes a trace line for each import that contains this text. The emulator compares the text with the library name, the export name and the NID, and ignores case. When unset, the filter selects no imports. | `DirectExecutionBackend.cs`, `DirectExecutionBackend.Imports.cs` |
 | `SHARPEMU_LOG_IMPORT_FRAMES` | `1` | Adds the guest frame chain to each traced import. It applies only to imports that `SHARPEMU_LOG_ALL_IMPORTS` or `SHARPEMU_LOG_IMPORT_FILTER` selects. | `DirectExecutionBackend.cs`, `DirectExecutionBackend.Imports.cs` |
 | `SHARPEMU_LOG_IMPORT_PERIODIC` | `1` | Starts the periodic import trace. It shows the early import bands and every 100000th import dispatch. The default is off because the stderr output decreases the speed. | `DirectExecutionBackend.cs`, `DirectExecutionBackend.Imports.cs` |

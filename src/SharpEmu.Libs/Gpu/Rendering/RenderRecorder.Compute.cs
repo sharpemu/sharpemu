@@ -60,6 +60,12 @@ internal sealed partial class RenderRecorder
         }
         var input = computeProgram.Input;
         var program = input.Stage.Program!;
+        if (DiagnosticComputeSkip.Matches(program.Hash, input.Stage.ShaderBase))
+        {
+            _host.ResetBindings();
+            return;
+        }
+
         if (record.IndirectArgumentsAddress == 0)
         {
             bool consumed;
@@ -138,6 +144,7 @@ internal sealed partial class RenderRecorder
         in PipelineHandle pipeline)
     {
         _dispatchReplayValid = false;
+        _host.TraceComputeInputs(input.Stage, record.IndirectArgumentsAddress, record.GroupsX, record.GroupsY, record.GroupsZ);
         {
             // The indirect arguments are registered before the resources bind, so acquiring them merges no owner the
             // dispatch already bound.
