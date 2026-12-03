@@ -100,6 +100,8 @@ internal static unsafe partial class VulkanVideoPresenter
         public bool SharedSamplers, SharedSources;
         public Sampler[] SamplerHandles = [];
         public (BufferDescriptorWords Descriptor, ResourceSlotIdentifier Buffer, ulong MappedSize)[] Sources = [];
+        // A source binds a buffer whose start was unreadable as a null buffer; a draw that reuses it is not kept for replay.
+        public bool BindsUnreadable;
         public bool Valid;
         // The earlier slot each texture repeats, or -1 (FindRepeatedImageBindings); null when no slot repeats another.
         public int[]? Repeats;
@@ -667,6 +669,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     memo.SharedSources = false;
                 }
                 prepared.BufferSources.CopyTo(memo.Sources, 0);
+                memo.BindsUnreadable = BindsUnreadableBuffer(prepared.BufferSources);
                 memo.Buffers = stage.Resources.Buffers;
                 memo.RegistrationSerial = _bufferCache.RegistrationSerial;
                 memo.Spans = spans;
@@ -675,6 +678,7 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 prepared.BufferSources = memo.Sources;
                 memo.SharedSources = prepared.SharedSources = true;
+                _preparationBoundUnreadableBuffer |= memo.BindsUnreadable;
             }
 
             return prepared;
@@ -786,6 +790,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             sources.CopyTo(memo.Sources, 0);
+            memo.BindsUnreadable = BindsUnreadableBuffer(sources);
             memo.Images = snapshot.Images;
             memo.Samplers = snapshot.Samplers;
             memo.Buffers = snapshot.Buffers;
@@ -1392,11 +1397,40 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private static int _unresidentPrtBufferLines;
 
+        // The open preparation bound a buffer with a nonzero address and footprint as a null buffer, because the guest could
+        // not read its start. A replay checks buffer owners, not mappings, so it would keep that null binding after the page
+        // is mapped: such a preparation is not kept for replay. A stage memo finds its buffers again when mappings change.
+        private bool _preparationBoundUnreadableBuffer;
+
+        private static bool BindsUnreadableBuffer(
+            ReadOnlySpan<(BufferDescriptorWords Descriptor, ResourceSlotIdentifier Buffer, ulong MappedSize)> sources)
+        {
+            foreach (var source in sources)
+            {
+                if (source.MappedSize == 0 && source.Descriptor.Address != 0 && source.Descriptor.Footprint() is not (null or 0))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        // Called once the buffer's start reads as unmapped: true when it lies in a PRT range, where an unresident page binds as
+        // a null buffer. The caller's one read decides both this and the ordinary unmapped case.
         private bool IsUnresidentPrtPage(ulong address)
         {
-            if (_guestMemory.CanRead(address, 1) || !Kernel.KernelRuntimeCompatExports.ContainsPrtRange(address, 1))
+            if (!Kernel.KernelRuntimeCompatExports.ContainsPrtRange(address, 1))
             {
                 return false;
+            }
+
+            // A worker records ahead of the render thread, which applies the mapping changes handed to the GPU queue before
+            // each item it records, and a join checks only the buffers an item obtained. A null buffer decided here could
+            // outlive a change that lands before this item, so the render thread decides it in order.
+            if (_worker)
+            {
+                throw Serial("unresident buffer", resumable: true);
             }
 
             if (Interlocked.Exchange(ref _unresidentPrtBufferLines, 1) == 0)
@@ -1414,6 +1448,11 @@ internal static unsafe partial class VulkanVideoPresenter
             if (_guestMemory.CanRead(address, 1))
             {
                 return false;
+            }
+
+            if (IsUnresidentPrtPage(address))
+            {
+                return true;
             }
 
             if (_unmappedBufferStarts.TryAdd((prepared.Program.Hash, index), 0))
@@ -1510,9 +1549,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 var descriptor = BufferDescriptorWords.From(words);
                 var requested = descriptor.Footprint() ?? throw SubmissionScheduler.Fatal(
                     $"A storage buffer descriptor footprint overflows: buffer={index} stride={descriptor.Stride} records={descriptor.RecordCount} hash=0x{program.Hash:X16}.");
-                if (descriptor.Address == 0 || requested == 0 || IsUnresidentPrtPage(descriptor.Address) ||
-                    IsUnmappedBufferStart(prepared, index, descriptor.Address))
+                if (descriptor.Address == 0 || requested == 0 || IsUnmappedBufferStart(prepared, index, descriptor.Address))
                 {
+                    _preparationBoundUnreadableBuffer |= descriptor.Address != 0 && requested != 0;
                     sources[index] = (descriptor, default, 0);
                     continue;
                 }
@@ -1858,8 +1897,15 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             memoryOffset = 0;
             var address = descriptor.Address;
-            if (address == 0 || size == 0 || IsUnresidentPrtPage(address) || !_guestMemory.CanRead(address, 1))
+            if (address == 0 || size == 0)
             {
+                return NullStorageBuffer();
+            }
+
+            if (!_guestMemory.CanRead(address, 1))
+            {
+                _ = IsUnresidentPrtPage(address);
+                _preparationBoundUnreadableBuffer = true;
                 return NullStorageBuffer();
             }
 

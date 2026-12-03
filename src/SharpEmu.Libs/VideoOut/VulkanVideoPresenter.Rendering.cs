@@ -323,6 +323,13 @@ internal static unsafe partial class VulkanVideoPresenter
 
             if (!valid || !_guestMemory.CanRead(address, 1))
             {
+                // The render thread can unmap a PRT page after a worker's earlier read found it mapped. The render thread
+                // then records the item again, in order; a range that is really invalid stays fatal there.
+                if (valid && _worker)
+                {
+                    _ = IsUnresidentPrtPage(address);
+                }
+
                 var context = string.Empty;
                 if (prepared is not null)
                 {
@@ -700,6 +707,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             _preparationStreamCopied = false;
+            _preparationBoundUnreadableBuffer = false;
             if (_worker)
             {
                 _preparation = (_sparePreparation ??= new RenderPreparation(this)).Open(null);

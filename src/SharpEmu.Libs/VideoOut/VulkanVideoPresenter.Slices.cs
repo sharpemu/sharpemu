@@ -414,6 +414,8 @@ internal static unsafe partial class VulkanVideoPresenter
         public readonly ManualResetEventSlim Progress = new(false);
         public readonly ManualResetEventSlim Done = new(false);
         public long Generation;
+        // The guest GPU mapping version when the slice was cut, before any worker looked up a buffer for it.
+        public long MappingVersion;
         public int Resume;
         public RecordingHost? Host;
         public List<SliceArenaChunk> Chunks = [];
@@ -596,6 +598,7 @@ internal static unsafe partial class VulkanVideoPresenter
             slice.Dispatched = true;
             slice.DispatchedAt = System.Diagnostics.Stopwatch.GetTimestamp();
             slice.Generation = _scheduler.BeginSliceCut();
+            slice.MappingVersion = GuestGpuMemoryHook.Current?.SpanVersion ?? 0;
             _bufferCache.RefreshSnapshot();
             _workers!.Dispatch(slice, urgent);
         }
@@ -742,6 +745,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
 
                 var validateStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+                // The segment's items take the mapping changes handed to the GPU queue before them, as items recorded here do.
+                RunPendingCommands();
                 var valid = ValidateSegment(slice, segment);
                 _validateTicks.Add(System.Diagnostics.Stopwatch.GetTimestamp() - validateStarted);
                 if (!valid)
@@ -815,6 +820,13 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private bool ValidateSegment(RenderSlice slice, SliceSegment segment)
         {
+            // A worker read guest mappings that have changed since the cut: an unmap keeps the cache buffers it bound, and a
+            // map can make a null binding stale, so the items are recorded again on this thread.
+            if (slice.MappingVersion != (GuestGpuMemoryHook.Current?.SpanVersion ?? 0))
+            {
+                return false;
+            }
+
             var requests = segment.Requests;
             // A copy may now target keys a later item in this segment sampled. Replay it in stream order.
             if (requests.GpuWordCopies is { } copies)

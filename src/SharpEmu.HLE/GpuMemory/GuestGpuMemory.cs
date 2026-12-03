@@ -725,7 +725,16 @@ public sealed class GuestGpuMemory : IDisposable
                 scheduler.FinishMemoryAccess();
             }
             using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.MappingApply))
+            {
+                var spans = SpanVersion;
                 change();
+                // An unmap publishes its spans before the host views go. A reader that took the version in between saw the old
+                // views; a second version tells it that the change has finished since.
+                if (SpanVersion != spans)
+                {
+                    Interlocked.Increment(ref _spanVersion);
+                }
+            }
         }
     }
 

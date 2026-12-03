@@ -339,6 +339,26 @@ public sealed class GuestGpuMemoryTests
         Assert.Throws<ObjectDisposedException>(() => memory.Covers(0x10000, 8));
     }
 
+    // An unmap publishes its spans before the host views go. A reader that took the version during the change must see a
+    // newer version once the change has finished; a change that leaves the spans alone keeps the version.
+    [Fact]
+    public void AMappingChangePublishesANewVersionAfterItFinishes()
+    {
+        using var memory = new GuestGpuMemory(new RecordingAddressSpace());
+        memory.Register(0x10000, 0x4000, ReadWrite);
+        var during = 0L;
+        memory.RunMappingChange(() =>
+        {
+            memory.Unregister(0x10000, 0x4000);
+            during = memory.SpanVersion;
+        });
+        Assert.True(memory.SpanVersion > during);
+
+        var unchanged = memory.SpanVersion;
+        memory.RunMappingChange(() => { });
+        Assert.Equal(unchanged, memory.SpanVersion);
+    }
+
     [Fact]
     public void CoveragePublicationPreservesSplitRangesAndVersions()
     {
