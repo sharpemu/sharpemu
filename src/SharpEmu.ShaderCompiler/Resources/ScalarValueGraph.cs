@@ -230,6 +230,19 @@ public sealed partial class ScalarValueGraph
             {
                 return Operation(ScalarOperation.IAdd32, ScalarValueType.U32, operands[0].Operands[0], operands[0].Operands[1]);
             }
+
+            if (operands[1].ConstantU32 == 0 && operands[0].Operation == ScalarOperation.ShiftLeft64 &&
+                operands[0].Operands[1] is { IsConstant: true } count)
+            {
+                var shift = count.ConstantU32 & 63u;
+                if (shift >= 32)
+                {
+                    return Constant(0u);
+                }
+
+                var low = Operation(ScalarOperation.Extract64, ScalarValueType.U32, operands[0].Operands[0], operands[1]);
+                return Operation(ScalarOperation.ShiftLeft32, ScalarValueType.U32, low, Constant(shift));
+            }
         }
 
         if (TryFold(operation, type, operands, out var folded))
