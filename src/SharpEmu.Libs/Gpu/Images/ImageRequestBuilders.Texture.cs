@@ -121,6 +121,9 @@ public static partial class ImageRequestBuilders
                     ? shape.Arrayed ? ImageViewType.Type1DArray : ImageViewType.Type1D
                     : shape.Arrayed ? ImageViewType.Type2DArray : ImageViewType.Type2D,
             Aspect = depthCompare ? ImageAspectFlags.DepthBit : ImageAspectFlags.ColorBit,
+            // A null descriptor reads zero in every channel, alpha included: the identity mapping of a one-channel
+            // placeholder would read alpha 1 and draw opaque black. Storage views keep the identity mapping.
+            Mapping = storage || depthCompare ? default : ViewFormatRules.ComponentMapping(0),
             Usage = storage ? ImageUsageFlags.StorageBit : ImageUsageFlags.SampledBit,
         };
         return new ImageRequest(description, view, storage ? ImageRole.StorageImage : ImageRole.Texture);
