@@ -2130,6 +2130,11 @@ public static partial class Gen5ShaderTranslator
             0xB9 => "ImageSampleCClAO",
             0xBD => "ImageSampleCBAO",
             0xBE => "ImageSampleCBClAO",
+            // Gathers with the sampler-adjust bit (base opcode | 0x80), like the ImageSample*A block.
+            0xC0 => "ImageGather4A",
+            0xC8 => "ImageGather4CA",
+            0xD0 => "ImageGather4AO",
+            0xD8 => "ImageGather4CAO",
             0xE6 => "ImageBvhIntersectRay",
             0xE7 => "ImageBvh64IntersectRay",
             _ => string.Empty,
