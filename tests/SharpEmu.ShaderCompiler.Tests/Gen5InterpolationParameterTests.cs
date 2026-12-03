@@ -103,13 +103,113 @@ public sealed class Gen5InterpolationParameterTests
         ValidateWhenAvailable(shader.Spirv);
     }
 
-    [Fact]
-    public void OrdinaryInterpolation_DoesNotRequireBarycentricFeature()
+    [Theory]
+    [InlineData(0x1u, false)]
+    [InlineData(0x401u, true)]
+    public void FixedFunctionInterpolation_DoesNotRequireBarycentricFeature(uint inputCntl, bool supportsPerVertex)
     {
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(
-            Request(0, false, opcode: "VInterpP2F32"), out var shader, out var error), error);
-        Assert.DoesNotContain(Instructions(shader.Spirv), instruction => instruction.Opcode == SpirvOp.Capability &&
+            Request(0, false, opcode: "VInterpP2F32", inputCntl: inputCntl, supportsPerVertex: supportsPerVertex),
+            out var shader, out var error), error);
+        var instructions = Instructions(shader.Spirv);
+        Assert.DoesNotContain(instructions, instruction => instruction.Opcode == SpirvOp.Capability &&
             instruction.Operands[0] == (uint)SpirvCapability.FragmentBarycentricKhr);
+        Assert.Equal(supportsPerVertex, instructions.Any(instruction => instruction.Opcode == SpirvOp.Decorate &&
+            instruction.Operands[1] == (uint)SpirvDecoration.Flat));
+        ValidateWhenAvailable(shader.Spirv);
+    }
+
+    [Theory]
+    [InlineData(0x01u, 0u, SpirvBuiltIn.BaryCoordKhr, 77u, false, false)]
+    [InlineData(0x02u, 0u, SpirvBuiltIn.BaryCoordKhr, 78u, false, false)]
+    [InlineData(0x04u, 0u, SpirvBuiltIn.BaryCoordKhr, 76u, false, false)]
+    [InlineData(0x10u, 0u, SpirvBuiltIn.BaryCoordNoPerspKhr, 77u, false, false)]
+    [InlineData(0x20u, 0u, SpirvBuiltIn.BaryCoordNoPerspKhr, 78u, false, false)]
+    [InlineData(0x40u, 0u, SpirvBuiltIn.BaryCoordNoPerspKhr, 76u, false, false)]
+    [InlineData(0x02u, 0u, SpirvBuiltIn.BaryCoordKhr, 78u, true, false)]
+    [InlineData(0x02u, 0u, SpirvBuiltIn.BaryCoordKhr, 78u, false, true)]
+    [InlineData(0x02u, 0u, SpirvBuiltIn.BaryCoordKhr, 78u, true, true)]
+    [InlineData(0x42u, 2u, SpirvBuiltIn.BaryCoordNoPerspKhr, 76u, true, true)]
+    public void SmoothInterpolation_UsesGuestCoordinatesAndPreservesEqualValues(
+        uint modes, uint iRegister, SpirvBuiltIn builtIn, uint interpolateAt, bool sharesParameter, bool distinct)
+    {
+        const float phase = 47f / 64f;
+        var vertices = distinct ? new[] { 2f, 5f, -3f } : new[] { phase, phase, phase };
+        var program = ResourceTestProgram.Program(
+            new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Vintrp, "VInterpP1F32",
+                [iRegister], [Gen5Operand.Vector(iRegister)], [Gen5Operand.Vector(5)], new Gen5InterpolationControl(2, 2)),
+            new Gen5ShaderInstruction(4, Gen5ShaderEncoding.Vintrp, "VInterpP2F32",
+                [iRegister + 1], [Gen5Operand.Vector(iRegister + 1)], [Gen5Operand.Vector(5)], new Gen5InterpolationControl(2, 2)),
+            sharesParameter
+                ? new Gen5ShaderInstruction(8, Gen5ShaderEncoding.Vintrp, "VInterpMovF32",
+                    [2], [Gen5Operand.Vector(2)], [Gen5Operand.Vector(4)], new Gen5InterpolationControl(1, 2))
+                : ResourceTestProgram.Vop1(8, "VMovB32", 4, Gen5Operand.Vector(5)),
+            new Gen5ShaderInstruction(12, Gen5ShaderEncoding.Exp, "Exp",
+                [0, 0], [Gen5Operand.Vector(5), Gen5Operand.Vector(4), Gen5Operand.Vector(5), Gen5Operand.Vector(5)],
+                [], new Gen5ExportControl(0, 0xF, false, true, false)),
+            ResourceTestProgram.EndProgram(20));
+        var (plan, resources, layout) = ResourceTestProgram.Prepare(program, ShaderStage.Pixel, userDataCount: 0);
+        var request = new ShaderCompileRequest(plan, resources, layout)
+        {
+            PixelInputAddress = modes,
+            PixelInputEnable = modes,
+            PixelInputCntl = [0, 1, 1],
+            PixelOutputs = [new Gen5PixelOutputBinding(0, 0, Gen5PixelOutputKind.Float)],
+            SupportsPerVertexPixelInputs = true,
+        };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var instructions = Instructions(shader.Spirv);
+        var parameter = Assert.Single(instructions, instruction => instruction.Opcode == SpirvOp.Decorate &&
+            instruction.Operands[1] == (uint)SpirvDecoration.Location && instruction.Operands[2] == 1).Operands[0];
+        var perVertex = instructions.Any(instruction => instruction.Opcode == SpirvOp.Decorate &&
+            instruction.Operands[0] == parameter && instruction.Operands[1] == (uint)SpirvDecoration.PerVertexKhr);
+        var barycentric = instructions.SingleOrDefault(instruction => instruction.Opcode == SpirvOp.Decorate &&
+            instruction.Operands[1] == (uint)SpirvDecoration.BuiltIn && instruction.Operands[2] == (uint)builtIn)?.Operands[0];
+        var barycentrics = instructions.Where(instruction => instruction.Opcode == SpirvOp.Decorate &&
+            instruction.Operands[1] == (uint)SpirvDecoration.BuiltIn &&
+            instruction.Operands[2] is (uint)SpirvBuiltIn.BaryCoordKhr or (uint)SpirvBuiltIn.BaryCoordNoPerspKhr)
+            .Select(instruction => instruction.Operands[0]).ToHashSet();
+
+        foreach (var (i, j) in new[] { (1f / 27f, 5f / 31f), (3f / 27f, 1f / 31f), (0.375f, 0.25f) })
+        {
+            var partial = vertices[0] + i * (vertices[1] - vertices[0]);
+            var expected = partial + j * (vertices[2] - vertices[0]);
+            var executor = new SpirvExecutor(shader.Spirv)
+            {
+                InputWord = (id, path) => id == parameter ? path switch
+                {
+                    ".0.2" => BitConverter.SingleToUInt32Bits(vertices[0]),
+                    ".1.2" => BitConverter.SingleToUInt32Bits(vertices[1]),
+                    ".2.2" => BitConverter.SingleToUInt32Bits(vertices[2]),
+                    // The captured fixed-function input landed one ULP above the constant phase.
+                    ".2" => BitConverter.SingleToUInt32Bits(distinct ? expected : MathF.BitIncrement(phase)),
+                    _ => null,
+                } : barycentrics.Contains(id) ? path switch
+                {
+                    ".0" => BitConverter.SingleToUInt32Bits(id == barycentric ? (float)(1.0 - i - j) : 0.5f),
+                    ".1" => BitConverter.SingleToUInt32Bits(id == barycentric ? i : 0.25f),
+                    ".2" => BitConverter.SingleToUInt32Bits(id == barycentric ? j : 0.25f),
+                    _ => null,
+                } : null,
+            };
+            executor.Run(_ => 0, (_, _) => { });
+            Assert.Equal((ulong)BitConverter.SingleToUInt32Bits(expected), executor.ReadVariable("mrt0", ".0"));
+            if (sharesParameter)
+            {
+                Assert.Equal((ulong)BitConverter.SingleToUInt32Bits(vertices[0]), executor.ReadVariable("mrt0", ".1"));
+            }
+        }
+
+        Assert.True(perVertex);
+        Assert.NotNull(barycentric);
+        Assert.Contains(instructions, instruction => instruction.Opcode == SpirvOp.ExtInst &&
+            instruction.Operands[3] == interpolateAt && instruction.Operands[4] == barycentric);
+        var precise = instructions.Where(instruction => instruction.Opcode == SpirvOp.Decorate &&
+            instruction.Operands[1] == (uint)SpirvDecoration.NoContraction)
+            .Select(instruction => instruction.Operands[0]).ToHashSet();
+        var arithmetic = instructions.Where(instruction => instruction.Opcode is SpirvOp.FSub or SpirvOp.FMul or SpirvOp.FAdd).ToArray();
+        Assert.Equal(6, arithmetic.Length);
+        Assert.All(arithmetic, instruction => Assert.Contains(instruction.Operands[1], precise));
         ValidateWhenAvailable(shader.Spirv);
     }
 
@@ -232,9 +332,11 @@ public sealed class Gen5InterpolationParameterTests
         // input serves both, and slot 2 is rebuilt from the vertices with the barycentrics.
         var move = new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Vintrp, "VInterpMovF32",
             [1], [Gen5Operand.Vector(1)], [Gen5Operand.Vector(4)], new Gen5InterpolationControl(1, 0));
-        var smooth = new Gen5ShaderInstruction(4, Gen5ShaderEncoding.Vintrp, "VInterpP2F32",
-            [0], [Gen5Operand.Vector(1)], [Gen5Operand.Vector(5)], new Gen5InterpolationControl(2, 0));
-        var program = ResourceTestProgram.Program(move, smooth, ResourceTestProgram.EndProgram(8));
+        var p1 = new Gen5ShaderInstruction(4, Gen5ShaderEncoding.Vintrp, "VInterpP1F32",
+            [0], [Gen5Operand.Vector(0)], [Gen5Operand.Vector(5)], new Gen5InterpolationControl(2, 0));
+        var p2 = new Gen5ShaderInstruction(8, Gen5ShaderEncoding.Vintrp, "VInterpP2F32",
+            [1], [Gen5Operand.Vector(1)], [Gen5Operand.Vector(5)], new Gen5InterpolationControl(2, 0));
+        var program = ResourceTestProgram.Program(move, p1, p2, ResourceTestProgram.EndProgram(12));
         var (plan, resources, layout) = ResourceTestProgram.Prepare(program, ShaderStage.Pixel, userDataCount: 0);
         var request = new ShaderCompileRequest(plan, resources, layout)
         {

@@ -1145,14 +1145,12 @@ public static partial class Gen5SpirvTranslator
                 // Several PS input slots may read one VS parameter (the guest compiler emits a
                 // slot per use). Relocating a duplicate left it on a location the vertex program
                 // never writes, so it read zero: Astro Bot's save-slot card normals decoded to NaN
-                // and a machine's albedo came out black. Slots of one kind share one host input;
-                // when a V_INTERP_MOV slot is among them, the others read the per-vertex values
-                // (interpolated with the barycentrics, or vertex 0 for a flat slot).
+                // and a machine's albedo came out black. A per-vertex input serves every
+                // slot for that parameter. Flat slots sharing it read the provoking vertex.
                 var shared = new Dictionary<uint, uint>();
                 bool IsFlatSlot(uint attribute) =>
                     IsFlatPixelInput(attribute) || _flatParameterAttributes.Contains(attribute);
-                foreach (var group in attributes.GroupBy(attribute =>
-                             (attribute < (uint)_pixelInputCntl.Length ? _pixelInputCntl[attribute] : attribute) & 0x1Fu))
+                foreach (var group in attributes.GroupBy(attribute => PixelInterpolatorControl(attribute) & 0x1Fu))
                 {
                     uint? perVertexOwner = null;
                     foreach (var attribute in group)
@@ -1174,7 +1172,7 @@ public static partial class Gen5SpirvTranslator
                                 shared.Add(attribute, perVertex);
                                 if (!_perVertexAttributes.Contains(attribute))
                                 {
-                                    _perVertexSourcedAttributes.Add(attribute, IsFlatSlot(attribute));
+                                    _perVertexFlatAttributes.Add(attribute);
                                 }
                             }
 
@@ -1197,11 +1195,6 @@ public static partial class Gen5SpirvTranslator
                     }
                 }
 
-                if (_perVertexSourcedAttributes.ContainsValue(false))
-                {
-                    DeclarePerspectiveBarycentric();
-                }
-
                 attributes = attributes.Where(attribute => !shared.ContainsKey(attribute)).ToArray();
                 // Keep packed inputs at their guest export location even if another slot
                 // needs a separate host location for a different interpolation mode.
@@ -1216,8 +1209,7 @@ public static partial class Gen5SpirvTranslator
                     // A packed location holds the dwords the vertex program exports as a uvec4 (ParameterType);
                     // its input has the same type, which an integer input reads flat when it has no per-vertex form.
                     var packed = IsPackedPixelAttribute(attribute);
-                    // V_INTERP_MOV reads one vertex of the primitive, so its attribute is a
-                    // per-vertex array rather than an interpolated value.
+                    // Software interpolation and V_INTERP_MOV read the vertices of the primitive.
                     var variable = _module.AddGlobalVariable(
                         _perVertexAttributes.Contains(attribute)
                             ? _module.TypePointer(SpirvStorageClass.Input,
@@ -1226,9 +1218,6 @@ public static partial class Gen5SpirvTranslator
                         SpirvStorageClass.Input);
                     // VINTRP ATTR selects the PS input slot. SPI_PS_INPUT_CNTL
                     // maps that slot to a VS parameter export location.
-                    var cntl = attribute < (uint)_pixelInputCntl.Length
-                        ? _pixelInputCntl[attribute]
-                        : attribute;
                     _module.AddDecoration(
                         variable,
                         SpirvDecoration.Location,
@@ -1237,7 +1226,7 @@ public static partial class Gen5SpirvTranslator
                     {
                         _module.AddDecoration(variable, SpirvDecoration.PerVertexKhr);
                     }
-                    else if ((cntl & 0x400u) != 0 || _flatParameterAttributes.Contains(attribute) || packed)
+                    else if (IsFlatSlot(attribute) || packed)
                     {
                         _module.AddDecoration(variable, SpirvDecoration.Flat);
                     }
@@ -4251,22 +4240,17 @@ public static partial class Gen5SpirvTranslator
                 return false;
             }
 
-            if (_perVertexAttributes.Contains(interpolation.Attribute) || IsHalfInterpolation(instruction.Opcode))
+            if (_perVertexAttributes.Contains(interpolation.Attribute) ||
+                _perVertexFlatAttributes.Contains(interpolation.Attribute) || IsHalfInterpolation(instruction.Opcode))
             {
-                return TryEmitInterpolationParameter(instruction, interpolation, input, destination, out error);
-            }
-
-            if (_perVertexSourcedAttributes.TryGetValue(interpolation.Attribute, out var flatSource))
-            {
-                EmitPerVertexSourcedInterpolation(interpolation, input, destination, flatSource);
-                return true;
+                return TryEmitPerVertexSourcedInterpolation(instruction, interpolation, input, destination, out error);
             }
 
             if (IsPackedPixelAttribute(interpolation.Attribute))
             {
                 // Only a flat slot reads a packed location without per-vertex inputs (DeclareInterpolationParameters):
                 // its uvec4 input holds the provoking vertex's dwords, P0. A flat slot's vertex deltas are zero, as in
-                // TryEmitInterpolationParameter: P10 and P20 read zero, P1 gives P0 and P2 keeps the value it adds to.
+                // TryEmitPerVertexSourcedInterpolation: P10 and P20 read zero, P1 gives P0 and P2 keeps the value it adds to.
                 uint ProvokingDword() => _module.AddInstruction(SpirvOp.CompositeExtract, _uintType,
                     Load(_uvec4Type, input), interpolation.Channel);
                 switch (instruction.Opcode)
