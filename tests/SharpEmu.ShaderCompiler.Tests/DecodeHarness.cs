@@ -14,6 +14,12 @@ internal static class DecodeHarness
 
     public static Gen5ShaderProgram Decode(params uint[] words)
     {
+        Assert.True(TryDecode(out var program, out var error, words), error);
+        return program;
+    }
+
+    public static bool TryDecode(out Gen5ShaderProgram program, out string error, params uint[] words)
+    {
         var memory = new TestCpuMemory(ShaderAddress, 0x100);
         var shader = new byte[words.Length * sizeof(uint)];
         for (var index = 0; index < words.Length; index++)
@@ -23,8 +29,7 @@ internal static class DecodeHarness
 
         Assert.True(memory.TryWrite(ShaderAddress, shader));
         var context = new CpuContext(memory, Generation.Gen5);
-        Assert.True(Gen5ShaderTranslator.TryDecodeProgram(context, ShaderAddress, out var program, out var error), error);
-        return program;
+        return Gen5ShaderTranslator.TryDecodeProgram(context, ShaderAddress, out program, out error);
     }
 
     private sealed class TestCpuMemory(ulong baseAddress, int size) : ICpuMemory

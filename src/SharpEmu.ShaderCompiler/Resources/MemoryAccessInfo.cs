@@ -208,7 +208,7 @@ public sealed class MemoryAccessTable
                         Opcode = instruction.Opcode,
                         Kind = share.Gds ? MemoryResourceKind.GlobalDataShare : MemoryResourceKind.LocalDataShare,
                         Access = DataShareAccess(instruction.Opcode),
-                        Offset = share.SingleOffsetBytes,
+                        Offset = instruction.Opcode == "DsBvhStackPush8Pop1RtnB32" ? 0 : share.SingleOffsetBytes,
                     });
                     break;
             }
