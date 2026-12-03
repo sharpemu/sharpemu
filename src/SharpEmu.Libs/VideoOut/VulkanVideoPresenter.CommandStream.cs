@@ -1437,7 +1437,12 @@ internal static unsafe partial class VulkanVideoPresenter
                 // The refresh can end the tick; the copy records into the buffer that is current now.
                 var commandBuffer = BeginBatchedGuestCommands();
                 var extent = source.Backing.Extent;
-                snapshot = CreateGuestFlipSnapshot(GetPresentationSnapshotFormat(source.Backing.Format),
+                // The copy moves raw bytes, so the snapshot takes the display buffer's format: the cached image can be one
+                // a texture created first, with the channels in another order (R8G8B8A8 over a B8G8R8A8 buffer).
+                var snapshotFormat = source.Description.BytesPerBlock == request.Description.BytesPerBlock
+                    ? request.Description.PixelFormat
+                    : source.Backing.Format;
+                snapshot = CreateGuestFlipSnapshot(GetPresentationSnapshotFormat(snapshotFormat),
                     extent.Width, extent.Height, displayBuffer.Address, version);
                 source.Transition(AccessFlags.TransferReadBit, null, commandBuffer);
                 var toTransferDst = new ImageMemoryBarrier2
