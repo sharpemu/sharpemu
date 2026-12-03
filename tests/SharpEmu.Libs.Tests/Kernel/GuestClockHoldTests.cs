@@ -21,6 +21,28 @@ public sealed class GuestClockHoldCollection
     [ModuleInitializer]
     internal static void RegisterTheKernelClockSource() =>
         RuntimeHelpers.RunClassConstructor(typeof(KernelRuntimeCompatExports).TypeHandle);
+
+    internal static void HoldAgainAfterGuestTime(object gate, TimeSpan interval)
+    {
+        var limit = TimeSpan.FromSeconds(5);
+        var start = GuestClockHold.GuestStopwatchTicks();
+        var release = new Thread(() =>
+        {
+            GuestClockHold.Resume();
+            SpinWait.SpinUntil(() => Stopwatch.GetElapsedTime(start, GuestClockHold.GuestStopwatchTicks()) >= interval, limit);
+            GuestClockHold.Pause();
+        }) { IsBackground = true };
+        bool heldAgain;
+        lock (gate)
+        {
+            release.Start();
+            heldAgain = release.Join(limit);
+        }
+        Assert.True(release.Join(limit));
+        Assert.True(heldAgain, "Clock release blocked on the timer's gate.");
+        Assert.True(GuestClockHold.Paused);
+        Assert.True(Stopwatch.GetElapsedTime(start, GuestClockHold.GuestStopwatchTicks()) >= interval);
+    }
 }
 
 // The guest clock stands still while held: the TSC and the Stopwatch-based clocks keep their value through a hold, move on

@@ -31,9 +31,10 @@ public static class KernelEventQueueCompatExports
     private static readonly Dictionary<ulong, KernelEventDeque> _pendingEvents = new();
     private static readonly Dictionary<ulong, Dictionary<(ulong Ident, short Filter), KernelEventRegistration>> _registeredEvents = new();
     private static readonly Dictionary<(ulong Handle, int Id), HrTimerState> _hrTimers = new();
-    // An elapsed precision arm waits for the outer resume without occupying a pool thread.
+    // An elapsed arm waits for the outer resume without occupying a pool thread.
     // All changes to this set and its subscription hold the event queue gate.
-    private static HashSet<HrTimerState>? _parkedPrecisionTimers;
+    private static HashSet<HrTimerState>? _parkedHrTimers;
+    private static int _hrTimerResumePending;
     private static long _nextEventQueueHandle = 1;
     private static long _nextEventQueueWaiterId;
     private static long _nextEventRegistrationGeneration;
@@ -357,7 +358,7 @@ public static class KernelEventQueueCompatExports
                 _eventQueues.Remove(handle);
                 _pendingEvents.Remove(handle);
                 _registeredEvents.Remove(handle);
-                Monitor.PulseAll(_eventQueueGate);
+                SignalPublishedHostWaitersLocked(state);
             }
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
         }
@@ -391,10 +392,10 @@ public static class KernelEventQueueCompatExports
                     registration => registration.Filter == KernelEventFilterRead);
                 UpdateReadEventPollTimerLocked();
             }
-            Monitor.PulseAll(_eventQueueGate);
+            SignalPublishedHostWaitersLocked(state);
         }
 
-        WakeEventQueue(
+        WakeCooperativeEventQueueWaiters(
             state,
             _logEqueue ? $"source=delete generation={state.Generation}" : null);
         if (_logEqueue)
@@ -1025,7 +1026,7 @@ public static class KernelEventQueueCompatExports
                 if (HasPendingEventsLocked(state.Handle)) continue;
                 remaining = waiter.Deadline.RemainingMicroseconds();
                 if (remaining == 0) break;
-                // Only an extended wait listens here. Ordinary host waits keep their original monitor and publishers.
+                // Extended waits share a signal for this queue's publications.
                 signal = (state.ExtendedWaitSignal ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
             }
             signal.Wait((int)((remaining + 999L) / 1000));
@@ -1117,13 +1118,14 @@ public static class KernelEventQueueCompatExports
                 return;
             }
 
-            var remaining = timerState.Deadline.RemainingAfterHostTimeout();
+            var generation = GuestClockHold.Generation;
+            var remaining = timerState.Deadline.OverlappedHoldAt(generation) ? timerState.Deadline.RemainingMicroseconds() : 0;
             if (remaining != 0)
             {
-                if (timerState.Timer is { } timer)
-                    timer.Change((remaining + 999L) / 1000, Timeout.Infinite);
+                if ((generation & 1) != 0)
+                    ParkHrTimerLocked(timerState, generation);
                 else
-                    RearmPrecisionTimerLocked(timerState);
+                    RearmHrTimerLocked(timerState, remaining);
                 return;
             }
             _hrTimers.Remove(key);
@@ -1148,52 +1150,82 @@ public static class KernelEventQueueCompatExports
                 0,
                 1,
                 timerState.UserData));
-            Monitor.PulseAll(_eventQueueGate);
+            SignalPublishedHostWaitersLocked(equeue);
             equeueState = equeue;
         }
 
-        WakeEventQueue(
+        WakeCooperativeEventQueueWaiters(
             equeueState,
             _logEqueue
                 ? $"source=hrtimer ident=0x{unchecked((uint)timerState.Id):X16}"
                 : null);
     }
 
-    private static void RearmPrecisionTimerLocked(HrTimerState timer)
+    private static void ParkHrTimerLocked(HrTimerState timer, long generation)
     {
-        if (!GuestClockHold.Paused)
+        if (_parkedHrTimers is null)
         {
-            QueuePrecisionRemainder(timer);
+            _parkedHrTimers = [];
+            GuestClockHold.Resumed += ResumeHrTimers;
+        }
+        _parkedHrTimers.Add(timer);
+        // Recheck after subscribing in case the outer release already ran.
+        if (generation != GuestClockHold.Generation)
+            ResumeHrTimersLocked();
+    }
+
+    private static void ResumeHrTimers()
+    {
+        if (Monitor.TryEnter(_eventQueueGate))
+        {
+            try { ResumeHrTimersLocked(); }
+            finally { Monitor.Exit(_eventQueueGate); }
             return;
         }
 
-        if (_parkedPrecisionTimers is null)
+        if (Interlocked.Exchange(ref _hrTimerResumePending, 1) != 0)
+            return;
+        ThreadPool.UnsafeQueueUserWorkItem(static _ =>
         {
-            _parkedPrecisionTimers = [];
-            GuestClockHold.Resumed += ResumePrecisionTimers;
-        }
-        _parkedPrecisionTimers.Add(timer);
-        // The outer release may have preceded subscription. A later release runs the handler.
-        if (!GuestClockHold.Paused)
-            ResumePrecisionTimers();
+            lock (_eventQueueGate)
+            {
+                Interlocked.Exchange(ref _hrTimerResumePending, 0);
+                ResumeHrTimersLocked();
+            }
+        }, (object?)null, preferLocal: false);
     }
 
-    private static void ResumePrecisionTimers()
+    private static void ResumeHrTimersLocked()
     {
-        lock (_eventQueueGate)
-        {
-            if (_parkedPrecisionTimers is not { } timers || GuestClockHold.Paused)
-                return;
+        if (_parkedHrTimers is not { } timers)
+            return;
 
-            _parkedPrecisionTimers = null;
-            GuestClockHold.Resumed -= ResumePrecisionTimers;
-            foreach (var timer in timers)
-                QueuePrecisionRemainder(timer);
+        if ((GuestClockHold.Generation & 1) != 0)
+        {
+            timers.RemoveWhere(static timer =>
+            {
+                if (timer.Deadline.RemainingMicroseconds() != 0)
+                    return false;
+                RearmHrTimerLocked(timer, 0);
+                return true;
+            });
+            if (timers.Count != 0) return;
         }
+
+        _parkedHrTimers = null;
+        GuestClockHold.Resumed -= ResumeHrTimers;
+        foreach (var timer in timers)
+            RearmHrTimerLocked(timer);
     }
 
-    private static void QueuePrecisionRemainder(HrTimerState timer)
+    private static void RearmHrTimerLocked(HrTimerState timer, uint? remaining = null)
     {
+        if (timer.Timer is { } standard)
+        {
+            standard.Change(((remaining ?? timer.Deadline.RemainingMicroseconds()) + 999L) / 1000, Timeout.Infinite);
+            return;
+        }
+
         ThreadPool.UnsafeQueueUserWorkItem(static state =>
         {
             global::SharpEmu.Libs.HostTiming.SleepMicroseconds(state.Deadline.RemainingMicroseconds());
@@ -1204,10 +1236,10 @@ public static class KernelEventQueueCompatExports
     private static void CancelHrTimerLocked(HrTimerState timer)
     {
         timer.Timer?.Dispose();
-        if (_parkedPrecisionTimers is { } timers && timers.Remove(timer) && timers.Count == 0)
+        if (_parkedHrTimers is { } timers && timers.Remove(timer) && timers.Count == 0)
         {
-            _parkedPrecisionTimers = null;
-            GuestClockHold.Resumed -= ResumePrecisionTimers;
+            _parkedHrTimers = null;
+            GuestClockHold.Resumed -= ResumeHrTimers;
         }
     }
 
@@ -1243,10 +1275,10 @@ public static class KernelEventQueueCompatExports
             }
 
             queue.AddLast(queuedEvent);
-            Monitor.PulseAll(_eventQueueGate);
+            SignalPublishedHostWaitersLocked(state);
         }
 
-        WakeEventQueue(
+        WakeCooperativeEventQueueWaiters(
             state,
             _logEqueue
                 ? $"source=enqueue ident=0x{queuedEvent.Ident:X16} " +
@@ -1922,13 +1954,13 @@ public static class KernelEventQueueCompatExports
                         0,
                         availableBytes,
                         registration.UserData));
-                Monitor.PulseAll(_eventQueueGate);
+                SignalPublishedHostWaitersLocked(state);
                 wakeState = state;
             }
 
             if (wakeState is not null)
             {
-                WakeEventQueue(
+                WakeCooperativeEventQueueWaiters(
                     wakeState,
                     _logEqueue
                         ? $"source=read-ready fd={target.FileDescriptor} " +
@@ -2000,9 +2032,25 @@ public static class KernelEventQueueCompatExports
         };
     }
 
-    private static void WakeEventQueue(
-        EventQueueState state,
-        string? detail = null)
+    private static void SignalPublishedHostWaitersLocked(EventQueueState state)
+    {
+        Monitor.PulseAll(_eventQueueGate);
+        SignalExtendedWaiters(state);
+    }
+
+    private static void SignalExtendedWaiters(EventQueueState state)
+    {
+        if (Volatile.Read(ref state.ExtendedWaitSignal) is not null)
+            Interlocked.Exchange(ref state.ExtendedWaitSignal, null)?.TrySetResult();
+    }
+
+    private static void WakeEventQueue(EventQueueState state, string? detail)
+    {
+        WakeCooperativeEventQueueWaiters(state, detail);
+        SignalExtendedWaiters(state);
+    }
+
+    private static void WakeCooperativeEventQueueWaiters(EventQueueState state, string? detail)
     {
         if (_logEqueue)
         {
@@ -2013,8 +2061,6 @@ public static class KernelEventQueueCompatExports
                 (detail is null ? string.Empty : $" {detail}"));
         }
         _ = GuestThreadExecution.Scheduler?.WakeBlockedThreads(state.WakeKey);
-        if (Volatile.Read(ref state.ExtendedWaitSignal) is not null)
-            Interlocked.Exchange(ref state.ExtendedWaitSignal, null)?.TrySetResult();
     }
 
     private static int DequeueEvents(

@@ -8,6 +8,7 @@ using System.Reflection;
 using SharpEmu.Core.Cpu.Native;
 using SharpEmu.GnmMode.Libraries.Gnm;
 using SharpEmu.HLE;
+using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.Libs.Kernel;
 using SharpEmu.Libs.Tests.Cpu;
 using Xunit;
@@ -363,6 +364,130 @@ public sealed class KernelEventQueueWaiterLifetimeTests
         }
     }
 
+    [NativeX64Fact]
+    public void ClockReleaseLetsRenderWorkerServiceEventFlagResultWrite()
+    {
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        const ulong queueThread = 0x721, flagThread = 0x722;
+        const ulong flagAddress = BaseAddress + 0x500, resultAddress = BaseAddress + 0x600;
+        var (_, queueContext, queue) = CreateEqueue();
+        using var backend = new DirectExecutionBackend(new ModuleManager());
+        var type = typeof(DirectExecutionBackend);
+        var gate = type.GetField("_guestThreadGate", flags)!.GetValue(backend)!;
+        var threads = (IDictionary)type.GetField("_guestThreads", flags)!.GetValue(backend)!;
+        using var queued = new ManualResetEventSlim();
+        var relay = new GpuWorkerRelay(queued.Set);
+        var memory = new FakeCpuMemory(BaseAddress, 4096);
+        var flagContext = new CpuContext(new RelayedWriteMemory(memory, relay, resultAddress), Generation.Gen5);
+        flagContext[CpuRegister.Rdi] = flagAddress;
+        flagContext[CpuRegister.Rsi] = memory.WriteCString(BaseAddress + 0x700, "result");
+        Assert.Equal(0, KernelEventFlagCompatExports.KernelCreateEventFlag(flagContext));
+        var flag = ReadUInt64(memory, flagAddress);
+        var publisherContext = new CpuContext(memory, Generation.Gen5);
+        publisherContext[CpuRegister.Rdi] = flag;
+        publisherContext[CpuRegister.Rsi] = 1;
+        var publishResult = -1;
+        var relayDrained = 0;
+        void DrainRelay()
+        {
+            if (Interlocked.Exchange(ref relayDrained, 1) == 0)
+            {
+                relay.BindCurrentThread();
+                relay.RunPendingCommands();
+            }
+        }
+
+        var renderer = new Thread(() =>
+        {
+            GuestClockHold.Resume();
+            DrainRelay();
+        }) { IsBackground = true };
+        var publisher = new Thread(() => publishResult = KernelEventFlagCompatExports.KernelSetEventFlag(publisherContext))
+            { IsBackground = true };
+        var previousScheduler = GuestThreadExecution.Scheduler;
+        var rendererStarted = false;
+        GuestClockHold.Pause();
+        try
+        {
+            GuestThreadExecution.Scheduler = backend;
+            Assert.True(queueContext.TryWriteUInt32(TimeoutAddress, 30_000));
+            var queueWaiter = StageGuestWait(queueContext, queue, queueThread, TimeoutAddress, out var queueDeadline);
+            backend.AttachBlockedWaiter(queueThread, queueWaiter, queueDeadline);
+
+            var previous = GuestThreadExecution.EnterGuestThread(flagThread);
+            var frame = GuestThreadExecution.EnterImportCallFrame(0x10000, 0x20000, 0x30000);
+            try
+            {
+                flagContext[CpuRegister.Rdi] = flag;
+                flagContext[CpuRegister.Rsi] = 1;
+                flagContext[CpuRegister.Rdx] = 1;
+                flagContext[CpuRegister.Rcx] = resultAddress;
+                Assert.Equal(0, KernelEventFlagCompatExports.KernelWaitEventFlag(flagContext));
+                Assert.True(GuestThreadExecution.TryConsumeCurrentThreadBlock(out _, out _, out var captured,
+                    out var key, out var waiter, out var deadline));
+                Assert.True(captured);
+                backend.AttachBlockedWaiter(flagThread, Assert.IsAssignableFrom<IGuestThreadBlockWaiter>(waiter), deadline, key);
+            }
+            finally
+            {
+                GuestThreadExecution.RestoreImportCallFrame(frame);
+                GuestThreadExecution.RestoreGuestThread(previous);
+            }
+
+            var record = threads[queueThread]!;
+            foreach (var entry in threads.Values)
+                entry!.GetType().GetProperty("ExecutorActive")!.SetValue(entry, true);
+            type.GetMethod("StartReadyThreadDispatcher", flags)!.Invoke(backend, null);
+            Assert.True((bool)type.GetField("_clockResumeSubscribed", flags)!.GetValue(backend)!);
+
+            publisher.Start();
+            Assert.True(queued.Wait(3000));
+            renderer.Start();
+            rendererStarted = true;
+            Assert.True(renderer.Join(2000), "Clock release blocked the render worker while the result write needed it.");
+            Assert.True(publisher.Join(3000));
+            Assert.Equal(0, publishResult);
+            Assert.Equal(1UL, ReadUInt64(memory, resultAddress));
+            Assert.True(SpinWait.SpinUntil(() =>
+            {
+                lock (gate) return record.GetType().GetProperty("State")!.GetValue(record)!.ToString() == "Ready";
+            }, 3000));
+            Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_ERROR_TIMED_OUT, queueWaiter.Resume());
+        }
+        finally
+        {
+            // Allow the fixture to drain its command even if the render worker blocks in clock release.
+            if (publisher.IsAlive)
+            {
+                var rescue = new Thread(() =>
+                {
+                    if (queued.Wait(3000)) DrainRelay();
+                }) { IsBackground = true };
+                rescue.Start();
+                rescue.Join(3000);
+            }
+            if (renderer.IsAlive) renderer.Join(3000);
+            if (publisher.IsAlive) publisher.Join(3000);
+            if (!rendererStarted) GuestClockHold.Resume();
+            type.GetMethod("StopReadyThreadDispatcher", flags)!.Invoke(backend, null);
+            foreach (var entry in threads.Values)
+                entry!.GetType().GetProperty("ExecutorActive")!.SetValue(entry, false);
+            GuestThreadExecution.Scheduler = previousScheduler;
+            flagContext[CpuRegister.Rdi] = flag;
+            KernelEventFlagCompatExports.KernelDeleteEventFlag(flagContext);
+            queueContext[CpuRegister.Rdi] = queue;
+            KernelEventQueueCompatExports.KernelDeleteEqueue(queueContext);
+        }
+    }
+
+    private sealed class RelayedWriteMemory(FakeCpuMemory memory, GpuWorkerRelay relay, ulong resultAddress) : ICpuMemory
+    {
+        public bool CanRead(ulong address, ulong size) => memory.CanRead(address, size);
+        public bool TryRead(ulong address, Span<byte> destination) => memory.TryRead(address, destination);
+        public bool TryWrite(ulong address, ReadOnlySpan<byte> source) =>
+            (address != resultAddress || relay.TryRunOnGpuQueue(static () => { })) && memory.TryWrite(address, source);
+    }
+
     private sealed class CountedWaiter(IGuestThreadBlockWaiter inner) : IGuestThreadBlockWaiter
     {
         public int Checks { get; private set; }
@@ -557,6 +682,89 @@ public sealed class KernelEventQueueWaiterLifetimeTests
             GuestThreadExecution.Scheduler = originalScheduler;
             ctx[CpuRegister.Rdi] = handle;
             KernelEventQueueCompatExports.KernelDeleteEqueue(ctx);
+        }
+    }
+
+    [NativeX64Theory]
+    [InlineData(Generation.Gen5, false)]
+    [InlineData(Generation.Gen4, false)]
+    [InlineData(Generation.Gen5, true)]
+    public void OrdinaryPublicationReachesHeldHostWaiterWhileSchedulerIsBusy(Generation generation, bool delete)
+    {
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+        const ulong thread = 0x723, hostEvents = BaseAddress + 0x600, hostCount = BaseAddress + 0x700;
+        var memory = new FakeCpuMemory(BaseAddress, 4096);
+        var cooperative = new CpuContext(memory, generation);
+        var handle = CreateEqueue(cooperative, memory);
+        var hostContext = new CpuContext(memory, generation);
+        KernelWaitParityTests.SetWait(hostContext, handle, hostEvents, hostCount, 5_000_000);
+        using var backend = new DirectExecutionBackend(new ModuleManager());
+        var schedulerGate = typeof(DirectExecutionBackend).GetField("_guestThreadGate", instance)!.GetValue(backend)!;
+        var queueGate = typeof(KernelEventQueueCompatExports).GetField("_eventQueueGate",
+            BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!;
+        var (queue, signal) = ExtendedWaitSignal(handle);
+        var hostResult = -1;
+        var publishResult = -1;
+        var host = new Thread(() => hostResult = generation == Generation.Gen4
+            ? GnmDriverExports.WaitEqueue(hostContext)
+            : KernelEventQueueCompatExports.KernelWaitEqueue(hostContext)) { IsBackground = true };
+        var admin = new CpuContext(memory, generation);
+        admin[CpuRegister.Rdi] = handle;
+        bool Enqueue(ulong id) => KernelEventQueueCompatExports.EnqueueEvent(handle, new(id,
+            KernelEventQueueCompatExports.KernelEventFilterUser,
+            KernelEventQueueCompatExports.KernelEventFlagClear, 0, 0, 0));
+        var publisher = new Thread(() =>
+        {
+            publishResult = delete ? KernelEventQueueCompatExports.KernelDeleteEqueue(admin) : (Enqueue(0x40) ? 0 : -1);
+        }) { IsBackground = true };
+        var previousScheduler = GuestThreadExecution.Scheduler;
+        var clockHeld = true;
+        GuestClockHold.Pause();
+        try
+        {
+            IGuestThreadBlockWaiter? waiter = null;
+            if (!delete)
+            {
+                Assert.True(cooperative.TryWriteUInt32(TimeoutAddress, 5_000_000));
+                waiter = StageGuestWait(cooperative, handle, thread, TimeoutAddress, out var deadline, out var key);
+                backend.AttachBlockedWaiter(thread, waiter, deadline, key);
+            }
+
+            GuestThreadExecution.Scheduler = backend;
+            host.Start();
+            Assert.True(SpinWait.SpinUntil(() =>
+            {
+                lock (queueGate) return signal.GetValue(queue) is not null;
+            }, 2000));
+            GuestClockHold.Resume();
+            clockHeld = false;
+
+            lock (schedulerGate)
+            {
+                publisher.Start();
+                Assert.True(SpinWait.SpinUntil(() => publisher.ThreadState.HasFlag(System.Threading.ThreadState.WaitSleepJoin), 2000));
+                Assert.True(host.Join(1000), "The host waiter remained parked after publication.");
+            }
+
+            Assert.True(publisher.Join(2000));
+            Assert.Equal(0, publishResult);
+            Assert.Equal(delete ? (int)OrbisGen2Result.ORBIS_GEN2_ERROR_DELETED : 0, hostResult);
+            if (waiter is not null)
+            {
+                Assert.True(Enqueue(0x41));
+                Assert.Equal(0, waiter.Resume());
+                Assert.Equal(0x40UL, ReadUInt64(memory, hostEvents));
+                Assert.Equal(0x41UL, ReadUInt64(memory, EventsAddress));
+            }
+        }
+        finally
+        {
+            if (clockHeld) GuestClockHold.Resume();
+            if (publisher.IsAlive) publisher.Join(3000);
+            GuestThreadExecution.Scheduler = previousScheduler;
+            admin[CpuRegister.Rdi] = handle;
+            KernelEventQueueCompatExports.KernelDeleteEqueue(admin);
+            if (host.IsAlive) host.Join(3000);
         }
     }
 

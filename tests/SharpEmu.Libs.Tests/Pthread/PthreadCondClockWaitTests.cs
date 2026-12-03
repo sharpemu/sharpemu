@@ -81,6 +81,195 @@ public sealed class PthreadCondClockWaitTests
         Assert.True(end - start >= 200_000_000);
     }
 
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public void HeldCooperativeConditionTimeoutParksUntilReleaseOrSignal(bool relative, bool signal)
+    {
+        const ulong address = 0x4_00B0_0000;
+        const ulong cond = address + 0x200, mutex = address + 0x300, deadlineAddress = address + 0x400;
+        using var condition = new Condition(address, 4);
+        var ctx = condition.CreateContext();
+        var previousThread = GuestThreadExecution.EnterGuestThread(0x717);
+        var frame = GuestThreadExecution.EnterImportCallFrame(0x10000, 0x20000, 0x30000);
+        IGuestThreadBlockWaiter? waiter = null;
+        var held = true;
+        GuestClockHold.Pause();
+        try
+        {
+            ctx[CpuRegister.Rdi] = mutex;
+            Assert.Equal(0, KernelPthreadCompatExports.PosixPthreadMutexLock(ctx));
+            var deadline = ClockNanoseconds(4) + 2_000_000;
+            Assert.True(ctx.TryWriteUInt64(deadlineAddress, (ulong)(deadline / 1_000_000_000)));
+            Assert.True(ctx.TryWriteUInt64(deadlineAddress + 8, (ulong)(deadline % 1_000_000_000)));
+            ctx[CpuRegister.Rdi] = cond;
+            ctx[CpuRegister.Rsi] = mutex;
+            ctx[CpuRegister.Rdx] = relative ? 2000UL : deadlineAddress;
+            Assert.Equal(0, relative ? KernelPthreadCompatExports.PthreadCondTimedwait(ctx)
+                : KernelPthreadCompatExports.PosixPthreadCondTimedwait(ctx));
+            Assert.True(GuestThreadExecution.TryConsumeCurrentThreadBlock(out _, out _, out var captured, out _, out waiter, out _));
+            Assert.True(captured);
+            Assert.NotNull(waiter);
+
+            var state = GetConditionState(cond);
+            var gate = state.GetType().GetProperty("SyncRoot")!.GetValue(state)!;
+            var parked = waiter.GetType().GetProperty("TimeoutParked")!;
+            bool IsParked()
+            {
+                lock (gate) return (bool)parked.GetValue(waiter)!;
+            }
+
+            Assert.True(SpinWait.SpinUntil(IsParked, Limit), "The elapsed host arm did not park while guest time was held.");
+            Assert.False(waiter.TryWake());
+
+            var release = new Thread(GuestClockHold.Resume) { IsBackground = true };
+            bool releasedWhileBusy;
+            lock (gate)
+            {
+                release.Start();
+                releasedWhileBusy = release.Join(1000);
+                // Let the signal complete before queued timeout rearming can take the lock.
+                if (signal) condition.Signal();
+            }
+            Assert.True(release.Join(Limit));
+            held = false;
+            Assert.True(releasedWhileBusy, "Clock release blocked on the condition lock.");
+            Assert.True(SpinWait.SpinUntil(waiter.TryWake, Limit));
+            if (!signal)
+                Assert.True(ClockNanoseconds(4) >= deadline);
+            Assert.False(IsParked());
+            var expected = signal ? 0 : relative ? (int)OrbisGen2Result.ORBIS_GEN2_ERROR_TIMED_OUT : 60;
+            Assert.Equal(expected, waiter.Resume());
+            ctx[CpuRegister.Rdi] = mutex;
+            Assert.Equal(0, KernelPthreadCompatExports.PosixPthreadMutexUnlock(ctx));
+            waiter = null;
+        }
+        finally
+        {
+            waiter?.Abandon();
+            if (held) GuestClockHold.Resume();
+            GuestThreadExecution.RestoreImportCallFrame(frame);
+            GuestThreadExecution.RestoreGuestThread(previousThread);
+        }
+    }
+
+    [Fact]
+    public void DueConditionTimeoutCompletesDuringNextClockHold()
+    {
+        const ulong address = 0x4_00C0_0000;
+        using var condition = new Condition(address, 4);
+        var gate = GetConditionGate(address + 0x200);
+        var previousThread = GuestThreadExecution.EnterGuestThread(0x718);
+        var frame = GuestThreadExecution.EnterImportCallFrame(0x10000, 0x20000, 0x30000);
+        IGuestThreadBlockWaiter? waiter = null;
+        GuestClockHold.Pause();
+        try
+        {
+            var staged = condition.StageRelativeWait(20_000);
+            waiter = staged;
+            var parked = staged.GetType().GetProperty("TimeoutParked")!;
+            Assert.True(SpinWait.SpinUntil(() =>
+            {
+                lock (gate) return (bool)parked.GetValue(staged)!;
+            }, Limit));
+            GuestClockHoldCollection.HoldAgainAfterGuestTime(gate, TimeSpan.FromMilliseconds(75));
+
+            var readyBeforeSignal = SpinWait.SpinUntil(staged.TryWake, Limit);
+            condition.Signal();
+            Assert.True(SpinWait.SpinUntil(staged.TryWake, Limit));
+            var result = staged.Resume();
+            var ctx = condition.CreateContext();
+            ctx[CpuRegister.Rdi] = address + 0x300;
+            Assert.Equal(0, KernelPthreadCompatExports.PosixPthreadMutexUnlock(ctx));
+            waiter = null;
+            Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_ERROR_TIMED_OUT, result);
+            Assert.True(readyBeforeSignal, "The due timeout was still parked during the second hold.");
+        }
+        finally
+        {
+            waiter?.Abandon();
+            GuestClockHold.Resume();
+            GuestThreadExecution.RestoreImportCallFrame(frame);
+            GuestThreadExecution.RestoreGuestThread(previousThread);
+        }
+    }
+
+    [Fact]
+    public void RepeatedClockReleasesShareOneRearmPerParkedConditionWaiter()
+    {
+        const ulong address = 0x4_00D0_0000;
+        const int waiterCount = 32, releaseCount = 64;
+        using var condition = new Condition(address, 4);
+        var gate = GetConditionGate(address + 0x200);
+        var waiters = new List<IGuestThreadBlockWaiter>(waiterCount);
+        long beforeCallbacks = 0, firstReleaseBytes = 0, repeatedReleaseBytes = 0;
+        var releases = 0;
+        void BeginSample() => beforeCallbacks = GC.GetAllocatedBytesForCurrentThread();
+        void EndSample()
+        {
+            var bytes = GC.GetAllocatedBytesForCurrentThread() - beforeCallbacks;
+            if (releases++ == 0) firstReleaseBytes = bytes;
+            else repeatedReleaseBytes += bytes;
+        }
+
+        GuestClockHold.Pause();
+        GuestClockHold.Resumed += BeginSample;
+        try
+        {
+            for (var i = 0; i < waiterCount; i++)
+            {
+                var previousThread = GuestThreadExecution.EnterGuestThread(0x730 + (ulong)i);
+                var frame = GuestThreadExecution.EnterImportCallFrame(0x10000, 0x20000, 0x30000);
+                try { waiters.Add(condition.StageRelativeWait(100_000)); }
+                finally
+                {
+                    GuestThreadExecution.RestoreImportCallFrame(frame);
+                    GuestThreadExecution.RestoreGuestThread(previousThread);
+                }
+            }
+
+            var parked = waiters[0].GetType().GetProperty("TimeoutParked")!;
+            Assert.True(SpinWait.SpinUntil(() =>
+            {
+                lock (gate) return waiters.All(waiter => (bool)parked.GetValue(waiter)!);
+            }, Limit));
+
+            var release = new Thread(() =>
+            {
+                for (var i = 0; i < releaseCount; i++)
+                {
+                    GuestClockHold.Resume();
+                    GuestClockHold.Pause();
+                }
+            }) { IsBackground = true };
+            // Sample only the release callbacks on their calling thread while rearm workers are held at the gate.
+            GuestClockHold.Resumed += EndSample;
+            try
+            {
+                bool completedWhileBusy;
+                lock (gate)
+                {
+                    release.Start();
+                    completedWhileBusy = release.Join(Limit);
+                }
+                Assert.True(release.Join(Limit));
+                Assert.True(completedWhileBusy, "Clock release blocked on the condition lock.");
+            }
+            finally { GuestClockHold.Resumed -= EndSample; }
+
+            Assert.Equal(releaseCount, releases);
+            Assert.True(firstReleaseBytes > 0);
+            Assert.Equal(0, repeatedReleaseBytes);
+        }
+        finally
+        {
+            GuestClockHold.Resumed -= BeginSample;
+            foreach (var waiter in waiters) waiter.Abandon();
+            GuestClockHold.Resume();
+        }
+    }
+
     [NativeX64Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
@@ -105,23 +294,28 @@ public sealed class PthreadCondClockWaitTests
             Assert.Equal(0, KernelPthreadCompatExports.PthreadCondTimedwait(ctx));
             Assert.True(GuestThreadExecution.TryConsumeCurrentThreadBlock(out _, out _, out _, out _, out var waiter, out _));
             Assert.NotNull(waiter);
-            var states = (IDictionary)typeof(KernelPthreadCompatExports).GetField("_condStates",
-                BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!;
-            var state = states[cond]!;
+            var state = GetConditionState(cond);
             var registration = Assert.Single((IEnumerable)state.GetType().GetProperty("WaiterQueue")!.GetValue(state)!);
             Assert.NotNull(registration);
             var timer = Assert.IsType<Timer>(registration.GetType().GetProperty("TimeoutTimer")!.GetValue(registration));
+            var gate = state.GetType().GetProperty("SyncRoot")!.GetValue(state)!;
+            var parked = registration.GetType().GetProperty("TimeoutParked")!;
 
             var backend = new DirectExecutionBackend(new ModuleManager());
             using (backend)
             {
                 backend.AttachBlockedWaiter(0x705, waiter, 0);
+                Assert.True(SpinWait.SpinUntil(() =>
+                {
+                    lock (gate) return (bool)parked.GetValue(registration)!;
+                }, Limit));
                 if (signal)
                     condition.Signal();
                 if (grantMutex)
                     Assert.True(waiter.TryWake());
             }
             Assert.False(backend.GuestSessionLeaked);
+            Assert.False((bool)parked.GetValue(registration)!);
             ctx[CpuRegister.Rdi] = cond;
             Assert.Equal(0, KernelPthreadCompatExports.PosixPthreadCondDestroy(ctx));
             // An already disposed timer cannot queue another callback.
@@ -198,6 +392,19 @@ public sealed class PthreadCondClockWaitTests
             GuestThreadExecution.RestoreImportCallFrame(frame);
             GuestThreadExecution.RestoreGuestThread(previousThread);
         }
+    }
+
+    private static object GetConditionState(ulong address)
+    {
+        var states = (IDictionary)typeof(KernelPthreadCompatExports).GetField("_condStates",
+            BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!;
+        return states[address]!;
+    }
+
+    private static object GetConditionGate(ulong address)
+    {
+        var state = GetConditionState(address);
+        return state.GetType().GetProperty("SyncRoot")!.GetValue(state)!;
     }
 
     private static long ClockNanoseconds(int clock)
@@ -280,6 +487,20 @@ public sealed class PthreadCondClockWaitTests
         }
 
         public CpuContext CreateContext() => new(_context.Memory, Generation.Gen5);
+
+        public IGuestThreadBlockWaiter StageRelativeWait(uint timeoutUsec)
+        {
+            var ctx = CreateContext();
+            ctx[CpuRegister.Rdi] = _mutex;
+            Assert.Equal(0, KernelPthreadCompatExports.PosixPthreadMutexLock(ctx));
+            ctx[CpuRegister.Rdi] = _cond;
+            ctx[CpuRegister.Rsi] = _mutex;
+            ctx[CpuRegister.Rdx] = timeoutUsec;
+            Assert.Equal(0, KernelPthreadCompatExports.PthreadCondTimedwait(ctx));
+            Assert.True(GuestThreadExecution.TryConsumeCurrentThreadBlock(out _, out _, out var captured, out _, out var waiter, out _));
+            Assert.True(captured);
+            return Assert.IsAssignableFrom<IGuestThreadBlockWaiter>(waiter);
+        }
 
         public void AcquireAndRelease()
         {

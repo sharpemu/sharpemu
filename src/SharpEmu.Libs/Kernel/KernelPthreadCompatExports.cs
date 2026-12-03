@@ -266,14 +266,66 @@ public static class KernelPthreadCompatExports
         public LinkedListNode<PthreadCondWaiter>? Node { get; set; }
         public PthreadMutexWaiter? MutexWaiter { get; set; }
         public Timer? TimeoutTimer { get; set; }
+        // The low two bits are the guest result. Parked and queued waits are still pending.
+        private const int Parked = 4, RearmQueued = 8;
+        private int _waitState;
+        public bool TimeoutParked => Volatile.Read(ref _waitState) >= Parked;
         public KernelWaitDeadline Deadline { get; init; }
         // 0 = waiting, 1 = signaled, 2 = timed out.
-        public int CompletionState { get; set; }
+        public int CompletionState
+        {
+            get => Volatile.Read(ref _waitState) & 3;
+            set => Volatile.Write(ref _waitState, value);
+        }
 
         public int Resume() => CompleteBlockedCondWait(condAddress, mutexAddress, state, this);
         public bool TryWake() => TryGrantCondWaiterMutex(this);
         public void Abandon() => AbandonCondWaiter(state, this);
         public void OnTimeout() => TimeoutCondWaiter(state, this);
+
+        public void ParkTimeoutLocked(long generation)
+        {
+            Volatile.Write(ref _waitState, Parked);
+            GuestClockHold.Resumed += OnClockResumed;
+            // The clock may have resumed before the subscription was installed.
+            if (generation != GuestClockHold.Generation)
+                RearmTimeoutLocked();
+        }
+
+        public void UnparkTimeoutLocked()
+        {
+            if (!TimeoutParked) return;
+            Volatile.Write(ref _waitState, 0);
+            GuestClockHold.Resumed -= OnClockResumed;
+        }
+
+        private void OnClockResumed()
+        {
+            if (Interlocked.CompareExchange(ref _waitState, RearmQueued, Parked) == Parked)
+                ThreadPool.UnsafeQueueUserWorkItem(static waiter => waiter.RearmTimeout(), this, preferLocal: false);
+        }
+
+        private void RearmTimeout()
+        {
+            lock (state.SyncRoot)
+            {
+                if (Interlocked.CompareExchange(ref _waitState, Parked, RearmQueued) == RearmQueued)
+                    RearmTimeoutLocked();
+            }
+        }
+
+        private void RearmTimeoutLocked()
+        {
+            if (!TimeoutParked || CompletionState != 0 || TimeoutTimer is not { } timer)
+                return;
+            var generation = GuestClockHold.Generation;
+            var remaining = Deadline.RemainingMicroseconds();
+            if ((generation & 1) != 0 && remaining != 0)
+                return;
+
+            UnparkTimeoutLocked();
+            timer.Change((remaining + 999L) / 1000, Timeout.Infinite);
+        }
     }
 
     private readonly record struct PthreadMutexAttrState(int Type, int Protocol);
@@ -2574,8 +2626,8 @@ public static class KernelPthreadCompatExports
             return false;
         }
 
-        waiter.CompletionState = timedOut ? 2 : 1;
         RemoveCondWaiterLocked(state, waiter);
+        waiter.CompletionState = timedOut ? 2 : 1;
         // Keep the disarmed timer until resume or abandonment so teardown can drain an in-flight callback.
         waiter.TimeoutTimer?.Change(Timeout.Infinite, Timeout.Infinite);
 
@@ -2599,10 +2651,14 @@ public static class KernelPthreadCompatExports
             if (waiter.CompletionState != 0 || waiter.TimeoutTimer is null)
                 return;
 
-            var remaining = waiter.Deadline.RemainingAfterHostTimeout();
+            var generation = GuestClockHold.Generation;
+            var remaining = waiter.Deadline.OverlappedHoldAt(generation) ? waiter.Deadline.RemainingMicroseconds() : 0;
             if (remaining > 0)
             {
-                waiter.TimeoutTimer.Change((remaining + 999L) / 1000, Timeout.Infinite);
+                if ((generation & 1) != 0)
+                    waiter.ParkTimeoutLocked(generation);
+                else
+                    waiter.TimeoutTimer.Change((remaining + 999L) / 1000, Timeout.Infinite);
                 return;
             }
             CompleteCondWaiterLocked(state, waiter, timedOut: true);
@@ -2655,6 +2711,7 @@ public static class KernelPthreadCompatExports
     {
         if (waiter.Node is not null)
         {
+            waiter.UnparkTimeoutLocked();
             state.WaiterQueue.Remove(waiter.Node);
             waiter.Node = null;
             state.Waiters = Math.Max(0, state.Waiters - 1);

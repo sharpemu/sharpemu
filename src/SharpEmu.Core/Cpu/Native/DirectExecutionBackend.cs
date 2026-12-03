@@ -7524,6 +7524,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 	private bool _watchReleasedDeadlines;
 	private bool _clockResumeSubscribed;
 	private bool _checkReleasedDeadlines;
+	private int _clockPulsePending;
 
 	private void SetClockResumeSubscriptionLocked(bool enabled)
 	{
@@ -7535,12 +7536,32 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 
 	private void OnGuestClockResumed()
 	{
+		if (Monitor.TryEnter(_guestThreadGate))
+		{
+			try { SignalClockReleaseLocked(); }
+			finally { Monitor.Exit(_guestThreadGate); }
+			return;
+		}
+
+		// A guest wake can hold the gate while waiting for the render worker.
+		if (Interlocked.Exchange(ref _clockPulsePending, 1) == 0)
+			ThreadPool.UnsafeQueueUserWorkItem(static backend => backend.PulseReleasedDeadlines(), this, preferLocal: false);
+	}
+
+	private void PulseReleasedDeadlines()
+	{
 		lock (_guestThreadGate)
 		{
-			if (!_clockResumeSubscribed) return;
-			_checkReleasedDeadlines = true;
-			Monitor.PulseAll(_guestThreadGate);
+			Interlocked.Exchange(ref _clockPulsePending, 0);
+			SignalClockReleaseLocked();
 		}
+	}
+
+	private void SignalClockReleaseLocked()
+	{
+		if (!_clockResumeSubscribed) return;
+		_checkReleasedDeadlines = true;
+		Monitor.PulseAll(_guestThreadGate);
 	}
 
 	private void NotifyRestoredDeadlineLocked(GuestThreadState thread)

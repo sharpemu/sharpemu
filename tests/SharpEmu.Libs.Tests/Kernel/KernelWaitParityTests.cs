@@ -294,6 +294,113 @@ public sealed class KernelWaitParityTests
         }
     }
 
+    [Theory]
+    [InlineData(2_000_000, false)]
+    [InlineData(2_000_000, true)]
+    [InlineData(500_000, false)]
+    public void HeldHighResolutionTimerParksAndRearmsOrCancels(int nanoseconds, bool cancel)
+    {
+        const BindingFlags fields = BindingFlags.Static | BindingFlags.NonPublic;
+        const int id = 42;
+        var ctx = new CpuContext(new FakeCpuMemory(Base, 4096), Generation.Gen5);
+        var queue = CreateQueue(ctx);
+        var gate = typeof(Equeue).GetField("_eventQueueGate", fields)!.GetValue(null)!;
+        var timers = (IDictionary)typeof(Equeue).GetField("_hrTimers", fields)!.GetValue(null)!;
+        var parked = typeof(Equeue).GetField("_parkedHrTimers", fields)!;
+        var held = true;
+        GuestClockHold.Pause();
+        try
+        {
+            ArmTimer(ctx, queue, id, (ulong)nanoseconds);
+            object timer;
+            lock (gate) timer = timers[(queue, id)]!;
+            bool IsParked()
+            {
+                lock (gate) return parked.GetValue(null) is IEnumerable arms && arms.Cast<object>().Contains(timer);
+            }
+
+            Assert.True(SpinWait.SpinUntil(IsParked, 3000), "The elapsed host arm did not park while guest time was held.");
+            Assert.False(Equeue.TryReservePendingEventForTest(queue, out _));
+            if (cancel)
+            {
+                ctx[CpuRegister.Rdi] = queue;
+                ctx[CpuRegister.Rsi] = id;
+                Assert.Equal(0, Equeue.KernelDeleteHrTimerEvent(ctx));
+                Assert.False(IsParked());
+            }
+
+            var release = new Thread(GuestClockHold.Resume) { IsBackground = true };
+            bool releasedWhileBusy;
+            lock (gate)
+            {
+                release.Start();
+                releasedWhileBusy = release.Join(1000);
+            }
+            Assert.True(release.Join(3000));
+            held = false;
+            Assert.True(releasedWhileBusy, "Clock release blocked on the event queue gate.");
+            if (cancel)
+            {
+                Assert.False(Equeue.TryReservePendingEventForTest(queue, out _));
+                return;
+            }
+
+            SetWait(ctx, queue, Base + 0x180, Base + 0x200, 1_000_000);
+            Assert.Equal(0, Equeue.KernelWaitEqueue(ctx));
+            Assert.True(ctx.TryReadUInt64(Base + 0x180, out var actual));
+            Assert.Equal((ulong)id, actual);
+            Assert.False(IsParked());
+        }
+        finally
+        {
+            if (held) GuestClockHold.Resume();
+            ctx[CpuRegister.Rdi] = queue;
+            Equeue.KernelDeleteEqueue(ctx);
+        }
+    }
+
+    [Theory]
+    [InlineData(20_000_000)]
+    [InlineData(500_000)]
+    public void DueHighResolutionTimerPublishesDuringNextClockHold(int nanoseconds)
+    {
+        const BindingFlags fields = BindingFlags.Static | BindingFlags.NonPublic;
+        const int dueId = 21, laterId = 22;
+        const ulong userData = 49;
+        var ctx = new CpuContext(new FakeCpuMemory(Base, 4096), Generation.Gen5);
+        var queue = CreateQueue(ctx);
+        var gate = typeof(Equeue).GetField("_eventQueueGate", fields)!.GetValue(null)!;
+        var timers = (IDictionary)typeof(Equeue).GetField("_hrTimers", fields)!.GetValue(null)!;
+        var parked = typeof(Equeue).GetField("_parkedHrTimers", fields)!;
+        GuestClockHold.Pause();
+        try
+        {
+            ArmTimer(ctx, queue, dueId, (ulong)nanoseconds, userData);
+            ArmTimer(ctx, queue, laterId, 500_000_000);
+            bool IsParked(int id)
+            {
+                lock (gate)
+                    return timers[(queue, id)] is { } timer && parked.GetValue(null) is IEnumerable arms &&
+                        arms.Cast<object>().Contains(timer);
+            }
+            Assert.True(SpinWait.SpinUntil(() => IsParked(dueId) && IsParked(laterId), 3000));
+            GuestClockHoldCollection.HoldAgainAfterGuestTime(gate, TimeSpan.FromMilliseconds(75));
+
+            Equeue.KernelQueuedEvent pending = default;
+            Assert.True(SpinWait.SpinUntil(() => Equeue.TryReservePendingEventForTest(queue, out pending), 3000),
+                "The due event was still parked during the second hold.");
+            Assert.Equal(((ulong)dueId, userData), (pending.Ident, pending.UserData));
+            Assert.True(IsParked(laterId));
+            Assert.False(Equeue.TryReservePendingEventForTest(queue, out _));
+        }
+        finally
+        {
+            ctx[CpuRegister.Rdi] = queue;
+            Equeue.KernelDeleteEqueue(ctx);
+            GuestClockHold.Resume();
+        }
+    }
+
     internal static ulong CreateQueue(CpuContext ctx)
     {
         ctx[CpuRegister.Rdi] = Base;
@@ -313,7 +420,7 @@ public sealed class KernelWaitParityTests
         Assert.True(ctx.TryWriteUInt32(count, uint.MaxValue));
     }
 
-    internal static void ArmTimer(CpuContext ctx, ulong handle, int id, ulong nanoseconds)
+    internal static void ArmTimer(CpuContext ctx, ulong handle, int id, ulong nanoseconds, ulong userData = 0)
     {
         const ulong spec = Base + 0x380;
         Assert.True(ctx.TryWriteUInt64(spec, 0));
@@ -321,7 +428,7 @@ public sealed class KernelWaitParityTests
         ctx[CpuRegister.Rdi] = handle;
         ctx[CpuRegister.Rsi] = (uint)id;
         ctx[CpuRegister.Rdx] = spec;
-        ctx[CpuRegister.Rcx] = 0;
+        ctx[CpuRegister.Rcx] = userData;
         Assert.Equal(0, Equeue.KernelAddHrTimerEvent(ctx));
     }
 }
