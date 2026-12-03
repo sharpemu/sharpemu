@@ -380,6 +380,15 @@ public static partial class Gen5SpirvTranslator
                         "VFloorF64" => 8u,
                         _ => 10u,
                     }, DoubleType(), source);
+                    if (instruction.Opcode == "VFractF64")
+                    {
+                        // V_FRACT returns min(x - floor(x), largest value below 1): GLSL Fract can round a tiny negative
+                        // input up to exactly 1. The ordered compare keeps NaN (and the NaN that infinity produces).
+                        var belowOne = Double(Math.BitDecrement(1.0));
+                        rounded = _module.AddInstruction(SpirvOp.Select, DoubleType(),
+                            _module.AddInstruction(SpirvOp.FOrdGreaterThan, _boolType, rounded, belowOne), belowOne, rounded);
+                    }
+
                     if (!TryStoreDoubleResult(
                             instruction,
                             destination,
