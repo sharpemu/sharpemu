@@ -9,23 +9,20 @@ namespace SharpEmu.Libs.Tests.GUI;
 public sealed class BundledDemoTests
 {
     [Fact]
-    public void FindEbootRequiresDemoAssetsButNotPreviewMusic()
+    public void FindPackageRequiresAPs5Package()
     {
         var directory = Directory.CreateTempSubdirectory("bundled-demo-test-");
         try
         {
-            var root = Path.Combine(directory.FullName, BundledDemo.FolderName);
-            var assets = Directory.CreateDirectory(Path.Combine(root, "sce_sys")).FullName;
-            var eboot = Path.Combine(root, "eboot.bin");
-            File.WriteAllBytes(eboot, []);
-            foreach (var name in new[] { "param.json", "icon0.png", "pic0.png" })
-            {
-                File.WriteAllBytes(Path.Combine(assets, name), []);
-            }
+            var root = Directory.CreateDirectory(Path.Combine(directory.FullName, BundledDemo.FolderName)).FullName;
+            var package = Path.Combine(root, BundledDemo.PackageName);
+            Assert.Null(BundledDemo.FindPackage(directory.FullName));
 
-            Assert.Equal(eboot, BundledDemo.FindEboot(directory.FullName));
-            File.Delete(Path.Combine(assets, "param.json"));
-            Assert.Null(BundledDemo.FindEboot(directory.FullName));
+            File.WriteAllBytes(package, [0x7F, 0x43, 0x4E, 0x54]);
+            Assert.Null(BundledDemo.FindPackage(directory.FullName));
+
+            File.WriteAllBytes(package, [0x7F, 0x46, 0x49, 0x48]);
+            Assert.Equal(package, BundledDemo.FindPackage(directory.FullName));
         }
         finally
         {
