@@ -71,10 +71,10 @@ public static class StageStaticKey
         key.Add(Bit(info.PositionY));
         key.Add(Bit(info.PositionZ));
         key.Add(Bit(info.PositionW));
-        key.Add(Bit(info.FrontFace));
+        key.Add(info.FrontFaceFlags);
         key.Add(Bit(info.NoPerspective));
         key.Add(Bit(info.KillEnable));
-        key.Add(Bit(info.DepthExportEnable));
+        key.Add(info.DepthStencilExportFlags);
         key.Add(Bit(info.SampleMaskExportEnable));
         key.Add(Bit(info.EarlyDepth));
         for (var index = 0; index < info.TargetOutputModes.Length; index++)

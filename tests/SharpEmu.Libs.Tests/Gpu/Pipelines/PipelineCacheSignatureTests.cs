@@ -68,4 +68,21 @@ public sealed class PipelineCacheSignatureTests
         Assert.True(PipelineCacheSignature.TryUnwrap(Signature(), file, out var loaded));
         Assert.Empty(loaded);
     }
+
+    // The streamed save writes the same bytes as Wrap, for empty, small and large payloads.
+    [Theory]
+    [InlineData(0)]
+    [InlineData(4)]
+    [InlineData(3 << 20)]
+    public void WriteTo_MatchesWrap(int length)
+    {
+        var payload = Enumerable.Range(0, length).Select(index => (byte)(index * 31 + 7)).ToArray();
+        using var stream = new MemoryStream();
+
+        PipelineCacheSignature.WriteTo(stream, Signature(), payload);
+
+        Assert.Equal(PipelineCacheSignature.Wrap(Signature(), payload), stream.ToArray());
+        Assert.True(PipelineCacheSignature.TryUnwrap(Signature(), stream.ToArray(), out var loaded));
+        Assert.Equal(payload, loaded);
+    }
 }

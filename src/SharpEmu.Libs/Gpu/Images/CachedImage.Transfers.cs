@@ -46,6 +46,7 @@ public sealed unsafe partial class CachedImage
         {
             // Any GPU write, the guest upload included, leaves contents the piece hashes do not describe.
             _guestPieceHashes = null;
+            SyncedColor = null;
         }
 
         if (range is { } && Description.IsVolume)
@@ -329,11 +330,11 @@ public sealed unsafe partial class CachedImage
         Transition(ReadyAccess, null, command);
     }
 
-    public void DownloadToBuffer(ReadOnlySpan<BufferImageCopy> copies, VkBuffer buffer, ulong offset, ulong size)
+    public void DownloadToBuffer(ReadOnlySpan<BufferImageCopy> copies, VkBuffer buffer, ulong offset, ulong size, SubresourceRange? range = null)
     {
         var command = BeginTransfer(copies, buffer, size);
         var bufferBarrier = BufferBarrier(buffer, offset, size, MemoryAccess, AccessFlags.TransferWriteBit);
-        var (imageBarriers, sourceStages) = GetBarriers(AccessFlags.TransferReadBit, PipelineStageFlags.TransferBit, null);
+        var (imageBarriers, sourceStages) = GetBarriers(AccessFlags.TransferReadBit, PipelineStageFlags.TransferBit, range);
         RecordBarriers(command, sourceStages | PipelineStageFlags.AllCommandsBit, PipelineStageFlags.TransferBit, &bufferBarrier, imageBarriers);
         fixed (BufferImageCopy* regions = copies)
         {

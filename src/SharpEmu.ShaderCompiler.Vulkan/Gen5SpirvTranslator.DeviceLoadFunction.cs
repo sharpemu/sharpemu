@@ -100,6 +100,37 @@ public static partial class Gen5SpirvTranslator
             }
         }
 
+        private uint _deviceWriteMarkFunction;
+
+        private void CallDeviceWriteMark(uint address64)
+        {
+            if (_deviceWriteMarkFunction == 0)
+            {
+                _deviceWriteMarkFunction = _module.AllocateId();
+            }
+
+            _module.AddInstruction(SpirvOp.FunctionCall, _voidType, _deviceWriteMarkFunction, address64);
+        }
+
+        // After every function that may call it: the write mark of a compact program's device-address stores and atomics.
+        private void EmitDeviceWriteMarkFunction()
+        {
+            if (_deviceWriteMarkFunction == 0)
+            {
+                return;
+            }
+
+            const uint dontInline = 2;
+            var functionType = _module.TypeFunction(_voidType, _ulongType);
+            _module.BeginFunction(_voidType, functionType, dontInline, _deviceWriteMarkFunction);
+            _module.AddName(_deviceWriteMarkFunction, "markDeviceWrite");
+            var address = _module.AddFunctionParameter(_ulongType);
+            _module.AddLabel();
+            EmitDeviceWriteMark(address);
+            _module.AddStatement(SpirvOp.Return);
+            _module.EndFunction();
+        }
+
         // After every function that may call it.
         private void EmitDeviceDwordFunction()
         {
@@ -118,7 +149,7 @@ public static partial class Gen5SpirvTranslator
             _module.AddLabel();
             InitializeDeviceAddressFallback();
             var (pointer, valid) = ResolveCompactDeviceAddress(address, report);
-            _module.AddStatement(SpirvOp.ReturnValue, LoadMappedDeviceDword(pointer, LogicalAnd(allowed, valid)));
+            _module.AddStatement(SpirvOp.ReturnValue, LoadMappedDeviceDword(pointer, allowed, valid));
             _module.EndFunction();
         }
     }

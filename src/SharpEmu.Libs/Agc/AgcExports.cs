@@ -61,7 +61,6 @@ public static partial class AgcExports
     private const uint RZero = 0x00;
     private const uint RDrawIndexAuto = 0x04;
     private const uint RDrawReset = 0x05;
-    private const uint RWaitFlipDone = 0x06;
     private const uint RAcbReset = 0x09;
     private const uint RWaitMem32 = 0x0A;
     private const uint RPushMarker = 0x0B;
@@ -72,7 +71,6 @@ public static partial class AgcExports
     private const uint RAcquireMem = 0x14;
     private const uint RWriteData = 0x15;
     private const uint RWaitMem64 = 0x16;
-    private const uint RFlip = 0x17;
     private const uint RReleaseMem = 0x18;
     private const uint RDmaData = 0x19;
 
@@ -274,6 +272,7 @@ public static partial class AgcExports
 
         // The color target words last bound at each base address; the flip replay reads the display buffer's.
         public Dictionary<ulong, ColorTargetWords> KnownColorTargets { get; } = new();
+        public ulong KnownColorTargetStamp;
 
         // A draw without targets kept for the next flip, with the banks it was issued under.
         public RetainedTargetlessDraw? RetainedTargetlessDraw { get; set; }
@@ -320,6 +319,8 @@ public static partial class AgcExports
         public uint DefaultOwner { get; set; } = DefaultAgcOwner;
         public uint NextOwner { get; set; } = 1;
         public uint NextResource { get; set; } = 1;
+        // Each reset of the resource registry advances this generation.
+        public ulong ResourceRegistrationEpoch { get; set; }
         public ulong WorkSequence { get; set; }
         public ulong SubmissionSequence { get; set; }
     }

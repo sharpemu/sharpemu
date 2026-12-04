@@ -138,6 +138,7 @@ internal sealed class CacheHarness : IDisposable
     private readonly IHostMemory _host = HostViewTestSupport.PlatformMemory;
     private readonly IHostViewMemory _views;
     private readonly HeadlessVulkan _vulkan;
+    private readonly bool _ownsMemory;
     private readonly Action<string> _previousPageFatal = PageGuard.OnFatal;
     private ulong _nextBackingOffset;
     private bool _shutDown;
@@ -150,12 +151,14 @@ internal sealed class CacheHarness : IDisposable
         ulong backingBytes = BackingBytes,
         SchedulerHooks? hooks = null,
         bool startScheduler = true,
-        IHostViewMemory? viewHost = null)
+        IHostViewMemory? viewHost = null,
+        PhysicalVirtualMemory? memory = null)
     {
         _vulkan = vulkan;
         _views = viewHost ?? HostViewMemory.Create();
         PageGuard.OnFatal = message => throw new SchedulerFatalException(message);
-        Memory = new PhysicalVirtualMemory(viewHost: _views, backingBytes: backingBytes);
+        _ownsMemory = memory is null;
+        Memory = memory ?? new PhysicalVirtualMemory(viewHost: _views, backingBytes: backingBytes);
         Gpu = new GuestGpuMemory(Memory);
         Worker = new CacheWorker(vulkan, hooks);
         if (startScheduler)
@@ -253,6 +256,13 @@ internal sealed class CacheHarness : IDisposable
         return bytes;
     }
 
+    public byte[] ReadBacking(ulong address, int size)
+    {
+        var bytes = new byte[size];
+        Assert.True(Memory.TryReadBacking(address, bytes));
+        return bytes;
+    }
+
     public void Write(ulong address, byte[] bytes) => Assert.True(Memory.TryWriteBacking(address, bytes));
 
     // Copies a device range into a fresh download buffer and waits for it.
@@ -326,7 +336,7 @@ internal sealed class CacheHarness : IDisposable
         }
 
         Gpu.Dispose();
-        Memory.Dispose();
+        if (_ownsMemory) Memory.Dispose();
         PageGuard.OnFatal = _previousPageFatal;
     }
 }

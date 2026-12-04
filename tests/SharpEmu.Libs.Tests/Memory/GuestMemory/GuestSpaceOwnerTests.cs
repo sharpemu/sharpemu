@@ -77,6 +77,28 @@ public sealed unsafe partial class GuestSpaceOwnerTests
         Assert.Equal(HostRegionState.Free, region.State);
     }
 
+    [Fact]
+    public void NativeGpuInteropKeepsTheApertureFreeWhenTheHostCannotReleaseIt()
+    {
+        if (!Supported) return;
+        var host = new FailingHostViews(HostViewMemory.Create());
+        // Free ranges are kept in guest pages, which are larger than a 4 KiB host page.
+        var unit = Math.Max(host.Granularity, Page);
+        var size = 4 * unit;
+        var address = ProbeGuestAddress(host, size);
+        Assert.Equal(address, host.ReserveHole(address, size));
+        using var owner = new GuestSpaceOwner(host, BackingSize,
+            startupReservation: new HostAddressRange(address, size));
+        var aperture = address + unit;
+
+        host.FailNext(Op.FreeHole);
+        Assert.False(owner.EnableNativeGpuInterop(aperture, unit));
+        Assert.True(owner.ContainsFreeRange(aperture, unit));
+
+        Assert.True(owner.EnableNativeGpuInterop(aperture, unit));
+        Assert.False(owner.ContainsFreeRange(aperture, unit));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

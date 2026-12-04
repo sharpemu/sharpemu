@@ -10,6 +10,24 @@ namespace SharpEmu.Libs.Tests.Gpu.Images;
 
 public sealed class GuestPixelFormatsTests
 {
+    [Theory]
+    [InlineData(134, Format.A1R5G5B5UnormPack16, ComponentSwizzle.B, ComponentSwizzle.G, ComponentSwizzle.R, ComponentSwizzle.A)]
+    [InlineData(135, Format.R5G5B5A1UnormPack16, ComponentSwizzle.A, ComponentSwizzle.B, ComponentSwizzle.G, ComponentSwizzle.R)]
+    [InlineData(136, Format.R4G4B4A4UnormPack16, ComponentSwizzle.A, ComponentSwizzle.B, ComponentSwizzle.G, ComponentSwizzle.R)]
+    public void PackedUnormViewsSelectComponentsFromTheLeastSignificantField(uint format, Format host,
+        ComponentSwizzle x, ComponentSwizzle y, ComponentSwizzle z, ComponentSwizzle w)
+    {
+        Assert.Equal(ImageNumericClass.Float, GuestImageFormat.SampledNumericClass(format));
+        var words = RegisterWords.Texture(0x10000, (GuestPixelFormat)format, 1, 1);
+        var shape = new ShaderImageShape(false, false, false, false, false, TextureNumericClass.Float);
+        var sampled = ImageRequestBuilders.Texture(words, shape).Request;
+        var storage = ImageRequestBuilders.Texture(words, shape with { Storage = true, NumericClass = TextureNumericClass.Uint }).Request;
+        Assert.Equal(host, sampled.View.Format);
+        Assert.Equal(new ComponentMapping(x, y, z, w), sampled.View.Mapping);
+        Assert.Equal(Format.R16Uint, storage.View.Format);
+        Assert.Equal(default, storage.View.Mapping);
+    }
+
     [Fact]
     public void ElementSizes_ComeFromTheFormatTable()
     {
@@ -39,6 +57,7 @@ public sealed class GuestPixelFormatsTests
         Assert.Equal(TextureNumericClass.Float, GuestPixelFormats.SampledNumericClass(GuestPixelFormat.Bits8_8_8_8UNorm));
         Assert.Equal(TextureNumericClass.Float, GuestPixelFormats.SampledNumericClass(GuestPixelFormat.Bits8_8UScaled));
         Assert.Equal(TextureNumericClass.Float, GuestPixelFormats.SampledNumericClass(GuestPixelFormat.Bits8SNorm));
+        Assert.Equal(ImageNumericClass.Float, GuestImageFormat.SampledNumericClass((uint)GuestPixelFormat.Bits8SNorm));
         Assert.Equal(Format.R8SNorm, GuestPixelFormats.HostFormat(GuestPixelFormat.Bits8SNorm));
         Assert.Equal(GuestPixelFormat.Bits32UInt, GuestPixelFormats.RemapTextureFormat(GuestPixelFormat.Bits11_11_10UInt));
         Assert.Equal(GuestPixelFormat.Bc7Srgb, GuestPixelFormats.RemapTextureFormat(GuestPixelFormat.Bc7Srgb));

@@ -3,7 +3,7 @@
 
 namespace SharpEmu.ShaderCompiler.Ir;
 
-// The values M0 can hold at each V_MOVRELS/V_MOVRELD/V_MOVRELSD, when they follow from
+// The values M0 can hold at each V_MOVREL* instruction, when they follow from
 // straight-line scalar code (bit-field extracts, masks, shifts, adds and multiplies by
 // constants), or from V_READFIRSTLANE of a vector register that such code wrote in every
 // lane the read sees (the waterfall loops compilers emit for a per-lane index). A backend that knows the
@@ -103,7 +103,7 @@ public static class Gen5MoveRelativeOffsets
     }
 
     private static bool IsBoundedRelativeMove(string opcode) =>
-        opcode is "VMovrelsB32" or "VMovreldB32" or "VMovrelsdB32";
+        opcode is "VMovrelsB32" or "VMovreldB32" or "VMovrelsdB32" or "VMovrelsd2B32";
 
     // The values the scalar register holds when the instruction at index executes.
     private static bool TryResolveRegister(

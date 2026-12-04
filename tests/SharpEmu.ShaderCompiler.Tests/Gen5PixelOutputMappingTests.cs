@@ -62,6 +62,34 @@ public sealed class Gen5PixelOutputMappingTests
         ValidateDepthModule(code);
     }
 
+    // Without VK_EXT_shader_stencil_export (supported false) the program exports no reference and needs no stencil export
+    // capability.
+    [Theory]
+    [InlineData(true, 2u, false, true, true)]
+    [InlineData(true, 3u, true, true, true)]
+    [InlineData(true, 1u, false, true, false)]
+    [InlineData(false, 2u, false, true, false)]
+    [InlineData(true, 2u, false, false, false)]
+    [InlineData(true, 3u, true, false, false)]
+    public void StencilReferenceUsesTheEnabledMrtzChannel(bool enabled, uint mask, bool compressed, bool supported, bool expected)
+    {
+        var code = CompilePixelProgram(Gen5ColorComponentMapping.Identity, enableMask: mask, target: 8,
+            outputs: [], stencilRefExportEnable: enabled, compressed: compressed, stencilExportSupported: supported);
+        Assert.Equal(expected, new SpirvModuleInspector(code).Capabilities.Contains((uint)SpirvCapability.StencilExportExt));
+        var instructions = ReadInstructions(code);
+        var variable = instructions.SingleOrDefault(i => i.Opcode == SpirvOp.Decorate &&
+            i.Operands[1] == (uint)SpirvDecoration.BuiltIn && i.Operands[2] == (uint)SpirvBuiltIn.FragStencilRefExt);
+        Assert.Equal(expected, variable.Operands != null);
+        Assert.Equal(expected, instructions.Any(i => i.Opcode == SpirvOp.ExecutionMode &&
+            i.Operands[1] == (uint)SpirvExecutionMode.StencilRefReplacingExt));
+        if (expected)
+        {
+            var id = variable.Operands![0];
+            Assert.Contains(instructions, i => i.Opcode == SpirvOp.Store && i.Operands[0] == id);
+        }
+        ValidateDepthModule(code);
+    }
+
     private static void ValidateDepthModule(byte[] code)
     {
         var sdk = Environment.GetEnvironmentVariable("VULKAN_SDK");
@@ -155,17 +183,20 @@ public sealed class Gen5PixelOutputMappingTests
     // SPI_SHADER_COL_FORMAT decides what a compressed export carries: two halves, or two normalized
     // 16-bit values (an engine packs integer bits into a UNORM16 target this way).
     [Theory]
-    [InlineData(Gen5PixelExportFormat.Float16, 62u)]
-    [InlineData(Gen5PixelExportFormat.Unorm16, 61u)]
-    [InlineData(Gen5PixelExportFormat.Snorm16, 60u)]
-    public void CompressedFloatExportUnpacksItsDeclaredFormat(Gen5PixelExportFormat format, uint unpack)
+    [InlineData(Gen5PixelExportFormat.Unorm16)]
+    [InlineData(Gen5PixelExportFormat.Snorm16)]
+    public void CompressedNormalizedExportDecodesTheIntegerFields(Gen5PixelExportFormat format)
     {
         var request = CompressedPixelRequest(Gen5PixelOutputKind.Float, 15, format);
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
-        var unpacks = ReadInstructions(shader.Spirv)
-            .Where(instruction => instruction.Opcode == SpirvOp.ExtInst && instruction.Operands[3] is 60 or 61 or 62)
-            .Select(instruction => instruction.Operands[3]).ToArray();
-        Assert.Equal(Enumerable.Repeat(unpack, 2), unpacks);
+        var instructions = ReadInstructions(shader.Spirv);
+        Assert.DoesNotContain(instructions, i => i.Opcode == SpirvOp.ExtInst && i.Operands[3] is 60 or 61 or 62);
+        Assert.Contains(instructions, i => i.Opcode == SpirvOp.BitFieldUExtract);
+        Assert.Contains(instructions, i => i.Opcode == SpirvOp.ExtInst && i.Operands[3] == 75);
+        var snormMaximum = instructions.Where(i => i.Opcode == SpirvOp.Constant && i.Operands.Length == 3 && i.Operands[2] == 32767)
+            .Select(i => i.Operands[1]).ToHashSet();
+        var clampsMagnitude = instructions.Any(i => i.Opcode == SpirvOp.ExtInst && i.Operands[3] == 38 && snormMaximum.Contains(i.Operands[^1]));
+        Assert.Equal(format == Gen5PixelExportFormat.Snorm16, clampsMagnitude);
     }
 
     [Theory]
@@ -384,7 +415,7 @@ public sealed class Gen5PixelOutputMappingTests
         bool enableGraphicsSubgroupOperations = true,
         bool depthExportEnable = false,
         IReadOnlyList<Gen5ShaderInstruction>? suffix = null,
-        bool earlyDepth = false)
+        bool earlyDepth = false, bool stencilRefExportEnable = false, bool compressed = false, bool stencilExportSupported = true)
     {
         var prefixInstructions = prefix ?? [];
         var suffixInstructions = suffix ?? [];
@@ -400,7 +431,7 @@ public sealed class Gen5PixelOutputMappingTests
                 Gen5Operand.Vector(3),
             ],
             [],
-            new Gen5ExportControl(target, enableMask, false, true, true));
+            new Gen5ExportControl(target, enableMask, compressed, true, true));
         var end = new Gen5ShaderInstruction(
             (uint)((prefixInstructions.Count + suffixInstructions.Count + 2) * sizeof(uint)),
             Gen5ShaderEncoding.Sopp,
@@ -420,6 +451,8 @@ public sealed class Gen5PixelOutputMappingTests
                     componentMapping)],
             EnableGraphicsSubgroupOperations = enableGraphicsSubgroupOperations,
             PixelDepthExportEnable = depthExportEnable,
+            PixelStencilRefExportEnable = stencilRefExportEnable,
+            SupportsShaderStencilExport = stencilExportSupported,
             PixelEarlyDepth = earlyDepth,
         };
 

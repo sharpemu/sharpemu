@@ -74,6 +74,24 @@ public sealed class FontTextLayoutTests
     }
 
     [Fact]
+    public void BidiLevelRejectsMissingArgumentsWithTheFontError()
+    {
+        var handle = CreateString("A");
+        var character = FirstCharacter(handle, out _);
+        Assert.True(_ctx.TryWriteUInt32(Scratch, 0xABABABAB));
+        foreach (var (input, output) in new[] { (0UL, 0UL), (character, 0UL), (0UL, Scratch) })
+        {
+            _ctx[CpuRegister.Rdi] = input;
+            _ctx[CpuRegister.Rsi] = output;
+            Assert.Equal(unchecked((int)0x80460002), FontExports.CharacterGetBidiLevel(_ctx));
+            Assert.Equal(0xFFFFFFFF80460002UL, _ctx[CpuRegister.Rax]);
+        }
+        Assert.Equal(0u, Read32(Scratch));
+        _ctx[CpuRegister.Rdi] = 0;
+        Assert.Equal(unchecked((int)0x80460005), FontExports.CloseFont(_ctx));
+    }
+
+    [Fact]
     public void CreateString_DecodesUnicodeScalarsAndPreservesByteOrders()
     {
         const string text = "Ayarlar İğ😀 ";

@@ -28,6 +28,7 @@ public enum DescriptorBindingKind : uint
     // Only programs with shader calls bind this: the readable address their branchless device-address loads read for an
     // access they do not make.
     DeviceAddressFallback,
+    ImageAtomicLocks,
 }
 
 // Thirty-two dwords of push data shared by the stages of one pipeline.
@@ -388,6 +389,9 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
     // The store channel map (RuntimeImageSwizzle.StoreChannelMap) of every written image that takes its destination select
     // from shader data (ShaderResourceInfo.UsesRuntimeImageSwizzles), in image order, two to a dword (16 bits each).
     public uint StorageImageSwizzleCount { get; init; }
+    public uint CompareSamplerCount { get; init; }
+    public uint CompareImageCount { get; init; }
+    public uint BufferFormatCount { get; init; }
     // The program reads bindless heap records through descriptor set 1 (see BindlessHeap).
     public bool UsesBindlessHeap { get; init; }
 
@@ -423,9 +427,22 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
 
     public uint StorageImageSwizzlesDword => BufferStridesDword + (BufferStrideCount + 1) / 2;
 
-    public uint HeapViewsDword => StorageImageSwizzlesDword + (StorageImageSwizzleCount + 1) / 2;
+    public uint CompareSamplersDword => StorageImageSwizzlesDword + (StorageImageSwizzleCount + 1) / 2;
+    public uint CompareImagesDword => CompareSamplersDword + (CompareSamplerCount + 7) / 8;
+    public uint BufferFormatsDword => CompareImagesDword + (CompareImageCount + 31) / 32;
+    public uint HeapViewsDword => BufferFormatsDword + BufferFormatCount;
 
     public uint ShaderDataDwordCount => HeapViewsDword + HeapViewCount * HeapView.DwordCount;
+
+    public void WriteBufferFormats(uint[] data, IReadOnlyList<BufferResource> buffers, IReadOnlyList<uint[]> descriptors)
+    {
+        if (BufferFormatCount == 0) return;
+        for (var i = 0; i < buffers.Count; i++)
+        {
+            var slot = buffers[i].FormatSlot;
+            if (slot >= 0) data[BufferFormatsDword + slot] = descriptors[i][3];
+        }
+    }
 
     public bool UsesPushData => PushDataStartDword != PushData.NoStart;
 
@@ -693,10 +710,15 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
         usesBufferLengths &= memoryOffsetCount != 0 && !usesTableBlock;
         var bufferStrideCount = info.UsesIndexedBuffers ? (uint)info.Buffers.Count : 0u;
         var storageImageSwizzleCount = info.UsesRuntimeImageSwizzles ? RuntimeImageSwizzle.SlotCount(info.Images) : 0u;
+        var compareSamplerCount = info.Images.Any(image => image.EmulatedCompareFunction == RuntimeDepthCompare.SamplerFunction)
+            ? (uint)info.Samplers.Count : 0;
+        var compareImageCount = info.Images.Any(image => image.ColorCompareView >= 0) ? (uint)info.Images.Count : 0;
+        var bufferFormatCount = (uint)info.Buffers.Count(buffer => buffer.FormatSlot >= 0);
         var shaderDataDwords = memoryOffsetDword + (usesTableBlock ? 2u : (memoryOffsetCount + 3) / 4) + (usesBufferLengths ? memoryOffsetCount : 0) +
             (usesDispatchThreadLimits ? 3u : 0u) + mipStatisticsCount + (usesMeshDrawParameters ? 6u : 0u) +
             (usesTessellationData ? Gen5TessellationData.DwordCount : 0u) + callArgumentCount * 2 + callTargetCount * 2 +
-            (bufferStrideCount + 1) / 2 + (storageImageSwizzleCount + 1) / 2 + info.HeapViewCount * HeapView.DwordCount;
+            (bufferStrideCount + 1) / 2 + (storageImageSwizzleCount + 1) / 2 +
+            (compareSamplerCount + 7) / 8 + (compareImageCount + 31) / 32 + bufferFormatCount + info.HeapViewCount * HeapView.DwordCount;
         var pushStart = usesTessellationData ? PushData.NoStart
             : pushDataAtTop ? PushData.TopFor(pushDataStartDword, shaderDataDwords)
             : PushData.StartFor(pushDataStartDword, shaderDataDwords);
@@ -782,6 +804,11 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
             descriptors.Add(new DescriptorBinding(DescriptorBindingKind.CallRecords, []));
         }
 
+        if (info.Images.Any(image => image.ConversionFormat == GuestImageFormat.Format8Uint))
+        {
+            descriptors.Add(new DescriptorBinding(DescriptorBindingKind.ImageAtomicLocks, []));
+        }
+
         if (info.UsesDeviceAddressFallback)
         {
             descriptors.Add(new DescriptorBinding(DescriptorBindingKind.DeviceAddressFallback, []));
@@ -812,6 +839,9 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
             CallTargetCount = callTargetCount,
             BufferStrideCount = bufferStrideCount,
             StorageImageSwizzleCount = storageImageSwizzleCount,
+            CompareSamplerCount = compareSamplerCount,
+            CompareImageCount = compareImageCount,
+            BufferFormatCount = bufferFormatCount,
             UsesBindlessHeap = info.UsesBindlessHeap,
             HeapViewCount = info.HeapViewCount,
             UserDataRegisters = userDataRegisters,
@@ -839,6 +869,8 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
         CallTargetCount == other.CallTargetCount &&
         BufferStrideCount == other.BufferStrideCount &&
         StorageImageSwizzleCount == other.StorageImageSwizzleCount &&
+        CompareSamplerCount == other.CompareSamplerCount && CompareImageCount == other.CompareImageCount &&
+        BufferFormatCount == other.BufferFormatCount &&
         UsesBindlessHeap == other.UsesBindlessHeap &&
         HeapViewCount == other.HeapViewCount &&
         UserDataRegisters.SequenceEqual(other.UserDataRegisters) &&

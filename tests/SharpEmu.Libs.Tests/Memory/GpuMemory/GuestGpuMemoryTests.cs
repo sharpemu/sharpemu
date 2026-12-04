@@ -44,6 +44,50 @@ public sealed class GuestGpuMemoryTests
         }
 
         public void Unregister(ulong address, ulong size) => Calls.Add($"image.unregister {address:X}+{size:X}");
+
+        void IGuestBufferStore.EnsureDeviceAddressCoverage(ulong address, ulong size) =>
+            Calls.Add($"buffer.cover {address:X}+{size:X}");
+    }
+
+    // A relay that is detaching: it rejects all work.
+    private sealed class RejectingQueue : IGpuQueueRelay
+    {
+        public bool IsGpuQueueThread => false;
+
+        public void Post(Action work) => throw new InvalidOperationException("rejected");
+
+        public bool TryPost(Action work) => false;
+
+        public void RunOnGpuQueue(Action work) => throw new InvalidOperationException("rejected");
+
+        public bool TryRunOnGpuQueue(Action work) => false;
+    }
+
+    // Runs posted work only when asked (never, here), and work it must finish on a thread of its own after a delay.
+    private sealed class DeferringQueue : IGpuQueueRelay
+    {
+        private readonly List<Action> _posted = [];
+
+        public bool IsGpuQueueThread => false;
+
+        public void Post(Action work)
+        {
+            lock (_posted) _posted.Add(work);
+        }
+
+        public void RunOnGpuQueue(Action work) => _ = TryRunOnGpuQueue(work);
+
+        public bool TryRunOnGpuQueue(Action work)
+        {
+            var worker = new Thread(() =>
+            {
+                Thread.Sleep(50);
+                work();
+            }) { IsBackground = true };
+            worker.Start();
+            worker.Join();
+            return true;
+        }
     }
 
     private sealed class InlineQueue : IGpuQueueRelay
@@ -104,6 +148,16 @@ public sealed class GuestGpuMemoryTests
             Finish();
             WaitForPriorityOperations(tick);
         }
+
+        public event Action? RecordingStarted;
+
+        // The first recording, as the submission scheduler starts it: what runs on the event is done before the recording is
+        // handed out.
+        public void StartRecording()
+        {
+            Active = true;
+            RecordingStarted?.Invoke();
+        }
     }
 
     private readonly RecordingStores _stores = new();
@@ -139,6 +193,142 @@ public sealed class GuestGpuMemoryTests
         _memory.Dispose();
     }
 
+    private static string[] Covered(RecordingStores stores) =>
+        stores.Calls.Where(call => call.StartsWith("buffer.cover", StringComparison.Ordinal)).ToArray();
+
+    // GPU memory mapped before the queue records waits for its owners: buffers need a recording command buffer. The first
+    // recording covers it before any work is recorded, with no later mapping to bring it in.
+    [Fact]
+    public void TheFirstRecordingCoversEarlierMappingsBeforeItRecords()
+    {
+        using var memory = new GuestGpuMemory(new RecordingAddressSpace());
+        var stores = new RecordingStores();
+        memory.AttachStores(stores, stores);
+        memory.Register(0x10000, 0x4000, ReadWrite);
+        memory.EnsureGpuCoverage(0x10000, 0x4000);
+        var scheduler = new RecordingScheduler();
+        memory.AttachGpuQueue(new InlineQueue(), scheduler);
+        Assert.Empty(Covered(stores));
+
+        scheduler.StartRecording();
+        Assert.Equal(new[] { "buffer.cover 10000+4000" }, Covered(stores));
+    }
+
+    // A queue that records already when it attaches covers what was mapped before it at once.
+    [Fact]
+    public void AttachingARecordingQueueCoversEarlierMappings()
+    {
+        using var memory = new GuestGpuMemory(new RecordingAddressSpace());
+        var stores = new RecordingStores();
+        memory.AttachStores(stores, stores);
+        memory.Register(0x10000, 0x4000, ReadWrite);
+        memory.EnsureGpuCoverage(0x10000, 0x4000);
+        memory.AttachGpuQueue(new InlineQueue { IsGpuQueueThread = false }, new RecordingScheduler { Active = true });
+        Assert.Equal(new[] { "buffer.cover 10000+4000" }, Covered(stores));
+    }
+
+    // Attached from another thread while it records, a queue that runs posted work later still gives the waiting ranges
+    // their owners on its own thread before the attachment returns.
+    [Fact]
+    public void AttachingARecordingQueueFromAnotherThreadCoversBeforeItReturns()
+    {
+        using var memory = new GuestGpuMemory(new RecordingAddressSpace());
+        var stores = new RecordingStores();
+        memory.AttachStores(stores, stores);
+        memory.Register(0x10000, 0x4000, ReadWrite);
+        memory.EnsureGpuCoverage(0x10000, 0x4000);
+        memory.AttachGpuQueue(new DeferringQueue(), new RecordingScheduler { Active = true });
+        Assert.Equal(new[] { "buffer.cover 10000+4000" }, Covered(stores));
+    }
+
+    // A relay that rejects the coverage work (it is detaching) leaves the range waiting, and the next queue covers it.
+    [Fact]
+    public void RejectedCoverageWaitsForTheNextQueue()
+    {
+        using var memory = new GuestGpuMemory(new RecordingAddressSpace());
+        var stores = new RecordingStores();
+        memory.AttachStores(stores, stores);
+        memory.Register(0x10000, 0x4000, ReadWrite);
+        var scheduler = new RecordingScheduler { Active = true };
+        memory.AttachGpuQueue(new RejectingQueue(), scheduler);
+        memory.EnsureGpuCoverage(0x10000, 0x4000);
+        Assert.Empty(Covered(stores));
+
+        memory.AttachGpuQueue(new InlineQueue { IsGpuQueueThread = false }, scheduler);
+        memory.Register(0x20000, 0x4000, ReadWrite);
+        memory.EnsureGpuCoverage(0x20000, 0x4000);
+        Assert.Equal(new[] { "buffer.cover 10000+4000", "buffer.cover 20000+4000" }, Covered(stores));
+    }
+
+    // A mapping that queues its range while the attaching queue covers the waiting ones sees no attachment: the queue
+    // covers that range too before it is attached, so no use of the attachment finds a range still waiting.
+    [Fact]
+    public void ARangeQueuedDuringTheAttachIsCoveredBeforeTheQueueIsUsed()
+    {
+        using var memory = new GuestGpuMemory(new RecordingAddressSpace());
+        var stores = new RecordingStores();
+        memory.AttachStores(stores, stores);
+        foreach (var address in new ulong[] { 0x10000, 0x20000, 0x30000 })
+            memory.Register(address, 0x4000, ReadWrite);
+        memory.EnsureGpuCoverage(0x10000, 0x4000);
+        var queue = new RacingQueue(memory, stores);
+
+        memory.AttachGpuQueue(queue, new RecordingScheduler { Active = true });
+
+        Assert.Empty(queue.EarlyUses);
+        Assert.Contains("buffer.cover 20000+4000", Covered(stores));
+    }
+
+    // A relay that rejects the coverage of the waiting ranges (it is detaching) is not attached: the queue attached before
+    // goes on covering mappings, the waiting range first.
+    [Fact]
+    public void ARelayThatRejectsTheWaitingCoverageIsNotAttached()
+    {
+        using var memory = new GuestGpuMemory(new RecordingAddressSpace());
+        var stores = new RecordingStores();
+        memory.AttachStores(stores, stores);
+        memory.Register(0x10000, 0x4000, ReadWrite);
+        memory.Register(0x20000, 0x4000, ReadWrite);
+        var scheduler = new RecordingScheduler();
+        memory.AttachGpuQueue(new InlineQueue { IsGpuQueueThread = false }, scheduler);
+        memory.EnsureGpuCoverage(0x10000, 0x4000);
+        scheduler.Active = true;
+
+        memory.AttachGpuQueue(new RejectingQueue(), scheduler);
+        memory.EnsureGpuCoverage(0x20000, 0x4000);
+
+        Assert.Equal(new[] { "buffer.cover 10000+4000", "buffer.cover 20000+4000" }, Covered(stores));
+    }
+
+    // Covers on another thread. Its first run races a mapping that queues 0x20000 once the run has taken the waiting
+    // ranges; each run first maps 0x30000 again, which posts its coverage once the queue is attached.
+    private sealed class RacingQueue(GuestGpuMemory memory, RecordingStores stores) : IGpuQueueRelay
+    {
+        private int _runs;
+
+        public List<string> EarlyUses { get; } = [];
+
+        public bool IsGpuQueueThread => false;
+
+        public void Post(Action work)
+        {
+            if (!Covered(stores).Contains("buffer.cover 20000+4000"))
+                EarlyUses.Add("the attachment was used while 0x20000 waited");
+            work();
+        }
+
+        public void RunOnGpuQueue(Action work) => _ = TryRunOnGpuQueue(work);
+
+        public bool TryRunOnGpuQueue(Action work)
+        {
+            memory.EnsureGpuCoverage(0x30000, 0x4000);
+            work();
+            if (++_runs == 1)
+                memory.EnsureGpuCoverage(0x20000, 0x4000);
+            return true;
+        }
+    }
+
     [Fact]
     public void CoverageQueryRejectsDisposedMemory()
     {
@@ -147,6 +337,26 @@ public sealed class GuestGpuMemoryTests
         memory.Dispose();
 
         Assert.Throws<ObjectDisposedException>(() => memory.Covers(0x10000, 8));
+    }
+
+    // An unmap publishes its spans before the host views go. A reader that took the version during the change must see a
+    // newer version once the change has finished; a change that leaves the spans alone keeps the version.
+    [Fact]
+    public void AMappingChangePublishesANewVersionAfterItFinishes()
+    {
+        using var memory = new GuestGpuMemory(new RecordingAddressSpace());
+        memory.Register(0x10000, 0x4000, ReadWrite);
+        var during = 0L;
+        memory.RunMappingChange(() =>
+        {
+            memory.Unregister(0x10000, 0x4000);
+            during = memory.SpanVersion;
+        });
+        Assert.True(memory.SpanVersion > during);
+
+        var unchanged = memory.SpanVersion;
+        memory.RunMappingChange(() => { });
+        Assert.Equal(unchanged, memory.SpanVersion);
     }
 
     [Fact]

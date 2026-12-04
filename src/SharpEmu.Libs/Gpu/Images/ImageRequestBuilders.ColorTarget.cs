@@ -19,7 +19,11 @@ public readonly record struct ColorTargetResolution(
     ColorComponentMap ExportMapping,
     bool MetadataClearSupported,
     bool MetadataFixedClearSupported,
-    ClearColorValue ColorClearValue);
+    ClearColorValue ColorClearValue)
+{
+    internal PackedColorTarget? Proxy { get; init; }
+    public Format AttachmentFormat => Proxy?.AttachmentFormat ?? Request.View.Format;
+}
 
 // One layer window of a target view; the whole image has LastLayer + 1 layers.
 public readonly record struct TargetViewRange(uint BaseLayer, uint LayerCount, uint ImageLayers)
@@ -39,6 +43,7 @@ public readonly record struct TargetViewRange(uint BaseLayer, uint LayerCount, u
 
 public static partial class ImageRequestBuilders
 {
+    // One event per successful color request that returns a normalized view, including a request-cache hit.
     private static long _normalizedSliceRanges;
 
     public static uint SampleCount(uint encodedLog2) => encodedLog2 <= 3 ? 1u << (int)encodedLog2 : 0;
@@ -86,6 +91,7 @@ public static partial class ImageRequestBuilders
         public uint TargetMask;
         public uint DrawLayerOffset;
         public bool IgnoreTargetMask;
+        public uint NormalizedDepth;
         public ColorTargetResolution? Result;
     }
 
@@ -101,7 +107,7 @@ public static partial class ImageRequestBuilders
     {
         if (Rendering.RenderTrace.Enabled)
         {
-            return ColorTargetCore(in words, targetMask, drawLayerOffset, ignoreTargetMask);
+            return ColorTargetCore(in words, targetMask, drawLayerOffset, ignoreTargetMask, out _);
         }
 
         var memos = _colorTargetMemos ??= new ColorTargetMemo[TargetMemoCount];
@@ -109,10 +115,11 @@ public static partial class ImageRequestBuilders
         if (memo.Valid && memo.TargetMask == targetMask && memo.DrawLayerOffset == drawLayerOffset &&
             memo.IgnoreTargetMask == ignoreTargetMask && memo.Words.Equals(words))
         {
+            if (memo.NormalizedDepth != 0) ReportNormalizedSliceRange(memo.NormalizedDepth);
             return memo.Result;
         }
 
-        var result = ColorTargetCore(in words, targetMask, drawLayerOffset, ignoreTargetMask);
+        var result = ColorTargetCore(in words, targetMask, drawLayerOffset, ignoreTargetMask, out var normalizedDepth);
         memo = new ColorTargetMemo
         {
             Valid = true,
@@ -120,13 +127,26 @@ public static partial class ImageRequestBuilders
             TargetMask = targetMask,
             DrawLayerOffset = drawLayerOffset,
             IgnoreTargetMask = ignoreTargetMask,
+            NormalizedDepth = normalizedDepth,
             Result = result,
         };
         return result;
     }
 
-    private static ColorTargetResolution? ColorTargetCore(in ColorTargetWords words, uint targetMask, uint drawLayerOffset, bool ignoreTargetMask)
+    private static void ReportNormalizedSliceRange(uint depth)
     {
+        var normalized = Interlocked.Increment(ref _normalizedSliceRanges);
+        if (normalized <= 8 || (normalized & (normalized - 1)) == 0)
+        {
+            Console.Error.WriteLine(
+                $"[LOADER][INFO] normalized an exclusive 3D color-target slice range to depth={depth} count={normalized}");
+        }
+    }
+
+    private static ColorTargetResolution? ColorTargetCore(in ColorTargetWords words, uint targetMask, uint drawLayerOffset, bool ignoreTargetMask,
+        out uint normalizedDepth)
+    {
+        normalizedDepth = 0;
         var mask = targetMask & 0xF;
         if (ignoreTargetMask && words.BaseAddress != 0 && mask == 0)
         {
@@ -196,12 +216,7 @@ public static partial class ImageRequestBuilders
         if (volume && view.BaseLayer == 0 && view.LayerCount == depth + 1)
         {
             view = new TargetViewRange(0, depth, depth);
-            var normalized = Interlocked.Increment(ref _normalizedSliceRanges);
-            if (normalized <= 8 || (normalized & (normalized - 1)) == 0)
-            {
-                Console.Error.WriteLine(
-                    $"[LOADER][INFO] normalized an exclusive 3D color-target slice range to depth={depth} count={normalized}");
-            }
+            normalizedDepth = depth;
         }
         var tileMode = words.TileMode;
         var standard4 = tileMode == GuestTileMode.Standard4KB;
@@ -470,6 +485,7 @@ public static partial class ImageRequestBuilders
                 $"info=0x{words.Info:X8} control=0x{words.DccControl:X8} clear0=0x{words.ClearWord0:X8} " +
                 $"packedSupported={clearSupported} fixedSupported={fixedClearSupported}");
         }
+        if (normalizedDepth != 0) ReportNormalizedSliceRange(normalizedDepth);
         return new ColorTargetResolution(
             request, words.BaseAddress, backingSize, viewExtent, words.MipLevel, view.BaseLayer, samples, targetFormat.ExportMapping,
             clearSupported, fixedClearSupported, clearValue);

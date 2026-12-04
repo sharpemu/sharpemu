@@ -715,6 +715,8 @@ public static partial class FontExports
         LibraryName = "libSceFont")]
     public static int CloseFont(CpuContext ctx)
     {
+        if (ctx[CpuRegister.Rdi] == 0)
+            return ctx.SetReturn(unchecked((int)0x80460005));
         FontFaces.TryRemove(ctx[CpuRegister.Rdi], out _);
         FontScales.TryRemove(ctx[CpuRegister.Rdi], out _);
         return SetSuccess(ctx);

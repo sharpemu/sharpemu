@@ -162,15 +162,20 @@ public sealed class DirectImageTableTests
 
     public static (ShaderResourcePlan Plan, ResourceSnapshot Snapshot, ShaderCompileRequest Request) PrepareDirect(uint mask = 1, bool split = true, bool guarded = false)
     {
-        var program = guarded ? CreateGuardedProgram(mask, split) : CreateProgram(mask, split);
+        return PrepareDirectProgram(guarded ? CreateGuardedProgram(mask, split) : CreateProgram(mask, split));
+    }
+
+    internal static (ShaderResourcePlan Plan, ResourceSnapshot Snapshot, ShaderCompileRequest Request) PrepareDirectProgram(
+        Gen5ShaderProgram program, uint threads = 1, bool subgroup32 = false, GuestWordReader? read = null)
+    {
         var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, Hash, 0, 2);
         var snapshot = new ResourceSnapshot();
         var specialization = new ResourceSpecialization();
-        Assert.True(ResourceMaterializer.Materialize(plan, Inputs([0x1000, 0], readCleanMemory: ReadDescriptor), ref snapshot, ref specialization));
+        Assert.True(ResourceMaterializer.Materialize(plan, Inputs([0x1000, 0], readCleanMemory: read ?? ReadDescriptor), ref snapshot, ref specialization));
         var resources = ResourceMaterializer.ApplyTo(plan, specialization);
         var layout = BindingLayout.Allocate(resources.Info, BindingLayout.CollectUserDataRegisters(program, 0, 2),
             false, ShaderCompileRequest.RequiresFlattenedTable(plan, resources), false);
-        return (plan, snapshot, new ShaderCompileRequest(plan, resources, layout) { LocalSizeX = 1, ThreadCountX = 1 });
+        return (plan, snapshot, new ShaderCompileRequest(plan, resources, layout) { LocalSizeX = threads, ThreadCountX = threads, WaveSize = threads == 1 ? 32u : 64u, HostComputeSubgroup32 = subgroup32 });
     }
 
     [Fact]

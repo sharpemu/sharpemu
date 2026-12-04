@@ -107,15 +107,12 @@ public sealed class TilerParityTests : IClassFixture<HeadlessVulkanFixture>
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void DepthConversions_ProduceTheSameBytesAsTheReferenceModules(bool useFloat32Depth)
+    public void DepthConversions_PreserveReferenceLayoutAndRoundNormalizedValuesOnce(bool useFloat32Depth)
     {
-        if (!GatePrerequisites.Ready(_vulkan, referenceSpirv: true)) return;
+        if (!GatePrerequisites.Ready(_vulkan)) return;
         var widen = ReferenceShaders.TryLoad("gpu_tiler_shaders/gpu_tiler_promote_d16.spv");
         var narrow = ReferenceShaders.TryLoad("gpu_tiler_shaders/gpu_tiler_demote_d16.spv");
-        if (widen is null || narrow is null)
-        {
-            return;
-        }
+        bool hasReference = widen is not null && narrow is not null;
 
         using var harness = new ImageTestHarness(_vulkan);
         using var runner = new TilerComputeRunner(harness);
@@ -138,9 +135,9 @@ public sealed class TilerParityTests : IClassFixture<HeadlessVulkanFixture>
 
         var narrowInput = ImageTestHarness.Pattern((int)(height * sourceStride), 3);
         var specialization = new[] { useFloat32Depth ? 1u : 0u };
-        var referenceWiden = runner.CreatePipeline(widen, specialization);
+        var referenceWiden = hasReference ? runner.CreatePipeline(widen!, specialization) : default;
         var sharpWiden = runner.CreatePipeline(TilerShaders.CreateDepthWiden(useFloat32Depth), ReadOnlySpan<uint>.Empty);
-        var referenceNarrow = runner.CreatePipeline(narrow, specialization);
+        var referenceNarrow = hasReference ? runner.CreatePipeline(narrow!, specialization) : default;
         var sharpNarrow = runner.CreatePipeline(TilerShaders.CreateDepthNarrow(useFloat32Depth), ReadOnlySpan<uint>.Empty);
 
         var narrowBuffer = harness.Upload(narrowInput);
@@ -156,13 +153,46 @@ public sealed class TilerParityTests : IClassFixture<HeadlessVulkanFixture>
                 output.Fill(0, output.Size, 0x5A5A5A5A);
             }
 
-            runner.Dispatch(referenceWiden, narrowBuffer, outputs[0], unused, 0, widenPush, 1, height, 1);
+            if (hasReference)
+            {
+                runner.Dispatch(referenceWiden, narrowBuffer, outputs[0], unused, 0, widenPush, 1, height, 1);
+                runner.Dispatch(referenceNarrow, wideBuffer, outputs[2], unused, 0, narrowPush, 1, height, 1);
+            }
             runner.Dispatch(sharpWiden, narrowBuffer, outputs[1], unused, 0, widenPush, 1, height, 1);
-            runner.Dispatch(referenceNarrow, wideBuffer, outputs[2], unused, 0, narrowPush, 1, height, 1);
             runner.Dispatch(sharpNarrow, wideBuffer, outputs[3], unused, 0, narrowPush, 1, height, 1);
         });
-        Assert.Equal(harness.ReadBack(outputs[0].Handle, 0, outputs[0].Size), harness.ReadBack(outputs[1].Handle, 0, outputs[1].Size));
-        Assert.Equal(harness.ReadBack(outputs[2].Handle, 0, outputs[2].Size), harness.ReadBack(outputs[3].Handle, 0, outputs[3].Size));
+        var wideExpected = harness.ReadBack(outputs[0].Handle, 0, outputs[0].Size);
+        var narrowExpected = harness.ReadBack(outputs[2].Handle, 0, outputs[2].Size);
+        for (int y = 0; y < height; y++)
+        for (int x = 0; x < width; x++)
+        {
+            int n = y * (int)sourceStride + x * 2, w = y * (int)targetStride + x * 4;
+            var code = BitConverter.ToUInt16(narrowInput, n);
+            uint wide = useFloat32Depth ? DepthFormatRule.EncodeD16AsD32(code) : DepthFormatRule.EncodeD16AsD24(code);
+            var referenceWord = BitConverter.ToUInt32(wideExpected, w);
+            if (hasReference && referenceWord != wide)
+            {
+                Assert.True(useFloat32Depth);
+                Assert.Equal(BitConverter.SingleToUInt32Bits(code * (1f / 65535)), referenceWord);
+            }
+            BitConverter.TryWriteBytes(wideExpected.AsSpan(w), wide);
+
+            uint raw = BitConverter.ToUInt32(wideInput, w);
+            double value = useFloat32Depth ? Math.Clamp(BitConverter.UInt32BitsToSingle(raw), 0, 1) : (raw & 0xFFFFFF) / 16777215d;
+            ushort stored = (ushort)Math.Round(value * 65535);
+            var referenceCode = BitConverter.ToUInt16(narrowExpected, n);
+            if (hasReference && referenceCode != stored)
+            {
+                // The archived shader rounds after a binary32 multiply; GLSL Round permits either direction on ties.
+                float legacy = useFloat32Depth ? (float)value : (raw & 0xFFFFFF) * (1f / 16777215);
+                float scaled = legacy * 65535;
+                Assert.Contains(referenceCode, new[] { (ushort)MathF.Round(scaled),
+                    (ushort)MathF.Round(scaled, MidpointRounding.AwayFromZero) });
+            }
+            BitConverter.TryWriteBytes(narrowExpected.AsSpan(n), stored);
+        }
+        Assert.Equal(wideExpected, harness.ReadBack(outputs[1].Handle, 0, outputs[1].Size));
+        Assert.Equal(narrowExpected, harness.ReadBack(outputs[3].Handle, 0, outputs[3].Size));
         harness.AssertNoValidationMessages();
     }
 

@@ -21,6 +21,7 @@ public static partial class KernelMemoryCompatExports
     private const ulong SparseReservationThreshold = 0x10_0000_0000UL;
     private const ulong SparseReservationBase = 0x40_0000_0000UL;
     private const ulong UserAddressLimit = 0xFC_0000_0000UL;
+    private static bool _titleBudgetActive;
     private static FlexibleBackingPool _flexibleBacking =
         new(GuestMemoryLayout.FlexibleOffset, GuestMemoryLayout.FlexibleBytes);
     private static IGuestBackedSpace? _backingOwner;
@@ -88,6 +89,23 @@ public static partial class KernelMemoryCompatExports
         }
     }
 
+    public static void ConfigureTitleMemory(IGuestBackedSpace? owner, TitleMemoryBudget? budget)
+    {
+        if (owner == null || budget == null) return;
+        lock (_memoryGate)
+        {
+            if ((_backingOwner != null && !ReferenceEquals(_backingOwner, owner)) ||
+                _directAllocations.AvailableBytes != _directAllocations.Capacity || _flexibleBacking.Used != 0)
+                throw new InvalidOperationException("The previous title's memory is still active.");
+            _backingOwner = owner;
+            _titleBudgetActive = true;
+            _directAllocations = new(budget.Value.DirectBytes);
+            // Host section views start at the OS allocation granularity, including for custom budgets.
+            var offset = (budget.Value.DirectBytes + 0xFFFF) & ~0xFFFFUL;
+            _flexibleBacking = new(offset, budget.Value.FlexibleBytes);
+        }
+    }
+
     internal static FlexibleBackingPool SetFlexibleBackingForTests(FlexibleBackingPool pool)
     {
         lock (_memoryGate)
@@ -119,8 +137,17 @@ public static partial class KernelMemoryCompatExports
                 GuestGpuMemoryHook.NoteUnmapped(region.Address, region.Length);
             _mappedRegions.Clear();
             _mappedRegionNames.Clear();
-            _directAllocations.Reset();
-            _flexibleBacking.Reset();
+            if (_titleBudgetActive)
+            {
+                _directAllocations = new(GuestMemoryLayout.DirectBytes);
+                _flexibleBacking = new(GuestMemoryLayout.FlexibleOffset, GuestMemoryLayout.FlexibleBytes);
+                _titleBudgetActive = false;
+            }
+            else
+            {
+                _directAllocations.Reset();
+                _flexibleBacking.Reset();
+            }
             _nextVirtualAddress = 0;
             _backingOwner = null;
         }
@@ -166,7 +193,7 @@ public static partial class KernelMemoryCompatExports
     };
 
     // Empty or reserved-only address space that no GPU-registered span reaches.
-    private static bool IsUntouchedByGpu(ulong address, ulong size)
+    internal static bool IsUntouchedByGpu(ulong address, ulong size)
     {
         if (size == 0 || ulong.MaxValue - address < size)
             return false;
@@ -253,7 +280,10 @@ public static partial class KernelMemoryCompatExports
         using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.KernelUnmapGpuNotification))
         {
             foreach (var region in regions)
-                GuestGpuMemoryHook.NoteUnmapped(region.Address, region.Length);
+            {
+                if (region.IsReserved && _directMappingTransaction) UnregisterFreeRange(region.Address, region.Length);
+                else GuestGpuMemoryHook.NoteUnmapped(region.Address, region.Length);
+            }
         }
         foreach (var region in regions)
         {
@@ -424,12 +454,37 @@ public static partial class KernelMemoryCompatExports
     [ThreadStatic]
     private static bool _directMappingTransaction;
 
-    private static int RunMappingTransaction(Func<int> transaction, Func<bool>? onlyAddsOutsideGpuMemory = null)
+    // Hold the mapping ledger across both the check and application. A competing fixed map
+    // must not turn a fresh commitment into an unmap while the caller holds its allocator lock.
+    internal static bool TryRunNewMappings(Func<bool> onlyAdds, Func<int> apply, out int result)
     {
+        lock (_memoryGate)
+        {
+            if (onlyAdds())
+            {
+                result = _insideMappingTransaction ? apply() : RunDirectMappingTransaction(apply);
+                return true;
+            }
+        }
+        result = default;
+        return false;
+    }
+
+    private static int RunDirectMappingTransaction(Func<int> apply)
+    {
+        _insideMappingTransaction = _directMappingTransaction = true;
+        try { return apply(); }
+        finally { _insideMappingTransaction = _directMappingTransaction = false; }
+    }
+
+    internal static int RunMappingTransaction(Func<int> transaction, Func<bool>? onlyAddsOutsideGpuMemory = null,
+        Func<GuestGpuMemory, bool>? onlyUncachedUnmaps = null)
+    {
+        if (_insideMappingTransaction) return transaction();
         // GPU handoff must precede locks needed by image and buffer reads.
         if (Monitor.IsEntered(_memoryGate))
             throw new InvalidOperationException("Cannot start a mapping transaction while holding the mapping lock.");
-        if (_insideMappingTransaction || GuestGpuMemoryHook.Current is not { } memory)
+        if (GuestGpuMemoryHook.Current is not { } memory)
             return transaction();
 
         // A transaction that only places new mappings in address space the GPU has never been given
@@ -438,17 +493,7 @@ public static partial class KernelMemoryCompatExports
         // worker, which during loading is busy compiling pipelines: Demon's Souls spent seconds per
         // reservation waiting for a queue slot while the change itself took a millisecond.
         if (onlyAddsOutsideGpuMemory?.Invoke() == true)
-        {
-            _insideMappingTransaction = _directMappingTransaction = true;
-            try
-            {
-                return transaction();
-            }
-            finally
-            {
-                _insideMappingTransaction = _directMappingTransaction = false;
-            }
-        }
+            return RunDirectMappingTransaction(transaction);
 
         var result = MemoryFault;
         memory.RunMappingChange(() =>
@@ -462,7 +507,7 @@ public static partial class KernelMemoryCompatExports
             {
                 _insideMappingTransaction = false;
             }
-        });
+        }, onlyUncachedUnmaps);
         return result;
     }
 

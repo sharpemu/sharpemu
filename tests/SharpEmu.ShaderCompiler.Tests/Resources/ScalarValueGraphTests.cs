@@ -138,6 +138,19 @@ public sealed class ScalarValueGraphTests
         Assert.Equal([1u, 1u, 0xFFFFFFFFu, 0xFF0u], result.Dwords);
     }
 
+    [Fact]
+    public void LowHalfOfConstantWideShiftNeedsOnlyTheLowWord()
+    {
+        var graph = Extract(Program(EndProgram(0)), userDataCount: 2).Graph;
+        var pair = graph.Operation(ScalarOperation.Construct64, ScalarValueType.U64, graph.UserData(0), graph.UserData(1));
+        ScalarValue Low(uint count) => graph.Operation(ScalarOperation.Extract64, ScalarValueType.U32,
+            graph.Operation(ScalarOperation.ShiftLeft64, ScalarValueType.U64, pair, graph.Constant(count)), graph.Constant(0u));
+
+        Assert.Same(graph.Operation(ScalarOperation.ShiftLeft32, ScalarValueType.U32, graph.UserData(0), graph.Constant(5u)), Low(5));
+        Assert.True(Low(32).IsConstant);
+        Assert.Equal(0u, Low(40).ConstantU32);
+    }
+
     private static Gen5ShaderProgram PhiProgram(uint first, uint second) => Program(
         Branch(0, "SCbranchScc0", 2),
         MoveScalar(4, 8, first),

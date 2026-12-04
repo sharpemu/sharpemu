@@ -28,25 +28,11 @@ public static partial class AgcExports
     public static int AcbEventWrite(CpuContext ctx)
     {
         var commandBufferAddress = ctx[CpuRegister.Rdi];
-        var eventType = (uint)(ctx[CpuRegister.Rsi] & 0xFF);
-        var eventAddress = ctx[CpuRegister.Rdx];
-        if (commandBufferAddress == 0 || eventType >= 0x40)
-        {
-            return ReturnPointer(ctx, 0);
-        }
-
-        var hasAddress = (eventType & ~1u) == 0x38;
-        var packetDwords = hasAddress ? 4u : 2u;
-        if (!TryAllocateCommandDwords(ctx, commandBufferAddress, packetDwords, out var commandAddress) ||
-            !TryWriteUInt32(ctx, commandAddress, Pm4(packetDwords, ItEventWrite, 0)) ||
-            !TryWriteUInt32(ctx, commandAddress + 4, hasAddress ? eventType | 0x100u : eventType & 0x3Fu))
-        {
-            return ReturnPointer(ctx, 0);
-        }
-
-        if (hasAddress &&
-            (!TryWriteUInt32(ctx, commandAddress + 8, (uint)eventAddress & ~7u) ||
-             !TryWriteUInt32(ctx, commandAddress + 12, (uint)(eventAddress >> 32))))
+        var eventType = (byte)ctx[CpuRegister.Rsi];
+        var eventWord = (uint)(eventType & 0x3F) | (eventType == 7 ? 4u << 8 : 0u);
+        if (commandBufferAddress == 0 ||
+            !TryEmitCommandDwords(ctx, commandBufferAddress, out var commandAddress,
+                Pm4(2, ItEventWrite, 0), eventWord))
         {
             return ReturnPointer(ctx, 0);
         }
@@ -86,22 +72,13 @@ public static partial class AgcExports
         return ReturnPointer(ctx, commandAddress);
     }
 
-    // Matches the packet AcbEventWrite writes: 4 dwords for the two event types that carry an address, 2 for the rest.
+    // The compute queue always uses the two-dword EVENT_WRITE.
     [SysAbiExport(
         Nid = "Y-5vneiBtzk",
         ExportName = "sceAgcAcbEventWriteGetSize",
         Target = Generation.Gen5,
         LibraryName = "libSceAgc")]
-    public static int AcbEventWriteGetSize(CpuContext ctx)
-    {
-        ctx[CpuRegister.Rax] = (uint)(ctx[CpuRegister.Rdi] & 0xFF) switch
-        {
-            0x38 or 0x39 => 4u * sizeof(uint),
-            <= 0x3F => 2u * sizeof(uint),
-            _ => 0,
-        };
-        return (int)ctx[CpuRegister.Rax];
-    }
+    public static int AcbEventWriteGetSize(CpuContext ctx) => ctx.SetReturn(2 * sizeof(uint));
 
     // Matches the packet DcbEventWrite writes: 4 dwords for the two event types that carry an address, 2 for the rest.
     [SysAbiExport(
@@ -127,21 +104,37 @@ public static partial class AgcExports
         LibraryName = "libSceAgc")]
     public static int DcbWaitUntilSafeForRendering(CpuContext ctx)
     {
-        var commandBufferAddress = ctx[CpuRegister.Rdi];
-        var videoOutHandle = (uint)ctx[CpuRegister.Rsi];
-        var displayBufferIndex = (uint)ctx[CpuRegister.Rdx];
-        if (commandBufferAddress == 0)
-        {
+        var buffer = ctx[CpuRegister.Rdi];
+        var handle = (int)ctx[CpuRegister.Rsi];
+        var index = (int)ctx[CpuRegister.Rdx];
+        if (buffer == 0 || !VideoOutExports.TryGetAgcBufferLabel(ctx, handle, index, out var label))
             return ReturnPointer(ctx, 0);
-        }
 
-        if (!TryEmitCommandDwords(ctx, commandBufferAddress, out var commandAddress, Pm4(7, ItNop, RWaitFlipDone), videoOutHandle, displayBufferIndex, 0, 0, 0, 0))
+        Span<uint> words = stackalloc uint[32];
+        words.Clear();
+        uint tag = 0xcb000000u | ((uint)index & 31);
+        words[0] = words[12] = 0xc0017904;
+        words[1] = words[13] = 0x342;
+        words[2] = tag;
+        words[14] = tag | 0x20;
+        words[3] = index >= 0 ? Pm4(9, 0x93, 0) : Pm4(9, ItNop, 0);
+        words[15] = Pm4(17, ItNop, 0);
+        if (index >= 0)
         {
-            return ReturnPointer(ctx, 0);
+            words[4] = 0x06000113;
+            words[5] = (uint)label;
+            words[6] = (uint)(label >> 32);
+            words[9] = words[10] = uint.MaxValue;
+            words[11] = 0x40;
+            var before = VideoOutExports.NextFlipRequestId;
+            words[16] = VideoOutExports.WaitFlipPadMagic;
+            words[17] = (uint)handle;
+            words[18] = (uint)index;
+            words[19] = (uint)before;
+            words[20] = (uint)(before >> 32);
+            words[21] = words[22] = uint.MaxValue;
         }
-
-        TraceAgc($"agc.dcb_wait_safe buf=0x{commandBufferAddress:X16} cmd=0x{commandAddress:X16} handle={videoOutHandle} index={displayBufferIndex}");
-        return ReturnPointer(ctx, commandAddress);
+        return ReturnPointer(ctx, TryEmitCommandDwords(ctx, buffer, out var cmd, words) ? cmd : 0);
     }
 
     [SysAbiExport(
@@ -151,23 +144,42 @@ public static partial class AgcExports
         LibraryName = "libSceAgc")]
     public static int DcbSetFlip(CpuContext ctx)
     {
-        var commandBufferAddress = ctx[CpuRegister.Rdi];
-        var videoOutHandle = (uint)ctx[CpuRegister.Rsi];
-        var displayBufferIndex = (int)ctx[CpuRegister.Rdx];
-        var flipMode = (uint)ctx[CpuRegister.Rcx];
-        var flipArg = unchecked((ulong)ctx[CpuRegister.R8]);
-        if (commandBufferAddress == 0)
-        {
+        var buffer = ctx[CpuRegister.Rdi];
+        int handle = (int)ctx[CpuRegister.Rsi], index = (int)ctx[CpuRegister.Rdx], mode = (int)ctx[CpuRegister.Rcx];
+        var arg = ctx[CpuRegister.R8];
+        if (buffer == 0 || index is < -2 or > 15 || !TryPrepareCommandDwords(ctx, buffer, 64, false, out _) ||
+            !VideoOutExports.TryGetAgcBufferLabel(ctx, handle, index, out var label) ||
+            !VideoOutExports.ReserveAgcFlip(handle, index, mode, (long)arg, out var id))
             return ReturnPointer(ctx, 0);
-        }
 
-        if (!TryEmitCommandDwords(ctx, commandBufferAddress, out var commandAddress, Pm4(6, ItNop, RFlip), videoOutHandle, unchecked((uint)displayBufferIndex), flipMode, (uint)(flipArg & 0xFFFF_FFFFUL), (uint)(flipArg >> 32)))
-        {
-            return ReturnPointer(ctx, 0);
-        }
-
-        TraceAgc($"agc.dcb_set_flip buf=0x{commandBufferAddress:X16} cmd=0x{commandAddress:X16} handle={videoOutHandle} index={displayBufferIndex} mode={flipMode} arg=0x{flipArg:X16}");
-        return ReturnPointer(ctx, commandAddress);
+        Span<uint> words = stackalloc uint[64];
+        words.Clear();
+        var context = 0x08000000u | (uint)(id & 255);
+        words[0] = 0xc0027904;
+        words[1] = 0x342;
+        words[2] = 0xc7010000u | (((uint)mode & 15) << 8) | (((uint)index & 31) << 3);
+        words[4] = 0xc0043704;
+        words[5] = 0x06010000;
+        words[6] = 0xc343;
+        words[8] = (uint)arg;
+        words[9] = (uint)(arg >> 32);
+        words[10] = Pm4(8, 0x49, 0);
+        words[11] = 0x06200504;
+        words[12] = label == 0 ? 0x02010000u : 0x42010000u;
+        words[13] = (uint)label;
+        words[14] = (uint)(label >> 32);
+        words[15] = label == 0 ? 0u : 1u;
+        words[17] = context;
+        words[18] = Pm4(46, ItNop, 0);
+        words[20] = (uint)handle;
+        words[21] = (uint)index;
+        words[22] = (uint)mode;
+        words[23] = (uint)arg;
+        words[24] = (uint)(arg >> 32);
+        words[25] = context;
+        if (TryEmitCommandDwords(ctx, buffer, out var cmd, words)) return ReturnPointer(ctx, cmd);
+        VideoOutExports.CancelFlip(id);
+        return ReturnPointer(ctx, 0);
     }
 
     [SysAbiExport(

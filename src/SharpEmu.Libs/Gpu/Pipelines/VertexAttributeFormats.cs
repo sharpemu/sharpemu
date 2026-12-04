@@ -21,7 +21,7 @@ public static class VertexAttributeFormats
     {
         if (descriptor.Format == AcceptedSignedShortPairFormat) return 16;
         if (descriptor.Format == AcceptedHalfPairFormat) return 4;
-        if (Gfx10UnifiedFormat.TryDecode(descriptor.Format, out var dataFormat, out _))
+        if (Gfx10UnifiedFormat.TryDecodeBuffer(descriptor.Format, out var dataFormat, out _))
         {
             var bytes = Gfx10UnifiedFormat.GetAccessByteSize(dataFormat, 4);
             if (bytes != 0) return bytes;

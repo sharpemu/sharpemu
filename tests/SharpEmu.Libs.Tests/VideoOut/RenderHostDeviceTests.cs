@@ -22,6 +22,7 @@ using SharpEmu.ShaderCompiler.Vulkan;
 using Silk.NET.Vulkan;
 using Xunit;
 using static SharpEmu.Libs.Tests.Gpu.Images.ImageCacheTestSupport;
+using static SharpEmu.ShaderCompiler.Tests.Resources.ResourceTestProgram;
 using ResourceSnapshot = SharpEmu.ShaderCompiler.Resources.ResourceSnapshot;
 
 namespace SharpEmu.Libs.Tests.VideoOut;
@@ -39,6 +40,38 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
 
     private static bool DefersGlobalBarriers =>
         (bool)PresenterUnderTest.RecordingHostType.GetField("DeferGlobalBarriers", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.GetValue(null)!;
+
+    [Fact]
+    public void IndirectCommandDataRechecksDirtyBytesAndPendingWritesOnTheSamePage()
+    {
+        if (_vulkan is null) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var harness = presenter.Harness;
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var host = (ICommandStreamHost)presenter.Instance;
+        var translation = AgcExports.CreateCommandStreamTranslation(host.Memory, host);
+        presenter.SetField("_translation", translation);
+        presenter.Run(() =>
+        {
+            var pending = translation.PendingWrites!;
+            _ = harness.Cache.ObtainBuffer(address + 32, 20, isWritten: true);
+            Assert.True(host.HasGpuWrittenCommandData(address + 32, 20));
+            Assert.True(host.HasGpuWrittenCommandData(address + 51, 4));
+            Assert.False(host.HasGpuWrittenCommandData(address + 52, 4));
+
+            pending.Mark(address + 64, 12, 1);
+            Assert.True(host.HasGpuWrittenCommandData(address + 32, 20));
+            Assert.True(host.HasGpuWrittenCommandData(address + 64, 12));
+            pending.Release(1);
+            Assert.False(host.HasGpuWrittenCommandData(address + 64, 12));
+
+            harness.Cache.NoteKnownGpuContents(address + 32, [1u, 2u, 3u]);
+            harness.Scheduler.Finish();
+            Assert.True(host.HasGpuWrittenCommandData(address + 44, 8));
+            Assert.False(host.HasGpuWrittenCommandData(address + 32, 12));
+        });
+        harness.Shutdown();
+    }
 
     [Fact]
     public void GlobalBarrierEndsDynamicRendering()
@@ -145,7 +178,7 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
     private sealed class FixedProgramProvider(IShaderPipelineHost host, ulong vertexAddress, bool pushData = false,
         byte[]? interpolationShader = null, uint vertexCount = VertexCount,
         byte[]? vertexShader = null, uint vertexComponents = 2, uint vertexStride = VertexStride,
-        bool announcePixelProgram = false, bool throughWorkers = false) : IShaderPipelineProvider
+        bool announcePixelProgram = false, bool throughWorkers = false, ulong firstProgramId = 1) : IShaderPipelineProvider
     {
         private const uint Float2Format = 64;
         private static readonly uint[] UserRegisters = [0, 1];
@@ -180,10 +213,12 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
                 return;
             }
 
-            _vertexProgram = new ShaderProgram(1, host.CreateShaderModule(new VulkanCompiledGuestShader(
-                vertexShader ?? CreatePositionVertexShader(interpolationShader is not null)), ShaderStage.Vertex, 1, 1));
-            _pixelProgram = new ShaderProgram(2, host.CreateShaderModule(new VulkanCompiledGuestShader(
-                interpolationShader ?? SpirvFixedShaders.CreateSolidFragment(1f, 0f, 0f, 1f)), ShaderStage.Pixel, 2, 2));
+            // A presenter takes each program id once: two providers on one presenter need distinct first ids.
+            var pixelId = firstProgramId + 1;
+            _vertexProgram = new ShaderProgram(firstProgramId, host.CreateShaderModule(new VulkanCompiledGuestShader(
+                vertexShader ?? CreatePositionVertexShader(interpolationShader is not null)), ShaderStage.Vertex, firstProgramId, firstProgramId));
+            _pixelProgram = new ShaderProgram(pixelId, host.CreateShaderModule(new VulkanCompiledGuestShader(
+                interpolationShader ?? SpirvFixedShaders.CreateSolidFragment(1f, 0f, 0f, 1f)), ShaderStage.Pixel, pixelId, pixelId));
             if (announcePixelProgram)
             {
                 host.PixelProgramCreated(_pixel, _pixelProgram.Module);
@@ -209,7 +244,7 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
                     Attributes = [new VertexAttributeResource(new BufferDescriptorWords((uint)vertexAddress, (uint)(vertexAddress >> 32) | (vertexStride << 16), vertexCount, (vertexComponents == 4 ? 77u : Float2Format) << 12), 0, (int)vertexComponents, 0, 0, 0, 0)],
                     Stage = new ShaderStageResources(_vertex, _snapshot),
                 },
-                PixelInput = new PixelInputInfo { InputCount = 0, Stage = new ShaderStageResources(_pixel, _snapshot) },
+                PixelInput = new PixelInputInfo { InputCount = 0, Stage = FragmentResources ?? new ShaderStageResources(_pixel, _snapshot) },
             };
         }
 
@@ -244,21 +279,60 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
             return handle;
         }
 
+        public ShaderStageResources? FragmentResources { get; set; }
         public ComputeProgram? Compute { get; init; }
+
+        // Compute pipelines come from the presenter's TryCreateComputePipeline, one per program as the pipeline cache keeps
+        // them, instead of a new pipeline from CreateComputePipeline for each dispatch.
+        public bool ComputeThroughPresenter { get; init; }
+
+        public int ComputePipelinesCreated { get; private set; }
+
+        private readonly Dictionary<ulong, PipelineHandle> _computePipelines = [];
+
+        public bool TryCreateComputePipeline(ComputeInputInfo input, ShaderProgram program, out PipelineHandle handle)
+        {
+            if (ComputeThroughPresenter)
+            {
+                if (_computePipelines.TryGetValue(program.Id, out handle)) return true;
+                if (!host.TryCreateComputePipeline(new ComputePipelineDescription
+                    {
+                        Program = program, Stage = input.Stage.Program!, Input = input,
+                    }, out handle))
+                {
+                    return false;
+                }
+
+                _computePipelines.Add(program.Id, handle);
+                ComputePipelinesCreated++;
+                return true;
+            }
+            handle = CreateComputePipeline(input, program);
+            return true;
+        }
 
         public ComputeProgram GetComputeProgram(ComputeStageRegisters compute, ShaderInterfaceRegisters shaderInterface, uint dispatchInitiator, uint dimensionX, uint dimensionY, uint dimensionZ) =>
             Compute ?? throw new InvalidOperationException("The test provider has no compute program.");
 
-        public PipelineHandle CreateComputePipeline(ComputeInputInfo input, ShaderProgram program) =>
-            Compute is null ? throw new InvalidOperationException("The test provider has no compute pipeline.") :
-                host.CreateComputePipeline(new ComputePipelineDescription
-                {
-                    Program = program, Stage = input.Stage.Program!, Input = input,
-                });
+        public PipelineHandle CreateComputePipeline(ComputeInputInfo input, ShaderProgram program)
+        {
+            if (Compute is null) throw new InvalidOperationException("The test provider has no compute pipeline.");
+            if (ComputeThroughPresenter)
+            {
+                PipelineHandle handle;
+                while (!TryCreateComputePipeline(input, program, out handle)) Thread.Yield();
+                return handle;
+            }
+
+            return host.CreateComputePipeline(new ComputePipelineDescription
+            {
+                Program = program, Stage = input.Stage.Program!, Input = input,
+            });
+        }
     }
 
-    // position = (input.xy, 0, 1)
-    private static byte[] CreatePositionVertexShader(bool interpolationOutput = false)
+    // position = (input.xy, z, 1)
+    private static byte[] CreatePositionVertexShader(bool interpolationOutput = false, bool varyY = false, float z = 0f)
     {
         var module = new SpirvModuleBuilder();
         module.AddCapability(SpirvCapability.Shader);
@@ -285,12 +359,12 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
         var x = module.AddInstruction(SpirvOp.CompositeExtract, floatType, value, 0);
         var y = module.AddInstruction(SpirvOp.CompositeExtract, floatType, value, 1);
         var composed = module.AddInstruction(
-            SpirvOp.CompositeConstruct, vec4Type, x, y, module.ConstantFloat(floatType, 0f), module.ConstantFloat(floatType, 1f));
+            SpirvOp.CompositeConstruct, vec4Type, x, y, module.ConstantFloat(floatType, z), module.ConstantFloat(floatType, 1f));
         module.AddStatement(SpirvOp.Store, position, composed);
         if (interpolationOutput)
         {
             var component = module.AddInstruction(SpirvOp.FAdd, floatType,
-                module.AddInstruction(SpirvOp.FMul, floatType, x, module.ConstantFloat(floatType, 0.125f)),
+                module.AddInstruction(SpirvOp.FMul, floatType, varyY ? y : x, module.ConstantFloat(floatType, 0.125f)),
                 module.ConstantFloat(floatType, 0.375f));
             var output = module.AddInstruction(SpirvOp.CompositeConstruct, vec4Type,
                 component, component, component, component);
@@ -341,6 +415,34 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
     private static DrawAutoArguments Draw() => new(0, 0, VertexCount, 1, 0, 0, DrawOffsetSource.Packet);
 
     private static uint Pixel(byte[] bytes, uint x, uint y) => BitConverter.ToUInt32(bytes, (int)(((y * Size) + x) * 4));
+
+    [Theory]
+    [InlineData(ChannelLayout.Bits5_6_5, false, 0x001F)]
+    [InlineData(ChannelLayout.Bits5_5_5_1, true, 0x801F)]
+    public void PackedTargetsBlendGuestRedIntoTheLowFiveBits(ChannelLayout layout, bool oneMinus, ushort expected)
+    {
+        if (!Ready()) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        presenter.LoadRenderingCommands();
+        var harness = presenter.Harness;
+        var target = harness.MapBacked(0x10000, ReadWrite);
+        var vertices = harness.MapBacked(0x10000, ReadWrite);
+        harness.Write(vertices, Triangle(-1f, -1f, 3f, -1f, -1f, 3f));
+        var words = RegisterWords.Color(target, Size, Size, layout: layout);
+        var banks = Banks(words);
+        banks.Context.BlendColor = oneMinus ? new() { Green = 1, Blue = 1 } : new() { Red = 1, Alpha = 1 };
+        banks.Context.BlendControls[0] = new() { Enable = true, SeparateAlpha = false, ColorSourceFactor = (byte)(oneMinus ? 14 : 13) };
+        var provider = new FixedProgramProvider((IShaderPipelineHost)presenter.Instance, vertices,
+            interpolationShader: SpirvFixedShaders.CreateSolidFragment(1, 1, 1, 1), vertexShader: CreatePositionVertexShader());
+        var executor = new RenderExecutor(presenter.RenderHost, provider);
+        presenter.Run(() => executor.DrawAuto(1, banks, Draw()));
+        presenter.Run(() => presenter.InvokeMethod("FlushBatchedGuestCommands"));
+        harness.Finish();
+        var pixels = harness.ReadImageBytes(TargetImage(presenter, words));
+        Assert.Equal(expected, BitConverter.ToUInt16(pixels, (int)((Size / 2 * Size + Size / 2) * 2)));
+        harness.Shutdown();
+        _vulkan!.AssertNoValidationMessages();
+    }
 
     private static CachedImage TargetImage(PresenterUnderTest presenter, ColorTargetWords words)
     {
@@ -518,6 +620,8 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
                 return Assert.IsType<(BufferDescriptorWords, ResourceSlotIdentifier, ulong)[]>(
                     stage.GetType().GetProperty("BufferSources")!.GetValue(stage));
             }
+            // The second miss captures the content; the next two reuse it.
+            _ = Prepare(first);
             _ = Prepare(first);
             var captured = Prepare(first);
             var again = Prepare(first);
@@ -615,6 +719,182 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
         presenter.Run(() => Assert.Equal(16UL,
             presenter.RenderHost.ClampMappedSize(first + granule - 16, last - first + 16)));
         presenter.Harness.Shutdown();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RecordedDeviceAddressDispatchGatesHostCopiesUntilItsWritesArePublished(bool writer)
+    {
+        if (!GatePrerequisites.Ready(_vulkan, shaderInt64: true)) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        presenter.LoadRenderingCommands();
+        var harness = presenter.Harness;
+        // Place the host copy below the shader's planned range, in a separate registered owner.
+        var source = harness.MapBacked(0x20000, ReadWrite);
+        var destination = source + 0x10000;
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var cache = harness.Cache;
+        var previous = GuestGpuMemoryHook.Current;
+        GuestGpuMemoryHook.Attach(harness.Gpu);
+        try
+        {
+            presenter.Run(() =>
+            {
+                _ = cache.ObtainBuffer(address, 0x8000, false);
+                _ = cache.ObtainBuffer(source, 0x8000, false);
+                var pages = Interlocked.Read(ref BdaFaultProcessor.DeviceAddressWritePages);
+                var decoded = Program(MoveVector(0, 4, 37),
+                    GlobalMemory(4, writer ? "GlobalStoreDword" : "GlobalLoadDword", 0, 0, 1, 4), EndProgram(12));
+                var stage = ShortSliceTests.MakeAtomicAddStage(presenter, address, out var module, decoded);
+                var program = new ComputeProgram { Program = module, Input = new ComputeInputInfo
+                    { Stage = stage, ThreadsX = 1, ThreadsY = 1, ThreadsZ = 1 } };
+                var provider = new FixedProgramProvider((IShaderPipelineHost)presenter.Instance, 0) { Compute = program };
+                new RenderRecorder(presenter.RenderHost, provider, true).Record(new ResolvedDispatch
+                    { Program = program, GroupsX = 1, GroupsY = 1, GroupsZ = 1 });
+                Assert.Equal(!writer, cache.WouldCopyWordsOnHost(destination, source, 1, 1));
+                Assert.Equal(!writer, cache.TryCopyWordsOnHost(destination, source, 1, 1));
+                cache.ProcessPendingFaultBuffer();
+                Assert.Equal(!writer, cache.WouldCopyWordsOnHost(destination, source, 1, 1));
+                Assert.Equal(!writer, cache.TryCopyWordsOnHost(destination, source, 1, 1));
+                harness.Scheduler.Finish();
+                Assert.Equal(pages + (writer ? 1 : 0), Interlocked.Read(ref BdaFaultProcessor.DeviceAddressWritePages));
+                Assert.True(cache.TryCopyWordsOnHost(destination, source, 1, 1));
+            });
+            Assert.True(cache.TrySynchronizeCpuRead(address, 4));
+            Assert.Equal(writer ? 37u : 0u, BitConverter.ToUInt32(harness.Read(address, 4)));
+        }
+        finally
+        {
+            GuestGpuMemoryHook.Attach(previous);
+        }
+        harness.Shutdown();
+    }
+
+    [Theory]
+    [InlineData(0x40404040u, false)]
+    [InlineData(0xababababu, true)]
+    public void BoundedCopyToCachedDccKeysRevalidatesARecordedSample(uint pattern, bool shouldJoin)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var fatal = new FatalScope();
+        using var presenter = new PresenterUnderTest(_vulkan);
+        presenter.LoadRenderingCommands();
+        presenter.SetField("_minStorageBufferOffsetAlignment", 256UL);
+        var harness = presenter.Harness;
+        const uint slice = 4096;
+        var address = harness.MapBacked(0x40000, ReadWrite);
+        var keys = address + 0x20000;
+        var source = keys - 256;
+        harness.Write(source, Bytes(pattern));
+        harness.Write(keys, Enumerable.Repeat((byte)0xff, (int)slice).ToArray());
+
+        var color = RegisterWords.Color(address, 64, 64, GuestTileMode.RenderTarget);
+        var target = ImageRequestBuilders.ColorTarget(color, 0xf, 0, false)!.Value.Request;
+        target.Description.Metadata.Kind = MetadataKind.Dcc;
+        target.Description.Metadata.Range = new GuestSpan(keys, 0);
+        var id = harness.Acquire(ref target);
+        Assert.True(harness.Images.IsMetadata(keys));
+        var sample = target;
+        sample.Role = ImageRole.Texture;
+        sample.View = sample.View with { Usage = ImageUsageFlags.SampledBit };
+        sample.Description.Metadata = default; // The cached color target supplies the sample's keys.
+        Assert.Equal((ulong)slice, target.Description.DccSliceSize);
+        Assert.True(harness.Images.TryFindImageForSlice(ref sample, false, out var recorded));
+        Assert.Equal(id, recorded);
+        Assert.True(harness.Images.TryPrepareTextureViewForSlice(id, sample, out _));
+        List<ImageSliceUse> uses = [new(id, harness.Image(id), sample)];
+        var lookup = harness.Images.LookupGeneration;
+        var generation = harness.Images.MetadataGeneration;
+        Assert.True(harness.Images.ValidateSliceImages(uses, lookup, generation));
+
+        var (wouldCopy, gpuWrite) = presenter.Run(() =>
+        {
+            var cache = harness.Cache;
+            _ = cache.ObtainBuffer(keys, 0x8000, false);
+            cache.PrepareBoundedBda([new GuestSpan(keys, slice)], 0);
+            var predicted = cache.WouldCopyWordsOnHost(keys, source, 1, slice / 4);
+            // One invocation loads the source word and stores it across the entire key slice.
+            var offset = SharpEmu.ShaderCompiler.Gen5Operand.Scalar(4);
+            var copy = Program(BufferLoad(0, 0), MoveScalar(8, 4, 0), MoveVectorFromScalar(12, 0, 4),
+                BufferAccess(16, "BufferStoreDword", 0, 256, offsetEnabled: true),
+                Sop2(24, "SAddU32", 4, offset, Operand(4)), Sopc(28, "SCmpLtU32", offset, Operand(slice)),
+                Branch(32, "SCbranchScc1", -6), EndProgram(36));
+            var stage = ShortSliceTests.MakeAtomicAddStage(presenter, source, out var module, copy, 256 + slice);
+            var program = new ComputeProgram { Program = module, Input = new ComputeInputInfo
+                { Stage = stage, ThreadsX = 1, ThreadsY = 1, ThreadsZ = 1 } };
+            var provider = new FixedProgramProvider((IShaderPipelineHost)presenter.Instance, 0) { Compute = program };
+            new RenderRecorder(presenter.RenderHost, provider, true).Record(new ResolvedDispatch
+            {
+                Program = program, GroupsX = 1, GroupsY = 1, GroupsZ = 1,
+                BoundedCopy = new(keys, source, 1, slice / 4),
+            });
+            return (predicted, cache.HasGpuDirtyBytes(keys, slice));
+        });
+
+        if (!shouldJoin)
+            Assert.False(harness.Images.ValidateSliceImages(uses, lookup, generation));
+        Assert.True(harness.Cache.TrySynchronizeCpuRead(keys, slice));
+        Assert.Equal(Enumerable.Repeat((byte)pattern, (int)slice), harness.Read(keys, (int)slice));
+        Assert.Equal(!shouldJoin, harness.Images.TryReadGuestDccClear(keys, slice, 0, out _, out _));
+        Assert.Equal(shouldJoin, harness.Images.ValidateSliceImages(uses, lookup, generation));
+        Assert.False(wouldCopy);
+        Assert.True(gpuWrite);
+        harness.Shutdown();
+    }
+
+    [Fact]
+    public void PostedCopyPublishesKeysRegisteredBeforeItsStoreLands()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        presenter.LoadRenderingCommands();
+        var harness = presenter.Harness;
+        var address = harness.MapBacked(0x40000, ReadWrite);
+        var keys = address + 0x20100;
+        const int slice = 4096;
+        var source = address + 0x30000;
+        harness.Write(source, Bytes(0x40404040u));
+        harness.Write(keys, Enumerable.Repeat((byte)0xff, slice).ToArray());
+        var host = (ICommandStreamHost)presenter.Instance;
+        presenter.SetField("_translation", AgcExports.CreateCommandStreamTranslation(host.Memory, host));
+        presenter.Run(() =>
+        {
+            using var cutter = new ShortSliceTests.Cutter(presenter);
+            cutter.BindToPresenter();
+            try
+            {
+                List<ImageSliceUse> uses = [];
+                ulong lookup = 0;
+                long generation = 0;
+                cutter.Call(() =>
+                {
+                    var color = RegisterWords.Color(address, Size, Size, GuestTileMode.RenderTarget);
+                    var target = ImageRequestBuilders.ColorTarget(color, 0xf, 0, false)!.Value.Request;
+                    target.Description.Metadata.Kind = MetadataKind.Dcc;
+                    target.Description.Metadata.Range = new GuestSpan(keys, 0);
+                    var id = harness.Images.FindImage(ref target);
+                    harness.Images.AcquireColorTargetView(id, target);
+                    var sample = target;
+                    sample.Role = ImageRole.Texture;
+                    sample.View = sample.View with { Usage = ImageUsageFlags.SampledBit };
+                    sample.Description.Metadata = default;
+                    Assert.True(harness.Images.TryPrepareTextureViewForSlice(id, sample, out _));
+                    uses.Add(new(id, harness.Images.GetImage(id), sample));
+                    lookup = harness.Images.LookupGeneration;
+                    generation = harness.Images.MetadataGeneration;
+                    Assert.True(harness.Images.ValidateSliceImages(uses, lookup, generation));
+                    _ = harness.Cache.ObtainBuffer(keys - 4, 4, isWritten: true);
+                });
+                cutter.AsProducer(() => Assert.True(presenter.RenderHost.TryPostWordCopy(keys, source, 1, slice / 4)));
+                cutter.Run();
+                Assert.Equal(Enumerable.Repeat((byte)0x40, slice), harness.ReadBacking(keys, slice));
+                Assert.True(harness.Cache.HasGpuDirtyBytes(keys - 4, 4));
+                Assert.False(harness.Images.ValidateSliceImages(uses, lookup, generation));
+            }
+            finally { presenter.SetField("_commandThread", null!); }
+        });
+        harness.Shutdown();
     }
 
     [Fact]
@@ -754,9 +1034,10 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void APixelProgramsPart_CompilesWhenTheProgramIsCreated_AndItsDrawLinksIt(bool throughWorkers)
+    [InlineData(true, true)]
+    public void APixelProgramsPart_CompilesWhenTheProgramIsCreated_AndItsDrawLinksIt(bool throughWorkers, bool rectangle = false)
     {
-        if (!Ready() || !_vulkan.SupportsGraphicsPipelineLibrary)
+        if (!Ready() || !_vulkan.SupportsGraphicsPipelineLibrary || (rectangle && !_vulkan.SupportsFillRectangle))
         {
             return;
         }
@@ -780,7 +1061,24 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
             var parts = presenter.GetField<Dictionary<string, Pipeline>>("_graphicsLibraries");
             var pixelPart = Assert.Single(parts.Values);
 
-            presenter.Run(() => executor.DrawAuto(1, Banks(words), Draw()));
+            // A new guest program ID can resolve to exactly the same remapped fragment SPIR-V and layout.
+            var host = (IShaderPipelineHost)presenter.Instance;
+            presenter.Run(() =>
+            {
+                var module = host.CreateShaderModule(new VulkanCompiledGuestShader(SpirvFixedShaders.CreateSolidFragment(1f, 0f, 0f, 1f)),
+                    ShaderStage.Pixel, 3, 3);
+                host.PixelProgramCreated(FixedProgramProvider.EmptyProgram(ShaderStageKind.Pixel, 3), module);
+            });
+            presenter.InvokeMethod("WaitForEarlyPixelLibraries");
+            Assert.Equal(pixelPart, Assert.Single(parts.Values));
+
+            var banks = Banks(words);
+            if (rectangle)
+            {
+                banks.UserConfig.PrimitiveType = 7;
+                banks.Context.ShaderInterface.GeometryOutputPrimitiveType = 3;
+            }
+            presenter.Run(() => executor.DrawAuto(1, banks, Draw()));
             presenter.Run(() => presenter.InvokeMethod("FlushBatchedGuestCommands"));
             harness.Finish();
 
@@ -1228,6 +1526,47 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
         });
         harness.Finish();
         harness.Shutdown();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TableBlock_RemainsReservedUntilTheDrawTickCompletes(bool cached)
+    {
+        if (!Ready()) return;
+
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var scheduler = presenter.Harness.Scheduler;
+        using var arena = new ContentUploadArena(_vulkan!.DeviceInfo, scheduler, compact: true);
+        presenter.SetField("_contentUploads", arena);
+        presenter.LoadRenderingCommands();
+        var host = presenter.RenderHost;
+        var upload = host.GetType().GetMethod("UploadTableBlock", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .CreateDelegate<TableBlockUpload>(host);
+
+        presenter.Run(() =>
+        {
+            byte[] table = [1, 2, 3, 4];
+            if (cached) Assert.True(arena.TryUploadAddress(table, 16, out _));
+
+            const ulong arenaSize = 8UL << 20;
+            ulong address;
+            using (host.BeginPreparation())
+            {
+                address = upload(table, new ShaderProgramInfo());
+                scheduler.Finish();
+                // Force a rotation with a small allocation aligned to the whole arena.
+                Assert.True(arena.TryUploadAddress([5], arenaSize, out var other));
+                Assert.NotEqual(address, other);
+                Assert.False(arena.TryUploadAddress([6], arenaSize, out _));
+            }
+
+            Assert.False(arena.TryUploadAddress([6], arenaSize, out _));
+            scheduler.Finish();
+            Assert.True(arena.TryUploadAddress([6], arenaSize, out var recycled));
+            Assert.Equal(address, recycled);
+        });
+        presenter.Harness.Shutdown();
     }
 
     private delegate ulong TableBlockUpload(ReadOnlySpan<byte> bytes, ShaderProgramInfo program);

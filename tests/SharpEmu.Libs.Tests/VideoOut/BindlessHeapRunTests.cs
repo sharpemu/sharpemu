@@ -12,6 +12,40 @@ public sealed class BindlessHeapRunTests
 {
     private const uint ImageBytes = BindlessHeap.ImageRecordBytes;
 
+    // A record the guest writes is resolved early through the image class of its T#'s own type: 1D, 2D, 2D array, 3D and
+    // cube T#s each have one; a 1D-array or multisampled T#, or words too short for a T#, have none.
+    [Theory]
+    [InlineData(8u, "1D")]
+    [InlineData(9u, "2D")]
+    [InlineData(13u, "2DArray")]
+    [InlineData(10u, "3D")]
+    [InlineData(11u, "Cube")]
+    [InlineData(12u, "none")]
+    [InlineData(14u, "none")]
+    public void AWrittenRecordTakesTheClassOfItsOwnType(uint type, string expected)
+    {
+        uint[] words = [0x1000, 0, 0, type << 28, 0, 0, 0, 0];
+        var slot = VulkanVideoPresenter.WrittenRecordSlot(words);
+        if (expected == "none")
+        {
+            Assert.Equal(-1, slot);
+            return;
+        }
+
+        var heapClass = BindlessHeap.ImageClasses[slot];
+        Assert.False(heapClass.Compare);
+        var actual = heapClass.Cube ? "Cube" : heapClass.Dimension switch
+        {
+            ImageDimension.Dim1D => "1D",
+            ImageDimension.Dim2D => "2D",
+            ImageDimension.Dim2DArray => "2DArray",
+            ImageDimension.Dim3D => "3D",
+            _ => "other",
+        };
+        Assert.Equal(expected, actual);
+        Assert.Equal(-1, VulkanVideoPresenter.WrittenRecordSlot(words.AsSpan(0, 3)));
+    }
+
     [Fact]
     public void ARunKeepsRepeatedAndNearbyRecordsAndEndsAtAGap()
     {

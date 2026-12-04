@@ -45,6 +45,50 @@ public sealed class ShaderPipelineCacheTests : IDisposable
         Assert.Equal(0u, ShaderPipelineCache.ReadVertexOutputCount([], new PixelInputInfo()));
     }
 
+    [Theory]
+    [InlineData(0x342u, false)]
+    [InlineData(0x343u, true)]
+    [InlineData(0x35Au, false)]
+    [InlineData(0u, false)]
+    public void VertexPackedLocationsFollowEachDrawsPixelInputs(uint opcode, bool highAttribute)
+    {
+        var guest = new PipelineTestGuest();
+        var vertex = PipelineTestGuest.MemoryBase + 0x1000;
+        var pixel = PipelineTestGuest.MemoryBase + 0x2000;
+        guest.RegisterProgram(vertex, PipelineTestGuest.MemoryBase + 0x8000, PipelineTestGuest.EndProgram,
+            userDataAddress: PipelineTestGuest.MemoryBase + 0x9000);
+        // One interpolation at attribute 1, or a pixel program with no half interpolation.
+        uint[] shader = opcode == 0 ? PipelineTestGuest.EndProgram :
+            [0xD4000008u | (opcode << 16), 1u | (highAttribute ? 1u << 8 : 0) | (0x103u << 9) | (0x107u << 18), 0xBF810000];
+        guest.RegisterProgram(pixel, PipelineTestGuest.MemoryBase + 0x8100, shader);
+        var cache = new ShaderPipelineCache(guest.Context, guest.Host, guest.Compiler, guest.Registry);
+        var banks = Banks();
+        banks.Shader.Vertex.ExportAddress = vertex;
+        banks.Shader.Pixel.Address = pixel;
+        var mappings = Enumerable.Repeat(ColorComponentMap.Identity, 8).ToArray();
+
+        void Check(uint location, bool packed, bool written)
+        {
+            var registers = banks.ShaderInterfaceForWrite;
+            registers.PixelInputControl = 2;
+            registers.PixelInterpolatorWritten = written ? 2u : 0;
+            registers.PixelInterpolatorSettings[1] = location | (packed ? 1u << 19 : 0);
+            banks.MarkWritten(RegisterStamps.ContextBits);
+            var result = cache.GetGraphicsPrograms(banks, mappings, pixelActive: true, depthBound: false);
+            Assert.True(result.Available);
+            var index = guest.Host.Modules.FindIndex(module => module.ProgramId == result.Vertex.Id);
+            var request = Assert.IsType<FakeCompiledShader>(guest.Host.CompiledShaders[index]).Request;
+            var expected = opcode != 0 && (highAttribute || (packed && written)) ? 1u << (int)(written ? location : 1) : 0;
+            Assert.Equal(expected, request.PackedParameterMask);
+        }
+
+        Check(3, false, true);
+        Check(3, true, true);
+        Check(19, true, true);
+        Check(19, true, false);
+        Check(3, false, true);
+    }
+
     [Fact]
     public void IeeeModeChangesEveryStageKey()
     {
@@ -113,6 +157,39 @@ public sealed class ShaderPipelineCacheTests : IDisposable
             Assert.True(Prepare().Available);
             Assert.Single(guest.Compiler.Requests.Last(request => request.Stage == SharpEmu.ShaderCompiler.Resources.ShaderStage.Pixel).PixelOutputs);
         }
+    }
+
+    // A pixel program exports its stencil reference only on a device with VK_EXT_shader_stencil_export. Without it the request
+    // exports none, so the module needs no capability the device lacks, and the early-then-late Z order tests depth early.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void StencilReferenceExportFollowsTheDeviceSupport(bool supported)
+    {
+        var guest = new PipelineTestGuest();
+        guest.Host.ShaderStencilExportSupported = supported;
+        var vertexAddress = PipelineTestGuest.MemoryBase + 0x1000;
+        var pixelAddress = PipelineTestGuest.MemoryBase + 0x2000;
+        guest.RegisterProgram(vertexAddress, PipelineTestGuest.MemoryBase + 0x8000, PipelineTestGuest.EndProgram,
+            userDataAddress: PipelineTestGuest.MemoryBase + 0x9000);
+        guest.RegisterProgram(pixelAddress, PipelineTestGuest.MemoryBase + 0x8100, PipelineTestGuest.EndProgram);
+        var cache = new ShaderPipelineCache(guest.Context, guest.Host, guest.Compiler, guest.Registry);
+        var banks = Banks();
+        banks.Shader.Vertex.ExportAddress = vertexAddress;
+        banks.Shader.Pixel.Address = pixelAddress;
+        // DB_SHADER_CONTROL: Z order early-then-late, stencil reference export; the stencil pass replaces with the reference.
+        banks.ShaderInterfaceForWrite.DepthShaderControl = DepthShaderControlRegisters.Decode(0x0812);
+        banks.Context.DepthTarget = SharpEmu.Libs.Tests.Gpu.Images.RegisterWords.Depth(PipelineTestGuest.MemoryBase + 0x10_0000, 64, 64,
+            stencilBase: PipelineTestGuest.MemoryBase + 0x20_0000) with { DepthControl = 0x701 };
+        banks.Context.StencilControl.Pass = 3;
+        banks.Context.StencilMask.WriteMask = 255;
+        var mappings = Enumerable.Repeat(ColorComponentMap.Identity, 8).ToArray();
+
+        Assert.True(cache.GetGraphicsPrograms(banks, mappings, pixelActive: true, depthBound: true).Available);
+        var pixel = guest.Compiler.Requests.Last(request => request.Stage == SharpEmu.ShaderCompiler.Resources.ShaderStage.Pixel);
+        Assert.Equal(supported, pixel.SupportsShaderStencilExport);
+        Assert.Equal(supported, pixel.PixelStencilRefExportEnable);
+        Assert.Equal(!supported, pixel.PixelEarlyDepth);
     }
 
     // SPI_SHADER_COL_FORMAT says what a compressed export carries. The pixel output names the format of the
@@ -205,8 +282,27 @@ public sealed class ShaderPipelineCacheTests : IDisposable
     [InlineData(false, "output")]
     [InlineData(false, "payload-output")]
     [InlineData(false, "exact-output")]
-    [InlineData(false, "output-beyond-degenerate")]
+    [InlineData(false, "position-output")]
+    [InlineData(false, "viewport-output")]
+    [InlineData(false, "exact-viewport-output")]
+    [InlineData(false, "viewport-position-output")]
+    [InlineData(false, "distance-output")]
+    [InlineData(false, "exact-distance-output")]
+    [InlineData(false, "distance-position-output")]
+    [InlineData(false, "shared")]
+    [InlineData(false, "exact-shared")]
+    [InlineData(false, "task-fallback")]
+    [InlineData(false, "exact-task")]
+    [InlineData(false, "private-auxiliary")]
+    [InlineData(false, "private-auxiliary-task")]
+    [InlineData(false, "clip-limit")]
+    [InlineData(false, "cull-limit")]
+    [InlineData(false, "combined-limit")]
+    [InlineData(false, "unused-distances")]
     [InlineData(false, "components")]
+    [InlineData(false, "exact-components")]
+    [InlineData(false, "auxiliary-components")]
+    [InlineData(false, "exact-auxiliary-components")]
     [InlineData(false, "", true)]
     [InlineData(true, "", true)]
     public void MeshProgramChecksDeviceLimitsAndRetainsPixelStage(bool triangleStrip, string limit, bool depthBound = false)
@@ -214,19 +310,60 @@ public sealed class ShaderPipelineCacheTests : IDisposable
         var guest = new PipelineTestGuest();
         var vertexAddress = PipelineTestGuest.MemoryBase + 0x1000;
         var pixelAddress = PipelineTestGuest.MemoryBase + 0x2000;
-        guest.RegisterProgram(vertexAddress, PipelineTestGuest.MemoryBase + 0x8000, PipelineTestGuest.EndProgram);
+        var viewport = limit is "viewport-output" or "exact-viewport-output" or "viewport-position-output";
+        var distances = limit is "distance-output" or "exact-distance-output" or "distance-position-output";
+        // These go past the output memory by the CullPrimitive location alone, so they cull with degenerate indices.
+        var degenerateCulling = limit is "output" or "payload-output" or "viewport-output" or "distance-output";
+        // The program exports a point size, two clip and two cull distances; the layered one exports a layer too.
+        var layered = limit is "shared" or "exact-shared" or "task-fallback" or "exact-task";
+        var staged = layered || limit is "private-auxiliary" or "private-auxiliary-task" or "clip-limit" or "cull-limit" or
+            "combined-limit" or "auxiliary-components" or "exact-auxiliary-components";
+        var taskLaunch = limit is "task-fallback" or "exact-task" or "private-auxiliary-task";
+        guest.RegisterProgram(vertexAddress, PipelineTestGuest.MemoryBase + 0x8000,
+            staged ? [layered ? 0xF80000D5 : 0xF80000D1, 0, 0xF80008EF, 0, 0xBF810000] :
+            distances ? [0xF80008DF, 0, 0xBF810000] :
+            viewport ? [0xF80008D4, 0, 0xBF810000] : PipelineTestGuest.EndProgram);
         guest.RegisterProgram(pixelAddress, PipelineTestGuest.MemoryBase + 0x8100, PipelineTestGuest.EndProgram);
         guest.Host.MeshShadersSupported = true;
         guest.Host.MeshLimits = new MeshShaderLimits(128, 256, 256, 32768, 65535, 65535, 65535,
-            128, 32768, 32768, 32, 32, 128);
+            128, 32768, 32768, 32, 32, 128)
+        {
+            MaxClipDistances = 8, MaxCullDistances = 8, MaxCombinedClipAndCullDistances = 8,
+        };
         guest.Host.MeshLimits = limit switch
         {
             "workgroup" => guest.Host.MeshLimits with { MaxWorkGroupSizeX = 31 },
+            // The position and CullPrimitive locations of a program that exports nothing else.
             "components" => guest.Host.MeshLimits with { MaxOutputComponents = 7 },
+            "exact-components" => guest.Host.MeshLimits with { MaxOutputComponents = 8 },
+            // Seven interface locations: position, the point size, two clip and two cull distance elements (a float[2]
+            // array takes two locations), and CullPrimitive.
+            "auxiliary-components" => guest.Host.MeshLimits with { MaxOutputComponents = 27 },
+            "exact-auxiliary-components" => guest.Host.MeshLimits with { MaxOutputComponents = 28 },
+            // 32 vertices of position and 32 primitives of CullPrimitive; the program exports no layer.
             "output" => guest.Host.MeshLimits with { MaxOutputMemoryBytes = 1023 },
             "payload-output" => guest.Host.MeshLimits with { MaxPayloadAndOutputMemoryBytes = 1023 },
             "exact-output" => guest.Host.MeshLimits with { MaxOutputMemoryBytes = 1024, MaxPayloadAndOutputMemoryBytes = 1024 },
-            "output-beyond-degenerate" => guest.Host.MeshLimits with { MaxOutputMemoryBytes = 511 },
+            "position-output" => guest.Host.MeshLimits with { MaxOutputMemoryBytes = 511 },
+            "viewport-output" => guest.Host.MeshLimits with { MaxOutputMemoryBytes = 1535 },
+            "exact-viewport-output" => guest.Host.MeshLimits with { MaxOutputMemoryBytes = 1536 },
+            "viewport-position-output" => guest.Host.MeshLimits with { MaxOutputMemoryBytes = 1023 },
+            // One layer word per vertex in workgroup memory, plus five workgroup dwords; the point size and the distances
+            // stay private to their invocations.
+            "shared" => guest.Host.MeshLimits with { MaxSharedMemoryBytes = 147 },
+            "exact-shared" => guest.Host.MeshLimits with { MaxSharedMemoryBytes = 148 },
+            "task-fallback" => guest.Host.MeshLimits with { MaxSharedMemoryBytes = 148, MaxPayloadAndSharedMemoryBytes = 163 },
+            "exact-task" => guest.Host.MeshLimits with { MaxSharedMemoryBytes = 148, MaxPayloadAndSharedMemoryBytes = 164 },
+            // Without a layer or viewport index nothing is staged per vertex: the five workgroup dwords and the payload.
+            "private-auxiliary" => guest.Host.MeshLimits with { MaxSharedMemoryBytes = 20 },
+            "private-auxiliary-task" => guest.Host.MeshLimits with { MaxSharedMemoryBytes = 20, MaxPayloadAndSharedMemoryBytes = 36 },
+            "clip-limit" => guest.Host.MeshLimits with { MaxClipDistances = 1 },
+            "cull-limit" => guest.Host.MeshLimits with { MaxCullDistances = 1 },
+            "combined-limit" => guest.Host.MeshLimits with { MaxCombinedClipAndCullDistances = 3 },
+            "unused-distances" => guest.Host.MeshLimits with { MaxSharedMemoryBytes = 20 },
+            "distance-output" => guest.Host.MeshLimits with { MaxOutputMemoryBytes = 1535 },
+            "exact-distance-output" => guest.Host.MeshLimits with { MaxOutputMemoryBytes = 1536 },
+            "distance-position-output" => guest.Host.MeshLimits with { MaxOutputMemoryBytes = 1023 },
             _ => guest.Host.MeshLimits,
         };
         var cache = new ShaderPipelineCache(guest.Context, guest.Host, guest.Compiler, guest.Registry);
@@ -237,22 +374,33 @@ public sealed class ShaderPipelineCacheTests : IDisposable
         banks.Context.ShaderStages = triangleStrip ? 0x20u : 0x00400020u;
         banks.UserConfig.PrimitiveType = triangleStrip ? 6u : 4u;
         banks.Context.ShaderInterface.MaxOutputPerSubgroup = triangleStrip ? 192u : 32u;
+        if (staged || limit == "unused-distances")
+            banks.Context.ShaderInterface.VertexOutputControl = (1u << 21) | (1u << 16) | (1u << 22) | 0xC03u | (layered ? 1u << 18 : 0);
+        if (distances) banks.Context.ShaderInterface.VertexOutputControl = (1u << 22) | 0xFu;
+        if (viewport) banks.Context.ShaderInterface.VertexOutputControl = (1u << 21) | (1u << 19);
         banks.Context.ShaderInterface.GeometryMaxVerticesOut = 3;
         banks.Context.ShaderInterface.GeometryOutputPrimitiveType = 2;
         banks.UserConfig.GeometryEngineControl.PrimitiveGroupSize = 8;
         banks.UserConfig.GeometryEngineControl.VertexGroupSize = 24;
         var mapping = Enumerable.Repeat(ColorComponentMap.Identity, 8).ToArray();
 
-        GraphicsPrograms Prepare() => cache.GetMeshGraphicsPrograms(banks, banks.UserConfig, mapping, pixelActive: true, depthBound);
-        if (limit is "components")
+        GraphicsPrograms Prepare() => cache.GetMeshGraphicsPrograms(banks, banks.UserConfig, mapping, pixelActive: true, depthBound,
+            taskLaunch: taskLaunch);
+        if (limit is "shared" or "clip-limit" or "cull-limit" or "combined-limit")
+        {
+            var error = Assert.Throws<SchedulerFatalException>(() => Prepare());
+            Assert.Contains(limit == "shared" ? "shared memory" : "distance limit", error.Message);
+            return;
+        }
+        if (limit is "components" or "auxiliary-components")
         {
             var error = Assert.Throws<SchedulerFatalException>(() => Prepare());
             Assert.Contains("device component limit", error.Message);
             return;
         }
-        // 1024 bytes with the cull output: the "output" limits take the program without it (512 bytes), with
-        // culled primitives made degenerate; below that the program is rejected.
-        if (limit is "output-beyond-degenerate")
+        // These limits lie below the program's output even without the cull output (culled primitives made degenerate):
+        // 512 bytes for the program that exports nothing, which takes 1024 with it. The program is rejected.
+        if (limit is "position-output" or "viewport-position-output" or "distance-position-output")
         {
             var error = Assert.Throws<SchedulerFatalException>(() => Prepare());
             Assert.Contains("mesh output exceeds device memory limits", error.Message);
@@ -268,15 +416,15 @@ public sealed class ShaderPipelineCacheTests : IDisposable
 
         Assert.True(programs.Available);
         Assert.NotNull(programs.MeshInput);
+        Assert.Equal(limit is "exact-task" or "private-auxiliary-task", programs.MeshInput.Geometry.TaskLaunched);
         Assert.Equal(triangleStrip ? 192u : 32u, programs.MeshInput.Geometry.ThreadsPerGroup);
         Assert.Equal(triangleStrip ? 10u : 24u, programs.MeshInput.Geometry.InputVertexCountPerWorkgroup);
         Assert.Equal(triangleStrip, programs.MeshInput.Geometry.InputTriangleStrip);
         Assert.Equal(ShaderStageKind.Mesh, programs.VertexInput.Stage.Program!.Stage);
         Assert.Equal(ShaderStageKind.Pixel, programs.PixelInput.Stage.Program!.Stage);
         Assert.Equal(2, guest.Compiler.Compilations);
-        var meshRequest = Assert.Single(guest.Compiler.Requests, request => request.Mesh is not null);
-        Assert.Equal(limit is "output" or "payload-output", meshRequest.Mesh!.Value.CullsByDegenerateIndices);
         Assert.Equal(depthBound ? 0 : 1, guest.Compiler.Requests[0].PixelOutputs.Count);
+        Assert.Equal(degenerateCulling, guest.Compiler.Requests.Single(request => request.Mesh is not null).Mesh!.Value.CullsByDegenerateIndices);
         Assert.Null(programs.SolidClear);
     }
 
@@ -331,6 +479,22 @@ public sealed class ShaderPipelineCacheTests : IDisposable
         PixelStage = description.PixelStage,
         StaticParameters = parameters,
     };
+
+    [Theory]
+    [InlineData(Format.R8Uint)]
+    [InlineData(Format.R16G16Sint)]
+    [InlineData(Format.A2B10G10R10UintPack32)]
+    public void IntegerAttachmentsBypassBlendingIndependently(Format integerFormat)
+    {
+        var state = new PipelineStaticParameters();
+        state.SetBlendEnable(0, true);
+        state.SetBlendEnable(1, true);
+        var replayed = PipelineStaticParameters.FromBytes(state.Bytes);
+        Assert.False(replayed.BlendsAttachment(0, integerFormat));
+        Assert.True(replayed.BlendsAttachment(1, Format.R8G8B8A8Unorm));
+        replayed.SetBlendBypass(1, true);
+        Assert.False(replayed.BlendsAttachment(1, Format.R8G8B8A8Unorm));
+    }
 
     [Fact]
     public void StaticParameters_FoldTheBlendCullAndTopologyRegisters()
@@ -457,12 +621,12 @@ public sealed class ShaderPipelineCacheTests : IDisposable
     }
 
     [Fact]
-    public void GraphicsPipelineKey_FoldsAll166StaticBytes()
+    public void GraphicsPipelineKey_FoldsAll167StaticBytes()
     {
         var description = Describe();
         var key = ShaderPipelineCache.KeyOf(description);
         Assert.Equal(key, ShaderPipelineCache.KeyOf(With(description, PipelineStaticParameters.FromBytes(description.StaticParameters.Bytes))));
-        Assert.Equal(166, description.StaticParameters.Bytes.Length);
+        Assert.Equal(167, description.StaticParameters.Bytes.Length);
 
         for (var index = 0; index < description.StaticParameters.Bytes.Length; index++)
         {
@@ -794,6 +958,28 @@ public sealed class ShaderPipelineCacheTests : IDisposable
             programs.Vertex, programs.Pixel, SampleCountFlags.Count1Bit | SampleCountFlags.Count4Bit);
 
         Assert.Equal(expected, description.StaticParameters.SampleShadingEnable);
+    }
+
+    // DB_ALPHA_TO_MASK reaches the pipeline as alpha to coverage while the pixel stage runs; ALPHA_TO_MASK_DISABLE turns it off.
+    [Theory]
+    [InlineData(true, false, true, true)]
+    [InlineData(true, true, true, false)]
+    [InlineData(false, false, true, false)]
+    [InlineData(true, false, false, false)]
+    public void AlphaToCoverage_FollowsAlphaToMaskWhileThePixelStageRuns(bool alphaToMask, bool shaderDisable, bool pixelActive, bool expected)
+    {
+        var banks = Banks();
+        banks.Context.ShaderInterface.AlphaToMaskEnable = alphaToMask;
+        banks.Context.ShaderInterface.DepthShaderControl = new DepthShaderControlRegisters { AlphaToMaskDisable = shaderDisable };
+        var programs = Programs();
+        var rendering = new RenderingState { Samples = 1 };
+
+        var description = ShaderPipelineCache.BuildGraphicsDescription(
+            [], default, programs.VertexInput, pixelActive ? programs.PixelInput : null, banks.Context, in rendering, PrimitiveTopology.TriangleList,
+            false, false, programs.Vertex, programs.Pixel, SampleCountFlags.Count1Bit | SampleCountFlags.Count4Bit);
+
+        Assert.Equal(expected, description.StaticParameters.AlphaToCoverageEnable);
+        Assert.Equal(expected, PipelineStaticParameters.FromBytes(description.StaticParameters.Bytes).AlphaToCoverageEnable);
     }
 
     [Fact]

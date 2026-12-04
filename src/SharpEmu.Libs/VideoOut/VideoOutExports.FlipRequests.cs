@@ -32,10 +32,13 @@ public static partial class VideoOutExports
     private sealed class FlipRequest
     {
         public ulong RequestId;
+        public bool RecordedEop;
+        public ulong ReleaseOrder;
         public int Handle;
         public int BufferIndex;
         public int FlipMode;
         public long FlipArg;
+        public ulong SubmitProcessTimeCounter;
         public bool GpuQueued;
         public long? ReadyTimestamp;
         public ulong EventHint;
@@ -49,7 +52,9 @@ public static partial class VideoOutExports
     // Parser admission only. WaitFlipDone must see this buffer until capture accepts the
     // request under the same lock. Guest video-out status is published by capture.
     private static readonly Dictionary<ulong, (int Handle, int Index)> _unpublishedGpuFlips = new();
+    private static readonly ulong[] _lastRecordedFlipByToken = new ulong[byte.MaxValue + 1];
     private static ulong _nextFlipRequestId;
+    private static ulong _lastReleaseOrder;
     private static long _discardedFlipCount;
 
     // The flip target of hosts that present without a GPU tick: a completed flip is presented at once.
@@ -90,6 +95,23 @@ public static partial class VideoOutExports
         }
     }
 
+    private static ulong AllocateFlipRequestIdLocked(bool recordedEop)
+    {
+        var id = ++_nextFlipRequestId;
+        if (recordedEop)
+        {
+            // The packet carries only the low byte. A token becomes free on release or removal.
+            // At most MaxOpenPorts * MaxDisplayBuffers recorded flips can be waiting for release.
+            while (_flipRequests.TryGetValue(_lastRecordedFlipByToken[(byte)id], out var previous) &&
+                previous.ReleaseOrder == 0)
+            {
+                id = ++_nextFlipRequestId;
+            }
+            _lastRecordedFlipByToken[(byte)id] = id;
+        }
+        return id;
+    }
+
     // Validates the flip and takes its counters; returns a video-out error or zero.
     internal static int TryReserveFlipRequest(
         int handle,
@@ -98,10 +120,10 @@ public static partial class VideoOutExports
         long flipArg,
         bool gpuQueued,
         out ulong requestId,
-        ulong allocatedId = 0)
+        ulong allocatedId = 0, bool recordedEop = false)
     {
         requestId = 0;
-        if (bufferIndex < -1 || bufferIndex >= MaxDisplayBuffers)
+        if (bufferIndex < (recordedEop ? -2 : -1) || bufferIndex >= MaxDisplayBuffers)
         {
             return OrbisVideoOutErrorInvalidIndex;
         }
@@ -117,11 +139,22 @@ public static partial class VideoOutExports
                 return OrbisVideoOutErrorInvalidHandle;
             }
 
-            if (bufferIndex != -1 && port.BufferSlots[bufferIndex].GroupIndex < 0)
+            if (bufferIndex >= 0 && port.BufferSlots[bufferIndex].GroupIndex < 0)
             {
                 return OrbisVideoOutErrorInvalidIndex;
             }
 
+            if (recordedEop)
+            {
+                while (port.FlipPendingCount >= MaxDisplayBuffers)
+                {
+                    Monitor.Wait(_stateGate);
+                    if (!_ports.TryGetValue(handle, out var current) || current != port)
+                        return OrbisVideoOutErrorInvalidHandle;
+                    if (bufferIndex >= 0 && port.BufferSlots[bufferIndex].GroupIndex < 0)
+                        return OrbisVideoOutErrorInvalidIndex;
+                }
+            }
             var submittedAt = Stopwatch.GetTimestamp();
             if (port.LatencyStartPoints.Remove(flipArg, out var startedAt))
             {
@@ -139,11 +172,13 @@ public static partial class VideoOutExports
             port.SubmitProcessTimeCounter = KernelRuntimeCompatExports.ReadProcessTimeCounter();
             request = new FlipRequest
             {
-                RequestId = allocatedId != 0 ? allocatedId : ++_nextFlipRequestId,
+                RequestId = allocatedId != 0 ? allocatedId : AllocateFlipRequestIdLocked(recordedEop),
+                RecordedEop = recordedEop,
                 Handle = handle,
                 BufferIndex = bufferIndex,
                 FlipMode = flipMode,
                 FlipArg = flipArg,
+                SubmitProcessTimeCounter = port.SubmitProcessTimeCounter,
                 GpuQueued = gpuQueued,
                 EventHint = SceVideoOutInternalEventFlip |
                     ((unchecked((ulong)flipArg) & 0x0000_FFFF_FFFF_FFFFUL) << 16),
@@ -159,6 +194,7 @@ public static partial class VideoOutExports
             }
 
             _flipRequests.Add(request.RequestId, request);
+            if (!recordedEop) RefreshLabelLocked(port, bufferIndex);
         }
 
         if (bufferIndex >= 0 && TryGetDisplayBufferInfo(handle, bufferIndex, out var displayBuffer))
@@ -230,6 +266,7 @@ public static partial class VideoOutExports
                 port.FlipCount++;
                 port.FlipProcessTime = KernelRuntimeCompatExports.ReadProcessTimeMicroseconds();
                 port.FlipProcessTimeCounter = KernelRuntimeCompatExports.ReadProcessTimeCounter();
+                port.SubmitProcessTimeCounter = request.SubmitProcessTimeCounter;
                 port.FlipArg = request.FlipArg;
                 port.CurrentBuffer = request.BufferIndex;
                 port.FlipPendingCount = Math.Max(0, port.FlipPendingCount - 1);
@@ -264,12 +301,12 @@ public static partial class VideoOutExports
                     SceVideoOutInternalEventFlip,
                     OrbisKernelEventFilterVideoOut,
                     request.EventHint,
-                    flipEvents[eventIndex].UserData);
+                    flipEvents[eventIndex].UserData, flipEvents[eventIndex].Subscription);
             }
         }
         finally
         {
-            ArrayPool<FlipEventRegistration>.Shared.Return(flipEvents);
+            ArrayPool<FlipEventRegistration>.Shared.Return(flipEvents, clearArray: true);
             request.FlipEvents = null;
         }
     }
@@ -296,6 +333,10 @@ public static partial class VideoOutExports
             }
 
             request.Outcome = outcome;
+            if (_ports.TryGetValue(request.Handle, out var owner))
+            {
+                RefreshLabelLocked(owner, request.BufferIndex);
+            }
             if (outcome == FlipOutcome.Presented && request.BufferIndex >= 0 &&
                 _ports.TryGetValue(request.Handle, out var port))
             {
@@ -376,18 +417,126 @@ public static partial class VideoOutExports
             }
             if (request.FlipEvents is { } flipEvents)
             {
-                ArrayPool<FlipEventRegistration>.Shared.Return(flipEvents);
+                ArrayPool<FlipEventRegistration>.Shared.Return(flipEvents, clearArray: true);
                 request.FlipEvents = null;
             }
         }
         // Completed requests leave event-array ownership with the completion caller.
         request.Outcome = FlipOutcome.Cancelled;
         _flipRequests.Remove(request.RequestId);
+        if (_ports.TryGetValue(request.Handle, out var owner)) RefreshLabelLocked(owner, request.BufferIndex);
+    }
+
+    internal static bool TryGetAgcBufferLabel(CpuContext ctx, int handle, int index, out ulong label)
+    {
+        label = 0;
+        if (index is < -2 or >= MaxDisplayBuffers) return false;
+        if (index < 0) return true;
+        lock (_stateGate)
+        {
+            if (!_ports.TryGetValue(handle, out var port)) return false;
+            if (port.Labels == 0)
+            {
+                var memory = ctx.Memory;
+                while (memory is ICpuMemoryWrapper wrapper) memory = wrapper.Inner;
+                if (memory is not IGuestMemoryAllocator allocator ||
+                    !allocator.TryAllocateGuestMemory(MaxDisplayBuffers * sizeof(ulong), 8, out var address)) return false;
+                Span<byte> labels = stackalloc byte[MaxDisplayBuffers * sizeof(ulong)];
+                labels.Clear();
+                for (var i = 0; i < MaxDisplayBuffers; i++)
+                    if (BufferHeldLocked(port, i, ulong.MaxValue, ulong.MaxValue)) labels[i * sizeof(ulong)] = 1;
+                if (!memory.TryWrite(address, labels))
+                {
+                    allocator.TryFreeGuestMemory(address);
+                    return false;
+                }
+                port.LabelMemory = memory;
+                port.LabelAllocator = allocator;
+                port.Labels = address;
+            }
+            label = port.Labels + (uint)(index * sizeof(ulong));
+            return true;
+        }
+    }
+
+    internal const uint WaitFlipPadMagic = 0x4b46574b;
+    internal static ulong NextFlipRequestId { get { lock (_stateGate) return _nextFlipRequestId + 1; } }
+    internal static ulong CurrentEopOrder { get { lock (_stateGate) return _lastReleaseOrder; } }
+
+    internal static bool ReserveAgcFlip(int handle, int index, int mode, long arg, out ulong id)
+    {
+        id = 0;
+        if (mode is < 1 or > 4) return false; // The emulator exposes independent display ports.
+        return TryReserveFlipRequest(handle, index, mode, arg, true, out id, recordedEop: true) == 0;
+    }
+
+    internal static ulong FindAgcFlip(uint context, ulong label)
+    {
+        lock (_stateGate)
+        {
+            foreach (var request in _flipRequests.Values)
+            {
+                if (!request.RecordedEop || request.ReleaseOrder != 0 ||
+                    context != (0x08000000u | (uint)(request.RequestId & 255))) continue;
+                var port = _ports[request.Handle];
+                var expected = request.BufferIndex < 0 ? 0 : port.Labels + (uint)(request.BufferIndex * sizeof(ulong));
+                if (label == expected) return request.RequestId;
+            }
+            return 0;
+        }
+    }
+
+    internal static bool ReleaseAgcFlip(ulong id, out FlipRequestInfo info)
+    {
+        lock (_stateGate)
+        {
+            // The reservation may have been cancelled or released while checking presenter capacity.
+            info = default;
+            if (!_flipRequests.TryGetValue(id, out var request) || !request.RecordedEop || request.ReleaseOrder != 0)
+                return false;
+
+            request.ReleaseOrder = ++_lastReleaseOrder;
+            info = new(request.Handle, request.BufferIndex, request.FlipMode, request.FlipArg);
+            RefreshLabelLocked(_ports[request.Handle], request.BufferIndex);
+            return true;
+        }
+    }
+
+    internal readonly record struct FlipRequestInfo(int Handle, int Index, int Mode, long Arg);
+
+    internal static bool IsAgcBufferSafe(int handle, int index, ulong before, ulong order)
+    {
+        lock (_stateGate) return !_ports.TryGetValue(handle, out var port) ||
+            !BufferHeldLocked(port, index, before, order);
+    }
+
+    private static bool BufferHeldLocked(VideoOutPortState port, int index, ulong before, ulong order)
+    {
+        // Presentation uses a captured image, so only pending flips still need the guest surface.
+        foreach (var request in _flipRequests.Values)
+        {
+            if (request.Handle == port.Handle && request.BufferIndex == index && request.Outcome == FlipOutcome.Pending &&
+                (request.RecordedEop ? request.ReleaseOrder != 0 && request.ReleaseOrder <= order : request.RequestId < before))
+                return true;
+        }
+        foreach (var pending in _unpublishedGpuFlips)
+            if (pending.Key < before && pending.Value == (port.Handle, index)) return true;
+        return false;
+    }
+
+    private static void RefreshLabelLocked(VideoOutPortState port, int index)
+    {
+        if (port.Labels == 0 || index < 0) return;
+        Span<byte> bytes = stackalloc byte[sizeof(ulong)];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(bytes,
+            BufferHeldLocked(port, index, ulong.MaxValue, ulong.MaxValue) ? 1ul : 0ul);
+        if (!port.LabelMemory!.TryWrite(port.Labels + (uint)(index * sizeof(ulong)), bytes))
+            throw new InvalidOperationException("Cannot publish the display buffer label.");
     }
 
     internal static bool ReleaseNoBufferFlip(int bufferIndex, ulong requestId)
     {
-        if (bufferIndex != -1) return false;
+        if (bufferIndex is not (-1 or -2)) return false;
         MarkFlipPresented(requestId);
         return true;
     }

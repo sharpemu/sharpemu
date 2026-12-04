@@ -405,7 +405,7 @@ public static partial class KernelMemoryCompatExports
 
     [SysAbiExport(Nid = "ayrtszI7GBg", ExportName = "truncate",
         Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libKernel")]
-    public static int PosixTruncate(CpuContext ctx) => KernelTruncateCore(ctx);
+    public static int PosixTruncate(CpuContext ctx) => PosixPathResult(ctx, KernelTruncateCore(ctx));
 
     [SysAbiExport(Nid = "WlyEA-sLDf0", ExportName = "sceKernelTruncate",
         Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libKernel")]
@@ -420,12 +420,13 @@ public static partial class KernelMemoryCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
         }
 
-        if (IsReadOnlyGuestMutationPath(guestPath))
+        var hostPath = ResolveGuestPath(guestPath, out var readOnly);
+        if (readOnly && hostPath.Length != 0)
         {
-            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_PERMISSION_DENIED;
+            if (HostDirectoryExists(hostPath)) return KernelIsDirectory;
+            return HostFileExists(hostPath) ? KernelReadOnlyFileSystem : (int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_FOUND;
         }
 
-        var hostPath = ResolveGuestPath(guestPath);
         if (string.IsNullOrEmpty(hostPath))
         {
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_FOUND;
@@ -458,7 +459,7 @@ public static partial class KernelMemoryCompatExports
 
     [SysAbiExport(Nid = "NN01qLRhiqU", ExportName = "rename",
         Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libKernel")]
-    public static int PosixRename(CpuContext ctx) => KernelRenameCore(ctx);
+    public static int PosixRename(CpuContext ctx) => PosixPathResult(ctx, KernelRenameCore(ctx));
 
     [SysAbiExport(Nid = "52NcYU9+lEo", ExportName = "sceKernelRename",
         Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libKernel")]
@@ -472,17 +473,14 @@ public static partial class KernelMemoryCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
         }
 
-        if (IsReadOnlyGuestMutationPath(fromGuest) || IsReadOnlyGuestMutationPath(toGuest))
-        {
-            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_PERMISSION_DENIED;
-        }
-
-        var fromHost = ResolveGuestPath(fromGuest);
-        var toHost = ResolveGuestPath(toGuest);
+        var fromHost = ResolveGuestPath(fromGuest, out var sourceReadOnly);
+        var toHost = ResolveGuestPath(toGuest, out var destinationReadOnly);
         if (string.IsNullOrEmpty(fromHost) || string.IsNullOrEmpty(toHost))
         {
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_FOUND;
         }
+
+        if (sourceReadOnly || destinationReadOnly) return KernelReadOnlyFileSystem;
 
         try
         {

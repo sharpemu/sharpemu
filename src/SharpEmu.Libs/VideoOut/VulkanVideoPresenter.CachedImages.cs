@@ -77,6 +77,7 @@ internal static unsafe partial class VulkanVideoPresenter
         public ImageView View;
         public bool Clear;
         public ClearColorValue ClearValue;
+        public PackedColorBinding? Packed;
 
         public Format Format => Request.View.Format;
         public ulong Address => Resolution.BaseAddress;
@@ -309,6 +310,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             if (_worker)
             {
+                if (target.Resolution.Proxy.HasValue) throw Serial("packed color attachment");
                 AcquireColorAttachmentForSlice(target);
                 return;
             }
@@ -326,7 +328,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 BindRenderTarget(target.ImageIdentifier);
             }
 
-            target.View = _imageCache.AcquireColorTargetView(target.ImageIdentifier, target.Request);
+            target.View = _imageCache.AcquireColorTargetView(target.ImageIdentifier, target.Request, target.Resolution.Proxy, out target.Packed);
             // The view acquisition can end the tick; the transition records into the buffer that is current now.
             var command = BeginBatchedGuestCommands();
             var image = _imageCache.GetImage(target.ImageIdentifier);
@@ -338,10 +340,9 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var view = target.Request.View;
-            TransitionImage(image,
-                AccessFlags.ColorAttachmentReadBit | AccessFlags.ColorAttachmentWriteBit,
-                new SubresourceRange(view.BaseLevel, view.LevelCount, view.BaseLayer, view.LayerCount),
-                command);
+            if (target.Packed == null)
+                TransitionImage(image, AccessFlags.ColorAttachmentReadBit | AccessFlags.ColorAttachmentWriteBit,
+                    new SubresourceRange(view.BaseLevel, view.LevelCount, view.BaseLayer, view.LayerCount), command);
             target.Clear = ResolveDccAttachmentClear(target, out target.ClearValue);
         }
 
@@ -696,9 +697,12 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
 
                 var image = Image(binding.ImageIdentifier);
-                if (binding.IsStorage && image.Description.HasStencil && ViewFormatRules.IsStencilViewFormat(binding.Request.View.Format))
+                // A stencil view of a depth image reads a copy of the stencil the GPU wrote; a storage view writes it back. A
+                // sampled view that reads the stencil aspect as it is reads the image itself (SamplesStencilAspect).
+                if (image.Description.HasStencil && ViewFormatRules.IsStencilViewFormat(binding.Request.View.Format) &&
+                    !SamplesStencilAspect(binding, image))
                 {
-                    image = AcquireStencilStorage(binding, image);
+                    image = AcquireStencilStorage(binding, image, writeBack: binding.IsStorage);
                     binding.View = image.GetOrCreateView(binding.Request.View with { Aspect = ImageAspectFlags.ColorBit });
                 }
                 else
@@ -717,16 +721,30 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
-        // A stencil storage binding whose depth image moved to another stencil plane after the binding was resolved, with
+        // A stencil binding whose depth image moved to another stencil plane after the binding was resolved, with
         // no depth image holding the requested plane now: the binding is found again (the old plane is its own image then).
         private bool HoldsMovedStencilPlane(TextureResource binding) =>
-            binding.IsStorage && ViewFormatRules.IsStencilViewFormat(binding.Request.View.Format) &&
+            ViewFormatRules.IsStencilViewFormat(binding.Request.View.Format) &&
             _imageCache.TryGetImage(binding.ImageIdentifier, out var image) && image.Description.HasStencil &&
             !FitsStencilPlane(binding.Request.Description, image) &&
             !_imageCache.TryFindStencilOwner(binding.Request.Description.Data, out _);
 
         private static bool FitsStencilPlane(in ImageDescription request, CachedImage attachment) =>
             request.Data.Address == attachment.Description.Stencil.Address && request.Data.Size <= attachment.Description.Stencil.Size;
+
+        // A sampled integer view of the attachment's whole stencil plane reads the attachment's stencil aspect, as a stage's
+        // image binding does (BindImages): the copy would hold the same texels at the same size. A storage view
+        // writes its copy back, a normalized view reads the copy's normalized values, and a view of part of the plane
+        // (a dynamic-resolution pass) reads a copy of its own size. A stencil the open depth scope writes is copied by the
+        // feedback check (PrepareStencilFeedback).
+        private static bool SamplesStencilAspect(TextureResource binding, CachedImage attachment)
+        {
+            ref readonly var description = ref binding.Request.Description;
+            return !binding.IsStorage && binding.Request.View.Format is Format.R8Uint or Format.S8Uint &&
+                FitsStencilPlane(description, attachment) && description.Resources.Levels == 1 &&
+                description.Resources.Layers == attachment.Backing.Layers &&
+                description.Extent.Width == attachment.Backing.Extent.Width && description.Extent.Height == attachment.Backing.Extent.Height;
+        }
 
         private CachedImage AcquireStencilStorage(TextureResource binding, CachedImage attachment, bool writeBack = true)
         {

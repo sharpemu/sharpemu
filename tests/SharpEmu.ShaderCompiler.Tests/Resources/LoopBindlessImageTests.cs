@@ -334,6 +334,89 @@ public sealed class LoopBindlessImageTests
     }
 
     [Fact]
+    public void PixelStageReadsChangingKeyMapsWithTheSameDescriptorLayout()
+    {
+        const uint roots = 2;
+        var program = ManyImagesProgram(roots);
+        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Pixel, Hash, 0, 64,
+            bindlessHeap: true, scalarDataOnDevice: false, stableImageLimits: new(1024, 256, 256, 256, 1024));
+        byte[]? firstModule = null;
+        uint firstOffset = 0;
+        foreach (var count in new uint[] { 2, 40 })
+        {
+            var (userData, memory) = ManyVolumes(count, roots, sameVolume: true);
+            var snapshot = new ResourceSnapshot();
+            var specialization = new ResourceSpecialization();
+            Assert.True(ResourceMaterializer.Materialize(plan, Inputs(userData, readCleanMemory: memory.Read), ref snapshot, ref specialization));
+            var compact = Assert.IsType<ResourceSpecialization>(snapshot.CompactImageSpecialization);
+            Assert.Equal(compact.Images.Count, specialization.Images.Count);
+            Assert.Equal(specialization, ResourceMaterializer.CanonicalPrewarm(plan, compact));
+            var applied = ResourceMaterializer.ApplyTo(plan, specialization);
+            var table = snapshot.FlattenedResourceTable;
+            for (var index = 0; index < roots; index++)
+            {
+                var root = applied.Info.Images[index];
+                Assert.NotEqual(0u, root.IndirectMappingOffset & DescriptorConstants.IndirectMapPointer);
+                var map = table[root.IndirectMappingOffset & ~DescriptorConstants.IndirectMapPointer];
+                if (index == 1)
+                {
+                    if (firstModule is null) firstOffset = map;
+                    else Assert.NotEqual(firstOffset, map);
+                }
+                Assert.Equal(count + 1, table[map]);
+                for (uint row = 1; row <= count; row++)
+                {
+                    Assert.Equal((uint)index * count + row, table[map + row * 2 + 1]);
+                    var local = table[map + row * 2 + 2];
+                    Assert.Equal(Volume(0x100), snapshot.Images[root.IndirectResources[(int)local]]);
+                }
+            }
+            var layout = BindingLayout.Allocate(applied.Info, BindingLayout.CollectUserDataRegisters(program, 0, 64), false, true, false);
+            Assert.True(Gen5SpirvTranslator.TryCompileProgram(new(plan, applied, layout), out var shader, out var error), error);
+            Gen5MipStatisticsTests.ValidateWhenAvailable(shader.Spirv);
+            firstModule ??= shader.Spirv;
+            Assert.Equal(firstModule, shader.Spirv);
+        }
+    }
+
+    [Fact]
+    public void IndexedVolumeBindingsKeepTheModuleAsTheMaterialTableGrows()
+    {
+        var program = ManyImagesProgram(1);
+        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, Hash, 0, 64,
+            bindlessHeap: true, scalarDataOnDevice: false, stableImageLimits: new(1024, 256, 256, 256, 1024));
+        byte[]? firstModule = null;
+        foreach (var count in new uint[] { 2, 17, 70 })
+        {
+            var (userData, memory) = ManyVolumes(count, 1);
+            var snapshot = new ResourceSnapshot();
+            var specialization = new ResourceSpecialization();
+            Assert.True(ResourceMaterializer.Materialize(plan, Inputs(userData, readCleanMemory: memory.Read), ref snapshot, ref specialization));
+            var applied = ResourceMaterializer.ApplyTo(plan, specialization);
+            var root = applied.Info.Images[0];
+            Assert.NotEqual(0u, root.IndirectMappingOffset & DescriptorConstants.IndirectMapPointer);
+            var table = snapshot.FlattenedResourceTable;
+            var map = table[root.IndirectMappingOffset & ~DescriptorConstants.IndirectMapPointer];
+            Assert.Equal(count + 1, table[map]);
+            for (uint key = 1; key <= count; key++)
+            {
+                Assert.Equal(key, table[map + 1 + key * 2]);
+                Assert.Equal(Volume(0x100 + key), snapshot.Images[table[map + 2 + key * 2]]);
+            }
+            var compact = Assert.IsType<ResourceSpecialization>(snapshot.CompactImageSpecialization);
+            Assert.True(compact.Images.Count < specialization.Images.Count);
+            Assert.Equal(specialization, ResourceMaterializer.CanonicalPrewarm(plan, compact));
+            var smallerDevice = Extract(program);
+            Assert.Equal(compact.Images.Count, ResourceMaterializer.CanonicalPrewarm(smallerDevice, compact).Images.Count);
+            var layout = BindingLayout.Allocate(applied.Info, BindingLayout.CollectUserDataRegisters(program, 0, 64), false, true, false);
+            Assert.True(Gen5SpirvTranslator.TryCompileProgram(new(plan, applied, layout), out var shader, out var error), error);
+            Gen5MipStatisticsTests.ValidateWhenAvailable(shader.Spirv);
+            firstModule ??= shader.Spirv;
+            Assert.Equal(firstModule, shader.Spirv);
+        }
+    }
+
+    [Fact]
     public void LoopCounterSelector_KeepsEveryCandidateOfALargeTable()
     {
         var plan = Extract(ManyImagesProgram(1));

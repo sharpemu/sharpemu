@@ -305,4 +305,65 @@ public sealed class HeapRecordPrewarmTests : IDisposable
         Assert.True(reloaded.PrefersHeapRecords(code.Hash, code.CodeSize, 0));
         Assert.False(reloaded.PrefersHeapRecords(code.Hash + 1, code.CodeSize, 0));
     }
+
+    // Draws the material table pixel program once for each table size and returns the host and the error stream. Indexed
+    // graphics tables bind exactly the draw's candidates, so each size is its own layout.
+    private (PipelineTestGuest Guest, string Log) DrawTables(ShaderPrewarmList list, params uint[] materialCounts)
+    {
+        var guest = new PipelineTestGuest(Compile);
+        guest.Host.SupportsBindlessHeap = true;
+        guest.Host.GraphicsImageDescriptorLimits = new(1024, 256, 256, 256, 1024);
+        guest.Host.ShaderPrewarm = list;
+        guest.RegisterProgram(Code, Header, CapturedShaders.MaterialTablePixelShader);
+        var original = Console.Error;
+        var log = new StringWriter();
+        Console.SetError(log);
+        try
+        {
+            foreach (var count in materialCounts)
+            {
+                WriteScene(guest, count);
+                var cursor = 0u;
+                Assert.True(guest.Programs.TryGetProgram(guest.Source(Code, ShaderStage.Pixel, UserData()), PixelOptions(),
+                    strictShaders: false, ref cursor, out _, out _, out var rejection), rejection);
+            }
+        }
+        finally
+        {
+            Console.SetError(original);
+        }
+
+        return (guest, log.ToString());
+    }
+
+    // A layout that changes between draws would compile a module for every candidate count. The second layout plans the
+    // program with heap records, which every later draw shares, and its prewarm record keeps that for the next launch.
+    [Fact]
+    public void AnIndexedTableWhoseLayoutChangesMovesToTheHeap()
+    {
+        using (var list = Open())
+        {
+            var (guest, log) = DrawTables(list, 3, 5, 7, 4);
+            Assert.Equal(new[] { false, true }, guest.Compiler.Requests.Select(static request => request.Resources.Info.UsesBindlessHeap));
+            Assert.NotNull(Assert.Single(guest.Compiler.Requests, static request => !request.Resources.Info.UsesBindlessHeap)
+                .Resources.Info.Images.FirstOrDefault(static image => (image.IndirectMappingOffset & DescriptorConstants.IndirectMapPointer) != 0));
+            Assert.Contains("its image table layout changes between draws", log);
+        }
+
+        using var reloaded = Open();
+        var records = reloaded.LoadedGraphicsPrewarm().OfType<PixelPrewarmItem>().Select(static item => item.Record).ToList();
+        Assert.Contains(records, static record => record.PreferHeapRecords);
+        Assert.True(reloaded.PrefersHeapRecords(records[0].Hash, records[0].CodeSize, records[0].ContinuationAddressOffset));
+    }
+
+    // A program whose indexed layout stays the same keeps its one indexed module.
+    [Fact]
+    public void AnIndexedTableWithOneLayoutStaysIndexed()
+    {
+        using var list = Open();
+        var (guest, log) = DrawTables(list, 5, 5, 5);
+        var request = Assert.Single(guest.Compiler.Requests);
+        Assert.False(request.Resources.Info.UsesBindlessHeap);
+        Assert.DoesNotContain(ReplanLog, log);
+    }
 }

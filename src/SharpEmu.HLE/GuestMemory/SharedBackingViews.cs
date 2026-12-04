@@ -35,10 +35,15 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
     // Single-view accesses in flight; Dispose waits for them before releasing the alias.
     private int _activeAccesses;
 
-    public SharedBackingViews(IHostViewMemory host, ulong size)
+    public SharedBackingViews(IHostViewMemory host, ulong size) : this(host, size, false) { }
+
+    internal SharedBackingViews(IHostViewMemory host, ulong size, bool demandCommitted)
     {
         _host = host;
-        _ = host.TryCreateBacking(size, out _backing, out _);
+        if (demandCommitted)
+            host.TryCreateDemandCommittedBacking(size, out _backing, out _);
+        else
+            host.TryCreateBacking(size, out _backing, out _);
     }
 
     public bool IsAvailable => _backing != null && !_disposed;
@@ -52,7 +57,7 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
         lock (_lock)
         {
             WaitForCopies();
-            if (!IsAvailable || !IsWithinBacking(offset, size))
+            if (!IsAvailable || !IsWithinBacking(offset, size) || !_host.CommitBacking(_backing!, offset, size))
             {
                 return false;
             }
@@ -598,21 +603,7 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
             return false;
         }
 
-        var snapshot = Volatile.Read(ref _snapshot);
-        var end = address + size;
-        var current = address;
-        while (current < end)
-        {
-            var record = ViewRecordTree.FindAtOrBelow(snapshot, current);
-            if (record.Size == 0 || current >= record.Address + record.Size)
-            {
-                return false;
-            }
-
-            current = Math.Min(end, record.Address + record.Size);
-        }
-
-        return true;
+        return ViewRecordTree.Covers(Volatile.Read(ref _snapshot), address, address + size);
     }
 
     public bool Contains(ulong address, ulong size)

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.Core.Memory;
+using SharpEmu.HLE;
 
 namespace SharpEmu.Core.Loader;
 
@@ -29,7 +30,8 @@ public sealed class SelfImage
         ulong tlsMemorySize = 0,
         ulong tlsStaticOffset = 0,
         IReadOnlyList<string>? importedModuleNames = null,
-        string? conceptId = null)
+        string? conceptId = null,
+        TitleMemoryBudget? memoryBudget = null)
     {
         ArgumentNullException.ThrowIfNull(programHeaders);
         ArgumentNullException.ThrowIfNull(mappedRegions);
@@ -50,6 +52,7 @@ public sealed class SelfImage
         TitleId = titleId;
         Version = version;
         ConceptId = conceptId;
+        MemoryBudget = memoryBudget;
         TlsModuleId = tlsModuleId;
         TlsMemorySize = tlsMemorySize;
         TlsStaticOffset = tlsStaticOffset;
@@ -90,6 +93,7 @@ public sealed class SelfImage
 
     /// <summary>The PS5 concept id shared by every regional release of the game, when param.json has one.</summary>
     public string? ConceptId { get; }
+    public TitleMemoryBudget? MemoryBudget { get; }
 
     public uint TlsModuleId { get; }
 

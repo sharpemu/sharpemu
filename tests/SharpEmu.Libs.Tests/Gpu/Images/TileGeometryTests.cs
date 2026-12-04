@@ -311,6 +311,14 @@ public sealed class TileGeometryTests
         Assert.Equal((4u, 4u, 8u), (compressed.TexelWidth, compressed.TexelHeight, compressed.Block.BytesPerElement));
         Assert.False(TileGeometry.TryGetTextureBlockLayout(GuestPixelFormat.Bc1UNorm, GuestTileMode.RenderTarget, volume: false, out _));
         Assert.False(TileGeometry.TryGetTextureBlockLayout(GuestPixelFormat.Invalid, GuestTileMode.Standard64KB, volume: false, out _));
+        // RGB9E5 is a 4-byte element: a texture of it in a render-target or depth tile mode uses the swizzles of every
+        // 4-byte element.
+        Assert.True(TileGeometry.TryGetTextureBlockLayout(GuestPixelFormat.Bits9_9_9_5Float, GuestTileMode.RenderTarget, volume: false, out var shared));
+        Assert.True(TileGeometry.TryGetTextureBlockLayout(GuestPixelFormat.Bits32UInt, GuestTileMode.RenderTarget, volume: false, out var word));
+        Assert.Equal(word, shared);
+        Assert.True(TileGeometry.TryGetTextureBlockLayout(GuestPixelFormat.Bits9_9_9_5Float, GuestTileMode.Depth, volume: false, out var sharedDepth));
+        Assert.True(TileGeometry.TryGetTextureBlockLayout(GuestPixelFormat.Bits32UInt, GuestTileMode.Depth, volume: false, out var wordDepth));
+        Assert.Equal(wordDepth, sharedDepth);
     }
 
     [Fact]

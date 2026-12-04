@@ -48,7 +48,14 @@ internal sealed class LoopCarriedReads(Func<ScalarValue, IEnumerable<ScalarValue
                 pending.Push(operand);
         }
 
-        _values[value] = result;
+        // A search that finds no loop-carried phi walked everything each value it visited depends on, so none of them
+        // depends on one either: kept for all, a later question stops where it meets them.
+        if (result)
+            _values[value] = true;
+        else
+            foreach (var current in visited)
+                _values[current] = false;
+
         return result;
     }
 

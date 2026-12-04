@@ -58,7 +58,8 @@ public sealed class StoreBufferPoolTests : IClassFixture<HeadlessVulkanFixture>
         var thread = CommandStreamStoreIndexTests.NewThread(presenter);
         var buffer = StoreBufferPool.Shared.Rent(StoreBufferPool.ClassBytes);
         Array.Fill(buffer, (byte)7);
-        thread.GetType().GetMethod("PostPooledWrite")!.Invoke(thread, [address, buffer, StoreBufferPool.ClassBytes - 16, false]);
+        PresenterUnderTest.AsCommandProducer(thread, () =>
+            thread.GetType().GetMethod("PostWordCopy")!.Invoke(thread, [address, buffer, StoreBufferPool.ClassBytes - 16, true]));
 
         var store = Assert.Single(CommandStreamStoreIndexTests.Stores(thread));
         var data = store.GetType().GetField("Data")!;

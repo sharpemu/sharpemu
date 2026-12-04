@@ -94,11 +94,11 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
     }
 
     // Three 64-bit unsigned maxes on texel (0, 0): (high 9, low 5), (high 4, low 0xFFFFFFFF) and (high 9, low 6).
-    private static Gen5ShaderProgram WideAtomicMaxProgram()
+    private static Gen5ShaderProgram WideAtomicMaxProgram(uint format = Format32x2Uint)
     {
         var instructions = new List<Gen5ShaderInstruction>();
         uint pc = 0;
-        instructions.AddRange(ImageWords(ref pc, FirstImageRegister, FirstImageAddress, Format32x2Uint));
+        instructions.AddRange(ImageWords(ref pc, FirstImageRegister, FirstImageAddress, format));
         instructions.Add(MoveVector(pc, 1, 0)); pc += 8;
         instructions.Add(MoveVector(pc, 2, 0)); pc += 8;
         foreach (var (low, high) in new (uint, uint)[] { (5, 9), (0xFFFF_FFFF, 4), (6, 9) })
@@ -147,10 +147,13 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
 
     private sealed class Run : IDisposable
     {
+        private readonly bool _ownsHarness;
+
         public Run(HeadlessVulkan vulkan, Gen5ShaderProgram program, uint[] registers, uint threadCount, bool imageInt64Atomics = false,
-            Func<ResourceSpecialization, ResourceSpecialization>? specialize = null)
+            Func<ResourceSpecialization, ResourceSpecialization>? specialize = null, ImageTestHarness? harness = null,
+            StableImageDescriptorLimits imageLimits = default)
         {
-            Plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, 0x5348_4152_5045_4D55, 0, 64);
+            Plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, 0x5348_4152_5045_4D55, 0, 64, stableImageLimits: imageLimits);
             var snapshot = new ResourceSnapshot();
             var specialization = new ResourceSpecialization();
             Assert.True(ResourceMaterializer.Materialize(Plan, Inputs(registers), ref snapshot, ref specialization));
@@ -168,7 +171,8 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
                 LocalSizeX = threadCount, ThreadCountX = threadCount, SupportsImageInt64Atomics = imageInt64Atomics,
             };
             Assert.True(Gen5SpirvTranslator.TryCompileProgram(Request, out var shader, out var error), error);
-            Harness = new ImageTestHarness(vulkan);
+            _ownsHarness = harness is null;
+            Harness = harness ?? new ImageTestHarness(vulkan);
             Runner = new LayoutComputeRunner(Harness, Request, shader.Spirv);
             Result = Runner.CreateBuffer(ResultBytes);
             Registers = registers;
@@ -229,11 +233,13 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
             return bound;
         }
 
-        public void Dispatch(Dictionary<DescriptorBindingKind, DescriptorImageInfo[]> images, Action<CommandBuffer> prepare) =>
+        public void Dispatch(Dictionary<DescriptorBindingKind, DescriptorImageInfo[]> images, Action<CommandBuffer> prepare, ResourceSnapshot? snapshot = null) =>
             Harness.Run(() =>
             {
                 prepare(new CommandBuffer(Harness.Scheduler.Current.Handle));
-                Runner.Dispatch(Registers, new Dictionary<DescriptorBindingKind, GpuBuffer[]> { [DescriptorBindingKind.Buffers] = [Result] }, 1, boundImages: images);
+                var bindings = snapshot ?? Snapshot;
+                Runner.Dispatch(Registers, new Dictionary<DescriptorBindingKind, GpuBuffer[]> { [DescriptorBindingKind.Buffers] = [Result] }, 1, boundImages: images,
+                    imageDescriptors: bindings.Images, samplerDescriptors: bindings.Samplers, bufferDescriptors: bindings.Buffers);
             });
 
         public uint ResultWord(int index) => BinaryPrimitives.ReadUInt32LittleEndian(Runner.ReadBack(Result, 0, ResultBytes).AsSpan(index * 4));
@@ -241,7 +247,7 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
         public void Dispose()
         {
             Runner.Dispose();
-            Harness.Dispose();
+            if (_ownsHarness) Harness.Dispose();
         }
     }
 
@@ -300,6 +306,278 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
         Assert.Equal(BitConverter.SingleToUInt32Bits(0.75f), run.ResultWord(1));
         run.Harness.AssertNoValidationMessages();
         output.WriteLine($"Verified sampled class arrays on {vulkan.DeviceName}; validation={vulkan.ValidationEnabled}.");
+    }
+
+    // Each bound format and selector keys its own translation, which converts them inline; a null format stores nothing
+    // and loads zero.
+    [Fact]
+    public void BoundBufferFormatsLoadAndStoreThroughTheirOwnTranslation()
+    {
+        var vk = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vk)) return;
+        var program = Program(MoveVector(0, 4, 0x11223344),
+            BufferAccess(8, "BufferStoreDword", ResultRegister, vectorData: 4),
+            MoveVector(16, 4, 37),
+            BufferAccess(24, "BufferStoreFormatX", ResultRegister, vectorData: 4),
+            BufferAccess(32, "BufferLoadFormatX", ResultRegister, vectorData: 5),
+            BufferAccess(40, "BufferStoreDword", ResultRegister, 4, vectorData: 5), EndProgram(48));
+        foreach (var (format, selector, stored, loaded) in new (uint, uint, uint, uint)[]
+            { (20, 4, 37, 37), (5, 4, 0x11223325, 37), (5, 1, 0x11223325, 1), (0, 0, 0x11223344, 0) })
+        {
+            var registers = UserData();
+            registers[ResultRegister] = 0x1000;
+            registers[ResultRegister + 3] = format << 12 | selector;
+            using var run = new Run(vk, program, registers, 1, imageLimits: new(64, 32, 32, 64, 256));
+            Assert.Equal(0u, run.Request.Bindings.BufferFormatCount);
+            Assert.Equal((format, selector), (run.Resources.Info.Buffers[0].DescriptorFormat, run.Resources.Info.Buffers[0].DescriptorSwizzle));
+            run.Dispatch([], _ => { });
+            Assert.Equal(stored, run.ResultWord(0));
+            Assert.Equal(loaded, run.ResultWord(1));
+            run.Harness.AssertNoValidationMessages();
+        }
+    }
+
+    [Theory]
+    [InlineData(0x3C00u, 0x00003C00u, 0x3F800000u)]
+    [InlineData(0xBC00u, 0xFFFFBC00u, 0xBF800000u)]
+    public void BoundD16StoreChoosesIntegerOrFloatFromTheDescriptor(uint halfBits, uint signedBits, uint floatBits)
+    {
+        var vk = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vk)) return;
+        var program = Program(MoveVector(0, 4, halfBits),
+            BufferAccess(8, "BufferStoreFormatD16X", ResultRegister, vectorData: 4), EndProgram(16));
+        foreach (var (format, expected) in new (uint, uint)[] { (20, halfBits), (21, signedBits), (22, floatBits) })
+        {
+            var registers = UserData();
+            registers[ResultRegister] = 0x1000;
+            registers[ResultRegister + 3] = format << 12 | 4;
+            using var run = new Run(vk, program, registers, 1, imageLimits: new(64, 32, 32, 64, 256));
+            run.Dispatch([], _ => { });
+            Assert.Equal(expected, run.ResultWord(0));
+            run.Harness.AssertNoValidationMessages();
+        }
+    }
+
+    [Theory]
+    [InlineData(0u, true)]
+    [InlineData(1u, true)]
+    [InlineData(2u, true)]
+    [InlineData(0u, false)]
+    public void OneComparePipelineSamplesDepthThenColorWithTheBoundSamplerFunction(uint filterMode, bool bilinear)
+    {
+        var vk = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vk)) return;
+        // At (3/8, 5/8) the right texel in the second row has a bilinear weight of 3/16.
+        var program = Program(MoveVector(0, 0, 0x3F000000), MoveVector(8, 1, 0x3EC00000), MoveVector(16, 2, 0x3F200000),
+            Image(24, "ImageSampleCLz", FirstImageRegister, SamplerRegister, dmask: 1),
+            BufferAccess(32, "BufferStoreDword", ResultRegister, 0, 1, vectorData: 4), EndProgram(40));
+        var registers = UserData();
+        registers[FirstImageRegister] = (uint)FirstImageAddress;
+        registers[FirstImageRegister + 1] = Format32Float << 20;
+        registers[FirstImageRegister + 3] = 0xFAC | ImageType2D << 28;
+        registers[SamplerRegister] = 1u << 12;
+        using var run = new Run(vk, program, registers, 1, imageLimits: new(64, 32, 32, 64, 256));
+        var native = Assert.Single(run.Resources.Info.Images, i => i.ColorCompareView >= 0);
+        var nativeIndex = run.Resources.Info.Images.IndexOf(native);
+        var depthDescription = Describe(0, Format.D32Sfloat, GuestPixelFormat.Bits32Float, 2, 1, 1);
+        var colorDescription = Describe(256, Format.R8Unorm, GuestPixelFormat.Bits8UNorm, 2, 2, 1, 1);
+        var depth = run.Harness.CreateImage(depthDescription);
+        var color = run.Harness.CreateImage(colorDescription);
+        run.Harness.UploadImage(depth, MemoryMarshal.AsBytes<float>(new float[] { 0.25f, 0.75f }), ImageTestHarness.WholeImageCopies(depthDescription, 0));
+        run.Harness.UploadImage(color, new byte[] { 64, 64, 64, 192 }, ImageTestHarness.WholeImageCopies(colorDescription, 0));
+        var views = new Dictionary<int, DescriptorImageInfo[]>
+        {
+            [nativeIndex] = [new DescriptorImageInfo { ImageView = depth.GetOrCreateView(ImageViewDescription.Default with
+                { Format = Format.D32Sfloat, Aspect = ImageAspectFlags.DepthBit, Usage = ImageUsageFlags.SampledBit }), ImageLayout = ImageLayout.General }],
+            [native.ColorCompareView] = [SampledView(color)],
+        };
+        using var store = new SamplerStore(vk.DeviceInfo);
+        ResourceSpecialization? first = null;
+        float visibility = bilinear ? 3f / 16 : 0;
+        foreach (var (format, function, expected) in new (uint, uint, float)[]
+            { (Format32Float, 1, bilinear ? 0.25f : 0), (Format32Float, 0, 0), (1, 0, 0), (1, 1, visibility), (1, 2, 0),
+              (1, 3, visibility), (1, 4, 1 - visibility), (1, 5, 1), (1, 6, 1 - visibility), (1, 7, 1) })
+        {
+            registers[FirstImageRegister + 1] = format << 20;
+            registers[SamplerRegister] = (filterMode << 29) | (function << 12);
+            registers[SamplerRegister + 2] = bilinear ? (1u << 20) | (1u << 22) : 0;
+            var snapshot = new ResourceSnapshot();
+            var spec = new ResourceSpecialization();
+            Assert.True(ResourceMaterializer.Materialize(run.Plan, Inputs(registers), ref snapshot, ref spec));
+            first ??= spec;
+            Assert.Equal(first, spec);
+            var samplers = run.Resources.Info.Samplers.Select(s => store.GetSampler(
+                new SamplerDescriptorWords([registers[SamplerRegister], 0u, registers[SamplerRegister + 2], 0u]), false, s.DepthCompare)).ToArray();
+            var bound = run.BindImages(views, samplers);
+            run.Dispatch(bound, cmd =>
+            {
+                depth.Transition(AccessFlags.ShaderReadBit, null, cmd);
+                color.Transition(AccessFlags.ShaderReadBit, null, cmd);
+            }, snapshot);
+            Assert.Equal(BitConverter.SingleToUInt32Bits(expected), run.ResultWord(0));
+        }
+        run.Harness.AssertNoValidationMessages();
+        output.WriteLine($"One pipeline sampled both formats on {vk.DeviceName}, validation={vk.ValidationEnabled}.");
+    }
+
+    // FILTER_MODE of the sampler descriptor: a bilinear sample midway between two texels weighs both by one half, so
+    // the blend is their mean, the minimum reduction the smaller and the maximum reduction the larger.
+    [Theory]
+    [InlineData(0u, 0.5f)]
+    [InlineData(1u, 0.25f)]
+    [InlineData(2u, 0.75f)]
+    [InlineData(3u, 0.5f)]
+    public void SamplerFilterMode_ReducesTheBilinearFootprint(uint filterMode, float expected)
+    {
+        var vk = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vk)) return;
+        if (!vk.SamplerFilterMinmax && filterMode is 1 or 2)
+        {
+            output.WriteLine($"{vk.DeviceName} has no VK_EXT_sampler_filter_minmax; filter mode {filterMode} not checked.");
+            return;
+        }
+
+        var instructions = new List<Gen5ShaderInstruction>();
+        uint pc = 0;
+        instructions.AddRange(ImageWords(ref pc, FirstImageRegister, FirstImageAddress, Format32Float));
+        instructions.AddRange(SamplerWords(ref pc, SamplerRegister));
+        instructions.Add(MoveVector(pc, 0, 0x3F00_0000)); pc += 8;
+        instructions.Add(MoveVector(pc, 1, 0x3F00_0000)); pc += 8;
+        instructions.Add(Image(pc, "ImageSampleLz", FirstImageRegister, SamplerRegister, dmask: 1)); pc += 8;
+        instructions.Add(BufferAccess(pc, "BufferStoreDword", ResultRegister, 0, 1, vectorData: 4)); pc += 8;
+        instructions.Add(EndProgram(pc));
+        using var run = new Run(vk, Program([.. instructions]), UserData(), 1);
+        var description = Describe(0, Format.R32Sfloat, GuestPixelFormat.Bits32Float, 2, 1, 1);
+        var image = run.Harness.CreateImage(description);
+        run.Harness.UploadImage(image, MemoryMarshal.AsBytes<float>([0.25f, 0.75f]), ImageTestHarness.WholeImageCopies(description, 0));
+        using var store = new SamplerStore(vk.DeviceInfo);
+        // Bilinear magnification and minification, wrapping, no mips.
+        var sampler = store.GetSampler(new SamplerDescriptorWords([filterMode << 29, 0u, (1u << 20) | (1u << 22), 0u]), false, false);
+        run.Dispatch(run.BindImages(new Dictionary<int, DescriptorImageInfo[]> { [run.ResourceAt(FirstImageAddress)] = [SampledView(image)] }, [sampler]),
+            command => image.Transition(AccessFlags.ShaderReadBit, null, command));
+
+        Assert.Equal(expected, BitConverter.UInt32BitsToSingle(run.ResultWord(0)));
+        run.Harness.AssertNoValidationMessages();
+        output.WriteLine($"Filter mode {filterMode} sampled {expected} on {vk.DeviceName}, validation={vk.ValidationEnabled}.");
+    }
+
+    private static Gen5ShaderProgram SampleOneTexelProgram(GuestPixelFormat format)
+    {
+        var instructions = new List<Gen5ShaderInstruction>();
+        uint pc = 0;
+        instructions.AddRange(ImageWords(ref pc, FirstImageRegister, FirstImageAddress, (uint)format));
+        instructions.AddRange(SamplerWords(ref pc, SamplerRegister));
+        instructions.Add(MoveVector(pc, 0, 0)); pc += 8;
+        instructions.Add(MoveVector(pc, 1, 0)); pc += 8;
+        instructions.Add(Image(pc, "ImageSampleLz", FirstImageRegister, SamplerRegister, dmask: 15)); pc += 8;
+        for (uint channel = 0; channel < 4; channel++, pc += 8)
+            instructions.Add(BufferAccess(pc, "BufferStoreDword", ResultRegister, (int)channel * 4, 1, vectorData: 4 + channel));
+        instructions.Add(EndProgram(pc));
+        return Program([.. instructions]);
+    }
+
+    private static float[] SampleTexel(Run run, CachedImage image, ImageViewDescription view)
+    {
+        var views = new Dictionary<int, DescriptorImageInfo[]>
+        {
+            [0] = [new() { ImageView = image.GetOrCreateView(view), ImageLayout = ImageLayout.General }],
+        };
+        run.Dispatch(run.BindImages(views, [run.Runner.CreateSampler(Filter.Nearest)]),
+            command => image.Transition(AccessFlags.ShaderReadBit, null, command));
+        return Enumerable.Range(0, 4).Select(i => BitConverter.UInt32BitsToSingle(run.ResultWord(i))).ToArray();
+    }
+
+    private static Gen5ShaderProgram StoreOneTexelProgram(uint format, uint[] components)
+    {
+        var instructions = new List<Gen5ShaderInstruction>();
+        uint pc = 0;
+        instructions.AddRange(ImageWords(ref pc, FirstImageRegister, FirstImageAddress, format));
+        instructions.Add(MoveVector(pc, 0, 0)); pc += 8;
+        instructions.Add(MoveVector(pc, 1, 0)); pc += 8;
+        for (uint i = 0; i < components.Length; i++, pc += 8)
+            instructions.Add(MoveVector(pc, 4 + i, components[i]));
+        instructions.Add(Image(pc, "ImageStore", FirstImageRegister, dmask: (1u << components.Length) - 1)); pc += 8;
+        instructions.Add(EndProgram(pc));
+        return Program([.. instructions]);
+    }
+
+    private static void StoreTexel(Run writer, CachedImage image, ImageViewDescription storage)
+    {
+        var views = new Dictionary<int, DescriptorImageInfo[]>
+        {
+            [0] = [new() { ImageView = image.GetOrCreateView(storage), ImageLayout = ImageLayout.General }],
+        };
+        writer.Dispatch(writer.BindImages(views), command => image.Transition(AccessFlags.ShaderWriteBit, null, command));
+    }
+
+    [Theory]
+    [InlineData(0x7FC00000u)]
+    [InlineData(0x7F800000u)]
+    [InlineData(0xFF800000u)]
+    public void IntegerImageStorePreservesExceptionalFloatBitPatterns(uint bits)
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan)) return;
+
+        using var writer = new Run(vulkan, StoreOneTexelProgram(Format32Uint, [bits]), UserData(), 1);
+        var description = Describe(0, Format.R32Uint, GuestPixelFormat.Bits32UInt, 1, 1, 1);
+        var image = writer.Harness.CreateImage(description);
+        StoreTexel(writer, image, ImageViewDescription.Default with { Format = Format.R32Uint, Usage = ImageUsageFlags.StorageBit });
+        var bytes = writer.Harness.ReadImage(image, ImageTestHarness.WholeImageCopies(description, 0), 4);
+        Assert.Equal(bits, BinaryPrimitives.ReadUInt32LittleEndian(bytes));
+        writer.Harness.AssertNoValidationMessages();
+    }
+
+    [Fact]
+    public void Rgb9E5_SamplesTheWordWrittenThroughAnIntegerStorageView()
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan)) return;
+
+        // Shared exponent 16, mantissas 256, 128 and 64.
+        var store = StoreOneTexelProgram(Format32Uint, [(16u << 27) | (64u << 18) | (128u << 9) | 256u]);
+        using var writer = new Run(vulkan, store, UserData(), 1);
+        using var reader = new Run(vulkan, SampleOneTexelProgram(GuestPixelFormat.Bits9_9_9_5Float), UserData(), 1, harness: writer.Harness);
+        var image = writer.Harness.CreateImage(Describe(0, Format.E5B9G9R9UfloatPack32, GuestPixelFormat.Bits9_9_9_5Float, 1, 1, 1));
+        Assert.True(image.Backing.Usage.HasFlag(ImageUsageFlags.StorageBit));
+        StoreTexel(writer, image, ImageViewDescription.Default with { Format = Format.R32Uint, Usage = ImageUsageFlags.StorageBit });
+        Assert.Equal(new[] { 1f, 0.5f, 0.25f, 1f }, SampleTexel(reader, image, ImageViewDescription.Default with { Format = image.Backing.Format }));
+        reader.Harness.AssertNoValidationMessages();
+        output.WriteLine($"Verified RGB9E5 storage and sampling on {vulkan.DeviceName}; validation={vulkan.ValidationEnabled}.");
+    }
+
+    // In every layout these components encode the little-endian guest word 0xA6D3.
+    [Theory]
+    [InlineData(133, new[] { 19, 54, 20, 1 }, new[] { 31, 63, 31, 1 })]
+    [InlineData(134, new[] { 19, 22, 9, 1 }, new[] { 31, 31, 31, 1 })]
+    [InlineData(135, new[] { 1, 9, 27, 20 }, new[] { 1, 31, 31, 31 })]
+    [InlineData(136, new[] { 3, 13, 6, 10 }, new[] { 15, 15, 15, 15 })]
+    public void PackedUnormTexel_StoresAndSamplesGuestComponents(uint format, int[] codes, int[] maxima)
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan)) return;
+        var guest = (GuestPixelFormat)format;
+        var expected = codes.Zip(maxima, (value, max) => (float)value / max).ToArray();
+        var store = StoreOneTexelProgram(format, expected.Select(BitConverter.SingleToUInt32Bits).ToArray());
+        using var writer = new Run(vulkan, store, UserData(), 1);
+        using var reader = new Run(vulkan, SampleOneTexelProgram(guest), UserData(), 1, harness: writer.Harness);
+        var words = RegisterWords.Texture(ArrayBackedSpace.Base, guest, 1, 1);
+        var sampled = ImageRequestBuilders.Texture(words, ImageRequestBuilders.ShapeOf(reader.Resources.Info.Images[0])).Request;
+        var storage = ImageRequestBuilders.Texture(words, ImageRequestBuilders.ShapeOf(writer.Resources.Info.Images[0])).Request;
+        var image = writer.Harness.CreateImage(sampled.Description);
+        StoreTexel(writer, image, storage.View);
+        var bytes = writer.Harness.ReadImage(image, ImageTestHarness.WholeImageCopies(image.Description, 0), 2);
+        Assert.Equal((ushort)0xA6D3, BinaryPrimitives.ReadUInt16LittleEndian(bytes));
+        var actual = SampleTexel(reader, image, sampled.View);
+        for (var i = 0; i < codes.Length; i++)
+        {
+            // Samplers may expand sub-byte UNORM channels to eight bits before normalizing.
+            // Recover the exact guest field from the sampled value.
+            Assert.Equal(codes[i], (int)MathF.Round(actual[i] * maxima[i]));
+            Assert.InRange(MathF.Abs(actual[i] - expected[i]), 0, 1f / 255);
+        }
+        reader.Harness.AssertNoValidationMessages();
+        output.WriteLine($"Verified format {format} on {vulkan.DeviceName}; validation={vulkan.ValidationEnabled}.");
     }
 
     [Fact]
@@ -492,17 +770,28 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
     [InlineData(false, false, 2.0f, 9u, 13u, 1u)]
     [InlineData(false, false, 1.0f, 13u, 9u, 0u)]
     [InlineData(false, false, 2.0f, 13u, 9u, 1u)]
+    [InlineData(false, false, 1.0f, 9u, 9u, 0u, true)]
+    [InlineData(true, false, 2.5f, 9u, 9u, 1u, true)]
+    [InlineData(false, false, 1.0f, 9u, 9u, 0u, true, true)]
+    [InlineData(false, false, 3.0f, 9u, 9u, 1u, true, true)]
+    [InlineData(false, false, 1.0f, 9u, 9u, 0u, true, false, true)]
+    [InlineData(false, false, 2.0f, 9u, 9u, 1u, true, false, true)]
+    [InlineData(false, false, 2.0f, 9u, 13u, 1u, true, false, true)]
+    [InlineData(false, false, 1.0f, 13u, 9u, 0u, true, false, true)]
     public void IndirectImage_SelectsTheMappedCandidateOnTheDevice(bool loadMip, bool gpuDependentSelector, float expected,
-        uint firstImageType = 9, uint secondImageType = 9, uint selectedRecord = 1)
+        uint firstImageType = 9, uint secondImageType = 9, uint selectedRecord = 1, bool indexing = false, bool mixedRun = false,
+        bool stableTable = false)
     {
-        var vulkan = fixture.Vulkan;
+        using var indexingDevice = indexing ? HeadlessVulkan.TryCreate(bindlessHeap: true) : null;
+        var vulkan = indexing ? indexingDevice : fixture.Vulkan;
         if (!GatePrerequisites.Ready(vulkan))
         {
             return;
         }
 
         var (request, snapshot) = SpirvBindingDeclarationTests.IndirectImageAfterPlainImageRequest(ResultBytes, loadMip, gpuDependentSelector,
-            firstImageType, secondImageType, firstImageType == 13 || secondImageType == 13 ? 5u : 1u);
+            firstImageType, secondImageType, firstImageType == 13 || secondImageType == 13 ? 5u : 1u, mixedRun, stableTable);
+        request.Resources.Info.NonUniformImageIndexing = indexing;
         var (registers, memory) = SpirvBindingDeclarationTests.IndirectImageAfterPlainImageInputs(ResultBytes, loadMip, firstImageType, secondImageType);
         registers[8] = selectedRecord;
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
@@ -514,20 +803,24 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
 
         // Two-level images hold their base value in mip 0 and that value plus one half in mip 1.
         var levels = loadMip ? 2u : 1u;
-        var images = new CachedImage[3];
+        var candidate = stableTable ? Array.FindIndex(snapshot.Images, 2, words => words[0] == 0x21) : 2;
+        Assert.True(candidate >= 2);
+        int BoundImage(uint slot) => !stableTable || slot < 2 ? (int)slot : slot == candidate ? 2 : 1;
+        var images = new CachedImage[stableTable ? 3 : request.Resources.Info.Images.Count];
         var infos = new Dictionary<int, DescriptorImageInfo[]>();
-        float[] texels = [0.5f, 1.0f, 2.0f];
-        for (var index = 0; index < 3; index++)
+        float[] texels = [0.5f, 1.0f, 2.0f, 3.0f];
+        for (var index = 0; index < images.Length; index++)
         {
             var description = Describe((ulong)index * 0x10000, Format.R32Sfloat, GuestPixelFormat.Bits32Float, levels, levels, levels);
             images[index] = harness.CreateImage(description);
             var data = Enumerable.Repeat(texels[index], (int)(levels * levels)).Concat(levels > 1 ? [texels[index] + 0.5f] : Array.Empty<float>()).ToArray();
             harness.UploadImage(images[index], MemoryMarshal.AsBytes<float>(data), ImageTestHarness.WholeImageCopies(description, 0));
-            infos[index] = [SampledView(images[index], levels, request.Resources.Info.Images[index].Dimension == ImageDimension.Dim2DArray)];
+            var resource = stableTable && index == 2 ? candidate : index;
+            infos[index] = [SampledView(images[index], levels, request.Resources.Info.Images[resource].Dimension == ImageDimension.Dim2DArray)];
         }
 
         Assert.Equal(0x20u, snapshot.Images[1][0]);
-        Assert.Equal(0x21u, snapshot.Images[2][0]);
+        Assert.Equal(0x21u, snapshot.Images[candidate][0]);
         var samplers = request.Resources.Info.Samplers.Select(_ => runner.CreateSampler(Filter.Nearest)).ToArray();
         var bound = new Dictionary<DescriptorBindingKind, DescriptorImageInfo[]>();
         foreach (var descriptor in request.Bindings.Descriptors)
@@ -538,7 +831,7 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
             }
             else if (ImageDescriptorBinding.ResourceClass(descriptor.Kind) != ImageResourceClass.None)
             {
-                bound[descriptor.Kind] = descriptor.Resources.Select(index => infos[(int)index][0]).ToArray();
+                bound[descriptor.Kind] = descriptor.Resources.Select(index => infos[BoundImage(index)][0]).ToArray();
             }
         }
 
@@ -587,17 +880,151 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
         var vulkan = fixture.Vulkan;
         if (!GatePrerequisites.Ready(vulkan)) return;
         var (_, snapshot, request) = DirectImageTableTests.PrepareDirect(mask, split, guarded);
+        Assert.Equal(expected, ReadDirectImageResults(vulkan, snapshot, request, 1)[0]);
+    }
+
+    [Theory]
+    [InlineData(true, true, false)]
+    [InlineData(true, true, true)]
+    [InlineData(true, false, true)]
+    [InlineData(false, false, true)]
+    public void FirstLaneImageTableReadsObeyTheCompareAndTheBackEdge(bool compare, bool repeat, bool subgroup32)
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
+        var instructions = new List<Gen5ShaderInstruction>();
+        uint Add(Gen5ShaderInstruction i)
+        {
+            uint pc = (uint)instructions.Count * 8;
+            instructions.Add(i with { Pc = pc });
+            return pc;
+        }
+        Add(Vop2(0, "VAndB32", 12, Operand(1), Gen5Operand.Vector(0)));
+        Add(Vop2(0, "VLshlrevB32", 12, Gen5Operand.Vector(12), Operand(1)));
+        Add(MoveVector(0, 4, 0));
+        Add(Sop1(0, "SMovB64", 30, Gen5Operand.Scalar(126)));
+        var loop = Add(ReadFirstLane(0, 18, 12));
+        if (compare)
+        {
+            Add(Vopc(0, "VCmpEqU32", Gen5Operand.Scalar(18), 12));
+            Add(Sop1(0, "SAndSaveexecB64", 28, Gen5Operand.Scalar(106)));
+        }
+        Add(Sop1(0, "SFF1I32B32", 19, Gen5Operand.Scalar(18)));
+        Add(Sop2(0, "SLshlB32", 106, Gen5Operand.Scalar(19), Operand(5)));
+        Add(Sop2(0, "SAddI32", 106, Gen5Operand.Scalar(106), Operand(344)));
+        Add(ScalarLoad(0, 0, 4, 8, dynamicOffsetRegister: 106));
+        Add(MoveVector(0, 1, 0));
+        Add(MoveVector(0, 2, 0));
+        Add(Image(0, "ImageLoad", 4, dmask: 1, vectorAddress: 1));
+        if (repeat)
+        {
+            Add(Sop2(0, "SXorB64", 126, Gen5Operand.Scalar(28), Gen5Operand.Scalar(126)));
+            var pc = (uint)instructions.Count * 8;
+            Add(Branch(0, "SCbranchExecnz", (short)(((int)loop - (int)pc - 4) / 4)));
+        }
+        Add(Sop1(0, "SMovB64", 126, Gen5Operand.Scalar(30)));
+        Add(MoveScalar(0, 20, 0));
+        Add(MoveScalar(0, 21, 0));
+        Add(MoveScalar(0, 22, 256));
+        Add(MoveScalar(0, 23, 0));
+        Add(Vop2(0, "VLshlrevB32", 5, Operand(2), Gen5Operand.Vector(0)));
+        Add(BufferAccess(0, "BufferStoreDword", 20, vectorData: 4, offsetEnabled: true, vectorAddress: 5));
+        Add(EndProgram(0));
+        var (_, snapshot, request) = DirectImageTableTests.PrepareDirectProgram(Program([.. instructions]), 64, subgroup32);
+        var lanes = ReadDirectImageResults(vulkan, snapshot, request, 64);
+        for (var i = 0; i < lanes.Length; i++)
+            Assert.Equal((i & 1) == 0 || !compare ? 11u : repeat ? 22u : 0u, lanes[i]);
+    }
+
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, true)]
+    [InlineData(true, true, true)]
+    [InlineData(false, false, false, false)]
+    [InlineData(true, true, false, false)]
+    public void PerLaneImageDescriptorWordsSelectTheirOwnTexture(bool branch, bool skipEmpty, bool sameAddress, bool repeat = true)
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
+        var ops = new List<Gen5ShaderInstruction>();
+        uint Add(Gen5ShaderInstruction i)
+        {
+            var pc = (uint)ops.Count * 8;
+            ops.Add(i with { Pc = pc });
+            return pc;
+        }
+        Add(MoveVector(0, 4, 0));
+        Add(ScalarLoad(0, 0, 32, 8, 344));
+        Add(ScalarLoad(0, 0, 40, 8, 376));
+        Add(Vop2(0, "VAndB32", 3, Operand(1), Gen5Operand.Vector(0)));
+        Add(Vopc(0, "VCmpEqU32", Operand(0), 3));
+        Add(Sop1(0, "SMovB64", 30, Gen5Operand.Scalar(126)));
+        if (branch)
+        {
+            Add(Sop1(0, "SAndSaveexecB64", 26, Gen5Operand.Scalar(106)));
+            if (skipEmpty) Add(Branch(0, "SCbranchExecz", 17));
+            for (uint i = 0; i < 8; i++) Add(MoveVectorFromScalar(0, 8 + i, 32 + i));
+            Add(Sop2(0, "SXorB64", 126, Gen5Operand.Scalar(26), Gen5Operand.Scalar(126)));
+            if (skipEmpty) Add(Branch(0, "SCbranchExecz", 17));
+            for (uint i = 0; i < 8; i++) Add(MoveVectorFromScalar(0, 8 + i, 40 + i));
+            Add(Sop1(0, "SMovB64", 126, Gen5Operand.Scalar(30)));
+        }
+        else
+        {
+            for (uint i = 0; i < 8; i++)
+                Add(Vop3(0, "VCndmaskB32", 8 + i, Gen5Operand.Scalar(40 + i), Gen5Operand.Scalar(32 + i), Gen5Operand.Scalar(106)));
+        }
+        var loop = Add(ReadFirstLane(0, 48, 8));
+        for (uint i = 1; i < 8; i++) Add(ReadFirstLane(0, 48 + i, 8 + i));
+        Add(Sop1(0, "SMovB64", 24, Gen5Operand.Scalar(126)));
+        for (uint i = 0; i < 8; i++)
+        {
+            Add(Vopc(0, "VCmpEqU32", Gen5Operand.Scalar(48 + i), 8 + i));
+            Add(Sop2(0, "SAndB64", 24, Gen5Operand.Scalar(24), Gen5Operand.Scalar(106)));
+        }
+        Add(Sop1(0, "SAndSaveexecB64", 28, Gen5Operand.Scalar(24)));
+        Add(MoveVector(0, 1, 0));
+        Add(MoveVector(0, 2, 0));
+        Add(Image(0, "ImageLoad", 48, dmask: 1, vectorAddress: 1));
+        Add(Sop2(0, "SXorB64", 126, Gen5Operand.Scalar(28), Gen5Operand.Scalar(126)));
+        var back = (uint)ops.Count * 8;
+        if (repeat) Add(Branch(0, "SCbranchExecnz", (short)(((int)loop - (int)back - 4) / 4)));
+        Add(Sop1(0, "SMovB64", 126, Gen5Operand.Scalar(30)));
+        Add(MoveScalar(0, 20, 0));
+        Add(MoveScalar(0, 21, 0));
+        Add(MoveScalar(0, 22, 256));
+        Add(MoveScalar(0, 23, 0));
+        Add(Vop2(0, "VLshlrevB32", 5, Operand(2), Gen5Operand.Vector(0)));
+        Add(BufferAccess(0, "BufferStoreDword", 20, vectorData: 4, offsetEnabled: true, vectorAddress: 5));
+        Add(EndProgram(0));
+        bool Descriptor(ulong address, out uint word)
+        {
+            if (!DirectImageTableTests.ReadDescriptor(address, out word)) return false;
+            if (sameAddress && address == 0x1000 + 376) word = 0x1000;
+            if (sameAddress && address == 0x1000 + 376 + 8) word = 1;
+            return true;
+        }
+        var (_, snapshot, request) = DirectImageTableTests.PrepareDirectProgram(Program([.. ops]), 64, true, Descriptor);
+        var lanes = ReadDirectImageResults(vulkan, snapshot, request, 64, sameAddress);
+        for (var i = 0; i < lanes.Length; i++) Assert.Equal(i % 2 == 0 ? 11u : repeat ? 22u : 0u, lanes[i]);
+    }
+
+    private static uint[] ReadDirectImageResults(HeadlessVulkan vulkan, ResourceSnapshot snapshot, ShaderCompileRequest request, uint count, bool sameAddress = false)
+    {
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
         using var harness = new ImageTestHarness(vulkan);
         using var runner = new LayoutComputeRunner(harness, request, shader.Spirv);
-        var result = runner.CreateBuffer(new byte[ResultBytes]);
+        var result = runner.CreateBuffer(new byte[count * sizeof(uint)]);
         var images = new CachedImage[snapshot.Images.Length];
         var views = new DescriptorImageInfo[images.Length];
         for (var index = 0; index < images.Length; index++)
         {
             var description = Describe((ulong)index * 0x10000, Format.R32Uint, GuestPixelFormat.Bits32UInt, 1, 1, 1);
             images[index] = harness.CreateImage(description);
-            uint[] texel = [snapshot.Images[index][0] == 0x1000 ? 11u : 22u];
+            var first = sameAddress ? snapshot.Images[index][2] == 0 : snapshot.Images[index][0] == 0x1000;
+            uint[] texel = [first ? 11u : 22u];
             harness.UploadImage(images[index], MemoryMarshal.AsBytes<uint>(texel), ImageTestHarness.WholeImageCopies(description, 0));
             views[index] = SampledView(images[index]);
         }
@@ -612,8 +1039,9 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
             runner.Dispatch([0x1000, 0], new Dictionary<DescriptorBindingKind, GpuBuffer[]> { [DescriptorBindingKind.Buffers] = [result] },
                 1, flattenedTable: snapshot.FlattenedResourceTable, boundImages: bound);
         });
-        Assert.Equal(expected, BinaryPrimitives.ReadUInt32LittleEndian(runner.ReadBack(result, 0, sizeof(uint))));
+        var values = MemoryMarshal.Cast<byte, uint>(runner.ReadBack(result, 0, count * sizeof(uint))).ToArray();
         harness.AssertNoValidationMessages();
+        return values;
     }
 
     [Theory]
@@ -669,8 +1097,57 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
         harness.AssertNoValidationMessages();
     }
 
-    [Fact]
-    public void ImageAtomicOnA64BitTexel_UpdatesBothDwordsOnTheDevice()
+    [Theory]
+    [InlineData("ImageAtomicOr", 0, 255)]
+    [InlineData("ImageAtomicAdd", 251, 3)]
+    public void ByteImageAtomicsSerializeReturningUpdatesToOneTexel(string opcode, byte start, byte expected)
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan)) return;
+        var words = RegisterWords.Texture(FirstImageAddress << 8, GuestPixelFormat.Bits8UInt, 640, 360, GuestImageType.Color2D);
+        var code = new List<Gen5ShaderInstruction>();
+        uint pc = 0;
+        for (uint i = 0; i < words.Length; i++, pc += 8)
+            code.Add(MoveScalar(pc, FirstImageRegister + i, words[i]));
+        code.Add(MoveVector(pc, 1, 1)); pc += 8;
+        code.Add(MoveVector(pc, 2, 0)); pc += 8;
+        code.Add(Vop2(pc, "VLshlrevB32", 3, Operand(2), Gen5Operand.Vector(0))); pc += 8;
+        code.Add(opcode == "ImageAtomicOr" ? Vop2(pc, "VLshlrevB32", 4, Gen5Operand.Vector(0), Operand(1))
+            : MoveVector(pc, 4, 1)); pc += 8;
+        var atomic = Image(pc, opcode, FirstImageRegister, vectorAddress: 1, dmask: 1);
+        code.Add(atomic with { Control = ((Gen5ImageControl)atomic.Control!) with { Glc = true } }); pc += 8;
+        code.Add(BufferAccess(pc, "BufferStoreDword", ResultRegister, vectorData: 4, offsetEnabled: true, vectorAddress: 3)); pc += 8;
+        code.Add(EndProgram(pc));
+        using var run = new Run(vulkan, Program([.. code]), UserData(), 8);
+        var request = ImageRequestBuilders.Texture(run.Snapshot.Images[0], ImageRequestBuilders.ShapeOf(run.Resources.Info.Images[0])).Request;
+        Assert.Equal(Format.R8Uint, request.View.Format);
+        Assert.NotNull(run.Request.Bindings.Find(DescriptorBindingKind.ImageAtomicLocks));
+        var target = run.Harness.CreateImage(request.Description);
+        var copies = ImageTestHarness.WholeImageCopies(target.Description, 0);
+        var bytes = Enumerable.Repeat((byte)0x59, (int)ImageTestHarness.WholeImageBytes(target.Description)).ToArray();
+        bytes[1] = start;
+        run.Harness.UploadImage(target, bytes, copies);
+        var view = new DescriptorImageInfo { ImageView = target.GetOrCreateView(request.View), ImageLayout = ImageLayout.General };
+        run.Dispatch(run.BindImages(new Dictionary<int, DescriptorImageInfo[]> { [0] = [view] }),
+            cmd => target.Transition(AccessFlags.ShaderReadBit | AccessFlags.ShaderWriteBit, null, cmd));
+        bytes[1] = expected;
+        Assert.Equal(bytes, run.Harness.ReadImage(target, copies, (ulong)bytes.Length));
+        var returned = Enumerable.Range(0, 8).Select(run.ResultWord).ToArray();
+        if (opcode == "ImageAtomicOr")
+        {
+            for (var lane = 0; lane < 8; lane++) Assert.Equal(0u, returned[lane] & (1u << lane));
+            Assert.Equal(Enumerable.Range(0, 8), returned.Select(System.Numerics.BitOperations.PopCount).Order());
+        }
+        else
+            Assert.Equal(Enumerable.Range(0, 8).Select(i => (uint)(byte)(start + i)).Order(), returned.Order());
+        run.Harness.AssertNoValidationMessages();
+    }
+
+    [Theory]
+    [InlineData(GuestPixelFormat.Bits32_32UInt, Format.R32G32Uint)]
+    [InlineData(GuestPixelFormat.Bits32_32SInt, Format.R32G32Sint)]
+    [InlineData(GuestPixelFormat.Bits32_32Float, Format.R32G32Sfloat)]
+    public void ImageAtomicOnA64BitTexel_UpdatesBothDwordsOnTheDevice(GuestPixelFormat guestFormat, Format hostFormat)
     {
         var vulkan = fixture.Vulkan;
         if (!GatePrerequisites.Ready(vulkan) || !vulkan!.SupportsImageInt64Atomics)
@@ -678,11 +1155,11 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
             return;
         }
 
-        using var run = new Run(vulkan, WideAtomicMaxProgram(), UserData(), 1, imageInt64Atomics: true);
+        using var run = new Run(vulkan, WideAtomicMaxProgram((uint)guestFormat), UserData(), 1, imageInt64Atomics: true);
         Assert.Equal(ImageNumericClass.Uint64, run.Resources.Info.Images[0].NumericClass);
 
-        // A 32_32 UINT image whose texels the shader sees as one 64-bit integer each.
-        var description = Describe(0, Format.R32G32Uint, GuestPixelFormat.Bits32_32UInt, 4, 4, 1, bytesPerBlock: 8);
+        // The opcode compares the two dwords as a single unsigned value, regardless of the descriptor number type.
+        var description = Describe(0, hostFormat, guestFormat, 4, 4, 1, bytesPerBlock: 8);
         var target = run.Harness.CreateImage(description);
         var copies = ImageTestHarness.WholeImageCopies(description, 0);
         var texelBytes = ImageTestHarness.WholeImageBytes(description);
@@ -758,6 +1235,217 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
         Assert.Equal([lowerLeft, lowerRight, upperRight, upperLeft], gathered);
         run.Harness.AssertNoValidationMessages();
         output.WriteLine($"Verified a gather at level {lod} on {vulkan.DeviceName}; validation={vulkan.ValidationEnabled}.");
+    }
+
+    [Fact]
+    public void ConstantOffsetUsesTheMipSelectedByGradients()
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan)) return;
+        var code = new List<Gen5ShaderInstruction>();
+        uint pc = 0;
+        code.AddRange(ImageWords(ref pc, FirstImageRegister, FirstImageAddress, Format32Float, lastLevel: 1));
+        code.AddRange(SamplerWords(ref pc, SamplerRegister));
+        // Offset (+1,0), gradients selecting mip 1, then a point near its left edge.
+        uint[] words = [1, 0x3F000000, 0, 0, 0x3F000000, 0x3D000000, 0x3D000000];
+        for (uint i = 0; i < words.Length; i++, pc += 8)
+            code.Add(MoveVector(pc, i, words[i]));
+        code.Add(Image(pc, "ImageSampleDO", FirstImageRegister, SamplerRegister, dmask: 1)); pc += 8;
+        code.Add(BufferAccess(pc, "BufferStoreDword", ResultRegister, vectorData: 4)); pc += 8;
+        code.Add(EndProgram(pc));
+        using var run = new Run(vulkan, Program([.. code]), UserData(), 1);
+        var description = Describe(0, Format.R32Sfloat, GuestPixelFormat.Bits32Float, 4, 4, 2);
+        var image = run.Harness.CreateImage(description);
+        float[] texels = [.. new float[16], 20, 21, 22, 23];
+        run.Harness.UploadImage(image, MemoryMarshal.AsBytes<float>(texels), ImageTestHarness.WholeImageCopies(description, 0));
+        var sampler = run.Runner.CreateSampler(Filter.Nearest, maxLod: 1);
+        var views = new Dictionary<int, DescriptorImageInfo[]> { [run.ResourceAt(FirstImageAddress)] = [SampledView(image, 2)] };
+        run.Dispatch(run.BindImages(views, [sampler]), cmd => image.Transition(AccessFlags.ShaderReadBit, null, cmd));
+        Assert.Equal(21f, BitConverter.UInt32BitsToSingle(run.ResultWord(0)));
+        run.Harness.AssertNoValidationMessages();
+    }
+
+    [Theory]
+    [InlineData("ImageSampleDCl", true)]
+    [InlineData("ImageSampleCl", false)]
+    public void MinimumLodSelectsTheRequestedMip(string opcode, bool derivatives)
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan)) return;
+        var code = new List<Gen5ShaderInstruction>();
+        uint pc = 0;
+        code.AddRange(ImageWords(ref pc, FirstImageRegister, FirstImageAddress, Format32Float, lastLevel: 1));
+        code.AddRange(SamplerWords(ref pc, SamplerRegister));
+        // Zero gradients select level zero, while the guest requests a minimum level of one.
+        uint[] words = derivatives ? [0, 0, 0, 0, 0, 0, 0x3F800000] : [0, 0, 0x3F800000];
+        for (uint i = 0; i < words.Length; i++, pc += 8)
+            code.Add(MoveVector(pc, i, words[i]));
+        code.Add(Image(pc, opcode, FirstImageRegister, SamplerRegister, dmask: 1)); pc += 8;
+        code.Add(BufferAccess(pc, "BufferStoreDword", ResultRegister, vectorData: 4)); pc += 8;
+        code.Add(EndProgram(pc));
+        using var run = new Run(vulkan, Program([.. code]), UserData(), 1);
+        var description = Describe(0, Format.R32Sfloat, GuestPixelFormat.Bits32Float, 4, 4, 2);
+        var image = run.Harness.CreateImage(description);
+        float[] texels = [.. new float[16], 20, 21, 22, 23];
+        run.Harness.UploadImage(image, MemoryMarshal.AsBytes<float>(texels), ImageTestHarness.WholeImageCopies(description, 0));
+        var sampler = run.Runner.CreateSampler(Filter.Nearest, maxLod: 1);
+        var views = new Dictionary<int, DescriptorImageInfo[]> { [run.ResourceAt(FirstImageAddress)] = [SampledView(image, 2)] };
+        run.Dispatch(run.BindImages(views, [sampler]), cmd => image.Transition(AccessFlags.ShaderReadBit, null, cmd));
+        Assert.Equal(20f, BitConverter.UInt32BitsToSingle(run.ResultWord(0)));
+        run.Harness.AssertNoValidationMessages();
+    }
+
+    [Theory]
+    [InlineData(GuestImageType.Color1D, 0u, true, true, false)]
+    [InlineData(GuestImageType.Color3D, 2u, true, true, false)]
+    [InlineData(GuestImageType.Color3D, 2u, false, true, false)]
+    [InlineData(GuestImageType.Color3D, 2u, true, false, false)]
+    [InlineData(GuestImageType.Color2D, 1u, true, false, true)]
+    public void A16SampleKeepsBiasAndEachGradientVectorInItsOwnRegisters(GuestImageType type, uint dimension,
+        bool a16, bool g16, bool bias)
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan)) return;
+        var volume = type == GuestImageType.Color3D;
+        var height = type == GuestImageType.Color1D ? 1u : 8u;
+        var words = RegisterWords.Texture(FirstImageAddress << 8, GuestPixelFormat.Bits32Float, 8, height, type,
+            lastLevel: 2, maxMip: 2, layers: volume ? 8u : 1u);
+        var code = new List<Gen5ShaderInstruction>();
+        uint pc = 0;
+        for (uint i = 0; i < words.Length; i++, pc += 8)
+            code.Add(MoveScalar(pc, FirstImageRegister + i, words[i]));
+        code.AddRange(SamplerWords(ref pc, SamplerRegister));
+        static uint Pair(float lo, float hi) => BitConverter.HalfToUInt16Bits((Half)lo) |
+            ((uint)BitConverter.HalfToUInt16Bits((Half)hi) << 16);
+        // Only the vertical screen derivative of x contributes to the footprint. Unused halfwords contain poison.
+        var addresses = new List<uint>();
+        if (bias)
+            addresses.Add(Pair(0, 64));
+        else if (g16)
+            addresses.AddRange(volume ? [0, Pair(0, 64), Pair(0.25f, 0), Pair(0, 64)] : [Pair(0, 64), Pair(0.25f, 64)]);
+        else
+            addresses.AddRange([0, 0, 0, BitConverter.SingleToUInt32Bits(0.25f), 0, 0]);
+
+        if (a16)
+        {
+            addresses.Add(Pair(0.75f, type == GuestImageType.Color1D ? 64 : 0.25f));
+            if (volume) addresses.Add(Pair(0.25f, 64));
+        }
+        else
+            addresses.AddRange(new[] { 0.75f, 0.25f, 0.25f }.Select(BitConverter.SingleToUInt32Bits));
+        for (var i = 0; i < addresses.Count; i++, pc += 8)
+            code.Add(MoveVector(pc, (uint)i, addresses[i]));
+        var opcode = bias ? 0x25u : g16 ? 0xA2u : 0x22u;
+        var word = 0xF0000100u | (opcode & 0x7F) << 18 | (opcode >> 7) | dimension << 3;
+        var extra = FirstImageRegister / 4 << 16 | SamplerRegister / 4 << 21 | 4u << 8 | (a16 ? 1u << 30 : 0);
+        var decoded = SharpEmu.ShaderCompiler.Tests.DecodeHarness.Decode(word, extra, 0xBF810000).Instructions[0];
+        code.Add(decoded with { Pc = pc }); pc += 8;
+        code.Add(BufferAccess(pc, "BufferStoreDword", ResultRegister, vectorData: 4)); pc += 8;
+        code.Add(EndProgram(pc));
+        using var run = new Run(vulkan, Program([.. code]), UserData(), 1);
+        var request = ImageRequestBuilders.Texture(words, ImageRequestBuilders.ShapeOf(run.Resources.Info.Images[0])).Request;
+        var image = run.Harness.CreateImage(request.Description);
+        var copies = ImageTestHarness.WholeImageCopies(image.Description, 0);
+        var texels = new float[ImageTestHarness.WholeImageBytes(image.Description) / 4];
+        foreach (var copy in copies)
+        {
+            var at = (int)(copy.BufferOffset / 4);
+            for (uint z = 0; z < copy.ImageExtent.Depth; z++)
+                for (uint y = 0; y < copy.ImageExtent.Height; y++)
+                    for (uint x = 0; x < copy.ImageExtent.Width; x++)
+                        texels[at++] = 1000 * copy.ImageSubresource.MipLevel + 100 * ((uint)copy.ImageOffset.Z + z) + 10 * y + x;
+        }
+        run.Harness.UploadImage(image, MemoryMarshal.AsBytes<float>(texels), copies);
+        var views = new Dictionary<int, DescriptorImageInfo[]> { [run.ResourceAt(FirstImageAddress)] =
+            [new() { ImageView = image.GetOrCreateView(request.View), ImageLayout = ImageLayout.General }] };
+        run.Dispatch(run.BindImages(views, [run.Runner.CreateSampler(Filter.Nearest, maxLod: 2)]),
+            cmd => image.Transition(AccessFlags.ShaderReadBit, null, cmd));
+        Assert.Equal(bias ? 26f : volume ? 1113f : 1003f, BitConverter.UInt32BitsToSingle(run.ResultWord(0)));
+        run.Harness.AssertNoValidationMessages();
+    }
+
+    [Theory]
+    [InlineData(1, 0)]
+    [InlineData(0, 1)]
+    public void A16BiasedComparisonGatherReadsTheReferenceCoordinatesAndMinimumLevel(int bias, int minimum)
+    {
+        var vk = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vk)) return;
+        var registers = UserData();
+        RegisterWords.Texture(FirstImageAddress << 8, GuestPixelFormat.Bits32Float, 4, 4, lastLevel: 1, maxMip: 1)
+            .CopyTo(registers, FirstImageRegister);
+        registers[SamplerRegister] = 1u << 12; // reference less than depth
+        var program = Program(MoveVector(0, 0, 0xFFFF0000u | BitConverter.HalfToUInt16Bits((Half)bias)),
+            MoveVector(8, 1, 0x3F000000), MoveVector(16, 2, 0x38003800), MoveVector(24, 3, BitConverter.HalfToUInt16Bits((Half)minimum)),
+            SharpEmu.ShaderCompiler.Tests.DecodeHarness.Decode(0xF1380108u,
+                FirstImageRegister / 4 << 16 | SamplerRegister / 4 << 21 | 4u << 8 | 1u << 30, 0xBF810000).Instructions[0] with { Pc = 32 },
+            BufferAccess(40, "BufferStoreDwordx4", ResultRegister, vectorData: 4, dwords: 4), EndProgram(48));
+        using var run = new Run(vk, program, registers, 1);
+        var description = Describe(0, Format.D32Sfloat, GuestPixelFormat.Bits32Float, 4, 4, 2);
+        var depth = run.Harness.CreateImage(description);
+        var texels = new float[20];
+        texels[17] = texels[18] = 1f;
+        run.Harness.UploadImage(depth, MemoryMarshal.AsBytes<float>(texels), ImageTestHarness.WholeImageCopies(description, 0));
+        var depthView = new DescriptorImageInfo { ImageView = depth.GetOrCreateView(ImageViewDescription.Default with
+            { Format = Format.D32Sfloat, Aspect = ImageAspectFlags.DepthBit, Usage = ImageUsageFlags.SampledBit, LevelCount = 2 }), ImageLayout = ImageLayout.General };
+        var views = Enumerable.Range(0, run.Resources.Info.Images.Count).ToDictionary(i => i, _ => new[] { depthView });
+        var samplers = run.Resources.Info.Samplers.Select(s => run.Runner.CreateSampler(Filter.Nearest,
+            compare: s.DepthCompare ? CompareOp.Less : null)).ToArray();
+        run.Dispatch(run.BindImages(views, samplers), cmd => depth.Transition(AccessFlags.ShaderReadBit, null, cmd));
+        Assert.Equal(new[] { 1f, 0f, 1f, 0f }, Enumerable.Range(0, 4).Select(i => BitConverter.UInt32BitsToSingle(run.ResultWord(i))));
+        run.Harness.AssertNoValidationMessages();
+    }
+
+    [Fact]
+    public void CubeGradientsAndMinimumLevelsSelectTheRequestedFootprint()
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan)) return;
+        var cases = new (string Opcode, float Footprint, float Lod, uint Expected)[]
+        {
+            ("ImageSampleD", 1, 0, 0), ("ImageSampleD", 2, 0, 1), ("ImageSampleD", 16, 0, 4),
+            ("ImageSampleD", 0.000001f, 0, 0), ("ImageSampleD", 0, 0, 0),
+            ("ImageSampleDCl", 1, 3, 3), ("ImageSampleDCl", 16, 2, 4), ("ImageSampleDCl", 0, 2, 2),
+            ("ImageSampleL", 0, 2, 2), ("ImageSampleLz", 0, 0, 0),
+        };
+        var words = RegisterWords.Texture(FirstImageAddress << 8, GuestPixelFormat.Bits32Float, 64, 64, GuestImageType.Cube,
+            lastLevel: 6, maxMip: 6, layers: 6);
+        var code = new List<Gen5ShaderInstruction>();
+        uint pc = 0;
+        for (uint i = 0; i < 8; i++, pc += 8)
+            code.Add(MoveScalar(pc, FirstImageRegister + i, words[i]));
+        code.AddRange(SamplerWords(ref pc, SamplerRegister));
+        for (var i = 0; i < cases.Length; i++)
+        {
+            var (opcode, footprint, level, _) = cases[i];
+            var args = new List<float>();
+            if (opcode is "ImageSampleD" or "ImageSampleDCl")
+                args.AddRange([footprint / 64, 0, 0, footprint / 64]);
+            args.AddRange([1.5f, 1.5f, 0]); // center of the first cube face
+            if (opcode is "ImageSampleDCl" or "ImageSampleL") args.Add(level);
+            for (var j = 0; j < args.Count; j++, pc += 8)
+                code.Add(MoveVector(pc, (uint)j, BitConverter.SingleToUInt32Bits(args[j])));
+            code.Add(Image(pc, opcode, FirstImageRegister, SamplerRegister, dimension: 3, dmask: 1)); pc += 8;
+            code.Add(BufferAccess(pc, "BufferStoreDword", ResultRegister, i * 4, vectorData: 4)); pc += 8;
+        }
+        code.Add(EndProgram(pc));
+        using var run = new Run(vulkan, Program([.. code]), UserData(), 1);
+        var request = ImageRequestBuilders.Texture(words, ImageRequestBuilders.ShapeOf(run.Resources.Info.Images[0])).Request;
+        var image = run.Harness.CreateImage(request.Description);
+        var copies = ImageTestHarness.WholeImageCopies(image.Description, 0);
+        var texels = new float[ImageTestHarness.WholeImageBytes(image.Description) / 4];
+        foreach (var copy in copies)
+            Array.Fill(texels, (float)copy.ImageSubresource.MipLevel, (int)copy.BufferOffset / 4,
+                (int)(copy.ImageExtent.Width * copy.ImageExtent.Height));
+        run.Harness.UploadImage(image, MemoryMarshal.AsBytes<float>(texels), copies);
+        var views = new Dictionary<int, DescriptorImageInfo[]> { [run.ResourceAt(FirstImageAddress)] =
+            [new() { ImageView = image.GetOrCreateView(request.View), ImageLayout = ImageLayout.General }] };
+        run.Dispatch(run.BindImages(views, [run.Runner.CreateSampler(Filter.Nearest, maxLod: 6)]),
+            cmd => image.Transition(AccessFlags.ShaderReadBit, null, cmd));
+        Assert.Equal(7u, image.Description.Resources.Levels);
+        for (var i = 0; i < cases.Length; i++)
+            Assert.Equal((float)cases[i].Expected, BitConverter.UInt32BitsToSingle(run.ResultWord(i)));
+        run.Harness.AssertNoValidationMessages();
     }
 
     [Fact]

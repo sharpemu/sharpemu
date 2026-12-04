@@ -2,9 +2,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE;
+using SharpEmu.Libs.Gpu.GpuCommands;
+using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.Libs.Tests.Gpu.GpuCommands;
 using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using SharpEmu.ShaderCompiler;
@@ -21,7 +24,9 @@ public sealed class RenderExecutorPendingWritesTests : IDisposable
     {
         private long _sequence;
 
-        public long NextSequence() => ++_sequence;
+        public bool FailSequence { get; set; }
+
+        public long NextSequence() => FailSequence ? throw new InvalidOperationException("sequence unavailable") : ++_sequence;
 
         public List<ResolvedDraw> Draws { get; } = [];
 
@@ -85,6 +90,191 @@ public sealed class RenderExecutorPendingWritesTests : IDisposable
         Assert.False(_pending.TryGetPending(WrittenBuffer, 4, out _));
         Assert.False(_pending.TryGetPending(0x1_0000_0000, 4, out _));
         Assert.Equal(sequence, _pending.Released);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void AFailedWriterDoesNotTransferItsMarksToTheNextRecord(bool firstDraw, bool nextDraw)
+    {
+        _executor.IndirectArguments = new IndirectArgumentWindow(new RecordingCommandStreamHost());
+        const ulong next = WrittenBuffer + 0x1000;
+        void Issue(bool draw, ulong address)
+        {
+            if (draw)
+            {
+                _pipelines.Graphics = Programs(pixelStage: Stage(Program(ShaderStageKind.Pixel, buffers: [Written]),
+                    buffers: [BufferDescriptor(address, 4, 16)]));
+                _executor.DrawIndexed(7, Banks(), Indexed(6));
+            }
+            else
+            {
+                _pipelines.Compute = ComputeProgram(Stage(Program(ShaderStageKind.Compute, buffers: [Written]),
+                    buffers: [BufferDescriptor(address, 4, 16)]));
+                _executor.Dispatch(7, Banks(), 1, 1, 1, 0x41);
+            }
+        }
+
+        _sink.FailSequence = true;
+        Assert.Throws<InvalidOperationException>(() => Issue(firstDraw, WrittenBuffer));
+        _sink.FailSequence = false;
+        Issue(nextDraw, next);
+        Assert.False(_pending.HasPending(WrittenBuffer, 1));
+        Assert.True(_pending.TryGetPending(next, 1, out long sequence));
+        Assert.Equal(1, sequence);
+        _pending.Release(sequence);
+        Assert.False(_pending.HasPending(next, 1));
+    }
+
+    private IndirectArgumentWindow SaveOperands(params ulong[] addresses)
+    {
+        var window = new IndirectArgumentWindow(new RecordingCommandStreamHost());
+        _executor.IndirectArguments = window;
+        foreach (var address in addresses)
+        {
+            window.Fetch(address, 16);
+            Assert.True(window.BeforeShaderWrite(address, 16, (address, 16)));
+            Assert.True(window.HasSaved(address, 16));
+        }
+        return window;
+    }
+
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(false, false, true)]
+    [InlineData(false, true, false)]
+    [InlineData(false, true, true)]
+    [InlineData(true, false, false)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, false)]
+    [InlineData(true, true, true)]
+    public void DrawRetiresDepthAndOnlyWritableStencilOperands(bool deferred, bool depthWrite, bool stencilClear)
+    {
+        const ulong depth = RecordingCommandStreamHost.MemoryBase;
+        const ulong stencil = depth + 0x20000;
+        var banks = Banks();
+        banks.Context.DepthTarget = RegisterWords.Depth(depth, 64, 64, stencilBase: stencil, depthWrite: depthWrite)
+            with { RenderControl = stencilClear ? 2u : 0u };
+        var window = SaveOperands(depth, stencil);
+
+        if (deferred)
+        {
+            Assert.False(_executor.PrepareDeferredTargetWrites(banks, depth));
+            if (stencilClear) Assert.False(_executor.PrepareDeferredTargetWrites(banks, stencil));
+            Assert.True(window.HasSaved(depth, 16));
+            Assert.True(window.HasSaved(stencil, 16));
+            Assert.True(_executor.PrepareDeferredTargetWrites(banks, stencilClear ? stencil + 0x20000 : stencil));
+        }
+        else
+        {
+            _executor.DrawAuto(1, banks, Auto(3));
+            Assert.True(_pending.TryGetPending(depth, 16, out var sequence));
+            Assert.Equal(Assert.Single(_sink.Draws).Sequence, sequence);
+            Assert.Equal(stencilClear, _pending.TryGetPending(stencil, 16, out var stencilSequence));
+            if (stencilClear) Assert.Equal(sequence, stencilSequence);
+        }
+
+        Assert.False(window.HasSaved(depth, 16));
+        Assert.Equal(!stencilClear, window.HasSaved(stencil, 16));
+    }
+
+    [Fact]
+    public void ChangingOnlyStencilClearInvalidatesTheCachedWriteDecision()
+    {
+        const ulong depth = RecordingCommandStreamHost.MemoryBase;
+        const ulong stencil = depth + 0x20000;
+        var banks = Banks();
+        foreach (var clear in new[] { false, true, false })
+        {
+            banks.Context.DepthTarget = RegisterWords.Depth(depth, 64, 64, stencilBase: stencil)
+                with { RenderControl = clear ? 2u : 0u };
+            banks.MarkWritten(1u << (int)RegisterStamp.DepthTargets);
+            var window = SaveOperands(stencil);
+            Assert.Equal(!clear, _executor.PrepareDeferredTargetWrites(banks, stencil));
+            _executor.DrawAuto(1, banks, Auto(3));
+            Assert.Equal(!clear, window.HasSaved(stencil, 16));
+            Assert.Equal(clear, _pending.TryGetPending(stencil, 16, out _));
+            _pending.Release(_sink.Draws[^1].Sequence);
+        }
+    }
+
+    [Fact]
+    public void ReplacingOrDecliningDeferredTargetsPreservesOnlyTheWritesAlreadyIssued()
+    {
+        const ulong first = RecordingCommandStreamHost.MemoryBase + 0x20000;
+        const ulong second = first + 0x20000;
+        const ulong quiet = first - 0x10000;
+        var banks = Banks();
+        var window = SaveOperands(quiet);
+        void SetTarget(ulong address)
+        {
+            banks.Context.ColorTargets[0] = RegisterWords.Color(address, 64, 64);
+            banks.MarkWritten(1u << (int)RegisterStamp.ColorTargets);
+        }
+
+        SetTarget(first);
+        Assert.True(_executor.PrepareDeferredTargetWrites(banks));
+        SetTarget(second);
+        Assert.False(_executor.PrepareDeferredTargetWrites(banks, second));
+        window.Fetch(first, 16);
+        window.Fetch(second, 16);
+        Assert.False(window.Overlaps(first, 16));
+        Assert.True(window.Overlaps(second, 16));
+        Assert.True(window.HasSaved(quiet, 16));
+
+        Assert.True(_executor.PrepareDeferredTargetWrites(banks));
+        Assert.False(window.Overlaps(second, 16));
+        window.Clear();
+        window.Fetch(first, 16);
+        window.Fetch(second, 16);
+        Assert.True(window.Overlaps(first, 16));
+        Assert.True(window.Overlaps(second, 16));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(12)]
+    public void DeferredTargetRetainsItsOwnOperandAndInvalidatesAnotherWriterAtThePageEdge(int prefix)
+    {
+        const ulong target = RecordingCommandStreamHost.MemoryBase + 0x40000;
+        var address = target - (uint)prefix;
+        var banks = Banks();
+        banks.Context.ColorTargets[0] = RegisterWords.Color(target, 64, 64);
+        banks.MarkWritten(1u << (int)RegisterStamp.ColorTargets);
+        var window = new IndirectArgumentWindow(new RecordingCommandStreamHost());
+        _executor.IndirectArguments = window;
+        window.Fetch(address, 16);
+        window.Executing = (address, 16);
+        Assert.True(_executor.PrepareDeferredTargetWrites(banks));
+        Assert.True(window.HasSaved(address, 16));
+        window.Executing = default;
+        Assert.True(_executor.PrepareDeferredTargetWrites(banks));
+        Assert.False(window.Overlaps(address, 16));
+    }
+
+    [Fact]
+    public void ReadOnlyDepthBindThatLoadsAnHtileClearRetiresTheDepthOperand()
+    {
+        const ulong depth = RecordingCommandStreamHost.MemoryBase;
+        var banks = Banks();
+        var words = RegisterWords.Depth(depth, 64, 64, depthWrite: false);
+        banks.Context.DepthTarget = words with { ZInfo = words.ZInfo | (1u << 29), HtileBase = depth + 0x20000 };
+        _host.DepthMetadataClear = true;
+        var window = SaveOperands(depth);
+
+        Assert.False(_executor.PrepareDeferredTargetWrites(banks, depth));
+        Assert.True(window.HasSaved(depth, 16));
+        _executor.DrawAuto(1, banks, Auto(3));
+        var record = Assert.Single(_sink.Draws);
+        Assert.True(_pending.TryGetPending(depth, 16, out var sequence));
+        Assert.Equal(record.Sequence, sequence);
+        Assert.False(window.HasSaved(depth, 16));
+
+        new RenderRecorder(_host, _pipelines, strictDrawResources: true, _pending).Record(record);
+        Assert.False(Assert.Single(_host.DynamicStates).DepthWriteEnabled);
+        Assert.True(Assert.Single(_host.BegunRenderings).DepthStencilAttachment.DepthClear);
     }
 
     [Fact]

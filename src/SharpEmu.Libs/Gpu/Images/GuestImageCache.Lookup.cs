@@ -67,6 +67,27 @@ public sealed partial class GuestImageCache
 
     internal ulong CollectionTick => Volatile.Read(ref _collectionTick);
 
+    // Whether a lookup of the request would leave every image the GPU writes over its memory as it is: none of them holds the
+    // memory, or one holds it with the same backing, which the lookup then returns. A lookup of another shape over a target,
+    // a storage image or an image the GPU wrote would replace it, copy it across or put a new image beside it.
+    internal bool LookupLeavesGpuWrittenImages(in ImageRequest request, bool exactFormat)
+    {
+        using var held = _lock.Hold();
+        var gpuWritten = false;
+        foreach (var candidate in FindImagesInRange(request.Description.Data.Address, request.Description.Data.Size, pageOverlap: false))
+        {
+            var image = _slots[candidate];
+            if (HasSameBacking(image.Description, request.Description, exactFormat))
+            {
+                return true;
+            }
+
+            gpuWritten |= image.IsGpuModified || image.Uses.RenderTarget || image.Uses.DepthTarget || image.Uses.Storage;
+        }
+
+        return !gpuWritten;
+    }
+
     // What a remembered lookup still does on reuse: the image counts as used now. False when the
     // image is gone.
     public bool TryReuseAcquired(ResourceSlotIdentifier imageIdentifier, ulong backing)
@@ -247,13 +268,7 @@ public sealed partial class GuestImageCache
 
     private static bool SameDescription(in ImageDescription left, in ImageDescription right)
     {
-        if (left.Data != right.Data || left.Stencil != right.Stencil ||
-            left.HtileClearMask != right.HtileClearMask || left.PixelFormat != right.PixelFormat ||
-            left.GuestFormat != right.GuestFormat || left.Type != right.Type ||
-            left.Extent.Width != right.Extent.Width || left.Extent.Height != right.Extent.Height ||
-            left.Extent.Depth != right.Extent.Depth || left.Resources != right.Resources ||
-            left.Pitch != right.Pitch || left.BytesPerBlock != right.BytesPerBlock || left.FirstLevel != right.FirstLevel ||
-            left.Samples != right.Samples || left.TileMode != right.TileMode || left.Bgra16 != right.Bgra16)
+        if (!SameGuestLayout(left, right) || left.HtileClearMask != right.HtileClearMask || left.PixelFormat != right.PixelFormat)
         {
             return false;
         }
@@ -268,6 +283,21 @@ public sealed partial class GuestImageCache
             a.PackedColorClear.Uint32_1 != b.PackedColorClear.Uint32_1 ||
             a.PackedColorClear.Uint32_2 != b.PackedColorClear.Uint32_2 ||
             a.PackedColorClear.Uint32_3 != b.PackedColorClear.Uint32_3)
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    internal static bool SameGuestLayout(in ImageDescription left, in ImageDescription right)
+    {
+        if (left.Data != right.Data || left.Stencil != right.Stencil ||
+            left.GuestFormat != right.GuestFormat || left.Type != right.Type ||
+            left.Extent.Width != right.Extent.Width || left.Extent.Height != right.Extent.Height ||
+            left.Extent.Depth != right.Extent.Depth || left.Resources != right.Resources ||
+            left.Pitch != right.Pitch || left.BytesPerBlock != right.BytesPerBlock || left.FirstLevel != right.FirstLevel ||
+            left.Samples != right.Samples || left.TileMode != right.TileMode || left.Bgra16 != right.Bgra16)
         {
             return false;
         }

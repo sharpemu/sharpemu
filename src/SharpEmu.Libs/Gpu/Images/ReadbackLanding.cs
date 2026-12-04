@@ -4,8 +4,26 @@
 using System.Buffers;
 using System.IO.Hashing;
 using SharpEmu.HLE;
+using SharpEmu.HLE.GpuMemory;
+using SharpEmu.Libs.Kernel;
 
 namespace SharpEmu.Libs.Gpu.Images;
+
+// Shared by every pending copy of one image write, including after the image is evicted.
+internal sealed class ImageReadbackOwnership(GuestSpan range, long sequence)
+{
+    internal readonly GuestSpan Range = range;
+    internal readonly long Sequence = sequence;
+    internal AvlSpanSet? Superseded { get; private set; }
+
+    internal void KeepNewer(GuestSpan other, long writer)
+    {
+        var start = Math.Max(other.Address, Range.Address);
+        var end = Math.Min(other.End, Range.End);
+        if (writer <= Sequence || end <= start) return;
+        lock (this) (Superseded ??= new()).Add(start, end - start);
+    }
+}
 
 // The image readbacks of one cache that have not landed yet, in the order they were queued.
 internal sealed class ReadbackLandings
@@ -16,15 +34,29 @@ internal sealed class ReadbackLandings
     public ReadbackLanding[] Pending => Volatile.Read(ref _pending);
 
     // A readback queued over these guest bytes.
-    public ReadbackLanding Queue(ulong address, ReadOnlySpan<byte> snapshot)
+    public ReadbackLanding Queue(ulong address, ReadOnlySpan<byte> snapshot, ImageReadbackOwnership? ownership = null)
     {
-        var landing = new ReadbackLanding(this, address, snapshot);
+        var landing = new ReadbackLanding(this, address, snapshot, ownership);
         lock (_gate)
         {
+            if (ownership is not null)
+            {
+                foreach (var prior in _pending)
+                {
+                    if (prior.Ownership is not { } other) continue;
+                    ownership.KeepNewer(other.Range, other.Sequence);
+                    other.KeepNewer(ownership.Range, ownership.Sequence);
+                }
+            }
             _pending = [.. _pending, landing];
         }
 
         return landing;
+    }
+
+    internal void NoteGpuWrite(GuestSpan range, long sequence)
+    {
+        foreach (var landing in Pending) landing.Ownership?.KeepNewer(range, sequence);
     }
 
     public void Remove(ReadbackLanding landing)
@@ -71,8 +103,11 @@ internal sealed class ReadbackLanding
     private readonly object _gate = new();
     private bool _landed;
 
-    internal ReadbackLanding(ReadbackLandings queue, ulong address, ReadOnlySpan<byte> snapshot)
+    internal ImageReadbackOwnership? Ownership { get; }
+
+    internal ReadbackLanding(ReadbackLandings queue, ulong address, ReadOnlySpan<byte> snapshot, ImageReadbackOwnership? ownership)
     {
+        Ownership = ownership;
         _queue = queue;
         _address = address;
         _size = snapshot.Length;
@@ -125,7 +160,7 @@ internal sealed class ReadbackLanding
                 for (var windowStart = 0; windowStart < readback.Length; windowStart += WindowBytes)
                 {
                     var current = window.AsSpan(0, Math.Min(WindowBytes, readback.Length - windowStart));
-                    if (!backing.TryReadBacking(_address + (ulong)windowStart, current))
+                    if (!TryReadCurrent(backing, _address + (ulong)windowStart, current))
                     {
                         return false;
                     }
@@ -158,7 +193,7 @@ internal sealed class ReadbackLanding
 
                         var start = windowStart + first * PageBytes;
                         var length = Math.Min(end * PageBytes, current.Length) - first * PageBytes;
-                        if (!TryWriteRun(backing, start, readback.Slice(start, length)))
+                        if (!TryWriteOwnedBytes(backing, start, readback.Slice(start, length)))
                         {
                             return false;
                         }
@@ -184,6 +219,26 @@ internal sealed class ReadbackLanding
         return true;
     }
 
+    private bool TryWriteOwnedBytes(IGuestBackedSpace backing, int start, ReadOnlySpan<byte> bytes)
+    {
+        if (Ownership is not { } owner) return TryWriteRun(backing, start, bytes);
+        lock (owner)
+        {
+            var address = _address + (ulong)start;
+            if (owner.Superseded is not { } spans || !spans.Overlaps(address, (ulong)bytes.Length))
+                return TryWriteRun(backing, start, bytes);
+
+            var cursor = 0;
+            foreach (var skip in spans.GetOverlappingRanges(address, (ulong)bytes.Length))
+            {
+                var next = (int)(skip.Address - address);
+                if (cursor < next && !TryWriteRun(backing, start + cursor, bytes[cursor..next])) return false;
+                cursor = next + (int)skip.Size;
+            }
+            return cursor == bytes.Length || TryWriteRun(backing, start + cursor, bytes[cursor..]);
+        }
+    }
+
     // What a landing writes is no guest store to the readbacks still pending over those bytes:
     // a page they still hold unchanged takes the new bytes as its base, so the readback that
     // lands last still writes last.
@@ -199,7 +254,7 @@ internal sealed class ReadbackLanding
             }
         }
 
-        if (!backing.TryWriteBacking(address, bytes))
+        if (!backing.TryWriteBacking(address, bytes) && !KernelMemoryCompatExports.TryWritePrtBacking(backing, address, bytes))
         {
             return false;
         }
@@ -244,7 +299,7 @@ internal sealed class ReadbackLanding
         Span<byte> bytes = stackalloc byte[PageBytes];
         var length = Math.Min(PageBytes, _size - page * PageBytes);
         hash = 0;
-        if (!backing.TryReadBacking(_address + (ulong)page * PageBytes, bytes[..length]))
+        if (!TryReadCurrent(backing, _address + (ulong)page * PageBytes, bytes[..length]))
         {
             return false;
         }
@@ -252,6 +307,11 @@ internal sealed class ReadbackLanding
         hash = XxHash3.HashToUInt64(bytes[..length]);
         return true;
     }
+
+    // A residency change can leave holes in a queued window. Compare the resident bytes
+    // and apply the same page mask when landing each accepted run.
+    private static bool TryReadCurrent(IGuestBackedSpace backing, ulong address, Span<byte> bytes) =>
+        backing.TryReadBacking(address, bytes) || KernelMemoryCompatExports.TryReadPrtBacking(backing, address, bytes);
 
     private static ulong HashPage(ReadOnlySpan<byte> bytes, int start) =>
         XxHash3.HashToUInt64(bytes.Slice(start, Math.Min(PageBytes, bytes.Length - start)));

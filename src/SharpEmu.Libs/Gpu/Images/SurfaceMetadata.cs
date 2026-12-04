@@ -20,7 +20,7 @@ public sealed class SurfaceMetadata
     private uint _clearMask;
     private bool _upperSlicesClear;
     private readonly HashSet<uint> _upperSliceExceptions = new();
-    internal uint DccSliceCount = 32;
+    internal uint SliceCount = 32;
 
     public uint ClearMask
     {

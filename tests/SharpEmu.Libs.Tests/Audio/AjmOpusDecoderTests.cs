@@ -57,10 +57,10 @@ public sealed class AjmOpusDecoderTests
     public void UninitializedOrDisposedDecoderDoesNotConsumeInput()
     {
         using var decoder = new AjmOpusDecoder(2, Atrac9PcmEncoding.Signed16);
-        Assert.False(decoder.TryInitialize(Parameters(channels: 3)));
-        Assert.False(decoder.TryInitialize(Parameters(mapping: 1)));
-        Assert.False(decoder.TryInitialize(Parameters(rate: 44100)));
-        Assert.False(decoder.TryInitialize([]));
+        Assert.NotEqual(0, decoder.Initialize(Parameters(channels: 3)));
+        Assert.NotEqual(0, decoder.Initialize(Parameters(mapping: 2)));
+        Assert.NotEqual(0, decoder.Initialize(Parameters(rate: 44100)));
+        Assert.NotEqual(0, decoder.Initialize([]));
         var result = decoder.Decode(TonePacket(), new byte[4096], true);
         Assert.Equal(ResultNotInitialized, result.Status);
         Assert.Equal(0, result.InputConsumed);
@@ -69,12 +69,40 @@ public sealed class AjmOpusDecoderTests
     }
 
     [NativeOpusFact]
+    public void SurroundDecodePlacesIndependentMonoBetweenCoupledChannels()
+    {
+        using var stereo = new AjmOpusDecoder(2, Atrac9PcmEncoding.Signed16);
+        using var surround = new AjmOpusDecoder(8, Atrac9PcmEncoding.Signed16);
+        Assert.Equal(0, stereo.Initialize(Parameters()));
+        Assert.Equal(0, surround.Initialize(Parameters(3, mapping: 1)));
+        var tone = TonePacket();
+        byte[] multistream = [0, 0, tone[2], (byte)(tone.Length - 3), .. tone[3..], 0xf8, 0xff, 0xfe];
+        BinaryPrimitives.WriteUInt16LittleEndian(multistream, (ushort)(multistream.Length - 2));
+        var reference = new byte[960 * 4];
+        var actual = new byte[960 * 6];
+        Assert.Equal(reference.Length, stereo.Decode(tone, reference, false).OutputWritten);
+        Assert.Contains(reference, value => value != 0);
+        Assert.Equal(actual.Length, surround.Decode(multistream, actual, false).OutputWritten);
+        for (var i = 0; i < 960; i++)
+        {
+            Assert.Equal(reference.AsSpan(i * 4, 2).ToArray(), actual.AsSpan(i * 6, 2).ToArray());
+            Assert.Equal(0, BinaryPrimitives.ReadInt16LittleEndian(actual.AsSpan(i * 6 + 2)));
+            Assert.Equal(reference.AsSpan(i * 4 + 2, 2).ToArray(), actual.AsSpan(i * 6 + 4, 2).ToArray());
+        }
+        for (uint n = 1; n <= 8; n++)
+            Assert.Equal(0, surround.Initialize(Parameters(n, mapping: 1)));
+        Assert.Equal(0, stereo.Initialize(Parameters(2, mapping: 255)));
+        Assert.Equal(unchecked((int)0x80000040), stereo.Initialize(Parameters(3, mapping: 1)));
+        Assert.Equal(ResultNotInitialized, stereo.Decode(tone, reference, false).Status);
+    }
+
+    [NativeOpusFact]
     public void NativeDecodeProducesInterleavedPcmInAllEncodings()
     {
         foreach (var encoding in Enum.GetValues<Atrac9PcmEncoding>())
         {
             using var decoder = new AjmOpusDecoder(2, encoding);
-            Assert.True(decoder.TryInitialize(Parameters()));
+            Assert.Equal(0, decoder.Initialize(Parameters()));
             var packet = TonePacket();
             var input = packet.Concat(packet).ToArray();
             var bytes = encoding == Atrac9PcmEncoding.Signed16 ? 2 : 4;
@@ -93,7 +121,7 @@ public sealed class AjmOpusDecoderTests
     public void PendingPcmSurvivesSmallOutputBuffersAndResetDiscardsIt()
     {
         using var decoder = new AjmOpusDecoder(2, Atrac9PcmEncoding.Signed16);
-        Assert.True(decoder.TryInitialize(Parameters()));
+        Assert.Equal(0, decoder.Initialize(Parameters()));
         var packet = TonePacket();
         var reference = new byte[3840];
         Assert.Equal(reference.Length, decoder.Decode(packet, reference, false).OutputWritten);
@@ -115,7 +143,7 @@ public sealed class AjmOpusDecoderTests
     public void GaplessSkipsLeadInAndHonorsSampleLimit()
     {
         using var decoder = new AjmOpusDecoder(2, Atrac9PcmEncoding.Signed16);
-        Assert.True(decoder.TryInitialize(Parameters()));
+        Assert.Equal(0, decoder.Initialize(Parameters()));
         decoder.SetGapless(700, 100, true);
         var result = decoder.Decode(TonePacket(), new byte[4096], false);
         Assert.Equal(700 * 4, result.OutputWritten);
@@ -132,7 +160,7 @@ public sealed class AjmOpusDecoderTests
         foreach (var ratio in new[] { 0.5f, 0.8908987f, 2f })
         {
             using var decoder = new AjmOpusDecoder(2, Atrac9PcmEncoding.Signed16);
-            Assert.True(decoder.TryInitialize(Parameters()));
+            Assert.Equal(0, decoder.Initialize(Parameters()));
             decoder.SetResampleParameters(ratio, 1);
             var packet = TonePacket();
             var input = Enumerable.Range(0, 10).SelectMany(_ => packet).ToArray();

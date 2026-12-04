@@ -185,6 +185,26 @@ public sealed class GpuCommandInterpreterLabelTests
         Assert.Equal(9u, runner.Host.EndOfPipeWrites[^1].ContextId);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void UnmatchedFlipReleaseWritesBackTheLabelAndInterrupts(bool hasFlipSlot)
+    {
+        const ulong value = 0x1234_5678_9abc_def0;
+        var runner = new StreamRunner();
+        runner.Host.FlipSlot = hasFlipSlot;
+        var packet = StreamRunner.Packet(PacketOpcode.ReleaseMemory, 0x06200504, 0x42010000,
+            StreamRunner.Low(Label), StreamRunner.High(Label), StreamRunner.Low(value), StreamRunner.High(value), 0x080000ab);
+
+        Assert.Equal(SubmissionProgress.Complete, runner.Run(packet));
+        Assert.Equal(value, runner.Host.ReadQword(Label));
+        var write = Assert.Single(runner.Host.EndOfPipeWrites);
+        Assert.Equal(EndOfPipeWriteKind.InterruptWriteBack64, write.Kind);
+        Assert.Equal(0xabu, write.ContextId);
+        Assert.Equal(new[] { "barrier", "eop InterruptWriteBack64" },
+            runner.Host.Calls.Where(call => call == "barrier" || call.StartsWith("eop ")));
+    }
+
     [Fact]
     public void ReleaseMemoryNative_NoDataOrSelectorFour_OnlyInterrupts()
     {

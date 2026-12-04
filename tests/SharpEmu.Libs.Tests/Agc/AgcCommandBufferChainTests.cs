@@ -148,8 +148,8 @@ public sealed class AgcCommandBufferChainTests
     }
 
     [Theory]
-    [InlineData(0u, 0x0F30_0123u)]
-    [InlineData(2u, 0x2F30_0123u)]
+    [InlineData(0u, 0x0F90_0123u)]
+    [InlineData(2u, 0x2F90_0123u)]
     public void AcbJump_EncodesCachePolicyAndSizeAndAlwaysChains(uint cachePolicy, uint control)
     {
         var memory = new FakeCpuMemory(BaseAddress, MemorySize);
@@ -191,7 +191,7 @@ public sealed class AgcCommandBufferChainTests
     }
 
     [Fact]
-    public void AcbJump_RejectsAnOutOfRangeCachePolicy()
+    public void AcbJump_EncodesTheLowPolicyBits()
     {
         var memory = new FakeCpuMemory(BaseAddress, MemorySize);
         var ctx = new CpuContext(memory, Generation.Gen5);
@@ -204,8 +204,8 @@ public sealed class AgcCommandBufferChainTests
 
         AgcExports.AcbJump(ctx);
 
-        Assert.Equal(0ul, ctx[CpuRegister.Rax]);
-        Assert.Equal(0u, ReadUInt32(memory, FirstLinkAddress));
+        Assert.Equal(FirstLinkAddress, ctx[CpuRegister.Rax]);
+        Assert.Equal(0x0F90_0456u, ReadUInt32(memory, FirstLinkAddress + 12));
     }
 
     [Fact]
@@ -344,7 +344,7 @@ public sealed class AgcCommandBufferChainTests
     }
 
     [Fact]
-    public void BranchPatch_EncodesTargetAndSizeAndKeepsTheCallMode()
+    public void BranchPatch_ChangesOnlyTheThenTarget()
     {
         var memory = new FakeCpuMemory(BaseAddress, MemorySize);
         var ctx = new CpuContext(memory, Generation.Gen5);
@@ -356,9 +356,14 @@ public sealed class AgcCommandBufferChainTests
         ctx[CpuRegister.Rcx] = 0x123;
         Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_OK, AgcExports.Unknown7Wa3ae(ctx));
 
-        Assert.Equal(0x1234_5678u, ReadUInt32(memory, branch + 4));
-        Assert.Equal(0xABCDu, ReadUInt32(memory, branch + 8));
-        Assert.Equal(0x2000_0123u, ReadUInt32(memory, branch + 12));
+        Assert.Equal(PacketHeader.Make(14, PacketOpcode.IndirectBuffer), ReadUInt32(memory, branch));
+        Assert.Equal(1u, ReadUInt32(memory, branch + 4));
+        Assert.Equal(WaitLabelAddress, ReadUInt64(memory, branch + 8));
+        Assert.Equal(0x1234_5678u, ReadUInt32(memory, branch + 32));
+        Assert.Equal(0xABCDu, ReadUInt32(memory, branch + 36));
+        Assert.Equal(0x2000_0123u, ReadUInt32(memory, branch + 40));
+        Assert.Equal(0u, ReadUInt32(memory, branch + 44));
+        Assert.Equal(0x3000_0000u, ReadUInt32(memory, branch + 52));
     }
 
     [Fact]
@@ -379,9 +384,11 @@ public sealed class AgcCommandBufferChainTests
 
     // What a title runs to start a continuation: size a branch and a one-dword NOP with the GetSize exports, write the branch with no
     // target yet, write the NOP right after it, and patch the branch to call the NOP. The command processor calls the NOP, returns past
-    // the branch and reaches what the title writes next.
-    [Fact]
-    public void BranchPatchedToItsFollowingNop_LetsTheStreamReachWhatFollows()
+    // the branch and reaches what the title writes next, also for a branch without a predicate (mode 0 and no compare address).
+    [Theory]
+    [InlineData(1u, WaitLabelAddress)]
+    [InlineData(0u, 0ul)]
+    public void BranchPatchedToItsFollowingNop_LetsTheStreamReachWhatFollows(uint mode, ulong compareAddress)
     {
         var memory = new FakeCpuMemory(BaseAddress, MemorySize);
         var ctx = new CpuContext(memory, Generation.Gen5);
@@ -389,7 +396,7 @@ public sealed class AgcCommandBufferChainTests
         var branchBytes = (uint)AgcExports.CbBranchGetSize(ctx);
         ctx[CpuRegister.Rdi] = 1;
         var nopBytes = (uint)AgcExports.CbNopGetSize(ctx);
-        var branch = WriteBranch(ctx, memory, FirstLinkAddress);
+        var branch = WriteBranch(ctx, memory, FirstLinkAddress, mode, compareAddress);
         ctx[CpuRegister.Rdi] = CommandBufferAddress;
         ctx[CpuRegister.Rsi] = 1;
         Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_OK, AgcExports.CbNop(ctx));
@@ -411,16 +418,16 @@ public sealed class AgcCommandBufferChainTests
         Assert.Equal(afterNop, StreamOf(memory).SnapshotBlocked().SampleWaitAddress);
     }
 
-    // sceAgcCbBranch(cb, mode 1, function 0, no compare address, mask 0, reference 0, policy 0, no then buffer, 0 dwords, policy 3, no else
-    // buffer, 0 dwords): the first six arguments are registers, the other six are on the stack.
-    private static ulong WriteBranch(CpuContext ctx, FakeCpuMemory memory, ulong linkAddress)
+    // The branch takes six register arguments and six stack arguments. By default it uses mode 1, an always-true
+    // comparison at a mapped address, zero mask and reference, and empty then/else buffers with policies 0 and 3.
+    private static ulong WriteBranch(CpuContext ctx, FakeCpuMemory memory, ulong linkAddress, uint mode = 1, ulong compareAddress = WaitLabelAddress)
     {
         PointCommandBufferAt(memory, linkAddress);
         ctx[CpuRegister.Rsp] = StackAddress;
         ctx[CpuRegister.Rdi] = CommandBufferAddress;
-        ctx[CpuRegister.Rsi] = 1;
+        ctx[CpuRegister.Rsi] = mode;
         ctx[CpuRegister.Rdx] = 0;
-        ctx[CpuRegister.Rcx] = 0;
+        ctx[CpuRegister.Rcx] = compareAddress;
         ctx[CpuRegister.R8] = 0;
         ctx[CpuRegister.R9] = 0;
         WriteUInt64(memory, StackAddress + 8, 0);
@@ -468,6 +475,24 @@ public sealed class AgcCommandBufferChainTests
         Assert.Equal(0x1234_5678u, ReadUInt32(memory, FirstLinkAddress + 4));
         Assert.Equal(0xABCDu, ReadUInt32(memory, FirstLinkAddress + 8));
         Assert.Equal(0x3F20_0123u | (mode << 20), ReadUInt32(memory, FirstLinkAddress + 12));
+    }
+
+    [Fact]
+    public void JumpPatch_EncodesTheFullTargetAndMasksTheGuestFields()
+    {
+        var memory = new FakeCpuMemory(BaseAddress, MemorySize);
+        var ctx = new CpuContext(memory, Generation.Gen5);
+        WriteUInt32(memory, FirstLinkAddress, PacketHeader.Make(4, PacketOpcode.IndirectBuffer));
+        WriteUInt32(memory, FirstLinkAddress + 4, 2);
+        WriteUInt32(memory, FirstLinkAddress + 12, 0x0F30_0000);
+        ctx[CpuRegister.Rdi] = FirstLinkAddress;
+        ctx[CpuRegister.Rsi] = 0x102;
+        ctx[CpuRegister.Rdx] = 0x1234_0000_1111_1110;
+        ctx[CpuRegister.Rcx] = 0x1230_0056;
+
+        Assert.Equal(0, AgcExports.UnknownIkfdt(ctx));
+        Assert.Equal(0x1234_0000_1111_1110UL, ReadUInt64(memory, FirstLinkAddress + 4));
+        Assert.Equal(0x2F30_0056u, ReadUInt32(memory, FirstLinkAddress + 12));
     }
 
     [Fact]

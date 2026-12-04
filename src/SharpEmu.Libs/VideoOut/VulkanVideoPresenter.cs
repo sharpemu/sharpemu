@@ -224,6 +224,10 @@ internal static unsafe partial class VulkanVideoPresenter
         return score;
     }
 
+    // NVIDIA's compiler spends about 45 ms on each subgroup vote and little on a ballot; on other drivers the ballot form
+    // only grows the module, so they keep the vote.
+    internal static bool SubgroupVotesAsBallotsFor(DriverId driver) => driver == DriverId.NvidiaProprietary;
+
     internal static int ComputeDevicePenalty(PhysicalDeviceProperties properties, bool isWindows)
     {
         var penalty = 0;
@@ -310,6 +314,8 @@ internal static unsafe partial class VulkanVideoPresenter
             _hostBufferPool = new VulkanHostBufferPool(
                 MaximumCachedHostBufferBytes,
                 DestroyHostBufferAllocation);
+            // Before the window: SDL loads the Vulkan driver when it creates it (DriverShaderCacheFolder).
+            DriverShaderCacheFolder.ApplyForTitle();
             _window = new SdlHostWindow(
                 VideoOutExports.GetWindowTitle(),
                 _videoOptions,

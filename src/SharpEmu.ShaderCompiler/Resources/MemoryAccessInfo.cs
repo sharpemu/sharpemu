@@ -185,7 +185,7 @@ public sealed class MemoryAccessTable
                 case Gen5ImageControl image:
                     table.Add(FromImage(instruction, image));
                     break;
-                case Gen5RayIntersectControl:
+                case Gen5RayIntersectControl ray:
                     // BVH nodes use device addresses, not an image binding.
                     table.Add(new MemoryAccessInfo
                     {
@@ -193,8 +193,8 @@ public sealed class MemoryAccessTable
                         Opcode = instruction.Opcode,
                         Kind = MemoryResourceKind.None,
                         Access = MemoryAccess.None,
-                        DataDwords = Gen5RayIntersectControl.ResultDwords,
-                        ComponentCount = Gen5RayIntersectControl.ResultDwords,
+                        DataDwords = ray.DestinationDwords,
+                        ComponentCount = ray.DestinationDwords,
                     });
                     break;
                 case Gen5DataShareControl share:
@@ -208,7 +208,7 @@ public sealed class MemoryAccessTable
                         Opcode = instruction.Opcode,
                         Kind = share.Gds ? MemoryResourceKind.GlobalDataShare : MemoryResourceKind.LocalDataShare,
                         Access = DataShareAccess(instruction.Opcode),
-                        Offset = share.SingleOffsetBytes,
+                        Offset = instruction.Opcode == "DsBvhStackPush8Pop1RtnB32" ? 0 : share.SingleOffsetBytes,
                     });
                     break;
             }
@@ -247,7 +247,7 @@ public sealed class MemoryAccessTable
         uint numberFormat = 0;
         if (control.Typed)
         {
-            Gfx10UnifiedFormat.TryDecode(control.TypedFormat, out dataFormat, out numberFormat);
+            Gfx10UnifiedFormat.TryDecodeBuffer(control.TypedFormat, out dataFormat, out numberFormat);
         }
 
         return new MemoryAccessInfo
@@ -302,6 +302,12 @@ public sealed class MemoryAccessTable
         };
     }
 
+    public static bool IsImageComparison(string opcode) =>
+        opcode.StartsWith("ImageGather4C", StringComparison.Ordinal) ||
+        opcode.StartsWith("ImageSampleC", StringComparison.Ordinal) &&
+        !opcode.StartsWith("ImageSampleCl", StringComparison.Ordinal) &&
+        !opcode.StartsWith("ImageSampleCd", StringComparison.Ordinal);
+
     private static MemoryAccessInfo FromImage(Gen5ShaderInstruction instruction, Gen5ImageControl control)
     {
         var opcode = instruction.Opcode;
@@ -310,8 +316,7 @@ public sealed class MemoryAccessTable
         var sampled = opcode.StartsWith("ImageSample", StringComparison.Ordinal) ||
             opcode.StartsWith("ImageGather", StringComparison.Ordinal) ||
             opcode == "ImageGetLod";
-        var compare = (opcode.StartsWith("ImageSampleC", StringComparison.Ordinal) && !opcode.StartsWith("ImageSampleCd", StringComparison.Ordinal)) ||
-            opcode.StartsWith("ImageGather4C", StringComparison.Ordinal);
+        var compare = IsImageComparison(opcode);
         var mimgOpcode = instruction.Words.Count != 0
             ? ((instruction.Words[0] >> 18) & 0x7F) | ((instruction.Words[0] & 1) << 7)
             : 0u;
@@ -367,7 +372,7 @@ public sealed class MemoryAccessTable
     }
 
     private static MemoryAccess DataShareAccess(string opcode) =>
-        Gen5ShaderTranslator.IsDataShareAtomic(opcode) ? MemoryAccess.Atomic
+        opcode == "DsBvhStackPush8Pop1RtnB32" || Gen5ShaderTranslator.IsDataShareAtomic(opcode) ? MemoryAccess.Atomic
         : opcode.StartsWith("DsWrite", StringComparison.Ordinal) ? MemoryAccess.Write
         : MemoryAccess.Read;
 }

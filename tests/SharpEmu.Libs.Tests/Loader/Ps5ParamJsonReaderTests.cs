@@ -9,6 +9,33 @@ namespace SharpEmu.Libs.Tests.Loader;
 
 public sealed class Ps5ParamJsonReaderTests
 {
+    [Theory]
+    [InlineData("{}", 448, 12288)]
+    [InlineData("""{"kernel":{"flexibleMemorySize":312475648}}""", 298, 12438)]
+    [InlineData("""{"kernel":{"flexibleMemorySize":1073741824}}""", 1024, 11712)]
+    [InlineData("""{"kernel":{"cpuPageTableSize":268435456,"gpuPageTableSize":268435456},"amm":{"pagetableMemorySizeInMib":256}}""", 448, 11712)]
+    public void SplitsTitleMemoryBetweenTheConfiguredPools(string json, ulong flexibleMiB, ulong directMiB)
+    {
+        Ps5ParamJsonReader.TryReadPs5Param(Encoding.UTF8.GetBytes(json), out _, out var budget);
+        Assert.Equal(flexibleMiB << 20, budget!.Value.FlexibleBytes);
+        Assert.Equal(directMiB << 20, budget.Value.DirectBytes);
+    }
+
+    [Theory]
+    [InlineData("""{"flexibleMemorySize":1048576,"cpuPageTableSize":268435456}""", 448, 12096)]
+    [InlineData("""{"flexibleMemorySize":1543503872}""", 448, 12288)]
+    [InlineData("""{"flexibleMemorySize":-1}""", 448, 12288)]
+    [InlineData("""{"flexibleMemorySize":312475648,"cpuPageTableSize":"invalid"}""", 298, 12438)]
+    [InlineData("""{"cpuPageTableSize":12884901888,"gpuPageTableSize":1073741824}""", 448, 64)]
+    public void IgnoresInvalidSizesAndRetainsValidFields(string kernel, ulong flexibleMiB, ulong directMiB)
+    {
+        var json = $$$"""{"titleId":"TEST","kernel":{{{kernel}}},"amm":{"pagetableMemorySizeInMib":18446744073709551615}}""";
+        var info = Ps5ParamJsonReader.TryReadPs5Param(Encoding.UTF8.GetBytes(json), out _, out var budget);
+        Assert.Equal("TEST", info.TitleId);
+        Assert.Equal(flexibleMiB << 20, budget!.Value.FlexibleBytes);
+        Assert.Equal(directMiB << 20, budget.Value.DirectBytes);
+    }
+
     [Fact]
     public void ReadsTheConceptIdSharedByRegionalReleases()
     {

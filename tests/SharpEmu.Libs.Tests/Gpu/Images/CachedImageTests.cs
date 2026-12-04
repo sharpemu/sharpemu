@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Buffers.Binary;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Images;
@@ -545,6 +546,31 @@ public sealed unsafe class CachedImageTests : IClassFixture<HeadlessVulkanFixtur
         harness.UploadImage(image, pattern, copies);
         Assert.Equal(new ImageAccessState(PipelineStageFlags.TransferBit | PipelineStageFlags.AllGraphicsBit | PipelineStageFlags.ComputeShaderBit, AccessFlags.ShaderReadBit | AccessFlags.TransferReadBit, ImageLayout.General), image.Backing.State);
         Assert.Equal(pattern, harness.ReadImage(image, copies, bytes));
+        harness.AssertNoValidationMessages();
+    }
+
+    [Fact]
+    public void Packed1555TransfersPreserveEveryGuestWord()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new ImageTestHarness(_vulkan);
+        var words = RegisterWords.Texture(ArrayBackedSpace.Base, GuestPixelFormat.Bits5_5_5_1UNorm, 256, 256);
+        var description = ImageRequestBuilders.Texture(words, new ShaderImageShape(false, false, false, false, TextureNumericClass.Float)).Request.Description;
+        Assert.Equal(2u, description.BytesPerBlock);
+        var data = new byte[256 * 256 * 2];
+        for (var word = 0; word <= ushort.MaxValue; word++)
+        {
+            BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(word * 2), (ushort)word);
+        }
+
+        // Copy between the former texture backing and the backing selected by the current descriptor.
+        var source = harness.CreateImage(description);
+        var destination = harness.CreateImage(description with { PixelFormat = Format.R5G5B5A1UnormPack16 });
+        var copies = ImageTestHarness.WholeImageCopies(description, 0);
+        harness.UploadImage(source, data, copies);
+        Assert.Equal(data, harness.ReadImage(source, copies, (ulong)data.Length));
+        harness.Run(() => destination.CopyFrom(source));
+        Assert.Equal(data, harness.ReadImage(destination, copies, (ulong)data.Length));
         harness.AssertNoValidationMessages();
     }
 

@@ -19,6 +19,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             ShutdownScheduler();
             _occlusionQueries?.Dispose();
+            _lodStatistics?.Dispose();
             _occlusionQueries = null;
             if (_debugUtils is not null && _debugMessenger.Handle != 0)
             {
@@ -36,6 +37,7 @@ internal static unsafe partial class VulkanVideoPresenter
             StopShaderPrewarm();
             DrainPendingComputePipelines();
             DrainPendingGraphicsPipelines();
+            FinishPipelineCacheCheckpoint();
             SavePipelineCache(force: true);
             DrainFrameSlots();
             CollectCompletedGuestSubmissions(waitForOldest: false);
@@ -69,6 +71,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
             DrainFlipSnapshotPool();
             DestroySwapchainResources();
+            DestroySuperResolutionStaging(_superResolutionStaging);
+            _superResolutionStaging = null;
             _superResolution?.Dispose();
             _superResolution = null;
             _streamline = null;

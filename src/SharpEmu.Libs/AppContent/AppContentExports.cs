@@ -5,7 +5,6 @@ using SharpEmu.HLE;
 using SharpEmu.Libs.Kernel;
 using SharpEmu.Libs.Np;
 using System.Buffers.Binary;
-using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
 
@@ -15,6 +14,10 @@ public static class AppContentExports
 {
     private const ulong FallbackAvailableSpaceKb = 1024UL * 1024UL; // 1 GiB
     private const int AppContentErrorParameter = unchecked((int)0x80D90002);
+    private const int AppContentErrorBusy = unchecked((int)0x80D90003);
+    private const int AppContentErrorNotMounted = unchecked((int)0x80D90004);
+    private const int AppContentErrorNotFound = unchecked((int)0x80D90005);
+    private const int AppContentErrorMountFull = unchecked((int)0x80D90006);
     private const int AppContentErrorDrmNoEntitlement = unchecked((int)0x80D90007);
     private const int MountPointSize = 16;
     private const int EntitlementLabelSize = 17;
@@ -23,11 +26,8 @@ public static class AppContentExports
     private const uint AppParamSkuFlag = 0;
     private const int AppParamSkuFlagFull = 3;
 
-    // Each add-on package gets its own guest mount point, as the SDK does; mounting the
-    // same label again returns the mount point it already has.
-    private static readonly ConcurrentDictionary<string, string> AddcontMounts = new(StringComparer.Ordinal);
+    private static readonly Dictionary<string, string> AddcontMounts = new(StringComparer.Ordinal);
     private static readonly object AddcontMountGate = new();
-    private static int _addcontMountIndex = -1;
 
     public static void ResetRuntimeState()
     {
@@ -39,7 +39,6 @@ public static class AppContentExports
             }
 
             AddcontMounts.Clear();
-            Volatile.Write(ref _addcontMountIndex, -1);
         }
 
         AddcontEntitlements.ResetRuntimeState();
@@ -54,6 +53,19 @@ public static class AppContentExports
     {
         var initParamAddress = ctx[CpuRegister.Rdi];
         var bootParamAddress = ctx[CpuRegister.Rsi];
+        if (ctx.TargetGeneration == Generation.Gen5)
+        {
+            if (bootParamAddress != 0)
+            {
+                Span<byte> boot = stackalloc byte[40];
+                boot.Clear();
+                if (!ctx.Memory.TryWrite(bootParamAddress, boot))
+                    return ctx.SetReturn(OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+            }
+
+            return ctx.SetReturn(0);
+        }
+
         if (initParamAddress == 0 || bootParamAddress == 0)
         {
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
@@ -134,65 +146,86 @@ public static class AppContentExports
         LibraryName = "libSceAppContent")]
     public static int AppContentAddcontMount(CpuContext ctx)
     {
-        var entitlementLabelAddress = ctx[CpuRegister.Rsi];
-        var mountPointAddress = ctx[CpuRegister.Rdx];
-        if (entitlementLabelAddress == 0 || mountPointAddress == 0)
-        {
+        var gen5 = ctx.TargetGeneration == Generation.Gen5;
+        var labelAddress = ctx[CpuRegister.Rsi];
+        var output = ctx[CpuRegister.Rdx];
+        if ((gen5 && (uint)ctx[CpuRegister.Rdi] != 0) || labelAddress == 0 || output == 0)
             return ctx.SetReturn(AppContentErrorParameter);
-        }
 
         Span<byte> labelBytes = stackalloc byte[EntitlementLabelSize];
-        if (!ctx.Memory.TryRead(entitlementLabelAddress, labelBytes))
-        {
+        Span<byte> pointBytes = stackalloc byte[MountPointSize];
+        pointBytes.Clear();
+        if (!ctx.Memory.TryRead(labelAddress, labelBytes) || !ctx.Memory.TryWrite(output, pointBytes))
             return ctx.SetReturn(OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
-        }
 
         var label = ReadLabel(labelBytes);
         if (!AddcontEntitlements.IsValidLabel(label))
-        {
-            TraceAppContent("addcont_mount rejected an invalid label");
-            return ctx.SetReturn(AppContentErrorParameter);
-        }
+            return ctx.SetReturn(gen5 ? AppContentErrorNotFound : AppContentErrorParameter);
+        if (!AddcontEntitlements.TryResolvePackageRoot(label, out var root))
+            return ctx.SetReturn(gen5 ? AppContentErrorNotFound : AppContentErrorDrmNoEntitlement);
 
-        TraceAppContent($"addcont_mount label='{label}'");
-
-        // Only an add-on package present on disk is mounted; any other label is refused as
-        // before, so titles without installed add-ons keep their usual behaviour.
-        if (!AddcontEntitlements.TryResolvePackageRoot(label, out var packageRoot))
+        lock (AddcontMountGate)
         {
-            Span<byte> emptyMountPoint = stackalloc byte[MountPointSize];
-            emptyMountPoint.Clear();
-            if (!ctx.Memory.TryWrite(mountPointAddress, emptyMountPoint))
+            if (AddcontMounts.TryGetValue(label, out var existing))
             {
+                if (gen5) return ctx.SetReturn(AppContentErrorBusy);
+                Encoding.ASCII.GetBytes(existing, pointBytes);
+                return ctx.SetReturn(ctx.Memory.TryWrite(output, pointBytes) ? 0 :
+                    (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+            }
+            if (gen5 && AddcontMounts.Count >= 64) return ctx.SetReturn(AppContentErrorMountFull);
+            int index = 0;
+            while (AddcontMounts.ContainsValue($"/addcont{index}")) index++;
+            var point = $"/addcont{index}";
+            KernelMemoryCompatExports.RegisterGuestPathMount(point, root, readOnly: true);
+            Encoding.ASCII.GetBytes(point, pointBytes);
+            if (!ctx.Memory.TryWrite(output, pointBytes))
+            {
+                KernelMemoryCompatExports.UnregisterGuestPathMount(point);
                 return ctx.SetReturn(OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
             }
-
-            return ctx.SetReturn(AppContentErrorDrmNoEntitlement);
+            AddcontMounts.Add(label, point);
         }
 
-        // Each package gets its own guest mount point backed by its host folder.
-        if (!AddcontMounts.TryGetValue(label, out var mountPoint))
+        if (gen5)
         {
-            lock (AddcontMountGate)
+            // The native service creates the discovery directory best-effort after a successful mount.
+            try
             {
-                if (!AddcontMounts.TryGetValue(label, out mountPoint))
-                {
-                    mountPoint = $"/addcont{Interlocked.Increment(ref _addcontMountIndex)}";
-                    KernelMemoryCompatExports.RegisterGuestPathMount(mountPoint, packageRoot);
-                    AddcontMounts[label] = mountPoint;
-                }
+                var path = KernelMemoryCompatExports.ResolveGuestPath("/download0/pdlc");
+                if (!string.IsNullOrEmpty(path)) Directory.CreateDirectory(path);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                TraceAppContent($"addcont_mount could not create /download0/pdlc: {e.Message}");
             }
         }
+        return ctx.SetReturn(0);
+    }
 
-        Span<byte> mountPointBytes = stackalloc byte[MountPointSize];
-        mountPointBytes.Clear();
-        Encoding.ASCII.GetBytes(mountPoint).CopyTo(mountPointBytes);
-        if (!ctx.Memory.TryWrite(mountPointAddress, mountPointBytes))
-        {
+    [SysAbiExport(Nid = "3rHWaV-1KC4", ExportName = "sceAppContentAddcontUnmount",
+        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceAppContent")]
+    public static int AppContentAddcontUnmount(CpuContext ctx)
+    {
+        var address = ctx[CpuRegister.Rdi];
+        if (address == 0)
+            return ctx.SetReturn(AppContentErrorParameter);
+        Span<byte> bytes = stackalloc byte[MountPointSize];
+        if (!ctx.Memory.TryRead(address, bytes))
             return ctx.SetReturn(OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+        var mountPoint = ReadLabel(bytes);
+        lock (AddcontMountGate)
+        {
+            foreach (var entry in AddcontMounts)
+            {
+                if (entry.Value != mountPoint)
+                    continue;
+                KernelMemoryCompatExports.UnregisterGuestPathMount(mountPoint);
+                AddcontMounts.Remove(entry.Key);
+                return ctx.SetReturn(0);
+            }
         }
-
-        return ctx.SetReturn(OrbisGen2Result.ORBIS_GEN2_OK);
+        return ctx.SetReturn(ctx.TargetGeneration == Generation.Gen5 ? AppContentErrorNotMounted : AppContentErrorParameter);
     }
 
     [SysAbiExport(

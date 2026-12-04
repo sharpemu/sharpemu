@@ -888,6 +888,14 @@ public sealed class CommandStreamQueue
 
     private int SelectQueueLocked()
     {
+        if (_submissionCount == 0) return -1;
+        // When every submission belongs to the previous queue, even the soft-wait fallback
+        // selects its head. A hard-blocked head still prevents any progress.
+        var previous = _nextQueue == 0 ? QueueCount - 1 : _nextQueue - 1;
+        var queue = _queues[previous];
+        if (queue.Count == _submissionCount)
+            return queue.First!.Value.Blocked ? -1 : previous;
+
         if (_controlBarriers.TryPeek(out var control))
         {
             for (var offset = 0; offset < QueueCount; offset++)
@@ -937,7 +945,7 @@ public sealed class CommandStreamQueue
     // Another queue's head may run now without a soft wait of its own: a slice of the selected queue may then wait softly.
     private bool HasOtherRunnableLocked(int selected)
     {
-        if (_controlBarriers.Count != 0 || _stopping || !_accepting)
+        if (_controlBarriers.Count != 0 || _stopping || !_accepting || _submissionCount == _queues[selected].Count)
         {
             return false;
         }

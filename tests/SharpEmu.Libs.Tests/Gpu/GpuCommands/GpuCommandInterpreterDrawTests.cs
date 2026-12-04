@@ -354,6 +354,33 @@ public sealed class GpuCommandInterpreterDrawTests
     }
 
     [Fact]
+    public void IndexedRunWithASelfOverwrittenOperandUsesItsSavedCountUntilSync()
+    {
+        var runner = new StreamRunner();
+        runner.Host.ArgumentWrites = new();
+        runner.Host.ResolvesIndirectDrawOnGpu = true;
+        runner.Host.IndexedRuns = [];
+        runner.Host.WriteWords(Arguments, [3, 1, 0, 0, 0]);
+        runner.Host.OnDraw = () =>
+        {
+            runner.Host.OnDraw = null;
+            Assert.True(runner.Interpreter.IndirectArguments!.BeforeShaderWrite(Arguments + 19, 1));
+            runner.Host.PendingGpuValues[Arguments] = 7 | (1UL << 32);
+        };
+        var first = StreamRunner.Packet(PacketOpcode.DrawIndexIndirect, 0, 0, 0, 2);
+        var next = StreamRunner.Packet(PacketOpcode.DrawIndexIndirect, 32, 0, 0, 2);
+        var extent = StreamRunner.Packet(PacketOpcode.IndexBufferSize, 40);
+        runner.Run(SetBase(Arguments, dispatch: false),
+            StreamRunner.Packet(PacketOpcode.SetUserConfigRegister, UserConfigRegisterOffset.VgtPrimitiveType, 4),
+            StreamRunner.Packet(PacketOpcode.IndexBase, StreamRunner.Low(Indices), StreamRunner.High(Indices)),
+            extent, first, extent, first, next, StreamRunner.Packet(PacketOpcode.PfpSyncMe, 0), first, next);
+
+        Assert.Equal([0u, 32u], Assert.Single(runner.Host.IndexedRuns));
+        Assert.Equal(3, runner.Host.IndexedDraws.Count);
+        Assert.Equal((0UL, 3u), (runner.Host.IndexedDraws[1].IndirectArgumentsAddress, runner.Host.IndexedDraws[1].IndexCount));
+    }
+
+    [Fact]
     public void RefusedIndexedRunLeavesEachIndirectDrawForTheNormalHandler()
     {
         var runner = new StreamRunner();
@@ -478,6 +505,182 @@ public sealed class GpuCommandInterpreterDrawTests
         var auto = Assert.Single(runner.Host.AutoDraws);
         Assert.Equal((0ul, true, -1), (auto.IndirectArgumentsAddress, auto.FirstVertexInRegister, auto.BaseVertexUserData));
         Assert.Equal(1u, runner.Interpreter.Registers.Shader[gs0 + 3]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OverwrittenIndirectDrawUsesTheEntireFetchedRecord(bool indexed)
+    {
+        var runner = new StreamRunner();
+        runner.Host.ArgumentWrites = new();
+        runner.Host.ResolvesIndirectDrawOnGpu = true;
+        runner.Host.WriteWords(Arguments, [3, 2, 1, 4, 5]);
+        runner.Host.OnDraw = () =>
+        {
+            runner.Host.OnDraw = null;
+            runner.Interpreter.IndirectArguments!.BeforeShaderWrite(Arguments + 3, 1);
+            // The shader's write reaches GPU memory; the CPU-written record's backing keeps its counts until a read lands it.
+            runner.Host.PendingGpuValues[Arguments] = 9 | (6UL << 32);
+            runner.Host.PendingGpuValues[Arguments + 8] = 4 | (8UL << 32);
+            runner.Host.PendingGpuValues[Arguments + 16] = 2;
+        };
+        var draw = StreamRunner.Packet(indexed ? PacketOpcode.DrawIndexIndirect : PacketOpcode.DrawIndirect, 0, 0, 0, 2);
+        runner.Run(SetBase(Arguments, dispatch: false), StreamRunner.Packet(PacketOpcode.IndexBase, (uint)Indices, 0),
+            StreamRunner.Packet(PacketOpcode.IndexBufferSize, 32), draw, draw);
+        if (indexed)
+        {
+            var draws = runner.Host.IndexedDraws;
+            Assert.Equal(Arguments, draws[0].IndirectArgumentsAddress);
+            Assert.Equal((0UL, 3u, 2u, Indices + 2, 4, 5u), (draws[1].IndirectArgumentsAddress,
+                draws[1].IndexCount, draws[1].InstanceCount, draws[1].IndexAddress, draws[1].BaseVertex, draws[1].FirstInstance));
+        }
+        else
+        {
+            var draws = runner.Host.AutoDraws;
+            Assert.Equal(Arguments, draws[0].IndirectArgumentsAddress);
+            Assert.Equal((0UL, 3u, 2u, 1u, 4u), (draws[1].IndirectArgumentsAddress,
+                draws[1].VertexCount, draws[1].InstanceCount, draws[1].FirstVertex, draws[1].FirstInstance));
+        }
+    }
+
+    [Fact]
+    public void ArgumentWritesInvalidateOverlappingReadsAcrossQueues()
+    {
+        var first = new StreamRunner();
+        first.Host.ArgumentWrites = new();
+        var other = new StreamRunner(1, first.Host);
+        var a = first.Interpreter.IndirectArguments!;
+        var b = other.Interpreter.IndirectArguments!;
+        first.Host.WriteWords(Arguments, [3, 1, 1]);
+        Assert.Null(a.Fetch(Arguments, 12));
+        Assert.True(a.BeforeShaderWrite(Arguments + 11, 1, (Arguments, 12)));
+        Assert.Null(b.Fetch(Arguments, 12));
+        Assert.False(b.BeforeShaderWrite(Arguments + 12, 4));
+        first.Host.ArgumentWrites.Invalidate(Arguments + 12, 4);
+        Assert.Equal(3u, BitConverter.ToUInt32(a.Fetch(Arguments, 12)!));
+        // A same-value CPU store or a DMA landing invalidates every intersecting candidate.
+        first.Host.ArgumentWrites.Invalidate(Arguments + 11, 4);
+        Assert.Null(a.Fetch(Arguments, 12));
+        Assert.False(b.BeforeShaderWrite(Arguments, 4));
+        a.Clear();
+        Assert.Null(a.Fetch(Arguments, 12));
+        Assert.True(a.BeforeShaderWrite(Arguments, 12));
+    }
+
+    [Fact]
+    public void FetchedArgumentsNoticeCpuStoresOnAnAlreadyWritablePage()
+    {
+        var runner = new StreamRunner();
+        runner.Host.ArgumentWrites = new();
+        var window = runner.Interpreter.IndirectArguments!;
+        runner.Host.WriteWords(Arguments, [72, 1, 1]);
+        var generation = window.Generation;
+        Assert.Null(window.Fetch(Arguments, 12));
+        Assert.True(window.BeforeShaderWrite(Arguments, 12, (Arguments, 12)));
+        Assert.Equal(72u, BitConverter.ToUInt32(window.Fetch(Arguments, 12)!));
+        runner.Host.WriteWords(Arguments, [3, 1, 1]);
+        Assert.Null(window.Fetch(Arguments, 12));
+        window.Clear();
+        // A worker completing from the previous generation cannot claim the new operand.
+        window.NoteWrite(Arguments, 12, generation);
+        Assert.Null(window.Fetch(Arguments, 12));
+        Assert.True(window.BeforeShaderWrite(Arguments, 12, (Arguments, 12)));
+        Assert.Equal(3u, BitConverter.ToUInt32(window.Fetch(Arguments, 12)!));
+    }
+
+    // The command processor fetches a packet's operand while its queue's earlier shader work still runs. A dispatch that
+    // overwrites the record it fetched leaves the next fetch of that record with the counts as they were, until a
+    // synchronization orders the write before it.
+    [Theory]
+    [InlineData("none", 72u)]
+    [InlineData("partial-flush", 7u)]
+    [InlineData("cache-flush", 7u)]
+    [InlineData("acquire", 7u)]
+    [InlineData("pfp-sync", 7u)]
+    [InlineData("flip-release", 7u)]
+    [InlineData("display-wait", 7u)]
+    public void AnOwnUnsynchronizedWriteKeepsTheFetchedCountsUntilASynchronization(string between, uint expected)
+    {
+        var runner = new StreamRunner();
+        runner.Host.ArgumentWrites = new();
+        runner.Host.WriteWords(Arguments, [72, 1, 1]);
+        runner.Host.OnDispatch = () =>
+        {
+            runner.Host.OnDispatch = null;
+            // The first dispatch's shader writes its own X count. The write reaches GPU memory, not the CPU backing the
+            // CPU-written record is compared with; a read at execution lands it.
+            Assert.True(runner.Interpreter.IndirectArguments!.BeforeShaderWrite(Arguments, 4));
+            runner.Host.PendingGpuValues[Arguments] = 7 | (1UL << 32);
+        };
+        uint[] sync = between switch
+        {
+            "partial-flush" => StreamRunner.Packet(PacketOpcode.EventWrite, 0x07),
+            "cache-flush" => StreamRunner.Packet(PacketOpcode.EventWrite, 0x16),
+            "acquire" => StreamRunner.Packet(PacketOpcode.AcquireMemory, 0, 0, 0, 0, 0, 0),
+            "pfp-sync" => StreamRunner.Packet(PacketOpcode.PfpSyncMe, 0),
+            // The release that carries a flip, as the native flip packet writes it.
+            "flip-release" => StreamRunner.Packet(PacketOpcode.ReleaseMemory, 0x06200504, 0x42010000,
+                StreamRunner.Low(StreamRunner.LabelAddress), StreamRunner.High(StreamRunner.LabelAddress), 0, 0, 0x080000FFu),
+            // The display wait's padding, for a video-out handle that holds no buffer.
+            "display-wait" => StreamRunner.Packet(Nop, SharpEmu.Libs.VideoOut.VideoOutExports.WaitFlipPadMagic, 0x5A5A, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+            _ => [],
+        };
+        var dispatch = StreamRunner.Packet(PacketOpcode.DispatchIndirect, 0, 0x41);
+        runner.Run(SetBase(Arguments, dispatch: true), dispatch, sync, dispatch);
+        Assert.Equal([$"dispatch 0 72 1 1 41 @{Arguments:X}", $"dispatch 0 {expected} 1 1 41 @{Arguments:X}"],
+            runner.Host.Calls.Where(call => call.StartsWith("dispatch", StringComparison.Ordinal)));
+    }
+
+    // Keeping a GPU-written record's operand would stall the command stream until the GPU finished and read it back. The
+    // window leaves such a record on the GPU: every dispatch reads it when it executes, as without the window.
+    [Fact]
+    public void AGpuWrittenRecordIsNeverReadBackByTheWindow()
+    {
+        var runner = new StreamRunner();
+        runner.Host.ArgumentWrites = new();
+        runner.Host.ResolvesIndirectDispatchOnGpu = true;
+        runner.Host.GpuWrittenCommandData = (_, _) => true;
+        runner.Host.WriteWords(Arguments, [72, 1, 1]);
+        var window = runner.Interpreter.IndirectArguments!;
+        // The dispatch's shader resets its own counts, as a consumer that rearms its record does.
+        runner.Host.OnDispatch = () => window.BeforeShaderWrite(Arguments, 12);
+        var dispatch = StreamRunner.Packet(PacketOpcode.DispatchIndirect, 0, 0x41);
+        runner.Run(SetBase(Arguments, dispatch: true), dispatch, dispatch);
+        Assert.Empty(runner.Host.OperandReads);
+        Assert.False(window.HasReads);
+        Assert.Equal([$"dispatch 0 0 0 0 41 @{Arguments:X}", $"dispatch 0 0 0 0 41 @{Arguments:X}"],
+            runner.Host.Calls.Where(call => call.StartsWith("dispatch", StringComparison.Ordinal)));
+        // A record fetched while the CPU held it and then written by another queue's GPU work is not read back either.
+        runner.Host.GpuWrittenCommandData = null;
+        Assert.Null(window.Fetch(Arguments + 16, 12));
+        runner.Host.GpuWrittenCommandData = (_, _) => true;
+        Assert.True(window.BeforeShaderWrite(Arguments + 16, 12, (Arguments + 16, 12)));
+        Assert.Empty(runner.Host.OperandReads);
+        Assert.False(window.HasSaved(Arguments + 16, 12));
+    }
+
+    // Another packet's write over a fetched record is ordered before the packets after it, which read what it wrote: a
+    // pass that produces the next dispatch's counts, for example.
+    [Fact]
+    public void AnotherPacketsWriteOverAFetchedRecordIsReadAtExecution()
+    {
+        var runner = new StreamRunner();
+        runner.Host.ArgumentWrites = new();
+        runner.Host.WriteWords(Arguments, [72, 1, 1]);
+        var dispatches = 0;
+        runner.Host.OnDispatch = () =>
+        {
+            if (++dispatches != 2) return;
+            // The direct dispatch between the indirect ones writes their record.
+            Assert.True(runner.Interpreter.IndirectArguments!.BeforeShaderWrite(Arguments, 12));
+            runner.Host.WriteWords(Arguments, [5, 2, 1]);
+        };
+        var indirect = StreamRunner.Packet(PacketOpcode.DispatchIndirect, 0, 0x41);
+        runner.Run(SetBase(Arguments, dispatch: true), indirect, StreamRunner.Packet(PacketOpcode.DispatchDirect, 1, 1, 1, 0x41), indirect);
+        Assert.Equal([$"dispatch 0 72 1 1 41 @{Arguments:X}", "dispatch 0 1 1 1 41", $"dispatch 0 5 2 1 41 @{Arguments:X}"],
+            runner.Host.Calls);
     }
 
     [Fact]

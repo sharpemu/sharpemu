@@ -242,6 +242,8 @@ public sealed record Gen5RayIntersectControl(
     bool A16) : Gen5InstructionControl
 {
     public const uint ResultDwords = 4;
+    public bool Bvh8 { get; init; }
+    public uint DestinationDwords => Bvh8 ? 10u : ResultDwords;
 
     public uint GetAddressRegister(int component) =>
         component < AddressRegisters.Count

@@ -122,6 +122,24 @@ public sealed class AgcSetShRegisterRangeTests
             Assert.Equal(values[index], ReadUInt32(memory, PacketAddress + 16 + (ulong)index * 4));
     }
 
+    [Theory]
+    [InlineData(0u, 0u)]
+    [InlineData(0x400u, 0x400u)]
+    [InlineData(0xCAFE_0008u, 8u)]
+    public void Emit_EncodesTheRegisterOffsetField(uint offset, uint expected)
+    {
+        var memory = new CopyRecordingMemory();
+        var context = CreateEmitterContext(memory, ValuesAddress, 1);
+        context[CpuRegister.Rsi] = offset;
+        WriteUInt32(memory, ValuesAddress, 0xD1CEu);
+
+        AgcExports.CbSetShRegisterRangeDirect(context);
+
+        Assert.Equal(PacketAddress + 8, context[CpuRegister.Rax]);
+        Assert.Equal(expected, ReadUInt32(memory, PacketAddress + 12));
+        Assert.Equal(0xD1CEu, ReadUInt32(memory, PacketAddress + 16));
+    }
+
     [Fact]
     public void Emit_UsesScalarCopyWhenBackendDeclinesBulkCopy()
     {

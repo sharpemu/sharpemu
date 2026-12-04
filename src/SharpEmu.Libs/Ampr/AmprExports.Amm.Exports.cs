@@ -168,14 +168,14 @@ public static partial class AmprExports
 
     // The measure calls return the bytes the command takes in the buffer, or EINVAL for arguments the command
     // would reject.
-    private static int MeasureAmm(CpuContext ctx, bool valid, AmmCommandKind kind = AmmCommandKind.Map)
+    private static int MeasureAmm(CpuContext ctx, bool valid, AmmCommandKind kind = AmmCommandKind.Map, bool direct = false)
     {
         if (!valid)
         {
             return SetAmmResult(ctx, KernelEinval);
         }
 
-        var recordSize = AmmCommandRecordSize(kind);
+        var recordSize = AmmCommandRecordSize(kind, direct);
         ctx[CpuRegister.Rax] = recordSize;
         return (int)recordSize;
     }
@@ -210,7 +210,7 @@ public static partial class AmprExports
     public static int AmmMeasureCommandSizeMapDirect(CpuContext ctx) =>
         MeasureAmm(ctx, IsValidAmmMapRange(ctx[CpuRegister.Rdi], ctx[CpuRegister.Rdx]) &&
             (ctx[CpuRegister.Rsi] & (AmmPageSize - 1)) == 0 &&
-            IsValidAmmProtection(unchecked((int)ctx[CpuRegister.R8])));
+            IsValidAmmProtection(unchecked((int)ctx[CpuRegister.R8])), direct: true);
 
     [SysAbiExport(
         Nid = "KUjtdPZJo5I",

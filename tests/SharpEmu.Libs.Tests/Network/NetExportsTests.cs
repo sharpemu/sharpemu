@@ -15,6 +15,20 @@ public sealed class NetExportsTests
     private readonly CpuContext _ctx = new(new FakeCpuMemory(0x1_0000_0000, 0x1000), Generation.Gen5);
 
     [Fact]
+    public void UnregisterReleasesTheNetworkCallbackId()
+    {
+        _ctx[CpuRegister.Rdi] = 0x1234;
+        _ctx[CpuRegister.Rdx] = 0x1_0000_0000;
+        Assert.Equal(0, NetCtlExports.NetCtlRegisterCallback(_ctx));
+        Assert.True(_ctx.TryReadUInt32(0x1_0000_0000, out var id));
+        _ctx[CpuRegister.Rdi] = id;
+        Assert.Equal(0, NetCtlExports.NetCtlUnregisterCallback(_ctx));
+        Assert.Equal(unchecked((int)0x80412104), NetCtlExports.NetCtlUnregisterCallback(_ctx));
+        _ctx[CpuRegister.Rdi] = ulong.MaxValue;
+        Assert.Equal(unchecked((int)0x80412105), NetCtlExports.NetCtlUnregisterCallback(_ctx));
+    }
+
+    [Fact]
     public void SocketDescriptorsFitGuestFdSet()
     {
         _ctx[CpuRegister.Rsi] = 2; // AF_INET
@@ -37,6 +51,36 @@ public sealed class NetExportsTests
             _ctx[CpuRegister.Rdi] = first;
             NetExports.NetSocketClose(_ctx);
             _ctx[CpuRegister.Rdi] = second;
+            NetExports.NetSocketClose(_ctx);
+        }
+    }
+
+    [Fact]
+    public void SocketInfoIncludesABoundDatagramWithoutAPeer()
+    {
+        const ulong address = 0x1_0000_0000;
+        _ctx[CpuRegister.Rsi] = 2;
+        _ctx[CpuRegister.Rdx] = 2;
+        _ctx[CpuRegister.Rcx] = 17;
+        Assert.Equal(0, NetExports.NetSocket(_ctx));
+        var fd = _ctx[CpuRegister.Rax];
+        try
+        {
+            Assert.True(_ctx.Memory.TryWrite(address, new byte[] { 16, 2, 0, 0, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0 }));
+            _ctx[CpuRegister.Rdi] = fd;
+            _ctx[CpuRegister.Rsi] = address;
+            _ctx[CpuRegister.Rdx] = 16;
+            Assert.Equal(0, NetExports.NetBind(_ctx));
+            _ctx[CpuRegister.Rdx] = 1;
+            _ctx[CpuRegister.Rcx] = 0;
+            Assert.Equal(1, NetExports.NetGetSockInfo(_ctx));
+            Assert.True(_ctx.TryReadUInt32(address + 60, out var ports));
+            Assert.NotEqual(0u, ports & 0xFFFFu);
+            Assert.Equal(0u, ports >> 16);
+        }
+        finally
+        {
+            _ctx[CpuRegister.Rdi] = fd;
             NetExports.NetSocketClose(_ctx);
         }
     }

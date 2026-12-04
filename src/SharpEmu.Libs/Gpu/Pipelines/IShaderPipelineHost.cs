@@ -62,11 +62,18 @@ public readonly record struct MeshShaderLimits(
     uint MaxPayloadAndOutputMemoryBytes,
     uint OutputPerVertexGranularity,
     uint OutputPerPrimitiveGranularity,
-    uint MaxOutputComponents);
+    uint MaxOutputComponents)
+{
+    public uint MaxClipDistances { get; init; }
+    public uint MaxCullDistances { get; init; }
+    public uint MaxCombinedClipAndCullDistances { get; init; }
+    public uint MaxPayloadAndSharedMemoryBytes { get; init; } = MaxSharedMemoryBytes;
+}
 
 // The host objects the shader and pipeline caches need: modules, pipelines, limits and guest readers.
 internal interface IShaderPipelineHost
 {
+    SharpEmu.Libs.Gpu.Buffers.IImageFormatSupport? ColorTargetFormatSupport => null;
     uint MaxPushDescriptors { get; }
 
     StableImageDescriptorLimits ComputeImageDescriptorLimits => default;
@@ -79,11 +86,13 @@ internal interface IShaderPipelineHost
     bool ComputeWave64SubgroupNative => false;
 
     bool ComputeRunsOn32LaneSubgroups(ComputeInputInfo input) => false;
+    uint MaxComputeSharedMemoryBytes => ShaderCompileRequest.OfflineComputeSharedMemoryBytes;
 
     bool MipStatisticsSubgroupReduction => false;
 
     // The host subgroup of a pixel shader is one guest wave32 and has arithmetic operations.
     bool PixelSubgroupArithmetic => false;
+    bool FragmentSubgroupQuad => false;
 
     // Whether the host reads a linked program's call records at run time, through descriptor set 1.
     bool RuntimeCallRecordsSupported => false;
@@ -114,15 +123,23 @@ internal interface IShaderPipelineHost
     bool ShaderDeviceClockEnabled => false;
     bool ShaderSignedZeroInfNanPreserveFloat32Supported => false;
 
+    // The device's shaderRoundingModeRTEFloat32 (ShaderCompileRequest.ShaderRoundingModeRteFloat32Supported).
+    bool ShaderRoundingModeRteFloat32Supported => false;
+
     // The device was created with robustBufferAccess2: a storage buffer access past its descriptor's range reads zero and
     // writes nothing.
     bool RobustBufferAccess2Enabled => false;
 
     // The device was created with shaderFloat16 and converts f16 exactly under float controls (NativeFloat16Conversions).
     bool NativeFloat16Conversions => false;
+
+    // Wave-wide tests compile as ballot compares instead of subgroup votes (ShaderCompileRequest.SubgroupVotesAsBallots).
+    bool SubgroupVotesAsBallots => false;
     bool ExecGuardElisionEnabled => true;
     ShaderPrewarmList? ShaderPrewarm => null;
     bool PerVertexPixelInputsSupported => true;
+    // The device writes the stencil reference from a pixel program (VK_EXT_shader_stencil_export).
+    bool ShaderStencilExportSupported => false;
     bool ClipDistanceEnabled => false;
     bool ShaderDrawParametersSupported => false;
 
@@ -152,6 +169,12 @@ internal interface IShaderPipelineHost
 
     // Reads one guest dword the CPU may see; a range the GPU wrote is downloaded first.
     bool TryReadGuestWord(ulong address, out uint word);
+
+    // The words TryReadGuestWord is about to read for one level of a materialization program: a host that waits for
+    // GPU-written memory per read may bring several of them in at once. The words read are the same.
+    void PrepareGuestWordReads(ReadOnlySpan<ulong> addresses)
+    {
+    }
 
     // Reads one guest dword only when no GPU work may still own the range.
     bool TryReadCleanGuestWord(ulong address, out uint word);

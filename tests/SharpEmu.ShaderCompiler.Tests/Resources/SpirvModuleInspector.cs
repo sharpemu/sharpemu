@@ -16,6 +16,8 @@ internal sealed class SpirvModuleInspector
     public HashSet<ushort> Opcodes { get; } = [];
     public Dictionary<uint, uint> VariableStorageClasses { get; } = [];
     public uint AddressingModel { get; private set; }
+    public int ExplicitLodSamples { get; private set; }
+    public List<Dictionary<uint, uint>> SwitchTargets { get; } = [];
 
     public SpirvModuleInspector(byte[] spirv)
     {
@@ -29,6 +31,15 @@ internal sealed class SpirvModuleInspector
             Opcodes.Add(opcode);
             switch ((SpirvOp)opcode)
             {
+                case SpirvOp.Switch:
+                    var targets = new Dictionary<uint, uint>();
+                    for (var i = offset + 3; i + 1 < offset + wordCount; i += 2)
+                        targets[words[i]] = words[i + 1];
+                    SwitchTargets.Add(targets);
+                    break;
+                case SpirvOp.ImageSampleExplicitLod:
+                    ExplicitLodSamples++;
+                    break;
                 case SpirvOp.Name:
                     Names[words[offset + 1]] = DecodeString(words, offset + 2, offset + wordCount);
                     break;

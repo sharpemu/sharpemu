@@ -28,6 +28,8 @@ internal static unsafe partial class VulkanVideoPresenter
             return _worker ? new SliceDispatchArguments(argumentsAddress) : new PreparedDispatchArguments(this, argumentsAddress);
         }
 
+        IIndirectDispatchArguments IRenderHost.PrepareFetchedDispatchArguments(byte[] words) => new FetchedDispatchArguments(this, words);
+
         public IThreadDispatch PrepareThreadDispatch(IIndirectDispatchArguments arguments, IPreparedBindings bindings, ReadOnlySpan<uint> groupSize,
             ReadOnlySpan<int> physicalAxis)
         {
@@ -52,9 +54,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 limits = new BufferBinding(shaderData.Buffer.Handle, shaderData.Offset + layout.DispatchThreadLimitsDword * sizeof(uint));
             }
 
-            var retained = (PreparedDispatchArguments)arguments;
+            var binding = DispatchArgumentBinding(arguments);
             var pipeline = _presenter._dispatchThreadsPipeline ??= new DispatchThreadsPipeline(_deviceInfo);
-            var resources = pipeline.Prepare(_scheduler, retained.Use(), limits, groupSize, physicalAxis);
+            var resources = pipeline.Prepare(_scheduler, binding, limits, groupSize, physicalAxis);
             var dispatch = new ThreadDispatch(this, resources);
             try
             {
@@ -66,6 +68,16 @@ internal static unsafe partial class VulkanVideoPresenter
                 dispatch.Dispose();
                 throw;
             }
+        }
+
+        private static BufferBinding DispatchArgumentBinding(IIndirectDispatchArguments arguments) =>
+            arguments is FetchedDispatchArguments fetched ? fetched.Upload() : ((PreparedDispatchArguments)arguments).Use();
+
+        private sealed class FetchedDispatchArguments(RecordingHost host, byte[] bytes) : IIndirectDispatchArguments
+        {
+            public BufferBinding Upload() => host.UploadTransient(bytes, (uint)Math.Max(4UL, host._presenter._minStorageBufferOffsetAlignment));
+            public void Rebind() { }
+            public void Dispose() { }
         }
 
         // A render worker's arguments: TryDispatchIndirect acquires them from the slice's buffer snapshot.
@@ -139,10 +151,12 @@ internal static unsafe partial class VulkanVideoPresenter
                 var resources = _resources ?? throw SubmissionScheduler.Fatal("The converted dispatch was already released.");
                 using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawRecording);
                 var command = owner.BeginBatchedGuestCommands();
+                owner._gpuCommandProfile?.WriteMarker(command, Gpu.Vulkan.VulkanCommandProfile.IntervalKind.Preparation);
                 using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
                 {
                     owner._vk.CmdDispatchIndirect(command, resources.GroupsBuffer, 0);
                 }
+                owner._gpuCommandProfile?.WriteMarker(command, Gpu.Vulkan.VulkanCommandProfile.IntervalKind.DispatchIndirect, owner._profileComputePipeline);
 
                 owner.CountDraw();
                 owner.NoteShaderMayWriteMappedMemory();

@@ -96,6 +96,7 @@ internal static unsafe partial class VulkanVideoPresenter
             // 11_11_10 holds unsigned floats whatever the number type; the image path maps its
             // UNORM variant to the same host format (GuestPixelFormats.HostFormats).
             (6, 7, _) or (7, 7, _) or (6, 0, _) => Format.B10G11R11UfloatPack32,
+            (9, 4, _) => Format.A2B10G10R10UintPack32,
             (9, _, 1) => Format.A2R10G10B10UnormPack32,
             (9, _, _) => Format.A2B10G10R10UnormPack32,
             (10, 1, _) => Format.R8G8B8A8SNorm,
@@ -133,8 +134,9 @@ internal static unsafe partial class VulkanVideoPresenter
             (5, 1, _) => Format.R16G16SNorm,
             (7, 0, _) => Format.B10G11R11UfloatPack32,
             (12, 0, _) => Format.R16G16B16A16Unorm,
-            (16, 0, _) => Format.B5G6R5UnormPack16,
-            // Packed 16-bit targets take the attachment format TextureTransferLayout.RenderTargetFormat gives them.
+            (16, 0, _) => Format.R5G6B5UnormPack16,
+            // The render-target image of layout 17 is A1R5G5B5 with the first component in its blue bits
+            // (TextureTransferLayout.RenderTargetHostFormat).
             (17, 0, _) => Format.A1R5G5B5UnormPack16,
             (18, 0, _) => Format.R5G5B5A1UnormPack16,
             (19, 0, _) => Format.R4G4B4A4UnormPack16,
@@ -160,7 +162,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             Format.R8Uint or Format.R16Uint or Format.R32Uint or Format.R8G8Uint or Format.R16G16Uint or
                 Format.R32G32Uint or Format.R8G8B8A8Uint or Format.R16G16B16A16Uint or
-                Format.R32G32B32A32Uint => Gen5PixelOutputKind.Uint,
+                Format.R32G32B32A32Uint or Format.A2B10G10R10UintPack32 => Gen5PixelOutputKind.Uint,
             Format.R8Sint or Format.R16Sint or Format.R32Sint or Format.R8G8Sint or Format.R16G16Sint or
                 Format.R32G32Sint or Format.R8G8B8A8Sint or Format.R16G16B16A16Sint or
                 Format.R32G32B32A32Sint => Gen5PixelOutputKind.Sint,
@@ -169,8 +171,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
         var hostToStorage = dataFormat switch
         {
-            9 when componentSwap == 1 => new Gen5ColorComponentMapping(0xC6),
-            17 => new Gen5ColorComponentMapping(0xC6),
+            9 when componentSwap == 1 && format == Format.A2R10G10B10UnormPack32 => new Gen5ColorComponentMapping(0xC6),
+            16 or 17 => new Gen5ColorComponentMapping(0xC6),
             18 or 19 => new Gen5ColorComponentMapping(0x1B),
             10 when componentSwap == 1 && numberType is 0 or 6 or 9 =>
                 new Gen5ColorComponentMapping(0xC6),

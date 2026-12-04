@@ -37,14 +37,24 @@ public sealed class Gen5ComputePrefixTests
         var branch = instructions[loopIndex + 1];
         Assert.Equal(SpirvOp.BranchConditional, branch.Opcode);
         Assert.Equal(loop.Operands[0], branch.Operands[2]);
-        var entry = instructions[loopIndex - 1];
-        var active = instructions[loopIndex - 2];
-        var activeLoad = instructions[loopIndex - 3];
-        var range = instructions[loopIndex - 4];
-        var upper = instructions[loopIndex - 5];
-        var lower = instructions[loopIndex - 6];
+        var condition = branch.Operands[0];
+        var entryIndex = loopIndex - 1;
+        if (instructions[entryIndex - 1].Opcode == SpirvOp.LogicalAnd)
+        {
+            // With the budget enabled, the loop header also checks the remaining entries.
+            var gate = instructions[entryIndex--];
+            Assert.Equal(SpirvOp.LogicalAnd, gate.Opcode);
+            Assert.Equal(gate.Operands[1], condition);
+            condition = gate.Operands[3];
+        }
+        var entry = instructions[entryIndex];
+        var active = instructions[entryIndex - 1];
+        var activeLoad = instructions[entryIndex - 2];
+        var range = instructions[entryIndex - 3];
+        var upper = instructions[entryIndex - 4];
+        var lower = instructions[entryIndex - 5];
         Assert.Equal(SpirvOp.LogicalAnd, entry.Opcode);
-        Assert.Equal(entry.Operands[1], branch.Operands[0]);
+        Assert.Equal(entry.Operands[1], condition);
         Assert.Equal(SpirvOp.INotEqual, active.Opcode);
         Assert.Equal(SpirvOp.Load, activeLoad.Opcode);
         Assert.Equal(activeLoad.Operands[1], active.Operands[2]);

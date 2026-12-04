@@ -15,6 +15,27 @@ namespace SharpEmu.Libs.Tests.Memory.GuestMemory;
 public sealed unsafe class PhysicalVirtualMemoryBackedTests
 {
     [Fact]
+    public void PhysicalBackingCommitsOnlyOffsetsMappedOrCleared()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var host = HostViewMemory.Create();
+        using var memory = new PhysicalVirtualMemory(viewHost: host, backingBytes: BackingSize);
+        var address = Hold(memory, host);
+        Assert.True(memory.TryMapBacked(address, Segment, 0, GuestPageProtection.Read | GuestPageProtection.Write, out _));
+        Assert.True(memory.TryResolveBackingAlias(address, Segment, out var alias));
+        Assert.True(PlatformMemory.Query(alias + 8 * Segment, out var untouched));
+        Assert.Equal(HostRegionState.Reserved, untouched.State);
+        Assert.True(memory.TryClearBacking(8 * Segment, Segment));
+        Assert.True(PlatformMemory.Query(alias + 8 * Segment, out var cleared));
+        Assert.Equal(HostRegionState.Committed, cleared.State);
+        Assert.True(memory.TryMapBacked(address + Segment, Segment, 0, GuestPageProtection.Read, out _));
+        *(ulong*)address = Marker;
+        Assert.Equal(Marker, *(ulong*)(address + Segment));
+        Assert.True(PlatformMemory.Query(alias + 9 * Segment, out untouched));
+        Assert.Equal(HostRegionState.Reserved, untouched.State);
+    }
+
+    [Fact]
     public void DefaultHostForwardsAllocationQueriesAndReusesReleasedLowerGap()
     {
         if (!OperatingSystem.IsWindows()) return;

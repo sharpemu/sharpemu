@@ -16,6 +16,7 @@ internal sealed unsafe class StreamlineRuntime : IDisposable
     private const float InvalidFloat = 3.40282346638528859811704183484516925440e38f;
     private const int MaxReportedFailures = 8;
     private const int FailuresBeforeDisable = 30;
+    private const int StagedSteps = 20;
 
     private static readonly bool VerboseLog =
         string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_LOG_STREAMLINE"), "1", StringComparison.Ordinal);
@@ -29,6 +30,7 @@ internal sealed unsafe class StreamlineRuntime : IDisposable
     private readonly Dictionary<uint, SlDlssOptions> _viewportOptions = [];
     private readonly Dictionary<(uint, uint), Dictionary<SlDlssMode, ModeRange>> _outputRanges = [];
     private readonly Dictionary<(uint, uint), SlDlssMode> _lastModes = [];
+    private readonly Dictionary<(uint, uint), int> _stagedSteps = [];
     private uint _frameIndex;
     private int _failures;
     private int _reportedFailures;
@@ -368,28 +370,36 @@ internal sealed unsafe class StreamlineRuntime : IDisposable
         return true;
     }
 
+    private Dictionary<SlDlssMode, ModeRange> RangesFor(uint outputWidth, uint outputHeight)
+    {
+        var outputKey = (outputWidth, outputHeight);
+        if (_outputRanges.TryGetValue(outputKey, out var ranges))
+        {
+            return ranges;
+        }
+
+        ranges = new Dictionary<SlDlssMode, ModeRange>();
+        foreach (var mode in AllModes)
+        {
+            if (TryQueryRange(outputWidth, outputHeight, mode, out var range))
+            {
+                ranges[mode] = range;
+            }
+        }
+
+        _outputRanges[outputKey] = ranges;
+        Console.Error.WriteLine(
+            $"[DLSS][INFO] DLSS input ranges for {outputWidth}x{outputHeight}: " +
+            string.Join(", ", AllModes.Select(mode => ranges.TryGetValue(mode, out var range)
+                ? $"{mode} {range.MinimumWidth}x{range.MinimumHeight}-{range.MaximumWidth}x{range.MaximumHeight}"
+                : $"{mode} unsupported")) + ".");
+        return ranges;
+    }
+
     private SlDlssMode SelectMode(SuperResolutionFrame frame)
     {
         var outputKey = (frame.OutputWidth, frame.OutputHeight);
-        if (!_outputRanges.TryGetValue(outputKey, out var ranges))
-        {
-            ranges = new Dictionary<SlDlssMode, ModeRange>();
-            foreach (var mode in AllModes)
-            {
-                if (TryQueryRange(frame, mode, out var range))
-                {
-                    ranges[mode] = range;
-                }
-            }
-
-            _outputRanges[outputKey] = ranges;
-            Console.Error.WriteLine(
-                $"[DLSS][INFO] DLSS input ranges for {frame.OutputWidth}x{frame.OutputHeight}: " +
-                string.Join(", ", AllModes.Select(mode => ranges.TryGetValue(mode, out var range)
-                    ? $"{mode} {range.MinimumWidth}x{range.MinimumHeight}-{range.MaximumWidth}x{range.MaximumHeight}"
-                    : $"{mode} unsupported")) + ".");
-        }
-
+        var ranges = RangesFor(frame.OutputWidth, frame.OutputHeight);
         if (_lastModes.TryGetValue(outputKey, out var current) && current != SlDlssMode.Off &&
             ranges.TryGetValue(current, out var currentRange) && currentRange.Accepts(frame))
         {
@@ -407,6 +417,53 @@ internal sealed unsafe class StreamlineRuntime : IDisposable
         }
 
         return selected;
+    }
+
+    public bool TryStagedOutput(SuperResolutionFrame frame, out uint width, out uint height)
+    {
+        width = 0;
+        height = 0;
+        var outputKey = (frame.OutputWidth, frame.OutputHeight);
+        if (!IsActive || frame.OutputWidth == 0 || frame.OutputHeight == 0 ||
+            RangesFor(frame.OutputWidth, frame.OutputHeight).Values.Any(range => range.Accepts(frame)))
+        {
+            _stagedSteps.Remove(outputKey);
+            return false;
+        }
+
+        if (_stagedSteps.TryGetValue(outputKey, out var kept) && TryStagedStep(frame, kept, out width, out height))
+        {
+            return true;
+        }
+
+        var ratio = RangesFor(frame.OutputWidth, frame.OutputHeight).Values
+            .Where(range => range.Valid && range.MinimumWidth < range.MaximumWidth && range.MinimumHeight < range.MaximumHeight)
+            .Select(range => Math.Max(range.MinimumWidth / (float)frame.OutputWidth, range.MinimumHeight / (float)frame.OutputHeight))
+            .DefaultIfEmpty(0f)
+            .Min();
+        var fit = ratio <= 0 ? 0 : Math.Min(frame.RenderWidth / (ratio * frame.OutputWidth), frame.RenderHeight / (ratio * frame.OutputHeight));
+        for (var step = Math.Min((int)MathF.Floor(fit * StagedSteps), StagedSteps - 1); step > 0; step--)
+        {
+            if (TryStagedStep(frame, step, out width, out height))
+            {
+                _stagedSteps[outputKey] = step;
+                Console.Error.WriteLine(
+                    $"[DLSS][INFO] Game renders {frame.RenderWidth}x{frame.RenderHeight} for {frame.OutputWidth}x{frame.OutputHeight}, " +
+                    $"below every DLSS mode: DLSS outputs {width}x{height} and a linear blit fills {frame.OutputWidth}x{frame.OutputHeight}.");
+                return true;
+            }
+        }
+
+        _stagedSteps.Remove(outputKey);
+        return false;
+    }
+
+    private bool TryStagedStep(SuperResolutionFrame frame, int step, out uint width, out uint height)
+    {
+        width = (uint)(frame.OutputWidth * (long)step / StagedSteps) & ~1u;
+        height = (uint)(frame.OutputHeight * (long)step / StagedSteps) & ~1u;
+        return width >= frame.RenderWidth && height >= frame.RenderHeight &&
+            RangesFor(width, height).Values.Any(range => range.Accepts(frame));
     }
 
     private static readonly SlDlssMode[] AllModes =
@@ -455,15 +512,15 @@ internal sealed unsafe class StreamlineRuntime : IDisposable
             frame.RenderHeight >= MinimumHeight && frame.RenderHeight <= MaximumHeight;
     }
 
-    private static bool TryQueryRange(SuperResolutionFrame frame, SlDlssMode mode, out ModeRange range)
+    private static bool TryQueryRange(uint outputWidth, uint outputHeight, SlDlssMode mode, out ModeRange range)
     {
         range = default;
         var options = new SlDlssOptions
         {
             Header = new SlHeader(SlDlssOptions.TypeId, 3),
             Mode = mode,
-            OutputWidth = frame.OutputWidth,
-            OutputHeight = frame.OutputHeight,
+            OutputWidth = outputWidth,
+            OutputHeight = outputHeight,
             PreExposure = 1f,
             ExposureScale = 1f,
             ColorBuffersHdr = SlBoolean.True,
@@ -476,7 +533,7 @@ internal sealed unsafe class StreamlineRuntime : IDisposable
                 return false;
             }
 
-            range = new ModeRange(true, frame.OutputWidth, frame.OutputWidth, frame.OutputHeight, frame.OutputWidth, frame.OutputHeight);
+            range = new ModeRange(true, outputWidth, outputWidth, outputHeight, outputWidth, outputHeight);
             return true;
         }
 

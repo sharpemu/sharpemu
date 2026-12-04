@@ -41,8 +41,11 @@ public sealed class GuestGpuMemory : IDisposable
     private SpanSnapshot _lazySnapshot = SpanSnapshot.Empty;
     private static long _lazyCoveredWrites;
     private long _spanVersion;
+    private long _unmapVersion;
 
     public long SpanVersion => Interlocked.Read(ref _spanVersion);
+
+    public long UnmapVersion => Interlocked.Read(ref _unmapVersion);
     private sealed record GpuAttachment(IGpuQueueRelay? Gpu, IGpuTickScheduler? Scheduler);
 
     private readonly object _attachGate = new();
@@ -476,6 +479,64 @@ public sealed class GuestGpuMemory : IDisposable
             GuestGpuMemoryHook.Trace(address, size, $"map-content buffers={buffers} images={images}");
     }
 
+    // A range the GPU memory manager (AMM) mapped is GPU memory. Shaders reach it through device addresses they read on the
+    // GPU, such as ray-tracing nodes and streamed data, before any binding names it, and a page without a buffer owner reads
+    // zeros and drops stores until a fault brings it in. The range gets its owners now, posted behind the mapping's own
+    // invalidation so it lands before the work the guest submits next.
+    public void EnsureGpuCoverage(ulong address, ulong size)
+    {
+        if (address == 0 || size == 0 || !new GuestSpan(address, size).IsValid)
+        {
+            return;
+        }
+
+        _spansLock.EnterReadLock();
+        try
+        {
+            if (!_spans.Contains(address, size)) return;
+        }
+        finally
+        {
+            _spansLock.ExitReadLock();
+        }
+
+        lock (_pendingCoverage)
+            _pendingCoverage.Add(new GuestSpan(address, size));
+        var attachment = Volatile.Read(ref _attachment);
+        if (attachment?.Gpu is not { } gpu || attachment.Scheduler is not { Active: true })
+        {
+            // Mapped before the GPU queue records (boot): covered when it starts recording (AttachGpuQueue).
+            return;
+        }
+
+        if (!gpu.IsGpuQueueThread)
+        {
+            // A relay that rejects the work (it is detaching) leaves the ranges waiting for the next queue.
+            _ = gpu.TryPost(CoverPendingRanges);
+            return;
+        }
+
+        CoverPendingRanges();
+    }
+
+    private readonly List<GuestSpan> _pendingCoverage = new();
+
+    // On the GPU queue once it records, as buffers need: the ranges waiting for coverage get their owners. Ranges an unmap
+    // removed since are skipped by the coverage itself (it covers mapped spans only).
+    private void CoverPendingRanges()
+    {
+        GuestSpan[] pending;
+        lock (_pendingCoverage)
+        {
+            if (_pendingCoverage.Count == 0) return;
+            pending = [.. _pendingCoverage];
+            _pendingCoverage.Clear();
+        }
+
+        foreach (var span in pending)
+            Buffers?.EnsureDeviceAddressCoverage(span.Address, span.Size);
+    }
+
     // A guest mprotect on a covered range: the ledger changes, then every page gets its derived protection.
     public bool NoteProtected(ulong address, ulong size, GuestPageProtection protection)
     {
@@ -543,6 +604,10 @@ public sealed class GuestGpuMemory : IDisposable
         }
     }
 
+    public bool IsRangeUncached(ulong address, ulong size) =>
+        address != 0 && size != 0 && new GuestSpan(address, size).IsValid && Buffers?.IsRangeUncached(address, size) == true &&
+        Images?.IsRangeUncached(address, size) == true;
+
     public void Unregister(ulong address, ulong size)
     {
         GuestGpuMemoryHook.Trace(address, size, "unmap-request");
@@ -573,7 +638,8 @@ public sealed class GuestGpuMemory : IDisposable
 
         void Unmap(IGpuTickScheduler? scheduler)
         {
-            if (scheduler is { Active: true })
+            if (scheduler is { Active: true } &&
+                !(scheduler.HasOnlyPresentationCompletions && IsRangeUncached(address, size)))
             {
                 using var drainScope = GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.UnregisterDrain);
                 scheduler.FinishMemoryAccess();
@@ -591,6 +657,7 @@ public sealed class GuestGpuMemory : IDisposable
                     _spans.Remove(address, size);
                     Volatile.Write(ref _spanSnapshot, _spans.Snapshot());
                     Interlocked.Increment(ref _spanVersion);
+                    Interlocked.Increment(ref _unmapVersion);
                 }
                 finally
                 {
@@ -605,7 +672,9 @@ public sealed class GuestGpuMemory : IDisposable
     }
 
     // Enter the GPU worker before the caller takes locks used by GPU memory reads.
-    public void RunMappingChange(Action change)
+    public void RunMappingChange(Action change) => RunMappingChange(change, null);
+
+    public void RunMappingChange(Action change, Func<GuestGpuMemory, bool>? onlyUncachedUnmaps)
     {
         using var requestScope = GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.MappingRequest);
         for (;;)
@@ -653,24 +722,90 @@ public sealed class GuestGpuMemory : IDisposable
         void ApplyChange(IGpuTickScheduler? scheduler)
         {
             // Finish callbacks before the mapping transaction takes its locks.
-            if (scheduler is { Active: true })
+            if (scheduler is { Active: true } &&
+                !(onlyUncachedUnmaps is not null && scheduler.HasOnlyPresentationCompletions && onlyUncachedUnmaps(this)))
             {
                 using var drainScope = GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.MappingDrain);
                 scheduler.FinishMemoryAccess();
             }
             using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.MappingApply))
+            {
+                var spans = SpanVersion;
+                var unmaps = UnmapVersion;
                 change();
+                // An unmap publishes its spans before the host views go. A reader that took the version in between saw the old
+                // views; a second version tells it that the change has finished since.
+                if (SpanVersion != spans)
+                {
+                    Interlocked.Increment(ref _spanVersion);
+                }
+
+                if (UnmapVersion != unmaps)
+                {
+                    Interlocked.Increment(ref _unmapVersion);
+                }
+            }
         }
     }
 
-    // Publish both references together so an unmap cannot use a mismatched pair.
+    // Publish both references together so an unmap cannot use a mismatched pair. GPU memory mapped while no queue could
+    // make buffers gets its owners as the queue starts recording, before the first work; a queue that records already
+    // gives them their owners before it is attached.
     public void AttachGpuQueue(IGpuQueueRelay? gpu, IGpuTickScheduler? scheduler)
     {
-        lock (_attachGate)
+        if (scheduler is not null)
         {
-            Volatile.Write(ref _attachment, gpu == null && scheduler == null ? null : new GpuAttachment(gpu, scheduler));
-            Monitor.PulseAll(_attachGate);
+            scheduler.RecordingStarted -= CoverPendingRanges;
+            scheduler.RecordingStarted += CoverPendingRanges;
         }
+
+        // A queue that records covers the waiting ranges on its own thread first, and is published only while none waits:
+        // a range a mapping queued meanwhile, which saw no attachment, is covered before the queue can be used. A relay that
+        // rejects the work (it is detaching) is not published, and the ranges wait for the next queue.
+        GpuAttachment? previous;
+        while (true)
+        {
+            if (!CoverOnRecordingQueue(gpu, scheduler))
+            {
+                if (scheduler is not null && !ReferenceEquals(Volatile.Read(ref _attachment)?.Scheduler, scheduler))
+                    scheduler.RecordingStarted -= CoverPendingRanges;
+                return;
+            }
+
+            lock (_pendingCoverage)
+            {
+                if (_pendingCoverage.Count != 0 && gpu is not null && scheduler is { Active: true })
+                    continue;
+                lock (_attachGate)
+                {
+                    previous = _attachment;
+                    Volatile.Write(ref _attachment, gpu == null && scheduler == null ? null : new GpuAttachment(gpu, scheduler));
+                    Monitor.PulseAll(_attachGate);
+                }
+            }
+
+            break;
+        }
+
+        if (previous?.Scheduler is { } detached && !ReferenceEquals(detached, scheduler))
+            detached.RecordingStarted -= CoverPendingRanges;
+    }
+
+    // On the queue's own thread, finished before it returns; false when the relay rejects the work.
+    private bool CoverOnRecordingQueue(IGpuQueueRelay? gpu, IGpuTickScheduler? scheduler)
+    {
+        if (gpu is null || scheduler is not { Active: true })
+            return true;
+        lock (_pendingCoverage)
+        {
+            if (_pendingCoverage.Count == 0)
+                return true;
+        }
+
+        if (!gpu.IsGpuQueueThread)
+            return gpu.TryRunOnGpuQueue(CoverPendingRanges);
+        CoverPendingRanges();
+        return true;
     }
 
     private bool GuestPermits(FaultKind kind, ulong address)

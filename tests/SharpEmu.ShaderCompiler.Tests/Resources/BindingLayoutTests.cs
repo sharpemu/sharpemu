@@ -341,6 +341,14 @@ public sealed class BindingLayoutTests
         Assert.True(edge.UsesPushData);
         Assert.Null(edge.Find(DescriptorBindingKind.ShaderData));
 
+        var compare = new ShaderResourceInfo();
+        compare.Images.Add(new ImageResource { ResourceClass = ImageResourceClass.Sampled, Dimension = ImageDimension.Dim2D,
+            EmulatedCompareFunction = RuntimeDepthCompare.SamplerFunction, NumericClass = ImageNumericClass.Float });
+        compare.Samplers.Add(new SamplerResource());
+        var withCompare = BindingLayout.Allocate(compare, UserData(PushData.DwordCount), false, false, false);
+        Assert.Equal(PushData.DwordCount + 1, withCompare.ShaderDataDwordCount);
+        Assert.False(withCompare.UsesPushData);
+
         var spill = BindingLayout.Allocate(new ShaderResourceInfo(), UserData(20), false, false, false, cursor);
         Assert.False(spill.UsesPushData);
         Assert.Equal(PushData.NoStart, spill.PushDataStartDword);

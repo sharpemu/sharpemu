@@ -7,14 +7,17 @@ namespace SharpEmu.ShaderCompiler.Vulkan;
 
 public static partial class Gen5SpirvTranslator
 {
-    public static (bool Layer, bool PointSize, uint Clip, uint Cull) DescribeMeshAuxiliaryOutputs(ShaderCompileRequest request) =>
-        CompilationContext.DescribeMeshAuxiliaryOutputs(request);
+    // The auxiliary position outputs (ScanAuxPositionOutputs) in upstream's form.
+    public static (bool Layer, bool PointSize, uint Clip, uint Cull) DescribeMeshAuxiliaryOutputs(ShaderCompileRequest request)
+    {
+        var outputs = ScanAuxPositionOutputs(request.Program, request.PositionExportControl);
+        return (outputs.Layer, outputs.PointSize, outputs.ClipCount, outputs.CullCount);
+    }
 
     public static (int VertexLocations, bool HasLayer) MeshAuxiliaryOutputs(ShaderCompileRequest request)
     {
-        var outputs = CompilationContext.DescribeMeshAuxiliaryOutputs(request);
-        return ((outputs.PointSize ? 1 : 0) + (int)((outputs.Clip + 3) / 4) + (int)((outputs.Cull + 3) / 4),
-            outputs.Layer);
+        var (locations, layer) = MeshAuxiliaryOutputs(request, out _);
+        return ((int)locations, layer);
     }
 
     private sealed partial class CompilationContext
@@ -23,7 +26,10 @@ public static partial class Gen5SpirvTranslator
         private uint _meshPositionOutput;
         private uint _meshPositionValue;
         private uint _meshLayerOutput;
-        private uint _meshLayerValues;
+        private uint _meshViewportOutput;
+        // Each vertex's misc export component, held in workgroup memory until SetMeshOutputsEXT: a primitive
+        // takes its layer and viewport index from its provoking vertex.
+        private uint _meshLayerViewportValues;
         private MeshAuxiliaryOutput _meshPointSize;
         private MeshAuxiliaryOutput _meshClipDistances;
         private MeshAuxiliaryOutput _meshCullDistances;
@@ -41,29 +47,9 @@ public static partial class Gen5SpirvTranslator
         private uint _meshBlockMerge;
         private (uint Header, uint Continue, uint Merge) _meshBarrierLoop;
 
+        // A per-vertex auxiliary output (point size, clip or cull distances): the exporting invocation keeps its
+        // vertex's value privately, one copy per paired logical lane, until SetMeshOutputsEXT.
         private readonly record struct MeshAuxiliaryOutput(uint Type, uint Output, uint FirstHalf, uint SecondHalf);
-
-        public static (bool Layer, bool PointSize, uint Clip, uint Cull) DescribeMeshAuxiliaryOutputs(ShaderCompileRequest request)
-        {
-            var layer = false;
-            var pointSize = false;
-            var clip = 0u;
-            var cull = 0u;
-            foreach (var instruction in request.Program.Instructions)
-            {
-                if (instruction.Control is not Gen5ExportControl { Target: >= 13 and < 16 } export) continue;
-                for (var component = 0u; component < 4; component++)
-                {
-                    if ((export.EnableMask & (1u << (int)component)) == 0) continue;
-                    var output = DecodePositionExportComponent(request.PositionExportControl, export.Target - 12, component);
-                    layer |= output.Layer;
-                    pointSize |= output.PointSize;
-                    if (output.ClipDistance != uint.MaxValue) clip = Math.Max(clip, output.ClipDistance + 1);
-                    if (output.CullDistance != uint.MaxValue) cull = Math.Max(cull, output.CullDistance + 1);
-                }
-            }
-            return (layer, pointSize, clip, cull);
-        }
 
         private void DeclareMeshOutputs()
         {
@@ -110,28 +96,40 @@ public static partial class Gen5SpirvTranslator
 
             _meshPositionOutput = DeclareMeshOutput(_vec4Type, mesh.OutputVertexCapacity,
                 SpirvBuiltIn.Position);
-            var auxiliary = DescribeMeshAuxiliaryOutputs(_request);
+            var auxiliary = ScanAuxPositionOutputs(_request.Program, _request.PositionExportControl);
+            if (auxiliary.Layer || auxiliary.Viewport)
+            {
+                // The provoking vertex supplies both fields from the same misc export component.
+                _meshLayerViewportValues = DeclareMeshWorkgroupArray(_uintType, mesh.OutputVertexCapacity);
+            }
+            // The ShaderLayer and ShaderViewportIndex capabilities name the device features these outputs need, so the
+            // presenter rejects the module on a device without them (VulkanVideoPresenter.CreateShaderModule).
             if (auxiliary.Layer)
             {
-                _meshLayerValues = _module.AddGlobalVariable(
-                    _module.TypePointer(SpirvStorageClass.Workgroup, _module.TypeArrayDistinct(_uintType, mesh.OutputVertexCapacity)),
-                    SpirvStorageClass.Workgroup);
-                _interfaces.Add(_meshLayerValues);
+                _module.AddCapability(SpirvCapability.ShaderLayer);
                 _meshLayerOutput = DeclareMeshOutput(_uintType, mesh.OutputPrimitiveCapacity,
                     SpirvBuiltIn.Layer, perPrimitive: true);
             }
+            if (auxiliary.Viewport)
+            {
+                _module.AddCapability(SpirvCapability.ShaderViewportIndex);
+                _meshViewportOutput = DeclareMeshOutput(_uintType, mesh.OutputPrimitiveCapacity,
+                    SpirvBuiltIn.ViewportIndex, perPrimitive: true);
+            }
+            // A vertex that skips its point size export keeps the default size, 1.0.
             if (auxiliary.PointSize)
-                _meshPointSize = DeclareMeshAuxiliaryOutput(_floatType, mesh.OutputVertexCapacity, SpirvBuiltIn.PointSize);
-            if (auxiliary.Clip != 0)
+                _meshPointSize = DeclareMeshAuxiliaryOutput(_floatType, mesh.OutputVertexCapacity, SpirvBuiltIn.PointSize,
+                    Float(1f));
+            if (auxiliary.ClipCount != 0)
             {
                 _module.AddCapability(SpirvCapability.ClipDistance);
-                _meshClipDistances = DeclareMeshAuxiliaryOutput(_module.TypeArray(_floatType, auxiliary.Clip),
+                _meshClipDistances = DeclareMeshAuxiliaryOutput(_module.TypeArray(_floatType, auxiliary.ClipCount),
                     mesh.OutputVertexCapacity, SpirvBuiltIn.ClipDistance);
             }
-            if (auxiliary.Cull != 0)
+            if (auxiliary.CullCount != 0)
             {
                 _module.AddCapability(SpirvCapability.CullDistance);
-                _meshCullDistances = DeclareMeshAuxiliaryOutput(_module.TypeArray(_floatType, auxiliary.Cull),
+                _meshCullDistances = DeclareMeshAuxiliaryOutput(_module.TypeArray(_floatType, auxiliary.CullCount),
                     mesh.OutputVertexCapacity, SpirvBuiltIn.CullDistance);
             }
             _meshPrimitiveIndicesOutput = DeclareMeshOutput(_uvec3Type, mesh.OutputPrimitiveCapacity,
@@ -167,6 +165,15 @@ public static partial class Gen5SpirvTranslator
             }
         }
 
+        private uint DeclareMeshWorkgroupArray(uint elementType, uint length)
+        {
+            var values = _module.AddGlobalVariable(
+                _module.TypePointer(SpirvStorageClass.Workgroup, _module.TypeArrayDistinct(elementType, length)),
+                SpirvStorageClass.Workgroup);
+            _interfaces.Add(values);
+            return values;
+        }
+
         private uint DeclareMeshOutput(uint elementType, uint length, SpirvBuiltIn builtIn,
             bool perPrimitive = false)
         {
@@ -190,9 +197,19 @@ public static partial class Gen5SpirvTranslator
             _module.AddExecutionMode(entryPoint, SpirvExecutionMode.OutputTrianglesExt);
         }
 
-        private MeshAuxiliaryOutput DeclareMeshAuxiliaryOutput(uint type, uint vertices, SpirvBuiltIn builtIn) =>
-            new(type, DeclareMeshOutput(type, vertices, builtIn),
-                DeclarePrivateValue(type), _pairedMeshLanes ? DeclarePrivateValue(type) : 0);
+        // The private values start at the initializer, or zero without one.
+        private MeshAuxiliaryOutput DeclareMeshAuxiliaryOutput(uint type, uint vertices, SpirvBuiltIn builtIn, uint initializer = 0)
+        {
+            uint Value()
+            {
+                var value = _module.AddGlobalVariable(_module.TypePointer(SpirvStorageClass.Private, type),
+                    SpirvStorageClass.Private, initializer != 0 ? initializer : _module.ConstantNull(type));
+                _interfaces.Add(value);
+                return value;
+            }
+
+            return new(type, DeclareMeshOutput(type, vertices, builtIn), Value(), _pairedMeshLanes ? Value() : 0);
+        }
 
         private uint MeshAuxiliaryValue(MeshAuxiliaryOutput output) =>
             _logicalHalf == 0 ? output.FirstHalf : output.SecondHalf;
@@ -415,8 +432,8 @@ public static partial class Gen5SpirvTranslator
             var reduceStatus = UsesSubgroupOperations();
             if (reduceStatus)
             {
-                activeCondition = _module.AddInstruction(SpirvOp.GroupNonUniformAny, _boolType, UInt(3), activeCondition);
-                runningCondition = _module.AddInstruction(SpirvOp.GroupNonUniformAny, _boolType, UInt(3), runningCondition);
+                activeCondition = SubgroupVoteAny(activeCondition);
+                runningCondition = SubgroupVoteAny(runningCondition);
             }
             var active = _module.AddInstruction(SpirvOp.Select, _uintType, activeCondition, UInt(1), UInt(0));
             var running = _module.AddInstruction(SpirvOp.Select, _uintType, runningCondition, UInt(2), UInt(0));
@@ -470,11 +487,11 @@ public static partial class Gen5SpirvTranslator
                 Store(MeshArrayElement(_meshAllocation, _uintType, UInt(0), SpirvStorageClass.Workgroup), UInt(0));
                 Store(MeshArrayElement(_meshAllocation, _uintType, UInt(1), SpirvStorageClass.Workgroup), UInt(0));
             });
-            if (_meshLayerValues != 0)
+            if (_meshLayerViewportValues != 0)
             {
                 EmitConditional(_module.AddInstruction(SpirvOp.ULessThan, _boolType,
                     lane, UInt(_request.Mesh!.Value.OutputVertexCapacity)), () =>
-                    Store(MeshArrayElement(_meshLayerValues, _uintType, lane, SpirvStorageClass.Workgroup), UInt(0)));
+                    Store(MeshArrayElement(_meshLayerViewportValues, _uintType, lane, SpirvStorageClass.Workgroup), UInt(0)));
             }
         }
 
@@ -634,20 +651,16 @@ public static partial class Gen5SpirvTranslator
                         continue;
                     }
 
-                    if (output.Viewport)
+                    if (output.Layer || output.Viewport)
                     {
-                        error = $"The mesh shader has an unsupported auxiliary position export: target={export.Target} component={component}.";
-                        return false;
-                    }
-
-                    if (output.Layer)
-                    {
-                        var layer = BitwiseAnd(LoadV(instruction.Sources[(int)component].Value), UInt(0x7ff));
+                        var raw = export.Compressed
+                            ? Bitcast(_uintType, LoadCompressedExportComponent(instruction, (int)component))
+                            : LoadV(instruction.Sources[(int)component].Value);
                         var valid = _module.AddInstruction(SpirvOp.ULessThan, _boolType,
                             lane, UInt(_request.Mesh!.Value.OutputVertexCapacity));
                         EmitConditional(LogicalAnd(valid, Load(_boolType, _exec)), () =>
-                            Store(MeshArrayElement(_meshLayerValues, _uintType, lane,
-                                SpirvStorageClass.Workgroup), layer));
+                            Store(MeshArrayElement(_meshLayerViewportValues, _uintType, lane,
+                                SpirvStorageClass.Workgroup), raw));
                     }
                     else
                     {
@@ -795,13 +808,22 @@ public static partial class Gen5SpirvTranslator
                     Store(indicesOutput, indices);
                     Store(MeshArrayElement(_meshCullOutput, _boolType, lane, SpirvStorageClass.Output), culled);
                 }
-                if (_meshLayerOutput != 0)
+                if (_meshLayerViewportValues != 0)
                 {
-                    var layerOutput = MeshArrayElement(_meshLayerOutput, _uintType, lane, SpirvStorageClass.Output);
-                    Store(layerOutput, UInt(0));
-                    EmitConditional(validProvoking, () => Store(layerOutput,
-                        Load(_uintType, MeshArrayElement(_meshLayerValues, _uintType, provoking,
-                            SpirvStorageClass.Workgroup))));
+                    var safeIndex = _module.AddInstruction(SpirvOp.Select, _uintType, validProvoking, provoking, UInt(0));
+                    var value = Load(_uintType, MeshArrayElement(_meshLayerViewportValues, _uintType, safeIndex,
+                        SpirvStorageClass.Workgroup));
+                    value = _module.AddInstruction(SpirvOp.Select, _uintType, validProvoking, value, UInt(0));
+                    if (_meshLayerOutput != 0)
+                    {
+                        Store(MeshArrayElement(_meshLayerOutput, _uintType, lane, SpirvStorageClass.Output),
+                            BitwiseAnd(value, UInt(0x7ff)));
+                    }
+                    if (_meshViewportOutput != 0)
+                    {
+                        Store(MeshArrayElement(_meshViewportOutput, _uintType, lane, SpirvStorageClass.Output),
+                            ExtractViewportIndex(value));
+                    }
                 }
             });
         }

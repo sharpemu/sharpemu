@@ -53,12 +53,17 @@ public static partial class Gen5SpirvTranslator
                 _multiWave = _waveCount > 1 && !_cooperative;
                 _waveStride = _multiWave ? ExchangeDwordCount + 1 : ExchangeDwordCount;
                 _canBePartial = context._stage == Gen5SpirvStage.Compute && GroupCanBePartial(context, threads);
+                NeedsBarrierParticipants = _canBePartial && _waveCount == 1 && !_cooperative &&
+                    (context.UsesLds() || context._request.Program.Instructions.Any(static i => i.Opcode == "SBarrier"));
             }
+
+            // A partial group can still have guest or LDS barriers without any explicit wave operations.
+            public bool NeedsBarrierParticipants { get; }
 
             // A compute group runs only some of its lanes where a thread count can end inside it (a count the
             // dispatch supplies, or a fixed one that is not a multiple of the group's size on its axis), and where
             // its threads are not a whole number of waves.
-            private static bool GroupCanBePartial(CompilationContext context, ulong threads)
+            public static bool GroupCanBePartial(CompilationContext context, ulong threads)
             {
                 static bool EndsInside(uint count, uint size) =>
                     count != ShaderCompileRequest.UnboundedThreadCount && count % size != 0;
@@ -78,9 +83,13 @@ public static partial class Gen5SpirvTranslator
             private bool UsesExchange => _context.UsesSubgroupOperations();
 
             public uint ReserveLdsDwords(uint guestDwordCount) =>
-                UsesExchange && !_cooperative && guestDwordCount < LdsDwordCount
+                UsesExchange && !_cooperative
                     ? guestDwordCount + ExchangeTotalDwords
                     : guestDwordCount;
+
+            public uint ComputeExchangeDwords => UsesExchange
+                ? ExchangeTotalDwords + (_cooperative ? _context.CooperativeWaveCount : 0)
+                : 0;
 
             public void DeclareResources()
             {
@@ -92,14 +101,10 @@ public static partial class Gen5SpirvTranslator
 
                 if (context._lds != 0 && context._stage != Gen5SpirvStage.Mesh && !_cooperative)
                 {
-                    // Metal exposes 32 KiB of threadgroup memory on the Apple
-                    // GPUs we target. Reuse the tail of guest LDS so the
-                    // cross-subgroup bridge stays within that limit.
+                    // Guest DS instructions can address every allocated word, including the last one.
                     _exchange = context._lds;
                     _exchangeElementPointer = context._ldsElementPointer;
-                    _exchangeOffset = context._ldsDwordMask + 1 < LdsDwordCount
-                        ? context._ldsDwordMask + 1
-                        : LdsDwordCount - ExchangeTotalDwords;
+                    _exchangeOffset = context._ldsDwordCount;
                     return;
                 }
 
@@ -127,10 +132,11 @@ public static partial class Gen5SpirvTranslator
                     return;
                 }
 
-                _exchangeParity = _context.DeclareFunctionUint(
-                    _context._module.Constant(_context._uintType, 0));
+                // StartWithRunningLanes publishes the entry mask in the first bank. A faster
+                // half can start the next exchange before its peer has finished reading it.
+                _exchangeParity = _context.DeclareFunctionUint(_context.UInt(_canBePartial ? 1u : 0u));
                 _context._module.AddName(_exchangeParity, "wave64ExchangeParity");
-                if (_canBePartial)
+                if (_canBePartial && !_context._canExpandLaunchMask)
                 {
                     _runningLanes = _context.DeclareFunctionUint(_context.UInt(0));
                     _runningUpperLanes = _context.DeclareFunctionUint(_context.UInt(0));
@@ -141,7 +147,7 @@ public static partial class Gen5SpirvTranslator
                     _rendezvousEpoch = _context.DeclareFunctionUint(
                         _context._module.Constant(_context._uintType, 0));
                     _context._module.AddName(_rendezvousEpoch, "wave64RendezvousEpoch");
-                    if (_canBePartial)
+                    if (_canBePartial && !_context._canExpandLaunchMask)
                     {
                         _rendezvousArrivals = _context.DeclareFunctionUint(_context.UInt(2));
                         _context._module.AddName(_rendezvousArrivals, "wave64RendezvousArrivals");
@@ -164,8 +170,7 @@ public static partial class Gen5SpirvTranslator
                 context.StoreS64(126, context._module.Constant64(context._ulongType, 1));
             }
 
-            // At entry every invocation of the group is still present; the lanes past the thread count leave right
-            // after, and lanes a group smaller than its waves lacks never run. EXEC starts as the lanes that run, as a
+            // At entry every physical invocation is still present. EXEC starts as the in-bounds lanes, as a
             // partial wave does on hardware. Each half leader publishes the running lanes of its half and clears the
             // slots the half fills in later exchanges, and the lower leader of a wave without an upper half clears
             // that half's slots: a half without running lanes reads as none in every exchange, not as what an earlier
@@ -191,7 +196,7 @@ public static partial class Gen5SpirvTranslator
                     }
                 });
                 var threads = (uint)((ulong)context._localSizeX * context._localSizeY * context._localSizeZ);
-                if (threads % GuestWaveLaneCount is > 0 and <= GuestWaveLaneCount / 2)
+                if (!context.PadPartialWave && threads % GuestWaveLaneCount is > 0 and <= GuestWaveLaneCount / 2)
                 {
                     var lastWaveLeader = context._module.AddInstruction(
                         SpirvOp.IEqual,
@@ -210,6 +215,13 @@ public static partial class Gen5SpirvTranslator
                 WorkgroupBarrier();
                 var lower = context.Load(context._uintType, ExchangePointer(area, context.UInt(0)));
                 var upper = context.Load(context._uintType, ExchangePointer(area, context.UInt(1)));
+                if (context._canExpandLaunchMask || (!_multiWave && !_cooperative))
+                {
+                    // SPI supplies the initial EXEC. A live wave can enable other lanes afterwards.
+                    context._partialExecAtEntry = true;
+                    context.Store(context._programActive, context.IsNotZero(context.BitwiseOr(lower, upper)));
+                }
+
                 context.StoreS64(126, context.Pair64(lower, upper));
                 if (_runningLanes != 0)
                 {
@@ -438,6 +450,13 @@ public static partial class Gen5SpirvTranslator
                     halfRegister == register)
                 {
                     context.StoreS64(register, BooleanToHalfWaveMask(condition));
+                    if (register is 106 or 126 && context._executingWave == 0)
+                    {
+                        // The scalar pair is half-local until a whole-wave consumer requests it.
+                        // The ballot input is already this invocation's exact VCC or EXEC bit.
+                        context.Store(register == 126 ? context._exec : context._vcc, condition);
+                    }
+
                     return;
                 }
 

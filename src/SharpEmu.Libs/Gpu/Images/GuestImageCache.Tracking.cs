@@ -134,6 +134,9 @@ public sealed partial class GuestImageCache
             NoteMetadataChange(image.Description.Metadata.Range.Address);
         }
 
+        // A replaced heap view can outlive its registration for many submissions. Under pressure return its
+        // allocation to the driver once the last descriptor and GPU use have retired.
+        discardBacking |= image.HeapChanged != null && (_nearBudget || _totalUsedMemory >= _memoryPressureBytes);
         RemoveFromIndex(imageIdentifier);
         if (discardBacking)
             image.DiscardBackingOnRetirement();
@@ -149,14 +152,14 @@ public sealed partial class GuestImageCache
         EraseAfterCurrentTick(imageIdentifier, bytes, callerHoldsLock: true, discardBacking);
     }
 
-    // Frees the slot once the current tick completes, or at once when no tick is recording.
+    // An open preparation can still commit the image's view after a submission advances the tick.
     private void EraseAfterCurrentTick(ResourceSlotIdentifier imageIdentifier, long bytes, bool callerHoldsLock, bool discardBacking)
     {
         if (_scheduler.Active)
         {
             Interlocked.Add(ref _pendingDestroyBytes, bytes);
             if (discardBacking) Interlocked.Add(ref _pendingBudgetBytes, bytes);
-            _scheduler.QueueCompletionAction(() =>
+            _bufferCache.QueueResourceRetirement(() =>
             {
                 _slots.Erase(imageIdentifier);
                 if (discardBacking) Interlocked.Add(ref _pendingBudgetBytes, -bytes);
@@ -527,8 +530,8 @@ public sealed partial class GuestImageCache
         // store before the owner checks, and outside the image lock.
         _readbackLandings.NoteGuestStore(address, size);
 
-        // Skip the lock only when neither image pages nor metadata can cover the write.
-        if (!MayOwnPages(address, size) && !MayOverlapMetadata(address, size))
+        // Skip the lock only when neither image pages, metadata nor recorded DCC keys can cover the write.
+        if (!MayOwnPages(address, size) && !MayOverlapMetadata(address, size) && !MayHoldDccKeyFills(address, size))
         {
             return false;
         }
@@ -839,6 +842,80 @@ public sealed partial class GuestImageCache
         }
     }
 
+    // A device-address store the write scan reported: the scan names 16 KiB pages, so it cannot tell a store into an image from
+    // one into a neighbour on the same page. Images that copy memory take the new bytes on their next use; a GPU-modified image
+    // (a render target, a 1x1 exposure or luminance target) keeps its contents, as before device-address writes were reported.
+    public void InvalidateMemoryCopiesFromDeviceWrite(ulong address, ulong size)
+    {
+        if (!IsValidRange(address, size))
+        {
+            return;
+        }
+
+        using var held = _lock.Hold();
+        RecordResourceHistory("device-address-write-notification", address, size);
+        foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: true, includeParked: true))
+        {
+            var image = _slots[imageIdentifier];
+            if (image.DepthOwner.IsValid || image.IsGpuModified || !image.Overlaps(address, size))
+            {
+                continue;
+            }
+
+            image.MarkBufferModified();
+        }
+    }
+
+    // A write proven to cover every byte of the range (a compute fill or copy) is newer than the GPU writes of the images entirely
+    // inside the range, so they take its bytes on their next use, though a raw binding alone leaves a GPU-written image its
+    // contents. Images the range covers in part are left to the raw binding's rule, which publishes them before the write.
+    public void TakeImagesInsideWholeWrite(ulong address, ulong size)
+    {
+        if (!IsValidRange(address, size))
+        {
+            return;
+        }
+
+        using var held = _lock.Hold();
+        RecordResourceHistory("gpu-whole-write-notification", address, size);
+        foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: false, includeParked: true))
+        {
+            var image = _slots[imageIdentifier];
+            if (image.DepthOwner.IsValid || !IsInside(image.Description.Data, address, size))
+            {
+                continue;
+            }
+
+            image.ClearGpuModified();
+            image.MarkBufferModified();
+        }
+    }
+
+    // Whether a whole write over the range would take the contents of a GPU-written image: a worker leaves such a write to
+    // the serial path.
+    public bool WouldTakeGpuImagesInsideWholeWrite(ulong address, ulong size)
+    {
+        if (!IsValidRange(address, size))
+        {
+            return false;
+        }
+
+        using var held = _lock.Read();
+        foreach (var imageIdentifier in CollectImagesInRange(address, size, includeParked: true))
+        {
+            if (_slots.TryGet(imageIdentifier) is { IsGpuModified: true } image && !image.DepthOwner.IsValid &&
+                IsInside(image.Description.Data, address, size))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsInside(GuestSpan range, ulong address, ulong size) =>
+        range.Address >= address && range.Address - address <= size && range.Size <= size - (range.Address - address);
+
     private bool IsNestedAliasWrite(CachedImage image, List<ResourceSlotIdentifier> found, ulong address, ulong size)
     {
         var outer = image.Description.Data;
@@ -905,6 +982,13 @@ public sealed partial class GuestImageCache
         return false;
     }
 
+    bool IGuestImageStore.IsRangeUncached(ulong address, ulong size)
+    {
+        using var held = _lock.Hold();
+        return !MayOverlapMetadata(address, size) &&
+            FindImagesInRange(address, size, pageOverlap: false, includeParked: true).Count == 0;
+    }
+
     // The guest unmapped the range: drop its metadata and every image in it without a readback.
     void IGuestImageStore.Unregister(ulong address, ulong size)
     {
@@ -934,6 +1018,7 @@ public sealed partial class GuestImageCache
             NoteMetadataChange(metadataAddress);
         }
 
+        _dccKeyFills.Forget(address, size);
         foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: false, includeParked: true))
         {
             var owner = _slots.TryGet(imageIdentifier);

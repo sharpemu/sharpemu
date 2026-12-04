@@ -37,29 +37,31 @@ public sealed class HeapRecordReplanTests : IDisposable
     private static uint High(ulong value) => (uint)(value >> 32);
 
     // The shader's user data: the pointer to its resource table, then two sampler descriptors.
-    private static uint[] UserData() =>
-        [Low(Srt), High(Srt), 0x880, 0x00FFF000, 0x0A503F44, 0, 0x880, 0x00FFF000, 0x0A503F44, 0];
+    private static uint[] UserData(ulong srt = Srt) =>
+        [Low(srt), High(srt), 0x880, 0x00FFF000, 0x0A503F44, 0, 0x880, 0x00FFF000, 0x0A503F44, 0];
 
     // The resource table the shader reads at fixed offsets (+32: the material V#, +48: the heap V#), the material
     // records, and the heap of T#s they select by key.
-    private void WriteScene(uint materialCount, uint declaredCount = 0)
+    private void WriteScene(uint materialCount, uint declaredCount = 0, ulong offset = 0)
     {
         // The V#s may declare more records than the guest has mapped, as a game's pools do.
         var declared = declaredCount == 0 ? materialCount : declaredCount;
-        _guest.WriteWords(Srt + 32,
-            Low(Materials), High(Materials) | (MaterialBytes << 16), declared, 0x00FFF000,
-            Low(Heap), High(Heap), declared * 32, 0x00FFF000);
+        var materials = Materials + offset;
+        var heap = Heap + offset;
+        _guest.WriteWords(Srt + offset + 32,
+            Low(materials), High(materials) | (MaterialBytes << 16), declared, 0x00FFF000,
+            Low(heap), High(heap), declared * 32, 0x00FFF000);
         var records = new uint[materialCount * (MaterialBytes / 4)];
         for (uint material = 0; material < materialCount; material++)
         {
             records[material * (MaterialBytes / 4) + KeyOffset / 4] = material;
         }
 
-        _guest.WriteWords(Materials, records);
+        _guest.WriteWords(materials, records);
         for (uint key = 0; key < materialCount; key++)
         {
             // Every record holds a different image, so no two candidates share a binding.
-            _guest.WriteWords(Heap + key * 32, 0x2000 + key, Format32Float << 20, 0, 0xFAC | (ImageType2D << 28), 0, 0, 0, 0);
+            _guest.WriteWords(heap + key * 32, 0x2000 + key, Format32Float << 20, 0, 0xFAC | (ImageType2D << 28), 0, 0, 0, 0);
         }
     }
 
@@ -126,6 +128,94 @@ public sealed class HeapRecordReplanTests : IDisposable
         WriteScene(materialCount: 3);
         Assert.True(TryCompile(out _, out rejection), rejection);
         Assert.Single(_guest.Compiler.Requests);
+    }
+
+    // SHARPEMU_HEAP_RECORD_TABLE_IMAGES: a table that fits but binds many images at every use is read from the heap as well,
+    // planned so before its first compile.
+    [Fact]
+    public void ATableThatBindsManyImagesIsReadFromTheHeapAtTheThreshold()
+    {
+        _guest.Host.SupportsBindlessHeap = true;
+        _guest.Programs.HeapRecordTableImages = 4;
+        WriteScene(materialCount: 8);
+
+        Assert.True(TryCompile(out var stage, out var rejection), rejection);
+
+        var request = Assert.Single(_guest.Compiler.Requests);
+        Assert.True(request.Resources.Info.UsesBindlessHeap);
+        Assert.NotEmpty(request.HeapImageByMemoryIndex);
+        Assert.Equal(request.Resources.Info.Images.Count, stage.Resources.Images.Length);
+
+        // Another draw keeps the heap plan's permutation.
+        WriteScene(materialCount: 3);
+        Assert.True(TryCompile(out _, out rejection), rejection);
+        Assert.Single(_guest.Compiler.Requests);
+    }
+
+    [Fact]
+    public async Task ADrawRematerializesItsResourcesWhenAnotherDrawReplans()
+    {
+        const ulong otherTableOffset = 0x4_0000;
+        var timeout = TimeSpan.FromSeconds(30);
+        _guest.Host.SupportsBindlessHeap = true;
+        _guest.Programs.HeapRecordTableImages = 6;
+        _guest.RegisterProgram(Code, Header, CapturedShaders.MaterialTablePixelShader);
+        WriteScene(materialCount: 3);
+        WriteScene(materialCount: 8, offset: otherTableOffset);
+        var source = _guest.Source(Code, ShaderStage.Pixel, UserData());
+        var otherSource = _guest.Source(Code, ShaderStage.Pixel, UserData(Srt + otherTableOffset));
+
+        var reading = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var replanned = new ManualResetEventSlim();
+        // Only the original plan reads the first table's image descriptors during materialization.
+        _guest.Host.RefuseCleanRead = address =>
+        {
+            if (address == Heap && reading.TrySetResult())
+                Assert.True(replanned.Wait(timeout), "The second draw did not finish.");
+            return false;
+        };
+
+        var firstDraw = Task.Run(() =>
+        {
+            var cursor = 0u;
+            Assert.True(_guest.Programs.TryGetProgram(source, PixelOptions(), strictShaders: false,
+                ref cursor, out _, out var stage, out var rejection), rejection);
+            return stage;
+        });
+
+        ShaderStageResources firstStage;
+        try
+        {
+            await reading.Task.WaitAsync(timeout);
+            var cursor = 0u;
+            Assert.True(_guest.Programs.TryGetProgram(otherSource, PixelOptions(), strictShaders: false,
+                ref cursor, out _, out var secondStage, out var rejection), rejection);
+            Assert.Equal(1u, secondStage.Program!.Bindings!.HeapViewCount);
+            Assert.Equal(Heap + otherTableOffset, Assert.Single(secondStage.Resources.Heaps).Base);
+        }
+        finally
+        {
+            replanned.Set();
+            firstStage = await firstDraw.WaitAsync(timeout);
+        }
+
+        Assert.Equal(firstStage.Program!.Bindings!.HeapViewCount, (uint)firstStage.Resources.Heaps.Length);
+        Assert.Equal(Heap, Assert.Single(firstStage.Resources.Heaps).Base);
+        Assert.Single(_guest.Compiler.Requests);
+    }
+
+    // Below the threshold the table keeps its planned binding.
+    [Fact]
+    public void ATableBelowTheThresholdStaysOnItsPlannedBinding()
+    {
+        _guest.Host.SupportsBindlessHeap = true;
+        _guest.Programs.HeapRecordTableImages = 64;
+        WriteScene(materialCount: 8);
+
+        Assert.True(TryCompile(out _, out var rejection), rejection);
+
+        var request = Assert.Single(_guest.Compiler.Requests);
+        Assert.False(request.Resources.Info.UsesBindlessHeap);
     }
 
     // Demon's Souls (compute 0x9FB5CC274B5E4F82): "indirect image table ... has incompatible candidates", and the dispatch was

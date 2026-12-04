@@ -27,6 +27,10 @@ internal sealed class RecordingCommandStreamHost : ICommandStreamHost
 
     public ICpuMemory Memory => GuestMemory;
 
+    public IndirectArgumentWrites? ArgumentWrites { get; set; }
+    IndirectArgumentWrites? ICommandStreamHost.IndirectArgumentWrites => ArgumentWrites;
+    bool ICommandStreamHost.TryReadIndirectBacking(ulong address, Span<byte> destination) => GuestMemory.TryRead(address, destination);
+
     public Func<int, ulong>? ReadOcclusionSamples { get; set; }
 
     public SharpEmu.Libs.Gpu.Pipelines.ComputeTickets? ComputeTickets { get; set; }
@@ -64,6 +68,17 @@ internal sealed class RecordingCommandStreamHost : ICommandStreamHost
     {
         value = ReadOcclusionSamples?.Invoke(queueId) ?? 0;
         return ReadOcclusionSamples is not null;
+    }
+
+    // Waits met by guest labels and valid rewinds (NoteGuestOrderPoint), and what each one runs after it counts.
+    public int OrderPoints { get; private set; }
+
+    public Action? OrderPointRuns { get; set; }
+
+    public void NoteGuestOrderPoint()
+    {
+        OrderPoints++;
+        OrderPointRuns?.Invoke();
     }
 
     public List<string> Calls { get; } = new();
@@ -125,6 +140,15 @@ internal sealed class RecordingCommandStreamHost : ICommandStreamHost
         OperandReads.Add(address);
         BeforeOperandRead?.Invoke(address);
         return TryReadGuest(address, destination);
+    }
+
+    // Reads of a command buffer that name the rest of it (TryReadCommandSpan), in order.
+    public List<(ulong Address, int Length, ulong Span, bool Operand)> CommandSpanReads { get; } = new();
+
+    public bool TryReadCommandSpan(ulong address, Span<byte> destination, ulong spanBytes, bool operand)
+    {
+        CommandSpanReads.Add((address, destination.Length, spanBytes, operand));
+        return operand ? TryReadGuestOperand(address, destination) : TryReadGuest(address, destination);
     }
 
     // Deterministically inject a completion after the predicate bytes were copied, before requeue.
@@ -258,10 +282,16 @@ internal sealed class RecordingCommandStreamHost : ICommandStreamHost
         Calls.Add($"draw_auto {submitId} {arguments.VertexCount}");
     }
 
-    public void DispatchDirect(ulong submitId, uint groupsX, uint groupsY, uint groupsZ, uint dispatchInitiator, ulong indirectArgumentsAddress = 0) =>
+    // Runs at every dispatch, as the dispatch's shader would.
+    public Action? OnDispatch { get; set; }
+
+    public void DispatchDirect(ulong submitId, uint groupsX, uint groupsY, uint groupsZ, uint dispatchInitiator, ulong indirectArgumentsAddress = 0)
+    {
         Calls.Add(indirectArgumentsAddress == 0
             ? $"dispatch {submitId} {groupsX} {groupsY} {groupsZ} {dispatchInitiator:X}"
             : $"dispatch {submitId} {groupsX} {groupsY} {groupsZ} {dispatchInitiator:X} @{indirectArgumentsAddress:X}");
+        OnDispatch?.Invoke();
+    }
 
     public bool ResolvesIndirectDispatchOnGpu { get; set; }
 

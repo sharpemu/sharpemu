@@ -178,11 +178,12 @@ internal static class ResourceTestProgram
     public static (ShaderResourcePlan Plan, SpecializedResourceInfo Resources, BindingLayout Layout) Prepare(
         Gen5ShaderProgram program, ShaderStage stage = ShaderStage.Compute, uint userDataBase = 0, uint userDataCount = 64, uint pushDataStartDword = 0,
         bool usesDispatchThreadLimits = false, bool bindlessNullDescriptors = false, bool bindlessHeap = false,
-        bool callRecords = false, bool callMarks = false, bool scalarDataOnDevice = false, bool tableBlock = false)
+        bool callRecords = false, bool callMarks = false, bool scalarDataOnDevice = false, bool tableBlock = false,
+        bool usesBufferLengths = false, StableImageDescriptorLimits stableImageLimits = default)
     {
         var plan = ShaderResourcePlan.Extract(program, stage, Hash, userDataBase, userDataCount,
             bindlessNullDescriptors: bindlessNullDescriptors, bindlessHeap: bindlessHeap, callRecords: callRecords, callMarks: callMarks,
-            scalarDataOnDevice: scalarDataOnDevice);
+            scalarDataOnDevice: scalarDataOnDevice, stableImageLimits: stableImageLimits);
         var resources = ResourceMaterializer.ApplyTo(plan, ResourceSpecialization.Default(plan.Info));
         var layout = BindingLayout.Allocate(
             resources.Info,
@@ -195,7 +196,7 @@ internal static class ResourceTestProgram
             usesMeshDrawParameters: stage == ShaderStage.Mesh,
             callArgumentCount: BindingLayout.CountCallArguments(program),
             callTargetCount: BindingLayout.CountCallTargets(program),
-            tableBlock: tableBlock);
+            tableBlock: tableBlock, usesBufferLengths: usesBufferLengths);
         return (plan, resources, layout);
     }
 

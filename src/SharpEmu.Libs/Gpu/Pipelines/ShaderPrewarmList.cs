@@ -666,13 +666,13 @@ internal sealed partial class ShaderPrewarmList : IDisposable
         }
     }
 
-    public void ClearProgress()
+    public void ClearProgress(bool extension = false)
     {
         lock (_progressGate)
         {
             try
             {
-                File.Delete(_progressPath);
+                File.Delete(ProgressPath(extension));
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
@@ -1174,6 +1174,14 @@ internal sealed partial class ShaderPrewarmList : IDisposable
             builder.Append(type.ToString()).Append('{');
             foreach (var property in type.GetProperties().OrderBy(static property => property.Name, StringComparer.Ordinal))
             {
+                // Both MRTZ export enables occupy the historical depth-enable byte.
+                if (type == typeof(PixelInputInfo) && property.Name == nameof(PixelInputInfo.StencilRefExportEnable))
+                    continue;
+
+                // The front face's integer mode occupies the historical front-face byte (FrontFaceFlags).
+                if (type == typeof(PixelInputInfo) && property.Name == nameof(PixelInputInfo.FrontFaceAllBits))
+                    continue;
+
                 // A vertex record holds none: tessellated programs are not recorded, and the start instance and base vertex
                 // registers follow the record as optional fields (SerializeVertex), so the lists recorded before them still load.
                 if (vertexRecord && type == typeof(VertexInputInfo) &&
@@ -1571,10 +1579,10 @@ internal sealed partial class ShaderPrewarmList : IDisposable
         writer.Write(info.PositionY);
         writer.Write(info.PositionZ);
         writer.Write(info.PositionW);
-        writer.Write(info.FrontFace);
+        writer.Write(info.FrontFaceFlags);
         writer.Write(info.NoPerspective);
         writer.Write(info.KillEnable);
-        writer.Write(info.DepthExportEnable);
+        writer.Write(info.DepthStencilExportFlags);
         writer.Write(info.SampleMaskExportEnable);
         writer.Write(info.SampleShading);
         writer.Write(info.EarlyDepth);
@@ -1646,10 +1654,10 @@ internal sealed partial class ShaderPrewarmList : IDisposable
                 PositionY = reader.ReadBoolean(),
                 PositionZ = reader.ReadBoolean(),
                 PositionW = reader.ReadBoolean(),
-                FrontFace = reader.ReadBoolean(),
+                FrontFaceFlags = reader.ReadByte(),
                 NoPerspective = reader.ReadBoolean(),
                 KillEnable = reader.ReadBoolean(),
-                DepthExportEnable = reader.ReadBoolean(),
+                DepthStencilExportFlags = reader.ReadByte(),
                 SampleMaskExportEnable = reader.ReadBoolean(),
                 SampleShading = reader.ReadBoolean(),
                 EarlyDepth = reader.ReadBoolean(),
@@ -1972,10 +1980,10 @@ internal sealed partial class ShaderPrewarmList : IDisposable
         writer.Write(info.PositionY);
         writer.Write(info.PositionZ);
         writer.Write(info.PositionW);
-        writer.Write(info.FrontFace);
+        writer.Write(info.FrontFaceFlags);
         writer.Write(info.NoPerspective);
         writer.Write(info.KillEnable);
-        writer.Write(info.DepthExportEnable);
+        writer.Write(info.DepthStencilExportFlags);
         writer.Write(info.SampleMaskExportEnable);
         writer.Write(info.SampleShading);
         writer.Write(info.EarlyDepth);
@@ -1998,10 +2006,10 @@ internal sealed partial class ShaderPrewarmList : IDisposable
         PositionY = reader.ReadBoolean(),
         PositionZ = reader.ReadBoolean(),
         PositionW = reader.ReadBoolean(),
-        FrontFace = reader.ReadBoolean(),
+        FrontFaceFlags = reader.ReadByte(),
         NoPerspective = reader.ReadBoolean(),
         KillEnable = reader.ReadBoolean(),
-        DepthExportEnable = reader.ReadBoolean(),
+        DepthStencilExportFlags = reader.ReadByte(),
         SampleMaskExportEnable = reader.ReadBoolean(),
         SampleShading = reader.ReadBoolean(),
         EarlyDepth = reader.ReadBoolean(),

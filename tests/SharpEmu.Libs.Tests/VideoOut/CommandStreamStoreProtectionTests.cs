@@ -73,7 +73,8 @@ public sealed class CommandStreamStoreProtectionTests : IClassFixture<HeadlessVu
         var harness = presenter.Harness;
         var thread = Activator.CreateInstance(CommandThreadType, PresenterUnderTest.InstanceMembers, null,
             [presenter.Instance, null, harness.Memory, null, null], null)!;
-        CommandThreadType.GetMethod("PostOwnedWrite")!.Invoke(thread, [label, new byte[] { 1, 0, 0, 0 }, false]);
+        PresenterUnderTest.AsCommandProducer(thread, () =>
+            CommandThreadType.GetMethod("PostOwnedWrite")!.Invoke(thread, [label, new byte[] { 1, 0, 0, 0 }, false]));
         var stores = (IEnumerable)CommandThreadType.GetField("_pendingWrites", PresenterUnderTest.InstanceMembers)!.GetValue(thread)!;
         var store = Assert.Single(stores.Cast<object>());
         harness.Worker.Run(() => CommandThreadType.GetMethod("Execute", PresenterUnderTest.InstanceMembers)!.Invoke(thread, [store]));

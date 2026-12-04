@@ -9,6 +9,7 @@ namespace SharpEmu.Libs.Gpu.GpuCommands;
 public sealed partial class GpuCommandInterpreter
 {
     private static int _wrappedWaitSkipWarnings;
+    private static int _wrappedWriteDataSkipWarnings;
 
     internal uint AtomicMemoryPacket(in PacketContext packet, ReadOnlySpan<uint> payload)
     {
@@ -65,6 +66,7 @@ public sealed partial class GpuCommandInterpreter
             throw _host.Fatal($"The semaphore packet is too short: length={packet.Length} address=0x{packet.PacketAddress:X16}.");
         }
 
+        IndirectArguments?.Clear();
         var semaphore = Packets.MemorySemaphorePacket.Decode(payload[0], payload[1], payload[2]);
         if (!semaphore.IsSupported || !semaphore.IsAligned)
         {
@@ -205,11 +207,26 @@ public sealed partial class GpuCommandInterpreter
             throw _host.Fatal($"The wrapped write-data packet is too short: length={packet.Length} address=0x{packet.PacketAddress:X16}.");
         }
 
+        // The builder keeps the library's destination byte. Graphics packets pack the engine in bit 0 and
+        // the native selector above it (GL2 is 4 or 5, GDS 6); compute packets use the selector (GL2 2, GDS 3).
         var control = WriteDataControl.DecodeAgc(payload[0]);
         var destination = Address(payload[1], payload[2]);
-        if (control.Destination is 1 or 2 or 4 or 5)
+        switch (control.Destination)
         {
-            WriteDataValues(destination, payload[3..], !control.IncrementAddress);
+            case 1 or 2 or 4 or 5:
+                WriteDataValues(destination, payload[3..], !control.IncrementAddress);
+                break;
+            case 3 or 6:
+                WriteGdsValues(destination, payload[3..], !control.IncrementAddress);
+                break;
+            default:
+                if (Interlocked.Increment(ref _wrappedWriteDataSkipWarnings) <= 16)
+                {
+                    Console.Error.WriteLine(
+                        $"[LOADER][WARN] command_stream.write_data_skipped selector=0x{control.Destination:X2} " +
+                        $"address=0x{destination:X16} packet=0x{packet.PacketAddress:X16}");
+                }
+                break;
         }
 
         return packet.Length - 1;
@@ -309,7 +326,27 @@ public sealed partial class GpuCommandInterpreter
         var thenDwords = payload[9] & 0xFFFFFu;
         var elseBuffer = (payload[10] & 0xFFFF_FFFCu) | ((ulong)payload[11] << 32);
         var elseDwords = payload[12] & 0xFFFFFu;
-        if (compareAddress == 0 || mode is not (1 or 2) || function > 6 || thenBuffer == 0 || thenDwords == 0)
+        // A branch without a predicate (mode 0, the "always" function or no compare address) is how a title links a full
+        // command buffer to its continuation. Its then buffer runs as a 4-dword INDIRECT_BUFFER call runs, and no memory is
+        // read; a then record that still has no target runs nothing, as an INDIRECT_BUFFER without one does.
+        if (mode == 0 || function == 0 || compareAddress == 0)
+        {
+            if (thenBuffer != 0 && thenDwords != 0)
+            {
+                if (packet.Remaining > packet.Length)
+                {
+                    RunIndirectBuffer(thenBuffer, thenDwords);
+                }
+                else
+                {
+                    ChainToBuffer(thenBuffer, thenDwords);
+                }
+            }
+
+            return 13;
+        }
+
+        if (mode is not (1 or 2) || function > 6 || thenBuffer == 0 || thenDwords == 0)
         {
             throw _host.Fatal(
                 $"The branch packet is not supported: compare=0x{compareAddress:X16} mode={mode} function={function} " +

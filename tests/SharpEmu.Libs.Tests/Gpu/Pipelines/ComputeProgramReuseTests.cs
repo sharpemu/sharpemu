@@ -59,6 +59,40 @@ public sealed class ComputeProgramReuseTests
         Assert.Equal(64u, second.Input.ThreadsX);
     }
 
+    [Fact]
+    public void AKeptDescriptorLayoutUsesTheCurrentDispatchAndGuestWords()
+    {
+        using var fatal = new FatalScope();
+        var guest = new PipelineTestGuest();
+        guest.Host.ResidentReads = true;
+        guest.Host.ComputeImageDescriptorLimits = ImageBindingTestProgram.Limits;
+        guest.RegisterProgram(CodeAddress, HeaderAddress, ImageBindingTestProgram.Code());
+        var cache = new ShaderPipelineCache(guest.Context, guest.Host, guest.Compiler, guest.Registry);
+        var banks = Banks();
+        const ulong table = PipelineTestGuest.MemoryBase + 0x40000;
+        ImageBindingTestProgram.WriteDescriptors(guest, table, ImageBindingTestProgram.Partitions[0]);
+        var user = banks.Shader.Compute.UserScalars;
+        user.Set(0, unchecked((uint)table), UserScalarKind.Unknown);
+        user.Set(1, (uint)(table >> 32), UserScalarKind.Unknown);
+
+        var first = cache.GetComputeProgram(banks, 0x8021, 17, 1, 1);
+        var resized = cache.GetComputeProgram(banks, 0x8021, 19, 1, 1);
+        Assert.Equal(17u, first.Input.Stage.ThreadLimits!.Value.X);
+        Assert.Equal(19u, resized.Input.Stage.ThreadLimits!.Value.X);
+        Assert.Equal(first.Program, resized.Program);
+
+        guest.WriteWords(table, 0x83);
+        var rebound = cache.GetComputeProgram(banks, 0x8021, 19, 1, 1);
+        Assert.Equal(0x83u, rebound.Input.Stage.Resources.Images[0][0]);
+        Assert.Equal(0x20u, resized.Input.Stage.Resources.Images[0][0]);
+
+        ImageBindingTestProgram.WriteDescriptors(guest, table + 0x1000, ImageBindingTestProgram.Partitions[0]);
+        user.Set(0, unchecked((uint)(table + 0x1000)), UserScalarKind.Unknown);
+        var moved = cache.GetComputeProgram(banks, 0x8021, 19, 1, 1);
+        Assert.Equal(0x20u, moved.Input.Stage.Resources.Images[0][0]);
+        Assert.Equal(0x83u, rebound.Input.Stage.Resources.Images[0][0]);
+    }
+
     private static (ShaderPipelineCache Cache, PipelineTestGuest Guest) CreateCache()
     {
         var guest = new PipelineTestGuest();

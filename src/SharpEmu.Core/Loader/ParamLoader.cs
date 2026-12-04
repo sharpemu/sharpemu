@@ -3,6 +3,9 @@
 
 using System.Text.Json;
 using SharpEmu.Core;
+using SharpEmu.HLE;
+using SharpEmu.Libs.Kernel;
+using SharpEmu.Logging;
 
 namespace SharpEmu.Core.Loader;
 
@@ -33,25 +36,35 @@ public static class Ps5ParamJsonReader
         TryReadPs5Param(fs, paramJsonPath, out _);
 
     internal static (string? Title, string? TitleId, string? Version, string? ConceptId) TryReadPs5Param(
-        IFileSystem fs, string paramJsonPath, out bool supportsPs5Pro)
+        IFileSystem fs, string paramJsonPath, out bool supportsPs5Pro) =>
+        TryReadPs5Param(fs, paramJsonPath, out supportsPs5Pro, out _, readMemoryBudget: false);
+
+    internal static (string? Title, string? TitleId, string? Version, string? ConceptId) TryReadPs5Param(
+        IFileSystem fs, string paramJsonPath, out bool supportsPs5Pro, out TitleMemoryBudget? budget, bool readMemoryBudget)
     {
         supportsPs5Pro = false;
+        budget = null;
         if (!fs.Exists(paramJsonPath))
             return (null, null, null, null);
 
         if (!fs.TryReadAllBytes(paramJsonPath, out var data))
             return (null, null, null, null);
 
-        return TryReadPs5Param(data, out supportsPs5Pro);
+        return TryReadPs5Param(data, out supportsPs5Pro, out budget, readMemoryBudget);
     }
 
     public static (string? Title, string? TitleId, string? Version, string? ConceptId) TryReadPs5Param(byte[] data) =>
         TryReadPs5Param(data, out _);
 
     internal static (string? Title, string? TitleId, string? Version, string? ConceptId) TryReadPs5Param(
-        byte[] data, out bool supportsPs5Pro)
+        byte[] data, out bool supportsPs5Pro) =>
+        TryReadPs5Param(data, out supportsPs5Pro, out _, readMemoryBudget: false);
+
+    internal static (string? Title, string? TitleId, string? Version, string? ConceptId) TryReadPs5Param(
+        byte[] data, out bool supportsPs5Pro, out TitleMemoryBudget? budget, bool readMemoryBudget = true)
     {
         supportsPs5Pro = false;
+        budget = null;
         if (data == null || data.Length == 0)
             return (null, null, null, null);
 
@@ -64,8 +77,16 @@ public static class Ps5ParamJsonReader
             }
 
             using var doc = JsonDocument.Parse(json);
-            supportsPs5Pro = SupportsPs5Pro(doc.RootElement);
-            return TryReadPs5Param(doc.RootElement);
+            var root = doc.RootElement;
+            supportsPs5Pro = SupportsPs5Pro(root);
+            if (readMemoryBudget && root.ValueKind == JsonValueKind.Object)
+                budget = TitleMemoryBudget.ForPs5(
+                    ReadSize(root, "kernel", "flexibleMemorySize"),
+                    ReadSize(root, "kernel", "cpuPageTableSize") ?? 0,
+                    ReadSize(root, "kernel", "gpuPageTableSize") ?? 0,
+                    ReadSize(root, "amm", "pagetableMemorySizeInMib") ?? 0,
+                    pro: supportsPs5Pro && ConsoleHardware.IsPro);
+            return TryReadPs5Param(root);
         }
         catch (JsonException)
         {
@@ -78,6 +99,15 @@ public static class Ps5ParamJsonReader
         root.TryGetProperty("attribute3", out var attribute) &&
         attribute.ValueKind == JsonValueKind.Number &&
         attribute.TryGetUInt32(out var value) && (value & Ps5ProEnhancedFlag) != 0;
+
+    private static ulong? ReadSize(JsonElement root, string section, string field)
+    {
+        if (!root.TryGetProperty(section, out var block) || block.ValueKind != JsonValueKind.Object ||
+            !block.TryGetProperty(field, out var value)) return null;
+        if (value.ValueKind == JsonValueKind.Number && value.TryGetUInt64(out var size)) return size;
+        SharpEmuLog.For("LOADER").Warn($"Ignoring {section}.{field}: expected an unsigned size.");
+        return null;
+    }
 
     private static (string? Title, string? TitleId, string? Version, string? ConceptId) TryReadPs5Param(JsonElement root)
     {

@@ -49,9 +49,11 @@ public sealed class SaveDataExportsTests : IDisposable
     private const ulong BackupDirName = Base + 0x13C0;
     private const ulong Unmapped = Base + 0x2_0000;
 
+    private const int NotFound = unchecked((int)0x809F0008);
     private const int NoEvent = unchecked((int)0x809F0008);
     private const int ParameterError = unchecked((int)0x809F0000);
     private const int MemoryFault = (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+    private const int MountBusy = unchecked((int)0x809F0003);
     private const int ResourceBusy = unchecked((int)0x809F001B);
     private const uint MountModeCreate = 1u << 2;
     private const string BackupTitle = "PPSA10067";
@@ -219,9 +221,56 @@ public sealed class SaveDataExportsTests : IDisposable
         Assert.Equal(NoEvent, SaveDataExports.SaveDataGetEventResult(Reg(rsi: EventOut)));
     }
 
+    private int ConvertSlot(string source, string destination)
+    {
+        WriteAscii(DirNamePtr, source);
+        WriteAscii(SecondDirNamePtr, destination);
+        var ctx = Reg(rdi: DeleteParam);
+        Assert.True(ctx.TryWriteUInt32(DeleteParam, UserId));
+        Assert.True(ctx.TryWriteUInt64(DeleteParam + 0x08, DirNamePtr));
+        Assert.True(ctx.TryWriteUInt64(DeleteParam + 0x10, SecondDirNamePtr));
+        Assert.True(ctx.TryWriteUInt64(DeleteParam + 0x18, 128));
+        return SaveDataExports.SaveDataConvert(ctx);
+    }
+
+    [Theory]
+    [InlineData("sce_sdmemory1", DirName)]
+    [InlineData("sce_sdmemory2", DirName)]
+    [InlineData("sce_sdmemory3", DirName)]
+    [InlineData(DirName, "sce_sdmemory1")]
+    [InlineData(DirName, "sce_sdmemory2")]
+    [InlineData(DirName, "sce_sdmemory3")]
+    public void Convert_RejectsNumberedMemorySlots(string source, string destination)
+    {
+        var titleRoot = Path.GetDirectoryName(SlotDir)!;
+        var sourcePath = Path.Combine(titleRoot, source);
+        SaveDataStorage.WriteMetadata(sourcePath, new SaveDataMetadata { Blocks = 48 });
+
+        Assert.Equal(ParameterError, ConvertSlot(source, destination));
+        Assert.Equal(48ul, SaveDataStorage.ReadMetadata(sourcePath).Blocks);
+        Assert.False(Directory.Exists(Path.Combine(titleRoot, destination)));
+        Assert.Equal(NoEvent, SaveDataExports.SaveDataGetEventResult(Reg(rsi: EventOut)));
+    }
+
+    [Theory]
+    [InlineData("sce_sdmemory.", NoEvent)]
+    [InlineData("ScE_SdMeMoRy1...", NoEvent)]
+    [InlineData("sce_sdmemory2.", NoEvent)]
+    [InlineData("sce_sdmemory3..", NoEvent)]
+    [InlineData("sce_sdmemory1 ", ParameterError)]
+    [InlineData("sce_sdmemory2. . ", ParameterError)]
+    public void Convert_ChecksReservedSlotAliasesBeforeSourceLookup(string name, int expectedOnUnix)
+    {
+        var expected = OperatingSystem.IsWindows() ? ParameterError : expectedOnUnix;
+        var results = (ConvertSlot(name, DirName), ConvertSlot(DirName, name));
+        Assert.Equal((expected, expected), results);
+    }
+
     // Titles mount as usual after "not found" or "no need to convert"; any other result is their save error path.
-    [Fact]
-    public void Convert_ReportsNotFoundThenNoNeedToConvert()
+    [Theory]
+    [InlineData("sce_sdmemory4")]
+    [InlineData("ordinary.slot")]
+    public void Convert_ReportsNotFoundThenNoNeedToConvert(string renamed)
     {
         const int NoNeedConvert = unchecked((int)0x809F001E);
         WriteAscii(SecondDirNamePtr, DirName);
@@ -231,9 +280,35 @@ public sealed class SaveDataExportsTests : IDisposable
         BinaryPrimitives.WriteUInt64LittleEndian(convert[0x08..], SecondDirNamePtr);
         Assert.True(_memory.TryWrite(DeleteParam, convert));
 
+        Assert.True(Reg().TryWriteUInt64(DeleteParam + 0x18, 48));
         Assert.Equal(NoEvent, SaveDataExports.SaveDataConvert(Reg(rdi: DeleteParam)));
         Assert.Equal(0, Mount());
+        Assert.Equal(unchecked((int)0x809F0003), SaveDataExports.SaveDataConvert(Reg(rdi: DeleteParam)));
+        WriteAscii(MountPointStr, MountPoint);
+        Assert.Equal(0, SaveDataExports.SaveDataUmount2(Reg(rsi: MountPointStr)));
         Assert.Equal(NoNeedConvert, SaveDataExports.SaveDataConvert(Reg(rdi: DeleteParam)));
+        WriteAscii(DirNamePtr, renamed);
+        Assert.True(Reg().TryWriteUInt64(DeleteParam + 0x10, DirNamePtr));
+        Assert.True(Reg().TryWriteUInt64(DeleteParam + 0x18, 128));
+        var collision = Path.Combine(Path.GetDirectoryName(SlotDir)!, renamed);
+        File.WriteAllText(collision, "occupied");
+        Assert.Equal(0, SaveDataExports.SaveDataConvert(Reg(rdi: DeleteParam)));
+        Assert.Equal(0, SaveDataExports.SaveDataGetEventResult(Reg(rsi: EventOut)));
+        Assert.Equal(48ul, SaveDataStorage.ReadMetadata(SlotDir).Blocks);
+        Assert.Equal("occupied", File.ReadAllText(collision));
+        File.Delete(collision);
+        Assert.Equal(0, SaveDataExports.SaveDataConvert(Reg(rdi: DeleteParam)));
+        Assert.Equal(0, SaveDataExports.SaveDataGetEventResult(Reg(rsi: EventOut)));
+        Assert.True(Reg().TryReadUInt32(EventOut, out var type));
+        Assert.Equal(5u, type);
+        var name = new byte[32];
+        Assert.True(_memory.TryRead(EventOut + 0x20, name));
+        Assert.Equal(renamed, Encoding.ASCII.GetString(name).TrimEnd('\0'));
+        Assert.True(Reg().TryWriteUInt64(DeleteParam + 0x08, DirNamePtr));
+        Assert.True(Reg().TryWriteUInt64(DeleteParam + 0x10, 0));
+        Assert.Equal(NoNeedConvert, SaveDataExports.SaveDataConvert(Reg(rdi: DeleteParam)));
+        Assert.True(Reg().TryWriteUInt64(DeleteParam + 0x18, 64));
+        Assert.Equal(unchecked((int)0x809F0020), SaveDataExports.SaveDataConvert(Reg(rdi: DeleteParam)));
         Assert.Equal(ParameterError, SaveDataExports.SaveDataConvert(Reg(rdi: 0)));
     }
 
@@ -357,6 +432,111 @@ public sealed class SaveDataExportsTests : IDisposable
     }
 
     [Fact]
+    public void Mount_CreateOfExistingSlotReturnsExistsEvenWhileMounted()
+    {
+        const int Exists = unchecked((int)0x809F0007);
+        Assert.Equal(0, Mount(mountMode: MountModeCreate));
+        try
+        {
+            Assert.Equal(Exists, Mount(mountMode: MountModeCreate, mountResult: SecondMountResult));
+        }
+        finally
+        {
+            Assert.Equal(0, SaveDataExports.SaveDataUmount(Reg(MountResult)));
+        }
+        Assert.Equal(Exists, Mount(mountMode: MountModeCreate));
+    }
+
+    [Fact]
+    public void Mount_CaseVariantIsBusyAndOriginalMountRemainsWritable()
+    {
+        Assert.Equal(0, Mount());
+        var second = Mount(mountMode: 1, dirName: DirName.ToLowerInvariant(), mountResult: SecondMountResult);
+        try
+        {
+            Assert.Equal(MountBusy, second);
+            WriteAscii(ParamStruct, "Original mount");
+            Assert.Equal(0, SaveDataExports.SaveDataSetParam(Reg(rdi: MountResult, rdx: ParamStruct)));
+            Assert.Equal("Original mount", SaveDataStorage.ReadMetadata(SlotDir).Title);
+        }
+        finally
+        {
+            if (second == 0) Assert.Equal(0, SaveDataExports.SaveDataUmount(Reg(SecondMountResult)));
+            Assert.Equal(0, SaveDataExports.SaveDataUmount(Reg(MountResult)));
+        }
+    }
+
+    private int TransferMount(string title, string dirName, ulong request = SecondMountParam,
+        ulong result = SecondMountResult, ICpuMemory? memory = null)
+    {
+        var ctx = new CpuContext(memory ?? _memory, Generation.Gen5);
+        WriteAscii(request + 0x20, title);
+        WriteAscii(request + 0x40, dirName);
+        Assert.True(ctx.TryWriteUInt32(request, UserId));
+        Assert.True(ctx.TryWriteUInt64(request + 0x08, request + 0x20));
+        Assert.True(ctx.TryWriteUInt64(request + 0x10, request + 0x40));
+        ctx[CpuRegister.Rdi] = request;
+        ctx[CpuRegister.Rsi] = result;
+        return SaveDataExports.SaveDataTransferringMount(ctx);
+    }
+
+    private void CheckTransferMountAdmission()
+    {
+        Directory.CreateDirectory(Path.Combine(_root, BackupTitle, DirName));
+        var distinctName = DirName.ToLowerInvariant();
+        Directory.CreateDirectory(Path.Combine(_root, BackupTitle, distinctName));
+
+        Assert.Equal(0, TransferMount(BackupTitle, distinctName));
+        Assert.Equal(0, SaveDataExports.SaveDataGetMountInfo(Reg(SecondMountResult, MountInfo)));
+        Assert.Equal(0, SaveDataExports.SaveDataUmount(Reg(SecondMountResult)));
+
+        var duplicate = TransferMount(BackupTitle, DirName);
+        if (duplicate == 0) Assert.Equal(0, SaveDataExports.SaveDataUmount(Reg(SecondMountResult)));
+        Assert.Equal(MountBusy, duplicate);
+    }
+
+    [Fact]
+    public void TransferringMount_ChecksLiveGuestNameAcrossTitles()
+    {
+        Assert.Equal(0, Mount());
+        try
+        {
+            CheckTransferMountAdmission();
+        }
+        finally
+        {
+            Assert.Equal(0, SaveDataExports.SaveDataUmount(Reg(MountResult)));
+        }
+
+        Assert.Equal(0, TransferMount(BackupTitle, DirName));
+        Assert.Equal(0, SaveDataExports.SaveDataUmount(Reg(SecondMountResult)));
+    }
+
+    [Fact]
+    public async Task TransferringMount_ChecksReservedGuestNameAcrossTitles()
+    {
+        const string sourceTitle = "SOURCE";
+        Directory.CreateDirectory(Path.Combine(_root, sourceTitle, DirName));
+        using var release = new ManualResetEventSlim();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var memory = new PausedMemoryAccess(_memory, MountResult, entered, release);
+        var first = Task.Factory.StartNew(() => TransferMount(sourceTitle, DirName, MountParam, MountResult, memory),
+            CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        try
+        {
+            // The mount point is reserved when the export writes its result, before publication.
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            CheckTransferMountAdmission();
+        }
+        finally
+        {
+            release.Set();
+            Assert.Equal(0, await first);
+            Assert.Equal(0, SaveDataExports.SaveDataUmount(Reg(MountResult)));
+        }
+    }
+
+    [Fact]
     public void SetParam_ThenGetParam_RoundTripsThroughMetadata()
     {
         Assert.Equal(0, Mount());
@@ -398,36 +578,223 @@ public sealed class SaveDataExportsTests : IDisposable
             SaveDataExports.SaveDataSetParam(Reg(rdi: MountPointStr, rdx: ParamStruct)));
     }
 
-    [Fact]
-    public void Delete_RemovesTheSlotDirectory()
+    // The delete parameter: user id, then the title id (null: this title) and the directory name.
+    private int Delete(string dirName, string? titleId = null, bool delete5 = false, Generation generation = Generation.Gen5)
     {
-        Assert.Equal(0, Mount());
-        Assert.True(Directory.Exists(SlotDir));
+        WriteAscii(DirNamePtr, dirName);
+        if (titleId is not null)
+        {
+            WriteAscii(BackupTitleId, titleId);
+        }
 
-        WriteAscii(DirNamePtr, DirName);
-        Span<byte> del = stackalloc byte[0x10];
+        Span<byte> del = stackalloc byte[0x18];
         del.Clear();
         BinaryPrimitives.WriteInt32LittleEndian(del, UserId);
-        BinaryPrimitives.WriteUInt64LittleEndian(del[0x08..], DirNamePtr);
+        BinaryPrimitives.WriteUInt64LittleEndian(del[0x08..], titleId is null ? 0 : BackupTitleId);
+        BinaryPrimitives.WriteUInt64LittleEndian(del[0x10..], DirNamePtr);
         Assert.True(_memory.TryWrite(DeleteParam, del));
+        var ctx = new CpuContext(_memory, generation);
+        ctx[CpuRegister.Rdi] = DeleteParam;
+        return delete5 ? SaveDataExports.SaveDataDelete5(ctx) : SaveDataExports.SaveDataDelete(ctx);
+    }
 
-        Assert.Equal(0, SaveDataExports.SaveDataDelete(Reg(rdi: DeleteParam)));
+    [Theory]
+    [InlineData(false, DirName)]
+    [InlineData(true, DirName)]
+    [InlineData(false, "save0000")]
+    [InlineData(true, "save0000")]
+    public void Delete_PreservesMountedSlotUntilUnmount(bool delete5, string requestedName)
+    {
+        Assert.Equal(0, Mount());
+        var payload = Path.Combine(SlotDir, "progress");
+        File.WriteAllText(payload, "checkpoint");
+
+        var result = Delete(requestedName, delete5: delete5);
+        WriteAscii(MountPointStr, MountPoint);
+        Assert.Equal(0, SaveDataExports.SaveDataGetMountInfo(Reg(rdi: MountPointStr, rsi: MountInfo)));
+        Assert.Equal((MountBusy, true), (result, File.Exists(payload)));
+        Assert.Equal("checkpoint", File.ReadAllText(payload));
+
+        Assert.Equal(0, SaveDataExports.SaveDataUmount(Reg(rdi: MountPointStr)));
+        Assert.Equal(0, Delete(DirName, delete5: delete5));
         Assert.False(Directory.Exists(SlotDir));
+    }
+
+    [Theory]
+    [InlineData(Generation.Gen4, false)]
+    [InlineData(Generation.Gen5, false)]
+    [InlineData(Generation.Gen5, true)]
+    public void Delete_ImportedFileAtSlotNameReturnsMissingSlotResult(Generation generation, bool delete5)
+    {
+        var legacyRoot = Path.Combine(_root, "old-profile");
+        var legacyTitle = Directory.CreateDirectory(Path.Combine(legacyRoot, TitleId));
+        File.WriteAllText(Path.Combine(legacyTitle.FullName, DirName), "ordinary host file");
+        SaveDataStorage.MigrateLegacyLayout(_root, legacyRoot);
+        Assert.True(File.Exists(SlotDir));
+        Assert.Null(SaveDataExports.DescribeDialogSlot(UserId, TitleId, DirName));
+
+        var result = Delete(DirName, delete5: delete5, generation: generation);
+
+        Assert.Equal("ordinary host file", File.ReadAllText(SlotDir));
+        Assert.Equal(NotFound, result);
     }
 
     [Fact]
     public void Delete_MissingSlot_ReturnsNotFound()
     {
-        WriteAscii(DirNamePtr, "NOSUCHSLOT");
-        Span<byte> del = stackalloc byte[0x10];
-        del.Clear();
-        BinaryPrimitives.WriteInt32LittleEndian(del, UserId);
-        BinaryPrimitives.WriteUInt64LittleEndian(del[0x08..], DirNamePtr);
-        Assert.True(_memory.TryWrite(DeleteParam, del));
+        Assert.Equal(NotFound, Delete("NOSUCHSLOT"));
+    }
 
-        Assert.Equal(
-            unchecked((int)0x809F0008),
-            SaveDataExports.SaveDataDelete(Reg(rdi: DeleteParam)));
+    [Fact]
+    public void Delete_RemovesTheSlotDirectory()
+    {
+        Assert.Equal(0, Mount());
+        WriteAscii(MountPointStr, MountPoint);
+        Assert.Equal(0, SaveDataExports.SaveDataUmount(Reg(rdi: MountPointStr)));
+        Assert.True(Directory.Exists(SlotDir));
+
+        Assert.Equal(0, Delete(DirName));
+        Assert.False(Directory.Exists(SlotDir));
+        Assert.Equal(NotFound, Delete(DirName, delete5: true));
+        Assert.Equal(NotFound, Delete(DirName, generation: Generation.Gen4));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Delete_MemorySlotIsBusyUntilItsOwnerCloses(bool resetApplication)
+    {
+        const string slot = "sce_sdmemory";
+        var path = Path.Combine(_root, TitleId, slot, "memory.dat");
+        Assert.True(_ctx.TryWriteUInt32(SetupParam + 4, UserId));
+        Assert.True(_ctx.TryWriteUInt64(SetupParam + 8, 4096));
+        Assert.Equal(0, SaveDataExports.SaveDataSetupSaveDataMemory2(Reg(rdi: SetupParam)));
+
+        var result = Delete(slot);
+        Assert.Equal((MountBusy, true), (result, File.Exists(path)));
+        Assert.Equal(4096, new FileInfo(path).Length);
+
+        if (resetApplication) SaveDataExports.ConfigureApplicationInfo(TitleId);
+        Assert.Equal(0, Mount());
+        try
+        {
+            if (!resetApplication) Assert.Equal(0, SaveDataExports.SaveDataTerminate(Reg()));
+            Assert.Equal(MountBusy, Delete(DirName));
+            Assert.Equal(0, Delete(slot));
+            Assert.False(File.Exists(path));
+        }
+        finally
+        {
+            Assert.Equal(0, SaveDataExports.SaveDataUmount(Reg(MountResult)));
+        }
+    }
+
+    [Fact]
+    public void Delete_HostSpellingOfMountedSlotPreservesPayload()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        Assert.Equal(0, Mount(dirName: "SLOT."));
+        try
+        {
+            var path = Directory.GetDirectories(Path.Combine(_root, TitleId)).Single();
+            var name = Path.GetFileName(path);
+            Assert.Equal("SLOT", name);
+            var payload = Path.Combine(path, "progress");
+            File.WriteAllText(payload, "checkpoint");
+
+            var slot = Assert.IsType<SaveDataDialogSlot>(SaveDataExports.DescribeDialogSlot(UserId, TitleId, name));
+            Assert.True(SaveDataExports.IsDialogSlotMounted(slot));
+            Assert.Equal(MountBusy, Delete(name));
+            Assert.Equal(MountBusy, Delete(name.ToLowerInvariant(), delete5: true));
+            Assert.False(SaveDataExports.TryDeleteDialogSlot(slot));
+            Assert.Equal("checkpoint", File.ReadAllText(payload));
+            Assert.Equal(0, SaveDataExports.SaveDataGetMountInfo(Reg(MountResult, MountInfo)));
+        }
+        finally
+        {
+            Assert.Equal(0, SaveDataExports.SaveDataUmount(Reg(MountResult)));
+        }
+        Assert.Equal(0, Delete("SLOT"));
+    }
+
+    [Fact]
+    public async Task GetMountInfo_CompletesDuringUnrelatedMemoryWrite()
+    {
+        const ulong request = Base + 0x1500;
+        const ulong descriptor = Base + 0x1600;
+        const ulong payload = Base + 0x1700;
+        Assert.Equal(0, Mount());
+        Assert.True(_ctx.TryWriteUInt32(SetupParam + 4, UserId));
+        Assert.True(_ctx.TryWriteUInt64(SetupParam + 8, 4096));
+        Assert.Equal(0, SaveDataExports.SaveDataSetupSaveDataMemory2(Reg(SetupParam)));
+        Assert.True(_ctx.TryWriteUInt32(request, UserId));
+        Assert.True(_ctx.TryWriteUInt64(request + 8, descriptor));
+        Assert.True(_ctx.TryWriteUInt64(descriptor, payload));
+        Assert.True(_ctx.TryWriteUInt64(descriptor + 8, 8));
+
+        using var release = new ManualResetEventSlim();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var transfer = new CpuContext(new PausedMemoryAccess(_memory, payload, entered, release), Generation.Gen5);
+        transfer[CpuRegister.Rdi] = request;
+        var writer = Task.Factory.StartNew(() => SaveDataExports.SaveDataSetSaveDataMemory2(transfer),
+            CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        Task<int>? query = null;
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            query = Task.Factory.StartNew(() => SaveDataExports.SaveDataGetMountInfo(Reg(MountResult, MountInfo)),
+                CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            Assert.Equal(0, await query.WaitAsync(TimeSpan.FromSeconds(3)));
+        }
+        finally
+        {
+            release.Set();
+            if (query != null) await query;
+            Assert.Equal(0, await writer);
+            Assert.Equal(0, SaveDataExports.SaveDataUmount(Reg(MountResult)));
+        }
+    }
+
+    private sealed class PausedMemoryAccess(ICpuMemory memory, ulong pausedAddress, TaskCompletionSource entered,
+        ManualResetEventSlim release) : ICpuMemory
+    {
+        private bool WaitForRelease(ulong address)
+        {
+            if (address != pausedAddress) return true;
+            entered.TrySetResult();
+            return release.Wait(TimeSpan.FromSeconds(30));
+        }
+
+        public bool TryRead(ulong address, Span<byte> data) => WaitForRelease(address) && memory.TryRead(address, data);
+
+        public bool TryWrite(ulong address, ReadOnlySpan<byte> data) => WaitForRelease(address) && memory.TryWrite(address, data);
+    }
+
+    [Fact]
+    public void Delete_OfANamedTitleRemovesThatTitlesSave()
+    {
+        var other = Path.Combine(_root, BackupTitle, DirName);
+        Directory.CreateDirectory(other);
+        Assert.Equal(0, Mount());
+
+        Assert.Equal(0, Delete(DirName, BackupTitle));
+        Assert.False(Directory.Exists(other));
+        Assert.True(Directory.Exists(SlotDir));
+    }
+
+    // A name that is not one folder never reaches outside the title's save root.
+    [Theory]
+    [InlineData("..", null)]
+    [InlineData(".", null)]
+    [InlineData("A/B", null)]
+    [InlineData(DirName, "..")]
+    public void Delete_RefusesANameThatIsNotOneFolder(string dirName, string? titleId)
+    {
+        Assert.Equal(0, Mount());
+
+        Assert.Equal(ParameterError, Delete(dirName, titleId));
+        Assert.True(Directory.Exists(SlotDir));
     }
 
     [Fact]

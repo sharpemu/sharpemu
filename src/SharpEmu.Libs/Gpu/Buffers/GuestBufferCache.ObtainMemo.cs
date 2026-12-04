@@ -100,7 +100,7 @@ public sealed unsafe partial class GuestBufferCache
         // A clean texel read still takes the bytes of an image over its range, as SynchronizeBuffer does for it.
         if (isTexelBuffer)
         {
-            _ = SynchronizeTexelFromImage(buffer, address, size);
+            _ = RequireImageCache().TrySynchronizeBufferFromImage(buffer, address, size);
         }
 
         OverlayGuestPublications?.Invoke(buffer, kept.Offset, address, size);

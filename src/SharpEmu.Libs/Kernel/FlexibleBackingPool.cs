@@ -21,6 +21,7 @@ internal sealed class FlexibleBackingPool
         Reset();
     }
 
+    public ulong Capacity => _size;
     public ulong Used { get; private set; }
     public ulong Available => _size - Used;
 

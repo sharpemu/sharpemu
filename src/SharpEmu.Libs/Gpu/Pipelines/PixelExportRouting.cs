@@ -13,6 +13,13 @@ internal static class PixelExportRouting
 {
     private const int TargetCount = 8;
 
+    public static bool IsSlotExported(ContextRegisters context, uint slot, uint exportMasks, out int exportTarget)
+    {
+        exportTarget = slot == 0 && context.BlendControls[0].UsesSecondarySource && (context.ColorTargets[0].Info & (1u << 16)) == 0
+            ? 0 : ExportForSlot(context.ShaderInterface, slot);
+        return exportTarget >= 0 && ((exportMasks >> (exportTarget * 4)) & 0xF) != 0;
+    }
+
     // The export that feeds the slot, or -1 when no export reaches it. When the registers do not
     // pair up, each export goes to the slot of the same number.
     public static int ExportForSlot(ShaderInterfaceRegisters registers, uint slot)

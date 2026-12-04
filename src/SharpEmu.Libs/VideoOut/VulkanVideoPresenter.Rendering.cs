@@ -80,6 +80,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 $"depth_bounds={(_supportsDepthBounds ? 1 : 0)} fill_rectangle={(_supportsFillRectangle ? 1 : 0)}");
         }
 
+        public IImageFormatSupport ColorTargetFormatSupport => _deviceInfo;
+
         public bool TryResolveColorOutput(
             uint dataFormat,
             uint numberType,
@@ -138,10 +140,14 @@ internal static unsafe partial class VulkanVideoPresenter
                 FeedbackSnapshots = null;
                 Committed = false;
                 CommandsRecorded = false;
+                WritesDeviceAddresses = false;
+                BindTick = owner._scheduler.CurrentTick;
                 return this;
             }
 
             public List<PreparedStageBindings> Stages { get; } = new();
+            public List<(GpuBuffer Buffer, ulong Address, ulong Size)> WritableBuffers { get; } = [];
+            public ulong BindTick { get; set; }
 
             // Host buffers that took an upload the ring could not hold; the committed draw owns them.
             public List<(VkBuffer Buffer, DeviceMemory Memory)> OverflowBuffers { get; } = new();
@@ -155,6 +161,7 @@ internal static unsafe partial class VulkanVideoPresenter
             public bool Committed { get; set; }
 
             public bool CommandsRecorded { get; set; }
+            public bool WritesDeviceAddresses { get; set; }
 
             public void Dispose()
             {
@@ -164,8 +171,10 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
 
                 owner._preparation = null;
+                WritableBuffers.Clear();
                 if (!owner._worker)
                 {
+                    owner._contentUploads?.EndPreparation();
                     owner._bufferCache.EndPreparation();
                 }
 
@@ -252,6 +261,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         bool IRenderHost.SupportsNativeRectangles => _presenter._supportsFillRectangle || _presenter._supportsRectangleGeometry;
         bool IRenderHost.SupportsTessellation => _presenter._supportsTessellation;
+        bool IRenderHost.SupportsShaderStencilExport => _presenter._supportsShaderStencilExport;
 
         bool IRenderHost.TryCopyImage(in ImageRequest source, in ImageRequest destination)
         {
@@ -291,8 +301,11 @@ internal static unsafe partial class VulkanVideoPresenter
             _presenter.RunPendingCommands();
         }
 
-        public void SetDebugInformation(RecordedOperation operation, ulong submitId, uint argument0, uint argument1, uint argument2, uint argument3, ulong argument4) =>
-            CurrentRecording().SetDebugInfo((uint)operation, submitId, argument0, argument1, argument2, argument3, argument4);
+        public void SetDebugInformation(RecordedOperation operation, ulong submitId, uint argument0, uint argument1, uint argument2, uint argument3, ulong argument4)
+        {
+            var recording = CurrentRecording();
+            recording.SetDebugInfo((uint)operation, submitId, argument0, argument1, argument2, argument3, argument4);
+        }
 
         // The part of the range that is mapped from its start; unmapped starts are fatal as the executor cannot bind them.
         public ulong ClampMappedSize(ulong address, ulong size)
@@ -310,6 +323,13 @@ internal static unsafe partial class VulkanVideoPresenter
 
             if (!valid || !_guestMemory.CanRead(address, 1))
             {
+                // The render thread can unmap a PRT page after a worker's earlier read found it mapped. The render thread
+                // then records the item again, in order; a range that is really invalid stays fatal there.
+                if (valid && _worker)
+                {
+                    _ = IsUnresidentPrtPage(address);
+                }
+
                 var context = string.Empty;
                 if (prepared is not null)
                 {
@@ -345,6 +365,31 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             return clamped;
+        }
+
+        public ResourceSlotIdentifier FindAttachment(ref ImageRequest request, ref Extent2D extent, bool exactFormat)
+        {
+            var id = FindImage(ref request, exactFormat);
+            var image = Image(id);
+            var backing = image.Backing;
+            var view = CachedImage.ClampToHostLevels(request.View, backing.MipLevels, image.Description.Resources.Levels);
+            if (view.BaseLevel >= backing.MipLevels)
+                throw SubmissionScheduler.Fatal($"Attachment mip {view.BaseLevel} exceeds its backing's {backing.MipLevels} levels.");
+            var level = (int)view.BaseLevel;
+            var logical = image.Description.HostExtent;
+            var layers = backing.ImageType == ImageType.Type3D
+                ? Math.Max(1u, Math.Min(backing.Extent.Depth, logical.Depth) >> level)
+                : Math.Min(backing.Layers, image.Description.Resources.Layers);
+            if (view.BaseLayer >= layers || view.LayerCount == 0)
+                throw SubmissionScheduler.Fatal($"Attachment layers {view.BaseLayer}+{view.LayerCount} exceed the backing mip's {layers} layers.");
+            extent.Width = Math.Min(extent.Width, Math.Max(1u, Math.Min(backing.Extent.Width, logical.Width) >> level));
+            extent.Height = Math.Min(extent.Height, Math.Max(1u, Math.Min(backing.Extent.Height, logical.Height) >> level));
+            request.View = view with
+            {
+                Format = request.Role == ImageRole.DepthTarget ? backing.Format : view.Format,
+                LayerCount = Math.Min(view.LayerCount, layers - view.BaseLayer),
+            };
+            return id;
         }
 
         public ResourceSlotIdentifier FindImage(ref ImageRequest request, bool exactFormat)
@@ -421,6 +466,7 @@ internal static unsafe partial class VulkanVideoPresenter
             attachment.Resolution = target.Resolution;
             attachment.Image = null!;
             attachment.View = default;
+            attachment.Packed = null;
             attachment.Clear = false;
             attachment.ClearValue = default;
             AcquireColorAttachment(attachment);
@@ -429,7 +475,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 attachment.View,
                 attachment.Image.Backing.Samples,
                 attachment.Clear,
-                attachment.ClearValue);
+                attachment.ClearValue) { Packed = attachment.Packed };
         }
 
         DepthAttachmentAcquisition IRenderHost.AcquireDepthAttachment(in DepthAttachmentState depth)
@@ -445,7 +491,10 @@ internal static unsafe partial class VulkanVideoPresenter
                 throw SubmissionScheduler.Fatal($"The depth target changed after render-state discovery: address=0x{resolution.DepthAddress:X16}.");
             }
 
-            var view = _imageCache.AcquireDepthTargetView(depth.Image, resolution.Request);
+            // The registers tell before the view whether the bind writes, the HTile clear state only after it (the view registers
+            // the metadata). A bind that writes neither aspect leaves the write order alone (GuestImageCache.NewerKeptAlias).
+            var writes = depth.Target.State.AttachmentWriteAspects(resolution.Format) != ImageAspectFlags.None;
+            var view = _imageCache.AcquireDepthTargetView(depth.Image, resolution.Request, writes);
             EnsureBatchedGuestCommands();
             var layer = resolution.Request.View.BaseLayer;
             if (resolution.HasHtile && resolution.DepthClearEnabled && !_imageCache.ClearMetadata(resolution.HtileAddress))
@@ -457,6 +506,11 @@ internal static unsafe partial class VulkanVideoPresenter
             if (metadataClear && !_imageCache.SetMetadataSlice(resolution.HtileAddress, layer, false))
             {
                 throw SubmissionScheduler.Fatal($"The HTile clear state could not be consumed: htile=0x{resolution.HtileAddress:X16} layer={layer}.");
+            }
+
+            if (metadataClear && !writes)
+            {
+                _imageCache.MarkDepthTargetCleared(depth.Image);
             }
 
             if (resolution.HasHtile)
@@ -496,8 +550,19 @@ internal static unsafe partial class VulkanVideoPresenter
         private bool KeepsTextureSet(PreparedStageBindings stage)
         {
             var slot = TextureSetSlot(stage.Program);
-            return slot >= 0 && stage.Memoized && stage.Memo is { Valid: true } memo && ReferenceEquals(_keptTextureSets[slot], memo) &&
-                _keptTextureScope.IsActive && DrawScope == _keptTextureScope && _presenter._hostMovieFramePixels is null;
+            return slot >= 0 && stage.Memoized && stage.Memo is { Valid: true } memo &&
+                ReferenceEquals(_keptTextureSets[slot], memo) && _keptTextureScope.IsActive && DrawScope == _keptTextureScope &&
+                _presenter._hostMovieFramePixels is null;
+        }
+
+        // An observation on the render thread: the images of a committed or kept set may hold guest CPU stores made before
+        // it, so the draws after it bind and refresh them again. A worker's segment refreshes its images in the prologue.
+        internal void ForgetTextureSets()
+        {
+            _keptTextureSets[0] = null;
+            _keptTextureSets[1] = null;
+            _committedTextureSets[0] = null;
+            _committedTextureSets[1] = null;
         }
 
         public void TransitionDepthAttachment(in DepthAttachmentState depth, ImageAspectFlags writeAspects)
@@ -548,6 +613,7 @@ internal static unsafe partial class VulkanVideoPresenter
             if (_worker)
                 throw Serial("tessellation device addresses");
             var (buffer, offset) = _bufferCache.ObtainBuffer(address, size, isWritten, requiresDeviceAddress: true);
+            if (isWritten) _preparation?.WritableBuffers.Add((buffer, address, size));
             return checked(buffer.DeviceAddress + offset);
         }
 
@@ -641,6 +707,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             _preparationStreamCopied = false;
+            _preparationBoundUnreadableBuffer = false;
             if (_worker)
             {
                 _preparation = (_sparePreparation ??= new RenderPreparation(this)).Open(null);
@@ -666,6 +733,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _preparation = (_sparePreparation ??= new RenderPreparation(this)).Open(_bufferCache.GetTransferRing(GpuBufferUsage.Stream, 0).RetainUpcomingAllocations());
             // An owner merged while the scope is open retires only after it closes: the scope's bindings may still name it.
             _bufferCache.BeginPreparation();
+            _contentUploads?.BeginPreparation();
             return _preparation;
         }
 
@@ -713,8 +781,81 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
 
-        // The layout each sampled image reads through; a target read by its own draw uses the general layout.
-        private void RecordStageTextureTransitions(TextureResource[] bindings)
+        // A draw that samples or stores to memory a packed attachment of the open scope holds needs that scope's draws in the
+        // title image first, and they reach it only when the scope ends (EndRendering). The texture transitions end the scope
+        // when they need a barrier, but a texture set kept from an earlier draw of the scope skips them.
+        private void EndPackedScopeBeforeReading(TextureResource[] bindings)
+        {
+            if (ReadsPackedAttachment(bindings))
+            {
+                EndRendering();
+            }
+        }
+
+        // Whether a binding reads memory a packed attachment of the open scope holds. A replayed draw and a grouped indexed run
+        // skip the descriptor commit that would end the scope, so they ask too.
+        private bool ReadsPackedAttachment(TextureResource[]? bindings)
+        {
+            if (!_packAfterDraw || bindings is null)
+            {
+                return false;
+            }
+
+            foreach (var binding in bindings)
+            {
+                if (!binding.IsHostMovie && binding.CachedImage is { } image &&
+                    OverlapsPackedAttachment(image.Description.Data.Address, image.Description.Data.Size))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private bool OverlapsPackedAttachment(ulong address, ulong size)
+        {
+            for (var index = 0; index < _renderingState.ColorAttachmentCount; index++)
+            {
+                if (_renderingState.ColorAttachments[index].Packed is { } packed && packed.Title.Overlaps(address, size))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static int _packedStorageAliasReported;
+
+        // A draw that stores to a packed attachment's title through a storage image while it renders into the proxy: the pack at
+        // the end of its scope writes the proxy over those stores inside the render area. Not supported; reported once.
+        private void ReportPackedStorageAlias(PackedColorBinding packed)
+        {
+            if (Volatile.Read(ref _packedStorageAliasReported) != 0 || _preparation is not { } preparation)
+            {
+                return;
+            }
+
+            var range = packed.Title.Description.Data;
+            foreach (var stage in preparation.Stages)
+            {
+                foreach (var texture in stage.Textures)
+                {
+                    if (texture.IsStorage && texture.CachedImage is { } image && image.Overlaps(range.Address, range.Size) &&
+                        Interlocked.Exchange(ref _packedStorageAliasReported, 1) == 0)
+                    {
+                        Console.Error.WriteLine($"[GPU][WARN] A draw stores to the packed color target at 0x{range.Address:X16} through a storage " +
+                            "image while it renders into it; the pack at the end of its scope writes the rendered proxy over those stores " +
+                            "inside the render area. Reported once.");
+                        return;
+                    }
+                }
+            }
+        }
+
+        // A repeated slot (repeats) binds its earlier slot's image and view, which this pass already transitioned.
+        private void TransitionStageTextures(TextureResource[] bindings, int[]? repeats)
         {
             using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageTransitions);
             CachedImage? depthImage = null;
@@ -760,9 +901,10 @@ internal static unsafe partial class VulkanVideoPresenter
             PrepareStencilFeedback(bindings);
 
             var command = BeginBatchedGuestTransferCommands();
-            foreach (var binding in bindings)
+            for (var index = 0; index < bindings.Length; index++)
             {
-                if (binding.IsHostMovie || binding.CachedImage is not { } image)
+                var binding = bindings[index];
+                if (binding.IsHostMovie || binding.CachedImage is not { } image || (repeats is not null && repeats[index] >= 0))
                 {
                     continue;
                 }
@@ -1189,6 +1331,8 @@ internal static unsafe partial class VulkanVideoPresenter
             return flags;
         }
 
+        private bool _packAfterDraw;
+
         public void BeginRendering(in RenderingState state)
         {
             using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawRenderingSetup);
@@ -1226,6 +1370,12 @@ internal static unsafe partial class VulkanVideoPresenter
             for (var index = 0; index < state.ColorAttachmentCount; index++)
             {
                 var attachment = state.ColorAttachments[index];
+                if (attachment.Packed is { } packed)
+                {
+                    _imageCache.PackedColors.Prepare(command, packed, state.Width, state.Height, state.Layers, attachment.IsClear);
+                    _packAfterDraw = true;
+                    ReportPackedStorageAlias(packed);
+                }
                 colors[index] = new RenderingAttachmentInfo
                 {
                     SType = StructureType.RenderingAttachmentInfo,
@@ -1322,6 +1472,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             _renderingActive = false;
+            var completed = _renderingState;
             _renderingState = default;
             var command = new CommandBuffer(CurrentRecording().Handle);
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
@@ -1335,6 +1486,19 @@ internal static unsafe partial class VulkanVideoPresenter
             else
             {
                 _presenter._occlusionQueries?.End(command);
+            }
+
+            // A packed color target renders into its proxy for the whole scope, and the scope's draws reach the title image
+            // here, in one pack per attachment. Draws inside one scope therefore blend at the proxy's precision (RGBA8 for the
+            // 4- and 5-bit formats); the packed precision is committed only when the scope ends, not after each draw. Every reader of the title ends the scope first: transfers, tiling, compute
+            // and clears through the scheduler, and a draw's own bindings through EndPackedScopeBeforeReading.
+            if (_packAfterDraw)
+            {
+                _packAfterDraw = false;
+                for (var i = 0; i < completed.ColorAttachmentCount; i++)
+                    if (completed.ColorAttachments[i].Packed is { } packed)
+                        _imageCache.PackedColors.Convert(command, packed, completed.Width, completed.Height, completed.Layers,
+                            pack: true, preserveEncoding: !completed.ColorAttachments[i].IsClear);
             }
 
             if (_barriersAfterRendering.Count != 0)
@@ -1427,8 +1591,22 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private void CountDraw()
         {
+            if (!_worker && _preparation is { } prepared && prepared.BindTick != _scheduler.CurrentTick)
+            {
+                foreach (var (buffer, address, size) in prepared.WritableBuffers)
+                    _bufferCache.NoteShaderWriteAfterSubmit(buffer, address, size);
+                prepared.BindTick = _scheduler.CurrentTick;
+            }
+
             if (_preparation is { } preparation)
+            {
                 preparation.CommandsRecorded = true;
+                if (preparation.WritesDeviceAddresses)
+                {
+                    if (_worker) Requests.WritesDeviceAddresses = true;
+                    else _bufferCache.NoteDeviceAddressWriter();
+                }
+            }
             Interlocked.Increment(ref _perfDrawCount);
             PerfOverlay.RecordDraw();
             if (_worker)
@@ -1456,7 +1634,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     // The draw waits for this compile as it waits for an asynchronous one.
                     using var stall = HostCompileStall.Shared.Begin();
-                    slot = _presenter.CreateRenderPipeline(entry.Description!, strip ? PrimitiveTopology.TriangleStrip : PrimitiveTopology.TriangleList, entry.Layout);
+                    slot = _presenter.CreateRenderPipeline(entry.Description!, strip ? PrimitiveTopology.TriangleStrip : PrimitiveTopology.TriangleList,
+                        entry.Layout, libraries: entry);
                 }
 
                 variant = slot;
@@ -1474,9 +1653,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     // The draw waits for this compile as it waits for an asynchronous one.
                     using var stall = HostCompileStall.Shared.Begin();
-                    entry.RectangleVariant = _presenter.CreateRenderPipeline(entry.Description!, PrimitiveTopology.TriangleList,
-                        entry.Layout, _presenter._supportsFillRectangle ? PolygonMode.FillRectangleNV : PolygonMode.Fill,
-                        expandRectangles: !_presenter._supportsFillRectangle);
+                    entry.RectangleVariant = _presenter.CreateNativeRectanglePipeline(entry);
                 }
 
                 variant = entry.RectangleVariant;
@@ -1558,7 +1735,11 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             if (_preparation?.StencilStorageImages is not null || _preparation?.FeedbackSnapshots is not null || _snapshotPixelHash != 0)
                 return false;
-            foreach (var texture in ((PreparedStageBindings)stage).Textures)
+            var textures = ((PreparedStageBindings)stage).Textures;
+            // A packed attachment's draws reach its title only when the scope ends: a run that reads its bytes shares no bindings.
+            if (ReadsPackedAttachment(textures))
+                return false;
+            foreach (var texture in textures)
             {
                 if (texture.IsHostMovie || texture.IsFeedbackSnapshot || texture.IsStorage) return false;
                 if (depth.HasTarget && texture.ImageIdentifier == depth.Image) return false;
@@ -1682,7 +1863,8 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawRecording);
-            var binding = ((PreparedDispatchArguments)arguments).Use();
+            if (_worker && physicalAxisOfLogical is not [0, 1, 2]) throw Serial("permuted indirect dispatch");
+            var binding = DispatchArgumentBinding(arguments);
             RecordIndirectDispatch(new VkBuffer(binding.Handle), binding.Offset, physicalAxisOfLogical);
             return true;
         }
@@ -1692,6 +1874,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var permuted = physicalAxisOfLogical is not [0, 1, 2];
             var permutedArguments = permuted ? UploadTransient(stackalloc byte[3 * sizeof(uint)], 16) : default;
             var command = BeginBatchedGuestCommands();
+            _gpuCommandProfile?.WriteMarker(command, VulkanCommandProfile.IntervalKind.Preparation);
             var barrier = new BufferMemoryBarrier2
             {
                 SType = StructureType.BufferMemoryBarrier2,
@@ -1730,6 +1913,7 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 _vk.CmdDispatchIndirect(command, buffer, offset);
             }
+            _gpuCommandProfile?.WriteMarker(command, VulkanCommandProfile.IntervalKind.DispatchIndirect, _profileComputePipeline);
             CountDraw();
             NoteShaderMayWriteMappedMemory();
         }
@@ -1853,6 +2037,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 AcquireColorAttachment(attachment);
                 var command = BeginBatchedGuestCommands();
                 var mapping = target.Resolution.ExportMapping;
+                if (target.Resolution.Proxy is { } encoding) mapping = encoding.NativeToLow.Then(mapping);
                 var clearValue = new ClearColorValue(
                     logicalClear[mapping.Map(0)], logicalClear[mapping.Map(1)], logicalClear[mapping.Map(2)], logicalClear[mapping.Map(3)]);
                 var view = attachment.Request.View;
@@ -1890,12 +2075,9 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public void NoteKnownGpuContents(ulong address, ReadOnlySpan<uint> words)
         {
-            if (_worker)
-            {
-                Requests.KnownWrites.Add((address, words.ToArray()));
-                return;
-            }
-
+            // A worker segment merges buffer uses from multiple dispatches. Its last writer
+            // is known only on the GPU, so keep its result GPU-owned for ordinary readback.
+            if (_worker) return;
             _bufferCache.NoteKnownGpuContents(address, words);
         }
 
@@ -1996,7 +2178,8 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             if (_worker)
             {
-                return _bufferCache.WouldCopyWordsOnHost(destination, source, sourceWords, words) ? throw Serial("host copy", resumable: true) : false;
+                return _bufferCache.WouldCopyWordsOnHost(destination, source, sourceWords, words, _buffers, Requests.WritesDeviceAddresses)
+                    ? throw Serial("host copy", resumable: true) : false;
             }
 
             return _bufferCache.TryCopyWordsOnHost(destination, source, sourceWords, words);
@@ -2004,5 +2187,28 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public bool TryPostWordCopy(ulong destination, ulong source, ulong sourceWords, ulong words) =>
             !_worker && _presenter.TryPostWordCopy(destination, source, sourceWords, words);
+
+        public void NoteGpuWordCopy(ulong destination, ulong size)
+        {
+            if (_worker)
+                (Requests.GpuWordCopies ??= []).Add(new(destination, size));
+            else if (_imageCache.MayOverlapMetadata(destination, size))
+                _imageCache.NoteMetadataBytesWritten(destination, size);
+        }
+
+        public void NoteWholeWrite(ulong address, ulong size)
+        {
+            if (_worker)
+            {
+                if (_imageCache.WouldTakeGpuImagesInsideWholeWrite(address, size))
+                {
+                    throw Serial("whole write");
+                }
+
+                return;
+            }
+
+            _imageCache.TakeImagesInsideWholeWrite(address, size);
+        }
     }
 }

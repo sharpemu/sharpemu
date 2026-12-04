@@ -2,11 +2,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE.FileSystem;
+using SharpEmu.Libs.Kernel;
 using HLEPkg = SharpEmu.HLE.FileSystem.Pkg;
 using Xunit;
 
 namespace SharpEmu.Libs.Tests.FileSystem;
 
+// The mounted archive is process-global, so the archive tests that run in parallel share one collection.
+[Collection("AmprFileRegistry")]
 public sealed class App0ArchiveTests : IDisposable
 {
     private readonly string _directory = Directory.CreateTempSubdirectory("sharpemu-app0-").FullName;
@@ -54,6 +57,25 @@ public sealed class App0ArchiveTests : IDisposable
         Assert.False(App0Archive.Exists(Path.Combine(_root, "data", "missing.bin")));
         Assert.False(App0Archive.Exists(Path.Combine(_directory, "data", "level.bin")));
         Assert.False(App0Archive.Exists(_root + "-other" + Path.DirectorySeparatorChar + "eboot.bin"));
+    }
+
+    [Fact]
+    public void ArchiveMountProtectsMissingFilesThroughWritableAliases()
+    {
+        const string alias = "/archivetest";
+        KernelMemoryCompatExports.RegisterGuestPathMount(alias, _root);
+        try
+        {
+            var missing = alias + "/new.bin";
+            Assert.True(KernelMemoryCompatExports.IsReadOnlyGuestMutationPath(missing));
+            Assert.True(KernelMemoryCompatExports.IsReadOnlyGuestMutationPath(alias + "/eboot.bin"));
+            App0Archive.Unmount();
+            Assert.False(KernelMemoryCompatExports.IsReadOnlyGuestMutationPath(missing));
+        }
+        finally
+        {
+            KernelMemoryCompatExports.UnregisterGuestPathMount(alias);
+        }
     }
 
     [Fact]

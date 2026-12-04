@@ -52,8 +52,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
         // SHARPEMU_PREWARM_BINARY_SKIP (on by default; =0 turns it off): with pipeline binaries on, the graphics prewarm builds
         // only the items that no prewarm under the current build stamp completed yet (ShaderPrewarmList progress), and none when
-        // every item is listed. Each listed item was built through CreatePipelineWithBinaries, which stored its binaries when the
-        // build took the store threshold (PipelineBinaryStorePolicy) or longer, and the session's own creation loads them. A
+        // every item is listed. Each listed item's parts were compiled into the pipeline cache (CompileGraphicsLibrary), where the
+        // session's links find them, so a cache file that loaded empty clears the progress (CompletedGraphicsPrewarm). A
         // session records a few new items each time, so the next prewarm builds those alone. The progress is keyed by the build
         // stamp alone (the translator and compiler assemblies, the device and the translation switches), not by the coverage
         // stamp, which also hashes the recorded list and so changes with every session. A new build prewarms every item once.
@@ -429,7 +429,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 ((IShaderPipelineHost)this).SharedInt64AtomicsEnabled,
                 ((IShaderPipelineHost)this).ExecGuardElisionEnabled,
                 _supportsShaderSignedZeroInfNanPreserveFloat32,
+                _supportsShaderRoundingModeRteFloat32,
                 _nativeFloat16Conversions,
+                _subgroupVotesAsBallots,
                 SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.TraceEnabled,
                 Volatile.Read(ref _nativeSubgroupSize),
                 _canRequireComputeSubgroup32,
@@ -472,6 +474,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     _supportsShaderSignedZeroInfNanPreserveFloat32, out var compiled, out var layout, out var error,
                     hostWave64Supported: ((IShaderPipelineHost)this).ComputeWave64SubgroupNative,
                     hostComputeSubgroup32: ((IShaderPipelineHost)this).ComputeRunsOn32LaneSubgroups(record.Info),
+                    maxComputeSharedMemoryBytes: ((IShaderPipelineHost)this).MaxComputeSharedMemoryBytes,
                     imageInt64Atomics: ImageInt64AtomicsEnabled,
                     shaderDeviceClock: ShaderDeviceClockEnabled,
                     bindlessHeap: _bindlessHeapSupported,
@@ -480,6 +483,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     bufferInt64Atomics: BufferInt64AtomicsEnabled,
                     robustBufferAccess2: _robustBufferAccess2Enabled,
                     nativeFloat16Conversions: _nativeFloat16Conversions,
+                    subgroupVotesAsBallots: _subgroupVotesAsBallots,
+                    roundingModeRteFloat32: _supportsShaderRoundingModeRteFloat32,
                     frontendOf: Agc.AgcExports.ShaderFrontendForDomain))
             {
                 NoteShaderPrewarmFailure("cs", record.Hash, record.Address, error);
@@ -494,6 +499,8 @@ internal static unsafe partial class VulkanVideoPresenter
             Pipeline pipeline = default;
             DriverCacheShard? linkedCache = null;
             var created = false;
+            TaskCompletionSource<bool>? build = null;
+            string? handoverKey = null;
             // A linked record compiles only once the admission of the session's linked compiles (LinkedCompileAdmission)
             // admits it, so the prewarm's linked compiles keep to the same commit budget. The prewarm the game waits for
             // takes only an admission given at once, so none of its threads waits behind the session's, and drops the record
@@ -516,20 +523,28 @@ internal static unsafe partial class VulkanVideoPresenter
 
                 CollectLayoutBindings(bindings, layout, ShaderStage.Compute);
                 setLayout = CreateDescriptorSetLayout(bindings, out var usesPushDescriptors, out _);
+                var identity = VulkanPipelineCacheStorage.CompiledShaderIdentity(payload);
+                var requiredSubgroupSize = ComputeRequiredSubgroupSize(record.Info);
+                if (!linked)
+                {
+                    handoverKey = ComputeHandoverKey(identity, SetSignature(bindings, usesPushDescriptors),
+                        layout.UsesBindlessHeap, requiredSubgroupSize);
+                    var claim = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    var owner = _computePrewarmBuilds.GetOrAdd(handoverKey, claim);
+                    if (owner != claim) return owner.Task.GetAwaiter().GetResult();
+                    build = claim;
+                }
                 pipelineLayout = CreatePipelineLayout(setLayout, ShaderStageFlags.ComputeBit, layout.UsesBindlessHeap);
                 module = CreateShaderModule(payload);
                 linkedCache = linked ? CreateLinkedPipelineCache(record.Hash) : null;
                 var cache = ResolveGuestPipelineCache(linkedCache?.Cache);
-                var identity = VulkanPipelineCacheStorage.CompiledShaderIdentity(payload);
-                var requiredSubgroupSize = ComputeRequiredSubgroupSize(record.Info);
                 pipeline = CompileComputePipeline(_vk, _device, cache, module, pipelineLayout, requiredSubgroupSize, prewarm: !linked);
                 created = true;
+                if (cache.Handle == _pipelineCache.Handle) MarkPipelineCacheDirty();
                 // A plain record's pipeline waits, with the layouts it was compiled with, for the session's request (a
                 // linked one goes: the session links the callees its own program kept). The handover owns what it took;
                 // finally destroys the rest.
-                if (!linked && _prewarmedComputePipelines.TryAdd(
-                        ComputeHandoverKey(identity, SetSignature(bindings, usesPushDescriptors), layout.UsesBindlessHeap,
-                            requiredSubgroupSize),
+                if (handoverKey != null && _prewarmedComputePipelines.TryAdd(handoverKey,
                         new PrewarmedComputePipeline(pipeline, setLayout, pipelineLayout)))
                 {
                     pipeline = default;
@@ -539,6 +554,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
                 _prewarmedShaderIdentities![identity] = 0;
                 Interlocked.Increment(ref _shaderPrewarmCompiled);
+                build?.SetResult(true);
                 return true;
             }
             catch (Exception exception)
@@ -548,6 +564,11 @@ internal static unsafe partial class VulkanVideoPresenter
             }
             finally
             {
+                if (build != null && !build.Task.IsCompleted)
+                {
+                    _computePrewarmBuilds.TryRemove(handoverKey!, out _);
+                    build.SetResult(false);
+                }
                 if (linked)
                 {
                     ReleaseLinkedAdmission(payload.Length);
@@ -584,6 +605,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private readonly ConcurrentDictionary<string, PrewarmedComputePipeline> _prewarmedComputePipelines =
             new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, TaskCompletionSource<bool>> _computePrewarmBuilds = new(StringComparer.Ordinal);
         private int _prewarmedComputeTaken;
 
         private static string ComputeHandoverKey(string identity, string setSignature, bool bindlessHeap, uint requiredSubgroupSize) =>
@@ -614,6 +636,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private void DestroyPrewarmedComputePipelines()
         {
+            _computePrewarmBuilds.Clear();
             var unclaimed = 0;
             foreach (var key in _prewarmedComputePipelines.Keys)
             {
@@ -678,6 +701,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 var pipeline = rectangleList
                     ? CreateRenderPipeline(description, PrimitiveTopology.TriangleList, pipelineLayout, PolygonMode.FillRectangleNV, prewarm: true)
                     : CreateRenderPipeline(description, record.StaticParameters.Topology, pipelineLayout, prewarm: true);
+                MarkPipelineCacheDirty();
                 _vk.DestroyPipeline(_device, pipeline, null);
                 Interlocked.Increment(ref _shaderPrewarmCompiled);
                 return true;
@@ -755,13 +779,16 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             private readonly IShaderPipelineHost _inner = presenter;
 
+            public SharpEmu.Libs.Gpu.Buffers.IImageFormatSupport? ColorTargetFormatSupport => _inner.ColorTargetFormatSupport;
             public uint MaxPushDescriptors => _inner.MaxPushDescriptors;
             public StableImageDescriptorLimits ComputeImageDescriptorLimits => _inner.ComputeImageDescriptorLimits;
             public StableImageDescriptorLimits GraphicsImageDescriptorLimits => _inner.GraphicsImageDescriptorLimits;
+            public uint MaxComputeSharedMemoryBytes => _inner.MaxComputeSharedMemoryBytes;
             public bool ComputeWave64Supported => _inner.ComputeWave64Supported;
             public bool ComputeWave64SubgroupNative => _inner.ComputeWave64SubgroupNative;
             public bool ComputeRunsOn32LaneSubgroups(ComputeInputInfo input) => _inner.ComputeRunsOn32LaneSubgroups(input);
             public bool MipStatisticsSubgroupReduction => _inner.MipStatisticsSubgroupReduction;
+            public bool FragmentSubgroupQuad => _inner.FragmentSubgroupQuad;
             public bool PixelSubgroupArithmetic => _inner.PixelSubgroupArithmetic;
             public bool RuntimeCallRecordsSupported => _inner.RuntimeCallRecordsSupported;
             public bool CallMarksSupported => _inner.CallMarksSupported;
@@ -772,10 +799,13 @@ internal static unsafe partial class VulkanVideoPresenter
             public bool ImageInt64AtomicsEnabled => _inner.ImageInt64AtomicsEnabled;
             public bool ShaderDeviceClockEnabled => _inner.ShaderDeviceClockEnabled;
             public bool ShaderSignedZeroInfNanPreserveFloat32Supported => _inner.ShaderSignedZeroInfNanPreserveFloat32Supported;
+            public bool ShaderRoundingModeRteFloat32Supported => _inner.ShaderRoundingModeRteFloat32Supported;
             public bool RobustBufferAccess2Enabled => _inner.RobustBufferAccess2Enabled;
             public bool NativeFloat16Conversions => _inner.NativeFloat16Conversions;
+            public bool SubgroupVotesAsBallots => _inner.SubgroupVotesAsBallots;
             public bool ExecGuardElisionEnabled => _inner.ExecGuardElisionEnabled;
             public bool PerVertexPixelInputsSupported => _inner.PerVertexPixelInputsSupported;
+            public bool ShaderStencilExportSupported => _inner.ShaderStencilExportSupported;
             public bool ClipDistanceEnabled => _inner.ClipDistanceEnabled;
             public bool ShaderDrawParametersSupported => _inner.ShaderDrawParametersSupported;
             public bool MeshShadersSupported => _inner.MeshShadersSupported;
@@ -835,12 +865,14 @@ internal static unsafe partial class VulkanVideoPresenter
             }
             _shaderPrewarmFinished = true;
             SetShaderPrewarmState(false);
-            _pipelineCacheDirty = true;
+            MarkPipelineCacheDirty();
             Console.Error.WriteLine(
                 $"[LOADER][INFO] Shader prewarm done: compiled={Volatile.Read(ref _shaderPrewarmCompiled)} " +
                 $"failed={Volatile.Read(ref _shaderPrewarmFailed)} dropped_linked={Volatile.Read(ref _shaderPrewarmDroppedLinked)} " +
                 $"ms={Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} " +
-                $"runtime_compute_modules={runtime.Count} matched={matched}");
+                $"runtime_compute_modules={runtime.Count} matched={matched} " +
+                $"translations_loaded={TranslationDiskCache.Loads} translations_missed={TranslationDiskCache.Misses} " +
+                $"translations_joined={TranslationDiskCache.Joins}");
         }
 
         private void NoteRuntimeComputeModule(string identity)

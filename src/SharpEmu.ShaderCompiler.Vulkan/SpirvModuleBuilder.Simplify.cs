@@ -82,6 +82,9 @@ public sealed partial class SpirvModuleBuilder
 
         public Dictionary<InstructionKey, uint> Own => _own;
 
+        // A shared predecessor table is never modified. Its base can therefore also be the join's base.
+        public void InheritBase(Dictionary<InstructionKey, uint> inherited) => _base = inherited;
+
         public bool TryGetValue(InstructionKey key, out uint value) =>
             _own.TryGetValue(key, out value) || (_base is not null && _base.TryGetValue(key, out value));
 
@@ -102,7 +105,7 @@ public sealed partial class SpirvModuleBuilder
 
             if (_base is null)
             {
-                return new ExpressionTable { _base = new Dictionary<InstructionKey, uint>(_own) };
+                return new ExpressionTable { _base = _own };
             }
 
             var merged = new Dictionary<InstructionKey, uint>(_base);
@@ -629,7 +632,14 @@ public sealed partial class SpirvModuleBuilder
         {
             if (first.Expressions.Base is { } inherited)
             {
-                InheritHeldExpressions(incoming, inherited);
+                if (incoming.TrueForAll(edge => ReferenceEquals(edge.State.Expressions.Base, inherited)))
+                {
+                    _blockValues.InheritBase(inherited);
+                }
+                else
+                {
+                    InheritHeldExpressions(incoming, inherited);
+                }
             }
 
             InheritHeldExpressions(incoming, first.Expressions.Own);
@@ -915,6 +925,7 @@ public sealed partial class SpirvModuleBuilder
         SpirvOp.GroupNonUniformElect or SpirvOp.GroupNonUniformAll or SpirvOp.GroupNonUniformAny or
         SpirvOp.GroupNonUniformAllEqual or SpirvOp.GroupNonUniformBroadcast or SpirvOp.GroupNonUniformBroadcastFirst or
         SpirvOp.GroupNonUniformBallot or SpirvOp.GroupNonUniformBallotBitCount or SpirvOp.GroupNonUniformShuffle or
+        SpirvOp.GroupNonUniformQuadBroadcast or SpirvOp.GroupNonUniformQuadSwap or
         SpirvOp.GroupNonUniformShuffleXor or SpirvOp.GroupNonUniformShuffleUp or SpirvOp.GroupNonUniformShuffleDown or
         SpirvOp.GroupNonUniformUMin;
 

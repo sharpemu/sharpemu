@@ -65,6 +65,30 @@ public sealed class StableImageBindingTests
             Hash, 0, 64, stableImageLimits: new(1024, 1024, 1024, 1024, 4096));
         Assert.NotEmpty(indirect.IndirectImages);
         Assert.False(indirect.StableImageBindings);
+        var candidates = ResourceSpecialization.Default(indirect.Info);
+        var root = 0u;
+        candidates.Images.Add(candidates.Images[(int)root] with { IndirectRoot = root });
+        Assert.True(indirect.ImageLimits.FitsMaterialized(indirect, candidates));
+        Assert.False((indirect.ImageLimits with { SampledImages = 0 }).FitsMaterialized(indirect, candidates));
+    }
+
+    [Theory]
+    [InlineData(ShaderStage.Compute)]
+    [InlineData(ShaderStage.Pixel)]
+    public void MaterializedMipViewsUseTheStagesActualBudget(ShaderStage stage)
+    {
+        var exact = Limits with { StorageImages = 7, StorageBuffers = 7 };
+        var plan = ShaderResourcePlan.Extract(ImageProgram(2, "ImageStoreMip"), stage, Hash, 0, 2,
+            stableImageLimits: exact);
+        var spec = ResourceSpecialization.Default(plan.Info);
+        spec.Images[0] = spec.Images[0] with { MipCount = 4 };
+        spec.Images[1] = spec.Images[1] with { MipCount = 3 };
+        spec.ImageDescriptorGroups.AddRange([0u, 0u]);
+        Assert.True(exact.FitsMaterialized(plan, spec));
+        Assert.False((exact with { StorageImages = 6 }).FitsMaterialized(plan, spec));
+        Assert.False(default(StableImageDescriptorLimits).FitsMaterialized(plan, spec));
+        Assert.Empty(ResourceMaterializer.CanonicalPrewarm(plan, spec).ImageDescriptorGroups);
+        Assert.Equal(2, spec.ImageDescriptorGroups.Count);
     }
 
     [Fact]
@@ -130,6 +154,74 @@ public sealed class StableImageBindingTests
             Assert.NotEqual(versions[0], specialization);
             Assert.True(specialization.StableImageBindings);
         }
+    }
+
+    // Two table images and one bindless heap record: s[0:1] points at the two T#s and the sampler, s2..s5 hold the heap V#.
+    private static Gen5ShaderProgram HeapAndTableImagesProgram() => Program(
+        ScalarLoad(0, 0, 24, 4, 64),
+        ScalarLoad(8, 0, 16, 8, 0),
+        Image(16, "ImageSampleLz", 16, 24),
+        ScalarLoad(24, 0, 16, 8, 32),
+        Image(32, "ImageSampleLz", 16, 24),
+        MoveScalarRegister(40, 32, 2),
+        MoveScalarRegister(44, 33, 3),
+        MoveScalarRegister(48, 34, 4),
+        MoveScalarRegister(52, 35, 5),
+        ReadFirstLane(56, 106, 7),
+        Sop2(60, "SLshlB32", 106, Gen5Operand.Scalar(106), Operand(5)),
+        ScalarBufferLoad(64, 32, destination: 40, count: 8, dynamicOffsetRegister: 106),
+        Image(72, "ImageSample", 40, 24),
+        EndProgram(80));
+
+    // A program that reads the bindless heap binds its table images one per slot once the device leaves the ordinary budget
+    // beside the heap: whether two of its T#s are equal then never selects another module, and a variant recorded with the
+    // alias partition (a device without that room) canonicalizes to the same specialization.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void HeapProgramsLeaveAliasPartitionsOutOfTheirKeyWhenTheirSlotsFitBesideTheHeap(bool fitsBesideHeap)
+    {
+        var plan = ShaderResourcePlan.Extract(HeapAndTableImagesProgram(), ShaderStage.Compute, Hash, 0, 6, bindlessHeap: true,
+            stableImageLimits: new StableImageDescriptorLimits(16, 16, 4, 16, 64) { FitsAlongsideBindlessHeap = fitsBesideHeap });
+        Assert.True(plan.Info.UsesBindlessHeap);
+        Assert.False(plan.StableImageBindings);
+        var memory = new TestWordMemory { Words = new uint[0x10000 / 4] };
+        var userData = new uint[6];
+        userData[0] = 0x1000;
+        userData[2] = 0x0002_0000;
+        userData[3] = 32u << 16;
+        userData[4] = 4096;
+        var snapshot = new ResourceSnapshot();
+        var specialization = new ResourceSpecialization();
+        var versions = new List<ResourceSpecialization>();
+        var modules = new List<byte[]>();
+        foreach (var equal in new[] { true, false })
+        {
+            for (var index = 0; index < 2; index++)
+            {
+                var image = ResourceTrackerTests.ImageDescriptor();
+                if (!equal) image[0] += (uint)index;
+                ResourceTrackerTests.WriteImage(memory, 0x1000 + (ulong)index * 32, image);
+            }
+
+            Assert.True(ResourceMaterializer.Materialize(plan, Inputs(userData, memory.Read, memory.Read), ref snapshot, ref specialization));
+            Assert.Equal(fitsBesideHeap || !equal, specialization.ImageDescriptorGroups.Count == 0);
+            var resources = ResourceMaterializer.ApplyTo(plan, specialization);
+            var layout = BindingLayout.Allocate(resources.Info, [0, 1, 2, 3, 4, 5], false, true, false);
+            Assert.True(Gen5SpirvTranslator.TryCompileProgram(new ShaderCompileRequest(plan, resources, layout),
+                out var module, out var error), error);
+            Assert.True(layout.UsesBindlessHeap);
+            modules.Add(module.Spirv);
+            versions.Add(specialization.Clone());
+        }
+
+        Assert.Equal(fitsBesideHeap, versions[0].Equals(versions[1]));
+        Assert.Equal(fitsBesideHeap, modules[0].AsSpan().SequenceEqual(modules[1]));
+        // The partition of equal T#s, as a session on a device without room beside the heap recorded it.
+        var recorded = versions[0].Clone();
+        recorded.ImageDescriptorGroups.Clear();
+        recorded.ImageDescriptorGroups.AddRange(Enumerable.Range(0, recorded.Images.Count).Select(index => index == 1 ? 0u : (uint)index));
+        Assert.Equal(fitsBesideHeap ? versions[1] : recorded, ResourceMaterializer.CanonicalPrewarm(plan, recorded));
     }
 
     [Fact]

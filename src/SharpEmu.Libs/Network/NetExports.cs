@@ -48,6 +48,8 @@ public static class NetExports
     private static readonly ConcurrentDictionary<int, NetPool> _pools = new();
     private static readonly ConcurrentDictionary<int, ResolverContext> _resolvers = new();
     private static readonly ConcurrentDictionary<int, Socket> _sockets = new();
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Socket, string> SocketNames = new();
+    internal static bool TryGetHostSocket(int id, out Socket? socket) => _sockets.TryGetValue(id, out socket);
     private static readonly object EpollGate = new();
     private static readonly Dictionary<int, NetEpollContext> _epolls = new();
     private static int _nextPoolId;
@@ -210,6 +212,8 @@ public static class NetExports
         try
         {
             var socket = new Socket(addressFamily, socketType, protocolType);
+            if (name.Length != 0)
+                SocketNames.Add(socket, name);
             var id = AddSocket(socket);
             if (id < 0)
             {
@@ -234,20 +238,20 @@ public static class NetExports
     public static int NetSocketClose(CpuContext ctx)
     {
         var id = unchecked((int)ctx[CpuRegister.Rdi]);
+        if (_sockets.TryRemove(id, out var socket))
+        {
+            socket.Dispose();
+            TraceNet("socket.close", id, 0, 0, 0);
+            return ctx.SetReturn(0);
+        }
+
         if (KernelSocketCompatExports.TryCloseSocketFd(id))
         {
             TraceNet("socket.close.posix", id, 0, 0, 0);
             return ctx.SetReturn(0);
         }
 
-        if (!_sockets.TryRemove(id, out var socket))
-        {
-            return SetNetError(ctx, NetErrorBadFileDescriptor, NetErrnoBadFileDescriptor);
-        }
-
-        socket.Dispose();
-        TraceNet("socket.close", id, 0, 0, 0);
-        return ctx.SetReturn(0);
+        return SetNetError(ctx, NetErrorBadFileDescriptor, NetErrnoBadFileDescriptor);
     }
 
     [SysAbiExport(
@@ -505,55 +509,132 @@ public static class NetExports
         return ctx.SetReturn(0);
     }
 
+    [SysAbiExport(Nid = "hLuXdjHnhiI", ExportName = "sceNetGetSockInfo",
+        Target = Generation.Gen5, LibraryName = "libSceNet")]
+    public static int NetGetSockInfo(CpuContext ctx)
+    {
+        const int recordBytes = 160;
+        var id = (int)ctx[CpuRegister.Rdi];
+        var address = ctx[CpuRegister.Rsi];
+        var capacity = (int)ctx[CpuRegister.Rdx];
+        int[] descriptors = id >= 0 ? [id] : _sockets.Keys.Union(KernelSocketCompatExports.GetSocketDescriptors()).ToArray();
+        if (address == 0 && id < 0)
+            return ctx.SetReturn(descriptors.Length);
+        if (address == 0 || capacity <= 0)
+            return SetNetError(ctx, NetErrorInvalidArgument, NetErrnoInvalidArgument);
+        Span<byte> record = stackalloc byte[recordBytes];
+        var written = 0;
+        foreach (var fd in descriptors)
+        {
+            record.Clear();
+            int type = 0;
+            IPEndPoint? local = null, remote = null;
+            if (!_sockets.TryGetValue(fd, out var socket) &&
+                !KernelSocketCompatExports.TryDescribeSocket(fd, out type, out local, out remote, out socket))
+                continue;
+            if (socket != null)
+            {
+                try
+                {
+                    type = (int)socket.SocketType;
+                    local = socket.LocalEndPoint as IPEndPoint ?? local;
+                    if (remote == null && socket.Connected)
+                        remote = socket.RemoteEndPoint as IPEndPoint;
+                    BinaryPrimitives.WriteInt32LittleEndian(record[44..], socket.Available);
+                    BinaryPrimitives.WriteInt32LittleEndian(record[100..], socket.ReceiveBufferSize);
+                    BinaryPrimitives.WriteInt32LittleEndian(record[104..], socket.SendBufferSize);
+                    if (SocketNames.TryGetValue(socket, out var name))
+                        Encoding.UTF8.GetEncoder().Convert(name, record[..31], true, out _, out _, out _);
+                }
+                catch (ObjectDisposedException)
+                {
+                    continue;
+                }
+                catch (SocketException ex)
+                {
+                    var errno = KernelSocketCompatExports.MapSocketErrorToPosixErrno(ex.SocketErrorCode);
+                    return SetNetError(ctx, unchecked((int)0x80410100) | errno, errno);
+                }
+            }
+            BinaryPrimitives.WriteInt32LittleEndian(record[32..], Environment.ProcessId);
+            BinaryPrimitives.WriteInt32LittleEndian(record[36..], fd);
+            record[40] = (byte)type;
+            WriteEndpoint(local, record[52..56], record[60..62]);
+            WriteEndpoint(remote, record[56..60], record[62..64]);
+            BinaryPrimitives.WriteInt32LittleEndian(record[68..], remote == null ? 2 : 6);
+            BinaryPrimitives.WriteInt32LittleEndian(record[72..], 1); // Owned by the current process.
+            if (!ctx.Memory.TryWrite(address + (ulong)written * recordBytes, record))
+                return SetNetError(ctx, NetErrorFault, NetErrnoFault);
+            if (++written == capacity)
+                break;
+        }
+        return written == 0 && id >= 0 ? SetNetError(ctx, NetErrorBadFileDescriptor, NetErrnoBadFileDescriptor)
+            : ctx.SetReturn(written);
+
+        static void WriteEndpoint(IPEndPoint? endpoint, Span<byte> ip, Span<byte> port)
+        {
+            if (endpoint == null)
+                return;
+            var address = endpoint.Address;
+            if (address.IsIPv4MappedToIPv6)
+                address = address.MapToIPv4();
+            address.TryWriteBytes(ip, out _);
+            BinaryPrimitives.WriteUInt16BigEndian(port, (ushort)endpoint.Port);
+        }
+    }
+
     [SysAbiExport(
         Nid = "fZOeZIOEmLw",
         ExportName = "send",
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libKernel")]
-    public static int PosixSend(CpuContext ctx)
+    public static int PosixSend(CpuContext ctx) => SendConnected(ctx, posix: true);
+
+    [SysAbiExport(Nid = "beRjXBn-z+o", ExportName = "sceNetSend",
+        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceNet")]
+    public static int NetSend(CpuContext ctx) => SendConnected(ctx, posix: false);
+
+    private static int SendConnected(CpuContext ctx, bool posix)
     {
-        var id = unchecked((int)ctx[CpuRegister.Rdi]);
-        var bufferAddress = ctx[CpuRegister.Rsi];
-        var length = unchecked((int)ctx[CpuRegister.Rdx]);
-        if (!_sockets.TryGetValue(id, out var socket))
+        int Fail(int errno)
         {
-            return SetNetError(ctx, NetErrorBadFileDescriptor, NetErrnoBadFileDescriptor);
+            KernelRuntimeCompatExports.TrySetErrno(ctx, errno);
+            return posix ? ctx.SetReturn(-1, typeof(long))
+                : SetNetError(ctx, unchecked((int)0x80410100) | errno, errno);
         }
 
-        if (length < 0 || (length != 0 && bufferAddress == 0))
+        var fd = (int)ctx[CpuRegister.Rdi];
+        Socket? socket;
+        if (posix || !_sockets.TryGetValue(fd, out socket))
         {
-            return SetNetError(ctx, NetErrorInvalidArgument, NetErrnoInvalidArgument);
+            var error = KernelSocketCompatExports.FindHostSocket(fd, out socket);
+            if (socket == null)
+                return Fail(error);
         }
-
-        if (length == 0)
-        {
-            return ctx.SetReturn(0);
-        }
-
-        var payload = new byte[length];
-        if (!ctx.Memory.TryRead(bufferAddress, payload))
-        {
-            return SetNetError(ctx, NetErrorInvalidArgument, NetErrnoInvalidArgument);
-        }
-
+        var size = ctx[CpuRegister.Rdx];
+        var flags = (uint)ctx[CpuRegister.Rcx];
+        if ((flags & ~(1u | 4u | 0x80u | 0x20000u)) != 0)
+            return Fail(45);
+        if (size > int.MaxValue)
+            return Fail(40);
         try
         {
-            var sent = socket.Send(payload, SocketFlags.None);
-            TraceNet("socket.send", id, unchecked((uint)length), unchecked((uint)sent), 0);
-            return ctx.SetReturn(sent);
+            if (socket.SocketType == SocketType.Dgram && size > 65535)
+                return Fail(40);
+            var payload = new byte[(int)Math.Min(size, 1u << 20)];
+            if (payload.Length != 0 && !ctx.Memory.TryRead(ctx[CpuRegister.Rsi], payload))
+                return Fail(14);
+            if ((flags & 0x80) != 0 && !socket.Poll(0, SelectMode.SelectWrite))
+                return Fail(35);
+            return ctx.SetReturn(socket.Send(payload, (SocketFlags)(flags & 5)));
         }
-        catch (SocketException exception)
-            when (exception.SocketErrorCode == SocketError.WouldBlock)
+        catch (SocketException ex)
         {
-            return SetNetError(ctx, NetErrorWouldBlock, NetErrnoWouldBlock);
-        }
-        catch (SocketException)
-        {
-            return SetNetError(ctx, NetErrorInvalidArgument, NetErrnoInvalidArgument);
+            return Fail(KernelSocketCompatExports.MapSocketErrorToPosixErrno(ex.SocketErrorCode));
         }
         catch (ObjectDisposedException)
         {
-            return SetNetError(ctx, NetErrorBadFileDescriptor, NetErrnoBadFileDescriptor);
+            return Fail(9);
         }
     }
 

@@ -2,18 +2,20 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.ShaderCompiler;
 using SharpEmu.ShaderCompiler.Ir;
 using SharpEmu.ShaderCompiler.Resources;
+using SharpEmu.ShaderCompiler.Tests.Resources;
 using SharpEmu.ShaderCompiler.Vulkan;
 using Xunit;
 using static SharpEmu.ShaderCompiler.Tests.Resources.ResourceTestProgram;
 
 namespace SharpEmu.Libs.Tests.Gpu.Vulkan;
 
-public class Wave64HalfMaskDeviceTests(HeadlessVulkanFixture fixture) : IClassFixture<HeadlessVulkanFixture>
+public partial class Wave64HalfMaskDeviceTests(HeadlessVulkanFixture fixture) : IClassFixture<HeadlessVulkanFixture>
 {
     protected virtual bool HostSubgroup32 => false;
 
@@ -45,6 +47,54 @@ public class Wave64HalfMaskDeviceTests(HeadlessVulkanFixture fixture) : IClassFi
         Add(Vop2(0, "VAddI32", 2, Gen5Operand.Vector(0), Gen5Operand.Vector(2)));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void BackwardPermuteReadsActiveSourcesInItsOwnHalf(bool maskUpperSources)
+    {
+        if (!Ready()) return;
+        Lane();
+        Add(Vop2(0, "VAddU32", 3, Operand(0x5000), Gen5Operand.Vector(2)));
+        Add(Vop2(0, "VAddU32", 4, Operand(0xCAFE0000), Gen5Operand.Vector(2)));
+        Add(Vop2(0, "VLshlrevB32", 6, Operand(2), Gen5Operand.Vector(2)));
+        Add(Vop2(0, "VAddU32", 6, Operand(0x103), Gen5Operand.Vector(6)));
+        if (maskUpperSources)
+        {
+            Add(Vopc(0, "VCmpxGtU32", Operand(40), 2));
+        }
+        Add(DataShare(0, "DsBpermuteB32", false, [Gen5Operand.Vector(6), Gen5Operand.Vector(3)], [4],
+            offset0: maskUpperSources ? 32u : 12u));
+        Add(Sop1(0, "SMovB64", Exec, AllLanes));
+        var lanes = Run();
+        for (uint lane = 0; lane < 64; lane++)
+        {
+            uint source = (lane & ~31u) | ((lane + (maskUpperSources ? 8u : 3u)) & 31);
+            uint expected = maskUpperSources && lane >= 40 ? 0xCAFE0000 + lane :
+                maskUpperSources && source >= 40 ? 0 : 0x5000 + source;
+            Assert.Equal(expected, lanes[lane]);
+        }
+    }
+
+    [Theory]
+    [InlineData(0u)]
+    [InlineData(5u)]
+    [InlineData(6u)]
+    [InlineData(31u)]
+    [InlineData(32u)]
+    [InlineData(37u)]
+    [InlineData(38u)]
+    [InlineData(63u)]
+    [InlineData(64u)]
+    public void ThreadIdRightShiftUsesFiveBits(uint shift)
+    {
+        if (!Ready()) return;
+        Lane();
+        Add(Vop2(0, "VLshrrevB32", 4, Operand(shift), Gen5Operand.Vector(2)));
+        var lanes = Run();
+        for (uint lane = 0; lane < 64; lane++)
+            Assert.Equal(lane >> (int)(shift & 31), lanes[lane]);
+    }
+
     protected uint CompareTo(string opcode, uint destination, Gen5Operand left, Gen5Operand right) =>
         Add(new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Vop3, opcode, [0u, 0u], [left, right], [Gen5Operand.Scalar(destination)],
             new Gen5Vop3Control(0, 0, 0, false, 0, destination)));
@@ -52,7 +102,8 @@ public class Wave64HalfMaskDeviceTests(HeadlessVulkanFixture fixture) : IClassFi
     // fixedThreadsX and fixedThreadsY put a thread count that can end inside the group in the module. With
     // dispatchLimits the thread count comes with each dispatch instead, and the pipeline runs once per entry.
     protected uint[] Run(uint localDataShareDwords = 0, uint sizeX = 8, uint sizeY = 8, bool? laneLocal = null,
-        uint? fixedThreadsX = null, uint? fixedThreadsY = null, (uint X, uint Y)[]? dispatchLimits = null, bool needsHalfWaveSubgroups = false)
+        uint? fixedThreadsX = null, uint? fixedThreadsY = null, (uint X, uint Y)[]? dispatchLimits = null, bool needsHalfWaveSubgroups = false,
+        Func<byte[], byte[]>? probe = null, uint waveSize = 64, uint maxSharedMemoryBytes = uint.MaxValue)
     {
         var threads = sizeX * sizeY;
         Add(Vop2(0, "VLshlrevB32", 5, Operand(2), Gen5Operand.Vector(2)));
@@ -66,13 +117,15 @@ public class Wave64HalfMaskDeviceTests(HeadlessVulkanFixture fixture) : IClassFi
         }
 
         var (plan, resources, layout) = Prepare(program, usesDispatchThreadLimits: dispatchLimits is not null);
+        Assert.NotNull(fixture.Vulkan);
         var request = new ShaderCompileRequest(plan, resources, layout)
         {
             LocalSizeX = sizeX, LocalSizeY = sizeY, ThreadCountX = fixedThreadsX ?? sizeX, ThreadCountY = fixedThreadsY ?? sizeY,
-            WaveSize = 64, LocalDataShareDwords = localDataShareDwords, HostComputeSubgroup32 = HostSubgroup32,
+            WaveSize = waveSize, LocalDataShareDwords = localDataShareDwords, HostComputeSubgroup32 = HostSubgroup32,
+            MaxComputeSharedMemoryBytes = Math.Min(maxSharedMemoryBytes, fixture.Vulkan.DeviceInfo.MaxComputeSharedMemoryBytes),
         };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
-        if (HostSubgroup32 && laneLocal is { } oneLanePerInvocation)
+        if (HostSubgroup32 && waveSize == 64 && laneLocal is { } oneLanePerInvocation)
         {
             var halfWavesEnabled = Environment.GetEnvironmentVariable("SHARPEMU_WAVE64_LANE_LOCAL") != "0";
             var paired = Gen5SpirvTranslator.PairsWave64Lanes(Environment.GetEnvironmentVariable("SHARPEMU_WAVE64_PAIRED"), threads);
@@ -88,9 +141,8 @@ public class Wave64HalfMaskDeviceTests(HeadlessVulkanFixture fixture) : IClassFi
             Assert.Equal(expectedSize, LocalSize(shader.Spirv));
         }
 
-        Assert.NotNull(fixture.Vulkan);
         using var harness = new ImageTestHarness(fixture.Vulkan);
-        using var runner = new LayoutComputeRunner(harness, request, shader.Spirv);
+        using var runner = new LayoutComputeRunner(harness, request, probe?.Invoke(shader.Spirv) ?? shader.Spirv);
         var output = runner.CreateBuffer(threads * 4);
         var registers = new uint[256];
         registers[6] = threads * 4;
@@ -119,6 +171,102 @@ public class Wave64HalfMaskDeviceTests(HeadlessVulkanFixture fixture) : IClassFi
     }
 
     [Fact]
+    public void AnExchangeThatCannotFitReportsTheRequiredDeviceStorage()
+    {
+        var program = Program(DataShare(0, "DsReadB32", false, [Gen5Operand.Vector(0)], [1]),
+            ReadFirstLane(8, 12, 1), EndProgram(16));
+        var (plan, resources, layout) = Prepare(program);
+        var request = new ShaderCompileRequest(plan, resources, layout)
+        {
+            LocalSizeX = 128, ThreadCountX = 128, WaveSize = 64,
+            LocalDataShareDwords = 8192, MaxComputeSharedMemoryBytes = 32768,
+        };
+        Assert.False(Gen5SpirvTranslator.TryCompileProgram(request, out _, out var error));
+        Assert.Contains("32768 guest LDS bytes and 72 wave exchange bytes", error);
+    }
+
+    [Fact]
+    public void AFullLdsAllocationKeepsGuestWordsAcrossWaveExchanges()
+    {
+        if (!Ready()) return;
+        Lane();
+        // Initialize two guest words with one writer. A word in either exchange bank
+        // must survive a first-lane read, including when all 32 KiB belong to the guest.
+        Add(MoveVector(0, 6, 8174 * 4));
+        Add(MoveVector(0, 7, 8178 * 4));
+        Add(MoveVector(0, 3, 0x7139));
+        Add(Vopc(0, "VCmpxEqU32", Operand(0), 2));
+        Add(DataShare(0, "DsWriteB32", false, [Gen5Operand.Vector(6), Gen5Operand.Vector(3)], []));
+        Add(DataShare(0, "DsWriteB32", false, [Gen5Operand.Vector(7), Gen5Operand.Vector(3)], []));
+        Add(Sop1(0, "SMovB64", Exec, AllLanes));
+        Add(new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Sopp, "SBarrier", [0u], [], [], null));
+        Add(ReadFirstLane(0, 20, 2));
+        Add(new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Sopp, "SBarrier", [0u], [], [], null));
+        Add(DataShare(0, "DsReadB32", false, [Gen5Operand.Vector(6)], [8]));
+        Add(DataShare(0, "DsReadB32", false, [Gen5Operand.Vector(7)], [9]));
+        Add(Vop2(0, "VAddU32", 4, Gen5Operand.Vector(8), Gen5Operand.Vector(9)));
+        Add(Vop2(0, "VAddU32", 4, Gen5Operand.Scalar(20), Gen5Operand.Vector(4)));
+        // A 32-lane device with only 32 KiB must keep its exchange outside guest storage too.
+        var result = Run(localDataShareDwords: 8192, sizeX: 128, sizeY: 1,
+            maxSharedMemoryBytes: HostSubgroup32 ? 32768u : 49152u);
+        for (uint lane = 0; lane < result.Length; lane++)
+            Assert.Equal(2u * 0x7139 + (lane & ~63u), result[lane]);
+    }
+
+    [Fact]
+    public void TheFirstExchangeLeavesTheOtherHalfsEntryMaskAvailable()
+    {
+        if (!Ready()) return;
+        Lane();
+        Add(MoveVector(0, 3, 7));
+        Add(ReadFirstLane(0, 20, 3));
+        Add(Vop2(0, "VSubI32", 4, Gen5Operand.Scalar(20), Operand(8)));
+        Assert.All(Run(dispatchLimits: [(8, 8)], probe: ReadEntryMaskAfterExchange), value => Assert.Equal(uint.MaxValue, value));
+    }
+
+    // Model a late reader deterministically. Read the entry word at the output store, after both
+    // halves have published the first guest exchange. Both workgroup barriers remain converged.
+    private static byte[] ReadEntryMaskAfterExchange(byte[] spirv)
+    {
+        var inspector = new SpirvModuleInspector(spirv);
+        if (!inspector.Names.ContainsValue("wave64Exchange")) return spirv;
+        var exchange = inspector.Names.Single(pair => pair.Value == "wave64Exchange").Key;
+        var words = MemoryMarshal.Cast<byte, uint>(spirv).ToArray();
+        var result = new List<uint>(words.Take(5));
+        var storagePointers = new HashSet<uint>();
+        var outputs = new HashSet<uint>();
+        uint entryWord = 0, wordType = 0;
+        int barriers = 0, reads = 0;
+        for (var i = 5; i < words.Length;)
+        {
+            var count = (int)(words[i] >> 16);
+            var op = (SpirvOp)(ushort)words[i];
+            if (op == SpirvOp.TypePointer && words[i + 2] == (uint)SpirvStorageClass.StorageBuffer)
+                storagePointers.Add(words[i + 1]);
+            if (op == SpirvOp.ControlBarrier) barriers++;
+            if (op == SpirvOp.AccessChain)
+            {
+                if (storagePointers.Contains(words[i + 1])) outputs.Add(words[i + 2]);
+                if (barriers == 1 && words[i + 3] == exchange && entryWord == 0) entryWord = words[i + 2];
+            }
+            if (op == SpirvOp.Load && words[i + 3] == entryWord) wordType = words[i + 1];
+            if (op == SpirvOp.Store && outputs.Contains(words[i + 1]))
+            {
+                Assert.Equal(2, barriers);
+                Assert.NotEqual(0u, wordType);
+                var loaded = result[3]++;
+                result.AddRange([(4u << 16) | (uint)SpirvOp.Load, wordType, loaded, entryWord]);
+                words[i + 2] = loaded;
+                reads++;
+            }
+            result.AddRange(words.AsSpan(i, count));
+            i += count;
+        }
+        Assert.Equal(1, reads);
+        return MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(result)).ToArray();
+    }
+
+    [Fact]
     public void ExplicitCompareMask_IsCollectedAcrossTheWave()
     {
         if (!Ready()) return;
@@ -126,6 +274,77 @@ public class Wave64HalfMaskDeviceTests(HeadlessVulkanFixture fixture) : IClassFi
         CompareTo("VCmpGeU32", 10, Gen5Operand.Vector(2), Operand(3));
         Add(MoveVectorFromScalar(0, 4, 10));
         Assert.All(Run(), x => Assert.Equal(0xFFFF_FFF8u, x));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void APartialWaveAttendsItsGuestBarrierOnEveryIteration(bool guarded)
+    {
+        if (!Ready()) return;
+        Lane();
+        Add(MoveVector(0, 4, 0));
+        Add(Sop1(0, "SMovB32", 20, Operand(0)));
+        var barrier = Add(new(0, Gen5ShaderEncoding.Sopp, "SBarrier", [0u], [], [], null));
+        if (guarded)
+        {
+            Add(Sop2(0, "SAddU32", 20, Gen5Operand.Scalar(20), Operand(1)));
+            Add(Sopc(0, "SCmpLtU32", Gen5Operand.Scalar(20), Operand(4)));
+            var back = Add(Branch(0, "SCbranchScc1", 0));
+            Point(back, barrier);
+        }
+        uint physicalLanes = 0;
+        var observed = Run(sizeX: 64, sizeY: 1, dispatchLimits: [(32, 1)], probe: spirv =>
+        {
+            physicalLanes = LocalSize(spirv).X;
+            return CountGuestBarrierArrivals(spirv, guarded);
+        });
+        Assert.Equal(physicalLanes * (guarded ? 2u : 1u), observed[0]);
+    }
+
+    // Count attendance instead of waiting for missing invocations. The finite guest loop runs four
+    // times, and its emitted loop guard is shortened to two. Leave the entry-mask exchange intact.
+    private static byte[] CountGuestBarrierArrivals(byte[] spirv, bool guarded)
+    {
+        var inspector = new SpirvModuleInspector(spirv);
+        var buffers = inspector.Names.Single(pair => pair.Value == "guestBuffers").Key;
+        var words = MemoryMarshal.Cast<byte, uint>(spirv).ToArray();
+        var result = new List<uint>(words.Take(5));
+        var constants = new Dictionary<uint, uint>();
+        var outputs = new HashSet<uint>();
+        uint word = 0, pointer = 0;
+        var counted = false;
+        var shortened = false;
+        for (var i = 5; i < words.Length;)
+        {
+            var count = (int)(words[i] >> 16);
+            var op = (SpirvOp)(ushort)words[i];
+            if (op == SpirvOp.TypeInt && words[i + 2] == 32 && words[i + 3] == 0) word = words[i + 1];
+            if (op == SpirvOp.TypePointer && words[i + 2] == (uint)SpirvStorageClass.StorageBuffer && words[i + 3] == word)
+                pointer = words[i + 1];
+            if (op == SpirvOp.Constant && words[i + 1] == word)
+            {
+                constants[words[i + 3]] = words[i + 2];
+                if (guarded && words[i + 3] is 100_000 or (1u << 21)) { words[i + 3] = 2; shortened = true; }
+            }
+            if (op == SpirvOp.AccessChain && words[i + 1] == pointer) outputs.Add(words[i + 2]);
+            if (op == SpirvOp.ControlBarrier && words[i + 3] == constants.GetValueOrDefault(0x948u))
+            {
+                Assert.NotEqual(0u, pointer);
+                var address = result[3]++;
+                var old = result[3]++;
+                var zero = constants[0];
+                result.AddRange([(7u << 16) | (uint)SpirvOp.AccessChain, pointer, address, buffers, zero, zero, zero]);
+                result.AddRange([(7u << 16) | (uint)SpirvOp.AtomicIAdd, word, old, address, words[i + 2], zero, constants[1]]);
+                counted = true;
+            }
+            else if (op != SpirvOp.Store || !outputs.Contains(words[i + 1]))
+                result.AddRange(words.AsSpan(i, count));
+            i += count;
+        }
+        Assert.True(counted);
+        Assert.Equal(guarded, shortened);
+        return MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(result)).ToArray();
     }
 
     [Fact]
@@ -178,7 +397,7 @@ public class Wave64HalfMaskDeviceTests(HeadlessVulkanFixture fixture) : IClassFi
         throw new InvalidOperationException("no LocalSize execution mode");
     }
 
-    protected bool Ready() => GatePrerequisites.Ready(fixture.Vulkan, shaderInt64: true);
+    protected bool Ready(bool doublePrecision = false) => GatePrerequisites.Ready(fixture.Vulkan, shaderInt64: true, shaderFloat64: doublePrecision);
 
     [Fact]
     public void MasksAcrossTheHalfBoundary_StayExactPerLaneAndWhenCounted()
@@ -348,13 +567,15 @@ public class Wave64HalfMaskDeviceTests(HeadlessVulkanFixture fixture) : IClassFi
     [InlineData(50u, 9u)]
     [InlineData(10u, 9u)]
     [InlineData(64u, 3u)]
-    public void AMaskWhoseSccIsRead_CountsBothHalves(uint threshold, uint expected)
+    [InlineData(50u, 9u, true)]
+    public void AMaskWhoseSccIsRead_CountsBothHalves(uint threshold, uint expected, bool reverseBits = false)
     {
         if (!Ready()) return;
         Lane();
         Add(MoveScalar(0, 20, 3));
         CompareTo("VCmpGeU32", 10, Gen5Operand.Vector(2), Operand(threshold));
         Add(Sop2(0, "SAndB64", 12, Gen5Operand.Scalar(10), Gen5Operand.Scalar(Exec)));
+        if (reverseBits) Add(Sop1(0, "SBrevB32", 22, Operand(1)));
         var skip = Add(Branch(0, "SCbranchScc0", 0));
         Add(MoveScalar(0, 20, 9));
         var join = Add(MoveVectorFromScalar(0, 4, 20));
@@ -879,6 +1100,96 @@ public class Wave64HalfMaskDeviceTests(HeadlessVulkanFixture fixture) : IClassFi
         {
             Assert.Equal(index < 80 ? (index & 3) + 100 : 0u, lanes[index]);
         }
+    }
+
+    public static IEnumerable<object[]> RowPermutationCases =>
+        from cross in new[] { false, true }
+        from modifiers in Enumerable.Range(0, 4)
+        from alias in new[] { false, true }
+        select new object[] { cross, (uint)modifiers, alias };
+
+    [Theory]
+    [MemberData(nameof(RowPermutationCases))]
+    public void RowPermutationReadsTheSelectedLaneOrPreservesTheDestination(bool cross, uint modifiers, bool alias)
+    {
+        if (!Ready()) return;
+        const uint mask = 0x8001_0001;
+        Lane();
+        uint source = alias ? 4u : 3u;
+        if (!alias) Add(MoveVector(0, 4, 91));
+        Add(Vop2(0, "VAddU32", source, Operand(100), Gen5Operand.Vector(2)));
+        Add(MoveScalar(0, Exec, mask));
+        Add(MoveScalar(0, Exec + 1, mask));
+        Add(Vop3(0, cross ? "VPermlanex16B32" : "VPermlane16B32", 4, Gen5Operand.Vector(source), AllLanes, AllLanes) with
+        {
+            Control = new Gen5Vop3Control(0, 0, 0, false, modifiers, null),
+        });
+        Add(Sop1(0, "SMovB64", Exec, AllLanes));
+        var values = Run();
+        for (uint lane = 0; lane < 64; lane++)
+        {
+            var old = alias ? 100 + lane : 91;
+            var selected = (lane | 15) ^ (cross ? 16u : 0);
+            bool Active(uint i) => ((mask >> (int)(i % 32)) & 1) != 0;
+            var expected = !Active(lane) ? old : (modifiers & 1) != 0 || Active(selected)
+                ? 100 + selected : (modifiers & 2) != 0 ? 0 : old;
+            Assert.Equal(expected, values[lane]);
+        }
+    }
+
+    [Theory]
+    [InlineData(0u)]
+    [InlineData(1u)]
+    [InlineData(17u)]
+    [InlineData(33u)]
+    [InlineData(45u)]
+    [InlineData(47u)]
+    [InlineData(64u)]
+    public void PartialSingleWaveCanEnableAllLanesAfterReadingItsLaunchMask(uint running)
+    {
+        if (!Ready()) return;
+        Lane();
+        CompareTo("VCmpEqU32", 10, Gen5Operand.Vector(2), Gen5Operand.Vector(2));
+        Add(Sop1(0, "SNotB64", 20, Gen5Operand.Scalar(10)));
+        Add(Sop1(0, "SBcnt1I32B64", 22, Gen5Operand.Scalar(20)));
+        Add(Sop1(0, "SMovB64", Exec, AllLanes));
+        Add(Sop2(0, "SAddU32", 22, Gen5Operand.Scalar(22), Operand(1)));
+        Add(MoveVectorFromScalar(0, 4, 22));
+
+        // Newly enabled lanes have no value from Lane() at entry. Build their addresses under full EXEC.
+        Add(Vop3(0, "VMbcntLoU32B32", 2, AllLanes, Operand(0)));
+        Add(Vop3(0, "VMbcntHiU32B32", 2, AllLanes, Gen5Operand.Vector(2)));
+        var values = Run(sizeX: 64, sizeY: 1, dispatchLimits: [(running, 1)]);
+        Assert.All(values, value => Assert.Equal(running == 0 ? 0u : 65 - running, value));
+    }
+
+    [Theory]
+    [InlineData(1u)]
+    [InlineData(65u)]
+    public void ExpandingExecRunsAllLanesOfEachLaunchedWave(uint running)
+    {
+        if (!Ready()) return;
+        Add(Sop1(0, "SMovB64", Exec, AllLanes));
+        Add(MoveVector(0, 4, 1));
+        Add(BufferAtomicAdd(0, 4));
+        Add(Sop1(0, "SMovB64", Exec, Operand(0)));
+        var values = Run(sizeX: 128, sizeY: 1, dispatchLimits: [(running, 1)]);
+        Assert.Equal((running + 63) / 64 * 64, values[0]);
+    }
+
+    [Theory]
+    [InlineData(17u)]
+    [InlineData(48u)]
+    public void ALaunchedWaveCanReadANewlyEnabledLanePastTheLocalSize(uint threads)
+    {
+        if (!Ready()) return;
+        Add(Sop1(0, "SMovB64", Exec, AllLanes));
+        Add(Vop3(0, "VMbcntLoU32B32", 2, AllLanes, Operand(0)));
+        Add(Vop3(0, "VMbcntHiU32B32", 2, AllLanes, Gen5Operand.Vector(2)));
+        Add(Vop2(0, "VAddU32", 8, Gen5Operand.Vector(2), Operand(1)));
+        Add(ReadLane(0, 20, 8, 55));
+        Add(MoveVectorFromScalar(0, 4, 20));
+        Assert.All(Run(sizeX: threads, sizeY: 1), value => Assert.Equal(56u, value));
     }
 
     // A group of 96 threads is one whole wave and one that has no upper half.

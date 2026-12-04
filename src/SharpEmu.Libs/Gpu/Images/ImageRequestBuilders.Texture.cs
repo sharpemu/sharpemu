@@ -79,6 +79,9 @@ public static partial class ImageRequestBuilders
         _ => TextureNumericClass.Float,
     };
 
+    internal static readonly ComponentMapping NullTextureMapping =
+        new(ComponentSwizzle.Zero, ComponentSwizzle.Zero, ComponentSwizzle.Zero, ComponentSwizzle.Zero);
+
     // A null descriptor binds a one-texel image of the numeric class the shader expects.
     public static ImageRequest NullTexture(in ShaderImageShape shape)
     {
@@ -122,6 +125,9 @@ public static partial class ImageRequestBuilders
                     : shape.Arrayed ? ImageViewType.Type2DArray : ImageViewType.Type2D,
             Aspect = depthCompare ? ImageAspectFlags.DepthBit : ImageAspectFlags.ColorBit,
             Usage = storage ? ImageUsageFlags.StorageBit : ImageUsageFlags.SampledBit,
+            // A null descriptor's destination selects are all zero (SEL_0), so the hardware reads 0 in every channel
+            // whatever the placeholder holds. Storage views take no component swizzle.
+            Mapping = storage || depthCompare ? default : NullTextureMapping,
         };
         return new ImageRequest(description, view, storage ? ImageRole.StorageImage : ImageRole.Texture);
     }
@@ -185,7 +191,8 @@ public static partial class ImageRequestBuilders
     {
         // The image's levels count from its first resident guest level.
         var baseLevel = descriptor.BaseLevel - firstLevel;
-        var mapping = shape.Storage || shaderConversion ? default : ViewFormatRules.ComponentMapping(DestinationSwizzle(descriptor));
+        var mapping = shape.Storage || shaderConversion ? default :
+            ViewFormatRules.ComponentMapping(DestinationSwizzle(descriptor), GuestPixelFormats.HostComponentOrder(descriptor.Format));
         var usage = shape.Storage ? ImageUsageFlags.StorageBit : ImageUsageFlags.SampledBit;
         if (shape.Volume)
         {
@@ -317,6 +324,21 @@ public static partial class ImageRequestBuilders
         var baseLevel = descriptor.BaseLevel;
         var lastLevel = descriptor.LastLevel;
         var type = TextureType(descriptor.Type);
+        // The hardware addresses a texture by its T#'s type whatever dimension the instruction names: a 2D instruction
+        // reads a 1D texture's single row, and a 1D instruction reads a 2D texture one texel high. A Vulkan view needs an
+        // image of its own dimension, so a linear one-row texture is made in the dimension the shader reads it by.
+        if (descriptor.Height == 0 && descriptor.TileMode == GuestTileMode.Linear &&
+            !shape.Storage && !shape.Volume && !shape.Cube && !shape.Multisampled)
+        {
+            type = (type, shape.OneDimensional) switch
+            {
+                (GuestImageType.Color1D, false) => GuestImageType.Color2D,
+                (GuestImageType.Color1DArray, false) => GuestImageType.Color2DArray,
+                (GuestImageType.Color2D, true) => GuestImageType.Color1D,
+                (GuestImageType.Color2DArray, true) => GuestImageType.Color1DArray,
+                _ => type,
+            };
+        }
         var multisampled = IsMultisampledTexture(type);
         var maxMip = shape.R128 ? lastLevel : descriptor.MaxMip;
         var levels = multisampled ? 1 : maxMip + 1;
@@ -401,8 +423,8 @@ public static partial class ImageRequestBuilders
             : storage && (shape.Atomic || format == GuestPixelFormat.Bits32SInt) ? Format.R32Uint
             : storage && shape.NumericClass == TextureNumericClass.Uint && UnsignedOfSigned(pixelFormat) is var unsigned and not Format.Undefined
                 ? unsigned
-            : storage && shape.NumericClass == TextureNumericClass.Uint && ViewFormatRules.PackedStorageFormat(pixelFormat) is var packed and not Format.Undefined
-                ? packed
+            : storage && shape.NumericClass == TextureNumericClass.Uint && GuestImageFormat.IsPacked16Unorm((uint)format)
+                ? Format.R16Uint
                 : ViewFormatRules.SrgbStorageFormat(pixelFormat);
         var viewFormat = storage && storageViewFormat != Format.Undefined ? storageViewFormat : pixelFormat;
         var blockBytes = GuestPixelFormats.BlockCompressedBytes(format);
@@ -456,7 +478,7 @@ public static partial class ImageRequestBuilders
         if (!shape.R128 && descriptor.MetadataCompress && !description.IsDepth && !shaderConversion &&
             tile == GuestTileMode.RenderTarget && levels == 1 && samples == 1 &&
             type is GuestImageType.Color2D or GuestImageType.Color2DArray or GuestImageType.Color3D &&
-            NativeColorClear.TryDecode(0x40, viewFormat, !descriptor.DccAlphaOnMostSignificantBits, out _))
+            NativeColorClear.TryDecode(0x40, pixelFormat, !descriptor.DccAlphaOnMostSignificantBits, out _))
         {
             var clearMetadataAddress = descriptor.MetadataAddress << 8;
             var sliceSize = NativeColorClear.SliceSize(width, height, description.BytesPerBlock);

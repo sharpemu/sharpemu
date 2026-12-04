@@ -1,0 +1,1020 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using System.Reflection;
+using System.Runtime.InteropServices;
+using SharpEmu.HLE;
+using SharpEmu.Libs.Gpu.Buffers;
+using SharpEmu.Libs.Gpu.Images;
+using SharpEmu.Libs.Tests.Gpu.Images;
+using SharpEmu.Libs.Tests.Gpu.Scheduling;
+using SharpEmu.Libs.Tests.Gpu.Vulkan;
+using SharpEmu.Libs.VideoOut;
+using SharpEmu.ShaderCompiler.Resources;
+using SharpEmu.ShaderCompiler.Vulkan;
+using Silk.NET.Vulkan;
+using Xunit;
+
+namespace SharpEmu.Libs.Tests.VideoOut;
+
+[Collection(SchedulingStateCollection.Name)]
+public sealed unsafe class BindlessHeapDeviceTests
+{
+    // Fetch one texel through the row selected by feedback[0]. Red and green produce 1 and 2.
+    private static byte[] CreateTextureReadShader()
+    {
+        var module = new SpirvModuleBuilder();
+        module.AddCapability(SpirvCapability.Shader);
+        module.AddCapability(SpirvCapability.RuntimeDescriptorArray);
+        module.AddCapability(SpirvCapability.ShaderNonUniform);
+        module.AddCapability(SpirvCapability.SampledImageArrayNonUniformIndexing);
+        module.AddExtension("SPV_EXT_descriptor_indexing");
+        module.SetLogicalGlsl450MemoryModel();
+        var uintType = module.TypeInt(32, false);
+        var floatType = module.TypeFloat(32);
+        var coordinate = module.TypeVector(uintType, 2);
+        var pixel = module.TypeVector(floatType, 4);
+        var image = module.TypeImage(floatType, SpirvImageDim.Dim2D, false, false, false, 1, SpirvImageFormat.Unknown);
+        uint Variable(SpirvStorageClass storage, uint type, uint binding)
+        {
+            var variable = module.AddGlobalVariable(module.TypePointer(storage, type), storage);
+            module.AddDecoration(variable, SpirvDecoration.DescriptorSet, 0);
+            module.AddDecoration(variable, SpirvDecoration.Binding, binding);
+            return variable;
+        }
+        var images = Variable(SpirvStorageClass.UniformConstant, module.TypeRuntimeArray(image), 0);
+        var words = module.TypeRuntimeArray(uintType);
+        module.AddDecoration(words, SpirvDecoration.ArrayStride, 4);
+        var block = module.TypeStruct(words);
+        module.AddDecoration(block, SpirvDecoration.Block);
+        module.AddMemberDecoration(block, 0, SpirvDecoration.Offset, 0);
+        var feedback = Variable(SpirvStorageClass.StorageBuffer, block, BindlessHeap.FeedbackBinding);
+        var zero = module.Constant(uintType, 0);
+        var one = module.Constant(uintType, 1);
+        var wordPointer = module.TypePointer(SpirvStorageClass.StorageBuffer, uintType);
+        var main = module.BeginFunction(module.TypeVoid(), module.TypeFunction(module.TypeVoid()));
+        module.AddLabel();
+        uint Word(uint at) => module.AddInstruction(SpirvOp.AccessChain, wordPointer, feedback, zero, at);
+        var row = module.AddInstruction(SpirvOp.Load, uintType, Word(zero));
+        var descriptor = module.AddInstruction(SpirvOp.Load, uintType, Word(row));
+        var pointer = module.AddInstruction(SpirvOp.AccessChain, module.TypePointer(SpirvStorageClass.UniformConstant, image), images, descriptor);
+        var view = module.AddInstruction(SpirvOp.Load, image, pointer);
+        module.AddDecoration(descriptor, SpirvDecoration.NonUniform);
+        module.AddDecoration(pointer, SpirvDecoration.NonUniform);
+        module.AddDecoration(view, SpirvDecoration.NonUniform);
+        var texel = module.AddInstruction(SpirvOp.ImageFetch, pixel, view, module.ConstantComposite(coordinate, zero, zero), 2, zero);
+        var red = module.AddInstruction(SpirvOp.CompositeExtract, floatType, texel, 0);
+        var green = module.AddInstruction(SpirvOp.CompositeExtract, floatType, texel, 1);
+        var value = module.AddInstruction(SpirvOp.FAdd, floatType, red, module.AddInstruction(SpirvOp.FAdd, floatType, green, green));
+        module.AddStatement(SpirvOp.Store, Word(one), module.AddInstruction(SpirvOp.ConvertFToU, uintType, value));
+        module.AddStatement(SpirvOp.Return);
+        module.EndFunction();
+        module.AddEntryPoint(SpirvExecutionModel.GLCompute, main, "main", [images, feedback]);
+        module.AddExecutionMode(main, SpirvExecutionMode.LocalSize, 1, 1, 1);
+        return module.Build();
+    }
+
+    private static bool CreateHeap(PresenterUnderTest presenter)
+    {
+        presenter.LoadRenderingCommands();
+        presenter.SetField("_bindlessHeapSupported", true);
+        foreach (var name in new[] { "_heapEntriesByImage", "_heapEntries", "_heapRegionEntries", "_heapChangedImages", "_callRecordEntries" })
+        {
+            presenter.SetField(name, Activator.CreateInstance(PresenterUnderTest.PresenterType.GetField(name, PresenterUnderTest.InstanceMembers)!.FieldType)!);
+        }
+        presenter.SetField("_heapImageViews", new SharpEmu.Libs.VideoOut.BindlessHeapViewTable(BindlessHeap.CallRecordFirstIndex));
+        presenter.SetField("_heapSamplerViews", new SharpEmu.Libs.VideoOut.BindlessHeapViewTable(BindlessHeap.CallRecordFirstIndex));
+        presenter.SetField("_callRecordNext", new uint[BindlessHeap.ArrayCount]);
+        presenter.InvokeMethod("CreateBindlessHeapLayout");
+        if (!presenter.GetField<bool>("_bindlessHeapSupported"))
+        {
+            Assert.False(GatePrerequisites.DeviceRequired, "The device cannot hold the bindless heap.");
+            return false;
+        }
+        presenter.InvokeMethod("EnsureBindlessHeap");
+        return true;
+    }
+
+    [Fact]
+    public void FrameScanRebindsAndClearsAnExistingTextureRecord()
+    {
+        using var device = HeadlessVulkan.TryCreate(bindlessHeap: true);
+        if (!GatePrerequisites.Ready(device)) return;
+        using var presenter = new PresenterUnderTest(device);
+        var harness = presenter.Harness;
+        const GuestPageProtection access = GuestPageProtection.Read | GuestPageProtection.Write;
+        var tableAddress = harness.MapBacked(0x10000, access);
+        var first = harness.MapBacked(0x10000, access);
+        var second = harness.MapBacked(0x10000, access);
+        presenter.Run(() =>
+        {
+            if (!CreateHeap(presenter)) return;
+            try
+            {
+                var table = presenter.GetField<BindlessHeapViewTable>("_heapImageViews");
+                var region = table.Acquire(new(false, tableAddress, 1, 32), harness.Scheduler.CurrentTick,
+                    harness.Scheduler.CompletedTick, _ => { }, out _)!;
+                var held = presenter.GetField<System.Collections.IDictionary>("_heapEntriesByImage");
+                void Scan(ulong address, long frame)
+                {
+                    var words = RegisterWords.Texture(address, GuestPixelFormat.Bits8_8_8_8UNorm, 4, 4);
+                    harness.Write(tableAddress, MemoryMarshal.AsBytes(words.AsSpan()).ToArray());
+                    presenter.InvokeMethod("ScanWrittenRecords", region, frame);
+                }
+
+                Scan(first, 1);
+                Assert.Equal(first, Assert.Single(held.Keys.Cast<CachedImage>()).Description.Data.Address);
+                Scan(second, 2);
+                Assert.Equal(second, Assert.Single(held.Keys.Cast<CachedImage>()).Description.Data.Address);
+                Scan(0, 3);
+                Assert.Empty(held);
+            }
+            finally
+            {
+                harness.Scheduler.Finish();
+                presenter.InvokeMethod("DestroyBindlessHeap");
+            }
+        });
+    }
+
+    // A record the guest writes after the frame scan first saw its view, in memory no image holds (a streamed texture), resolves
+    // at once, before any shader marks it, and so does one that names another texture's memory at another extent (a texture
+    // streamed over an unloaded one). A record whose memory an image the GPU writes holds at another extent (a render target's
+    // other resolution) gets no element from the scan: looking it up would replace or copy that image. It waits for a shader's
+    // mark, and the image stays.
+    [Theory]
+    [InlineData("fresh")]
+    [InlineData("over-texture")]
+    [InlineData("over-gpu-written")]
+    public void FrameScanResolvesOnlyRecordsWhoseLookupLeavesGpuWrittenImages(string memory)
+    {
+        using var device = HeadlessVulkan.TryCreate(bindlessHeap: true);
+        if (!GatePrerequisites.Ready(device)) return;
+        using var presenter = new PresenterUnderTest(device);
+        var harness = presenter.Harness;
+        const GuestPageProtection access = GuestPageProtection.Read | GuestPageProtection.Write;
+        var tableAddress = harness.MapBacked(0x10000, access);
+        var target = harness.MapBacked(0x10000, access);
+        presenter.Run(() =>
+        {
+            if (!CreateHeap(presenter)) return;
+            try
+            {
+                var table = presenter.GetField<BindlessHeapViewTable>("_heapImageViews");
+                var region = table.Acquire(new(false, tableAddress, 2, 32), harness.Scheduler.CurrentTick,
+                    harness.Scheduler.CompletedTick, _ => { }, out _)!;
+                var held = presenter.GetField<System.Collections.IDictionary>("_heapEntriesByImage");
+                var entries = presenter.GetField<System.Collections.IDictionary>("_heapEntries");
+                void Write(int record, uint width, uint height)
+                {
+                    var words = RegisterWords.Texture(target, GuestPixelFormat.Bits8_8_8_8UNorm, width, height);
+                    harness.Write(tableAddress + (ulong)record * 32, MemoryMarshal.AsBytes(words.AsSpan()).ToArray());
+                }
+
+                // The scan first sees the view before the guest fills its records.
+                presenter.InvokeMethod("ScanWrittenRecords", region, 0L);
+                Assert.Empty(entries);
+                Write(0, 64, 64);
+                presenter.InvokeMethod("ScanWrittenRecords", region, 1L);
+                var image = Assert.Single(held.Keys.Cast<CachedImage>());
+                if (memory == "fresh")
+                {
+                    return;
+                }
+
+                if (memory == "over-gpu-written")
+                {
+                    // The GPU writes the image, as it renders a target.
+                    var element = Assert.Single(((System.Collections.IList)held[image]!).Cast<object>());
+                    presenter.InvokeMethod("BeginBatchedGuestCommands");
+                    harness.Images.MarkGpuWritten((ResourceSlotIdentifier)element.GetType().GetField("ImageIdentifier")!.GetValue(element)!);
+                }
+
+                // The second record names the same memory at another extent.
+                Write(1, 32, 32);
+                presenter.InvokeMethod("ScanWrittenRecords", region, 2L);
+                if (memory == "over-texture")
+                {
+                    Assert.Equal(2, entries.Count);
+                    Assert.Contains(held.Keys.Cast<CachedImage>(), kept => kept.Description.Extent.Width == 32);
+                    return;
+                }
+
+                Assert.Same(image, Assert.Single(held.Keys.Cast<CachedImage>()));
+                Assert.True(image.Registered);
+                Assert.True(image.IsGpuModified);
+                Assert.Single(entries);
+            }
+            finally
+            {
+                harness.Scheduler.Finish();
+                presenter.InvokeMethod("DestroyBindlessHeap");
+            }
+        });
+    }
+
+    // A texture only the heap holds moves to a new backing (the budget moving an image placed in system memory to device
+    // memory). No draw rebinds it, so the next heap preparation writes the element again with a view of the new backing,
+    // and the retired backing, whose view the old descriptor names, is freed only after that.
+    [Fact]
+    public void HeapElementTakesTheNewBackingBeforeTheRetiredOneIsFreed()
+    {
+        using var device = HeadlessVulkan.TryCreate(bindlessHeap: true);
+        if (!GatePrerequisites.Ready(device)) return;
+        using var presenter = new PresenterUnderTest(device);
+        var harness = presenter.Harness;
+        const GuestPageProtection access = GuestPageProtection.Read | GuestPageProtection.Write;
+        var tableAddress = harness.MapBacked(0x10000, access);
+        var texture = harness.MapBacked(0x10000, access);
+        presenter.Run(() =>
+        {
+            if (!CreateHeap(presenter)) return;
+            try
+            {
+                var table = presenter.GetField<BindlessHeapViewTable>("_heapImageViews");
+                var region = table.Acquire(new(false, tableAddress, 1, 32), harness.Scheduler.CurrentTick,
+                    harness.Scheduler.CompletedTick, _ => { }, out _)!;
+                var words = RegisterWords.Texture(texture, GuestPixelFormat.Bits8_8_8_8UNorm, 4, 4);
+                harness.Write(tableAddress, MemoryMarshal.AsBytes(words.AsSpan()).ToArray());
+                presenter.InvokeMethod("ScanWrittenRecords", region, 1L);
+                var held = presenter.GetField<System.Collections.IDictionary>("_heapEntriesByImage");
+                var image = Assert.Single(held.Keys.Cast<CachedImage>());
+                object Entry() => Assert.Single(((System.Collections.IList)held[image]!).Cast<object>());
+                var entryType = Entry().GetType();
+                ulong NativeHandle() => (ulong)entryType.GetField("NativeHandle")!.GetValue(Entry())!;
+                var retiredView = NativeHandle();
+                Assert.NotEqual(0UL, retiredView);
+                var identifier = (ResourceSlotIdentifier)entryType.GetField("ImageIdentifier")!.GetValue(Entry())!;
+
+                presenter.InvokeMethod("BeginBatchedGuestCommands");
+                var generation = image.BackingGeneration;
+                harness.Images.MoveToDeviceMemoryForTest(identifier);
+                Assert.Equal(generation + 1, image.BackingGeneration);
+                Assert.NotNull(image.DeferredBackingRelease);
+
+                presenter.InvokeMethod("RefreshChangedHeapImages");
+                Assert.Null(image.DeferredBackingRelease);
+                Assert.NotEqual(0UL, NativeHandle());
+                Assert.NotEqual(retiredView, NativeHandle());
+            }
+            finally
+            {
+                harness.Scheduler.Finish();
+                presenter.InvokeMethod("DestroyBindlessHeap");
+            }
+        });
+    }
+
+    // The image descriptors the heap holds back for the rewrite of elements whose image's backing moves.
+    private static long ReservedImageDescriptors(PresenterUnderTest presenter)
+    {
+        var slots = presenter.GetField<object>("_imageDescriptors");
+        return (long)slots.GetType().GetField("_reserved", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(slots)!;
+    }
+
+    // After a move, a shader can mark a record of another view first, whose element takes a view of the new backing, and
+    // only then the old view goes idle with the last element that names the retired backing. The retired backing is freed
+    // after that tick, though an element still names the image.
+    [Fact]
+    public void RetiredBackingIsFreedWhenNoElementNamesItWhileAnElementOfTheNewOneStays()
+    {
+        using var device = HeadlessVulkan.TryCreate(bindlessHeap: true);
+        if (!GatePrerequisites.Ready(device)) return;
+        using var presenter = new PresenterUnderTest(device);
+        var harness = presenter.Harness;
+        const GuestPageProtection access = GuestPageProtection.Read | GuestPageProtection.Write;
+        var oldTable = harness.MapBacked(0x10000, access);
+        var newTable = harness.MapBacked(0x10000, access);
+        var texture = harness.MapBacked(0x10000, access);
+        presenter.Run(() =>
+        {
+            if (!CreateHeap(presenter)) return;
+            try
+            {
+                // Two views in use at once, each of a heap whose record names the texture.
+                var table = presenter.GetField<BindlessHeapViewTable>("_heapImageViews");
+                BindlessHeapViewTable.Region Acquire(ulong tableAddress) => table.Acquire(new(false, tableAddress, 1, 32),
+                    harness.Scheduler.CurrentTick, harness.Scheduler.CompletedTick, _ => { }, out _)!;
+                var oldRegion = Acquire(oldTable);
+                var newRegion = Acquire(newTable);
+                Assert.NotSame(oldRegion, newRegion);
+                var words = MemoryMarshal.AsBytes(RegisterWords.Texture(texture, GuestPixelFormat.Bits8_8_8_8UNorm, 4, 4).AsSpan()).ToArray();
+                void Scan(BindlessHeapViewTable.Region region, ulong tableAddress)
+                {
+                    harness.Write(tableAddress, words);
+                    presenter.InvokeMethod("ScanWrittenRecords", region, 1L);
+                }
+
+                Scan(oldRegion, oldTable);
+                var held = presenter.GetField<System.Collections.IDictionary>("_heapEntriesByImage");
+                var image = Assert.Single(held.Keys.Cast<CachedImage>());
+                System.Collections.IList Elements() => (System.Collections.IList)held[image]!;
+                var entryType = Elements()[0]!.GetType();
+                var identifier = (ResourceSlotIdentifier)entryType.GetField("ImageIdentifier")!.GetValue(Elements()[0])!;
+                harness.Scheduler.Finish();
+                var live = device.DeviceInfo.LiveAllocations;
+
+                presenter.InvokeMethod("BeginBatchedGuestCommands");
+                harness.Images.MoveToDeviceMemoryForTest(identifier);
+                Assert.NotNull(image.DeferredBackingRelease);
+                Scan(newRegion, newTable);
+                Assert.Equal(2, Elements().Count);
+                harness.Scheduler.Finish();
+                Assert.Equal(live + 1, device.DeviceInfo.LiveAllocations);
+
+                // The old view goes idle before the heap refreshes the moved image.
+                presenter.InvokeMethod("ReleaseHeapRegion", oldRegion);
+                presenter.InvokeMethod("RefreshChangedHeapImages");
+                Assert.Null(image.DeferredBackingRelease);
+                var survivor = Assert.Single(Elements().Cast<object>());
+                var view = (ulong)entryType.GetField("NativeHandle")!.GetValue(survivor)!;
+                Assert.Contains(image.Views, candidate => candidate.View.Handle == view);
+                Assert.Equal(0L, ReservedImageDescriptors(presenter));
+                harness.Scheduler.Finish();
+                Assert.Equal(live, device.DeviceInfo.LiveAllocations);
+            }
+            finally
+            {
+                harness.Scheduler.Finish();
+                presenter.InvokeMethod("DestroyBindlessHeap");
+            }
+        });
+    }
+
+    // A title can use every descriptor the heap has (a large scene can name about a million sampled images). Moving
+    // the backing of an image the heap holds needs a new descriptor for each element that names it, so with none free
+    // the move waits, and the element keeps its descriptor and its view of the backing the image still has. Once a
+    // descriptor is free the move goes ahead, and its rewrite takes the descriptor reserved for it instead of failing
+    // halfway.
+    [Fact]
+    public void MoveOfAHeldImageWaitsWhileTheHeapHasNoDescriptorForItsRewrite()
+    {
+        using var device = HeadlessVulkan.TryCreate(bindlessHeap: true);
+        if (!GatePrerequisites.Ready(device)) return;
+        using var presenter = new PresenterUnderTest(device);
+        var harness = presenter.Harness;
+        const GuestPageProtection access = GuestPageProtection.Read | GuestPageProtection.Write;
+        var tableAddress = harness.MapBacked(0x10000, access);
+        var texture = harness.MapBacked(0x10000, access);
+        // A heap out of descriptors is a fatal error: here it fails the test instead of the process.
+        using var fatal = new FatalScope();
+        presenter.Run(() =>
+        {
+            if (!CreateHeap(presenter)) return;
+            try
+            {
+                // Descriptors 1 and 2 (0 is the null element's): the record's element and one other take both.
+                var slotsType = PresenterUnderTest.PresenterType.GetNestedType("DescriptorSlots", BindingFlags.NonPublic)!;
+                var slots = Activator.CreateInstance(slotsType, PresenterUnderTest.InstanceMembers, null, [3u], null)!;
+                presenter.SetField("_imageDescriptors", slots);
+                var table = presenter.GetField<BindlessHeapViewTable>("_heapImageViews");
+                var region = table.Acquire(new(false, tableAddress, 1, 32), harness.Scheduler.CurrentTick,
+                    harness.Scheduler.CompletedTick, _ => { }, out _)!;
+                var words = RegisterWords.Texture(texture, GuestPixelFormat.Bits8_8_8_8UNorm, 4, 4);
+                harness.Write(tableAddress, MemoryMarshal.AsBytes(words.AsSpan()).ToArray());
+                presenter.InvokeMethod("ScanWrittenRecords", region, 1L);
+                var held = presenter.GetField<System.Collections.IDictionary>("_heapEntriesByImage");
+                var image = Assert.Single(held.Keys.Cast<CachedImage>());
+                object Entry() => Assert.Single(((System.Collections.IList)held[image]!).Cast<object>());
+                var entryType = Entry().GetType();
+                T Field<T>(string name) => (T)entryType.GetField(name)!.GetValue(Entry())!;
+                var identifier = Field<ResourceSlotIdentifier>("ImageIdentifier");
+                var view = Field<ulong>("NativeHandle");
+                var descriptor = Field<uint>("Descriptor");
+                Assert.Equal(1u, descriptor);
+                var other = (uint)slotsType.GetMethod("Allocate")!.Invoke(slots, [false])!;
+                harness.Scheduler.Finish();
+                var live = device.DeviceInfo.LiveAllocations;
+                var generation = image.BackingGeneration;
+
+                presenter.InvokeMethod("BeginBatchedGuestCommands");
+                harness.Images.MoveToDeviceMemoryForTest(identifier);
+                presenter.InvokeMethod("RefreshChangedHeapImages");
+                Assert.Equal(generation, image.BackingGeneration);
+                Assert.Null(image.DeferredBackingRelease);
+                Assert.Equal(1, harness.Images.SystemMemoryImageCount);
+                Assert.Equal(view, Field<ulong>("NativeHandle"));
+                Assert.Equal(descriptor, Field<uint>("Descriptor"));
+                Assert.Contains(image.Views, candidate => candidate.View.Handle == view);
+                Assert.Equal(0L, ReservedImageDescriptors(presenter));
+                harness.Scheduler.Finish();
+                Assert.Equal(live, device.DeviceInfo.LiveAllocations);
+
+                // A descriptor comes free: the move goes ahead, and the rewrite takes the descriptor reserved for it.
+                slotsType.GetMethod("Release")!.Invoke(slots, [other]);
+                presenter.InvokeMethod("BeginBatchedGuestCommands");
+                harness.Images.MoveToDeviceMemoryForTest(identifier);
+                Assert.Equal(generation + 1, image.BackingGeneration);
+                Assert.Equal(1L, ReservedImageDescriptors(presenter));
+                presenter.InvokeMethod("RefreshChangedHeapImages");
+                Assert.Null(image.DeferredBackingRelease);
+                Assert.Equal(other, Field<uint>("Descriptor"));
+                Assert.NotEqual(view, Field<ulong>("NativeHandle"));
+                Assert.Equal(0L, ReservedImageDescriptors(presenter));
+                Assert.Equal(0, harness.Images.SystemMemoryImageCount);
+                harness.Scheduler.Finish();
+                Assert.Equal(live, device.DeviceInfo.LiveAllocations);
+                Assert.Empty(fatal.Messages);
+            }
+            finally
+            {
+                harness.Scheduler.Finish();
+                presenter.InvokeMethod("DestroyBindlessHeap");
+            }
+        });
+    }
+
+    // The guest rewrites a record between two draws of one frame. The next draw after guest memory may have changed under
+    // the heap (a command write on it, or a new submission or guest-label wait) reads the new texture.
+    [Fact]
+    public void RecordRewrittenWithinAFrameResolvesAfterGuestMemoryMayHaveChanged()
+    {
+        using var device = HeadlessVulkan.TryCreate(bindlessHeap: true);
+        if (!GatePrerequisites.Ready(device)) return;
+        using var presenter = new PresenterUnderTest(device);
+        var harness = presenter.Harness;
+        const GuestPageProtection access = GuestPageProtection.Read | GuestPageProtection.Write;
+        var tableAddress = harness.MapBacked(0x10000, access);
+        var first = harness.MapBacked(0x10000, access);
+        var second = harness.MapBacked(0x10000, access);
+        var elsewhere = harness.MapBacked(0x10000, access);
+        presenter.Run(() =>
+        {
+            if (!CreateHeap(presenter)) return;
+            try
+            {
+                var write = PresenterUnderTest.PresenterType.GetMethod("WriteHeapViews", PresenterUnderTest.InstanceMembers)!
+                    .CreateDelegate<HeapViewWriter>(presenter.Instance);
+                var heap = new BindlessHeapDescriptor(false, tableAddress, 1, 32);
+                var held = presenter.GetField<System.Collections.IDictionary>("_heapEntriesByImage");
+                void Record(ulong address) => harness.Write(tableAddress, MemoryMarshal.AsBytes(
+                    RegisterWords.Texture(address, GuestPixelFormat.Bits8_8_8_8UNorm, 4, 4).AsSpan()).ToArray());
+                ulong Draw()
+                {
+                    Span<uint> view = stackalloc uint[2];
+                    write([heap], view);
+                    return Assert.Single(held.Keys.Cast<CachedImage>()).Description.Data.Address;
+                }
+
+                Record(first);
+                Assert.Equal(first, Draw());
+                Record(second);
+                Assert.Equal(first, Draw());
+                // A command write that misses the heap changes none of its records.
+                presenter.InvokeMethod("NoteStreamWrite", elsewhere, 4UL);
+                Assert.Equal(first, Draw());
+                presenter.InvokeMethod("NoteStreamWrite", tableAddress + 8, 4UL);
+                Assert.Equal(second, Draw());
+                Record(first);
+                presenter.InvokeMethod("NoteHeapMemoryChanged");
+                Assert.Equal(first, Draw());
+            }
+            finally
+            {
+                harness.Scheduler.Finish();
+                presenter.InvokeMethod("DestroyBindlessHeap");
+            }
+        });
+    }
+
+    [Theory]
+    [InlineData("release images")]
+    [InlineData("release samplers")]
+    [InlineData("move images")]
+    [InlineData("destroy")]
+    public void StreamWritesOnlyAdvanceTheEpochForLiveHeapSpans(string change)
+    {
+        using var device = HeadlessVulkan.TryCreate(bindlessHeap: true);
+        if (!GatePrerequisites.Ready(device)) return;
+        using var presenter = new PresenterUnderTest(device);
+        var harness = presenter.Harness;
+        var table = harness.MapBacked(0x10000, GuestPageProtection.Read | GuestPageProtection.Write);
+        var image = new BindlessHeapDescriptor(false, table, 64, 0);
+        // The sampler overlaps the end of the raw image heap's watched span.
+        var sampler = new BindlessHeapDescriptor(true, table + 64 * 32 - 16, 4, 16);
+        var moved = image with { Base = table + 0x2000 };
+        presenter.Run(() =>
+        {
+            if (!CreateHeap(presenter)) return;
+            try
+            {
+                var write = PresenterUnderTest.PresenterType.GetMethod("WriteHeapViews", PresenterUnderTest.InstanceMembers)!
+                    .CreateDelegate<HeapViewWriter>(presenter.Instance);
+                Span<uint> views = stackalloc uint[4];
+                write([image, sampler], views);
+                harness.Scheduler.Finish();
+
+                void CheckWrite(ulong address, bool live)
+                {
+                    var epoch = presenter.GetField<long>("_heapMemoryEpoch");
+                    presenter.InvokeMethod("NoteStreamWrite", address, 1UL);
+                    Assert.Equal(live ? epoch + 1 : epoch, presenter.GetField<long>("_heapMemoryEpoch"));
+                }
+
+                CheckWrite(image.Base, true);
+                CheckWrite(sampler.Base, true);
+                if (change == "destroy")
+                    presenter.InvokeMethod("DestroyBindlessHeap");
+                else if (change == "move images")
+                    write([moved], views);
+                else
+                {
+                    var tableField = change == "release images" ? "_heapImageViews" : "_heapSamplerViews";
+                    presenter.GetField<BindlessHeapViewTable>(tableField).ReleaseIdle(ulong.MaxValue,
+                        harness.Scheduler.CompletedTick, presenter.GetField<Action<BindlessHeapViewTable.Region>>("_heapRegionReleased"));
+                }
+
+                CheckWrite(image.Base, change == "release samplers");
+                CheckWrite(sampler.Base, change != "destroy");
+                CheckWrite(sampler.Base + 16, change is "release images" or "move images");
+                CheckWrite(moved.Base, change == "move images");
+            }
+            finally
+            {
+                harness.Scheduler.Finish();
+                presenter.InvokeMethod("DestroyBindlessHeap");
+            }
+        });
+    }
+
+    [Fact]
+    public void GrowingAHeapWithinAFrameResolvesTheNewRecords()
+    {
+        using var device = HeadlessVulkan.TryCreate(bindlessHeap: true);
+        if (!GatePrerequisites.Ready(device)) return;
+        using var presenter = new PresenterUnderTest(device);
+        var harness = presenter.Harness;
+        const GuestPageProtection access = GuestPageProtection.Read | GuestPageProtection.Write;
+        var tableAddress = harness.MapBacked(0x10000, access);
+        var imageAddress = harness.MapBacked(0x10000, access);
+        var texture = RegisterWords.Texture(imageAddress, GuestPixelFormat.Bits8_8_8_8UNorm, 4, 4);
+        harness.Write(tableAddress + 32, MemoryMarshal.AsBytes(texture.AsSpan()).ToArray());
+        presenter.Run(() =>
+        {
+            if (!CreateHeap(presenter)) return;
+            try
+            {
+                var write = PresenterUnderTest.PresenterType.GetMethod("WriteHeapViews", PresenterUnderTest.InstanceMembers)!
+                    .CreateDelegate<HeapViewWriter>(presenter.Instance);
+                var heap = new BindlessHeapDescriptor(false, tableAddress, 1, 32);
+                Span<uint> view = stackalloc uint[2];
+                write([heap], view);
+                var held = presenter.GetField<System.Collections.IDictionary>("_heapEntriesByImage");
+                Assert.Empty(held);
+                write([heap with { Records = 2 }], view);
+                Assert.Equal(imageAddress, Assert.Single(held.Keys.Cast<CachedImage>()).Description.Data.Address);
+            }
+            finally
+            {
+                harness.Scheduler.Finish();
+                presenter.InvokeMethod("DestroyBindlessHeap");
+            }
+        });
+    }
+
+    [Fact]
+    public void InitialHeapSnapshotKeepsFeedbackAndWrittenRecordsIndependent()
+    {
+        using var device = HeadlessVulkan.TryCreate(bindlessHeap: true);
+        if (!GatePrerequisites.Ready(device)) return;
+        using var presenter = new PresenterUnderTest(device);
+        var harness = presenter.Harness;
+        const GuestPageProtection access = GuestPageProtection.Read | GuestPageProtection.Write;
+        var table = harness.MapBacked(0x10000, access);
+        var original = harness.MapBacked(0x10000, access);
+        var unused = harness.MapBacked(0x10000, access);
+        var replacement = harness.MapBacked(0x10000, access);
+        void Record(int row, ulong image) => harness.Write(table + (uint)row * 32,
+            MemoryMarshal.AsBytes(RegisterWords.Texture(image, GuestPixelFormat.Bits8_8_8_8UNorm, 4, 4).AsSpan()).ToArray());
+
+        Record(0, original);
+        Record(1, unused);
+        Record(2, original);
+        presenter.Run(() =>
+        {
+            if (!CreateHeap(presenter)) return;
+            try
+            {
+                var write = PresenterUnderTest.PresenterType.GetMethod("WriteHeapViews", PresenterUnderTest.InstanceMembers)!
+                    .CreateDelegate<HeapViewWriter>(presenter.Instance);
+                var feedback = PresenterUnderTest.PresenterType.GetMethod("ResolveMarkedRecords", PresenterUnderTest.InstanceMembers)!
+                    .CreateDelegate<HeapFeedbackReader>(presenter.Instance);
+                var heap = new BindlessHeapDescriptor(false, table, 3, 32);
+                Span<uint> view = stackalloc uint[2];
+                write([heap], view);
+                var entries = presenter.GetField<System.Collections.IDictionary>("_heapEntries");
+                var held = presenter.GetField<System.Collections.IDictionary>("_heapEntriesByImage");
+                Assert.Empty(entries);
+                Assert.Empty(held);
+
+                var slot = VulkanVideoPresenter.WrittenRecordSlot(RegisterWords.Texture(original, GuestPixelFormat.Bits8_8_8_8UNorm, 4, 4));
+                var first = view[0] & HeapView.ElementMask;
+                var marks = new uint[BindlessHeap.MarkWords];
+                marks[slot * (int)BindlessHeap.FeedbackWordsPerArray + (first >> 5)] = 1u << (int)(first & 31);
+                feedback(marks);
+                Assert.True(entries.Contains((slot, first)));
+
+                Record(2, replacement);
+                presenter.InvokeMethod("NoteStreamWrite", table + 64, 32UL);
+                write([heap], view);
+                Assert.True(entries.Contains((slot, first + 2)));
+                Assert.False(entries.Contains((slot, first + 1)));
+                Assert.DoesNotContain(held.Keys.Cast<CachedImage>(), image => image.Description.Data.Address == unused);
+                Assert.Contains(held.Keys.Cast<CachedImage>(), image => image.Description.Data.Address == replacement);
+            }
+            finally
+            {
+                harness.Scheduler.Finish();
+                presenter.InvokeMethod("DestroyBindlessHeap");
+            }
+        });
+    }
+
+    private delegate void HeapFeedbackReader(ReadOnlySpan<uint> marks);
+    private delegate void HeapViewWriter(ReadOnlySpan<BindlessHeapDescriptor> heaps, Span<uint> words);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EquivalentCallRecordDescriptorsShareOneElement(bool sampler)
+    {
+        using var device = HeadlessVulkan.TryCreate(bindlessHeap: true);
+        if (!GatePrerequisites.Ready(device)) return;
+        using var presenter = new PresenterUnderTest(device);
+        var harness = presenter.Harness;
+        var address = harness.MapBacked(0x10000, GuestPageProtection.Read | GuestPageProtection.Write);
+        var argument = harness.MapBacked(0x10000, GuestPageProtection.Read | GuestPageProtection.Write);
+        presenter.Run(() =>
+        {
+            if (!CreateHeap(presenter)) return;
+            try
+            {
+                var field = new CallRecordField(0, sampler, sampler ? BindlessHeap.SamplerSlot : 0);
+                var resolve = PresenterUnderTest.PresenterType.GetMethod("CallRecordElement", PresenterUnderTest.InstanceMembers,
+                    [typeof(CallRecordField), typeof(ulong)])!.CreateDelegate<Func<CallRecordField, ulong, uint>>(presenter.Instance);
+                uint Element(uint[] words)
+                {
+                    Assert.True(harness.Memory.TryWrite(argument, MemoryMarshal.AsBytes(words.AsSpan())));
+                    return resolve(field, argument);
+                }
+
+                uint[] words = sampler ? [(uint)SamplerClampMode.ClampLastTexel, 0, 0, 0]
+                    : RegisterWords.Texture(address, GuestPixelFormat.Bits8_8_8_8UNorm, 4, 4);
+                var first = Element(words);
+                Assert.Equal(BindlessHeap.CallRecordFirstIndex, first);
+                if (sampler)
+                {
+                    words[0] |= 5u << 12; // Depth comparison is disabled in this sampler array.
+                    words[1] = 0xffffff; // No mip filter.
+                    words[3] = 42; // Predefined border color.
+                }
+                else
+                {
+                    words[5] |= 0x345u << 8; // LOD warning threshold with mip statistics disabled.
+                    words[6] |= 42; // Inactive statistics slot.
+                }
+                Assert.Equal(first, Element(words));
+                if (sampler)
+                    words[2] |= 1u << 20; // Linear magnification.
+                else
+                    words[3] ^= 1; // A different R swizzle.
+                Assert.Equal(first + 1, Element(words));
+
+                // Read the two descriptor indices that the shader will use from this row.
+                using var readback = new GpuBuffer(device.DeviceInfo, harness.Scheduler, GpuBufferUsage.Download, 0, GpuBuffer.AllFlags, 8);
+                var feedback = presenter.GetField<GpuBuffer>("_heapFeedback");
+                readback.CopyFrom(harness.Scheduler.Current, feedback, ((ulong)BindlessHeap.DescriptorRow(field.Slot) + first) * 4,
+                    0, 8, destinationAfter: AccessFlags.HostReadBit);
+                harness.Scheduler.Finish();
+                readback.Invalidate(0, 8);
+                var indices = MemoryMarshal.Cast<byte, uint>(readback.Mapped[..8]);
+                Assert.NotEqual(0u, indices[0]);
+                Assert.NotEqual(0u, indices[1]);
+                Assert.NotEqual(indices[0], indices[1]);
+                if (sampler)
+                {
+                    field = field with { Slot = BindlessHeap.CompareSamplerSlot };
+                    var comparison = Element(words);
+                    words[0] ^= 1u << 12;
+                    Assert.NotEqual(comparison, Element(words));
+                    Assert.Equal(BindlessHeap.CallRecordNullIndex, Element([0xFEFEFEFE, 0xFEFEFEFE, 0, 0]));
+                }
+            }
+            finally
+            {
+                presenter.Harness.Scheduler.Finish();
+                presenter.InvokeMethod("DestroyBindlessHeap");
+            }
+        });
+    }
+
+    [Fact]
+    public void CallRecordImageResolvesWhenItsBackingBecomesAvailable()
+    {
+        using var device = HeadlessVulkan.TryCreate(bindlessHeap: true);
+        if (!GatePrerequisites.Ready(device)) return;
+        using var presenter = new PresenterUnderTest(device);
+        var harness = presenter.Harness;
+        var granule = harness.Granularity;
+        var argument = harness.MapBackedPrefix(2 * granule, granule);
+        var address = argument + granule;
+        var words = RegisterWords.Texture(address, GuestPixelFormat.Bits8_8_8_8UNorm, 4, 4);
+        Assert.True(harness.Memory.TryWrite(argument, MemoryMarshal.AsBytes(words.AsSpan())));
+        presenter.Run(() =>
+        {
+            if (!CreateHeap(presenter)) return;
+            try
+            {
+                var field = new CallRecordField(0, false, 0);
+                var resolve = PresenterUnderTest.PresenterType.GetMethod("CallRecordElement", PresenterUnderTest.InstanceMembers,
+                    [typeof(CallRecordField), typeof(ulong)])!.CreateDelegate<Func<CallRecordField, ulong, uint>>(presenter.Instance);
+                var element = resolve(field, argument);
+                Assert.Equal(BindlessHeap.CallRecordFirstIndex, element);
+                var row = ((ulong)BindlessHeap.DescriptorRow(field.Slot) + element) * 4;
+                var feedback = presenter.GetField<GpuBuffer>("_heapFeedback");
+                using var readback = new GpuBuffer(device.DeviceInfo, harness.Scheduler, GpuBufferUsage.Download, 0, GpuBuffer.AllFlags, 8);
+                readback.CopyFrom(harness.Scheduler.Current, feedback, row, 0, 4, destinationAfter: AccessFlags.HostReadBit);
+
+                const GuestPageProtection access = GuestPageProtection.Read | GuestPageProtection.Write;
+                Assert.True(harness.Memory.TryMapBacked(address, granule, granule, access, out _));
+                harness.Gpu.Register(address, granule, access);
+                Assert.Equal(element, resolve(field, argument));
+                readback.CopyFrom(harness.Scheduler.Current, feedback, row, 4, 4, destinationAfter: AccessFlags.HostReadBit);
+                harness.Scheduler.Finish();
+                readback.Invalidate(0, 8);
+                var indices = MemoryMarshal.Cast<byte, uint>(readback.Mapped[..8]);
+                Assert.Equal(0u, indices[0]);
+                Assert.NotEqual(0u, indices[1]);
+            }
+            finally
+            {
+                harness.Scheduler.Finish();
+                presenter.InvokeMethod("DestroyBindlessHeap");
+            }
+        });
+    }
+
+    // The heap uploads again only images a CPU write changed. A GPU buffer write over a heap image leaves the image its upload and
+    // its buffer-modified mark until a binding acquires it: transient memory that other passes rewrite every frame (a volume
+    // the next pass overwrites, metadata over an aliased target) would otherwise be uploaded whole after each rewrite.
+    [Fact]
+    public void HeapRefreshUploadsNoImageAGpuBufferWroteOver()
+    {
+        using var device = HeadlessVulkan.TryCreate(bindlessHeap: true);
+        if (!GatePrerequisites.Ready(device)) return;
+        using var presenter = new PresenterUnderTest(device);
+        var harness = presenter.Harness;
+        const GuestPageProtection access = GuestPageProtection.Read | GuestPageProtection.Write;
+        var address = harness.MapBacked(0x10000, access);
+        var argument = harness.MapBacked(0x10000, access);
+        var words = RegisterWords.Texture(address, GuestPixelFormat.Bits8_8_8_8UNorm, 4, 4);
+        Assert.True(harness.Memory.TryWrite(argument, MemoryMarshal.AsBytes(words.AsSpan())));
+        uint[] initial = [0x11223344u, 0x55667788u];
+        Assert.True(harness.Memory.TryWrite(address, MemoryMarshal.AsBytes(initial.AsSpan())));
+        if (!presenter.Run(() => CreateHeap(presenter))) return;
+        try
+        {
+            var image = presenter.Run(() =>
+            {
+                var resolve = PresenterUnderTest.PresenterType.GetMethod("CallRecordElement", PresenterUnderTest.InstanceMembers,
+                    [typeof(CallRecordField), typeof(ulong)])!.CreateDelegate<Func<CallRecordField, ulong, uint>>(presenter.Instance);
+                Assert.Equal(BindlessHeap.CallRecordFirstIndex, resolve(new CallRecordField(0, false, 0), argument));
+                var cached = Assert.Single(presenter.GetField<System.Collections.IDictionary>("_heapEntriesByImage").Keys.Cast<CachedImage>());
+                presenter.InvokeMethod("RefreshChangedHeapImages");
+                harness.Images.InvalidateMemoryFromGpu(address + 4, 4);
+                var (buffer, offset) = harness.Cache.ObtainBuffer(address + 4, 4, isWritten: true, isTexelBuffer: true);
+                buffer.Fill(offset, 4, 0xaabbccddu);
+                presenter.InvokeMethod("RefreshChangedHeapImages");
+                return cached;
+            });
+            // An upload takes the buffer's bytes and clears the mark.
+            Assert.True(image.IsBufferModified);
+            var texels = MemoryMarshal.Cast<byte, uint>(harness.ReadImageBytes(image).AsSpan());
+            Assert.Equal(initial, texels[..2].ToArray());
+        }
+        finally
+        {
+            presenter.Run(() =>
+            {
+                harness.Scheduler.Finish();
+                presenter.InvokeMethod("DestroyBindlessHeap");
+            });
+        }
+    }
+
+    // A title can write a texture's view before its streaming read fills the memory. The heap image is watched from its
+    // first upload, so the later write marks it changed and the heap uploads it again before the next command that
+    // reads the heap; a heap that kept the first upload would show the texture as zeros for the rest of the run.
+    [Fact]
+    public void HeapTextureTakesBytesWrittenAfterItsFirstUpload()
+    {
+        using var device = HeadlessVulkan.TryCreate(bindlessHeap: true);
+        if (!GatePrerequisites.Ready(device)) return;
+        using var presenter = new PresenterUnderTest(device);
+        var harness = presenter.Harness;
+        const GuestPageProtection access = GuestPageProtection.Read | GuestPageProtection.Write;
+        var address = harness.MapBacked(0x10000, access);
+        var argument = harness.MapBacked(0x10000, access);
+        var words = RegisterWords.Texture(address, GuestPixelFormat.Bits8_8_8_8UNorm, 4, 4);
+        Assert.True(harness.Memory.TryWrite(argument, MemoryMarshal.AsBytes(words.AsSpan())));
+        if (!presenter.Run(() => CreateHeap(presenter))) return;
+        try
+        {
+            var image = presenter.Run(() =>
+            {
+                var resolve = PresenterUnderTest.PresenterType.GetMethod("CallRecordElement", PresenterUnderTest.InstanceMembers,
+                    [typeof(CallRecordField), typeof(ulong)])!.CreateDelegate<Func<CallRecordField, ulong, uint>>(presenter.Instance);
+                Assert.Equal(BindlessHeap.CallRecordFirstIndex, resolve(new CallRecordField(0, false, 0), argument));
+                var cached = Assert.Single(presenter.GetField<System.Collections.IDictionary>("_heapEntriesByImage").Keys.Cast<CachedImage>());
+                presenter.InvokeMethod("RefreshChangedHeapImages");
+                return cached;
+            });
+            Assert.All(MemoryMarshal.Cast<byte, uint>(harness.ReadImageBytes(image).AsSpan()).ToArray(), texel => Assert.Equal(0u, texel));
+
+            // The streaming read lands through the guest-memory writer that file and streaming reads use; it tells the
+            // attached stores.
+            uint[] streamed = [0x11223344u, 0x55667788u];
+            SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.Attach(harness.Gpu);
+            try
+            {
+                Assert.True(harness.Memory.TryWrite(address, MemoryMarshal.AsBytes(streamed.AsSpan())));
+            }
+            finally
+            {
+                SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.Attach(null);
+            }
+
+            Assert.True(image.IsCpuDirty);
+            presenter.Run(() => presenter.InvokeMethod("RefreshChangedHeapImages"));
+
+            var texels = MemoryMarshal.Cast<byte, uint>(harness.ReadImageBytes(image).AsSpan());
+            Assert.Equal(streamed[0], texels[0]);
+            Assert.Equal(streamed[1], texels[1]);
+            Assert.Equal(0u, texels[2]);
+        }
+        finally
+        {
+            presenter.Run(() =>
+            {
+                harness.Scheduler.Finish();
+                presenter.InvokeMethod("DestroyBindlessHeap");
+            });
+        }
+    }
+
+    // A colour target and a depth target over one memory are kept apart (GuestImageCache.KeepsTargetAliasApart), and a read of
+    // the memory sees the one the GPU wrote last. A heap element of an R32 texture over the memory follows each switch: a
+    // write that makes one target the newer tells the heap about both, which resolves the element again.
+    [Fact]
+    public void AHeapElementOverAKeptTargetPairFollowsTheNewerTarget()
+    {
+        using var device = HeadlessVulkan.TryCreate(bindlessHeap: true);
+        if (!GatePrerequisites.Ready(device)) return;
+        using var presenter = new PresenterUnderTest(device);
+        var harness = presenter.Harness;
+        const GuestPageProtection access = GuestPageProtection.Read | GuestPageProtection.Write;
+        var address = harness.MapBacked(0x20000, access);
+        var argument = harness.MapBacked(0x10000, access);
+        var words = RegisterWords.Texture(address, GuestPixelFormat.Bits32Float, 64, 1);
+        // X001: a depth view has one channel (ViewFormatRules.IsSupportedSampledDepthView).
+        words[3] = (words[3] & ~0xFFFu) | 0x204u;
+        Assert.True(harness.Memory.TryWrite(argument, MemoryMarshal.AsBytes(words.AsSpan())));
+        var color = ImageCacheTestSupport.AsColorTarget(ImageCacheTestSupport.LinearRequest(address, 256, Format.A2B10G10R10UnormPack32,
+            GuestPixelFormat.Bits10_10_10_2UNorm, GuestImageType.Color2D, new Extent3D(64, 1, 1), 1, 4, 1));
+        var depth = ImageCacheTestSupport.AsDepthTarget(ImageCacheTestSupport.LinearRequest(address, 256, Format.R32Sfloat,
+            GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new Extent3D(64, 1, 1), 1, 4, 1), Format.D32SfloatS8Uint);
+        depth.Description.Stencil = new SharpEmu.HLE.GpuMemory.GuestSpan(address + 0x10000, 64);
+        depth.View = depth.View with { Aspect = ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit };
+        void Draw(ImageRequest request)
+        {
+            var images = harness.Images;
+            var local = request;
+            var image = images.FindImage(ref local);
+            _ = local.Role == ImageRole.ColorTarget ? images.AcquireColorTargetView(image, local) : images.AcquireDepthTargetView(image, local);
+            images.MarkGpuWritten(image);
+        }
+
+        CachedImage Element() =>
+            Assert.Single(presenter.GetField<System.Collections.IDictionary>("_heapEntriesByImage").Keys.Cast<CachedImage>());
+        if (!presenter.Run(() => CreateHeap(presenter))) return;
+        try
+        {
+            var (afterDepth, afterColor) = presenter.Run(() =>
+            {
+                Draw(color);
+                Draw(depth);
+                var resolve = PresenterUnderTest.PresenterType.GetMethod("CallRecordElement", PresenterUnderTest.InstanceMembers,
+                    [typeof(CallRecordField), typeof(ulong)])!.CreateDelegate<Func<CallRecordField, ulong, uint>>(presenter.Instance);
+                Assert.Equal(BindlessHeap.CallRecordFirstIndex, resolve(new CallRecordField(0, false, 0), argument));
+                presenter.InvokeMethod("RefreshChangedHeapImages");
+                var first = Element();
+                Draw(color);
+                presenter.InvokeMethod("RefreshChangedHeapImages");
+                return (first, Element());
+            });
+            Assert.True(afterDepth.Description.IsDepth);
+            Assert.False(afterColor.Description.IsDepth);
+            Assert.Same(afterDepth.KeptAlias, afterColor);
+        }
+        finally
+        {
+            presenter.Run(() =>
+            {
+                harness.Scheduler.Finish();
+                presenter.InvokeMethod("DestroyBindlessHeap");
+            });
+        }
+    }
+
+    [Fact]
+    public void AChangedRecordKeepsTheImageOfEachRecordedDispatch()
+    {
+        using var device = HeadlessVulkan.TryCreate(bindlessHeap: true);
+        if (!GatePrerequisites.Ready(device)) return;
+        using var presenter = new PresenterUnderTest(device);
+        var code = CreateTextureReadShader();
+        presenter.Run(() =>
+        {
+            if (!CreateHeap(presenter)) return;
+            var vk = device.Vk;
+            var scheduler = presenter.Harness.Scheduler;
+            var setLayout = presenter.GetField<DescriptorSetLayout>("_heapSetLayout");
+            var set = presenter.GetField<DescriptorSet>("_heapSet");
+            var feedback = presenter.GetField<GpuBuffer>("_heapFeedback");
+            const uint records = 131072;
+            const uint record = records - 1;
+            var heap = new BindlessHeapDescriptor(false, 0x400000, records, BindlessHeap.ImageRecordBytes);
+            var table = presenter.GetField<SharpEmu.Libs.VideoOut.BindlessHeapViewTable>("_heapImageViews");
+            var region = table.Acquire(heap, scheduler.CurrentTick, scheduler.CompletedTick, _ => { }, out _);
+            Assert.True(region!.Holds(record));
+            var row = BindlessHeap.DescriptorRow(0) + region.View.First + record;
+            feedback.Fill(0, 4, row);
+            var entryType = PresenterUnderTest.PresenterType.GetNestedType("HeapEntry", BindingFlags.NonPublic)!;
+            var entry = Activator.CreateInstance(entryType)!;
+            entryType.GetField("Index")!.SetValue(entry, region.View.First + record);
+            var viewDescription = ImageViewDescription.Default with { Format = Format.R8G8B8A8Unorm };
+            using var first = new CachedImage(device.DeviceInfo, scheduler, presenter.Harness.Memory, CachedImageTests.Color2D(4, 4));
+            using var second = new CachedImage(device.DeviceInfo, scheduler, presenter.Harness.Memory, CachedImageTests.Color2D(16, 16));
+            using var output = new GpuBuffer(device.DeviceInfo, scheduler, GpuBufferUsage.Download, 0, GpuBuffer.AllFlags, 8);
+            var layoutInfo = new PipelineLayoutCreateInfo { SType = StructureType.PipelineLayoutCreateInfo, SetLayoutCount = 1, PSetLayouts = &setLayout };
+            Assert.Equal(Result.Success, vk.CreatePipelineLayout(device.Device, &layoutInfo, null, out var layout));
+            ShaderModule module;
+            fixed (byte* bytes = code)
+            {
+                var info = new ShaderModuleCreateInfo { SType = StructureType.ShaderModuleCreateInfo, CodeSize = (nuint)code.Length, PCode = (uint*)bytes };
+                Assert.Equal(Result.Success, vk.CreateShaderModule(device.Device, &info, null, out module));
+            }
+            Pipeline pipeline;
+            fixed (byte* main = "main\0"u8)
+            {
+                var stage = new PipelineShaderStageCreateInfo { SType = StructureType.PipelineShaderStageCreateInfo, Stage = ShaderStageFlags.ComputeBit, Module = module, PName = main };
+                var create = new ComputePipelineCreateInfo { SType = StructureType.ComputePipelineCreateInfo, Stage = stage, Layout = layout };
+                Assert.Equal(Result.Success, vk.CreateComputePipelines(device.Device, default, 1, &create, null, out pipeline));
+            }
+            try
+            {
+                // Both textures are ready for sampling before either dispatch, and both dispatches
+                // stay in the same unsubmitted command buffer while the run changes hands.
+                var tick = scheduler.CurrentTick;
+                for (var i = 0; i < 2; i++)
+                {
+                    var image = i == 0 ? first : second;
+                    image.Transition(AccessFlags.TransferWriteBit, null, presenter.Command);
+                    var clear = new ClearColorValue { Float32_0 = i == 0 ? 1f : 0f, Float32_1 = i == 1 ? 1f : 0f, Float32_3 = 1f };
+                    var range = new ImageSubresourceRange(ImageAspectFlags.ColorBit, 0, 1, 0, 1);
+                    vk.CmdClearColorImage(presenter.Command, image.Backing.Handle, ImageLayout.General, &clear, 1, &range);
+                    image.Transition(AccessFlags.ShaderReadBit, null, presenter.Command);
+                }
+                for (var i = 0; i < 2; i++)
+                {
+                    if (i == 1)
+                    {
+                        var nextHeap = heap with { Base = 0x800000 };
+                        Assert.Same(region, table.Acquire(nextHeap, tick, scheduler.CompletedTick, _ => { }, out var moved));
+                        Assert.True(moved);
+                    }
+                    var image = i == 0 ? first : second;
+                    var view = image.GetOrCreateView(viewDescription);
+                    presenter.InvokeMethod("WriteHeapImage", entry, view);
+                    Assert.Equal(tick, scheduler.CurrentTick);
+                    var command = presenter.Command;
+                    vk.CmdBindPipeline(command, PipelineBindPoint.Compute, pipeline);
+                    vk.CmdBindDescriptorSets(command, PipelineBindPoint.Compute, layout, 0, 1, &set, 0, null);
+                    vk.CmdDispatch(command, 1, 1, 1);
+                    output.CopyFrom(scheduler.Current, feedback, 4, (ulong)i * 4, 4, destinationAfter: AccessFlags.HostReadBit);
+                }
+                scheduler.Finish();
+                output.Invalidate(0, 8);
+                Assert.Equal(new uint[] { 1, 2 }, MemoryMarshal.Cast<byte, uint>(output.Mapped[..8]).ToArray());
+            }
+            finally
+            {
+                scheduler.Finish();
+                vk.DestroyPipeline(device.Device, pipeline, null);
+                vk.DestroyShaderModule(device.Device, module, null);
+                vk.DestroyPipelineLayout(device.Device, layout, null);
+                presenter.InvokeMethod("DestroyBindlessHeap");
+            }
+        });
+    }
+}

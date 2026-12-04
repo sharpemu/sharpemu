@@ -28,7 +28,8 @@ public sealed class GameFileOverlayTests : IDisposable
         Directory.CreateDirectory(Root);
         Environment.SetEnvironmentVariable("SHARPEMU_APP0_DIR", Root);
         Environment.SetEnvironmentVariable("SHARPEMU_AMPR_INDEX_CACHE", Path.Combine(_directory, "index"));
-        KernelMemoryCompatExports.RegisterGuestPathMount("/app0", Root);
+        // Read-only as on hardware, whatever SHARPEMU_WRITABLE_APP0 the run sets.
+        KernelMemoryCompatExports.RegisterGuestPathMount("/app0", Root, readOnly: true);
         KernelMemoryCompatExports.RegisterGuestPathMount("$", Root);
     }
 
@@ -215,7 +216,7 @@ public sealed class GameFileOverlayTests : IDisposable
         memory.WriteCString(address + 0x100, "/app0/added/new.bin");
         context[CpuRegister.Rdi] = address + 0x100;
         context[CpuRegister.Rsi] = 0x2;
-        Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_ERROR_PERMISSION_DENIED, KernelExports.KernelOpen(context));
+        Assert.Equal(unchecked((int)0x8002001E), KernelExports.KernelOpen(context));
         Assert.Equal(new byte[] { 3 }, File.ReadAllBytes(Path.Combine(Mod, "added", "new.bin")));
     }
 

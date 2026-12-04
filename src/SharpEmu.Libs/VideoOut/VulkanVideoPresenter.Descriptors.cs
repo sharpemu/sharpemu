@@ -40,6 +40,7 @@ internal static unsafe partial class VulkanVideoPresenter
     private static long _stageMemoAcquireReuses;
     private static long _stageMemoContentHits;
     private static long _stageMemoEvictions;
+    private static long _stageMemoDeferred;
     private static readonly ThreadCounter _nullImageHits = new();
     private static readonly ThreadCounter _nullImageVerified = new();
     private static readonly ThreadCounter _nullImageMismatches = new();
@@ -66,8 +67,9 @@ internal static unsafe partial class VulkanVideoPresenter
     internal static string TakeStagePreparationReport() =>
         FormattableString.Invariant($"[PERF][STAGE_MEMO] proven={Interlocked.Exchange(ref RecordingHost._stageMemoProven, 0)} hits={Interlocked.Exchange(ref _stageMemoHits, 0)} misses={Interlocked.Exchange(ref _stageMemoMisses, 0)} captures={Interlocked.Exchange(ref _stageMemoCaptures, 0)} ") +
         FormattableString.Invariant($"stale={Interlocked.Exchange(ref _stageMemoStale, 0)} invalidations={Interlocked.Exchange(ref _stageMemoInvalidations, 0)} acquire_reuses={Interlocked.Exchange(ref _stageMemoAcquireReuses, 0)} ") +
-        FormattableString.Invariant($"content_hits={Interlocked.Exchange(ref _stageMemoContentHits, 0)} evictions={Interlocked.Exchange(ref _stageMemoEvictions, 0)} ") +
-        FormattableString.Invariant($"null_images=hits:{_nullImageHits.Take()},verified:{_nullImageVerified.Take()},mismatches:{_nullImageMismatches.Take()}");
+        FormattableString.Invariant($"content_hits={Interlocked.Exchange(ref _stageMemoContentHits, 0)} evictions={Interlocked.Exchange(ref _stageMemoEvictions, 0)} deferred={Interlocked.Exchange(ref _stageMemoDeferred, 0)} ") +
+        FormattableString.Invariant($"null_images=hits:{_nullImageHits.Take()},verified:{_nullImageVerified.Take()},mismatches:{_nullImageMismatches.Take()} ") +
+        TakeRepeatedImageBindingReport();
 
     private sealed class StagePreparationSet
     {
@@ -75,6 +77,8 @@ internal static unsafe partial class VulkanVideoPresenter
         public Dictionary<ulong, StagePreparationMemo> ByContent = new();
         // A lookup promotes an entry from the previous generation.
         public Dictionary<ulong, StagePreparationMemo>? Aged;
+        // Contents that missed once and were not captured (NoteStagePreparation captures on the second miss).
+        public HashSet<ulong>? SeenOnce;
     }
 
     private sealed class StagePreparationMemo
@@ -96,7 +100,11 @@ internal static unsafe partial class VulkanVideoPresenter
         public bool SharedSamplers, SharedSources;
         public Sampler[] SamplerHandles = [];
         public (BufferDescriptorWords Descriptor, ResourceSlotIdentifier Buffer, ulong MappedSize)[] Sources = [];
+        // A source binds a buffer whose start was unreadable as a null buffer; a draw that reuses it is not kept for replay.
+        public bool BindsUnreadable;
         public bool Valid;
+        // The earlier slot each texture repeats, or -1 (FindRepeatedImageBindings); null when no slot repeats another.
+        public int[]? Repeats;
 
         public void Invalidate()
         {
@@ -160,6 +168,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 Memoized = false;
                 TexturesKept = false;
                 Memo = null;
+                Repeats = null;
                 // Only programs with call records prepare these; a reused stage must not hand the previous program's
                 // records and ranges to the next one, which would bind, upload and mark written memory it never uses.
                 CallRecordWords = [];
@@ -194,6 +203,22 @@ internal static unsafe partial class VulkanVideoPresenter
             public bool TexturesKept { get; set; }
 
             public StagePreparationMemo? Memo { get; set; }
+
+            // The earlier slot each texture repeats, or -1, while every repeated slot holds its earlier slot's binding; null
+            // when none does. It is this stage's own buffer or its memo's map.
+            public int[]? Repeats;
+
+            private int[] _ownRepeats = [];
+
+            public int[] RepeatBuffer(int count)
+            {
+                if (_ownRepeats.Length < count)
+                {
+                    _ownRepeats = new int[count];
+                }
+
+                return _ownRepeats;
+            }
         }
 
         private static ShaderStage StageOf(ShaderProgramInfo program) => program.Stage switch
@@ -355,6 +380,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             foreach (var set in all.Values)
             {
+                set.SeenOnce?.Clear();
                 if (set.Aged is { } dropped)
                 {
                     foreach (var memo in dropped.Values)
@@ -440,7 +466,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 ReferenceEquals(last.Images, snapshot.Images) && ReferenceEquals(last.Samplers, snapshot.Samplers) && IsFreshStagePreparation(last))
             {
                 memo = last;
-                Interlocked.Increment(ref _stageMemoHits);
+                if (RenderPhaseProfile.Enabled) Interlocked.Increment(ref _stageMemoHits);
                 return true;
             }
 
@@ -458,7 +484,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 found.Ranges = snapshot.DeviceAddressRanges;
                 set.Last = found;
                 memo = found;
-                Interlocked.Increment(ref _stageMemoContentHits);
+                if (RenderPhaseProfile.Enabled) Interlocked.Increment(ref _stageMemoContentHits);
                 return true;
             }
 
@@ -490,14 +516,32 @@ internal static unsafe partial class VulkanVideoPresenter
             var textures = memo.Textures;
             if (textures.Length != 0)
             {
-                Span<GuestImageCache.RememberedTexture> remembered = textures.Length <= 64
-                    ? stackalloc GuestImageCache.RememberedTexture[textures.Length]
-                    : new GuestImageCache.RememberedTexture[textures.Length];
+                // A repeated slot remembers what the slot it repeats remembers.
+                var repeats = memo.Repeats;
+                var count = textures.Length;
+                if (repeats is not null)
+                {
+                    count = 0;
+                    for (var index = 0; index < textures.Length; index++)
+                    {
+                        count += repeats[index] < 0 ? 1 : 0;
+                    }
+                }
+
+                Span<GuestImageCache.RememberedTexture> remembered = count <= 64
+                    ? stackalloc GuestImageCache.RememberedTexture[count]
+                    : new GuestImageCache.RememberedTexture[count];
+                var cursor = 0;
                 for (var index = 0; index < textures.Length; index++)
                 {
+                    if (repeats is not null && repeats[index] >= 0)
+                    {
+                        continue;
+                    }
+
                     var texture = textures[index];
                     var range = memo.TextureRanges[index];
-                    remembered[index] = new GuestImageCache.RememberedTexture(texture.ImageIdentifier,
+                    remembered[cursor++] = new GuestImageCache.RememberedTexture(texture.ImageIdentifier,
                         !ImageDescription.IsEmptyRange(texture.Request.Description.Data), range.Address, range.End);
                 }
 
@@ -572,8 +616,17 @@ internal static unsafe partial class VulkanVideoPresenter
             prepared.SharesMemoInputs = true;
             descriptors.Samplers = memo.SamplerHandles;
             memo.SharedSamplers = true;
-            foreach (var texture in memo.Textures)
+            // A repeated slot binds its earlier slot's image with the same request: its publications, metadata, clear and
+            // binding are done once.
+            var repeats = memo.Repeats;
+            for (var index = 0; index < memo.Textures.Length; index++)
             {
+                if (repeats is not null && repeats[index] >= 0)
+                {
+                    continue;
+                }
+
+                var texture = memo.Textures[index];
                 CompleteOverlappingPublications(texture.Request.Description.Data.Address,
                     texture.Request.Description.Data.Size, includeLabels: false);
                 SynchronizeColorMetadata(texture.Request);
@@ -581,6 +634,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 ApplyNativeColorClear(texture.ImageIdentifier, texture.Request);
                 BindImage(texture.ImageIdentifier, texture.IsStorage);
             }
+
+            prepared.Repeats = repeats;
 
             var layout = program.Bindings!;
             prepared.ShaderData = AssembleShaderData(stage, program, layout);
@@ -614,6 +669,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     memo.SharedSources = false;
                 }
                 prepared.BufferSources.CopyTo(memo.Sources, 0);
+                memo.BindsUnreadable = BindsUnreadableBuffer(prepared.BufferSources);
                 memo.Buffers = stage.Resources.Buffers;
                 memo.RegistrationSerial = _bufferCache.RegistrationSerial;
                 memo.Spans = spans;
@@ -622,6 +678,10 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 prepared.BufferSources = memo.Sources;
                 memo.SharedSources = prepared.SharedSources = true;
+                if (memo.BindsUnreadable)
+                {
+                    NoteUnreadableBufferBinding();
+                }
             }
 
             return prepared;
@@ -637,6 +697,22 @@ internal static unsafe partial class VulkanVideoPresenter
 
             if (memo is null)
             {
+                // A content is captured the second time a stage misses with it. Most contents of a busy scene come once
+                // (per-object constants and tables), and a memo copies every image binding of its stage (one large object
+                // each), so capturing on the first miss spent most of the memos' allocations on entries no draw used again.
+                var seen = set.SeenOnce ??= new HashSet<ulong>();
+                if (!seen.Remove(key))
+                {
+                    if (seen.Count >= StagePreparationCapacity * 4)
+                    {
+                        seen.Clear();
+                    }
+
+                    seen.Add(key);
+                    Interlocked.Increment(ref _stageMemoDeferred);
+                    return;
+                }
+
                 if (set.ByContent.Count >= StagePreparationCapacity)
                 {
                     foreach (var entry in set.ByContent.Values)
@@ -674,12 +750,29 @@ internal static unsafe partial class VulkanVideoPresenter
                 memo.TextureRanges = new GuestSpan[images.Length];
             }
 
+            var repeats = prepared.Repeats;
+            if (repeats is null)
+            {
+                memo.Repeats = null;
+            }
+            else
+            {
+                if (memo.Repeats is not { } kept || kept.Length != images.Length)
+                {
+                    memo.Repeats = kept = new int[images.Length];
+                }
+
+                repeats.AsSpan(0, images.Length).CopyTo(kept);
+            }
+
             for (var index = 0; index < images.Length; index++)
             {
                 memo.Textures[index].CopyBindingFrom(images[index]);
                 // Recycling an invalid memo clears the binding's owner before this recapture.
                 memo.Textures[index].Preparation = memo;
-                memo.TextureRanges[index] = _imageCache.RememberedRange(images[index].ImageIdentifier, images[index].Request);
+                memo.TextureRanges[index] = repeats is not null && repeats[index] >= 0
+                    ? memo.TextureRanges[repeats[index]]
+                    : _imageCache.RememberedRange(images[index].ImageIdentifier, images[index].Request);
             }
 
             var samplers = prepared.Descriptors.Samplers;
@@ -700,6 +793,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             sources.CopyTo(memo.Sources, 0);
+            memo.BindsUnreadable = BindsUnreadableBuffer(sources);
             memo.Images = snapshot.Images;
             memo.Samplers = snapshot.Samplers;
             memo.Buffers = snapshot.Buffers;
@@ -713,6 +807,10 @@ internal static unsafe partial class VulkanVideoPresenter
             Interlocked.Increment(ref _stageMemoCaptures);
         }
 
+        private static uint[] BoundImageWords(ImageResource image, uint[] words) =>
+            (image.ColorCompareView >= 0 && RuntimeDepthCompare.UsesColor(words)) ||
+            (image.NativeCompareView >= 0 && !RuntimeDepthCompare.UsesColor(words)) ? NullImageWords : words;
+
         private TextureResource ResolveImageBinding(ImageResource image, uint[] words, ShaderProgramInfo program, int index)
         {
             if (words.Length < 4)
@@ -720,6 +818,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 throw SubmissionScheduler.Fatal($"An image descriptor is too short: image={index} words={words.Length} hash=0x{program.Hash:X16}.");
             }
 
+            words = BoundImageWords(image, words);
             var storage = image.ResourceClass == ShaderCompiler.Resources.ImageResourceClass.Storage;
             EnsureBatchedGuestCommands();
             if (!_worker && program.Frontend?.PrepareTexture(words) == false)
@@ -870,16 +969,18 @@ internal static unsafe partial class VulkanVideoPresenter
 
         // Binding descriptions are large (an image request carries its whole mip layout) and one is made
         // per shader image per draw, so they are reused once the submission that read them has retired.
-        // Only the render thread rents and returns them.
-        // Sized for the bindings of every draw still in flight (a few frames of a thousand draws each);
-        // a smaller cap drops returns during busy scenes and the pool allocates again.
-        private const int MaxPooledTextureResources = 32768;
-        private Stack<TextureResource>? _texturePool;
+        // One pool serves the render thread and the recording workers, which rent; the render thread returns every
+        // binding when its submission retires. A pool per host left the workers' pools empty, so each binding a worker
+        // made was a new object that lived as long as its submission (seconds in a slow scene) and died in generation 2.
+        // Sized for the bindings of every draw still in flight; a smaller cap drops returns during busy scenes and the
+        // pool allocates again.
+        private const int MaxPooledTextureResources = 1 << 17;
 
         private TextureResource RentTextureResource()
         {
-            if (_texturePool is not null && _texturePool.TryPop(out var texture))
+            if (_presenter.PooledTextures.TryDequeue(out var texture))
             {
+                Interlocked.Decrement(ref _presenter.PooledTextureCount);
                 texture.InPool = false;
                 return texture;
             }
@@ -899,15 +1000,20 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
-            _texturePool ??= new Stack<TextureResource>();
-            if (texture.InPool || _texturePool.Count >= MaxPooledTextureResources)
+            if (texture.InPool)
+            {
+                return;
+            }
+
+            if (Volatile.Read(ref _presenter.PooledTextureCount) >= MaxPooledTextureResources)
             {
                 return;
             }
 
             texture.Reset();
             texture.InPool = true;
-            _texturePool.Push(texture);
+            Interlocked.Increment(ref _presenter.PooledTextureCount);
+            _presenter.PooledTextures.Enqueue(texture);
         }
 
         // A float view overrides integer views. Unpaired and movie-only samplers stay unclassified.
@@ -964,7 +1070,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     $"user_data=[{string.Join(",", stage.Resources.UserData.Select(word => $"{word:X8}"))}]");
             }
 
-            return _samplerStore.GetSampler(descriptor, integerView);
+            return _samplerStore.GetSampler(descriptor, integerView, sampler.DepthCompare);
         }
 
         // The guest textures the movie path matches; built only while a decoded frame is active.
@@ -973,7 +1079,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var textures = new List<GuestDrawTexture>(resources.Info.Images.Count);
             for (var index = 0; index < resources.Info.Images.Count; index++)
             {
-                var words = snapshot.Images[index];
+                var words = BoundImageWords(resources.Info.Images[index], snapshot.Images[index]);
                 var storage = resources.Info.Images[index].ResourceClass == ShaderCompiler.Resources.ImageResourceClass.Storage;
                 textures.Add(AgcExports.TryDecodeTextureDescriptor(words, out var descriptor)
                     ? new GuestDrawTexture(descriptor.Address, descriptor.Width, descriptor.Height, descriptor.Format, descriptor.NumberType, [], false, storage, DstSelect: descriptor.DstSelect)
@@ -1110,15 +1216,24 @@ internal static unsafe partial class VulkanVideoPresenter
             descriptors.Images = Scratch.Images.Rent(info.Images.Count);
             var movieCandidates = _presenter._hostMovieFramePixels is null ? null : MovieCandidates(resources, snapshot);
             var hostMovie = movieCandidates is null ? Presenter.HostMovieTextureBindings.None : _presenter.FindHostMovieTextureBindings(movieCandidates);
+            var repeats = movieCandidates is null ? FindRepeatedImageBindings(program, info, snapshot.Images, prepared) : null;
             using (DescriptorStallProfile.Measure(DescriptorStallProfile.Operation.ResolveImages, program.Hash, info.Buffers.Count, info.Images.Count, info.Samplers.Count))
             for (var index = 0; index < info.Images.Count; index++)
             {
+                if (repeats is not null && repeats[index] is var first and >= 0)
+                {
+                    descriptors.Images[index] = RepeatImageBinding(descriptors.Images[first]);
+                    continue;
+                }
+
                 descriptors.Images[index] = index == hostMovie.Luma
                     ? _presenter.CreateHostMovieTextureResource(movieCandidates![index], plane: 0)
                     : index == hostMovie.Chroma
                         ? _presenter.CreateHostMovieTextureResource(movieCandidates![index], plane: 1)
                         : ResolveImageBinding(info.Images[index], snapshot.Images[index], program, index);
             }
+
+            prepared.Repeats = repeats;
 
             descriptors.Samplers = Scratch.Samplers.Rent(info.Samplers.Count);
             var samplerClasses = Scratch.SamplerClasses.Rent(info.Samplers.Count);
@@ -1259,7 +1374,7 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 if ((found && !range.Written) || !range.Planned || range.Size == 0 ||
                     range.Base >= PageOwnerTable.AddressSpaceSize || range.Size > PageOwnerTable.AddressSpaceSize - range.Base ||
-                    (!range.Written && !_guestMemory.CanRead(range.Base, 1)))
+                    (!range.Written && !CanReadDeviceAddressRange(range.Base)))
                 {
                     continue;
                 }
@@ -1285,11 +1400,65 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private static int _unresidentPrtBufferLines;
 
+        // The open preparation bound a buffer with a nonzero address and footprint as a null buffer, because the guest could
+        // not read its start. A replay checks buffer owners, not mappings, so it would keep that null binding after the page
+        // is mapped: such a preparation is not kept for replay. A stage memo finds its buffers again when mappings change.
+        private bool _preparationBoundUnreadableBuffer;
+
+        private void NoteUnreadableBufferBinding()
+        {
+            _preparationBoundUnreadableBuffer = true;
+            NoteUnmappedRead();
+        }
+
+        private void NoteUnmappedRead()
+        {
+            if (_worker)
+            {
+                Requests.ReadsUnmappedMemory = true;
+            }
+        }
+
+        private bool CanReadDeviceAddressRange(ulong address)
+        {
+            if (_guestMemory.CanRead(address, 1))
+            {
+                return true;
+            }
+
+            NoteUnmappedRead();
+            return false;
+        }
+
+        private static bool BindsUnreadableBuffer(
+            ReadOnlySpan<(BufferDescriptorWords Descriptor, ResourceSlotIdentifier Buffer, ulong MappedSize)> sources)
+        {
+            foreach (var source in sources)
+            {
+                if (source.MappedSize == 0 && source.Descriptor.Address != 0 && source.Descriptor.Footprint() is not (null or 0))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        // Called once the buffer's start reads as unmapped: true when it lies in a PRT range, where an unresident page binds as
+        // a null buffer. The caller's one read decides both this and the ordinary unmapped case.
         private bool IsUnresidentPrtPage(ulong address)
         {
-            if (_guestMemory.CanRead(address, 1) || !Kernel.KernelRuntimeCompatExports.ContainsPrtRange(address, 1))
+            if (!Kernel.KernelRuntimeCompatExports.ContainsPrtRange(address, 1))
             {
                 return false;
+            }
+
+            // A worker records ahead of the render thread, which applies the mapping changes handed to the GPU queue before
+            // each item it records, and a join checks only the buffers an item obtained. A null buffer decided here could
+            // outlive a change that lands before this item, so the render thread decides it in order.
+            if (_worker)
+            {
+                throw Serial("unresident buffer", resumable: true);
             }
 
             if (Interlocked.Exchange(ref _unresidentPrtBufferLines, 1) == 0)
@@ -1307,6 +1476,11 @@ internal static unsafe partial class VulkanVideoPresenter
             if (_guestMemory.CanRead(address, 1))
             {
                 return false;
+            }
+
+            if (IsUnresidentPrtPage(address))
+            {
+                return true;
             }
 
             if (_unmappedBufferStarts.TryAdd((prepared.Program.Hash, index), 0))
@@ -1403,9 +1577,12 @@ internal static unsafe partial class VulkanVideoPresenter
                 var descriptor = BufferDescriptorWords.From(words);
                 var requested = descriptor.Footprint() ?? throw SubmissionScheduler.Fatal(
                     $"A storage buffer descriptor footprint overflows: buffer={index} stride={descriptor.Stride} records={descriptor.RecordCount} hash=0x{program.Hash:X16}.");
-                if (descriptor.Address == 0 || requested == 0 || IsUnresidentPrtPage(descriptor.Address) ||
-                    IsUnmappedBufferStart(prepared, index, descriptor.Address))
+                if (descriptor.Address == 0 || requested == 0 || IsUnmappedBufferStart(prepared, index, descriptor.Address))
                 {
+                    if (descriptor.Address != 0 && requested != 0)
+                    {
+                        NoteUnreadableBufferBinding();
+                    }
                     sources[index] = (descriptor, default, 0);
                     continue;
                 }
@@ -1432,6 +1609,7 @@ internal static unsafe partial class VulkanVideoPresenter
         public void PrepareDeviceAddresses()
         {
             var preparation = RequirePreparation();
+            preparation.WritesDeviceAddresses = preparation.Stages.Exists(static stage => stage.Program.WritesDeviceAddresses);
             ulong vertexProgramHash = 0, pixelProgramHash = 0, computeProgramHash = 0;
             if (BufferUploadProfile.Enabled)
             {
@@ -1498,12 +1676,15 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
-            foreach (var stage in preparation.Stages)
+            if (RenderPhaseProfile.Enabled)
             {
-                if (!stage.Program.UsesDeviceAddresses) continue;
-                foreach (var range in stage.Stage.Resources.DeviceAddressRanges)
+                foreach (var stage in preparation.Stages)
                 {
-                    _bufferCache.NoteDeviceAddressWindow(range.Base);
+                    if (!stage.Program.UsesDeviceAddresses) continue;
+                    foreach (var range in stage.Stage.Resources.DeviceAddressRanges)
+                    {
+                        _bufferCache.NoteDeviceAddressWindow(range.Base);
+                    }
                 }
             }
 
@@ -1640,7 +1821,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 return cached;
             }
 
-            var spans = new List<GuestSpan>();
+            // Sized for the last list: a title maps tens of thousands of spans and changes them many times a second, and
+            // growing from empty allocated about twice the final array each time.
+            var spans = new List<GuestSpan>(Math.Max(16, _bdaSpans?.Count + 64 ?? 0));
             memory.ForEachSpan((address, size) => spans.Add(new GuestSpan(address, size)));
             _bdaSpans = spans;
             _bdaSpanMemory = memory;
@@ -1745,8 +1928,15 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             memoryOffset = 0;
             var address = descriptor.Address;
-            if (address == 0 || size == 0 || IsUnresidentPrtPage(address) || !_guestMemory.CanRead(address, 1))
+            if (address == 0 || size == 0)
             {
+                return NullStorageBuffer();
+            }
+
+            if (!_guestMemory.CanRead(address, 1))
+            {
+                _ = IsUnresidentPrtPage(address);
+                NoteUnreadableBufferBinding();
                 return NullStorageBuffer();
             }
 
@@ -1792,6 +1982,9 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 _imageCache.InvalidateMemoryCopiesFromGpu(address, size);
             }
+
+            if (!_worker && resource.Written)
+                _preparation?.WritableBuffers.Add((obtained.Buffer!, address, size));
 
             if (_holdingStorage && obtained.Buffer is not null)
             {
@@ -1943,8 +2136,12 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             WriteBufferStrides(prepared, shaderData);
+            if (prepared.Stage.TessellationBuffers is { } tessellation)
+                BindTessellationBuffers(prepared, tessellation);
             // Each written image's store channel map, from its bound T# (RuntimeImageSwizzle).
             RuntimeImageSwizzle.WriteStoreMaps(shaderData, layout, info.Images, snapshot.Images);
+            RuntimeDepthCompare.Write(shaderData, layout, info.Images, snapshot.Images, snapshot.Samplers);
+            layout.WriteBufferFormats(shaderData, info.Buffers, snapshot.Buffers);
             if (layout.MipStatisticsCount != 0)
             {
                 if (_worker && _presenter._lodStatistics is null)
@@ -1969,6 +2166,25 @@ internal static unsafe partial class VulkanVideoPresenter
             if (layout.Find(DescriptorBindingKind.CallRecords) is not null)
             {
                 prepared.Descriptors.CallRecords = UploadDwords(prepared.CallRecordWords, "call records", program, byIdentity: false);
+            }
+        }
+
+        // Hull and domain bind independently. Resolve their guest ranges again whenever an owner changes.
+        private void BindTessellationBuffers(PreparedStageBindings stage, TessellationBufferRanges ranges)
+        {
+            var hull = stage.Program.Stage == ShaderStageKind.Compute;
+            WriteAddress(Gen5TessellationData.FactorAddress, ranges.Factors, hull);
+            if (hull && ranges.Indices.Size != 0)
+                WriteAddress(Gen5TessellationData.IndexAddress, ranges.Indices, false);
+            if (ranges.LocalData.Size != 0)
+                WriteAddress(Gen5TessellationData.LocalDataRingAddress, ranges.LocalData, true);
+
+            void WriteAddress(uint word, GuestSpan range, bool written)
+            {
+                var address = ObtainBufferDeviceAddress(range.Address, range.Size, written);
+                var index = stage.Layout.TessellationDataDword + word;
+                stage.ShaderData[index] = (uint)address;
+                stage.ShaderData[index + 1] = (uint)(address >> 32);
             }
         }
 
@@ -2042,7 +2258,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
 
                 // Unmapped read-only pointers resolve to zero through the page table.
-                if (!range.Written && !_guestMemory.CanRead(range.Base, 1))
+                if (!range.Written && !CanReadDeviceAddressRange(range.Base))
                 {
                     continue;
                 }
@@ -2056,7 +2272,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     }
                     else
                     {
-                        _ = _bufferCache.ObtainBuffer(range.Base, size, isWritten: true, traceShaderHash: program.Hash);
+                        var (buffer, _) = _bufferCache.ObtainBuffer(range.Base, size, isWritten: true, traceShaderHash: program.Hash);
+                        _preparation?.WritableBuffers.Add((buffer, range.Base, size));
                         _imageCache.InvalidateMemoryCopiesFromGpu(range.Base, size);
                     }
                 }
@@ -2119,10 +2336,11 @@ internal static unsafe partial class VulkanVideoPresenter
         private bool NeedsImageRebind(TextureResource binding) => !binding.IsHostMovie &&
             (IsStaleImage(binding.ImageIdentifier, out _) || HoldsMovedStencilPlane(binding));
 
-        private bool ImageBindingsAreCurrent(TextureResource[] images)
+        // A repeated slot holds its earlier slot's image, so the earlier slot answers for it.
+        private bool DistinctImageBindingsAreCurrent(TextureResource[] images, int[]? repeats)
         {
-            foreach (var binding in images)
-                if (NeedsImageRebind(binding)) return false;
+            for (var index = 0; index < images.Length; index++)
+                if ((repeats is null || repeats[index] < 0) && NeedsImageRebind(images[index])) return false;
             return true;
         }
 
@@ -2151,18 +2369,37 @@ internal static unsafe partial class VulkanVideoPresenter
             var program = prepared.Program;
             var info = prepared.Resources.Info;
             var images = prepared.Descriptors.Images;
-            var current = ImageBindingsAreCurrent(images);
+            var current = DistinctImageBindingsAreCurrent(images, prepared.Repeats);
+            if (!current)
+            {
+                // A slot found again may bind another image than the slot it repeated: every slot is acquired on its own.
+                prepared.Repeats = null;
+            }
+
             var nulled = current ? 0 : RefindStageImages(prepared);
             if (nulled != 0 && Interlocked.Increment(ref _nullRebindReports) <= 32)
             {
                 Console.Error.WriteLine($"[GPU][WARN] {nulled} image binding(s) of 0x{program.Hash:X16} kept losing their image to another binding over the same memory; they read as null images");
             }
 
+            BindReadWriteAliasesToOneImage(images);
+            var repeats = prepared.Repeats;
             for (var index = 0; index < images.Length; index++)
             {
                 var binding = images[index];
                 if (binding.IsHostMovie)
                 {
+                    continue;
+                }
+
+                if (repeats is not null && repeats[index] is var first and >= 0)
+                {
+                    // The earlier slot was acquired above with the same image and request.
+                    var source = images[first];
+                    binding.View = source.View;
+                    binding.MipViews = source.MipViews;
+                    binding.CachedImage = source.CachedImage;
+                    binding.Image = source.Image;
                     continue;
                 }
 
@@ -2173,10 +2410,10 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     if (_worker)
                     {
-                        Requests.AddImage(new ImageSliceUse(binding.ImageIdentifier, binding.CachedImage, binding.Request));
+                        Requests.AddImageUse(binding.ImageIdentifier, binding.CachedImage, binding.Request);
                     }
 
-                    Interlocked.Increment(ref _stageMemoAcquireReuses);
+                    if (RenderPhaseProfile.Enabled) Interlocked.Increment(ref _stageMemoAcquireReuses);
                     continue;
                 }
 
@@ -2348,6 +2585,12 @@ internal static unsafe partial class VulkanVideoPresenter
             using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DescriptorCommit);
             var preparation = RequirePreparation();
             var entry = RequirePipelineEntry(in pipeline);
+            // What a bindless heap read reaches is unknown: an open packed scope ends before it.
+            if (_packAfterDraw && entry.UsesBindlessHeap)
+            {
+                EndRendering();
+            }
+
             var command = BeginBatchedGuestStateCommands();
             _commandBuffer = command;
             var writeCount = 0;
@@ -2447,9 +2690,10 @@ internal static unsafe partial class VulkanVideoPresenter
                         VulkanSynchronization.PipelineBarrier(_vk,command, GlobalDataShareBarrier.SourceStages, DescriptorWriter.PipelineStageFlag(stageFlag), 0, 0, null, 1, &barrier, 0, null, BarrierSource.GlobalDataShare);
                     }
 
+                    EndPackedScopeBeforeReading(stage.Textures);
                     if (!stage.TexturesKept || !KeepsTextureSet(stage))
                     {
-                        RecordStageTextureTransitions(stage.Textures);
+                        TransitionStageTextures(stage.Textures, stage.Repeats);
                     }
 
                     if (TextureSetSlot(program) is var textureSlot and >= 0)
@@ -2523,6 +2767,12 @@ internal static unsafe partial class VulkanVideoPresenter
                                     }
 
                                     break;
+                                case DescriptorBindingKind.ImageAtomicLocks:
+                                {
+                                    var locks = _bufferCache.ImageAtomicLocks;
+                                    bufferInfos[bufferIndex++] = new DescriptorBufferInfo(locks.Handle, 0, locks.Size);
+                                    break;
+                                }
                                 case DescriptorBindingKind.MipStatistics:
                                     bufferInfos[bufferIndex++] = _presenter.MipStatisticsDescriptor();
                                     break;
@@ -2714,5 +2964,14 @@ internal static unsafe partial class VulkanVideoPresenter
                 RenderTrace.Write($"Bindings committed bindPoint={bindPoint} pipeline={pipeline.Pipeline} writes={writeIndex} push={entry.UsesPushDescriptors} pushData={hasPushData}");
             }
         }
+    }
+
+    private sealed partial class Presenter
+    {
+        // Pooled shader image bindings, shared by the render thread and the recording workers (RecordingHost.RentTextureResource).
+        private System.Collections.Concurrent.ConcurrentQueue<TextureResource>? _pooledTextures;
+        internal System.Collections.Concurrent.ConcurrentQueue<TextureResource> PooledTextures =>
+            _pooledTextures ?? LazyInitializer.EnsureInitialized(ref _pooledTextures);
+        internal int PooledTextureCount;
     }
 }

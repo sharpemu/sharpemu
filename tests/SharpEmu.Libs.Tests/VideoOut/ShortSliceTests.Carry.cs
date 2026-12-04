@@ -154,21 +154,98 @@ public sealed partial class ShortSliceTests
         fixture.Vulkan!.AssertNoValidationMessages();
     }
 
-    internal static ShaderStageResources MakeAtomicAddStage(PresenterUnderTest presenter, ulong output, out ShaderProgram program)
+    [Fact]
+    public void BoundedCopyRecordedBeforeItsDestinationBecomesMetadataRunsInOrder()
     {
-        var decoded = Program(MoveVector(0, 4, 1), BufferAtomicAdd(8, 0), EndProgram(16));
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var fatal = new FatalScope();
+        using var presenter = new PresenterUnderTest(fixture.Vulkan!);
+        presenter.LoadRenderingCommands();
+        presenter.SetField("_minStorageBufferOffsetAlignment", 256UL);
+        var harness = presenter.Harness;
+        var source = harness.MapBacked(0x10000, ImageCacheTestSupport.ReadWrite);
+        var destination = source + 4;
+        harness.Write(source, ImageCacheTestSupport.Bytes(0x13579bdfu));
+        var host = (ICommandStreamHost)presenter.Instance;
+        var translation = AgcExports.CreateCommandStreamTranslation(host.Memory, host);
+        presenter.SetField("_translation", translation);
+        presenter.Run(() =>
+        {
+            var kernel = Program(BufferLoad(0, 0), BufferStore(8, 0, 4), EndProgram(16));
+            var stage = MakeAtomicAddStage(presenter, source, out var module, kernel, 8);
+            var program = new ComputeProgram { Program = module, Input = new ComputeInputInfo
+                { Stage = stage, ThreadsX = 1, ThreadsY = 1, ThreadsZ = 1 } };
+            var workType = typeof(AgcExports.CommandStreamTranslation).GetNestedType("ResolvedDispatchWork", BindingFlags.NonPublic)!;
+            AgcExports.DeferredWork Copy(long seq) => (AgcExports.DeferredWork)Activator.CreateInstance(workType,
+                new ResolvedDispatch { Sequence = seq, Program = program, GroupsX = 1, GroupsY = 1, GroupsZ = 1,
+                    HasStorageWrites = true, BoundedCopy = new(destination, source, 1, 1) })!;
+            var owner = harness.Cache.ObtainBuffer(source, 8, isWritten: true);
+            // GPU ownership makes the worker record the copy in both rounds.
+            owner.Buffer.Fill(owner.Offset + 4, 4, 0u);
+            translation.RunDeferred(Copy(1));
+            harness.Cache.RefreshSnapshot();
+
+            foreach (var register in new[] { false, true })
+            {
+                var expected = register ? 0x2468ace0u : 0x10203040u;
+                owner = harness.Cache.ObtainBuffer(source, 8, isWritten: true);
+                owner.Buffer.Fill(owner.Offset, 4, expected);
+                owner.Buffer.Fill(owner.Offset + 4, 4, 0u);
+                harness.Cache.RefreshSnapshot();
+                var inline = 0;
+                using var cutter = new Cutter(presenter, record: work =>
+                {
+                    if (work is AgcExports.GlobalBarrierWork) host.EmitGlobalBarrier();
+                    else { inline++; translation.RunDeferred(work); }
+                });
+                cutter.BindToPresenter();
+                try
+                {
+                    cutter.Call(() => { });
+                    cutter.Add(Copy(register ? 3 : 2));
+                    for (var i = 0; i < 7; i++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                    cutter.Call(() => { });
+                    var slices = cutter.Cut();
+                    var workers = presenter.GetField<object?>("_workers") is not null;
+                    if (workers) Assert.True(Assert.Single(slices).Done.Wait(TimeSpan.FromSeconds(10)));
+                    else Assert.Empty(slices);
+                    if (register) harness.Images.RegisterDccMetadataForTest(destination, 4);
+                    cutter.Run();
+                    Assert.Equal(register || !workers ? 1 : 0, inline);
+                    Assert.True(harness.Cache.TrySynchronizeCpuRead(destination, 4));
+                    Assert.Equal(expected, BitConverter.ToUInt32(harness.ReadBacking(destination, 4)));
+                }
+                finally { presenter.SetField("_commandThread", null!); }
+            }
+        });
+        harness.Shutdown();
+    }
+
+    internal static ShaderStageResources MakeAtomicAddStage(PresenterUnderTest presenter, ulong output, out ShaderProgram program, Gen5ShaderProgram? decoded = null, uint bytes = sizeof(uint))
+    {
+        decoded ??= Program(MoveVector(0, 4, 1), BufferAtomicAdd(8, 0), EndProgram(16));
         var plan = Extract(decoded, userDataCount: 4);
         var snapshot = new ResourceSnapshot();
         var specialization = new ResourceSpecialization();
-        uint[] words = [(uint)output, (uint)(output >> 32), sizeof(uint), 0];
+        uint[] words = [(uint)output, (uint)(output >> 32), bytes, 0];
         Assert.True(ResourceMaterializer.Materialize(plan, Inputs(words), ref snapshot, ref specialization));
         var resources = ResourceMaterializer.ApplyTo(plan, specialization);
-        var layout = BindingLayout.Allocate(resources.Info, [0, 1, 2, 3], false, false, false, 0, false);
+        var layout = BindingLayout.Allocate(resources.Info,
+            BindingLayout.CollectUserDataRegisters(decoded, 0, 4, plan.Graph.ExcludedUserDataRegisters),
+            BindingLayout.UsesGlobalDataShare(decoded), ShaderCompileRequest.RequiresFlattenedTable(plan, resources),
+            BindingLayout.ReadsShaderBase(decoded), 0, false,
+            callArgumentCount: BindingLayout.CountCallArguments(decoded), callTargetCount: BindingLayout.CountCallTargets(decoded));
         var request = new ShaderCompileRequest(plan, resources, layout) { LocalSizeX = 1, LocalSizeY = 1, LocalSizeZ = 1 };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
-        var info = new ShaderProgramInfo { Stage = ShaderStageKind.Compute, Hash = Hash, UserDataCount = 4, Resources = resources, Bindings = layout };
+        var info = new ShaderProgramInfo
+        {
+            Stage = ShaderStageKind.Compute, Hash = Hash, UserDataCount = 4, Resources = resources, Bindings = layout,
+            UsesDeviceAddresses = resources.Info.UsesDeviceAddresses, WritesDeviceAddresses = resources.Info.WritesDeviceAddresses,
+            Buffers = resources.Info.Buffers.Select(buffer => new BufferResourceInfo(buffer.Read, buffer.Written,
+                buffer.Atomic, buffer.Formatted, buffer.Scalar, buffer.MaxByteExtent)).ToArray(),
+        };
         var pipelines = (IShaderPipelineHost)presenter.Instance;
         program = new ShaderProgram(3, pipelines.CreateShaderModule(new VulkanCompiledGuestShader(shader.Spirv), ShaderStage.Compute, Hash, 3));
-        return new ShaderStageResources(info, snapshot);
+        return new ShaderStageResources(info, snapshot) { CallTargets = Gen5ShaderCallLinker.CallTargets(decoded) };
     }
 }

@@ -79,6 +79,16 @@ public static partial class Gen5SpirvTranslator
             uint result;
             switch (instruction.Opcode)
             {
+                case "VSwapB32":
+                    if (instruction.Destinations.Count != 2 || instruction.Destinations[1].Kind != Gen5OperandKind.VectorRegister ||
+                        instruction.Control != null)
+                    {
+                        error = "swap requires two unmodified vector registers";
+                        return false;
+                    }
+                    result = LoadV(instruction.Destinations[1].Value);
+                    StoreV(instruction.Destinations[1].Value, LoadV(destination));
+                    break;
                 case "VMovB32":
                     result = GetRawSource(instruction, 0);
                     break;
@@ -154,6 +164,11 @@ public static partial class Gen5SpirvTranslator
                 }
                 case "VCvtU32F32":
                     result = ConvertFloatToUnsignedSaturated(GetFloatSource(instruction, 0));
+                    break;
+                case "VCvtNormI16F16":
+                case "VCvtNormU16F16":
+                    result = EmitHalfResult(instruction, destination,
+                        NormalizeHalfToInteger(ReadModifiedHalfBits(instruction, 0), instruction.Opcode == "VCvtNormI16F16"));
                     break;
                 case "VCvtU16F16":
                 {
@@ -616,14 +631,10 @@ public static partial class Gen5SpirvTranslator
                     break;
                 }
                 case "VLogF32":
-                    result = EmitFloatResult(
-                        instruction,
-                        Ext(
-                            30,
-                            _floatType,
-                            EmitFlushF32DenormToSignedZero(
-                                GetFloatSource(instruction, 0))));
+                {
+                    result = EmitFloatResult(instruction, EmitLog2F32(GetFloatSource(instruction, 0)));
                     break;
+                }
                 case "VLdexpF32":
                     result = EmitFloatResult(
                         instruction,
@@ -634,13 +645,8 @@ public static partial class Gen5SpirvTranslator
                             Bitcast(_intType, GetRawSource(instruction, 1))));
                     break;
                 case "VExpF32":
-                    result = EmitFloatResult(
-                        instruction,
-                        Ext(
-                            29,
-                            _floatType,
-                            EmitFlushF32DenormToSignedZero(
-                                GetFloatSource(instruction, 0))));
+                    result = EmitFloatResult(instruction, EmitFlushF32DenormToSignedZero(
+                        Ext(29, _floatType, EmitFlushF32DenormToSignedZero(GetFloatSource(instruction, 0)))));
                     break;
                 case "VRsqF32":
                     result = EmitFloatResult(
@@ -724,13 +730,12 @@ public static partial class Gen5SpirvTranslator
                     result = EmitFloat16Result(instruction, destination, Ext(2, _floatType, GetFloat16Source(instruction, 0)));
                     break;
                 case "VFractF16":
-                    result = EmitFloat16Result(instruction, destination, Ext(10, _floatType, GetFloat16Source(instruction, 0)));
+                    result = EmitFloat16Result(instruction, destination, EmitFraction(GetFloat16Source(instruction, 0), half: true));
                     break;
                 case "VSinF16":
-                    result = EmitFloat16Result(instruction, destination, Ext(13, _floatType, _module.AddInstruction(SpirvOp.FMul, _floatType, GetFloat16Source(instruction, 0), Float(MathF.Tau))));
-                    break;
                 case "VCosF16":
-                    result = EmitFloat16Result(instruction, destination, Ext(14, _floatType, _module.AddInstruction(SpirvOp.FMul, _floatType, GetFloat16Source(instruction, 0), Float(MathF.Tau))));
+                    result = EmitFloat16Result(instruction, destination, EmitTrigTurns(
+                        GetFloat16Source(instruction, 0), cosine: instruction.Opcode == "VCosF16"));
                     break;
                 case "VRsqF16":
                     result = EmitFloat16Result(
@@ -741,7 +746,7 @@ public static partial class Gen5SpirvTranslator
                 case "VFractF32":
                     result = EmitFloatResult(
                         instruction,
-                        Ext(10, _floatType, GetFloatSource(instruction, 0)));
+                        EmitFraction(GetFloatSource(instruction, 0), half: false));
                     break;
                 case "VTruncF32":
                     result = EmitFloatResult(
@@ -773,32 +778,9 @@ public static partial class Gen5SpirvTranslator
                                 GetFloatSource(instruction, 0))));
                     break;
                 case "VSinF32":
-                    result = EmitFloatResult(
-                        instruction,
-                        Ext(
-                            13,
-                            _floatType,
-                            _module.AddInstruction(
-                                SpirvOp.FMul,
-                                _floatType,
-                                EmitTrigCycleF32(
-                                    GetFloatSource(instruction, 0),
-                                    preserveSignedZero: true),
-                                Float(MathF.Tau))));
-                    break;
                 case "VCosF32":
-                    result = EmitFloatResult(
-                        instruction,
-                        Ext(
-                            14,
-                            _floatType,
-                            _module.AddInstruction(
-                                SpirvOp.FMul,
-                                _floatType,
-                                EmitTrigCycleF32(
-                                    GetFloatSource(instruction, 0),
-                                    preserveSignedZero: false),
-                                Float(MathF.Tau))));
+                    result = EmitFloatResult(instruction, EmitTrigTurns(
+                        GetFloatSource(instruction, 0), cosine: instruction.Opcode == "VCosF32"));
                     break;
                 case "VAddF32":
                     result = EmitFloatBinary(instruction, SpirvOp.FAdd);
@@ -822,6 +804,15 @@ public static partial class Gen5SpirvTranslator
                         SpirvOp.FSub,
                         reverse: true);
                     break;
+                case "VMulLegacyF32":
+                {
+                    var a = GetFloatSource(instruction, 0);
+                    var b = GetFloatSource(instruction, 1);
+                    var product = _module.AddInstruction(SpirvOp.FMul, _floatType, a, b);
+                    result = EmitFloatResult(instruction, Bitcast(_floatType, SelectU(
+                        HasZeroProduct(a, b), UInt(0), Bitcast(_uintType, product))));
+                    break;
+                }
                 case "VMulF32":
                     result = EmitFloatBinary(instruction, SpirvOp.FMul);
                     break;
@@ -854,6 +845,21 @@ public static partial class Gen5SpirvTranslator
                         Bitcast(_floatType, fusedBits));
                     break;
                 }
+                case "VFmaLegacyF32":
+                case "VFmacLegacyF32":
+                {
+                    var a = GetFloatSource(instruction, 0);
+                    var b = GetFloatSource(instruction, 1);
+                    var acc = instruction.Opcode == "VFmaLegacyF32" ? GetFloatSource(instruction, 2)
+                        : ApplyFloatSourceModifiers(instruction, 2, Bitcast(_floatType, LoadV(destination)));
+                    acc = EmitFlushF32DenormToSignedZero(acc);
+                    var fused = Ext(50, _floatType, a, b, acc);
+                    // A zero legacy product contributes +0, including when the other factor is NaN.
+                    var sumWithZero = SelectU(HasZeroExponent(acc), UInt(0), Bitcast(_uintType, acc));
+                    result = EmitFloatResult(instruction, Bitcast(_floatType, SelectU(
+                        HasZeroProduct(a, b), sumWithZero, Bitcast(_uintType, fused))));
+                    break;
+                }
                 case "VMadF32":
                 case "VFmaF32":
                 case "VMadMkF32":
@@ -872,7 +878,7 @@ public static partial class Gen5SpirvTranslator
                 case "VMacF32":
                 case "VFmacF32":
                 {
-                    var addend = Bitcast(_floatType, LoadV(destination));
+                    var addend = ApplyFloatSourceModifiers(instruction, 2, Bitcast(_floatType, LoadV(destination)));
                     result = EmitFloatResult(
                         instruction,
                         Ext(
@@ -1083,6 +1089,10 @@ public static partial class Gen5SpirvTranslator
                 case "VSubI32":
                 case "VSubU32":
                     result = EmitIntegerBinary(instruction, SpirvOp.ISub);
+                    break;
+                case "VAddNcI32":
+                case "VSubNcI32":
+                    result = EmitSignedIntegerBinary(instruction, instruction.Opcode == "VAddNcI32");
                     break;
                 case "VSubrevI32":
                 case "VSubrevU32":
@@ -1600,30 +1610,16 @@ public static partial class Gen5SpirvTranslator
                     break;
                 }
                 case "VBfeU32":
-                {
-                    var width = BitwiseAnd(GetRawSource(instruction, 2), UInt(31));
-                    result = _module.AddInstruction(
-                        SpirvOp.BitFieldUExtract,
-                        _uintType,
-                        GetRawSource(instruction, 0),
-                        BitwiseAnd(GetRawSource(instruction, 1), UInt(31)),
-                        width);
-                    break;
-                }
                 case "VBfeI32":
                 {
-                    // Same extract as VBfeU32 but sign-extended from the top bit
-                    // of the extracted field, so the result type must be signed
-                    // and bitcast back for storage.
-                    var width = BitwiseAnd(GetRawSource(instruction, 2), UInt(31));
-                    result = Bitcast(
-                        _uintType,
-                        _module.AddInstruction(
-                            SpirvOp.BitFieldSExtract,
-                            _intType,
-                            Bitcast(_intType, GetRawSource(instruction, 0)),
-                            BitwiseAnd(GetRawSource(instruction, 1), UInt(31)),
-                            width));
+                    var offset = BitwiseAnd(GetRawSource(instruction, 1), UInt(31));
+                    var requested = BitwiseAnd(GetRawSource(instruction, 2), UInt(31));
+                    var width = Ext(38, _uintType, requested, ISubU(UInt(32), offset));
+                    var source = GetRawSource(instruction, 0);
+                    result = instruction.Opcode == "VBfeU32"
+                        ? _module.AddInstruction(SpirvOp.BitFieldUExtract, _uintType, source, offset, width)
+                        : Bitcast(_uintType, _module.AddInstruction(SpirvOp.BitFieldSExtract, _intType,
+                            Bitcast(_intType, source), offset, width));
                     break;
                 }
                 case "VBfiB32":
@@ -1666,9 +1662,10 @@ public static partial class Gen5SpirvTranslator
                         first,
                         second);
                     result = Ext(58, _uintType, vector);
-                    StorePackedHalf(
-                        destination,
-                        vector);
+                    if (_stage != Gen5SpirvStage.Pixel || _overridePackedExport)
+                    {
+                        StorePackedHalf(destination, vector);
+                    }
                     break;
                 }
                 case "VCvtPkU16U32":
@@ -1688,20 +1685,22 @@ public static partial class Gen5SpirvTranslator
                         ShiftLeftLogical(Bitcast(_uintType, high), UInt(16)));
                     break;
                 }
+                case "VCvtPknormI16F16":
+                case "VCvtPknormU16F16":
+                {
+                    var signed = instruction.Opcode == "VCvtPknormI16F16";
+                    var low = NormalizeHalfToInteger(ReadModifiedHalfBits(instruction, 0), signed);
+                    var high = NormalizeHalfToInteger(ReadModifiedHalfBits(instruction, 1), signed);
+                    result = BitwiseOr(low, ShiftLeftLogical(high, UInt(16)));
+                    break;
+                }
                 case "VCvtPknormI16F32":
                 case "VCvtPknormU16F32":
                 {
-                    var vector = _module.AddInstruction(
-                        SpirvOp.CompositeConstruct,
-                        _vec2Type,
-                        GetFloatSource(instruction, 0),
-                        GetFloatSource(instruction, 1));
-                    // GLSL.std.450 PackSnorm2x16 / PackUnorm2x16 match the
-                    // RDNA saturated normalized conversion and packing rules.
-                    result = Ext(
-                        instruction.Opcode == "VCvtPknormI16F32" ? 56u : 57u,
-                        _uintType,
-                        vector);
+                    var signed = instruction.Opcode == "VCvtPknormI16F32";
+                    var low = SpirvNormalized.Encode(_module, _glsl, Bitcast(_uintType, GetFloatSource(instruction, 0)), 16, signed);
+                    var high = SpirvNormalized.Encode(_module, _glsl, Bitcast(_uintType, GetFloatSource(instruction, 1)), 16, signed);
+                    result = BitwiseOr(low, ShiftLeftLogical(high, UInt(16)));
                     break;
                 }
 
@@ -1994,6 +1993,7 @@ public static partial class Gen5SpirvTranslator
             out string error)
         {
             error = string.Empty;
+            var split = instruction.Opcode == "VMovrelsd2B32";
             uint value;
             if (instruction.Opcode == "VMovreldB32")
             {
@@ -2008,14 +2008,22 @@ public static partial class Gen5SpirvTranslator
                     return false;
                 }
 
-                value = LoadV((source.Value + offsets[0]) & (VectorRegisterCount - 1));
+                uint LoadSource(uint offset)
+                {
+                    if (!split)
+                        return LoadV((source.Value + offset) & (VectorRegisterCount - 1));
+                    var register = source.Value + (offset & 0x3ff);
+                    return InRelativeRange(register) ? LoadV(register) : UInt(0);
+                }
+
+                value = LoadSource(offsets[0]);
                 for (var index = 1; index < offsets.Length; index++)
                 {
                     value = _module.AddInstruction(
                         SpirvOp.Select,
                         _uintType,
                         _module.AddInstruction(SpirvOp.IEqual, _boolType, m0, UInt(offsets[index])),
-                        LoadV((source.Value + offsets[index]) & (VectorRegisterCount - 1)),
+                        LoadSource(offsets[index]),
                         value);
                 }
             }
@@ -2029,7 +2037,9 @@ public static partial class Gen5SpirvTranslator
             var active = Load(_boolType, _exec);
             foreach (var offset in offsets)
             {
-                var register = (destination + offset) & (VectorRegisterCount - 1);
+                var register = split ? destination + ((offset >> 16) & 0x3ff)
+                    : (destination + offset) & (VectorRegisterCount - 1);
+                if (split && !InRelativeRange(register)) continue;
                 var selected = LogicalAnd(active, _module.AddInstruction(SpirvOp.IEqual, _boolType, m0, UInt(offset)));
                 StoreV(register, _module.AddInstruction(SpirvOp.Select, _uintType, selected, value, LoadV(register)), guardWithExec: false);
             }
@@ -2544,6 +2554,12 @@ public static partial class Gen5SpirvTranslator
                 right);
             var numeric = _module.AddInstruction(
                 SpirvOp.Select, type, compare, left, right);
+            // For equal operands only signed zero can differ in bits. Combine the sign for each tied half.
+            var tiedBits = isMax
+                ? BitwiseAnd(Bitcast(_uintType, left), Bitcast(_uintType, right))
+                : BitwiseOr(Bitcast(_uintType, left), Bitcast(_uintType, right));
+            numeric = _module.AddInstruction(SpirvOp.Select, type,
+                _module.AddInstruction(SpirvOp.FOrdEqual, boolType, left, right), Bitcast(type, tiedBits), numeric);
             var leftNan = _module.AddInstruction(SpirvOp.IsNan, boolType, left);
             var rightNan = _module.AddInstruction(SpirvOp.IsNan, boolType, right);
             var withRight = _module.AddInstruction(
@@ -2552,7 +2568,7 @@ public static partial class Gen5SpirvTranslator
                 SpirvOp.Select, type, leftNan, right, withRight);
         }
 
-        private uint ReadMinimumHalfBits(Gen5ShaderInstruction instruction, int sourceIndex)
+        private uint ReadModifiedHalfBits(Gen5ShaderInstruction instruction, int sourceIndex)
         {
             var operand = instruction.Sources[sourceIndex];
             uint bits;
@@ -2612,8 +2628,8 @@ public static partial class Gen5SpirvTranslator
 
         private uint EmitMinimumHalfResult(Gen5ShaderInstruction instruction, uint destination, bool ternary)
         {
-            var bits = MinimumHalfBits(ReadMinimumHalfBits(instruction, 0), ReadMinimumHalfBits(instruction, 1));
-            if (ternary) bits = MinimumHalfBits(bits, ReadMinimumHalfBits(instruction, 2));
+            var bits = MinimumHalfBits(ReadModifiedHalfBits(instruction, 0), ReadModifiedHalfBits(instruction, 1));
+            if (ternary) bits = MinimumHalfBits(bits, ReadModifiedHalfBits(instruction, 2));
             var (outputModifier, clamp) = instruction.Control switch
             {
                 Gen5Vop3Control vop3 => (vop3.OutputModifier, vop3.Clamp),
@@ -2975,7 +2991,22 @@ public static partial class Gen5SpirvTranslator
             error = string.Empty;
             uint condition = _module.ConstantBool(false);
             var opcode = instruction.Opcode;
-            if (opcode is "VCmpClassF32" or "VCmpxClassF32")
+            if (opcode is "VCmpClassF16" or "VCmpxClassF16")
+            {
+                // Classify the encoding before widening. Widening a signaling NaN can quiet it.
+                var raw = ReadModifiedHalfBits(instruction, 0);
+                var magnitude = BitwiseAnd(raw, UInt(0x7FFF));
+                var kind = SelectU(Equal(magnitude, 0), UInt(0),
+                    SelectU(UCmp(SpirvOp.ULessThan, magnitude, UInt(0x400)), UInt(1),
+                    SelectU(Equal(magnitude, 0x7C00), UInt(3), UInt(2))));
+                var index = SelectU(IsNotZero(BitwiseAnd(raw, UInt(0x8000))), ISubU(UInt(5), kind),
+                    _module.AddInstruction(SpirvOp.IAdd, _uintType, UInt(6), kind));
+                var nanKind = BitwiseAnd(ShiftRightLogical(raw, UInt(9)), UInt(1));
+                index = SelectU(UCmp(SpirvOp.UGreaterThan, magnitude, UInt(0x7C00)), nanKind, index);
+                var mask = GetInt16Source(instruction, 1, signed: false);
+                condition = IsNotZero(BitwiseAnd(ShiftRightLogical(mask, index), UInt(1)));
+            }
+            else if (opcode is "VCmpClassF32" or "VCmpxClassF32")
             {
                 var source = GetFloatSource(instruction, 0);
                 var raw = GetRawSource(instruction, 0);
@@ -4873,18 +4904,10 @@ public static partial class Gen5SpirvTranslator
 
         private uint ApplyDppSource(Gen5DppControl control, uint value)
         {
-            if (ReadsQuadPermThroughQuadOperations(control))
+            if (UseFragmentQuad && control.Control <= 0xFF)
             {
-                GetDppSourceLane(control, out var quadTarget, out _);
-                var quadIndex = BitwiseAnd(quadTarget, UInt(3));
-                var quadValue = QuadLaneRead(value, quadIndex);
-                if (control.FetchInactive)
-                {
-                    return quadValue;
-                }
-
-                return _module.AddInstruction(
-                    SpirvOp.Select, _uintType, IsQuadLaneActive(quadIndex), quadValue, UInt(0));
+                var source = control.FetchInactive ? value : SelectU(Load(_boolType, _exec), value, UInt(0));
+                return ReadFragmentQuad(source, control.Control);
             }
 
             if (HostSubgroupMayBePartial)
@@ -4919,40 +4942,6 @@ public static partial class Gen5SpirvTranslator
                 shuffled,
                 UInt(0));
         }
-
-        // A quad_perm source lies in the reading lane's own quad. In a pixel shader that quad can hold helper
-        // invocations, which the guest wave runs with EXEC set (they are how derivatives are taken), but Vulkan
-        // leaves it to the implementation whether helpers take part in a shuffle or a ballot: AMD's do not, so a
-        // quad DPP read of a helper read as an invalid source (zero). Quad operations do include helpers.
-        private bool ReadsQuadPermThroughQuadOperations(Gen5DppControl control) =>
-            control.Control <= 0xFF && _stage == Gen5SpirvStage.Pixel && _subgroupInvocationIdInput != 0 &&
-            !_pairedLanes && !_pairedMeshLanes;
-
-        // The value of the given lane (0 to 3) of the reading invocation's quad.
-        private uint QuadLaneRead(uint value, uint quadIndex)
-        {
-            _module.AddCapability(SpirvCapability.GroupNonUniformQuad);
-            uint Broadcast(uint index) => _module.AddInstruction(
-                SpirvOp.GroupNonUniformQuadBroadcast, _uintType, UInt(3), value, UInt(index));
-            var result = Broadcast(3);
-            for (var index = 2; index >= 0; index--)
-            {
-                result = _module.AddInstruction(
-                    SpirvOp.Select,
-                    _uintType,
-                    _module.AddInstruction(SpirvOp.IEqual, _boolType, quadIndex, UInt((uint)index)),
-                    Broadcast((uint)index),
-                    result);
-            }
-
-            return result;
-        }
-
-        // Whether that quad lane is active in the guest (its EXEC bit).
-        private uint IsQuadLaneActive(uint quadIndex) =>
-            IsNotZero(QuadLaneRead(
-                _module.AddInstruction(SpirvOp.Select, _uintType, Load(_boolType, _exec), UInt(1), UInt(0)),
-                quadIndex));
 
         // DPP16: the lane src0 is read from (the reading lane itself when the source is invalid) and whether the source is
         // valid: in range, and active in the guest unless FI (fetch inactive) is set. An invalid source reads as zero;
@@ -5177,13 +5166,13 @@ public static partial class Gen5SpirvTranslator
                 UInt(control.BankMask),
                 ShiftLeftLogical(UInt(1), bank)));
             var sourceAllowsWrite = _module.ConstantBool(true);
-            if (!control.BoundControl && ReadsQuadPermThroughQuadOperations(control))
+            if (!control.BoundControl && UseFragmentQuad && control.Control <= 0xFF)
             {
                 // A quad_perm source is always in range; without FI a disabled one keeps the old destination.
                 if (!control.FetchInactive)
                 {
-                    GetDppSourceLane(control, out var quadTarget, out _);
-                    sourceAllowsWrite = IsQuadLaneActive(BitwiseAnd(quadTarget, UInt(3)));
+                    var active = SelectU(Load(_boolType, _exec), UInt(1), UInt(0));
+                    sourceAllowsWrite = IsNotZero(ReadFragmentQuad(active, control.Control));
                 }
             }
             else if (!control.BoundControl && HostSubgroupMayBePartial)
@@ -5313,6 +5302,11 @@ public static partial class Gen5SpirvTranslator
                         applySdwaIntegerModifiers: false));
             }
 
+            return ApplyFloatSourceModifiers(instruction, sourceIndex, value);
+        }
+
+        private uint ApplyFloatSourceModifiers(Gen5ShaderInstruction instruction, int sourceIndex, uint value)
+        {
             uint absoluteMask = 0;
             uint negateMask = 0;
             switch (instruction.Control)
@@ -5763,6 +5757,26 @@ public static partial class Gen5SpirvTranslator
             return _module.AddInstruction(operation, _uintType, left, right);
         }
 
+        // V_ADD_NC_I32 / V_SUB_NC_I32. With CLAMP an overflowing result saturates to the signed limit on the side of the
+        // first operand: an add overflows when the result's sign differs from both operands' signs, a subtraction when
+        // the operands' signs differ and the result's sign is not the first operand's.
+        private uint EmitSignedIntegerBinary(Gen5ShaderInstruction instruction, bool add)
+        {
+            var left = GetRawSource(instruction, 0);
+            var right = GetRawSource(instruction, 1);
+            var wrapped = _module.AddInstruction(add ? SpirvOp.IAdd : SpirvOp.ISub, _uintType, left, right);
+            if (instruction.Control is not Gen5Vop3Control { Clamp: true })
+            {
+                return wrapped;
+            }
+
+            var signs = add
+                ? BitwiseAnd(BitwiseXor(left, wrapped), BitwiseXor(right, wrapped))
+                : BitwiseAnd(BitwiseXor(left, right), BitwiseXor(left, wrapped));
+            var limit = BitwiseXor(UInt(0x7FFF_FFFF), ShiftRightArithmetic(left, UInt(31)));
+            return SelectU(IsNotZero(BitwiseAnd(signs, UInt(0x8000_0000))), limit, wrapped);
+        }
+
         private uint EmitInteger16Binary(
             Gen5ShaderInstruction instruction,
             uint destination,
@@ -6130,7 +6144,7 @@ public static partial class Gen5SpirvTranslator
             {
                 // A mesh wave is a host subgroup too, so the selected lane is readable.
                 var broadcast = BroadcastWaveLane(sourceValue, selectedLane);
-                StoreS(destination, ReadLaneSpillSlot(instruction, selectedLane, broadcast));
+                StoreS(destination, ReadRunningLaneOrSpillSlot(instruction, selectedLane, broadcast));
             }
             else if (HostSubgroupMayBePartial)
             {
@@ -6147,6 +6161,32 @@ public static partial class Gen5SpirvTranslator
             }
 
             return true;
+        }
+
+        // A V_READLANE reads a running lane's own register, as the emulated wave64 does, whether its lane is a constant or
+        // comes from a register (a waterfall's S_FF1 lane). V_WRITELANE wrote a spill there too, and a register the program
+        // writes again after its spill holds the new value, which the spill slot does not: a waterfall over such a register
+        // (a ray-tracing resolve pass) never matched its own lane and spun. A constant-lane reload whose lane its spill wrote
+        // last on every path to it (ReloadsItsSpill) reads the slot, which every invocation that ran the spill holds,
+        // whatever its EXEC. A lane past the thread count never ran and reads the slot.
+        private uint ReadRunningLaneOrSpillSlot(Gen5ShaderInstruction instruction, uint selectedLane, uint broadcast)
+        {
+            var spilled = ReadLaneSpillSlot(instruction, selectedLane, broadcast);
+            if (spilled == broadcast ||
+                TryGetConstantLane(instruction, out _) && ReloadsItsSpill(instruction.Pc))
+            {
+                return spilled;
+            }
+
+            // Only running invocations execute here, so this ballot holds the running lanes. The entry's ballot of true,
+            // which an identical ballot would reuse, also counts the lanes past the thread count.
+            _module.AddCapability(SpirvCapability.GroupNonUniformBallot);
+            var running = _module.AddInstruction(
+                SpirvOp.GroupNonUniformBallot, _uvec4Type, UInt(3), Load(_boolType, _programActive));
+            var word = _module.AddInstruction(
+                SpirvOp.VectorExtractDynamic, _uintType, running, ShiftRightLogical(selectedLane, UInt(5)));
+            var runs = IsNotZero(BitwiseAnd(ShiftRightLogical(word, BitwiseAnd(selectedLane, UInt(31))), UInt(1)));
+            return _module.AddInstruction(SpirvOp.Select, _uintType, runs, broadcast, spilled);
         }
 
         private bool TryGetFixedLane(Gen5Operand operand, out uint lane)
@@ -6218,6 +6258,8 @@ public static partial class Gen5SpirvTranslator
             var targetLane = IAdd(rowBase, selector);
             targetLane = BitwiseAnd(targetLane, UInt(NativeLaneMask));
             var fetchInactive = (control.OperandSelect & 1) != 0;
+            uint InactiveSource() => (control.OperandSelect & 2) != 0 || instruction.Destinations.Count == 0
+                ? UInt(0) : LoadV(instruction.Destinations[0].Value);
             if (HostSubgroupMayBePartial)
             {
                 if (fetchInactive)
@@ -6228,15 +6270,12 @@ public static partial class Gen5SpirvTranslator
                 // ISA: a disabled source lane gives zero with BOUND_CTRL (OP_SEL[1]) set and keeps the old
                 // destination with it clear.
                 var graphicsValue = ReadGraphicsLaneIfActive(value, targetLane, out var usable);
-                var boundControl = (control.OperandSelect & 2) != 0;
                 return _module.AddInstruction(
                     SpirvOp.Select,
                     _uintType,
                     usable,
                     graphicsValue,
-                    boundControl || instruction.Destinations.Count == 0
-                        ? UInt(0)
-                        : LoadV(instruction.Destinations[0].Value));
+                    InactiveSource());
             }
 
             var shuffled = ShuffleLane(value, targetLane);
@@ -6258,7 +6297,7 @@ public static partial class Gen5SpirvTranslator
                 _uintType,
                 sourceActive,
                 shuffled,
-                UInt(0));
+                InactiveSource());
         }
 
         private uint GetInt16Source(Gen5ShaderInstruction instruction, int sourceIndex, bool signed)
@@ -6354,15 +6393,17 @@ public static partial class Gen5SpirvTranslator
             return value;
         }
 
-        // V_CVT_PKRTZ_F16_F32 rounds toward zero. Clearing the 13 mantissa bits a half cannot hold makes the
-        // round-to-nearest pack exact inside the half range, but a finite value of 65536 or more would still round
-        // to infinity, where rounding toward zero gives the largest finite half, 65504. A NaN keeps its bits, so a
-        // payload held only in the cleared bits does not become infinity either.
+        // Truncate to an exactly representable half before packing. Half subnormals have a fixed 2^-24
+        // spacing, so each exponent below the normal range drops one more single-precision mantissa bit.
         private uint TruncateFloat32ForPack(uint value)
         {
             var bits = Bitcast(_uintType, value);
-            var raw = BitwiseAnd(bits, UInt(0xFFFF_E000));
             var magnitude = BitwiseAnd(bits, UInt(0x7FFF_FFFF));
+            var exponent = ShiftRightLogical(magnitude, UInt(23));
+            var clamped = Ext(44, _uintType, exponent, UInt(103), UInt(113)); // UClamp
+            var discarded = _module.AddInstruction(SpirvOp.ISub, _uintType, UInt(126), clamped);
+            var raw = BitwiseAnd(bits, ShiftLeftLogical(UInt(uint.MaxValue), discarded));
+            raw = SelectU(UCmp(SpirvOp.ULessThan, exponent, UInt(103)), BitwiseAnd(bits, UInt(0x8000_0000)), raw);
             var overflow = LogicalAnd(
                 UCmp(SpirvOp.UGreaterThanEqual, magnitude, UInt(0x4780_0000)),
                 UCmp(SpirvOp.ULessThan, magnitude, UInt(0x7F80_0000)));

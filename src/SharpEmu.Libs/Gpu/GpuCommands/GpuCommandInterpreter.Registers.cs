@@ -162,6 +162,14 @@ public sealed partial class GpuCommandInterpreter
 
     internal uint SetUserConfigRegisterPacket(in PacketContext packet, ReadOnlySpan<uint> payload)
     {
+        if (payload[0] == 0x342 && payload.Length is 2 or 3)
+        {
+            TypedRegisters.PrepareUserConfigWrite();
+            TypedRegisters.UserConfig.ThreadTraceUserData2 = payload[1];
+            if (payload.Length == 3) TypedRegisters.UserConfig.ThreadTraceUserData3 = payload[2];
+            TypedRegisters.MarkWritten(RegisterStamps.UserConfigBits);
+            return packet.Length - 1;
+        }
         if (InternalDataPacket.Matches(packet.Header, payload))
         {
             return packet.Length - 1;

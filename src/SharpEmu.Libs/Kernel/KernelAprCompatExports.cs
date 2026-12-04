@@ -46,7 +46,8 @@ public static class KernelAprCompatExports
             submissionId = unchecked((uint)Interlocked.Increment(ref _nextSubmissionId));
         }
 
-        // A buffer that had to wait writes its result when it finishes on its queue.
+        // The buffer writes its result when it finishes: on its queue, or before the submit returns if it ran here.
+        var resultFault = false;
         var completionResult = AmprExports.SubmitCommandBuffer(
             ctx,
             commandBuffer,
@@ -54,8 +55,10 @@ public static class KernelAprCompatExports
             unchecked((uint)priority),
             resultAddress == 0
                 ? null
-                : (context, executionResult, errorOffset) => TryWriteAprResult(context, resultAddress, executionResult, errorOffset),
-            out var execution);
+                : (context, executionResult, errorOffset) =>
+                    resultFault = !TryWriteAprResult(context, resultAddress, executionResult, errorOffset),
+            out var execution,
+            resultAddress);
         if (completionResult != (int)OrbisGen2Result.ORBIS_GEN2_OK)
         {
             return completionResult;
@@ -68,8 +71,7 @@ public static class KernelAprCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
         }
 
-        if (resultAddress != 0 && execution!.CompletedInline &&
-            !TryWriteAprResult(ctx, resultAddress, execution.ExecutionResult, execution.ErrorOffset))
+        if (resultAddress != 0 && execution!.CompletedInline && resultFault)
         {
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
         }

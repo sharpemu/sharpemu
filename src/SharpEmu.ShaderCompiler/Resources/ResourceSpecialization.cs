@@ -100,7 +100,7 @@ public sealed class ResourceSpecialization : IEquatable<ResourceSpecialization>
                 : image.NumericClass,
             image.Dimension == ImageDimension.Unknown ? ImageDimension.Dim2D : image.Dimension,
             image.MipCount, image.ConversionFormat, image.ShaderSwizzle,
-            image.IndirectRoot, image.IndirectMappingOffset, image.IndirectSearchIterations, image.Cube)).ToList(),
+            image.IndirectRoot, image.IndirectMappingOffset, image.IndirectSearchIterations, image.Cube, image.EmulatedCompareFunction)).ToList(),
     };
 }
 

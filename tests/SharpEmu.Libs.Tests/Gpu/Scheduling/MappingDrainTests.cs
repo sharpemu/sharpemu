@@ -259,12 +259,38 @@ public sealed class MappingDrainTests
         Assert.Single(device.Submits);
     }
 
+    // GPU memory mapped before the queue records gets its owners as the scheduler starts its first recording, before the
+    // recording is used, with no later mapping to bring them in.
+    [Fact]
+    public void TheFirstRecordingCoversGpuMemoryMappedBeforeIt()
+    {
+        var device = new FakeTickDevice { CompleteOnSubmit = true };
+        using var scheduler = new SubmissionScheduler(device, new RecordingRenderingState());
+        var memory = CreateMemory(scheduler);
+        var covered = new List<string>();
+        memory.AttachStores(new CoveringStore(covered), null);
+        memory.EnsureGpuCoverage(Address, Size);
+        Assert.Empty(covered);
+
+        scheduler.Begin(new SubmissionContext());
+        Assert.Equal(new[] { $"{Address:X}+{Size:X}" }, covered);
+    }
+
     private static GuestGpuMemory CreateMemory(SubmissionScheduler scheduler)
     {
         var memory = new GuestGpuMemory(new RecordingAddressSpace());
         memory.Register(Address, 2 * Size, GuestPageProtection.Read | GuestPageProtection.Write);
         memory.AttachGpuQueue(null, scheduler);
         return memory;
+    }
+
+    private sealed class CoveringStore(List<string> covered) : IGuestBufferStore
+    {
+        public bool MarkCpuWrite(ulong address, ulong size) => false;
+
+        public bool DownloadToCpu(ulong address, ulong size) => false;
+
+        public void EnsureDeviceAddressCoverage(ulong address, ulong size) => covered.Add($"{address:X}+{size:X}");
     }
 
     private sealed class ObservingStore(Action unmap) : IGuestBufferStore

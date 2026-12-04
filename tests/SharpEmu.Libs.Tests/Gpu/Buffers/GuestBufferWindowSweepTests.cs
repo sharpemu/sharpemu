@@ -33,6 +33,32 @@ public sealed class GuestBufferWindowSweepTests : IClassFixture<HeadlessVulkanFi
     }
 
     [Fact]
+    public void SparseWindowsMatchEveryIntersectionInMappingOrder()
+    {
+        var spans = Enumerable.Range(0, 257).Select(i => new GuestSpan((ulong)i * 0x2000, 0x1800)).ToList();
+        var random = new System.Random(2026);
+        for (var run = 0; run < 40; run++)
+        {
+            var windows = new List<(ulong Start, ulong End)> { (0, 4), (8, 12), (0x1800, 0x2000), (0x300000, 0x301000) };
+            for (var i = 0; i < 16; i++)
+            {
+                var start = (ulong)random.Next(0x210000);
+                windows.Add((start, start + (ulong)random.Next(0, 0x6000)));
+            }
+
+            var clipped = new List<GuestSpan>();
+            GuestBufferCache.ClipSpansToWindows(spans, windows, clipped);
+            var expected = from span in spans
+                           from window in windows
+                           let start = Math.Max(span.Address, window.Start)
+                           let end = Math.Min(span.End, window.End)
+                           where start < end
+                           select new GuestSpan(start, end - start);
+            Assert.Equal(expected, clipped);
+        }
+    }
+
+    [Fact]
     public void NoWindowsLeaveNothingToSweep()
     {
         var clipped = new List<GuestSpan> { new(1, 1) };

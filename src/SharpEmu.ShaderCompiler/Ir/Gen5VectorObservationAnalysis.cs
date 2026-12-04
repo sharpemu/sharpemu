@@ -168,6 +168,11 @@ public static class Gen5VectorObservationAnalysis
         return (live, observed);
     }
 
+    public static bool PreservesUnreadVector(Gen5ShaderInstruction instruction, uint register) =>
+        !Gen5IrBranchResolver.Instance.IsBranch(instruction) && TryDescribe(instruction, out var effect) &&
+        effect.Exec == ExecEffect.None && !effect.Reads.Contains(register) && !effect.CrossReads.Contains(register) &&
+        !effect.Writes.Contains(register);
+
     private static bool TryDescribe(Gen5ShaderInstruction instruction, out Effect effect)
     {
         effect = default;
@@ -340,10 +345,16 @@ public static class Gen5VectorObservationAnalysis
             }
         }
 
+        if (instruction.Control is Gen5RayIntersectControl { Bvh8: true } intersection)
+        {
+            for (var component = 4; component < 10; component++)
+                writes = writes.With(intersection.GetAddressRegister(component));
+        }
+
         var (data, count) = instruction.Control switch
         {
             Gen5ImageControl image => (image.VectorData, 5u),
-            Gen5RayIntersectControl ray => (ray.VectorData, Gen5RayIntersectControl.ResultDwords),
+            Gen5RayIntersectControl ray => (ray.VectorData, ray.DestinationDwords),
             _ => (0u, 0u),
         };
         var store = instruction.Opcode.StartsWith("ImageStore", StringComparison.Ordinal);

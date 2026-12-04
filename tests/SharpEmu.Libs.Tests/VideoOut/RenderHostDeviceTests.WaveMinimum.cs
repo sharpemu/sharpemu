@@ -6,7 +6,9 @@ using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.ShaderCompiler;
 using SharpEmu.ShaderCompiler.Resources;
+using SharpEmu.ShaderCompiler.Tests.Resources;
 using SharpEmu.ShaderCompiler.Vulkan;
+using Silk.NET.Vulkan;
 using Xunit;
 using static SharpEmu.Libs.Tests.Gpu.Images.ImageCacheTestSupport;
 using static SharpEmu.ShaderCompiler.Tests.Resources.ResourceTestProgram;
@@ -121,9 +123,16 @@ public sealed unsafe partial class RenderHostDeviceTests
     // BOUND_CTRL set). A one-pixel primitive's quad is one live lane and three helpers; the helpers are launched
     // host invocations, so their values must still be read.
     [Theory]
-    [InlineData(32u)]
-    [InlineData(64u)]
-    public void QuadDppDerivative_ReadsHelperLanesOfAPartialFragmentSubgroup(uint waveSize)
+    [InlineData(32u, "dpp", 0x00u, 0x55u)]
+    [InlineData(64u, "dpp", 0x00u, 0x55u)]
+    [InlineData(32u, "dpp", 0x00u, 0x55u, false)]
+    [InlineData(32u, "dpp", 0xA0u, 0xF5u)]
+    [InlineData(64u, "ds", 0x8000u, 0x8055u)]
+    [InlineData(64u, "ds", 0x8000u, 0x8055u, false)]
+    [InlineData(32u, "ds", 0x001Eu, 0x003Eu)]
+    [InlineData(32u, "ds", 0x804Eu, 0x801Bu)]
+    public void QuadDerivative_ReadsHelperLanesOfAPartialFragmentSubgroup(
+        uint waveSize, string operation, uint left, uint right, bool partial = true)
     {
         if (!Ready()) return;
         using var presenter = new PresenterUnderTest(_vulkan!);
@@ -133,17 +142,26 @@ public sealed unsafe partial class RenderHostDeviceTests
         var vertices = harness.MapBacked(0x10000, ReadWrite);
         var words = RegisterWords.Color(target, Size, Size);
         harness.Write(vertices, Triangle(0f, 0f, 0.06f, 0f, 0f, 0.06f));
+        var subgroup = new PhysicalDeviceSubgroupProperties { SType = StructureType.PhysicalDeviceSubgroupProperties };
+        var properties = new PhysicalDeviceProperties2 { SType = StructureType.PhysicalDeviceProperties2, PNext = &subgroup };
+        _vulkan!.Vk.GetPhysicalDeviceProperties2(_vulkan.Physical, &properties);
+        var nativeQuad = (subgroup.SupportedStages & ShaderStageFlags.FragmentBit) != 0 &&
+            (subgroup.SupportedOperations & SubgroupFeatureFlags.QuadBit) != 0;
         Gen5ShaderInstruction QuadRead(uint pc, uint destination, uint control) =>
-            Vop1(pc, "VMovB32", destination, Gen5Operand.Vector(0)) with
-            {
-                Control = new Gen5DppControl(control, false, true, 0, 0, 15, 15),
-            };
+            operation == "ds"
+                ? DataShare(pc, "DsSwizzleB32", false, [Gen5Operand.Vector(0)], [destination], control & 255, control >> 8)
+                : Vop1(pc, "VMovB32", destination, Gen5Operand.Vector(0)) with
+                {
+                    Control = new Gen5DppControl(control, false, true, 0, 0, 15, 15),
+                };
 
         // v0 = POS_X_FLOAT; ddx = x(quad lane 1) - x(quad lane 0) = 1.
         var program = Program(
-            QuadRead(0, 3, 0x00),
-            QuadRead(8, 4, 0x55),
+            QuadRead(0, 3, left),
+            QuadRead(8, 4, right),
             Vop2(16, "VSubF32", 2, Gen5Operand.Vector(4), Gen5Operand.Vector(3)),
+            // Swapping both rows reverses the sign of the difference on odd X.
+            Vop2(20, "VAndB32", 2, Operand(left == 0x804E ? 0x7FFF_FFFFu : uint.MaxValue), Gen5Operand.Vector(2)),
             MoveVector(24, 5, 0x3F800000),
             new Gen5ShaderInstruction(32, Gen5ShaderEncoding.Exp, "Exp", [],
                 [Gen5Operand.Vector(2), Gen5Operand.Vector(2), Gen5Operand.Vector(2), Gen5Operand.Vector(5)],
@@ -157,7 +175,8 @@ public sealed unsafe partial class RenderHostDeviceTests
             PixelInputEnable = 1u << 8,
             PixelOutputs = [new Gen5PixelOutputBinding(0, 0, Gen5PixelOutputKind.Float)],
             EnableGraphicsSubgroupOperations = true,
-            GraphicsPartialSubgroupLanes = true,
+            GraphicsPartialSubgroupLanes = partial,
+            FragmentSubgroupQuad = nativeQuad,
         };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
         var provider = new FixedProgramProvider((IShaderPipelineHost)presenter.Instance, vertices,
@@ -179,6 +198,9 @@ public sealed unsafe partial class RenderHostDeviceTests
 
         Assert.NotEmpty(covered);
         Assert.All(covered, pixel => Assert.Equal(uint.MaxValue, pixel));
+        var module = new SpirvModuleInspector(shader.Spirv);
+        var expectedOp = left == 0x804E ? SpirvOp.GroupNonUniformQuadSwap : SpirvOp.GroupNonUniformQuadBroadcast;
+        Assert.Equal(nativeQuad, module.Opcodes.Contains((ushort)expectedOp));
         harness.Shutdown();
         _vulkan!.AssertNoValidationMessages();
     }

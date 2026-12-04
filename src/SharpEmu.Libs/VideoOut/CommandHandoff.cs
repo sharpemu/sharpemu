@@ -3,40 +3,60 @@
 
 namespace SharpEmu.Libs.VideoOut;
 
-// Producers already serialize sequence assignment. The sole consumer can take published items
-// without competing for that monitor. Overflow stays in the original list until it is swapped.
+// One producer and one consumer. The caller publishes its sequence after Add and drains only
+// through an acquired sequence. Reuse blocks until the producer catches the reader's block.
 internal sealed class CommandHandoff<T> where T : class
 {
-    private const int Capacity = 256;
-    private readonly T?[] _slots = new T?[Capacity];
-    private int _read, _written, _knownRead;
+    private const int BlockSize = 256;
 
-    public bool TryPublish(T item)
+    private sealed class Block
     {
-        var written = _written;
-        if (unchecked(written - _knownRead) == Capacity)
-        {
-            _knownRead = Volatile.Read(ref _read);
-            if (unchecked(written - _knownRead) == Capacity) return false;
-        }
-        _slots[written & (Capacity - 1)] = item;
-        Volatile.Write(ref _written, unchecked(written + 1));
-        return true;
+        public readonly T[] Items = new T[BlockSize];
+        public Block Next = null!;
     }
 
-    public bool Drain(List<T> destination)
+    private Block _writer;
+    private Block _reader;
+    private int _writeOffset;
+    private int _readOffset;
+
+    public CommandHandoff()
     {
-        var read = _read;
-        var end = Volatile.Read(ref _written);
-        if (read == end) return false;
-        while (read != end)
+        _reader = _writer = new Block();
+        _writer.Next = _writer;
+    }
+
+    public void Add(T item)
+    {
+        if (_writeOffset == BlockSize)
         {
-            int slot = read & (Capacity - 1);
-            destination.Add(_slots[slot]!);
-            _slots[slot] = null;
-            read = unchecked(read + 1);
+            var next = _writer.Next;
+            if (ReferenceEquals(next, Volatile.Read(ref _reader)))
+            {
+                next = new Block { Next = next };
+                _writer.Next = next;
+            }
+            _writer = next;
+            _writeOffset = 0;
         }
-        Volatile.Write(ref _read, end);
-        return true;
+        _writer.Items[_writeOffset++] = item;
+    }
+
+    public void Drain(List<T> destination, int count)
+    {
+        while (count > 0)
+        {
+            if (_readOffset == BlockSize)
+            {
+                Volatile.Write(ref _reader, _reader.Next);
+                _readOffset = 0;
+            }
+            var take = Math.Min(count, BlockSize - _readOffset);
+            var items = _reader.Items.AsSpan(_readOffset, take);
+            destination.AddRange(items);
+            items.Clear();
+            _readOffset += take;
+            count -= take;
+        }
     }
 }

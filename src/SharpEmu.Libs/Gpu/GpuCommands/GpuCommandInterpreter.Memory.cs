@@ -3,6 +3,7 @@
 
 using System.Runtime.InteropServices;
 using SharpEmu.Libs.Gpu.GpuCommands.Packets;
+using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Scheduling;
 
@@ -11,17 +12,71 @@ namespace SharpEmu.Libs.Gpu.GpuCommands;
 public sealed partial class GpuCommandInterpreter
 {
     private const uint DmaSkippedDestination = 0x3022C;
+    private static int _gdsWriteRangeWarnings;
 
-    // Destination selectors 1, 2, 4 and 5 are memory; registers and GDS are not supported.
+    // Destination selectors 1, 2, 4 and 5 are memory and 3 is GDS; registers are not supported.
     internal void WriteData(ulong destination, ReadOnlySpan<uint> source, uint writeControl)
     {
         var control = WriteDataControl.DecodeNative(writeControl);
+        if (control.Destination == 0 && destination == 0xc343 && !control.IncrementAddress)
+        {
+            if (!source.IsEmpty)
+            {
+                TypedRegisters.PrepareUserConfigWrite();
+                TypedRegisters.UserConfig.ThreadTraceUserData3 = source[^1];
+                TypedRegisters.MarkWritten(RegisterStamps.UserConfigBits);
+            }
+            return;
+        }
+        if (control.Destination == 3)
+        {
+            WriteGdsValues(destination, source, !control.IncrementAddress);
+            return;
+        }
         if (control.Destination is not (1 or 2 or 4 or 5))
         {
             throw _host.Fatal($"The write-data destination selector is not supported: selector=0x{control.Destination:X2} address=0x{destination:X16}.");
         }
 
         WriteDataValues(destination, source, !control.IncrementAddress);
+    }
+
+    // A GDS destination is a 16-bit dword offset; the host fills GDS by byte offset.
+    private void WriteGdsValues(ulong destination, ReadOnlySpan<uint> source, bool writeOneAddress)
+    {
+        if (source.IsEmpty)
+        {
+            return;
+        }
+
+        if (writeOneAddress)
+        {
+            WriteGdsDword(destination & 0xFFFFu, source[^1]);
+            return;
+        }
+
+        for (var index = 0; index < source.Length; index++)
+        {
+            WriteGdsDword((destination + (ulong)index) & 0xFFFFu, source[index]);
+        }
+    }
+
+    // The 16-bit field reaches 256 KB but GDS holds 64 KB, and the host treats a GDS fill past its end as fatal. A dword
+    // past the end is dropped with a warning, as every GDS write-data was before these destinations were written.
+    private void WriteGdsDword(ulong dword, uint value)
+    {
+        var offset = dword * sizeof(uint);
+        if (offset + sizeof(uint) > ManagedCommandStreamHost.GdsBytes)
+        {
+            if (Interlocked.Increment(ref _gdsWriteRangeWarnings) <= 16)
+            {
+                Console.Error.WriteLine($"[LOADER][WARN] command_stream.gds_write_out_of_range offset=0x{offset:X}");
+            }
+
+            return;
+        }
+
+        _host.FillBuffer(offset, sizeof(uint), value, isGds: true);
     }
 
     private void WriteDataValues(ulong destination, ReadOnlySpan<uint> source, bool writeOneAddress)
@@ -89,7 +144,8 @@ public sealed partial class GpuCommandInterpreter
                 $"wait={waitForPrevious} confirm={writeConfirm} block={blockEngine} destination=0x{destination:X16}.");
         }
 
-        if ((uint)destination == DmaSkippedDestination)
+        // Only the register address itself; a memory address whose low dword matches it is a real destination.
+        if (destination == DmaSkippedDestination)
         {
             return;
         }
@@ -118,6 +174,7 @@ public sealed partial class GpuCommandInterpreter
             return;
         }
 
+        if (!destinationIsGds) _host.IndirectArgumentWrites?.Invalidate(destination, byteCount);
         if (sourceSelect == 2)
         {
             _host.FillBuffer(destination, byteCount, (uint)sourceOrImmediate, destinationIsGds);
@@ -379,7 +436,7 @@ public sealed partial class GpuCommandInterpreter
 
         var bufferSize = payload[0];
         var destination = (payload[1] & 0xFFFF_FFC0u) | ((ulong)payload[2] << 32);
-        if (destination != 0 && bufferSize != 0 && _host.TryRecordLodStatistics(destination, bufferSize))
+        if (destination != 0 && bufferSize != 0 && _host.TryRecordLodStatistics(QueueId, destination, bufferSize))
         {
             return 4;
         }

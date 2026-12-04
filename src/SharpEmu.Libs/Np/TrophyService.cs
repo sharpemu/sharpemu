@@ -97,6 +97,22 @@ internal static class TrophyService
         }
     }
 
+    internal static bool TryGetTrophyInfo(int id, Span<byte> details, Span<byte> data)
+    {
+        lock (Gate)
+        {
+            EnsureLoaded();
+            foreach (var trophy in _trophies!)
+            {
+                if (trophy.Id != id) continue;
+                if (!details.IsEmpty) trophy.WriteDetails(details);
+                if (!data.IsEmpty) trophy.WriteData(data);
+                return true;
+            }
+            return false;
+        }
+    }
+
     internal static void ResetForTests()
     {
         lock (Gate)

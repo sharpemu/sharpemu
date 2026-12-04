@@ -7,10 +7,14 @@ using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.Libs.Gpu.Vulkan;
+using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.ShaderCompiler.Resources;
 using SharpEmu.ShaderCompiler.Vulkan;
+using Silk.NET.Vulkan;
 using Xunit;
 using static SharpEmu.Libs.Tests.Gpu.Images.ImageCacheTestSupport;
+using static SharpEmu.ShaderCompiler.Tests.Resources.ResourceTestProgram;
 using ResourceSnapshot = SharpEmu.ShaderCompiler.Resources.ResourceSnapshot;
 
 namespace SharpEmu.Libs.Tests.VideoOut;
@@ -111,6 +115,92 @@ public sealed unsafe partial class RenderHostDeviceTests
             GuestGpuMemoryHook.Attach(previous);
         }
         harness.Shutdown();
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void NestedResourceReadWaitsForTheDispatchTick(bool submitWriter, bool publishBeforeDispatch)
+    {
+        if (!GatePrerequisites.Ready(_vulkan, shaderInt64: true)) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        presenter.LoadRenderingCommands();
+        presenter.SetField("_minStorageBufferOffsetAlignment", 256UL);
+        var harness = presenter.Harness;
+        var table = harness.MapBacked(0x10000, ReadWrite);
+        var header = table + 0x4000;
+        var original = table + 0x8000;
+        var updated = original + 4;
+        harness.Write(table + 16, BitConverter.GetBytes(header));
+        var descriptor = new byte[16];
+        BinaryPrimitives.WriteUInt64LittleEndian(descriptor, original);
+        BinaryPrimitives.WriteUInt32LittleEndian(descriptor.AsSpan(8), 256);
+        BinaryPrimitives.WriteUInt32LittleEndian(descriptor.AsSpan(12), 0x16204);
+        harness.Write(header + 48, descriptor);
+        var plan = Extract(Program(ScalarLoad(0, 0, 8, count: 2, immediateOffset: 16),
+            ScalarLoad(8, 8, 12, count: 4, immediateOffset: 48), BufferLoad(16, 12), EndProgram(24)), userDataCount: 2);
+        var previous = GuestGpuMemoryHook.Current;
+        GuestGpuMemoryHook.Attach(harness.Gpu);
+        try
+        {
+            presenter.Run(() =>
+            {
+                var host = (IShaderPipelineHost)presenter.Instance;
+                var render = presenter.RenderHost;
+                var vulkan = _vulkan!;
+                using var readback = new VulkanAsyncReadback(vulkan.DeviceInfo, harness.Scheduler, vulkan.ReadbackQueue, vulkan.QueueFamily);
+                harness.Cache.AsyncReadback = readback;
+                try
+                {
+                    var inputs = Inputs([(uint)table, (uint)(table >> 32)], host.TryReadGuestWord, host.TryReadCleanGuestWord);
+                    uint PlannedBaseLow()
+                    {
+                        var snapshot = new ResourceSnapshot();
+                        var specialization = new ResourceSpecialization();
+                        Assert.True(ResourceMaterializer.Materialize(plan, inputs, ref snapshot, ref specialization));
+                        return Assert.Single(snapshot.Buffers)[0];
+                    }
+
+                    Assert.Equal((uint)original, PlannedBaseLow());
+                    var stage = ShortSliceTests.MakeAtomicAddStage(presenter, header + 48, out var module);
+                    var input = new ComputeInputInfo { Stage = stage, ThreadsX = 1, ThreadsY = 1, ThreadsZ = 1 };
+                    var pipeline = host.CreateComputePipeline(new ComputePipelineDescription { Program = module, Stage = stage.Program!, Input = input });
+                    ulong writerTick;
+                    using (render.BeginPreparation())
+                    {
+                        var bindings = render.PrepareBindings(stage);
+                        render.BindResources(bindings);
+                        harness.Scheduler.Flush();
+                        if (publishBeforeDispatch) Assert.Equal((uint)original, PlannedBaseLow());
+                        render.CommitBindings(PipelineBindPoint.Compute, in pipeline, [bindings]);
+                        render.BeginCheckedDispatch();
+                        render.BindPipeline(PipelineBindPoint.Compute, in pipeline);
+                        writerTick = harness.Scheduler.CurrentTick;
+                        render.Dispatch(4, 1, 1);
+                        render.EndCheckedDispatch();
+                        render.ShaderWriteBarrier(PipelineStageFlags.ComputeShaderBit);
+                    }
+                    if (submitWriter) harness.Scheduler.Flush();
+                    Assert.Equal(BitConverter.GetBytes((uint)original), harness.ReadBacking(header + 48, sizeof(uint)));
+                    Assert.False(host.TryPeekResidentGuestBytes(header + 48, new byte[sizeof(uint)]));
+                    Assert.Equal((uint)updated, PlannedBaseLow());
+                    var owner = harness.Cache.GetBuffer(harness.Cache.FindBuffer(header + 48, sizeof(uint)));
+                    Assert.Equal(writerTick, owner.LastGpuWriteTickIn(owner.Offset(header + 48), sizeof(uint)));
+                }
+                finally
+                {
+                    harness.Scheduler.Finish();
+                    harness.Cache.AsyncReadback = null;
+                }
+            });
+        }
+        finally
+        {
+            GuestGpuMemoryHook.Attach(previous);
+        }
+        harness.Shutdown();
+        _vulkan!.AssertNoValidationMessages();
     }
 
     // A held command-processor write or a pending occlusion dump over a range lands before a shader reads it, through a

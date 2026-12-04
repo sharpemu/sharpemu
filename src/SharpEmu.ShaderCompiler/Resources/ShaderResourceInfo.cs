@@ -38,6 +38,7 @@ public static class DescriptorConstants
     public const uint IdentityDestinationSelect = 4 | (5 << 3) | (6 << 6) | (7 << 9);
     public const uint IdentityImageSwizzle = 0xFAC;
     public const uint InvalidFormat = 0;
+    public const uint IndirectMapPointer = 1u << 31;
     public const uint NoIndex = uint.MaxValue;
 }
 
@@ -54,6 +55,7 @@ public sealed class BufferResource
     public bool Written { get; set; }
     public bool Atomic { get; set; }
     public bool Formatted { get; set; }
+    public int FormatSlot { get; set; } = -1;
     public uint FormatLoadComponents { get; set; }
     public bool Scalar { get; set; }
 
@@ -77,10 +79,15 @@ public sealed class ImageResource
     public bool Atomic { get; set; }
     // An atomic on two data dwords (compare-swap: four), which works on 64-bit texels.
     public bool Atomic64 { get; set; }
+    // A float min, max or compare-swap atomic, which compares the texel as a float.
+    public bool FloatAtomic { get; set; }
     public bool DepthCompare { get; set; }
     // Guest compare function (0..7) evaluated in the shader for a depth-compare
     // image whose format has no Vulkan depth equivalent; -1 when not emulated.
     public int EmulatedCompareFunction { get; set; } = -1;
+    // The two sampled views of a direct compare use the same guest T#.
+    public int ColorCompareView { get; set; } = -1;
+    public int NativeCompareView { get; set; } = -1;
     public bool Cube { get; set; }
     public bool R128 { get; set; }
     public uint IndirectRoot { get; set; } = DescriptorConstants.NoIndex;
@@ -191,6 +198,10 @@ public sealed class ShaderResourceInfo
     // Some image access reads its image or sampler from a bindless heap through descriptor set 1.
     public bool UsesBindlessHeap { get; set; }
 
+    // The host indexes sampled image arrays with a non-uniform index, so an access over several candidate
+    // descriptors of one class can pick its element at run time instead of one case per candidate.
+    public bool NonUniformImageIndexing { get; set; }
+
     // The heap views of those accesses (ShaderResourcePlan.HeapRecordSources); the layout carries where each one's
     // elements are as shader data (BindingLayout.HeapViewsDword).
     public uint HeapViewCount { get; set; }
@@ -231,6 +242,7 @@ public sealed class ShaderResourceInfo
         UsesDeviceAddresses = UsesDeviceAddresses,
         WritesDeviceAddresses = WritesDeviceAddresses,
         UsesBindlessHeap = UsesBindlessHeap,
+        NonUniformImageIndexing = NonUniformImageIndexing,
         HeapViewCount = HeapViewCount,
         UsesCallRecords = UsesCallRecords,
         UsesCallMarks = UsesCallMarks,

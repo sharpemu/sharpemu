@@ -4,9 +4,9 @@
 namespace SharpEmu.ShaderCompiler.Resources;
 
 // The descriptor heaps a bindless shader indexes at run time: buffers of records that hold 32-byte T#s or 16-byte S#s,
-// each read at a record only the shader knows. Descriptor set 1 holds one array per supported image class and two sampler
-// arrays (plain and depth compare), and a bitset per array in which the shader marks every element it reads, so that the
-// host can give that element a view. A program may read several heaps, and a record may hold more than a descriptor
+// each read at a record only the shader knows. Descriptor set 1 holds a sampled-image array and a sampler array.
+// Each image class and sampler role has its own record-to-descriptor map and a bitset in which the shader marks
+// the records it reads for the host to resolve. A program may read several heaps, and a record may hold more than a descriptor
 // (a material or terrain record with its textures among other fields), so the elements a read takes are those of its
 // heap view (HeapView): the host gives each view its own run of elements for every draw.
 public static class BindlessHeap
@@ -20,7 +20,9 @@ public static class BindlessHeap
     public const uint R128RecordBytes = 16;
     public const uint SamplerRecordBytes = 16;
     public const uint FeedbackBinding = 63;
-    public const uint FeedbackWordsPerArray = Capacity / 32;
+    // Call records have their own logical addresses. Both regions draw descriptors from the same native pool.
+    public const uint LogicalElements = Capacity + 16384;
+    public const uint FeedbackWordsPerArray = LogicalElements / 32;
 
     // After the mark bitsets the feedback buffer holds the numeric class of every image element (ClassCode, ClassBits
     // each), which the host writes with the element's view: the format of a record is unknown until the shader picks it.
@@ -28,12 +30,11 @@ public static class BindlessHeap
     public const uint ClassMask = (1u << (int)ClassBits) - 1;
     public const uint ClassesPerWord = 32 / ClassBits;
     public const uint ClassWordShift = 4;
-    public const uint ClassWords = Capacity >> (int)ClassWordShift;
+    public const uint ClassWords = LogicalElements >> (int)ClassWordShift;
 
-    // Set-1 elements from CallRecordFirstIndex on hold the views and samplers of call records (CallRecordSelector), which the
-    // host assigns by their descriptor words; guest heap records use the elements below. CallRecordNullIndex stays null.
-    public const uint CallRecordFirstIndex = Capacity - 16384;
-    public const uint CallRecordNullIndex = Capacity - 1;
+    // Each logical row ends with the descriptors assigned to call records and a permanent null entry.
+    public const uint CallRecordFirstIndex = Capacity;
+    public const uint CallRecordNullIndex = LogicalElements - 1;
 
     // The call records buffer of a dispatch (DescriptorBindingKind.CallRecords): word 0 holds the row count N, then N rows of
     // CallRecordKeyWords (argument low, argument high, callee slot) in ascending order, then each row's first field word,
@@ -46,7 +47,7 @@ public static class BindlessHeap
     // The buffer holds at least this many words, so the lookup of an empty table reads inside it.
     public const uint CallRecordMinimumWords = 8;
 
-    // The image classes set 1 declares, in binding order; the sampler arrays follow them. An array holds float views and,
+    // The image classes in feedback row order; the sampler roles follow them. A row holds float views and,
     // when its class has integer forms (HoldsIntegers), the views of integer textures, which a shader reads through an
     // unsigned or a signed declaration of the same binding: an element's numeric class says which declaration reads it.
     public static readonly HeapImageClass[] ImageClasses = BuildImageClasses();
@@ -60,6 +61,9 @@ public static class BindlessHeap
     public static readonly int VolumeLayerSlot = Array.FindIndex(ImageClasses, static heapClass =>
         heapClass is { Dimension: ImageDimension.Dim2DArray, Cube: false, Compare: false });
 
+    // A size query encoded 1D reads its record through the 2D-array class (VolumeLayerSlot) instead.
+    public static readonly int OneDimensionalSlot = Array.FindIndex(ImageClasses, static heapClass => heapClass.Dimension == ImageDimension.Dim1D);
+
     public static int SamplerSlot => ImageKinds.Length;
 
     public static int CompareSamplerSlot => ImageKinds.Length + 1;
@@ -68,7 +72,13 @@ public static class BindlessHeap
 
     public static uint MarkWords => (uint)ArrayCount * FeedbackWordsPerArray;
 
-    public static uint FeedbackWords => MarkWords + ClassWords;
+    // Each logical array has a row of physical descriptor indices after the class words.
+    // Physical element zero in both descriptor arrays stays null.
+    public static uint DescriptorRow(int slot) => MarkWords + ClassWords + (uint)slot * LogicalElements;
+
+    public static uint FeedbackWords => DescriptorRow(ArrayCount);
+
+    public static uint DescriptorBinding(int slot) => slot < SamplerSlot ? 0u : (uint)SamplerSlot;
 
     // An integer texture is read by loads, which no cube or depth-compare class serves.
     public static bool HoldsIntegers(int slot) =>
@@ -81,7 +91,7 @@ public static class BindlessHeap
         _ => 0,
     };
 
-    // The binding of an image class in set 1, or -1 when set 1 has no array for it.
+    // The feedback row of an image class, or -1 when the heap has no row for it.
     public static int ImageSlot(DescriptorBindingKind kind) => Array.IndexOf(ImageKinds, kind);
 
     private static HeapImageClass[] BuildImageClasses()
@@ -110,7 +120,7 @@ public static class BindlessHeap
     }
 }
 
-// One image array of set 1: its binding kind and the view it holds.
+// One logical image row, identified by the binding kind and view shape its shader reads.
 public readonly record struct HeapImageClass(DescriptorBindingKind Kind, ImageDimension Dimension, bool Cube, bool Compare);
 
 // A descriptor the shader reads from a bindless heap at a record it picks at run time: the heap V# source, the scalar
@@ -208,7 +218,7 @@ public readonly record struct BindlessHeapDescriptor(bool Sampler, ulong Base, u
 public readonly record struct HeapRecordUse(int KeyMemoryIndex, uint Immediate, uint RecordBytes, int View = 0);
 
 // Where the elements of one heap view are for one draw, as the shader reads it from two dwords of shader data
-// (BindingLayout.HeapViewsDword): the view's first element of set 1, the heap's record stride, the offset of the view's
+// (BindingLayout.HeapViewsDword): the view's first logical element, the heap's record stride, the offset of the view's
 // descriptor in a record, and how many records the view has elements for. The read at byte offset (key + immediate) of
 // the heap takes element First + offset / Stride when offset % Stride is FieldOffset and that record is below Records;
 // any other read takes the null element.
@@ -216,8 +226,7 @@ public readonly record struct HeapView(uint First, uint Stride, uint FieldOffset
 {
     public const uint DwordCount = 2;
 
-    // The stride and field offset are V# strides (14 bits); the first element and the count are below BindlessHeap.Capacity
-    // (18 bits).
+    // The stride and field offset are V# strides (14 bits). The first element and record count fit in 18 bits.
     public const uint StrideMask = 0x3FFF;
     public const int ElementBits = 18;
     public const uint ElementMask = (1u << ElementBits) - 1;

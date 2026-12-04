@@ -11,9 +11,14 @@ SPDX-License-Identifier: GPL-2.0-or-later
        here may depend on a host graphics API. -->
   <PropertyGroup>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <!-- The translation disk cache keys on this assembly's module version id (TranslationDiskCache.Translator), which
+         the compiler derives from its content: no commit or CI stamp, so a build that leaves the translator unchanged
+         keeps its translations. -->
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
   </PropertyGroup>
 
   <ItemGroup>
+    <AssemblyMetadata Remove="@(AssemblyMetadata)" />
     <InternalsVisibleTo Include="SharpEmu.Libs" />
     <InternalsVisibleTo Include="SharpEmu.ShaderCompiler.Tests" />
     <ProjectReference Include="..\SharpEmu.HLE\SharpEmu.HLE.csproj" />

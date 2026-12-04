@@ -181,7 +181,8 @@ internal sealed unsafe class LayoutComputeRunner : IDisposable
     public GpuBuffer CreateBuffer(ulong size) => CreateBuffer([], size);
 
     // A clamp-to-edge sampler with one filter for both directions, kept until the runner is disposed.
-    public Sampler CreateSampler(Filter filter, SamplerAddressMode addressMode = SamplerAddressMode.ClampToEdge, float maxLod = 1)
+    public Sampler CreateSampler(Filter filter, SamplerAddressMode addressMode = SamplerAddressMode.ClampToEdge, float maxLod = 1,
+        CompareOp? compare = null)
     {
         var info = new SamplerCreateInfo
         {
@@ -193,6 +194,8 @@ internal sealed unsafe class LayoutComputeRunner : IDisposable
             AddressModeV = addressMode,
             AddressModeW = addressMode,
             MaxLod = maxLod,
+            CompareEnable = compare.HasValue,
+            CompareOp = compare ?? CompareOp.Never,
         };
         Require(_harness.Vk.CreateSampler(_harness.Device.Device, &info, null, out var sampler), "vkCreateSampler");
         _samplers.Add(sampler);
@@ -230,12 +233,13 @@ internal sealed unsafe class LayoutComputeRunner : IDisposable
         ulong[]? callTargets = null,
         uint[]? bufferStrides = null,
         IReadOnlyList<uint[]>? imageDescriptors = null,
-        uint[]? tessellationData = null)
+        uint[]? tessellationData = null, IReadOnlyList<uint[]>? samplerDescriptors = null, IReadOnlyList<uint[]>? bufferDescriptors = null)
     {
         var vk = _harness.Vk;
         var device = _harness.Device.Device;
         var layout = _request.Bindings;
         var shaderData = new uint[layout.ShaderDataDwordCount];
+        layout.WriteBufferFormats(shaderData, _request.Resources.Info.Buffers, bufferDescriptors ?? []);
         if (layout.UsesBufferLengths && boundBuffers.TryGetValue(DescriptorBindingKind.Buffers, out var bounded))
             for (var index = 0; index < bounded.Length; index++)
                 shaderData[layout.BufferLengthsDword + (uint)index] = checked((uint)(
@@ -279,6 +283,8 @@ internal sealed unsafe class LayoutComputeRunner : IDisposable
         if (imageDescriptors is not null)
         {
             RuntimeImageSwizzle.WriteStoreMaps(shaderData, layout, _request.Resources.Info.Images, imageDescriptors);
+            if (samplerDescriptors != null)
+                RuntimeDepthCompare.Write(shaderData, layout, _request.Resources.Info.Images, imageDescriptors, samplerDescriptors);
         }
 
         if (layout.UsesDispatchThreadLimits)

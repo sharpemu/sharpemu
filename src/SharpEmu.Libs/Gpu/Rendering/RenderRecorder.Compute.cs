@@ -60,12 +60,18 @@ internal sealed partial class RenderRecorder
         }
         var input = computeProgram.Input;
         var program = input.Stage.Program!;
+        if (DiagnosticComputeSkip.Matches(program.Hash, input.Stage.ShaderBase))
+        {
+            _host.ResetBindings();
+            return;
+        }
+
         if (record.IndirectArgumentsAddress == 0)
         {
             bool consumed;
             using (VideoOut.RenderPhaseProfile.MeasureDetail(VideoOut.RenderPhaseProfile.Phase.DispatchConsume))
             {
-                consumed = TryConsume(record, program);
+                consumed = !record.WritesFetchedArguments && TryConsume(record, program);
             }
 
             var kinds = (record.MetadataClear is not null ? 1 : 0) | (record.ConstantFill is not null ? 2 : 0) | (record.BoundedFill is not null ? 4 : 0) |
@@ -87,6 +93,7 @@ internal sealed partial class RenderRecorder
             }
         }
 
+        NoteWholeWrites(record);
         _host.EndRendering();
         using (_host.BeginPreparation())
         {
@@ -102,6 +109,9 @@ internal sealed partial class RenderRecorder
                     while (!_pipelines.TryCreateComputePipeline(input, computeProgram.Program, out pipeline))
                     {
                         using var waitScope = VideoOut.RenderPhaseProfile.MeasureDetail(VideoOut.RenderPhaseProfile.Phase.ComputePipelineWait);
+                        // The stream waits for a pipeline build: the guest clock stands still (GuestClockHold), and
+                        // the draw waits for a host compile (HostCompileStall).
+                        using var clockHold = SharpEmu.HLE.GuestClockHold.Scope.Begin();
                         using var stall = HostCompileStall.Shared.Begin();
                         if (_pipelines.GetComputePipelineCompletion(computeProgram.Program) is { } completion)
                         {
@@ -124,6 +134,9 @@ internal sealed partial class RenderRecorder
             }
         }
 
+        if (record.BoundedCopy is { } wordCopy)
+            _host.NoteGpuWordCopy(wordCopy.Destination, wordCopy.Words * sizeof(uint));
+
         _host.ResetBindings();
     }
 
@@ -131,12 +144,12 @@ internal sealed partial class RenderRecorder
         in PipelineHandle pipeline)
     {
         _dispatchReplayValid = false;
+        _host.TraceComputeInputs(input.Stage, record.IndirectArgumentsAddress, record.GroupsX, record.GroupsY, record.GroupsZ);
         {
             // The indirect arguments are registered before the resources bind, so acquiring them merges no owner the
             // dispatch already bound.
-            using var arguments = record.IndirectArgumentsAddress != 0
-                ? _host.PrepareIndirectDispatchArguments(record.IndirectArgumentsAddress)
-                : null;
+            using var arguments = record.FetchedArguments is { } fetched ? _host.PrepareFetchedDispatchArguments(fetched)
+                : record.IndirectArgumentsAddress != 0 ? _host.PrepareIndirectDispatchArguments(record.IndirectArgumentsAddress) : null;
             var bindings = PrepareBindings(input.Stage);
             if (program.UsesDeviceAddresses)
             {
@@ -316,6 +329,21 @@ internal sealed partial class RenderRecorder
         _host.SealDispatchReplay();
         _dispatchReplays.Increment();
         return true;
+    }
+
+    // A compute fill or copy the host did not take runs as a dispatch that writes every dword of its range. The images inside the
+    // range take the written bytes, those with GPU writes of their own too, which a raw binding alone leaves them.
+    private void NoteWholeWrites(ResolvedDispatch record)
+    {
+        if (record.BoundedFill is { } fill)
+        {
+            _host.NoteWholeWrite(fill.Address, fill.Size);
+        }
+
+        if (record.BoundedCopy is { } copy)
+        {
+            _host.NoteWholeWrite(copy.Destination, copy.Words * sizeof(uint));
+        }
     }
 
     private bool TryConsume(ResolvedDispatch record, ShaderProgramInfo program)

@@ -27,10 +27,11 @@ public sealed class ResourcePreparationAllocationTests
     {
         var host = (IShaderPipelineHost)RuntimeHelpers.GetUninitializedObject(PresenterUnderTest.PresenterType);
         var frontend = new NormalizingFrontend();
-        for (var index = 0; index < 100; index++) host.NormalizeImageDescriptor(frontend, frontend.Descriptor, ShaderStage.Pixel, 1, "test");
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        for (var index = 0; index < 10000; index++) host.NormalizeImageDescriptor(frontend, frontend.Descriptor, ShaderStage.Pixel, 1, "test");
-        Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+        // The least of several rounds on a fresh thread: a collection another test causes charges one round only.
+        var allocated = AllocationMeasurement.SteadyState(
+            () => { for (var index = 0; index < 100; index++) host.NormalizeImageDescriptor(frontend, frontend.Descriptor, ShaderStage.Pixel, 1, "test"); },
+            () => { for (var index = 0; index < 10000; index++) host.NormalizeImageDescriptor(frontend, frontend.Descriptor, ShaderStage.Pixel, 1, "test"); });
+        Assert.Equal(0, allocated);
     }
 
     [Theory]
@@ -45,9 +46,9 @@ public sealed class ResourcePreparationAllocationTests
         type.GetField("_guestPublications", PresenterUnderTest.InstanceMembers)!.SetValue(presenter, pending);
         var complete = type.GetMethod("CompleteOverlappingPublications", PresenterUnderTest.InstanceMembers)!
             .CreateDelegate<Action<ulong, ulong, bool, bool>>(presenter);
-        for (var index = 0; index < 100; index++) complete(0x2000, 16, false, false);
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        for (var index = 0; index < 10000; index++) complete(0x2000, 16, false, false);
-        Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+        var allocated = AllocationMeasurement.SteadyState(
+            () => { for (var index = 0; index < 100; index++) complete(0x2000, 16, false, false); },
+            () => { for (var index = 0; index < 10000; index++) complete(0x2000, 16, false, false); });
+        Assert.Equal(0, allocated);
     }
 }

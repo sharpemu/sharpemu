@@ -35,7 +35,10 @@ public readonly record struct ColorAttachmentAcquisition(
     ImageView View,
     uint Samples,
     bool MetadataClear,
-    ClearColorValue MetadataClearValue);
+    ClearColorValue MetadataClearValue)
+{
+    internal PackedColorBinding? Packed { get; init; }
+}
 
 public readonly record struct DepthAttachmentAcquisition(ImageView View, uint Samples, bool MetadataClear);
 
@@ -110,6 +113,8 @@ public interface IRenderHost
 
     void EndComputeImageSnapshot(int sequence, IPreparedBindings bindings) { }
 
+    void TraceComputeInputs(in ShaderStageResources stage, ulong indirectArguments, uint groupsX, uint groupsY, uint groupsZ) { }
+
     void EndImageSnapshot(int sequence, ReadOnlySpan<ColorTargetState> targets) { }
 
     // Records a draw's color-target base for the image-clear trace; see docs/image-clear-tracing.md.
@@ -127,6 +132,9 @@ public interface IRenderHost
 
     bool SupportsTessellation => false;
 
+    // The device writes the stencil reference from a pixel program (VK_EXT_shader_stencil_export).
+    bool SupportsShaderStencilExport => false;
+
     IImageFormatSupport FormatSupport { get; }
 
     // True while a command buffer is recording.
@@ -142,6 +150,7 @@ public interface IRenderHost
     ulong ClampMappedSize(ulong address, ulong size);
 
     ResourceSlotIdentifier FindImage(ref ImageRequest request, bool exactFormat);
+    ResourceSlotIdentifier FindAttachment(ref ImageRequest request, ref Extent2D extent, bool exactFormat);
 
     void BindRenderTarget(ResourceSlotIdentifier image);
 
@@ -263,6 +272,9 @@ public interface IRenderHost
     // returns null takes the dispatch through TryDispatchIndirect(ulong, ...) or the direct dispatch fallback.
     IIndirectDispatchArguments? PrepareIndirectDispatchArguments(ulong argumentsAddress) => null;
 
+    internal IIndirectDispatchArguments PrepareFetchedDispatchArguments(byte[] words) =>
+        throw new NotSupportedException("The render host cannot bind fetched indirect arguments.");
+
     // Records the command from prepared arguments without acquiring more guest resources; the group counts are
     // permuted to the pipeline's physical axis order as for TryDispatchIndirect(ulong, ...).
     bool TryDispatchIndirect(IIndirectDispatchArguments arguments, ReadOnlySpan<int> physicalAxisOfLogical) => false;
@@ -336,6 +348,14 @@ public interface IRenderHost
     bool TryCopyWordsOnHost(ulong destination, ulong source, ulong sourceWords, ulong words);
 
     bool TryPostWordCopy(ulong destination, ulong source, ulong sourceWords, ulong words) => false;
+
+    void NoteGpuWordCopy(ulong destination, ulong size) { }
+
+    // A dispatch proven to write every byte of the range (a compute fill or copy the host did not take) is about to run: the
+    // images entirely inside the range take its bytes, those with GPU writes of their own too.
+    void NoteWholeWrite(ulong address, ulong size)
+    {
+    }
 
     Exception Fatal(string message);
 }

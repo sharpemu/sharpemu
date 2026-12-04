@@ -357,10 +357,10 @@ public static class GuestPixelFormats
         new(GuestPixelFormat.Bits8Srgb, 1, 0, 1, true, false),
         new(GuestPixelFormat.Bits8_8Srgb, 2, 0, 2, true, false),
         new(GuestPixelFormat.Bits8_8_8_8Srgb, 4, 0, 4, true, false),
-        new(GuestPixelFormat.Bits9_9_9_5Float, 4, 0, 0, true, false),
+        new(GuestPixelFormat.Bits9_9_9_5Float, 4, 0, 4, true, false),
         new(GuestPixelFormat.Bits5_6_5UNorm, 2, 0, 2, true, false),
         new(GuestPixelFormat.Bits5_5_5_1UNorm, 2, 0, 2, true, false),
-        new(GuestPixelFormat.Bits1_5_5_5UNorm, 0, 0, 2, false, false),
+        new(GuestPixelFormat.Bits1_5_5_5UNorm, 2, 0, 2, true, false),
         new(GuestPixelFormat.Bits4_4_4_4UNorm, 2, 0, 2, true, false),
         new(GuestPixelFormat.Fmask8S2F1, 1, 0, 1, true, false),
         new(GuestPixelFormat.Fmask8S4F1, 1, 0, 1, true, false),
@@ -480,8 +480,9 @@ public static class GuestPixelFormats
         (GuestPixelFormat.Bits8_8Srgb, Format.R8G8Unorm),
         (GuestPixelFormat.Bits8_8_8_8Srgb, Format.R8G8B8A8Srgb),
         (GuestPixelFormat.Bits9_9_9_5Float, Format.E5B9G9R9UfloatPack32),
-        (GuestPixelFormat.Bits5_6_5UNorm, Format.B5G6R5UnormPack16),
-        (GuestPixelFormat.Bits5_5_5_1UNorm, Format.R5G5B5A1UnormPack16),
+        (GuestPixelFormat.Bits5_6_5UNorm, Format.R5G6B5UnormPack16),
+        (GuestPixelFormat.Bits5_5_5_1UNorm, Format.A1R5G5B5UnormPack16),
+        (GuestPixelFormat.Bits1_5_5_5UNorm, Format.R5G5B5A1UnormPack16),
         (GuestPixelFormat.Bits4_4_4_4UNorm, Format.R4G4B4A4UnormPack16),
         (GuestPixelFormat.Fmask8S4F4, Format.R32Sfloat),
         (GuestPixelFormat.Bc1UNorm, Format.BC1RgbaUnormBlock),
@@ -565,6 +566,14 @@ public static class GuestPixelFormats
 
     public static Format HostFormat(GuestPixelFormat format) =>
         (uint)format < LookupSize ? HostLookup[(int)format] : Format.Undefined;
+
+    // These permutations are their own inverses, for both sampled reads and color exports.
+    internal static ColorComponentMap HostComponentOrder(GuestPixelFormat format) => format switch
+    {
+        GuestPixelFormat.Bits5_6_5UNorm or GuestPixelFormat.Bits5_5_5_1UNorm => ColorComponentMap.Bgra,
+        GuestPixelFormat.Bits1_5_5_5UNorm or GuestPixelFormat.Bits4_4_4_4UNorm => ColorComponentMap.Abgr,
+        _ => ColorComponentMap.Identity,
+    };
 
     public static RenderTargetEncoding ResolveRenderTargetEncoding(ChannelLayout layout, ChannelType type)
     {

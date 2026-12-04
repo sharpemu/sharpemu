@@ -8,6 +8,9 @@ public interface IGuestBufferStore
     // Returns true when recovery completes, even if a later operation adds a new watch.
     bool MarkCpuWrite(ulong address, ulong size);
 
+    // Called on the GPU queue before changing a mapping. Unknown stores retain the lifetime barrier.
+    bool IsRangeUncached(ulong address, ulong size) => false;
+
     // After a managed write has landed: pages an upload cleaned between MarkCpuWrite and the write
     // turn CPU-dirty again. Never recovers GPU data, which would replace the new bytes.
     void MarkCpuWriteLanded(ulong address, ulong size)
@@ -23,6 +26,12 @@ public interface IGuestBufferStore
     }
 
     bool MayHoldGpuData(ulong address, ulong size) => true;
+
+    // On the GPU queue, after a range of GPU memory was mapped: gives it buffer owners now, so a shader that reaches it
+    // through a device address before any binding names it reads and writes the memory instead of faulting.
+    void EnsureDeviceAddressCoverage(ulong address, ulong size)
+    {
+    }
 
     // True for current CPU data or an untracked range; false when required recovery fails.
     bool TrySynchronizeCpuRead(ulong address, ulong size) => DownloadToCpu(address, size);

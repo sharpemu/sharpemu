@@ -18,6 +18,21 @@ public sealed class ImageRequestBuildersTests : IClassFixture<HeadlessVulkanFixt
 {
     private const ulong Base = 0x1_0000_0000;
 
+    [Theory]
+    [InlineData(1u)]
+    [InlineData(2u)]
+    [InlineData(3u)]
+    public void LinearMultisampleTextureIsRejected(uint logSamples)
+    {
+        using var fatal = new FatalScope();
+        uint[] Words(GuestTileMode mode) => RegisterWords.Texture(Base, GuestPixelFormat.Bits8_8_8_8UNorm,
+            256, 256, GuestImageType.Color2DMsaa, mode, lastLevel: logSamples, maxMip: logSamples);
+        var shape = Sampled2D with { Multisampled = true };
+        Assert.Throws<SchedulerFatalException>(() => ImageRequestBuilders.Texture(Words(GuestTileMode.Linear), shape));
+        Assert.Equal(1u << (int)logSamples,
+            ImageRequestBuilders.Texture(Words(GuestTileMode.RenderTarget), shape).Request.Description.Samples);
+    }
+
     [Fact]
     public void InvalidTextureLayerReportsDescriptorAndShaderContext()
     {
@@ -66,6 +81,32 @@ public sealed class ImageRequestBuildersTests : IClassFixture<HeadlessVulkanFixt
             ImageRequestBuilders.Texture(words, shape with { DynamicMip = true }));
     }
     private static readonly ShaderImageShape Sampled2D = new(false, false, false, false, TextureNumericClass.Float);
+
+    // The hardware addresses a texture by its T#'s type: a 2D instruction reads a linear 1D texture's single row, and a 1D
+    // instruction a linear 2D texture one texel high, so the image is made in the dimension the shader reads it by.
+    [Theory]
+    [InlineData(GuestImageType.Color1D, false)]
+    [InlineData(GuestImageType.Color2D, true)]
+    public void LinearSingleRowTextureTakesTheDimensionItIsReadBy(GuestImageType type, bool oneDimensional)
+    {
+        var words = RegisterWords.Texture(Base, GuestPixelFormat.Bits8_8_8_8UNorm, 13, 1, type);
+        var request = ImageRequestBuilders.Texture(words, Sampled2D with { OneDimensional = oneDimensional }).Request;
+        Assert.Equal(oneDimensional ? GuestImageType.Color1D : GuestImageType.Color2D, request.Description.Type);
+        Assert.Equal(oneDimensional ? ImageViewType.Type1D : ImageViewType.Type2D, request.View.Type);
+        Assert.Equal(13u, request.Description.Extent.Width);
+        Assert.Equal(1u, request.Description.Extent.Height);
+    }
+
+    // A texture more than one row high, or a tiled one, keeps its T#'s type: its rows are not one linear run.
+    [Fact]
+    public void TallOrTiledTexturesKeepTheirOwnType()
+    {
+        var tall = RegisterWords.Texture(Base, GuestPixelFormat.Bits8_8_8_8UNorm, 16, 16, GuestImageType.Color2D);
+        Assert.Equal(GuestImageType.Color2D,
+            ImageRequestBuilders.Texture(tall, Sampled2D with { OneDimensional = true }).Request.Description.Type);
+        var tiled = RegisterWords.Texture(Base, GuestPixelFormat.Bits8_8_8_8UNorm, 64, 1, GuestImageType.Color1D, GuestTileMode.Standard64KB);
+        Assert.Equal(GuestImageType.Color1D, ImageRequestBuilders.Texture(tiled, Sampled2D).Request.Description.Type);
+    }
 
     [Theory]
     [InlineData(GuestPixelFormat.Bits16UNorm, Format.D16Unorm, Format.R16Unorm)]

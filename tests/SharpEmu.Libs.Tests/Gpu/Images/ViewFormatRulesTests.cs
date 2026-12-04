@@ -12,6 +12,16 @@ namespace SharpEmu.Libs.Tests.Gpu.Images;
 public sealed class ViewFormatRulesTests
 {
     [Theory]
+    [InlineData(Format.E5B9G9R9UfloatPack32, Format.R32Uint)]
+    [InlineData(Format.B10G11R11UfloatPack32, Format.R32Uint)]
+    [InlineData(Format.A1R5G5B5UnormPack16, Format.R16Uint)]
+    public void PackedTexelHasACompatibleIntegerStorageFormat(Format image, Format integer)
+    {
+        Assert.Equal(integer, ViewFormatRules.PackedStorageFormat(image));
+        Assert.True(ViewFormatRules.AreCompatible(image, integer));
+    }
+
+    [Theory]
     [InlineData(Format.R8G8B8A8Unorm, Format.B8G8R8A8Srgb, true)]
     [InlineData(Format.R8G8B8A8Unorm, Format.R32Uint, true)]
     [InlineData(Format.R8G8B8A8Unorm, Format.R16G16B16A16Sfloat, false)]

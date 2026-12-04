@@ -7,6 +7,56 @@ public static partial class Gen5SpirvTranslator
 {
     private sealed partial class CompilationContext
     {
+        private bool UseFragmentQuad =>
+            _stage == Gen5SpirvStage.Pixel && _request.FragmentSubgroupQuad && _subgroupInvocationIdInput != 0;
+
+        // Fragment quad operations include helpers even on devices that exclude them from subgroup shuffles.
+        private uint ReadFragmentQuad(uint value, uint permutation)
+        {
+            if (permutation == 0xE4) return value; // [0,1,2,3]
+            _module.AddCapability(SpirvCapability.GroupNonUniformQuad);
+            if (permutation is 0xB1 or 0x4E or 0x1B)
+            {
+                var direction = permutation == 0xB1 ? 0u : permutation == 0x4E ? 1u : 2u;
+                return _module.AddInstruction(SpirvOp.GroupNonUniformQuadSwap, _uintType, UInt(3), value, UInt(direction));
+            }
+
+            uint Broadcast(uint source) =>
+                _module.AddInstruction(SpirvOp.GroupNonUniformQuadBroadcast, _uintType, UInt(3), value, UInt(source));
+
+            var first = permutation & 3;
+            var result = Broadcast(first);
+            if (permutation == first * 0x55) return result;
+            var lane = BitwiseAnd(Load(_uintType, _subgroupInvocationIdInput), UInt(3));
+            for (var destination = 1; destination < 4; destination++)
+            {
+                var source = (permutation >> (2 * destination)) & 3;
+                if (source != first)
+                {
+                    result = SelectU(UCmp(SpirvOp.IEqual, lane, UInt((uint)destination)), Broadcast(source), result);
+                }
+            }
+            return result;
+        }
+
+        private static bool TryGetDsQuadPermutation(uint selection, out uint permutation)
+        {
+            permutation = selection & 0xFF;
+            if (selection >= 0x8000) return selection < 0xC000;
+            var andMask = selection & 31;
+            var orMask = (selection >> 5) & 31;
+            var xorMask = (selection >> 10) & 31;
+            // Bits 2 through 4 choose the quad within a 32-lane half. They must pass through unchanged.
+            if ((andMask & 28) != 28 || ((orMask | xorMask) & 28) != 0) return false;
+            permutation = 0;
+            for (var lane = 0; lane < 4; lane++)
+            {
+                var source = (((uint)lane & andMask) | orMask) ^ xorMask;
+                permutation |= source << (2 * lane);
+            }
+            return true;
+        }
+
         private bool TryEmitDataShareSwizzle(Gen5ShaderInstruction instruction,
             Gen5DataShareControl control, out string error)
         {
@@ -21,6 +71,13 @@ public static partial class Gen5SpirvTranslator
             {
                 error = "data-share swizzle requires subgroup lane access";
                 return false;
+            }
+
+            if (UseFragmentQuad && TryGetDsQuadPermutation(selection, out var permutation))
+            {
+                var source = SelectU(Load(_boolType, _exec), GetRawSource(instruction, 0), UInt(0));
+                StoreV(instruction.Destinations[0].Value, ReadFragmentQuad(source, permutation));
+                return true;
             }
 
             var lane = Load(_uintType, _subgroupInvocationIdInput);

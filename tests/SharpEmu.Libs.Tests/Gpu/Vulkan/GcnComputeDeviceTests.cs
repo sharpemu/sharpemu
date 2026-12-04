@@ -273,6 +273,57 @@ public sealed class GcnComputeDeviceTests(HeadlessVulkanFixture fixture) : IClas
         harness.AssertNoValidationMessages();
     }
 
+    // A Gnm formatted store past the binding budget reads its V# on the device, where word 3 keeps the GCN DATA_FORMAT and
+    // NUM_FORMAT fields (GcnStorageImageLowering). Its 8_UINT store writes one byte and leaves the next: read as a unified
+    // format, the same field value (12) is 16_SINT, which wrote two.
+    [Fact]
+    public void SpilledGnmFormattedStoreKeepsItsGcnFormatWidth()
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
+        const ulong guestBase = 64 * Gen5SpirvTranslator.DeviceAddressPageSize;
+        var instructions = new List<Gen5ShaderInstruction> { ResourceTestProgram.MoveVector(0, 4, 0xAB) };
+        uint pc = 8;
+        for (uint index = 0; index <= ShaderResourceInfo.MaxBuffers; index++)
+        {
+            // The last store spills. Its V# addresses the mapped page as 8_UINT: DATA_FORMAT 1 (bits 15-18), NUM_FORMAT 4.
+            var spilled = index == ShaderResourceInfo.MaxBuffers;
+            uint[] descriptor = spilled
+                ? [(uint)guestBase + 0x100, (uint)(guestBase >> 32), 0x100, (1u << 15) | (4u << 12) | 0xFAC]
+                : [0x1000 * (index + 1), 0, 16, (4u << 15) | (4u << 12) | 0xFAC];
+            for (uint dword = 0; dword < 4; dword++, pc += 8)
+                instructions.Add(ResourceTestProgram.MoveScalar(pc, 8 + dword, descriptor[dword]));
+            instructions.Add(ResourceTestProgram.BufferStore(pc, 8, offset: spilled ? 1 : 0, formatted: true));
+            pc += 8;
+        }
+        instructions.Add(ResourceTestProgram.EndProgram(pc));
+        Assert.True(GcnStorageImageLowering.TryLower(ResourceTestProgram.Program([.. instructions]), out var program, out var error), error);
+        var (plan, resources, layout) = ResourceTestProgram.Prepare(program, userDataCount: 0);
+        var spilledStore = Assert.Single(plan.Memory.Entries, memory => memory.DeviceDescriptor);
+        Assert.Equal(ShaderResourceInfo.MaxBuffers, resources.Info.Buffers.Count);
+        Assert.True(((Gen5BufferMemoryControl)program.Instructions.Single(instruction => instruction.Pc == spilledStore.Pc).Control!)
+            .SplitDescriptorFormat);
+        var request = new ShaderCompileRequest(plan, resources, layout) { LocalSizeX = 1, ThreadCountX = 1 };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out error), error);
+        using var harness = new ImageTestHarness(vulkan);
+        using var runner = new LayoutComputeRunner(harness, request, shader.Spirv);
+        var pageBytes = new byte[(int)Gen5SpirvTranslator.DeviceAddressPageSize];
+        Array.Fill(pageBytes, (byte)0xEE);
+        var page = runner.CreateBuffer(pageBytes);
+        const ulong tableEntries = 4096;
+        var table = runner.CreatePageTable(tableEntries, [(guestBase, page, 0UL)]);
+        var fault = runner.CreateBuffer(tableEntries / 8 + 64);
+        var bound = Enumerable.Range(0, ShaderResourceInfo.MaxBuffers).Select(_ => runner.CreateBuffer(16)).ToArray();
+        harness.Run(() => runner.Dispatch(new uint[256], new Dictionary<DescriptorBindingKind, GpuBuffer[]>
+        {
+            [DescriptorBindingKind.Buffers] = bound,
+            [DescriptorBindingKind.DeviceAddressPageTable] = [table],
+            [DescriptorBindingKind.FaultBuffer] = [fault],
+        }, 1, bufferDescriptors: bound.Select(_ => new uint[4]).ToArray()));
+        Assert.Equal(new byte[] { 0xEE, 0xAB, 0xEE, 0xEE }, runner.ReadBack(page, 0x100, 4));
+        harness.AssertNoValidationMessages();
+    }
+
     [Theory]
     [InlineData(8u, 4u, 7u)]
     [InlineData(13u, 4u, 7u)]

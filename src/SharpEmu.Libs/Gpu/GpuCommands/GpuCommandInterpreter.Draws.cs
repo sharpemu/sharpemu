@@ -23,16 +23,16 @@ public sealed partial class GpuCommandInterpreter
 
     private int TryDrawIndexedRun(in PacketContext packet, PacketWindow window)
     {
-        if (!_host.ResolvesIndirectDrawOnGpu || packet.Remaining < 10 || !window.Holds(packet.PacketAddress, 10) ||
-            IndexTypeAndSize > 1 || IndexBaseAddress == 0 || DrawIndirectArgumentsBase == 0 ||
+        if (packet.Remaining < 10 || !window.Holds(packet.PacketAddress, 10)) return 0;
+        int start = window.IndexOf(packet.PacketAddress);
+        if (window.Words[start + 5] != packet.Header || (window.Words[start + 4] & ~0x20u) != 2u) return 0;
+        if (!_host.ResolvesIndirectDrawOnGpu || IndexTypeAndSize > 1 || IndexBaseAddress == 0 || DrawIndirectArgumentsBase == 0 ||
             IndexedDrawTrace.Enabled || Rendering.RenderTrace.Enabled || Rendering.ScissorTrace.Instance is { Active: true } ||
             !Rendering.RenderExecutor.RunsPlainVertexProgram(TypedRegisters.Context.ShaderStages) ||
             TypedRegisters.UserConfig.PrimitiveType != (uint)Rendering.GuestPrimitiveType.TriangleList)
             return 0;
 
-        int start = window.IndexOf(packet.PacketAddress);
         var words = window.Words.AsSpan(start, (int)Math.Min(window.DwordCount - (uint)start, packet.Remaining));
-        if (words[5] != packet.Header || (words[4] & ~0x20u) != 2u) return 0;
         var locations = DrawRegisterLocations.FromPacket(words[2], words[3]);
         int vertex = VertexUserDataIndex(locations.BaseVertex);
         int instance = VertexUserDataIndex(locations.StartInstance);
@@ -67,7 +67,14 @@ public sealed partial class GpuCommandInterpreter
         if (count < 2) return 0;
         var args = new DrawIndexedArguments(packet.PacketAddress, packet.Opcode, indexCount, IndexBaseAddress,
             IndexTypeAndSize, 1, 0, 0, DrawOffsetSource.IndirectArguments, first, IndexBufferSize == 0, instance, BaseVertexUserData: vertex);
+        var windowReads = IndirectArguments;
+        if (windowReads is { MayHaveSavedReads: true })
+            for (var i = 0; i < count; i++)
+                if (windowReads.HasSaved(first + offsets[i], (int)DrawIndexedIndirectArgumentsSize)) return 0;
         if (!_host.TryDrawIndexedRun(SubmitId, in args, offsets[..count])) return 0;
+        if (windowReads is not null)
+            for (var i = 0; i < count; i++)
+                windowReads.Fetch(first + offsets[i], (int)DrawIndexedIndirectArgumentsSize);
         if (IndexBufferSize == 0) _indexExtentDraws += (uint)count;
         if (IndirectInstanceInherit == IndirectInstanceInheritance.All)
             _deferredInstanceCountAddress = first + offsets[count - 1] + 4;
@@ -180,7 +187,8 @@ public sealed partial class GpuCommandInterpreter
         var drawCount = maxCountOrCount;
         if (countAddress != 0)
         {
-            drawCount = Math.Min(ReadDword(countAddress), maxCountOrCount);
+            var fetched = FetchIndirectArguments(countAddress, sizeof(uint));
+            drawCount = Math.Min(fetched is null ? ReadDword(countAddress) : BitConverter.ToUInt32(fetched), maxCountOrCount);
         }
 
         if (drawCount == 0)
@@ -208,6 +216,30 @@ public sealed partial class GpuCommandInterpreter
     // value here, so the draw reads its arguments now.
     private void DrawIndirectArguments(ulong packetAddress, uint opcode, ulong argumentsAddress, bool indexed, DrawRegisterLocations locations, uint drawIndex)
     {
+        var window = IndirectArguments;
+        if (window is null)
+        {
+            DrawFromIndirectArguments(packetAddress, opcode, argumentsAddress, indexed, locations, drawIndex, fetched: null);
+            return;
+        }
+
+        // The draw's own writes over its record keep the record's operand (IndirectArgumentWindow.BeforeShaderWrite).
+        int size = (int)(indexed ? DrawIndexedIndirectArgumentsSize : DrawIndirectArgumentsSize);
+        window.Executing = (argumentsAddress, size);
+        try
+        {
+            var fetched = window.Fetch(argumentsAddress, size);
+            DrawFromIndirectArguments(packetAddress, opcode, argumentsAddress, indexed, locations, drawIndex, fetched);
+        }
+        finally
+        {
+            window.Executing = default;
+        }
+    }
+
+    private void DrawFromIndirectArguments(ulong packetAddress, uint opcode, ulong argumentsAddress, bool indexed, DrawRegisterLocations locations, uint drawIndex, byte[]? fetched)
+    {
+        uint Word(int offset) => fetched is null ? ReadDword(argumentsAddress + (uint)offset) : BitConverter.ToUInt32(fetched, offset);
         var startInstanceUserData = VertexUserDataIndex(locations.StartInstance);
         // Only a plain vertex program stores gl_BaseVertex in its user data; a tessellation or mesh stage reads the register.
         var baseVertexUserData = Rendering.RenderExecutor.RunsPlainVertexProgram(TypedRegisters.Context.ShaderStages)
@@ -218,7 +250,7 @@ public sealed partial class GpuCommandInterpreter
         var registersNeedArguments = vertexInRegister || instanceInRegister;
         if (!indexed)
         {
-            if (!registersNeedArguments && _host.ResolvesIndirectDrawOnGpu)
+            if (fetched is null && !registersNeedArguments && _host.ResolvesIndirectDrawOnGpu)
             {
                 WriteDrawRegister(locations.DrawIndex, drawIndex);
                 // The host reads the four arguments on the GPU, or itself when the draw needs the counts.
@@ -230,10 +262,10 @@ public sealed partial class GpuCommandInterpreter
                 return;
             }
 
-            var vertexCount = ReadDword(argumentsAddress);
-            var instanceCount = ReadDword(argumentsAddress + 4);
-            var startVertex = ReadDword(argumentsAddress + 8);
-            var startInstance = ReadDword(argumentsAddress + 12);
+            var vertexCount = Word(0);
+            var instanceCount = Word(4);
+            var startVertex = Word(8);
+            var startInstance = Word(12);
             if (IndirectInstanceInherit != IndirectInstanceInheritance.None) InstanceCount = instanceCount;
             WriteDrawRegisters(locations, startVertex, startInstance, drawIndex, vertexInRegister, instanceInRegister);
             // A record with no instances draws nothing; a zero passed on would mean "use NUM_INSTANCES".
@@ -244,7 +276,7 @@ public sealed partial class GpuCommandInterpreter
             return;
         }
 
-        if (!registersNeedArguments && _host.ResolvesIndirectDrawOnGpu && IndexTypeAndSize is 0 or 1 && TryGetGpuIndexRange(out var gpuIndexCount))
+        if (fetched is null && !registersNeedArguments && _host.ResolvesIndirectDrawOnGpu && IndexTypeAndSize is 0 or 1 && TryGetGpuIndexRange(out var gpuIndexCount))
         {
             WriteDrawRegister(locations.DrawIndex, drawIndex);
             // The host reads the five arguments on the GPU. It draws from the whole index
@@ -260,11 +292,11 @@ public sealed partial class GpuCommandInterpreter
             return;
         }
 
-        var indexCountPerInstance = ReadDword(argumentsAddress);
-        var indexedInstanceCount = ReadDword(argumentsAddress + 4);
-        var startIndex = ReadDword(argumentsAddress + 8);
-        var baseVertex = ReadDword(argumentsAddress + 12);
-        var indexedStartInstance = ReadDword(argumentsAddress + 16);
+        var indexCountPerInstance = Word(0);
+        var indexedInstanceCount = Word(4);
+        var startIndex = Word(8);
+        var baseVertex = Word(12);
+        var indexedStartInstance = Word(16);
         var indexAddress = IndexBaseAddress + (startIndex * IndexElementSize);
         var indexCount = IndexBufferSize != 0 ? Math.Min(indexCountPerInstance, IndexBufferSize) : indexCountPerInstance;
         if (IndirectInstanceInherit != IndirectInstanceInheritance.None) InstanceCount = indexedInstanceCount;
@@ -398,15 +430,36 @@ public sealed partial class GpuCommandInterpreter
     // thread counts too when the host converts them to groups on the GPU.
     private void DispatchIndirectAt(ulong argumentsAddress, uint dispatchInitiator)
     {
-        if (_host.ResolvesIndirectDispatchOnGpu &&
-            ((dispatchInitiator & DispatchInitiatorUseThreadDimensions) == 0 || _host.ResolvesIndirectThreadDispatchOnGpu))
+        var window = IndirectArguments;
+        var fetched = window?.Fetch(argumentsAddress, 12);
+        if (window is not null)
         {
-            DispatchDirect(0, 0, 0, dispatchInitiator, argumentsAddress);
-            return;
+            window.DispatchOperand = fetched;
+            // The dispatch's own writes over its record keep the record's operand (IndirectArgumentWindow.BeforeShaderWrite).
+            window.Executing = (argumentsAddress, 12);
         }
-
-        DispatchDirect(ReadDword(argumentsAddress), ReadDword(argumentsAddress + 4), ReadDword(argumentsAddress + 8), dispatchInitiator, argumentsAddress);
+        try
+        {
+            if (_host.ResolvesIndirectDispatchOnGpu &&
+                ((dispatchInitiator & DispatchInitiatorUseThreadDimensions) == 0 || _host.ResolvesIndirectThreadDispatchOnGpu))
+            {
+                DispatchDirect(0, 0, 0, dispatchInitiator, argumentsAddress);
+                return;
+            }
+            uint Word(int offset) => fetched is null ? ReadDword(argumentsAddress + (uint)offset) : BitConverter.ToUInt32(fetched, offset);
+            DispatchDirect(Word(0), Word(4), Word(8), dispatchInitiator, argumentsAddress);
+        }
+        finally
+        {
+            if (window is not null)
+            {
+                window.DispatchOperand = null;
+                window.Executing = default;
+            }
+        }
     }
+
+    private byte[]? FetchIndirectArguments(ulong address, int size) => IndirectArguments?.Fetch(address, size);
 
     internal uint DrawIndexPacket(in PacketContext packet, ReadOnlySpan<uint> payload)
     {

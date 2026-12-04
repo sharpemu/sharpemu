@@ -16,6 +16,46 @@ namespace SharpEmu.Libs.Tests.VideoOut;
 
 public sealed unsafe partial class RenderHostDeviceTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CpuReaderTakesTheOcclusionResultFromTheWritingSubmission(bool wordCopy)
+    {
+        if (!Ready()) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        presenter.LoadRenderingCommands();
+        presenter.SetField("_supportsPreciseOcclusion", true);
+        var harness = presenter.Harness;
+        var target = harness.MapBacked(0x10000, ReadWrite);
+        var vertices = harness.MapBacked(0x10000, ReadWrite);
+        var source = harness.MapBacked(0x10000, ReadWrite);
+        var destination = source + 0x4000;
+        harness.Write(vertices, Triangle(-1f, -1f, 3f, -1f, -1f, 3f));
+        var banks = Banks(RegisterWords.Color(target, Size, Size));
+        var shaderHost = (IShaderPipelineHost)presenter.Instance;
+        var executor = new RenderExecutor(presenter.RenderHost, new FixedProgramProvider(shaderHost, vertices));
+        var observed = presenter.Run(() =>
+        {
+            harness.Scheduler.Finish();
+            var writer = harness.Scheduler.CurrentTick;
+            executor.DrawAuto(1, banks, Draw());
+            Assert.True(((ICommandStreamHost)presenter.Instance).DumpOcclusionCounter(0, source, 1, 16));
+            Assert.Equal(writer, harness.Scheduler.CurrentTick);
+            if (wordCopy)
+            {
+                Assert.True(harness.Cache.TryCopyWordsOnHost(destination, source, 2, 4));
+                return harness.ReadBacking(destination + 8, 8);
+            }
+            var bytes = new byte[8];
+            Assert.False(shaderHost.TryPeekResidentGuestBytes(source, bytes));
+            Assert.True(shaderHost.TryReadResidentGuestBytes(source, bytes, false));
+            return bytes;
+        });
+        harness.Finish();
+        Assert.Equal((1UL << 63) | Size * Size, BinaryPrimitives.ReadUInt64LittleEndian(observed));
+        _vulkan!.AssertNoValidationMessages();
+    }
+
     [Fact]
     public void PendingDumpReachesLaterGpuReadBeforeCpuPublication()
     {

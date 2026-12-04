@@ -118,6 +118,15 @@ public readonly struct SamplerDescriptorWords
 
     public bool ForceUnnormalizedCoordinates => ((Fields[0] >> 15) & 0x1) == 1;
 
+    // The texel data is read as sRGB whatever the view's format says.
+    public bool ForceDegamma => ((Fields[0] >> 20) & 0x1) == 1;
+
+    // The filter's reduction of the texels it weighs (SamplerFilterMode).
+    public uint FilterMode => (Fields[0] >> 29) & 0x3;
+
+    // An sRGB view's texels are read without the sRGB to linear conversion.
+    public bool SkipDegamma => ((Fields[0] >> 31) & 0x1) == 1;
+
     public uint MinLod => (Fields[1] >> 0) & 0xFFF;
 
     public uint MaxLod => (Fields[1] >> 12) & 0xFFF;

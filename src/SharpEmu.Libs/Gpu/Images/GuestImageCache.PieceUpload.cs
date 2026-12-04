@@ -150,7 +150,7 @@ public sealed partial class GuestImageCache
 
         var runSize = runEnd - runBegin;
         var (source, sourceOffset) = _bufferCache.ObtainBufferForImage(image.Description.Data.Address + runBegin, runSize);
-        var detiled = _tiler.Detile(source.Handle, sourceOffset, runSize, linear, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(tiles));
+        var detiled = _tiler.Detile(source.Handle, sourceOffset, runSize, linear, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(tiles), immediateUpload: true);
         UploadRegions(image, regions, detiled);
     }
 }

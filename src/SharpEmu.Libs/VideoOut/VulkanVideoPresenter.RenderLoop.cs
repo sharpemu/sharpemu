@@ -153,6 +153,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
+            // A burst may end at the last pipeline creation. Poll here even when no new pipeline arrives.
+            CheckpointPipelineCache();
+
             // Reuse of a frame slot waits only on that slot's tick, keeping
             // up to MaxFramesInFlight frames pipelined between CPU and GPU.
             var frameSlot = _currentFrameSlot;

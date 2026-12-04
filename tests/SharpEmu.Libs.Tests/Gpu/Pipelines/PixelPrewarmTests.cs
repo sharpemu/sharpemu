@@ -68,8 +68,10 @@ public sealed class PixelPrewarmTests : IDisposable
             PositionX = true,
             PositionW = true,
             FrontFace = true,
+            FrontFaceAllBits = true,
             KillEnable = true,
             DepthExportEnable = true,
+            StencilRefExportEnable = true,
             SampleShading = true,
             EarlyDepth = true,
             ExecuteOnNoop = true,
@@ -107,6 +109,9 @@ public sealed class PixelPrewarmTests : IDisposable
         var (loaded, loadedCode, _) = Assert.IsType<PixelPrewarmItem>(Assert.Single(reloaded.LoadedGraphicsPrewarm()));
         Assert.Equal(ShaderPrewarmList.Identity(record), ShaderPrewarmList.Identity(loaded));
         Assert.Equal(code.Ranges[0].Bytes, Assert.Single(loadedCode.Ranges).Bytes);
+        Assert.True(loaded.Info.StencilRefExportEnable);
+        // The front face's integer mode rides in the front-face byte, so the schema and older records are unchanged.
+        Assert.True(loaded.Info.FrontFace && loaded.Info.FrontFaceAllBits);
         Assert.Equal(info.InterpolatorSettings, loaded.Info.InterpolatorSettings);
         Assert.True(loaded.Info.IeeeMode && loaded.Info.ExecuteOnNoop && !loaded.Info.PositionY);
         Assert.Equal(new uint[] { 0, 3 }, loaded.Outputs.Select(output => output.ExportTarget));

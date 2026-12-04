@@ -8,7 +8,9 @@ namespace SharpEmu.ShaderCompiler.Resources;
 public readonly record struct StableImageDescriptorLimits(
     uint SampledImages, uint StorageImages, uint Samplers, uint StorageBuffers, uint Resources)
 {
-    internal bool Fits(ShaderResourcePlan plan)
+    public bool FitsAlongsideBindlessHeap { get; init; }
+
+    internal bool Fits(ShaderResourcePlan plan, bool pairedCompare = false)
     {
         var info = plan.Info;
         // The caller passes the stage's own budget: graphics stages share a set when a pipeline is built whole
@@ -27,13 +29,39 @@ public readonly record struct StableImageDescriptorLimits(
 
         ulong sampled = (ulong)info.Images.Count(image => image.ResourceClass == ImageResourceClass.Sampled);
         ulong storage = (ulong)info.Images.Count - sampled;
+        if (pairedCompare) sampled += (ulong)info.Images.Count(RuntimeDepthCompare.CanPair);
         // Point-filter copies and then depth-compare copies can each double the sampler count.
         ulong samplers = (ulong)info.Samplers.Count * 4;
         // Reserve all optional ordinary helpers: flattened table, shader data and mip statistics.
         ulong buffers = (ulong)info.Buffers.Count + 3;
         if (info.UsesDeviceAddresses) buffers += 2; // Page table and fault buffer.
         if (info.UsesDeviceAddressFallback) buffers++;
+        if (info.Images.Any(image => image.Atomic && !image.Atomic64)) buffers++;
         if (BindingLayout.UsesGlobalDataShare(plan.Graph.Program)) buffers++;
+        return sampled <= SampledImages && storage <= StorageImages && samplers <= Samplers &&
+            buffers <= StorageBuffers && sampled + storage + buffers <= Resources;
+    }
+
+    // Materialization supplies the actual number of candidates, mip views and buffer slots.
+    // The host already reserved the other graphics stage's share when it supplied these limits.
+    internal bool FitsMaterialized(ShaderResourcePlan plan, ResourceSpecialization specialization)
+    {
+        var info = plan.Info;
+        if (Resources == 0 || (info.UsesBindlessHeap && !FitsAlongsideBindlessHeap) ||
+            info.UsesCallRecords || info.UsesCallMarks || specialization.Images.Count < info.Images.Count)
+            return false;
+        ulong sampled = 0, storage = 0;
+        for (var i = 0; i < specialization.Images.Count; i++)
+        {
+            var image = specialization.Images[i];
+            var index = i < info.Images.Count ? (uint)i : image.IndirectRoot;
+            if (index >= info.Images.Count) return false;
+            if (info.Images[(int)index].ResourceClass == ImageResourceClass.Sampled) sampled++;
+            else storage += image.MipCount;
+        }
+        var buffers = (ulong)specialization.Buffers.Count + 7; // table, shader data, GDS, address helpers and mip statistics
+        if (specialization.Images.Any(image => image.ConversionFormat == GuestImageFormat.Format8Uint)) buffers++;
+        var samplers = (ulong)info.Samplers.Count * 4;
         return sampled <= SampledImages && storage <= StorageImages && samplers <= Samplers &&
             buffers <= StorageBuffers && sampled + storage + buffers <= Resources;
     }

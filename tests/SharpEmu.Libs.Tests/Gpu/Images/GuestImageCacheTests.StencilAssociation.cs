@@ -105,6 +105,127 @@ public sealed partial class GuestImageCacheTests
         _vulkan.AssertNoValidationMessages();
     }
 
+    // An ordinary image the guest makes over the plane's memory after the depth image took the plane holds the guest's
+    // older bytes. Finding the attachment again keeps the depth image's own plane record, so it neither adopts that image
+    // nor restores its bytes over the stencil the GPU wrote.
+    [Fact]
+    public unsafe void StencilAssociation_KeepsTheDepthImagesOwnPlaneRecord()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var depthAddress = address + 0xc000;
+        var stencilAddress = address + 0xd000;
+        var depthBytes = Bytes(0.75f, 0.5f, 0.25f, 1f);
+        harness.Write(depthAddress, depthBytes);
+        harness.Write(stencilAddress, [0x01, 0x02, 0x03, 0x04]);
+        var depth = AsDepthTarget(LinearRequest(depthAddress, 16, Format.D32SfloatS8Uint,
+            GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new Extent3D(4, 1, 1), 1, 4, 1), Format.D32SfloatS8Uint);
+        depth.Description.Stencil = new GuestSpan(stencilAddress, 4);
+        depth.View = depth.View with { Aspect = ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit };
+        var depthId = harness.Acquire(ref depth);
+        var plane = harness.ProxyAt(stencilAddress, 4);
+        Assert.Equal(depthId, harness.Image(plane).DepthOwner);
+        byte[] Stencil() => harness.ReadImageBytes(harness.Image(depthId), ImageAspectFlags.StencilBit)[..4];
+        Assert.Equal(new byte[] { 0x01, 0x02, 0x03, 0x04 }, Stencil());
+
+        harness.Worker.Run(() =>
+        {
+            var owner = harness.Image(depthId);
+            var command = new CommandBuffer(harness.Scheduler.Current.Handle);
+            owner.Transition(AccessFlags.TransferWriteBit, null, command);
+            var value = new ClearDepthStencilValue(0f, 0x6d);
+            var range = new ImageSubresourceRange(ImageAspectFlags.StencilBit, 0, 1, 0, 1);
+            _vulkan.Vk.CmdClearDepthStencilImage(command, owner.Backing.Handle, ImageLayout.General, &value, 1, &range);
+            harness.Images.MarkGpuWritten(depthId);
+        });
+        byte[] written = [0x6d, 0x6d, 0x6d, 0x6d];
+        Assert.Equal(written, Stencil());
+
+        var other = harness.Worker.Run(() =>
+        {
+            var description = ImageDescription.Create();
+            description.Data = new GuestSpan(stencilAddress, 4);
+            description.Extent = new Extent3D(4, 1, 1);
+            return harness.Images.InsertImageForTest(description);
+        });
+        Assert.NotEqual(plane, other);
+
+        Assert.Equal(depthId, harness.Acquire(ref depth));
+        Assert.Equal(written, Stencil());
+        Assert.Equal(depthId, harness.Image(plane).DepthOwner);
+        Assert.False(harness.Image(other).DepthOwner.IsValid);
+        Assert.Equal(depthBytes, harness.ReadImageBytes(harness.Image(depthId), ImageAspectFlags.DepthBit));
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
+    // A shader that reads a depth target's stencil plane through an R8 texture of the plane's memory (a lighting
+    // classification pass) reads the stencil the GPU wrote. The plane's record holds no format, so the lookup used to miss it
+    // and make an ordinary image of the guest's older bytes (a constant clear value), which every later lookup reused.
+    [Theory]
+    [InlineData(Format.R8Uint, false)]
+    [InlineData(Format.R8Uint, true)]
+    [InlineData(Format.R8Unorm, false)]
+    public unsafe void StencilPlaneTexture_FindsTheDepthImageThatHoldsTheGpuStencil(Format viewFormat, bool ordinaryFirst)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var depthAddress = address + 0xc000;
+        var stencilAddress = address + 0xd000;
+        harness.Write(depthAddress, Bytes(0.75f, 0.5f, 0.25f, 1f));
+        harness.Write(stencilAddress, [0x07, 0x07, 0x07, 0x07]);
+        var depth = AsDepthTarget(LinearRequest(depthAddress, 16, Format.D32SfloatS8Uint,
+            GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new Extent3D(4, 1, 1), 1, 4, 1), Format.D32SfloatS8Uint);
+        depth.Description.Stencil = new GuestSpan(stencilAddress, 4);
+        depth.View = depth.View with { Aspect = ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit };
+        var depthId = harness.Acquire(ref depth);
+        var plane = harness.ProxyAt(stencilAddress, 4);
+        Assert.Equal(depthId, harness.Image(plane).DepthOwner);
+        harness.Worker.Run(() =>
+        {
+            var owner = harness.Image(depthId);
+            var command = new CommandBuffer(harness.Scheduler.Current.Handle);
+            owner.Transition(AccessFlags.TransferWriteBit, null, command);
+            var value = new ClearDepthStencilValue(0f, 0x6d);
+            var range = new ImageSubresourceRange(ImageAspectFlags.StencilBit, 0, 1, 0, 1);
+            _vulkan.Vk.CmdClearDepthStencilImage(command, owner.Backing.Handle, ImageLayout.General, &value, 1, &range);
+            harness.Images.MarkGpuWritten(depthId);
+        });
+
+        ResourceSlotIdentifier other = default;
+        if (ordinaryFirst)
+        {
+            // An ordinary image over the plane, as an earlier lookup made it: it holds the guest's 0x07 bytes.
+            var ordinary = LinearRequest(stencilAddress, 4, Format.R8Uint, GuestPixelFormat.Bits8UInt,
+                GuestImageType.Color2D, new Extent3D(4, 1, 1), 1, 1, 1);
+            other = harness.Worker.Run(() => harness.Images.InsertImageForTest(ordinary.Description));
+        }
+
+        var texture = LinearRequest(stencilAddress, 4, viewFormat,
+            viewFormat == Format.R8Unorm ? GuestPixelFormat.Bits8UNorm : GuestPixelFormat.Bits8UInt,
+            GuestImageType.Color2D, new Extent3D(4, 1, 1), 1, 1, 1);
+        // A recording worker's read-only lookup finds the record too, so the draw stays off the serial path.
+        var sliceTexture = texture;
+        Assert.True(harness.Images.TryFindImageForSlice(ref sliceTexture, false, out var sliceFound));
+        Assert.Equal(plane, sliceFound);
+        var found = harness.Find(ref texture);
+        Assert.Equal(plane, found);
+        if (ordinaryFirst) Assert.NotEqual(other, found);
+        var resolution = new TextureRequestResolution(texture, false, viewFormat, 0);
+        Assert.Equal(depthId, ImageRequestBuilders.ValidateTextureOwner(harness.Images, found, resolution));
+        Assert.Equal(new byte[] { 0x6d, 0x6d, 0x6d, 0x6d }, harness.ReadImageBytes(harness.Image(depthId), ImageAspectFlags.StencilBit)[..4]);
+
+        // A second lookup of the same texture finds the record again (no remembered ordinary image wins).
+        var again = LinearRequest(stencilAddress, 4, viewFormat,
+            viewFormat == Format.R8Unorm ? GuestPixelFormat.Bits8UNorm : GuestPixelFormat.Bits8UInt,
+            GuestImageType.Color2D, new Extent3D(4, 1, 1), 1, 1, 1);
+        Assert.Equal(plane, harness.Find(ref again));
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
     [Fact]
     public unsafe void StencilAssociation_RecordedWriterSupersedesOrdinaryPlane()
     {

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE;
+using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Kernel;
 
 namespace SharpEmu.Libs.Agc;
@@ -9,6 +10,12 @@ namespace SharpEmu.Libs.Agc;
 public static partial class AgcExports
 {
     // This partial constructs AGC DMA transfer packets.
+
+    private static int _oversizedDmaReported;
+
+    // DMA_DATA counts bytes in 26 bits. A longer transfer has no packet: one written with the count cut short would move
+    // nothing (a zero count) or part of the range, so the builders refuse it before they take room in the buffer.
+    internal const uint MaxDmaDataBytes = 0x03FF_FFFFu;
 
     [SysAbiExport(
         Nid = "1rZSWUv1IRc",
@@ -118,36 +125,32 @@ public static partial class AgcExports
             return ReturnPointer(ctx, 0);
         }
 
-        if (commandBufferAddress == 0 || byteCount == 0 || (byteCount & 3) != 0)
+        // A copy between two memory ranges moves any number of bytes (a table of 1,024 u16 pairs followed by one
+        // half-float is 4,098 bytes); only fills and GDS transfers move whole dwords.
+        var memoryCopy = destination is 0 or 3 && source is 0 or 3;
+        if (commandBufferAddress == 0 || ((byteCount & 3) != 0 && !memoryCopy))
         {
             return ReturnPointer(ctx, 0);
         }
 
-        var sourceCachePolicy = (uint)(sourceCachePolicyRaw & 0xFF);
-        var waitForPrevious = (uint)(waitForPreviousRaw & 0xFF);
-        var writeConfirm = (uint)(writeConfirmRaw & 0xFF);
-        var blockEngine = (uint)(blockEngineRaw & 0xFF);
+        sourceAddress = source switch
+        {
+            0x14 => engine == 1 ? 0x30148u : 0x30174u,
+            0x24 => engine == 1 ? 0x30150u : 0x3017Cu,
+            0x64 => engine == 1 ? 0x30158u : 0x30184u,
+            _ => sourceAddress,
+        };
         // One write for the whole packet: each guest write is checked against the GPU caches.
-        if (!TryEmitCommandDwords(
-                ctx,
-                commandBufferAddress,
-                out var commandAddress,
-                Pm4(8, ItNop, RDmaData),
-                destination | (destinationCachePolicy << 8) | (source << 16) | (sourceCachePolicy << 24),
-                engine | (waitForPrevious << 8) | (writeConfirm << 16) | (blockEngine << 24),
-                byteCount,
-                (uint)destinationAddress,
-                (uint)(destinationAddress >> 32),
-                (uint)sourceAddress,
-                (uint)(sourceAddress >> 32)))
+        if (!TryEmitDmaPacket(ctx, commandBufferAddress, engine, destination, destinationCachePolicy,
+                destinationAddress, source, (uint)sourceCachePolicyRaw, sourceAddress, byteCount,
+                (uint)waitForPreviousRaw, (uint)writeConfirmRaw, (uint)blockEngineRaw, out var commandAddress))
         {
             return ReturnPointer(ctx, 0);
         }
 
-        TraceAgc(
-            $"agc.dcb_dma_data buf=0x{commandBufferAddress:X16} cmd=0x{commandAddress:X16} " +
+        TraceAgc($"agc.dcb_dma_data buf=0x{commandBufferAddress:X16} cmd=0x{commandAddress:X16} " +
             $"dst=0x{destinationAddress:X16} src=0x{sourceAddress:X16} bytes={byteCount} " +
-            $"control0=0x{destination | (destinationCachePolicy << 8) | (source << 16) | (sourceCachePolicy << 24):X8}");
+            $"dst_sel={destination} src_sel={source} engine={engine}");
         return ReturnPointer(ctx, commandAddress);
     }
 
@@ -158,7 +161,7 @@ public static partial class AgcExports
         LibraryName = "libSceAgc")]
     public static int DcbDmaDataGetSize(CpuContext ctx)
     {
-        ctx[CpuRegister.Rax] = 8u * sizeof(uint);
+        ctx[CpuRegister.Rax] = 7u * sizeof(uint);
         return (int)ctx[CpuRegister.Rax];
     }
 
@@ -180,26 +183,48 @@ public static partial class AgcExports
             !TryReadUInt32(ctx, stackAddress + (2 * sizeof(ulong)), out var byteCount) ||
             !TryReadUInt64(ctx, stackAddress + (3 * sizeof(ulong)), out var waitForPrevious) ||
             !TryReadUInt64(ctx, stackAddress + (4 * sizeof(ulong)), out var writeConfirm) ||
-            commandBufferAddress == 0 ||
-            byteCount == 0 ||
-            byteCount > 256u * 1024u * 1024u ||
-            !TryEmitCommandDwords(
-                ctx,
-                commandBufferAddress,
-                out var commandAddress,
-                Pm4(8, ItNop, RDmaData),
-                destinationSelector | (destinationCachePolicy << 8) | (sourceSelector << 16) | (sourceCachePolicy << 24),
-                ((uint)waitForPrevious & 0xFFu) << 8 | ((uint)writeConfirm & 0xFFu) << 16,
-                byteCount,
-                (uint)destinationAddress,
-                (uint)(destinationAddress >> 32),
-                (uint)sourceOrImmediate,
-                (uint)(sourceOrImmediate >> 32)))
+            commandBufferAddress == 0)
         {
             return ReturnPointer(ctx, 0);
         }
 
+        sourceOrImmediate = sourceSelector switch
+        {
+            0x14 => 0x30174,
+            0x24 => 0x3017C,
+            0x25 => 0x30184,
+            _ => sourceOrImmediate,
+        };
+        if (!TryEmitDmaPacket(ctx, commandBufferAddress, 0, destinationSelector, destinationCachePolicy,
+                destinationAddress, sourceSelector, sourceCachePolicy, sourceOrImmediate, byteCount,
+                (uint)waitForPrevious, (uint)writeConfirm, 0, out var commandAddress))
+        {
+            return ReturnPointer(ctx, 0);
+        }
         return ReturnPointer(ctx, commandAddress);
+    }
+
+    private static bool TryEmitDmaPacket(CpuContext ctx, ulong buffer, uint engine, uint destination,
+        uint destinationPolicy, ulong destinationAddress, uint source, uint sourcePolicy, ulong sourceValue,
+        uint bytes, uint wait, uint confirm, uint block, out ulong packet)
+    {
+        if (bytes > MaxDmaDataBytes)
+        {
+            if (Interlocked.Exchange(ref _oversizedDmaReported, 1) == 0)
+            {
+                Console.Error.WriteLine($"[AGC][WARN] A DMA of {bytes} bytes is longer than a DMA_DATA packet can count; refused, reported once.");
+            }
+
+            packet = 0;
+            return false;
+        }
+
+        var control = (engine & 1) | ((sourcePolicy & 3) << 13) | ((destination & 3) << 20) |
+            ((destinationPolicy & 3) << 25) | ((source & 3) << 29) | ((block & 1) << 31);
+        var command = (bytes & 0x03FF_FFFFu) | ((source & 4) << 24) | ((destination & 4) << 25) |
+            ((source & 8) << 25) | ((destination & 8) << 26) | ((wait & 1) << 30) | ((confirm & 1) << 31);
+        return TryEmitCommandDwords(ctx, buffer, out packet, Pm4(7, PacketOpcode.DmaData, 0), control,
+            (uint)sourceValue, (uint)(sourceValue >> 32), (uint)destinationAddress, (uint)(destinationAddress >> 32), command);
     }
 
     [SysAbiExport(
@@ -209,7 +234,7 @@ public static partial class AgcExports
         LibraryName = "libSceAgc")]
     public static int AcbDmaDataGetSize(CpuContext ctx)
     {
-        ctx[CpuRegister.Rax] = 8u * sizeof(uint);
+        ctx[CpuRegister.Rax] = 7u * sizeof(uint);
         return (int)ctx[CpuRegister.Rax];
     }
 }

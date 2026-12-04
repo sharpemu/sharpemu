@@ -144,6 +144,39 @@ public sealed class TargetResolverTests : IClassFixture<HeadlessVulkanFixture>
     }
 
     [Fact]
+    public void ShaderStencilReferenceIsUsedOnlyWhenComparisonOrReplacementConsumesIt()
+    {
+        var context = StencilContext(pass: 4, writeMask: 255, operationValue: 42,
+            DepthControl(CompareOp.Always, CompareOp.Always));
+        context.ShaderInterface.DepthShaderControl.StencilRefExportEnable = true;
+        Assert.False(DepthTargetResolver.UsesPixelStencilReference(context, shaderStencilExport: true));
+        Assert.Equal(42u, DepthTargetResolver.ResolveState(context, true, Fatal, shaderStencilExport: true).FrontMasks.Reference);
+        context.StencilControl.Pass = 3;
+        Assert.True(DepthTargetResolver.UsesPixelStencilReference(context, shaderStencilExport: true));
+        context.StencilControl.Pass = 4;
+        context.DepthTarget = context.DepthTarget with { DepthControl = DepthControl(CompareOp.Always, CompareOp.Equal) };
+        Assert.Throws<InvalidOperationException>(() => DepthTargetResolver.ResolveState(context, true, Fatal, shaderStencilExport: true));
+    }
+
+    // Without VK_EXT_shader_stencil_export the pixel program exports no reference: the draw keeps its fixed reference, so a
+    // replacement with the operation value that equals it is no conflict.
+    [Fact]
+    public void WithoutShaderStencilExportTheFixedReferenceApplies()
+    {
+        var context = StencilContext(pass: 3, writeMask: 255, operationValue: 42, DepthControl(CompareOp.Always, CompareOp.Equal));
+        context.ShaderInterface.DepthShaderControl.StencilRefExportEnable = true;
+        context.StencilMask.TestValue = 42;
+        Assert.True(DepthTargetResolver.UsesPixelStencilReference(context, shaderStencilExport: true));
+        Assert.False(DepthTargetResolver.UsesPixelStencilReference(context, shaderStencilExport: false));
+        context.StencilControl.Pass = 4;
+        Assert.Contains("shader-exported", Assert.Throws<InvalidOperationException>(() =>
+            DepthTargetResolver.ResolveState(context, true, Fatal, shaderStencilExport: true)).Message);
+        var state = DepthTargetResolver.ResolveState(context, true, Fatal, shaderStencilExport: false);
+        Assert.Equal(StencilOp.Replace, state.FrontOperations.PassOperation);
+        Assert.Equal(42u, state.FrontMasks.Reference);
+    }
+
+    [Fact]
     public void DepthState_StencilClearDisablesTheOperationsAndBackFaceDecodesSeparately()
     {
         var context = StencilContext(pass: 4, writeMask: 0xFF, operationValue: 0x20, DepthControl(CompareOp.Less, CompareOp.Always, CompareOp.Equal, backFace: true));

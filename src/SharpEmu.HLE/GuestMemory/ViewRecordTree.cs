@@ -56,6 +56,33 @@ internal sealed class ViewRecordTree : IEnumerable<ViewRecord>
         return result;
     }
 
+    // Views are disjoint. Once a view covers part of the query, only its left and right
+    // subtrees can cover the remaining prefix and suffix of that same snapshot.
+    internal static bool Covers(Node? node, ulong start, ulong end)
+    {
+        while (node != null)
+        {
+            var begin = node.Range.Address;
+            if (end <= begin)
+            {
+                node = node.Left;
+                continue;
+            }
+
+            var stop = begin + node.Range.Size;
+            if (start < stop)
+            {
+                if (start < begin && !Covers(node.Left, start, begin)) return false;
+                if (end <= stop) return true;
+                start = stop;
+            }
+
+            node = node.Right;
+        }
+
+        return false;
+    }
+
     public ViewRecord FindAtOrAbove(ulong address)
     {
         var current = _root;

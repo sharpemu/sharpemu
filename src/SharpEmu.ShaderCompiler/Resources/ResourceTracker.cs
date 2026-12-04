@@ -49,6 +49,7 @@ public sealed partial class ResourceTracker
         public ScalarValue Key = null!;
         public uint HeapSource;
         public bool KeyIsAddressOffset;
+        public uint[]? AlternateDescriptorSlots;
         public bool SuppressMemoryReads = true;
         public int[] Memory = new int[8];
         public ScalarValue[] Reads = new ScalarValue[8];
@@ -136,7 +137,7 @@ public sealed partial class ResourceTracker
         PlanIndirectImages();
         PlanHeapRecords();
         PlanCallRecords();
-        for (var index = 0; index < _plan.Memory.Count; index++)
+        foreach (var index in CollectionOrder())
         {
             Collect(index);
         }
@@ -176,6 +177,7 @@ public sealed partial class ResourceTracker
                     indirectAccesses.Add(new IndirectImageAccess(index, plan.Key, plan.HeapSource)
                     {
                         KeyIsAddressOffset = plan.KeyIsAddressOffset,
+                        AlternateDescriptorSlots = plan.AlternateDescriptorSlots,
                     });
                 }
             }
@@ -446,6 +448,8 @@ public sealed partial class ResourceTracker
                 value = invariant;
             }
 
+            // A word with no possible bits outside the reserved field, such as the adjust mask
+            // shifted into place on its own, sets no field the host reads.
             if ((PossibleBits(value) & ~SamplerDword3ReservedMask) == 0)
             {
                 return _graph.Constant(0u);
@@ -596,8 +600,10 @@ public sealed partial class ResourceTracker
             (_plan.ValidateRuntimeValue(dword) || DependsOnScalarMemoryWord(dword))) &&
         handle.Operands.Any(DependsOnScalarMemoryWord);
 
-    private bool IsLaneDerivedBufferHandle(ScalarValue? handle)
+    // countOnly: the address and word 3 are host-known and only the record count comes from the lanes.
+    private bool IsLaneDerivedBufferHandle(ScalarValue? handle, out bool countOnly)
     {
+        countOnly = false;
         if (handle is not { Kind: ScalarValueKind.BufferHandle, Operands.Length: 4 })
         {
             return false;
@@ -619,9 +625,17 @@ public sealed partial class ResourceTracker
             }
         }
 
-        // Track a lane-built address as a pair. A descriptor with a host address
-        // can also take its record count from the lanes.
-        return !fromLane[3] && fromLane[0] == fromLane[1] && (fromLane[0] || fromLane[2]);
+        // Track a lane-built address as a pair; the SGPRs of a lane-selected V# hold its other
+        // words too. The high word belongs to the pair when it comes from the lanes, even if the host
+        // can evaluate it as well (a v_readfirstlane of uniform user data). A descriptor with a host
+        // address can also take its record count from the lanes.
+        if (fromLane[0])
+        {
+            return fromLane[1] || IsLaneDerivedDescriptorWord(handle.Operands[1]);
+        }
+
+        countOnly = !fromLane[1] && fromLane[2] && !fromLane[3];
+        return countOnly;
     }
 
     private bool IsLaneDerivedDescriptorWord(ScalarValue value)
@@ -973,6 +987,58 @@ public sealed partial class ResourceTracker
         return end > uint.MaxValue ? uint.MaxValue : (uint)end;
     }
 
+    // A buffer access past the binding budget reads its V# on the device (Collect). When a program has more buffer
+    // accesses than the budget has bindings, the accesses only a native binding can run are collected first, then the
+    // formatted stores and typed loads that can also run on the device, then the rest; each group keeps program order.
+    private IEnumerable<int> CollectionOrder()
+    {
+        var indices = Enumerable.Range(0, _plan.Memory.Count);
+        return _plan.Memory.Entries.Count(memory => memory.Kind is MemoryResourceKind.Buffer or MemoryResourceKind.ScalarBuffer) >
+            ShaderResourceInfo.MaxBuffers
+                ? indices.OrderBy(index => CollectionPriority(_plan.Memory[index]))
+                : indices;
+    }
+
+    private static int CollectionPriority(MemoryAccessInfo memory) =>
+        !NeedsBufferBinding(memory) ? 2 : HasDeviceDescriptorLowering(memory) ? 1 : 0;
+
+    // Of the accesses that need a binding within the budget, those the device descriptor lowering also runs past it.
+    private static bool HasDeviceDescriptorLowering(MemoryAccessInfo memory) =>
+        IsDeviceFormatStore(memory) || IsDeviceTypedLoad(memory);
+
+    // A formatted store converts with the format in its V#'s word 3, which the device descriptor lowering reads when the
+    // store runs. That lowering has no 16-bit form.
+    private static bool IsDeviceFormatStore(MemoryAccessInfo memory) =>
+        memory.Kind == MemoryResourceKind.Buffer &&
+        memory.Opcode.StartsWith("BufferStoreFormat", StringComparison.Ordinal) &&
+        !memory.Opcode.Contains("D16", StringComparison.Ordinal);
+
+    // An MTBUF load carries its conversion format in the instruction, so the device descriptor lowering can run it with
+    // only the V#'s address and bounds. It has no 16-bit form and no typed store.
+    private static bool IsDeviceTypedLoad(MemoryAccessInfo memory) =>
+        memory.Typed && memory.DataFormat != 0 &&
+        memory.Opcode.StartsWith("TBufferLoadFormat", StringComparison.Ordinal) &&
+        !memory.Opcode.Contains("D16", StringComparison.Ordinal);
+
+    // A V# the plan cannot bind or enumerate is read from the access's registers when it runs. A raw access goes
+    // through the page table. A formatted store and an MTBUF load, which carries its conversion format in the
+    // instruction, take the device descriptor lowering, which reads the V# for the address and bounds.
+    private void MarkRuntimeDescriptor(MemoryAccessInfo memory, bool deviceFormatStore)
+    {
+        memory.BufferDescriptor = new GuestBufferDescriptor
+        {
+            Provenance = BufferDescriptorProvenance.Runtime,
+        };
+        memory.DeviceDescriptor = deviceFormatStore || IsDeviceTypedLoad(memory);
+        NoteDeviceAddresses(memory);
+    }
+
+    // Typed accesses and formatted stores. Past the budget only a formatted store without D16 (IsDeviceFormatStore) and
+    // a typed load without D16 (IsDeviceTypedLoad) have a device lowering.
+    private static bool NeedsBufferBinding(MemoryAccessInfo memory) =>
+        memory.Kind == MemoryResourceKind.Buffer &&
+        (memory.Opcode.StartsWith("TBuffer", StringComparison.Ordinal) || (memory.Formatted && memory.Access != MemoryAccess.Read));
+
     private uint AddBuffer(uint source, MemoryAccessInfo memory, uint pc)
     {
         for (var index = 0; index < _info.Buffers.Count; index++)
@@ -1059,6 +1125,7 @@ public sealed partial class ResourceTracker
         image.Written |= write;
         image.Atomic |= atomic;
         image.Atomic64 |= atomic && IsWideImageAtomic(memory);
+        image.FloatAtomic |= atomic && memory.Opcode is "ImageAtomicFmin" or "ImageAtomicFmax" or "ImageAtomicFcmpswap";
     }
 
     // IMAGE_ATOMIC_* names a 64-bit texel by two data dwords (compare-swap: the new value and the comparison, four).
@@ -1140,7 +1207,7 @@ public sealed partial class ResourceTracker
         var isBuffer = memory.Kind is MemoryResourceKind.Buffer or MemoryResourceKind.ScalarBuffer;
         var isAddress = memory.Kind is MemoryResourceKind.ScalarAddress or MemoryResourceKind.Flat or MemoryResourceKind.Global or MemoryResourceKind.Scratch;
         var isImage = memory.Kind == MemoryResourceKind.Image;
-        if (memory.Opcode is "ImageBvhIntersectRay" or "ImageBvh64IntersectRay")
+        if (memory.Opcode is "ImageBvhIntersectRay" or "ImageBvh64IntersectRay" or "ImageBvh8IntersectRay")
         {
             // BVH nodes are read through the device-address page table: traversal
             // reaches bottom-level trees whose bases only exist in guest memory.
@@ -1180,9 +1247,7 @@ public sealed partial class ResourceTracker
 
         if (isBuffer)
         {
-            var deviceFormatStore = memory.Kind == MemoryResourceKind.Buffer &&
-                memory.Opcode.StartsWith("BufferStoreFormat", StringComparison.Ordinal) &&
-                !memory.Opcode.Contains("D16", StringComparison.Ordinal);
+            var deviceFormatStore = IsDeviceFormatStore(memory);
 
             // A front GS/HS shader can carry a second code object after
             // S_SETPC_B64. Until AGC supplies its continuation descriptor,
@@ -1212,12 +1277,7 @@ public sealed partial class ResourceTracker
                     HasUndefinedOrigin(dword, "VCvtU32F32") ||
                     HasUndefinedOrigin(dword, "VRcpIflagF32")))
                 {
-                    memory.BufferDescriptor = new GuestBufferDescriptor
-                    {
-                        Provenance = BufferDescriptorProvenance.Runtime,
-                    };
-                    memory.DeviceDescriptor = deviceFormatStore;
-                    NoteDeviceAddresses(memory);
+                    MarkRuntimeDescriptor(memory, deviceFormatStore);
                     return;
                 }
             }
@@ -1258,20 +1318,19 @@ public sealed partial class ResourceTracker
                     return;
                 }
 
-                memory.BufferDescriptor = new GuestBufferDescriptor
-                {
-                    Provenance = BufferDescriptorProvenance.Runtime,
-                };
-                NoteDeviceAddresses(memory);
+                MarkRuntimeDescriptor(memory, deviceFormatStore);
                 return;
             }
 
             // The GPU can read V# words from its SGPRs when memory loads or lane-derived
-            // arithmetic produce the descriptor during execution.
+            // arithmetic produce the descriptor during execution. Of the typed accesses, only
+            // a load the device lowering runs, and only when no more than its record count
+            // comes from the lanes.
             if ((memory.Kind == MemoryResourceKind.ScalarBuffer && !IsHostBufferHandle(access.Handle)) ||
                 (memory.Kind == MemoryResourceKind.Buffer &&
                     (IsDeviceLoadedBufferHandle(access.Handle) ||
-                     (!memory.Opcode.StartsWith("TBuffer", StringComparison.Ordinal) && IsLaneDerivedBufferHandle(access.Handle)))))
+                     (IsLaneDerivedBufferHandle(access.Handle, out var laneCountOnly) &&
+                      (!memory.Opcode.StartsWith("TBuffer", StringComparison.Ordinal) || (laneCountOnly && IsDeviceTypedLoad(memory)))))))
             {
                 memory.DeviceDescriptor = true;
                 NoteDeviceAddresses(memory);
@@ -1306,9 +1365,8 @@ public sealed partial class ResourceTracker
             {
                 // Past the binding budget the access reads its V# from its SGPRs when it
                 // runs, as the hardware does, and goes through the device-address table.
-                // Typed stores and packed D16 stores still need a native binding.
-                if (memory.Opcode.StartsWith("TBuffer", StringComparison.Ordinal) ||
-                    (memory.Formatted && memory.Access != MemoryAccess.Read && !deviceFormatStore))
+                // Typed stores and the D16 forms of typed loads and formatted stores still need a native binding.
+                if (NeedsBufferBinding(memory) && !HasDeviceDescriptorLowering(memory))
                 {
                     throw Failure(memory.Pc, $"buffer resource limit exceeded for {memory.Opcode}");
                 }
@@ -1601,6 +1659,26 @@ public sealed partial class ResourceTracker
         return false;
     }
 
+    // Whether every access through the handle is a sampled image, which a heap record serves once the heap is set.
+    private bool HeapServesImage(ScalarValue handle)
+    {
+        if (!_bindlessHeap)
+        {
+            return false;
+        }
+
+        for (var index = 0; index < _plan.Memory.Count; index++)
+        {
+            if (_plan.Accesses[index]?.Handle is { } other && ReferenceEquals(other, handle) &&
+                (_plan.Memory[index].Kind != MemoryResourceKind.Image || _plan.Memory[index].ImageClass != ImageResourceClass.Sampled))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     // With the heap set, a sampled image or sampler whose dwords are read from one heap V# at an offset the host cannot
     // evaluate becomes a heap record. A descriptor another plan reads keeps that plan.
     private void PlanHeapRecords()
@@ -1626,12 +1704,13 @@ public sealed partial class ResourceTracker
 
             if (memory.NeedsSampler && access.SamplerHandle is { } samplerHandle)
             {
-                TryPlanHeapRecord(samplerHandle, sampler: true, memory.Pc);
+                TryPlanHeapRecord(samplerHandle, sampler: true, memory.Pc,
+                    sampleAdjust: (memory.ImageSampleFlags & ImageSampleFlags.Adjust) != 0);
             }
         }
     }
 
-    private void TryPlanHeapRecord(ScalarValue handle, bool sampler, uint pc)
+    private void TryPlanHeapRecord(ScalarValue handle, bool sampler, uint pc, bool sampleAdjust = false)
     {
         var width = sampler ? 4 : 8;
         var expected = sampler ? ScalarValueKind.SamplerHandle : ScalarValueKind.ImageHandle;
@@ -1641,6 +1720,14 @@ public sealed partial class ResourceTracker
         }
 
         var reads = handle.Operands.Select(Invariant).ToArray();
+        // A heap record is shared by every access through this handle. Strip adjust-only
+        // bits for the host sampler only if every consumer uses the adjust instruction.
+        if (sampleAdjust && reads[3].Kind != ScalarValueKind.ScalarBufferWord &&
+            !Enumerable.Range(0, _plan.Accesses.Length).Any(i => ReferenceEquals(_plan.Accesses[i]?.SamplerHandle, handle) &&
+                (_plan.Memory[i].ImageSampleFlags & ImageSampleFlags.Adjust) == 0))
+        {
+            reads[3] = Invariant(CanonicalizeSampleAdjustDword3(reads[3]));
+        }
         var first = ScalarReadMemory(reads[0], out _);
         if (first is null)
         {
@@ -1748,7 +1835,7 @@ public sealed partial class ResourceTracker
 
             if (TryMakeIndirectImage(handle, memory.Pc, out var plan) ||
                 TryMakeDenseIndirectImage(handle, memory.Pc, out plan) ||
-                TryMakeDirectImage(handle, out plan))
+                TryMakeDirectImage(handle, out plan) || TryMakeFirstLaneImage(handle, out plan))
             {
                 _indirectImages.Add(plan);
             }
@@ -1843,7 +1930,8 @@ public sealed partial class ResourceTracker
         return true;
     }
 
-    private static bool MatchMaterialOffset(ScalarValue value, out ScalarValue selector, out uint stride, out uint offset)
+    // A shifted selector (allowShift) is matched only for an image the bindless heap cannot serve.
+    private static bool MatchMaterialOffset(ScalarValue value, bool allowShift, out ScalarValue selector, out uint stride, out uint offset)
     {
         selector = null!;
         stride = 0;
@@ -1866,10 +1954,14 @@ public sealed partial class ResourceTracker
             }
         }
 
-        if (value.Kind != ScalarValueKind.Operation || value.Operation != ScalarOperation.IMul32)
+        if (value.Kind != ScalarValueKind.Operation) return false;
+        if (allowShift && value.Operation == ScalarOperation.ShiftLeft32 && value.Operands[1].IsConstant)
         {
-            return false;
+            selector = value.Operands[0];
+            stride = 1u << (int)(value.Operands[1].ConstantU32 & 31);
+            return true;
         }
+        if (value.Operation != ScalarOperation.IMul32) return false;
 
         if (value.Operands[0].IsConstant)
         {
@@ -1946,7 +2038,8 @@ public sealed partial class ResourceTracker
         }
 
         var materialHandle = materialRead.Operands[0];
-        if (!MatchMaterialOffset(Invariant(materialRead.Operands[1]), out var selector, out var selectorStride, out var selectorOffset))
+        if (!MatchMaterialOffset(Invariant(materialRead.Operands[1]), !HeapServesImage(handle), out var selector, out var selectorStride,
+                out var selectorOffset))
         {
             return false;
         }

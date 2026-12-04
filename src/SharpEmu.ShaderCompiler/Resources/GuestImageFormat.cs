@@ -8,6 +8,7 @@ namespace SharpEmu.ShaderCompiler.Resources;
 public static class GuestImageFormat
 {
     public const uint Invalid = 0;
+    public const uint Format8Uint = 5;
     public const uint Format8Uscaled = 3;
     public const uint Format8x2Uscaled = 16;
     public const uint Format16Unorm = 7;
@@ -24,12 +25,17 @@ public static class GuestImageFormat
     public const uint Format11x2x10Uint = 34;
     public const uint Format5x6x5Unorm = 133;
     public const uint Format5x3x1Unorm = 134;
+    public const uint Format1x5x3Unorm = 135;
     public const uint Format4x4Unorm = 136;
     public const uint MaxFormat = 182;
 
-    public static bool IsPacked16Unorm(uint format) => format is Format5x6x5Unorm or Format5x3x1Unorm or Format4x4Unorm;
+    public static bool IsPacked16Unorm(uint format) => format is Format5x6x5Unorm or Format5x3x1Unorm or Format1x5x3Unorm or Format4x4Unorm;
 
     public static bool IsAtomic64Format(uint format) => format is Format32x2Uint or Format32x2Sint or Format32x2Float;
+
+    // Formats of one 32-bit texel (32, 16_16, 11_11_10 and the other packed four-byte layouts, 8_8_8_8 and its sRGB
+    // form, 10_10_10_2 float and 9_9_9_5 float), which an R32 view of the same image can address.
+    public static bool Is32BitTexel(uint format) => format is (>= Format32Uint and <= 61) or (>= 130 and <= 132);
 
     public const uint ImageType1D = 8;
     public const uint ImageType2D = 9;
@@ -44,7 +50,7 @@ public static class GuestImageFormat
     // is unsupported for sampling.
     private static readonly (uint Format, ImageNumericClass Class)[] SampledFormats =
     [
-        (1, ImageNumericClass.Float), (Format8Uscaled, ImageNumericClass.Float), (5, ImageNumericClass.Uint), (6, ImageNumericClass.Sint), (7, ImageNumericClass.Float), (8, ImageNumericClass.Float),
+        (1, ImageNumericClass.Float), (2, ImageNumericClass.Float), (Format8Uscaled, ImageNumericClass.Float), (5, ImageNumericClass.Uint), (6, ImageNumericClass.Sint), (7, ImageNumericClass.Float), (8, ImageNumericClass.Float),
         (11, ImageNumericClass.Uint), (12, ImageNumericClass.Sint), (13, ImageNumericClass.Float), (14, ImageNumericClass.Float),
         (15, ImageNumericClass.Float), (16, ImageNumericClass.Float), (18, ImageNumericClass.Uint), (19, ImageNumericClass.Sint), (20, ImageNumericClass.Uint),
         (21, ImageNumericClass.Sint), (22, ImageNumericClass.Float), (23, ImageNumericClass.Float), (24, ImageNumericClass.Float),
@@ -55,7 +61,7 @@ public static class GuestImageFormat
         (69, ImageNumericClass.Uint), (70, ImageNumericClass.Sint), (71, ImageNumericClass.Float), (72, ImageNumericClass.Uint),
         (73, ImageNumericClass.Sint), (74, ImageNumericClass.Float), (75, ImageNumericClass.Uint), (76, ImageNumericClass.Sint),
         (77, ImageNumericClass.Float), (128, ImageNumericClass.Float), (129, ImageNumericClass.Float), (130, ImageNumericClass.Float),
-        (132, ImageNumericClass.Float), (133, ImageNumericClass.Float), (134, ImageNumericClass.Float), (136, ImageNumericClass.Float),
+        (132, ImageNumericClass.Float), (133, ImageNumericClass.Float), (134, ImageNumericClass.Float), (135, ImageNumericClass.Float), (136, ImageNumericClass.Float),
         (156, ImageNumericClass.Float), (157, ImageNumericClass.Float), (158, ImageNumericClass.Float), (159, ImageNumericClass.Float),
         (160, ImageNumericClass.Float), (161, ImageNumericClass.Float), (162, ImageNumericClass.Float), (163, ImageNumericClass.Float),
         (164, ImageNumericClass.Float), (165, ImageNumericClass.Float), (166, ImageNumericClass.Float), (167, ImageNumericClass.Float),

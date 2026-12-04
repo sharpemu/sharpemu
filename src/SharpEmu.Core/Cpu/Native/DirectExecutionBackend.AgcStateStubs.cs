@@ -10,108 +10,69 @@ namespace SharpEmu.Core.Cpu.Native;
 
 public sealed unsafe partial class DirectExecutionBackend
 {
+	/// <summary>
+	/// Emits guest code that writes shader-register offset/value pairs under the same constraints as
+	/// <see cref="EmitGuestAgcPacketStub"/>. It copies the whole table to the stack first (at most
+	/// ShRegistersStubMaxRegisters entries, 2 KiB), counts its runs in the copy and writes from the copy alone one
+	/// SET_SH_REG packet per run of consecutive offsets, in the table's order, as the export does: an entry whose
+	/// offset is not the previous one plus 1 (in 32 bits), a repeated or a lower one included, starts a new packet.
+	/// Like the export, it writes nothing before it has read the whole table, and it writes exactly the dwords it
+	/// found room for, whatever another mapping of the table or another thread does to it meanwhile. It declines
+	/// before any guest-visible store, with RDI, RSI, RDX, RCX and RSP as they came, for a null buffer, a table
+	/// outside the user range, a count outside 1..ShRegistersStubMaxRegisters and a buffer without room for every
+	/// packet and its reserve. It returns the first packet's address.
+	/// </summary>
 	internal static List<byte> EmitGuestAgcShRegistersStub(nint fallbackTrampoline)
-	{
-		const int SortFrameBytes = AgcExports.ShRegistersStubMaxSortedRegisters * 8;
-		var a = new Assembler(64);
-		var slow = a.CreateLabel();
-		var slowFrame = a.CreateLabel();
-		var ascending = a.CreateLabel();
-		var outer = a.CreateLabel();
-		var inner = a.CreateLabel();
-		var place = a.CreateLabel();
-		var sorted = a.CreateLabel();
-		var verify = a.CreateLabel();
-		var verified = a.CreateLabel();
-
-		a.test(rdi, rdi);
-		a.jz(slow);
-		a.test(rsi, rsi);
-		a.jz(slow);
-		a.lea(eax, __[rdx - 1]);
-		a.cmp(eax, AgcExports.ShRegistersStubMaxRegisters - 1);
-		a.ja(slow);
-		a.cmp(eax, AgcExports.ShRegistersStubMaxSortedRegisters - 1);
-		a.ja(ascending);
-
-		a.sub(rsp, SortFrameBytes);
-		a.xor(r8d, r8d);
-		a.Label(ref outer);
-		a.cmp(r8d, edx);
-		a.jae(sorted);
-		a.mov(r10, __qword_ptr[rsi + r8 * 8]);
-		a.mov(r9d, r8d);
-		a.Label(ref inner);
-		a.test(r9d, r9d);
-		a.jz(place);
-		a.mov(r11, __qword_ptr[rsp + r9 * 8 - 8]);
-		a.cmp(r11d, r10d);
-		a.jbe(place);
-		a.mov(__qword_ptr[rsp + r9 * 8], r11);
-		a.dec(r9d);
-		a.jmp(inner);
-		a.Label(ref place);
-		a.mov(__qword_ptr[rsp + r9 * 8], r10);
-		a.inc(r8d);
-		a.jmp(outer);
-		a.Label(ref sorted);
-		a.mov(rcx, rsp);
-		EmitShRegistersBody(a, slowFrame, frameBytes: SortFrameBytes, checkSourceOverlap: false);
-
-		a.Label(ref ascending);
-		a.mov(r8d, __dword_ptr[rsi]);
-		a.mov(r9d, 1);
-		a.Label(ref verify);
-		a.cmp(r9d, edx);
-		a.jae(verified);
-		a.mov(r10d, __dword_ptr[rsi + r9 * 8]);
-		a.cmp(r10d, r8d);
-		a.jbe(slow);
-		a.mov(r8d, r10d);
-		a.inc(r9d);
-		a.jmp(verify);
-		a.Label(ref verified);
-		a.mov(rcx, rsi);
-		EmitShRegistersBody(a, slow, frameBytes: 0, checkSourceOverlap: true);
-
-		a.Label(ref slowFrame);
-		a.add(rsp, SortFrameBytes);
-		a.Label(ref slow);
-		EmitGuestStubFallback(a, fallbackTrampoline);
-		return AssembleGuestStub(a);
-	}
-
-	private static void EmitShRegistersBody(Assembler a, Label decline, int frameBytes, bool checkSourceOverlap)
 	{
 		const int CursorUpOffset = 0x10;
 		const int CursorDownOffset = 0x18;
 		const int ReservedDwordsOffset = 0x30;
-		var countRuns = a.CreateLabel();
-		var sameRun = a.CreateLabel();
-		var counted = a.CreateLabel();
-		var noOverlap = a.CreateLabel();
-		var run = a.CreateLabel();
+		var a = new Assembler(64);
+		var slow = a.CreateLabel();
+		var release = a.CreateLabel();
 		var copy = a.CreateLabel();
+		var newRun = a.CreateLabel();
+		var sameRun = a.CreateLabel();
+		var run = a.CreateLabel();
+		var value = a.CreateLabel();
 		var close = a.CreateLabel();
 
-		a.mov(r8d, __dword_ptr[rcx]);
-		a.mov(r9d, 1);
-		a.mov(r11d, 1);
-		a.Label(ref countRuns);
-		a.cmp(r9d, edx);
-		a.jae(counted);
-		a.mov(r10d, __dword_ptr[rcx + r9 * 8]);
-		a.lea(eax, __[r8 + 1]);
-		a.cmp(r10d, eax);
+		a.test(rdi, rdi);
+		a.jz(slow);
+		EmitGuestUserPointerCheck(a, rsi, slow);
+		a.lea(eax, __[rdx - 1]);
+		a.cmp(eax, AgcExports.ShRegistersStubMaxRegisters - 1);
+		a.ja(slow);
+		a.mov(r9d, edx);
+		a.lea(r10, __[rsi + r9 * 8 - 1]);
+		a.shr(r10, 47);
+		a.jnz(slow);
+
+		// The snapshot, its runs counted from the copied entries: an entry continues the run when its offset is the
+		// previous one plus 1.
+		a.mov(r10d, r9d);
+		a.shl(r10d, 3);
+		a.sub(rsp, r10);
+		a.xor(r10d, r10d);
+		a.xor(r11d, r11d);
+		a.Label(ref copy);
+		a.mov(rax, __qword_ptr[rsi + r10 * 8]);
+		a.mov(__qword_ptr[rsp + r10 * 8], rax);
+		a.test(r10d, r10d);
+		a.jz(newRun);
+		a.inc(r8d);
+		a.cmp(eax, r8d);
 		a.je(sameRun);
+		a.Label(ref newRun);
 		a.inc(r11d);
 		a.Label(ref sameRun);
-		a.mov(r8d, r10d);
-		a.inc(r9d);
-		a.jmp(countRuns);
-		a.Label(ref counted);
+		a.mov(r8d, eax);
+		a.inc(r10d);
+		a.cmp(r10d, r9d);
+		a.jb(copy);
 
-		a.mov(r9d, edx);
+		// Two dwords per run (header and offset) and one per value. With room for all of them, each of the export's
+		// per-run allocations succeeds without the buffer's callback.
 		a.lea(r9, __[r9 + r11 * 2]);
 		a.mov(rax, __qword_ptr[rdi + CursorUpOffset]);
 		a.mov(r10, __qword_ptr[rdi + CursorDownOffset]);
@@ -124,22 +85,13 @@ public sealed unsafe partial class DirectExecutionBackend
 		a.mov(r11d, __dword_ptr[rdi + ReservedDwordsOffset]);
 		a.add(r11, r9);
 		a.cmp(r10, r11);
-		a.jb(decline);
+		a.jb(release);
 
-		if (checkSourceOverlap)
-		{
-			a.lea(r8, __[rax + r9 * 4]);
-			a.cmp(rsi, r8);
-			a.jae(noOverlap);
-			a.mov(r10d, edx);
-			a.lea(r8, __[rsi + r10 * 8]);
-			a.cmp(r8, rax);
-			a.ja(decline);
-		}
-
-		a.Label(ref noOverlap);
-		a.mov(edx, edx);
-		a.lea(rdx, __[rcx + rdx * 8]);
+		// Nothing declines from here on. The packets come from the snapshot, which ends at the RSP the stub was
+		// entered with.
+		a.mov(rcx, rsp);
+		a.mov(r9d, edx);
+		a.lea(rdx, __[rsp + r9 * 8]);
 		a.mov(r8, rax);
 		a.Label(ref run);
 		a.mov(r10, r8);
@@ -147,7 +99,7 @@ public sealed unsafe partial class DirectExecutionBackend
 		a.movzx(r11d, si);
 		a.mov(__dword_ptr[r10 + 4], r11d);
 		a.add(r8, 8);
-		a.Label(ref copy);
+		a.Label(ref value);
 		a.mov(r11d, __dword_ptr[rcx + 4]);
 		a.mov(__dword_ptr[r8], r11d);
 		a.add(r8, 4);
@@ -156,7 +108,7 @@ public sealed unsafe partial class DirectExecutionBackend
 		a.jae(close);
 		a.inc(esi);
 		a.cmp(esi, __dword_ptr[rcx]);
-		a.je(copy);
+		a.je(value);
 		a.Label(ref close);
 		a.mov(r11, r8);
 		a.sub(r11, r10);
@@ -168,12 +120,16 @@ public sealed unsafe partial class DirectExecutionBackend
 		a.cmp(rcx, rdx);
 		a.jb(run);
 		a.mov(__qword_ptr[rdi + CursorUpOffset], r8);
-		if (frameBytes != 0)
-		{
-			a.add(rsp, frameBytes);
-		}
-
+		a.mov(rsp, rdx);
 		a.ret();
+
+		// No room: the snapshot comes off the stack before the export runs.
+		a.Label(ref release);
+		a.mov(r10d, edx);
+		a.lea(rsp, __[rsp + r10 * 8]);
+		a.Label(ref slow);
+		EmitGuestStubFallback(a, fallbackTrampoline);
+		return AssembleGuestStub(a);
 	}
 
 	internal static List<byte> EmitGuestAgcPrimStateStub(nint fallbackTrampoline)

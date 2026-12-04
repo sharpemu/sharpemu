@@ -227,6 +227,45 @@ public sealed unsafe partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    [Fact]
+    public void ShortTexelBindingTracksTheWriterOfTheLastImagePage()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        const uint size = 8192, pixel = 0x56781234;
+        var request = LinearRequest(address, size, Format.R32Uint, GuestPixelFormat.Bits32UInt,
+            GuestImageType.Color2D, new Extent3D(64, 32, 1), 1, 4, 1);
+        harness.Acquire(ref request);
+        harness.Worker.Run(() =>
+        {
+            // Give the last page an older recorded writer without transferring guest ownership.
+            var owner = harness.Cache.GetBuffer(harness.Cache.FindBuffer(address, size));
+            owner.Fill(owner.Offset(address), size, 0x11111111);
+            harness.Scheduler.Finish();
+            Console.WriteLine($"Readback on {_vulkan.DeviceName}: separate queue={_vulkan.ReadbackQueue.Handle != _vulkan.Queue.Handle}.");
+            var previous = owner.LastGpuWriteTickIn(owner.Offset(address + size - 4), 4);
+            Assert.True(harness.Images.TryClearImageFromBuffer(address, size, pixel));
+            var writer = harness.Scheduler.CurrentTick;
+            var (bound, _) = harness.Cache.ObtainBuffer(address, 4, false, isTexelBuffer: true, allowStream: false);
+            Assert.Same(owner, bound);
+            Assert.True(writer > previous);
+            var offset = bound.Offset(address + size - 4);
+            var dependency = bound.LastGpuWriteTickIn(offset, 4);
+            if (dependency >= harness.Scheduler.CurrentTick) harness.Scheduler.Flush();
+            else harness.Scheduler.EnsureSubmitted(dependency);
+            using var readback = new SharpEmu.Libs.Gpu.Vulkan.VulkanAsyncReadback(
+                _vulkan.DeviceInfo, harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily);
+            uint read = 0;
+            readback.Read([new(bound, offset, 4)], dependency, (_, bytes) => read = BitConverter.ToUInt32(bytes));
+            harness.Scheduler.Finish();
+            Assert.Equal(pixel, read);
+            Assert.Equal(writer, dependency);
+        });
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
     // Only an image that starts at the buffer's address is synchronized into it: one that starts two 1 MiB owner pages into a
     // larger buffer is not taken for that buffer, and is for a buffer at its own address.
     [Fact]
@@ -359,6 +398,33 @@ public sealed unsafe partial class GuestImageCacheTests
                 Assert.Equal(0x000000FFu, BitConverter.ToUInt32(lastLayer, texel * 4)));
         });
         Assert.Empty(fatal.Messages);
+        harness.Shutdown();
+    }
+
+    [Fact]
+    public void RawD32UintTexture_ReadsTheWordsWrittenByTheDepthTarget()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var depth = AsDepthTarget(LinearRequest(address, 8, Format.D32Sfloat, GuestPixelFormat.Bits32Float,
+            GuestImageType.Color2D, new Extent3D(2, 1, 1), 1, 4, 1), Format.D32Sfloat);
+        var depthId = harness.Acquire(ref depth);
+        harness.Worker.Run(() =>
+        {
+            var image = harness.Image(depthId);
+            var command = new CommandBuffer(harness.Scheduler.Current.Handle);
+            image.Transition(AccessFlags.TransferWriteBit, null, command);
+            var clear = new ClearDepthStencilValue(0.375f, 0);
+            var range = new ImageSubresourceRange(ImageAspectFlags.DepthBit, 0, 1, 0, 1);
+            harness.Vulkan.Vk.CmdClearDepthStencilImage(command, image.Backing.Handle, ImageLayout.General, &clear, 1, &range);
+        });
+        harness.MarkGpuWritten(depthId);
+        var texture = LinearRequest(address, 8, Format.R32Uint, GuestPixelFormat.Bits32UInt,
+            GuestImageType.Color2D, new Extent3D(2, 1, 1), 1, 4, 1);
+        var textureId = harness.Acquire(ref texture);
+        Assert.Equal(Format.R32Uint, harness.Image(textureId).Backing.Format);
+        Assert.Equal(Bytes(0x3ec00000u, 0x3ec00000u), harness.ReadImageBytes(harness.Image(textureId), ImageAspectFlags.ColorBit));
         harness.Shutdown();
     }
 
@@ -915,5 +981,218 @@ public sealed unsafe partial class GuestImageCacheTests
         Assert.Equal(depthId, harness.Acquire(ref depth));
         Assert.All(Stencil(depthId), value => Assert.Equal(0, value));
         harness.Shutdown();
+    }
+
+    // A title can place a color target and a depth target in the same memory and draw to both every frame. Each keeps its
+    // own image and contents: after the first pair, a switch makes no image and copies neither one over the other (the
+    // copied depth bits showed as color).
+    [Fact]
+    public void ColorAndDepthTargetsOfOneMemoryInTurn_KeepTheirOwnImages()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var color = AsColorTarget(LinearRequest(address, 64, Format.A2B10G10R10UnormPack32, GuestPixelFormat.Bits10_10_10_2UNorm,
+            GuestImageType.Color2D, new Extent3D(4, 4, 1), 1, 4, 1));
+        var depth = AsDepthTarget(LinearRequest(address, 64, Format.R32Sfloat, GuestPixelFormat.Bits32Float,
+            GuestImageType.Color2D, new Extent3D(4, 4, 1), 1, 4, 1), Format.D32SfloatS8Uint);
+        depth.Description.Stencil = new GuestSpan(address + 0x10000, 16);
+        depth.View = depth.View with { Aspect = ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit };
+        ResourceSlotIdentifier Draw(ImageRequest request)
+        {
+            var local = request;
+            var image = harness.Acquire(ref local);
+            harness.MarkGpuWritten(image);
+            return image;
+        }
+
+        var colorImage = Draw(color);
+        harness.Worker.Run(() =>
+        {
+            var image = harness.Image(colorImage);
+            var command = new CommandBuffer(harness.Scheduler.Current.Handle);
+            image.Transition(AccessFlags.TransferWriteBit, null, command);
+            var clear = new ClearColorValue(1f, 0f, 0f, 1f);
+            var range = new ImageSubresourceRange(ImageAspectFlags.ColorBit, 0, 1, 0, 1);
+            harness.Vulkan.Vk.CmdClearColorImage(command, image.Backing.Handle, ImageLayout.General, &clear, 1, &range);
+        });
+        var depthImage = Draw(depth);
+        harness.Worker.Run(() =>
+        {
+            var image = harness.Image(depthImage);
+            var command = new CommandBuffer(harness.Scheduler.Current.Handle);
+            image.Transition(AccessFlags.TransferWriteBit, null, command);
+            var clear = new ClearDepthStencilValue(0.375f, 0);
+            var range = new ImageSubresourceRange(ImageAspectFlags.DepthBit, 0, 1, 0, 1);
+            harness.Vulkan.Vk.CmdClearDepthStencilImage(command, image.Backing.Handle, ImageLayout.General, &clear, 1, &range);
+        });
+        var images = harness.Images.ImageCount;
+        for (var frame = 0; frame < 3; frame++)
+        {
+            harness.Worker.Run(() => harness.Images.RunGarbageCollector());
+            Assert.Equal(colorImage, Draw(color));
+            Assert.Equal(depthImage, Draw(depth));
+        }
+
+        Assert.Equal(images, harness.Images.ImageCount);
+        Assert.Equal(Bytes(Enumerable.Repeat(0xc00003ffu, 16).ToArray()), harness.ReadImageBytes(harness.Image(colorImage)));
+        Assert.Equal(Bytes(Enumerable.Repeat(0x3ec00000u, 16).ToArray()), harness.ReadImageBytes(harness.Image(depthImage), ImageAspectFlags.DepthBit));
+        harness.Shutdown();
+    }
+
+    // A read that is neither target of the pair reads what the GPU wrote to the memory last: an R32 texture over it holds the
+    // depth after a depth write and the colour bits after a colour write, also when the earlier read's lookup is remembered.
+    [Fact]
+    public void AnR32ReadOfAKeptTargetPair_ReadsTheNewestWriter()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var pair = new KeptTargetPair(harness, harness.MapBacked(0x20000, ReadWrite));
+        pair.DrawColor();
+        pair.DrawDepth();
+        Assert.Equal(KeptTargetPair.DepthBits, pair.ReadR32());
+        pair.DrawColor();
+        Assert.Equal(KeptTargetPair.ColorBits, pair.ReadR32());
+        pair.DrawDepth();
+        Assert.Equal(KeptTargetPair.DepthBits, pair.ReadR32());
+        harness.Shutdown();
+    }
+
+    // A texel-buffer read of the pair's memory takes the bytes of the newest writer, whichever image the owner table lists first.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ATexelReadOfAKeptTargetPair_TakesTheNewestWriter(bool depthLast)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var pair = new KeptTargetPair(harness, address);
+        if (depthLast)
+        {
+            pair.DrawColor();
+            pair.DrawDepth();
+        }
+        else
+        {
+            pair.DrawDepth();
+            pair.DrawColor();
+        }
+
+        var (buffer, offset) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, KeptTargetPair.Bytes, isWritten: false, isTexelBuffer: true));
+        Assert.Equal(depthLast ? KeptTargetPair.DepthBits : KeptTargetPair.ColorBits, harness.ReadBufferBytes(buffer, offset, KeptTargetPair.Bytes));
+        harness.Shutdown();
+    }
+
+    // A depth test that writes neither aspect is not a write: after a colour draw, a read-only bind of the kept depth target
+    // leaves the colour target the newer one, and an R32 read takes the colour bits.
+    [Fact]
+    public void AReadOnlyDepthBindOfAKeptTargetPair_LeavesTheColorNewest()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var pair = new KeptTargetPair(harness, harness.MapBacked(0x20000, ReadWrite));
+        pair.DrawDepth();
+        pair.DrawColor();
+        pair.BindDepthReadOnly();
+        Assert.Equal(KeptTargetPair.ColorBits, pair.ReadR32());
+        pair.DrawDepth();
+        Assert.Equal(KeptTargetPair.DepthBits, pair.ReadR32());
+        harness.Shutdown();
+    }
+
+    // Which target of a kept pair a use names depends on the writes before it in stream order, which a render worker's segment
+    // applies only at its join: every worker lookup of the pair's memory, of either target or a read, goes to the serial path.
+    [Fact]
+    public void WorkerLookupsOfAKeptTargetPair_GoToTheSerialPath()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var pair = new KeptTargetPair(harness, harness.MapBacked(0x20000, ReadWrite));
+        pair.DrawColor();
+        pair.DrawDepth();
+        foreach (var request in new[] { pair.ColorRequest, pair.DepthRequest, pair.ReadRequest })
+        {
+            var local = request;
+            Assert.False(harness.Images.TryFindImageForSlice(ref local, false, out _));
+        }
+
+        harness.Shutdown();
+    }
+
+    // A 64x1 A2B10G10R10 colour target and a D32S8 depth target over the same 256 bytes, kept apart; each draw clears its image.
+    // One row of 64 texels: a buffer copy of a linear image places each row at its aligned pitch.
+    private sealed class KeptTargetPair
+    {
+        public const ulong Bytes = 256;
+        public static readonly byte[] ColorBits = ImageCacheTestSupport.Bytes(Enumerable.Repeat(0xc00003ffu, 64).ToArray());
+        public static readonly byte[] DepthBits = ImageCacheTestSupport.Bytes(Enumerable.Repeat(0x3ec00000u, 64).ToArray());
+        private readonly CacheHarness _harness;
+        private readonly ulong _address;
+        private readonly ImageRequest _color;
+        private readonly ImageRequest _depth;
+
+        public KeptTargetPair(CacheHarness harness, ulong address)
+        {
+            _harness = harness;
+            _address = address;
+            _color = AsColorTarget(LinearRequest(address, Bytes, Format.A2B10G10R10UnormPack32, GuestPixelFormat.Bits10_10_10_2UNorm,
+                GuestImageType.Color2D, new Extent3D(64, 1, 1), 1, 4, 1));
+            var depth = AsDepthTarget(LinearRequest(address, Bytes, Format.R32Sfloat, GuestPixelFormat.Bits32Float,
+                GuestImageType.Color2D, new Extent3D(64, 1, 1), 1, 4, 1), Format.D32SfloatS8Uint);
+            depth.Description.Stencil = new GuestSpan(address + 0x10000, 64);
+            depth.View = depth.View with { Aspect = ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit };
+            _depth = depth;
+        }
+
+        public void DrawColor() => Draw(_color, (vk, command, image) =>
+        {
+            var clear = new ClearColorValue(1f, 0f, 0f, 1f);
+            var range = new ImageSubresourceRange(ImageAspectFlags.ColorBit, 0, 1, 0, 1);
+            vk.CmdClearColorImage(command, image, ImageLayout.General, &clear, 1, &range);
+        });
+
+        public void DrawDepth() => Draw(_depth, (vk, command, image) =>
+        {
+            var clear = new ClearDepthStencilValue(0.375f, 0);
+            var range = new ImageSubresourceRange(ImageAspectFlags.DepthBit, 0, 1, 0, 1);
+            vk.CmdClearDepthStencilImage(command, image, ImageLayout.General, &clear, 1, &range);
+        });
+
+        public ImageRequest ColorRequest => _color;
+
+        public ImageRequest DepthRequest => _depth;
+
+        public ImageRequest ReadRequest => LinearRequest(_address, Bytes, Format.R32Sfloat, GuestPixelFormat.Bits32Float, GuestImageType.Color2D,
+            new Extent3D(64, 1, 1), 1, 4, 1);
+
+        public byte[] ReadR32()
+        {
+            var read = ReadRequest;
+            var image = _harness.Image(_harness.Acquire(ref read));
+            return _harness.ReadImageBytes(image, image.Description.IsDepth ? ImageAspectFlags.DepthBit : ImageAspectFlags.ColorBit);
+        }
+
+        // Binds the depth target for a test that writes neither aspect.
+        public void BindDepthReadOnly()
+        {
+            var local = _depth;
+            var imageIdentifier = _harness.Find(ref local);
+            _harness.Worker.Run(() => _harness.Images.AcquireDepthTargetView(imageIdentifier, local, writes: false));
+        }
+
+        private void Draw(ImageRequest request, Action<Vk, CommandBuffer, Silk.NET.Vulkan.Image> clear)
+        {
+            var local = request;
+            var imageIdentifier = _harness.Acquire(ref local);
+            _harness.MarkGpuWritten(imageIdentifier);
+            _harness.Worker.Run(() =>
+            {
+                var image = _harness.Image(imageIdentifier);
+                var command = new CommandBuffer(_harness.Scheduler.Current.Handle);
+                image.Transition(AccessFlags.TransferWriteBit, null, command);
+                clear(_harness.Vulkan.Vk, command, image.Backing.Handle);
+            });
+        }
     }
 }

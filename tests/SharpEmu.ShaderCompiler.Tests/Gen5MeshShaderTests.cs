@@ -265,6 +265,48 @@ public sealed class Gen5MeshShaderTests
         ValidateWithInstalledSdk(shader.Spirv);
     }
 
+    // 128 vertices of fourteen parameters, a position and a point size fill 32,768 bytes of mesh output (16 bytes per
+    // location of each vertex, Vulkan "Mesh Shader Output"), so a CullPrimitiveEXT output per primitive would add
+    // 2,048 more. Degenerate culling declares none and keeps every other output.
+    [Theory]
+    [InlineData(false, 34816ul)]
+    [InlineData(true, 32768ul)]
+    public void DegenerateCullingKeepsEveryOtherOutputOfAFullProgram(bool degenerate, ulong bytes)
+    {
+        var instructions = new List<Gen5ShaderInstruction>();
+        void Add(Gen5ShaderInstruction instruction) => instructions.Add(instruction with { Pc = (uint)instructions.Count * 8 });
+        Gen5ShaderInstruction Export(uint target, uint mask, bool done = false) => new(0, Gen5ShaderEncoding.Exp, "Exp", [0, 0],
+            [Gen5Operand.Vector(0), Gen5Operand.Vector(1), Gen5Operand.Vector(2), Gen5Operand.Vector(3)], [],
+            new Gen5ExportControl(target, mask, false, done, false));
+        Add(ResourceTestProgram.MoveScalar(0, 124, 3 | (1u << 12)));
+        Add(new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Sopp, "SSendmsg", [0xBF900009], [], [], null));
+        Add(Export(12, 15));
+        Add(Export(13, 1));
+        for (var location = 0u; location < 14; location++)
+            Add(Export(32 + location, 15));
+        Add(Export(20, 1, done: true));
+        Add(ResourceTestProgram.EndProgram(0));
+        var (plan, resources, layout) = ResourceTestProgram.Prepare(ResourceTestProgram.Program([.. instructions]), ShaderStage.Mesh,
+            userDataCount: 0);
+        var request = new ShaderCompileRequest(plan, resources, layout)
+        {
+            WaveSize = 32, LocalSizeX = 32, PositionExportControl = (1u << 21) | (1u << 16),
+            Mesh = new MeshShaderConfiguration(128, 128, 0, 1, 3, 0, CullsByDegenerateIndices: degenerate),
+        };
+        var (auxiliary, layer) = Gen5SpirvTranslator.MeshAuxiliaryOutputs(request, out _);
+        Assert.Equal((1u, false), (auxiliary, layer));
+        Assert.Equal(bytes, request.Mesh!.Value.OutputMemoryBytes(MeshShaderConfiguration.ParameterLocations(request).Length,
+            32, 32, auxiliary, layer, false));
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var builtIns = ReadInstructions(shader.Spirv)
+            .Where(instruction => instruction.Op == SpirvOp.Decorate && instruction.Operands[1] == (uint)SpirvDecoration.BuiltIn)
+            .Select(instruction => (SpirvBuiltIn)instruction.Operands[2]).ToHashSet();
+        Assert.Equal(!degenerate, builtIns.Contains(SpirvBuiltIn.CullPrimitiveExt));
+        Assert.Superset(new HashSet<SpirvBuiltIn> { SpirvBuiltIn.Position, SpirvBuiltIn.PointSize, SpirvBuiltIn.PrimitiveTriangleIndicesExt },
+            builtIns);
+        ValidateWithInstalledSdk(shader.Spirv);
+    }
+
     [Fact]
     public void PairedMeshSaveexecDoesNotTruncateTheUpperMask()
     {
@@ -408,6 +450,120 @@ public sealed class Gen5MeshShaderTests
             Mesh = new MeshShaderConfiguration(32, 16, 0, 8, 24, 0, true, 32),
         };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        ValidateWithInstalledSdk(shader.Spirv);
+    }
+
+    // POS1 holds the clip and cull distances of the first distance vector (bit 22), or the point size in x of the
+    // misc vector (bits 21 and 16). They reach the per-vertex outputs after SetMeshOutputsEXT like the layer.
+    [Theory]
+    [InlineData((1u << 22) | 1u, SpirvCapability.ClipDistance, 1u, false)]
+    [InlineData((1u << 22) | (1u << 8), SpirvCapability.CullDistance, 1u, false)]
+    [InlineData((1u << 22) | 0xFu, SpirvCapability.ClipDistance, 1u, false)]
+    [InlineData((1u << 22) | (0xFu << 8), SpirvCapability.CullDistance, 1u, false)]
+    [InlineData((1u << 22) | 0x3u | (0xCu << 8), SpirvCapability.CullDistance, 2u, false)]
+    [InlineData((1u << 21) | (1u << 16), SpirvCapability.MeshShadingExt, 1u, false)]
+    [InlineData((1u << 21) | (1u << 16) | (1u << 18), SpirvCapability.MeshShadingExt, 1u, true)]
+    public void MeshAuxiliaryExportsWriteDistancesAndPointSize(uint positionControl, SpirvCapability capability,
+        uint locations, bool layer)
+    {
+        var program = ResourceTestProgram.Program(
+            new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Exp, "Exp", [0u, 0u],
+                [Gen5Operand.Vector(0), Gen5Operand.Vector(1), Gen5Operand.Vector(2), Gen5Operand.Vector(3)], [],
+                new Gen5ExportControl(13, 15, false, false, false)), ResourceTestProgram.EndProgram(8));
+        var (plan, resources, layout) = ResourceTestProgram.Prepare(program, ShaderStage.Mesh);
+        var request = new ShaderCompileRequest(plan, resources, layout)
+        {
+            WaveSize = 32, LocalSizeX = 32, PositionExportControl = positionControl,
+            Mesh = new MeshShaderConfiguration(32, 16, 0, 8, 24, 0, true, 32),
+        };
+        Assert.Equal((locations, layer), Gen5SpirvTranslator.MeshAuxiliaryOutputs(request, out _));
+        // Upstream's entry points read the same scan.
+        Assert.Equal(((int)locations, layer), Gen5SpirvTranslator.MeshAuxiliaryOutputs(request));
+        var described = Gen5SpirvTranslator.DescribeMeshAuxiliaryOutputs(request);
+        Assert.Equal(locations, (described.PointSize ? 1u : 0u) + (described.Clip + 3) / 4 + (described.Cull + 3) / 4);
+        Assert.Equal(layer, described.Layer);
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        Assert.Contains((uint)capability, new SpirvModuleInspector(shader.Spirv).Capabilities);
+        ValidateWithInstalledSdk(shader.Spirv);
+    }
+
+    [Theory]
+    [InlineData(32u, 32u, false)]
+    [InlineData(64u, 32u, true)]
+    [InlineData(64u, 64u, true)]
+    public void MeshViewportIndexWritesThePackedFieldPerPrimitive(uint wave, uint subgroup, bool layer)
+    {
+        var program = ResourceTestProgram.Program(
+            new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Exp, "Exp", [0u, 0u],
+                [Gen5Operand.Vector(0), Gen5Operand.Vector(1), Gen5Operand.Vector(2), Gen5Operand.Vector(3)], [],
+                new Gen5ExportControl(13, 4, false, false, false)), ResourceTestProgram.EndProgram(8));
+        var (plan, resources, layout) = ResourceTestProgram.Prepare(program, ShaderStage.Mesh);
+        var request = new ShaderCompileRequest(plan, resources, layout)
+        {
+            WaveSize = wave, LocalSizeX = wave,
+            PositionExportControl = (1u << 21) | (1u << 19) | (layer ? 1u << 18 : 0),
+            Mesh = new MeshShaderConfiguration(wave, 16, 2, 8, 24, 0, true, subgroup),
+        };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var module = ReadInstructions(shader.Spirv);
+        var viewport = Assert.Single(module, i => i.Op == SpirvOp.Decorate &&
+            i.Operands is [_, (uint)SpirvDecoration.BuiltIn, (uint)SpirvBuiltIn.ViewportIndex]).Operands[0];
+        // The module names the device features its viewport index and layer outputs need, which the presenter checks
+        // before it creates the module (RenderHostDeviceTests.MeshLayerAndViewport_RejectMissingDeviceFeatures).
+        var capabilities = new SpirvModuleInspector(shader.Spirv).Capabilities;
+        Assert.Contains((uint)SpirvCapability.MeshShadingExt, capabilities);
+        Assert.Contains((uint)SpirvCapability.ShaderViewportIndex, capabilities);
+        Assert.Equal(layer, capabilities.Contains((uint)SpirvCapability.ShaderLayer));
+        Assert.Equal(layer, module.Any(i => i.Op == SpirvOp.Decorate &&
+            i.Operands is [_, (uint)SpirvDecoration.BuiltIn, (uint)SpirvBuiltIn.Layer]));
+        Assert.Contains(module, i => i.Op == SpirvOp.Decorate &&
+            i.Operands.SequenceEqual(new[] { viewport, (uint)SpirvDecoration.PerPrimitiveExt }));
+        var constants = Constants(module);
+        var commit = module.Skip(module.FindIndex(i => i.Op == SpirvOp.SetMeshOutputsExt) + 1).ToArray();
+        var extracts = commit.Where(i => i.Op == SpirvOp.BitFieldUExtract &&
+            constants[i.Operands[3]] == 16 && constants[i.Operands[4]] == 4).Select(i => i.Operands[1]).ToHashSet();
+        var pointers = commit.Where(i => i.Op == SpirvOp.AccessChain && i.Operands[2] == viewport)
+            .Select(i => i.Operands[1]).ToHashSet();
+        Assert.Equal(wave / subgroup, (uint)commit.Count(i => i.Op == SpirvOp.Store &&
+            pointers.Contains(i.Operands[0]) && extracts.Contains(i.Operands[1])));
+        ValidateWithInstalledSdk(shader.Spirv);
+    }
+
+    // A vertex that skips its point size export keeps the default size 1.0: each logical half of a lane commits the
+    // point size from a private value that starts at 1.0, not at zero.
+    [Theory]
+    [InlineData(32u, 32u)]
+    [InlineData(64u, 32u)]
+    public void MeshPointSizeStartsAtOne(uint wave, uint subgroup)
+    {
+        var program = ResourceTestProgram.Program(
+            new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Exp, "Exp", [0u, 0u],
+                [Gen5Operand.Vector(0), Gen5Operand.Vector(1), Gen5Operand.Vector(2), Gen5Operand.Vector(3)], [],
+                new Gen5ExportControl(13, 1, false, false, false)), ResourceTestProgram.EndProgram(8));
+        var (plan, resources, layout) = ResourceTestProgram.Prepare(program, ShaderStage.Mesh);
+        var request = new ShaderCompileRequest(plan, resources, layout)
+        {
+            WaveSize = wave, LocalSizeX = wave, PositionExportControl = (1u << 21) | (1u << 16),
+            Mesh = new MeshShaderConfiguration(wave, 16, 0, 8, 24, 0, true, subgroup),
+        };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var module = ReadInstructions(shader.Spirv);
+        var constants = Constants(module);
+        var output = Assert.Single(module, i => i.Op == SpirvOp.Decorate &&
+            i.Operands is [_, (uint)SpirvDecoration.BuiltIn, (uint)SpirvBuiltIn.PointSize]).Operands[0];
+        var elements = module.Where(i => i.Op == SpirvOp.AccessChain && i.Operands[2] == output).Select(i => i.Operands[1]).ToHashSet();
+        var loads = module.Where(i => i.Op == SpirvOp.Load).ToDictionary(i => i.Operands[1], i => i.Operands[2]);
+        var values = module.Where(i => i.Op == SpirvOp.Store && elements.Contains(i.Operands[0]))
+            .Select(i => loads[i.Operands[1]]).ToHashSet();
+        Assert.Equal(wave / subgroup, (uint)values.Count);
+        foreach (var value in values)
+        {
+            var variable = Assert.Single(module, i => i.Op == SpirvOp.Variable && i.Operands[1] == value);
+            Assert.Equal((uint)SpirvStorageClass.Private, variable.Operands[2]);
+            Assert.Equal(4, variable.Operands.Length);
+            Assert.True(constants.TryGetValue(variable.Operands[3], out var initial), "the point size starts at a null constant");
+            Assert.Equal(0x3F80_0000ul, initial);
+        }
         ValidateWithInstalledSdk(shader.Spirv);
     }
 

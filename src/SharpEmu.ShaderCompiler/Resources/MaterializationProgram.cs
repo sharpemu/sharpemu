@@ -28,6 +28,122 @@ internal sealed partial class MaterializationProgram
     {
         public ReadStep[] Reads = [];
         public Step[] Steps = [];
+        public ReadLayout? Layout;
+    }
+
+    private readonly record struct WordRun(int Start, int End, int Bytes);
+
+    // A level often loads each descriptor in consecutive words from one pointer. Only the
+    // offsets and result registers are static. Resolve the live pointers and read the bytes
+    // again on every call, including a kept program's revalidation.
+    private sealed class ReadLayout(WordRun[] runs, int[] targets, int[] offsets)
+    {
+        public static ReadLayout? Build(ReadStep[] reads)
+        {
+            if (reads.Length < MinimumRunWords) return null;
+
+            var runs = new List<WordRun>();
+            var offsets = new int[reads.Length];
+            var useful = false;
+            for (var start = 0; start < reads.Length;)
+            {
+                ref readonly var first = ref reads[start];
+                var origin = RelativeOffset(first);
+                var last = origin;
+                var end = start + 1;
+                while (end < reads.Length)
+                {
+                    ref readonly var next = ref reads[end];
+                    var offset = RelativeOffset(next);
+                    if (first.Kind != next.Kind || first.Low != next.Low || first.High != next.High || first.Offset != next.Offset ||
+                        first.Records != next.Records || first.Word3 != next.Word3 || offset < last || offset - last > sizeof(uint) ||
+                        offset - origin >= MaximumRunBytes)
+                        break;
+                    // V# loads add the dynamic offset before alignment, and reject negative immediates.
+                    if (first.Kind == ScalarValueKind.ScalarBufferWord && (first.Immediate < 0 || next.Immediate < 0 ||
+                        (first.Offset >= 0 && ((first.Immediate ^ next.Immediate) & 3) != 0)))
+                        break;
+                    offsets[end++] = (int)(offset - origin);
+                    last = offset;
+                }
+                var bytes = (int)(last - origin) + sizeof(uint);
+                useful |= bytes > sizeof(uint);
+                runs.Add(new WordRun(start, end, bytes));
+                start = end;
+            }
+            return useful ? new([.. runs], Array.ConvertAll(reads, read => read.Target), offsets) : null;
+        }
+
+        private static long RelativeOffset(ReadStep read) => read.Kind == ScalarValueKind.ScalarBufferWord
+            ? (read.Immediate + read.ConstantOffset) & ~3L
+            : (read.Immediate & ~3L) + (read.ConstantOffset & ~3u);
+
+        public bool TryRead(ReadStep[] reads, ResourceRuntimeInputs inputs, Scratch scratch)
+        {
+            if (inputs.ReadResidentMemory is not { } resident || inputs.ReadMemory is null) return false;
+            scratch.EnsureReads(reads.Length);
+            var addresses = scratch.Addresses;
+            var prepare = inputs.ReadsClean ? null : inputs.PrepareWordReads;
+            ulong previous = 0;
+            foreach (var run in runs)
+            {
+                ref readonly var first = ref reads[run.Start];
+                var buffer = first.Kind == ScalarValueKind.ScalarBufferWord;
+                if (!scratch.Valid[first.Low] || !scratch.Valid[first.High] || (first.Offset >= 0 && !scratch.Valid[first.Offset]) ||
+                    (buffer && (!scratch.Valid[first.Records] || !scratch.Valid[first.Word3])))
+                    return false;
+
+                var high = scratch.Values[first.High];
+                var pointer = ((high << 32) | (uint)scratch.Values[first.Low]) & AddressMask;
+                var records = buffer ? scratch.Values[first.Records] : 0;
+                var dynamicOffset = first.Offset >= 0 ? (uint)scratch.Values[first.Offset] : 0;
+                if ((pointer & ~3ul) == 0 || RuntimeValueEvaluator.ResolveRawAddress(first.Kind, pointer, high, records, first.Immediate,
+                    dynamicOffset + first.ConstantOffset, out var address) != RuntimeValueEvaluator.RawAddress.Read)
+                    return false;
+
+                // Monotone offsets make the last word the tightest bound. On overflow or a
+                // partially out-of-bounds V# the ordinary evaluator handles each word.
+                ref readonly var last = ref reads[run.End - 1];
+                if (run.Bytes > sizeof(uint) && (buffer
+                    ? RuntimeValueEvaluator.ResolveRawAddress(last.Kind, pointer, high, records, last.Immediate,
+                        dynamicOffset + last.ConstantOffset, out _) != RuntimeValueEvaluator.RawAddress.Read
+                    : (ulong)(run.Bytes - sizeof(uint)) > AddressMask - address))
+                    return false;
+
+                // The normal reader can merge adjacent reads from different pointers, and
+                // dynamic read order sorts by address. Fall back before invoking any host hook.
+                if (run.Start != 0 && (address - previous <= sizeof(uint) || (!StaticReadOrder && address < previous)))
+                    return false;
+
+                previous = address + (uint)(run.Bytes - sizeof(uint));
+                addresses[run.Start] = address;
+                scratch.NullBases[run.Start] = pointer;
+                if (prepare is not null)
+                    for (var i = run.Start + 1; i < run.End; i++) addresses[i] = address + (uint)offsets[i];
+            }
+
+            prepare?.Invoke(addresses.AsSpan(0, reads.Length));
+            foreach (var run in runs)
+            {
+                var address = addresses[run.Start];
+                if (run.Bytes > sizeof(uint))
+                {
+                    var bytes = scratch.ReadBuffer(run.Bytes);
+                    if (resident(address, bytes, inputs.ReadsClean))
+                    {
+                        for (var i = run.Start; i < run.End; i++)
+                        {
+                            scratch.Values[targets[i]] = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(bytes[offsets[i]..]);
+                            scratch.Valid[targets[i]] = true;
+                        }
+                        continue;
+                    }
+                }
+                for (var i = run.Start; i < run.End; i++)
+                    ReadWord(inputs, address + (uint)offsets[i], scratch.NullBases[run.Start], reads[i].Absolute, targets[i], scratch.Values, scratch.Valid);
+            }
+            return true;
+        }
     }
 
     private readonly int _registerCount;
@@ -51,13 +167,19 @@ internal sealed partial class MaterializationProgram
         public int[] Targets = new int[64];
         public ulong[] NullBases = new ulong[64];
         public bool[] Absolute = new bool[64];
-        public byte[] Bytes = new byte[1024];
+        private byte[] _bytes = new byte[1024];
         public int Count;
 
         // Active-source arrays by length: TryRunInto reads its array before the scratch goes back to the thread.
         private readonly bool[]?[] _activeSources = new bool[]?[65];
 
         public bool[] ActiveSources(int count) => count < _activeSources.Length ? _activeSources[count] ??= new bool[count] : new bool[count];
+
+        public Span<byte> ReadBuffer(int length)
+        {
+            if (_bytes.Length < length) _bytes = new byte[Math.Max(length, _bytes.Length * 2)];
+            return _bytes.AsSpan(0, length);
+        }
 
         public void Ensure(int registers)
         {
@@ -68,16 +190,19 @@ internal sealed partial class MaterializationProgram
             }
         }
 
+        public void EnsureReads(int count)
+        {
+            if (count <= Addresses.Length) return;
+            var size = Math.Max(count, Addresses.Length * 2);
+            Array.Resize(ref Addresses, size);
+            Array.Resize(ref Targets, size);
+            Array.Resize(ref NullBases, size);
+            Array.Resize(ref Absolute, size);
+        }
+
         public void Add(ulong address, int target, ulong baseAddress, bool absolute)
         {
-            if (Count == Addresses.Length)
-            {
-                Array.Resize(ref Addresses, Count * 2);
-                Array.Resize(ref Targets, Count * 2);
-                Array.Resize(ref NullBases, Count * 2);
-                Array.Resize(ref Absolute, Count * 2);
-            }
-
+            if (Count == Addresses.Length) EnsureReads(Count + 1);
             Addresses[Count] = address;
             Targets[Count] = target;
             NullBases[Count] = baseAddress;
@@ -417,7 +542,7 @@ internal sealed partial class MaterializationProgram
                     Array.Sort(levelReads, CompareReadOrder);
                 }
 
-                levels[level] = new Level { Reads = levelReads, Steps = [.. steps[level]] };
+                levels[level] = new Level { Reads = levelReads, Steps = [.. steps[level]], Layout = ReadLayout.Build(levelReads) };
             }
 
             return new MaterializationProgram(_constants.Count, [.. _constants], [.. _constantValid], levels, sourceWords, tableWords, tableOffsets,
@@ -484,7 +609,7 @@ internal sealed partial class MaterializationProgram
         Span<ulong> operands = stackalloc ulong[8];
         foreach (var level in _levels)
         {
-            if (level.Reads.Length != 0)
+            if (level.Reads.Length != 0 && !(level.Layout?.TryRead(level.Reads, inputs, scratch) ?? false))
             {
                 ReadLevel(level.Reads, inputs, scratch);
             }
@@ -767,6 +892,13 @@ internal sealed partial class MaterializationProgram
             absolute[position + 1] = isAbsolute;
         }
 
+        // Every address of the level is known before the first read: a host that waits for GPU-written words can bring
+        // the ones in different places in together instead of once per word read.
+        if (count > 1 && inputs.PrepareWordReads is { } prepare && inputs.ReadMemory is not null && !inputs.ReadsClean)
+        {
+            prepare(addresses.AsSpan(0, count));
+        }
+
         var resident = inputs.ReadResidentMemory;
         var start = 0;
         while (start < count)
@@ -804,12 +936,7 @@ internal sealed partial class MaterializationProgram
         var addresses = scratch.Addresses;
         var first = addresses[start];
         var length = checked((int)(addresses[end - 1] - first) + sizeof(uint));
-        if (scratch.Bytes.Length < length)
-        {
-            scratch.Bytes = new byte[Math.Max(length, scratch.Bytes.Length * 2)];
-        }
-
-        var bytes = scratch.Bytes.AsSpan(0, length);
+        var bytes = scratch.ReadBuffer(length);
         if (!reader(first, bytes, clean))
         {
             return false;

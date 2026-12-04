@@ -773,7 +773,8 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         private static string MultisampleKey(PipelineMultisampleStateCreateInfo* multisample) =>
-            $"{(int)multisample->RasterizationSamples},{(bool)multisample->SampleShadingEnable},{multisample->MinSampleShading}";
+            $"{(int)multisample->RasterizationSamples},{(bool)multisample->SampleShadingEnable},{multisample->MinSampleShading}," +
+            $"{(bool)multisample->AlphaToCoverageEnable}";
 
         private static string VertexInputKey(GraphicsPipelineCreateInfo* info, PipelineDynamicStateCreateInfo* dynamicState)
         {
@@ -840,8 +841,12 @@ internal static unsafe partial class VulkanVideoPresenter
             return -1;
         }
 
+        // Separate guest programs can produce byte-identical module payloads. Internal helper modules keep their native identity.
+        private string LibraryShaderKey(ulong module) => _shaderModuleCacheIdentities.TryGetValue(module, out var digest)
+            ? digest : $"handle-{module:X}";
+
         // Depth bias enable and line width are dynamic.
-        private static string PreRasterizationKey(RenderPipelineEntry entry, GraphicsPipelineCreateInfo* info,
+        private string PreRasterizationKey(RenderPipelineEntry entry, GraphicsPipelineCreateInfo* info,
             PipelineDynamicStateCreateInfo* dynamicState)
         {
             var stage = info->PStages[0];
@@ -850,16 +855,16 @@ internal static unsafe partial class VulkanVideoPresenter
             var clipControl = viewport->PNext is null ? "-" : ((bool)((PipelineViewportDepthClipControlCreateInfoEXT*)viewport->PNext)->NegativeOneToOne).ToString();
             var raster = info->PRasterizationState;
             var depthClip = raster->PNext is null ? "-" : ((bool)((PipelineRasterizationDepthClipStateCreateInfoEXT*)raster->PNext)->DepthClipEnable).ToString();
-            return $"pr;{stage.Module.Handle:X};{(int)stage.Stage};{(int)stage.Flags}{task};{entry.VertexSetSignature};" +
+            return $"pr;{LibraryShaderKey(stage.Module.Handle)};{_heapSetLayout.Handle:X};{(int)stage.Stage};{(int)stage.Flags}{task};{entry.VertexSetSignature};" +
                 $"{clipControl};{(int)raster->PolygonMode};{(int)raster->CullMode};{(int)raster->FrontFace};{depthClip};" +
                 $"{(bool)raster->DepthClampEnable};{(bool)raster->RasterizerDiscardEnable};" +
                 DynamicKey(dynamicState);
         }
 
         // The pixel stage part depends on the program, its set and the sample state: depth and stencil state are dynamic.
-        private static string FragmentKey(ulong pixelModule, string pixelSetSignature,
+        private string FragmentKey(ulong pixelModule, string pixelSetSignature,
             PipelineMultisampleStateCreateInfo* multisample, PipelineDynamicStateCreateInfo* dynamicState) =>
-            $"fs;{pixelModule:X};{pixelSetSignature};{MultisampleKey(multisample)};" + DynamicKey(dynamicState);
+            $"fs;{LibraryShaderKey(pixelModule)};{_heapSetLayout.Handle:X};{pixelSetSignature};{MultisampleKey(multisample)};" + DynamicKey(dynamicState);
 
         private static string OutputKey(GraphicsPipelineCreateInfo* info)
         {

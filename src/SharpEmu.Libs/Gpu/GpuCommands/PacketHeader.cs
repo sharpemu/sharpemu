@@ -8,9 +8,14 @@ public static class PacketHeader
 {
     public const uint FillerHeader = 0x8000_0000u;
 
+    // A type-3 NOP whose count field is all ones is one dword long (a header-only NOP, as a one-dword NOP is written).
+    public const uint HeaderOnlyNop = 0xFFFF_1000u;
+
     public const uint MaxLength = 0x3FFFu + 2u;
 
-    public static uint Length(uint header) => ((header >> 16) & 0x3FFFu) + 2u;
+    public static bool IsHeaderOnlyNop(uint header) => (header & 0xFFFF_FF00u) == HeaderOnlyNop;
+
+    public static uint Length(uint header) => IsHeaderOnlyNop(header) ? 1u : ((header >> 16) & 0x3FFFu) + 2u;
 
     public static uint Opcode(uint header) => (header >> 8) & 0xFFu;
 

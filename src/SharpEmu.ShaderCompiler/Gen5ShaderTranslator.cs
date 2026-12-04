@@ -448,6 +448,37 @@ public static partial class Gen5ShaderTranslator
                 }
             }
 
+            if (name == "DsBvhStackPush8Pop1RtnB32" &&
+                (((word & 0x2ffff) is < 8 or > 31) || ((words[1] >> 16) & 255) > 248 ||
+                 (words[1] >> 24) == (words[1] & 255)))
+            {
+                error = $"invalid BVH stack operands or capacity pc=0x{pc:X}";
+                return false;
+            }
+
+            if (name == "ImageBvh8IntersectRay")
+            {
+                var data = (words[1] >> 8) & 255;
+                var addressRegister = words[1] & 255;
+                var contiguous = words.Length == 2;
+                if ((word & 0x8F00) != 0x8F00 || (words[1] >> 30) != 0 ||
+                    words.Length is not (2 or 4) || data > 246 || (contiguous && addressRegister > 245))
+                {
+                    error = $"invalid BVH8 operand encoding pc=0x{pc:X}";
+                    return false;
+                }
+
+                var origin = contiguous ? addressRegister + 4 : words[2] >> 24;
+                var direction = contiguous ? addressRegister + 7 : words[3] & 255;
+                if (origin > 253 || direction > 253 || (origin < direction + 3 && direction < origin + 3) ||
+                    new uint[] { data + 2, data + 3, data + 6, data + 7 }.Any(reg =>
+                        (reg >= origin && reg < origin + 3) || (reg >= direction && reg < direction + 3)))
+                {
+                    error = $"overlapping or out-of-range BVH8 instance outputs pc=0x{pc:X}";
+                    return false;
+                }
+            }
+
             var instruction = CreateInstruction(pc, encoding, name, words);
             if (instruction.Control is Gen5GlobalMemoryControl
                 {
@@ -725,6 +756,7 @@ public static partial class Gen5ShaderTranslator
         {
             0x03 => "SMovB32",
             0x04 => "SMovB64",
+            0x05 => "SCmovB32",
             0x06 => "SCmovB64",
             0x07 => "SNotB32",
             0x08 => "SNotB64",
@@ -910,6 +942,7 @@ public static partial class Gen5ShaderTranslator
             0x20 => "SInstPrefetch",
             0x21 => "SClause",
             0x23 => "SWaitcntDepctr",
+            0x28 => "STtraceDataImm",
             _ => string.Empty,
         };
 
@@ -1024,6 +1057,9 @@ public static partial class Gen5ShaderTranslator
             0x5F => "VFractF16",
             0x60 => "VSinF16",
             0x61 => "VCosF16",
+            0x63 => "VCvtNormI16F16",
+            0x64 => "VCvtNormU16F16",
+            0x65 => "VSwapB32",
             _ => string.Empty,
         };
 
@@ -1058,6 +1094,8 @@ public static partial class Gen5ShaderTranslator
             0x03 => "VAddF32",
             0x04 => "VSubF32",
             0x05 => "VSubrevF32",
+            0x06 => "VFmacLegacyF32",
+            0x07 => "VMulLegacyF32",
             0x08 => "VMulF32",
             0x09 => "VMulI32I24",
             0x0B => "VMulU32U24",
@@ -1209,6 +1247,8 @@ public static partial class Gen5ShaderTranslator
             0x8C => "VCmpGtI16",
             0x8D => "VCmpNeI16",
             0x8E => "VCmpGeI16",
+            0x8F => "VCmpClassF16",
+            0x9F => "VCmpxClassF16",
             0x98 => "VCmpxClassF32",
             0xA9 => "VCmpLtU16",
             0xAA => "VCmpEqU16",
@@ -1359,6 +1399,8 @@ public static partial class Gen5ShaderTranslator
             0x103 => "VAddF32",
             0x104 => "VSubF32",
             0x105 => "VSubrevF32",
+            0x106 => "VFmacLegacyF32",
+            0x107 => "VMulLegacyF32",
             0x108 => "VMulF32",
             0x109 => "VMulI32I24",
             0x10B => "VMulU32U24",
@@ -1388,6 +1430,7 @@ public static partial class Gen5ShaderTranslator
             0x135 => "VMulF16",
             0x139 => "VMaxF16",
             0x13A => "VMinF16",
+            0x140 => "VFmaLegacyF32",
             0x141 => "VMadF32",
             0x142 => "VMadI32I24",
             0x143 => "VMadU32U24",
@@ -1487,6 +1530,8 @@ public static partial class Gen5ShaderTranslator
             0x1DD => "VTruncF16",
             0x1DE => "VRndneF16",
             0x1DF => "VFractF16",
+            0x1E3 => "VCvtNormI16F16",
+            0x1E4 => "VCvtNormU16F16",
             0x1E0 => "VSinF16",
             0x1E1 => "VCosF16",
             0x1D6 => "VRsqF16",
@@ -1522,9 +1567,10 @@ public static partial class Gen5ShaderTranslator
             0x347 => "VAddLshlU32",
             0x36D => "VAdd3U32",
             0x36F => "VLshlOrU32",
-            // V_SUB_NC_I32 / V_ADD_NC_I32 (VOP3-only).
-            0x376 => "VSubI32",
-            0x37F => "VAddI32",
+            // V_SUB_NC_I32 / V_ADD_NC_I32 (VOP3-only). Without CLAMP they wrap like V_SUB_NC_U32 / V_ADD_NC_U32 and
+            // take those names; CLAMP (bit 15) saturates them in the signed range, which only their own names express.
+            0x376 => ((word >> 15) & 1) != 0 ? "VSubNcI32" : "VSubI32",
+            0x37F => ((word >> 15) & 1) != 0 ? "VAddNcI32" : "VAddI32",
             0x178 => "VXor3B32",
             // VOP1 opcodes 0x50-0x53 are available through VOP3 as opcodes 0x1D0-0x1D3.
             0x1D0 => "VCvtF16U16",
@@ -1548,6 +1594,8 @@ public static partial class Gen5ShaderTranslator
             0x314 => "VLshlrevB16",
             0x305 => "VMulLoU16",
             0x311 => "VPackB32F16",
+            0x312 => "VCvtPknormI16F16",
+            0x313 => "VCvtPknormU16F16",
             0x340 => "VMadU16",
             // VOP3-encoded half-precision parameter interpolation (gfx10.3).
             0x342 => "VInterpP1llF16",
@@ -1692,6 +1740,7 @@ public static partial class Gen5ShaderTranslator
             0x30 => "DsCmpstRtnB32",
             0x35 => "DsSwizzleB32",
             0x36 => "DsReadB32",
+            0xE1 => "DsBvhStackPush8Pop1RtnB32",
             0x37 => "DsRead2B32",
             0x38 => "DsRead2St64B32",
             0x39 => "DsReadI8",
@@ -2116,22 +2165,39 @@ public static partial class Gen5ShaderTranslator
             0x6F => "ImageSampleCCdClO",
             0xA0 => "ImageSampleA",
             0xA1 => "ImageSampleClA",
+            0xA2 => "ImageSampleDG16",
+            0xA3 => "ImageSampleDClG16",
             0xA5 => "ImageSampleBA",
             0xA6 => "ImageSampleBClA",
             0xA8 => "ImageSampleCA",
             0xA9 => "ImageSampleCClA",
+            0xAA => "ImageSampleCDG16",
+            0xAB => "ImageSampleCDClG16",
             0xAD => "ImageSampleCBA",
             0xAE => "ImageSampleCBClA",
             0xB0 => "ImageSampleAO",
             0xB1 => "ImageSampleClAO",
+            0xB2 => "ImageSampleDOG16",
+            0xB3 => "ImageSampleDClOG16",
             0xB5 => "ImageSampleBAO",
             0xB6 => "ImageSampleBClAO",
             0xB8 => "ImageSampleCAO",
             0xB9 => "ImageSampleCClAO",
+            0xBA => "ImageSampleCDOG16",
+            0xBB => "ImageSampleCDClOG16",
             0xBD => "ImageSampleCBAO",
             0xBE => "ImageSampleCBClAO",
+            0xE5 => "ImageBvh8IntersectRay",
             0xE6 => "ImageBvhIntersectRay",
             0xE7 => "ImageBvh64IntersectRay",
+            0xE8 => "ImageSampleCdG16",
+            0xE9 => "ImageSampleCdClG16",
+            0xEA => "ImageSampleCCdG16",
+            0xEB => "ImageSampleCCdClG16",
+            0xEC => "ImageSampleCdOG16",
+            0xED => "ImageSampleCdClOG16",
+            0xEE => "ImageSampleCCdOG16",
+            0xEF => "ImageSampleCCdClOG16",
             _ => string.Empty,
         };
     }
@@ -2393,11 +2459,11 @@ public static partial class Gen5ShaderTranslator
             case Gen5ShaderEncoding.Sop1:
                 sources = [Gen5Operand.Source(word & 0xFF, literal)];
                 destinations = [Gen5Operand.Scalar((word >> 16) & 0x7F)];
-                if (opcode == "SCmovB64")
+                if (opcode is "SCmovB32" or "SCmovB64")
                 {
                     // CMOV is CSELECT with the old destination as the false
                     // source. Reuse its SCC, register-pair and EXEC handling.
-                    opcode = "SCselectB64";
+                    opcode = opcode == "SCmovB32" ? "SCselectB32" : "SCselectB64";
                     encoding = Gen5ShaderEncoding.Sop2;
                     sources = [sources[0], destinations[0]];
                 }
@@ -2744,7 +2810,7 @@ public static partial class Gen5ShaderTranslator
                         (extra >> 29) & 0x7,
                         0,
                         false,
-                        0,
+                        (word >> 11) & 3,
                         isExecCompare ? null : word & 0xFF);
                     break;
                 }
@@ -2808,6 +2874,9 @@ public static partial class Gen5ShaderTranslator
                     ((word >> 17) & 1) != 0);
                 sources = opcode switch
                 {
+                    "DsBvhStackPush8Pop1RtnB32" =>
+                        [Gen5Operand.Vector(vectorAddress), Gen5Operand.Vector(vectorData0),
+                         .. Enumerable.Range((int)vectorData1, 8).Select(r => Gen5Operand.Vector((uint)r))],
                     "DsAppend" or "DsConsume" or "DsReadAddtidB32" => [Gen5Operand.Scalar(124)],
                     // The count comes from the ADDR register of the first active lane.
                     "DsOrderedCount" => [Gen5Operand.Scalar(124), Gen5Operand.Vector(vectorAddress)],
@@ -2877,6 +2946,7 @@ public static partial class Gen5ShaderTranslator
                 };
                 destinations = opcode switch
                 {
+                    "DsBvhStackPush8Pop1RtnB32" => [Gen5Operand.Vector(vectorDestination), Gen5Operand.Vector(vectorAddress)],
                     "DsAppend" or "DsConsume" or "DsOrderedCount" => [
                         Gen5Operand.Vector(vectorDestination),
                     ],
@@ -3004,8 +3074,8 @@ public static partial class Gen5ShaderTranslator
                     sourceVectorRegister,
                     destinationVectorRegister,
                     usesFlatAddress ? uint.MaxValue : scalarAddress,
-                    // GFX10 FLAT offsets are 12-bit signed; bit 12 is DLC.
-                    SignExtend(word & 0xFFF, 12),
+                    // FLAT ignores bit 11. GLOBAL and SCRATCH use it as the sign bit.
+                    usesFlatAddress ? (int)(word & 0x7FF) : SignExtend(word & 0xFFF, 12),
                     globallyCoherent,
                     ((word >> 17) & 1) != 0,
                     usesFlatAddress);
@@ -3147,10 +3217,20 @@ public static partial class Gen5ShaderTranslator
                 if (opcode.StartsWith("ImageBvh", StringComparison.Ordinal))
                 {
                     var a16 = ((extra >> 30) & 1) != 0;
-                    var rayControl = new Gen5RayIntersectControl(vectorAddress, addressRegisters, vectorData, scalarResource, a16);
+                    var bvh8 = opcode == "ImageBvh8IntersectRay";
+                    if (bvh8 && words.Length == 4)
+                    {
+                        // NSA names a base pair, extent, mask, two three-register bases and node.
+                        var origin = addressRegisters[4];
+                        var direction = addressRegisters[5];
+                        var node = addressRegisters[6];
+                        addressRegisters.RemoveRange(4, addressRegisters.Count - 4);
+                        addressRegisters.AddRange([origin, origin + 1, origin + 2, direction, direction + 1, direction + 2, node]);
+                    }
+                    var rayControl = new Gen5RayIntersectControl(vectorAddress, addressRegisters, vectorData, scalarResource, a16) { Bvh8 = bvh8 };
                     // Node pointer (2 dwords for BVH64), extent, origin, then direction and
                     // inverse direction, which A16 packs as halves into three dwords.
-                    var addressCount = (opcode == "ImageBvh64IntersectRay" ? 2 : 1) + 1 + 3 + (a16 ? 3 : 6);
+                    var addressCount = bvh8 ? 11 : (opcode == "ImageBvh64IntersectRay" ? 2 : 1) + 1 + 3 + (a16 ? 3 : 6);
                     var raySources = new List<Gen5Operand>(addressCount + 1);
                     for (var component = 0; component < addressCount; component++)
                     {
@@ -3160,7 +3240,10 @@ public static partial class Gen5ShaderTranslator
                     raySources.Add(Gen5Operand.Scalar(scalarResource));
                     sources = raySources;
                     destinations = Enumerable
-                        .Range((int)vectorData, (int)Gen5RayIntersectControl.ResultDwords)
+                        .Range((int)vectorData, (int)rayControl.DestinationDwords)
+                        .Select(index => (uint)index)
+                        .Concat(bvh8 ? Enumerable.Range(4, 6).Select(rayControl.GetAddressRegister) : [])
+                        .Distinct()
                         .Select(index => Gen5Operand.Vector((uint)index))
                         .ToArray();
                     control = rayControl;
@@ -3219,6 +3302,13 @@ public static partial class Gen5ShaderTranslator
             }
         }
 
+        if (opcode == "VSwapB32")
+        {
+            var source = sources[0];
+            var destination = destinations[0];
+            sources = [source, destination];
+            destinations = [destination, source];
+        }
         return new Gen5ShaderInstruction(pc, encoding, opcode, words, sources, destinations, control);
     }
 

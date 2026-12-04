@@ -18,7 +18,7 @@ namespace SharpEmu.Libs.Tests.Gpu.Vulkan;
 
 // Device-address loads, stores and atomics compiled through a compile request and run
 // against a page table on the device.
-public sealed class DeviceAddressShaderTests(HeadlessVulkanFixture fixture, ITestOutputHelper output) : IClassFixture<HeadlessVulkanFixture>
+public sealed partial class DeviceAddressShaderTests(HeadlessVulkanFixture fixture, ITestOutputHelper output) : IClassFixture<HeadlessVulkanFixture>
 {
     private const ulong PageSize = Gen5SpirvTranslator.DeviceAddressPageSize;
     private const ulong GuestBase = 64 * PageSize;
@@ -186,34 +186,126 @@ public sealed class DeviceAddressShaderTests(HeadlessVulkanFixture fixture, ITes
         run.Finish(output, nameof(LinkedCalls_CallerReadsItsOwnProgramAddressAfterACall));
     }
 
-    // A partial wave: the lanes past the dispatch's thread count do not run, and the others run a call body whose comparison
-    // is a wave operation over the running lanes.
-    [Fact]
-    public void LinkedCalls_PartialWaveRunsTheCallBody()
+    // A partial wave: the lanes past the dispatch's thread count do not run, and the others run a call body, with or without
+    // a wave operation over the running lanes. The lanes past the thread count end before main's first block, so none
+    // skips a block whose warp syncs would wait for it.
+    [Theory]
+    [InlineData(1u, true)]
+    [InlineData(13u, true)]
+    [InlineData(20u, true)]
+    [InlineData(31u, true)]
+    [InlineData(1u, false)]
+    [InlineData(13u, false)]
+    [InlineData(20u, false)]
+    [InlineData(31u, false)]
+    public void LinkedCalls_PartialWaveRunsTheCallBody(uint threads, bool waveOperation)
     {
         var vulkan = fixture.Vulkan;
         if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
-        var caller = Program(MoveScalar(0, 14, 0x2000), MoveScalar(4, 15, 0), MoveScalar(8, 16, 10), MoveScalar(12, 17, 0),
-            Sop1(16, "SSwappcB64", 14, Gen5Operand.Scalar(14)),
-            Vop2(20, "VLshlrevB32", 4, Operand(2), Gen5Operand.Vector(0)),
-            BufferAccess(24, "BufferStoreDword", ResultRegister, 0, 1, vectorData: 1, offsetEnabled: true, vectorAddress: 4),
-            EndProgram(32));
-        var function = Program(Vop1(0, "VMovB32", 1, Gen5Operand.Scalar(16)),
-            Vopc(4, "VCmpGtU32", Operand(8), 0),
-            Vop2(8, "VCndmaskB32", 1, Operand(99), Gen5Operand.Vector(1)),
-            Sop1(12, "SSetpcB64", 0, Gen5Operand.Scalar(14)));
-        var linked = Gen5ShaderCallLinker.Link(caller,
-            [new(16, 14, 16, 14, caller.Address + 20, [new(0x2000, 10, function), new(0x2000, 11, function)])]);
-        var run = new Run(vulkan, linked, threadCount: 20, localSize: 32);
+        var run = new Run(vulkan, PartialWaveCall(waveOperation ? WaveCountCallBody() : LaneLocalCallBody()),
+            threadCount: threads, localSize: 32);
+        Assert.True(HasOutlinedBody(run.Spirv));
+        Assert.True(ReturnsBeforeOutlinedCall(run.Spirv));
         run.Dispatch(GuestBase);
         for (uint lane = 0; lane < 32; lane++)
         {
-            Assert.Equal(lane >= 20 ? 0u : lane < 8 ? 10u : 99u, run.ResultWord(lane * 4));
+            Assert.Equal(lane >= threads ? 0u : lane < 8 ? 10u : waveOperation ? 8u : 99u, run.ResultWord(lane * 4));
         }
 
         Assert.All(run.FaultWords(), word => Assert.Equal(0u, word));
         run.Finish(output, nameof(LinkedCalls_PartialWaveRunsTheCallBody));
     }
+
+    // A partial wave64 whose host lanes work together, two guest lanes to a host lane or the two halves of a wave meeting
+    // in workgroup memory: the invocations past the thread count keep running beside the others while any invocation of
+    // their host subgroup runs, their lanes out of EXEC, so a call body's branches stay uniform across the subgroup.
+    // Invocations that skipped the call body's blocks left the driver's warp syncs inside them waiting, and the dispatch
+    // never finished; the module is checked for the uniform flag before it is dispatched.
+    [Theory]
+    [InlineData(1u, true)]
+    [InlineData(13u, true)]
+    [InlineData(31u, true)]
+    [InlineData(33u, true)]
+    [InlineData(45u, true)]
+    [InlineData(1u, false)]
+    [InlineData(13u, false)]
+    [InlineData(31u, false)]
+    [InlineData(33u, false)]
+    [InlineData(45u, false)]
+    public void LinkedCalls_PartialWave64RunsTheCallBody(uint threads, bool pairedLanes)
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
+        var run = new Run(vulkan, PartialWaveCall(WaveCountCallBody()), threadCount: threads, localSize: 64, waveSize: 64,
+            subgroup32: pairedLanes);
+        // Paired lanes run a wave64 in 32 invocations, an emulated wave64 in 64.
+        Assert.Equal(pairedLanes ? 32u : 64u, LocalSizeX(run.Spirv));
+        Assert.True(HasOutlinedBody(run.Spirv));
+        Assert.True(HasInstruction(run.Spirv, SpirvOp.GroupNonUniformAny));
+        run.Dispatch(GuestBase);
+        for (uint lane = 0; lane < 64; lane++)
+        {
+            Assert.Equal(lane >= threads ? 0u : lane < 8 ? 10u : 8u, run.ResultWord(lane * 4));
+        }
+
+        Assert.All(run.FaultWords(), word => Assert.Equal(0u, word));
+        run.Finish(output, nameof(LinkedCalls_PartialWave64RunsTheCallBody));
+    }
+
+    // A partial wave64 of lane-local halves, each guest lane an invocation of its own: as in a wave32, the invocations past
+    // the thread count end before main's first block.
+    [Theory]
+    [InlineData(1u)]
+    [InlineData(13u)]
+    [InlineData(31u)]
+    [InlineData(33u)]
+    [InlineData(45u)]
+    public void LinkedCalls_PartialLaneLocalWave64RunsTheCallBody(uint threads)
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
+        var run = new Run(vulkan, PartialWaveCall(LaneLocalCallBody()), threadCount: threads, localSize: 64, waveSize: 64,
+            subgroup32: true);
+        Assert.Equal(64u, LocalSizeX(run.Spirv));
+        Assert.True(HasOutlinedBody(run.Spirv));
+        Assert.True(ReturnsBeforeOutlinedCall(run.Spirv));
+        run.Dispatch(GuestBase);
+        for (uint lane = 0; lane < 64; lane++)
+        {
+            Assert.Equal(lane >= threads ? 0u : lane < 8 ? 10u : 99u, run.ResultWord(lane * 4));
+        }
+
+        Assert.All(run.FaultWords(), word => Assert.Equal(0u, word));
+        run.Finish(output, nameof(LinkedCalls_PartialLaneLocalWave64RunsTheCallBody));
+    }
+
+    // A caller that calls 0x2000 with argument 10 and stores v1 at its lane's slot; two records share the function, so its
+    // body is outlined.
+    private static Gen5ShaderProgram PartialWaveCall(Gen5ShaderProgram function)
+    {
+        var caller = Program(MoveScalar(0, 14, 0x2000), MoveScalar(4, 15, 0), MoveScalar(8, 16, 10), MoveScalar(12, 17, 0),
+            Sop1(16, "SSwappcB64", 14, Gen5Operand.Scalar(14)),
+            Vop2(20, "VLshlrevB32", 4, Operand(2), Gen5Operand.Vector(0)),
+            BufferAccess(24, "BufferStoreDword", ResultRegister, 0, 1, vectorData: 1, offsetEnabled: true, vectorAddress: 4),
+            EndProgram(32));
+        return Gen5ShaderCallLinker.Link(caller,
+            [new(16, 14, 16, 14, caller.Address + 20, [new(0x2000, 10, function), new(0x2000, 11, function)])]);
+    }
+
+    // The lanes below 8 keep the argument; the others take the number of lanes below 8, a count over the whole wave.
+    private static Gen5ShaderProgram WaveCountCallBody() =>
+        Program(Vop1(0, "VMovB32", 1, Gen5Operand.Scalar(16)),
+            Vopc(4, "VCmpGtU32", Operand(8), 0),
+            Sop1(8, "SBcnt1I32B64", 20, Gen5Operand.Scalar(106)),
+            Vop2(12, "VCndmaskB32", 1, Gen5Operand.Scalar(20), Gen5Operand.Vector(1)),
+            Sop1(16, "SSetpcB64", 0, Gen5Operand.Scalar(14)));
+
+    // The lanes below 8 keep the argument, the others take 99.
+    private static Gen5ShaderProgram LaneLocalCallBody() =>
+        Program(Vop1(0, "VMovB32", 1, Gen5Operand.Scalar(16)),
+            Vopc(4, "VCmpGtU32", Operand(8), 0),
+            Vop2(8, "VCndmaskB32", 1, Operand(99), Gen5Operand.Vector(1)),
+            Sop1(12, "SSetpcB64", 0, Gen5Operand.Scalar(14)));
 
     // A site finds its caller's record among several callees' records once and runs that callee; a target and argument
     // that no record holds still faults.
@@ -281,6 +373,51 @@ public sealed class DeviceAddressShaderTests(HeadlessVulkanFixture fixture, ITes
             16, address, 0, (uint)ShaderStage.Compute, 1 }, run.FaultWords()[^8..]);
         run.Finish(output, nameof(LinkedCalls_MovedTableKeepsTheModule));
     }
+
+    private static IEnumerable<uint[]> Instructions(uint[] spirv)
+    {
+        for (var index = 5; index < spirv.Length && spirv[index] >> 16 != 0; index += (int)(spirv[index] >> 16))
+        {
+            yield return spirv[index..(index + (int)(spirv[index] >> 16))];
+        }
+    }
+
+    private static bool HasInstruction(uint[] spirv, SpirvOp opcode) =>
+        Instructions(spirv).Any(instruction => (instruction[0] & 0xFFFF) == (uint)opcode);
+
+    // A call body's DontInline function: the only one that returns nothing.
+    private static bool HasOutlinedBody(uint[] spirv)
+    {
+        var voidType = Instructions(spirv).Single(instruction => (instruction[0] & 0xFFFF) == (uint)SpirvOp.TypeVoid)[1];
+        return Instructions(spirv).Any(instruction => (instruction[0] & 0xFFFF) == (uint)SpirvOp.Function &&
+            instruction[1] == voidType && (instruction[3] & 2) != 0);
+    }
+
+    // Whether main returns before it first calls a call body's function: the lanes past the thread count end there.
+    private static bool ReturnsBeforeOutlinedCall(uint[] spirv)
+    {
+        var voidType = Instructions(spirv).Single(instruction => (instruction[0] & 0xFFFF) == (uint)SpirvOp.TypeVoid)[1];
+        var bodies = Instructions(spirv)
+            .Where(instruction => (instruction[0] & 0xFFFF) == (uint)SpirvOp.Function && instruction[1] == voidType &&
+                (instruction[3] & 2) != 0)
+            .Select(instruction => instruction[2])
+            .ToHashSet();
+        var functions = 0;
+        foreach (var instruction in Instructions(spirv))
+        {
+            var opcode = (SpirvOp)(instruction[0] & 0xFFFF);
+            if (opcode == SpirvOp.Function && ++functions > 1) break;
+            if (functions == 0) continue;
+            if (opcode == SpirvOp.Return) return true;
+            if (opcode == SpirvOp.FunctionCall && bodies.Contains(instruction[3])) return false;
+        }
+
+        return false;
+    }
+
+    private static uint LocalSizeX(uint[] spirv) =>
+        Instructions(spirv).Single(instruction =>
+            (instruction[0] & 0xFFFF) == (uint)SpirvOp.ExecutionMode && instruction[2] == 17)[3];
 
     private static byte[] Translate(Gen5ShaderProgram program)
     {
@@ -382,6 +519,8 @@ public sealed class DeviceAddressShaderTests(HeadlessVulkanFixture fixture, ITes
         Assert.Equal(expected, run.PageWord(GuestBase, 0));
         Assert.Equal(expected, run.ResultWord(0));
         Assert.All(run.FaultWords(), word => Assert.Equal(0u, word));
+        // Only the global store writes guest memory.
+        Assert.Equal(segment == 0, run.PageWritten(GuestBase));
         run.Finish(output, nameof(FlatSegments_DoNotAliasGlobalMemory));
     }
 
@@ -434,6 +573,70 @@ public sealed class DeviceAddressShaderTests(HeadlessVulkanFixture fixture, ITes
         run.Dispatch(GuestBase);
         for (uint lane = 0; lane < 8; lane++) Assert.Equal(16 + lane, run.ResultWord(lane * 4));
         run.Finish(output, nameof(PrivateFlatStores_AreIsolatedBetweenInvocations));
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void WaterfallReadsTheBufferDescriptorEachLaneSelected(bool branch, bool subgroup32)
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
+        var ops = new List<Gen5ShaderInstruction>();
+        uint Add(Gen5ShaderInstruction i)
+        {
+            var pc = (uint)ops.Count * 8;
+            ops.Add(i with { Pc = pc });
+            return pc;
+        }
+        Add(MoveVector(0, 2, 0));
+        Add(GlobalMemory(0, "GlobalLoadDwordx4", AddressLow, 2, 8, 8, 0, dwords: 4));
+        Add(GlobalMemory(0, "GlobalLoadDwordx4", AddressLow, 2, 12, 12, 16, dwords: 4));
+        Add(Vop2(0, "VAndB32", 3, Operand(1), Gen5Operand.Vector(0)));
+        Add(Vopc(0, "VCmpEqU32", Operand(0), 3));
+        Add(Sop1(0, "SMovB64", 30, Gen5Operand.Scalar(126)));
+        if (branch)
+        {
+            Add(Sop1(0, "SAndSaveexecB64", 26, Gen5Operand.Scalar(106)));
+            for (uint i = 0; i < 4; i++) Add(Vop1(0, "VMovB32", 20 + i, Gen5Operand.Vector(8 + i)));
+            Add(Sop2(0, "SXorB64", 126, Gen5Operand.Scalar(26), Gen5Operand.Scalar(126)));
+            for (uint i = 0; i < 4; i++) Add(Vop1(0, "VMovB32", 20 + i, Gen5Operand.Vector(12 + i)));
+            Add(Sop1(0, "SMovB64", 126, Gen5Operand.Scalar(30)));
+        }
+        else
+        {
+            for (uint i = 0; i < 4; i++)
+                Add(Vop3(0, "VCndmaskB32", 20 + i, Gen5Operand.Vector(12 + i), Gen5Operand.Vector(8 + i), Gen5Operand.Scalar(106)));
+        }
+
+        var loop = Add(ReadFirstLane(0, 16, 20));
+        for (uint i = 1; i < 4; i++) Add(ReadFirstLane(0, 16 + i, 20 + i));
+        Add(Vopc(0, "VCmpEqU32", Gen5Operand.Scalar(16), 20));
+        Add(Sop1(0, "SAndSaveexecB64", 28, Gen5Operand.Scalar(106)));
+        Add(BufferAccess(0, "BufferLoadDword", 16, vectorData: 24));
+        Add(Sop2(0, "SXorB64", 126, Gen5Operand.Scalar(28), Gen5Operand.Scalar(126)));
+        var back = (uint)ops.Count * 8;
+        Add(Branch(0, "SCbranchExecnz", (short)(((int)loop - (int)back - 4) / 4)));
+        Add(Sop1(0, "SMovB64", 126, Gen5Operand.Scalar(30)));
+        Add(Vop2(0, "VLshlrevB32", 3, Operand(2), Gen5Operand.Vector(0)));
+        Add(BufferAccess(0, "BufferStoreDword", ResultRegister, vectorData: 24, offsetEnabled: true, vectorAddress: 3));
+        Add(EndProgram(0));
+        var run = new Run(vulkan, Program([.. ops]), 64, waveSize: 64, subgroup32: subgroup32);
+        var data = new byte[96];
+        for (int i = 0; i < 2; i++)
+        {
+            WriteWord(data, i * 16, (uint)GuestBase + 64 + (uint)i * 4);
+            WriteWord(data, i * 16 + 4, (uint)(GuestBase >> 32) | 0x40000);
+            WriteWord(data, i * 16 + 8, 1);
+            WriteWord(data, i * 16 + 12, 0x16204);
+            WriteWord(data, 64 + i * 4, i == 0 ? 31u : 97u);
+        }
+        run.MapPage(GuestBase, data);
+        run.Dispatch(GuestBase);
+        var values = run.ResultWords();
+        for (var i = 0; i < 64; i++) Assert.Equal(i % 2 == 0 ? 31u : 97u, values[i]);
+        run.Finish(output, nameof(WaterfallReadsTheBufferDescriptorEachLaneSelected));
     }
 
     [Fact]
@@ -834,6 +1037,46 @@ public sealed class DeviceAddressShaderTests(HeadlessVulkanFixture fixture, ITes
         lands.Finish(output, nameof(WriteAddressNearTheTopOfTheLowSpace_DoesNotWrap));
     }
 
+    [Fact]
+    public void LaneSelectedBufferAddress_UsesBothHalvesAndChecksBounds()
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
+        const uint payload = 0xaabbccdd;
+        var target = GuestBase + PageSize;
+        var program = Program(
+            MoveVector(0, OffsetRegister, 0),
+            GlobalMemory(8, "GlobalLoadDwordx2", AddressLow, OffsetRegister, 20, 20, dwords: 2),
+            ReadFirstLane(16, 8, 20),
+            ReadFirstLane(20, 9, 21),
+            Sop2(24, "SOrB32", 9, Gen5Operand.Scalar(9), Operand(4u << 16)),
+            MoveScalar(28, 10, 1),
+            MoveScalar(32, 11, 0x16204),
+            MoveVector(36, 22, payload),
+            BufferAccess(44, "BufferStoreDword", 8, vectorData: 22),
+            BufferAccess(52, "BufferStoreDword", 8, 4, vectorData: 22),
+            BufferAccess(60, "BufferLoadDword", 8, vectorData: 23),
+            BufferAccess(68, "BufferStoreDword", ResultRegister, vectorData: 23),
+            EndProgram(76));
+        var source = new byte[PageSize];
+        WriteWord(source, 0, (uint)target);
+        WriteWord(source, 4, (uint)(target >> 32));
+        var run = new Run(vulkan, program);
+        Assert.True(run.Plan.Memory.Find(44)!.DeviceDescriptor);
+        Assert.False(run.Plan.DeviceAddressReadsBounded);
+        run.MapPage(GuestBase, source);
+        run.MapPage(target, new byte[PageSize]);
+        run.Dispatch(GuestBase);
+        Assert.Equal(payload, run.ResultWord(0));
+        Assert.Equal(payload, run.PageWord(target, 0));
+        Assert.Equal(0u, run.PageWord(target, 4));
+        Assert.All(run.FaultWords(), value => Assert.Equal(0u, value));
+        // The store through the lane-selected address marks its page; the page it read the address from stays unmarked.
+        Assert.True(run.PageWritten(target));
+        Assert.False(run.PageWritten(GuestBase));
+        run.Finish(output, nameof(LaneSelectedBufferAddress_UsesBothHalvesAndChecksBounds));
+    }
+
     // ---- programs ----
 
     // v3 = 0; v1 = load(s[0:1] + v3 + offset); result[0] = v1.
@@ -1025,11 +1268,11 @@ public sealed class DeviceAddressShaderTests(HeadlessVulkanFixture fixture, ITes
     }
 
     // IMAGE_BVH_INTERSECT_RAY v[12:15], v[0:10], s[8:11].
-    private static Gen5ShaderInstruction RayIntersect(uint pc)
+    private static Gen5ShaderInstruction RayIntersect(uint pc, bool wide = false)
     {
         const ulong Address = 0x1_0000_0000;
         var memory = new FakeCpuMemory(Address, 0x1000);
-        Gen5ShaderAtomicDecodeTests.WriteProgram(memory, Address, [0xF1980F01, 0x00020C00]);
+        Gen5ShaderAtomicDecodeTests.WriteProgram(memory, Address, [wide ? 0xF19C0F01u : 0xF1980F01u, 0x00020C00]);
         Assert.True(Gen5ShaderTranslator.TryDecodeProgram(new CpuContext(memory, Generation.Gen5), Address, out var program, out var error), error);
         return program.Instructions[0] with { Pc = pc };
     }
@@ -1054,20 +1297,25 @@ public sealed class DeviceAddressShaderTests(HeadlessVulkanFixture fixture, ITes
         private GpuBuffer? _pageTable;
 
         public Run(HeadlessVulkan vulkan, Gen5ShaderProgram program, uint threadCount = 1, ulong tableEntries = TableEntries,
-            uint localSize = 0)
+            uint localSize = 0, uint waveSize = 32, bool subgroup32 = false, bool preserveFloat = false)
         {
             var (plan, resources, layout) = Prepare(program);
             Plan = plan;
             Request = new ShaderCompileRequest(plan, resources, layout)
             {
                 LocalSizeX = localSize == 0 ? threadCount : localSize, ThreadCountX = threadCount, ScratchDwords = 32,
+                WaveSize = waveSize, HostComputeSubgroup32 = subgroup32, ShaderSignedZeroInfNanPreserveFloat32Supported = preserveFloat,
+                ShaderRoundingModeRteFloat32Supported = preserveFloat && vulkan.ShaderRoundingModeRteFloat32,
             };
             Assert.True(resources.Info.UsesDeviceAddresses);
             Assert.True(Gen5SpirvTranslator.TryCompileProgram(Request, out var shader, out var error), error);
+            Spirv = new uint[shader.Spirv.Length / sizeof(uint)];
+            System.Buffer.BlockCopy(shader.Spirv, 0, Spirv, 0, shader.Spirv.Length);
             _harness = new ImageTestHarness(vulkan);
             _runner = new LayoutComputeRunner(_harness, Request, shader.Spirv);
             _result = _runner.CreateBuffer(ResultBytes);
-            _fault = _runner.CreateBuffer(tableEntries / 8 + 64);
+            // As BdaFaultProcessor lays it out: the fault bitmap, a write bitmap of the same size, then 32 words of trace records.
+            _fault = _runner.CreateBuffer(2 * BitmapBytes(tableEntries) + 128);
             _tableEntries = tableEntries;
             _callArguments = Gen5ShaderCallLinker.CallEntryArguments(program);
             _callTargets = Gen5ShaderCallLinker.CallTargets(program);
@@ -1076,6 +1324,8 @@ public sealed class DeviceAddressShaderTests(HeadlessVulkanFixture fixture, ITes
         public ShaderResourcePlan Plan { get; }
 
         public ShaderCompileRequest Request { get; }
+
+        public uint[] Spirv { get; }
 
         public byte[] MapPage(ulong guestPage, byte[] bytes)
         {
@@ -1112,6 +1362,8 @@ public sealed class DeviceAddressShaderTests(HeadlessVulkanFixture fixture, ITes
 
         public uint ResultWord(uint offset) => ReadWord(_runner.ReadBack(_result, 0, ResultBytes), (int)offset);
 
+        public uint[] ResultWords() => System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(_runner.ReadBack(_result, 0, ResultBytes)).ToArray();
+
         public uint PageWord(ulong guestAddress, ulong offset)
         {
             var page = guestAddress & ~(PageSize - 1);
@@ -1125,16 +1377,28 @@ public sealed class DeviceAddressShaderTests(HeadlessVulkanFixture fixture, ITes
             return ReadWord(_runner.ReadBack(_fault, 0, _fault.Size), (int)(pageIndex / 32) * 4);
         }
 
+        private static ulong BitmapBytes(ulong tableEntries) => (tableEntries + 31) / 32 * 4;
+
+        // The fault bitmap and the trace records; the write bitmap between them is PageWritten's.
         public uint[] FaultWords()
         {
             var bytes = _runner.ReadBack(_fault, 0, _fault.Size);
-            var words = new uint[bytes.Length / 4];
-            for (var index = 0; index < words.Length; index++)
+            var bitmapBytes = (int)BitmapBytes(_tableEntries);
+            var words = new List<uint>();
+            for (var offset = 0; offset < bytes.Length; offset += 4)
             {
-                words[index] = ReadWord(bytes, index * 4);
+                if (offset < bitmapBytes || offset >= 2 * bitmapBytes) words.Add(ReadWord(bytes, offset));
             }
 
-            return words;
+            return words.ToArray();
+        }
+
+        // Whether a device-address store or atomic marked the page of guestAddress as GPU-written.
+        public bool PageWritten(ulong guestAddress)
+        {
+            var pageIndex = guestAddress >> Gen5SpirvTranslator.DeviceAddressPageBits;
+            var word = ReadWord(_runner.ReadBack(_fault, 0, _fault.Size), (int)(BitmapBytes(_tableEntries) + pageIndex / 32 * 4));
+            return ((word >> (int)(pageIndex % 32)) & 1) != 0;
         }
 
         public void Finish(ITestOutputHelper output, string name)

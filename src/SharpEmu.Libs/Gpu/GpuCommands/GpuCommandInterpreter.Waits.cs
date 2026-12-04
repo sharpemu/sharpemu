@@ -30,6 +30,7 @@ public sealed partial class GpuCommandInterpreter
             return;
         }
 
+        IndirectArguments?.Clear();
         // SHARPEMU_END_OF_PIPE_SOFT_WAITS: this packet's wait already passed on an earlier try. Only its advisory delay
         // resumes: the label is not read or compared again, so a later change of the label cannot undo the pass.
         if (_softWait is { } soft)
@@ -83,6 +84,12 @@ public sealed partial class GpuCommandInterpreter
         {
             Suspend();
             return;
+        }
+
+        // A label in guest memory met the wait: the CPU or the APR writes it after the data the commands behind it read.
+        if (!deferred)
+        {
+            _host.NoteGuestOrderPoint();
         }
 
         // Met by the label bytes in guest memory, not a deferred label or this queue's own write.
@@ -257,7 +264,11 @@ public sealed partial class GpuCommandInterpreter
         if (!valid)
         {
             Suspend();
+            return;
         }
+
+        // The CPU sets the valid bit after it wrote the rest of the buffer and the memory its commands read.
+        _host.NoteGuestOrderPoint();
     }
 
     internal uint WaitRegisterMemory32Packet(in PacketContext packet, ReadOnlySpan<uint> payload) =>
@@ -287,6 +298,17 @@ public sealed partial class GpuCommandInterpreter
             throw _host.Fatal($"A register-space wait is not supported: control=0x{control:X8} address=0x{packet.PacketAddress:X16}.");
         }
 
+        // A driver display wait carries a bounded queue-order wait in its padding. A plain
+        // poll here could block on the same frame's later flip after the CPU recorded it.
+        if (is64Bit && control == 0x06000113 && reference == 0 && mask == ulong.MaxValue &&
+            packet.Remaining >= 29)
+        {
+            Span<uint> tail = stackalloc uint[5];
+            if (TryReadCommand(packet.PacketAddress + 9 * sizeof(uint), System.Runtime.InteropServices.MemoryMarshal.AsBytes(tail)) &&
+                tail[0] == 0xc0017904 && tail[1] == 0x342 && (tail[2] & 0xffffffe0) == 0xcb000020 &&
+                tail[3] == PacketHeader.Make(17, PacketOpcode.Nop) && tail[4] == VideoOut.VideoOutExports.WaitFlipPadMagic)
+                return payloadDwords;
+        }
         WaitOnMemory(control & 0x7u, address, reference, mask, WaitOperation.Decode(control, is64Bit), is64Bit);
         return payloadDwords;
     }

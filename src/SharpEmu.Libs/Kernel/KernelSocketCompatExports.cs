@@ -333,6 +333,144 @@ internal static class KernelSocketCompatExports
         }
     }
 
+    [SysAbiExport(Nid = "TUuiYS2kE8s", ExportName = "shutdown",
+        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libScePosix")]
+    public static int PosixShutdown(CpuContext ctx)
+    {
+        var error = FindHostSocket((int)ctx[CpuRegister.Rdi], out var socket);
+        if (socket == null)
+            return PosixSocketFailure(ctx, error);
+        var how = (uint)ctx[CpuRegister.Rsi];
+        if (how > 2)
+            return PosixSocketFailure(ctx, 22);
+        try
+        {
+            socket.Shutdown((SocketShutdown)how);
+            return ctx.SetReturn(0);
+        }
+        catch (SocketException ex)
+        {
+            return PosixSocketFailure(ctx, MapSocketErrorToPosixErrno(ex.SocketErrorCode));
+        }
+        catch (ObjectDisposedException)
+        {
+            return PosixSocketFailure(ctx, 9);
+        }
+    }
+
+    internal static int FindHostSocket(int fd, out System.Net.Sockets.Socket? socket)
+    {
+        lock (Gate)
+        {
+            if (Sockets.TryGetValue(fd, out var state))
+            {
+                socket = state.Client?.Client ?? state.DatagramSocket;
+                return socket == null ? 57 : 0; // ENOTCONN
+            }
+        }
+        return Network.NetExports.TryGetHostSocket(fd, out socket) ? 0 : 9;
+    }
+
+    internal static int[] GetSocketDescriptors()
+    {
+        lock (Gate)
+            return Sockets.Keys.ToArray();
+    }
+
+    internal static bool TryDescribeSocket(int fd, out int type, out IPEndPoint? bound, out IPEndPoint? peer,
+        out System.Net.Sockets.Socket? socket)
+    {
+        lock (Gate)
+        {
+            if (Sockets.TryGetValue(fd, out var state))
+            {
+                type = state.Type;
+                var endpoint = state.Bound ? new IPEndPoint(state.BoundAddress, state.BoundPort) : null;
+                peer = state.Connected ? endpoint : null;
+                bound = state.Connected ? null : endpoint;
+                socket = state.Client?.Client ?? state.DatagramSocket;
+                return true;
+            }
+        }
+        bound = null;
+        peer = null;
+        type = 0;
+        socket = null;
+        return false;
+    }
+
+    [SysAbiExport(Nid = "Ez8xjo9UF4E", ExportName = "recv",
+        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libScePosix")]
+    public static int PosixReceive(CpuContext ctx)
+    {
+        var error = FindHostSocket((int)ctx[CpuRegister.Rdi], out var socket);
+        if (socket == null)
+            return PosixSocketFailure(ctx, error);
+        var address = ctx[CpuRegister.Rsi];
+        var length = ctx[CpuRegister.Rdx];
+        var flags = (uint)ctx[CpuRegister.Rcx];
+        if (length > int.MaxValue)
+            return PosixSocketFailure(ctx, 22);
+        if (length != 0 && address == 0)
+            return PosixSocketFailure(ctx, 14);
+        const uint peek = 2, waitAll = 0x40, dontWait = 0x80;
+        if ((flags & ~(1u | peek | 4u | waitAll | dontWait | 0x20000u)) != 0)
+            return PosixSocketFailure(ctx, 45);
+        var hostFlags = (SocketFlags)(flags & (1 | peek));
+        var total = 0;
+        try
+        {
+            var stream = socket.SocketType == SocketType.Stream;
+            if (stream && length == 0)
+                return ctx.SetReturn(0);
+            var buffer = new byte[(int)Math.Min(length, 65536u)];
+            do
+            {
+                var size = Math.Min((int)length - total, buffer.Length);
+                int received;
+                if ((flags & dontWait) == 0)
+                    received = socket.Receive(buffer.AsSpan(0, size), hostFlags);
+                else if (!TryReceiveWithoutWaiting(socket, buffer.AsMemory(0, size), hostFlags, out received))
+                    return total == 0 ? PosixSocketFailure(ctx, 35) : ctx.SetReturn(total);
+                if (received == 0)
+                    break;
+                if (!ctx.Memory.TryWrite(address + (uint)total, buffer.AsSpan(0, received)))
+                    return total == 0 ? PosixSocketFailure(ctx, 14) : ctx.SetReturn(total);
+                total += received;
+            } while (stream && total < (int)length && (flags & (waitAll | peek)) == waitAll);
+            return ctx.SetReturn(total);
+        }
+        catch (SocketException ex)
+        {
+            return total == 0 ? PosixSocketFailure(ctx, MapSocketErrorToPosixErrno(ex.SocketErrorCode)) : ctx.SetReturn(total);
+        }
+        catch (ObjectDisposedException)
+        {
+            return total == 0 ? PosixSocketFailure(ctx, 9) : ctx.SetReturn(total);
+        }
+    }
+
+    // A receive that never waits: one that cannot complete at once is cancelled, unless its data arrived first. Another
+    // reader of the socket can take the data a readiness check saw, and the socket's own mode is shared with them.
+    private static bool TryReceiveWithoutWaiting(System.Net.Sockets.Socket socket, Memory<byte> buffer, SocketFlags flags,
+        out int received)
+    {
+        using var cancel = new CancellationTokenSource();
+        var receive = socket.ReceiveAsync(buffer, flags, cancel.Token);
+        if (!receive.IsCompleted)
+            cancel.Cancel();
+        try
+        {
+            received = receive.AsTask().GetAwaiter().GetResult();
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            received = 0;
+            return false;
+        }
+    }
+
     internal static int PosixReceiveFrom(CpuContext ctx)
     {
         const int msgPeek = 0x2;
@@ -1026,7 +1164,7 @@ internal static class KernelSocketCompatExports
         return redirectApplied || IsNetRedirectConfigured() || IPAddress.IsLoopback(ipAddress);
     }
 
-    private static int MapSocketErrorToPosixErrno(SocketError socketError)
+    internal static int MapSocketErrorToPosixErrno(SocketError socketError)
     {
         return socketError switch
         {

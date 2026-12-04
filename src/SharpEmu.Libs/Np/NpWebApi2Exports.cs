@@ -154,6 +154,14 @@ public static class NpWebApi2Exports
         return ctx.SetReturn(userContextId);
     }
 
+    [SysAbiExport(Nid = "9X9+cneTGUU", ExportName = "sceNpWebApi2DeleteUserContext",
+        Target = Generation.Gen5, LibraryName = "libSceNpWebApi2")]
+    public static int NpWebApi2DeleteUserContext(CpuContext ctx)
+    {
+        lock (_contextGate)
+            return ctx.SetReturn(_userContexts.Remove((int)ctx[CpuRegister.Rdi]) ? 0 : NpWebApi2ErrorInvalidArgument);
+    }
+
     [SysAbiExport(
         Nid = "fY3QqeNkF8k",
         ExportName = "sceNpWebApi2PushEventRegisterCallback",

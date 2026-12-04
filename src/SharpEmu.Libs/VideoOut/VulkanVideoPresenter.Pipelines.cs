@@ -25,6 +25,13 @@ internal static unsafe partial class VulkanVideoPresenter
 {
     private const string PushDescriptorExtensionName = "VK_KHR_push_descriptor";
 
+    internal static Task<Pipeline> StartComputeCompile(Func<Pipeline> compile) =>
+        Task.Factory.StartNew(() =>
+        {
+            Thread.CurrentThread.Priority = ThreadPriority.BelowNormal;
+            return compile();
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
     // One created pipeline with the layout it binds and the description its rectangle-list variants derive from.
     private sealed class RenderPipelineEntry
     {
@@ -83,10 +90,10 @@ internal static unsafe partial class VulkanVideoPresenter
         uint IShaderPipelineHost.MaxPushDescriptors => _maxPushDescriptors;
 
         StableImageDescriptorLimits IShaderPipelineHost.ComputeImageDescriptorLimits =>
-            ShaderDescriptorLimits.ComputeImageLimits(_shaderDescriptorLimits);
+            ShaderDescriptorLimits.ComputeImageLimits(_shaderDescriptorLimits) with { FitsAlongsideBindlessHeap = _computeBindingsFitAlongsideHeap };
 
         StableImageDescriptorLimits IShaderPipelineHost.GraphicsImageDescriptorLimits =>
-            ShaderDescriptorLimits.GraphicsImageLimits(_shaderDescriptorLimits);
+            ShaderDescriptorLimits.GraphicsImageLimits(_shaderDescriptorLimits) with { FitsAlongsideBindlessHeap = _graphicsBindingsFitAlongsideHeap };
 
         bool IShaderPipelineHost.TryCopyImage(in ImageRequest source, in ImageRequest destination) =>
             _imageCache.TryCopyImage(source, destination);
@@ -130,6 +137,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
         bool IShaderPipelineHost.ComputeWave64Supported => Volatile.Read(ref _nativeSubgroupSize) >= 64;
 
+        uint IShaderPipelineHost.MaxComputeSharedMemoryBytes => _deviceInfo!.MaxComputeSharedMemoryBytes;
+
         bool IShaderPipelineHost.ComputeRunsOn32LaneSubgroups(ComputeInputInfo input) =>
             _fixedComputeSubgroup32 || RequiresComputeSubgroup32(input);
 
@@ -166,6 +175,9 @@ internal static unsafe partial class VulkanVideoPresenter
             : RequiresComputeSubgroup32(input) ? RdnaSubgroupSize
             : 0u;
 
+        private bool _fragmentSubgroupQuad;
+
+        bool IShaderPipelineHost.FragmentSubgroupQuad => _fragmentSubgroupQuad;
         bool IShaderPipelineHost.GraphicsSubgroupOperationsEnabled => GraphicsSubgroupOperationsEnabled;
 
         bool IShaderPipelineHost.SharedInt64AtomicsEnabled => SharedInt64AtomicsEnabled;
@@ -174,11 +186,17 @@ internal static unsafe partial class VulkanVideoPresenter
         bool IShaderPipelineHost.ShaderDeviceClockEnabled => ShaderDeviceClockEnabled;
         bool IShaderPipelineHost.ShaderSignedZeroInfNanPreserveFloat32Supported =>
             _supportsShaderSignedZeroInfNanPreserveFloat32;
+        bool IShaderPipelineHost.ShaderRoundingModeRteFloat32Supported => _supportsShaderRoundingModeRteFloat32;
         bool IShaderPipelineHost.RobustBufferAccess2Enabled => _robustBufferAccess2Enabled;
         bool IShaderPipelineHost.NativeFloat16Conversions => _nativeFloat16Conversions;
+        bool IShaderPipelineHost.SubgroupVotesAsBallots => _subgroupVotesAsBallots;
+
+        private bool _subgroupVotesAsBallots;
+
         // NVIDIA's compiler rejects the elided-EXEC wave64 compute module with NVVM error 3.
         bool IShaderPipelineHost.ExecGuardElisionEnabled => _physicalDeviceVendorId != NvidiaVendorId;
         bool IShaderPipelineHost.PerVertexPixelInputsSupported => _supportsPerVertexPixelInputs;
+        bool IShaderPipelineHost.ShaderStencilExportSupported => _supportsShaderStencilExport;
         bool IShaderPipelineHost.ClipDistanceEnabled => _supportsShaderClipDistance;
         bool IShaderPipelineHost.SupportsDualSourceBlend => _supportsDualSourceBlend;
 
@@ -505,6 +523,140 @@ internal static unsafe partial class VulkanVideoPresenter
 
             word = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(bytes);
             return true;
+        }
+
+        // GuestBufferCache's readback window (512 KiB, aligned): the download of one word's round trip brings in the
+        // GPU-written bytes of its window, so words in one window need one round trip between them.
+        private const int WordReadbackWindowShift = 19;
+
+        // The words PrepareGuestWordReads brings in, for the render thread; command thread only, one round trip at a time.
+        private ulong[] _preparedWords = new ulong[64];
+        private int _preparedWordCount;
+        private Action? _runPreparedWordReads;
+
+        // On the command thread, before a level of materialization word reads: the words whose reads would each make a
+        // render-thread round trip (GPU-written bytes or a held-back publication under them) come in with one round trip
+        // when they lie in more than one readback window, so the reads that follow find them clean. A word its read serves
+        // without a round trip (a clean page, a known write, queued work it waits for) is left to that read, and words of
+        // one window are left to the round trip of the first of them: no round trip is added, and the words read are the same.
+        public void PrepareGuestWordReads(ReadOnlySpan<ulong> addresses)
+        {
+            if (!OnCommandThread || addresses.Length < 2)
+            {
+                return;
+            }
+
+            var count = 0;
+            var firstWindow = 0UL;
+            var severalWindows = false;
+            var anyDirty = false;
+            var cleanPage = ulong.MaxValue;
+            foreach (var address in addresses)
+            {
+                var inPage = (address & (CleanReadPageBytes - 1)) <= CleanReadPageBytes - sizeof(uint);
+                if (inPage && (address & ~(CleanReadPageBytes - 1)) == cleanPage)
+                {
+                    continue;
+                }
+
+                if (!NeedsWordRoundTrip(address, inPage, ref cleanPage, out var publication))
+                {
+                    continue;
+                }
+
+                if (count == _preparedWords.Length)
+                {
+                    Array.Resize(ref _preparedWords, count * 2);
+                }
+
+                _preparedWords[count++] = address;
+                anyDirty |= !publication;
+                var window = address >> WordReadbackWindowShift;
+                if (count == 1)
+                {
+                    firstWindow = window;
+                }
+                else
+                {
+                    severalWindows |= window != firstWindow;
+                }
+            }
+
+            if (!severalWindows)
+            {
+                return;
+            }
+
+            _preparedWordCount = count;
+            var started = System.Diagnostics.Stopwatch.GetTimestamp();
+            _commandThread!.Run(_runPreparedWordReads ??= RunPreparedWordReads);
+            NoteReadRoundTrip(System.Diagnostics.Stopwatch.GetTimestamp() - started, _preparedWords[0], RenderReadSource.Word,
+                publication: !anyDirty);
+        }
+
+        // Whether ReadWordOnCommandThread would read the word through a render-thread round trip now, and whether for a
+        // publication. cleanPage becomes the word's page when no word of that page would.
+        private bool NeedsWordRoundTrip(ulong address, bool inPage, ref ulong cleanPage, out bool publication)
+        {
+            publication = false;
+            if (address > ulong.MaxValue - sizeof(uint))
+            {
+                return false;
+            }
+
+            if (HasPendingMemoryPublication(address, sizeof(uint)))
+            {
+                publication = true;
+                return true;
+            }
+
+            // A page with no GPU-written page and no publication over it: no word of it makes a round trip.
+            var page = address & ~(CleanReadPageBytes - 1);
+            if (inPage && page != 0 && new SharpEmu.HLE.GpuMemory.GuestSpan(page, CleanReadPageBytes).IsValid &&
+                !_bufferCache.MayHaveGpuDirtyPages(page, CleanReadPageBytes))
+            {
+                if (!HasPendingMemoryPublication(page, CleanReadPageBytes))
+                {
+                    cleanPage = page;
+                }
+
+                return false;
+            }
+
+            if (!_guestMemory.CanRead(address, sizeof(uint)) || !_bufferCache.MayHaveGpuDirtyPages(address, sizeof(uint)))
+            {
+                return false;
+            }
+
+            var thread = _commandThread!;
+            if (thread.HasShadow(address, sizeof(uint)) || thread.HasPendingRange(address, sizeof(uint)) ||
+                (_translation.PendingWrites is { } pending && pending.TryGetPending(address, sizeof(uint), out _)))
+            {
+                return false;
+            }
+
+            return _bufferCache.HasGpuDirtyBytes(address, sizeof(uint));
+        }
+
+        // On the render thread: each prepared word as the read of its round trip would bring it in (TryReadGuest), without
+        // the read.
+        private void RunPreparedWordReads()
+        {
+            using var syncScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.CommandMemorySync);
+            for (var index = 0; index < _preparedWordCount; index++)
+            {
+                var address = _preparedWords[index];
+                if (HasPendingMemoryPublication(address, sizeof(uint)))
+                {
+                    CompleteOverlappingPublications(address, sizeof(uint));
+                }
+
+                if (_guestMemory.CanRead(address, sizeof(uint)))
+                {
+                    _ = _bufferCache.TrySynchronizeCpuRead(address, sizeof(uint),
+                        SharpEmu.HLE.GuestMemory.GuestMemoryProfile.ReadbackSource.CommandMemoryRead);
+                }
+            }
         }
 
         // Without waiting, a range with pending command-thread work is refused instead.
@@ -979,10 +1131,26 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 throw new NotSupportedException("The shader requires the shaderClipDistance device feature.");
             }
+            if (!_supportsShaderCullDistance && RequiresCapability(code, SpirvCapability.CullDistance))
+            {
+                throw new NotSupportedException("The shader requires the shaderCullDistance device feature.");
+            }
+            if (!_supportsShaderStencilExport && RequiresCapability(code, SpirvCapability.StencilExportExt))
+            {
+                throw new NotSupportedException("The shader requires VK_EXT_shader_stencil_export.");
+            }
+            if (!_supportsShaderViewportIndex && RequiresCapability(code, SpirvCapability.ShaderViewportIndex))
+            {
+                throw new NotSupportedException("The shader requires the shaderOutputViewportIndex device feature.");
+            }
             if (!_supportsFragmentShaderBarycentric && RequiresCapability(code, SpirvCapability.FragmentBarycentricKhr))
             {
                 throw new NotSupportedException(
                     "The shader requires the fragmentShaderBarycentric device feature.");
+            }
+            if (!_supportsShaderResourceMinLod && RequiresCapability(code, SpirvCapability.MinLod))
+            {
+                throw new NotSupportedException("The shader requires the shaderResourceMinLod device feature.");
             }
             if (!_supportsShaderLayer && RequiresCapability(code, SpirvCapability.ShaderLayer))
             {
@@ -1299,10 +1467,13 @@ internal static unsafe partial class VulkanVideoPresenter
                 return TryTakeGraphicsPipeline(description, pending, out handle);
             }
 
-            // Rectangle lists build their pipelines at draw time (BindRectangleListVariant, BindNativeRectangleList). Without
-            // asynchronous compiles, the draw waits for this one as it waits for an asynchronous one.
+            // On a device without rectangle fill or geometry expansion the direct draw's vertex count chooses a list or
+            // strip, so a rectangle list builds its pipeline at draw time (BindRectangleListVariant, BindNativeRectangleList).
+            // Otherwise the rectangle pipeline is known at lookahead time. Without asynchronous compiles, the draw waits for
+            // this one as it waits for an asynchronous one.
             if (!_asyncGraphicsPipelines ||
-                (description.Tessellation is null && description.StaticParameters.Topology == PrimitiveTopology.PatchList))
+                (description.Tessellation is null && description.StaticParameters.Topology == PrimitiveTopology.PatchList &&
+                 !_supportsFillRectangle && !_supportsRectangleGeometry))
             {
                 using var stall = HostCompileStall.Shared.Begin();
                 handle = CreateGraphicsPipeline(description);
@@ -1334,7 +1505,9 @@ internal static unsafe partial class VulkanVideoPresenter
                     var compileStart = Stopwatch.GetTimestamp();
                     try
                     {
-                        return CreateRenderPipeline(description, topology, entry.Layout, worker: started, libraries: entry);
+                        return entry.RectangleList
+                            ? CreateNativeRectanglePipeline(entry, started)
+                            : CreateRenderPipeline(description, topology, entry.Layout, worker: started, libraries: entry);
                     }
                     finally
                     {
@@ -1368,10 +1541,16 @@ internal static unsafe partial class VulkanVideoPresenter
             Interlocked.Increment(ref _perfPipelineCreations);
             SetDebugName(ObjectType.Pipeline, pipeline.Handle,
                 $"SharpEmu graphics {pending.Stages} colors={description.StaticParameters.ColorCount}");
-            pending.Entry.Pipeline = pipeline;
+            if (pending.Entry.RectangleList) pending.Entry.RectangleVariant = pipeline;
+            else pending.Entry.Pipeline = pipeline;
             handle = RegisterPipeline(pending.Entry, () => _pendingGraphicsPipelines.Remove(description));
             return true;
         }
+
+        internal Pipeline CreateNativeRectanglePipeline(RenderPipelineEntry entry, PendingGraphicsPipeline? worker = null) =>
+            CreateRenderPipeline(entry.Description!, PrimitiveTopology.TriangleList, entry.Layout,
+                _supportsFillRectangle ? PolygonMode.FillRectangleNV : PolygonMode.Fill,
+                expandRectangles: !_supportsFillRectangle, worker: worker, libraries: entry);
 
         private static StencilOpState ToVkStencilOpState(in StencilOperations operations) => new()
         {
@@ -1610,7 +1789,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     }
 
                     var separateAlpha = parameters.GetSeparateAlphaBlend(index);
-                    var dualSource = parameters.GetBlendEnable(index) && !parameters.GetBlendBypass(index) &&
+                    var blendEnabled = parameters.BlendsAttachment(index, rendering.ColorFormats[index]);
+                    var dualSource = blendEnabled &&
                         (parameters.GetColorSourceBlend(index) is >= 15 and <= 18 ||
                          parameters.GetColorDestinationBlend(index) is >= 15 and <= 18 ||
                          (separateAlpha && (parameters.GetAlphaSourceBlend(index) is >= 15 and <= 18 ||
@@ -1623,7 +1803,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     blends[index] = new PipelineColorBlendAttachmentState
                     {
                         ColorWriteMask = RecordingHost.ToVkColorWriteMask(mask),
-                        BlendEnable = parameters.GetBlendEnable(index) && !parameters.GetBlendBypass(index),
+                        BlendEnable = blendEnabled,
                         SrcColorBlendFactor = RecordingHost.ToVkBlendFactor(parameters.GetColorSourceBlend(index)),
                         DstColorBlendFactor = RecordingHost.ToVkBlendFactor(parameters.GetColorDestinationBlend(index)),
                         ColorBlendOp = RecordingHost.ToVkBlendOp(parameters.GetColorBlendFunction(index)),
@@ -1697,6 +1877,7 @@ internal static unsafe partial class VulkanVideoPresenter
                         SampleShadingEnable = parameters.SampleShadingEnable,
                         RasterizationSamples = ImageDescription.VulkanSampleCount(parameters.Samples),
                         MinSampleShading = 1f,
+                        AlphaToCoverageEnable = parameters.AlphaToCoverageEnable,
                     };
                     var colorBlend = new PipelineColorBlendStateCreateInfo
                     {
@@ -1834,6 +2015,8 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 throw SubmissionScheduler.Fatal($"The compute pipeline has no module: hash=0x{description.Stage.Hash:X16}.");
             }
+
+            RequireComputeModule(description);
 
             var entryPoint = (byte*)SilkMarshal.StringToPtr("main");
             Pipeline pipeline;
@@ -2023,6 +2206,7 @@ internal static unsafe partial class VulkanVideoPresenter
             if (!_asyncComputePipelines)
             {
                 handle = CreateComputePipeline(description);
+                ReleaseComputeModule(description, PipelineOf(handle));
                 return true;
             }
 
@@ -2056,6 +2240,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     ProfileComputeHash = pending.Hash,
                 }, () => _pendingComputePipelines.Remove(key));
                 ReleaseLinkedPipelineCache(pending.LinkedCache, pending.Hash, save: true);
+                ReleaseComputeModule(description, compiled);
 
                 return true;
             }
@@ -2081,6 +2266,8 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 throw SubmissionScheduler.Fatal($"The compute pipeline has no module: hash=0x{description.Stage.Hash:X16}.");
             }
+
+            RequireComputeModule(description);
 
             var device = _device;
             var linkedCache = linked ? CreateLinkedPipelineCache(description.Stage.Hash) : null;
@@ -2125,7 +2312,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var cacheSource = linkedCache?.Cache ?? GetGuestPipelineCacheSource(ComputeCacheKey(description.Stage.Hash, computeModule.Handle));
-            started.Compile = Task.Factory.StartNew(
+            started.Compile = StartComputeCompile(
                 () =>
                 {
                     ComputeCompileProfile.Record(ComputeCompileProfile.Part.StartDelay, started.StartTimestamp);
@@ -2170,10 +2357,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     {
                         if (linkedAdmitted) ReleaseLinkedAdmission(started.SpirvBytes);
                     }
-                },
-                CancellationToken.None,
-                TaskCreationOptions.LongRunning,
-                TaskScheduler.Default);
+                });
             _pendingComputePipelines.Add(key, started);
             if (linked)
             {
@@ -2182,6 +2366,38 @@ internal static unsafe partial class VulkanVideoPresenter
 
             return false;
         }
+
+        // A compute program has one pipeline: the pipeline cache keys it by the program and never drops it, so once that
+        // pipeline is published no other is made from the program's module, and the module and the driver's copy of its
+        // SPIR-V go. A linked program keeps its module, since its compile can end without a pipeline.
+        private void ReleaseComputeModule(ComputePipelineDescription description, Pipeline pipeline)
+        {
+            if (pipeline.Handle == 0 || description.Stage.Bindings is { CallTargetCount: not 0 } ||
+                !_shaderModules.TryRemove(description.Program.Id, out var module))
+            {
+                return;
+            }
+
+            _releasedComputePrograms.TryAdd(description.Program.Id, 0);
+            _shaderModuleSpirvBytes.TryRemove(module.Handle, out _);
+            _shaderModuleCacheIdentities.TryRemove(module.Handle, out _);
+            _vk.DestroyShaderModule(_device, module, null);
+        }
+
+        // The programs whose module ReleaseComputeModule destroyed: another pipeline of one would read a destroyed module.
+        private readonly ConcurrentDictionary<ulong, byte> _releasedComputePrograms = new();
+
+        private void RequireComputeModule(ComputePipelineDescription description)
+        {
+            if (_releasedComputePrograms.ContainsKey(description.Program.Id))
+            {
+                throw SubmissionScheduler.Fatal(
+                    $"The compute program's module was released after its pipeline: program=0x{description.Program.Id:X} hash=0x{description.Stage.Hash:X16}.");
+            }
+        }
+
+        private Pipeline PipelineOf(PipelineHandle handle) =>
+            _pipelineEntries.TryGetValue(handle.Pipeline, out var entry) ? entry.Pipeline : default;
 
         // vkCreateComputePipelines is the only call here; Vulkan synchronises host
         // access to the pipeline cache internally, so several may run at once.
@@ -2274,6 +2490,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private void DestroyRenderPipelines()
         {
+            _dispatchThreadsPipeline?.Dispose();
+            _dispatchThreadsPipeline = null;
             _meshIndirectPipeline?.Dispose();
             _meshIndirectPipeline = null;
             foreach (var entry in _pipelineEntries.Values)

@@ -68,7 +68,7 @@ public static partial class AgcExports
         var commandBufferAddress = ctx[CpuRegister.Rdi];
         var indexCount = (uint)ctx[CpuRegister.Rsi];
         if (commandBufferAddress == 0 ||
-            !TryEmitCommandDwords(ctx, commandBufferAddress, out var commandAddress, Pm4(2, ItNop, RIndexCount), indexCount))
+            !TryEmitCommandDwords(ctx, commandBufferAddress, out var commandAddress, Pm4(2, ItIndexBufferSize, 0), Math.Max(1u, indexCount)))
         {
             return ReturnPointer(ctx, 0);
         }
@@ -83,7 +83,7 @@ public static partial class AgcExports
         LibraryName = "libSceAgc")]
     public static int DcbSetIndexCountGetSize(CpuContext ctx)
     {
-        ctx[CpuRegister.Rax] = 7u * sizeof(uint);
+        ctx[CpuRegister.Rax] = 2u * sizeof(uint);
         return (int)ctx[CpuRegister.Rax];
     }
 
@@ -131,24 +131,15 @@ public static partial class AgcExports
             ? 0u
             : ((uint)modifier >> 3) & 0x20u;
 
-        if (!TryEmitCommandDwords(ctx, commandBufferAddress, out var baseCommand, Pm4(3, ItIndexBase, 0), (uint)indexAddress, (uint)(indexAddress >> 32), Pm4(2, ItIndexBufferSize, 0), indexCount))
-        {
-            return ReturnPointer(ctx, 0);
-        }
-
-        // DRAW_INDEX_2 is six dwords: header, maximum index count, the
-        // 64-bit index-buffer base, the draw count and the initiator.  The
-        // former five-dword packet omitted both the real base and the count
-        // field, so every call made by Unity looked like a zero-count draw to
-        // the submitted-command parser and the complete scene was discarded.
-        if (!TryEmitCommandDwords(ctx, commandBufferAddress, out var drawCommand, Pm4(6, ItDrawIndex2, 0), indexCount, (uint)indexAddress, (uint)(indexAddress >> 32), indexCount, drawInitiator))
+        // DRAW_INDEX_2 carries its own base and count. It leaves the separately programmed index base alone.
+        if (!TryEmitCommandDwords(ctx, commandBufferAddress, out var drawCommand, Pm4(6, ItDrawIndex2, 0), Math.Max(1u, indexCount), (uint)indexAddress, (uint)(indexAddress >> 32), indexCount, drawInitiator))
         {
             return ReturnPointer(ctx, 0);
         }
 
         TraceAgc(
             $"agc.dcb_draw_index buf=0x{commandBufferAddress:X16} " +
-            $"base=0x{baseCommand:X16} draw=0x{drawCommand:X16} " +
+            $"draw=0x{drawCommand:X16} " +
             $"count={indexCount} index=0x{indexAddress:X16} modifier=0x{modifier:X}");
 
         return ReturnPointer(ctx, drawCommand);

@@ -8,5 +8,8 @@ public interface IGuestImageStore
     // Returns true when recovery completes, even if a later operation adds a new watch.
     bool MarkCpuWrite(ulong address, ulong size);
 
+    // Called on the GPU queue before changing a mapping. Unknown stores retain the lifetime barrier.
+    bool IsRangeUncached(ulong address, ulong size) => false;
+
     void Unregister(ulong address, ulong size);
 }

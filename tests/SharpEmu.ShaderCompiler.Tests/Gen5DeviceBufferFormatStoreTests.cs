@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.ShaderCompiler.Resources;
 using SharpEmu.ShaderCompiler.Tests.Resources;
 using SharpEmu.ShaderCompiler.Vulkan;
 using Xunit;
@@ -28,7 +29,99 @@ public sealed class Gen5DeviceBufferFormatStoreTests
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
         var module = new SpirvModuleInspector(shader.Spirv);
         Assert.Contains((ushort)SpirvOp.AtomicCompareExchange, module.Opcodes);
+        // One masked store per dword serves every format: the format selects bits and masks, it does not branch.
+        Assert.DoesNotContain(module.SwitchTargets, targets => targets.ContainsKey(1) && targets.ContainsKey(56));
         Gen5MipStatisticsTests.ValidateWhenAvailable(shader.Spirv);
+    }
+
+    [Fact]
+    public void TypedLoadWithoutCandidatesUsesInstructionFormat()
+    {
+        var load = BufferLoad(24, 16, dwords: 2, formatted: true);
+        load = load with
+        {
+            Opcode = "TBufferLoadFormatXy",
+            Control = ((Gen5BufferMemoryControl)load.Control!) with { Typed = true, TypedFormat = 22 },
+        };
+        var program = Program(
+            Vop1(0, "VRcpIflagF32", 3, Gen5Operand.Vector(0)),
+            ReadFirstLane(4, 18, 3),
+            MoveScalarRegister(8, 16, 0),
+            MoveScalarRegister(12, 17, 1),
+            MoveScalar(16, 19, 0),
+            load, EndProgram(32));
+        var request = Request(program);
+        Assert.Empty(request.BufferCandidateTableByMemoryIndex);
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        Assert.True(request.Memory.Find(24)!.DeviceDescriptor);
+        Gen5MipStatisticsTests.ValidateWhenAvailable(shader.Spirv);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FormattedStoreLoadsItsDescriptorWithAVectorDerivedOffset(bool d16)
+    {
+        // After the conditional conversion, the first active lane selects a 16-byte V# in a scalar buffer.
+        var program = Program(
+            Sopc(0, "SCmpEqU32", Gen5Operand.Scalar(4), Operand(0)),
+            Branch(4, "SCbranchScc1", 1),
+            Vop1(8, "VCvtU32F32", 0, Gen5Operand.Vector(0)),
+            ReadFirstLane(12, 4, 0),
+            Sop2(16, "SLshlB32", 4, Gen5Operand.Scalar(4), Operand(4)),
+            ScalarBufferLoad(20, 0, 8, count: 4, dynamicOffsetRegister: 4),
+            BufferAccess(28, d16 ? "BufferStoreFormatD16X" : "BufferStoreFormatX", 8, vectorData: 0),
+            EndProgram(36));
+        var request = Request(program, userDataCount: 5);
+        var store = request.Memory.Find(28)!;
+        Assert.Empty(request.BufferCandidateTableByMemoryIndex);
+
+        if (d16)
+        {
+            Assert.False(store.DeviceDescriptor);
+            Assert.Equal(BufferDescriptorProvenance.Runtime, store.BufferDescriptor?.Provenance);
+            return;
+        }
+
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        Assert.True(store.DeviceDescriptor);
+        Gen5MipStatisticsTests.ValidateWhenAvailable(shader.Spirv);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RuntimeDescriptorDwordLoadPreservesGlc(bool glc)
+    {
+        var load = BufferLoad(16, 16);
+        load = load with { Control = ((Gen5BufferMemoryControl)load.Control!) with { Glc = glc } };
+        var program = Program(
+            ReadFirstLane(0, 12, 0),
+            MoveScalar(4, 13, 0),
+            ScalarLoad(8, 12, 16, count: 4),
+            load,
+            EndProgram(24));
+        Assert.True(Extract(program).Memory.Find(16)!.DeviceDescriptor);
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(Request(program), out var shader, out var error), error);
+        Gen5MipStatisticsTests.ValidateWhenAvailable(shader.Spirv);
+
+        var words = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(shader.Spirv.AsSpan());
+        var physicalPointers = new HashSet<uint>();
+        var sawPhysicalLoad = false;
+        var sawVolatilePhysicalLoad = false;
+        for (var offset = 5; offset < words.Length; offset += (int)(words[offset] >> 16))
+        {
+            var opcode = (SpirvOp)(ushort)words[offset];
+            if (opcode == SpirvOp.ConvertUToPtr) physicalPointers.Add(words[offset + 2]);
+            if (opcode != SpirvOp.Load || !physicalPointers.Contains(words[offset + 3])) continue;
+
+            sawPhysicalLoad = true;
+            Assert.Equal(6u, words[offset] >> 16);
+            Assert.Equal(4u, words[offset + 5]);
+            sawVolatilePhysicalLoad |= (words[offset + 4] & 3u) == 3u;
+        }
+        Assert.True(sawPhysicalLoad);
+        Assert.Equal(glc, sawVolatilePhysicalLoad);
     }
 
     // A typed load through a runtime descriptor converts with the instruction format, not the descriptor's.

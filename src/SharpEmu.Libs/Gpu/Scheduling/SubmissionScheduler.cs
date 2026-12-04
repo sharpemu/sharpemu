@@ -22,7 +22,7 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
         Closed,
     }
 
-    private readonly record struct TickWork(Action Callback, ulong Tick, bool MemoryPublication = false);
+    private readonly record struct TickWork(Action Callback, ulong Tick, bool MemoryPublication = false, bool Presentation = false);
     private readonly record struct ParkedWork(Action Callback, long Generation, ulong Tick = 0, bool MemoryPublication = false);
     private readonly record struct SubmissionTraceEntry(ulong Tick, uint Op, ulong SubmitId,
         uint Arg0, uint Arg1, uint Arg2, uint Arg3, ulong Arg4);
@@ -43,6 +43,7 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
     private readonly SortedSet<long> _unjoinedCuts = new();
     private readonly object _operationLock = new();
     private readonly Thread _priorityThread;
+    private int _presentationCompletions;
     private bool _priorityActive;
     private ulong _priorityActiveTick;
     private OperationState _state = OperationState.Open;
@@ -152,6 +153,13 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
     public ulong CurrentTick => _timeline.CurrentTick;
 
     public ulong CompletedTick => _timeline.CompletedTick;
+
+    // Polls the GPU for the latest completed tick without running any completion action.
+    public ulong RefreshCompletedTick()
+    {
+        _timeline.RefreshCompletedTick();
+        return _timeline.CompletedTick;
+    }
 
     public Action<nint, MemoryBarrierRequest>? MemoryBarrierRecorder { get; set; }
 
@@ -285,6 +293,8 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
         }
     }
 
+    public event Action? RecordingStarted;
+
     public void Begin(SubmissionContext context)
     {
         lock (_operationLock)
@@ -295,6 +305,7 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
             }
         }
 
+        var first = _context is null;
         _context = context;
         if (_command.IsInvalid)
         {
@@ -303,6 +314,11 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
         else
         {
             BindCurrentContext();
+        }
+
+        if (first)
+        {
+            RecordingStarted?.Invoke();
         }
     }
 
@@ -427,6 +443,7 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
 
             if (submitted)
             {
+                _timeline.NoteSubmitted(last);
                 NoteDeferredSubmitted(System.Diagnostics.Stopwatch.GetTimestamp());
             }
         }
@@ -661,14 +678,28 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
         }
     }
 
-    public void QueuePriorityCompletionAction(Action operation)
+    public bool HasOnlyPresentationCompletions
+    {
+        get
+        {
+            lock (_operationLock)
+                return _presentationCompletions != 0 && _state == OperationState.Open &&
+                    _presentationCompletions == _priority.Count + (_priorityActive ? 1 : 0) &&
+                    _pending.Count == 0 && _parked.Count == 0 && _unjoinedCuts.Count == 0 && !_publishingMemory;
+        }
+    }
+
+    public void QueuePriorityCompletionAction(Action operation) => QueuePriorityCompletionAction(operation, presentation: false);
+
+    internal void QueuePriorityCompletionAction(Action operation, bool presentation)
     {
         RequireActiveScheduler();
         lock (_operationLock)
         {
             if (_state == OperationState.Open)
             {
-                _priority.Enqueue(new TickWork(operation, CurrentTick));
+                if (presentation) _presentationCompletions++;
+                _priority.Enqueue(new TickWork(operation, CurrentTick, Presentation: presentation));
                 Monitor.Pulse(_operationLock);
                 return;
             }
@@ -816,6 +847,7 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
 
             if (submitted)
             {
+                _timeline.NoteSubmitted(tick);
                 var now = System.Diagnostics.Stopwatch.GetTimestamp();
                 NoteReserved(tick, now, submitted: true);
                 if (deferred != 0)
@@ -913,6 +945,7 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
 
             lock (_operationLock)
             {
+                if (operation.Presentation) _presentationCompletions--;
                 _priorityActive = false;
                 _priorityActiveTick = 0;
                 Monitor.PulseAll(_operationLock);

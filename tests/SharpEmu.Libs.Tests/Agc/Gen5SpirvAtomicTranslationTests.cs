@@ -192,6 +192,30 @@ public sealed class Gen5SpirvAtomicTranslationTests
     }
 
     [Fact]
+    public void GlcBufferLoads_AreVolatileReadsOfCoherentBuffers()
+    {
+        // BUFFER_LOAD_DWORD v1 glc against the V# in s[0:3], with no atomic in the program. A load past the wave's cache
+        // polls a word other thread groups write (a look-back over earlier groups' status words): the host must read it
+        // each time and see their stores, or the loop waiting for the word never ends.
+        var spirv = CompileComputeSpirv(
+            [0xE0304000, 0x80000100],
+            BufferDescriptorRegisters());
+
+        Assert.True(HasDecoration(spirv, CoherentDecoration));
+        Assert.True(HasVolatileLoad(spirv));
+    }
+
+    [Fact]
+    public void BufferLoadsWithoutGlc_AreNotVolatile()
+    {
+        var spirv = CompileComputeSpirv(
+            [0xE0300000, 0x80000100],
+            BufferDescriptorRegisters());
+
+        Assert.False(HasVolatileLoad(spirv));
+    }
+
+    [Fact]
     public void GlcDwordPairs_AreOneAccessThroughAnAliasedPairView()
     {
         // BUFFER_STORE_DWORDX2 v[2:3] glc, then BUFFER_LOAD_DWORDX2 v[2:3] glc, against the V# in s[0:3]. The GPU does an
@@ -202,6 +226,7 @@ public sealed class Gen5SpirvAtomicTranslationTests
 
         Assert.True(HasDecoration(spirv, AliasedDecoration));
         Assert.True(LoadsDwordPair(spirv));
+        Assert.True(HasVolatileLoad(spirv));
     }
 
     [Fact]
@@ -298,6 +323,25 @@ public sealed class Gen5SpirvAtomicTranslationTests
                 wordCount >= 3 &&
                 BinaryPrimitives.ReadUInt32LittleEndian(
                     spirv.AsSpan(offset + (2 * sizeof(uint)), sizeof(uint))) == decoration)
+            {
+                return true;
+            }
+
+            offset += wordCount * sizeof(uint);
+        }
+
+        return false;
+    }
+
+    // An OpLoad with the Volatile memory access bit (OpLoad <type> <id> <pointer> <access> ...).
+    private static bool HasVolatileLoad(byte[] spirv)
+    {
+        for (var offset = 5 * sizeof(uint); offset + sizeof(uint) <= spirv.Length;)
+        {
+            var word = BinaryPrimitives.ReadUInt32LittleEndian(spirv.AsSpan(offset, sizeof(uint)));
+            var wordCount = Math.Max((int)(word >> 16), 1);
+            if ((ushort)word == (ushort)SpirvOp.Load && wordCount >= 5 &&
+                (BinaryPrimitives.ReadUInt32LittleEndian(spirv.AsSpan(offset + (4 * sizeof(uint)), sizeof(uint))) & 1) != 0)
             {
                 return true;
             }

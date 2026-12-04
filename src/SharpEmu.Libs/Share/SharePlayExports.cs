@@ -48,6 +48,14 @@ public static class SharePlayExports
             : ctx.SetReturn(OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
     }
 
+    [SysAbiExport(Nid = "UaLjloJinow", ExportName = "sceSharePlayTerminate",
+        Target = Generation.Gen5, LibraryName = "libSceSharePlay")]
+    public static int SharePlayTerminate(CpuContext ctx)
+    {
+        ResetRuntimeState();
+        return ctx.SetReturn(0);
+    }
+
     public static void ResetRuntimeState() => Volatile.Write(ref _controllerProhibited, 0);
 
     internal static bool IsControllerProhibited => Volatile.Read(ref _controllerProhibited) != 0;

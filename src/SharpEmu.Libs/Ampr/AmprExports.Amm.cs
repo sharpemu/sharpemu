@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE;
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Kernel;
 using System.Buffers.Binary;
 
@@ -22,7 +23,6 @@ public static partial class AmprExports
     private const ulong AmmPageSize = 0x4000;
     private const ulong AmmGiveGranularity = 0x20_0000;
     private const ulong AmmRecordSize = 0x20;
-    private const ulong AmmPrtRecordSize = 0x10;
     private const int AmmUsageDirect = 0;
     private const int AmmUsageAuto = 1;
     private const ulong AmmMapFixed = 0x10;
@@ -352,16 +352,30 @@ public static partial class AmprExports
             return SetAmmResult(ctx, KernelEperm);
         }
 
-        // The record carries the kind, protection, range and the source range or direct offset. A protect
-        // command puts its mask and memory type in the last eight bytes instead.
-        Span<byte> record = stackalloc byte[(int)AmmCommandRecordSize(command.Kind)];
+        Span<byte> record = stackalloc byte[(int)AmmCommandRecordSize(command.Kind, command.DirectOffset.HasValue)];
         record.Clear();
-        if (record.Length == (int)AmmPrtRecordSize)
+        if (command.Kind is AmmCommandKind.AllocatePaForPrt or AmmCommandKind.MapAsPrt or AmmCommandKind.UnmapToPrt)
         {
-            BinaryPrimitives.WriteUInt64LittleEndian(record, command.Address | (ulong)command.Kind | ((ulong)(uint)command.Type << 5));
-            BinaryPrimitives.WriteUInt64LittleEndian(record[0x08..], command.Size | ((ulong)(uint)command.Protection & (AmmPageSize - 1)));
+            var header = command.Kind switch
+            {
+                AmmCommandKind.MapAsPrt => 0x8221u,
+                AmmCommandKind.UnmapToPrt => 0x228u,
+                _ => 0x326u | (((uint)command.Type & 31) << 27) |
+                    ((((uint)command.Protection | (((uint)command.Protection >> 1) & 0x141)) & 0x7fff) << 12),
+            };
+            var length = command.Kind == AmmCommandKind.UnmapToPrt
+                ? (uint)(command.Size >> 9) & 0xffffffe0
+                : (uint)(command.Size >> 12) & 0x1ffffffc;
+            if (command.Kind == AmmCommandKind.AllocatePaForPrt)
+            {
+                length |= 0x40000000;
+                BinaryPrimitives.WriteUInt32LittleEndian(record[12..], 0x3fb);
+            }
+            BinaryPrimitives.WriteUInt32LittleEndian(record, header);
+            BinaryPrimitives.WriteUInt32LittleEndian(record[4..], (uint)(command.Address >> 14));
+            BinaryPrimitives.WriteUInt32LittleEndian(record[8..], length | (uint)(command.Address >> 46 & 3));
         }
-        else
+        else if (!command.DirectOffset.HasValue)
         {
             BinaryPrimitives.WriteUInt32LittleEndian(record, (uint)command.Kind);
             BinaryPrimitives.WriteUInt32LittleEndian(record[0x04..], unchecked((uint)command.Protection));
@@ -381,15 +395,8 @@ public static partial class AmprExports
         lock (state)
         {
             command.RecordOffset = state.WriteOffset;
-        }
-
-        if (!AppendCommandBufferRecord(ctx, commandBuffer, record))
-        {
-            return SetAmmResult(ctx, KernelEbusy);
-        }
-
-        lock (state)
-        {
+            if (!AppendCommandBufferRecord(ctx, commandBuffer, record))
+                return SetAmmResult(ctx, KernelEbusy);
             state.AmmCommands.Add(command);
         }
 
@@ -397,10 +404,13 @@ public static partial class AmprExports
         return SetAmmResult(ctx, 0);
     }
 
-    private static ulong AmmCommandRecordSize(AmmCommandKind kind) =>
-        kind is AmmCommandKind.MapAsPrt or AmmCommandKind.UnmapToPrt or AmmCommandKind.AllocatePaForPrt
-            ? AmmPrtRecordSize
-            : AmmRecordSize;
+    private static ulong AmmCommandRecordSize(AmmCommandKind kind, bool direct = false) => kind switch
+    {
+        AmmCommandKind.MapAsPrt or AmmCommandKind.UnmapToPrt => 12,
+        AmmCommandKind.AllocatePaForPrt => 16,
+        AmmCommandKind.Map when direct => 48,
+        _ => AmmRecordSize,
+    };
 
     private static bool IsAmmRange(ulong address, ulong size) =>
         size != 0 && address % AmmPageSize == 0 && size % AmmPageSize == 0 &&
@@ -432,29 +442,238 @@ public static partial class AmprExports
         return host;
     }
 
-    private static int ExecuteAmmCommand(CpuContext ctx, AmmCommand command)
+    // Run a ready prefix. A preceding counter write may release the very request a later
+    // mapping waits for, so never wait on submission order while holding the GPU worker.
+    private static bool RunAmmCommands(CpuContext ctx, CapturedCommands captured, ref int next, bool stopAtUnmetWait,
+        out int result, out uint errorOffset)
+    {
+        var start = next;
+        var end = start;
+        var firstMapping = -1;
+        for (; end < captured.Order.Length; end++)
+        {
+            var entry = captured.Order[end];
+            if (entry.Kind == 5 && !captured.CounterCommands[entry.Index].IsWait) continue;
+            if (entry.Kind != 4) break;
+            var command = captured.AmmCommands[entry.Index];
+            // The ready prefix runs first: a write in it can release the very read this command waits for, so a command
+            // behind it is only held here, never let past a read. A command that may take pages an earlier command of the
+            // prefix maps starts the next prefix.
+            if (end != start && (OverlapsPrefix(captured, start, end, command) || !EarlierReadsClear(captured, end, command)))
+                break;
+            if (end == start && !WaitForEarlierReads(captured, end, command, stopAtUnmetWait))
+                break;
+            if (firstMapping < 0) firstMapping = end;
+        }
+
+        result = 0;
+        errorOffset = 0;
+        if (end == start) return false;
+
+        var cursor = start;
+        var applied = -1;
+        if (firstMapping < 0)
+            result = Apply();
+        else if (TryReserveAmmArea(ctx))
+            result = RunAmmMappingTransaction(Apply, OnlyAdds, OnlyUncachedUnmaps);
+        else
+        {
+            // Leading counter writes precede the first mapping failure.
+            end = firstMapping;
+            Apply();
+            result = KernelEbusy;
+        }
+        // Outside the transaction: the submission order reads labels and the mapping ledger under its own lock.
+        if (applied >= 0) SubmissionOrder.Retire(captured.Ordered, applied);
+        if (result != 0) errorOffset = checked((uint)captured.Order[cursor].Offset);
+        next = result == 0 ? end - 1 : cursor;
+        return true;
+
+        int Apply()
+        {
+            for (; cursor < end; cursor++)
+            {
+                var entry = captured.Order[cursor];
+                if (entry.Kind == 5)
+                {
+                    ExecuteWriteCounter(captured.CounterCommands[entry.Index]);
+                    SubmissionOrder.Ran(captured.Ordered, cursor);
+                    continue;
+                }
+                var command = captured.AmmCommands[entry.Index];
+                var status = ApplyAmmCommandLocked(ctx, command);
+                if (status != 0) return status;
+                applied = cursor;
+            }
+            return 0;
+        }
+
+        bool OnlyUncachedUnmaps(GuestGpuMemory memory)
+        {
+            for (var i = start; i < end; i++)
+            {
+                var entry = captured.Order[i];
+                if (entry.Kind != 4) continue;
+                var command = captured.AmmCommands[entry.Index];
+                if (command.Kind is not (AmmCommandKind.Unmap or AmmCommandKind.UnmapToPrt) ||
+                    !memory.IsRangeUncached(command.Address, command.Size))
+                    return false;
+            }
+            return true;
+        }
+
+        bool OnlyAdds()
+        {
+            // A later command over an earlier commitment can replace it or change its protection.
+            AvlSpanSet? committed = null;
+            for (var i = start; i < end; i++)
+            {
+                var entry = captured.Order[i];
+                if (entry.Kind != 4) continue;
+                var command = captured.AmmCommands[entry.Index];
+                if (command.Kind is not (AmmCommandKind.Map or AmmCommandKind.AllocatePaForPrt or AmmCommandKind.MapAsPrt) ||
+                    committed?.Overlaps(command.Address, command.Size) == true ||
+                    !KernelMemoryCompatExports.IsUntouchedByGpu(command.Address, command.Size))
+                    return false;
+                if (i + 1 < end && command.Kind != AmmCommandKind.MapAsPrt)
+                    (committed ??= new()).Add(command.Address, command.Size);
+            }
+            return true;
+        }
+    }
+
+    // An earlier buffer's pending read of the pages a command takes lands first.
+    private static bool WaitForEarlierReads(CapturedCommands captured, int record, AmmCommand command, bool defer)
+    {
+        foreach (var (start, end) in TakenPagesOf(command))
+        {
+            if (!WaitForEarlierWork(captured, record, start, end - start, unmap: true, defer))
+                return false;
+        }
+
+        return true;
+    }
+
+    // A command that takes pages over memory an earlier command of the prefix may map: which pages it takes is known only
+    // once that command has run.
+    private static bool OverlapsPrefix(CapturedCommands captured, int start, int end, AmmCommand command)
+    {
+        if (command.Kind is AmmCommandKind.AllocatePaForPrt or AmmCommandKind.ModifyProtect or AmmCommandKind.ModifyMtypeProtect)
+            return false;
+        var source = command.Kind is AmmCommandKind.Remap or AmmCommandKind.RemapIntoPrt;
+        for (var i = start; i < end; i++)
+        {
+            if (captured.Order[i].Kind != 4) continue;
+            var earlier = captured.AmmCommands[captured.Order[i].Index];
+            var (low, high) = (earlier.Address, earlier.Address + earlier.Size);
+            if (low < command.Address + command.Size && command.Address < high ||
+                source && low < command.Source + command.Size && command.Source < high)
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool EarlierReadsClear(CapturedCommands captured, int record, AmmCommand command)
+    {
+        foreach (var (start, end) in TakenPagesOf(command))
+        {
+            if (!SubmissionOrder.IsClear(captured.Ordered, record, start, end - start, unmap: true, waive: false))
+                return false;
+        }
+
+        return true;
+    }
+
+    // The mapped pages whose backing a command takes away: an unmap's, a map's or a PRT map's mapped pages, and a remap's
+    // source and mapped destination pages. Fresh pages, a commit and a protection change take none.
+    private static List<(ulong Start, ulong End)> TakenPagesOf(AmmCommand command)
+    {
+        var taken = new List<(ulong Start, ulong End)>();
+        if (command.Kind is AmmCommandKind.AllocatePaForPrt or AmmCommandKind.ModifyProtect or AmmCommandKind.ModifyMtypeProtect)
+        {
+            return taken;
+        }
+
+        lock (_ammGate)
+        {
+            AddMappedPagesLocked(taken, command.Address, command.Size);
+            if (command.Kind is AmmCommandKind.Remap or AmmCommandKind.RemapIntoPrt)
+            {
+                AddMappedPagesLocked(taken, command.Source, command.Size);
+            }
+        }
+
+        return taken;
+    }
+
+    private static void AddMappedPagesLocked(List<(ulong Start, ulong End)> pages, ulong address, ulong size)
+    {
+        var end = address + size;
+        for (var i = FirstAmmRunEndingAfterLocked(address); i < _ammMappings.Count && _ammMappings[i].Address < end; i++)
+        {
+            var run = _ammMappings[i];
+            pages.Add((Math.Max(run.Address, address), Math.Min(run.Address + run.Length, end)));
+        }
+    }
+
+    // The first mapping run that ends past the address.
+    private static int FirstAmmRunEndingAfterLocked(ulong address)
+    {
+        int low = 0, high = _ammMappings.Count;
+        while (low < high)
+        {
+            var middle = (low + high) / 2;
+            if (_ammMappings[middle].Address + _ammMappings[middle].Length <= address) low = middle + 1;
+            else high = middle;
+        }
+
+        return low;
+    }
+
+    // Marks an address that is a direct memory offset (SubmissionOrder.Canonical).
+    private const ulong AmmBackingKey = 1UL << 63;
+
+    // The direct memory behind an address the AMM maps; the aliases of a page share it.
+    private static bool TryGetAmmBacking(ulong address, out ulong offset)
     {
         lock (_ammGate)
         {
-            if (!TryReserveAmmArea(ctx))
-            {
-                return KernelEbusy;
-            }
-
-            return command.Kind switch
-            {
-                AmmCommandKind.Map => ExecuteAmmMapLocked(ctx, command),
-                AmmCommandKind.Unmap => ExecuteAmmUnmapLocked(ctx, command, toPrt: false),
-                AmmCommandKind.UnmapToPrt => ExecuteAmmUnmapLocked(ctx, command, toPrt: true),
-                AmmCommandKind.Remap => ExecuteAmmRemapLocked(ctx, command, alias: false, intoPrt: false),
-                AmmCommandKind.MultiMap => ExecuteAmmRemapLocked(ctx, command, alias: true, intoPrt: false),
-                AmmCommandKind.RemapIntoPrt => ExecuteAmmRemapLocked(ctx, command, alias: false, intoPrt: true),
-                AmmCommandKind.ModifyProtect or AmmCommandKind.ModifyMtypeProtect => ExecuteAmmProtectLocked(ctx, command),
-                AmmCommandKind.MapAsPrt => ExecuteAmmMapAsPrtLocked(ctx, command),
-                AmmCommandKind.AllocatePaForPrt => ExecuteAmmAllocatePrtLocked(ctx, command),
-                _ => KernelEinval,
-            };
+            var i = FirstAmmRunEndingAfterLocked(address);
+            var mapped = i < _ammMappings.Count && _ammMappings[i].Address <= address;
+            offset = mapped ? _ammMappings[i].Offset + (address - _ammMappings[i].Address) : 0;
+            return mapped;
         }
+    }
+
+    private static int RunAmmMappingTransaction(Func<int> apply, Func<bool> onlyAdds, Func<GuestGpuMemory, bool>? onlyUncachedUnmaps = null)
+    {
+        lock (_ammGate)
+        {
+            if (KernelMemoryCompatExports.TryRunNewMappings(onlyAdds, apply, out var direct)) return direct;
+        }
+        // The worker finishes preceding submissions before it enters either allocator lock.
+        return KernelMemoryCompatExports.RunMappingTransaction(() =>
+        {
+            lock (_ammGate) return apply();
+        }, onlyUncachedUnmaps: onlyUncachedUnmaps);
+    }
+
+    private static int ApplyAmmCommandLocked(CpuContext ctx, AmmCommand command)
+    {
+        return command.Kind switch
+        {
+            AmmCommandKind.Map => ExecuteAmmMapLocked(ctx, command),
+            AmmCommandKind.Unmap => ExecuteAmmUnmapLocked(ctx, command, toPrt: false),
+            AmmCommandKind.UnmapToPrt => ExecuteAmmUnmapLocked(ctx, command, toPrt: true),
+            AmmCommandKind.Remap => ExecuteAmmRemapLocked(ctx, command, alias: false, intoPrt: false),
+            AmmCommandKind.MultiMap => ExecuteAmmRemapLocked(ctx, command, alias: true, intoPrt: false),
+            AmmCommandKind.RemapIntoPrt => ExecuteAmmRemapLocked(ctx, command, alias: false, intoPrt: true),
+            AmmCommandKind.ModifyProtect or AmmCommandKind.ModifyMtypeProtect => ExecuteAmmProtectLocked(ctx, command),
+            AmmCommandKind.MapAsPrt => ExecuteAmmMapAsPrtLocked(ctx, command),
+            AmmCommandKind.AllocatePaForPrt => ExecuteAmmAllocatePrtLocked(ctx, command),
+            _ => KernelEinval,
+        };
     }
 
     private static int ExecuteAmmMapLocked(CpuContext ctx, AmmCommand command)
@@ -751,6 +970,8 @@ public static partial class AmprExports
             address += run.Length;
         }
 
+        // AMM memory is GPU memory: its buffer owners exist before the work the guest submits next can reach it.
+        GuestGpuMemoryHook.Current?.EnsureGpuCoverage(start, address - start);
         return 0;
     }
 
@@ -1025,34 +1246,36 @@ public static partial class AmprExports
         Volatile.Read(ref _ammAreaReserved) && size != 0 && address >= AmmAreaStart && address < AmmAreaEnd &&
         size <= AmmAreaEnd - address;
 
-    private static bool TryReserveAmmArea(CpuContext ctx)
+    private static bool TryReserveAmmArea(CpuContext ctx) =>
+        Volatile.Read(ref _ammAreaReserved) ||
+        RunAmmMappingTransaction(() => ReserveAmmAreaLocked(ctx),
+            static () => KernelMemoryCompatExports.IsUntouchedByGpu(AmmAreaStart, AmmMultimapAreaEnd - AmmAreaStart)) == 0;
+
+    private static int ReserveAmmAreaLocked(CpuContext ctx)
     {
-        lock (_ammGate)
+        if (_ammAreaReserved)
         {
-            if (_ammAreaReserved)
-            {
-                return true;
-            }
-
-            if (_ammAddressSlot == 0 &&
-                !KernelMemoryCompatExports.TryAllocateHleData(ctx, sizeof(ulong), sizeof(ulong), out _ammAddressSlot))
-            {
-                return false;
-            }
-
-            var result = ctx.TryWriteUInt64(_ammAddressSlot, AmmAreaStart)
-                ? KernelMemoryCompatExports.ReserveBackingRange(ctx, _ammAddressSlot, AmmMultimapAreaEnd - AmmAreaStart, AmmMapFixed, 0)
-                : KernelEfault;
-            if (result != 0)
-            {
-                Console.Error.WriteLine(
-                    $"[LOADER][ERROR] ampr.amm area reservation failed: 0x{AmmAreaStart:X16}+0x{AmmMultimapAreaEnd - AmmAreaStart:X} result=0x{result:X8}");
-                return false;
-            }
-
-            _ammAreaReserved = true;
-            return true;
+            return 0;
         }
+
+        if (_ammAddressSlot == 0 &&
+            !KernelMemoryCompatExports.TryAllocateHleData(ctx, sizeof(ulong), sizeof(ulong), out _ammAddressSlot))
+        {
+            return KernelEbusy;
+        }
+
+        var result = ctx.TryWriteUInt64(_ammAddressSlot, AmmAreaStart)
+            ? KernelMemoryCompatExports.ReserveBackingRange(ctx, _ammAddressSlot, AmmMultimapAreaEnd - AmmAreaStart, AmmMapFixed, 0)
+            : KernelEfault;
+        if (result != 0)
+        {
+            Console.Error.WriteLine(
+                $"[LOADER][ERROR] ampr.amm area reservation failed: 0x{AmmAreaStart:X16}+0x{AmmMultimapAreaEnd - AmmAreaStart:X} result=0x{result:X8}");
+            return KernelEbusy;
+        }
+
+        Volatile.Write(ref _ammAreaReserved, true);
+        return 0;
     }
 
     private static int SetAmmResult(CpuContext ctx, int result)

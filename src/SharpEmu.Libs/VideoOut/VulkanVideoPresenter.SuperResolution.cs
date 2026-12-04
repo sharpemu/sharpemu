@@ -5,6 +5,7 @@ using System.Diagnostics;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Upscaling;
+using SharpEmu.Libs.Gpu.Vulkan;
 using SharpEmu.Libs.Psml;
 using SharpEmu.Libs.VideoOut.Upscaling;
 using Silk.NET.Vulkan;
@@ -42,6 +43,102 @@ internal static unsafe partial class VulkanVideoPresenter
             _scheduler.Finish();
             CollectCompletedGuestSubmissions(waitForOldest: false);
             service.ReleaseResources();
+            DestroySuperResolutionStaging(_superResolutionStaging);
+            _superResolutionStaging = null;
+        }
+
+        internal sealed record SuperResolutionStaging(Image Image, DeviceMemory Memory, ImageView View, Format Format, uint Width, uint Height)
+        {
+            public bool Initialized { get; set; }
+        }
+
+        private SuperResolutionStaging? _superResolutionStaging;
+
+        internal SuperResolutionStaging? AcquireSuperResolutionStaging(Format format, uint width, uint height)
+        {
+            if (_superResolutionStaging is { } current && current.Format == format && current.Width == width && current.Height == height)
+            {
+                return current;
+            }
+
+            _vk.GetPhysicalDeviceFormatProperties(_physicalDevice, format, out var properties);
+            const FormatFeatureFlags required = FormatFeatureFlags.StorageImageBit | FormatFeatureFlags.BlitSrcBit |
+                FormatFeatureFlags.BlitDstBit | FormatFeatureFlags.SampledImageFilterLinearBit;
+            if ((properties.OptimalTilingFeatures & required) != required)
+            {
+                return null;
+            }
+
+            if (_superResolutionStaging is { } retired)
+            {
+                _superResolutionStaging = null;
+                _scheduler.QueueCompletionAction(() => DestroySuperResolutionStaging(retired));
+            }
+
+            var imageInfo = new ImageCreateInfo
+            {
+                SType = StructureType.ImageCreateInfo,
+                ImageType = ImageType.Type2D,
+                Format = format,
+                Extent = new Extent3D(width, height, 1),
+                MipLevels = 1,
+                ArrayLayers = 1,
+                Samples = SampleCountFlags.Count1Bit,
+                Tiling = ImageTiling.Optimal,
+                Usage = ImageUsageFlags.StorageBit | ImageUsageFlags.SampledBit | ImageUsageFlags.TransferSrcBit,
+                SharingMode = SharingMode.Exclusive,
+                InitialLayout = ImageLayout.Undefined,
+            };
+            Check(_vk.CreateImage(_device, &imageInfo, null, out var image), "vkCreateImage(super resolution staging)");
+            _vk.GetImageMemoryRequirements(_device, image, out var requirements);
+            var allocationInfo = new MemoryAllocateInfo
+            {
+                SType = StructureType.MemoryAllocateInfo,
+                AllocationSize = requirements.Size,
+                MemoryTypeIndex = FindMemoryType(requirements.MemoryTypeBits, MemoryPropertyFlags.DeviceLocalBit),
+            };
+            DeviceMemory memory = default;
+            ImageView view = default;
+            try
+            {
+                Check(_deviceInfo.AllocateMemory(allocationInfo, out memory), "vkAllocateMemory(super resolution staging)");
+                Check(_vk.BindImageMemory(_device, image, memory, 0), "vkBindImageMemory(super resolution staging)");
+                var viewInfo = new ImageViewCreateInfo
+                {
+                    SType = StructureType.ImageViewCreateInfo,
+                    Image = image,
+                    ViewType = ImageViewType.Type2D,
+                    Format = format,
+                    SubresourceRange = new ImageSubresourceRange(ImageAspectFlags.ColorBit, 0, 1, 0, 1),
+                };
+                Check(_vk.CreateImageView(_device, &viewInfo, null, out view), "vkCreateImageView(super resolution staging)");
+            }
+            catch
+            {
+                if (view.Handle != 0)
+                {
+                    _vk.DestroyImageView(_device, view, null);
+                }
+
+                _deviceInfo.FreeMemory(memory);
+                _vk.DestroyImage(_device, image, null);
+                throw;
+            }
+
+            SetDebugName(ObjectType.Image, image.Handle, $"super resolution staging {width}x{height} {format}");
+            return _superResolutionStaging = new SuperResolutionStaging(image, memory, view, format, width, height);
+        }
+
+        private void DestroySuperResolutionStaging(SuperResolutionStaging? staging)
+        {
+            if (staging is null)
+            {
+                return;
+            }
+
+            _vk.DestroyImageView(_device, staging.View, null);
+            _vk.DestroyImage(_device, staging.Image, null);
+            _deviceInfo.FreeMemory(staging.Memory);
         }
 
         private static (ulong Address, ulong Size) SuperResolutionOutputRange(SuperResolutionDispatch dispatch)
@@ -279,7 +376,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var dlss = !passThrough && frame.Depth.IsValid && frame.MotionVectors.IsValid &&
-                service.TryDlss(BeginBatchedGuestCommands(), frame);
+                TryDlss(service, frame, outputImage);
             var fsr = fsrRuntime is not null &&
                 service.TryFsr(BeginBatchedGuestCommands(), frame, _scheduler.CurrentTick, _scheduler.CompletedTick);
             var xess = false;
@@ -322,6 +419,78 @@ internal static unsafe partial class VulkanVideoPresenter
                 Console.Error.WriteLine(FormattableString.Invariant(
                     $"[PSSR][INFO] Capture context={dispatch.ContextId} backend={(dlss ? "DLSS" : fsr ? "FSR" : xess ? "XeSS" : recorded ? "Basic" : "none")} render={renderWidth}x{renderHeight}+{renderX},{renderY} output={outputWidth}x{outputHeight} jitter={dispatch.JitterX},{dispatch.JitterY} path={finishedCapture.Path}"));
             }
+        }
+
+        private bool TryDlss(SuperResolutionService service, SuperResolutionFrame frame, CachedImage outputImage)
+        {
+            if (!service.PrefersDlss || service.Streamline is not { } streamline || _worker ||
+                (Format)frame.Output.Format != outputImage.Backing.Format ||
+                !streamline.TryStagedOutput(frame, out var width, out var height) ||
+                _presenter.AcquireSuperResolutionStaging((Format)frame.Output.Format, frame.OutputWidth, frame.OutputHeight) is not { } staging)
+            {
+                return service.TryDlss(BeginBatchedGuestCommands(), frame);
+            }
+
+            var command = BeginBatchedGuestCommands();
+            var range = new ImageSubresourceRange(ImageAspectFlags.ColorBit, 0, 1, 0, 1);
+            var toStorage = new ImageMemoryBarrier2
+            {
+                SType = StructureType.ImageMemoryBarrier2,
+                SrcAccessMask = AccessFlags2.TransferReadBit,
+                DstAccessMask = AccessFlags2.ShaderReadBit | AccessFlags2.ShaderWriteBit,
+                OldLayout = staging.Initialized ? ImageLayout.General : ImageLayout.Undefined,
+                NewLayout = ImageLayout.General,
+                SrcQueueFamilyIndex = Vk.QueueFamilyIgnored,
+                DstQueueFamilyIndex = Vk.QueueFamilyIgnored,
+                Image = staging.Image,
+                SubresourceRange = range,
+            };
+            VulkanSynchronization.PipelineBarrier(_vk, command,
+                staging.Initialized ? PipelineStageFlags.TransferBit : PipelineStageFlags.TopOfPipeBit, PipelineStageFlags.AllCommandsBit,
+                0, 0, null, 0, null, 1, &toStorage);
+            staging.Initialized = true;
+
+            var staged = new SuperResolutionFrame
+            {
+                Dispatch = frame.Dispatch,
+                Output = new SuperResolutionImage(staging.Image.Handle, staging.View.Handle, (uint)staging.Format, staging.Width, staging.Height,
+                    1, 1, (uint)(ImageUsageFlags.StorageBit | ImageUsageFlags.SampledBit | ImageUsageFlags.TransferSrcBit), 0, false, false),
+                Color = frame.Color,
+                Depth = frame.Depth,
+                MotionVectors = frame.MotionVectors,
+                Exposure = frame.Exposure,
+                Reactive = frame.Reactive,
+                RenderX = frame.RenderX,
+                RenderY = frame.RenderY,
+                RenderWidth = frame.RenderWidth,
+                RenderHeight = frame.RenderHeight,
+                OutputWidth = width,
+                OutputHeight = height,
+            };
+            if (!service.TryDlss(command, staged))
+            {
+                return false;
+            }
+
+            var toTransfer = toStorage with
+            {
+                SrcAccessMask = AccessFlags2.ShaderWriteBit,
+                DstAccessMask = AccessFlags2.TransferReadBit,
+                OldLayout = ImageLayout.General,
+            };
+            VulkanSynchronization.PipelineBarrier(_vk, command, PipelineStageFlags.AllCommandsBit, PipelineStageFlags.TransferBit,
+                0, 0, null, 0, null, 1, &toTransfer);
+            TransitionImage(outputImage, AccessFlags.TransferWriteBit, null, command);
+            var region = new ImageBlit
+            {
+                SrcSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, 0, 0, 1),
+                DstSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, 0, 0, 1),
+            };
+            region.SrcOffsets[1] = new Offset3D((int)width, (int)height, 1);
+            region.DstOffsets[1] = new Offset3D((int)Math.Min(frame.OutputWidth, frame.Output.Width),
+                (int)Math.Min(frame.OutputHeight, frame.Output.Height), 1);
+            _vk.CmdBlitImage(command, staging.Image, ImageLayout.General, new Image(frame.Output.Image), ImageLayout.General, 1, &region, Filter.Linear);
+            return true;
         }
 
         private static bool UsesNativeFsrChannels(SuperResolutionInput input, ComponentMapping mapping)

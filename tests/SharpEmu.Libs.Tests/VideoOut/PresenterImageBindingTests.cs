@@ -31,6 +31,7 @@ using PlanImageResourceClass = SharpEmu.ShaderCompiler.Resources.ImageResourceCl
 using ResourceSnapshot = SharpEmu.ShaderCompiler.Resources.ResourceSnapshot;
 using Xunit;
 using static SharpEmu.Libs.Tests.Gpu.Images.ImageCacheTestSupport;
+using TestProgram = SharpEmu.ShaderCompiler.Tests.Resources.ResourceTestProgram;
 
 namespace SharpEmu.Libs.Tests.VideoOut;
 
@@ -95,6 +96,74 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
     private readonly HeadlessVulkan? _vulkan;
 
     public PresenterImageBindingTests(HeadlessVulkanFixture fixture) => _vulkan = fixture.Vulkan;
+
+    [Fact]
+    public void PreparedSampledViewSurvivesSubmissionUntilItsDispatchCompletes()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var fatal = new FatalScope();
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        presenter.SetField("_minStorageBufferOffsetAlignment", 256UL);
+        presenter.LoadRenderingCommands();
+        var harness = presenter.Harness;
+        var source = harness.MapBacked(0x10000, ReadWrite);
+        var destination = harness.MapBacked(0x10000, ReadWrite);
+        const uint texel = 0x3F400000;
+        harness.Write(source, BitConverter.GetBytes(texel));
+        uint[] words = [.. RegisterWords.Texture(source, GuestPixelFormat.Bits32Float, 8, 8),
+            (uint)destination, (uint)(destination >> 32), 4, 0];
+        var code = TestProgram.Program(TestProgram.MoveVector(0, 0, 0), TestProgram.MoveVector(8, 1, 0),
+            TestProgram.Image(16, "ImageLoad", 0, dmask: 1), TestProgram.BufferAccess(24, "BufferStoreDword", 8),
+            TestProgram.EndProgram(32));
+        var plan = TestProgram.Extract(code, userDataCount: (uint)words.Length);
+        var snapshot = new ResourceSnapshot();
+        var specialization = new ResourceSpecialization();
+        Assert.True(ResourceMaterializer.Materialize(plan, TestProgram.Inputs(words), ref snapshot, ref specialization));
+        var resources = ResourceMaterializer.ApplyTo(plan, specialization);
+        Assert.Equal(PlanImageResourceClass.Sampled, Assert.Single(resources.Info.Images).ResourceClass);
+        var layout = BindingLayout.Allocate(resources.Info,
+            BindingLayout.CollectUserDataRegisters(code, 0, (uint)words.Length), false, false, false);
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(new ShaderCompileRequest(plan, resources, layout),
+            out var shader, out var error), error);
+
+        var image = presenter.Run(() =>
+        {
+            var host = (IShaderPipelineHost)presenter.Instance;
+            var program = new ShaderProgramInfo
+            {
+                Stage = ShaderStageKind.Compute, UserDataCount = (uint)words.Length,
+                Images = [new ImageResourceInfo(ImageResourceClass.Sampled, false)], Resources = resources, Bindings = layout,
+            };
+            var stage = new ShaderStageResources(program, snapshot);
+            var module = host.CreateShaderModule(new VulkanCompiledGuestShader(shader.Spirv), ShaderStage.Compute, 0, 1);
+            var pipeline = host.CreateComputePipeline(new ComputePipelineDescription
+            {
+                Stage = program, Program = new(1, module),
+                Input = new ComputeInputInfo { ThreadsX = 1, ThreadsY = 1, ThreadsZ = 1, Stage = stage },
+            });
+            using var preparation = presenter.RenderHost.BeginPreparation();
+            var prepared = presenter.RenderHost.PrepareBindings(stage);
+            presenter.RenderHost.BindResources(prepared);
+            var texture = Assert.Single(((Array)prepared.GetType().GetProperty("Textures")!.GetValue(prepared)!).Cast<object>());
+            var selected = (CachedImage)GetFieldValue(texture, "CachedImage");
+            Assert.NotEqual(0UL, ((ImageView)GetFieldValue(texture, "View")).Handle);
+            ((IGuestImageStore)harness.Images).Unregister(source, 0x10000);
+            // A wait during preparation can finish the unregistration tick before the dispatch is recorded.
+            harness.Scheduler.Finish();
+            Assert.False(selected.Registered);
+            Assert.True(selected.Backing.Exists, "The sampled view's owner was destroyed before descriptor commit.");
+            presenter.RenderHost.CommitBindings(PipelineBindPoint.Compute, pipeline, [prepared]);
+            presenter.RenderHost.BindPipeline(PipelineBindPoint.Compute, pipeline);
+            presenter.RenderHost.Dispatch(1, 1, 1);
+            presenter.RenderHost.ShaderAccessBarrier();
+            return selected;
+        });
+        harness.Finish();
+        Assert.False(image.Backing.Exists);
+        var output = presenter.Run(() => harness.Cache.GetBuffer(harness.Cache.FindBuffer(destination, 4)));
+        Assert.Equal(texel, BitConverter.ToUInt32(harness.ReadBack(output, output.Offset(destination), 4)));
+        harness.Shutdown();
+    }
 
     [Fact]
     public void GnmPreparedTextureRefreshesTheSameBackingAfterCpuAndGpuWrites()
@@ -451,6 +520,72 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
         harness.Shutdown();
     }
 
+    // A sampled integer stencil view of the whole plane binds the depth image (its stencil aspect), as a stage's image
+    // binding does; one of part of the plane, or a normalized one, binds a copy of the stencil.
+    [Theory]
+    [InlineData(GuestPixelFormat.Bits8UInt, 64u, true)]
+    [InlineData(GuestPixelFormat.Bits8UInt, 32u, false)]
+    [InlineData(GuestPixelFormat.Bits8UNorm, 64u, false)]
+    public void SampledStencil_OfTheWholePlane_ReadsTheAttachmentsStencilAspect(GuestPixelFormat format, uint viewSize, bool readsAspect)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        if (!_vulkan.StorageImageExtendedFormats || !_vulkan.SupportsDynamicRendering)
+        {
+            Assert.False(ReferenceShaders.Required, "Stencil storage tests need extended storage formats and dynamic rendering.");
+            return;
+        }
+        using var fatal = new FatalScope();
+        using var presenter = new PresenterUnderTest(_vulkan);
+        presenter.LoadRenderingCommands();
+        var harness = presenter.Harness;
+        var region = harness.MapBacked(0x100000, ReadWrite);
+        var stencilAddress = region + 0x80000;
+        CachedImage image = null!;
+        CachedImage? bound = null;
+        presenter.Run(() =>
+        {
+            var target = new GuestDepthTarget(region, region, 64, 64, 3, 0, 1f, false,
+                Registers: RegisterWords.Depth(region, 64, 64, stencilBase: stencilAddress));
+            var depth = presenter.InvokeMethod("DiscoverDepthTarget", target)!;
+            presenter.InvokeMethod("AcquireDepthAttachment", depth, GuestDepthState.Default);
+            image = (CachedImage)GetFieldValue(depth, "Image");
+            presenter.RenderHost.ResetBindings();
+
+            var numericClass = format == GuestPixelFormat.Bits8UInt ? TextureNumericClass.Uint : TextureNumericClass.Float;
+            var texture = new GuestDrawTexture(stencilAddress, viewSize, viewSize, 0, 0, [], false, false,
+                Descriptor: RegisterWords.Texture(stencilAddress, format, viewSize, viewSize,
+                    type: GuestImageType.Color2DArray, tile: GuestTileMode.Depth, layers: 1, baseArray: 0),
+                Shape: new ShaderImageShape(false, true, false, false, numericClass));
+            // The plane's record leads the lookup to the depth image.
+            var binding = presenter.InvokeMethod("ResolveTexture", texture)!;
+            Assert.Equal(GetFieldValue(depth, "ImageIdentifier"), binding.GetType().GetField("ImageIdentifier")!.GetValue(binding));
+            var bindings = Array.CreateInstance(binding.GetType(), 1);
+            bindings.SetValue(binding, 0);
+            using (presenter.RenderHost.BeginPreparation())
+            {
+                presenter.InvokeMethod("AcquireTextureViews", bindings, new[] { texture });
+                bound = (CachedImage?)binding.GetType().GetField("CachedImage")!.GetValue(binding);
+            }
+
+            presenter.RenderHost.ResetBindings();
+        });
+
+        Assert.NotNull(bound);
+        if (readsAspect)
+        {
+            Assert.Same(image, bound);
+        }
+        else
+        {
+            Assert.NotSame(image, bound);
+            Assert.Equal(Format.R8Uint, bound!.Backing.Format);
+        }
+
+        Assert.Empty(fatal.Messages);
+        harness.Finish();
+        harness.Shutdown();
+    }
+
     [Theory]
     [InlineData(true, 1u, false, 64u)]
     [InlineData(true, 2u, true, 64u)]
@@ -801,6 +936,31 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
         presenter.Harness.Shutdown();
     }
 
+    // A null descriptor's destination selects are all SEL_0, so a sampled read is 0 in every channel. A store through a null
+    // storage descriptor goes to a placeholder of its own and never reaches what a null texture reads.
+    [Fact]
+    public void NullTexture_ReadsZeroAndStaysApartFromNullStorage()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var sampled = new GuestDrawTexture(0, 1, 1, 0, 0, [], false, false,
+            Descriptor: [], Shape: new ShaderImageShape(false, false, false, false, TextureNumericClass.Float));
+        var storage = new GuestDrawTexture(0, 1, 1, 0, 0, [], false, true,
+            Descriptor: [], Shape: new ShaderImageShape(false, false, true, false, TextureNumericClass.Float));
+
+        var sampledResource = presenter.Run(() => AcquireTexture(presenter, sampled));
+        var storageResource = presenter.Run(() => AcquireTexture(presenter, storage));
+        var mapping = ((ImageRequest)GetFieldValue(sampledResource, "Request")).View.Mapping;
+        Assert.Equal([ComponentSwizzle.Zero, ComponentSwizzle.Zero, ComponentSwizzle.Zero, ComponentSwizzle.Zero], new[] { mapping.R, mapping.G, mapping.B, mapping.A });
+        Assert.Equal(default(ComponentMapping), ((ImageRequest)GetFieldValue(storageResource, "Request")).View.Mapping);
+        Assert.NotEqual(0UL, ((ImageView)GetFieldValue(sampledResource, "View")).Handle);
+        Assert.NotEqual(0UL, ((ImageView)GetFieldValue(storageResource, "View")).Handle);
+        Assert.NotSame(GetFieldValue(sampledResource, "CachedImage"), GetFieldValue(storageResource, "CachedImage"));
+        presenter.Run(() => presenter.InvokeMethod("ResetImageBindings"));
+        presenter.Harness.Finish();
+        presenter.Harness.Shutdown();
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -918,8 +1078,8 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
             bindings.SetValue(presenter.InvokeMethod("ResolveTexture", first), 0);
             var resource = presenter.InvokeMethod("ResolveTexture", second)!;
             bindings.SetValue(resource, 1);
-            var scan = RecordingHostType.GetMethod("ImageBindingsAreCurrent", InstanceMembers)!;
-            bool Current() => (bool)scan.Invoke(presenter.RenderHost, [bindings])!;
+            var scan = RecordingHostType.GetMethod("DistinctImageBindingsAreCurrent", InstanceMembers)!;
+            bool Current() => (bool)scan.Invoke(presenter.RenderHost, [bindings, null])!;
             Assert.True(Current());
             var image = harness.Image((ResourceSlotIdentifier)GetFieldValue(resource, "ImageIdentifier"));
             image.Binding.NeedsRebind = true;
@@ -1042,7 +1202,7 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
                 }
 
                 // Exercise the stage path used by PushDescriptors, not the older draw-texture helper.
-                presenter.InvokeMethod("RecordStageTextureTransitions", bindings);
+                presenter.InvokeMethod("TransitionStageTextures", bindings, null);
                 if (worker)
                 {
                     Assert.Equal(shared, image.Binding);
@@ -1136,6 +1296,64 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
             presenter.InvokeMethod("AcquireDepthAttachment", depth, new GuestDepthState(true, false, 7));
             Assert.False((bool)GetFieldValue(depth, "ClearDepth"));
             presenter.InvokeMethod("ResetImageBindings");
+        });
+        harness.Finish();
+        harness.Shutdown();
+    }
+
+    // A colour target and a depth target over one memory are kept apart, and reads of the memory go to the one the GPU wrote
+    // last (GuestImageCache.NewerKeptAlias). A depth bind whose registers neither clear nor write still writes when it loads
+    // the clear of its HTile state; once that clear is consumed, the next such bind leaves the colour target the newer.
+    [Fact]
+    public void DepthTarget_AReadOnlyBindThatLoadsAnHtileClearWrites()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var harness = presenter.Harness;
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var htile = address + 0x10000;
+        var color = AsColorTarget(LinearRequest(address, 256, Format.A2B10G10R10UnormPack32,
+            GuestPixelFormat.Bits10_10_10_2UNorm, GuestImageType.Color2D, new Extent3D(64, 1, 1), 1, 4, 1));
+        var depth = AsDepthTarget(LinearRequest(address, 256, Format.D32Sfloat,
+            GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new Extent3D(64, 1, 1), 1, 4, 1), Format.D32Sfloat);
+        depth.Description.Metadata.Kind = MetadataKind.Htile;
+        depth.Description.Metadata.Range = new GuestSpan(htile, 0x100);
+        var testOnly = new DepthStencilState(false, 0f, true, false, CompareOp.LessOrEqual, false, 0f, 1f, false, 0, false,
+            StencilOperations.Default, default, StencilOperations.Default, default);
+
+        presenter.Run(() =>
+        {
+            var images = harness.Images;
+            CachedImage DrawColor()
+            {
+                var request = color;
+                var identifier = images.FindImage(ref request);
+                _ = images.AcquireColorTargetView(identifier, request);
+                images.MarkGpuWritten(identifier);
+                return harness.Image(identifier);
+            }
+
+            CachedImage BindDepth()
+            {
+                var request = depth;
+                var identifier = images.FindImage(ref request);
+                var resolution = new DepthTargetResolution(request, Format.D32Sfloat, 64, 1, 1, HasStencil: false, HasHtile: true,
+                    address, 256, 0, 0, htile, 0x100, DepthClearEnabled: false, StencilClearEnabled: false, DepthWriteDisabled: true,
+                    StencilWriteDisabled: true);
+                var state = new DepthAttachmentState(new DepthTargetState(resolution, testOnly), identifier);
+                _ = presenter.RenderHost.AcquireDepthAttachment(in state);
+                return harness.Image(identifier);
+            }
+
+            // The first bind registers the HTile state, which starts cleared.
+            var colorImage = DrawColor();
+            var depthImage = BindDepth();
+            Assert.Same(colorImage, depthImage.KeptAlias);
+            Assert.True(depthImage.GpuWriteSequence > colorImage.GpuWriteSequence);
+
+            Assert.Same(colorImage, DrawColor());
+            Assert.Same(depthImage, BindDepth());
+            Assert.True(colorImage.GpuWriteSequence > depthImage.GpuWriteSequence);
         });
         harness.Finish();
         harness.Shutdown();

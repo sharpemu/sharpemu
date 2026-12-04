@@ -44,6 +44,37 @@ public sealed class Gen5FloatContractionTests
         Assert.Equal(kept ? arithmetic.Length : 0, decorated.Count);
     }
 
+    // V_FRACT clamps a fraction that rounds to one at the destination precision to the largest value below one. Where the
+    // module preserves NaN the clamp is one compare and one select; its threshold differs from the clamped value, so a driver
+    // cannot fold it into a minimum that turns NaN into that value. Otherwise the source bits are classified.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void FractionClampsBelowOneWithOneCompareWhereNanIsPreserved(bool half, bool preserveNan)
+    {
+        var (plan, resources, layout) = Prepare(Program(Vop1(0, half ? "VFractF16" : "VFractF32", 0, Gen5Operand.Vector(1)), EndProgram(4)));
+        var request = new ShaderCompileRequest(plan, resources, layout) { ShaderSignedZeroInfNanPreserveFloat32Supported = preserveNan };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var module = ReadInstructions(shader.Spirv);
+        uint? Constant(uint id) => module.Where(instruction => instruction.Opcode == SpirvOp.Constant && instruction.Operands[1] == id)
+            .Select(instruction => (uint?)instruction.Operands[2]).SingleOrDefault();
+        var compares = module.Where(instruction => instruction.Opcode == SpirvOp.FOrdGreaterThanEqual).ToArray();
+        if (!preserveNan)
+        {
+            Assert.Empty(compares);
+            Assert.Contains(module, instruction => instruction.Opcode == SpirvOp.Select && Constant(instruction.Operands[4]) == 0x7FC00000);
+            return;
+        }
+
+        var compare = Assert.Single(compares);
+        var select = Assert.Single(module, instruction => instruction.Opcode == SpirvOp.Select && instruction.Operands[2] == compare.Operands[1]);
+        Assert.Equal(compare.Operands[2], select.Operands[4]);
+        Assert.Equal(BitConverter.SingleToUInt32Bits(half ? 1f - 1f / 4096 : 1f), Constant(compare.Operands[3]));
+        Assert.Equal(half ? 0x3F7FE000u : 0x3F7FFFFFu, Constant(select.Operands[3]));
+    }
+
     private static string Literal(ReadOnlySpan<uint> words)
     {
         var bytes = new byte[words.Length * sizeof(uint)];

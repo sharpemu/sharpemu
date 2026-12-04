@@ -257,19 +257,21 @@ public static class UserServiceExports
     {
         var userId = unchecked((int)ctx[CpuRegister.Rdi]);
         var presetsAddress = ctx[CpuRegister.Rsi];
-        if (userId != PrimaryUserId)
-        {
-            return SetReturn(ctx, OrbisUserServiceErrorInvalidParameter);
-        }
-
         if (presetsAddress == 0)
         {
             return SetReturn(ctx, OrbisUserServiceErrorInvalidArgument);
         }
 
-        Span<byte> presets = stackalloc byte[0x28];
+        if (userId != PrimaryUserId)
+            return SetReturn(ctx, OrbisUserServiceErrorInvalidParameter);
+        if (!ctx.TryReadUInt64(presetsAddress, out var requested))
+            return SetReturn(ctx, (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+
+        const int size = 0x28;
+        var length = requested is 0 or > size ? size : Math.Max(sizeof(ulong), (int)requested);
+        Span<byte> presets = stackalloc byte[length];
         presets.Clear();
-        BinaryPrimitives.WriteUInt64LittleEndian(presets, (ulong)presets.Length);
+        BinaryPrimitives.WriteUInt64LittleEndian(presets, size);
         if (!ctx.Memory.TryWrite(presetsAddress, presets))
         {
             return SetReturn(ctx, (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);

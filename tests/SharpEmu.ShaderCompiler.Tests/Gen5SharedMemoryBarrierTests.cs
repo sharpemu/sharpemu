@@ -61,6 +61,40 @@ public sealed class Gen5SharedMemoryBarrierTests
         }
     }
 
+    // s_waitcnt_vscnt null, 0 (SOPK 0x17, as before a BVH refit's parent count) waits for every vector store of the wave:
+    // the stores are published at device scope before what follows. A nonzero count or another counter orders nothing.
+    [Theory]
+    [InlineData(0xBBFD0000u, 1)]
+    [InlineData(0xBBFD003Fu, 0)]
+    [InlineData(0xBC7D0000u, 0)]
+    public void VectorStoreCompletion_PublishesStoresAtDeviceScope(uint word, int expectedBarriers)
+    {
+        var instructions = new List<Gen5ShaderInstruction>
+        {
+            new(0, Gen5ShaderEncoding.Sopk, "SWaitcnt", [word], [], [], null),
+            ResourceTestProgram.EndProgram(4),
+        };
+        var (plan, resources, layout) = ResourceTestProgram.Prepare(new Gen5ShaderProgram(0, instructions), userDataCount: 0);
+        var request = new ShaderCompileRequest(plan, resources, layout) { WaveSize = 32, LocalSizeX = 64 };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var constants = new Dictionary<uint, uint>();
+        var barriers = new List<uint[]>();
+        for (var offset = 20; offset < shader.Spirv.Length;)
+        {
+            var instruction = BinaryPrimitives.ReadUInt32LittleEndian(shader.Spirv.AsSpan(offset));
+            uint Word(int index) => BinaryPrimitives.ReadUInt32LittleEndian(shader.Spirv.AsSpan(offset + index * 4));
+            if ((instruction & 0xFFFF) == (uint)SpirvOp.Constant && (instruction >> 16) == 4)
+                constants[Word(2)] = Word(3);
+            if ((instruction & 0xFFFF) == (uint)SpirvOp.MemoryBarrier)
+                barriers.Add([constants[Word(1)], constants[Word(2)]]);
+            offset += checked((int)(instruction >> 16) * 4);
+        }
+
+        Assert.Equal(expectedBarriers, barriers.Count);
+        if (expectedBarriers != 0)
+            Assert.Equal(new uint[] { 1, 0x848 }, barriers[0]);
+    }
+
     [Theory]
     [InlineData(64u, 64u, false, 2)]
     [InlineData(64u, 64u, true, 2)]

@@ -135,13 +135,15 @@ internal static class GatePrerequisites
     public static bool DeviceRequired => Environment.GetEnvironmentVariable(RequireDeviceVariable) == "1";
 
     public static bool Ready([NotNullWhen(true)] HeadlessVulkan? vulkan, bool sampleRateShading = false, bool samplerAnisotropy = false, bool referenceSpirv = false, bool shaderInt64 = false,
-        bool robustBufferAccess2 = false)
+        bool robustBufferAccess2 = false, bool shaderFloat64 = false)
     {
         var missing = vulkan is null ? "a Vulkan device"
             : sampleRateShading && !vulkan.SampleRateShading ? "the sampleRateShading device feature"
             : samplerAnisotropy && !vulkan.SamplerAnisotropy ? "the samplerAnisotropy device feature"
             : referenceSpirv && !vulkan.SupportsSpirv16 ? "a Vulkan 1.3 device for the SPIR-V 1.6 reference modules"
+            : shaderFloat64 && !vulkan.ShaderFloat64 ? "the shaderFloat64 device feature"
             : shaderInt64 && !vulkan.ShaderInt64 ? "the shaderInt64 device feature"
+            : shaderFloat64 && !vulkan.ShaderFloat64 ? "the shaderFloat64 device feature"
             : robustBufferAccess2 && !vulkan.RobustBufferAccess2 ? "the robustBufferAccess2 device feature"
             : null;
         if (missing is null)

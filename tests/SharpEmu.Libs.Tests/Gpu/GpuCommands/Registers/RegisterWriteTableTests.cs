@@ -211,6 +211,41 @@ public sealed class RegisterWriteTableTests
     }
 
     [Fact]
+    public void UserConfigCopyPreservesFieldsAndOwnsItsOrderedAppendCounters()
+    {
+        var banks = NewBanks();
+        var original = banks.UserConfig;
+        original.ThreadTraceUserData2 = 2;
+        original.ThreadTraceUserData3 = 3;
+        original.PrimitiveType = 4;
+        original.IndexOffset = 5;
+        original.ObjectId = 6;
+        original.PrimitiveResetControl = 7;
+        original.GeometryEngineControl = new() { PrimitiveGroupSize = 8, VertexGroupSize = 9 };
+        original.GeometryEngineUserVectorEnable = new() { VectorRegister1 = true, VectorRegister3 = true };
+        WriteUserConfig(banks, GdsOaCntl, 3);
+        WriteUserConfig(banks, GdsOaCounter, 19);
+        WriteUserConfig(banks, GdsOaAddress, 23);
+        var snapshot = banks.Snapshot();
+        WriteUserConfig(banks, GdsOaCounter, 29);
+        var copy = banks.UserConfig;
+        Assert.NotSame(original, copy);
+        Assert.Equal(original.ThreadTraceUserData2, copy.ThreadTraceUserData2);
+        Assert.Equal(original.ThreadTraceUserData3, copy.ThreadTraceUserData3);
+        Assert.Equal(original.PrimitiveType, copy.PrimitiveType);
+        Assert.Equal(original.IndexOffset, copy.IndexOffset);
+        Assert.Equal(original.ObjectId, copy.ObjectId);
+        Assert.Equal(original.PrimitiveResetControl, copy.PrimitiveResetControl);
+        Assert.Equal(original.GeometryEngineControl, copy.GeometryEngineControl);
+        Assert.Equal(original.GeometryEngineUserVectorEnable, copy.GeometryEngineUserVectorEnable);
+        Assert.Equal(23u, copy.OrderedAppend.Counters[3].Address);
+        Assert.Equal(29u, copy.OrderedAppend.Counters[3].Counter);
+        Assert.Equal(19u, snapshot.UserConfig.OrderedAppend.Counters[3].Counter);
+        WriteUserConfig(banks, GdsOaCntl, 5);
+        Assert.Equal(3u, snapshot.UserConfig.OrderedAppend.Control);
+    }
+
+    [Fact]
     public void OrderedAppend_ControlSelectsTheCounterTheNextWritesLandIn()
     {
         var banks = NewBanks();

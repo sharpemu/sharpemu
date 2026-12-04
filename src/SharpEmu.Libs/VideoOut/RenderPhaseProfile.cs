@@ -584,6 +584,14 @@ internal static class RenderPhaseProfile
         Console.Error.WriteLine(SharpEmu.Libs.Gpu.Vulkan.BarrierTally.TakeReport());
         Console.Error.WriteLine(SharpEmu.Libs.Gpu.Rendering.PendingGpuWrites.TakeReport());
         Console.Error.WriteLine(SharpEmu.Libs.Diagnostics.CommandThreadTally.TakeReport());
+        if (SharpEmu.Libs.Ampr.AmprExports.TakeIoReport() is { } amprReport)
+        {
+            Console.Error.WriteLine(amprReport);
+        }
+        if (SharpEmu.Libs.Gpu.Pipelines.UnavailableProgramTally.TakeReport() is { } unavailableReport)
+        {
+            Console.Error.WriteLine(unavailableReport);
+        }
         Console.Error.WriteLine(SharpEmu.Libs.Diagnostics.DispatchRunTally.TakeReport());
         Console.Error.WriteLine(SharpEmu.Libs.Agc.AgcExports.TakeResolvePoolReport());
         SharpEmu.Libs.Agc.DcbParseProfile.TryReport();

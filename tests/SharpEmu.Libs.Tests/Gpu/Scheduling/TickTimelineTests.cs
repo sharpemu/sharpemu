@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.Libs.Gpu.Scheduling;
+using SharpEmu.Libs.Gpu.Vulkan;
+using Silk.NET.Vulkan;
 using Xunit;
 
 namespace SharpEmu.Libs.Tests.Gpu.Scheduling;
@@ -92,5 +94,24 @@ public sealed class TickTimelineTests
 
         Assert.Throws<SchedulerFatalException>(() => timeline.Wait(1));
         Assert.Equal("vkWaitSemaphores failed: VK_ERROR_DEVICE_LOST, tick=1", fatal.Messages.Single());
+    }
+
+    [Fact]
+    public void ReadbackPollChecksTheDriverResultEvenWhenTheCounterPassedTheTicket()
+    {
+        using var fatal = new FatalScope();
+        Assert.True(VulkanAsyncReadback.CounterReachedTicket(Result.Success, 4, 3));
+        Assert.Throws<SchedulerFatalException>(() => VulkanAsyncReadback.CounterReachedTicket(Result.ErrorDeviceLost, 4, 3));
+        Assert.Contains("ErrorDeviceLost", Assert.Single(fatal.Messages));
+    }
+
+    [Fact]
+    public void ReadbackPollDistinguishesAPendingTicketFromDeviceLoss()
+    {
+        using var fatal = new FatalScope();
+        Assert.False(VulkanAsyncReadback.CounterReachedTicket(Result.Success, 2, 3));
+        Assert.True(VulkanAsyncReadback.CounterReachedTicket(Result.Success, 3, 3));
+        Assert.Throws<SchedulerFatalException>(() => VulkanAsyncReadback.CounterReachedTicket(Result.ErrorDeviceLost, 0, 3));
+        Assert.Contains("ErrorDeviceLost", Assert.Single(fatal.Messages));
     }
 }

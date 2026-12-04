@@ -17,7 +17,8 @@ internal static partial class VulkanVideoPresenter
 
         bool IKernelWriteStream.HasPendingPublication(ulong address, ulong size) => HasPendingMemoryPublication(address, size);
 
-        bool IKernelWriteStream.HasPendingRange(ulong address, ulong size) => _commandThread!.HasPendingRange(address, size);
+        bool IKernelWriteStream.HasPendingRange(ulong address, ulong size) =>
+            _translation.IndirectArguments?.Overlaps(address, size) == true || _commandThread!.HasPendingRange(address, size);
 
         bool IKernelWriteStream.HasPendingGpuWrite(ulong address, ulong size) => IsPendingOnCommandThread(address, size);
 
@@ -25,11 +26,17 @@ internal static partial class VulkanVideoPresenter
 
         bool IKernelWriteStream.HasSurfaceMetadata(ulong address, ulong size) => _imageCache.MayOverlapMetadata(address, size);
 
-        void IKernelWriteStream.PostWrite(ulong address, ReadOnlySpan<byte> data) => _commandThread!.PostWrite(address, data, kernel: true);
+        void IKernelWriteStream.PostWrite(ulong address, ReadOnlySpan<byte> data)
+        {
+            _commandThread!.PostWrite(address, data, kernel: true);
+            if (_translation.IndirectArguments is { } window) window.NoteWrite(address, (uint)data.Length, window.Generation);
+        }
 
         public bool TryPostWordCopy(ulong destination, ulong source, ulong sourceWords, ulong words)
         {
             var refusal = PostWordCopy(destination, source, sourceWords, words);
+            if (refusal == KernelWriteRefusal.None && _translation.IndirectArguments is { } window)
+                window.NoteWrite(destination, words * sizeof(uint), window.Generation);
             ShaderPipelineCache.NoteWordCopy(refusal, words * sizeof(uint));
             return refusal == KernelWriteRefusal.None;
         }
@@ -93,14 +100,7 @@ internal static partial class VulkanVideoPresenter
                 filled += count;
             }
 
-            if (pooled)
-            {
-                _commandThread!.PostPooledWrite(destination, data, length, kernel: true);
-            }
-            else
-            {
-                _commandThread!.PostOwnedWrite(destination, data, kernel: true);
-            }
+            _commandThread!.PostWordCopy(destination, data, length, pooled);
             return KernelWriteRefusal.None;
         }
 

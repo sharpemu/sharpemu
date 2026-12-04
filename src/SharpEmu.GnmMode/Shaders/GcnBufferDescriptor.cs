@@ -44,7 +44,7 @@ public static class GcnBufferDescriptor
         // GFX6/7 DATA_FORMAT uses the same component layouts as the common format table.
         // Preserve only exact pairs: legacy SNORM_OGL has no equivalent here.
         for (var unified = 0u; unified <= 77; unified++)
-            if (Gfx10UnifiedFormat.TryDecode(unified, out var data, out var number))
+            if (Gfx10UnifiedFormat.TryDecodeBuffer(unified, out var data, out var number))
                 result[(data << 3) | number] = unified;
         return result;
     }

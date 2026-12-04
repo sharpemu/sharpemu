@@ -49,9 +49,12 @@ public sealed class CommandStreamStoreIndexTests : IClassFixture<HeadlessVulkanF
         var post = CommandThreadType.GetMethod("PostOwnedWrite")!;
         var large = new byte[20 * 0x1000];
         Array.Fill(large, (byte)2);
-        post.Invoke(thread, [address + 0x100, new byte[] { 1, 1, 1, 1 }, false]);
-        post.Invoke(thread, [address, large, false]);
-        post.Invoke(thread, [address + 0x104, new byte[] { 3, 3, 3, 3 }, false]);
+        PresenterUnderTest.AsCommandProducer(thread, () =>
+        {
+            post.Invoke(thread, [address + 0x100, new byte[] { 1, 1, 1, 1 }, false]);
+            post.Invoke(thread, [address, large, false]);
+            post.Invoke(thread, [address + 0x104, new byte[] { 3, 3, 3, 3 }, false]);
+        });
 
         var expected = new byte[] { 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3 };
         var read = (byte[])CommandThreadType.GetMethod("ReadOverlayForTest", PresenterUnderTest.InstanceMembers)!

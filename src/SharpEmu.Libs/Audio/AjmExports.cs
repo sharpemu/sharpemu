@@ -579,8 +579,7 @@ public static class AjmExports
             {
                 if (instance.Opus is not null)
                 {
-                    if (parameters is { Length: >= 12 } && instance.Opus.TryInitialize(parameters.AsSpan(0, 12)))
-                        status = 0;
+                    status = instance.Opus.Initialize(parameters);
                 }
                 else if (instance.Codec != Atrac9CodecType)
                 {

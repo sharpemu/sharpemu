@@ -10,6 +10,32 @@ namespace SharpEmu.Libs.Tests.Memory.GuestMemory;
 public sealed class ViewRecordTreeTests
 {
     [Fact]
+    public void CoverageAcrossAdjacentViewsUsesOneSnapshotAndStopsAtHoles()
+    {
+        var tree = new ViewRecordTree();
+        const ulong start = ulong.MaxValue - 256;
+        var holes = new HashSet<int> { 0, 4, 13, 22, 30 };
+        for (var i = 0; i < 32; i++)
+            tree.Add(new ViewRecord(start + (ulong)(8 * i), 8, (ulong)(31 - i) * 8, default));
+        var full = tree.Snapshot;
+        foreach (var i in holes)
+            tree.Remove(new ViewRecord(start + (ulong)(8 * i), 8, 0, default));
+
+        for (var first = 0; first < 256; first++)
+        {
+            var covered = true;
+            for (var last = first; last < 256; last++)
+            {
+                covered &= !holes.Contains(last / 8);
+                var begin = start + (ulong)first;
+                var end = start + (ulong)last + 1;
+                Assert.Equal(covered, ViewRecordTree.Covers(tree.Snapshot, begin, end));
+                Assert.True(ViewRecordTree.Covers(full, begin, end));
+            }
+        }
+    }
+
+    [Fact]
     public void PublishedRootKeepsRecordsAcrossUpdatesAndClear()
     {
         var tree = new ViewRecordTree();

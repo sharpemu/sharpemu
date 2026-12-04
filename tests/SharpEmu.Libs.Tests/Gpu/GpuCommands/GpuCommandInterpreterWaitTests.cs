@@ -78,6 +78,36 @@ public sealed class GpuCommandInterpreterWaitTests
         Assert.Equal(3u, runner.Interpreter.InstanceCount);
     }
 
+    private static uint[] Rewind(bool valid) => StreamRunner.Packet(PacketOpcode.Rewind, valid ? 0x8000_0000u : 0u);
+
+    // A label in guest memory that meets a wait, and a rewind the CPU made valid, order the guest CPU's earlier stores
+    // before the commands after them. An unmet wait, a rewind that is not valid and a deferred label are no such point.
+    [Fact]
+    public void WaitsMetByGuestLabelsAndValidRewindsAreOrderPoints()
+    {
+        var runner = new StreamRunner();
+        runner.Host.WriteDword(Label, 0);
+        Assert.Equal(SubmissionProgress.Blocked, runner.Run(Wait32(3, Label, 1, 0xFFFF_FFFF), CreateInstanceCountPacket(2)));
+        Assert.Equal(0, runner.Host.OrderPoints);
+        runner.Host.WriteDword(Label, 1);
+        Assert.Equal(SubmissionProgress.Complete, runner.Run());
+        Assert.Equal(1, runner.Host.OrderPoints);
+
+        Assert.Equal(SubmissionProgress.Blocked, runner.Run(Rewind(valid: false), CreateInstanceCountPacket(3)));
+        Assert.Equal(1, runner.Host.OrderPoints);
+        Assert.Equal(SubmissionProgress.Complete, runner.Run(Rewind(valid: true), CreateInstanceCountPacket(3)));
+        Assert.Equal(2, runner.Host.OrderPoints);
+
+        runner.Host.DeferredLabelRead = (int _, ulong _, ulong _, out bool deferred, out ulong value) =>
+        {
+            deferred = true;
+            value = 1;
+            return true;
+        };
+        Assert.Equal(SubmissionProgress.Complete, runner.Run(Wait32(3, Label, 1, 0xFFFF_FFFF)));
+        Assert.Equal(2, runner.Host.OrderPoints);
+    }
+
     [Fact]
     public void WaitRegisterMemory_RejectsRegisterSpaceUnknownCompareAndOperations()
     {

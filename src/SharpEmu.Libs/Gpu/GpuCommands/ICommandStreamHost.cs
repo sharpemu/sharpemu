@@ -103,9 +103,14 @@ public interface ICommandStreamHost
 {
     ICpuMemory Memory { get; }
 
+    internal IndirectArgumentWrites? IndirectArgumentWrites => null;
+    internal bool TryReadIndirectBacking(ulong address, Span<byte> bytes) => false;
+
     IRenderHost? RenderHost => this as IRenderHost;
 
     bool TryRecordLodStatistics(ulong destination, uint size) => false;
+
+    bool TryRecordLodStatistics(int queueId, ulong destination, uint size) => TryRecordLodStatistics(destination, size);
 
     // Reads guest memory the GPU may have written; the host synchronizes GPU-owned pages first.
     bool TryReadGuest(ulong address, Span<byte> destination);
@@ -113,6 +118,13 @@ public interface ICommandStreamHost
     // Reads a packet operand (a label, a predicate, indirect arguments): memory earlier work may
     // write, unlike the packets themselves. A host that defers work completes it first.
     bool TryReadGuestOperand(ulong address, Span<byte> destination) => TryReadGuest(address, destination);
+
+    // A read of a command buffer whose packets the stream reads next, through TryReadGuestOperand or TryReadGuest:
+    // spanBytes from the address on are that buffer. A host that must wait for earlier work before this read also
+    // brings in the whole span then, so the reads of the packets that follow need no wait of their own. The bytes
+    // read are the same.
+    bool TryReadCommandSpan(ulong address, Span<byte> destination, ulong spanBytes, bool operand) =>
+        operand ? TryReadGuestOperand(address, destination) : TryReadGuest(address, destination);
 
     // Reads the label a wait polls. A stale value only suspends the wait until a retry, so a host
     // that runs work behind the stream need not complete it first.
@@ -163,6 +175,13 @@ public interface ICommandStreamHost
 
     // Starts a slice of a submission; the geometry snapshots were captured when it was submitted.
     void BeginSubmission(int queueId, ulong submissionId, object? geometrySnapshots);
+
+    // The stream passed a point the guest CPU orders its stores against without a new submission: a wait met by a
+    // label in guest memory, or a rewind whose valid bit is set. Commands after it must see the CPU's earlier stores, so
+    // a host that captures guest memory once per stretch of the stream starts a new stretch here.
+    void NoteGuestOrderPoint()
+    {
+    }
 
     void Flush();
 
@@ -256,6 +275,8 @@ public interface ICommandStreamHost
     bool IsFlipDone(int handle, int index);
 
     // A video-out export flip reached its place in the graphics queue: capture the buffer now.
+    void PrepareRecordedGpuFlip(int queueId, int handle, int index, ulong requestId, int mode, long argument) =>
+        PrepareCpuFlip(handle, index, requestId);
     void PrepareCpuFlip(int handle, int index, ulong requestId);
 
     void DrawIndexed(ulong submitId, in DrawIndexedArguments arguments);

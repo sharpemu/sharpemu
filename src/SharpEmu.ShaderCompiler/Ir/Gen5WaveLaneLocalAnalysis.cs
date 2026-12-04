@@ -110,6 +110,7 @@ public static class Gen5WaveLaneLocalAnalysis
         public int WrittenVectorStart { get; init; } = -1;
 
         public int WrittenVectorCount { get; init; }
+        public uint[] RayInstanceWrites { get; init; } = [];
 
         public bool Wide { get; init; }
 
@@ -459,7 +460,7 @@ public static class Gen5WaveLaneLocalAnalysis
                 {
                     widths[^1] = 4;
                     writtenStart = (int)ray.VectorData;
-                    writtenCount = (int)Gen5RayIntersectControl.ResultDwords;
+                    writtenCount = (int)ray.DestinationDwords;
                 }
                 else if (instruction.Control is Gen5ImageControl image && widths.Count >= 2)
                 {
@@ -511,6 +512,8 @@ public static class Gen5WaveLaneLocalAnalysis
                 (opcode.Contains("16", StringComparison.Ordinal) && !opcode.StartsWith("VPk", StringComparison.Ordinal)),
             WrittenVectorStart = writtenStart,
             WrittenVectorCount = writtenCount,
+            RayInstanceWrites = instruction.Control is Gen5RayIntersectControl { Bvh8: true } ray8
+                ? Enumerable.Range(4, 6).Select(ray8.GetAddressRegister).ToArray() : [],
             Wide = wide,
             Refused = refused,
             IsBranch = resolver.IsBranch(instruction),
@@ -1512,6 +1515,8 @@ public static class Gen5WaveLaneLocalAnalysis
                     break;
                 }
                 default:
+                    foreach (var register in op.RayInstanceWrites)
+                        state.SetUniform((int)register, false);
                     for (var offset = 0; op.WrittenVectorStart >= 0 && offset < op.WrittenVectorCount; offset++)
                     {
                         state.SetUniform(op.WrittenVectorStart + offset, false);

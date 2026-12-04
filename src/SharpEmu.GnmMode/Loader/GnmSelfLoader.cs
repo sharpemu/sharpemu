@@ -91,7 +91,6 @@ public sealed partial class GnmSelfLoader : ISelfLoader
         {
             SharpEmu.Libs.VideoOut.VideoOutExports.SplashHoldsGuestFrames = stubs.ContainsValue(HideSplashScreenNid);
             SharpEmu.Libs.VideoOut.VideoOutExports.CompatibilityMode = true;
-            SharpEmu.Libs.Gpu.Buffers.GuestBufferCache.PublishCopySourceImages = true;
         }
         var imported = ApplyRelocations(memory, imageBase, tlsId, relocations, symbols, strings, stubs);
         var runtimeSymbols = new Dictionary<string, ulong>(StringComparer.Ordinal);

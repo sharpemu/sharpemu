@@ -612,6 +612,191 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    private const ulong LateClearSliceSize = 0x1000;
+    private static readonly byte[] LateClearUntouched = [0, 0, 0, 0];
+    // 0x40 is the fast-clear code of (0, 0, 0, 1).
+    private static readonly byte[] LateClearCleared = [0, 0, 0, 0xff];
+
+    // A 1x1 color target with one DCC slice of uncompressed keys (0xff), in a format a display surface takes too. A color
+    // target starts with no guest upload: its contents are zero until something writes it.
+    private static (SharpEmu.Libs.Gpu.Buffers.ResourceSlotIdentifier Target, ImageRequest Request, ulong Metadata) LateClearTarget(
+        CacheHarness harness)
+    {
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var metadata = address + 0x10000;
+        harness.Write(metadata, Enumerable.Repeat((byte)0xff, (int)LateClearSliceSize).ToArray());
+        var target = AsColorTarget(LinearRequest(address + 0xc000, 4, Format.R8G8B8A8Srgb, GuestPixelFormat.Bits8_8_8_8Srgb,
+            GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 4, 1));
+        target.Description.Metadata.Kind = MetadataKind.Dcc;
+        target.Description.Metadata.Range = new GuestSpan(metadata, LateClearSliceSize);
+        target.Description.Metadata.DccAlphaMsb = true;
+        var targetId = harness.Find(ref target);
+        harness.Finish();
+        Assert.Equal(LateClearUntouched, harness.ReadImageBytes(harness.Image(targetId)));
+        return (targetId, target, metadata);
+    }
+
+    private static void FillLateClearKeys(CacheHarness harness, ulong metadata) =>
+        harness.Worker.Run(() => harness.Cache.FillDccMetadata(metadata, LateClearSliceSize, 0x40404040));
+
+    // Host fills of clear keys over other memory, each recorded as the target's own fill is.
+    private static void FillUnrelatedDccKeys(CacheHarness harness, int count)
+    {
+        var unrelated = harness.MapBacked(0x10000, ReadWrite);
+        harness.Worker.Run(() =>
+        {
+            for (var fill = 0; fill < count; fill++)
+            {
+                harness.Cache.FillDccMetadata(unrelated + (ulong)fill * 0x100, 0x100, 0x40404040);
+            }
+        });
+    }
+
+    private static byte[] LookUp(CacheHarness harness, SharpEmu.Libs.Gpu.Buffers.ResourceSlotIdentifier targetId, ImageRequest request)
+    {
+        Assert.Equal(targetId, harness.Find(ref request));
+        harness.Finish();
+        return harness.ReadImageBytes(harness.Image(targetId));
+    }
+
+    // A fast clear stands for the surface when its keys were written. Keys a host fill wrote before a GPU write to the
+    // surface are consumed without a clear at the next lookup: clearing then would erase that write (a pass that wrote the
+    // surface after the game's fast clear, then a later pass's lookup), however many other fills came between. Keys written
+    // after the GPU write still clear it.
+    [Theory]
+    [InlineData(true, 0)]
+    [InlineData(false, 0)]
+    [InlineData(true, 100)]
+    [InlineData(false, 100)]
+    public void DccKeysFilledBeforeAGpuWrite_DoNotEraseIt(bool gpuWriteAfterKeys, int unrelatedFills)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var (targetId, target, metadata) = LateClearTarget(harness);
+        if (gpuWriteAfterKeys)
+        {
+            FillLateClearKeys(harness, metadata);
+            harness.Image(targetId).MarkGpuModified();
+        }
+        else
+        {
+            harness.Image(targetId).MarkGpuModified();
+            FillLateClearKeys(harness, metadata);
+        }
+
+        FillUnrelatedDccKeys(harness, unrelatedFills);
+
+        // The next lookup reads the keys and materializes (or, being late, only consumes) the clear.
+        Assert.Equal(gpuWriteAfterKeys ? LateClearUntouched : LateClearCleared, LookUp(harness, targetId, target));
+        Assert.False(harness.Images.TryReadGuestDccClear(metadata, LateClearSliceSize, 0, out _, out _));
+        harness.Shutdown();
+    }
+
+    // Keys the CPU stores after the GPU wrote the surface are a newer fast clear than that write: the next lookup clears
+    // the surface, although a host fill wrote the earlier keys before the GPU write.
+    [Fact]
+    public void DccKeysTheCpuRewritesAfterAGpuWrite_ClearTheSurface()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var (targetId, target, metadata) = LateClearTarget(harness);
+        FillLateClearKeys(harness, metadata);
+        harness.Image(targetId).MarkGpuModified();
+
+        // The tracker reports the first store on the page only.
+        harness.Write(metadata, Enumerable.Repeat((byte)0x40, (int)LateClearSliceSize).ToArray());
+        harness.ImageStore.MarkCpuWrite(metadata + 0x800, 8);
+
+        Assert.Equal(LateClearCleared, LookUp(harness, targetId, target));
+        harness.Shutdown();
+    }
+
+    // A display surface keeps its keys, so every lookup reads them again: keys filled before the GPU drew the surface stay
+    // late at each lookup, also after many other fills, and never clear the frame it shows.
+    [Fact]
+    public void DccKeysOfADisplaySurfaceFilledBeforeAGpuWrite_StayLateAtEveryLookup()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var (targetId, target, metadata) = LateClearTarget(harness);
+        FillLateClearKeys(harness, metadata);
+        harness.Image(targetId).MarkGpuModified();
+        var display = target;
+        display.Role = ImageRole.DisplaySurface;
+        display.View = display.View with { Usage = ImageUsageFlags.SampledBit };
+
+        Assert.Equal(LateClearUntouched, LookUp(harness, targetId, display));
+        Assert.True(harness.Images.TryReadGuestDccClear(metadata, LateClearSliceSize, 0, out _, out _));
+        FillUnrelatedDccKeys(harness, 100);
+        Assert.Equal(LateClearUntouched, LookUp(harness, targetId, display));
+        Assert.True(harness.Images.TryReadGuestDccClear(metadata, LateClearSliceSize, 0, out _, out _));
+        harness.Shutdown();
+    }
+
+    // One host fill writes the keys of both layers. The clear of the first layer is a GPU write to the surface but not one
+    // made after the fill, so the second layer is cleared too.
+    [Fact]
+    public void DccKeysOfOneHostFillOverTwoLayers_ClearBothLayers()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var metadata = address + 0x10000;
+        harness.Write(metadata, Enumerable.Repeat((byte)0xff, (int)(2 * LateClearSliceSize)).ToArray());
+        var target = AsColorTarget(LinearRequest(address + 0xc000, 8, Format.R8G8B8A8Srgb, GuestPixelFormat.Bits8_8_8_8Srgb,
+            GuestImageType.Color2D, new Extent3D(1, 1, 1), 2, 4, 1));
+        target.Description.Metadata.Kind = MetadataKind.Dcc;
+        target.Description.Metadata.Range = new GuestSpan(metadata, 2 * LateClearSliceSize);
+        target.Description.Metadata.DccAlphaMsb = true;
+        var targetId = harness.Find(ref target);
+        harness.Finish();
+        Assert.Equal(LateClearUntouched.Concat(LateClearUntouched).ToArray(), harness.ReadImageBytes(harness.Image(targetId)));
+
+        harness.Worker.Run(() => harness.Cache.FillDccMetadata(metadata, 2 * LateClearSliceSize, 0x40404040));
+        Assert.Equal(LateClearCleared.Concat(LateClearCleared).ToArray(), LookUp(harness, targetId, target));
+        harness.Shutdown();
+    }
+
+    // One host fill writes the keys of both layers, and each layer is then looked up on its own. A clear or a draw dates the
+    // layer it writes alone: the clear of the first layer (or a draw to it after the fill, whose output its lookup keeps)
+    // does not make the second layer's keys late, so the second layer is cleared at its own lookup.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DccKeysOfOneHostFillOverTwoLayers_ClearEachLayerAtItsOwnLookup(bool drawFirstLayer)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var metadata = address + 0x10000;
+        harness.Write(metadata, Enumerable.Repeat((byte)0xff, (int)(2 * LateClearSliceSize)).ToArray());
+        var target = AsColorTarget(LinearRequest(address + 0xc000, 8, Format.R8G8B8A8Srgb, GuestPixelFormat.Bits8_8_8_8Srgb,
+            GuestImageType.Color2D, new Extent3D(1, 1, 1), 2, 4, 1));
+        target.Description.Metadata.Kind = MetadataKind.Dcc;
+        target.Description.Metadata.Range = new GuestSpan(metadata, 2 * LateClearSliceSize);
+        target.Description.Metadata.DccAlphaMsb = true;
+        var targetId = harness.Find(ref target);
+        harness.Finish();
+        ImageRequest Layer(uint layer)
+        {
+            var request = target;
+            request.View = request.View with { BaseLayer = layer, LayerCount = 1 };
+            return request;
+        }
+
+        harness.Worker.Run(() => harness.Cache.FillDccMetadata(metadata, 2 * LateClearSliceSize, 0x40404040));
+        if (drawFirstLayer)
+        {
+            var first = Layer(0);
+            harness.Worker.Run(() => harness.Images.AcquireColorTargetView(targetId, first));
+        }
+
+        var firstLayer = drawFirstLayer ? LateClearUntouched : LateClearCleared;
+        Assert.Equal(firstLayer.Concat(LateClearUntouched).ToArray(), LookUp(harness, targetId, Layer(0)));
+        Assert.Equal(firstLayer.Concat(LateClearCleared).ToArray(), LookUp(harness, targetId, Layer(1)));
+        harness.Shutdown();
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -815,6 +1000,42 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    // A worker records a slice segment before the render thread runs an earlier stream item that writes DCC clear keys into
+    // guest memory (a compute clear the host turned into a fill). The segment found no keys, so the surface's metadata must
+    // read as changed at its join; otherwise the segment writes the surface over its pending clear and the next lookup
+    // clears the new contents. A fill of a code that clears nothing (0xFF, the consumed state) changes nothing.
+    [Fact]
+    public void HostDccClearKeyFill_ChangesOverlappingMetadataForSliceJoins()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        const ulong SliceSize = 0x2000;
+        var memory = harness.MapBacked(0x10000, ReadWrite);
+        var metadata = memory + 0x4000;
+        var unrelated = memory + 0xA000;
+        harness.Write(metadata, Enumerable.Repeat((byte)0xff, (int)SliceSize).ToArray());
+        harness.Images.RegisterDccMetadataForTest(metadata, SliceSize);
+        var generation = harness.Images.MetadataGeneration;
+
+        harness.Worker.Run(() => harness.Cache.FillDccMetadata(metadata, SliceSize, 0xFFFFFFFFu));
+        Assert.True(harness.Images.MetadataUnchangedSinceForTest(generation, metadata, SliceSize));
+
+        harness.Worker.Run(() => harness.Cache.FillDccMetadata(metadata, SliceSize, 0u));
+        Assert.True(harness.Images.TryReadGuestDccClear(metadata, SliceSize, 0, out _, out var code));
+        Assert.Equal(0x00, code);
+        Assert.False(harness.Images.MetadataUnchangedSinceForTest(generation, metadata, SliceSize));
+        // A request that names the metadata without its size still covers its first byte.
+        Assert.False(harness.Images.MetadataUnchangedSinceForTest(generation, metadata));
+        Assert.True(harness.Images.MetadataUnchangedSinceForTest(generation, unrelated, SliceSize));
+
+        // A write inside the range, not at its start, changes it too.
+        generation = harness.Images.MetadataGeneration;
+        harness.Images.NoteMetadataBytesWritten(metadata + 0x1000, 0x400);
+        Assert.False(harness.Images.MetadataUnchangedSinceForTest(generation, metadata, SliceSize));
+        Assert.True(harness.Images.MetadataUnchangedSinceForTest(generation, unrelated, SliceSize));
+        harness.Shutdown();
+    }
+
     [Fact]
     public void CleanDccFill_WritesBothCopiesWithoutMarkingTheGpuCopyNewer()
     {
@@ -835,6 +1056,64 @@ public sealed partial class GuestImageCacheTests
         harness.Finish();
         var (after, afterOffset) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(metadata, SliceSize, isWritten: false));
         Assert.Equal(Enumerable.Repeat((byte)0x20, 16), harness.ReadBack(after, afterOffset + SliceSize - 16, 16));
+        harness.Shutdown();
+    }
+
+    // Keys the host writes into guest memory are a write: earlier GPU writes over the range publish first, as for any fill,
+    // or one landing later puts older keys back over consumed ones and the slice clears again over newer contents.
+    [Fact]
+    public void CleanDccFill_PublishesEarlierWritesBeforeItsKeys()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        const ulong SliceSize = 0x2000;
+        var metadata = harness.MapBacked(0x10000, ReadWrite) + 0x4000;
+        harness.Write(metadata, Enumerable.Repeat((byte)0x20, (int)SliceSize).ToArray());
+        harness.Images.RegisterDccMetadataForTest(metadata, SliceSize);
+        _ = harness.Worker.Run(() => harness.Cache.ObtainBuffer(metadata, SliceSize, isWritten: false));
+        var keysAtWrite = new List<byte>();
+        harness.Cache.CompleteGuestPublications = (address, size, access) =>
+        {
+            if (access == SharpEmu.Libs.Gpu.Buffers.GuestBufferCache.PublicationAccess.Write &&
+                address <= metadata && metadata + SliceSize <= address + size)
+            {
+                Span<byte> key = stackalloc byte[1];
+                Assert.True(harness.Memory.TryReadBacking(metadata, key));
+                keysAtWrite.Add(key[0]);
+            }
+        };
+
+        harness.Worker.Run(() => harness.Cache.FillDccMetadata(metadata, SliceSize, uint.MaxValue));
+
+        Assert.Equal(new byte[] { 0x20 }, keysAtWrite);
+        Span<byte> consumed = stackalloc byte[16];
+        Assert.True(harness.Memory.TryReadBacking(metadata + SliceSize - 16, consumed));
+        Assert.Equal(Enumerable.Repeat((byte)0xff, 16), consumed.ToArray());
+        harness.Shutdown();
+    }
+
+    // A published fill over an image that takes it as its clear still writes guest memory: the next metadata inspection
+    // reads the consumed keys there.
+    [Fact]
+    public void ConsumedDccKeysOverAnImageThatTakesTheFillReachGuestMemory()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        const ulong Size = 0x10000;
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        harness.Write(address, Enumerable.Repeat((byte)0x20, (int)Size).ToArray());
+        var image = Color32(address, (uint)(Size / 4));
+        harness.Acquire(ref image);
+        Assert.True(harness.Worker.Run(() => harness.Images.TryClearImageFromBuffer(address, Size, 0x20202020u)));
+
+        harness.Worker.Run(() => harness.Cache.FillDccMetadata(address, Size, uint.MaxValue));
+
+        Assert.False(harness.Cache.HasGpuDirtyBytes(address, Size));
+        var keys = new byte[16];
+        Assert.True(harness.Memory.TryReadBacking(address, keys));
+        Assert.Equal(Enumerable.Repeat((byte)0xff, 16), keys);
+        Assert.True(harness.Memory.TryReadBacking(address + Size - 16, keys));
+        Assert.Equal(Enumerable.Repeat((byte)0xff, 16), keys);
         harness.Shutdown();
     }
 
@@ -890,6 +1169,25 @@ public sealed partial class GuestImageCacheTests
 
         Assert.True(harness.Images.SetMetadataSlice(metadata, 0, false));
         Assert.True(harness.Images.ConsumedClearsOnlyForTest(generation, metadata, LayerView(0, 1)));
+        harness.Shutdown();
+    }
+
+    [Fact]
+    public void ConsumedClears_ChecksTheUpperLayerOfADepthArray()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var metadata = address + 0x10000;
+        var depth = HtileDepth(address, metadata, 36);
+        depth.Description.HtileClearMask = 0;
+        harness.Acquire(ref depth);
+        var generation = harness.Images.MetadataGeneration;
+        Assert.True(harness.Images.SetMetadataSlice(metadata, 35, true));
+        Assert.False(harness.Images.ConsumedClearsOnlyForTest(generation, metadata, LayerView(34, 2)));
+        Assert.True(harness.Images.ConsumedClearsOnlyForTest(generation, metadata, LayerView(32, 3)));
+        Assert.True(harness.Images.SetMetadataSlice(metadata, 35, false));
+        Assert.True(harness.Images.ConsumedClearsOnlyForTest(generation, metadata, LayerView(35, 1)));
         harness.Shutdown();
     }
 

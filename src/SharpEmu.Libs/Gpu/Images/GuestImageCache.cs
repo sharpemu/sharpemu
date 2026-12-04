@@ -28,12 +28,14 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     private readonly PageGuard _pages;
     private readonly ColorToMultisampleDepthBlit _blit;
     private readonly GpuTiler _tiler;
+    private PackedColorConverter? _packedColors;
+    internal PackedColorConverter PackedColors => _packedColors ??= new(_device, _scheduler);
     private readonly GuestBufferCache _bufferCache;
     private readonly IGuestBackedSpace _backing;
     private readonly SlotTable<CachedImage> _slots = new();
     private readonly ImageBackingPool? _backingPool;
     private readonly ImagePageOwnerTable _pageOwners = new();
-    private readonly Dictionary<(Format Format, GuestImageType Type, uint Samples), ResourceSlotIdentifier> _nullImages = new();
+    private readonly Dictionary<(Format Format, GuestImageType Type, uint Samples, bool Storage), ResourceSlotIdentifier> _nullImages = new();
     private RecencyQueue<ResourceSlotIdentifier> _recencyQueue = new();
     private readonly HashSet<ResourceSlotIdentifier> _scheduledReadbacks = new();
     private readonly ReadbackLandings _readbackLandings = new();
@@ -111,6 +113,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         PrintRangeResourceHistory();
         _slots.ForEach((_, image) => image.Dispose());
         _backingPool?.Dispose();
+        _packedColors?.Dispose();
         _tiler.Dispose();
         _blit.Dispose();
     }
@@ -227,6 +230,18 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     private ResourceSlotIdentifier LookUpImage(ref ImageRequest request, bool exactFormat)
     {
         using var held = _lock.Hold();
+        if (ReadsStencilPlane(request))
+        {
+            foreach (var candidate in FindImagesInRange(request.Description.Data.Address, 1, pageOverlap: false))
+            {
+                if (IsStencilPlaneRecordFor(candidate, request))
+                {
+                    TouchImage(_slots[candidate]);
+                    return candidate;
+                }
+            }
+        }
+
         if (TryReuseLookup(ref request, exactFormat, out var reused))
         {
             if (ImageClearTrace.Enabled) ImageTraceRange.NoteImageLookup(request.Description.Data.Address, request.Description.Data.Size);
@@ -271,18 +286,36 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             }
         }
 
+        // A read of a target pair's memory resolves against the newest writer alone (the depth image serves an R32 view, and a
+        // colour view of depth bytes takes the depth-to-colour copy), and the lookup is not remembered.
+        var overlapCandidates = candidates;
+        if (result.IsValid && NewerKeptAlias(request.Role, _slots[result]) is { } newer)
+        {
+            foreach (var candidate in candidates)
+            {
+                if (ReferenceEquals(_slots[candidate], newer))
+                {
+                    result = ResourceSlotIdentifier.Invalid;
+                    overlapCandidates = default;
+                    overlapCandidates.Add(candidate);
+                    break;
+                }
+            }
+        }
+
+        _keptApartTarget = null;
         var sameBacking = result.IsValid;
         var viewMip = -1;
         var viewLayer = -1;
         var exactMatch = result.IsValid;
         if (!result.IsValid)
         {
-            foreach (var candidate in candidates)
+            foreach (var candidate in overlapCandidates)
             {
                 viewMip = -1;
                 viewLayer = -1;
                 var mergedDescription = result.IsValid ? _slots[result].Description : request.Description;
-                var overlap = ResolveOverlap(mergedDescription, request.Role, candidate, result);
+                var overlap = ResolveOverlap(mergedDescription, request.Role, candidate, result, exactFormat);
                 if (overlap.Image.IsValid)
                 {
                     result = overlap.Image;
@@ -344,6 +377,24 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             }
         }
 
+        if (result.IsValid && request.Role == ImageRole.ColorTarget)
+        {
+            var cached = _slots[result];
+            if (cached.Backing.Format != request.View.Format && ViewFormatRules.AreCompatible(cached.Backing.Format, request.View.Format))
+            {
+                var usage = _device.SupportsColorAttachment(request.View.Format) ? ImageUsageFlags.ColorAttachmentBit : ImageUsageFlags.StorageBit;
+                if ((cached.Backing.Usage & usage) == 0)
+                {
+                    // A renderable alias of a sampled-only title (or its inverse) needs usage that its original
+                    // allocation lacks. Recreate the entire backing so untouched layers and mips keep their bytes.
+                    var replacement = cached.Description;
+                    replacement.PixelFormat = request.View.Format;
+                    replacement.GuestFormat = request.Description.GuestFormat;
+                    result = GrowImage(replacement, result);
+                }
+            }
+        }
+
         if (RenderPhaseProfile.Enabled && result.IsValid)
         {
             if (exactMatch) _exactImageMatches++;
@@ -397,6 +448,13 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         }
 
         var image = _slots[result];
+        if (_keptApartTarget is { } kept && !ReferenceEquals(kept, image) && kept.Description.IsDepth != image.Description.IsDepth)
+        {
+            kept.KeptAlias = image;
+            image.KeptAlias = kept;
+        }
+
+        _keptApartTarget = null;
         if (viewMip >= 0)
         {
             request.View = request.View with { BaseLevel = (uint)viewMip };
@@ -424,14 +482,12 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         return result;
     }
 
-    // A texture of a chain's resident levels is the whole chain once that memory is all mapped
-    // (a fully loaded or rendered chain sampled from a lower mip), and whenever an image over its
-    // range holds GPU-written contents the guest memory does not show: the request then shares
-    // that image instead of reading guest memory into a separate one.
+    // Mapped space beyond a sampled BC mip tail can hold other textures. Allocate the higher-resolution
+    // levels when a view needs them. Existing images of the whole chain still serve through a rebased view.
     private bool HoldsWholeChain(in ImageRequest request, in ImageQueryResults candidates)
     {
         var range = request.Description.Data;
-        if (_backing.IsBackedRange(range.Address, range.Size))
+        if (!(request.Description.IsBlock && request.Description.IsTiled) && _backing.IsBackedRange(range.Address, range.Size))
         {
             return true;
         }
@@ -474,6 +530,30 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     // is mapped (ResidentImageBacking reads a mapped prefix). A descriptor read from a table the guest no longer uses may
     // name memory it has unmapped since.
     public bool IsBackedImageRange(GuestSpan data) => ImageDescription.IsValidRange(data) && _backing.IsBackedRange(data.Address, 1);
+
+    // A stencil view (R8 or S8) of a registered depth image's stencil plane reads the stencil the GPU wrote there. The
+    // plane's record (AssociateStencilRange) holds no format of its own, so a backing match never selects it, and an
+    // ordinary image made over the plane holds the guest's older bytes. The record leads to the depth image
+    // (ImageRequestBuilders.ValidateTextureOwner), whose stencil the binding copies (AcquireStencilStorage).
+    private static bool ReadsStencilPlane(in ImageRequest request) =>
+        request.Role is ImageRole.Texture or ImageRole.StorageImage && ViewFormatRules.IsStencilViewFormat(request.View.Format);
+
+    private bool IsStencilPlaneRecordFor(ResourceSlotIdentifier candidate, in ImageRequest request)
+    {
+        ref readonly var wanted = ref request.Description;
+        if (_slots.TryGet(candidate) is not { } record || !record.DepthOwner.IsValid ||
+            record.Description.Data.Address != wanted.Data.Address || wanted.Data.Size > record.Description.Data.Size ||
+            _slots.TryGet(record.DepthOwner) is not { Registered: true } depth || depth.DepthOwner.IsValid || !depth.Backing.Exists)
+        {
+            return false;
+        }
+
+        return depth.Description.IsDepth && depth.Description.HasStencil &&
+            depth.Description.Stencil.Address == wanted.Data.Address && wanted.Data.Size <= depth.Description.Stencil.Size &&
+            depth.Backing.ImageType == ImageType.Type2D && depth.Backing.Samples == 1 && depth.Backing.MipLevels == 1 &&
+            wanted.Samples <= 1 && wanted.Resources.Levels == 1 && wanted.Resources.Layers == depth.Backing.Layers &&
+            wanted.Extent.Width <= depth.Backing.Extent.Width && wanted.Extent.Height <= depth.Backing.Extent.Height;
+    }
 
     // The registered depth image that owns the stencil plane starting at this span, with the
     // newest GPU write when several do (a copied depth buffer shares its source's plane).
@@ -532,7 +612,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         var hasData = !ImageDescription.IsEmptyRange(image.Description.Data);
         if (request.Role == ImageRole.StorageImage)
         {
-            image.MarkGpuModified();
+            MarkImageGpuWrite(image);
         }
 
         var cpuWritten = false;
@@ -571,7 +651,11 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         TraceVolumeState("acquire", image, request);
     }
 
-    public ImageView AcquireColorTargetView(ResourceSlotIdentifier imageIdentifier, in ImageRequest request)
+    public ImageView AcquireColorTargetView(ResourceSlotIdentifier imageIdentifier, in ImageRequest request) =>
+        AcquireColorTargetView(imageIdentifier, request, null, out _);
+
+    internal ImageView AcquireColorTargetView(ResourceSlotIdentifier imageIdentifier, in ImageRequest request,
+        PackedColorTarget? encoding, out PackedColorBinding? packed)
     {
         if (SubmissionScheduler.ReadOnlyThread)
         {
@@ -593,13 +677,24 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         }
 
         TouchImage(image);
-        AcquireColorTargetCore(imageIdentifier, image, in request);
-        return image.GetOrCreateView(request.View);
+        AcquireColorTargetCore(imageIdentifier, image, in request, packedAttachment: encoding.HasValue);
+        packed = encoding is { } format ? PackedAttachment(image, request.View, format) : null;
+        return packed?.Attachment ?? image.GetOrCreateView(request.View);
     }
 
-    private void AcquireColorTargetCore(ResourceSlotIdentifier imageIdentifier, CachedImage image, in ImageRequest request)
+    // Called under the image cache lock. Include the allocation even if creation of a view then fails.
+    private PackedColorBinding PackedAttachment(CachedImage image, ImageViewDescription view, PackedColorTarget encoding)
     {
-        image.MarkGpuModified();
+        var before = image.ColorProxyBytes;
+        try { return image.PackedAttachment(view, encoding); }
+        finally { if (image.Registered) _totalUsedMemory += image.ColorProxyBytes - before; }
+    }
+
+    private void AcquireColorTargetCore(ResourceSlotIdentifier imageIdentifier, CachedImage image, in ImageRequest request, bool packedAttachment = false)
+    {
+        // A view of some layers writes those layers alone (CachedImage.LayerWriteSequence).
+        var (firstLayer, layerCount) = image.Description.IsVolume ? (0u, uint.MaxValue) : (request.View.BaseLayer, request.View.LayerCount);
+        MarkImageGpuWrite(image, packedAttachment, firstLayer, layerCount);
         image.Uses.RenderTarget = true;
         TraceVolumeState("color-acquire", image, request);
         var cpuWritten = RefreshFromGuest(imageIdentifier, request);
@@ -629,15 +724,20 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             metadata.Size = Math.Max(metadata.Size, request.Description.DccSliceSize * request.Description.TransferLayers);
             metadata.RangeSize = Math.Max(metadata.RangeSize, request.Description.Metadata.Range.Size);
             metadata.NativeColorClear = request.Description.Metadata.NativeColorClear;
-            metadata.DccSliceCount = request.Description.TransferLayers;
+            metadata.SliceCount = request.Description.TransferLayers;
             image.MetadataRegistration = metadata;
         }
 
-        TakeGpuOwnership(image);
+        TakeGpuOwnership(image, packedAttachment, firstLayer, layerCount);
         ScheduleReadbackAfterCpuWrite(imageIdentifier, image, cpuWritten);
     }
 
-    public ImageView AcquireDepthTargetView(ResourceSlotIdentifier imageIdentifier, in ImageRequest request)
+    public ImageView AcquireDepthTargetView(ResourceSlotIdentifier imageIdentifier, in ImageRequest request) =>
+        AcquireDepthTargetView(imageIdentifier, request, writes: true);
+
+    // A bind that writes neither aspect (writes false: a depth test without depth or stencil writes) leaves the write order
+    // alone: after a colour write over the same memory, the colour target stays the newer of a kept pair (NewerKeptAlias).
+    internal ImageView AcquireDepthTargetView(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, bool writes)
     {
         if (SubmissionScheduler.ReadOnlyThread)
         {
@@ -659,13 +759,25 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         }
 
         TouchImage(image);
-        AcquireDepthTargetCore(imageIdentifier, image, in request);
+        AcquireDepthTargetCore(imageIdentifier, image, in request, writes);
         return image.GetOrCreateView(request.View);
     }
 
-    private void AcquireDepthTargetCore(ResourceSlotIdentifier imageIdentifier, CachedImage image, in ImageRequest request)
+    // A bind acquired as read-only that loads the clear of its HTile state, which the view's acquisition registered, writes.
+    internal void MarkDepthTargetCleared(ResourceSlotIdentifier imageIdentifier)
     {
-        image.MarkGpuModified();
+        if (SubmissionScheduler.ReadOnlyThread)
+        {
+            throw SubmissionScheduler.ReadOnlyViolation("depth target clear");
+        }
+
+        using var held = _lock.Hold();
+        MarkImageGpuWrite(_slots[imageIdentifier]);
+    }
+
+    private void AcquireDepthTargetCore(ResourceSlotIdentifier imageIdentifier, CachedImage image, in ImageRequest request, bool writes = true)
+    {
+        MarkImageGpuWrite(image, advanceOrder: writes);
         image.Uses.DepthTarget = true;
         TraceVolumeState("depth-acquire", image, request);
         RefreshFromGuest(imageIdentifier, request);
@@ -702,6 +814,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
                 metadata = ReplaceSurfaceMetadata(address, metadata,
                     new SurfaceMetadata { Kind = SurfaceMetadataKind.HTile, ClearMask = image.Description.HtileClearMask });
             }
+            metadata.SliceCount = image.Description.Resources.Layers;
             metadata.RangeSize = Math.Max(metadata.RangeSize, request.Description.Metadata.Range.Size);
             image.MetadataRegistration = metadata;
         }
@@ -713,7 +826,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             TakeStencilOwnership(imageIdentifier, image);
         }
 
-        TakeGpuOwnership(image);
+        TakeGpuOwnership(image, advanceOrder: writes);
     }
 
     // GFX10 packs the mips smaller than half a swizzle block into one block at the start of the chain.
@@ -835,7 +948,39 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         TakeGpuOwnership(_slots[association]);
     }
 
-    private static void TakeGpuOwnership(CachedImage image)
+    private void MarkImageGpuWrite(CachedImage image, bool packedAttachment = false, uint firstLayer = 0, uint layerCount = uint.MaxValue,
+        bool advanceOrder = true)
+    {
+        // A write that makes this image the newer of a kept target pair changes what reads of the memory resolve to, in the
+        // lookups and in the bindless heap elements of either image (VulkanVideoPresenter.RefreshChangedHeapImages).
+        var newest = advanceOrder && image.KeptAlias is { Registered: true } alias && alias.GpuWriteSequence > image.GpuWriteSequence;
+        image.MarkGpuModified(packedAttachment, firstLayer, layerCount, advanceOrder);
+        if (!advanceOrder)
+        {
+            return;
+        }
+
+        _readbackLandings.NoteGpuWrite(image.Description.Data, image.GpuWriteSequence);
+        if (newest)
+        {
+            InvalidateLookups(image.Description.Data.Address, image.Description.Data.Address + image.Description.Data.Size);
+            image.KeptAlias!.HeapChanged?.Invoke(image.KeptAlias);
+        }
+    }
+
+    // Whether a read of this image's memory in this view format resolves to the other target of its kept pair, which the GPU
+    // wrote later, and that target serves the view as it is: the depth image a depth-compatible view, the colour image a view
+    // of a compatible format. Another format would need the newer bytes converted into a new image (ResolveDepthOverlap).
+    internal static bool ReadsNewerKeptAlias(CachedImage image, Format viewFormat) =>
+        NewerKeptAlias(ImageRole.Texture, image) is { } newer &&
+        (newer.Description.IsDepth
+            ? ViewFormatRules.IsSupportedSampledDepthFormat(newer.Backing.Format, viewFormat)
+            : ViewFormatRules.AreImageViewFormatsCompatible(newer.Backing.Format, viewFormat, newer.Backing.Flags));
+
+    // A packed attachment's mark keeps the proxy in step with the title: its draws write the proxy. A write to the title itself
+    // (a guest upload) still invalidates it, through the write's barrier.
+    private void TakeGpuOwnership(CachedImage image, bool packedAttachment = false, uint firstLayer = 0, uint layerCount = uint.MaxValue,
+        bool advanceOrder = true)
     {
         if (MeshDrawTrace.Enabled) MeshDrawTrace.Range("image-take-ownership", image.Description.Data.Address, image.Description.Data.Size, $"cpuDirty={image.IsCpuDirty} bufferDirty={image.IsBufferModified} gpuDirty={image.IsGpuModified}", remember: true);
         if (!image.DepthOwner.IsValid && !image.Backing.Exists)
@@ -849,7 +994,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             image.RefreshComplete();
         }
 
-        image.MarkGpuModified();
+        MarkImageGpuWrite(image, packedAttachment, firstLayer, layerCount, advanceOrder);
     }
 
     private void ValidateRequest(in ImageRequest request)
@@ -884,10 +1029,11 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     private ResourceSlotIdentifier GetNullImage(in ImageRequest request)
     {
         // The placeholder has the type and sample count of the binding: a 1D or 3D view needs an image of that
-        // type, and a multisampled binding a multisampled image.
+        // type, and a multisampled binding a multisampled image. Storage bindings get placeholders of their own: the
+        // hardware drops a store through a null descriptor, so it must not reach what a null texture reads.
         var type = request.Description.Type;
         var samples = Math.Max(request.Description.Samples, 1u);
-        var key = (request.Description.PixelFormat, type, samples);
+        var key = NullImageKey(request);
         if (_nullImages.TryGetValue(key, out var found))
         {
             return found;
@@ -908,6 +1054,9 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         _nullImages.Add(key, imageIdentifier);
         return imageIdentifier;
     }
+
+    private static (Format, GuestImageType, uint, bool) NullImageKey(in ImageRequest request) =>
+        (request.Description.PixelFormat, request.Description.Type, Math.Max(request.Description.Samples, 1u), request.Role == ImageRole.StorageImage);
 
     private ResourceSlotIdentifier InsertImage(in ImageDescription description,
         [System.Runtime.CompilerServices.CallerMemberName] string creationPath = "")

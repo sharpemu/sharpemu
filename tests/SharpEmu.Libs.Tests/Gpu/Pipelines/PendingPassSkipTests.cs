@@ -8,6 +8,7 @@ using SharpEmu.ShaderCompiler;
 using SharpEmu.ShaderCompiler.Resources;
 using SharpEmu.ShaderCompiler.Vulkan;
 using Xunit;
+using TestProgram = SharpEmu.ShaderCompiler.Tests.Resources.ResourceTestProgram;
 
 namespace SharpEmu.Libs.Tests.Gpu.Pipelines;
 
@@ -22,6 +23,8 @@ public sealed class PendingPassSkipTests : IDisposable
     private const ulong Header = PipelineTestGuest.MemoryBase + 0x8000;
     private const ulong Table = PipelineTestGuest.MemoryBase + 0x10000;
     private const ulong Callee = PipelineTestGuest.MemoryBase + 0x20000;
+    private static readonly ShaderResourcePlan PermutationPlan = ShaderResourcePlan.Extract(
+        TestProgram.Program(TestProgram.EndProgram(0)), ShaderStage.Compute, 0, 0, 0);
     private readonly string _directory = Path.Combine(Path.GetTempPath(), "SharpEmuTests", Guid.NewGuid().ToString("N"));
     private long _lastEarlySkips;
     private long _lastCallDispatchReuses;
@@ -212,6 +215,7 @@ public sealed class PendingPassSkipTests : IDisposable
 
     private static ProgramPermutation Permutation(ulong id, ResourceSpecialization specialization, BindingLayout? bindings = null) => new()
     {
+        Plan = PermutationPlan,
         Specialization = specialization,
         Program = new ShaderProgramInfo
         {

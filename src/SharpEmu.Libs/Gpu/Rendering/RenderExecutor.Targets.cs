@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Images;
@@ -31,6 +32,7 @@ public sealed partial class RenderExecutor
         }
 
         var layout = ResolveTargetLayout(banks);
+        state.Targets = layout.Targets;
         for (var index = 0; index < layout.ColorCount; index++)
         {
             ref readonly var resolution = ref layout.Colors[index];
@@ -45,6 +47,7 @@ public sealed partial class RenderExecutor
             state.DepthResolved = true;
         }
 
+        state.WritesStencil = layout.WritesStencil;
         state.PixelActive = layout.PixelActive;
         if (state.ColorCount == 0 && !state.Depth.HasTarget && !state.PixelActive &&
             VertexStageWritesMemory(banks, ref state))
@@ -80,17 +83,81 @@ public sealed partial class RenderExecutor
         return layout.ColorCount != 0 || layout.Depth is not null;
     }
 
+    private GuestSpan[]? _targetWrites;
+    private int _targetWriteCount = -1;
+
+    // Deferred draws have read-only shader buffers. Their attachments still count as writes
+    // in this queue's interval. A grouped call declines when its own records share a target.
+    internal bool PrepareDeferredTargetWrites(RegisterBanks banks, ulong argumentPage = 0)
+    {
+        if (IndirectArguments is not { } window) return true;
+        var layout = ResolveTargetLayout(banks);
+        if (_targetWriteCount < 0) CacheTargetWrites(layout);
+        return window.BeforeTargetWrites(_targetWrites.AsSpan(0, _targetWriteCount), argumentPage);
+    }
+
+    private void CacheTargetWrites(DrawResolution layout)
+    {
+        var writes = _targetWrites ??= new GuestSpan[RenderingState.ColorAttachmentCapacity + 2];
+        var count = layout.ColorCount;
+        for (var i = 0; i < count; i++) writes[i] = layout.Colors[i].Request.Description.Data;
+        if (layout.Depth is { } depth)
+        {
+            writes[count++] = depth.Target.Request.Description.Data;
+            if (layout.WritesStencil) writes[count++] = depth.Target.Request.Description.Stencil;
+        }
+        _targetWriteCount = count;
+    }
+
     private DrawResolution ResolveTargetLayout(RegisterBanks banks)
     {
         var resolution = _drawResolution;
-        var contextStamp = banks.Stamp(RegisterStamp.ColorTargets, RegisterStamp.DepthTargets, RegisterStamp.ShaderInterface);
-        var programsStamp = banks.Stamp(RegisterStamp.ShaderPrograms);
-        if (resolution.TargetContextStamp == contextStamp && resolution.TargetProgramsStamp == programsStamp)
+        var color = banks.Stamp(RegisterStamp.ColorTargets);
+        var depth = banks.Stamp(RegisterStamp.DepthTargets);
+        var shaderInterface = banks.Stamp(RegisterStamp.ShaderInterface);
+        var programs = banks.Stamp(RegisterStamp.ShaderPrograms);
+        if (color == resolution.ColorStamp && depth == resolution.DepthStamp &&
+            shaderInterface == resolution.TargetInterfaceStamp && programs == resolution.TargetProgramsStamp)
         {
             return resolution;
         }
 
-        var context = banks.Context;
+        return RebuildTargetLayout(banks, resolution, color, depth, shaderInterface, programs);
+    }
+
+    private DrawResolution RebuildTargetLayout(RegisterBanks banks, DrawResolution resolution,
+        ulong color, ulong depth, ulong shaderInterface, ulong programs)
+    {
+        _targetWriteCount = -1;
+        var resolveColors = color != resolution.ColorStamp || RenderTrace.Enabled;
+        var resolveDepth = depth != resolution.DepthStamp || shaderInterface != resolution.TargetInterfaceStamp || RenderTrace.Enabled;
+        if (resolveColors)
+        {
+            // A failed resolve can partially fill Colors. Never serve that array under its previous stamp.
+            resolution.ColorStamp = 0;
+            ResolveColorTargets(banks.Context, resolution);
+        }
+
+        if (resolveDepth)
+        {
+            resolution.Depth = DepthTargetResolver.Resolve(banks.Context, _host.FormatSupport, _fatal, _host.SupportsShaderStencilExport);
+            resolution.WritesStencil = resolution.Depth is { } target && target.Target.HasStencil &&
+                (target.State.AttachmentWriteAspects(target.Target.Format) & ImageAspectFlags.StencilBit) != 0 &&
+                target.Target.Request.Description.Stencil.Size != 0;
+        }
+
+        resolution.PixelActive = HasActivePixelShader(banks, _host.SupportsShaderStencilExport);
+        resolution.ColorStamp = color;
+        resolution.DepthStamp = depth;
+        resolution.TargetInterfaceStamp = shaderInterface;
+        resolution.TargetProgramsStamp = programs;
+        resolution.TargetVersion = (uint)Interlocked.Increment(ref _targetVersions);
+        if (resolveColors || resolveDepth) resolution.Targets = resolution.Targets.Next();
+        return resolution;
+    }
+
+    private void ResolveColorTargets(ContextRegisters context, DrawResolution resolution)
+    {
         resolution.ColorCount = 0;
         for (var slot = 0u; slot < ContextRegisters.ColorTargetCount; slot++)
         {
@@ -104,16 +171,10 @@ public sealed partial class RenderExecutor
                 continue;
             }
 
-            resolution.Colors[resolution.ColorCount] = color;
+            if (PackedColorTarget.Select(color, _host.FormatSupport) is not { } attachment) continue;
+            resolution.Colors[resolution.ColorCount] = attachment;
             resolution.ColorSlots[resolution.ColorCount++] = resolvedSlot;
         }
-
-        resolution.Depth = DepthTargetResolver.Resolve(context, _host.FormatSupport, _fatal);
-        resolution.PixelActive = HasActivePixelShader(banks);
-        resolution.TargetContextStamp = contextStamp;
-        resolution.TargetProgramsStamp = programsStamp;
-        resolution.TargetVersion = (uint)Interlocked.Increment(ref _targetVersions);
-        return resolution;
     }
 
     private bool VertexStageWritesMemory(RegisterBanks banks, ref DrawState state)
@@ -140,6 +201,12 @@ public sealed partial class RenderExecutor
             return false;
         }
 
+        return ResolveMultisampleColor(context, record);
+    }
+
+    // Keep the two attachment temporaries off ordinary draws.
+    private static bool ResolveMultisampleColor(ContextRegisters context, ResolvedDraw record)
+    {
         var source = ResolveMultisampleSlot(context, 0);
         var destination = ResolveMultisampleSlot(context, 1);
         if (source is not { } from || destination is not { } to)
@@ -181,6 +248,12 @@ public sealed partial class RenderExecutor
             return false;
         }
 
+        ResolveDepthStencilCopy(in words, record, depthCopy, stencilCopy);
+        return true;
+    }
+
+    private void ResolveDepthStencilCopy(in DepthTargetWords words, ResolvedDraw record, bool depthCopy, bool stencilCopy)
+    {
         var read = ImageRequestBuilders.DepthTargetCopy(in words, _host.FormatSupport, writeBuffer: false)
             ?? throw _host.Fatal("A depth/stencil copy has no readable depth target.");
         var write = ImageRequestBuilders.DepthTargetCopy(in words, _host.FormatSupport, writeBuffer: true)
@@ -192,7 +265,6 @@ public sealed partial class RenderExecutor
         record.CopyWriteFormat = write.Format;
         record.CopyExtent = new Extent3D(write.Width, write.Height, 1);
         record.CopyAspects = (depthCopy ? ImageAspectFlags.DepthBit : 0) | (stencilCopy ? ImageAspectFlags.StencilBit : 0);
-        return true;
     }
 
     private static ColorTargetState? ResolveMultisampleSlot(ContextRegisters context, uint slot)

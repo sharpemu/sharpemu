@@ -16,6 +16,11 @@ public interface IHostViewMemory
 
     bool TryCreateBacking(ulong size, out HostBackingObject? backing, out HostViewFailure failure);
 
+    bool TryCreateDemandCommittedBacking(ulong size, out HostBackingObject? backing, out HostViewFailure failure) =>
+        TryCreateBacking(size, out backing, out failure);
+
+    bool CommitBacking(HostBackingObject backing, ulong offset, ulong size) => true;
+
     ulong ReserveHole(ulong address, ulong size);
 
     IReadOnlyList<HostAddressRange> ReserveFreeAddressRanges(ulong start, ulong end, ulong minimumSize) => [];

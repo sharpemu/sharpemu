@@ -197,6 +197,35 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
     }
 
     [Fact]
+    public void HostWordCopyDeclinesWhenItsSourceHasAnUnpublishedDeviceStore()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var cache = harness.Cache;
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var destination = address + 0x10000;
+        harness.Worker.Run(() =>
+        {
+            // A read-only obtain of 16 KiB or less is a stream buffer: obtain enough for a registered owner.
+            var (owner, offset) = cache.ObtainBuffer(address, 0x8000, false);
+            cache.PrepareBoundedBda([new GuestSpan(address, 4)], 0);
+            cache.NoteDeviceAddressWriter();
+            owner.Fill(offset, 4, 0xABABABAB);
+            var page = address >> GuestBufferCache.CachingPageBits;
+            var word = GuestBufferCache.CachingPageCount / 8 + page / 32 * 4;
+            cache.FaultBuffer.Fill(word, 4, 1u << (int)(page % 32));
+            Assert.False(cache.TryCopyWordsOnHost(destination, address, 1, 1));
+            cache.ProcessPendingFaultBuffer();
+            Assert.False(cache.TryCopyWordsOnHost(destination, address, 1, 1));
+            harness.Scheduler.Finish();
+        });
+        Assert.True(cache.TrySynchronizeCpuRead(address, 4));
+        Assert.True(harness.Worker.Run(() => cache.TryCopyWordsOnHost(destination, address, 1, 1)));
+        Assert.Equal(Bytes(0xABABABABu), harness.Read(destination, 4));
+        harness.Shutdown();
+    }
+
+    [Fact]
     public void AHostWordCopyRepeatsTheSourceAndReachesARegisteredBuffer()
     {
         if (_vulkan is null) return;
@@ -257,6 +286,69 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         Assert.Equal(new byte[] { 0x78, 0x56, 0x34, 0x12 }, harness.Read(dirtyAddress, 4));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SynchronousDownloadKeepsTheWriterRecordedDuringFenceCompletion(bool hostStore)
+    {
+        if (_vulkan is null) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        harness.Worker.Run(() =>
+        {
+            var (buffer, offset) = harness.Cache.ObtainBuffer(address, 16, true);
+            buffer.Fill(offset, 16, 0x11111111);
+            var first = harness.Scheduler.CurrentTick;
+            harness.Scheduler.QueueMemoryPublication(() =>
+            {
+                Assert.True(harness.Scheduler.CurrentTick > first);
+                if (hostStore)
+                    Assert.True(harness.Cache.TryWriteOverGpuBytes(address + 4, BitConverter.GetBytes(0x22222222u)));
+                else
+                {
+                    var (later, next) = harness.Cache.ObtainBuffer(address + 4, 4, true);
+                    later.Fill(next, 4, 0x22222222);
+                }
+            });
+            Assert.True(harness.Cache.TrySynchronizeCpuRead(address, 16));
+            Assert.False(harness.Cache.HasGpuDirtyBytes(address, 16));
+        });
+        Assert.Equal(0x11111111u, harness.ReadUInt32(address));
+        Assert.Equal(0x22222222u, harness.ReadUInt32(address + 4));
+        Assert.Equal(0x11111111u, harness.ReadUInt32(address + 8));
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PredictedWordsStayGpuOwnedUntilTheirWriterCompletes(bool overwrite)
+    {
+        if (_vulkan is null) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        harness.Worker.Run(() =>
+        {
+            harness.Scheduler.Finish();
+            var previous = harness.Scheduler.CurrentTick - 1;
+            var (buffer, offset) = harness.Cache.ObtainBuffer(address, 8, true);
+            buffer.Fill(offset, 8, 0x22222222);
+            harness.Cache.NoteKnownGpuContents(address, [0x22222222]);
+            harness.Scheduler.Wait(previous);
+            Assert.Equal(0u, BitConverter.ToUInt32(harness.ReadBacking(address, 4)));
+            Assert.True(harness.Cache.HasGpuDirtyBytes(address, 4));
+            if (overwrite) buffer.Fill(offset, 4, 0x33333333);
+            harness.Scheduler.Finish();
+            Assert.Equal(overwrite, harness.Cache.HasGpuDirtyBytes(address, 4));
+        });
+        Assert.True(harness.Cache.DownloadToCpu(address, 8));
+        Assert.Equal(overwrite ? 0x33333333u : 0x22222222u, harness.ReadUInt32(address));
+        Assert.Equal(0x22222222u, harness.ReadUInt32(address + 4));
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
     [Fact]
     public void KnownGpuContentsReachGuestMemoryAndEndGpuOwnershipOfTheirBytes()
     {
@@ -271,6 +363,8 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
             Assert.True(harness.Cache.HasGpuDirtyBytes(address + 0x100, 0x40));
 
             harness.Cache.NoteKnownGpuContents(address + 0x100, [0x11111111, 0x22222222, 0x33333333]);
+            Assert.True(harness.Cache.HasGpuDirtyBytes(address + 0x100, 4));
+            harness.Scheduler.Finish();
 
             // The written words are the CPU's now; the rest of the declared range and other ranges stay with the GPU.
             Assert.False(harness.Cache.HasGpuDirtyBytes(address + 0x100, 12));
@@ -298,6 +392,8 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
             Assert.True(harness.Cache.HasGpuDirtyPages(address, 0x1000));
 
             harness.Cache.NoteKnownGpuContents(address + 0x100, [0xAAAAAAAA, 0xBBBBBBBB]);
+            Assert.True(harness.Cache.HasGpuDirtyBytes(address + 0x100, 4));
+            harness.Scheduler.Finish();
 
             Assert.False(harness.Cache.HasGpuDirtyBytes(address + 0x100, 8));
             Assert.False(harness.Cache.HasGpuDirtyPages(address, 0x1000));
@@ -1156,6 +1252,42 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         }
     }
 
+    // A memory-to-memory DMA moves any number of bytes. Both copy paths move a count that is not a whole
+    // number of dwords across a caching page and leave the bytes after it alone; the device path tracks
+    // its tail as GPU-written, so a download returns it.
+    [Fact]
+    public void CopyBuffer_MovesByteCountsThatAreNotWholeDwords()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        const int size = 4098;
+        var table = Pattern(size, 0x31);
+        var source = address + 0x100;
+        var hostDestination = address + Page - 0x800;
+        var deviceDestination = address + 3 * Page - 0x800;
+        harness.Write(source, table);
+        harness.Write(hostDestination, Enumerable.Repeat((byte)0xEE, size + 2).ToArray());
+        harness.Write(deviceDestination, Enumerable.Repeat((byte)0xEE, size + 2).ToArray());
+
+        harness.Worker.Run(() => harness.Cache.CopyBuffer(hostDestination, source, size, dstGds: false, srcGds: false));
+        Assert.Equal(table, harness.Read(hostDestination, size));
+        Assert.Equal(new byte[] { 0xEE, 0xEE }, harness.Read(hostDestination + size, 2));
+        Assert.False(harness.Cache.HasGpuDirtyBytes(hostDestination, size));
+
+        harness.Worker.Run(() =>
+        {
+            var (buffer, offset) = harness.Cache.ObtainBuffer(deviceDestination, 0x100, isWritten: true);
+            buffer.Fill(offset, 0x100, 0xDDDDDDDD);
+            harness.Cache.CopyBuffer(deviceDestination, source, size, dstGds: false, srcGds: false);
+        });
+        Assert.True(harness.Cache.HasGpuDirtyBytes(deviceDestination + size - 2, 2));
+        Assert.True(harness.Store.DownloadToCpu(deviceDestination, size + 2));
+        Assert.Equal(table, harness.Read(deviceDestination, size));
+        Assert.Equal(new byte[] { 0xEE, 0xEE }, harness.Read(deviceDestination + size, 2));
+        harness.Shutdown();
+    }
+
     [Fact]
     public void FillAndCopy_InvalidateImageBytesAndTexelObtainsReadTheImage()
     {
@@ -1814,12 +1946,13 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         harness.Shutdown();
     }
 
-    [Fact]
-    public void ProcessFaultBufferPreservesRequestsBeyondOutputCapacity()
+    [Theory]
+    [InlineData(1056)]
+    [InlineData(2080)]
+    public void ProcessFaultBufferPreservesRequestsBeyondOutputCapacity(int pageCount)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
-        using var harness = new CacheHarness(_vulkan);
-        const int pageCount = 1056;
+        using var harness = new CacheHarness(_vulkan, backingBytes: 64UL * 1024 * 1024);
         var address = harness.MapBacked((ulong)(pageCount + 32) * Page, ReadWrite);
         var firstPage = ((address / Page) + 31) & ~31UL;
         var bitmap = Enumerable.Repeat((byte)255, pageCount / 8).ToArray();
@@ -1829,19 +1962,20 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
             var offset = staging.Copy(bitmap, 4);
             harness.Cache.FaultBuffer.CopyFrom(harness.Scheduler.Current, staging, offset,
                 firstPage / 8, (ulong)bitmap.Length, Silk.NET.Vulkan.AccessFlags.HostWriteBit);
-            harness.Cache.ProcessFaultBuffer();
-            harness.Scheduler.Finish();
         });
 
-        var remaining = harness.ReadBack(harness.Cache.FaultBuffer, firstPage / 8, (ulong)bitmap.Length);
-        Assert.Equal(pageCount - 1023, remaining.Sum(value => System.Numerics.BitOperations.PopCount((uint)value)));
-        harness.Worker.Run(() =>
+        // The list holds 1,023 page addresses per scan. Every overflow bit must survive for the next one.
+        for (var pending = pageCount; pending > 0; pending -= 1023)
         {
-            harness.Cache.ProcessFaultBuffer();
-            harness.Scheduler.Finish();
-        });
-        Assert.All(harness.ReadBack(harness.Cache.FaultBuffer, firstPage / 8, (ulong)bitmap.Length),
-            value => Assert.Equal(0, value));
+            harness.Worker.Run(() =>
+            {
+                harness.Cache.ProcessFaultBuffer();
+                harness.Scheduler.Finish();
+            });
+            var remaining = harness.ReadBack(harness.Cache.FaultBuffer, firstPage / 8, (ulong)bitmap.Length);
+            Assert.Equal(Math.Max(0, pending - 1023), remaining.Sum(value => System.Numerics.BitOperations.PopCount((uint)value)));
+        }
+
         for (var page = 0; page < pageCount; page++)
             Assert.True(harness.Cache.IsRegionRegistered((firstPage + (ulong)page) * Page, Page));
         harness.Shutdown();
@@ -1929,6 +2063,144 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         harness.Shutdown();
     }
 
+    // A device-address store reaches the owner without a binding marking the page; the write scan reports it. A reported
+    // page is downloaded before a collection drops its owner; an unreported one would lose the GPU's bytes.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void GarbageCollector_DownloadsReportedDeviceAddressWrites(bool reported)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var cache = harness.Cache;
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        harness.Write(address + 0x4000, new byte[16]);
+        harness.Worker.Run(() =>
+        {
+            // Two caching pages: an owner, not a stream copy.
+            var (buffer, offset) = cache.ObtainBuffer(address, 0x8000, false);
+            buffer.Fill(offset + 0x4000, 16, 0xA5A5A5A5);
+            harness.Scheduler.Finish();
+            Assert.False(cache.HasGpuDirtyPages(address + 0x4000, 16));
+            if (reported) cache.NoteDeviceAddressWrites(address + 0x4000, Page);
+            Assert.Equal(reported, cache.HasGpuDirtyPages(address + 0x4000, 16));
+            cache.SetCollectionThresholds(1, 1);
+            for (var collection = 0; collection < 170; collection++)
+                cache.RunGarbageCollector();
+            harness.Scheduler.Finish();
+            Assert.False(cache.IsRegionRegistered(address + 0x4000, 16));
+        });
+        Assert.Equal(reported ? (byte)0xA5 : (byte)0, harness.Read(address + 0x4000, 16)[0]);
+        harness.Shutdown();
+    }
+
+    [Fact]
+    public void CollectionReadsAnInFlightWriteBitmapBeforeDroppingAnOldOwner()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var cache = harness.Cache;
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        harness.Worker.Run(() =>
+        {
+            var (buffer, offset) = cache.ObtainBuffer(address, 0x8000, false);
+            // Age the owner below the collection threshold, without evicting it.
+            for (var tick = 0; tick < 161; tick++) cache.RunGarbageCollector();
+            cache.NoteDeviceAddressWriter();
+            buffer.Fill(offset, 4, 0xABABABAB);
+            var page = address >> GuestBufferCache.CachingPageBits;
+            var word = GuestBufferCache.CachingPageCount / 8 + page / 32 * 4;
+            cache.FaultBuffer.Fill(word, 4, 1u << (int)(page % 32));
+            cache.ProcessFaultBuffer();
+            cache.SetCollectionThresholds(1, 1);
+            cache.RunGarbageCollector();
+            harness.Scheduler.Finish();
+            for (var tick = 0; tick < 161; tick++) cache.RunGarbageCollector();
+            harness.Scheduler.Finish();
+            Assert.False(cache.IsRegionRegistered(address, 4));
+        });
+        Assert.Equal((byte)0xAB, harness.Read(address, 4)[0]);
+        harness.Shutdown();
+    }
+
+    [Fact]
+    public void AnotherScanDrainsOverflowEvenAfterTheLastWriter()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var cache = harness.Cache;
+        const ulong bytes = 2048; // 16,384 distinct pages, one more than the list can hold.
+        var bitmapOffset = GuestBufferCache.CachingPageCount / 8 + 4;
+        var bitmap = harness.Worker.Run(() =>
+        {
+            var buffer = cache.FaultBuffer;
+            cache.NoteDeviceAddressWriter();
+            buffer.Fill(bitmapOffset, bytes, uint.MaxValue);
+            cache.ProcessFaultBuffer();
+            harness.Scheduler.Finish();
+            return buffer;
+        });
+        var remainder = harness.ReadBack(bitmap, bitmapOffset, bytes);
+        Assert.Equal(1, remainder.Sum(value => System.Numerics.BitOperations.PopCount((uint)value)));
+        harness.Worker.Run(() =>
+        {
+            cache.ProcessPendingFaultBuffer();
+            harness.Scheduler.Finish();
+        });
+        Assert.All(harness.ReadBack(bitmap, bitmapOffset, bytes), value => Assert.Equal((byte)0, value));
+        harness.Shutdown();
+    }
+
+    // A page the CPU wrote since its upload stays the CPU's when the write scan reports it.
+    [Fact]
+    public void ReportedDeviceAddressWritesLeaveCpuDirtyPagesToTheCpu()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var cache = harness.Cache;
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        harness.Worker.Run(() =>
+        {
+            _ = cache.ObtainBuffer(address, 0x8000, false);
+            harness.Scheduler.Finish();
+        });
+        harness.Write(address + 0x1000, [1, 2, 3, 4]);
+        Assert.True(harness.Store.MarkCpuWrite(address + 0x1000, 4));
+        harness.Worker.Run(() =>
+        {
+            Assert.True(cache.HasCpuDirtyPages(address + 0x1000, 4));
+            cache.NoteDeviceAddressWrites(address, 0x8000);
+            Assert.False(cache.HasGpuDirtyPages(address + 0x1000, 4));
+            Assert.True(cache.HasGpuDirtyPages(address + 0x3000, 4));
+        });
+        harness.Shutdown();
+    }
+
+    [Fact]
+    public void FirstFaultBitmapClearRunsOnQueueOwner()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        Exception? BindOnRecordingWorker()
+        {
+            Exception? failure = null;
+            var thread = new Thread(() =>
+            {
+                SubmissionScheduler.MarkReadOnlyThread(operation => new InvalidOperationException(operation));
+                try { _ = harness.Cache.FaultBuffer; }
+                catch (Exception exception) { failure = exception; }
+            });
+            thread.Start();
+            thread.Join();
+            return failure;
+        }
+
+        Assert.IsType<InvalidOperationException>(BindOnRecordingWorker());
+        harness.Worker.Run(() => { _ = harness.Cache.FaultBuffer; });
+        Assert.Null(BindOnRecordingWorker());
+        harness.Shutdown();
+    }
+
     [Fact]
     public void DeviceAddressFaultRange_StaysInsideTheRegisteredSpan()
     {
@@ -1941,6 +2213,120 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         Assert.True(range.Address >= address && range.Address + range.Size <= address + 0x40000);
         Assert.True(range.Size > Page);
         Assert.Equal(new GuestSpan(address + 0x100000, Page), harness.Cache.DeviceAddressFaultRange(address + 0x100000, Page));
+        harness.Shutdown();
+    }
+
+    [Fact]
+    public void EagerCoveragePublishesOnlyTheMappedPagesAcrossAWindowBoundary()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        harness.Cache.GpuMemory = harness.Gpu;
+        const ulong window = GuestBufferCache.DeviceAddressFaultWindow;
+        var mapped = harness.MapBacked(3 * window, ReadWrite);
+        var boundary = ((mapped + window - 1) & ~(window - 1)) + window;
+        var start = boundary - Page;
+        var first = Pattern(64, 1);
+        var second = Pattern(64, 2);
+        harness.Write(start, first);
+        harness.Write(start + Page, second);
+
+        harness.Worker.Run(() =>
+        {
+            harness.Cache.CoverDeviceAddressWindows(start, 2 * Page);
+            harness.Cache.PrepareBda([new GuestSpan(start, 2 * Page)]);
+        });
+
+        var entries = harness.ReadBack(harness.Cache.BdaPageTableBuffer,
+            ((start - Page) >> GuestBufferCache.CachingPageBits) * sizeof(ulong), 4 * sizeof(ulong));
+        for (var index = 0; index < 2; index++)
+        {
+            var page = start + (ulong)index * Page;
+            var owner = Assert.IsType<GpuBuffer>(harness.Cache.MarkContents(page, Page).Buffer);
+            var offset = owner.Offset(page);
+            Assert.Equal(owner.DeviceAddress + offset, BitConverter.ToUInt64(entries, (index + 1) * sizeof(ulong)));
+            Assert.Equal(index == 0 ? first : second, harness.ReadBack(owner, offset, 64));
+        }
+
+        Assert.Equal(2 * Page, harness.Cache.TotalUsedMemory);
+        Assert.Equal(0UL, BitConverter.ToUInt64(entries, 0));
+        Assert.Equal(0UL, BitConverter.ToUInt64(entries, 3 * sizeof(ulong)));
+        harness.Shutdown();
+    }
+
+    [Fact]
+    public void PendingCoverageSkipsAnUnmappedHoleAndPublishesItsReplacement()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        harness.Cache.GpuMemory = harness.Gpu;
+        const ulong window = GuestBufferCache.DeviceAddressFaultWindow;
+        var mapped = harness.MapBacked(4 * window, ReadWrite);
+        var address = (mapped + window - 1) & ~(window - 1);
+        var start = address + window - Page;
+        var end = address + 2 * window + Page;
+        var hole = address + window + window / 2;
+        var size = harness.Granularity;
+
+        // The pending request spans two partial windows and a whole one. Its middle backing is gone when it runs.
+        harness.Gpu.Unregister(hole, size);
+        Assert.True(harness.Memory.TryUnmapBacked(hole, size));
+        harness.Worker.Run(() => harness.Cache.CoverDeviceAddressWindows(start, end - start));
+
+        var first = start - Page;
+        byte[] ReadTable() => harness.ReadBack(harness.Cache.BdaPageTableBuffer,
+            (first >> GuestBufferCache.CachingPageBits) * sizeof(ulong), ((end - first) / Page + 1) * sizeof(ulong));
+        void CheckTable(bool remapped)
+        {
+            var table = ReadTable();
+            for (var page = first; page <= end; page += Page)
+            {
+                var pte = BitConverter.ToUInt64(table, (int)((page - first) / Page * sizeof(ulong)));
+                if (page < start || page == end || (!remapped && page >= hole && page < hole + size))
+                {
+                    Assert.Equal(0UL, pte);
+                    continue;
+                }
+
+                var owner = Assert.IsType<GpuBuffer>(harness.Cache.MarkContents(page, Page).Buffer);
+                Assert.Equal(owner.DeviceAddress + owner.Offset(page), pte);
+            }
+        }
+
+        CheckTable(remapped: false);
+        Assert.True(harness.Memory.TryMapBacked(hole, size, 4 * window, ReadWrite, out _));
+        harness.Gpu.Register(hole, size, ReadWrite);
+        var expected = Pattern(64, 7);
+        harness.Write(hole + size - Page, expected);
+        harness.Worker.Run(() =>
+        {
+            harness.Cache.CoverDeviceAddressWindows(hole, size);
+            harness.Cache.PrepareBda([new GuestSpan(start, end - start)]);
+        });
+
+        CheckTable(remapped: true);
+        var replacement = Assert.IsType<GpuBuffer>(harness.Cache.MarkContents(hole + size - Page, Page).Buffer);
+        Assert.Equal(expected, harness.ReadBack(replacement, replacement.Offset(hole + size - Page), 64));
+        Assert.Equal(end - start, harness.Cache.TotalUsedMemory);
+        harness.Shutdown();
+    }
+
+    [Fact]
+    public void EagerCoverageKeepsReadablePagesAcrossBackingBoundaries()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        harness.Cache.GpuMemory = harness.Gpu;
+        var backed = harness.MapBacked(0x40000, ReadWrite);
+        var other = harness.MapPrivate(0x40000);
+        Assert.Equal(backed + 0x40000, other);
+        Assert.False(harness.Memory.CanRead(backed, 0x80000));
+        harness.Worker.Run(() =>
+        {
+            harness.Cache.CoverDeviceAddressWindows(backed, 0x80000);
+            for (ulong offset = 0; offset < 0x80000; offset += GuestBufferCache.CachingPageSize)
+                Assert.True(harness.Cache.IsRegionRegistered(backed + offset, GuestBufferCache.CachingPageSize));
+        });
         harness.Shutdown();
     }
 

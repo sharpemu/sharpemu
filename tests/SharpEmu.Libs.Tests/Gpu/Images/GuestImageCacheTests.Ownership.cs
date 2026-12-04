@@ -17,6 +17,51 @@ namespace SharpEmu.Libs.Tests.Gpu.Images;
 public sealed partial class GuestImageCacheTests
 {
     [Fact]
+    public void DmaFromInsideGpuWrittenImageCopiesCurrentTexels()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var source = address + 0x3000;
+        var destination = address + 0x14000;
+        harness.Write(source, Bytes(0xdeadbeefu, 0xdeadbeefu));
+        harness.Write(destination, Bytes(1u, 2u, 3u, 4u));
+        var image = Color32(address, 8192);
+        var imageId = harness.Acquire(ref image);
+        Assert.True(harness.Worker.Run(() => harness.Images.TryClearImageFromBuffer(address, 0x8000, 0x12345678u)));
+        Assert.True(harness.Image(imageId).IsGpuModified);
+
+        harness.Worker.Run(() => harness.Cache.CopyBuffer(destination + 4, source, 8, dstGds: false, srcGds: false));
+        var view = Color32(destination, 4);
+        var viewId = harness.Acquire(ref view);
+        Assert.Equal(Bytes(1u, 0x12345678u, 0x12345678u, 4u), harness.ReadImageBytes(harness.Image(viewId)));
+        harness.Shutdown();
+    }
+
+    [Fact]
+    public void TwoMiBFillInsideGpuWrittenTexturePreservesPixelsOutsideTheFill()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        const int size = 768 * 768 * 4;
+        const int start = 0x20000;
+        const int count = 0x200000;
+        var address = harness.MapBacked(size, ReadWrite);
+        var image = LinearRequest(address, size, Format.R32Uint, GuestPixelFormat.Bits32UInt,
+            GuestImageType.Color2D, new Extent3D(768, 768, 1), 1, 4, 1);
+        var id = harness.Acquire(ref image);
+        Assert.True(harness.Worker.Run(() => harness.Images.TryClearImageFromBuffer(address, size, 0x12345678u)));
+        harness.Worker.Run(() => harness.Cache.FillBuffer(address + start, count, 0xabcdef01u, isGds: false));
+        Assert.Equal(id, harness.Acquire(ref image));
+        var texels = harness.ReadImageBytes(harness.Image(id));
+        Assert.Equal(0x12345678u, BitConverter.ToUInt32(texels, start - 4));
+        Assert.Equal(0xabcdef01u, BitConverter.ToUInt32(texels, start));
+        Assert.Equal(0xabcdef01u, BitConverter.ToUInt32(texels, start + count - 4));
+        Assert.Equal(0x12345678u, BitConverter.ToUInt32(texels, start + count));
+        harness.Shutdown();
+    }
+
+    [Fact]
     public unsafe void SmallTexelBufferReadUsesGpuImageContentsInsteadOfStreamingStaleGuestBytes()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
@@ -396,6 +441,59 @@ public sealed partial class GuestImageCacheTests
         Assert.Equal(0x33333333u, harness.ReadUInt32(address + 0x5000));
         Assert.Equal(0x33333333u, harness.ReadUInt32(address + 0x50FC));
         Assert.Equal(0x11111111u, harness.ReadUInt32(address + 0x7FFC));
+        harness.Shutdown();
+    }
+
+    // A write proven to cover every byte of its range (a compute fill or copy) is newer than the GPU writes of the images inside
+    // the range: such an image takes the written bytes on its next use, where a raw binding alone leaves it its contents. An
+    // image the range covers in part keeps the raw rule.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WholeWriteOverGpuImages_HandsTheImagesInsideItToTheBuffer(bool wholeWrite)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var inside = Color32(address + 0x2000, 1024);
+        var insideId = harness.Acquire(ref inside);
+        var straddling = Color32(address + 0x8000, 4096);
+        var straddlingId = harness.Acquire(ref straddling);
+        Assert.True(harness.Worker.Run(() => harness.Images.TryClearImageFromBuffer(address + 0x2000, 0x1000, 0x11111111)));
+        Assert.True(harness.Worker.Run(() => harness.Images.TryClearImageFromBuffer(address + 0x8000, 0x4000, 0x22222222)));
+        Assert.True(harness.Image(insideId).IsGpuModified);
+        Assert.True(harness.Image(straddlingId).IsGpuModified);
+
+        // The write covers 0x1000-0xA000: all of the first image and half of the second.
+        Assert.True(harness.Images.WouldTakeGpuImagesInsideWholeWrite(address + 0x1000, 0x9000));
+        Assert.False(harness.Images.WouldTakeGpuImagesInsideWholeWrite(address + 0x2800, 0x7000));
+        // As the recorder runs a fill it proved: the note, then the raw binding's publication and rule, then the write.
+        harness.Worker.Run(() =>
+        {
+            if (wholeWrite)
+            {
+                harness.Images.TakeImagesInsideWholeWrite(address + 0x1000, 0x9000);
+            }
+
+            harness.Images.PublishImagesUnderRawWrite(address + 0x1000, 0x9000);
+            var (bound, offset) = harness.Cache.ObtainBuffer(address + 0x1000, 0x9000, isWritten: true);
+            harness.Images.InvalidateMemoryCopiesFromGpu(address + 0x1000, 0x9000);
+            bound.Fill(offset, 0x9000, 0x33333333);
+        });
+
+        Assert.Equal(!wholeWrite, harness.Image(insideId).IsGpuModified);
+        var again = Color32(address + 0x2000, 1024);
+        Assert.Equal(insideId, harness.Acquire(ref again));
+        var pixels = harness.ReadImageBytes(harness.Image(insideId));
+        var expected = wholeWrite ? 0x33333333u : 0x11111111u;
+        Assert.Equal(expected, BitConverter.ToUInt32(pixels, 0));
+        Assert.Equal(expected, BitConverter.ToUInt32(pixels, 0xFFC));
+        // The image covered in part handed its bytes to the buffer before the write, so it keeps the half the write missed.
+        var straddledAgain = Color32(address + 0x8000, 4096);
+        Assert.Equal(straddlingId, harness.Acquire(ref straddledAgain));
+        var straddled = harness.ReadImageBytes(harness.Image(straddlingId));
+        Assert.Equal(0x33333333u, BitConverter.ToUInt32(straddled, 0));
+        Assert.Equal(0x22222222u, BitConverter.ToUInt32(straddled, 0x3FFC));
         harness.Shutdown();
     }
 

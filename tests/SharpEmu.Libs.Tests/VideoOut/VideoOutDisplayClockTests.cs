@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Diagnostics;
+using SharpEmu.HLE;
+using SharpEmu.Libs.Kernel;
+using SharpEmu.Libs.Tests.Kernel;
 using SharpEmu.Libs.VideoOut;
 using Xunit;
 
@@ -26,13 +29,37 @@ public sealed class VideoOutDisplayClockTests
             clock.Advance(openedAt + 5 * interval + reader, refreshRate);
             Assert.Equal(5UL, clock.Count);
             Assert.Equal(openedAt + 5 * interval, clock.LastTimestamp);
-            Assert.Equal(1000UL + (ulong)(5 * interval), clock.ProcessCounter);
+            Assert.Equal(1000UL + (ulong)(15 * interval), clock.ProcessCounter);
             Assert.Equal(2000UL + (ulong)(15 * interval), clock.TimestampCounter);
-            Assert.Equal((ulong)((UInt128)clock.ProcessCounter * 1_000_000 / (ulong)Stopwatch.Frequency), clock.ProcessMicroseconds);
+            Assert.Equal((ulong)((UInt128)clock.ProcessCounter * 1_000_000 / ((ulong)Stopwatch.Frequency * 3)), clock.ProcessMicroseconds);
         }
         clock.Advance(openedAt + 2 * interval, refreshRate);
         Assert.Equal(5UL, clock.Count);
         Assert.Equal(openedAt + 6 * interval, clock.NextTimestamp(refreshRate));
+    }
+
+    // A refresh-rate change rebases the clock at its last vblank: the count goes on from there at the new rate, and the
+    // process and timestamp counters go on in TSC ticks from the values they had.
+    [Fact]
+    public void ARebaseKeepsTheCountAndTheTscCountersGoingAtTheNewRate()
+    {
+        var openedAt = Stopwatch.Frequency;
+        var frequency = (ulong)Stopwatch.Frequency * 3;
+        var slow = VideoOutDisplayClock.RefreshInterval(60);
+        var fast = VideoOutDisplayClock.RefreshInterval(120);
+        var clock = new VideoOutDisplayClock(openedAt, 1000, 2000, frequency);
+        clock.Rebase(openedAt + 5 * slow + slow / 2, 60);
+        Assert.Equal(5UL, clock.Count);
+        Assert.Equal(openedAt + 5 * slow, clock.Anchor);
+        Assert.Equal(1000UL + (ulong)(15 * slow), clock.ProcessCounter);
+
+        clock.Advance(openedAt + 5 * slow + 4 * fast, 120);
+        Assert.Equal(9UL, clock.Count);
+        Assert.Equal(openedAt + 5 * slow + 4 * fast, clock.LastTimestamp);
+        Assert.Equal(1000UL + (ulong)(15 * slow + 12 * fast), clock.ProcessCounter);
+        Assert.Equal(2000UL + (ulong)(15 * slow + 12 * fast), clock.TimestampCounter);
+        Assert.Equal((ulong)((UInt128)clock.ProcessCounter * 1_000_000 / frequency), clock.ProcessMicroseconds);
+        Assert.Equal(openedAt + 5 * slow + 5 * fast, clock.NextTimestamp(120));
     }
 
     [Theory]
@@ -125,4 +152,129 @@ public sealed class VideoOutDisplayClockTests
 
     private static long GetNextFlipTimestamp(long openedAt, long lastPresentedAt, long timestamp, uint refreshRate, int flipRate, int flipMode) =>
         VideoOutDisplayClock.NextFlipTimestamp(openedAt, lastPresentedAt, timestamp, refreshRate, flipRate, flipMode, 1000, 100, 900, timestamp);
+}
+
+// A vblank's process time follows the guest clock, as the kernel's process time counter does: vblanks go on through a hold,
+// but their process time never runs ahead of the kernel's, during the hold or after it.
+[Collection(GuestClockHoldCollection.Name)]
+public sealed class VideoOutHeldProcessTimeTests
+{
+    [Fact]
+    public void VblankProcessTimeIncludesEveryHoldSinceTheBoundary()
+    {
+        long boundary, poll;
+        ulong atBoundary, atPoll;
+        GuestClockHold.Pause();
+        try
+        {
+            boundary = Stopwatch.GetTimestamp();
+            atBoundary = (ulong)GuestClockHold.GuestStopwatchTicks();
+            SpinWait.SpinUntil(() => Stopwatch.GetTimestamp() > boundary);
+        }
+        finally
+        {
+            GuestClockHold.Resume();
+        }
+
+        GuestClockHold.Pause();
+        try
+        {
+            poll = Stopwatch.GetTimestamp();
+            atPoll = (ulong)GuestClockHold.GuestStopwatchTicks();
+        }
+        finally
+        {
+            GuestClockHold.Resume();
+        }
+
+        // Reconstruct the first sample from the second after both pauses have ended.
+        var interval = VideoOutDisplayClock.RefreshInterval(1);
+        var clock = new VideoOutDisplayClock(boundary - interval, 0, 0, (ulong)Stopwatch.Frequency, () => atPoll);
+        clock.Advance(poll, 1);
+        Assert.Equal(boundary, clock.LastTimestamp);
+        Assert.Equal(atBoundary, clock.ProcessCounter);
+    }
+
+    [Fact]
+    public void VblankProcessTimeNeverRunsAheadOfTheKernels()
+    {
+        const uint refreshRate = 120;
+        var clock = new VideoOutDisplayClock(Stopwatch.GetTimestamp(), KernelRuntimeCompatExports.ReadProcessTimeCounter(),
+            KernelRuntimeCompatExports.ReadTscCounter(), KernelRuntimeCompatExports.TscFrequency,
+            KernelRuntimeCompatExports.ReadProcessTimeCounter);
+        GuestClockHold.Pause();
+        try
+        {
+            for (var step = 0; step < 6; step++)
+            {
+                Thread.Sleep(15);
+                clock.Advance(Stopwatch.GetTimestamp(), refreshRate);
+                Assert.True(clock.ProcessCounter <= KernelRuntimeCompatExports.ReadProcessTimeCounter(),
+                    $"vblank {clock.Count}: {clock.ProcessCounter} > {KernelRuntimeCompatExports.ReadProcessTimeCounter()}");
+            }
+
+            Assert.True(clock.Count >= 4, $"count={clock.Count}");
+        }
+        finally
+        {
+            GuestClockHold.Resume();
+        }
+
+        var held = clock.ProcessCounter;
+        for (var step = 0; step < 4; step++)
+        {
+            Thread.Sleep(15);
+            clock.Advance(Stopwatch.GetTimestamp(), refreshRate);
+            Assert.True(clock.ProcessCounter <= KernelRuntimeCompatExports.ReadProcessTimeCounter());
+        }
+
+        Assert.True(clock.ProcessCounter > held);
+    }
+
+    // One boundary inside a hold polled late, the next promptly: both report the held process time. The first boundary
+    // after the hold counts on from it by the guest time since.
+    [Fact]
+    public void VblanksInsideOneHoldShareItsProcessTime()
+    {
+        const uint refreshRate = 120;
+        var clock = new VideoOutDisplayClock(Stopwatch.GetTimestamp(), KernelRuntimeCompatExports.ReadProcessTimeCounter(),
+            KernelRuntimeCompatExports.ReadTscCounter(), KernelRuntimeCompatExports.TscFrequency,
+            KernelRuntimeCompatExports.ReadProcessTimeCounter);
+        clock.Advance(Stopwatch.GetTimestamp(), refreshRate);
+        ulong held, first, second;
+        GuestClockHold.Pause();
+        try
+        {
+            held = KernelRuntimeCompatExports.ReadProcessTimeCounter();
+            SleepUntil(clock.NextTimestamp(refreshRate) + 2 * VideoOutDisplayClock.RefreshInterval(refreshRate));
+            clock.Advance(Stopwatch.GetTimestamp(), refreshRate);
+            first = clock.ProcessCounter;
+            SleepUntil(clock.NextTimestamp(refreshRate));
+            clock.Advance(Stopwatch.GetTimestamp(), refreshRate);
+            second = clock.ProcessCounter;
+        }
+        finally
+        {
+            GuestClockHold.Resume();
+        }
+
+        Assert.Equal(held, first);
+        Assert.Equal(held, second);
+        // The first boundary after the release (one the thread passes before it can poll is inside the hold).
+        var released = Stopwatch.GetTimestamp();
+        do
+        {
+            SleepUntil(clock.NextTimestamp(refreshRate));
+            clock.Advance(Stopwatch.GetTimestamp(), refreshRate);
+        }
+        while (clock.LastTimestamp <= released);
+        Assert.True(clock.ProcessCounter > held);
+        Assert.True(clock.ProcessCounter <= KernelRuntimeCompatExports.ReadProcessTimeCounter());
+    }
+
+    private static void SleepUntil(long timestamp)
+    {
+        while (Stopwatch.GetTimestamp() < timestamp)
+            Thread.Sleep(1);
+    }
 }

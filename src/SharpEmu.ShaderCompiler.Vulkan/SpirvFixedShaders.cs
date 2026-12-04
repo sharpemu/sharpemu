@@ -422,10 +422,11 @@ public static class SpirvFixedShaders
 
     // Read and clear binding 0. Write the count and 64-bit page addresses to binding 1.
     // Use 64 threads per group, with one thread per 32-page word.
-    public static byte[] CreateFaultBufferProcess()
+    // maxPageFaults: the entries the download area holds, the count in entry 0 included (the write scan lists more pages
+    // than the fault scan). Bits that do not fit stay in the bitmap for the next scan.
+    public static byte[] CreateFaultBufferProcess(uint maxPageFaults = 1024)
     {
         const uint cachingPageBits = 14;
-        const uint maxPageFaults = 1024;
 
         var module = new SpirvModuleBuilder();
         module.AddCapability(SpirvCapability.Shader);
@@ -464,12 +465,17 @@ public static class SpirvFixedShaders
         var functionType = module.TypeFunction(voidType);
         var main = module.BeginFunction(voidType, functionType);
         module.AddName(main, "main");
-        var entry = module.AddLabel();
+        module.AddLabel();
         var gid = module.AddInstruction(SpirvOp.Load, uvec3Type, gidVar);
         var id = module.AddInstruction(SpirvOp.CompositeExtract, uintType, gid, 0);
         var wordPtr = module.AddInstruction(SpirvOp.AccessChain, uintStoragePtr, faultVar, UInt(0), id);
         var firstWord = module.AddInstruction(SpirvOp.Load, uintType, wordPtr);
-        module.AddStatement(SpirvOp.Store, wordPtr, UInt(0));
+        var nonempty = module.AllocateId();
+        var done = module.AllocateId();
+        var hadBits = module.AddInstruction(SpirvOp.INotEqual, boolType, firstWord, UInt(0));
+        module.AddStatement(SpirvOp.SelectionMerge, done, 0);
+        module.AddStatement(SpirvOp.BranchConditional, hadBits, nonempty, done);
+        module.AddLabel(nonempty);
         var baseBit = module.AddInstruction(SpirvOp.IMul, uintType, id, UInt(32));
 
         var header = module.AllocateId();
@@ -483,7 +489,7 @@ public static class SpirvFixedShaders
         module.AddStatement(SpirvOp.Branch, header);
 
         module.AddLabel(header);
-        var word = module.AddInstruction(SpirvOp.Phi, uintType, firstWord, entry, nextWord, continueLabel);
+        var word = module.AddInstruction(SpirvOp.Phi, uintType, firstWord, nonempty, nextWord, continueLabel);
         var hasBits = module.AddInstruction(SpirvOp.INotEqual, boolType, word, UInt(0));
         module.AddStatement(SpirvOp.LoopMerge, merge, continueLabel, 0);
         module.AddStatement(SpirvOp.BranchConditional, hasBits, body, merge);
@@ -522,6 +528,9 @@ public static class SpirvFixedShaders
         module.AddLabel(continueLabel);
         module.AddStatement(SpirvOp.Branch, header);
         module.AddLabel(merge);
+        module.AddStatement(SpirvOp.Store, wordPtr, UInt(0));
+        module.AddStatement(SpirvOp.Branch, done);
+        module.AddLabel(done);
         module.AddStatement(SpirvOp.Return);
         module.EndFunction();
 

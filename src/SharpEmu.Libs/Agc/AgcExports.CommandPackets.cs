@@ -191,7 +191,7 @@ public static partial class AgcExports
             return ReturnPointer(ctx, 0);
         }
 
-        if (!TryEmitCommandDwords(ctx, commandBufferAddress, out var commandAddress, Pm4(8, ItNop, RAcquireMem), 0x8000_0000u, sizeUnits, 0, baseUnits, 0, pollCycles / 40, gcrControl))
+        if (!TryEmitCommandDwords(ctx, commandBufferAddress, out var commandAddress, Pm4(8, ItNop, RAcquireMem), 0x8000_0000u, (uint)sizeUnits, (uint)(sizeUnits >> 32), (uint)baseUnits, (uint)(baseUnits >> 32), pollCycles / 40, gcrControl))
         {
             return ReturnPointer(ctx, 0);
         }
@@ -199,37 +199,20 @@ public static partial class AgcExports
         return ReturnPointer(ctx, commandAddress);
     }
 
-    // ACQUIRE_MEM takes its range in 256-byte units below 1 TiB. The library accepts any byte range and writes the
-    // units that enclose it, as AMD's PAL does (BuildAcquireMemInternal): the SDK's label sync asks for the 32 bytes of
-    // a label. A size of all ones (the whole memory) and a size of zero are written as zero units, as before.
-    internal static bool TryEncloseAcquireRange(ulong baseAddress, ulong sizeBytes, out uint baseUnits, out uint sizeUnits)
+    // The packet stores a 48-bit byte range in 256-byte units, split across two words each.
+    internal static bool TryEncloseAcquireRange(ulong baseAddress, ulong sizeBytes, out ulong baseUnits, out ulong sizeUnits)
     {
-        const ulong Limit = 1UL << 40;
-        baseUnits = 0;
+        const ulong addressMask = (1UL << 48) - 1;
+        baseUnits = baseAddress >> 8;
         sizeUnits = 0;
-        if (baseAddress >= Limit)
+        if (baseAddress > addressMask)
         {
             return false;
         }
 
-        baseUnits = (uint)(baseAddress >> 8);
-        if (sizeBytes == ulong.MaxValue || sizeBytes == 0)
-        {
-            return true;
-        }
-
-        if (sizeBytes > Limit - baseAddress)
-        {
-            return false;
-        }
-
-        var units = (baseAddress + sizeBytes - (baseAddress & ~0xFFUL) + 0xFF) >> 8;
-        if (units > uint.MaxValue)
-        {
-            return false;
-        }
-
-        sizeUnits = (uint)units;
+        var length = (unchecked((baseAddress & 0xFF) + sizeBytes) & addressMask) + 0xFF;
+        var available = unchecked((addressMask & ~0xFFUL) - baseAddress);
+        sizeUnits = (Math.Min(length, available) >> 8) & (addressMask >> 8);
         return true;
     }
 
@@ -381,11 +364,9 @@ public static partial class AgcExports
         var interruptContextId = (uint)interruptContextIdRaw;
         if (commandBufferAddress == 0 ||
             destination > 1 ||
-            dataSelection > 3 ||
-            gdsOffset != 0 ||
-            gdsSize > 2 ||
+            dataSelection is not (0 or 1 or 2 or 3 or 5) ||
             interrupt > 6 ||
-            (interrupt >= 4 && gcrControl != 0) ||
+            (interrupt > 4 && gcrControl != 0) ||
             (interrupt == 5 &&
              (destinationAddress == 0 || destinationAddress % sizeof(uint) != 0)) ||
             (interrupt == 6 &&
@@ -395,7 +376,12 @@ public static partial class AgcExports
         }
 
         var packetAddressValue = interrupt == 4 ? 0UL : destinationAddress;
-        var packetData = interrupt == 4 ? 0UL : data;
+        var packetData = interrupt switch
+        {
+            4 => 0UL,
+            _ when dataSelection == 5 => gdsOffset | (gdsSize << 16),
+            _ => data,
+        };
 
         if (!TryEmitCommandDwords(ctx, commandBufferAddress, out var commandAddress, Pm4(8, ItNop, RReleaseMem), action | (cachePolicy << 8), gcrControl | (dataSelection << 16) | (interrupt << 24), (uint)packetAddressValue, (uint)(packetAddressValue >> 32), (uint)packetData, (uint)(packetData >> 32), interruptContextId & 0x07FF_FFFFu))
         {
@@ -437,12 +423,7 @@ public static partial class AgcExports
         ExportName = "sceAgcDcbGetLodStatsGetSize",
         Target = Generation.Gen5,
         LibraryName = "libSceAgc")]
-    public static int DcbGetLodStatsGetSize(CpuContext ctx)
-    {
-        var counterCount = (uint)ctx[CpuRegister.Rdi];
-        ctx[CpuRegister.Rax] = 0x10u + (counterCount * sizeof(uint));
-        return (int)ctx[CpuRegister.Rax];
-    }
+    public static int DcbGetLodStatsGetSize(CpuContext ctx) => ctx.SetReturn(5 * sizeof(uint));
 
     [SysAbiExport(
         Nid = "vuSXe69VILM",
@@ -508,7 +489,7 @@ public static partial class AgcExports
             return ReturnPointer(ctx, 0);
         }
 
-        if (!TryEmitCommandDwords(ctx, commandBufferAddress, out var commandAddress, Pm4(8, ItNop, RAcquireMem), (engine << 31) | cbDbOp, sizeUnits, 0, baseUnits, 0, pollCycles / 40, gcrControl))
+        if (!TryEmitCommandDwords(ctx, commandBufferAddress, out var commandAddress, Pm4(8, ItNop, RAcquireMem), (engine << 31) | cbDbOp, (uint)sizeUnits, (uint)(sizeUnits >> 32), (uint)baseUnits, (uint)(baseUnits >> 32), pollCycles / 40, gcrControl))
         {
             return ReturnPointer(ctx, 0);
         }

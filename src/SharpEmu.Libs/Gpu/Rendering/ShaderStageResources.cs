@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.ShaderCompiler;
@@ -99,6 +100,8 @@ public class ShaderProgramInfo
 public sealed record LinkedCompileFallback(ulong CallerHash, long? RequestedGeneration, long ServedGeneration,
     string RequestedLibrary, string ServedLibrary, string Reason);
 
+internal sealed record TessellationBufferRanges(GuestSpan Factors, GuestSpan Indices, GuestSpan LocalData);
+
 // One shader stage bound to a draw or dispatch: its program, the resources it reads and its code base.
 public readonly record struct ShaderStageResources(ShaderProgramInfo? Program, ResourceSnapshot Resources, ulong ShaderBase = 0)
 {
@@ -115,6 +118,8 @@ public readonly record struct ShaderStageResources(ShaderProgramInfo? Program, R
     public MeshDrawParameters? MeshDraw { get; init; }
 
     public uint[]? TessellationData { get; init; }
+
+    internal TessellationBufferRanges? TessellationBuffers { get; init; }
 
     public void WriteTessellationData(Span<uint> shaderData)
     {
@@ -321,9 +326,32 @@ public sealed class PixelInputInfo
     public bool PositionZ { get; init; }
     public bool PositionW { get; init; }
     public bool FrontFace { get; init; }
+    // SPI_BARYC_CNTL.FRONT_FACE_ALL_BITS for a program that reads FRONT_FACE: the register holds an integer mask (all bits
+    // for a front face, zero for a back face) instead of +1.0 or -1.0.
+    public bool FrontFaceAllBits { get; init; }
+    // Both front-face settings occupy the historical front-face byte of a prewarm record and one static key word.
+    internal byte FrontFaceFlags
+    {
+        get => (byte)((FrontFace ? 1 : 0) | (FrontFaceAllBits ? 2 : 0));
+        init
+        {
+            FrontFace = (value & 1) != 0;
+            FrontFaceAllBits = (value & 2) != 0;
+        }
+    }
     public bool NoPerspective { get; init; }
     public bool KillEnable { get; init; }
     public bool DepthExportEnable { get; init; }
+    public bool StencilRefExportEnable { get; init; }
+    internal byte DepthStencilExportFlags
+    {
+        get => (byte)((DepthExportEnable ? 1 : 0) | (StencilRefExportEnable ? 2 : 0));
+        init
+        {
+            DepthExportEnable = (value & 1) != 0;
+            StencilRefExportEnable = (value & 2) != 0;
+        }
+    }
     public bool SampleMaskExportEnable { get; init; }
     public bool SampleShading { get; init; }
     public bool EarlyDepth { get; init; }

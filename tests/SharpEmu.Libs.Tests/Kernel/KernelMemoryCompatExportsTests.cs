@@ -292,19 +292,34 @@ public sealed class KernelMemoryCompatExportsTests
         Assert.Equal(ulong.MaxValue, context[CpuRegister.Rax]);
     }
 
-    [Fact]
-    public void KernelMkdir_GuestRootReturnsAlreadyExists()
+    [Theory]
+    [InlineData(Generation.Gen4)]
+    [InlineData(Generation.Gen5)]
+    public void DirectoryCreationReportsAlreadyExistsForExistingPaths(Generation generation)
     {
         const ulong memoryBase = 0x1_0000_0000;
         const ulong pathAddress = memoryBase + 0x100;
         var memory = new FakeCpuMemory(memoryBase, 0x1000);
-        var context = new CpuContext(memory, Generation.Gen5);
-        memory.WriteCString(pathAddress, "/");
+        var context = new CpuContext(memory, generation);
         context[CpuRegister.Rdi] = pathAddress;
-
-        var result = KernelMemoryCompatExports.KernelMkdir(context);
-
-        Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_ERROR_ALREADY_EXISTS, result);
+        context[CpuRegister.Rsi] = 0x1FF;
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            KernelMemoryCompatExports.RegisterGuestPathMount("/mkdir-test", directory.FullName);
+            directory.CreateSubdirectory("dir");
+            File.WriteAllBytes(Path.Combine(directory.FullName, "file"), []);
+            foreach (var path in new[] { "/", "/mkdir-test/dir", "/mkdir-test/file" })
+            {
+                memory.WriteCString(pathAddress, path);
+                Assert.Equal(unchecked((int)0x80020011), KernelMemoryCompatExports.KernelMkdir(context));
+            }
+        }
+        finally
+        {
+            KernelMemoryCompatExports.UnregisterGuestPathMount("/mkdir-test");
+            directory.Delete(recursive: true);
+        }
     }
 
     [Fact]

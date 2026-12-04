@@ -3,6 +3,7 @@
 
 using SharpEmu.ShaderCompiler;
 using SharpEmu.ShaderCompiler.Resources;
+using SharpEmu.ShaderCompiler.Vulkan;
 using Xunit;
 using static SharpEmu.ShaderCompiler.Tests.Resources.ResourceTestProgram;
 
@@ -15,6 +16,64 @@ public sealed class ResourceMaterializerTests
     private const uint Format11x2x10Uint = 34;
     private const uint Format8x2Uscaled = 16;
     private const uint ImageType2D = 9;
+
+    // A sampled image whose material key a shifted selector reaches is a heap record when the bindless heap is set, as
+    // without the shifted form; only a host without the heap enumerates its material table.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ShiftIndexedSampledImagesAreHeapRecordsWithTheHeap(bool bindlessHeap)
+    {
+        var original = ResourceTrackerTests.IndirectImageProgram(false, laneKey: true);
+        var program = Program(original.Instructions.Select(i =>
+            i.Opcode == "SMulI32" ? Sop2(i.Pc, "SLshlB32", 10, Gen5Operand.Scalar(9), Operand(2)) : i).ToArray());
+        var plan = Extract(program, bindlessNullDescriptors: true, bindlessHeap: bindlessHeap);
+        Assert.Equal(bindlessHeap ? 0 : 1, plan.IndirectImages.Count);
+        Assert.Equal(bindlessHeap ? 1 : 0, plan.HeapRecords.Count);
+        // The multiplied selector keeps its table with the heap set.
+        Assert.Single(Extract(original, bindlessNullDescriptors: true, bindlessHeap: true).IndirectImages);
+    }
+
+    [Theory]
+    [InlineData(0u)]
+    [InlineData(4u)]
+    public void ShiftIndexedStorageImagesReadTheSelectedTableEntries(uint stride)
+    {
+        var original = ResourceTrackerTests.IndirectImageProgram(false, laneKey: true);
+        var instructions = original.Instructions.Select(i => i.Opcode switch
+        {
+            "SMulI32" => Sop2(i.Pc, "SLshlB32", 10, Gen5Operand.Scalar(9), Operand(2)),
+            "ImageSample" => Image(i.Pc, "ImageStore", 16),
+            _ => i,
+        }).ToArray();
+        var program = Program(instructions);
+        // The bindless heap serves sampled images only: a stored image keeps the table with the heap set too.
+        Assert.Single(Extract(program, bindlessNullDescriptors: true, bindlessHeap: true).IndirectImages);
+        var plan = Extract(program, bindlessNullDescriptors: true);
+        Assert.Single(plan.IndirectImages);
+        Assert.Empty(plan.NullBindlessDescriptorPcs);
+        uint[] userData = [0x1000, stride << 16, stride == 0 ? 12u : 3u, 0, 0x2000, 32u << 16, 3, 0, 0];
+        var memory = ResourceTrackerTests.LinearMemory();
+        memory.At(0x1004) = 2;
+        memory.At(0x1008) = 1;
+        var first = ResourceTrackerTests.ImageDescriptor();
+        var second = first.ToArray();
+        second[0]++;
+        ResourceTrackerTests.WriteImage(memory, 0x2020, first);
+        ResourceTrackerTests.WriteImage(memory, 0x2040, second);
+        var snapshot = new ResourceSnapshot();
+        var specialization = new ResourceSpecialization();
+        Assert.True(ResourceMaterializer.Materialize(plan, Inputs(userData, readCleanMemory: memory.Read),
+            ref snapshot, ref specialization));
+        Assert.Contains(snapshot.Images, words => words.SequenceEqual(first));
+        Assert.Contains(snapshot.Images, words => words.SequenceEqual(second));
+        Assert.Contains(specialization.Images, image => image.IndirectSearchIterations > 0);
+        var resources = ResourceMaterializer.ApplyTo(plan, specialization);
+        var layout = BindingLayout.Allocate(resources.Info, BindingLayout.CollectUserDataRegisters(program, 0, 64),
+            usesGlobalDataShare: false, usesFlattenedTable: true, usesShaderBase: false);
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(new ShaderCompileRequest(plan, resources, layout), out var shader, out var error), error);
+        Assert.Contains((ushort)SpirvOp.ImageWrite, new SpirvModuleInspector(shader.Spirv).Opcodes);
+    }
 
     [Theory]
     [InlineData(32)]
@@ -61,12 +120,23 @@ public sealed class ResourceMaterializerTests
     [InlineData(64u, 3u, true)]
     [InlineData(62u, 1u, false)]
     [InlineData(20u, 3u, false)]
-    [InlineData(5u, 1u, false)]
+    [InlineData(5u, 1u, true)]
     [InlineData(5u, 3u, false)]
-    public void AtomicImageOfAFormatWithoutItsTexelWidthIsBoundAsNull(uint format, uint dmask, bool supported)
+    [InlineData(6u, 1u, false)]
+    [InlineData(22u, 1u, true, "ImageAtomicFmax")]
+    [InlineData(22u, 1u, true)]
+    [InlineData(64u, 1u, false)]
+    [InlineData(13u, 1u, false, "ImageAtomicFmax")]
+    [InlineData(5u, 1u, false, "ImageAtomicFmax")]
+    [InlineData(5u, 1u, false, "ImageAtomicFmin")]
+    public void AtomicImageOfAFormatWithoutItsTexelWidthIsBoundAsNull(uint format, uint dmask, bool supported,
+        string opcode = "ImageAtomicUmax")
     {
-        // One data dword is an atomic on a 32 bit texel (format 20, R32_UINT); two are an atomic on a 64 bit texel
-        // (formats 62 to 64, 32_32). A width and a format that do not match bind a null storage image of that width.
+        // One data dword is an atomic on a 32 bit texel (formats 20 and 21, R32_UINT and R32_SINT, or a 32-bit float
+        // format such as 22, 32_FLOAT), which an R32_UINT storage view addresses; two are an atomic on a 64 bit texel
+        // (formats 62 to 64, 32_32). A width and a format that do not match bind a null storage image of that width, as
+        // a one-dword atomic on 32_32_FLOAT (64) or 16_FLOAT (13) does. A direct R8_UINT resource instead uses a software
+        // byte read-modify-write, which has no float atomics.
         var instructions = new List<Gen5ShaderInstruction>();
         uint pc = 0;
         uint[] words = [0x1000, format << 20, 3 | (3 << 14), 0xFAC | (1u << 16) | (ImageType2D << 28), 0, 0, 0, 0];
@@ -82,7 +152,7 @@ public sealed class ResourceMaterializerTests
             pc += 8;
         }
 
-        instructions.Add(Image(pc, "ImageAtomicUmax", 16, vectorAddress: 1, dmask: dmask));
+        instructions.Add(Image(pc, opcode, 16, vectorAddress: 1, dmask: dmask));
         pc += 8;
         instructions.Add(EndProgram(pc));
         var plan = Extract(Program([.. instructions]));
@@ -97,7 +167,11 @@ public sealed class ResourceMaterializerTests
         Assert.Equal(
             dmask == 3 ? ImageNumericClass.Uint64 : ImageNumericClass.Uint,
             Assert.Single(specialization.Images).NumericClass);
-        Assert.Equal(!supported, snapshot.Images[0].All(word => word == 0));
+        Assert.Equal(!supported, Assert.Single(snapshot.Images).All(word => word == 0));
+        var byteAtomic = format == GuestImageFormat.Format8Uint && dmask == 1 && opcode == "ImageAtomicUmax";
+        var material = Assert.Single(ResourceMaterializer.ApplyTo(plan, specialization).Info.Images);
+        Assert.Equal(!byteAtomic, material.Atomic);
+        Assert.Equal(byteAtomic ? GuestImageFormat.Format8Uint : GuestImageFormat.Invalid, material.ConversionFormat);
     }
 
     [Theory]

@@ -40,6 +40,93 @@ public sealed class ProgramInputDependenciesTests : IDisposable
             new byte[PixelInputInfo.TargetCount], mappings, 1);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FragmentStencilOutputRequiresAnActiveStencilTarget(bool stencilBound)
+    {
+        var banks = Banks();
+        banks.ShaderInterfaceForWrite.DepthShaderControl = DepthShaderControlRegisters.Decode(2);
+        var info = PixelStageInputResolver.Resolve(_context, Shader(), banks.Context.ShaderInterface,
+            new byte[PixelInputInfo.TargetCount], new ColorComponentMap[PixelInputInfo.TargetCount], 1, stencilBound: stencilBound);
+        Assert.Equal(stencilBound, info.StencilRefExportEnable);
+    }
+
+    [Fact]
+    public void ReusedGraphicsReadersSeeLiveWordsAndAReplacementUserArray()
+    {
+        var guest = new PipelineTestGuest();
+        var code = PipelineTestGuest.MemoryBase + 0x1000;
+        guest.RegisterProgram(code, PipelineTestGuest.MemoryBase + 0x8000, PipelineTestGuest.FormatLoadProgram);
+        var data = PipelineTestGuest.MemoryBase + 0x40000;
+        var words = PipelineTestGuest.BufferDescriptor(data, 16, 4, 75);
+        var source = guest.Source(code, SharpEmu.ShaderCompiler.Resources.ShaderStage.Pixel, words);
+        var options = new StageCompileOptions { PixelInfo = new() };
+        ShaderStageResources Read(ShaderSource shader)
+        {
+            uint cursor = 0;
+            guest.Programs.GetOrCompile(shader, options, ref cursor, out var stage);
+            return stage;
+        }
+        var first = Read(source);
+        words[0] += 256;
+        var second = Read(source);
+        var replacement = (uint[])words.Clone();
+        replacement[2] = 9;
+        var third = Read(source with { UserData = replacement });
+        Assert.Equal((uint)data, first.Resources.Buffers[0][0]);
+        Assert.Equal(words[0], second.Resources.Buffers[0][0]);
+        Assert.Equal(4u, second.Resources.Buffers[0][2]);
+        Assert.Equal(9u, third.Resources.Buffers[0][2]);
+    }
+
+    [Fact]
+    public void SourceReuseTracksTheExactUserArrayAndProgramIdentity()
+    {
+        var header = new ShaderHeaderEntry(Shader(), 1);
+        uint[] words = [7, 11];
+        var stage = SharpEmu.ShaderCompiler.Resources.ShaderStage.Pixel;
+        ShaderSource Read(ulong hash, uint[] data, uint first) =>
+            ShaderPipelineCache.SourceOf(header, hash, stage, data, first, 0);
+        var first = Read(7, words, 0);
+        Assert.Same(first, Read(7, words, 0));
+        Assert.NotSame(first, Read(7, [7, 11], 0));
+        Assert.Equal(8UL, Read(8, words, 0).Hash);
+        Assert.Equal(3u, Read(8, words, 3).UserDataBase);
+        Assert.Equal(0u, first.UserDataBase);
+    }
+
+    [Fact]
+    public void ResolvingPixelInputsOwnsTheInterpolatorsAndTargetArrays()
+    {
+        var banks = Banks();
+        var registers = banks.Context.ShaderInterface;
+        registers.TargetOutputModes[0] = 5;
+        registers.PixelInterpolatorWritten = 1;
+        registers.PixelInterpolatorSettings[0] = 3;
+        byte[] modes = [1, 0, 0, 0, 0, 0, 0, 0];
+        var maps = Enumerable.Repeat(ColorComponentMap.Identity, 8).ToArray();
+        var info = PixelStageInputResolver.Resolve(_context, Shader(), registers, modes, maps, 2, [0]);
+        registers.PixelInterpolatorSettings[0] = 9;
+        registers.TargetOutputModes[0] = modes[0] = 0;
+        maps[0] = default;
+        Assert.Equal(3u, info.InterpolatorSettings[0]);
+        Assert.Equal(1u, info.InterpolatorSettings[1]);
+        Assert.Equal((byte)1, info.TargetOutputModes[0]);
+        Assert.Equal((byte)5, info.TargetExportFormats[0]);
+        Assert.Equal(ColorComponentMap.Identity, info.TargetExportMappings[0]);
+    }
+
+    [Fact]
+    public void ResolvingPixelInputsChecksTheInterpolatorCountBeforeSystemRegisters()
+    {
+        var registers = Banks().Context.ShaderInterface;
+        registers.PixelInputEnable = 1;
+        registers.PixelInputAddress = 0;
+        Assert.Throws<IndexOutOfRangeException>(() =>
+            PixelStageInputResolver.Resolve(_context, Shader(), registers, [], [], PixelInputInfo.InterpolatorCount + 1, [0]));
+    }
+
     private static uint[] StaticKey(PixelInputInfo info)
     {
         var key = new List<uint>();

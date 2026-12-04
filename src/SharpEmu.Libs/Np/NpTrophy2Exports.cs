@@ -80,24 +80,30 @@ public static class NpTrophy2Exports
         LibraryName = "libSceNpTrophy2")]
     public static int NpTrophy2ShowTrophyList(CpuContext ctx) => ReturnOk(ctx);
 
-    /// <summary>
-    /// Gen5 ABI: context, handle, trophy id, then SceNpTrophy2Details and
-    /// SceNpTrophy2Data output pointers.
-    /// </summary>
-    /// <remarks>
-    /// Reports "no such trophy" rather than succeeding. Succeeding would require
-    /// filling both output structures, and their exact layouts are not confirmed
-    /// here — a title that trusted zeroed details would read an empty name and a
-    /// grade of zero as real data. NOT_FOUND is a documented outcome that callers
-    /// must already handle, so it degrades along a path the game tests.
-    /// </remarks>
     [SysAbiExport(
         Nid = "EwNylPdWUTM",
         ExportName = "sceNpTrophy2GetTrophyInfo",
         Target = Generation.Gen5,
         LibraryName = "libSceNpTrophy2")]
-    public static int NpTrophy2GetTrophyInfo(CpuContext ctx) =>
-        SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_FOUND);
+    public static int NpTrophy2GetTrophyInfo(CpuContext ctx)
+    {
+        const int invalidArgument = unchecked((int)0x80553904);
+        const int invalidTrophyId = unchecked((int)0x8055390A);
+        var id = unchecked((int)ctx[CpuRegister.Rdx]);
+        var detailsAddress = ctx[CpuRegister.Rcx];
+        var dataAddress = ctx[CpuRegister.R8];
+        if (detailsAddress == 0 && dataAddress == 0)
+            return ctx.SetReturn(invalidArgument);
+
+        Span<byte> details = detailsAddress == 0 ? [] : stackalloc byte[TrophyService.DetailsSize];
+        Span<byte> data = dataAddress == 0 ? [] : stackalloc byte[TrophyService.DataSize];
+        if (!TrophyService.TryGetTrophyInfo(id, details, data))
+            return ctx.SetReturn(invalidTrophyId);
+        if ((!details.IsEmpty && !ctx.Memory.TryWrite(detailsAddress, details)) ||
+            (!data.IsEmpty && !ctx.Memory.TryWrite(dataAddress, data)))
+            return ctx.SetReturn(OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+        return ctx.SetReturn(0);
+    }
 
     [SysAbiExport(
         Nid = "y3zHpdZO6ME",

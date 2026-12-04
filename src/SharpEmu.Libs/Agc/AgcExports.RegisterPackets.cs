@@ -24,64 +24,73 @@ public static partial class AgcExports
         var commandBufferAddress = ctx[CpuRegister.Rdi];
         var registersAddress = ctx[CpuRegister.Rsi];
         var registerCount = (uint)ctx[CpuRegister.Rdx];
-        if (registerCount == 0)
+        var tableBytes = (ulong)registerCount * 8;
+        if (commandBufferAddress == 0 || registersAddress == 0 || registerCount == 0 ||
+            tableBytes - 1 > ulong.MaxValue - registersAddress)
         {
             return ReturnPointer(ctx, 0);
         }
 
-        if (commandBufferAddress == 0 || registersAddress == 0 || registerCount > 4096)
+        // The PM4 count limits one run. A guest table may contain any number of runs.
+        var capacity = (int)Math.Min(registerCount, 0x3FFFu);
+        var entries = new byte[capacity * 8];
+        if (registerCount > capacity && !ctx.Memory.CanRead(registersAddress, tableBytes))
         {
-            return ReturnPointer(ctx, 0);
+            // CanRead is optional. Check the complete source before emitting the first packet.
+            for (ulong offset = 0; offset < tableBytes; offset += (ulong)entries.Length)
+            {
+                var bytes = (int)Math.Min((ulong)entries.Length, tableBytes - offset);
+                if (!ctx.Memory.TryRead(registersAddress + offset, entries.AsSpan(0, bytes)))
+                    return ReturnPointer(ctx, 0);
+            }
         }
 
-        // The (offset, value) entries come in one read, and each run of consecutive registers is built in full and
-        // written with one allocation and one write.
-        var entries = new byte[registerCount * 8];
-        if (!ctx.Memory.TryRead(registersAddress, entries))
-        {
-            return ReturnPointer(ctx, 0);
-        }
-
-        var registers = new RegisterDefaultValue[registerCount];
-        for (var index = 0; index < registers.Length; index++)
-        {
-            registers[index] = new RegisterDefaultValue(
-                BinaryPrimitives.ReadUInt32LittleEndian(entries.AsSpan(index * 8)),
-                BinaryPrimitives.ReadUInt32LittleEndian(entries.AsSpan((index * 8) + sizeof(uint))));
-        }
-
-        Array.Sort(registers, static (left, right) => left.Offset.CompareTo(right.Offset));
-        var packet = new uint[registers.Length + 2];
+        var packet = new uint[capacity + 2];
+        var count = 0;
+        uint previousOffset = 0;
         ulong firstCommandAddress = 0;
-        var startIndex = 0;
-        while (startIndex < registers.Length)
+        for (ulong offset = 0; offset < tableBytes; offset += (ulong)entries.Length)
         {
-            var endIndex = startIndex + 1;
-            while (endIndex < registers.Length &&
-                   registers[endIndex].Offset == registers[endIndex - 1].Offset + 1)
-            {
-                endIndex++;
-            }
-
-            var valueCount = (uint)(endIndex - startIndex);
-            var packetDwords = valueCount + 2;
-            packet[0] = Pm4(packetDwords, ItSetShReg, 0);
-            packet[1] = registers[startIndex].Offset & 0xFFFFu;
-            for (var index = startIndex; index < endIndex; index++)
-            {
-                packet[2 + index - startIndex] = registers[index].Value;
-            }
-
-            if (!TryEmitCommandDwords(ctx, commandBufferAddress, out var commandAddress, packet.AsSpan(0, (int)packetDwords)))
-            {
+            var bytes = (int)Math.Min((ulong)entries.Length, tableBytes - offset);
+            if (!ctx.Memory.TryRead(registersAddress + offset, entries.AsSpan(0, bytes)))
                 return ReturnPointer(ctx, 0);
-            }
 
-            firstCommandAddress = firstCommandAddress == 0 ? commandAddress : firstCommandAddress;
-            startIndex = endIndex;
+            for (var index = 0; index < bytes; index += 8)
+            {
+                var register = BinaryPrimitives.ReadUInt32LittleEndian(entries.AsSpan(index));
+                if (count != 0 && (register != previousOffset + 1 || count == capacity))
+                {
+                    if (!FinishRun())
+                        return ReturnPointer(ctx, 0);
+                    count = 0;
+                }
+
+                if (count == 0)
+                    packet[1] = register & 0xFFFFu;
+                packet[2 + count++] = BinaryPrimitives.ReadUInt32LittleEndian(entries.AsSpan(index + 4));
+                previousOffset = register;
+            }
         }
 
+        if (!FinishRun())
+            return ReturnPointer(ctx, 0);
         return ReturnPointer(ctx, firstCommandAddress);
+
+        bool FinishRun()
+        {
+            var length = (uint)count + 2;
+            // Allocation is per run. A shorter following run can fit even if this one did not.
+            if (!TryAllocateCommandDwords(ctx, commandBufferAddress, length, out var commandAddress))
+                return true;
+
+            packet[0] = Pm4(length, ItSetShReg, 0);
+            if (!TryWriteCommandDwords(ctx, commandAddress, packet.AsSpan(0, (int)length)))
+                return false;
+
+            if (firstCommandAddress == 0)
+                firstCommandAddress = commandAddress;
+            return true;
+        }
     }
 
     [SysAbiExport(
@@ -93,12 +102,10 @@ public static partial class AgcExports
     {
         using var emitterMeasurement = AgcRegisterPacketProfile.Measure(AgcRegisterPacketProfile.Phase.Emitter);
         var commandBufferAddress = ctx[CpuRegister.Rdi];
-        var offset = (uint)ctx[CpuRegister.Rsi];
+        var offset = (uint)ctx[CpuRegister.Rsi] & 0xFFFFu;
         var valuesAddress = ctx[CpuRegister.Rdx];
         var valueCount = (uint)ctx[CpuRegister.Rcx];
         if (commandBufferAddress == 0 ||
-            offset == 0 ||
-            offset > 0x3FF ||
             !TryGetCbSetShRegisterRangeDirectLayout(valueCount, out var packetDwords, out _))
         {
             AgcRegisterPacketProfile.RecordResult(false);

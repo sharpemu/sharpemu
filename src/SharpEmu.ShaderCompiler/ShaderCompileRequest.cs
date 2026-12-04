@@ -94,16 +94,33 @@ public readonly record struct MeshShaderConfiguration(
             : ParameterLocations(request.Program, request.RequiredVertexOutputCount);
 
     public ulong OutputMemoryBytes(int parameterCount, uint vertexGranularity, uint primitiveGranularity,
-        int auxiliaryVertexLocations = 0, bool writesLayer = true)
+        uint auxiliaryVertexLocations = 0, bool layer = true) =>
+        OutputMemoryBytes(parameterCount, vertexGranularity, primitiveGranularity, auxiliaryVertexLocations, layer, false);
+
+    // The signed count of auxiliary vertex locations. It has no defaults, so a call with three arguments stays unambiguous.
+    public ulong OutputMemoryBytes(int parameterCount, uint vertexGranularity, uint primitiveGranularity,
+        int auxiliaryVertexLocations, bool writesLayer = true) =>
+        OutputMemoryBytes(parameterCount, vertexGranularity, primitiveGranularity,
+            auxiliaryVertexLocations >= 0 ? (uint)auxiliaryVertexLocations : throw new ArgumentOutOfRangeException(nameof(auxiliaryVertexLocations)),
+            writesLayer, false);
+
+    // Whether a layer is written, without auxiliary vertex locations; writesLayer has no default either.
+    public ulong OutputMemoryBytes(int parameterCount, uint vertexGranularity, uint primitiveGranularity, bool writesLayer) =>
+        OutputMemoryBytes(parameterCount, vertexGranularity, primitiveGranularity, 0u, writesLayer, false);
+
+    public ulong OutputMemoryBytes(int parameterCount, uint vertexGranularity, uint primitiveGranularity,
+        uint auxiliaryVertexLocations, bool layer, bool viewport)
     {
         if (vertexGranularity == 0 || primitiveGranularity == 0)
             throw new ArgumentOutOfRangeException(nameof(vertexGranularity));
         var vertices = ((ulong)OutputVertexCapacity + vertexGranularity - 1) / vertexGranularity * vertexGranularity;
         var primitives = ((ulong)OutputPrimitiveCapacity + primitiveGranularity - 1) / primitiveGranularity * primitiveGranularity;
-        // Position and each parameter use one location. CullPrimitive (unless culled primitives are made
-        // degenerate) and an optional Layer use one each. Primitive indices do not count toward output storage.
-        var primitiveLocations = (CullsByDegenerateIndices ? 0ul : 1ul) + (writesLayer ? 1ul : 0ul);
-        return checked(((ulong)parameterCount + (ulong)auxiliaryVertexLocations + 1) * 16 * vertices +
+        // The Vulkan "Mesh Shader Output" formula (VUID-RuntimeSpirv-maxMeshOutputMemorySize-08756): every output
+        // built-in and attribute but the primitive indices, four 32-bit scalars per location. Position and each
+        // parameter use one location per vertex; CullPrimitive (unless culled primitives are made degenerate), Layer
+        // and ViewportIndex one each per primitive when declared.
+        var primitiveLocations = (CullsByDegenerateIndices ? 0ul : 1ul) + (layer ? 1ul : 0ul) + (viewport ? 1ul : 0ul);
+        return checked(((ulong)parameterCount + auxiliaryVertexLocations + 1) * 16 * vertices +
             primitiveLocations * 16 * primitives);
     }
 }
@@ -112,6 +129,8 @@ public readonly record struct MeshShaderConfiguration(
 // program, its resource plan applied to one specialization, and the binding layout.
 public sealed class ShaderCompileRequest
 {
+    // Target for offline translation without a physical device. Device-backed callers supply the queried limit.
+    public const uint OfflineComputeSharedMemoryBytes = 48 * 1024;
     public const uint UnboundedThreadCount = uint.MaxValue;
     public const int WrittenRangeDwordCount = 3;
     public bool TraceDeviceAddressFaults { get; init; }
@@ -147,7 +166,10 @@ public sealed class ShaderCompileRequest
         HeapSamplerByMemoryIndex = heapSamplers;
         (CallRecordImageByMemoryIndex, CallRecordSamplerByMemoryIndex, CallRecordCallees) = PlanCallRecordFields(plan, resources);
         var heapKeys = heapImages.Values.Concat(heapSamplers.Values).Select(use => use.KeyMemoryIndex).ToList();
-        IndirectKeyMemoryIndices = plan.IndirectImages.Select(access => access.Key.MemoryIndex).Concat(heapKeys).ToHashSet();
+        AlternateImageSlots = plan.IndirectImages.Where(access => access.AlternateDescriptorSlots is not null)
+            .ToDictionary(access => access.MemoryIndex, access => access.AlternateDescriptorSlots!);
+        IndirectKeyMemoryIndices = plan.IndirectImages.Where(access => access.AlternateDescriptorSlots is null)
+            .Select(access => access.Key.MemoryIndex).Concat(heapKeys).ToHashSet();
         IndirectOffsetKeyMemoryIndices = plan.IndirectImages.Where(access => access.KeyIsAddressOffset)
             .Select(access => access.Key.MemoryIndex).Concat(heapKeys).ToHashSet();
         IndirectRootByMemoryIndex = plan.IndirectImages.ToDictionary(access => access.MemoryIndex, access => access.Key.MemoryIndex);
@@ -310,6 +332,7 @@ public sealed class ShaderCompileRequest
 
     // Indirect image accesses: memory index → the memory index of the key read.
     public IReadOnlyDictionary<int, int> IndirectRootByMemoryIndex { get; }
+    public IReadOnlyDictionary<int, uint[]> AlternateImageSlots { get; }
 
     // Bounded runtime V# accesses: memory index → the candidate run and its key mapping.
     public IReadOnlyDictionary<int, BufferCandidateTableUse> BufferCandidateTableByMemoryIndex { get; }
@@ -321,6 +344,7 @@ public sealed class ShaderCompileRequest
     // True when the pipeline runs on a 64-lane host subgroup, so one subgroup is one guest Wave64.
     public bool HostWave64Supported { get; init; }
     public bool HostComputeSubgroup32 { get; init; }
+    public uint MaxComputeSharedMemoryBytes { get; init; } = OfflineComputeSharedMemoryBytes;
     public bool EnableExecGuardElision { get; init; } = true;
     public bool IeeeMode { get; init; }
     public uint ScratchDwords { get; init; }
@@ -334,11 +358,17 @@ public sealed class ShaderCompileRequest
     private static readonly bool DefaultGraphicsPartialSubgroupLanes =
         Environment.GetEnvironmentVariable("SHARPEMU_GRAPHICS_PARTIAL_LANES") == "1";
 
+    public bool FragmentSubgroupQuad { get; init; }
+
     public bool MipStatisticsSubgroupReduction { get; init; }
 
     // The host subgroup of this stage is one guest wave32 and has arithmetic operations: wave32 MIN/MAX scans then
     // become subgroup reductions (Gen5SpirvTranslator.WaveReductions).
     public bool SubgroupArithmetic { get; init; }
+
+    // Wave-wide tests (scalar branches on VCC or EXEC) compare a subgroup ballot with zero instead of voting with
+    // OpGroupNonUniformAny. Both cover exactly the active invocations; the host picks the form its driver compiles faster.
+    public bool SubgroupVotesAsBallots { get; init; }
 
     // The device supports 64-bit integer atomics on workgroup memory
     // (VkPhysicalDeviceFeatures.shaderSharedInt64Atomics). When set, the LDS
@@ -365,6 +395,10 @@ public sealed class ShaderCompileRequest
     public bool SupportsNonUniformSampledImageIndexing { get; init; }
     public bool ShaderSignedZeroInfNanPreserveFloat32Supported { get; init; }
 
+    // A module may declare round-to-nearest-even 32-bit float operations (shaderRoundingModeRTEFloat32); the native BVH
+    // box planes need it.
+    public bool ShaderRoundingModeRteFloat32Supported { get; init; }
+
     // The device bounds every storage buffer access by its descriptor's range and reads zero past it (robustBufferAccess2),
     // so a guest buffer load needs no bounds check of its own.
     public bool RobustBufferAccess2 { get; init; }
@@ -376,9 +410,16 @@ public sealed class ShaderCompileRequest
     public Gen5ComputeSystemRegisters? ComputeSystemRegisters { get; init; }
 
     public IReadOnlyList<Gen5PixelOutputBinding> PixelOutputs { get; init; } = [];
+    public bool PixelStencilRefExportEnable { get; init; }
+    // The device writes the stencil reference from a pixel program (VK_EXT_shader_stencil_export). Without it the program
+    // exports no reference, and the draw's fixed reference applies.
+    public bool SupportsShaderStencilExport { get; init; }
     public bool PixelDepthExportEnable { get; init; }
     public bool PixelEarlyDepth { get; init; }
     public uint PixelInputEnable { get; init; }
+    // SPI_BARYC_CNTL.FRONT_FACE_ALL_BITS: FRONT_FACE reads as all bits for a front face and zero for a back face, else as
+    // +1.0 and -1.0.
+    public bool PixelFrontFaceAllBits { get; init; }
     public uint PixelCustomInterpolationMask { get; init; }
 
     // False when the device cannot read one vertex's value of a pixel input (PerVertexKHR).

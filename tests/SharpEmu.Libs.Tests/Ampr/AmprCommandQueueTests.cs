@@ -18,7 +18,7 @@ public sealed class AmprCommandQueueTests
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
 
     [Fact]
-    public void ABufferWhoseWaitsAreMetRunsBeforeTheSubmitReturns()
+    public void AnIdleBufferWhoseWaitsAreMetUsesTheSelectedSubmitMode()
     {
         var context = CreateContext();
         Assert.True(context.TryWriteUInt64(Label, 5));
@@ -26,7 +26,8 @@ public sealed class AmprCommandQueueTests
 
         var submission = Submit(context, buffer, AmprExports.AmprEngine.Apr, 0x7101);
 
-        Assert.True(submission.CompletedInline);
+        Assert.Equal(!AmprExports.AsyncAprBuffers, submission.CompletedInline);
+        Assert.True(submission.Wait(Timeout));
         Assert.Equal(7UL, Read(context, Output));
     }
 
@@ -77,7 +78,8 @@ public sealed class AmprCommandQueueTests
         Assert.Equal(3UL, Read(context, SecondOutput));
 
         var otherPriority = Submit(context, Build(context, 2, [Write(SecondOutput, 4)]), AmprExports.AmprEngine.Apr, 0x7105);
-        Assert.True(otherPriority.CompletedInline);
+        Assert.Equal(!AmprExports.AsyncAprBuffers, otherPriority.CompletedInline);
+        Assert.True(otherPriority.Wait(Timeout));
         Assert.Equal(4UL, Read(context, SecondOutput));
 
         Assert.False(waiting.IsCompleted);

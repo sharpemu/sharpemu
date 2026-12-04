@@ -263,6 +263,30 @@ public sealed class ResourceTrackerTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public void BufferRecordCountComputedFromALaneUsesTheDescriptorRegisters(bool undefinedShift)
+    {
+        var program = Program(
+            BufferLoad(0, 0),
+            ReadFirstLane(8, 16, 4),
+            Sop2(12, "SLshrB32", 6, Gen5Operand.Scalar(16), undefinedShift ? Gen5Operand.Scalar(90) : Operand(2)),
+            BufferStore(16, 4),
+            EndProgram(24));
+
+        if (undefinedShift)
+        {
+            Assert.Throws<ResourcePlanException>(() => Extract(program, userDataCount: 8));
+            return;
+        }
+
+        var plan = Extract(program, userDataCount: 8);
+        Assert.True(plan.Memory.Find(16)!.DeviceDescriptor);
+        Assert.True(plan.Info.UsesDeviceAddresses);
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(Request(program, userDataCount: 8), out _, out var error), error);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public void BufferLoadedFromDeviceAddress_UsesTheDeviceDescriptor(bool invalidRecordCount)
     {
         var program = Program(
@@ -514,6 +538,59 @@ public sealed class ResourceTrackerTests
         Assert.True(plan.Info.UsesDeviceAddresses);
         Assert.Single(plan.Info.Buffers);
         Assert.True(plan.Memory.Find(24)!.DeviceDescriptor);
+    }
+
+    // Only a typed load has a device lowering, which takes its format from the instruction; with a host-known address it can
+    // read its record count from the lanes. A D16 load or a typed store still needs a host-evaluable V#.
+    [Theory]
+    [InlineData("TBufferLoadFormatX", true)]
+    [InlineData("TBufferLoadFormatD16X", false)]
+    [InlineData("TBufferStoreFormatX", false)]
+    public void TypedAccessWithALaneRecordCount_ReadsItsDescriptorOnTheDeviceWhenItCan(string opcode, bool device)
+    {
+        var access = BufferAccess(24, opcode, 8);
+        access = access with { Control = ((Gen5BufferMemoryControl)access.Control!) with { Typed = true, TypedFormat = 22 } };
+        var program = Program(
+            BufferLoad(0, 0),
+            ReadFirstLane(8, 10, 4),
+            MoveScalarRegister(12, 8, 0),
+            MoveScalarRegister(16, 9, 1),
+            MoveScalar(20, 11, 0x16204),
+            access,
+            EndProgram(32));
+
+        if (!device)
+        {
+            Assert.ThrowsAny<ResourcePlanException>(() => Extract(program, userDataCount: 4));
+            return;
+        }
+
+        var request = Request(program, userDataCount: 4);
+        Assert.True(request.Memory.Find(24)!.DeviceDescriptor);
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var compiled, out var error), error);
+        Gen5MipStatisticsTests.ValidateWhenAvailable(compiled.Spirv);
+    }
+
+    // A V# whose low address word a lane reads from GPU-written data takes its high word from the lanes too, here a
+    // v_readfirstlane of uniform user data that the host could also evaluate. Both words come from the SGPRs on the device.
+    [Fact]
+    public void LaneBuiltAddressWithAHostEvaluableHighWord_StaysOnTheDevice()
+    {
+        var program = Program(
+            BufferLoad(0, 0),
+            MoveVectorFromScalar(8, 5, 1),
+            ReadFirstLane(16, 8, 4),
+            ReadFirstLane(20, 9, 5),
+            MoveScalarRegister(24, 10, 2),
+            MoveScalar(28, 11, 0x16204),
+            BufferAccess(32, "BufferLoadDword", 8),
+            EndProgram(40));
+
+        var request = Request(program, userDataCount: 4);
+        Assert.True(request.Memory.Find(32)!.DeviceDescriptor);
+        Assert.True(request.Resources.Info.UsesDeviceAddresses);
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var compiled, out var error), error);
+        Gen5MipStatisticsTests.ValidateWhenAvailable(compiled.Spirv);
     }
 
     [Theory]
@@ -1216,6 +1293,103 @@ public sealed class ResourceTrackerTests
         Assert.Equal(ShaderResourceInfo.MaxBuffers, plan.Info.Buffers.Count);
         Assert.True(plan.Info.UsesDeviceAddresses);
         Assert.Single(plan.Memory.Entries, memory => memory.DeviceDescriptor);
+    }
+
+    // Past the budget the accesses only a binding can run come first: a D16 formatted store after a budget's worth of
+    // formatted stores keeps a binding, and one of the earlier stores, which the device descriptor lowering can run,
+    // reads its descriptor on the device.
+    [Fact]
+    public void D16StorePastTheBindingBudget_TakesTheBindingOfASpillableStore()
+    {
+        var instructions = new List<Gen5ShaderInstruction>();
+        uint pc = 0;
+        for (uint index = 0; index <= ShaderResourceInfo.MaxBuffers; index++)
+        {
+            for (uint dword = 0; dword < 4; dword++)
+            {
+                instructions.Add(MoveScalar(pc, 8 + dword, index + dword + 0x100));
+                pc += 8;
+            }
+
+            instructions.Add(BufferAccess(pc, index < ShaderResourceInfo.MaxBuffers ? "BufferStoreFormatX" : "BufferStoreFormatD16X", 8));
+            pc += 8;
+        }
+
+        instructions.Add(EndProgram(pc));
+        var plan = Extract(Program([.. instructions]));
+
+        var d16 = Assert.Single(plan.Memory.Entries, memory => memory.Opcode == "BufferStoreFormatD16X");
+        Assert.False(d16.DeviceDescriptor);
+        Assert.Equal(BufferDescriptorProvenance.Static, d16.BufferDescriptor?.Provenance);
+        Assert.Equal(ShaderResourceInfo.MaxBuffers, plan.Info.Buffers.Count);
+        var spilled = Assert.Single(plan.Memory.Entries, memory => memory.DeviceDescriptor);
+        Assert.Equal("BufferStoreFormatX", spilled.Opcode);
+    }
+
+    // A typed load the device descriptor lowering runs can spill like a formatted store: a D16 store after a budget's
+    // worth of such loads keeps a binding, and one load reads its V# on the device. Both the collection order and the
+    // overflow check use that one predicate.
+    [Fact]
+    public void D16StorePastTheBindingBudget_TakesTheBindingOfASpillableTypedLoad()
+    {
+        var instructions = new List<Gen5ShaderInstruction>();
+        uint pc = 0;
+        for (uint index = 0; index <= ShaderResourceInfo.MaxBuffers; index++)
+        {
+            for (uint dword = 0; dword < 4; dword++)
+            {
+                instructions.Add(MoveScalar(pc, 8 + dword, index + dword + 0x100));
+                pc += 8;
+            }
+
+            var access = BufferAccess(pc, index < ShaderResourceInfo.MaxBuffers ? "TBufferLoadFormatX" : "BufferStoreFormatD16X", 8);
+            if (index < ShaderResourceInfo.MaxBuffers)
+                access = access with { Control = ((Gen5BufferMemoryControl)access.Control!) with { Typed = true, TypedFormat = 22 } };
+            instructions.Add(access);
+            pc += 8;
+        }
+
+        instructions.Add(EndProgram(pc));
+        var program = Program([.. instructions]);
+        var plan = Extract(program);
+
+        var d16 = Assert.Single(plan.Memory.Entries, memory => memory.Opcode == "BufferStoreFormatD16X");
+        Assert.False(d16.DeviceDescriptor);
+        Assert.Equal(BufferDescriptorProvenance.Static, d16.BufferDescriptor?.Provenance);
+        Assert.Equal(ShaderResourceInfo.MaxBuffers, plan.Info.Buffers.Count);
+        var spilled = Assert.Single(plan.Memory.Entries, memory => memory.DeviceDescriptor);
+        Assert.Equal("TBufferLoadFormatX", spilled.Opcode);
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(Request(program), out var compiled, out var error), error);
+        Gen5MipStatisticsTests.ValidateWhenAvailable(compiled.Spirv);
+    }
+
+    [Fact]
+    public void FormattedStorePastTheBindingBudget_TakesABindingFirst()
+    {
+        // A formatted store is collected before plain accesses, so the store after more plain loads than the budget binds
+        // keeps a binding and two of the loads read their descriptors on the device.
+        var instructions = new List<Gen5ShaderInstruction>();
+        uint pc = 0;
+        for (uint index = 0; index <= ShaderResourceInfo.MaxBuffers + 1; index++)
+        {
+            for (uint dword = 0; dword < 4; dword++)
+            {
+                instructions.Add(MoveScalar(pc, 8 + dword, index + dword + 0x100));
+                pc += 8;
+            }
+
+            instructions.Add(index <= ShaderResourceInfo.MaxBuffers ? BufferLoad(pc, 8) : BufferStore(pc, 8, formatted: true));
+            pc += 8;
+        }
+
+        instructions.Add(EndProgram(pc));
+        var plan = Extract(Program([.. instructions]));
+
+        var store = Assert.Single(plan.Memory.Entries, memory => memory.Access == MemoryAccess.Write);
+        Assert.False(store.DeviceDescriptor);
+        Assert.NotNull(store.BufferDescriptor);
+        Assert.Equal(ShaderResourceInfo.MaxBuffers, plan.Info.Buffers.Count);
+        Assert.Equal(2, plan.Memory.Entries.Count(memory => memory.DeviceDescriptor));
     }
 
     [Fact]

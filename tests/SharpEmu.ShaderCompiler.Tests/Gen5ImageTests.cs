@@ -15,6 +15,14 @@ public sealed class Gen5ImageTests
 
     private const ulong ShaderAddress = 0x1_0000_C000;
 
+    [Fact]
+    public void ArrayLodQueryUsesOnlyTheSpatialCoordinates()
+    {
+        var module = CompileImageOperation("ImageGetLod", 5, descriptorType: 13, arrayed: true);
+        Gen5MipStatisticsTests.ValidateWhenAvailable(module);
+        AssertCoordinateVectorWidth(ReadSpirvInstructions(module), SpirvOp.ImageQueryLod, 3, 2);
+    }
+
     [Theory]
     [InlineData("ImageStore", SpirvOp.ImageWrite, 1)]
     [InlineData("ImageLoad", SpirvOp.ImageFetch, 3)]
@@ -88,6 +96,25 @@ public sealed class Gen5ImageTests
             expectedComponents: 3);
     }
 
+    [Fact]
+    public void CubeSampleWithGradients_RebasesOnlyTheFaceCoordinates()
+    {
+        var instructions = ReadSpirvInstructions(CompileImageOperation("ImageSampleD", dimension: 3, descriptorType: 11));
+        var sample = Assert.Single(instructions, item => item.Opcode == SpirvOp.ImageSampleExplicitLod);
+        Assert.Equal(4u, sample.Operands[4]); // Grad
+        var coordinates = FindResult(instructions, SpirvOp.CompositeConstruct, sample.Operands[3]);
+        foreach (var component in coordinates.Operands.Skip(2).Take(2))
+            FindResult(instructions, SpirvOp.FSub, component);
+
+        foreach (var operand in sample.Operands.Skip(5))
+        {
+            var gradient = FindResult(instructions, SpirvOp.CompositeConstruct, operand);
+            Assert.Equal(4, gradient.Operands.Length);
+            foreach (var component in gradient.Operands.Skip(2))
+                FindResult(instructions, SpirvOp.Bitcast, component);
+        }
+    }
+
     [Theory]
     [InlineData(1u)]
     [InlineData(2u)]
@@ -108,24 +135,20 @@ public sealed class Gen5ImageTests
         Assert.Contains(instructions, item => item.Opcode == SpirvOp.ImageSampleDrefExplicitLod);
     }
 
-    [Theory]
-    [InlineData(1u, SpirvOp.FOrdLessThan)]
-    [InlineData(4u, SpirvOp.FOrdGreaterThan)]
-    [InlineData(6u, SpirvOp.FOrdGreaterThanEqual)]
-    public void ImageSampleCompareOnAColorFormatComparesInTheShader(
-        uint compareFunction,
-        SpirvOp expectedComparison)
+    [Fact]
+    public void ImageSampleCompareOnAColorFormatUsesOneModuleForAllSamplerFunctions()
     {
         // RGBA8 has no Vulkan depth-compare view, so the shader samples and compares.
-        var instructions = ReadSpirvInstructions(
-            CompileImageOperation(
-                "ImageSampleCLz",
-                dimension: 1,
-                samplerWord0: compareFunction << 12));
+        var module = CompileImageOperation("ImageSampleCLz", dimension: 1);
+        for (var function = 0u; function < 8; function++)
+            Assert.Equal(module, CompileImageOperation("ImageSampleCLz", dimension: 1, samplerWord0: function << 12));
+        var instructions = ReadSpirvInstructions(module);
 
         Assert.DoesNotContain(instructions, item => item.Opcode == SpirvOp.ImageSampleDrefExplicitLod);
         Assert.Contains(instructions, item => item.Opcode == SpirvOp.ImageSampleExplicitLod);
-        Assert.Contains(instructions, item => item.Opcode == expectedComparison);
+        Assert.Contains(instructions, item => item.Opcode == SpirvOp.FOrdLessThan);
+        Assert.Contains(instructions, item => item.Opcode == SpirvOp.FOrdEqual);
+        Assert.Contains(instructions, item => item.Opcode == SpirvOp.FOrdGreaterThan);
     }
 
     [Fact]
@@ -269,18 +292,25 @@ public sealed class Gen5ImageTests
         Assert.Single(instructions, item => item.Opcode == SpirvOp.ImageWrite);
     }
 
-    // A function decodes the map once, in its entry block; each further store adds a pick and a select per channel.
-    [Fact]
-    public void RuntimeSwizzleStoresShareTheMapDecode()
+    // A function decodes the map once, in its entry block, the half-float flag included; each further store adds a pick
+    // and a select per channel. A float store (16_16_16_16_FLOAT here) also keeps the console's half range when the flag
+    // is set: each channel's value takes a range compare and two selects (SaturateToHalfRange), which depend on the
+    // stored value and so are per store. An integer store (32_32_32_32_UINT) has no such step.
+    [Theory]
+    [InlineData(75u, 0)]
+    [InlineData(71u, 4)]
+    public void RuntimeSwizzleStoresShareTheMapDecode(uint unifiedFormat, int saturatedChannels)
     {
-        var one = ReadSpirvInstructions(CompileImageOperation("ImageStore", dimension: 1, 0xF, 0xF2E, runtimeImageSwizzles: true));
-        var two = ReadSpirvInstructions(CompileImageOperation("ImageStore", dimension: 1, 0xF, 0xF2E, runtimeImageSwizzles: true,
-            instructions: 2));
+        var one = ReadSpirvInstructions(CompileImageOperation("ImageStore", dimension: 1, 0xF, 0xF2E, unifiedFormat: unifiedFormat,
+            runtimeImageSwizzles: true));
+        var two = ReadSpirvInstructions(CompileImageOperation("ImageStore", dimension: 1, 0xF, 0xF2E, unifiedFormat: unifiedFormat,
+            runtimeImageSwizzles: true, instructions: 2));
         int Count(IReadOnlyList<ParsedSpirvInstruction> module, SpirvOp opcode) => module.Count(item => item.Opcode == opcode);
         Assert.Equal(2, Count(two, SpirvOp.ImageWrite));
         Assert.Equal(8, Count(two, SpirvOp.VectorExtractDynamic));
-        Assert.Equal(Count(one, SpirvOp.Select) + 4, Count(two, SpirvOp.Select));
-        foreach (var decode in new[] { SpirvOp.BitFieldUExtract, SpirvOp.BitwiseXor, SpirvOp.ULessThan })
+        Assert.Equal(Count(one, SpirvOp.Select) + 4 + 2 * saturatedChannels, Count(two, SpirvOp.Select));
+        Assert.Equal(Count(one, SpirvOp.ULessThan) + saturatedChannels, Count(two, SpirvOp.ULessThan));
+        foreach (var decode in new[] { SpirvOp.BitFieldUExtract, SpirvOp.BitwiseXor })
         {
             Assert.Equal(Count(one, decode), Count(two, decode));
         }
@@ -355,7 +385,7 @@ public sealed class Gen5ImageTests
             [],
             null);
         var program = new Gen5ShaderProgram(ShaderAddress, [.. imageInstructions, end]);
-        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, ResourceTestProgram.Hash, 0, 20,
+        var plan = ShaderResourcePlan.Extract(program, opcode == "ImageGetLod" ? ShaderStage.Pixel : ShaderStage.Compute, ResourceTestProgram.Hash, 0, 20,
             runtimeImageSwizzles: runtimeImageSwizzles);
         var userData = new uint[20];
         userData[8] = 0x20;

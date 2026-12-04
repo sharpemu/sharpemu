@@ -44,6 +44,16 @@ internal sealed class PresenterUnderTest : IDisposable
     public static readonly Type PresenterType = typeof(VulkanVideoPresenter).GetNestedType("Presenter", BindingFlags.NonPublic)!;
     public static readonly Type RecordingHostType = typeof(VulkanVideoPresenter).GetNestedType("RecordingHost", BindingFlags.NonPublic)!;
 
+    // These synchronous fixtures drive an unstarted parser's producer and consumer separately.
+    internal static void AsCommandProducer(object command, Action emit)
+    {
+        var field = command.GetType().GetField("_thread", InstanceMembers)!;
+        var parser = (Thread)field.GetValue(command)!;
+        field.SetValue(command, Thread.CurrentThread);
+        try { emit(); }
+        finally { field.SetValue(command, parser); }
+    }
+
     public PresenterUnderTest(HeadlessVulkan vulkan, bool startScheduler = true)
     {
         var forwarder = new SchedulerForwarder();
@@ -54,16 +64,19 @@ internal sealed class PresenterUnderTest : IDisposable
         SetField("_instance", vulkan.Instance);
         SetField("_physicalDevice", vulkan.Physical);
         SetField("_device", vulkan.Device);
+        InvokeMethod("LoadDebugUtilsCommands");
         SetField("_supportsFragmentShaderBarycentric", vulkan.SupportsFragmentShaderBarycentric);
+        SetField("_supportsShaderStencilExport", vulkan.SupportsStencilExport);
         SetField("_supportsFillRectangle", vulkan.SupportsFillRectangle);
         SetField("_supportsShaderClipDistance", vulkan.SupportsClipDistance);
+        SetField("_supportsShaderCullDistance", vulkan.SupportsCullDistance);
         SetField("_supportsTessellation", vulkan.SupportsTessellation);
         SetField("_deviceInfo", vulkan.DeviceInfo);
         SetField("_nullDescriptorEnabled", vulkan.SupportsNullDescriptor);
         SetField("_scheduler", Harness.Scheduler);
         SetField("_guestPublications", new PendingGuestPublications());
         Harness.Cache.CompleteGuestPublications = (address, size, access) =>
-            InvokeMethod("CompleteOverlappingPublications", address, size, access == GuestBufferCache.PublicationAccess.Write,
+            InvokeMethod("CompleteOverlappingPublications", address, size, access is GuestBufferCache.PublicationAccess.Write or GuestBufferCache.PublicationAccess.HostRead,
                 access == GuestBufferCache.PublicationAccess.OverlaidRead);
         Harness.Cache.OverlayGuestPublications = (buffer, offset, address, size) =>
             InvokeMethod("OverlayPendingDumps", buffer, offset, address, size);
@@ -90,7 +103,8 @@ internal sealed class PresenterUnderTest : IDisposable
             "_deferredGuestImageVersionDestroys",
             "_pipelineEntries", "_shaderModules", "_shaderModuleSpirvBytes", "_rectangleStageCode",
             "_sharedPipelineBinaries", "_pipelineBuilds", "_pendingGraphicsPipelines", "_graphicsLibraries", "_graphicsLibraryLock",
-            "_graphicsLibraryCompiles", "_earlyPixelLibraryTasks", "_pendingComputePipelines", "_prewarmedComputePipelines",
+            "_graphicsLibraryCompiles", "_earlyPixelLibraryTasks", "_pendingComputePipelines", "_prewarmedComputePipelines", "_computePrewarmBuilds",
+            "_releasedComputePrograms",
         })
         {
             var field = PresenterType.GetField(name, InstanceMembers)!;

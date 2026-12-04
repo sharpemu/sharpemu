@@ -5,7 +5,9 @@ using System.Collections;
 using System.Collections.Concurrent;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Buffers;
+using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.VideoOut;
 using Xunit;
 
@@ -73,10 +75,17 @@ public sealed class SliceRequestsPoolTests
         var requests = Rent(presenter);
         var buffers = (IList)RequestsType.GetField("Buffers")!.GetValue(requests)!;
         buffers.Add(new BufferSliceUse(0x1000, 0x10, true, false, false, null!));
+        var writer = RequestsType.GetField("WritesDeviceAddresses")!;
+        var copies = RequestsType.GetField("GpuWordCopies")!;
+        RecordSegmentWrites(requests);
+        Assert.True((bool)writer.GetValue(requests)!);
+        Assert.Equal(new GuestSpan(0x2000, sizeof(uint)), Assert.Single((List<GuestSpan>)copies.GetValue(requests)!));
         Return(presenter, requests);
 
-        Assert.Same(requests, Rent(presenter));
+        var reused = Rent(presenter);
+        Assert.Same(requests, reused);
         Assert.Empty(buffers);
+        Assert.Equal((false, 0), ((bool)writer.GetValue(reused)!, ((List<GuestSpan>)copies.GetValue(reused)!).Count));
     }
 
     [Fact]
@@ -87,6 +96,22 @@ public sealed class SliceRequestsPoolTests
         Return(presenter, requests);
 
         Assert.NotSame(requests, Rent(presenter));
+    }
+
+    private static void RecordSegmentWrites(object requests)
+    {
+        var hostType = PresenterUnderTest.RecordingHostType;
+        var worker = RuntimeHelpers.GetUninitializedObject(hostType);
+        var segment = hostType.GetField("_segment", InstanceMembers)!;
+        segment.SetValue(worker, Activator.CreateInstance(segment.FieldType, requests));
+        hostType.GetField("_worker", InstanceMembers)!.SetValue(worker, true);
+
+        var preparation = hostType.GetField("_preparation", InstanceMembers)!;
+        var draw = Activator.CreateInstance(preparation.FieldType, worker)!;
+        preparation.FieldType.GetProperty("WritesDeviceAddresses")!.SetValue(draw, true);
+        preparation.SetValue(worker, draw);
+        hostType.GetMethod("CountDraw", InstanceMembers)!.Invoke(worker, null);
+        ((IRenderHost)worker).NoteGpuWordCopy(0x2000, sizeof(uint));
     }
 
     private static void Dirty(object requests, FieldInfo field)

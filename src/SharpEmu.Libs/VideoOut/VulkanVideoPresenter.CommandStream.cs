@@ -207,8 +207,35 @@ internal static unsafe partial class VulkanVideoPresenter
         // until the budget ends or nothing is queued. Null until the first render tick.
         internal CommandThread? _commandThread;
         private Action? _betweenCommandItems;
+        // SHARPEMU_MIN_GUEST_FPS: holds the guest clock while a frame overruns its budget (GuestFramePacer).
+        private GuestFramePacer? _framePacer;
 
         private bool OnCommandThread => _commandThread is { IsProducerThread: true };
+
+        // Observations the render thread made: guest CPU stores before one reach the items after it. A device-address sweep
+        // uploads them, and a draw or dispatch replay or a kept texture set from before it binds again.
+        internal long Observations { get; private set; }
+
+        internal void NoteObservation()
+        {
+            _bufferCache.NoteObservation();
+            Observations++;
+            _recording?.ForgetTextureSets();
+        }
+
+        // A wait met by a guest label or a rewind made valid. With the stream on its own thread, the items queued after it
+        // observe guest memory before they run (CommandThread.NoteOrderPoint); otherwise the stream runs on this thread.
+        public void NoteGuestOrderPoint()
+        {
+            if (_commandThread is { } thread)
+            {
+                thread.NoteOrderPoint();
+                return;
+            }
+
+            NoteObservation();
+            NoteHeapMemoryChanged();
+        }
 
         private static readonly int ResolveWorkerCount =
             int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_RESOLVE_WORKERS"), out var resolveWorkers) && resolveWorkers >= 0
@@ -350,11 +377,15 @@ internal static unsafe partial class VulkanVideoPresenter
                 // the view the serial rebind reads. The lock-free MayHavePending filters the locked pending-write query. A clean
                 // read is checked again with the command thread's clean test, which also refuses a page a GPU write may own and an
                 // image's GPU-modified bytes: the serial rebind would see that read refused and could take another branch.
+                // The render thread makes a write GPU-owned before it releases the write's pending mark or retires its queued
+                // range, so ownership is tested again after the pending and queued states: a write that retires between the
+                // two ownership tests is refused as GPU-owned, and one a resolve worker marks before the pending test as pending.
                 if (HasPendingMemoryPublication(address, size) || _bufferCache.HasGpuDirtyBytes(address, size) ||
                     (reads.IsClean(index) && IsGpuOwnedForCleanRead(address, size)) ||
                     (_translation.PendingWrites is { } pending && pending.MayHavePending(address, size) &&
                      pending.HasPendingBetween(address, size, pending.Released, long.MaxValue)) ||
-                    (thread is not null && (thread.HasShadowBefore(address, size, long.MaxValue) || thread.HasPendingRange(address, size))))
+                    (thread is not null && (thread.HasShadowBefore(address, size, long.MaxValue) || thread.HasPendingRange(address, size))) ||
+                    _bufferCache.HasGpuDirtyBytes(address, size) || (reads.IsClean(index) && IsGpuOwnedForCleanRead(address, size)))
                 {
                     return false;
                 }
@@ -486,6 +517,28 @@ internal static unsafe partial class VulkanVideoPresenter
         // Items run in batches; completions are collected between them so blocked waits retry.
         private const int CommandItemBatch = 256;
 
+        // Work submitted to the GPU has not completed. The frame pacer asks while the stream waits on a label, when the render
+        // thread may be idle, so it polls the timeline itself; a failed poll answers no, which keeps the pacer's old rule.
+        private static bool GpuWorkOutstanding(SharpEmu.Libs.Gpu.Scheduling.TickTimeline timeline)
+        {
+            var last = timeline.LastSubmittedTick;
+            if (timeline.IsTickComplete(last))
+            {
+                return false;
+            }
+
+            try
+            {
+                timeline.RefreshCompletedTick();
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+
+            return !timeline.IsTickComplete(last);
+        }
+
         private void RunCommandStreamSlices(long renderWorkDeadline, bool yieldForPresentation = false)
         {
             if (_commandThread is null)
@@ -495,6 +548,15 @@ internal static unsafe partial class VulkanVideoPresenter
                 _betweenCommandItems = RunRelayBetweenCommandItems;
                 _translation.Sink = _commandThread;
                 _commandThread.Start();
+                if (GuestFramePacer.MinGuestFps > 0)
+                {
+                    var producer = _commandThread;
+                    var timeline = _scheduler.Timeline;
+                    _framePacer = new GuestFramePacer(() => producer.Producing, GuestFramePacer.MinGuestFps,
+                        () => producer.Blocked && GpuWorkOutstanding(timeline));
+                    Console.Error.WriteLine(FormattableString.Invariant(
+                        $"[LOADER][INFO] Guest frame pacer: the guest clock holds once a frame takes longer than {1000 / GuestFramePacer.MinGuestFps:F0} ms (SHARPEMU_MIN_GUEST_FPS={GuestFramePacer.MinGuestFps})"));
+                }
             }
 
             var thread = _commandThread;
@@ -635,7 +697,8 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 if (frame.GetMethod() is { DeclaringType: { } type } method &&
                     type.Name.StartsWith(nameof(SharpEmu.Libs.Gpu.GpuCommands.GpuCommandInterpreter), StringComparison.Ordinal) &&
-                    method.Name is not ("ReadDword" or "ReadQword" or "ReadBytes" or "ReadWaitOperand"))
+                    method.Name is not ("ReadDword" or "ReadQword" or "ReadBytes" or "ReadWaitOperand" or "TryReadCommand" or
+                        "ObtainPacketWindow" or "ReadPayload" or "ReadBehindEarlierWork"))
                 {
                     return method.Name;
                 }
@@ -644,17 +707,110 @@ internal static unsafe partial class VulkanVideoPresenter
             return "unknown";
         }
 
+        // The rest of the command buffer a command read starts into (TryReadCommandSpan), for the round trip that read may
+        // make; zero bytes outside such a read. Command thread only.
+        private ulong _commandSpanAddress;
+        private ulong _commandSpanBytes;
+
+        // Round trips that brought the rest of a command buffer in, for the slice report (command_span_syncs=).
+        private static long _commandSpanSyncs;
+
+        internal static long TakeCommandSpanSyncs() => Interlocked.Exchange(ref _commandSpanSyncs, 0);
+
+        public bool TryReadCommandSpan(ulong address, Span<byte> destination, ulong spanBytes, bool operand)
+        {
+            if (!OnCommandThread || spanBytes <= (ulong)destination.Length)
+            {
+                return operand ? TryReadGuestOperand(address, destination) : TryReadGuest(address, destination);
+            }
+
+            _commandSpanAddress = address;
+            _commandSpanBytes = Math.Min(spanBytes, GpuCommandInterpreter.MaxCommandSpanBytes);
+            try
+            {
+                return operand ? TryReadGuestOperand(address, destination) : TryReadGuest(address, destination);
+            }
+            finally
+            {
+                _commandSpanBytes = 0;
+            }
+        }
+
+        // On the render thread, before the read of a round trip that a command read started: the rest of its command buffer
+        // comes in too, publications first and then the GPU-written bytes, as the reads of its packets would bring them in
+        // one round trip each. A range the guest cannot read is left to those reads.
+        private void SynchronizeCommandSpan(ulong address, ulong size)
+        {
+            if (!_guestMemory.CanRead(address, size))
+            {
+                return;
+            }
+
+            using var syncScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.CommandMemorySync);
+            if (HasPendingMemoryPublication(address, size))
+            {
+                CompleteOverlappingPublications(address, size);
+            }
+
+            if (_bufferCache.MayHaveGpuDirtyPages(address, size))
+            {
+                Interlocked.Increment(ref _commandSpanSyncs);
+                // A failed download leaves the pages GPU-dirty; each read of them then fails as it did before.
+                _ = _bufferCache.TrySynchronizeCpuReadRange(address, size,
+                    SharpEmu.HLE.GuestMemory.GuestMemoryProfile.ReadbackSource.CommandMemoryRead);
+            }
+        }
+
+        // The read a round trip runs on the render thread (RunRenderRead). The command thread sets it before it waits for the
+        // round trip and reads the result after, one round trip at a time, so a round trip allocates no buffer or closure.
+        private byte[] _renderReadBuffer = new byte[256];
+        private ulong _renderReadAddress;
+        private int _renderReadLength;
+        private bool _renderReadOperand;
+        private ulong _renderReadSpanAddress;
+        private ulong _renderReadSpanBytes;
+        private bool _renderReadResult;
+        private Action? _runRenderRead;
+
+        private void RunRenderRead()
+        {
+            if (_renderReadSpanBytes != 0)
+            {
+                SynchronizeCommandSpan(_renderReadSpanAddress, _renderReadSpanBytes);
+            }
+
+            var buffer = _renderReadBuffer.AsSpan(0, _renderReadLength);
+            _renderReadResult = _renderReadOperand ? TryReadGuestOperand(_renderReadAddress, buffer) : TryReadGuest(_renderReadAddress, buffer);
+        }
+
         // A read the render thread runs after everything queued before it, for the command thread.
         private bool ReadOnRenderThread(ulong address, Span<byte> destination, bool operand, RenderReadSource source, bool publication)
         {
             var started = System.Diagnostics.Stopwatch.GetTimestamp();
-            var buffer = new byte[destination.Length];
-            var read = _commandThread!.Run(() => operand ? TryReadGuestOperand(address, buffer) : TryReadGuest(address, buffer));
-            buffer.CopyTo(destination);
-            var elapsed = System.Diagnostics.Stopwatch.GetTimestamp() - started;
+            if (_renderReadBuffer.Length < destination.Length)
+            {
+                _renderReadBuffer = new byte[Math.Max(destination.Length, _renderReadBuffer.Length * 2)];
+            }
+
+            _renderReadAddress = address;
+            _renderReadLength = destination.Length;
+            _renderReadOperand = operand;
+            _renderReadSpanAddress = _commandSpanAddress;
+            _renderReadSpanBytes = _commandSpanBytes;
+            _commandSpanBytes = 0;
+            _renderReadResult = false;
+            _commandThread!.Run(_runRenderRead ??= RunRenderRead);
+            var read = _renderReadResult;
+            _renderReadBuffer.AsSpan(0, destination.Length).CopyTo(destination);
+            NoteReadRoundTrip(System.Diagnostics.Stopwatch.GetTimestamp() - started, address, source, publication);
+            return read;
+        }
+
+        // A round trip the command thread made for a read, in the round trip tallies.
+        private static void NoteReadRoundTrip(long elapsed, ulong address, RenderReadSource source, bool publication)
+        {
             Diagnostics.CommandThreadTally.NoteRoundTrip(elapsed);
             RoundTripTotals.NoteRead((int)source * 2 + (publication ? 0 : 1), elapsed, address, ReadSite());
-            return read;
         }
 
         // Command memory and polled labels: GPU-written pages go through the render thread, the
@@ -719,9 +875,12 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public bool HasGpuWrittenCommandData(ulong address, ulong size) =>
             HasPendingMemoryPublication(address, size) ||
-            (_translation.PendingWrites is { } pending && pending.TryGetPending(address, size, out _)) ||
+            (_translation.PendingWrites is { } pending && pending.HasPending(address, size)) ||
             (OnCommandThread && (_commandThread!.HasShadow(address, size) || _commandThread.HasPendingRangeAfter(address, size, 0))) ||
-            (_bufferCache.MayHaveGpuDirtyPages(address, size) && _bufferCache.HasGpuDirtyBytes(address, size));
+            HasDirtyCommandBytes(address, size);
+
+        private bool HasDirtyCommandBytes(ulong address, ulong size) =>
+            _bufferCache.MayHaveGpuDirtyPages(address, size) && _bufferCache.HasGpuDirtyBytes(address, size);
 
         public bool TryReadGuestWaitOperand(ulong address, Span<byte> destination) =>
             OnCommandThread ? ReadOnCommandThread(address, destination, RenderReadSource.Wait) : TryReadGuestOperand(address, destination);
@@ -822,6 +981,8 @@ internal static unsafe partial class VulkanVideoPresenter
             if (_occlusionQueueId != queueId)
                 _recording?.EndRendering();
             _occlusionQueueId = queueId;
+            // The guest CPU may have written heap records before this submission.
+            NoteHeapMemoryChanged();
             _imageCache.SetMetadataTraceSubmission(queueId, submissionId);
             using var contextScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.QueueContext);
             _activeGuestQueue = new VulkanGuestQueueIdentity(_commandQueueNames[queueId], submissionId);
@@ -1046,7 +1207,13 @@ internal static unsafe partial class VulkanVideoPresenter
                 words.CopyTo(destination);
                 return;
             }
-            EndOfPipe.ReadGdsWords(_bufferCache.GdsBuffer.Mapped, destination, wordOffset, wordCount);
+            var gds = _bufferCache.GdsBuffer;
+            var offset = (ulong)wordOffset * sizeof(uint);
+            var size = (ulong)wordCount * sizeof(uint);
+            var writer = gds.LastGpuWriteTickIn(offset, size);
+            if (writer != 0 && !_scheduler.IsTickKnownComplete(writer)) _scheduler.Wait(writer);
+            gds.Invalidate(offset, size);
+            EndOfPipe.ReadGdsWords(gds.Mapped, destination, wordOffset, wordCount);
         }
 
         public void RecordEndOfPipe(in EndOfPipeWrite write)
@@ -1202,12 +1369,12 @@ internal static unsafe partial class VulkanVideoPresenter
             finally { _capturePublication = null; }
         }
 
-        private ulong PostGpuFlip(int handle, int index, int flipMode, long flipArgument, FlipPublicationDecision? decision = null)
+        private ulong PostGpuFlip(int handle, int index, int flipMode, long flipArgument, FlipPublicationDecision? decision = null, ulong recordedId = 0)
         {
             ulong request = 0;
             try
             {
-                request = VideoOutExports.AllocateGpuFlipId(handle, index);
+                request = recordedId != 0 ? recordedId : VideoOutExports.AllocateGpuFlipId(handle, index);
                 lock (_gate)
                 {
                     // Failure closes admission before it takes this lock to cancel queued flips.
@@ -1215,7 +1382,7 @@ internal static unsafe partial class VulkanVideoPresenter
                         throw new InvalidOperationException("GPU flip capture has failed.", failure);
                     (_uncapturedGpuFlips ??= new()).Add(request);
                 }
-                _commandThread!.Post(() => CaptureReservedFlip(handle, index, flipMode, flipArgument, request, decision));
+                _commandThread!.Post(() => CaptureReservedFlip(handle, index, flipMode, flipArgument, request, decision, recordedId != 0));
                 _lastAsyncFlipSequence = _commandThread.NextSequence - 1;
                 return request;
             }
@@ -1227,13 +1394,18 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
-        private void CaptureReservedFlip(int handle, int index, int flipMode, long flipArgument, ulong request, FlipPublicationDecision? decision)
+        private void CaptureReservedFlip(int handle, int index, int flipMode, long flipArgument, ulong request, FlipPublicationDecision? decision, bool recorded)
         {
             try
             {
                 _commandThread!.ThrowIfFailed();
                 EnsureBatchedGuestCommands();
                 if (decision is not null) CaptureAndPublishFlip(decision, request);
+                else if (recorded)
+                {
+                    _translation.SyncFlipImages();
+                    CaptureFlip(handle, index, request, flipMode, flipArgument);
+                }
                 else PublishAndCaptureGpuFlip(handle, index, request, flipMode, flipArgument);
                 // No-buffer and lost-device captures do not enqueue a presentation.
                 lock (_gate) _uncapturedGpuFlips?.Remove(request);
@@ -1255,6 +1427,23 @@ internal static unsafe partial class VulkanVideoPresenter
             if (result != 0)
                 throw SubmissionScheduler.Fatal($"Could not submit the GPU flip: result={result} handle={handle} index={index} mode={flipMode} arg={flipArgument}");
             CaptureFlip(handle, index, request, flipMode, flipArgument);
+        }
+
+        public void PrepareRecordedGpuFlip(int queueId, int handle, int index, ulong requestId, int mode, long argument)
+        {
+            if (OnCommandThread)
+            {
+                if (!_guestPublications.HasQueue(queueId) && _translation.TryEndFrameBeforeCapture(handle, index))
+                {
+                    PostGpuFlip(handle, index, mode, argument, recordedId: requestId);
+                    return;
+                }
+                _commandThread!.Run(() => PrepareRecordedGpuFlip(queueId, handle, index, requestId, mode, argument));
+                return;
+            }
+            EnsureBatchedGuestCommands();
+            _translation.PrepareFlip(handle, index);
+            CaptureFlip(handle, index, requestId, mode, argument);
         }
 
         public void PrepareCpuFlip(int handle, int index, ulong requestId)
@@ -1310,6 +1499,9 @@ internal static unsafe partial class VulkanVideoPresenter
         // RenderExecutor records indirect workgroup dispatches with vkCmdDispatchIndirect.
         // SHARPEMU_CPU_INDIRECT_DISPATCH=1 reads the counts back on the CPU as before.
         public bool ResolvesIndirectDispatchOnGpu => !_cpuIndirectDispatch;
+
+        IndirectArgumentWrites? ICommandStreamHost.IndirectArgumentWrites => _bufferCache.IndirectArgumentWrites;
+        bool ICommandStreamHost.TryReadIndirectBacking(ulong address, Span<byte> bytes) => _guestBacking?.TryReadBacking(address, bytes) == true;
 
         // RenderExecutor records indexed indirect draws with vkCmdDrawIndexedIndirect.
         // SHARPEMU_CPU_INDIRECT_DRAW=1 reads the arguments back on the CPU as before.
@@ -1386,6 +1578,20 @@ internal static unsafe partial class VulkanVideoPresenter
             VideoOutExports.CompleteFlip(requestId);
         }
 
+        private static void PresentSpecialFlip(int index, ulong request)
+        {
+            if (!VideoOutExports.IsFlipPresentationPending(request)) return;
+            if (index == -2)
+            {
+                lock (_gate)
+                {
+                    if (_windowWidth != 0 && _windowHeight != 0 && !_closed)
+                        Submit(CreateBlackFrame(_windowWidth, _windowHeight), _windowWidth, _windowHeight);
+                }
+            }
+            VideoOutExports.ReleaseNoBufferFlip(index, request);
+        }
+
         internal Action? FlipCaptureStartedForTest = null;
 
         // Copies the display surface through the store; presentation shows the copy once its tick retires.
@@ -1394,11 +1600,12 @@ internal static unsafe partial class VulkanVideoPresenter
             var publication = _capturePublication ?? _guestPublications.LastRecorded(0);
             FlipCaptureStartedForTest?.Invoke();
             // A no-buffer flip has no image to capture; its completion still retires in order.
-            if (index == -1)
+            if (index is -1 or -2)
             {
+                _framePacer?.OnGuestFlip();
                 if (_capturePublication is not null) return;
-                if (publication is null) VideoOutExports.ReleaseNoBufferFlip(index, requestId);
-                else _scheduler.QueueMemoryPublication(() => VideoOutExports.ReleaseNoBufferFlip(index, requestId), publication.Tick);
+                if (publication is null) PresentSpecialFlip(index, requestId);
+                else _scheduler.QueueMemoryPublication(() => PresentSpecialFlip(index, requestId), publication.Tick);
                 return;
             }
             if (!VideoOutExports.TryGetDisplayBufferInfo(handle, index, out var displayBuffer))
@@ -1421,6 +1628,8 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 version = ++_guestFlipVersionSequence;
             }
+
+            _framePacer?.OnGuestFlip();
 
             var submitted = false;
             GuestImageResource? snapshot = null;

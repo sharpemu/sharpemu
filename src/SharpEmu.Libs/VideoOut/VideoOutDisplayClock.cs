@@ -1,12 +1,15 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE;
 using System.Diagnostics;
 
 namespace SharpEmu.Libs.VideoOut;
 
-// Callers hold the port-state lock when they advance or read the clock.
-internal sealed class VideoOutDisplayClock(long openedAt, ulong processCounter, ulong timestampCounter, ulong timestampFrequency)
+// Callers hold the port-state lock when reading or advancing the clock. When a guest process counter is supplied,
+// vblank process time follows that clock through holds. Otherwise it follows host time from the anchor, like the TSC.
+internal sealed class VideoOutDisplayClock(long openedAt, ulong processCounter, ulong timestampCounter, ulong timestampFrequency,
+    Func<ulong>? processTime = null)
 {
     private const int FlipModeAsap = 2;
     private const int FlipModeWindow = 3;
@@ -19,20 +22,42 @@ internal sealed class VideoOutDisplayClock(long openedAt, ulong processCounter, 
     public long LastTimestamp { get; private set; }
     public ulong ProcessCounter { get; private set; }
     public ulong TimestampCounter { get; private set; }
-    public ulong ProcessMicroseconds => (ulong)((UInt128)ProcessCounter * 1_000_000 / (ulong)Stopwatch.Frequency);
+    public ulong ProcessMicroseconds => (ulong)((UInt128)ProcessCounter * 1_000_000 / timestampFrequency);
     public long Anchor => _anchor;
 
     public void Advance(long timestamp, uint refreshRate)
     {
         var interval = RefreshInterval(refreshRate);
-        var intervals = (ulong)(Math.Max(0, timestamp - _anchor) / interval);
-        var count = _anchorCount + intervals;
-        if (count <= Count) return;
-        Count = count;
-        var elapsed = (ulong)interval * intervals;
-        LastTimestamp = _anchor + (long)elapsed;
-        ProcessCounter = _anchorProcessCounter + elapsed;
-        TimestampCounter = _anchorTimestampCounter + (ulong)((UInt128)elapsed * timestampFrequency / (ulong)Stopwatch.Frequency);
+        for (;;)
+        {
+            var intervals = (ulong)(Math.Max(0, timestamp - _anchor) / interval);
+            var count = _anchorCount + intervals;
+            if (count <= Count) return;
+            var elapsed = (ulong)interval * intervals;
+            var boundary = _anchor + (long)elapsed;
+            var elapsedTsc = (ulong)((UInt128)elapsed * timestampFrequency / (ulong)Stopwatch.Frequency);
+            var process = _anchorProcessCounter + elapsedTsc;
+            if (processTime is not null)
+            {
+                var held = GuestClockHold.HeldStopwatchTicks(boundary, timestamp, out var complete);
+                if (!complete)
+                {
+                    // A suspended polling thread can outlive the history for its original timestamp.
+                    timestamp = Stopwatch.GetTimestamp();
+                    continue;
+                }
+                var guest = Math.Max(0, timestamp - boundary - held);
+                var since = (ulong)((UInt128)(ulong)guest * timestampFrequency / (ulong)Stopwatch.Frequency);
+                var now = processTime();
+                process = Math.Max(ProcessCounter, now > since ? now - since : 0);
+            }
+
+            Count = count;
+            LastTimestamp = boundary;
+            ProcessCounter = process;
+            TimestampCounter = _anchorTimestampCounter + elapsedTsc;
+            return;
+        }
     }
 
     public long NextTimestamp(uint refreshRate) =>

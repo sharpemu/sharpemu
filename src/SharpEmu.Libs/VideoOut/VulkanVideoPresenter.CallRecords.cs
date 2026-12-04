@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Runtime.InteropServices;
+using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.ShaderCompiler.Resources;
 
@@ -16,8 +17,37 @@ internal static unsafe partial class VulkanVideoPresenter
 {
     private sealed partial class Presenter
     {
-        // A descriptor's words, two to a value; a sampler leaves the last two zero.
-        private readonly record struct CallRecordWords(ulong First, ulong Second, ulong Third, ulong Fourth);
+        private readonly record struct CallRecordWords(ulong First, ulong Second, ulong Third, ulong Fourth)
+        {
+            private static ulong Pair(uint low, uint high) => low | ((ulong)high << 32);
+
+            public static CallRecordWords From(CallRecordField field, ReadOnlySpan<uint> words)
+            {
+                if (field.Sampler)
+                {
+                    // WriteHeapSampler disables comparison for the ordinary sampler array.
+                    var sampler = new SamplerDescriptorWords(words);
+                    var modes = words[0] & (field.Slot == BindlessHeap.CompareSamplerSlot ? 0xffffu : 0x8fffu);
+                    if (sampler.MagnifyFilter < (uint)SamplerFilter.AnisotropicPoint && sampler.MinifyFilter < (uint)SamplerFilter.AnisotropicPoint)
+                        modes &= ~(7u << 9);
+                    var lod = sampler.MipFilter == (uint)SamplerMipFilter.None ? 0 : words[1] & 0xffffffu;
+                    var filters = sampler.LodBias | sampler.MagnifyFilter << 20 | sampler.MinifyFilter << 22 | sampler.MipFilter << 26;
+                    var border = sampler.BorderColorType << 30;
+                    if (sampler.BorderColorType == (uint)SamplerBorderColor.FromTable)
+                        border |= sampler.BorderColorIndex;
+                    return new(Pair(modes, lod), Pair(filters, border), 0, 0);
+                }
+
+                var word5 = words[5];
+                var word6 = words[6];
+                if ((word5 & ResourceSnapshot.MipStatisticsEnableWordMask) == 0)
+                {
+                    word5 &= ~(0xfffu << 8); // Inactive LOD warning threshold.
+                    word6 &= ~ResourceSnapshot.MipStatisticsSlotWordMask;
+                }
+                return new(Pair(words[0], words[1]), Pair(words[2], words[3]), Pair(words[4], word5), Pair(word6, words[7]));
+            }
+        }
 
         private readonly Dictionary<(int Slot, CallRecordWords Words), HeapEntry> _callRecordEntries = new();
         private readonly uint[] _callRecordNext = new uint[BindlessHeap.ArrayCount];
@@ -165,11 +195,17 @@ internal static unsafe partial class VulkanVideoPresenter
                 return element(field.Slot, words.ToArray());
             }
 
-            static ulong Pair(uint low, uint high) => low | ((ulong)high << 32);
-            var key = (field.Slot, new CallRecordWords(Pair(words[0], words[1]), Pair(words[2], words[3]),
-                Pair(words[4], words[5]), Pair(words[6], words[7])));
+            if (field.Sampler && IsUninitializedHeapSampler(words))
+                return BindlessHeap.CallRecordNullIndex;
+
+            var key = (field.Slot, CallRecordWords.From(field, words));
             if (_callRecordEntries.TryGetValue(key, out var entry))
             {
+                if (!entry.Resolved && _imageCache.IsBackedImageRange(entry.Request.Description.Data))
+                {
+                    ResolveHeapEntry(entry);
+                }
+
                 return entry.Index;
             }
 

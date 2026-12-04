@@ -39,6 +39,15 @@ public struct MetadataDescription
     public uint ColorMetadataBaseLayer;
     public bool PackedColorClearSupported;
     public ClearColorValue PackedColorClear;
+
+    internal readonly bool SameAs(in MetadataDescription other) =>
+        Range == other.Range && Kind == other.Kind && Control == other.Control && DccClearWord == other.DccClearWord &&
+        Compression == other.Compression && StencilCompressed == other.StencilCompressed &&
+        DccClearRegisterValid == other.DccClearRegisterValid && DccAlphaMsb == other.DccAlphaMsb &&
+        NativeColorClear == other.NativeColorClear && ColorAlphaOnLeastSignificantBits == other.ColorAlphaOnLeastSignificantBits &&
+        ColorMetadataBaseLayer == other.ColorMetadataBaseLayer && PackedColorClearSupported == other.PackedColorClearSupported &&
+        PackedColorClear.Uint32_0 == other.PackedColorClear.Uint32_0 && PackedColorClear.Uint32_1 == other.PackedColorClear.Uint32_1 &&
+        PackedColorClear.Uint32_2 == other.PackedColorClear.Uint32_2 && PackedColorClear.Uint32_3 == other.PackedColorClear.Uint32_3;
 }
 
 public readonly record struct SubresourceCount(uint Levels, uint Layers) : IComparable<SubresourceCount>
@@ -109,11 +118,15 @@ public struct ImageDescription
     // The bytes of the guest range the image's levels occupy: the whole range, or for an image of
     // resident levels only the span of those levels (the levels before FirstLevel are not part of
     // the image and take no memory in the working-set accounting).
-    public readonly ulong HeldGuestSize => HeldGuestRange.Size;
+    public readonly ulong HeldGuestSize => ResidentLevelFootprint.Size;
 
-    // The guest range the image's levels occupy (HeldGuestSize). A streamed texture's missing levels
-    // lie in memory that other resources may own, so only this range holds the image's data.
-    public readonly GuestSpan HeldGuestRange
+    // The guest range the image's levels occupy. A streamed texture's missing levels lie in memory that
+    // other resources may own, so only this range holds the image's data. Array mip sizes include all
+    // layers, but their bytes can be separated by the full guest slice stride, so an array holds its
+    // whole range (its HeldGuestSize still counts the resident levels only).
+    public readonly GuestSpan HeldGuestRange => Resources.Layers > 1 ? Data : ResidentLevelFootprint;
+
+    private readonly GuestSpan ResidentLevelFootprint
     {
         get
         {
@@ -473,9 +486,19 @@ public sealed record DepthFormatRule(GuestDepthFormat DepthFormat, GuestPixelFor
         new(GuestDepthFormat.Z32Float, GuestPixelFormat.Bits32Float, 4, Format.D32Sfloat, [Format.D32SfloatS8Uint, Format.Undefined, Format.Undefined]),
     ];
 
-    public static DepthFormatRule? Find(GuestDepthFormat depthFormat) => Array.Find(Table, rule => rule.DepthFormat == depthFormat);
+    public static DepthFormatRule? Find(GuestDepthFormat depthFormat)
+    {
+        foreach (var rule in Table)
+            if (rule.DepthFormat == depthFormat) return rule;
+        return null;
+    }
 
-    public static DepthFormatRule? FindByGuestFormat(GuestPixelFormat guestFormat) => Array.Find(Table, rule => rule.GuestFormat == guestFormat);
+    public static DepthFormatRule? FindByGuestFormat(GuestPixelFormat guestFormat)
+    {
+        foreach (var rule in Table)
+            if (rule.GuestFormat == guestFormat) return rule;
+        return null;
+    }
 
     public bool IsStencilAttachmentFormat(Format format) =>
         format != Format.Undefined && Array.IndexOf(StencilAttachmentFormats, format) >= 0;
@@ -629,6 +652,7 @@ public static class PackedClearValue
             case Format.R5G6B5UnormPack16:
                 (channels[0], channels[2]) = (channels[2], channels[0]);
                 break;
+            case Format.R5G5B5A1UnormPack16:
             case Format.R4G4B4A4UnormPack16:
                 (channels[0], channels[3]) = (channels[3], channels[0]);
                 (channels[1], channels[2]) = (channels[2], channels[1]);
@@ -643,10 +667,10 @@ public static class PackedClearValue
     {
         Format.R8Unorm or Format.R16Unorm or Format.R16Sfloat or Format.R32Sfloat => 1,
         Format.R8G8Unorm or Format.R16G16Unorm or Format.R16G16Sfloat or Format.R32G32Sfloat => 2,
-        Format.R5G6B5UnormPack16 or Format.B10G11R11UfloatPack32 => 3,
+        Format.R5G6B5UnormPack16 or Format.B10G11R11UfloatPack32 or Format.E5B9G9R9UfloatPack32 => 3,
         Format.R8G8B8A8Unorm or Format.R8G8B8A8Srgb or Format.B8G8R8A8Unorm or Format.B8G8R8A8Srgb or
         Format.A2B10G10R10UnormPack32 or Format.A2R10G10B10UnormPack32 or Format.A1R5G5B5UnormPack16 or
-        Format.R4G4B4A4UnormPack16 or Format.R16G16B16A16Unorm or Format.R16G16B16A16Sfloat or
+        Format.R4G4B4A4UnormPack16 or Format.R5G5B5A1UnormPack16 or Format.R16G16B16A16Unorm or Format.R16G16B16A16Sfloat or
         Format.R32G32B32A32Sfloat => 4,
         _ => 0,
     };
@@ -666,6 +690,10 @@ public static class PackedClearValue
                 clear.Float32_0 = clear.Float32_2 = (float)low;
                 clear.Float32_1 = clear.Float32_3 = (float)high;
                 return true;
+            case Format.R4G4B4A4UnormPack16 or Format.R5G5B5A1UnormPack16 when (ushort)packed != (packed >> 16):
+            case Format.E5B9G9R9UfloatPack32:
+                // A raw fill can alternate 16-bit texels or use a noncanonical shared exponent.
+                return false;
             case Format.R32G32Uint:
             case Format.R32G32B32A32Uint:
                 clear.Uint32_0 = clear.Uint32_1 = clear.Uint32_2 = clear.Uint32_3 = packed;
@@ -687,6 +715,19 @@ public static class PackedClearValue
         clear = default;
         switch (format)
         {
+            case Format.R4G4B4A4UnormPack16:
+                clear = new ClearColorValue(((packed >> 12) & 15) / 15f, ((packed >> 8) & 15) / 15f,
+                    ((packed >> 4) & 15) / 15f, (packed & 15) / 15f);
+                return true;
+            case Format.R5G5B5A1UnormPack16:
+                clear = new ClearColorValue(((packed >> 11) & 31) / 31f, ((packed >> 6) & 31) / 31f,
+                    ((packed >> 1) & 31) / 31f, (float)(packed & 1));
+                return true;
+            case Format.E5B9G9R9UfloatPack32:
+                var scale = MathF.ScaleB(1, (int)(packed >> 27) - 24);
+                clear = new ClearColorValue((packed & 511) * scale, ((packed >> 9) & 511) * scale,
+                    ((packed >> 18) & 511) * scale, 1f);
+                return true;
             // A single-plane float target carries its clear as raw float bits.
             case Format.R32Sfloat:
                 clear.Float32_0 = BitConverter.UInt32BitsToSingle(packed);

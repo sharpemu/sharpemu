@@ -22,6 +22,15 @@ public sealed partial class GpuCommandInterpreter
     private ulong[]? _ticketFound;
     private byte[]? _ticketTable;
 
+    internal void DetachTicketShadow(ComputeStageRegisters observed)
+    {
+        // The scan keeps its local bank until it finishes. Later scans must start with a new one.
+        if (ReferenceEquals(_ticketShadow?.Shader.Compute, observed))
+        {
+            _ticketShadow = null;
+        }
+    }
+
     // SHARPEMU_COMPUTE_TICKETS: requests a ticket for each direct dispatch that follows this one in its buffer, with the
     // compute registers predicted on a shadow copy. Shader register writes and tables, events, write-data packets and inert
     // NOPs pass; any other packet ends the scan, so nothing between two scanned dispatches changes a register the prediction
@@ -60,7 +69,7 @@ public sealed partial class GpuCommandInterpreter
         var words = _ticketWords ??= new uint[ComputeTickets.MaxScanDwords];
         var read = 0;
         var shadow = _ticketShadow ??= new RegisterBanks(static message => new TicketScanStop(message));
-        shadow.Shader.Compute = TypedRegisters.Shader.Compute.Copy();
+        TypedRegisters.Shader.Compute.CopyTo(shadow.Shader.Compute);
         var position = 0;
         // The third dispatch of one shader in a row starts a deferred dispatch run, whose workers resolve it and the dispatches
         // after it: tickets past it would go unused.

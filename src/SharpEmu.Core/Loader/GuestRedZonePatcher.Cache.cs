@@ -27,6 +27,7 @@ internal static partial class GuestRedZonePatcher
         hash.AppendData(typeof(Iced.Intel.Decoder).Module.ModuleVersionId.ToByteArray());
         hash.AppendData([(byte)PatchCacheVersion, (byte)(protectRedZone ? 1 : 0),
             (byte)(ShaInstructionRewrite.IsRequired ? 1 : 0), (byte)(Sse4aRewrite.IsRequired ? 1 : 0),
+            (byte)(CacheLineRewrite.IsRequired ? 1 : 0),
             (byte)(RdtscRewrite.IsRequired ? 1 : 0)]);
         foreach (var id in appliedPatchIds ?? [])
         {

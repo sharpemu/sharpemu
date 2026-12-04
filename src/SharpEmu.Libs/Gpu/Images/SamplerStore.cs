@@ -42,30 +42,36 @@ public enum SamplerBorderColor : uint
     FromTable = 3,
 }
 
+// FILTER_MODE (word 0 bits 30:29): what the filter makes of the texels it weighs. Blend is the weighted average; Minimum
+// and Maximum take the smallest and largest of the texels with a nonzero weight, per component.
+public enum SamplerFilterMode : uint
+{
+    Blend = 0,
+    Minimum = 1,
+    Maximum = 2,
+}
+
 // One Vulkan sampler per distinct guest sampler descriptor and view numeric class,
 // created on first use. The guest border color has no numeric class; Vulkan's has to
 // match the sampled view, and integer views cannot be filtered.
 public sealed unsafe class SamplerStore : IDisposable
 {
     private readonly GpuDeviceInfo _device;
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<(uint, uint, uint, uint, bool), Sampler> _samplers = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<(uint, uint, uint, uint, bool, bool), Sampler> _samplers = new();
     private readonly object _gate = new();
 
     public SamplerStore(GpuDeviceInfo device) => _device = device;
 
     public int Count => _samplers.Count;
 
-    public Sampler GetSampler(in SamplerDescriptorWords words, bool integerView)
-    {
-        lock (_samplers)
-        {
-            return GetSamplerCore(in words, integerView);
-        }
-    }
+    // The render thread and the render workers look samplers up for every binding: a lookup reads the concurrent map
+    // without a lock, and only the creation of a new sampler takes the gate.
+    public Sampler GetSampler(in SamplerDescriptorWords words, bool integerView, bool? depthCompare = null) =>
+        GetSamplerCore(in words, integerView, depthCompare ?? words.DepthCompareFunction != 0);
 
-    private Sampler GetSamplerCore(in SamplerDescriptorWords words, bool integerView)
+    private Sampler GetSamplerCore(in SamplerDescriptorWords words, bool integerView, bool depthCompare)
     {
-        var key = (words[0], words[1], words[2], words[3], integerView);
+        var key = (words[0], words[1], words[2], words[3], integerView, depthCompare);
         // Every sampler binding of every draw asks; only the first of each kind creates.
         if (_samplers.TryGetValue(key, out var found))
         {
@@ -79,7 +85,7 @@ public sealed unsafe class SamplerStore : IDisposable
                 return existing;
             }
 
-            var sampler = CreateSampler(words, integerView);
+            var sampler = CreateSampler(words, integerView, depthCompare);
             _samplers[key] = sampler;
             return sampler;
         }
@@ -126,7 +132,82 @@ public sealed unsafe class SamplerStore : IDisposable
         return 16.0f;
     }
 
-    private Sampler CreateSampler(in SamplerDescriptorWords words, bool integerView)
+    // FILTER_MODE as a Vulkan reduction. A comparison sampler compares before it filters and keeps the weighted
+    // average (Vulkan allows no other with comparison), and an integer view is point-sampled, where one texel is
+    // weighed and every reduction is that texel.
+    internal static SamplerReductionMode ReductionMode(in SamplerDescriptorWords words, bool integerView, bool depthCompare) =>
+        integerView || depthCompare ? SamplerReductionMode.WeightedAverage : (SamplerFilterMode)words.FilterMode switch
+        {
+            SamplerFilterMode.Minimum => SamplerReductionMode.Min,
+            SamplerFilterMode.Maximum => SamplerReductionMode.Max,
+            // 3 is reserved; the weighted average is the documented default.
+            _ => SamplerReductionMode.WeightedAverage,
+        };
+
+    private static int _reportedUnsupportedReduction;
+    private static int _reportedDegamma;
+
+    // FORCE_DEGAMMA reads the texels as sRGB whatever the view's format, and SKIP_DEGAMMA reads an sRGB view without its
+    // conversion. A Vulkan sampler has no such state (the view's format would have to change), so neither is applied.
+    // DegammaRequest names what a descriptor asks for, null when it asks for neither.
+    internal static string? DegammaRequest(in SamplerDescriptorWords words) => (words.ForceDegamma, words.SkipDegamma) switch
+    {
+        (true, true) => "FORCE_DEGAMMA and SKIP_DEGAMMA",
+        (true, false) => "FORCE_DEGAMMA",
+        (false, true) => "SKIP_DEGAMMA",
+        _ => null,
+    };
+
+    // Each kind is reported once, with the first descriptor that asks for it, so a run shows whether a title uses them.
+    private static void ReportDegamma(in SamplerDescriptorWords words)
+    {
+        var kinds = (words.ForceDegamma ? 1 : 0) | (words.SkipDegamma ? 2 : 0);
+        if (kinds == 0 || (Interlocked.Or(ref _reportedDegamma, kinds) & kinds) == kinds)
+        {
+            return;
+        }
+
+        Console.Error.WriteLine(
+            $"[GPU][WARN] A sampler asks for {DegammaRequest(words)}, which is not applied: words={words[0]:x8},{words[1]:x8},{words[2]:x8},{words[3]:x8}.");
+    }
+
+    private Sampler CreateSampler(in SamplerDescriptorWords words, bool integerView, bool depthCompare)
+    {
+        if ((SamplerBorderColor)words.BorderColorType == SamplerBorderColor.FromTable)
+        {
+            Console.Error.WriteLine($"[LOADER][WARN] A table border color is approximated as transparent black: index={words.BorderColorIndex}.");
+        }
+
+        ReportDegamma(words);
+        var info = DescribeSampler(words, integerView, depthCompare);
+        var reduction = new SamplerReductionModeCreateInfo
+        {
+            SType = StructureType.SamplerReductionModeCreateInfo,
+            ReductionMode = ReductionMode(words, integerView, depthCompare),
+        };
+        if (reduction.ReductionMode != SamplerReductionMode.WeightedAverage)
+        {
+            if (_device.SamplerFilterMinmaxSupported)
+            {
+                info.PNext = &reduction;
+            }
+            else if (Interlocked.Exchange(ref _reportedUnsupportedReduction, 1) == 0)
+            {
+                Console.Error.WriteLine(
+                    $"[GPU][WARN] A minimum or maximum sampler is filtered as a weighted average: the device lacks samplerFilterMinmax: words={words[0]:x8},{words[1]:x8},{words[2]:x8},{words[3]:x8}.");
+            }
+        }
+
+        var result = _device.Vk.CreateSampler(_device.Device, &info, null, out var sampler);
+        if (result != Result.Success || sampler.Handle == 0)
+        {
+            throw SubmissionScheduler.Fatal($"vkCreateSampler failed: result={result} words={words[0]:x8},{words[1]:x8},{words[2]:x8},{words[3]:x8}.");
+        }
+
+        return sampler;
+    }
+
+    internal static SamplerCreateInfo DescribeSampler(in SamplerDescriptorWords words, bool integerView, bool depthCompare)
     {
         var magnify = integerView ? (uint)SamplerFilter.Point : words.MagnifyFilter;
         var minify = integerView ? (uint)SamplerFilter.Point : words.MinifyFilter;
@@ -160,10 +241,10 @@ public sealed unsafe class SamplerStore : IDisposable
             maxLod = words.MaxLod / 256.0f;
         }
 
+        // CreateSampler reports the approximation once per sampler; describing a sampler has no side effect.
         var borderType = (SamplerBorderColor)words.BorderColorType;
         if (borderType == SamplerBorderColor.FromTable)
         {
-            Console.Error.WriteLine($"[LOADER][WARN] A table border color is approximated as transparent black: index={words.BorderColorIndex}.");
             borderType = SamplerBorderColor.TransparentBlack;
         }
 
@@ -187,7 +268,7 @@ public sealed unsafe class SamplerStore : IDisposable
             MipLodBias = (short)((words.LodBias ^ 0x2000) - 0x2000) / 256.0f,
             AnisotropyEnable = anisotropic,
             MaxAnisotropy = anisotropyRatio,
-            CompareEnable = words.DepthCompareFunction != 0,
+            CompareEnable = depthCompare,
             CompareOp = (CompareOp)words.DepthCompareFunction,
             MinLod = minLod,
             MaxLod = maxLod,
@@ -209,13 +290,7 @@ public sealed unsafe class SamplerStore : IDisposable
             info.MipLodBias = 0.0f;
         }
 
-        var result = _device.Vk.CreateSampler(_device.Device, &info, null, out var sampler);
-        if (result != Result.Success || sampler.Handle == 0)
-        {
-            throw SubmissionScheduler.Fatal($"vkCreateSampler failed: result={result} words={words[0]:x8},{words[1]:x8},{words[2]:x8},{words[3]:x8}.");
-        }
-
-        return sampler;
+        return info;
     }
 
     public void Dispose()

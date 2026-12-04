@@ -132,6 +132,7 @@ internal sealed class ProgramKeyComparer : IEqualityComparer<ProgramKey>, IAlter
 // One compiled module of a program entry for one specialization and push-data start.
 internal sealed class ProgramPermutation
 {
+    public required ShaderResourcePlan Plan { get; init; }
     public required ResourceSpecialization Specialization { get; init; }
     public required ShaderProgramInfo Program { get; init; }
     public required ShaderProgram Handle { get; init; }
@@ -147,6 +148,13 @@ internal sealed class ProgramSourceEntry
 
     // Plans this program again with heap records by the policy that produced Plan: CreateEntry's, or a link's with its call records.
     public Func<ShaderSource, StageCompileOptions, ShaderResourcePlan>? ReplanWithHeapRecords { get; init; }
+
+    // A heap-record plan of this program gained no heap record: the program is not planned again for it.
+    public bool HeapRecordReplanDeclined { get; set; }
+
+    // The image layout of this graphics program's first indexed table (ResourceMaterializer.IndexSampledTables). A draw that
+    // needs another layout replans the program to heap records, since every new candidate count would compile a module.
+    public ImageSpecialization[]? IndexedImageLayout;
     public required Gen5ShaderProgram Program { get; init; }
     public required bool HasBitwiseExclusiveOr { get; init; }
     public required bool HasShaderCalls { get; init; }
@@ -199,6 +207,8 @@ internal sealed class ProgramSourceEntry
 internal sealed partial class ShaderProgramCache
 {
     private readonly ImageDescriptorTrace _imageDescriptorTrace = new();
+    private ResourceRuntimeInputs? _pixelInputs;
+    private ResourceRuntimeInputs? _preRasterInputs;
     private const uint MaxInstructionScan = 16384;
 
     private readonly CpuContext _context;
@@ -218,6 +228,15 @@ internal sealed partial class ShaderProgramCache
     // Draws that re-bind unchanged resources reuse the last materialization; every thread that
     // resolves draws keeps its own cache. SHARPEMU_RESOURCE_CACHE=0 materializes every draw, for A/B comparisons.
     private static readonly bool MaterializationCacheEnabled = Environment.GetEnvironmentVariable("SHARPEMU_RESOURCE_CACHE") != "0";
+
+    // A program whose materialization binds 64 or more images is
+    // planned again with heap records, once. A large indirect image table is enumerated, read and bound again at every
+    // draw or dispatch (a ray tracer's material table thousands of times a frame), while a heap record reads its
+    // descriptor at run time through descriptor set 1 and the heap view resolves each record once.
+    private static readonly int DefaultHeapRecordTableImages =
+        Environment.GetEnvironmentVariable("SHARPEMU_HEAP_RECORD_TABLE_IMAGES") == "0" ? 0 : 64;
+    internal int HeapRecordTableImages { get; set; } = DefaultHeapRecordTableImages;
+    public static long HeapRecordTableReplans;
     [ThreadStatic]
     private static ResourceMaterializationCache? _threadMaterializations;
 
@@ -327,8 +346,8 @@ internal sealed partial class ShaderProgramCache
     private sealed record DeferredTranslation(SpecializedResourceInfo Resources, BindingLayout Layout, ShaderCompileRequest Request,
         bool Translated, IGuestCompiledShader? Compiled, string Error);
 
-    private sealed record PendingTranslation(ProgramSourceEntry Entry, ResourceSpecialization Specialization, uint PushDataCursor,
-        Task<DeferredTranslation> Translation);
+    private sealed record PendingTranslation(ProgramSourceEntry Entry, ShaderResourcePlan Plan, ResourceSpecialization Specialization,
+        uint PushDataCursor, Task<DeferredTranslation> Translation);
     private ulong _nextProgramId;
 
     private static List<uint> StaticState => _threadStaticState ??= new List<uint>(StageStaticKey.MaxWords);
@@ -358,6 +377,7 @@ internal sealed partial class ShaderProgramCache
     private readonly bool _spirvDumpEnabled = string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_DUMP_SPIRV"), "1", StringComparison.Ordinal);
 
     private readonly GuestWordReader _readGuestWord;
+    private readonly GuestWordReadsPreparer _prepareGuestWordReads;
     private readonly GuestWordReader _readCleanGuestWord;
     private readonly ResidentGuestBytesReader _readResidentGuestBytes;
     private readonly ResidentGuestBytesReader? _prefetchResidentGuestBytes;
@@ -390,10 +410,11 @@ internal sealed partial class ShaderProgramCache
         _compiler = compiler;
         _host = host;
         _readGuestWord = host.TryReadGuestWord;
+        _prepareGuestWordReads = host.PrepareGuestWordReads;
         _readCleanGuestWord = host.TryReadCleanGuestWord;
         _readResidentGuestBytes = host.TryReadResidentGuestBytes;
         _prefetchResidentGuestBytes = PrefetchEnabled ? _readResidentGuestBytes : null;
-        _functions = new ShaderFunctionCache(_readResidentGuestBytes);
+        _functions = new ShaderFunctionCache(host.TryReadResidentGuestBytes);
     }
 
     private ImageDescriptorNormalizer? ImageNormalizer(IShaderFrontend? frontend)
@@ -496,6 +517,7 @@ internal sealed partial class ShaderProgramCache
         ResourceSpecialization specialization, uint pushDataCursor)
     {
         var entry = CreateEntry(source, options);
+        specialization = ResourceMaterializer.CanonicalPrewarm(entry.Plan, specialization);
         var permutation = CompilePermutation(source, options, entry, specialization, pushDataCursor, KeyFor(source, options),
             sourceWasCached: false, snapshot: null!);
         return (permutation.Handle, permutation.Program);
@@ -612,6 +634,112 @@ internal sealed partial class ShaderProgramCache
         }
     }
 
+    // A draw or dispatch never skips because its program's link or translation still runs on a worker (DeferLinking): it
+    // waits for that work with the guest clock held and resolves again, as if it translated and linked it in the
+    // dispatch path. A runtime-record caller with an older ready program is served by it without a wait (the cache
+    // reports such a caller ready with its fallback), and a refused program keeps its rejection. A speculative resolve
+    // never waits: it never links (SerialResolveRequiredException) and its refusals are not pending work.
+    public bool TryGetProgramForOperation(ShaderSource source, StageCompileOptions options, bool strictShaders,
+        ref uint pushDataCursor, out ShaderProgram program, out ShaderStageResources stage, out string rejection)
+    {
+        var cursor = pushDataCursor;
+        var idleRetries = 0;
+        for (var attempt = 0; ; attempt++)
+        {
+            if (TryGetProgram(source, options, strictShaders, ref pushDataCursor, out program, out stage, out rejection))
+                return true;
+            if (rejection.Length != 0 || attempt == MaxPendingAttempts || !WaitOrRetry(source, ref idleRetries))
+                return false;
+            pushDataCursor = cursor;
+        }
+    }
+
+    internal bool TryGetProgramForEntryForOperation(ProgramSourceEntry entry, ShaderSource source, StageCompileOptions options,
+        bool strictShaders, ref uint pushDataCursor, out ShaderProgram program, out ShaderStageResources stage, out string rejection)
+    {
+        var cursor = pushDataCursor;
+        var idleRetries = 0;
+        for (var attempt = 0; ; attempt++)
+        {
+            if (TryGetProgramForEntry(entry, source, options, strictShaders, ref pushDataCursor, out program, out stage, out rejection))
+                return true;
+            if (rejection.Length != 0 || attempt == MaxPendingAttempts || !WaitOrRetry(source, ref idleRetries))
+                return false;
+            pushDataCursor = cursor;
+        }
+    }
+
+    // A link resolves into a translation, and a caller refused run-time records links a copy per record: a few rounds.
+    private const int MaxPendingAttempts = 8;
+
+    // Waits for the worker's link or translation of this program. Without one, only a caller that was just refused run-time
+    // records resolves once more: it reported pending before starting its link of a copy per record, which the next resolve
+    // starts and the loop then waits for. Any other pending program without work (a runtime-record caller whose newest
+    // module still compiles and whose ready program cannot serve this operation) is skipped as before. False for a
+    // speculative resolve.
+    private bool WaitOrRetry(ShaderSource source, ref int idleRetries)
+    {
+        if (_speculative)
+            return false;
+        if (WaitForPendingWork(source))
+            return true;
+        bool relinks;
+        lock (_callGate)
+        {
+            relinks = _perRecordCallers.Contains(source.Hash);
+        }
+
+        return relinks && ++idleRetries == 1;
+    }
+
+    // The wait cannot deadlock, because the work it waits for never waits for this thread:
+    // - Locks: this thread holds none of this cache's locks while it waits. A pending resolve leaves _callGate and _gate as
+    //   its exception unwinds; the link is read under _callGate and the translation under _gate (the locks that guard
+    //   them), and both are waited on outside the locks.
+    // - The worker runs on the thread pool and uses only what was captured before it started. A link takes the caller,
+    //   its callee library and the library's code, which this thread read before the link started. A translation takes
+    //   the plan, the specialization and the compile request, generates SPIR-V and uses the translation disk cache, which
+    //   holds no lock across a translation (a join waits only for another translation of the same key). Neither reads
+    //   guest memory or needs command-thread, render-thread or guest-thread work, and neither takes a lock a caller of
+    //   this cache can hold.
+    // - The guest clock: only guest audio outputs block while it is held (GuestClockHold.WaitWhilePaused), and the
+    //   worker never does.
+    // - Task.WaitAny neither runs the task inline on this thread nor throws for a failed task, and the thread pool grows
+    //   when its threads block, so the worker always gets a thread.
+    private bool WaitForPendingWork(ShaderSource source)
+    {
+        Task? work = null;
+        lock (_callGate)
+        {
+            if (_pendingLinks.TryGetValue(source.Hash, out var link))
+                work = link.Link;
+        }
+
+        if (work is null)
+        {
+            lock (_gate)
+            {
+                if (_pendingTranslations.TryGetValue(source.Hash, out var translation))
+                    work = translation.Translation;
+            }
+        }
+
+        if (work is null)
+            return false;
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        // The dispatch waits for the worker's link or translation as it waits for a pipeline compile (HostCompileStall).
+        using (GuestClockHold.Scope.Begin())
+        using (HostCompileStall.Shared.Begin())
+        {
+            // A failed link or translation is reported by the next resolve, as it is without the wait.
+            _ = Task.WaitAny(work);
+        }
+
+        var waited = System.Diagnostics.Stopwatch.GetTimestamp() - started;
+        UnavailableProgramTally.NoteWait(source.Stage, source.Hash, waited);
+        return true;
+    }
+
     // With runtimeFallback, the caller's dispatch runs that ready program of it (see _runtimeFallbacks). With preparation, it
     // continues from the caller's own preparation (CallDispatchPreparation) instead of redoing it.
     private ShaderProgram GetOrCompileCore(ShaderSource source, StageCompileOptions options, ref uint pushDataCursor, out ShaderStageResources stage,
@@ -635,6 +763,10 @@ internal sealed partial class ShaderProgramCache
 
         if (entry is null)
         {
+            // The stream waits while its program is planned: the guest clock stands still, and the draw waits as it waits
+            // for a pipeline compile.
+            using var clockHold = _speculative ? default : GuestClockHold.Scope.Begin();
+            using var stall = _speculative ? default : HostCompileStall.Shared.Begin();
             lock (_gate)
             {
                 entry = FindEntry(source, options, out key);
@@ -643,8 +775,6 @@ internal sealed partial class ShaderProgramCache
                 {
                     try
                     {
-                        // The draw waits while its program is planned, as it waits for a pipeline compile.
-                        using var stall = HostCompileStall.Shared.Begin();
                         entry = CreateEntry(source, options);
                     }
                     catch (ShaderProgramRejectedException exception)
@@ -688,30 +818,19 @@ internal sealed partial class ShaderProgramCache
 
     private ShaderProgram CompleteProgram(ProgramSourceEntry entry, bool sourceWasCached, ProgramKey? key, ShaderSource source, StageCompileOptions options,
         ref uint pushDataCursor, out ShaderStageResources stage, bool deferLinking, bool canRefuse, out bool refused, ProgramSourceEntry? runtimeFallback = null,
-        CallDispatchPreparation? preparation = null)
+        CallDispatchPreparation? preparation = null, bool replanRetry = false)
     {
         refused = false;
+        var sourceEntry = entry;
         if (runtimeFallback is null)
         {
             _lastEntry = entry;
         }
 
         var callPreparation = preparation;
-        var inputs = preparation?.Inputs ?? new ResourceRuntimeInputs
-        {
-            UserData = source.UserData,
-            ShaderBase = source.Address,
-            ReadMemory = _readGuestWord,
-            ReadCleanMemory = _readCleanGuestWord,
-            TraceImageCandidate = SharpEmu.Libs.Gpu.Images.ImageClearTrace.Enabled
-                ? (descriptorSource, candidateKey, heap, address, words) =>
-                    _imageDescriptorTrace.RecordCandidate(source.Hash, descriptorSource, candidateKey, heap, address, words.Span)
-                : null,
-            ReadResidentMemory = _prefetchResidentGuestBytes,
-            ComputeState = ComputeStateOf(source, options),
-            IsRangeMapped = _isRangeMapped,
-        };
-        if (entry.Plan.DeviceRecordCounts is { } counts && !counts.SupportsDescriptors(entry.Plan, inputs))
+        var materializedPlan = entry.Plan;
+        var inputs = preparation?.Inputs ?? InputsFor(materializedPlan, source, options);
+        if (materializedPlan.DeviceRecordCounts is { } counts && !counts.SupportsDescriptors(materializedPlan, inputs))
         {
             if (_speculative)
             {
@@ -758,22 +877,22 @@ internal sealed partial class ShaderProgramCache
                 var started = System.Diagnostics.Stopwatch.GetTimestamp();
                 bool materialized;
                 MaterializationTally.Outcome outcome;
-                if (captureIndirectImageFailure is null && ResourceMaterializer.CanMaterializeFast(entry.Plan))
+                if (captureIndirectImageFailure is null && ResourceMaterializer.CanMaterializeFast(materializedPlan))
                 {
-                    materialized = ResourceMaterializer.MaterializeFast(entry.Plan, inputs, ref snapshot, ref specialization, out materializationFailure,
+                    materialized = ResourceMaterializer.MaterializeFast(materializedPlan, inputs, ref snapshot, ref specialization, out materializationFailure,
                         canRefuse, out var readRefused);
                     if (readRefused) return RefuseProgram(out stage, out refused);
                     outcome = ResourceMaterializer.LastFastOutcome;
                 }
                 else if (Materializations is { } materializations && captureIndirectImageFailure is null)
                 {
-                    materialized = materializations.Materialize(entry.Plan, inputs, _readResidentGuestBytes, ref snapshot, ref specialization,
+                    materialized = materializations.Materialize(materializedPlan, inputs, _readResidentGuestBytes, ref snapshot, ref specialization,
                         out materializationFailure);
                     outcome = MaterializationTally.FromCache(materializations.LastOutcome);
                 }
                 else
                 {
-                    materialized = ResourceMaterializer.Materialize(entry.Plan, inputs, ref snapshot, ref specialization, out materializationFailure,
+                    materialized = ResourceMaterializer.Materialize(materializedPlan, inputs, ref snapshot, ref specialization, out materializationFailure,
                         captureIndirectImageFailure);
                     outcome = MaterializationTally.Outcome.Full;
                 }
@@ -784,8 +903,8 @@ internal sealed partial class ShaderProgramCache
                     // The table binds every image it can select, and this one selects more than a draw may bind. The
                     // heap records of the new plan read their descriptors at run time instead.
                     outcome = MaterializationTally.Outcome.Full;
-                    materialized = ResourceMaterializer.Materialize(entry.Plan, inputs, ref snapshot, ref specialization, out materializationFailure,
-                        captureIndirectImageFailure);
+                    materialized = ResourceMaterializer.Materialize(materializedPlan = entry.Plan, inputs, ref snapshot, ref specialization,
+                        out materializationFailure, captureIndirectImageFailure);
                 }
 
                 if (!materialized && materializationFailure == ResourceMaterializationFailure.IncompatibleImageCandidates &&
@@ -797,10 +916,31 @@ internal sealed partial class ShaderProgramCache
                     Console.Error.WriteLine(
                         $"[GPU][INFO] Shader reads the images of another kind in its image table as null: stage={source.Label} " +
                         $"hash=0x{source.Hash:X16} shader=0x{source.Address:X16}.");
-                    entry.Plan.NullIncompatibleImageCandidates = true;
+                    materializedPlan = entry.Plan;
+                    materializedPlan.NullIncompatibleImageCandidates = true;
                     outcome = MaterializationTally.Outcome.Full;
-                    materialized = ResourceMaterializer.Materialize(entry.Plan, inputs, ref snapshot, ref specialization, out materializationFailure,
+                    materialized = ResourceMaterializer.Materialize(materializedPlan, inputs, ref snapshot, ref specialization, out materializationFailure,
                         captureIndirectImageFailure);
+                }
+
+                if (materialized && HeapRecordTableImages > 0 && snapshot.Images.Length >= HeapRecordTableImages &&
+                    _host.SupportsBindlessHeap &&
+                    !entry.Plan.PreferredHeapRecords && !entry.HeapRecordReplanDeclined &&
+                    PreferHeapRecords(source, options, entry, $"its image tables bind {snapshot.Images.Length} images at every use"))
+                {
+                    Interlocked.Increment(ref HeapRecordTableReplans);
+                    outcome = MaterializationTally.Outcome.Full;
+                    materialized = ResourceMaterializer.Materialize(materializedPlan = entry.Plan, inputs, ref snapshot, ref specialization,
+                        out materializationFailure, captureIndirectImageFailure);
+                }
+
+                if (materialized && source.Stage != ShaderStage.Compute && snapshot.CompactImageSpecialization is not null &&
+                    !entry.Plan.PreferredHeapRecords && !entry.HeapRecordReplanDeclined && IndexedLayoutChanged(entry, specialization) &&
+                    PreferHeapRecords(source, options, entry, "its image table layout changes between draws"))
+                {
+                    outcome = MaterializationTally.Outcome.Full;
+                    materialized = ResourceMaterializer.Materialize(materializedPlan = entry.Plan, inputs, ref snapshot, ref specialization,
+                        out materializationFailure, captureIndirectImageFailure);
                 }
 
                 MaterializationTally.Note(materialized ? outcome : MaterializationTally.Outcome.Failed,
@@ -971,15 +1111,16 @@ internal sealed partial class ShaderProgramCache
                         callTargets = Gen5ShaderCallLinker.CallTargets(library.Calls);
                     }
 
-                    if (!linked.RuntimeCallRecords && entry.Plan.Graph.CallArgumentRegisters != 0 &&
-                        entry.Plan.Graph.CallArgumentRegisters != library.Arguments.Length * 2)
+                    materializedPlan = entry.Plan;
+                    if (!linked.RuntimeCallRecords && materializedPlan.Graph.CallArgumentRegisters != 0 &&
+                        materializedPlan.Graph.CallArgumentRegisters != library.Arguments.Length * 2)
                         throw new InvalidOperationException("The linked plan reads a different number of call arguments than the tables hold.");
-                    var linkedInputs = entry.Plan.Graph.CallArgumentRegisters != 0
+                    var linkedInputs = materializedPlan.Graph.CallArgumentRegisters != 0
                         ? inputs.WithCallArguments(source.UserDataBase, library.Arguments) : inputs;
                     // A linked plan holds every record's resources; the cache revalidates their reads instead of walking them again.
                     var linkedMaterialized = Materializations is { } linkedMaterializations && captureIndirectImageFailure is null
-                        ? linkedMaterializations.Materialize(entry.Plan, linkedInputs, _readResidentGuestBytes, ref snapshot, ref specialization, out _)
-                        : ResourceMaterializer.Materialize(entry.Plan, linkedInputs, ref snapshot, ref specialization);
+                        ? linkedMaterializations.Materialize(materializedPlan, linkedInputs, _readResidentGuestBytes, ref snapshot, ref specialization, out _)
+                        : ResourceMaterializer.Materialize(materializedPlan, linkedInputs, ref snapshot, ref specialization);
                     if (!linkedMaterialized)
                         throw new InvalidOperationException("The linked shader resources could not be materialized.");
                     if (runtimeFallback is null && linked.PendingPipeline is { } pending && SkipPendingPass &&
@@ -1001,7 +1142,7 @@ internal sealed partial class ShaderProgramCache
                     }
 
                     if (linked.RuntimeCallRecords)
-                        (callRecords, callRecordRanges) = CallRecordRanges(entry.Plan, callRecords!, callTargets, linkedInputs, source.UserDataBase);
+                        (callRecords, callRecordRanges) = CallRecordRanges(materializedPlan, callRecords!, callTargets, linkedInputs, source.UserDataBase);
                 }
                 catch (Exception exception) when (exception is InvalidOperationException or ResourcePlanException)
                 {
@@ -1016,11 +1157,12 @@ internal sealed partial class ShaderProgramCache
             }
         }
 
-        _imageDescriptorTrace.Record(source, entry.Plan, snapshot);
-        var permutation = Volatile.Read(ref entry.LastPermutation) is { } last && ReferenceEquals(last.Specialization, specialization) &&
-            StartsAt(last.Bindings, pushDataCursor)
+        _imageDescriptorTrace.Record(source, materializedPlan, snapshot);
+        var canRetryReplan = preparation is null && !replanRetry;
+        var permutation = Volatile.Read(ref entry.LastPermutation) is { } last && ReferenceEquals(last.Plan, materializedPlan) &&
+            ReferenceEquals(last.Specialization, specialization) && StartsAt(last.Bindings, pushDataCursor)
             ? last
-            : FindPermutation(entry, specialization, pushDataCursor);
+            : FindPermutation(entry, materializedPlan, specialization, pushDataCursor);
         if (permutation is null)
         {
             // A ready program serves while this one is prepared; it is never translated again for another specialization.
@@ -1033,8 +1175,10 @@ internal sealed partial class ShaderProgramCache
             }
             try
             {
-                permutation = MakePermutation(source, options, entry, specialization, pushDataCursor, key, sourceWasCached, snapshot,
-                    deferTranslation: hasShaderCalls && deferLinking);
+                // Layout, translation and module of a new permutation: the guest clock stands still while the stream waits.
+                using var clockHold = GuestClockHold.Scope.Begin();
+                permutation = MakePermutation(source, options, entry, materializedPlan, specialization, pushDataCursor, key, sourceWasCached,
+                    snapshot, deferTranslation: hasShaderCalls && deferLinking);
             }
             catch (ShaderProgramPendingException) when (entry.RuntimeCallRecords)
             {
@@ -1049,6 +1193,16 @@ internal sealed partial class ShaderProgramCache
         {
             RenderTrace.Write($"ProgramCache hit stage={source.Label} hash=0x{source.Hash:X16} id=0x{permutation.Handle.Id:X16}");
         }
+
+        // A concurrent replan may have replaced the plan that materialized this snapshot. The plan changes only once.
+        if (canRetryReplan && (permutation is null || !ReferenceEquals(materializedPlan, entry.Plan)))
+        {
+            return CompleteProgram(sourceEntry, sourceWasCached, key, source, options, ref pushDataCursor, out stage, deferLinking,
+                canRefuse, out refused, runtimeFallback, preparation, replanRetry: true);
+        }
+
+        if (permutation is null)
+            throw new ShaderProgramPendingException();
 
         if (ReferenceEquals(permutation.Specialization, specialization))
         {
@@ -1083,12 +1237,19 @@ internal sealed partial class ShaderProgramCache
 
     // The permutation another thread added meanwhile, else one compiled under _gate; a deferred translation of a compute
     // program with shader calls leaves the program pending until its worker is done.
-    private ProgramPermutation MakePermutation(ShaderSource source, StageCompileOptions options, ProgramSourceEntry entry,
-        ResourceSpecialization specialization, uint pushDataCursor, ProgramKey? key, bool sourceWasCached, ResourceSnapshot snapshot, bool deferTranslation)
+    private ProgramPermutation? MakePermutation(ShaderSource source, StageCompileOptions options, ProgramSourceEntry entry,
+        ShaderResourcePlan materializedPlan, ResourceSpecialization specialization, uint pushDataCursor, ProgramKey? key, bool sourceWasCached,
+        ResourceSnapshot snapshot, bool deferTranslation)
     {
         lock (_gate)
         {
-            if (FindPermutation(entry, specialization, pushDataCursor) is { } found)
+            // The specialization belongs to the snapshot's plan. Rematerialize it before compiling against the new plan.
+            if (!ReferenceEquals(materializedPlan, entry.Plan))
+            {
+                return null;
+            }
+
+            if (FindPermutation(entry, materializedPlan, specialization, pushDataCursor) is { } found)
             {
                 return found;
             }
@@ -1128,13 +1289,14 @@ internal sealed partial class ShaderProgramCache
         program.Instructions.Select(instruction => instruction.Control).OfType<Gen5ExportControl>()
             .Where(export => export.Target == 32 + location).Aggregate(0u, (mask, export) => mask | export.EnableMask);
 
-    private static ProgramPermutation? FindPermutation(ProgramSourceEntry entry, ResourceSpecialization specialization, uint pushDataCursor)
+    private static ProgramPermutation? FindPermutation(ProgramSourceEntry entry, ShaderResourcePlan plan,
+        ResourceSpecialization specialization, uint pushDataCursor)
     {
         using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramPermutationLookup))
         {
             foreach (var candidate in entry.Permutations)
             {
-                if (Selects(candidate, pushDataCursor, specialization))
+                if (ReferenceEquals(candidate.Plan, plan) && Selects(candidate, pushDataCursor, specialization))
                 {
                     return candidate;
                 }
@@ -1168,6 +1330,32 @@ internal sealed partial class ShaderProgramCache
     private ProgramKey BuildProgramKey(ShaderSource source) =>
         new(source.Stage, source.Hash, (uint)source.UserData.Length, source.CodeSize,
             source.ContinuationAddressOffset, StaticState.ToArray());
+
+    private ResourceRuntimeInputs InputsFor(ShaderResourcePlan plan, ShaderSource source, StageCompileOptions options)
+    {
+        // The readers belong to this cache. A graphics binding has no dispatch state and holds the
+        // original user-data array, so its contents and guest descriptor memory are still read live.
+        ref var last = ref (source.Stage == ShaderStage.Pixel ? ref _pixelInputs : ref _preRasterInputs);
+        bool keep = source.Stage != ShaderStage.Compute && !SharpEmu.Libs.Gpu.Images.ImageClearTrace.Enabled;
+        if (keep && Volatile.Read(ref last) is { } previous && ReferenceEquals(previous.OriginPlan, plan) &&
+            previous.ShaderBase == source.Address && ReferenceEquals(previous.UserData, source.UserData))
+            return previous;
+
+        var inputs = new ResourceRuntimeInputs
+        {
+            OriginPlan = plan, UserData = source.UserData, ShaderBase = source.Address,
+            ReadMemory = _readGuestWord, PrepareWordReads = _prepareGuestWordReads, ReadCleanMemory = _readCleanGuestWord,
+            ReadResidentMemory = _prefetchResidentGuestBytes, IsRangeMapped = _isRangeMapped,
+            ComputeState = ComputeStateOf(source, options),
+            TraceImageCandidate = SharpEmu.Libs.Gpu.Images.ImageClearTrace.Enabled ? TraceCandidates(source.Hash) : null,
+        };
+        if (keep) Volatile.Write(ref last, inputs);
+        return inputs;
+    }
+
+    private Action<uint, uint, ulong, ulong, ReadOnlyMemory<uint>> TraceCandidates(ulong hash) =>
+        (descriptorSource, candidateKey, heap, address, words) =>
+            _imageDescriptorTrace.RecordCandidate(hash, descriptorSource, candidateKey, heap, address, words.Span);
 
     // The compute selector state of a compute stage's inputs, with the dispatch its record counts are proven against.
     private static ComputeSelectorState? ComputeStateOf(ShaderSource source, StageCompileOptions options) =>
@@ -1624,6 +1812,15 @@ internal sealed partial class ShaderProgramCache
             imageNormalizationVersion: source.Registered.Frontend?.ImageNormalizationVersion,
             preferHeapRecords: preferHeapRecords);
 
+    // Whether this draw's indexed image layout differs from the first one the program used; the first draw records its own.
+    private static bool IndexedLayoutChanged(ProgramSourceEntry entry, ResourceSpecialization specialization)
+    {
+        var layout = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(specialization.Images);
+        if (Volatile.Read(ref entry.IndexedImageLayout) is { } first) return !first.AsSpan().SequenceEqual(layout);
+        Interlocked.CompareExchange(ref entry.IndexedImageLayout, layout.ToArray(), null);
+        return false;
+    }
+
     // A program an earlier session had to replan (PreferHeapRecords) is planned so from the start, as its prewarm record is.
     private bool PrefersHeapRecords(ShaderSource source) =>
         _host.SupportsBindlessHeap &&
@@ -1633,7 +1830,8 @@ internal sealed partial class ShaderProgramCache
     // it again so the sampled images the bindless heap can serve are heap records, read at run time through descriptor set 1,
     // instead of table candidates. Only a program that gains a heap record changes; the permutations compiled from the old
     // plan belong to a layout no draw can use again. Returns whether the plan was replaced, by this thread or another.
-    private bool PreferHeapRecords(ShaderSource source, StageCompileOptions options, ProgramSourceEntry entry)
+    private bool PreferHeapRecords(ShaderSource source, StageCompileOptions options, ProgramSourceEntry entry,
+        string reason = "its image table selects more images than a draw can bind")
     {
         if (!_host.SupportsBindlessHeap)
         {
@@ -1653,6 +1851,7 @@ internal sealed partial class ShaderProgramCache
             {
                 if (entry.ReplanWithHeapRecords is not { } replan)
                 {
+                    entry.HeapRecordReplanDeclined = true;
                     return false;
                 }
 
@@ -1660,17 +1859,19 @@ internal sealed partial class ShaderProgramCache
             }
             catch (ResourcePlanException)
             {
+                entry.HeapRecordReplanDeclined = true;
                 return false;
             }
 
             if (!plan.Info.UsesBindlessHeap || plan.HeapRecords.Count <= entry.Plan.HeapRecords.Count)
             {
+                entry.HeapRecordReplanDeclined = true;
                 return false;
             }
 
             Console.Error.WriteLine(
                 $"[GPU][INFO] Shader reads its image descriptors from the bindless heap at run time: stage={source.Label} hash=0x{source.Hash:X16} " +
-                $"shader=0x{source.Address:X16} (its image table selects more images than a draw can bind).");
+                $"shader=0x{source.Address:X16} ({reason}).");
             entry.Plan = plan;
             entry.ClearPermutations();
             return true;
@@ -1805,7 +2006,7 @@ internal sealed partial class ShaderProgramCache
 
             var attribute = info.Attributes[location];
             var numberFormat = 0u;
-            if (Gfx10UnifiedFormat.TryDecode(attribute.Descriptor.Format, out _, out var decodedNumberFormat))
+            if (Gfx10UnifiedFormat.TryDecodeBuffer(attribute.Descriptor.Format, out _, out var decodedNumberFormat))
             {
                 numberFormat = decodedNumberFormat;
             }
@@ -1869,6 +2070,7 @@ internal sealed partial class ShaderProgramCache
     private ProgramPermutation TakeDeferredPermutation(ShaderSource source, StageCompileOptions options, ProgramSourceEntry entry,
         ResourceSpecialization specialization, uint pushDataCursor, ProgramKey key, bool sourceWasCached, ResourceSnapshot snapshot)
     {
+        var plan = entry.Plan;
         if (_pendingTranslations.TryGetValue(source.Hash, out var pending))
         {
             if (!pending.Translation.IsCompleted)
@@ -1877,7 +2079,7 @@ internal sealed partial class ShaderProgramCache
             }
 
             _pendingTranslations.Remove(source.Hash);
-            if (ReferenceEquals(pending.Entry, entry) && pending.Specialization.Equals(specialization) &&
+            if (ReferenceEquals(pending.Entry, entry) && ReferenceEquals(pending.Plan, plan) && pending.Specialization.Equals(specialization) &&
                 pending.PushDataCursor == pushDataCursor)
             {
                 DeferredTranslation translation;
@@ -1894,7 +2096,7 @@ internal sealed partial class ShaderProgramCache
             }
         }
 
-        var (plan, program, compiler) = (entry.Plan, entry.Program, _compiler);
+        var (program, compiler) = (entry.Program, _compiler);
         var (userDataBase, userDataCount) = (source.UserDataBase, (uint)source.UserData.Length);
         var current = options.ComputeInfo!;
         // The fields the request and the layout read, taken now: the dispatch may change its info once it moves on.
@@ -1916,12 +2118,14 @@ internal sealed partial class ShaderProgramCache
         var bufferInt64Atomics = _host.BufferInt64AtomicsEnabled;
         var robustBufferAccess2 = _host.RobustBufferAccess2Enabled;
         var nativeFloat16 = _host.NativeFloat16Conversions;
+        var subgroupVotesAsBallots = _host.SubgroupVotesAsBallots;
         var nonUniformImages = _host.NonUniformSampledImageIndexingEnabled;
+        var roundingModeRte = _host.ShaderRoundingModeRteFloat32Supported;
         var subgroup32 = _host.ComputeRunsOn32LaneSubgroups(current);
         var usesBufferLengths = source.Registered.Frontend?.RequiresExplicitBufferLengths ?? false;
         var tessellationHull = options.TessellationHull;
         var usesTessellationData = options.Tessellation is not null || tessellationHull is not null;
-        _pendingTranslations[source.Hash] = new(entry, specialization, pushDataCursor, Task.Run(() =>
+        _pendingTranslations[source.Hash] = new(entry, plan, specialization, pushDataCursor, Task.Run(() =>
         {
             var resources = ResourceMaterializer.ApplyTo(plan, specialization);
             var layout = AllocateLayout(program, plan, resources, userDataBase, userDataCount, pushDataCursor, info.DispatchThreadDimensions,
@@ -1929,7 +2133,8 @@ internal sealed partial class ShaderProgramCache
             var request = BuildComputeRequest(plan, resources, layout, info, systemRegisters, sharedInt64Atomics, execGuardElision,
                 signedZeroInfNanPreserve, wave64Native, subgroup32, imageInt64Atomics, bufferInt64Atomics: bufferInt64Atomics,
                 robustBufferAccess2: robustBufferAccess2, nativeFloat16Conversions: nativeFloat16, tessellationHull: tessellationHull,
-                nonUniformSampledImageIndexing: nonUniformImages);
+                maxComputeSharedMemoryBytes: _host.MaxComputeSharedMemoryBytes, subgroupVotesAsBallots: subgroupVotesAsBallots,
+                nonUniformSampledImageIndexing: nonUniformImages, roundingModeRteFloat32: roundingModeRte);
             var translated = TranslationDiskCache.TryTranslate(compiler, request,
                 TranslationDiskCache.Key(key, userDataBase, specialization, pushDataCursor, request), out var compiled, out var error);
             return new DeferredTranslation(resources, layout, request, translated, compiled, error);
@@ -1992,39 +2197,48 @@ internal sealed partial class ShaderProgramCache
             var limits = _host.MeshLimits;
             var parameterLocations = MeshShaderConfiguration.ParameterLocations(request);
             var parameterCount = parameterLocations.Length;
-            var (auxiliaryVertexLocations, writesLayer) = SharpEmu.ShaderCompiler.Vulkan.Gen5SpirvTranslator.MeshAuxiliaryOutputs(request);
-            var outputLocations = Math.Max(parameterCount + auxiliaryVertexLocations + (writesLayer ? 3 : 2),
+            var outputs = SharpEmu.ShaderCompiler.Vulkan.Gen5SpirvTranslator.ScanAuxPositionOutputs(request.Program, request.PositionExportControl);
+            if (outputs.ClipCount > limits.MaxClipDistances || outputs.CullCount > limits.MaxCullDistances ||
+                outputs.ClipCount + outputs.CullCount > limits.MaxCombinedClipAndCullDistances)
+                throw new ShaderProgramRejectedException($"The mesh output exceeds a device distance limit: " +
+                    $"clip={outputs.ClipCount}/{limits.MaxClipDistances} cull={outputs.CullCount}/{limits.MaxCullDistances} " +
+                    $"combined={outputs.ClipCount + outputs.CullCount}/{limits.MaxCombinedClipAndCullDistances}.");
+            var payloadBytes = MeshPayloadBytes(mesh);
+            var sharedBytes = MeshDrawPlanner.SharedMemoryBytes(mesh.LocalDataShareDwords, mesh.OutputVertexCapacity, outputs.SharedWordsPerVertex);
+            if (sharedBytes > limits.MaxSharedMemoryBytes || sharedBytes + payloadBytes > limits.MaxPayloadAndSharedMemoryBytes)
+                throw new ShaderProgramRejectedException($"The mesh program exceeds device shared memory limits: bytes={sharedBytes} " +
+                    $"payload={payloadBytes} shared_limit={limits.MaxSharedMemoryBytes} payload_shared_limit={limits.MaxPayloadAndSharedMemoryBytes}.");
+            // The interface locations the module declares: position, the point size and each clip and cull distance element
+            // per vertex, then CullPrimitive (unless the request culls with degenerate triangles), layer and viewport index
+            // per primitive when written. No parameter location may lie past the limit either. The output memory below
+            // packs the distances instead (AuxiliaryPositionOutputs.VertexLocations).
+            var outputLocations = Math.Max(parameterCount + 1 + (int)outputs.InterfaceLocations +
+                (mesh.CullsByDegenerateIndices ? 0 : 1) + (outputs.Layer ? 1 : 0) + (outputs.Viewport ? 1 : 0),
                 parameterCount == 0 ? 0 : (int)parameterLocations[^1] + 1);
             if ((ulong)outputLocations * 4 > limits.MaxOutputComponents)
                 throw new ShaderProgramRejectedException($"The mesh output exceeds the device component limit: " +
                     $"components={outputLocations * 4} limit={limits.MaxOutputComponents}.");
-            // A task-launched program's payload counts in the payload-and-output limit.
-            var payloadBytes = mesh.TaskLaunched ? SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.PayloadWordCount * 4 : 0u;
-            ulong OutputBytes(MeshShaderConfiguration configuration) => configuration.OutputMemoryBytes(parameterCount,
-                limits.OutputPerVertexGranularity, limits.OutputPerPrimitiveGranularity, auxiliaryVertexLocations, writesLayer);
-            bool Fits(ulong bytes) => bytes <= limits.MaxOutputMemoryBytes && bytes + payloadBytes <= limits.MaxPayloadAndOutputMemoryBytes;
-            var outputBytes = OutputBytes(mesh);
-            if (!Fits(outputBytes) && !mesh.CullsByDegenerateIndices &&
-                mesh with { CullsByDegenerateIndices = true } is var degenerate && Fits(OutputBytes(degenerate)))
-            {
-                // A Vulkan mesh shader reserves its whole declared output; without the per-primitive cull output
-                // (culled primitives made degenerate instead) the program fits the device's limit.
-                var cullOutputBytes = outputBytes;
-                request = request.WithMesh(degenerate);
-                mesh = degenerate;
-                outputBytes = OutputBytes(mesh);
-                if (_degenerateCullingReported.TryAdd(source.Hash, 0))
-                    Console.Error.WriteLine($"[GPU][INFO] The mesh program culls by degenerate indices to fit the device's output memory: " +
-                        $"hash=0x{source.Hash:X16} bytes={cullOutputBytes} degenerate_bytes={outputBytes} output_limit={limits.MaxOutputMemoryBytes}.");
-            }
-            if (!Fits(outputBytes))
+            // BuildMeshRequest already dropped the per-primitive cull output when the program did not fit with it (culled
+            // primitives made degenerate instead): a Vulkan mesh shader reserves its whole declared output.
+            var outputBytes = MeshOutputBytes(request, limits);
+            if (outputBytes > limits.MaxOutputMemoryBytes || outputBytes + payloadBytes > limits.MaxPayloadAndOutputMemoryBytes)
                 throw new ShaderProgramRejectedException($"The mesh output exceeds device memory limits: bytes={outputBytes} payload={payloadBytes} " +
                     $"output_limit={limits.MaxOutputMemoryBytes} payload_output_limit={limits.MaxPayloadAndOutputMemoryBytes} " +
-                    $"hash=0x{source.Hash:X16} vertices={mesh.OutputVertexCapacity} primitives={mesh.OutputPrimitiveCapacity} " +
-                    $"parameters={parameterCount} auxiliary={auxiliaryVertexLocations} layer={writesLayer} " +
-                    $"input_primitives={mesh.InputPrimitiveCountPerWorkgroup} input_vertices={mesh.InputVertexCountPerWorkgroup} lds_dwords={mesh.LocalDataShareDwords} " +
-                    $"auxiliary_outputs={SharpEmu.ShaderCompiler.Vulkan.Gen5SpirvTranslator.DescribeMeshAuxiliaryOutputs(request)} " +
+                    $"vertices={mesh.OutputVertexCapacity} primitives={mesh.OutputPrimitiveCapacity} parameters={parameterCount} " +
+                    $"auxiliary_locations={outputs.VertexLocations} layer={outputs.Layer} viewport={outputs.Viewport} " +
+                    $"degenerate_culling={mesh.CullsByDegenerateIndices} hash=0x{source.Hash:X16} shader=0x{source.Address:X16} " +
+                    $"input_primitives={mesh.InputPrimitiveCountPerWorkgroup} input_vertices={mesh.InputVertexCountPerWorkgroup} " +
+                    $"lds_dwords={mesh.LocalDataShareDwords} point_size={outputs.PointSize} clip={outputs.ClipCount} cull={outputs.CullCount} " +
                     $"parameter_components=[{string.Join(' ', parameterLocations.Select(location => $"{location}:{ExportedComponents(request.Program, location):X}"))}].");
+            // Reported once a program fits only without its cull output, and only when it does fit that way.
+            if (mesh.CullsByDegenerateIndices && _degenerateCullingReported.TryAdd(source.Hash, 0))
+            {
+                var cullOutputBytes = (mesh with { CullsByDegenerateIndices = false }).OutputMemoryBytes(parameterCount,
+                    limits.OutputPerVertexGranularity, limits.OutputPerPrimitiveGranularity, outputs.VertexLocations, outputs.Layer,
+                    outputs.Viewport);
+                Console.Error.WriteLine($"[GPU][INFO] The mesh program culls by degenerate indices to fit the device's output memory: " +
+                    $"hash=0x{source.Hash:X16} bytes={cullOutputBytes} degenerate_bytes={outputBytes} output_limit={limits.MaxOutputMemoryBytes}.");
+            }
         }
         var permutationDump = ShaderPermutationDump.WriteInputs(
             source, key, sourceWasCached, _programs.Keys, entry.Permutations,
@@ -2140,7 +2354,7 @@ internal sealed partial class ShaderProgramCache
                     Outputs = [.. options.PixelOutputs],
                     InputEnable = options.PixelInputEnable,
                     InputAddress = options.PixelInputAddress,
-                    Specialization = specialization.Clone(),
+                    Specialization = (snapshot?.CompactImageSpecialization ?? specialization).Clone(),
                     DeviceRecordCounts = plan.DeviceRecordCounts is not null,
                     PreferHeapRecords = plan.PreferredHeapRecords,
                 };
@@ -2169,7 +2383,7 @@ internal sealed partial class ShaderProgramCache
                 RequiredVertexOutputCount = options.RequiredVertexOutputCount,
                 PackedParameterMask = options.PackedParameterMask,
                 MeshOutputLocationMask = options.MeshOutputLocationMask,
-                Specialization = specialization.Clone(),
+                Specialization = (snapshot?.CompactImageSpecialization ?? specialization).Clone(),
                 DeviceRecordCounts = plan.DeviceRecordCounts is not null,
                 PreferHeapRecords = plan.PreferredHeapRecords,
             });
@@ -2192,7 +2406,7 @@ internal sealed partial class ShaderProgramCache
                 PushDataCursor = pushDataCursor,
                 Info = options.ComputeInfo!,
                 SystemRegisters = options.ComputeSystemRegisters,
-                Specialization = specialization.Clone(),
+                Specialization = (snapshot?.CompactImageSpecialization ?? specialization).Clone(),
                 Linked = entry.LinkedPrewarm,
                 DeviceRecordCounts = plan.DeviceRecordCounts is not null,
                 PreferHeapRecords = plan.PreferredHeapRecords,
@@ -2218,13 +2432,14 @@ internal sealed partial class ShaderProgramCache
                 UserDataCount = (uint)source.UserData.Length,
                 PushDataCursor = pushDataCursor,
                 Options = options,
-                Specialization = specialization,
+                Specialization = snapshot?.CompactImageSpecialization ?? specialization,
                 PreferHeapRecords = plan.PreferredHeapRecords,
             });
         }
 
         return new ProgramPermutation
         {
+            Plan = plan,
             Specialization = specialization,
             Program = info,
             Handle = new ShaderProgram(id, module),
@@ -2240,7 +2455,7 @@ internal sealed partial class ShaderProgramCache
         return new ShaderCompileRequest(plan, resources, layout)
         {
             WaveSize = 32,
-            TraceDeviceAddressFaults = SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.TraceEnabled,
+            TraceDeviceAddressFaults = SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.TraceEnabled && plan.Info.UsesDeviceAddresses,
             IeeeMode = info.IeeeMode,
             ScratchDwords = info.ScratchDwords,
             EnableGraphicsSubgroupOperations = !tessellationEvaluation && host.GraphicsSubgroupOperationsEnabled,
@@ -2250,8 +2465,10 @@ internal sealed partial class ShaderProgramCache
             SupportsShaderDeviceClock = host.ShaderDeviceClockEnabled,
             SupportsNonUniformSampledImageIndexing = host.NonUniformSampledImageIndexingEnabled,
             ShaderSignedZeroInfNanPreserveFloat32Supported = host.ShaderSignedZeroInfNanPreserveFloat32Supported,
+            ShaderRoundingModeRteFloat32Supported = host.ShaderRoundingModeRteFloat32Supported,
             RobustBufferAccess2 = host.RobustBufferAccess2Enabled,
             NativeFloat16Conversions = host.NativeFloat16Conversions,
+            SubgroupVotesAsBallots = host.SubgroupVotesAsBallots,
             RequiredVertexOutputCount = options.RequiredVertexOutputCount,
             PackedParameterMask = options.PackedParameterMask,
             Tessellation = options.Tessellation,
@@ -2272,15 +2489,45 @@ internal sealed partial class ShaderProgramCache
         };
     }
 
-    // The mesh request of a program; the prewarm (TryCompileVertexPrewarm) builds the same one.
+    // The mesh request of a program; the prewarm (TryCompileVertexPrewarm) builds the same one. A program whose outputs
+    // do not fit the device's output memory with a CullPrimitiveEXT output culls with degenerate triangles instead (the
+    // limit check then judges that form); every program that fits keeps its translation.
     private static ShaderCompileRequest BuildMeshRequest(IShaderPipelineHost host, ShaderResourcePlan plan,
         SpecializedResourceInfo resources, BindingLayout layout, StageCompileOptions options)
+    {
+        var request = BuildMeshRequest(host, plan, resources, layout, options, degenerateCulledPrimitives: false);
+        var limits = host.MeshLimits;
+        return limits.OutputPerVertexGranularity == 0 || limits.OutputPerPrimitiveGranularity == 0 || MeshOutputsFit(request, limits)
+            ? request
+            : BuildMeshRequest(host, plan, resources, layout, options, degenerateCulledPrimitives: true);
+    }
+
+    // The output storage of a mesh request as the device limit counts it (MeshShaderConfiguration.OutputMemoryBytes).
+    private static ulong MeshOutputBytes(ShaderCompileRequest request, MeshShaderLimits limits)
+    {
+        var outputs = SharpEmu.ShaderCompiler.Vulkan.Gen5SpirvTranslator.ScanAuxPositionOutputs(request.Program, request.PositionExportControl);
+        return request.Mesh!.Value.OutputMemoryBytes(MeshShaderConfiguration.ParameterLocations(request).Length,
+            limits.OutputPerVertexGranularity, limits.OutputPerPrimitiveGranularity, outputs.VertexLocations, outputs.Layer, outputs.Viewport);
+    }
+
+    private static uint MeshPayloadBytes(MeshShaderConfiguration mesh) =>
+        mesh.TaskLaunched ? SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.PayloadWordCount * 4 : 0u;
+
+    private static bool MeshOutputsFit(ShaderCompileRequest request, MeshShaderLimits limits)
+    {
+        var bytes = MeshOutputBytes(request, limits);
+        return bytes <= limits.MaxOutputMemoryBytes &&
+            bytes + MeshPayloadBytes(request.Mesh!.Value) <= limits.MaxPayloadAndOutputMemoryBytes;
+    }
+
+    private static ShaderCompileRequest BuildMeshRequest(IShaderPipelineHost host, ShaderResourcePlan plan,
+        SpecializedResourceInfo resources, BindingLayout layout, StageCompileOptions options, bool degenerateCulledPrimitives)
     {
         var info = options.MeshInfo!;
         return new ShaderCompileRequest(plan, resources, layout)
         {
             WaveSize = info.Geometry.WaveSize,
-            TraceDeviceAddressFaults = SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.TraceEnabled,
+            TraceDeviceAddressFaults = SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.TraceEnabled && plan.Info.UsesDeviceAddresses,
             IeeeMode = info.Geometry.IeeeMode,
             ScratchDwords = info.Geometry.ScratchDwords,
             EnableGraphicsSubgroupOperations = host.GraphicsSubgroupOperationsEnabled,
@@ -2290,6 +2537,7 @@ internal sealed partial class ShaderProgramCache
             SupportsNonUniformSampledImageIndexing = host.NonUniformSampledImageIndexingEnabled,
             RobustBufferAccess2 = host.RobustBufferAccess2Enabled,
             NativeFloat16Conversions = host.NativeFloat16Conversions,
+            SubgroupVotesAsBallots = host.SubgroupVotesAsBallots,
             RequiredVertexOutputCount = options.RequiredVertexOutputCount,
             PositionExportControl = info.Geometry.PositionExportControl,
             PackedParameterMask = options.PackedParameterMask,
@@ -2306,7 +2554,8 @@ internal sealed partial class ShaderProgramCache
             Mesh = new MeshShaderConfiguration(info.Geometry.OutputVertexCapacity, info.Geometry.OutputPrimitiveCapacity,
                 info.Geometry.ProvokingVertex, info.Geometry.InputPrimitiveCountPerWorkgroup, info.Geometry.InputVertexCountPerWorkgroup,
                 info.Geometry.LocalDataShareDwords, info.Geometry.InputTriangleStrip, info.Execution.DeviceSubgroupLaneCount,
-                info.Geometry.InputPointList, info.Geometry.InputLineList, TaskLaunched: info.Geometry.TaskLaunched),
+                info.Geometry.InputPointList, info.Geometry.InputLineList, TaskLaunched: info.Geometry.TaskLaunched,
+                CullsByDegenerateIndices: degenerateCulledPrimitives),
         };
     }
 
@@ -2320,7 +2569,7 @@ internal sealed partial class ShaderProgramCache
         return new ShaderCompileRequest(plan, resources, layout)
         {
             WaveSize = 32,
-            TraceDeviceAddressFaults = SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.TraceEnabled,
+            TraceDeviceAddressFaults = SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.TraceEnabled && plan.Info.UsesDeviceAddresses,
             IeeeMode = info.IeeeMode,
             ScratchDwords = info.ScratchDwords,
             EnableGraphicsSubgroupOperations = host.GraphicsSubgroupOperationsEnabled,
@@ -2330,18 +2579,24 @@ internal sealed partial class ShaderProgramCache
             SupportsShaderDeviceClock = host.ShaderDeviceClockEnabled,
             SupportsNonUniformSampledImageIndexing = host.NonUniformSampledImageIndexingEnabled,
             ShaderSignedZeroInfNanPreserveFloat32Supported = host.ShaderSignedZeroInfNanPreserveFloat32Supported,
+            ShaderRoundingModeRteFloat32Supported = host.ShaderRoundingModeRteFloat32Supported,
             RobustBufferAccess2 = host.RobustBufferAccess2Enabled,
             NativeFloat16Conversions = host.NativeFloat16Conversions,
+            SubgroupVotesAsBallots = host.SubgroupVotesAsBallots,
             PixelOutputs = options.PixelOutputs,
             PixelDepthExportEnable = info.DepthExportEnable,
+            PixelStencilRefExportEnable = info.StencilRefExportEnable,
+            SupportsShaderStencilExport = host.ShaderStencilExportSupported,
             PixelEarlyDepth = info.EarlyDepth,
             PixelInputEnable = options.PixelInputEnable,
+            PixelFrontFaceAllBits = info.FrontFaceAllBits,
             PixelCustomInterpolationMask = info.CustomInterpolationMask,
             SupportsPerVertexPixelInputs = host.PerVertexPixelInputsSupported,
             PixelInputAddress = options.PixelInputAddress,
             PixelInputCntl = interpolators,
             MipStatisticsSubgroupReduction = host.MipStatisticsSubgroupReduction,
             SubgroupArithmetic = host.PixelSubgroupArithmetic,
+            FragmentSubgroupQuad = host.FragmentSubgroupQuad,
         };
     }
 
@@ -2375,7 +2630,8 @@ internal sealed partial class ShaderProgramCache
                     sharedInt64Atomics, _host.ExecGuardElisionEnabled, signedZeroInfNanPreserve, _host.ComputeWave64SubgroupNative,
                     _host.ComputeRunsOn32LaneSubgroups(options.ComputeInfo!), imageInt64Atomics, shaderDeviceClock,
                     bufferInt64Atomics, _host.RobustBufferAccess2Enabled, _host.NativeFloat16Conversions, options.TessellationHull,
-                    _host.NonUniformSampledImageIndexingEnabled);
+                    _host.MaxComputeSharedMemoryBytes, _host.SubgroupVotesAsBallots, _host.NonUniformSampledImageIndexingEnabled,
+                    _host.ShaderRoundingModeRteFloat32Supported);
         }
     }
 
@@ -2406,7 +2662,8 @@ internal sealed partial class ShaderProgramCache
         bool signedZeroInfNanPreserve, bool hostWave64Supported = false, bool hostComputeSubgroup32 = false,
         bool imageInt64Atomics = false, bool shaderDeviceClock = false, bool bufferInt64Atomics = false,
         bool robustBufferAccess2 = false, bool nativeFloat16Conversions = false, Gen5TessellationHullInfo? tessellationHull = null,
-        bool nonUniformSampledImageIndexing = false) =>
+        uint maxComputeSharedMemoryBytes = ShaderCompileRequest.OfflineComputeSharedMemoryBytes, bool subgroupVotesAsBallots = false,
+        bool nonUniformSampledImageIndexing = false, bool roundingModeRteFloat32 = false) =>
         new(plan, resources, layout)
         {
             WaveSize = info.WaveSize,
@@ -2414,9 +2671,10 @@ internal sealed partial class ShaderProgramCache
             CooperativeWave64Workgroup = tessellationHull is not null,
             HostWave64Supported = info.WaveSize == 64 && hostWave64Supported,
             HostComputeSubgroup32 = info.WaveSize == 64 && !hostWave64Supported && hostComputeSubgroup32,
+            MaxComputeSharedMemoryBytes = maxComputeSharedMemoryBytes,
             EnableExecGuardElision = info.WaveSize != 64 || execGuardElision,
             IeeeMode = info.IeeeMode,
-            TraceDeviceAddressFaults = SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.TraceEnabled,
+            TraceDeviceAddressFaults = SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.TraceEnabled && plan.Info.UsesDeviceAddresses,
             ScratchDwords = info.ScratchDwords,
             SupportsSharedInt64Atomics = sharedInt64Atomics,
             SupportsImageInt64Atomics = imageInt64Atomics,
@@ -2424,8 +2682,10 @@ internal sealed partial class ShaderProgramCache
             SupportsShaderDeviceClock = shaderDeviceClock,
             SupportsNonUniformSampledImageIndexing = nonUniformSampledImageIndexing,
             ShaderSignedZeroInfNanPreserveFloat32Supported = signedZeroInfNanPreserve,
+            ShaderRoundingModeRteFloat32Supported = roundingModeRteFloat32,
             RobustBufferAccess2 = robustBufferAccess2,
             NativeFloat16Conversions = nativeFloat16Conversions,
+            SubgroupVotesAsBallots = subgroupVotesAsBallots,
             ComputeSystemRegisters = systemRegisters,
             LocalDataShareDwords = info.LocalDataShareDwords,
             LocalSizeX = Math.Max(info.ThreadsX, 1),
@@ -2439,7 +2699,8 @@ internal sealed partial class ShaderProgramCache
         bool imageInt64Atomics = false, bool shaderDeviceClock = false, bool bindlessHeap = false,
         StableImageDescriptorLimits stableImageLimits = default, bool bufferInt64Atomics = false, bool robustBufferAccess2 = false,
         bool nativeFloat16Conversions = false, bool tableBlocks = false, Func<ulong, IShaderFrontend?>? frontendOf = null,
-        bool nonUniformSampledImageIndexing = false)
+        uint maxComputeSharedMemoryBytes = ShaderCompileRequest.OfflineComputeSharedMemoryBytes, bool subgroupVotesAsBallots = false,
+        bool nonUniformSampledImageIndexing = false, bool roundingModeRteFloat32 = false)
     {
         compiled = null;
         layout = null;
@@ -2491,7 +2752,7 @@ internal sealed partial class ShaderProgramCache
                 imageNormalizationVersion: frontend?.ImageNormalizationVersion,
                 preferHeapRecords: record.PreferHeapRecords);
             // A record's storage image selects as the session keeps them (RuntimeImageSwizzle.Canonical).
-            var specialization = RuntimeImageSwizzle.Canonical(plan, record.Specialization);
+            var specialization = ResourceMaterializer.CanonicalPrewarm(plan, record.Specialization);
             var resources = ResourceMaterializer.ApplyTo(plan, specialization);
             layout = AllocateLayout(program, plan, resources, record.UserDataBase, record.UserDataCount, record.PushDataCursor,
                 record.Info.DispatchThreadDimensions, usesBufferLengths: frontend?.RequiresExplicitBufferLengths ?? false,
@@ -2499,11 +2760,29 @@ internal sealed partial class ShaderProgramCache
             var request = BuildComputeRequest(plan, resources, layout, record.Info, record.SystemRegisters,
                 sharedInt64Atomics, execGuardElision, signedZeroInfNanPreserve, hostWave64Supported, hostComputeSubgroup32,
                 imageInt64Atomics, shaderDeviceClock, bufferInt64Atomics, robustBufferAccess2, nativeFloat16Conversions,
-                nonUniformSampledImageIndexing: nonUniformSampledImageIndexing);
-            // Keyed as the session keys the program (BuildProgramKey), so a later session loads it instead of translating it.
-            var options = new StageCompileOptions { ComputeInfo = record.Info };
+                maxComputeSharedMemoryBytes: maxComputeSharedMemoryBytes, subgroupVotesAsBallots: subgroupVotesAsBallots,
+                nonUniformSampledImageIndexing: nonUniformSampledImageIndexing, roundingModeRteFloat32: roundingModeRteFloat32);
+            // A linked record compiles without the translation cache. Its session looks the program up under the caller's
+            // key, which carries the caller's device record count option; the record keeps only whether the linked plan has
+            // counts (it never does), so a store under the key rebuilt below would never be read.
+            if (record.Linked is not null)
+            {
+                return compiler.TryCompileProgram(request, out compiled, out error) && compiled is not null;
+            }
+
+            // A plain record translates through the translation cache under the key its session's translation has
+            // (BuildProgramKey: the compute static state of its input, with the device record counts it was planned with;
+            // CompilePermutation adds its user data, specialization and push data cursor), so the next prewarm of this build,
+            // and the session's request for the variant, take the SPIR-V from disk instead of translating it again (seconds
+            // each for the largest programs).
+            var options = new StageCompileOptions { ComputeInfo = record.Info, ComputeSystemRegisters = record.SystemRegisters };
+            if (!record.DeviceRecordCounts)
+            {
+                options = options.WithoutDeviceRecordCounts();
+            }
+
             var state = new List<uint>();
-            BuildStaticState(ShaderStage.Compute, record.DeviceRecordCounts ? options : options.WithoutDeviceRecordCounts(), state);
+            BuildStaticState(ShaderStage.Compute, options, state);
             var key = new ProgramKey(ShaderStage.Compute, record.Hash, record.UserDataCount, record.CodeSize,
                 record.ContinuationAddressOffset, [.. state]);
             return TranslationDiskCache.TryTranslate(compiler, request,
@@ -2595,7 +2874,7 @@ internal sealed partial class ShaderProgramCache
                 imageNormalizationVersion: frontend?.ImageNormalizationVersion,
                 preferHeapRecords: record.PreferHeapRecords);
             // A record's storage image selects as the session keeps them (RuntimeImageSwizzle.Canonical).
-            var specialization = RuntimeImageSwizzle.Canonical(plan, record.Specialization);
+            var specialization = ResourceMaterializer.CanonicalPrewarm(plan, record.Specialization);
             var resources = ResourceMaterializer.ApplyTo(plan, specialization);
             layout = AllocateLayout(program, plan, resources, record.UserDataBase, record.UserDataCount, record.PushDataCursor, false,
                 usesBufferLengths: frontend?.RequiresExplicitBufferLengths ?? false,
@@ -2674,7 +2953,7 @@ internal sealed partial class ShaderProgramCache
                 imageNormalizationVersion: frontend?.ImageNormalizationVersion,
                 preferHeapRecords: record.PreferHeapRecords);
             // A record's storage image selects as the session keeps them (RuntimeImageSwizzle.Canonical).
-            var specialization = RuntimeImageSwizzle.Canonical(plan, record.Specialization);
+            var specialization = ResourceMaterializer.CanonicalPrewarm(plan, record.Specialization);
             var resources = ResourceMaterializer.ApplyTo(plan, specialization);
             layout = AllocateLayout(program, plan, resources, record.UserDataBase, record.UserDataCount, record.PushDataCursor, false,
                 usesMeshDrawParameters: record.Mesh, pushDataAtTop: PushDataAtTop(stage), tableBlocks: UsesTableBlocks(host, stage),

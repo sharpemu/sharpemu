@@ -74,17 +74,56 @@ public static partial class AgcExports
     ExportName = "sceAgcDriverRegisterResource",
     Target = Generation.Gen5,
     LibraryName = "libSceAgc")]
+    // (uint32_t* handle, uint32_t owner, const void* memory, uint64_t size, const char* name, uint32_t type,
+    // uint64_t userData): libraries register each shader at its code address under its name.
     public static int DriverRegisterResource(CpuContext ctx)
     {
-        var resourceAddress = ctx[CpuRegister.Rdi];
+        var handleAddress = ctx[CpuRegister.Rdi];
         var owner = (uint)ctx[CpuRegister.Rsi];
-        var nameAddress = ctx[CpuRegister.Rdx];
-        var type = (uint)ctx[CpuRegister.R8];
-        var flags = (uint)ctx[CpuRegister.R9];
+        var memoryAddress = ctx[CpuRegister.Rdx];
+        var size = ctx[CpuRegister.Rcx];
+        var nameAddress = ctx[CpuRegister.R8];
+        var type = (uint)ctx[CpuRegister.R9];
 
         TraceAgc(
-            $"agc.driver_register_resource resource=0x{resourceAddress:X16} owner={owner} " +
-            $"name=0x{nameAddress:X16} type={type} flags={flags}");
+            $"agc.driver_register_resource handle=0x{handleAddress:X16} owner={owner} memory=0x{memoryAddress:X16} " +
+            $"size=0x{size:X} name=0x{nameAddress:X16} type={type}");
+        var name = nameAddress != 0 &&
+            TryReadGuestCString(ctx, nameAddress, ResourceRegistrationMaxNameLength, out var nameBytes)
+                ? System.Text.Encoding.UTF8.GetString(nameBytes)
+                : string.Empty;
+        if (handleAddress != 0)
+        {
+            var state = _submittedGpuStates.GetValue(CanonicalMemory(ctx.Memory), static _ => new SubmittedGpuState());
+            uint handle;
+            ulong epoch;
+            lock (state.Gate)
+            {
+                do
+                {
+                    handle = state.NextResource++;
+                }
+                while (handle == 0 || state.RegisteredResources.ContainsKey(handle));
+
+                state.RegisteredResources[handle] = new RegisteredAgcResource(owner, memoryAddress, size, name, type, 0);
+                epoch = state.ResourceRegistrationEpoch;
+            }
+
+            if (!ctx.TryWriteUInt32(handleAddress, handle))
+            {
+                // The guest never learns the handle, so nothing could release the resource. A reset since the insert may
+                // have handed the handle to another registration, which stays.
+                lock (state.Gate)
+                {
+                    if (state.ResourceRegistrationEpoch == epoch)
+                    {
+                        state.RegisteredResources.Remove(handle);
+                    }
+                }
+
+                return ctx.SetReturn(OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+            }
+        }
 
         return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_OK);
     }
@@ -146,6 +185,7 @@ public static partial class AgcExports
         lock (state.Gate)
         {
             state.ResourceRegistrationInitialized = true;
+            state.ResourceRegistrationEpoch++;
             state.ResourceRegistrationMemory = memoryAddress;
             state.ResourceRegistrationMemorySize = memorySize;
             state.ResourceRegistrationMaxOwners = (uint)ownerCount;

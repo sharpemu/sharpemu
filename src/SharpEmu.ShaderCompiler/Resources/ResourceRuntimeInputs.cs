@@ -8,10 +8,16 @@ namespace SharpEmu.ShaderCompiler.Resources;
 // Reads one dword of guest memory; false when the address cannot be read.
 public delegate bool GuestWordReader(ulong address, out uint word);
 
+// Told the addresses a set of word reads is about to read, so a host whose reader waits for GPU-written memory can bring
+// several of them in at once. It changes no word the reads return.
+public delegate void GuestWordReadsPreparer(ReadOnlySpan<ulong> addresses);
+
 // What one draw supplies to materialise a plan: its user data, the shader base and
 // the two memory readers. The clean reader refuses memory the GPU may still own.
 public sealed class ResourceRuntimeInputs
 {
+    // An unmodified set of program inputs can also identify the plan to revalidate.
+    internal ShaderResourcePlan? OriginPlan { get; init; }
     public IReadOnlyList<uint> UserData { get; init; } = [];
     public ulong ShaderBase { get; init; }
     public GuestWordReader? ReadMemory { get; init; }
@@ -29,11 +35,15 @@ public sealed class ResourceRuntimeInputs
 
     public bool ReadsClean { get; init; }
 
+    // Told the words a level of a materialization program reads through ReadMemory before it reads them; it belongs to
+    // that reader, so inputs with another reader drop it.
+    public GuestWordReadsPreparer? PrepareWordReads { get; init; }
+
     internal ResourceRuntimeInputs WithComputeState(ComputeSelectorState state) => new()
     {
         UserData = UserData, ShaderBase = ShaderBase, ReadMemory = ReadMemory, ReadCleanMemory = ReadCleanMemory,
         ComputeState = state, IsRangeMapped = IsRangeMapped, TraceImageCandidate = TraceImageCandidate,
-        TablePhase = TablePhase, ReadResidentMemory = ReadResidentMemory, ReadsClean = ReadsClean,
+        TablePhase = TablePhase, ReadResidentMemory = ReadResidentMemory, ReadsClean = ReadsClean, PrepareWordReads = PrepareWordReads,
     };
 
     public ResourceRuntimeInputs WithReader(GuestWordReader? reader) => new()
@@ -48,6 +58,7 @@ public sealed class ResourceRuntimeInputs
         TablePhase = TablePhase,
         ReadResidentMemory = ReadResidentMemory,
         ReadsClean = ReadsClean || ReferenceEquals(reader, ReadCleanMemory),
+        PrepareWordReads = ReferenceEquals(reader, ReadMemory) ? PrepareWordReads : null,
     };
 
     // The inputs of a linked plan whose call entries read their arguments from user data
@@ -86,6 +97,7 @@ public sealed class ResourceRuntimeInputs
             TablePhase = TablePhase,
             ReadResidentMemory = ReadResidentMemory,
             ReadsClean = ReadsClean,
+            PrepareWordReads = PrepareWordReads,
         };
     }
 }

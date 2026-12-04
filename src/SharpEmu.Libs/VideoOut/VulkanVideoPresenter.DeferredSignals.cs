@@ -43,7 +43,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 foreach (var publication in Publications) publication();
             }
         }
-        public bool HasPendingMemoryPublication(ulong address, ulong size) => _guestPublications.HasLabelOverlap(address, size);
+        public bool HasPendingMemoryPublication(ulong address, ulong size) => _guestPublications.HasOverlap(address, size);
 
         public bool TryReadDeferredLabel(int queueId, ulong address, ulong size, out bool deferred, out ulong value)
         {
@@ -266,7 +266,7 @@ internal static unsafe partial class VulkanVideoPresenter
                         if (hasSignal) _endOfPipe.CompleteDeferred(in write);
                         if (write.FlipRequestId != 0)
                         {
-                            if (write.FlipIndex == -1) VideoOutExports.ReleaseNoBufferFlip(-1, write.FlipRequestId);
+                            if (write.FlipIndex is -1 or -2) PresentSpecialFlip(write.FlipIndex, write.FlipRequestId);
                             if (_flipPublications?.TryRemove(write.FlipRequestId, out var capture) == true && capture != entry)
                                 _guestPublications.Publish(capture, static () => { });
                         }

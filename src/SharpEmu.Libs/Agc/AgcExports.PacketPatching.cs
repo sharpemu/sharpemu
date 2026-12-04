@@ -13,6 +13,62 @@ public static partial class AgcExports
 
     private const OrbisGen2Result InvalidAcquireMemPacketResult = unchecked((OrbisGen2Result)0x8A6C000C);
 
+    [SysAbiExport(Nid = "K2mciNVxUCE", ExportName = "sceAgcSetNop",
+        Target = Generation.Gen5, LibraryName = "libSceAgc")]
+    public static int SetNop(CpuContext ctx)
+    {
+        var packet = ctx[CpuRegister.Rdi];
+        if (packet == 0 || (packet & 3) != 0)
+            return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+        if (!TryReadUInt32(ctx, packet, out var header))
+            return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+        if ((header >> 30) == 2)
+            return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_OK);
+        if ((header >> 30) != 3)
+            return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+        // A header-only NOP is one dword and already a NOP: a marker word would land on the next packet's header.
+        if (PacketHeader.IsHeaderOnlyNop(header))
+            return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_OK);
+
+        // One NOP over all 0x4001 dwords of a longest packet would read as header-only, so a header-only NOP ends it.
+        var length = Pm4Length(header);
+        if (length == PacketHeader.MaxLength)
+        {
+            if (!TryWriteUInt32(ctx, packet + (ulong)(length - 1) * sizeof(uint), PacketHeader.HeaderOnlyNop))
+                return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+            length--;
+        }
+
+        // Plain NOPs can carry a marker in the first payload word.
+        return SetReturn(ctx, TryWriteCommandDwords(ctx, packet, Pm4(length, ItNop, RZero), 0)
+            ? OrbisGen2Result.ORBIS_GEN2_OK : OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    }
+
+    [SysAbiExport(Nid = "ORWsxIbk4TE", ExportName = "sceAgcCondExecPatchSetEnd",
+        Target = Generation.Gen5, LibraryName = "libSceAgc")]
+    public static int CondExecPatchSetEnd(CpuContext ctx)
+    {
+        var packet = ctx[CpuRegister.Rdi];
+        var end = ctx[CpuRegister.Rsi];
+        const uint packetBytes = 5 * sizeof(uint);
+        if (packet == 0 || ((packet | end) & 3) != 0 || end < packet ||
+            end - packet < packetBytes || end - packet > packetBytes + 0x3FFF * sizeof(uint))
+            return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+
+        if (!TryGetPacketIdentity(ctx, packet, out var opcode, out _, out var header))
+            return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+        if ((header >> 30) != 3 || opcode != ItCondExec || Pm4Length(header) != 5)
+            return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+
+        var dwords = (uint)(end - packet - packetBytes) / sizeof(uint);
+        return SetReturn(ctx, TryPatchUInt32Bits(ctx, packet + 16, 0x3FFF, dwords)
+            ? OrbisGen2Result.ORBIS_GEN2_OK : OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    }
+
+    [SysAbiExport(Nid = "k-JpyR2dYAM", ExportName = "sceAgcAsyncCondExecPatchSetEnd",
+        Target = Generation.Gen5, LibraryName = "libSceAgc")]
+    public static int AsyncCondExecPatchSetEnd(CpuContext ctx) => CondExecPatchSetEnd(ctx);
+
     [SysAbiExport(Nid = "W0WEyog0f74", ExportName = "sceAgcAcquireMemSetEngine",
         Target = Generation.Gen5, LibraryName = "libSceAgc")]
     public static int AcquireMemSetEngine(CpuContext ctx)
@@ -45,34 +101,39 @@ public static partial class AgcExports
     #pragma warning disable SHEM006
     [SysAbiExport(Nid = "Ikfdt-rIqCE", ExportName = "sceAgcUnknownIkfdt",
         Target = Generation.Gen5, LibraryName = "libSceAgc")]
-    public static int UnknownIkfdt(CpuContext ctx) => PatchIndirectBufferTarget(ctx);
+    public static int UnknownIkfdt(CpuContext ctx) => PatchIndirectBufferTarget(ctx, conditional: false);
 
     // Uncatalogued name; the NID and import library identify this AGC export.
-    // Observed ABI: the one of sceAgcUnknownIkfdt. A title calls it with the packet sceAgcCbBranch returned,
-    // right after writing the NOP it points the branch at.
+    // The conditional packet contains two target records. This export patches the then record.
     [SysAbiExport(Nid = "7Wa3aeJgeVU", ExportName = "sceAgcUnknown7Wa3ae",
         Target = Generation.Gen5, LibraryName = "libSceAgc")]
-    public static int Unknown7Wa3ae(CpuContext ctx) => PatchIndirectBufferTarget(ctx);
+    public static int Unknown7Wa3ae(CpuContext ctx) => PatchIndirectBufferTarget(ctx, conditional: true);
 
-    private static int PatchIndirectBufferTarget(CpuContext ctx)
+    private static uint IndirectTargetControl(uint cachePolicy, uint dwords) =>
+        ((cachePolicy & 3) << 28) | (dwords & 0xFFFFFu);
+
+    private static int PatchIndirectBufferTarget(CpuContext ctx, bool conditional)
     {
         var packet = ctx[CpuRegister.Rdi];
         var cachePolicy = (uint)ctx[CpuRegister.Rsi];
         var target = ctx[CpuRegister.Rdx];
         var dwords = (uint)ctx[CpuRegister.Rcx];
-        if (cachePolicy > 3 || dwords > 0xFFFFFu ||
-            !TryGetPacketIdentity(ctx, packet, out var opcode, out _) ||
+        var expectedDwords = conditional ? ConditionalIndirectBufferDwords : 4u;
+        var targetField = packet + (conditional ? 32UL : 4UL);
+        uint low = 0;
+        if (!TryGetPacketIdentity(ctx, packet, out var opcode, out _) ||
             opcode != ItIndirectBuffer ||
-            !TryReadUInt32(ctx, packet, out var header) ||
-            ((header >> 16) & 0x3FFFu) != 2 ||
-            !TryReadUInt32(ctx, packet + 12, out var control))
+            !TryReadUInt32(ctx, packet, out var header) || Pm4Length(header) != expectedDwords ||
+            (conditional && !TryReadUInt32(ctx, targetField, out low)) ||
+            !TryReadUInt32(ctx, targetField + 8, out var control))
             return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
 
         // Preserve call/chain mode and every other control bit.
-        control = (control & ~0x300F_FFFFu) | (cachePolicy << 28) | dwords;
-        return TryWriteUInt32(ctx, packet + 4, (uint)target) &&
-               TryWriteUInt32(ctx, packet + 8, (uint)(target >> 32) & 0xFFFFu) &&
-               TryWriteUInt32(ctx, packet + 12, control)
+        control = (control & ~0x300F_FFFFu) | IndirectTargetControl(cachePolicy, dwords);
+        var addressLow = conditional ? (low & 3) | ((uint)target & ~3u) : (uint)target;
+        return TryWriteUInt32(ctx, targetField, addressLow) &&
+               TryWriteUInt32(ctx, targetField + 4, (uint)(target >> 32)) &&
+               TryWriteUInt32(ctx, targetField + 8, control)
             ? SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_OK)
             : SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
     }
@@ -159,16 +220,11 @@ public static partial class AgcExports
     {
         var commandAddress = ctx[CpuRegister.Rdi];
         var destinationAddress = ctx[CpuRegister.Rsi];
-        if (!TryGetPacketIdentity(ctx, commandAddress, out var op, out var register) ||
-            op != ItNop ||
-            register != RDmaData ||
-            !TryReadUInt32(ctx, commandAddress, out var header))
+        if (!TryGetDmaPatchOffset(ctx, commandAddress, source: false, out var destinationOffset))
         {
             return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
         }
 
-        var packetLength = ((header >> 16) & 0x3FFFu) + 2;
-        var destinationOffset = packetLength == 7 ? 4UL : 16UL;
         return ctx.TryWriteUInt64(commandAddress + destinationOffset, destinationAddress)
             ? SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_OK)
             : SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
@@ -185,19 +241,29 @@ public static partial class AgcExports
     {
         var commandAddress = ctx[CpuRegister.Rdi];
         var sourceValue = ctx[CpuRegister.Rsi];
-        if (!TryGetPacketIdentity(ctx, commandAddress, out var op, out var register) ||
-            op != ItNop ||
-            register != RDmaData ||
-            !TryReadUInt32(ctx, commandAddress, out var header))
+        if (!TryGetDmaPatchOffset(ctx, commandAddress, source: true, out var sourceOffset))
         {
             return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
         }
 
-        var packetLength = ((header >> 16) & 0x3FFFu) + 2;
-        var sourceOffset = packetLength == 7 ? 12UL : 24UL;
         return ctx.TryWriteUInt64(commandAddress + sourceOffset, sourceValue)
             ? SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_OK)
             : SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    }
+
+    private static bool TryGetDmaPatchOffset(CpuContext ctx, ulong address, bool source, out ulong offset)
+    {
+        offset = 0;
+        if (!TryGetPacketIdentity(ctx, address, out var op, out var code, out var header))
+            return false;
+        var length = Pm4Length(header);
+        if (op == PacketOpcode.DmaData && length == 7)
+            offset = source ? 8UL : 16UL;
+        else if (op == ItNop && code == RDmaData && length == 7)
+            offset = source ? 12UL : 4UL;
+        else if (op == ItNop && code == RDmaData && length == 8)
+            offset = source ? 24UL : 16UL;
+        return offset != 0;
     }
 
     [SysAbiExport(
@@ -412,13 +478,19 @@ public static partial class AgcExports
     {
         var commandAddress = ctx[CpuRegister.Rdi];
         var address = ctx[CpuRegister.Rsi];
-        if (!TryGetPacketIdentity(ctx, commandAddress, out var op, out var register) ||
-            op != ItNop ||
-            register != RReleaseMem)
-        {
+        if (!TryGetReleaseMemLayout(ctx, commandAddress, out var hardware))
             return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
-        }
+        if (!TryReadUInt32(ctx, commandAddress + 8, out var control))
+            return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+        if (((control >> 24) & 7) == 4)
+            return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_OK);
 
+        if (hardware)
+        {
+            if (!TryReadUInt32(ctx, commandAddress + 12, out var low))
+                return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+            address = (address & ~3UL) | (low & 3);
+        }
         return ctx.TryWriteUInt64(commandAddress + 12, address)
             ? SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_OK)
             : SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
@@ -432,16 +504,15 @@ public static partial class AgcExports
     public static int QueueEndOfPipeActionPatchGcrCntl(CpuContext ctx)
     {
         var commandAddress = ctx[CpuRegister.Rdi];
-        if (!IsAgcReleaseMemPacket(ctx, commandAddress))
+        if (!TryGetReleaseMemLayout(ctx, commandAddress, out var hardware))
         {
             return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
         }
 
-        return TryPatchUInt32Bits(
-                ctx,
-                commandAddress + 8,
-                0x0000_FFFFu,
-                (uint)ctx[CpuRegister.Rsi] & 0xFFFFu)
+        var gcr = (uint)ctx[CpuRegister.Rsi];
+        return (hardware
+            ? TryPatchUInt32Bits(ctx, commandAddress + 4, 0xFFFu << 12, gcr << 12)
+            : TryPatchUInt32Bits(ctx, commandAddress + 8, 0xFFFFu, gcr))
             ? SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_OK)
             : SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
     }
@@ -454,10 +525,16 @@ public static partial class AgcExports
     public static int QueueEndOfPipeActionPatchData(CpuContext ctx)
     {
         var commandAddress = ctx[CpuRegister.Rdi];
-        if (!IsAgcReleaseMemPacket(ctx, commandAddress))
+        if (!TryGetReleaseMemLayout(ctx, commandAddress, out var hardware))
         {
             return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
         }
+
+        if (!TryReadUInt32(ctx, commandAddress + 8, out var control))
+            return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+        uint selection = hardware ? control >> 29 : (control >> 16) & 7;
+        if (((control >> 24) & 7) == 4 || selection == 5)
+            return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_OK);
 
         return ctx.TryWriteUInt64(commandAddress + 20, ctx[CpuRegister.Rsi])
             ? SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_OK)
@@ -472,27 +549,26 @@ public static partial class AgcExports
     public static int QueueEndOfPipeActionPatchType(CpuContext ctx)
     {
         var commandAddress = ctx[CpuRegister.Rdi];
-        var dataSelection = (uint)ctx[CpuRegister.Rsi];
-        TraceAgc(
-            $"agc.eop_patch_type cmd=0x{commandAddress:X16} value=0x{dataSelection:X8}");
-        if (dataSelection > 3 || !IsAgcReleaseMemPacket(ctx, commandAddress))
-        {
+        var action = (byte)ctx[CpuRegister.Rsi];
+        if (!TryGetReleaseMemLayout(ctx, commandAddress, out var hardware))
             return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
-        }
 
-        return TryPatchUInt32Bits(
-                ctx,
-                commandAddress + 8,
-                0x00FF_0000u,
-                dataSelection << 16)
+        var eventIndex = action >= 0x2F ? 6u : 5u;
+        var value = (uint)(action & 0x3F);
+        return TryPatchUInt32Bits(ctx, commandAddress + 4, hardware ? 0xF3Fu : 0xFFu,
+                hardware ? value | (eventIndex << 8) : value)
             ? SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_OK)
             : SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
     }
 
-    private static bool IsAgcReleaseMemPacket(CpuContext ctx, ulong commandAddress) =>
-        TryGetPacketIdentity(ctx, commandAddress, out var op, out var register) &&
-        op == ItNop &&
-        register == RReleaseMem;
+    private static bool TryGetReleaseMemLayout(CpuContext ctx, ulong address, out bool hardware)
+    {
+        hardware = false;
+        if (!TryGetPacketIdentity(ctx, address, out var op, out var code))
+            return false;
+        hardware = op == PacketOpcode.ReleaseMemory;
+        return hardware || (op == ItNop && code == RReleaseMem);
+    }
 
     private static bool TryPatchUInt32Bits(
         CpuContext ctx,

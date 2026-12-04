@@ -68,6 +68,23 @@ internal sealed class FailingHostViews : IHostViewMemory
         return _inner.TryCreateBacking(size, out backing, out failure);
     }
 
+    // Forwarded, not left to the interface defaults: the defaults commit the whole backing up front and never commit
+    // its pages later, which a host that reserves the backing and commits on demand does not do.
+    public bool TryCreateDemandCommittedBacking(ulong size, out HostBackingObject? backing, out HostViewFailure failure)
+    {
+        if (ShouldFail(Op.CreateBacking))
+        {
+            backing = null;
+            failure = HostViewFailure.BackingUnavailable;
+            return false;
+        }
+
+        return _inner.TryCreateDemandCommittedBacking(size, out backing, out failure);
+    }
+
+    public bool CommitBacking(HostBackingObject backing, ulong offset, ulong size) =>
+        _inner.CommitBacking(backing, offset, size);
+
     public ulong ReserveHole(ulong address, ulong size)
     {
         BeforeReserveHole?.Invoke(address, size);

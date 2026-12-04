@@ -119,6 +119,30 @@ public sealed partial class GuestImageCacheTests
     }
 
     [Fact]
+    public void TexelSynchronizationRequiresAValidRangeStartingAtTheImage()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x400000, ReadWrite);
+        var request = Color32(address + 0x330000);
+        var id = harness.Acquire(ref request);
+        harness.MarkGpuWritten(id);
+        var start = request.Description.Data.Address;
+        harness.Worker.Run(() =>
+        {
+            using var buffer = new GpuBuffer(harness.Vulkan.DeviceInfo, harness.Scheduler, GpuBufferUsage.DeviceLocal,
+                start, GpuBuffer.AllFlags, 4);
+            Assert.False(harness.Images.TrySynchronizeBufferFromImage(buffer, start, 0));
+            Assert.False(harness.Images.TrySynchronizeBufferFromImage(buffer, start, ulong.MaxValue));
+            Assert.False(harness.Images.TrySynchronizeBufferFromImage(buffer, address, start + 4 - address));
+            Assert.False(harness.Images.TrySynchronizeBufferFromImage(buffer, start - 1, 5));
+            Assert.True(harness.Images.TrySynchronizeBufferFromImage(buffer, start, 4));
+            harness.Scheduler.Finish();
+        });
+        harness.Shutdown();
+    }
+
+    [Fact]
     public void GarbageCollector_RetiresUnderPressureAndPublishesInOneTick()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
@@ -638,36 +662,39 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
-    // Readbacks over the same bytes land in the order they were queued: what one landing writes is no guest
-    // store to the other.
+    // An older whole-image copy may be queued after a newer overlay, even in a later batch.
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void OverlappingReadbacks_LandInQueueOrder(bool innerFirst)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void OverlappingReadbacksKeepTheNewestGpuWriter(bool innerFirst, bool separateBatches)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan);
         var address = harness.MapBacked(0x10000, ReadWrite);
         var outer = Color32(address, 8192);
-        var inner = Color32(address + 0x2000, 2048);
-        var outerIdentifier = harness.Acquire(ref outer);
-        var innerIdentifier = harness.Acquire(ref inner);
-        Assert.NotEqual(outerIdentifier, innerIdentifier);
-        Assert.True(harness.Worker.Run(() => harness.Images.TryClearImageFromBuffer(address, 0x8000, 0x11111111u)));
-        Assert.True(harness.Worker.Run(() => harness.Images.TryClearImageFromBuffer(address + 0x2000, 0x2000, 0x22222222u)));
-
+        var inner = Color32(address + 0x2100, 64);
+        var outerId = harness.Acquire(ref outer);
+        var innerId = harness.Acquire(ref inner);
+        Assert.NotEqual(outerId, innerId);
         harness.Worker.Run(() =>
         {
-            Assert.True(harness.Images.TryDownloadForTest(innerFirst ? innerIdentifier : outerIdentifier));
-            Assert.True(harness.Images.TryDownloadForTest(innerFirst ? outerIdentifier : innerIdentifier));
+            Assert.True(harness.Images.TryClearImageFromBuffer(address, 0x8000, 0x11111111));
+            harness.Scheduler.Finish();
+            var older = harness.Scheduler.CurrentTick - 1;
+            Assert.True(harness.Images.TryClearImageFromBuffer(address + 0x2100, 0x100, 0x22222222));
+            harness.Scheduler.Wait(older);
+            Assert.True(harness.Images.TryDownloadForTest(innerFirst ? innerId : outerId));
+            if (separateBatches) harness.Scheduler.FinishMemoryAccess();
+            Assert.True(harness.Images.TryDownloadForTest(innerFirst ? outerId : innerId));
         });
         harness.Finish();
 
-        var expected = innerFirst ? 0x11111111u : 0x22222222u;
         Assert.Equal(0x11111111u, harness.ReadUInt32(address));
-        Assert.Equal(expected, harness.ReadUInt32(address + 0x2000));
-        Assert.Equal(expected, harness.ReadUInt32(address + 0x3ffc));
-        Assert.Equal(0x11111111u, harness.ReadUInt32(address + 0x4000));
+        Assert.Equal(0x11111111u, harness.ReadUInt32(address + 0x20fc));
+        Assert.Equal(0x22222222u, harness.ReadUInt32(address + 0x2100));
+        Assert.Equal(0x22222222u, harness.ReadUInt32(address + 0x21fc));
+        Assert.Equal(0x11111111u, harness.ReadUInt32(address + 0x2200));
         harness.Shutdown();
     }
 

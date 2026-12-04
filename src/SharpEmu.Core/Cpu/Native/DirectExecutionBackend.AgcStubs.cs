@@ -50,7 +50,7 @@ public sealed unsafe partial class DirectExecutionBackend
 			: AgcExports.TryGetVariablePacketStub(nid, out var variableKind)
 			? variableKind == AgcVariablePacketStub.ShRegisters
 				? EmitGuestAgcShRegistersStub(fallbackTrampoline)
-				: EmitGuestAgcVariablePacketStub(variableKind, fallbackTrampoline)
+				: EmitGuestAgcShRegisterRangeStub(fallbackTrampoline)
 			: AgcExports.TryGetPacketStubSpec(nid, out var packetSpec)
 			? EmitGuestAgcPacketStub(packetSpec, fallbackTrampoline)
 			: throw new InvalidOperationException("The import has no AGC stub: " + nid);
@@ -323,28 +323,23 @@ public sealed unsafe partial class DirectExecutionBackend
 	}
 
 	/// <summary>
-	/// The two variable-length register-set builders as guest-side code, on the same terms as
+	/// Emits guest code that writes a consecutive range of shader registers under the same constraints as
 	/// <see cref="EmitGuestAgcPacketStub"/> (plain stores, decline to the trampoline with the arguments
-	/// intact; only RAX, R8-R11 and the flags change, all caller-saved). Both decline for a null
-	/// pointer, a count outside the stub's range, a buffer without room for the packet plus its
-	/// reserve, and a source that overlaps the packet being written; the export handles the rest.
-	/// <list type="bullet">
-	/// <item>ShRegisterRange(cb, offset, values, count): offset 1..0x3FF, count 1..64; writes the marker
-	/// NOP, the SET_SH_REG header, the offset and the values, and returns the SET_SH_REG packet's address.
-	/// A null source reserves the payload for the caller, as the export does: nothing is copied or
-	/// checked for overlap, and the count may be anything the export takes (1..0x3FFF).</item>
-	/// <item>ShRegisters(cb, pairs, count): count 1..32 and the pairs' offsets consecutive ascending (the
-	/// export's sort is then a no-op and it emits exactly one packet); verified before anything is
-	/// written, so a decline leaves the buffer untouched.</item>
-	/// </list>
+	/// intact; only RAX, R8-R11 and the flags change, all caller-saved). It takes any offset, of which the
+	/// packet takes the low 16 bits as in the export, and count 1..64 from a source in the user range. It
+	/// moves the cursor, writes the marker NOP, the SET_SH_REG header and the offset, copies the values front
+	/// to back (a source that overlaps the packet reads what was written before it, as in the export) and
+	/// returns the SET_SH_REG packet's address. A null source reserves the payload for the caller, as the
+	/// export does: nothing is copied, and the count may be anything the export takes (1..0x3FFF). It declines
+	/// for a null buffer, a count outside those ranges, a source outside the user range and a buffer without
+	/// room for the marker, the packet and the reserve; the export handles the rest.
 	/// </summary>
-	internal static List<byte> EmitGuestAgcVariablePacketStub(SharpEmu.Libs.Agc.AgcVariablePacketStub kind, nint fallbackTrampoline)
+	internal static List<byte> EmitGuestAgcShRegisterRangeStub(nint fallbackTrampoline)
 	{
 		const int CursorUpOffset = 0x10;
 		const int CursorDownOffset = 0x18;
 		const int ReservedDwordsOffset = 0x30;
-		var range = kind == SharpEmu.Libs.Agc.AgcVariablePacketStub.ShRegisterRange;
-		var code = new List<byte>(320);
+		var code = new List<byte>(256);
 		var slowPathFixups = new List<int>();
 		void Emit(params byte[] bytes) => code.AddRange(bytes);
 		void EmitImm32(uint value) => code.AddRange(BitConverter.GetBytes(value));
@@ -375,149 +370,63 @@ public sealed unsafe partial class DirectExecutionBackend
 			Emit(0x72, unchecked((byte)(sbyte)delta));
 		}
 
-		// Arguments: rdi = buffer, then (range) rsi = offset, rdx = values, rcx = count
-		//                       or (registers) rsi = pairs, rdx = count.
+		// Arguments: rdi = buffer, rsi = offset, rdx = values, rcx = count. Any offset: the export writes its low 16 bits.
 		Emit(0x48, 0x85, 0xFF);                                       // test rdi, rdi
 		EmitBranchToSlowPath(0x74);                                   // jz slow
-		if (range)
-		{
-			Emit(0x8D, 0x46, 0xFF);                                   // lea eax, [rsi-1]
-			Emit(0x3D); EmitImm32(0x3FF);                             // cmp eax, 0x3FF
-			EmitBranchToSlowPath(0x73);                               // jae slow: offset outside 1..0x3FF
-			Emit(0x8D, 0x41, 0xFF);                                   // lea eax, [rcx-1]
-			Emit(0x48, 0x85, 0xD2);                                   // test rdx, rdx
-			var nullSourceCount = EmitShortForward(0x74);             // jz null-source count
-			Emit(0x83, 0xF8, (byte)(SharpEmu.Libs.Agc.AgcExports.RangeStubMaxValues - 1)); // cmp eax, max-1
-			EmitBranchToSlowPath(0x77);                               // ja slow: count 0 or too many values to copy
-			var countChecked = EmitShortForward(0xEB);                // jmp count-ok
-			PatchShortForward(nullSourceCount);
-			// A null source reserves the payload for the caller (who asks for its address and fills
-			// it): nothing is copied, so any count the export takes is the stub's too.
-			Emit(0x3D); EmitImm32(SharpEmu.Libs.Agc.AgcExports.RangeStubMaxReservedValues - 1); // cmp eax, max-1
-			EmitBranchToSlowPath(0x77);                               // ja slow: count 0 or over the packet's limit
-			PatchShortForward(countChecked);
-		}
-		else
-		{
-			Emit(0x48, 0x85, 0xF6);                                   // test rsi, rsi
-			EmitBranchToSlowPath(0x74);                               // jz slow
-			Emit(0x8D, 0x42, 0xFF);                                   // lea eax, [rdx-1]
-			Emit(0x83, 0xF8, (byte)(SharpEmu.Libs.Agc.AgcExports.RegistersStubMaxRegisters - 1)); // cmp eax, max-1
-			EmitBranchToSlowPath(0x77);                               // ja slow
-		}
+		Emit(0x8D, 0x41, 0xFF);                                       // lea eax, [rcx-1]
+		Emit(0x48, 0x85, 0xD2);                                       // test rdx, rdx
+		var nullSourceCount = EmitShortForward(0x74);                 // jz null-source count
+		Emit(0x83, 0xF8, (byte)(SharpEmu.Libs.Agc.AgcExports.RangeStubMaxValues - 1)); // cmp eax, max-1
+		EmitBranchToSlowPath(0x77);                                   // ja slow: count 0 or too many values to copy
+		Emit(0x48, 0x81, 0xFA); EmitImm32(0x10000);                   // cmp rdx, 0x10000
+		EmitBranchToSlowPath(0x72);                                   // jb slow: a source below the user range
+		Emit(0x49, 0x89, 0xD2);                                       // mov r10, rdx
+		Emit(0x49, 0xC1, 0xEA, 0x2F);                                 // shr r10, 47
+		EmitBranchToSlowPath(0x75);                                   // jnz slow: a source past the user range
+		Emit(0x41, 0x89, 0xCA);                                       // mov r10d, ecx
+		Emit(0x4E, 0x8D, 0x54, 0x92, 0xFF);                           // lea r10, [rdx + r10*4 - 1]  the source's last byte
+		Emit(0x49, 0xC1, 0xEA, 0x2F);                                 // shr r10, 47
+		EmitBranchToSlowPath(0x75);                                   // jnz slow: a source that ends past the user range
+		var countChecked = EmitShortForward(0xEB);                    // jmp count-ok
+		PatchShortForward(nullSourceCount);
+		// A null source reserves the payload for the caller (who asks for its address and fills
+		// it): nothing is copied, so any count the export takes is the stub's too.
+		Emit(0x3D); EmitImm32(SharpEmu.Libs.Agc.AgcExports.RangeStubMaxReservedValues - 1); // cmp eax, max-1
+		EmitBranchToSlowPath(0x77);                                   // ja slow: count 0 or over the packet's limit
+		PatchShortForward(countChecked);
 
 		Emit(0x48, 0x8B, 0x47, CursorUpOffset);                       // mov rax, [rdi+0x10]      cursor
 		Emit(0x4C, 0x8B, 0x57, CursorDownOffset);                     // mov r10, [rdi+0x18]      end
 		Emit(0x49, 0x29, 0xC2);                                       // sub r10, rax
 		EmitAgcAvailableDwords(code);                                 // r10 = available dwords, as the export truncates them
 		Emit(0x44, 0x8B, 0x5F, ReservedDwordsOffset);                 // mov r11d, [rdi+0x30]     reserve
-		if (range)
-		{
-			Emit(0x44, 0x8D, 0x49, 0x04);                             // lea r9d, [rcx+4]         dwords: marker 2 + header 2 + values
-		}
-		else
-		{
-			Emit(0x44, 0x8D, 0x4A, 0x02);                             // lea r9d, [rdx+2]         dwords: header 2 + values
-		}
-
+		Emit(0x44, 0x8D, 0x49, 0x04);                                 // lea r9d, [rcx+4]         dwords: marker 2 + header 2 + values
 		Emit(0x4D, 0x01, 0xCB);                                       // add r11, r9
 		Emit(0x4D, 0x39, 0xDA);                                       // cmp r10, r11
 		EmitBranchToSlowPath(0x72);                                   // jb slow: no room
 
-		// The source must not overlap the packet area [rax, rax + r9*4). A null source has none.
-		var skipOverlap = -1;
-		if (range)
-		{
-			Emit(0x48, 0x85, 0xD2);                                   // test rdx, rdx
-			skipOverlap = EmitShortForward(0x74);                     // jz ok
-		}
-
-		Emit(0x4E, 0x8D, 0x04, 0x88);                                 // lea r8, [rax + r9*4]     end of the packet
-		if (range)
-		{
-			Emit(0x4C, 0x39, 0xC2);                                   // cmp rdx, r8
-			Emit(0x73, 0x0D);                                         // jae ok                   source starts at or after the packet's end
-			Emit(0x4C, 0x8D, 0x04, 0x8A);                             // lea r8, [rdx + rcx*4]    end of the source
-		}
-		else
-		{
-			Emit(0x4C, 0x39, 0xC6);                                   // cmp rsi, r8
-			Emit(0x73, 0x0D);                                         // jae ok
-			Emit(0x4C, 0x8D, 0x04, 0xD6);                             // lea r8, [rsi + rdx*8]    end of the pairs
-		}
-
-		Emit(0x49, 0x39, 0xC0);                                       // cmp r8, rax
-		EmitBranchToSlowPath(0x77);                                   // ja slow: the source ends after the packet starts
-		// ok:
-		if (skipOverlap >= 0)
-		{
-			PatchShortForward(skipOverlap);
-		}
-
-		if (!range)
-		{
-			Emit(0x44, 0x8B, 0x06);                                   // mov r8d, [rsi]           first offset
-			Emit(0x45, 0x89, 0xC2);                                   // mov r10d, r8d
-			Emit(0x41, 0x01, 0xD2);                                   // add r10d, edx
-			EmitBranchToSlowPath(0x72);                               // jc slow: the offsets would wrap
-			Emit(0x45, 0x31, 0xC9);                                   // xor r9d, r9d
-			var verify = code.Count;
-			Emit(0x46, 0x8B, 0x14, 0xCE);                             // mov r10d, [rsi + r9*8]
-			Emit(0x45, 0x89, 0xC3);                                   // mov r11d, r8d
-			Emit(0x45, 0x01, 0xCB);                                   // add r11d, r9d
-			Emit(0x45, 0x39, 0xDA);                                   // cmp r10d, r11d
-			EmitBranchToSlowPath(0x75);                               // jne slow: not consecutive ascending
-			Emit(0x41, 0xFF, 0xC1);                                   // inc r9d
-			Emit(0x41, 0x39, 0xD1);                                   // cmp r9d, edx
-			EmitLoopBack(verify);                                     // jb verify
-		}
-
-		if (range)
-		{
-			Emit(0xC7, 0x00); EmitImm32(SharpEmu.Libs.Agc.AgcExports.RangePacketNopHeader);       // mov dword [rax], nop header
-			Emit(0xC7, 0x40, 0x04); EmitImm32(SharpEmu.Libs.Agc.AgcExports.RangePacketMarker);    // mov dword [rax+4], marker
-			Emit(0x41, 0x89, 0xCA);                                   // mov r10d, ecx
-			Emit(0x41, 0xC1, 0xE2, 0x10);                             // shl r10d, 16
-			Emit(0x41, 0x81, 0xCA); EmitImm32(SharpEmu.Libs.Agc.AgcExports.SetShRegHeaderWithoutCount); // or r10d, header
-			Emit(0x44, 0x89, 0x50, 0x08);                             // mov [rax+8], r10d
-			Emit(0x89, 0x70, 0x0C);                                   // mov [rax+12], esi        the register offset
-			Emit(0x48, 0x85, 0xD2);                                   // test rdx, rdx
-			var skipCopy = EmitShortForward(0x74);                    // jz copied: the payload stays the caller's
-			Emit(0x45, 0x31, 0xC0);                                   // xor r8d, r8d
-			var copy = code.Count;
-			Emit(0x46, 0x8B, 0x14, 0x82);                             // mov r10d, [rdx + r8*4]
-			Emit(0x46, 0x89, 0x54, 0x80, 0x10);                       // mov [rax + r8*4 + 16], r10d
-			Emit(0x41, 0xFF, 0xC0);                                   // inc r8d
-			Emit(0x41, 0x39, 0xC8);                                   // cmp r8d, ecx
-			EmitLoopBack(copy);                                       // jb copy
-			PatchShortForward(skipCopy);
-			Emit(0x44, 0x8D, 0x49, 0x04);                             // lea r9d, [rcx+4]
-		}
-		else
-		{
-			Emit(0x41, 0x89, 0xD2);                                   // mov r10d, edx
-			Emit(0x41, 0xC1, 0xE2, 0x10);                             // shl r10d, 16
-			Emit(0x41, 0x81, 0xCA); EmitImm32(SharpEmu.Libs.Agc.AgcExports.SetShRegHeaderWithoutCount); // or r10d, header
-			Emit(0x44, 0x89, 0x10);                                   // mov [rax], r10d
-			Emit(0x45, 0x0F, 0xB7, 0xD0);                             // movzx r10d, r8w          first offset & 0xFFFF
-			Emit(0x44, 0x89, 0x50, 0x04);                             // mov [rax+4], r10d
-			Emit(0x45, 0x31, 0xC9);                                   // xor r9d, r9d
-			var copy = code.Count;
-			Emit(0x46, 0x8B, 0x54, 0xCE, 0x04);                       // mov r10d, [rsi + r9*8 + 4]
-			Emit(0x46, 0x89, 0x54, 0x88, 0x08);                       // mov [rax + r9*4 + 8], r10d
-			Emit(0x41, 0xFF, 0xC1);                                   // inc r9d
-			Emit(0x41, 0x39, 0xD1);                                   // cmp r9d, edx
-			EmitLoopBack(copy);                                       // jb copy
-			Emit(0x44, 0x8D, 0x4A, 0x02);                             // lea r9d, [rdx+2]
-		}
-
+		// The export moves the cursor before it writes the packet, and fills the payload last.
 		Emit(0x4E, 0x8D, 0x1C, 0x88);                                 // lea r11, [rax + r9*4]    the new cursor
 		Emit(0x4C, 0x89, 0x5F, CursorUpOffset);                       // mov [rdi+0x10], r11
-		if (range)
-		{
-			Emit(0x48, 0x83, 0xC0, 0x08);                             // add rax, 8               the SET_SH_REG packet, after the marker
-		}
-
+		Emit(0xC7, 0x00); EmitImm32(SharpEmu.Libs.Agc.AgcExports.RangePacketNopHeader);           // mov dword [rax], nop header
+		Emit(0xC7, 0x40, 0x04); EmitImm32(SharpEmu.Libs.Agc.AgcExports.RangePacketMarker);        // mov dword [rax+4], marker
+		Emit(0x41, 0x89, 0xCA);                                       // mov r10d, ecx
+		Emit(0x41, 0xC1, 0xE2, 0x10);                                 // shl r10d, 16
+		Emit(0x41, 0x81, 0xCA); EmitImm32(SharpEmu.Libs.Agc.AgcExports.SetShRegHeaderWithoutCount); // or r10d, header
+		Emit(0x44, 0x89, 0x50, 0x08);                                 // mov [rax+8], r10d
+		Emit(0x44, 0x0F, 0xB7, 0xD6);                                 // movzx r10d, si           the register offset's low 16 bits
+		Emit(0x44, 0x89, 0x50, 0x0C);                                 // mov [rax+12], r10d
+		Emit(0x48, 0x85, 0xD2);                                       // test rdx, rdx
+		var skipCopy = EmitShortForward(0x74);                        // jz copied: the payload stays the caller's
+		Emit(0x45, 0x31, 0xC0);                                       // xor r8d, r8d
+		var copy = code.Count;
+		Emit(0x46, 0x8B, 0x14, 0x82);                                 // mov r10d, [rdx + r8*4]
+		Emit(0x46, 0x89, 0x54, 0x80, 0x10);                           // mov [rax + r8*4 + 16], r10d
+		Emit(0x41, 0xFF, 0xC0);                                       // inc r8d
+		Emit(0x41, 0x39, 0xC8);                                       // cmp r8d, ecx
+		EmitLoopBack(copy);                                           // jb copy
+		PatchShortForward(skipCopy);
+		Emit(0x48, 0x83, 0xC0, 0x08);                                 // add rax, 8               the SET_SH_REG packet, after the marker
 		Emit(0xC3);
 
 		foreach (var fixup in slowPathFixups)

@@ -6,6 +6,11 @@ using SharpEmu.HLE;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Kernel;
+using SharpEmu.Libs.Tests.Gpu.Buffers;
+using SharpEmu.Libs.Tests.Gpu.Images;
+using SharpEmu.Libs.Tests.Gpu.Vulkan;
+using SharpEmu.Libs.Gpu.Images;
+using Silk.NET.Vulkan;
 using SharpEmu.Libs.Tests.Memory.GuestMemory;
 using Xunit;
 
@@ -14,6 +19,55 @@ namespace SharpEmu.Libs.Tests.Kernel;
 [Collection(KernelMemoryCompatStateCollection.Name)]
 public sealed class KernelBackedMemoryTests
 {
+    [Theory]
+    [InlineData(2UL, false)]
+    [InlineData(298UL, false)]
+    [InlineData(298UL, true)]
+    public void ConfiguredFlexibleMemoryLimitsTheAllocatorAndBothSizeQueries(ulong flexibleMiB, bool pro)
+    {
+        using var test = new BackedKernelMemory(GuestMemoryLayout.BackingBytes);
+        var size = flexibleMiB << 20;
+        var budget = TitleMemoryBudget.ForPs5(size, pro: pro);
+        if (pro)
+            Assert.Equal(TitleMemoryBudget.ForPs5(size).DirectBytes + (1216UL << 20), budget.DirectBytes);
+        KernelMemoryCompatExports.ConfigureTitleMemory(test.Memory, budget);
+        var ctx = test.Context;
+
+        ulong Query(Func<CpuContext, int> export)
+        {
+            ctx[CpuRegister.Rdi] = test.Output;
+            Assert.Equal(0, export(ctx));
+            Assert.True(ctx.TryReadUInt64(test.Output, out var value));
+            return value;
+        }
+
+        _ = KernelMemoryCompatExports.KernelGetDirectMemorySize(ctx);
+        Assert.Equal(budget.DirectBytes, ctx[CpuRegister.Rax]);
+        Assert.Equal(size, Query(KernelMemoryCompatExports.KernelConfiguredFlexibleMemorySize));
+        Assert.Equal(size, Query(KernelMemoryCompatExports.KernelAvailableFlexibleMemorySize));
+        test.Allocate(budget.DirectBytes - 0x4000, 0x4000);
+        var address = test.Flexible(0x4000);
+        Assert.Equal(size - 0x4000, Query(KernelMemoryCompatExports.KernelAvailableFlexibleMemorySize));
+        Assert.True(ctx.TryWriteUInt64(test.Output, 0));
+        ctx[CpuRegister.Rdi] = test.Output;
+        ctx[CpuRegister.Rsi] = size;
+        ctx[CpuRegister.Rdx] = 0x33;
+        ctx[CpuRegister.Rcx] = 0;
+        Assert.Equal(unchecked((int)0x8002000C), KernelMemoryCompatExports.KernelMapFlexibleMemory(ctx));
+        Assert.Equal(0, test.Unmap(address, 0x4000));
+        Assert.Equal(size, Query(KernelMemoryCompatExports.KernelAvailableFlexibleMemorySize));
+    }
+
+    [Fact]
+    public void ProTitlePageTablesAreCheckedAgainstTheProBudget()
+    {
+        const ulong MiB = 1UL << 20;
+        Assert.Equal(TitleMemoryBudget.ForPs5(), TitleMemoryBudget.ForPs5(448 * MiB, ammTableMiB: 12352));
+        var budget = TitleMemoryBudget.ForPs5(448 * MiB, ammTableMiB: 12352, pro: true);
+        Assert.Equal(1216 * MiB, budget.DirectBytes);
+        Assert.Equal(448 * MiB, budget.FlexibleBytes);
+    }
+
     [Fact]
     public void BatchRemapCanExtendAnUnmappedReservationWithoutOverwritingMappings()
     {
@@ -306,6 +360,51 @@ public sealed class KernelBackedMemoryTests
             Assert.All(actual.Take(0x4000), value => Assert.Equal((byte)0x66, value));
             Assert.All(actual.Skip(0x4000).Take(0x8000), value => Assert.Equal((byte)0, value));
             Assert.All(actual.Skip(0xC000), value => Assert.Equal((byte)0x66, value));
+        }
+        finally { SetPrtAperture(test, address, 0); }
+    }
+
+    [Fact]
+    public void SparseImageLandingKeepsANewerPublishedPageWhenAnotherPageIsUnmapped()
+    {
+        using var device = new HeadlessVulkanFixture();
+        if (device.Vulkan is not { } vulkan) return;
+        using var test = new BackedKernelMemory();
+        using var harness = new CacheHarness(vulkan, memory: test.Memory);
+        const uint size = 0x10000;
+        var address = SharpEmu.Libs.Tests.Memory.HostViews.HostViewTestSupport.ProbeGuestAddress(test.Host, size);
+        test.Allocate(0, size);
+        test.Reserve(size, address);
+        SetPrtAperture(test, address, size);
+        try
+        {
+            test.Map(0, size, address);
+            harness.Gpu.Register(address, size, ImageCacheTestSupport.ReadWrite);
+            var request = ImageCacheTestSupport.LinearRequest(address, size, Format.R32Uint,
+                GuestPixelFormat.Bits32UInt, GuestImageType.Color2D, new Extent3D(128, 128, 1), 1, 4, 1);
+            var image = harness.Acquire(ref request);
+            harness.Worker.Run(() =>
+            {
+                harness.Scheduler.Finish();
+                Assert.True(harness.Images.TryClearImageFromBuffer(address, size, 0x11111111));
+                Assert.True(harness.Images.TryDownloadForTest(image));
+                harness.Scheduler.Wait(harness.Scheduler.CurrentTick - 1);
+                Assert.Equal(0u, harness.ReadUInt32(address));
+                // The old backing was fully resident when the GPU copy was recorded.
+                Assert.Equal(0, test.Unmap(address + 0x4000, 0x4000));
+                Assert.True(test.Memory.TryWriteBacking(address + 0x8000, BitConverter.GetBytes(0x22222222u)));
+                harness.Scheduler.Finish();
+                harness.Scheduler.WaitForAllPriorityOperations();
+            });
+
+            var all = new byte[size];
+            Assert.True(KernelMemoryCompatExports.TryReadPrtBacking(test.Memory, address, all));
+            Assert.Equal(0x11111111u, BitConverter.ToUInt32(all, 0));
+            Assert.Equal(0u, BitConverter.ToUInt32(all, 0x4000));
+            Assert.Equal(0x22222222u, BitConverter.ToUInt32(all, 0x8000));
+            Assert.Equal(0x11111111u, BitConverter.ToUInt32(all, 0xC000));
+            harness.Shutdown();
+            vulkan.AssertNoValidationMessages();
         }
         finally { SetPrtAperture(test, address, 0); }
     }
@@ -623,6 +722,33 @@ public sealed class KernelBackedMemoryTests
         Assert.Equal(address, test.Map(0, 0x4000, address));
         Assert.Equal(0, test.Unmap(address, 0x4000));
         Assert.Equal(address, test.Reserve(0x10000, address));
+    }
+
+    [Fact]
+    public void VirtualQueryReportsTheApertureAtTheQueriedByte()
+    {
+        using var test = new BackedKernelMemory();
+        var address = SharpEmu.Libs.Tests.Memory.HostViews.HostViewTestSupport.ProbeGuestAddress(test.Host, 0x20000);
+        test.Reserve(0x20000, address);
+        SetPrtAperture(test, address, 0x10000);
+        try
+        {
+            Assert.Equal(0x20u, test.QueryStateFlags(address + 0xFFFF) & 0x20u);
+            Assert.Equal(0u, test.QueryStateFlags(address + 0x10000) & 0x20u);
+            test.Context[CpuRegister.Rsi] = 2;
+            Assert.Equal(unchecked((int)0x80020016), KernelMemoryCompatExports.KernelVirtualQuery(test.Context));
+            test.Context[CpuRegister.Rsi] = 0;
+            test.Context[CpuRegister.Rcx] = 73;
+            Assert.Equal(unchecked((int)0x80020016), KernelMemoryCompatExports.KernelVirtualQuery(test.Context));
+            test.Context[CpuRegister.Rcx] = 72;
+            test.Context[CpuRegister.Rdi] = ulong.MaxValue;
+            Assert.Equal(unchecked((int)0x8002000D), KernelMemoryCompatExports.KernelVirtualQuery(test.Context));
+        }
+        finally
+        {
+            SetPrtAperture(test, address, 0);
+        }
+        Assert.Equal(0u, test.QueryStateFlags(address) & 0x20u);
     }
 
     [Fact]
