@@ -866,7 +866,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 $"[LOADER][INFO] Shader prewarm done: compiled={Volatile.Read(ref _shaderPrewarmCompiled)} " +
                 $"failed={Volatile.Read(ref _shaderPrewarmFailed)} dropped_linked={Volatile.Read(ref _shaderPrewarmDroppedLinked)} " +
                 $"ms={Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} " +
-                $"runtime_compute_modules={runtime.Count} matched={matched}");
+                $"runtime_compute_modules={runtime.Count} matched={matched} " +
+                $"translations_loaded={TranslationDiskCache.Loads} translations_missed={TranslationDiskCache.Misses} " +
+                $"translations_joined={TranslationDiskCache.Joins}");
         }
 
         private void NoteRuntimeComputeModule(string identity)

@@ -128,8 +128,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 VideoOutExports.GetApplicationTitleId(),
                 Environment.GetEnvironmentVariable("SHARPEMU_VK_PIPELINE_CACHE_PATH"));
             SharpEmu.ShaderCompiler.Resources.ShaderAnalysisCache.UseGameFolder(gameCache + ".analysis");
-            TranslationDiskCache.UseGameFolder(gameCache + ".translations",
-                BuildShaderPrewarmStamp(typeof(SharpEmu.Libs.Gpu.Vulkan.VulkanGuestGpuBackend), DriverCacheSignature()));
+            // Its entries are the translator's output for their requests, so every build with the same translator shares
+            // them (TranslationDiskCache.Translator); the device's features are request fields, part of each key.
+            TranslationDiskCache.UseGameFolder(gameCache + ".translations", typeof(SharpEmu.Libs.Gpu.Vulkan.VulkanGuestGpuBackend).FullName);
             if (_supportsPipelineBinaries)
             {
                 InitializePipelineBinaries(VulkanPipelineCacheStorage.ResolvePath(

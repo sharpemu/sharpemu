@@ -38,20 +38,8 @@ public sealed class TranslationDiskCacheTests : IDisposable
     [InlineData("sharpemu_log_agc", true)]
     [InlineData("SHARPEMU_SHADER_OPTIMIZATIONS", false)]
     [InlineData("SHARPEMU_BRANCHES_WITH_WRITES", false)]
-    public void PathsDumpsLogsAndProfilesStayOutOfTheKey(string name, bool ignored) =>
-        Assert.Equal(ignored, TranslationDiskCache.IgnoredVariable(name));
-
-    [Theory]
-    [InlineData("SHARPEMU_CAPTURE_PIXEL_VGPR_ADDRESS", true)]
-    [InlineData("SHARPEMU_FORCE_TITLE_EARLY_COLOR", true)]
-    [InlineData("SHARPEMU_FORCE_PACKED_EXPORT_STORE_ONE", true)]
-    [InlineData("sharpemu_trace_packed_export_address", true)]
-    [InlineData("SHARPEMU_PREPARED_ADDRESS_RANGES", false)]
-    [InlineData("SHARPEMU_CRASH_CAPTURE", false)]
-    [InlineData("SHARPEMU_TRACE_MUTEX_ADDRESS", false)]
-    [InlineData("SHARPEMU_SHADER_OPTIMIZATIONS", false)]
-    public void OnlyTheTranslatorsAddressSwitchesPutTheAddressInTheKey(string name, bool selects) =>
-        Assert.Equal(selects, TranslationDiskCache.AddressSelectsTranslation(name));
+    public void OnlyTheVariablesTheTranslatorReadsAreInTheKey(string name, bool ignored) =>
+        Assert.Equal(ignored, !TranslationDiskCache.KeyedVariables.Contains(name.ToUpperInvariant()));
 
     [Fact]
     public void AStoredTranslationLoadsAsTheSameShader()
@@ -64,6 +52,38 @@ public sealed class TranslationDiskCacheTests : IDisposable
         Assert.NotNull(loaded);
         Assert.Equal(shader.Payload, loaded.Payload);
         Assert.Equal(0x5u, loaded.InputLocationMask);
+    }
+
+    [Fact]
+    public void TheCacheCountsItsLoadsAndMisses()
+    {
+        var loads = TranslationDiskCache.Loads;
+        var misses = TranslationDiskCache.Misses;
+        Assert.True(TranslationDiskCache.TryTranslate(new FakeShaderCompiler(_ => [1, 2, 3, 4]), null!, Key('F'), out _, out var error), error);
+
+        Assert.True(TranslationDiskCache.TryTranslate(_backend, null!, Key('F'), out var loaded, out error), error);
+
+        Assert.Equal(new byte[] { 1, 2, 3, 4 }, loaded!.Payload);
+        Assert.Equal(loads + 1, TranslationDiskCache.Loads);
+        Assert.Equal(misses + 1, TranslationDiskCache.Misses);
+    }
+
+    // A hit reads its entry and allocates the payload it returns, and no buffer of the whole inflated entry besides.
+    [Fact]
+    public void AHitAllocatesItsEntryAndItsPayloadOnly()
+    {
+        var payload = new byte[4 << 20];
+        new System.Random(7).NextBytes(payload);
+        TranslationDiskCache.Store(Key('H'), new VulkanCompiledGuestShader(payload));
+        Assert.NotNull(TranslationDiskCache.TryLoad(Key('H'), _backend));
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var loaded = TranslationDiskCache.TryLoad(Key('H'), _backend);
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        Assert.Equal(payload, loaded!.Payload);
+        // The entry (random bytes do not compress) and the payload: about two payloads.
+        Assert.InRange(allocated, 2L * payload.Length, 2L * payload.Length + (512 << 10));
     }
 
     [Fact]

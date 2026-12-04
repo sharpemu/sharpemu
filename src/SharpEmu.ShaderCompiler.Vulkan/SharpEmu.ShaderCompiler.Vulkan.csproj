@@ -10,9 +10,14 @@ SPDX-License-Identifier: GPL-2.0-or-later
        dependency on Vulkan bindings — emitters produce bytes; renderers own APIs. -->
   <PropertyGroup>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <!-- The translation disk cache keys on this assembly's module version id (TranslationDiskCache.Translator), which
+         the compiler derives from its content: no commit or CI stamp, so a build that leaves the translator unchanged
+         keeps its translations. -->
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
   </PropertyGroup>
 
   <ItemGroup>
+    <AssemblyMetadata Remove="@(AssemblyMetadata)" />
     <ProjectReference Include="..\SharpEmu.ShaderCompiler\SharpEmu.ShaderCompiler.csproj" />
   </ItemGroup>
 

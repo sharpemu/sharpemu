@@ -14,11 +14,14 @@ using SharpEmu.ShaderCompiler.Resources;
 namespace SharpEmu.Libs.Gpu.Pipelines;
 
 // SHARPEMU_TRANSLATION_CACHE=0 turns it off. Each game keeps the programs it translated on disk, so a later session
-// takes a program's SPIR-V from disk instead of translating it again. The key is everything the translation reads: the
-// translated program's instructions, every field of the request (pipeline state, specialization, binding layout, memory
-// plan), the program cache key with its static state, the builds of the three assemblies that plan and translate, the
-// device's translation stamp and the SHARPEMU_ variables that are not paths, dumps, logs or profiles. A change
-// therefore misses; it never serves another program.
+// takes a program's SPIR-V from disk instead of translating it again. An entry holds the translator's output for its
+// request as it is (the backend wraps Gen5SpirvTranslator's SPIR-V and input mask, Store writes both unchanged), so the
+// key is what decides that output and nothing else: the translator (Translator), the backend that keeps the entries,
+// the SHARPEMU_ variables the translator reads (KeyedVariables), and the request: the translated program's
+// instructions, every request field (pipeline state, specialization, binding layout, memory plan, the device features
+// the translation may use) and the program cache key with its static state. A build that changes only runtime code,
+// and a switch the translator never reads, keep their entries; any change of what decides them misses, and never
+// serves another program.
 internal static class TranslationDiskCache
 {
     private const int Version = 1;
@@ -27,9 +30,9 @@ internal static class TranslationDiskCache
     // 8 GiB per game, trimmed by last use: a game's opening alone can keep hundreds of megabytes of live translations
     // and play keeps adding programs, so a small cap would soon evict what a replay of the early game needs.
     private const long MaxCacheBytes = 8L * 1024 * 1024 * 1024;
-    // Each build keeps its entries in its own folder (no key of one build can hit in another). A game folder keeps the
-    // builds used last (two builds used in turn, or a rollback) and deletes the rest, so a new build leaves no dead
-    // entries under the cap.
+    // Each translator keeps its entries in its own folder (no key of one translator can hit in another). A game folder
+    // keeps the translators used last (two used in turn, or a rollback) and deletes the rest, so a new translator leaves
+    // no dead entries under the cap.
     private const int KeptBuilds = 2;
     private const long TrimTargetBytes = MaxCacheBytes / 10 * 9;
     private static readonly string Mode = Environment.GetEnvironmentVariable("SHARPEMU_TRANSLATION_CACHE") ?? "1";
@@ -47,18 +50,63 @@ internal static class TranslationDiskCache
             property.Name != nameof(ShaderCompileRequest.Program))
         .OrderBy(static property => property.Name, StringComparer.Ordinal)
         .ToArray();
-    private static readonly string[] Builds =
+    // The code that decides an entry: the module version ids the compiler derives from the content of the two assemblies
+    // that plan and translate (SharpEmu.ShaderCompiler and SharpEmu.ShaderCompiler.Vulkan build without a commit or CI
+    // stamp, so an unchanged translator keeps them in every build), and the runtime they run on.
+    internal static readonly string[] Translator =
     [
         typeof(ShaderCompileRequest).Module.ModuleVersionId.ToString("N"),
         typeof(SharpEmu.ShaderCompiler.Vulkan.Gen5SpirvTranslator).Module.ModuleVersionId.ToString("N"),
-        typeof(TranslationDiskCache).Module.ModuleVersionId.ToString("N"),
+        Environment.Version.ToString(),
     ];
-    private static readonly (string Name, string Value)[] Variables = Environment.GetEnvironmentVariables()
-        .Cast<DictionaryEntry>()
-        .Select(static entry => (Name: ((string)entry.Key).ToUpperInvariant(), Value: (string?)entry.Value ?? ""))
-        .Where(static entry => entry.Name.StartsWith("SHARPEMU_", StringComparison.Ordinal) && !IgnoredVariable(entry.Name))
-        .OrderBy(static entry => entry.Name, StringComparer.Ordinal)
-        .ToArray();
+    // Translator variables that affect cached output. Other runtime variables can affect a translation through its request.
+    internal static readonly string[] KeyedVariables =
+    [
+        "SHARPEMU_BOUNDED_BDA",
+        "SHARPEMU_BRANCHES_WITH_WRITES",
+        "SHARPEMU_CAPTURE_PIXEL_EXEC_PCS",
+        "SHARPEMU_CAPTURE_PIXEL_IMAGE_ADDRESS",
+        "SHARPEMU_CAPTURE_PIXEL_IMAGE_PC",
+        "SHARPEMU_CAPTURE_PIXEL_IMAGE_VGPR_BASE",
+        "SHARPEMU_CAPTURE_PIXEL_VGPR_ADDRESS",
+        "SHARPEMU_CAPTURE_PIXEL_VGPR_DEST_BASE",
+        "SHARPEMU_CAPTURE_PIXEL_VGPR_IGNORE_EXEC",
+        "SHARPEMU_CAPTURE_PIXEL_VGPR_PC",
+        "SHARPEMU_CAPTURE_PIXEL_VGPR_POINTS",
+        "SHARPEMU_CAPTURE_PIXEL_VGPR_SOURCES",
+        "SHARPEMU_COMPACT_MEMORY_ACCESS_THRESHOLD",
+        "SHARPEMU_COMPILED_BRANCHES",
+        "SHARPEMU_COMPILED_LARGE_RANGES",
+        "SHARPEMU_COMPILED_RANGES",
+        "SHARPEMU_DEFERRED_EXEC_GUARDS",
+        "SHARPEMU_DEVICE_RECORD_COUNTS",
+        "SHARPEMU_EXEC_GUARD_ELISION",
+        "SHARPEMU_EXEC_SELECT_ELIMINATION",
+        "SHARPEMU_FORCE_PACKED_EXPORT_ONE",
+        "SHARPEMU_FORCE_PIXEL_EXPORT_ADDRESS",
+        "SHARPEMU_FORCE_PIXEL_EXPORT_PACK_VGPR_BASE",
+        "SHARPEMU_FORCE_PIXEL_EXPORT_VGPR_ADDRESS",
+        "SHARPEMU_FORCE_PIXEL_EXPORT_VGPR_BASE",
+        "SHARPEMU_FORCE_PIXEL_MAGENTA",
+        "SHARPEMU_GATHER_COMPARE_LOD",
+        "SHARPEMU_GPU_SCALAR_DATA",
+        "SHARPEMU_GRAPHICS_PARTIAL_LANES",
+        "SHARPEMU_MARK_PIXEL_PCS",
+        "SHARPEMU_PS_LIVE_EXEC",
+        "SHARPEMU_RUNTIME_IMAGE_SWIZZLE",
+        "SHARPEMU_SHADER_MAX_STEPS",
+        "SHARPEMU_SHARED_DEVICE_LOADS",
+        "SHARPEMU_SHARED_DEVICE_RANGES",
+        "SHARPEMU_SRT_NATIVE",
+        "SHARPEMU_STATIC_READ_ORDER",
+        "SHARPEMU_STRUCTURED_CF",
+        "SHARPEMU_STRUCTURED_FORWARD_BLOCKS",
+        "SHARPEMU_TRACE_PACKED_EXPORT",
+        "SHARPEMU_TRACE_PACKED_EXPORT_ADDRESS",
+        "SHARPEMU_WAVE64_HALF_MASKS",
+        "SHARPEMU_WAVE64_LANE_LOCAL",
+        "SHARPEMU_WAVE64_PAIRED",
+    ];
     // S_GETPC reads the shader base from push data, so one module serves every load address, and the translator's one
     // other read of the address (ProgramAddress) makes a call's return address, which its control holds in the key,
     // relative to the program. Only the translator's debugging switches that change the shaders at chosen addresses
@@ -69,8 +117,6 @@ internal static class TranslationDiskCache
     [
         "SHARPEMU_CAPTURE_PIXEL_IMAGE_ADDRESS",
         "SHARPEMU_CAPTURE_PIXEL_VGPR_ADDRESS",
-        "SHARPEMU_FORCE_PACKED_EXPORT_STORE_ONE",
-        "SHARPEMU_FORCE_PACKED_STORE_EXEC_VALUES",
         "SHARPEMU_FORCE_PIXEL_EXPORT_ADDRESS",
         "SHARPEMU_FORCE_PIXEL_EXPORT_VGPR_ADDRESS",
         "SHARPEMU_FORCE_TITLE_COMPARE_4D4",
@@ -79,33 +125,86 @@ internal static class TranslationDiskCache
         "SHARPEMU_FORCE_TITLE_EXPORT_EXEC",
         "SHARPEMU_FORCE_TITLE_SINGLE_MRT",
         "SHARPEMU_FORCE_TITLE_VERTEX_OUTPUTS_ONE",
-        "SHARPEMU_TRACE_PACKED_EXPORT_ADDRESS",
         "SHARPEMU_TRACE_TITLE_INTERFACE",
         "SHARPEMU_TRACE_TITLE_SHADER_STATE",
     ];
-    private static readonly bool AddressInKey = Variables.Any(static variable => AddressSelectsTranslation(variable.Name));
     private static readonly object WriteLock = new();
     private static volatile string? _folder;
-    private static volatile string? _stamp;
+    private static volatile string? _prefix;
+    private static volatile bool _addressInKey;
     private static long _countedBytes = -1;
     private static int _reportedFailure;
+    private static long _loads;
+    private static long _misses;
+    private static long _joins;
+    // The translations running now, by key (TryTranslate).
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, TaskCompletionSource<(bool Translated, string Error)>>
+        Translating = new(StringComparer.Ordinal);
 
-    // The running game's folder, beside its pipeline cache, and the device's translation stamp (the prewarm stamp); null stops.
-    // Entries go to this build's folder inside it.
-    public static void UseGameFolder(string? folder, string? stamp)
+    // The running game's folder, beside its pipeline cache, and the backend whose translations it keeps; null stops.
+    // Entries go to this translator's folder inside it.
+    public static void UseGameFolder(string? folder, string? backend) =>
+        UseGameFolder(folder, backend, Translator, Environment.GetEnvironmentVariable);
+
+    // The same with the translator and the process's variables given.
+    internal static void UseGameFolder(string? folder, string? backend, IReadOnlyList<string> translator, Func<string, string?> variable)
     {
-        _stamp = stamp;
+        _prefix = backend is null ? null : KeyPrefix(translator, backend, variable);
+        _addressInKey = CachedAddressSelectingVariables.Any(name => variable(name) is not null);
         _countedBytes = -1;
         _folder = folder is null || stamp is null || !Enabled ? null : UseBuildFolder(folder, stamp);
     }
 
     internal static string? Folder => _folder;
 
-    // This build's folder, marked as used now. Other builds' folders but the newest KeptBuilds - 1 are deleted, and so are the
-    // flat entries of the first layout.
-    private static string UseBuildFolder(string gameFolder, string stamp)
+    // Translations taken from disk, and translations the cache took part in that were not on disk.
+    internal static long Loads => Interlocked.Read(ref _loads);
+
+    internal static long Misses => Interlocked.Read(ref _misses);
+
+    // Requests that waited for another request's translation of their key instead of translating it.
+    internal static long Joins => Interlocked.Read(ref _joins);
+
+    // What every key starts with: the cache's format, the translator, the backend and the values of the variables the
+    // translator reads (an unset one kept apart from an empty one). Nothing else of the process takes part.
+    internal static string KeyPrefix(IReadOnlyList<string> translator, string backend, Func<string, string?> variable) => Hash(writer =>
     {
-        var name = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('|', [Version.ToString(), .. Builds, stamp]))))[..16];
+        writer.Write(Version);
+        foreach (var part in translator) writer.Write(part);
+        writer.Write(backend);
+        foreach (var name in KeyedVariables)
+        {
+            var value = variable(name);
+            writer.Write(name);
+            writer.Write(value is not null);
+            writer.Write(value ?? "");
+        }
+    });
+
+    // The folder of a translator and a backend inside a game folder; switches do not move it, so entries for every value
+    // of a translator switch live side by side.
+    internal static string FolderName(IReadOnlyList<string> translator, string backend) => Hash(writer =>
+    {
+        writer.Write(Version);
+        foreach (var part in translator) writer.Write(part);
+        writer.Write(backend);
+    })[..16];
+
+    private static string Hash(Action<BinaryWriter> write)
+    {
+        using var stream = new MemoryStream();
+        using (var writer = new BinaryWriter(stream, Encoding.UTF8, true))
+        {
+            write(writer);
+        }
+
+        return Convert.ToHexString(SHA256.HashData(stream.GetBuffer().AsSpan(0, (int)stream.Length)));
+    }
+
+    // This translator's folder, marked as used now. Other translators' folders but the newest KeptBuilds - 1 are deleted,
+    // and so are the flat entries of the first layout.
+    private static string UseBuildFolder(string gameFolder, string name)
+    {
         var current = Path.Combine(gameFolder, name);
         try
         {
@@ -130,27 +229,12 @@ internal static class TranslationDiskCache
         return current;
     }
 
-    internal static bool AddressSelectsTranslation(string name) =>
-        Array.IndexOf(AddressSelectingVariables, name.ToUpperInvariant()) >= 0;
-
-    // Paths, dumps, logs and profiles never change a translation; neither does this cache's own mode.
-    internal static bool IgnoredVariable(string name)
-    {
-        var upper = name.ToUpperInvariant();
-        return upper == "SHARPEMU_TRANSLATION_CACHE" ||
-            upper.EndsWith("_PATH", StringComparison.Ordinal) || upper.EndsWith("_FILE", StringComparison.Ordinal) ||
-            upper.EndsWith("_DIR", StringComparison.Ordinal) || upper.EndsWith("_FOLDER", StringComparison.Ordinal) ||
-            upper.Contains("DUMP", StringComparison.Ordinal) ||
-            upper.StartsWith("SHARPEMU_PROFILE", StringComparison.Ordinal) ||
-            upper.StartsWith("SHARPEMU_LOG", StringComparison.Ordinal);
-    }
-
     // The key of one translation; null while the cache is off, before a game names its folder, or when a request field
     // cannot be written (that request is translated without the cache).
     public static string? Key(ProgramKey programKey, uint userDataBase, ResourceSpecialization specialization, uint pushDataCursor,
         ShaderCompileRequest request)
     {
-        if (!Enabled || _folder is null || _stamp is not { } stamp)
+        if (!Enabled || _folder is null || _prefix is not { } prefix)
         {
             return null;
         }
@@ -206,7 +290,7 @@ internal static class TranslationDiskCache
 
     private static void WriteProgram(BinaryWriter writer, Gen5ShaderProgram program)
     {
-        writer.Write(AddressInKey ? program.Address : 0);
+        writer.Write(_addressInKey ? program.Address : 0);
         writer.Write(program.IsFusedProgram);
         var functionAccesses = program.FunctionBufferAccesses.Order().ToArray();
         writer.Write(functionAccesses.Length);
@@ -262,6 +346,7 @@ internal static class TranslationDiskCache
             return false;
         }
 
+        Interlocked.Increment(ref _misses);
         Store(key, compiled);
         return true;
     }
