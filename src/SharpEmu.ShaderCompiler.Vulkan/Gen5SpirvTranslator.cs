@@ -191,13 +191,13 @@ public static partial class Gen5SpirvTranslator
         private readonly HashSet<uint> _flagVariables = [];
         private uint _runtimeBufferBiases;
         private uint _runtimeBufferStrides;
-        // One Private variable per register the program touches, declared on first use. A whole
-        // register-file array is kept only for the VGPRs of a program that indexes them at run time
-        // (V_MOVREL*): MoltenVK lowers a 512-entry private array to thread memory, and every
-        // register access of every invocation then spills through it.
+        // Individually declared registers can stay in hardware registers on hosts that spill indexed arrays.
         private readonly Dictionary<uint, uint> _scalarRegisterVariables = new();
         private readonly Dictionary<uint, uint> _vectorRegisterVariables = new();
         private uint _vectorRegisters;
+        private uint _readRelativeRegister;
+        private uint _readUpperRelativeRegister;
+        private uint _upperRelativeVectors;
         private (uint First, uint Last) _dynamicVectorRange;
         private uint _packedHalfRegisters;
         private uint _scc;
@@ -686,6 +686,20 @@ public static partial class Gen5SpirvTranslator
                 // (Octopath's instanced vertex shader: 112 ms per draw). Keep one variable per
                 // register and resolve V_MOVREL* with a select over the registers the program uses.
                 _dynamicVectorRange = DynamicVectorRange(_request.Program);
+                var dynamicMoves = _request.Program.Instructions.Where(instruction =>
+                    instruction.Opcode.StartsWith("VMovrel", StringComparison.Ordinal) &&
+                    !TryGetMoveRelativeOffsets(instruction.Pc, out _)).ToArray();
+                if (dynamicMoves.Length != 0 && dynamicMoves.All(static move => move.Opcode == "VMovrelsB32"))
+                {
+                    _readRelativeRegister = _module.AllocateId();
+                    if (_pairedLanes || _pairedMeshLanes) _readUpperRelativeRegister = _module.AllocateId();
+                }
+                else if (_stage != Gen5SpirvStage.Mesh && dynamicMoves.Length != 0)
+                {
+                    var array = _module.TypeArray(_uintType, _dynamicVectorRange.Last - _dynamicVectorRange.First + 1);
+                    _vectorRegisters = DeclarePrivateValue(array);
+                    if (_pairedLanes) _upperRelativeVectors = DeclarePrivateValue(array);
+                }
             }
 
             // Keep scalar state in uint variables, matching upstream's flag load/store conversion.
@@ -10144,14 +10158,8 @@ public static partial class Gen5SpirvTranslator
 
         private uint VectorPointer(uint register)
         {
-            if (_vectorRegisters != 0)
-            {
-                return _module.AddInstruction(
-                    SpirvOp.AccessChain,
-                    _privateUintPointer,
-                    _vectorRegisters,
-                    UInt(register));
-            }
+            if (_vectorRegisters != 0 && (_stage == Gen5SpirvStage.Mesh || InRelativeRange(register)))
+                return VectorArrayElement(UInt(_stage == Gen5SpirvStage.Mesh ? register : register - _dynamicVectorRange.First));
 
             if (register >= VectorRegisterCount)
             {
@@ -10161,11 +10169,12 @@ public static partial class Gen5SpirvTranslator
             return RegisterVariable(CurrentVectorRegisterVariables(), register, CurrentVectorRegisterPrefix());
         }
 
-        // The V_MOVREL* opcodes address the VGPR file with a register number that
-        // is only known at run time (encoded number + M0), so the access chain
-        // takes a computed index instead of a constant. The index is masked to
-        // the array bounds: SPIR-V leaves an out-of-range Private access chain
-        // undefined, and a mask costs nothing next to the surrounding load.
+        private bool InRelativeRange(uint register) =>
+            register >= _dynamicVectorRange.First && register <= _dynamicVectorRange.Last;
+
+        private uint VectorArrayElement(uint index) => _module.AddInstruction(SpirvOp.AccessChain, _privateUintPointer,
+            _pairedLanes && _laneHalf == 1 ? _upperRelativeVectors : _vectorRegisters, index);
+
         // Every register a relative access can reach: from the lowest V_MOVREL* base to past the
         // highest register the program names (a multi-dword result may extend beyond its listed
         // first register). An index outside it reads zero and writes nothing.
@@ -10192,6 +10201,16 @@ public static partial class Gen5SpirvTranslator
             return (Math.Min(first, last), last);
         }
 
+        private uint RelativeVectorPointer(uint registerIndex, out uint inRange)
+        {
+            var offset = ISubU(registerIndex, UInt(_dynamicVectorRange.First));
+            inRange = _module.AddInstruction(SpirvOp.ULessThan, _boolType, offset,
+                UInt(_dynamicVectorRange.Last - _dynamicVectorRange.First + 1));
+            // Keep even the discarded load or unchanged store inside the private array.
+            var index = _stage == Gen5SpirvStage.Mesh ? registerIndex : offset;
+            return VectorArrayElement(_module.AddInstruction(SpirvOp.Select, _uintType, inRange, index, UInt(0)));
+        }
+
         private uint LoadVDynamic(uint registerIndex)
         {
             var result = UInt(0);
@@ -10204,6 +10223,9 @@ public static partial class Gen5SpirvTranslator
                     Load(_uintType, VectorPointer(register)),
                     result);
             }
+            var pointer = RelativeVectorPointer(registerIndex, out var inRange);
+            return _module.AddInstruction(SpirvOp.Select, _uintType, inRange, Load(_uintType, pointer), UInt(0));
+        }
 
             return result;
         }
@@ -10211,21 +10233,10 @@ public static partial class Gen5SpirvTranslator
         private void StoreVDynamic(uint registerIndex, uint value)
         {
             _savedLaneValues.Clear();
-            // With EXEC known to be all ones the write needs no EXEC test.
-            var exec = _execKnownFull ? 0 : Load(_boolType, _exec);
-            for (var register = _dynamicVectorRange.First; register <= _dynamicVectorRange.Last; register++)
-            {
-                var pointer = VectorPointer(register);
-                var selected = _module.AddInstruction(SpirvOp.IEqual, _boolType, registerIndex, UInt(register));
-                if (exec != 0)
-                {
-                    selected = _module.AddInstruction(SpirvOp.LogicalAnd, _boolType, exec, selected);
-                }
-                var current = Load(_uintType, pointer);
-                var next = _module.AddInstruction(SpirvOp.Select, _uintType, selected, value, current);
-                if (_executingWave != 0) next = GuardCooperativeUint(next, current);
-                Store(pointer, next);
-            }
+            var pointer = RelativeVectorPointer(registerIndex, out var active);
+            if (!_execKnownFull) active = LogicalAnd(active, Load(_boolType, _exec));
+            if (_executingWave != 0) active = LogicalAnd(active, _executingWave);
+            Store(pointer, _module.AddInstruction(SpirvOp.Select, _uintType, active, value, Load(_uintType, pointer)));
         }
 
         private uint PackedHalfPointer(uint register) =>

@@ -27,31 +27,15 @@ public sealed class Gen5MoveRelativeSpirvTests
     // s_mov_b32 m0, s3: a value the translator cannot bound.
     private const uint SMovM0FromUserData = 0xBE800000u | (124u << 16) | (0x03u << 8) | 3u;
 
-    [Fact]
-    public void MovrelsB32_ReadsTheSourceRegisterThroughAComputedIndex()
+    [Theory]
+    [InlineData(0x42u)]
+    [InlineData(0x44u)]
+    [InlineData(0x48u)]
+    public void UnboundedDestinationMovesIndexOnlyTheReachablePrivateArray(uint opcode)
     {
-        // s_mov_b32 m0, s3 ; v_movrels_b32 v5, v3   ->   v5 = vgpr[3 + m0]
-        var spirv = Compile([SMovM0FromUserData, Vop1 | (5u << 17) | (0x43u << 9) | (256u + 3u)]);
-
-        AssertResolvesRelativeRegistersWithSelects(spirv, "V_MOVRELS_B32");
-    }
-
-    [Fact]
-    public void MovreldB32_WritesTheDestinationRegisterThroughAComputedIndex()
-    {
-        // s_mov_b32 m0, s3 ; v_movreld_b32 v5, v3   ->   vgpr[5 + m0] = v3
-        var spirv = Compile([SMovM0FromUserData, Vop1 | (5u << 17) | (0x42u << 9) | (256u + 3u)]);
-
-        AssertResolvesRelativeRegistersWithSelects(spirv, "V_MOVRELD_B32");
-    }
-
-    [Fact]
-    public void MovrelsdB32_TranslatesWithoutDroppingShader()
-    {
-        // s_mov_b32 m0, s3 ; v_movrelsd_b32 v5, v3  ->  vgpr[5 + m0] = vgpr[3 + m0]
-        var spirv = Compile([SMovM0FromUserData, Vop1 | (5u << 17) | (0x44u << 9) | (256u + 3u)]);
-
-        AssertResolvesRelativeRegistersWithSelects(spirv, "V_MOVRELSD_B32");
+        var spirv = Compile([SMovM0FromUserData, Vop1 | (5u << 17) | (opcode << 9) | (256u + 3u)]);
+        // v3 through v5 plus the existing eight-register allowance for multi-dword operands.
+        Assert.Equal(11u, Assert.Single(DynamicallyIndexedPrivateArrayLengths(spirv)));
     }
 
     [Fact]
@@ -73,9 +57,7 @@ public sealed class Gen5MoveRelativeSpirvTests
         // array is never indexed at run time.
         var spirv = Compile([SMovM0, Vop1 | (5u << 17) | (opcode << 9) | (256u + 3u)]);
 
-        Assert.False(
-            HasDynamicVectorRegisterAccess(spirv),
-            "a relative move with a known M0 must not index the VGPR array at run time");
+        Assert.Empty(DynamicallyIndexedPrivateArrayLengths(spirv));
     }
 
     [Fact]
@@ -92,72 +74,33 @@ public sealed class Gen5MoveRelativeSpirvTests
         Assert.Contains("vector register", error, StringComparison.Ordinal);
     }
 
-    // A dynamically indexed private register array is lowered to thread memory on Metal, so no
-    // access chain may take a computed index; the relative access compares the computed register
-    // number with each candidate register (OpIEqual) and selects its value (OpSelect).
-    private static void AssertResolvesRelativeRegistersWithSelects(byte[] spirv, string opcode)
+    private static HashSet<uint> DynamicallyIndexedPrivateArrayLengths(byte[] spirv)
     {
-        var constants = new HashSet<uint>();
-        var equalities = 0;
-        var selects = 0;
-        foreach (var (op, wordCount, offset) in EnumerateInstructions(spirv))
+        var constants = new Dictionary<uint, uint>();
+        var arrays = new Dictionary<uint, uint>();
+        var pointers = new Dictionary<uint, uint>();
+        var variables = new Dictionary<uint, uint>();
+        var lengths = new HashSet<uint>();
+        foreach (var (op, words, offset) in EnumerateInstructions(spirv))
         {
-            // OpConstant = 43, OpConstantNull = 46: (opcode, resultType, resultId, ...).
-            if (op is 43 or 46 && wordCount >= 3)
+            uint Word(int index) => ReadWord(spirv, offset + index * sizeof(uint));
+            switch ((SpirvOp)op)
             {
-                constants.Add(ReadWord(spirv, offset + 8));
-            }
-
-            // OpIEqual = 170, OpSelect = 169.
-            equalities += op == 170 ? 1 : 0;
-            selects += op == 169 ? 1 : 0;
-        }
-
-        foreach (var (op, wordCount, offset) in EnumerateInstructions(spirv))
-        {
-            // OpAccessChain = 65: (opcode, resultType, resultId, base, index...).
-            if (op != 65)
-            {
-                continue;
-            }
-
-            for (var index = 4; index < wordCount; index++)
-            {
-                Assert.True(
-                    constants.Contains(ReadWord(spirv, offset + index * sizeof(uint))),
-                    $"{opcode} must not index a register array with a computed index");
+                case SpirvOp.Constant when words == 4: constants[Word(2)] = Word(3); break;
+                case SpirvOp.ConstantNull: constants[Word(2)] = 0; break;
+                case SpirvOp.TypeArray: arrays[Word(1)] = constants[Word(3)]; break;
+                case SpirvOp.TypePointer when Word(2) == (uint)SpirvStorageClass.Private && arrays.TryGetValue(Word(3), out var length):
+                    pointers.Add(Word(1), length);
+                    break;
+                case SpirvOp.Variable when pointers.TryGetValue(Word(1), out var length):
+                    variables.Add(Word(2), length);
+                    break;
+                case SpirvOp.AccessChain when variables.TryGetValue(Word(3), out var length) && !constants.ContainsKey(Word(4)):
+                    lengths.Add(length);
+                    break;
             }
         }
-
-        Assert.True(equalities > 1 && selects > 1, $"{opcode} must select the register its computed index names");
-    }
-
-    // True when some access chain takes a computed index, i.e. registers are indexed at run time.
-    private static bool HasDynamicVectorRegisterAccess(byte[] spirv)
-    {
-        var constants = new HashSet<uint>();
-        foreach (var (op, wordCount, offset) in EnumerateInstructions(spirv))
-        {
-            // OpConstant = 43, OpConstantNull = 46: (opcode, resultType, resultId, ...).
-            if (op is 43 or 46 && wordCount >= 3)
-            {
-                constants.Add(ReadWord(spirv, offset + 8));
-            }
-        }
-
-        foreach (var (op, wordCount, offset) in EnumerateInstructions(spirv))
-        {
-            // OpAccessChain = 65: (opcode, resultType, resultId, base, index...).
-            for (var index = 4; op == 65 && index < wordCount; index++)
-            {
-                if (!constants.Contains(ReadWord(spirv, offset + index * sizeof(uint))))
-                {
-                    return true;
-                }
-            }
-        }
-
-        return false;
+        return lengths;
     }
 
     private static IEnumerable<(ushort Op, int WordCount, int Offset)> EnumerateInstructions(

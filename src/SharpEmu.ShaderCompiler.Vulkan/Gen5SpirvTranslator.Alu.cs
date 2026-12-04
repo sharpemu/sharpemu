@@ -1994,6 +1994,7 @@ public static partial class Gen5SpirvTranslator
             out string error)
         {
             error = string.Empty;
+            var split = instruction.Opcode == "VMovrelsd2B32";
             uint value;
             if (instruction.Opcode == "VMovreldB32")
             {
@@ -2008,14 +2009,22 @@ public static partial class Gen5SpirvTranslator
                     return false;
                 }
 
-                value = LoadV((source.Value + offsets[0]) & (VectorRegisterCount - 1));
+                uint LoadSource(uint offset)
+                {
+                    if (!split)
+                        return LoadV((source.Value + offset) & (VectorRegisterCount - 1));
+                    var register = source.Value + (offset & 0x3ff);
+                    return InRelativeRange(register) ? LoadV(register) : UInt(0);
+                }
+
+                value = LoadSource(offsets[0]);
                 for (var index = 1; index < offsets.Length; index++)
                 {
                     value = _module.AddInstruction(
                         SpirvOp.Select,
                         _uintType,
                         _module.AddInstruction(SpirvOp.IEqual, _boolType, m0, UInt(offsets[index])),
-                        LoadV((source.Value + offsets[index]) & (VectorRegisterCount - 1)),
+                        LoadSource(offsets[index]),
                         value);
                 }
             }
@@ -2029,7 +2038,9 @@ public static partial class Gen5SpirvTranslator
             var active = Load(_boolType, _exec);
             foreach (var offset in offsets)
             {
-                var register = (destination + offset) & (VectorRegisterCount - 1);
+                var register = split ? destination + ((offset >> 16) & 0x3ff)
+                    : (destination + offset) & (VectorRegisterCount - 1);
+                if (split && !InRelativeRange(register)) continue;
                 var selected = LogicalAnd(active, _module.AddInstruction(SpirvOp.IEqual, _boolType, m0, UInt(offset)));
                 StoreV(register, _module.AddInstruction(SpirvOp.Select, _uintType, selected, value, LoadV(register)), guardWithExec: false);
             }
