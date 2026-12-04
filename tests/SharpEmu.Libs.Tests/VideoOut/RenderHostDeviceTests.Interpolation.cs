@@ -394,6 +394,29 @@ public sealed unsafe partial class RenderHostDeviceTests
         VerifyInterpolationDraw(selector, custom, interpolate: false, expected);
     }
 
+    [Theory]
+    [InlineData(false, 64)]
+    [InlineData(true, 159)]
+    public void FirstInterpolationPhaseRetainsItsPartialValue(bool paired, int expected)
+    {
+        // The first two vertices have the same varying; P1 alone returns 0.25 everywhere.
+        var words = new List<uint> { 0xC8080000 }; // P1 v2, v0, attr0.x
+        if (paired)
+        {
+            words.AddRange([0x7E060302, 0xC8090001, 0x06040503]); // save P1; P2; add the saved P1
+        }
+        words.AddRange([0x7E0A02F2, 0xF800180F, 0x05020202, 0xBF810000]);
+        var program = SharpEmu.ShaderCompiler.Tests.DecodeHarness.Decode([.. words]);
+        var (plan, resources, layout) = Prepare(program, ShaderStage.Pixel);
+        var request = new ShaderCompileRequest(plan, resources, layout)
+        {
+            PixelInputAddress = 2, PixelInputEnable = 2, PixelInputCntl = [0],
+            PixelOutputs = [new(0, 0, Gen5PixelOutputKind.Float)],
+        };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        VerifyFragmentDraw(shader.Spirv, expected, CreatePositionVertexShader(interpolationOutput: true, varyY: true));
+    }
+
     [Fact]
     public void InterpolationPhases_DrawUsesBarycentricRegisters()
     {

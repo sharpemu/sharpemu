@@ -168,6 +168,11 @@ public static class Gen5VectorObservationAnalysis
         return (live, observed);
     }
 
+    public static bool PreservesUnreadVector(Gen5ShaderInstruction instruction, uint register) =>
+        !Gen5IrBranchResolver.Instance.IsBranch(instruction) && TryDescribe(instruction, out var effect) &&
+        effect.Exec == ExecEffect.None && !effect.Reads.Contains(register) && !effect.CrossReads.Contains(register) &&
+        !effect.Writes.Contains(register);
+
     private static bool TryDescribe(Gen5ShaderInstruction instruction, out Effect effect)
     {
         effect = default;

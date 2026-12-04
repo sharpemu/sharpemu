@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.ShaderCompiler;
+using SharpEmu.ShaderCompiler.Ir;
 
 namespace SharpEmu.ShaderCompiler.Vulkan;
 
@@ -75,7 +76,8 @@ public static partial class Gen5SpirvTranslator
 
             if (!_request.SupportsPerVertexPixelInputs)
             {
-                if (_packedPixelLocations != 0)
+                // A flat packed slot has one value per primitive, which its flat input holds.
+                if (_perVertexAttributes.Any(attribute => IsPackedPixelAttribute(attribute) && !IsFlatPixelInput(attribute)))
                     throw new NotSupportedException("Packed FP16 interpolators require per-vertex fragment inputs.");
 
                 // Reading P0 alone is the provoking vertex value, which a flat input gives.
@@ -156,6 +158,8 @@ public static partial class Gen5SpirvTranslator
 
         private uint ParameterType(uint location) => IsPackedParameter(location) ? _uvec4Type : _vec4Type;
 
+        // An enabled component writes its dword; a disabled one keeps the value already exported. A compressed export
+        // writes each enabled component as the f32 of its half, as the vec4 parameter path does (LoadCompressedExportComponent).
         private bool TryEmitPackedParameterExport(Gen5ShaderInstruction instruction, Gen5ExportControl export,
             uint destination, out string error)
         {

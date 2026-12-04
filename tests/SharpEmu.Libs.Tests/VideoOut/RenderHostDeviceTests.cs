@@ -291,7 +291,7 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
         if (interpolationOutput)
         {
             var component = module.AddInstruction(SpirvOp.FAdd, floatType,
-                module.AddInstruction(SpirvOp.FMul, floatType, x, module.ConstantFloat(floatType, 0.125f)),
+                module.AddInstruction(SpirvOp.FMul, floatType, varyY ? y : x, module.ConstantFloat(floatType, 0.125f)),
                 module.ConstantFloat(floatType, 0.375f));
             var output = module.AddInstruction(SpirvOp.CompositeConstruct, vec4Type,
                 component, component, component, component);
