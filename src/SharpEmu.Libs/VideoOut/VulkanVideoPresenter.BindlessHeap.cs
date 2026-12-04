@@ -190,6 +190,12 @@ internal static unsafe partial class VulkanVideoPresenter
             public bool Resolved;
             // The numeric class of the view a resolved image entry holds.
             public ImageNumericClass NumericClass;
+            // Made for a record the guest wrote, not for a shader's mark: dropped when the record no longer resolves.
+            public bool Written;
+            // The image's backing generation when its view was written: an older one names a view of a retired backing.
+            public int BackingGeneration;
+            // A move of its image's backing reserved the descriptor its next write takes (TryReserveRewrite).
+            public bool RewriteReserved;
         }
 
         private bool _bindlessHeapSupported;
@@ -700,6 +706,11 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (region is not null && grownFrom is not null)
                 {
                     CopyHeapEntries(grownFrom, region);
+                    // The records keep their words: the grown view compares them, and its new records count as written.
+                    if (_heapRecordScans is { } scans && scans.Remove(grownFrom, out var grownScan))
+                    {
+                        scans[region] = grownScan;
+                    }
                 }
 
                 var view = region?.View ?? HeapView.None;
@@ -712,8 +723,6 @@ internal static unsafe partial class VulkanVideoPresenter
                         Console.Error.WriteLine(
                             $"[GPU][WARN] Bindless heap view has no elements left: heap=0x{heap.Base:X16} records={heap.Records} stride={heap.Stride}; its records read as null.");
                     }
-
-                    continue;
                 }
 
                 // Only a view some draw reads is compared with the guest's records: an idle view's memory may hold
@@ -994,6 +1003,7 @@ internal static unsafe partial class VulkanVideoPresenter
             entries.Records = null;
             entry.Words = ReadHeapRecord(entry);
             ResolveHeapEntry(entry);
+            return entry;
         }
 
         // A view gives its elements up: they read null again, and a later view that takes them starts unmarked.
@@ -1222,6 +1232,11 @@ internal static unsafe partial class VulkanVideoPresenter
 
             entry.Words = words.ToArray();
             ResolveHeapEntry(entry);
+            if (entry.Written && !entry.Resolved)
+            {
+                RemoveWrittenEntry(entry);
+            }
+
             return true;
         }
 
