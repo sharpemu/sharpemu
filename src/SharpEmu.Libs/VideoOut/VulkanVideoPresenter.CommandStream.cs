@@ -513,6 +513,28 @@ internal static unsafe partial class VulkanVideoPresenter
         // Items run in batches; completions are collected between them so blocked waits retry.
         private const int CommandItemBatch = 256;
 
+        // Work submitted to the GPU has not completed. The frame pacer asks while the stream waits on a label, when the render
+        // thread may be idle, so it polls the timeline itself; a failed poll answers no, which keeps the pacer's old rule.
+        private static bool GpuWorkOutstanding(SharpEmu.Libs.Gpu.Scheduling.TickTimeline timeline)
+        {
+            var last = timeline.LastSubmittedTick;
+            if (timeline.IsTickComplete(last))
+            {
+                return false;
+            }
+
+            try
+            {
+                timeline.RefreshCompletedTick();
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+
+            return !timeline.IsTickComplete(last);
+        }
+
         private void RunCommandStreamSlices(long renderWorkDeadline, bool yieldForPresentation = false)
         {
             if (_commandThread is null)
@@ -522,6 +544,15 @@ internal static unsafe partial class VulkanVideoPresenter
                 _betweenCommandItems = RunRelayBetweenCommandItems;
                 _translation.Sink = _commandThread;
                 _commandThread.Start();
+                if (GuestFramePacer.MinGuestFps > 0)
+                {
+                    var producer = _commandThread;
+                    var timeline = _scheduler.Timeline;
+                    _framePacer = new GuestFramePacer(() => producer.Producing, GuestFramePacer.MinGuestFps,
+                        () => producer.Blocked && GpuWorkOutstanding(timeline));
+                    Console.Error.WriteLine(FormattableString.Invariant(
+                        $"[LOADER][INFO] Guest frame pacer: the guest clock holds once a frame takes longer than {1000 / GuestFramePacer.MinGuestFps:F0} ms (SHARPEMU_MIN_GUEST_FPS={GuestFramePacer.MinGuestFps})"));
+                }
             }
 
             var thread = _commandThread;

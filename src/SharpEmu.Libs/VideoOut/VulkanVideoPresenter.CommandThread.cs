@@ -334,6 +334,12 @@ internal static partial class VulkanVideoPresenter
         internal const int ProducerRunWait = 4;
         private volatile int _producerState;
 
+        // Interpreting, or waiting on the render thread for space or a round trip: the stream is still producing its frame.
+        internal bool Producing => _producerState is ProducerBusy or ProducerSpaceWait or ProducerRunWait;
+
+        // Every queue waits on a label.
+        internal bool Blocked => _producerState == ProducerBlocked;
+
         public void PostWrite(ulong address, ReadOnlySpan<byte> data, bool kernel = false) => PostOwnedWrite(address, data.ToArray(), kernel);
 
         public void PostOwnedWrite(ulong address, byte[] data, bool kernel) => PostStore(address, data, data.Length, kernel, pooled: false);
