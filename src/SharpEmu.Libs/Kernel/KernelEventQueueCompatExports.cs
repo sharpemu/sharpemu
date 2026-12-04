@@ -31,6 +31,9 @@ public static class KernelEventQueueCompatExports
     private static readonly Dictionary<ulong, KernelEventDeque> _pendingEvents = new();
     private static readonly Dictionary<ulong, Dictionary<(ulong Ident, short Filter), KernelEventRegistration>> _registeredEvents = new();
     private static readonly Dictionary<(ulong Handle, int Id), HrTimerState> _hrTimers = new();
+    // An elapsed precision arm waits for the outer resume without occupying a pool thread.
+    // All changes to this set and its subscription hold the event queue gate.
+    private static HashSet<HrTimerState>? _parkedPrecisionTimers;
     private static long _nextEventQueueHandle = 1;
     private static long _nextEventQueueWaiterId;
     private static long _nextEventRegistrationGeneration;
@@ -52,6 +55,7 @@ public static class KernelEventQueueCompatExports
         public required int Id { get; init; }
         public required ulong UserData { get; init; }
         public Timer? Timer { get; set; }
+        public KernelWaitDeadline Deadline { get; init; }
     }
 
     private sealed class EventQueueState
@@ -61,6 +65,8 @@ public static class KernelEventQueueCompatExports
         public required ulong Generation { get; init; }
         public required string WakeKey { get; init; }
         public bool Deleted { get; set; }
+        public TaskCompletionSource? ExtendedWaitSignal;
+        public int ExtendedWaiters;
     }
 
     public readonly record struct KernelQueuedEvent(
@@ -229,13 +235,18 @@ public static class KernelEventQueueCompatExports
         public required int EventCapacity { get; init; }
         public required ulong OutCountAddress { get; init; }
         public required long WaiterId { get; init; }
+        public KernelWaitDeadline Deadline { get; init; }
+
+        public long InitialClockGeneration => Deadline.InitialClockGeneration;
+        public long RemainingTimeoutTicks(long generation) =>
+            Deadline.OverlappedHoldAt(generation) ? Deadline.RemainingTicks : -1;
 
         public int Resume()
         {
             KernelQueuedEvent[]? reservedEvents;
             int reservedCount;
             WaitCompletion completion;
-            lock (_completionLock)
+            lock (this)
             {
                 if (_completion == WaitCompletion.Waiting)
                 {
@@ -277,7 +288,7 @@ public static class KernelEventQueueCompatExports
 
         public bool TryWake()
         {
-            lock (_completionLock)
+            lock (this)
             {
                 if (_completion != WaitCompletion.Waiting)
                 {
@@ -386,11 +397,8 @@ public static class KernelEventQueueCompatExports
         WakeEventQueue(
             state,
             _logEqueue ? $"source=delete generation={state.Generation}" : null);
-        TraceEventQueue(
-            ctx,
-            "delete",
-            handle,
-            $"generation={state.Generation}");
+        if (_logEqueue)
+            TraceEventQueue(ctx, "delete", handle, $"generation={state.Generation}");
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
 
@@ -433,7 +441,7 @@ public static class KernelEventQueueCompatExports
             var key = (handle, id);
             if (_hrTimers.Remove(key, out var previous))
             {
-                previous.Timer?.Dispose();
+                CancelHrTimerLocked(previous);
             }
 
             if (!_registeredEvents.TryGetValue(handle, out var events))
@@ -455,12 +463,14 @@ public static class KernelEventQueueCompatExports
                 Handle = handle,
                 Id = id,
                 UserData = userData,
+                Deadline = KernelWaitDeadline.AfterNanoseconds(totalNanoseconds),
             };
             _hrTimers[key] = timerState;
             ScheduleHrTimer(timerState, totalNanoseconds);
         }
 
-        TraceEventQueue(ctx, "add_hrtimer", handle, $"id={id} ns={totalNanoseconds} user_data=0x{userData:X16}");
+        if (_logEqueue)
+            TraceEventQueue(ctx, "add_hrtimer", handle, $"id={id} ns={totalNanoseconds} user_data=0x{userData:X16}");
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
 
@@ -487,7 +497,7 @@ public static class KernelEventQueueCompatExports
                 return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_FOUND;
             }
 
-            timerState.Timer?.Dispose();
+            CancelHrTimerLocked(timerState);
             if (_registeredEvents.TryGetValue(handle, out var events))
             {
                 events.Remove((ident, KernelEventFilterHrTimer));
@@ -498,7 +508,8 @@ public static class KernelEventQueueCompatExports
             }
         }
 
-        TraceEventQueue(ctx, "delete_hrtimer", handle, $"id={id}");
+        if (_logEqueue)
+            TraceEventQueue(ctx, "delete_hrtimer", handle, $"id={id}");
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
 
@@ -856,24 +867,31 @@ public static class KernelEventQueueCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_TIMED_OUT;
         }
 
-        var waiterId = Interlocked.Increment(ref _nextEventQueueWaiterId);
-        var blockDeadlineTimestamp = timeoutAddress == 0
-            ? 0
-            : GuestThreadExecution.ComputeDeadlineTimestamp(
-                TimeSpan.FromMicroseconds(timeoutUsec));
+        return WaitOnEmptyQueue(ctx, state, eventsAddress, eventCapacity, outCountAddress, timeoutAddress, timeoutUsec);
+    }
+
+    private static int WaitOnEmptyQueue(CpuContext ctx, EventQueueState state, ulong eventsAddress,
+        int eventCapacity, ulong outCountAddress, ulong timeoutAddress, uint timeoutUsec)
+    {
+        var handle = state.Handle;
+        var waiterId = _logEqueue ? Interlocked.Increment(ref _nextEventQueueWaiterId) : 0;
+        long blockDeadlineTimestamp = 0;
+        var guestDeadline = timeoutAddress == 0 ? default : KernelWaitDeadline.AfterMicroseconds(timeoutUsec, out blockDeadlineTimestamp);
+        var waiter = new EqueueWaiter
+        {
+            Ctx = ctx,
+            State = state,
+            EventsAddress = eventsAddress,
+            EventCapacity = eventCapacity,
+            OutCountAddress = outCountAddress,
+            WaiterId = waiterId,
+            Deadline = guestDeadline,
+        };
         var requestedBlock = GuestThreadExecution.RequestCurrentThreadBlock(
             ctx,
             "sceKernelWaitEqueue",
             state.WakeKey,
-            new EqueueWaiter
-            {
-                Ctx = ctx,
-                State = state,
-                EventsAddress = eventsAddress,
-                EventCapacity = eventCapacity,
-                OutCountAddress = outCountAddress,
-                WaiterId = waiterId,
-            },
+            waiter,
             blockDeadlineTimestamp);
         if (requestedBlock)
         {
@@ -918,26 +936,21 @@ public static class KernelEventQueueCompatExports
                         int.MaxValue));
             lock (_eventQueueGate)
             {
-                while (IsLiveEventQueueLocked(state) &&
-                       !HasPendingEventsLocked(handle))
+                while (IsLiveEventQueueLocked(state) && !HasPendingEventsLocked(handle))
                 {
                     var remaining = deadline - Environment.TickCount64;
-                    if (remaining <= 0)
-                    {
-                        break;
-                    }
-
+                    if (remaining <= 0 || guestDeadline.OverlappedHold) break;
                     Monitor.Wait(_eventQueueGate, (int)Math.Min(remaining, 100));
                 }
                 if (!IsLiveEventQueueLocked(state))
                     return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_DELETED;
             }
 
-            deliveredCount = DequeueEvents(
-                ctx,
-                state,
-                eventsAddress,
-                eventCapacity);
+            if (waiter.Deadline.OverlappedHold)
+                return WaitForHeldEvent(waiter);
+
+            var deliveredCount = DequeueEvents(ctx, state, eventsAddress, eventCapacity);
+
             if (outCountAddress != 0 && !TryWriteUInt32(ctx, outCountAddress, (uint)deliveredCount))
             {
                 return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
@@ -979,6 +992,50 @@ public static class KernelEventQueueCompatExports
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
 
+    private static int WaitForHeldEvent(EqueueWaiter waiter)
+    {
+        var state = waiter.State;
+        lock (_eventQueueGate) state.ExtendedWaiters++;
+        try
+        {
+            return WaitForHeldEventCore(waiter, state);
+        }
+        finally
+        {
+            lock (_eventQueueGate)
+            {
+                if (--state.ExtendedWaiters == 0) Volatile.Write(ref state.ExtendedWaitSignal, null);
+            }
+        }
+    }
+
+    private static int WaitForHeldEventCore(EqueueWaiter waiter, EventQueueState state)
+    {
+        while (true)
+        {
+            if (TryReserveEvents(state, waiter.EventCapacity, out var events, out var count, out var deleted))
+                return DeliverReservedEvents(waiter.Ctx, events, count, waiter.EventsAddress, waiter.OutCountAddress);
+            if (deleted) return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_DELETED;
+
+            Task signal;
+            uint remaining;
+            lock (_eventQueueGate)
+            {
+                if (!IsLiveEventQueueLocked(state)) return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_DELETED;
+                if (HasPendingEventsLocked(state.Handle)) continue;
+                remaining = waiter.Deadline.RemainingMicroseconds();
+                if (remaining == 0) break;
+                // Only an extended wait listens here. Ordinary host waits keep their original monitor and publishers.
+                signal = (state.ExtendedWaitSignal ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+            }
+            signal.Wait((int)((remaining + 999L) / 1000));
+        }
+
+        return waiter.OutCountAddress == 0 || TryWriteUInt32(waiter.Ctx, waiter.OutCountAddress, 0)
+            ? (int)OrbisGen2Result.ORBIS_GEN2_ERROR_TIMED_OUT
+            : (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+    }
+
     public static bool IsValidEqueue(ulong handle)
     {
         return TryGetLiveEventQueue(handle, out _);
@@ -995,10 +1052,8 @@ public static class KernelEventQueueCompatExports
         }
     }
 
-    private static bool IsLiveEventQueueLocked(EventQueueState state) =>
-        !state.Deleted &&
-        _eventQueues.TryGetValue(state.Handle, out var current) &&
-        ReferenceEquals(current, state);
+    // Both removal paths mark the captured instance deleted under the same gate.
+    private static bool IsLiveEventQueueLocked(EventQueueState state) => !state.Deleted;
 
     private static ulong GetEventQueueRuntimeId(ICpuMemory memory)
     {
@@ -1062,6 +1117,15 @@ public static class KernelEventQueueCompatExports
                 return;
             }
 
+            var remaining = timerState.Deadline.RemainingAfterHostTimeout();
+            if (remaining != 0)
+            {
+                if (timerState.Timer is { } timer)
+                    timer.Change((remaining + 999L) / 1000, Timeout.Infinite);
+                else
+                    RearmPrecisionTimerLocked(timerState);
+                return;
+            }
             _hrTimers.Remove(key);
             timerState.Timer?.Dispose();
 
@@ -1095,6 +1159,58 @@ public static class KernelEventQueueCompatExports
                 : null);
     }
 
+    private static void RearmPrecisionTimerLocked(HrTimerState timer)
+    {
+        if (!GuestClockHold.Paused)
+        {
+            QueuePrecisionRemainder(timer);
+            return;
+        }
+
+        if (_parkedPrecisionTimers is null)
+        {
+            _parkedPrecisionTimers = [];
+            GuestClockHold.Resumed += ResumePrecisionTimers;
+        }
+        _parkedPrecisionTimers.Add(timer);
+        // The outer release may have preceded subscription. A later release runs the handler.
+        if (!GuestClockHold.Paused)
+            ResumePrecisionTimers();
+    }
+
+    private static void ResumePrecisionTimers()
+    {
+        lock (_eventQueueGate)
+        {
+            if (_parkedPrecisionTimers is not { } timers || GuestClockHold.Paused)
+                return;
+
+            _parkedPrecisionTimers = null;
+            GuestClockHold.Resumed -= ResumePrecisionTimers;
+            foreach (var timer in timers)
+                QueuePrecisionRemainder(timer);
+        }
+    }
+
+    private static void QueuePrecisionRemainder(HrTimerState timer)
+    {
+        ThreadPool.UnsafeQueueUserWorkItem(static state =>
+        {
+            global::SharpEmu.Libs.HostTiming.SleepMicroseconds(state.Deadline.RemainingMicroseconds());
+            FireHrTimer(state);
+        }, timer, preferLocal: false);
+    }
+
+    private static void CancelHrTimerLocked(HrTimerState timer)
+    {
+        timer.Timer?.Dispose();
+        if (_parkedPrecisionTimers is { } timers && timers.Remove(timer) && timers.Count == 0)
+        {
+            _parkedPrecisionTimers = null;
+            GuestClockHold.Resumed -= ResumePrecisionTimers;
+        }
+    }
+
     private static void CancelHrTimersLocked(ulong handle)
     {
         var keys = _hrTimers.Keys
@@ -1104,7 +1220,7 @@ public static class KernelEventQueueCompatExports
         {
             if (_hrTimers.Remove(key, out var timerState))
             {
-                timerState.Timer?.Dispose();
+                CancelHrTimerLocked(timerState);
             }
         }
     }
@@ -1697,50 +1813,54 @@ public static class KernelEventQueueCompatExports
 
     private static void RefreshReadEvents(ulong? handle)
     {
-        List<ReadEventPollTarget>? targets = null;
+        List<ReadEventPollTarget>? targets;
         lock (_eventQueueGate)
         {
-            if (_readEventRegistrationCount == 0)
-            {
-                return;
-            }
-
-            foreach (var (equeueHandle, registrations) in _registeredEvents)
-            {
-                if (handle.HasValue && equeueHandle != handle.Value)
-                {
-                    continue;
-                }
-
-                if (!_eventQueues.TryGetValue(equeueHandle, out var state) ||
-                    state.Deleted)
-                {
-                    continue;
-                }
-
-                foreach (var registration in registrations.Values)
-                {
-                    if (registration.Filter != KernelEventFilterRead)
-                    {
-                        continue;
-                    }
-
-                    (targets ??= []).Add(new ReadEventPollTarget(
-                        equeueHandle,
-                        state.Generation,
-                        unchecked((int)registration.Ident),
-                        registration.UserData,
-                        Math.Max(1UL, registration.LowWater),
-                        registration.Generation));
-                }
-            }
+            if (_readEventRegistrationCount == 0) return;
+            targets = CollectReadEventTargetsLocked(handle);
         }
 
-        if (targets is null)
+        if (targets is not null) RefreshReadTargets(targets);
+    }
+
+    private static List<ReadEventPollTarget>? CollectReadEventTargetsLocked(ulong? handle)
+    {
+        List<ReadEventPollTarget>? targets = null;
+        foreach (var (equeueHandle, registrations) in _registeredEvents)
         {
-            return;
+            if (handle.HasValue && equeueHandle != handle.Value)
+            {
+                continue;
+            }
+
+            if (!_eventQueues.TryGetValue(equeueHandle, out var state) ||
+                state.Deleted)
+            {
+                continue;
+            }
+
+            foreach (var registration in registrations.Values)
+            {
+                if (registration.Filter != KernelEventFilterRead)
+                {
+                    continue;
+                }
+
+                (targets ??= []).Add(new ReadEventPollTarget(
+                    equeueHandle,
+                    state.Generation,
+                    unchecked((int)registration.Ident),
+                    registration.UserData,
+                    Math.Max(1UL, registration.LowWater),
+                    registration.Generation));
+            }
         }
 
+        return targets;
+    }
+
+    private static void RefreshReadTargets(List<ReadEventPollTarget> targets)
+    {
         foreach (var target in targets)
         {
             var exists = TryGetDescriptorReadiness(
@@ -1893,6 +2013,8 @@ public static class KernelEventQueueCompatExports
                 (detail is null ? string.Empty : $" {detail}"));
         }
         _ = GuestThreadExecution.Scheduler?.WakeBlockedThreads(state.WakeKey);
+        if (Volatile.Read(ref state.ExtendedWaitSignal) is not null)
+            Interlocked.Exchange(ref state.ExtendedWaitSignal, null)?.TrySetResult();
     }
 
     private static int DequeueEvents(
