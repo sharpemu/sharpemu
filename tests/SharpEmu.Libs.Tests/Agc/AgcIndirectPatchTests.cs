@@ -101,6 +101,43 @@ public sealed class AgcIndirectPatchTests
             AgcExports.SetCxRegIndirectPatchSetNumRegisters(ctx));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ReleasePatchesUseThePacketLayoutAndPreserveUnrelatedFields(bool hardware)
+    {
+        var memory = new FakeCpuMemory(BaseAddress, 0x1000);
+        var ctx = new CpuContext(memory, Generation.Gen5);
+        ctx[CpuRegister.Rdi] = CommandAddress;
+        WriteUInt32(memory, CommandAddress, hardware ? 0xC0064900u : 0xC0061060u);
+        WriteUInt32(memory, CommandAddress + 4, hardware ? 0x02000502u : 0x202u);
+        var selection = hardware ? 2u << 29 : 2u << 16;
+        WriteUInt32(memory, CommandAddress + 8, selection);
+        WriteUInt32(memory, CommandAddress + 12, hardware ? 2u : 0u);
+
+        ctx[CpuRegister.Rsi] = 0x2F;
+        Assert.Equal(0, AgcExports.QueueEndOfPipeActionPatchType(ctx));
+        ctx[CpuRegister.Rsi] = 0x123;
+        Assert.Equal(0, AgcExports.QueueEndOfPipeActionPatchGcrCntl(ctx));
+        Assert.Equal(hardware ? 0x0212362Fu : 0x22Fu, ReadUInt32(memory, CommandAddress + 4));
+        Assert.Equal(hardware ? selection : selection | 0x123u, ReadUInt32(memory, CommandAddress + 8));
+
+        ctx[CpuRegister.Rsi] = 0x12_9876_5430;
+        Assert.Equal(0, AgcExports.QueueEndOfPipeActionPatchAddress(ctx));
+        Assert.Equal(hardware ? 0x12_9876_5432UL : 0x12_9876_5430UL, ReadUInt64(memory, CommandAddress + 12));
+        ctx[CpuRegister.Rsi] = 0x1122_3344_5566_7788;
+        Assert.Equal(0, AgcExports.QueueEndOfPipeActionPatchData(ctx));
+        Assert.Equal(ctx[CpuRegister.Rsi], ReadUInt64(memory, CommandAddress + 20));
+
+        WriteUInt32(memory, CommandAddress + 8, hardware ? 5u << 29 : 5u << 16);
+        ctx[CpuRegister.Rsi] = 0;
+        Assert.Equal(0, AgcExports.QueueEndOfPipeActionPatchData(ctx));
+        Assert.Equal(0x1122_3344_5566_7788UL, ReadUInt64(memory, CommandAddress + 20));
+        WriteUInt32(memory, CommandAddress + 8, 4u << 24);
+        Assert.Equal(0, AgcExports.QueueEndOfPipeActionPatchAddress(ctx));
+        Assert.Equal(hardware ? 0x12_9876_5432UL : 0x12_9876_5430UL, ReadUInt64(memory, CommandAddress + 12));
+    }
+
     private static uint ReadUInt32(FakeCpuMemory memory, ulong address)
     {
         Span<byte> buffer = stackalloc byte[sizeof(uint)];

@@ -473,13 +473,19 @@ public static partial class AgcExports
     {
         var commandAddress = ctx[CpuRegister.Rdi];
         var address = ctx[CpuRegister.Rsi];
-        if (!TryGetPacketIdentity(ctx, commandAddress, out var op, out var register) ||
-            op != ItNop ||
-            register != RReleaseMem)
-        {
+        if (!TryGetReleaseMemLayout(ctx, commandAddress, out var hardware))
             return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
-        }
+        if (!TryReadUInt32(ctx, commandAddress + 8, out var control))
+            return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+        if (((control >> 24) & 7) == 4)
+            return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_OK);
 
+        if (hardware)
+        {
+            if (!TryReadUInt32(ctx, commandAddress + 12, out var low))
+                return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+            address = (address & ~3UL) | (low & 3);
+        }
         return ctx.TryWriteUInt64(commandAddress + 12, address)
             ? SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_OK)
             : SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
@@ -493,16 +499,15 @@ public static partial class AgcExports
     public static int QueueEndOfPipeActionPatchGcrCntl(CpuContext ctx)
     {
         var commandAddress = ctx[CpuRegister.Rdi];
-        if (!IsAgcReleaseMemPacket(ctx, commandAddress))
+        if (!TryGetReleaseMemLayout(ctx, commandAddress, out var hardware))
         {
             return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
         }
 
-        return TryPatchUInt32Bits(
-                ctx,
-                commandAddress + 8,
-                0x0000_FFFFu,
-                (uint)ctx[CpuRegister.Rsi] & 0xFFFFu)
+        var gcr = (uint)ctx[CpuRegister.Rsi];
+        return (hardware
+            ? TryPatchUInt32Bits(ctx, commandAddress + 4, 0xFFFu << 12, gcr << 12)
+            : TryPatchUInt32Bits(ctx, commandAddress + 8, 0xFFFFu, gcr))
             ? SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_OK)
             : SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
     }
@@ -515,10 +520,16 @@ public static partial class AgcExports
     public static int QueueEndOfPipeActionPatchData(CpuContext ctx)
     {
         var commandAddress = ctx[CpuRegister.Rdi];
-        if (!IsAgcReleaseMemPacket(ctx, commandAddress))
+        if (!TryGetReleaseMemLayout(ctx, commandAddress, out var hardware))
         {
             return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
         }
+
+        if (!TryReadUInt32(ctx, commandAddress + 8, out var control))
+            return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+        uint selection = hardware ? control >> 29 : (control >> 16) & 7;
+        if (((control >> 24) & 7) == 4 || selection == 5)
+            return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_OK);
 
         return ctx.TryWriteUInt64(commandAddress + 20, ctx[CpuRegister.Rsi])
             ? SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_OK)
@@ -533,27 +544,26 @@ public static partial class AgcExports
     public static int QueueEndOfPipeActionPatchType(CpuContext ctx)
     {
         var commandAddress = ctx[CpuRegister.Rdi];
-        var dataSelection = (uint)ctx[CpuRegister.Rsi];
-        TraceAgc(
-            $"agc.eop_patch_type cmd=0x{commandAddress:X16} value=0x{dataSelection:X8}");
-        if (dataSelection > 3 || !IsAgcReleaseMemPacket(ctx, commandAddress))
-        {
+        var action = (byte)ctx[CpuRegister.Rsi];
+        if (!TryGetReleaseMemLayout(ctx, commandAddress, out var hardware))
             return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
-        }
 
-        return TryPatchUInt32Bits(
-                ctx,
-                commandAddress + 8,
-                0x00FF_0000u,
-                dataSelection << 16)
+        var eventIndex = action >= 0x2F ? 6u : 5u;
+        var value = (uint)(action & 0x3F);
+        return TryPatchUInt32Bits(ctx, commandAddress + 4, hardware ? 0xF3Fu : 0xFFu,
+                hardware ? value | (eventIndex << 8) : value)
             ? SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_OK)
             : SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
     }
 
-    private static bool IsAgcReleaseMemPacket(CpuContext ctx, ulong commandAddress) =>
-        TryGetPacketIdentity(ctx, commandAddress, out var op, out var register) &&
-        op == ItNop &&
-        register == RReleaseMem;
+    private static bool TryGetReleaseMemLayout(CpuContext ctx, ulong address, out bool hardware)
+    {
+        hardware = false;
+        if (!TryGetPacketIdentity(ctx, address, out var op, out var code))
+            return false;
+        hardware = op == PacketOpcode.ReleaseMemory;
+        return hardware || (op == ItNop && code == RReleaseMem);
+    }
 
     private static bool TryPatchUInt32Bits(
         CpuContext ctx,
