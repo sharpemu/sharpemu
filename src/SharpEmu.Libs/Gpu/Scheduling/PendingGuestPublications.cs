@@ -192,19 +192,6 @@ internal sealed class PendingGuestPublications
 
     internal int Count { get { lock (_gate) return _entries.Count; } }
 
-    internal bool HasLabelOverlap(ulong address, ulong size)
-    {
-        if (size == 0 || address > ulong.MaxValue - size || !MayOverlap(address, size)) return false;
-        lock (_gate)
-        {
-            ThrowIfFailed();
-            if (size == 0 || address > ulong.MaxValue - size) return false;
-            foreach (var entry in _entries)
-                if ((entry.DeferredLabel || entry.HeldWrite) && address < entry.Address + entry.Size && entry.Address < address + size) return true;
-            return false;
-        }
-    }
-
     // The command processor sees deferred label bytes at once; a pending dump hides the range.
     internal bool TryOverlayLabels(ulong address, Span<byte> bytes, out int coveredMask) =>
         TryOverlayLabels(-1, address, bytes, out coveredMask, out _);

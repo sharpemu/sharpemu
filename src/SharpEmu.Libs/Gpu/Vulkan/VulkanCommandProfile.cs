@@ -28,7 +28,7 @@ internal sealed unsafe class VulkanCommandProfile : IDisposable
     private Marker _heaviestMarker;
     private double _heaviestMilliseconds;
 
-    internal enum IntervalKind { Preparation, Draw, DrawIndexed, Dispatch, Tail, Overflow, MeshDraw }
+    internal enum IntervalKind { Preparation, Draw, DrawIndexed, Dispatch, Tail, Overflow, MeshDraw, DispatchIndirect }
     private readonly record struct IntervalKey(IntervalKind Kind, ulong Pipeline);
     internal readonly record struct MeshDrawState(uint Width, uint Height, float ViewportWidth, float ViewportHeight,
         uint ScissorWidth, uint ScissorHeight, bool DepthTest, bool DepthWrite);

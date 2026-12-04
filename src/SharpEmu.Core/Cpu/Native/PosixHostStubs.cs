@@ -18,18 +18,12 @@ internal static unsafe class PosixHostStubs
     private static readonly object Gate = new();
     private static bool _initialized;
     private static nint _tlsGetValueStub;
-    private static nint _queryPerformanceCounterStub;
     private static nint _switchToThreadStub;
     private static nint _sleepStub;
 
     public static nint TlsGetValueStubAddress
     {
         get { EnsureInitialized(); return _tlsGetValueStub; }
-    }
-
-    public static nint QueryPerformanceCounterStubAddress
-    {
-        get { EnsureInitialized(); return _queryPerformanceCounterStub; }
     }
 
     public static nint SwitchToThreadStubAddress
@@ -200,7 +194,6 @@ internal static unsafe class PosixHostStubs
 
         var offset = 0;
         _tlsGetValueStub = EmitTlsGetValue(page, ref offset);
-        _queryPerformanceCounterStub = EmitQueryPerformanceCounter(page, ref offset);
         _switchToThreadStub = EmitSwitchToThread(page, ref offset);
         _sleepStub = EmitSleep(page, ref offset);
 
@@ -227,21 +220,6 @@ internal static unsafe class PosixHostStubs
         Emit(page, ref offset, 0x48, 0x83, 0xC4, 0x08);                             // add rsp, 8
         Emit(page, ref offset, 0x5F);                                               // pop rdi
         Emit(page, ref offset, 0x5E);                                               // pop rsi
-        Emit(page, ref offset, 0xC3);                                               // ret
-        return start;
-    }
-
-    private static nint EmitQueryPerformanceCounter(byte* page, ref int offset)
-    {
-        // BOOL QueryPerformanceCounter(LARGE_INTEGER* out in rcx): the emitted
-        // consumers only need a monotonically increasing counter, which rdtsc
-        // provides without leaving Win64-safe registers.
-        var start = (nint)(page + offset);
-        Emit(page, ref offset, 0x0F, 0x31);                                         // rdtsc
-        Emit(page, ref offset, 0x48, 0xC1, 0xE2, 0x20);                             // shl rdx, 32
-        Emit(page, ref offset, 0x48, 0x09, 0xD0);                                   // or rax, rdx
-        Emit(page, ref offset, 0x48, 0x89, 0x01);                                   // mov [rcx], rax
-        Emit(page, ref offset, 0xB8, 0x01, 0x00, 0x00, 0x00);                       // mov eax, 1
         Emit(page, ref offset, 0xC3);                                               // ret
         return start;
     }
