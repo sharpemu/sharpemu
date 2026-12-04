@@ -314,6 +314,8 @@ internal static unsafe partial class VulkanVideoPresenter
             _hostBufferPool = new VulkanHostBufferPool(
                 MaximumCachedHostBufferBytes,
                 DestroyHostBufferAllocation);
+            // Before the window: SDL loads the Vulkan driver when it creates it (DriverShaderCacheFolder).
+            DriverShaderCacheFolder.ApplyForTitle();
             _window = new SdlHostWindow(
                 VideoOutExports.GetWindowTitle(),
                 _videoOptions,
