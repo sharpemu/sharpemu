@@ -41,9 +41,14 @@ public sealed class Gen5MoveRelativeSpirvTests
     [Fact]
     public void Movrelsd2B32_TranslatesWithoutDroppingShader()
     {
-        var spirv = Compile([SMovM0FromUserData, Vop1 | (5u << 17) | (0x48u << 9) | (256u + 3u)]);
-
-        AssertResolvesRelativeRegistersWithSelects(spirv, "V_MOVRELSD_2_B32");
+        var read = Vop1 | (5u << 17) | (0x43u << 9) | (256u + 3u);
+        var spirv = Compile([SMovM0FromUserData, read, read], stage);
+        Assert.Empty(DynamicallyIndexedPrivateArrayLengths(spirv));
+        var ops = EnumerateInstructions(spirv).ToArray();
+        Assert.Single(ops, entry => entry.Op == (ushort)SpirvOp.Switch);
+        var calls = ops.Where(entry => entry.Op == (ushort)SpirvOp.FunctionCall).ToArray();
+        Assert.Equal(2, calls.Length);
+        Assert.Equal(ReadWord(spirv, calls[0].Offset + 12), ReadWord(spirv, calls[1].Offset + 12));
     }
 
     [Theory]

@@ -742,12 +742,6 @@ public static partial class Gen5SpirvTranslator
                 _laneSpillSlots.Add(slot, variable);
             }
 
-            if (_vectorRegisters != 0)
-            {
-                _interfaces.Add(_vectorRegisters);
-                _module.AddName(_vectorRegisters, "vgpr");
-            }
-
             _interfaces.Add(_scc);
             _interfaces.Add(_vcc);
             _interfaces.Add(_exec);
@@ -10452,8 +10446,7 @@ public static partial class Gen5SpirvTranslator
 
         private uint LoadVDynamic(uint registerIndex)
         {
-            var result = UInt(0);
-            for (var register = _dynamicVectorRange.First; register <= _dynamicVectorRange.Last; register++)
+            if (_readRelativeRegister != 0)
             {
                 result = _module.AddInstruction(
                     SpirvOp.Select,
@@ -10466,7 +10459,35 @@ public static partial class Gen5SpirvTranslator
             return _module.AddInstruction(SpirvOp.Select, _uintType, inRange, Load(_uintType, pointer), UInt(0));
         }
 
-            return result;
+        // With only indexed reads, every written register still has a fixed location. Keep them
+        // independent and share one indexed read across all callers, including outlined guest calls.
+        private void EmitRelativeRegisterReader(uint reader, Dictionary<uint, uint> registers)
+        {
+            if (reader == 0) return;
+            const uint dontInline = 2;
+            _module.BeginFunction(_uintType, _module.TypeFunction(_uintType, _uintType), dontInline, reader);
+            _module.AddName(reader, reader == _readRelativeRegister ? "readRelativeRegister" : "readUpperRelativeRegister");
+            var index = _module.AddFunctionParameter(_uintType);
+            _module.AddLabel();
+            var fallback = _module.AllocateId();
+            var cases = registers.Where(entry => InRelativeRange(entry.Key))
+                .Select(entry => (Register: entry.Key, Pointer: entry.Value, Label: _module.AllocateId())).ToArray();
+            var operands = new List<uint> { index, fallback };
+            foreach (var entry in cases)
+            {
+                operands.Add(entry.Register);
+                operands.Add(entry.Label);
+            }
+            _module.AddStatement(SpirvOp.SelectionMerge, fallback, 0);
+            _module.AddStatement(SpirvOp.Switch, operands.ToArray());
+            foreach (var entry in cases)
+            {
+                _module.AddLabel(entry.Label);
+                _module.AddStatement(SpirvOp.ReturnValue, Load(_uintType, entry.Pointer));
+            }
+            _module.AddLabel(fallback);
+            _module.AddStatement(SpirvOp.ReturnValue, UInt(0));
+            _module.EndFunction();
         }
 
         private void StoreVDynamic(uint registerIndex, uint value)
