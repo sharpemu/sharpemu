@@ -97,13 +97,13 @@ public sealed class VulkanPipelineCacheShardTests(HeadlessVulkanFixture fixture)
         {
             Directory.CreateDirectory(directory);
             _ = ((Lazy<PipelineCache>)presenter.InvokeMethod("GetGuestPipelineCacheSource", "first")!).Value;
-            presenter.SetField("_pipelineCacheDirty", true);
+            presenter.InvokeMethod("MarkPipelineCacheDirty");
             presenter.SetField("_lastPipelineCacheSaveTick", Environment.TickCount64 - 600_000);
             presenter.InvokeMethod("CheckpointPipelineCache");
             Assert.True(File.Exists(Path.Combine(directory, "first.bin")));
 
             _ = ((Lazy<PipelineCache>)presenter.InvokeMethod("GetGuestPipelineCacheSource", "second")!).Value;
-            presenter.SetField("_pipelineCacheDirty", true);
+            presenter.InvokeMethod("MarkPipelineCacheDirty");
             presenter.InvokeMethod("CheckpointPipelineCache");
             Assert.False(File.Exists(Path.Combine(directory, "second.bin")));
 
@@ -116,6 +116,49 @@ public sealed class VulkanPipelineCacheShardTests(HeadlessVulkanFixture fixture)
         {
             presenter.InvokeMethod("DestroyGuestPipelineCaches");
             Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public unsafe void AnIdleFileCacheSavesTheLastPipelineWithoutWaitingForAnotherCreation()
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan)) return;
+        var directory = Directory.CreateTempSubdirectory("SharpEmu-cache-");
+        using var presenter = new PresenterUnderTest(vulkan);
+        try
+        {
+            var path = Path.Combine(directory.FullName, "driver.bin");
+            var create = new PipelineCacheCreateInfo { SType = StructureType.PipelineCacheCreateInfo };
+            Assert.Equal(Result.Success, vulkan.Vk.CreatePipelineCache(vulkan.Device, in create, null, out var cache));
+            try
+            {
+                presenter.SetField("_pipelineCache", cache);
+                presenter.SetField("_pipelineCachePath", path);
+                presenter.SetField("_lastPipelineCacheSaveTick", Environment.TickCount64);
+                presenter.InvokeMethod("MarkPipelineCacheDirty");
+                presenter.InvokeMethod("CheckpointPipelineCache");
+                Assert.False(File.Exists(path));
+                presenter.SetField("_lastPipelineCreationTick", Environment.TickCount64 - 6_000);
+                presenter.InvokeMethod("CheckpointPipelineCache");
+                presenter.InvokeMethod("FinishPipelineCacheCheckpoint");
+                Assert.True(File.Exists(path));
+                Assert.True(new FileInfo(path).Length > 0);
+                File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddMinutes(-1));
+                var saved = File.GetLastWriteTimeUtc(path);
+                presenter.InvokeMethod("CheckpointPipelineCache");
+                presenter.InvokeMethod("FinishPipelineCacheCheckpoint");
+                Assert.Equal(saved, File.GetLastWriteTimeUtc(path));
+            }
+            finally
+            {
+                presenter.SetField("_pipelineCache", default(PipelineCache));
+                vulkan.Vk.DestroyPipelineCache(vulkan.Device, cache, null);
+            }
+        }
+        finally
+        {
+            directory.Delete(true);
         }
     }
 

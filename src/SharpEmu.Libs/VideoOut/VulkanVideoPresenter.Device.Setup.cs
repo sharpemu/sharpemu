@@ -52,6 +52,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private bool _supportsDualSourceBlend;
         internal bool _supportsDepthBiasClamp;
         private bool _supportsShaderSignedZeroInfNanPreserveFloat32;
+        private bool _supportsShaderRoundingModeRteFloat32;
         internal bool _robustBufferAccess2Enabled;
         internal bool _nullDescriptorEnabled;
         private bool _nativeFloat16Conversions;
@@ -61,7 +62,10 @@ internal static unsafe partial class VulkanVideoPresenter
         internal Device _device;
         private PipelineCache _pipelineCache;
         private string? _pipelineCachePath;
-        private bool _pipelineCacheDirty;
+        private long _pipelineCacheChanges;
+        private long _pipelineCacheSavedChanges;
+        private long _lastPipelineCreationTick;
+        private const long PipelineCacheQuietMs = 5_000;
         private long _lastPipelineCacheSaveTick;
         // Reading a mature driver cache can itself take several seconds. Keep the
         // render thread focused on pipeline warm-up; teardown still saves eagerly.
@@ -782,8 +786,10 @@ internal static unsafe partial class VulkanVideoPresenter
                 pushDescriptorProperties.PNext = &meshProperties;
             }
             _vk.GetPhysicalDeviceProperties2(_physicalDevice, &properties2);
+            _subgroupVotesAsBallots = SubgroupVotesAsBallotsFor(driver.DriverID);
             _supportsShaderSignedZeroInfNanPreserveFloat32 =
                 floatControls.ShaderSignedZeroInfNanPreserveFloat32;
+            _supportsShaderRoundingModeRteFloat32 = floatControls.ShaderRoundingModeRtefloat32;
             // The 16-bit float controls of NativeFloat16Conversions, which must not need the same modes for 32 or 64 bits;
             // CreateDevice adds shaderFloat16. SHARPEMU_NATIVE_FLOAT16=0 keeps the integer conversions.
             _nativeFloat16Conversions = floatControls.ShaderRoundingModeRtefloat16 && floatControls.ShaderDenormPreserveFloat16 &&
@@ -2077,35 +2083,41 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private void MarkPipelineCacheDirty()
         {
-            if (_pipelineCache.Handle == 0)
-            {
-                return;
-            }
-
-            _pipelineCacheDirty = true;
-            // Exporting MoltenVK's cache can itself serialize the compiler.
-            // Gameplay may discover dozens of expensive pipelines in one
-            // frame, so saving after every slow creation compounds a warm-up
-            // hitch into a multi-minute stall. Coalesce all creations into one
-            // periodic snapshot; shutdown still forces a final save.
-            CheckpointPipelineCache();
+            if (_pipelineCachePath is null) return;
+            Volatile.Write(ref _lastPipelineCreationTick, Environment.TickCount64);
+            Interlocked.Increment(ref _pipelineCacheChanges);
         }
 
         private void CheckpointPipelineCache()
         {
-            if (!_pipelineCacheDirty || _pipelineCachePath is null)
+            if (_pipelineCacheCheckpoint is { } writing)
+            {
+                if (!writing.IsCompleted) return;
+                FinishPipelineCacheCheckpoint();
+            }
+            if (_pipelineCachePath is null || Volatile.Read(ref _pipelineCacheChanges) == _pipelineCacheSavedChanges)
             {
                 return;
             }
 
             var now = Environment.TickCount64;
-            if (now - _lastPipelineCacheSaveTick < PipelineCacheCheckpointIntervalMs || now < _pipelineCacheRetryTick)
+            var burstFinished = _pipelineCacheShardDirectory is null && now - Volatile.Read(ref _lastPipelineCreationTick) >= PipelineCacheQuietMs;
+            if ((!burstFinished && now - _lastPipelineCacheSaveTick < PipelineCacheCheckpointIntervalMs) || now < _pipelineCacheRetryTick)
             {
                 return;
             }
 
             _pipelineCacheRetryTick = now + PipelineCacheRetryMs;
-            SavePipelineCache(force: false);
+            if (_pipelineCacheShardDirectory is null)
+                _pipelineCacheCheckpoint = Task.Run(() => SavePipelineCache(force: false));
+            else
+                SavePipelineCache(force: false);
+        }
+
+        private void FinishPipelineCacheCheckpoint()
+        {
+            _pipelineCacheCheckpoint?.GetAwaiter().GetResult();
+            _pipelineCacheCheckpoint = null;
         }
 
         // Compiles start under these locks (TryCreateComputePipeline, TryCreateGraphicsPipeline), from the command stream and
@@ -2137,24 +2149,28 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
-            if (!force && !_pipelineCacheDirty)
+            var changes = Volatile.Read(ref _pipelineCacheChanges);
+            if (!force && changes == _pipelineCacheSavedChanges)
             {
                 return;
             }
 
-            if (Volatile.Read(ref _shaderPrewarmCompletion) is null &&
+            if (changes == _pipelineCacheSavedChanges && Volatile.Read(ref _shaderPrewarmCompletion) is null &&
                 QueryPipelineCacheSize(_pipelineCache) is { } size && size == _pipelineCacheSavedBytes)
             {
-                _pipelineCacheDirty = false;
                 return;
             }
 
             if (SaveDriverPipelineCache(_pipelineCache, _pipelineCachePath, MaxPipelineCacheBytes, out var savedBytes))
             {
-                _pipelineCacheDirty = false;
+                _pipelineCacheSavedChanges = changes;
                 _pipelineCacheSavedBytes = savedBytes;
                 Console.Error.WriteLine(
                     $"[LOADER][INFO] Vulkan pipeline cache saved: path={_pipelineCachePath} bytes={savedBytes}");
+            }
+            else if (!force && changes == Volatile.Read(ref _pipelineCacheChanges))
+            {
+                _pipelineCacheRetryTick = Environment.TickCount64 + PipelineCacheCheckpointIntervalMs;
             }
         }
 

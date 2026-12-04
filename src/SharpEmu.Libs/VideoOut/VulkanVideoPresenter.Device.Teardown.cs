@@ -36,6 +36,7 @@ internal static unsafe partial class VulkanVideoPresenter
             StopShaderPrewarm();
             DrainPendingComputePipelines();
             DrainPendingGraphicsPipelines();
+            FinishPipelineCacheCheckpoint();
             SavePipelineCache(force: true);
             DrainFrameSlots();
             CollectCompletedGuestSubmissions(waitForOldest: false);

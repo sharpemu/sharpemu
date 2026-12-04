@@ -536,6 +536,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 var cache = ResolveGuestPipelineCache(linkedCache?.Cache);
                 pipeline = CompileComputePipeline(_vk, _device, cache, module, pipelineLayout, requiredSubgroupSize, prewarm: !linked);
                 created = true;
+                if (cache.Handle == _pipelineCache.Handle) MarkPipelineCacheDirty();
                 // A plain record's pipeline waits, with the layouts it was compiled with, for the session's request (a
                 // linked one goes: the session links the callees its own program kept). The handover owns what it took;
                 // finally destroys the rest.
@@ -696,6 +697,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 var pipeline = rectangleList
                     ? CreateRenderPipeline(description, PrimitiveTopology.TriangleList, pipelineLayout, PolygonMode.FillRectangleNV, prewarm: true)
                     : CreateRenderPipeline(description, record.StaticParameters.Topology, pipelineLayout, prewarm: true);
+                MarkPipelineCacheDirty();
                 _vk.DestroyPipeline(_device, pipeline, null);
                 Interlocked.Increment(ref _shaderPrewarmCompiled);
                 return true;
@@ -856,7 +858,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
             _shaderPrewarmFinished = true;
             SetShaderPrewarmState(false);
-            _pipelineCacheDirty = true;
+            MarkPipelineCacheDirty();
             Console.Error.WriteLine(
                 $"[LOADER][INFO] Shader prewarm done: compiled={Volatile.Read(ref _shaderPrewarmCompiled)} " +
                 $"failed={Volatile.Read(ref _shaderPrewarmFailed)} dropped_linked={Volatile.Read(ref _shaderPrewarmDroppedLinked)} " +
