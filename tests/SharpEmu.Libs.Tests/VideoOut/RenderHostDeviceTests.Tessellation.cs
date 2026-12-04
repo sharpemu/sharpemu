@@ -41,6 +41,10 @@ public sealed unsafe partial class RenderHostDeviceTests
         RenderTessellationPatch(0, true, true, patchCount: 2);
 
     [Fact]
+    public void Tessellation_DomainReadsTheReplacementFactorRing() =>
+        RenderTessellationPatch(1f, false, true, replaceFactorRing: true);
+
+    [Fact]
     public void Tessellation_GcnPatchPrimitiveSubmitsWholeControlPointBatches()
     {
         using var fatal = new SharpEmu.Libs.Tests.Gpu.Scheduling.FatalScope();
@@ -87,7 +91,8 @@ public sealed unsafe partial class RenderHostDeviceTests
         RenderTessellationPatch(1f, true, computeFactors, libraries: true);
 
     private void RenderTessellationPatch(float firstOuter, bool visible, bool computeFactors, uint patchCount = 1,
-        bool verifyOffset = false, bool indexed = false, uint ringPatches = 1, uint primitiveType = 4, bool libraries = false)
+        bool verifyOffset = false, bool indexed = false, uint ringPatches = 1, uint primitiveType = 4, bool libraries = false,
+        bool replaceFactorRing = false)
     {
         if (!Ready()) return;
         Assert.False(GatePrerequisites.DeviceRequired && !_vulkan!.SupportsTessellation,
@@ -105,10 +110,19 @@ public sealed unsafe partial class RenderHostDeviceTests
         factors.Write(0, System.Runtime.InteropServices.MemoryMarshal.AsBytes(levels));
         var target = harness.MapBacked(0x10000, ReadWrite);
         var guestFactors = computeFactors ? harness.MapBacked(0x10000, ReadWrite) : 0;
+        var oldRing = replaceFactorRing ? presenter.Run(() => harness.Cache.GetBuffer(harness.Cache.FindBuffer(guestFactors, 24))) : null;
+        oldRing?.RetainForeignRead();
+        void ClearReplacement()
+        {
+            var replacement = harness.Cache.GetBuffer(harness.Cache.FindBuffer(guestFactors, 24));
+            Assert.NotSame(oldRing, replacement);
+            replacement.Fill(replacement.Offset(guestFactors), 24, 0);
+        }
         var words = RegisterWords.Color(target, Size, Size);
         var executor = new RenderExecutor(presenter.RenderHost,
             new TessellationProgramProvider((IShaderPipelineHost)presenter.Instance, factors.DeviceAddress, guestFactors, firstOuter,
-                patchCount > 1 || verifyOffset, verifyOffset ? 2u : 0u, 24 * ringPatches, pixelReadsShaderData: libraries));
+                patchCount > 1 || verifyOffset, verifyOffset ? 2u : 0u, 24 * ringPatches, pixelReadsShaderData: libraries,
+                clearReplacement: replaceFactorRing ? ClearReplacement : null));
         GuestGpuMemoryHook.Attach(harness.Gpu);
         try
         {
@@ -160,12 +174,18 @@ public sealed unsafe partial class RenderHostDeviceTests
                 Assert.Equal(BitConverter.SingleToUInt32Bits(1), Factor(guestFactors + 24));
             }
         }
-        finally { GuestGpuMemoryHook.Attach(null); }
+        finally
+        {
+            if (oldRing is not null)
+                presenter.Run(() => { harness.Scheduler.Finish(); oldRing.ReleaseForeignRead(); });
+            GuestGpuMemoryHook.Attach(null);
+        }
         harness.Shutdown();
     }
 
     private sealed class TessellationProgramProvider(IShaderPipelineHost host, ulong factorAddress, ulong guestFactors, float firstOuter,
-        bool useAbsolutePatchId, uint factorSourceRegister, uint factorRingBytes, bool pixelReadsShaderData = false) : IShaderPipelineProvider
+        bool useAbsolutePatchId, uint factorSourceRegister, uint factorRingBytes, bool pixelReadsShaderData = false,
+        Action? clearReplacement = null) : IShaderPipelineProvider
     {
         private ShaderProgram _vertex, _control, _domain, _pixel;
         private ShaderProgramInfo _domainInfo = null!;
@@ -222,7 +242,10 @@ public sealed unsafe partial class RenderHostDeviceTests
             {
                 Vertex = _vertex, Pixel = _pixel,
                 Tessellation = _hull is null ? null : new(new(Gen5TessellationDomain.Quads, Gen5TessellationSpacing.Equal, false, false), new(4, 4, 1, 0), _hull),
-                VertexInput = new() { Tessellation = new(_control, _domain, 4), Stage = new(_domainInfo, new ResourceSnapshot()) { TessellationData = data } },
+                VertexInput = new() { Tessellation = new(_control, _domain, 4), Stage = new(_domainInfo, new ResourceSnapshot
+                {
+                    DeviceAddressRanges = clearReplacement is null ? [] : [new(0, guestFactors, 0x10000, true, false)],
+                }) { TessellationData = data } },
                 PixelInput = new()
                 {
                     Stage = pixelReadsShaderData
@@ -319,6 +342,9 @@ public sealed unsafe partial class RenderHostDeviceTests
             VertexInputInfo vertexInput, PixelInputInfo? pixelInput, ContextRegisters context, in RenderingState rendering,
             PrimitiveTopology topology, bool restart, bool disableBlending, ShaderProgram vertexProgram, ShaderProgram pixelProgram)
         {
+            // The hull wrote visible factors. Clear only the wider owner found during domain preparation.
+            // Both allocations stay alive until the GPU finishes, even if the draw binds the old one.
+            clearReplacement?.Invoke();
             var basic = ShaderPipelineCache.BuildGraphicsDescription(colors, depth, vertexInput, pixelInput, context, rendering,
                 PrimitiveTopology.PatchList, false, disableBlending, vertexProgram, pixelProgram, host.NoAttachmentSampleCounts);
             return host.CreateGraphicsPipeline(new()

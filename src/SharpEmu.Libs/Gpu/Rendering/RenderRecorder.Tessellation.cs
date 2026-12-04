@@ -91,46 +91,34 @@ internal sealed partial class RenderRecorder
                 data[Gen5TessellationData.MinimumLevel] = record.Context.ShaderInterface.MinTessellationLevel;
                 data[Gen5TessellationData.MaximumLevel] = record.Context.ShaderInterface.MaxTessellationLevel;
                 data[Gen5TessellationData.LocalDataSlotBytes] = localDataSlotBytes;
+                GuestSpan indices = default;
+                if (indexSize != 0)
+                {
+                    if (indexAddress == 0) throw _host.Fatal("The tessellation indexed draw has no index buffer.");
+                    var bias = (uint)(indexAddress & 3);
+                    indices = new(indexAddress - bias, ((ulong)count * indexSize + bias + 3) & ~3ul);
+                    data[Gen5TessellationData.IndexByteOffset] = bias;
+                }
+                var buffers = new TessellationBufferRanges(new(descriptor.Address, factorSize), indices,
+                    new(ringAddress, (ulong)groups * localDataSlotBytes));
                 using (_host.BeginPreparation())
                 {
                     _host.EndRendering();
-                    input.Stage = originalHullStage with { TessellationData = data };
+                    input.Stage = originalHullStage with { TessellationData = data, TessellationBuffers = buffers };
                     var bindings = _host.PrepareBindings(input.Stage);
-                    ranges[0] = new(descriptor.Address, factorSize);
+                    ranges[0] = buffers.Factors;
                     var rangeCount = 1;
-                    if (indexSize != 0)
-                    {
-                        if (indexAddress == 0) throw _host.Fatal("The tessellation indexed draw has no index buffer.");
-                        ranges[rangeCount++] = new(indexAddress, (ulong)count * indexSize);
-                    }
-                    var localDataBytes = (ulong)groups * localDataSlotBytes;
-                    if (localDataBytes != 0) ranges[rangeCount++] = new(ringAddress, localDataBytes);
+                    if (indices.Size != 0) ranges[rangeCount++] = indices;
+                    if (buffers.LocalData.Size != 0) ranges[rangeCount++] = buffers.LocalData;
                     _host.PrepareBufferAllocations(ranges[..rangeCount]);
                     if (input.Stage.Program!.UsesDeviceAddresses) _host.PrepareDeviceAddresses();
-                    void Address(uint word, ulong address)
-                    {
-                        data[word] = (uint)address; data[word + 1] = (uint)(address >> 32);
-                    }
-                    Address(Gen5TessellationData.FactorAddress, _host.ObtainBufferDeviceAddress(descriptor.Address, factorSize, true));
-                    if (indexSize != 0)
-                    {
-                        var bias = (uint)(indexAddress & 3);
-                        var bytes = ((ulong)count * indexSize + bias + 3) & ~3ul;
-                        Address(Gen5TessellationData.IndexAddress, _host.ObtainBufferDeviceAddress(indexAddress - bias, bytes, false));
-                        data[Gen5TessellationData.IndexByteOffset] = bias;
-                    }
-                    if (localDataBytes != 0)
-                        Address(Gen5TessellationData.LocalDataRingAddress, _host.ObtainBufferDeviceAddress(ringAddress, localDataBytes, true));
-                    _host.UpdateTessellationData(bindings, data);
-                    // Binding uploads shader data. Populate physical pointers
-                    // before that upload, rather than only before descriptor commit.
                     _host.BindResources(bindings);
                     _host.CommitBindings(PipelineBindPoint.Compute, pipeline, [bindings]);
                     _host.BindPipeline(PipelineBindPoint.Compute, pipeline);
                     _host.Dispatch(groups, 1, 1);
                     _host.ShaderWriteBarrier(PipelineStageFlags.ComputeShaderBit);
                 }
-                state.Programs.VertexInput.Stage = originalDomainStage with { TessellationData = data };
+                state.Programs.VertexInput.Stage = originalDomainStage with { TessellationData = data, TessellationBuffers = buffers };
                 record.Draw = draw with { Count = batchPatches * layout.InputControlPoints, InstanceCount = 1 };
                 RecordDrawCommands(record, ref state, inPlace: false, out _);
                 _host.EndRendering();

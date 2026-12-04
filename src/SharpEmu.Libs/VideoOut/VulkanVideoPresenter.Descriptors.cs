@@ -1943,6 +1943,8 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             WriteBufferStrides(prepared, shaderData);
+            if (prepared.Stage.TessellationBuffers is { } tessellation)
+                BindTessellationBuffers(prepared, tessellation);
             // Each written image's store channel map, from its bound T# (RuntimeImageSwizzle).
             RuntimeImageSwizzle.WriteStoreMaps(shaderData, layout, info.Images, snapshot.Images);
             if (layout.MipStatisticsCount != 0)
@@ -1969,6 +1971,25 @@ internal static unsafe partial class VulkanVideoPresenter
             if (layout.Find(DescriptorBindingKind.CallRecords) is not null)
             {
                 prepared.Descriptors.CallRecords = UploadDwords(prepared.CallRecordWords, "call records", program, byIdentity: false);
+            }
+        }
+
+        // Hull and domain bind independently. Resolve their guest ranges again whenever an owner changes.
+        private void BindTessellationBuffers(PreparedStageBindings stage, TessellationBufferRanges ranges)
+        {
+            var hull = stage.Program.Stage == ShaderStageKind.Compute;
+            WriteAddress(Gen5TessellationData.FactorAddress, ranges.Factors, hull);
+            if (hull && ranges.Indices.Size != 0)
+                WriteAddress(Gen5TessellationData.IndexAddress, ranges.Indices, false);
+            if (ranges.LocalData.Size != 0)
+                WriteAddress(Gen5TessellationData.LocalDataRingAddress, ranges.LocalData, true);
+
+            void WriteAddress(uint word, GuestSpan range, bool written)
+            {
+                var address = ObtainBufferDeviceAddress(range.Address, range.Size, written);
+                var index = stage.Layout.TessellationDataDword + word;
+                stage.ShaderData[index] = (uint)address;
+                stage.ShaderData[index + 1] = (uint)(address >> 32);
             }
         }
 

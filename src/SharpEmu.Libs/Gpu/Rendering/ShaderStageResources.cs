@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.ShaderCompiler;
@@ -99,6 +100,8 @@ public class ShaderProgramInfo
 public sealed record LinkedCompileFallback(ulong CallerHash, long? RequestedGeneration, long ServedGeneration,
     string RequestedLibrary, string ServedLibrary, string Reason);
 
+internal sealed record TessellationBufferRanges(GuestSpan Factors, GuestSpan Indices, GuestSpan LocalData);
+
 // One shader stage bound to a draw or dispatch: its program, the resources it reads and its code base.
 public readonly record struct ShaderStageResources(ShaderProgramInfo? Program, ResourceSnapshot Resources, ulong ShaderBase = 0)
 {
@@ -115,6 +118,8 @@ public readonly record struct ShaderStageResources(ShaderProgramInfo? Program, R
     public MeshDrawParameters? MeshDraw { get; init; }
 
     public uint[]? TessellationData { get; init; }
+
+    internal TessellationBufferRanges? TessellationBuffers { get; init; }
 
     public void WriteTessellationData(Span<uint> shaderData)
     {
