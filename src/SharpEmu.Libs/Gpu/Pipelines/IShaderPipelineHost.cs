@@ -62,7 +62,13 @@ public readonly record struct MeshShaderLimits(
     uint MaxPayloadAndOutputMemoryBytes,
     uint OutputPerVertexGranularity,
     uint OutputPerPrimitiveGranularity,
-    uint MaxOutputComponents);
+    uint MaxOutputComponents)
+{
+    public uint MaxClipDistances { get; init; }
+    public uint MaxCullDistances { get; init; }
+    public uint MaxCombinedClipAndCullDistances { get; init; }
+    public uint MaxPayloadAndSharedMemoryBytes { get; init; } = MaxSharedMemoryBytes;
+}
 
 // The host objects the shader and pipeline caches need: modules, pipelines, limits and guest readers.
 internal interface IShaderPipelineHost
@@ -114,6 +120,9 @@ internal interface IShaderPipelineHost
     bool ShaderDeviceClockEnabled => false;
     bool ShaderSignedZeroInfNanPreserveFloat32Supported => false;
 
+    // The device's shaderRoundingModeRTEFloat32 (ShaderCompileRequest.ShaderRoundingModeRteFloat32Supported).
+    bool ShaderRoundingModeRteFloat32Supported => false;
+
     // The device was created with robustBufferAccess2: a storage buffer access past its descriptor's range reads zero and
     // writes nothing.
     bool RobustBufferAccess2Enabled => false;
@@ -123,6 +132,8 @@ internal interface IShaderPipelineHost
     bool ExecGuardElisionEnabled => true;
     ShaderPrewarmList? ShaderPrewarm => null;
     bool PerVertexPixelInputsSupported => true;
+    // The device writes the stencil reference from a pixel program (VK_EXT_shader_stencil_export).
+    bool ShaderStencilExportSupported => false;
     bool ClipDistanceEnabled => false;
     bool ShaderDrawParametersSupported => false;
 

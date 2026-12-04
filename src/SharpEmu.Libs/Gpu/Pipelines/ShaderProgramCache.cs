@@ -1992,8 +1992,23 @@ internal sealed partial class ShaderProgramCache
             var limits = _host.MeshLimits;
             var parameterLocations = MeshShaderConfiguration.ParameterLocations(request);
             var parameterCount = parameterLocations.Length;
-            var (auxiliaryVertexLocations, writesLayer) = SharpEmu.ShaderCompiler.Vulkan.Gen5SpirvTranslator.MeshAuxiliaryOutputs(request);
-            var outputLocations = Math.Max(parameterCount + auxiliaryVertexLocations + (writesLayer ? 3 : 2),
+            var outputs = SharpEmu.ShaderCompiler.Vulkan.Gen5SpirvTranslator.ScanAuxPositionOutputs(request.Program, request.PositionExportControl);
+            if (outputs.ClipCount > limits.MaxClipDistances || outputs.CullCount > limits.MaxCullDistances ||
+                outputs.ClipCount + outputs.CullCount > limits.MaxCombinedClipAndCullDistances)
+                throw new ShaderProgramRejectedException($"The mesh output exceeds a device distance limit: " +
+                    $"clip={outputs.ClipCount}/{limits.MaxClipDistances} cull={outputs.CullCount}/{limits.MaxCullDistances} " +
+                    $"combined={outputs.ClipCount + outputs.CullCount}/{limits.MaxCombinedClipAndCullDistances}.");
+            var payloadBytes = MeshPayloadBytes(mesh);
+            var sharedBytes = MeshDrawPlanner.SharedMemoryBytes(mesh.LocalDataShareDwords, mesh.OutputVertexCapacity, outputs.SharedWordsPerVertex);
+            if (sharedBytes > limits.MaxSharedMemoryBytes || sharedBytes + payloadBytes > limits.MaxPayloadAndSharedMemoryBytes)
+                throw new ShaderProgramRejectedException($"The mesh program exceeds device shared memory limits: bytes={sharedBytes} " +
+                    $"payload={payloadBytes} shared_limit={limits.MaxSharedMemoryBytes} payload_shared_limit={limits.MaxPayloadAndSharedMemoryBytes}.");
+            // The interface locations the module declares: position, the point size and each clip and cull distance element
+            // per vertex, then CullPrimitive (unless the request culls with degenerate triangles), layer and viewport index
+            // per primitive when written. No parameter location may lie past the limit either. The output memory below
+            // packs the distances instead (AuxiliaryPositionOutputs.VertexLocations).
+            var outputLocations = Math.Max(parameterCount + 1 + (int)outputs.InterfaceLocations +
+                (mesh.CullsByDegenerateIndices ? 0 : 1) + (outputs.Layer ? 1 : 0) + (outputs.Viewport ? 1 : 0),
                 parameterCount == 0 ? 0 : (int)parameterLocations[^1] + 1);
             if ((ulong)outputLocations * 4 > limits.MaxOutputComponents)
                 throw new ShaderProgramRejectedException($"The mesh output exceeds the device component limit: " +

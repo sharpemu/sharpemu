@@ -803,7 +803,13 @@ internal static unsafe partial class VulkanVideoPresenter
                     meshProperties.MaxMeshPayloadAndOutputMemorySize,
                     ignoreMeshGranularity ? 1u : meshProperties.MeshOutputPerVertexGranularity,
                     ignoreMeshGranularity ? 1u : meshProperties.MeshOutputPerPrimitiveGranularity,
-                    meshProperties.MaxMeshOutputComponents);
+                    meshProperties.MaxMeshOutputComponents)
+                {
+                    MaxPayloadAndSharedMemoryBytes = meshProperties.MaxMeshPayloadAndSharedMemorySize,
+                    MaxClipDistances = properties.Limits.MaxClipDistances,
+                    MaxCullDistances = properties.Limits.MaxCullDistances,
+                    MaxCombinedClipAndCullDistances = properties.Limits.MaxCombinedClipAndCullDistances,
+                };
             }
             SetNativeSubgroupCapabilities(subgroup.SubgroupSize, subgroup.SupportedStages);
             SetMipStatisticsCapabilities(true, subgroup.SupportedOperations, subgroup.SupportedStages);
@@ -929,6 +935,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private bool _supportsShaderViewportIndex;
         internal bool _supportsShaderStencilExport;
         internal bool _supportsShaderClipDistance;
+        private bool _supportsShaderCullDistance;
         internal bool _supportsMeshShader;
         // Task shaders for task-launched mesh draws (MeshTaskLaunch), off with SHARPEMU_MESH_TASK_LAUNCH=0.
         internal bool _supportsTaskShader;
@@ -999,6 +1006,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _supportsDepthBiasClamp = supportedFeatures.DepthBiasClamp;
             _supportsDepthBounds = supportedFeatures.DepthBounds;
             _supportsShaderClipDistance = supportedFeatures.ShaderClipDistance;
+            _supportsShaderCullDistance = supportedFeatures.ShaderCullDistance;
             _supportsFillRectangle = IsDeviceExtensionAvailable(FillRectangleExtensionName);
             _supportsRectangleGeometry = supportedFeatures.GeometryShader;
             _supportsTessellation = supportedFeatures.TessellationShader;

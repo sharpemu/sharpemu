@@ -246,10 +246,14 @@ public sealed class ShaderPipelineCacheTests : IDisposable
         guest.RegisterProgram(pixelAddress, PipelineTestGuest.MemoryBase + 0x8100, PipelineTestGuest.EndProgram);
         guest.Host.MeshShadersSupported = true;
         guest.Host.MeshLimits = new MeshShaderLimits(128, 256, 256, 32768, 65535, 65535, 65535,
-            128, 32768, 32768, 32, 32, 128);
+            128, 32768, 32768, 32, 32, 128)
+        {
+            MaxClipDistances = 8, MaxCullDistances = 8, MaxCombinedClipAndCullDistances = 8,
+        };
         guest.Host.MeshLimits = limit switch
         {
             "workgroup" => guest.Host.MeshLimits with { MaxWorkGroupSizeX = 31 },
+            // The position and CullPrimitive locations of a program that exports nothing else.
             "components" => guest.Host.MeshLimits with { MaxOutputComponents = 7 },
             "exact-components" => guest.Host.MeshLimits with { MaxOutputComponents = 8 },
             // Seven interface locations: position, the point size, two clip and two cull distance elements (a float[2]
@@ -300,8 +304,15 @@ public sealed class ShaderPipelineCacheTests : IDisposable
         banks.UserConfig.GeometryEngineControl.VertexGroupSize = 24;
         var mapping = Enumerable.Repeat(ColorComponentMap.Identity, 8).ToArray();
 
-        GraphicsPrograms Prepare() => cache.GetMeshGraphicsPrograms(banks, banks.UserConfig, mapping, pixelActive: true, depthBound);
-        if (limit is "components")
+        GraphicsPrograms Prepare() => cache.GetMeshGraphicsPrograms(banks, banks.UserConfig, mapping, pixelActive: true, depthBound,
+            taskLaunch: taskLaunch);
+        if (limit is "shared" or "clip-limit" or "cull-limit" or "combined-limit")
+        {
+            var error = Assert.Throws<SchedulerFatalException>(() => Prepare());
+            Assert.Contains(limit == "shared" ? "shared memory" : "distance limit", error.Message);
+            return;
+        }
+        if (limit is "components" or "auxiliary-components")
         {
             var error = Assert.Throws<SchedulerFatalException>(() => Prepare());
             Assert.Contains("device component limit", error.Message);

@@ -435,6 +435,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             vertex.GeometryUserScalars, vertex.GeometryResource2.UserScalarCount, vertex.ExportAddress, vertexLabel);
         var vertexSource = PrepareSource(vertex.ExportAddress, tessellated ? ShaderStage.TessellationEvaluation : mesh is null ? ShaderStage.Vertex : ShaderStage.Mesh, vertexLabel, vertexUserData,
             VertexUserDataBase, ref pair.VertexHeader, out var vertexHeader, vertex.GeometryUserDataAddress);
+        if (mesh is { Geometry.TaskLaunched: true } && !MeshTaskPayloadFits(mesh.Geometry, vertexSource))
+            mesh = mesh with { Geometry = mesh.Geometry with { TaskLaunched = false } };
         bool borrowedVertex = false, borrowedPixel = false;
         var vertexInfo = tessellated ? new VertexInputInfo { PositionExportControl = shaderInterface.VertexOutputControl }
             : mesh is null
@@ -563,8 +565,21 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         return programs;
     }
 
-    // The task stage's payload (SpirvMeshTask): three words, rounded up.
-    private const uint MeshTaskPayloadBytes = 16;
+    private bool MeshTaskPayloadFits(GuestGeometryConfiguration geometry, ShaderSource source)
+    {
+        // Reserve the task payload's three words rounded up, as in the task launch plan.
+        const uint payloadBytes = 16;
+        var limit = _host.MeshLimits.MaxPayloadAndSharedMemoryBytes;
+        // At most the packed layer/viewport word needs staging (AuxiliaryPositionOutputs.SharedWordsPerVertex).
+        var words = geometry.PositionExportControl == 0 ? 0u : 1u;
+        uint SharedBytes(uint perVertex) => MeshDrawPlanner.SharedMemoryBytes(
+            geometry.LocalDataShareDwords, geometry.OutputVertexCapacity, perVertex);
+        if (SharedBytes(words) + payloadBytes <= limit) return true;
+        if (words == 0) return false;
+        var outputs = SharpEmu.ShaderCompiler.Vulkan.Gen5SpirvTranslator.ScanAuxPositionOutputs(
+            _programs.Decode(source), geometry.PositionExportControl);
+        return SharedBytes(outputs.SharedWordsPerVertex) + payloadBytes <= limit;
+    }
 
     private MeshDrawConfiguration? PrepareMeshInput(VertexStageRegisters vertex,
         ShaderInterfaceRegisters shaderInterface, ContextRegisters context,
@@ -582,10 +597,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                 IeeeMode = vertex.GeometryResource1.IeeeMode,
                 ScratchDwords = Math.Max(registered.ScratchDwords, registered.ContinuationScratchDwords),
                 ClipSpace = ResolveClipSpace(context),
-                // The task payload shares the mesh workgroup's payload-and-shared memory with the planned shared memory.
-                TaskLaunched = taskLaunch &&
-                    (configuration.Geometry.LocalDataShareDwords + configuration.Geometry.OutputVertexCapacity + 5) * 4 + MeshTaskPayloadBytes <=
-                    _host.MeshLimits.MaxSharedMemoryBytes,
+                TaskLaunched = taskLaunch,
             },
         };
     }

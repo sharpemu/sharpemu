@@ -38,6 +38,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
         StorageImageExtendedFormats = features.ShaderStorageImageExtendedFormats;
         ShaderInt64 = features.ShaderInt64;
         SupportsClipDistance = features.ShaderClipDistance;
+        SupportsCullDistance = features.ShaderCullDistance;
         SupportsTessellation = features.TessellationShader;
         SupportsDynamicRendering = dynamicRendering;
     }
@@ -45,6 +46,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
     // Dynamic rendering support required by the presenter's render host.
     public bool SupportsDynamicRendering { get; }
     public bool SupportsClipDistance { get; }
+    public bool SupportsCullDistance { get; }
     public bool SupportsTessellation { get; }
     public bool SupportsFragmentShaderBarycentric { get; private init; }
     public bool SupportsFillRectangle { get; private init; }

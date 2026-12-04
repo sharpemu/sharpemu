@@ -17,6 +17,9 @@ internal static class MeshDrawPlanner
     // A primitive shader subgroup exports at most 256 primitives.
     private const uint MaximumSubgroupPrimitives = 256;
 
+    internal static uint SharedMemoryBytes(uint ldsDwords, uint vertexCapacity, uint wordsPerVertex) =>
+        checked((ldsDwords + 5 + vertexCapacity * wordsPerVertex) * sizeof(uint));
+
     internal static MeshDrawPlan? Create(VertexStageRegisters vertex,
         ShaderInterfaceRegisters shaderInterface, ContextRegisters context,
         UserConfigRegisters userConfig, MeshShaderLimits limits, uint subgroupSize)
@@ -70,7 +73,8 @@ internal static class MeshDrawPlanner
         }
         var deviceInvocationCount = DeviceInvocations(threadsPerGroup, waveSize, subgroupSize);
         var localDataShareDwords = (uint)vertex.GeometryResource2.LocalDataShareSize * 128;
-        var sharedBytes = checked((localDataShareDwords + outputVertexCapacity + 5) * sizeof(uint));
+        // The compiled program determines which per-vertex staging arrays exist.
+        var sharedBytes = SharedMemoryBytes(localDataShareDwords, outputVertexCapacity, 0);
         if (inputPrimitiveCountPerWorkgroup == 0 || deviceInvocationCount > limits.MaxInvocations || deviceInvocationCount > limits.MaxWorkGroupSizeX ||
             subgroupSize is not (32 or 64) || subgroupSize > waveSize ||
             outputVertexCapacity > limits.OutputVertexCapacity || outputPrimitiveCapacity > limits.OutputPrimitiveCapacity ||

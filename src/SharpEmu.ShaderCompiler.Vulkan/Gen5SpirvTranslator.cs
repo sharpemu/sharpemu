@@ -9114,43 +9114,7 @@ public static partial class Gen5SpirvTranslator
 
         private void DeclareAuxPositionOutputs()
         {
-            var needPointSize = false;
-            var needLayer = false;
-            var needViewport = false;
-            var clipCount = 0u;
-            var cullCount = 0u;
-
-            foreach (var export in _request.Program.Instructions
-                         .Select(static instruction => instruction.Control)
-                         .OfType<Gen5ExportControl>()
-                         .Where(static export => export.Target is >= 13 and < 16))
-            {
-                var positionIndex = export.Target - 12;
-                for (var component = 0u; component < 4; component++)
-                {
-                    if ((export.EnableMask & (1u << (int)component)) == 0)
-                    {
-                        continue;
-                    }
-
-                    var output = DecodePositionExportComponent(
-                        _request.PositionExportControl,
-                        positionIndex,
-                        component);
-                    needPointSize |= output.PointSize;
-                    needLayer |= output.Layer;
-                    needViewport |= output.Viewport;
-                    if (output.ClipDistance != uint.MaxValue)
-                    {
-                        clipCount = Math.Max(clipCount, output.ClipDistance + 1);
-                    }
-                    if (output.CullDistance != uint.MaxValue)
-                    {
-                        cullCount = Math.Max(cullCount, output.CullDistance + 1);
-                    }
-                }
-            }
-
+            var (needPointSize, needLayer, needViewport, clipCount, cullCount) = ScanAuxPositionOutputs(_request.Program, _request.PositionExportControl);
             if (_request.SupportsClipDistance && clipCount + cullCount < 8 &&
                 _request.Program.Instructions.Any(static instruction =>
                     instruction.Control is Gen5ExportControl { Target: 12, EnableMask: not 0 }))

@@ -57,6 +57,7 @@ internal sealed class PresenterUnderTest : IDisposable
         SetField("_supportsFragmentShaderBarycentric", vulkan.SupportsFragmentShaderBarycentric);
         SetField("_supportsFillRectangle", vulkan.SupportsFillRectangle);
         SetField("_supportsShaderClipDistance", vulkan.SupportsClipDistance);
+        SetField("_supportsShaderCullDistance", vulkan.SupportsCullDistance);
         SetField("_supportsTessellation", vulkan.SupportsTessellation);
         SetField("_deviceInfo", vulkan.DeviceInfo);
         SetField("_nullDescriptorEnabled", vulkan.SupportsNullDescriptor);

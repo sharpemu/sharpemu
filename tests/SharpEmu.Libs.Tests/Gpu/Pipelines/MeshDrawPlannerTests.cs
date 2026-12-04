@@ -77,7 +77,7 @@ public sealed class MeshDrawPlannerTests
             "workgroup" => Limits with { MaxWorkGroupSizeX = 31 },
             "vertices" => Limits with { OutputVertexCapacity = 63 },
             "primitives" => Limits with { OutputPrimitiveCapacity = 63 },
-            "shared-memory" => Limits with { MaxSharedMemoryBytes = 9491 },
+            "shared-memory" => Limits with { MaxSharedMemoryBytes = 9235 },
             _ => Limits,
         };
         Assert.Null(Create(Banks(), limits, limit == "subgroup" ? 16u : 32u));
@@ -89,7 +89,7 @@ public sealed class MeshDrawPlannerTests
         var limits = Limits with
         {
             MaxInvocations = 32, MaxWorkGroupSizeX = 32,
-            OutputVertexCapacity = 64, OutputPrimitiveCapacity = 64, MaxSharedMemoryBytes = 9492,
+            OutputVertexCapacity = 64, OutputPrimitiveCapacity = 64, MaxSharedMemoryBytes = 9236,
             MaxGroupCountX = 17, MaxGroupCountY = 23, MaxGroupTotalCount = 101,
         };
         var plan = Assert.IsType<MeshDrawPlan>(Create(Banks(), limits));
