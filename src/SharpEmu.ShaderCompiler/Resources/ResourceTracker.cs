@@ -1775,7 +1775,7 @@ public sealed partial class ResourceTracker
 
     // A T# table read through a 64-bit address (s_load from user data) rather than a V#: the address and the table's
     // length make a raw V# over it, whose packed 32-byte records the shader picks by the dynamic offset of its load.
-    // The table ends at the samplers the program loads past it; one with none spans the most entries a dense table may.
+    // The table's length is unknown: the view starts at the immediate's record and grows with the records the shader reads.
     private void TryPlanAddressHeapRecord(ScalarValue handle, ScalarValue[] reads, uint pc)
     {
         const int width = 8;
@@ -1824,13 +1824,9 @@ public sealed partial class ResourceTracker
                 HasOnlyImageConsumers(memory, handle);
         }
 
-        var entries = BoundBySamplerLoads(0, heapHandle, first.Offset, out _);
-        if (entries == 0)
-        {
-            entries = MaxDenseIndirectImageEntries;
-        }
-
-        var bytes = (ulong)first.Offset + (ulong)entries * BindlessHeap.ImageRecordBytes;
+        // The initial view holds the records up to the one the immediate names; the shader reports the records it reads past
+        // that (BindlessHeap.RequestWords) and the host grows the view for the draws that follow.
+        var bytes = ((ulong)first.Offset / BindlessHeap.ImageRecordBytes + 1) * BindlessHeap.ImageRecordBytes;
         var heapView = new DescriptorSource
         {
             Dwords = [address[0]!, address[1]!, _graph.Constant((uint)Math.Min(bytes, uint.MaxValue)), _graph.Constant(0u)],

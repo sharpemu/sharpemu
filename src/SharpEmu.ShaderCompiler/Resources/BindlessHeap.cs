@@ -72,11 +72,27 @@ public static class BindlessHeap
 
     public static uint MarkWords => (uint)ArrayCount * FeedbackWordsPerArray;
 
+    // Set by a shader that reported a request (below), right after the marks, so the host reads it back with them and copies
+    // the request words only when there is one.
+    public static uint RequestFlagWord => MarkWords;
+
+    // The element classes (ClassCode), after the request flag.
+    public static uint ClassWordBase => RequestFlagWord + 1;
+
     // Each logical array has a row of physical descriptor indices after the class words.
     // Physical element zero in both descriptor arrays stays null.
-    public static uint DescriptorRow(int slot) => MarkWords + ClassWords + (uint)slot * LogicalElements;
+    public static uint DescriptorRow(int slot) => ClassWordBase + ClassWords + (uint)slot * LogicalElements;
 
-    public static uint FeedbackWords => DescriptorRow(ArrayCount);
+    // After the descriptor rows the shader reports, for each heap view, how many records it needs: an atomic maximum of the
+    // record past the view's end it read, in the word of the view's first element (the image views' words, then the sampler
+    // views').
+    public const uint RequestWords = 2 * Capacity;
+
+    public static uint ImageRequestWordBase => DescriptorRow(ArrayCount);
+
+    public static uint SamplerRequestWordBase => ImageRequestWordBase + Capacity;
+
+    public static uint FeedbackWords => ImageRequestWordBase + RequestWords;
 
     public static uint DescriptorBinding(int slot) => slot < SamplerSlot ? 0u : (uint)SamplerSlot;
 
