@@ -1,0 +1,106 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using SharpEmu.Libs.Gpu.Rendering;
+using Silk.NET.Vulkan;
+using VkBuffer = Silk.NET.Vulkan.Buffer;
+
+namespace SharpEmu.Libs.VideoOut;
+
+internal static unsafe partial class VulkanVideoPresenter
+{
+    private sealed partial class Presenter
+    {
+        private static readonly object IndirectGuardInitGate = new();
+        internal IndirectGuardPipeline? _indirectGuardPipeline;
+
+        internal IndirectGuardPipeline GetOrCreateIndirectGuardPipeline()
+        {
+            var existing = Volatile.Read(ref _indirectGuardPipeline);
+            if (existing is not null)
+            {
+                return existing;
+            }
+
+            lock (IndirectGuardInitGate)
+            {
+                existing = _indirectGuardPipeline;
+                if (existing is not null)
+                {
+                    return existing;
+                }
+
+                var created = new IndirectGuardPipeline(_deviceInfo, _scheduler, _pushDescriptorApi);
+                Volatile.Write(ref _indirectGuardPipeline, created);
+                return created;
+            }
+        }
+    }
+
+    private sealed partial class RecordingHost
+    {
+        public bool GuardsIndirectArguments => _presenter._pushDescriptorApi is not null;
+
+        public BufferBinding GuardIndirectDispatch(
+            IIndirectDispatchArguments? arguments, ulong argumentsAddress,
+            ReadOnlySpan<int> physicalAxisOfLogical)
+        {
+            using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawRecording);
+            if (physicalAxisOfLogical is not [0, 1, 2] && _worker)
+            {
+                throw Serial("permuted indirect dispatch");
+            }
+
+            BufferBinding src;
+            if (arguments is PreparedDispatchArguments prepared)
+            {
+                src = prepared.Use();
+            }
+            else
+            {
+                var address = arguments is SliceDispatchArguments slice ? slice.Address : argumentsAddress;
+                var (obtainedBuffer, offset) = _worker
+                    ? ObtainBufferForSlice(address, 3u * sizeof(uint), isWritten: false, isTexelBuffer: false)
+                    : _bufferCache.ObtainBuffer(address, 3u * sizeof(uint), false);
+                src = new BufferBinding(obtainedBuffer.Handle.Handle, offset);
+            }
+
+            EndRendering();
+            var command = BeginBatchedGuestCommands();
+            return _presenter.GetOrCreateIndirectGuardPipeline()
+                .RecordDispatch(command, src, physicalAxisOfLogical);
+        }
+
+        public void DispatchIndirect(BufferBinding arguments)
+        {
+            using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawRecording);
+            var command = BeginBatchedGuestCommands();
+            using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
+            {
+                _vk.CmdDispatchIndirect(command, new VkBuffer(arguments.Handle), arguments.Offset);
+            }
+
+            CountDraw();
+            NoteShaderMayWriteMappedMemory();
+        }
+
+        public BufferBinding GuardIndirectIndexedDraw(
+            BufferBinding arguments, uint boundIndexRange, ReadOnlySpan<uint> offsets)
+        {
+            using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawRecording);
+            EndRendering();
+            var command = BeginBatchedGuestCommands();
+            return _presenter.GetOrCreateIndirectGuardPipeline()
+                .RecordDrawIndexed(command, arguments, boundIndexRange, offsets);
+        }
+
+        public BufferBinding GuardIndirectDraw(BufferBinding arguments)
+        {
+            using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawRecording);
+            EndRendering();
+            var command = BeginBatchedGuestCommands();
+            return _presenter.GetOrCreateIndirectGuardPipeline()
+                .RecordDrawAuto(command, arguments);
+        }
+    }
+}

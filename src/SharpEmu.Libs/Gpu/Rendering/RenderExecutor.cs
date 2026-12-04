@@ -51,6 +51,8 @@ public sealed partial class RenderExecutor
     private const uint MaxOutputPerSubgroupLimit = 0x40;
     private static int _geometryWarningShown;
     private static int _tessellationWarningShown;
+    private const int MaxUnmappedIndexReports = 8;
+    private static int _unmappedIndexReports;
 
     private readonly IRenderHost _host;
     private readonly DrawResolution _drawResolution = new();
@@ -162,16 +164,23 @@ public sealed partial class RenderExecutor
         if ((arguments.IndirectArgumentsAddress & 3) != 0 || (arguments.IndexAddress & (elementSize - 1)) != 0 ||
             start > ulong.MaxValue - size || arguments.IndirectArgumentsAddress > ulong.MaxValue - IndexedIndirectArgumentsSize)
             return false;
-        return _host.ClampMappedSize(start, size) == size &&
+        return _host.ClampMappedIndexSize(start, size) == size &&
             _host.ClampMappedSize(arguments.IndirectArgumentsAddress, IndexedIndirectArgumentsSize) == IndexedIndirectArgumentsSize;
     }
 
     // Reads the indirect arguments now and draws from them, as the interpreter would have.
-    private void DrawIndexedWithCpuArguments(ulong submitId, RegisterBanks banks, in DrawIndexedArguments arguments)
+    private void DrawIndexedWithCpuArguments(ulong submitId, RegisterBanks banks, in DrawIndexedArguments arguments,
+        uint? mappedCapacity = null)
     {
         if (!TryReadCpuArguments(in arguments, out var resolved))
         {
             throw _host.Fatal($"The indirect draw arguments are unreadable: address=0x{arguments.IndirectArgumentsAddress:X16}.");
+        }
+
+        if (mappedCapacity is uint capacity)
+        {
+            var remaining = capacity - Math.Min(resolved.FirstIndex, capacity);
+            resolved = resolved with { IndexCount = Math.Min(resolved.IndexCount, remaining) };
         }
 
         if (resolved.IndexCount == 0 || resolved.InstanceCount == 0)
@@ -207,12 +216,28 @@ public sealed partial class RenderExecutor
             IndexCount = arguments.UnboundedIndexBuffer ? words[0] : Math.Min(words[0], arguments.IndexCount),
             InstanceCount = words[1],
             IndexAddress = arguments.IndexAddress + (words[2] * elementSize),
+            FirstIndex = words[2],
             BaseVertex = unchecked((int)words[3]),
             FirstInstance = words[4],
             IndirectArgumentsAddress = 0,
             UnboundedIndexBuffer = false,
         };
         return true;
+    }
+
+    private uint ClampIndexCount(in DrawIndexedArguments arguments, ulong elementSize)
+    {
+        var mappedSize = _host.ClampMappedIndexSize(arguments.IndexAddress, elementSize * arguments.IndexCount);
+        if (mappedSize == 0 && Volatile.Read(ref _unmappedIndexReports) < MaxUnmappedIndexReports &&
+            Interlocked.Increment(ref _unmappedIndexReports) <= MaxUnmappedIndexReports)
+        {
+            Console.Error.WriteLine(
+                $"[GPU][WARN] Skipping indexed draw with an unmapped index start: opcode=0x{arguments.Opcode:X2} " +
+                $"packet=0x{arguments.PacketAddress:X16} indirectArguments=0x{arguments.IndirectArgumentsAddress:X16} " +
+                $"indexCount={arguments.IndexCount} indexAddress=0x{arguments.IndexAddress:X16}");
+        }
+
+        return (uint)(mappedSize / elementSize);
     }
 
     internal bool CanGroupIndexed(RegisterBanks banks, in DrawIndexedArguments first) =>
@@ -307,21 +332,21 @@ public sealed partial class RenderExecutor
 
         var primitiveRestart = ResolvePrimitiveRestart(banks, topology, arguments.IndexTypeAndSize);
         IndexType indexType;
-        ulong indexSize;
+        ulong elementSize;
         var expandIndex8 = false;
         switch ((GuestIndexType)arguments.IndexTypeAndSize)
         {
             case GuestIndexType.Index16:
                 indexType = IndexType.Uint16;
-                indexSize = 2ul * arguments.IndexCount;
+                elementSize = 2;
                 break;
             case GuestIndexType.Index32:
                 indexType = IndexType.Uint32;
-                indexSize = 4ul * arguments.IndexCount;
+                elementSize = 4;
                 break;
             case GuestIndexType.Index8:
                 indexType = IndexType.Uint16;
-                indexSize = arguments.IndexCount;
+                elementSize = 1;
                 expandIndex8 = true;
                 break;
             default:
@@ -329,28 +354,6 @@ public sealed partial class RenderExecutor
         }
 
         var draw = new DrawCall("DrawIndexed", RecordedOperation.DrawIndex, arguments.IndexCount, arguments.InstanceCount, arguments.FirstInstance);
-        byte[]? expandedIndices = null;
-        if (expandIndex8)
-        {
-            expandedIndices = ExpandIndex8(arguments.IndexAddress, arguments.IndexCount, primitiveRestart, banks.Context.PrimitiveResetIndex);
-        }
-        else if (primitiveRestart)
-        {
-            var indexMask = indexType == IndexType.Uint16 ? 0xFFFFu : uint.MaxValue;
-            var restartIndex = banks.Context.PrimitiveResetIndex & indexMask;
-            if (restartIndex != indexMask)
-            {
-                expandedIndices = ConvertRestartIndices(arguments.IndexAddress, arguments.IndexCount, indexType, restartIndex);
-                indexType = IndexType.Uint32;
-            }
-        }
-
-        var indexSource = new IndexSource(
-            true,
-            arguments.IndexAddress,
-            expandedIndices,
-            expandedIndices is null ? indexSize : (ulong)expandedIndices.Length,
-            indexType);
         ref var state = ref record.State;
         state.Begin(arguments.StartInstanceUserData, arguments.BaseVertexUserData);
         if (!TryResolveDrawTargets(banks, in draw, ref state, record))
@@ -361,13 +364,55 @@ public sealed partial class RenderExecutor
             return;
         }
 
-        record.TargetsResolved = true;
         if (arguments.IndirectArgumentsAddress != 0 && state.ColorCount == 0 && !state.Depth.HasTarget)
         {
+            record.TargetsResolved = true;
             Record(record);
             DrawIndexedWithCpuArguments(submitId, banks, in arguments);
             return;
         }
+
+        var indexCount = ClampIndexCount(in arguments, elementSize);
+        if (indexCount == 0)
+        {
+            TraceDisposition("no-mapped-indices");
+            Record(record);
+            return;
+        }
+
+        // A reduced binding needs the matching bound in the GPU argument guard.
+        if (indexCount != arguments.IndexCount && arguments.IndirectArgumentsAddress != 0 &&
+            !_host.GuardsIndirectArguments && !UsesMeshExecution(banks))
+        {
+            _pool.Return(record);
+            DrawIndexedWithCpuArguments(submitId, banks, in arguments, indexCount);
+            return;
+        }
+
+        draw = draw with { Count = indexCount };
+        byte[]? expandedIndices = null;
+        if (expandIndex8)
+        {
+            expandedIndices = ExpandIndex8(arguments.IndexAddress, indexCount, primitiveRestart, banks.Context.PrimitiveResetIndex);
+        }
+        else if (primitiveRestart)
+        {
+            var indexMask = indexType == IndexType.Uint16 ? 0xFFFFu : uint.MaxValue;
+            var restartIndex = banks.Context.PrimitiveResetIndex & indexMask;
+            if (restartIndex != indexMask)
+            {
+                expandedIndices = ConvertRestartIndices(arguments.IndexAddress, indexCount, indexType, restartIndex);
+                indexType = IndexType.Uint32;
+            }
+        }
+
+        var indexSource = new IndexSource(
+            true,
+            arguments.IndexAddress,
+            expandedIndices,
+            expandedIndices is null ? elementSize * indexCount : (ulong)expandedIndices.Length,
+            indexType);
+        record.TargetsResolved = true;
 
         ResolveShaderPrograms(banks, ref state, indexed: true);
         if (!ApplyProgramAdaptations(banks, in draw, ref state, new TargetlessDrawArguments(submitId, true, arguments, default), record))
@@ -466,14 +511,20 @@ public sealed partial class RenderExecutor
             {
                 return false;
             }
+        }
 
-            if (drawn.IndexCount == 0 || drawn.InstanceCount == 0)
-            {
-                var skipped = _pool.RentDraw();
-                skipped.ResetBindings = true;
-                Record(skipped);
-                return true;
-            }
+        var indexCount = drawn.IndexCount == 0 || drawn.InstanceCount == 0 ? 0 : ClampIndexCount(in drawn, elementSize);
+        if (indexCount == 0)
+        {
+            var skipped = _pool.RentDraw();
+            skipped.ResetBindings = true;
+            Record(skipped);
+            return true;
+        }
+
+        if (indexCount != drawn.IndexCount && drawn.IndirectArgumentsAddress != 0 && !_host.GuardsIndirectArguments)
+        {
+            return false;
         }
 
         var vertexInput = template.State.Programs.VertexInput;
@@ -481,8 +532,8 @@ public sealed partial class RenderExecutor
         record.CopyFrom(template);
         record.Debug = new DebugInformation(RecordedOperation.DrawIndex, submitId, drawn.IndexCount, 0, 1, drawn.InstanceCount, drawn.IndexAddress);
         record.SubmitId = submitId;
-        record.Draw = new DrawCall("DrawIndexed", RecordedOperation.DrawIndex, drawn.IndexCount, drawn.InstanceCount, drawn.FirstInstance);
-        record.Index = new IndexSource(true, drawn.IndexAddress, null, elementSize * drawn.IndexCount, indexType);
+        record.Draw = new DrawCall("DrawIndexed", RecordedOperation.DrawIndex, indexCount, drawn.InstanceCount, drawn.FirstInstance);
+        record.Index = new IndexSource(true, drawn.IndexAddress, null, elementSize * indexCount, indexType);
         record.Emission = new DrawEmission(
             true,
             drawn.BaseVertex + (drawn.BaseVertexInRegister ? ResolveVertexOffset(0, vertexInput) : 0),
