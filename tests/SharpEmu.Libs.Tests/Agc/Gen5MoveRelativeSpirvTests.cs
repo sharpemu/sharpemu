@@ -4,14 +4,13 @@
 using System.Buffers.Binary;
 using SharpEmu.HLE;
 using SharpEmu.ShaderCompiler;
+using SharpEmu.ShaderCompiler.Resources;
 using SharpEmu.ShaderCompiler.Tests.Resources;
 using SharpEmu.ShaderCompiler.Vulkan;
 using Xunit;
 
 namespace SharpEmu.Libs.Tests.Agc;
 
-// Checks that relative register accesses resolve without a dynamically indexed register
-// file, and rejects invalid relative sources.
 public sealed class Gen5MoveRelativeSpirvTests
 {
     private const ulong ShaderAddress = 0x1_0000_0000;
@@ -38,8 +37,11 @@ public sealed class Gen5MoveRelativeSpirvTests
         Assert.Equal(11u, Assert.Single(DynamicallyIndexedPrivateArrayLengths(spirv)));
     }
 
-    [Fact]
-    public void Movrelsd2B32_TranslatesWithoutDroppingShader()
+    [Theory]
+    [InlineData(ShaderStage.Compute)]
+    [InlineData(ShaderStage.Vertex)]
+    [InlineData(ShaderStage.Pixel)]
+    public void UnboundedSourceMovesShareOneReaderWithoutAnIndexedPrivateArray(ShaderStage stage)
     {
         var read = Vop1 | (5u << 17) | (0x43u << 9) | (256u + 3u);
         var spirv = Compile([SMovM0FromUserData, read, read], stage);
@@ -129,13 +131,13 @@ public sealed class Gen5MoveRelativeSpirvTests
     private static uint ReadWord(byte[] spirv, int offset) =>
         BinaryPrimitives.ReadUInt32LittleEndian(spirv.AsSpan(offset, sizeof(uint)));
 
-    private static byte[] Compile(uint[] programWords)
+    private static byte[] Compile(uint[] programWords, ShaderStage stage = ShaderStage.Compute)
     {
-        Assert.True(TryCompile(programWords, out var spirv, out var error), error);
+        Assert.True(TryCompile(programWords, out var spirv, out var error, stage), error);
         return spirv;
     }
 
-    private static bool TryCompile(uint[] programWords, out byte[] spirv, out string error)
+    private static bool TryCompile(uint[] programWords, out byte[] spirv, out string error, ShaderStage stage = ShaderStage.Compute)
     {
         spirv = [];
         var memory = new FakeCpuMemory(ShaderAddress, 0x2000);
@@ -146,7 +148,7 @@ public sealed class Gen5MoveRelativeSpirvTests
             return false;
         }
 
-        var request = ResourceTestProgram.Request(program, userDataCount: 16);
+        var request = ResourceTestProgram.Request(program, stage, userDataCount: 16);
         if (!Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out error))
         {
             return false;

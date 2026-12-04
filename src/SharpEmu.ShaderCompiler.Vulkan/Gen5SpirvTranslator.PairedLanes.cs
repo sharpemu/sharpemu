@@ -111,11 +111,13 @@ public static partial class Gen5SpirvTranslator
             return (guestThreads + 63) / 64 * PairedHalfLaneCount;
         }
 
+        private bool UsesUpperVectorRegisters => (_pairedLanes && _laneHalf == 1) || (_pairedMeshLanes && _logicalHalf == 1);
+
         private Dictionary<uint, uint> CurrentVectorRegisterVariables() =>
-            _pairedLanes && _laneHalf == 1 ? _upperVectorRegisterVariables : _vectorRegisterVariables;
+            UsesUpperVectorRegisters ? _upperVectorRegisterVariables : _vectorRegisterVariables;
 
         private string CurrentVectorRegisterPrefix() =>
-            _pairedLanes && _laneHalf == 1 ? "vu" : "v";
+            UsesUpperVectorRegisters ? "vu" : "v";
 
         private uint PairedSubgroupLane() => Load(_uintType, _subgroupInvocationIdInput);
 
@@ -512,8 +514,9 @@ public static partial class Gen5SpirvTranslator
 
         private void DeclarePairedMeshRegisters()
         {
-            if (_stage == Gen5SpirvStage.Mesh)
-                _vectorRegisters = DeclarePrivateValue(_module.TypeArray(_uintType, VectorRegisterCount));
+            uint RegisterArray() => _readRelativeRegister == 0
+                ? DeclarePrivateValue(_module.TypeArray(_uintType, VectorRegisterCount)) : 0;
+            if (_stage == Gen5SpirvStage.Mesh) _vectorRegisters = RegisterArray();
             if (_stage != Gen5SpirvStage.Mesh || _request.Mesh?.DeviceSubgroupLaneCount == 0) return;
             _meshSubgroupInput = _module.AddGlobalVariable(
                 _module.TypePointer(SpirvStorageClass.Input, _uintType), SpirvStorageClass.Input);
@@ -526,7 +529,7 @@ public static partial class Gen5SpirvTranslator
             foreach (var (location, parameter) in _meshParameters)
                 parameters.Add(location, (parameter.Output, DeclarePrivateValue(ParameterType(location))));
             _meshLaneRegisters.Add(new(
-                DeclarePrivateValue(_module.TypeArray(_uintType, VectorRegisterCount)),
+                RegisterArray(),
                 0,
                 _scratch == 0 ? 0 : DeclarePrivateValue(_module.TypeArray(_uintType, _scratchDwordCount)),
                 DeclarePrivateValue(_boolType), DeclarePrivateValue(_boolType),

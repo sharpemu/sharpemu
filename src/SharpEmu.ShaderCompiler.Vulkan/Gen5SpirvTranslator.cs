@@ -536,6 +536,13 @@ public static partial class Gen5SpirvTranslator
                 EmitCallRecordSearch();
                 EmitDeviceRangeFunctions();
                 EmitDeviceDwordFunction();
+                EmitRelativeRegisterReader(_readRelativeRegister, _vectorRegisterVariables);
+                EmitRelativeRegisterReader(_readUpperRelativeRegister, _upperVectorRegisterVariables);
+                EmitBoundFormatStoreFunctions();
+                EmitBoundFormatLoadFunctions();
+                EmitMaskedStoreFunctions();
+                // Last: any function above may store through a device address.
+                EmitDeviceWriteMarkFunction();
 
                 var model = _stage switch
                 {
@@ -10448,12 +10455,8 @@ public static partial class Gen5SpirvTranslator
         {
             if (_readRelativeRegister != 0)
             {
-                result = _module.AddInstruction(
-                    SpirvOp.Select,
-                    _uintType,
-                    _module.AddInstruction(SpirvOp.IEqual, _boolType, registerIndex, UInt(register)),
-                    Load(_uintType, VectorPointer(register)),
-                    result);
+                var reader = UsesUpperVectorRegisters ? _readUpperRelativeRegister : _readRelativeRegister;
+                return _module.AddInstruction(SpirvOp.FunctionCall, _uintType, reader, registerIndex);
             }
             var pointer = RelativeVectorPointer(registerIndex, out var inRange);
             return _module.AddInstruction(SpirvOp.Select, _uintType, inRange, Load(_uintType, pointer), UInt(0));
