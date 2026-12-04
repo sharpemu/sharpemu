@@ -283,6 +283,8 @@ public static partial class AmprExports
             var submission = new AmprSubmission();
             lock (_gate)
             {
+                // A dependency must take the same place as its buffer in this queue's execution order.
+                captured.Ordered = SubmissionOrder.Admit(ctx.Memory, captured, _order, completionResult);
                 var next = 0;
                 if (mayRunInline && _pending.Count == 0 &&
                     RunCommands(ctx, captured, ref next, stopAtUnmetWait: true, out var executionResult, out var errorOffset))
