@@ -585,7 +585,7 @@ public sealed class AjmExportsTests : IDisposable
         _ctx[CpuRegister.Rcx] = 12;
         _ctx[CpuRegister.R8] = MemoryBase + 0x700;
         Assert.Equal(0, AjmExports.AjmBatchJobInitialize(_ctx));
-        Assert.Equal(unchecked((uint)Atrac9DecodeState.ResultInvalidParameter), ReadUInt32(MemoryBase + 0x700));
+        Assert.Equal(0x80000004u, ReadUInt32(MemoryBase + 0x700));
     }
 
     [NativeOpusFact]

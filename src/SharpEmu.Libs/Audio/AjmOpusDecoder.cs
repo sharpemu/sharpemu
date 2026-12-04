@@ -50,54 +50,87 @@ internal sealed unsafe class AjmOpusDecoder(int maxChannels, Atrac9PcmEncoding e
     private bool AtEnd => _gaplessInitial.TotalSamples is not 0 and not uint.MaxValue && _gapless.TotalSamples == 0;
     private int SampleBytes => encoding == Atrac9PcmEncoding.Signed16 ? 2 : 4;
 
-    public bool TryInitialize(ReadOnlySpan<byte> parameters)
+    public int Initialize(ReadOnlySpan<byte> parameters)
     {
-        if (parameters.Length < 12)
-            return false;
-        var channels = BinaryPrimitives.ReadUInt32LittleEndian(parameters);
-        var sampleRate = BinaryPrimitives.ReadUInt32LittleEndian(parameters[4..]);
-        var mapping = BinaryPrimitives.ReadUInt32LittleEndian(parameters[8..]);
-        // shortcut: Only mapping-family 0 (mono/stereo) is supported; add multistream decoding for surround.
-        if (channels is < 1 or > 2 || channels > maxChannels || sampleRate != 48000 || mapping != 0)
-            return false;
-
+        const int fatal = int.MinValue;
+        const int tooManyChannels = 0x40;
         lock (_gate)
         {
-            if (_disposed)
-                return false;
             ReleaseCodec();
+            if (parameters.Length < 12)
+                return fatal | ResultInvalidParameter;
+            var channels = BinaryPrimitives.ReadUInt32LittleEndian(parameters);
+            var sampleRate = BinaryPrimitives.ReadUInt32LittleEndian(parameters[4..]);
+            var mapping = BinaryPrimitives.ReadUInt32LittleEndian(parameters[8..]);
+            if (channels == 0 || channels > (mapping == 1 ? 8 : 2) ||
+                sampleRate != 48000 || mapping is not (0 or 1 or 255))
+                return fatal | ResultInvalidParameter;
+            if (channels > maxChannels)
+                return fatal | tooManyChannels;
+            if (_disposed)
+                return fatal | ResultCodecError;
             try
             {
                 FfmpegRuntime.EnsureInitialized();
                 var codec = ffmpeg.avcodec_find_decoder(AVCodecID.AV_CODEC_ID_OPUS);
                 if (codec == null)
-                    return false;
+                    return fatal | ResultCodecError;
                 _context = ffmpeg.avcodec_alloc_context3(codec);
                 _packet = ffmpeg.av_packet_alloc();
                 _frame = ffmpeg.av_frame_alloc();
                 if (_context == null || _packet == null || _frame == null)
                 {
                     ReleaseCodec();
-                    return false;
+                    return fatal | ResultCodecError;
                 }
                 ffmpeg.av_channel_layout_default(&_context->ch_layout, (int)channels);
                 _context->sample_rate = (int)sampleRate;
-                if (ffmpeg.avcodec_open2(_context, codec, null) < 0)
+                if ((mapping != 0 && !SetStreamMapping(_context, (int)channels, mapping)) || ffmpeg.avcodec_open2(_context, codec, null) < 0)
                 {
                     ReleaseCodec();
-                    return false;
+                    return fatal | ResultCodecError;
                 }
                 Channels = (int)channels;
                 SampleRate = (int)sampleRate;
                 Reset();
-                return true;
+                return 0;
             }
             catch (Exception exception) when (exception is DllNotFoundException or EntryPointNotFoundException or NotSupportedException)
             {
                 ReleaseCodec();
-                return false;
+                return fatal | ResultCodecError;
             }
         }
+    }
+
+    private static bool SetStreamMapping(AVCodecContext* context, int channels, uint family)
+    {
+        // OpusHead stores stream and coupled-stream counts followed by one index per output channel.
+        ReadOnlySpan<byte> streams = (family, channels) switch
+        {
+            (255, 2) => [2, 0, 0, 1],
+            (_, 1) => [1, 0, 0],
+            (_, 2) => [1, 1, 0, 1],
+            (_, 3) => [2, 1, 0, 2, 1],
+            (_, 4) => [2, 2, 0, 1, 2, 3],
+            (_, 5) => [3, 2, 0, 4, 1, 2, 3],
+            (_, 6) => [4, 2, 0, 4, 1, 2, 3, 5],
+            (_, 7) => [4, 3, 0, 4, 1, 2, 3, 5, 6],
+            (_, 8) => [5, 3, 0, 6, 1, 2, 3, 4, 5, 7],
+            _ => throw new ArgumentOutOfRangeException(nameof(channels))
+        };
+        var size = 19 + streams.Length;
+        var data = (byte*)ffmpeg.av_mallocz((nuint)(size + ffmpeg.AV_INPUT_BUFFER_PADDING_SIZE));
+        if (data == null) return false;
+        var head = new Span<byte>(data, size);
+        "OpusHead"u8.CopyTo(head);
+        head[8] = 1;
+        head[9] = (byte)channels;
+        head[18] = 255; // Preserve guest element order through FFmpeg.
+        streams.CopyTo(head[19..]);
+        context->extradata = data;
+        context->extradata_size = size;
+        return true;
     }
 
     public void Reset()
@@ -166,7 +199,7 @@ internal sealed unsafe class AjmOpusDecoder(int maxChannels, Atrac9PcmEncoding e
             if (_ratio == 0)
                 return new(0, 0, 0, _totalSamples, 0);
 
-            var planes = stackalloc byte*[2];
+            var planes = stackalloc byte*[8];
             while (written < output.Length)
             {
                 var copy = Math.Min(_pcmLength - _pcmOffset, output.Length - written);
@@ -262,6 +295,8 @@ internal sealed unsafe class AjmOpusDecoder(int maxChannels, Atrac9PcmEncoding e
         if (_resampler != null)
             return ApplyRatio();
         var layout = _frame->ch_layout;
+        if (layout.order == AVChannelOrder.AV_CHANNEL_ORDER_UNSPEC)
+            ffmpeg.av_channel_layout_default(&layout, Channels);
         SwrContext* resampler = null;
         var format = encoding switch
         {
