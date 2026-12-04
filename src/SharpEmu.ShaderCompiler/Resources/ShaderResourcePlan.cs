@@ -15,6 +15,7 @@ public delegate uint[] ImageDescriptorNormalizer(ReadOnlySpan<uint> words, Shade
 public sealed record IndirectImageAccess(int MemoryIndex, ScalarValue Key, uint HeapSource)
 {
     public bool KeyIsAddressOffset { get; init; }
+    public uint[]? AlternateDescriptorSlots { get; init; }
 }
 
 // The immutable resource analysis of one program: graph, descriptor sources, flattened

@@ -1023,7 +1023,8 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
         {
             var description = Describe((ulong)index * 0x10000, Format.R32Uint, GuestPixelFormat.Bits32UInt, 1, 1, 1);
             images[index] = harness.CreateImage(description);
-            uint[] texel = [snapshot.Images[index][0] == 0x1000 ? 11u : 22u];
+            var first = sameAddress ? snapshot.Images[index][2] == 0 : snapshot.Images[index][0] == 0x1000;
+            uint[] texel = [first ? 11u : 22u];
             harness.UploadImage(images[index], MemoryMarshal.AsBytes<uint>(texel), ImageTestHarness.WholeImageCopies(description, 0));
             views[index] = SampledView(images[index]);
         }

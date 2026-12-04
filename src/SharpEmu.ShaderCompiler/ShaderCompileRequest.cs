@@ -162,7 +162,10 @@ public sealed class ShaderCompileRequest
         HeapSamplerByMemoryIndex = heapSamplers;
         (CallRecordImageByMemoryIndex, CallRecordSamplerByMemoryIndex, CallRecordCallees) = PlanCallRecordFields(plan, resources);
         var heapKeys = heapImages.Values.Concat(heapSamplers.Values).Select(use => use.KeyMemoryIndex).ToList();
-        IndirectKeyMemoryIndices = plan.IndirectImages.Select(access => access.Key.MemoryIndex).Concat(heapKeys).ToHashSet();
+        AlternateImageSlots = plan.IndirectImages.Where(access => access.AlternateDescriptorSlots is not null)
+            .ToDictionary(access => access.MemoryIndex, access => access.AlternateDescriptorSlots!);
+        IndirectKeyMemoryIndices = plan.IndirectImages.Where(access => access.AlternateDescriptorSlots is null)
+            .Select(access => access.Key.MemoryIndex).Concat(heapKeys).ToHashSet();
         IndirectOffsetKeyMemoryIndices = plan.IndirectImages.Where(access => access.KeyIsAddressOffset)
             .Select(access => access.Key.MemoryIndex).Concat(heapKeys).ToHashSet();
         IndirectRootByMemoryIndex = plan.IndirectImages.ToDictionary(access => access.MemoryIndex, access => access.Key.MemoryIndex);
@@ -325,6 +328,7 @@ public sealed class ShaderCompileRequest
 
     // Indirect image accesses: memory index → the memory index of the key read.
     public IReadOnlyDictionary<int, int> IndirectRootByMemoryIndex { get; }
+    public IReadOnlyDictionary<int, uint[]> AlternateImageSlots { get; }
 
     // Bounded runtime V# accesses: memory index → the candidate run and its key mapping.
     public IReadOnlyDictionary<int, BufferCandidateTableUse> BufferCandidateTableByMemoryIndex { get; }

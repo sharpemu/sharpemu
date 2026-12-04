@@ -25,6 +25,8 @@ public sealed partial class ScalarValueGraph
     {
         private readonly ScalarValueGraph _graph = graph;
         private readonly Gen5ShaderProgram _program = graph.Program;
+        private HashSet<uint>? _firstLaneSources;
+        private bool _hasImageAccess;
         private readonly Dictionary<(int Block, int Slot), ScalarValue> _phis = [];
         private readonly Dictionary<uint, int> _blockByPc = [];
         private RegisterState?[] _entry = [];
@@ -47,6 +49,9 @@ public sealed partial class ScalarValueGraph
             var blockInstructions = new List<Gen5ShaderInstruction>[blockCount];
             foreach (var instruction in _program.Instructions)
             {
+                if (instruction.Control is Gen5ImageControl) _hasImageAccess = true;
+                if (instruction.Opcode == "VReadfirstlaneB32" && instruction.Sources is [{ Kind: Gen5OperandKind.VectorRegister } lane])
+                    (_firstLaneSources ??= []).Add(lane.Value);
                 var block = controlFlow.BlockOf(instruction.Pc);
                 if (block >= 0)
                 {
@@ -254,8 +259,16 @@ public sealed partial class ScalarValueGraph
                 merged.Scalars[register] = MergeSlot(block, register, visited, pending, static (state, slot) => state.Scalars[slot]);
             }
 
+            var emptyExec = !pending && _hasImageAccess && _firstLaneSources is { Count: >= 8 } ? EmptyExecEdge(block, visited) : null;
             for (var register = 0; register < VectorRegisterCount; register++)
             {
+                if (emptyExec is { } edge && _firstLaneSources!.Contains((uint)register) &&
+                    edge.Arm.Vectors[register] is { Kind: ScalarValueKind.Select } write && write.Operands[0] == edge.Skip.Exec)
+                {
+                    // Skipping a masked write with empty EXEC leaves exactly its false arm in every lane.
+                    merged.Vectors[register] = _graph.Select(edge.Skip.Exec, write.Operands[1], edge.Skip.Vectors[register]);
+                    continue;
+                }
                 merged.Vectors[register] = MergeSlot(block, ScalarRegisterCount + register, visited, pending,
                     static (state, slot) => state.Vectors[slot - ScalarRegisterCount]);
             }
@@ -372,6 +385,23 @@ public sealed partial class ScalarValueGraph
             var instructions = _blockInstructions[block];
             terminator = instructions.Length != 0 ? instructions[^1] : null!;
             return terminator is not null;
+        }
+
+        private (RegisterState Skip, RegisterState Arm)? EmptyExecEdge(int join, List<(int Block, RegisterState State)> inputs)
+        {
+            if (inputs.Count != 2) return null;
+            var flow = _graph.ControlFlow;
+            for (var i = 0; i < 2; i++)
+            {
+                var (head, skip) = inputs[i];
+                var (arm, written) = inputs[1 - i];
+                if (head < 0 || arm < 0 || flow.Predecessors[arm].Count != 1 || flow.Predecessors[arm][0] != head ||
+                    flow.Successors[arm].Count != 1 || flow.Successors[arm][0] != join) continue;
+                if (TryGetTerminator(head, out var branch) && branch.Opcode == "SCbranchExecz" &&
+                    BranchTarget(branch) == flow.Blocks[join].StartPc &&
+                    _blockInstructions[arm] is { Length: 8 } moves && moves.All(op => op.Opcode == "VMovB32" && op.Control is null)) return (skip, written);
+            }
+            return null;
         }
 
         private static uint BranchTarget(Gen5ShaderInstruction branch) =>

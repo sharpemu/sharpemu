@@ -171,7 +171,7 @@ public sealed class DirectImageTableTests
         var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, Hash, 0, 2);
         var snapshot = new ResourceSnapshot();
         var specialization = new ResourceSpecialization();
-        Assert.True(ResourceMaterializer.Materialize(plan, Inputs([0x1000, 0], readCleanMemory: ReadDescriptor), ref snapshot, ref specialization));
+        Assert.True(ResourceMaterializer.Materialize(plan, Inputs([0x1000, 0], readCleanMemory: read ?? ReadDescriptor), ref snapshot, ref specialization));
         var resources = ResourceMaterializer.ApplyTo(plan, specialization);
         var layout = BindingLayout.Allocate(resources.Info, BindingLayout.CollectUserDataRegisters(program, 0, 2),
             false, ShaderCompileRequest.RequiresFlattenedTable(plan, resources), false);

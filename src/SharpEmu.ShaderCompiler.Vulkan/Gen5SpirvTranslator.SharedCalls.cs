@@ -1001,6 +1001,7 @@ public static partial class Gen5SpirvTranslator
                 if (request.IndirectKeyMemoryIndices.Contains(index)) text.Append(",key=").Append(index);
                 if (request.IndirectOffsetKeyMemoryIndices.Contains(index)) text.Append(",offsetkey=").Append(index);
                 if (request.IndirectRootByMemoryIndex.TryGetValue(index, out var root)) text.Append(",root=").Append(root);
+                if (request.AlternateImageSlots.TryGetValue(index, out var slots)) text.Append(",alternate=").AppendJoin('.', slots);
                 if (request.BufferCandidateTableByMemoryIndex.TryGetValue(index, out var table)) text.Append(",table=").Append(table);
                 if (request.WrittenRangeSlotByMemoryIndex.TryGetValue(index, out var written)) text.Append(",written=").Append(written);
                 text.Append(';');

@@ -2461,7 +2461,23 @@ public static partial class Gen5SpirvTranslator
                     candidateElements.Add((candidate, (uint)candidateElement));
                 }
 
-                selector = SelectIndirectCandidate(imageInfo, keyMemoryIndex, (uint)candidateElements.Count);
+                uint key;
+                if (request.AlternateImageSlots.TryGetValue(memoryIndex, out var slots))
+                {
+                    var matches = _module.ConstantBool(true);
+                    for (var word = 0; word < slots.Length; word++)
+                    {
+                        var actual = LoadS(image.ScalarResource + (uint)word);
+                        var expected = LoadFlattenedWord(UInt(slots[word]));
+                        matches = LogicalAnd(matches, _module.AddInstruction(SpirvOp.IEqual, _boolType, actual, expected));
+                    }
+                    key = _module.AddInstruction(SpirvOp.Select, _uintType, matches, UInt(1), UInt(0));
+                }
+                else
+                {
+                    key = _indirectKeyScratch.TryGetValue(keyMemoryIndex, out var scratch) ? Load(_uintType, scratch) : UInt(0);
+                }
+                selector = SelectIndirectCandidate(imageInfo, key, (uint)candidateElements.Count);
                 elements = candidateElements;
                 return true;
             }
@@ -3148,7 +3164,7 @@ public static partial class Gen5SpirvTranslator
 
         // Searches the sorted key mapping of an indirect table for the captured key; the
         // result is the candidate-local index, candidate 0 when the key is absent or out of range.
-        private uint SelectIndirectCandidate(ImageResource imageInfo, int keyMemoryIndex, uint candidateCount)
+        private uint SelectIndirectCandidate(ImageResource imageInfo, uint key, uint candidateCount)
         {
             if ((imageInfo.IndirectMappingOffset & DescriptorConstants.IndirectMapPointer) != 0)
             {

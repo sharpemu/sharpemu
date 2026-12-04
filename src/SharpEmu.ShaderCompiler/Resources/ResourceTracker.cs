@@ -49,6 +49,7 @@ public sealed partial class ResourceTracker
         public ScalarValue Key = null!;
         public uint HeapSource;
         public bool KeyIsAddressOffset;
+        public uint[]? AlternateDescriptorSlots;
         public bool SuppressMemoryReads = true;
         public int[] Memory = new int[8];
         public ScalarValue[] Reads = new ScalarValue[8];
@@ -176,6 +177,7 @@ public sealed partial class ResourceTracker
                     indirectAccesses.Add(new IndirectImageAccess(index, plan.Key, plan.HeapSource)
                     {
                         KeyIsAddressOffset = plan.KeyIsAddressOffset,
+                        AlternateDescriptorSlots = plan.AlternateDescriptorSlots,
                     });
                 }
             }
@@ -1824,7 +1826,7 @@ public sealed partial class ResourceTracker
 
             if (TryMakeIndirectImage(handle, memory.Pc, out var plan) ||
                 TryMakeDenseIndirectImage(handle, memory.Pc, out plan) ||
-                TryMakeDirectImage(handle, out plan))
+                TryMakeDirectImage(handle, out plan) || TryMakeFirstLaneImage(handle, out plan))
             {
                 _indirectImages.Add(plan);
             }
