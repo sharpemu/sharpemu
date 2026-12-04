@@ -377,11 +377,15 @@ internal static unsafe partial class VulkanVideoPresenter
                 // the view the serial rebind reads. The lock-free MayHavePending filters the locked pending-write query. A clean
                 // read is checked again with the command thread's clean test, which also refuses a page a GPU write may own and an
                 // image's GPU-modified bytes: the serial rebind would see that read refused and could take another branch.
+                // The render thread makes a write GPU-owned before it releases the write's pending mark or retires its queued
+                // range, so ownership is tested again after the pending and queued states: a write that retires between the
+                // two ownership tests is refused as GPU-owned, and one a resolve worker marks before the pending test as pending.
                 if (HasPendingMemoryPublication(address, size) || _bufferCache.HasGpuDirtyBytes(address, size) ||
                     (reads.IsClean(index) && IsGpuOwnedForCleanRead(address, size)) ||
                     (_translation.PendingWrites is { } pending && pending.MayHavePending(address, size) &&
                      pending.HasPendingBetween(address, size, pending.Released, long.MaxValue)) ||
-                    (thread is not null && (thread.HasShadowBefore(address, size, long.MaxValue) || thread.HasPendingRange(address, size))))
+                    (thread is not null && (thread.HasShadowBefore(address, size, long.MaxValue) || thread.HasPendingRange(address, size))) ||
+                    _bufferCache.HasGpuDirtyBytes(address, size) || (reads.IsClean(index) && IsGpuOwnedForCleanRead(address, size)))
                 {
                     return false;
                 }
