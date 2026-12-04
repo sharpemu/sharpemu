@@ -1960,6 +1960,26 @@ public sealed partial class ScalarValueGraph
             }
 
             var (low, high) = ReadPair(operand, state);
+            // A constant is one mask for every lane only when it is empty or covers the whole wave. Any other constant
+            // (one lane, every lane but one) sets some lanes and not others, which a single mask value cannot hold: read
+            // as "nonzero", -2 made S_NOR_B64 of EXEC-or-0 an empty EXEC where it keeps lane 0, and the S_CBRANCH_EXECZ
+            // after it a branch that always skips.
+            if (low.IsConstant && high.IsConstant)
+            {
+                var wave64 = _graph.WaveSize != 32;
+                if (low.ConstantU32 == 0 && (!wave64 || high.ConstantU32 == 0))
+                {
+                    return _graph.Constant(false);
+                }
+
+                if (low.ConstantU32 == FullWaveMask && (!wave64 || high.ConstantU32 == FullWaveMask))
+                {
+                    return _graph.Constant(true);
+                }
+
+                return _graph.Undefined(ScalarValueType.Bool);
+            }
+
             return NotZero(Binary(ScalarOperation.Or32, low, high));
         }
 

@@ -56,6 +56,28 @@ public class ResourceBranchTests
 
     private protected static uint[] UserData(uint condition) => [0x1000, 0, 256, 0, 0x2000, 0, 256, 0, condition];
 
+    // A wave64 shader keeps lane 0 alone after a loop, EXEC = ~((count < 0 ? EXEC : 0) | -2), and skips a scalar load
+    // with S_CBRANCH_EXECZ when that leaves no lane. -2 sets every lane but one, which is no single mask value: read as
+    // "nonzero", the NOR looked like an empty EXEC and the branch like it always skipped, so the load's descriptor went
+    // unbound (a spherical-harmonics de-ringing step read its window table as zeros). For a count that is not negative
+    // the load runs and needs its descriptor.
+    [Theory]
+    [InlineData(0u)]
+    [InlineData(5u)]
+    public void ExecKeptToOneLaneLeavesTheSkipUndecided(uint count)
+    {
+        var program = Program(
+            Sopc(0, "SCmpLtI32", Gen5Operand.Scalar(8), Operand(0)),
+            Sop2(4, "SCselectB64", 2, Gen5Operand.Scalar(126), Operand(0)),
+            Sop2(8, "SNorB64", 2, Gen5Operand.Scalar(2), Gen5Operand.Source(194)),
+            Sop1(12, "SMovB64", 126, Gen5Operand.Scalar(2)),
+            Branch(16, "SCbranchExecz", 2),
+            ScalarBufferLoad(20, 0, 20), EndProgram(28));
+        var plan = Extract(program, userDataCount: 9);
+        var snapshot = Materialize(plan, UserData(count), CleanRead);
+        Assert.Equal(0x1000u, Assert.Single(snapshot.Buffers)[0]);
+    }
+
     [Theory]
     [InlineData(0u)]
     [InlineData(1u)]
