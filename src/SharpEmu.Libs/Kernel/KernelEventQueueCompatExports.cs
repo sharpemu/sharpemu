@@ -42,11 +42,8 @@ public static class KernelEventQueueCompatExports
     private static long _nextEventQueueRuntimeId;
     private static int _readEventRegistrationCount;
     private static int _readEventPollActive;
-    private static readonly Timer _readEventPollTimer = new(
-        PollReadEvents,
-        null,
-        Timeout.Infinite,
-        Timeout.Infinite);
+    // Guest-visible timing runs on the dedicated timer thread, never on the thread pool.
+    private static readonly GuestTimer _readEventPollTimer = GuestTimerThread.Shared.Create(PollReadEvents);
 
     private sealed record EventQueueRuntimeIdentity(ulong Id);
 
@@ -55,7 +52,7 @@ public static class KernelEventQueueCompatExports
         public required ulong Handle { get; init; }
         public required int Id { get; init; }
         public required ulong UserData { get; init; }
-        public Timer? Timer { get; set; }
+        public GuestTimer? Timer { get; set; }
         public KernelWaitDeadline Deadline { get; init; }
     }
 
@@ -1081,23 +1078,9 @@ public static class KernelEventQueueCompatExports
         _pendingEvents.TryGetValue(handle, out var events) &&
         events.Count != 0;
 
-    private static readonly Lazy<ShortTimerThread> _shortHrTimers =
-        new(() => new ShortTimerThread("SharpEmu HR timers"));
-
     private static void ScheduleHrTimer(HrTimerState timerState, long totalNanoseconds)
     {
-        if (totalNanoseconds < 1_200_000)
-        {
-            _shortHrTimers.Value.Schedule(totalNanoseconds, () => FireHrTimer(timerState));
-            return;
-        }
-
-        var dueTime = TimeSpan.FromTicks(Math.Max(1, totalNanoseconds / 100));
-        timerState.Timer = new Timer(
-            static state => FireHrTimer((HrTimerState)state!),
-            timerState,
-            dueTime,
-            Timeout.InfiniteTimeSpan);
+        timerState.Timer = GuestTimerThread.Shared.Schedule(totalNanoseconds, () => FireHrTimer(timerState));
     }
 
     private static void FireHrTimer(HrTimerState timerState)
@@ -1125,7 +1108,7 @@ public static class KernelEventQueueCompatExports
                 return;
             }
             _hrTimers.Remove(key);
-            timerState.Timer?.Dispose();
+            timerState.Timer?.Cancel();
 
             var ident = unchecked((uint)timerState.Id);
             if (_registeredEvents.TryGetValue(timerState.Handle, out var events))
@@ -1181,14 +1164,14 @@ public static class KernelEventQueueCompatExports
 
         if (Interlocked.Exchange(ref _hrTimerResumePending, 1) != 0)
             return;
-        ThreadPool.UnsafeQueueUserWorkItem(static _ =>
+        GuestTimerThread.Shared.Post(static () =>
         {
             lock (_eventQueueGate)
             {
                 Interlocked.Exchange(ref _hrTimerResumePending, 0);
                 ResumeHrTimersLocked();
             }
-        }, (object?)null, preferLocal: false);
+        });
     }
 
     private static void ResumeHrTimersLocked()
@@ -1216,22 +1199,12 @@ public static class KernelEventQueueCompatExports
 
     private static void RearmHrTimerLocked(HrTimerState timer, uint? remaining = null)
     {
-        if (timer.Timer is { } standard)
-        {
-            standard.Change(((remaining ?? timer.Deadline.RemainingMicroseconds()) + 999L) / 1000, Timeout.Infinite);
-            return;
-        }
-
-        ThreadPool.UnsafeQueueUserWorkItem(static state =>
-        {
-            global::SharpEmu.Libs.HostTiming.SleepMicroseconds(state.Deadline.RemainingMicroseconds());
-            FireHrTimer(state);
-        }, timer, preferLocal: false);
+        timer.Timer?.Change((remaining ?? timer.Deadline.RemainingMicroseconds()) * 1000L);
     }
 
     private static void CancelHrTimerLocked(HrTimerState timer)
     {
-        timer.Timer?.Dispose();
+        timer.Timer?.Cancel();
         if (_parkedHrTimers is { } timers && timers.Remove(timer) && timers.Count == 0)
         {
             _parkedHrTimers = null;
@@ -1821,9 +1794,8 @@ public static class KernelEventQueueCompatExports
         }
     }
 
-    private static void PollReadEvents(object? state)
+    private static void PollReadEvents()
     {
-        _ = state;
         if (Interlocked.Exchange(ref _readEventPollActive, 1) != 0)
         {
             return;
@@ -1836,6 +1808,12 @@ public static class KernelEventQueueCompatExports
         finally
         {
             Volatile.Write(ref _readEventPollActive, 0);
+        }
+
+        // The timer is one-shot: re-arm for the next period while read events remain registered.
+        lock (_eventQueueGate)
+        {
+            UpdateReadEventPollTimerLocked();
         }
     }
 
@@ -2003,10 +1981,9 @@ public static class KernelEventQueueCompatExports
 
     private static void UpdateReadEventPollTimerLocked()
     {
-        var period = _readEventRegistrationCount > 0
-            ? ReadEventPollPeriodMilliseconds
-            : Timeout.Infinite;
-        _readEventPollTimer.Change(period, period);
+        _readEventPollTimer.Change(_readEventRegistrationCount > 0
+            ? ReadEventPollPeriodMilliseconds * 1_000_000L
+            : -1);
     }
 
     private static void QueueOrUpdateEvent(

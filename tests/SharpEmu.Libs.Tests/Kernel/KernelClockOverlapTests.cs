@@ -82,6 +82,80 @@ public sealed class KernelClockOverlapTests
     }
 
     [Fact]
+    public void HeldShortTimerRearmsWithoutAThreadPoolWorker()
+    {
+        var ctx = new CpuContext(new FakeCpuMemory(Base, 4096), Generation.Gen5);
+        var handle = KernelWaitParityTests.CreateQueue(ctx);
+        ThreadPool.GetMinThreads(out var minimum, out _);
+        using var release = new ManualResetEventSlim();
+        using var started = new CountdownEvent(minimum);
+        for (var i = 0; i < minimum + 8; i++)
+        {
+            ThreadPool.UnsafeQueueUserWorkItem(_ =>
+            {
+                if (!started.IsSet) started.Signal();
+                release.Wait();
+            }, (object?)null, preferLocal: false);
+        }
+
+        GuestClockHold.Pause();
+        try
+        {
+            Assert.True(started.Wait(TimeSpan.FromSeconds(5)));
+            KernelWaitParityTests.ArmTimer(ctx, handle, 11, 500_000);
+            Thread.Sleep(80);
+            GuestClockHold.Resume();
+            KernelWaitParityTests.SetWait(ctx, handle, Base + 128, Base + 256, 0);
+            // With every pool worker busy, only the timer thread can deliver the re-armed timer.
+            Assert.True(SpinWait.SpinUntil(() => Equeue.KernelWaitEqueue(ctx) == 0, 300));
+        }
+        finally
+        {
+            release.Set();
+            if (GuestClockHold.Paused) GuestClockHold.Resume();
+            ctx[CpuRegister.Rdi] = handle;
+            Equeue.KernelDeleteEqueue(ctx);
+        }
+    }
+
+    [Fact]
+    public void HrTimerFiresOnTimeWhileTheThreadPoolIsSaturated()
+    {
+        var ctx = new CpuContext(new FakeCpuMemory(Base, 4096), Generation.Gen5);
+        var handle = KernelWaitParityTests.CreateQueue(ctx);
+        ThreadPool.GetMinThreads(out var minimum, out _);
+        using var release = new ManualResetEventSlim();
+        using var started = new CountdownEvent(minimum);
+        for (var i = 0; i < minimum + 8; i++)
+        {
+            ThreadPool.UnsafeQueueUserWorkItem(_ =>
+            {
+                if (!started.IsSet) started.Signal();
+                release.Wait();
+            }, (object?)null, preferLocal: false);
+        }
+
+        try
+        {
+            Assert.True(started.Wait(TimeSpan.FromSeconds(5)));
+            var start = Stopwatch.GetTimestamp();
+            KernelWaitParityTests.ArmTimer(ctx, handle, 13, 20_000_000);
+            KernelWaitParityTests.SetWait(ctx, handle, Base + 128, Base + 256, 0);
+            // The pool cannot run anything now; the timer thread must deliver a 20 ms timer.
+            Assert.True(SpinWait.SpinUntil(() => Equeue.KernelWaitEqueue(ctx) == 0, 2000));
+            var elapsed = Stopwatch.GetElapsedTime(start);
+            Assert.True(elapsed >= TimeSpan.FromMilliseconds(15), elapsed.ToString());
+            Assert.True(elapsed < TimeSpan.FromMilliseconds(1500), elapsed.ToString());
+        }
+        finally
+        {
+            release.Set();
+            ctx[CpuRegister.Rdi] = handle;
+            Equeue.KernelDeleteEqueue(ctx);
+        }
+    }
+
+    [Fact]
     public void SubmillisecondTimerKeepsItsPrecisionArmAcrossAClockHold()
     {
         const BindingFlags flags = BindingFlags.Static | BindingFlags.NonPublic;
@@ -99,7 +173,7 @@ public sealed class KernelClockOverlapTests
                 // Run the initial callback while the guest clock is frozen. Its continuation
                 // must retain precision independently of the host's scheduling quantum.
                 typeof(Equeue).GetMethod("FireHrTimer", flags)!.Invoke(null, [timer]);
-                Assert.Null(timer.GetType().GetProperty("Timer")!.GetValue(timer));
+                Assert.NotNull(timer.GetType().GetProperty("Timer")!.GetValue(timer));
                 ctx[CpuRegister.Rdi] = handle;
                 ctx[CpuRegister.Rsi] = 7;
                 Assert.Equal(0, Equeue.KernelDeleteHrTimerEvent(ctx));
