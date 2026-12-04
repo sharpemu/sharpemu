@@ -440,6 +440,7 @@ public sealed partial class GuestImageCache
     }
 
     private const ulong CpuReadbackFrames = 1;
+    private const ulong SmallLinearReadbackBytes = 256;
 
     private void ScheduleReadbackAfterCpuWrite(ResourceSlotIdentifier imageIdentifier, CachedImage image, bool cpuWritten)
     {
@@ -453,7 +454,7 @@ public sealed partial class GuestImageCache
             image.ReadbackUntilFrame = _collectionTick + CpuReadbackFrames;
         }
 
-        if (_collectionTick <= image.ReadbackUntilFrame)
+        if (image.Description.Data.Size <= SmallLinearReadbackBytes || _collectionTick <= image.ReadbackUntilFrame)
         {
             ScheduleReadback(imageIdentifier, image);
         }
