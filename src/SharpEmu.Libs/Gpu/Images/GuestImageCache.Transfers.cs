@@ -5,7 +5,6 @@ using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.Libs.Gpu.Vulkan;
-using SharpEmu.Libs.Kernel;
 using Silk.NET.Vulkan;
 
 using SharpEmu.Libs.VideoOut;
@@ -384,7 +383,7 @@ public sealed unsafe partial class GuestImageCache
         if (info.IsTiled)
         {
             var tiles = DepthTileTransfers(info, DepthBlock(info), fullSliceSize);
-            linear = _tiler.Detile(source.Handle, sourceOffset, info.Data.Size, info.Data.Size, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(tiles));
+            linear = _tiler.Detile(source.Handle, sourceOffset, info.Data.Size, info.Data.Size, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(tiles), immediateUpload: true);
         }
 
         UploadRegions(destination, copies.ToList(), linear);
@@ -460,7 +459,7 @@ public sealed unsafe partial class GuestImageCache
             var linear = new TilerBufferSpan(source.Handle, sourceOffset, readSize);
             if (plan.Tiled)
             {
-                linear = _tiler.Detile(source.Handle, sourceOffset, readSize, plan.LinearSize, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(plan.Tiles));
+                linear = _tiler.Detile(source.Handle, sourceOffset, readSize, plan.LinearSize, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(plan.Tiles), immediateUpload: true);
             }
 
             if (plan.SwapBgra16)
@@ -488,7 +487,7 @@ public sealed unsafe partial class GuestImageCache
         if (info.TileMode != GuestTileMode.Linear)
         {
             var tiles = DepthTileTransfers(info, block, fullSliceSize);
-            depthLinear = _tiler.Detile(source.Handle, sourceOffset, info.Data.Size, info.Data.Size, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(tiles));
+            depthLinear = _tiler.Detile(source.Handle, sourceOffset, info.Data.Size, info.Data.Size, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(tiles), immediateUpload: true);
         }
 
         var transferBytes = DepthFormatRule.AspectTransferBytes(info.PixelFormat);

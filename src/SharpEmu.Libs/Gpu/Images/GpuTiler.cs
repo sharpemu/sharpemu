@@ -294,11 +294,19 @@ public sealed unsafe class GpuTiler : IDisposable
     }
 
     // The scratch stays alive through the current tick; the caller sees exactly `size` bytes.
-    private TilerBufferSpan AllocateScratch(ulong size)
+    private TilerBufferSpan AllocateScratch(ulong size, bool immediateUpload = false)
     {
         if (size == 0)
         {
             throw SubmissionScheduler.Fatal("The tiler scratch size is zero.");
+        }
+
+        // Uploads record their last scratch read before the next detile. Its all-commands
+        // barrier orders the next fill after that read, even before the GPU completes the tick.
+        if (immediateUpload && size <= _uploadScratch.Size && _uploadScratchTick == _scheduler.CurrentTick &&
+            _uploadScratchCommand == _scheduler.Current.Handle)
+        {
+            return _uploadScratch with { Size = size };
         }
 
         var shift = Math.Max(ScratchMinimumShift, 64 - BitOperations.LeadingZeroCount(size - 1));
@@ -758,12 +766,15 @@ public sealed unsafe class GpuTiler : IDisposable
     }
 
     // Detiles into a scratch buffer that lives through the current tick.
-    public TilerBufferSpan Detile(VkBuffer tiled, ulong tiledOffset, ulong tiledCapacity, ulong linearCapacity, ReadOnlySpan<TileTransfer> transfers)
+    public TilerBufferSpan Detile(VkBuffer tiled, ulong tiledOffset, ulong tiledCapacity, ulong linearCapacity, ReadOnlySpan<TileTransfer> transfers) =>
+        Detile(tiled, tiledOffset, tiledCapacity, linearCapacity, transfers, immediateUpload: false);
+
+    internal TilerBufferSpan Detile(VkBuffer tiled, ulong tiledOffset, ulong tiledCapacity, ulong linearCapacity, ReadOnlySpan<TileTransfer> transfers, bool immediateUpload)
     {
         var sourceBase = tiledOffset & (StorageAlignment - 1);
         var dispatches = new List<TransferDispatch>();
         Prepare(false, tiledCapacity, linearCapacity, transfers, sourceBase, 0, dispatches);
-        var scratch = AllocateScratch((linearCapacity + 3) & ~3UL);
+        var scratch = AllocateScratch((linearCapacity + 3) & ~3UL, immediateUpload);
         Record(false, tiled, tiledOffset, tiledCapacity, scratch.Buffer, 0, scratch.Size, dispatches, true);
         return new TilerBufferSpan(scratch.Buffer, 0, linearCapacity);
     }
