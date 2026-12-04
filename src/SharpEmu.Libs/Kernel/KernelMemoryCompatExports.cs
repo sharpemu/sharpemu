@@ -2257,6 +2257,7 @@ public static partial class KernelMemoryCompatExports
         LibraryName = "libKernel")]
     public static int KernelMkdir(CpuContext ctx)
     {
+        const int kernelEexist = unchecked((int)0x80020011);
         var pathAddress = ctx[CpuRegister.Rdi];
         if (pathAddress == 0)
         {
@@ -2270,7 +2271,7 @@ public static partial class KernelMemoryCompatExports
 
         if (string.Equals(guestPath, "/", StringComparison.Ordinal))
         {
-            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_ALREADY_EXISTS;
+            return ctx.SetReturn(kernelEexist);
         }
 
         var hostPath = ResolveGuestPath(guestPath);
@@ -2284,7 +2285,7 @@ public static partial class KernelMemoryCompatExports
         {
             if (File.Exists(hostPath) || Directory.Exists(hostPath))
             {
-                return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_ALREADY_EXISTS;
+                return ctx.SetReturn(kernelEexist);
             }
 
             var parentDirectory = Path.GetDirectoryName(hostPath);
@@ -2324,18 +2325,27 @@ public static partial class KernelMemoryCompatExports
         LibraryName = "libKernel")]
     public static int KernelUtimes(CpuContext ctx)
     {
-        if (!TryReadNullTerminatedUtf8(ctx, ctx[CpuRegister.Rdi], MaxGuestStringLength, out var guestPath))
+        var pathAddress = ctx[CpuRegister.Rdi];
+        if (pathAddress == 0)
+        {
+            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
+        }
+
+        if (!TryReadNullTerminatedUtf8(ctx, pathAddress, MaxGuestStringLength, out var guestPath))
         {
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
         }
 
-        var hostPath = ResolveGuestPath(guestPath);
-        if (!File.Exists(hostPath) && !Directory.Exists(hostPath))
+        // One resolution through the mounts: an entry that only the mounted archive holds exists as a loose file does.
+        // A path no mount resolves names nothing; a blank one must not reach the mod overlay, whose lookups reject it.
+        var hostPath = ResolveGuestPath(guestPath, out var readOnly);
+        if (string.IsNullOrWhiteSpace(hostPath) || (!HostFileExists(hostPath) && !HostDirectoryExists(hostPath)))
         {
+            AddNegativeStatCacheForGuestPath(guestPath);
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_FOUND;
         }
 
-        if (IsReadOnlyGuestMutationPath(guestPath))
+        if (readOnly)
         {
             // The read-only mounts are the game's own files: their times stay as shipped.
             ctx[CpuRegister.Rax] = 0;
@@ -2347,21 +2357,26 @@ public static partial class KernelMemoryCompatExports
         var timesAddress = ctx[CpuRegister.Rsi];
         if (timesAddress != 0)
         {
-            Span<byte> times = stackalloc byte[32];
-            if (!ctx.Memory.TryRead(timesAddress, times))
+            // Field by field: the two timevals can lie in two separately mapped regions.
+            if (!ctx.TryReadUInt64(timesAddress, out var accessSeconds) ||
+                !ctx.TryReadUInt64(timesAddress + 8, out var accessMicroseconds) ||
+                !ctx.TryReadUInt64(timesAddress + 16, out var modifiedSeconds) ||
+                !ctx.TryReadUInt64(timesAddress + 24, out var modifiedMicroseconds))
             {
                 return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
             }
 
-            static DateTime FromTimeval(ReadOnlySpan<byte> value) =>
-                DateTime.UnixEpoch
-                    .AddSeconds(System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(value))
-                    .AddTicks(System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(value[8..]) * 10);
-
-            access = FromTimeval(times[..16]);
-            modified = FromTimeval(times[16..]);
+            // Both are checked before either is set: a time the host cannot record changes neither.
+            if (!TryConvertUtimesTimeval(unchecked((long)accessSeconds), unchecked((long)accessMicroseconds), out access) ||
+                !TryConvertUtimesTimeval(unchecked((long)modifiedSeconds), unchecked((long)modifiedMicroseconds), out modified))
+            {
+                return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
+            }
         }
 
+        // A directory a mod supplies takes its times where stat reads them: in the mod's own folder.
+        var isFile = File.Exists(hostPath);
+        var target = isFile ? hostPath : GameFileOverlay.DirectorySource(hostPath) ?? hostPath;
         try
         {
             if (Directory.Exists(hostPath))
