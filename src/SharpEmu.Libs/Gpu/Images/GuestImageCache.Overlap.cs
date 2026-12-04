@@ -237,7 +237,7 @@ public sealed partial class GuestImageCache
 
         if (source.IsGpuModified)
         {
-            destination.MarkGpuModified();
+            MarkImageGpuWrite(destination);
         }
 
         destination.ClearBufferModified();
@@ -264,7 +264,7 @@ public sealed partial class GuestImageCache
         destination.CopyMipFrom(source, mip, layer);
         if (source.IsGpuModified)
         {
-            destination.MarkGpuModified();
+            MarkImageGpuWrite(destination);
         }
     }
 

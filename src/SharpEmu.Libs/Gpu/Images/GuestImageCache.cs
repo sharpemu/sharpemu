@@ -576,7 +576,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         var hasData = !ImageDescription.IsEmptyRange(image.Description.Data);
         if (request.Role == ImageRole.StorageImage)
         {
-            image.MarkGpuModified();
+            MarkImageGpuWrite(image);
         }
 
         var cpuWritten = false;
@@ -912,7 +912,39 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         TakeGpuOwnership(_slots[association]);
     }
 
-    private static void TakeGpuOwnership(CachedImage image)
+    private void MarkImageGpuWrite(CachedImage image, bool packedAttachment = false, uint firstLayer = 0, uint layerCount = uint.MaxValue,
+        bool advanceOrder = true)
+    {
+        // A write that makes this image the newer of a kept target pair changes what reads of the memory resolve to, in the
+        // lookups and in the bindless heap elements of either image (VulkanVideoPresenter.RefreshChangedHeapImages).
+        var newest = advanceOrder && image.KeptAlias is { Registered: true } alias && alias.GpuWriteSequence > image.GpuWriteSequence;
+        image.MarkGpuModified(packedAttachment, firstLayer, layerCount, advanceOrder);
+        if (!advanceOrder)
+        {
+            return;
+        }
+
+        _readbackLandings.NoteGpuWrite(image.Description.Data, image.GpuWriteSequence);
+        if (newest)
+        {
+            InvalidateLookups(image.Description.Data.Address, image.Description.Data.Address + image.Description.Data.Size);
+            image.KeptAlias!.HeapChanged?.Invoke(image.KeptAlias);
+        }
+    }
+
+    // Whether a read of this image's memory in this view format resolves to the other target of its kept pair, which the GPU
+    // wrote later, and that target serves the view as it is: the depth image a depth-compatible view, the colour image a view
+    // of a compatible format. Another format would need the newer bytes converted into a new image (ResolveDepthOverlap).
+    internal static bool ReadsNewerKeptAlias(CachedImage image, Format viewFormat) =>
+        NewerKeptAlias(ImageRole.Texture, image) is { } newer &&
+        (newer.Description.IsDepth
+            ? ViewFormatRules.IsSupportedSampledDepthFormat(newer.Backing.Format, viewFormat)
+            : ViewFormatRules.AreImageViewFormatsCompatible(newer.Backing.Format, viewFormat, newer.Backing.Flags));
+
+    // A packed attachment's mark keeps the proxy in step with the title: its draws write the proxy. A write to the title itself
+    // (a guest upload) still invalidates it, through the write's barrier.
+    private void TakeGpuOwnership(CachedImage image, bool packedAttachment = false, uint firstLayer = 0, uint layerCount = uint.MaxValue,
+        bool advanceOrder = true)
     {
         if (MeshDrawTrace.Enabled) MeshDrawTrace.Range("image-take-ownership", image.Description.Data.Address, image.Description.Data.Size, $"cpuDirty={image.IsCpuDirty} bufferDirty={image.IsBufferModified} gpuDirty={image.IsGpuModified}", remember: true);
         if (!image.DepthOwner.IsValid && !image.Backing.Exists)

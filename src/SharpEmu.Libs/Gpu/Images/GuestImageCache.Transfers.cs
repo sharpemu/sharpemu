@@ -805,9 +805,12 @@ public sealed unsafe partial class GuestImageCache
         }
         else
         {
-            foreach (var imageIdentifier in matches)
+            // Images of equal size over the range (a colour and a depth target kept apart): the newest writer holds the bytes.
+            for (var i = 0; i < matches.Count; i++)
             {
-                if (_slots[imageIdentifier].Description.Data.Size == size)
+                var imageIdentifier = matches[i];
+                if (_slots[imageIdentifier].Description.Data.Size == size &&
+                    (!selected.IsValid || _slots[imageIdentifier].GpuWriteSequence > _slots[selected].GpuWriteSequence))
                 {
                     selected = imageIdentifier;
                 }
@@ -982,7 +985,16 @@ public sealed unsafe partial class GuestImageCache
             return false;
         }
 
-        var landing = _readbackLandings.Queue(range.Address, download.Mapped.Slice((int)offset, (int)range.Size));
+        var ownership = image.ReadbackOwnership;
+        foreach (var otherId in FindImagesInRange(range.Address, range.Size, pageOverlap: false, includeParked: true))
+        {
+            if (otherId == imageIdentifier || _slots.TryGet(otherId) is not { IsGpuModified: true } other ||
+                !other.Overlaps(range.Address, range.Size)) continue;
+            ownership.KeepNewer(other.Description.Data, other.GpuWriteSequence);
+            if (other.GpuWriteSequence < ownership.Sequence)
+                other.ReadbackOwnership.KeepNewer(range, ownership.Sequence);
+        }
+        var landing = _readbackLandings.Queue(range.Address, download.Mapped.Slice((int)offset, (int)range.Size), ownership);
         download.Flush(offset, range.Size);
         DownloadToBuffer(image, download, offset, range.Size, plan);
         var barrier = new BufferMemoryBarrier2

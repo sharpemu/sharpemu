@@ -538,6 +538,10 @@ public sealed unsafe partial class CachedImage : IDisposable
     // Orders GPU writes between images; bumped whenever an acquire lets the GPU write this image.
     public long GpuWriteSequence { get; private set; }
 
+    private ImageReadbackOwnership? _readbackOwnership;
+    internal ImageReadbackOwnership ReadbackOwnership =>
+        _readbackOwnership ??= new(Description.Data, GpuWriteSequence);
+
     // The write sequence of the mip tail block image last copied into this chain's tail mips.
     public long MergedTailSequence;
 
@@ -563,7 +567,14 @@ public sealed unsafe partial class CachedImage : IDisposable
         }
 
         _bufferHoldsGpuContents = false;
-        GpuWriteSequence = Interlocked.Increment(ref _gpuWriteCounter);
+        if (advanceOrder)
+        {
+            var before = GpuWriteSequence;
+            GpuWriteSequence = Interlocked.Increment(ref _gpuWriteCounter);
+            NoteLayerWrite(before, firstLayer, layerCount);
+        }
+
+        _readbackOwnership = null;
         _guestPieceHashes = null;
         HeapChanged?.Invoke(this);
     }
