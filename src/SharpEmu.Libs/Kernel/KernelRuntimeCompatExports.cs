@@ -879,11 +879,12 @@ public static partial class KernelRuntimeCompatExports
     }
 
     internal static bool ContainsPrtRange(ulong address, ulong size)
+        => Ampr.AmprExports.ContainsAmmRange(address, size) || ContainsConfiguredPrtRange(address, size);
+
+    internal static bool ContainsConfiguredPrtRange(ulong address, ulong size)
     {
         if (size == 0 || address > ulong.MaxValue - size)
             return false;
-        if (Ampr.AmprExports.ContainsAmmRange(address, size))
-            return true;
         lock (_prtApertureGate)
         {
             return _prtApertures.Any(aperture => address >= aperture.Base &&
@@ -2158,6 +2159,8 @@ public static partial class KernelRuntimeCompatExports
 
         GuestThreadExecution.Scheduler?.Pump(ctx, posix ? "nanosleep" : "sceKernelNanosleep");
         var totalTicks = tvSec * TimeSpan.TicksPerSecond + Math.Max(tvNsec / 100L, 1L);
+        var sleepStart = GuestClockHold.GuestStopwatchTicks();
+        var sleepGeneration = GuestClockHold.Generation;
         try
         {
             Thread.Sleep(TimeSpan.FromTicks(totalTicks));

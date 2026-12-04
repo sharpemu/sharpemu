@@ -3759,9 +3759,11 @@ public static partial class KernelMemoryCompatExports
         var flags = unchecked((int)ctx[CpuRegister.Rsi]);
         var infoAddress = ctx[CpuRegister.Rdx];
         var infoSize = ctx[CpuRegister.Rcx];
-        if (infoAddress == 0 || infoSize < OrbisVirtualQueryInfoSize)
+        var gen5 = ctx.TargetGeneration == Generation.Gen5;
+        if (infoAddress == 0 || infoSize < OrbisVirtualQueryInfoSize ||
+            (gen5 && (infoSize != OrbisVirtualQueryInfoSize || flags is not (0 or 1))))
         {
-            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
+            return gen5 ? MemoryInvalidArgument : (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
         }
 
         MappedRegion region;
@@ -3770,7 +3772,7 @@ public static partial class KernelMemoryCompatExports
         {
             if (!TryFindVirtualQueryRegionLocked(queryAddress, findNext: (flags & 0x1) != 0, out region))
             {
-                return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_FOUND;
+                return gen5 ? MemoryAccessDenied : (int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_FOUND;
             }
 
             if (region.IsDirect && TryFindDirectAllocationLocked(region.DirectStart, out var allocation))
@@ -3806,6 +3808,8 @@ public static partial class KernelMemoryCompatExports
         BinaryPrimitives.WriteUInt64LittleEndian(payload[16..24], region.DirectStart);
         BinaryPrimitives.WriteInt32LittleEndian(payload[24..28], region.Protection);
         BinaryPrimitives.WriteInt32LittleEndian(payload[28..32], memoryType);
+        if (gen5 && KernelRuntimeCompatExports.ContainsConfiguredPrtRange(queryAddress, 1))
+            stateFlags |= 0x20u;
         payload[32] = unchecked((byte)stateFlags);
 
         string name;

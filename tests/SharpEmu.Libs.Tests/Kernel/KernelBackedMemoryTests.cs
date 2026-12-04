@@ -725,6 +725,33 @@ public sealed class KernelBackedMemoryTests
     }
 
     [Fact]
+    public void VirtualQueryReportsTheApertureAtTheQueriedByte()
+    {
+        using var test = new BackedKernelMemory();
+        var address = SharpEmu.Libs.Tests.Memory.HostViews.HostViewTestSupport.ProbeGuestAddress(test.Host, 0x20000);
+        test.Reserve(0x20000, address);
+        SetPrtAperture(test, address, 0x10000);
+        try
+        {
+            Assert.Equal(0x20u, test.QueryStateFlags(address + 0xFFFF) & 0x20u);
+            Assert.Equal(0u, test.QueryStateFlags(address + 0x10000) & 0x20u);
+            test.Context[CpuRegister.Rsi] = 2;
+            Assert.Equal(unchecked((int)0x80020016), KernelMemoryCompatExports.KernelVirtualQuery(test.Context));
+            test.Context[CpuRegister.Rsi] = 0;
+            test.Context[CpuRegister.Rcx] = 73;
+            Assert.Equal(unchecked((int)0x80020016), KernelMemoryCompatExports.KernelVirtualQuery(test.Context));
+            test.Context[CpuRegister.Rcx] = 72;
+            test.Context[CpuRegister.Rdi] = ulong.MaxValue;
+            Assert.Equal(unchecked((int)0x8002000D), KernelMemoryCompatExports.KernelVirtualQuery(test.Context));
+        }
+        finally
+        {
+            SetPrtAperture(test, address, 0);
+        }
+        Assert.Equal(0u, test.QueryStateFlags(address) & 0x20u);
+    }
+
+    [Fact]
     public void VirtualQueryDistinguishesCommittedMappingFromReservedTail()
     {
         using var test = new BackedKernelMemory();
