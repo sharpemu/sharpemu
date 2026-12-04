@@ -36,13 +36,12 @@ public static partial class AmprExports
     private const ulong AprMaxReadLength = 0x0000000100000000;
     private const ulong AprMaxFileOffset = 0x0000010000000000;
     private const ulong AprMaxAppAddress = 0x0000f00000000000;
-    private const ulong KernelEventQueueRecordSize = 0x20;
+    private const ulong KernelEventQueueRecordSize = 20;
     private const ulong MarkerRecordSize = 0x40;
     private const ulong WaitAddressRecordSizeWithoutReference = 0x08;
     private const ulong WaitAddressRecordSizeWith32BitReference = 0x0C;
     private const ulong WaitAddressRecordSizeWith64BitReference = 0x10;
     private const uint ReadFileRecordType = 0x17;
-    private const uint KernelEventQueueRecordType = 2;
     private const uint WriteAddressRecordType = 3;
     private static readonly ConcurrentDictionary<ulong, CommandBufferState> _commandBuffers = new();
     private static readonly ConcurrentDictionary<ulong, ulong> _commandBufferAliases = new();
@@ -843,19 +842,11 @@ public static partial class AmprExports
         var data = ctx[CpuRegister.Rcx];
 
         if (commandBuffer == 0)
-        {
-            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
-        }
+            return SetAmprResult(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
 
-        if (!AppendKernelEventQueueRecord(
-                ctx,
-                commandBuffer,
-                equeue,
-                ident,
-                data))
-        {
-            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
-        }
+        var status = AppendKernelEventQueueRecord(ctx, commandBuffer, equeue, ident, data, (byte)ctx[CpuRegister.R8] != 0);
+        if (status != OrbisGen2Result.ORBIS_GEN2_OK)
+            return SetAmprResult(ctx, status);
 
         TraceAmpr(ctx, "write_equeue", commandBuffer, ident, data);
         ctx[CpuRegister.Rax] = 0;
@@ -875,19 +866,11 @@ public static partial class AmprExports
         var data = ctx[CpuRegister.Rcx];
 
         if (commandBuffer == 0)
-        {
-            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
-        }
+            return SetAmprResult(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
 
-        if (!AppendKernelEventQueueRecord(
-                ctx,
-                commandBuffer,
-                equeue,
-                ident,
-                data))
-        {
-            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
-        }
+        var status = AppendKernelEventQueueRecord(ctx, commandBuffer, equeue, ident, data, false);
+        if (status != OrbisGen2Result.ORBIS_GEN2_OK)
+            return SetAmprResult(ctx, status);
 
         TraceAmpr(ctx, "write_equeue_complete", commandBuffer, ident, data);
         ctx[CpuRegister.Rax] = 0;
@@ -1776,48 +1759,30 @@ public static partial class AmprExports
         return AppendCommandBufferRecord(ctx, commandBuffer, record);
     }
 
-    private static bool AppendKernelEventQueueRecord(
-        CpuContext ctx,
-        ulong commandBuffer,
-        ulong equeue,
-        ulong ident,
-        ulong data)
+    private static OrbisGen2Result AppendKernelEventQueueRecord(
+        CpuContext ctx, ulong commandBuffer, ulong equeue, ulong ident, ulong data, bool mode)
     {
-        Span<byte> record = stackalloc byte[(int)KernelEventQueueRecordSize];
-        record.Clear();
-        BinaryPrimitives.WriteUInt32LittleEndian(record[0x00..], KernelEventQueueRecordType);
-        BinaryPrimitives.WriteUInt64LittleEndian(record[0x08..], equeue);
-        BinaryPrimitives.WriteInt32LittleEndian(record[0x10..], unchecked((int)ident));
-        BinaryPrimitives.WriteUInt64LittleEndian(record[0x18..], data);
-
         if (!TryGetCommandBufferState(ctx, commandBuffer, out _, out _, out var state) || state is null)
-        {
-            return false;
-        }
+            return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
 
-        ulong recordOffset;
-        lock (state)
-        {
-            recordOffset = state.WriteOffset;
-        }
-
-        if (!AppendCommandBufferRecord(ctx, commandBuffer, record))
-        {
-            return false;
-        }
+        Span<byte> record = stackalloc byte[(int)KernelEventQueueRecordSize];
+        var header = (uint)(equeue >> 32) << 16 | (mode ? 0x478u : 0x408u);
+        BinaryPrimitives.WriteUInt32LittleEndian(record, header);
+        BinaryPrimitives.WriteUInt32LittleEndian(record[4..], (uint)equeue);
+        BinaryPrimitives.WriteUInt32LittleEndian(record[8..], (uint)ident);
+        BinaryPrimitives.WriteUInt64LittleEndian(record[12..], data);
 
         lock (state)
         {
-            state.KernelEventCommands.Add(new KernelEventCommand
-            {
-                RecordOffset = recordOffset,
-                Equeue = equeue,
-                Id = unchecked((int)ident),
-                Data = data,
-            });
+            var offset = state.WriteOffset;
+            var result = AppendRecordLocked(ctx, commandBuffer, state, record);
+            if (result == OrbisGen2Result.ORBIS_GEN2_OK)
+                state.KernelEventCommands.Add(new KernelEventCommand
+                {
+                    RecordOffset = offset, Equeue = equeue, Id = unchecked((int)ident), Data = data,
+                });
+            return result;
         }
-
-        return true;
     }
 
     private static ulong WriteAddressRecordSize(ulong value) =>
@@ -2013,31 +1978,29 @@ public static partial class AmprExports
         }
 
         lock (state)
+            return AppendRecordLocked(ctx, commandBuffer, state, record) == OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
+    private static OrbisGen2Result AppendRecordLocked(CpuContext ctx, ulong commandBuffer, CommandBufferState state, ReadOnlySpan<byte> record)
+    {
+        var length = (ulong)record.Length;
+        if (state.Buffer == 0)
+            return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+        if (state.WriteOffset > state.Size || length > state.Size - state.WriteOffset)
         {
-            if (state.Buffer == 0 ||
-                state.WriteOffset > state.Size ||
-                recordSize > state.Size - state.WriteOffset)
-            {
-                ReportRefusedCommandBufferRecord(commandBuffer, state, recordSize);
-                return false;
-            }
-
-            if (!ctx.Memory.TryWrite(state.Buffer + state.WriteOffset, record))
-            {
-                return false;
-            }
-
-            state.WriteOffset += recordSize;
-            state.CommandCount++;
-            if (!WriteCommandBufferProgress(ctx, commandBuffer, state))
-            {
-                state.WriteOffset -= recordSize;
-                state.CommandCount--;
-                return false;
-            }
+            ReportRefusedCommandBufferRecord(commandBuffer, state, length);
+            return OrbisGen2Result.ORBIS_GEN2_ERROR_BUSY;
         }
+        if (!ctx.Memory.TryWrite(state.Buffer + state.WriteOffset, record))
+            return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
 
-        return true;
+        state.WriteOffset += length;
+        state.CommandCount++;
+        if (WriteCommandBufferProgress(ctx, commandBuffer, state))
+            return OrbisGen2Result.ORBIS_GEN2_OK;
+        state.WriteOffset -= length;
+        state.CommandCount--;
+        return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
     }
 
     private static int _refusedCommandBufferRecordReports;
@@ -2066,34 +2029,6 @@ public static partial class AmprExports
                state.CommandCount <= uint.MaxValue &&
                ctx.TryWriteUInt32(commandBuffer + CommandBufferOffsetOffset, (uint)state.WriteOffset) &&
                ctx.TryWriteUInt32(commandBuffer + CommandBufferNumOffset, (uint)state.CommandCount);
-    }
-
-    private static bool CompleteKernelEventQueueRecord(CpuContext ctx, ulong recordAddress)
-    {
-        Span<byte> record = stackalloc byte[(int)KernelEventQueueRecordSize];
-        if (!ctx.Memory.TryRead(recordAddress, record))
-        {
-            return false;
-        }
-
-        var filter = unchecked((short)BinaryPrimitives.ReadUInt32LittleEndian(record[0x04..]));
-        var equeue = BinaryPrimitives.ReadUInt64LittleEndian(record[0x08..]);
-        var ident = BinaryPrimitives.ReadUInt64LittleEndian(record[0x10..]);
-        var userData = BinaryPrimitives.ReadUInt64LittleEndian(record[0x18..]);
-        var data = BinaryPrimitives.ReadUInt64LittleEndian(record[0x20..]);
-        var extra = BinaryPrimitives.ReadUInt64LittleEndian(record[0x28..]);
-
-        var queuedEvent = new KernelEventQueueCompatExports.KernelQueuedEvent(
-            ident,
-            filter,
-            0x20,
-            unchecked((uint)extra),
-            data,
-            userData);
-
-        _ = KernelEventQueueCompatExports.EnqueueEvent(equeue, queuedEvent);
-        TraceAmpr(ctx, "complete_equeue", equeue, ident, data);
-        return true;
     }
 
     private static bool TryReadUInt32(CpuContext ctx, ulong address, out uint value)
