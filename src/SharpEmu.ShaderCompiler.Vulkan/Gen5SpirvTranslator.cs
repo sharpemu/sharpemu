@@ -3028,6 +3028,9 @@ public static partial class Gen5SpirvTranslator
                 case "DsAppend":
                 case "DsConsume":
                     return TryEmitDataShareWaveCounter(instruction, control, out error);
+                case "DsBvhStackPush8Pop1RtnB32":
+                    EmitExecConditional(() => EmitBvhStack(instruction, control.SingleOffsetBytes));
+                    return true;
                 case "DsMskorB32":
                     return TryEmitDataShareAtomic(instruction, control, out error);
                 case "DsWriteB32":

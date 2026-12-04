@@ -834,6 +834,46 @@ public sealed partial class DeviceAddressShaderTests(HeadlessVulkanFixture fixtu
         lands.Finish(output, nameof(WriteAddressNearTheTopOfTheLowSpace_DoesNotWrap));
     }
 
+    [Fact]
+    public void LaneSelectedBufferAddress_UsesBothHalvesAndChecksBounds()
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
+        const uint payload = 0xaabbccdd;
+        var target = GuestBase + PageSize;
+        var program = Program(
+            MoveVector(0, OffsetRegister, 0),
+            GlobalMemory(8, "GlobalLoadDwordx2", AddressLow, OffsetRegister, 20, 20, dwords: 2),
+            ReadFirstLane(16, 8, 20),
+            ReadFirstLane(20, 9, 21),
+            Sop2(24, "SOrB32", 9, Gen5Operand.Scalar(9), Operand(4u << 16)),
+            MoveScalar(28, 10, 1),
+            MoveScalar(32, 11, 0x16204),
+            MoveVector(36, 22, payload),
+            BufferAccess(44, "BufferStoreDword", 8, vectorData: 22),
+            BufferAccess(52, "BufferStoreDword", 8, 4, vectorData: 22),
+            BufferAccess(60, "BufferLoadDword", 8, vectorData: 23),
+            BufferAccess(68, "BufferStoreDword", ResultRegister, vectorData: 23),
+            EndProgram(76));
+        var source = new byte[PageSize];
+        WriteWord(source, 0, (uint)target);
+        WriteWord(source, 4, (uint)(target >> 32));
+        var run = new Run(vulkan, program);
+        Assert.True(run.Plan.Memory.Find(44)!.DeviceDescriptor);
+        Assert.False(run.Plan.DeviceAddressReadsBounded);
+        run.MapPage(GuestBase, source);
+        run.MapPage(target, new byte[PageSize]);
+        run.Dispatch(GuestBase);
+        Assert.Equal(payload, run.ResultWord(0));
+        Assert.Equal(payload, run.PageWord(target, 0));
+        Assert.Equal(0u, run.PageWord(target, 4));
+        Assert.All(run.FaultWords(), value => Assert.Equal(0u, value));
+        // The store through the lane-selected address marks its page; the page it read the address from stays unmarked.
+        Assert.True(run.PageWritten(target));
+        Assert.False(run.PageWritten(GuestBase));
+        run.Finish(output, nameof(LaneSelectedBufferAddress_UsesBothHalvesAndChecksBounds));
+    }
+
     // ---- programs ----
 
     // v3 = 0; v1 = load(s[0:1] + v3 + offset); result[0] = v1.

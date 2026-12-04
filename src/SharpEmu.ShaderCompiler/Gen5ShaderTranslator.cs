@@ -1723,6 +1723,7 @@ public static partial class Gen5ShaderTranslator
             0x30 => "DsCmpstRtnB32",
             0x35 => "DsSwizzleB32",
             0x36 => "DsReadB32",
+            0xE1 => "DsBvhStackPush8Pop1RtnB32",
             0x37 => "DsRead2B32",
             0x38 => "DsRead2St64B32",
             0x39 => "DsReadI8",
@@ -2840,6 +2841,9 @@ public static partial class Gen5ShaderTranslator
                     ((word >> 17) & 1) != 0);
                 sources = opcode switch
                 {
+                    "DsBvhStackPush8Pop1RtnB32" =>
+                        [Gen5Operand.Vector(vectorAddress), Gen5Operand.Vector(vectorData0),
+                         .. Enumerable.Range((int)vectorData1, 8).Select(r => Gen5Operand.Vector((uint)r))],
                     "DsAppend" or "DsConsume" or "DsReadAddtidB32" => [Gen5Operand.Scalar(124)],
                     // The count comes from the ADDR register of the first active lane.
                     "DsOrderedCount" => [Gen5Operand.Scalar(124), Gen5Operand.Vector(vectorAddress)],
@@ -2909,6 +2913,7 @@ public static partial class Gen5ShaderTranslator
                 };
                 destinations = opcode switch
                 {
+                    "DsBvhStackPush8Pop1RtnB32" => [Gen5Operand.Vector(vectorDestination), Gen5Operand.Vector(vectorAddress)],
                     "DsAppend" or "DsConsume" or "DsOrderedCount" => [
                         Gen5Operand.Vector(vectorDestination),
                     ],

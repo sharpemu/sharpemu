@@ -367,7 +367,7 @@ public sealed class MemoryAccessTable
     }
 
     private static MemoryAccess DataShareAccess(string opcode) =>
-        Gen5ShaderTranslator.IsDataShareAtomic(opcode) ? MemoryAccess.Atomic
+        opcode == "DsBvhStackPush8Pop1RtnB32" || Gen5ShaderTranslator.IsDataShareAtomic(opcode) ? MemoryAccess.Atomic
         : opcode.StartsWith("DsWrite", StringComparison.Ordinal) ? MemoryAccess.Write
         : MemoryAccess.Read;
 }
