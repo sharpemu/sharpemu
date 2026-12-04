@@ -6754,9 +6754,47 @@ public static partial class Gen5SpirvTranslator
             }
         }
 
+        private readonly Dictionary<int, uint> _maskedStoreFunctions = [];
+
+        // Runtime formats and unaligned elements can touch the same binding from many branches.
+        // Share its bounds check and atomic retry loop across those call sites.
+        private void StoreBufferMaskedWord(int bindingIndex, uint dwordAddress, uint value, uint mask)
+        {
+            if (_module.TryGetConstantValue(mask, out _))
+            {
+                EmitBufferMaskedWord(bindingIndex, dwordAddress, value, mask);
+                return;
+            }
+
+            if (!_maskedStoreFunctions.TryGetValue(bindingIndex, out var function))
+            {
+                function = _module.AllocateId();
+                _maskedStoreFunctions.Add(bindingIndex, function);
+            }
+
+            _module.AddInstruction(SpirvOp.FunctionCall, _voidType, function, dwordAddress, value, mask);
+        }
+
+        private void EmitMaskedStoreFunctions()
+        {
+            foreach (var (binding, function) in _maskedStoreFunctions)
+            {
+                const uint dontInline = 2;
+                _module.BeginFunction(_voidType, _module.TypeFunction(_voidType, _uintType, _uintType, _uintType), dontInline, function);
+                _module.AddName(function, $"storeMaskedWord{binding}");
+                var address = _module.AddFunctionParameter(_uintType);
+                var value = _module.AddFunctionParameter(_uintType);
+                var mask = _module.AddFunctionParameter(_uintType);
+                _module.AddLabel();
+                EmitBufferMaskedWord(binding, address, value, mask);
+                _module.AddStatement(SpirvOp.Return);
+                _module.EndFunction();
+            }
+        }
+
         // Writes the masked bits of one dword: a plain store for a full mask, else an
         // atomic read-modify-write that keeps the other bits.
-        private void StoreBufferMaskedWord(int bindingIndex, uint dwordAddress, uint value, uint mask)
+        private void EmitBufferMaskedWord(int bindingIndex, uint dwordAddress, uint value, uint mask)
         {
             var touched = _module.AddInstruction(
                 SpirvOp.LogicalAnd,
