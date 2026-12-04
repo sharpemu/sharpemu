@@ -63,7 +63,7 @@ public static partial class Gen5SpirvTranslator
             // A compute group runs only some of its lanes where a thread count can end inside it (a count the
             // dispatch supplies, or a fixed one that is not a multiple of the group's size on its axis), and where
             // its threads are not a whole number of waves.
-            private static bool GroupCanBePartial(CompilationContext context, ulong threads)
+            public static bool GroupCanBePartial(CompilationContext context, ulong threads)
             {
                 static bool EndsInside(uint count, uint size) =>
                     count != ShaderCompileRequest.UnboundedThreadCount && count % size != 0;
@@ -136,7 +136,7 @@ public static partial class Gen5SpirvTranslator
                 // half can start the next exchange before its peer has finished reading it.
                 _exchangeParity = _context.DeclareFunctionUint(_context.UInt(_canBePartial ? 1u : 0u));
                 _context._module.AddName(_exchangeParity, "wave64ExchangeParity");
-                if (_canBePartial)
+                if (_canBePartial && !_context._canExpandLaunchMask)
                 {
                     _runningLanes = _context.DeclareFunctionUint(_context.UInt(0));
                     _runningUpperLanes = _context.DeclareFunctionUint(_context.UInt(0));
@@ -147,7 +147,7 @@ public static partial class Gen5SpirvTranslator
                     _rendezvousEpoch = _context.DeclareFunctionUint(
                         _context._module.Constant(_context._uintType, 0));
                     _context._module.AddName(_rendezvousEpoch, "wave64RendezvousEpoch");
-                    if (_canBePartial)
+                    if (_canBePartial && !_context._canExpandLaunchMask)
                     {
                         _rendezvousArrivals = _context.DeclareFunctionUint(_context.UInt(2));
                         _context._module.AddName(_rendezvousArrivals, "wave64RendezvousArrivals");
@@ -196,7 +196,7 @@ public static partial class Gen5SpirvTranslator
                     }
                 });
                 var threads = (uint)((ulong)context._localSizeX * context._localSizeY * context._localSizeZ);
-                if (threads % GuestWaveLaneCount is > 0 and <= GuestWaveLaneCount / 2)
+                if (!context.PadPartialWave && threads % GuestWaveLaneCount is > 0 and <= GuestWaveLaneCount / 2)
                 {
                     var lastWaveLeader = context._module.AddInstruction(
                         SpirvOp.IEqual,

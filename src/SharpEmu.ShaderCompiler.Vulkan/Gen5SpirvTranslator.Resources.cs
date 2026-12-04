@@ -260,6 +260,11 @@ public static partial class Gen5SpirvTranslator
             _localSizeY = Math.Max(request.LocalSizeY, 1);
             _localSizeZ = Math.Max(request.LocalSizeZ, 1);
             _physicalAxisOfLogical = ComputeWorkgroupAxisOrder(_localSizeX, _localSizeY, _localSizeZ);
+            _canExpandLaunchMask = _stage == Gen5SpirvStage.Compute && _waveLaneCount == 64 &&
+                EmulatedWave64Lowering.GroupCanBePartial(this, (ulong)_localSizeX * _localSizeY * _localSizeZ) &&
+                request.Program.Instructions.Any(static i =>
+                    i.Destinations.Any(static d => d.Kind == Gen5OperandKind.ScalarRegister && d.Value is 126 or 127) ||
+                    i.Opcode.Contains("Saveexec", StringComparison.Ordinal) || i.Opcode.Contains("Wrexec", StringComparison.Ordinal));
             var systemRegisters = request.ComputeSystemRegisters;
             _physicalGroupAxisOfLogical = _stage == Gen5SpirvStage.Compute
                 ? ComputeGroupAxisOrder(_localSizeX, _localSizeY, _localSizeZ,

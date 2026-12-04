@@ -302,7 +302,8 @@ public static partial class Gen5SpirvTranslator
             var upperActive = HalfBallot(active[1]);
             StoreS(126, lowerActive);
             StoreS(127, upperActive);
-            Store(_programActive, _module.AddInstruction(SpirvOp.LogicalOr, _boolType, active[0], active[1]));
+            Store(_programActive, _canExpandLaunchMask ? IsNotZero(BitwiseOr(lowerActive, upperActive)) :
+                _module.AddInstruction(SpirvOp.LogicalOr, _boolType, active[0], active[1]));
 
             if (_request.ComputeSystemRegisters is { } registers)
             {

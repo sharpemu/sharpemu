@@ -6281,6 +6281,8 @@ public static partial class Gen5SpirvTranslator
             var targetLane = IAdd(rowBase, selector);
             targetLane = BitwiseAnd(targetLane, UInt(NativeLaneMask));
             var fetchInactive = (control.OperandSelect & 1) != 0;
+            uint InactiveSource() => (control.OperandSelect & 2) != 0 || instruction.Destinations.Count == 0
+                ? UInt(0) : LoadV(instruction.Destinations[0].Value);
             if (HostSubgroupMayBePartial)
             {
                 if (fetchInactive)
@@ -6291,15 +6293,12 @@ public static partial class Gen5SpirvTranslator
                 // ISA: a disabled source lane gives zero with BOUND_CTRL (OP_SEL[1]) set and keeps the old
                 // destination with it clear.
                 var graphicsValue = ReadGraphicsLaneIfActive(value, targetLane, out var usable);
-                var boundControl = (control.OperandSelect & 2) != 0;
                 return _module.AddInstruction(
                     SpirvOp.Select,
                     _uintType,
                     usable,
                     graphicsValue,
-                    boundControl || instruction.Destinations.Count == 0
-                        ? UInt(0)
-                        : LoadV(instruction.Destinations[0].Value));
+                    InactiveSource());
             }
 
             var shuffled = ShuffleLane(value, targetLane);
@@ -6321,7 +6320,7 @@ public static partial class Gen5SpirvTranslator
                 _uintType,
                 sourceActive,
                 shuffled,
-                UInt(0));
+                InactiveSource());
         }
 
         private uint GetInt16Source(Gen5ShaderInstruction instruction, int sourceIndex, bool signed)

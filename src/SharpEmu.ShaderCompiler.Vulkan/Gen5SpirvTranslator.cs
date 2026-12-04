@@ -218,6 +218,10 @@ public static partial class Gen5SpirvTranslator
         private uint _pixelValidMaskActive;
         private uint _programCounter;
         private uint _programActive;
+        private readonly bool _canExpandLaunchMask;
+        private bool _partialExecAtEntry;
+        private bool PadPartialWave => _canExpandLaunchMask && HalfWaveThreadCount % 64 != 0 &&
+            _waveLowering is (EmulatedWave64Lowering or HalfWave64Lowering) && UsesSubgroupOperations();
         private uint _iterationGuard;
         // One-lane waves only have lane 0 of each VGPR. Other lanes that the program spills
         // SGPRs into with V_WRITELANE and reads back with V_READLANE live here, keyed by
@@ -609,6 +613,10 @@ public static partial class Gen5SpirvTranslator
                     if (_pairedLanes)
                     {
                         _module.AddExecutionMode(main, SpirvExecutionMode.LocalSize, PairedHostThreadCount(), 1, 1);
+                    }
+                    else if (PadPartialWave)
+                    {
+                        _module.AddExecutionMode(main, SpirvExecutionMode.LocalSize, 32, 2 * ((HalfWaveThreadCount + 63) / 64), 1);
                     }
                     else if (UsesHalfWaveSubgroups && physicalSizes[0] % 32 != 0)
                     {
@@ -1489,19 +1497,23 @@ public static partial class Gen5SpirvTranslator
             }
             else
             {
-                var halfWaveIndex = UsesHalfWaveSubgroups ? HalfWaveLocalIndex() : 0;
+                var halfWaveIndex = UsesHalfWaveSubgroups ? HalfWaveLocalIndex() :
+                    PadPartialWave ? Load(_uintType, _localInvocationIndexInput) : 0;
                 var localId = halfWaveIndex != 0 ? HalfWaveLocalCoordinates(halfWaveIndex) : Load(_uvec3Type, _localInvocationIdInput);
                 var workGroupId = Load(_uvec3Type, _workGroupIdInput);
-                var invocationInBounds = halfWaveIndex != 0 && HalfWaveThreadCount % 32 != 0
+                var invocationInBounds = halfWaveIndex != 0 && (HalfWaveThreadCount % 32 != 0 || PadPartialWave)
                     ? _module.AddInstruction(SpirvOp.ULessThan, _boolType, halfWaveIndex, UInt(HalfWaveThreadCount))
                     : _module.ConstantBool(true);
+                var peer = _canExpandLaunchMask && UsesHalfWaveSubgroups ? BitwiseXor(halfWaveIndex, UInt(32)) : 0;
+                var peerId = peer != 0 ? HalfWaveLocalCoordinates(peer) : 0;
+                var peerInBounds = peer != 0 ? _module.AddInstruction(SpirvOp.ULessThan, _boolType, peer, UInt(HalfWaveThreadCount)) : 0;
                 for (uint component = 0; component < 3; component++)
                 {
                     // gl_LocalInvocationId/gl_WorkGroupId are indexed by the physical SPIR-V
                     // axis, which can differ from the logical GNM axis when the workgroup was
                     // remapped to respect the device's tighter Z-axis limit (see
                     // ComputeWorkgroupAxisOrder).
-                    var physicalComponent = (uint)_physicalAxisOfLogical[component];
+                    var physicalComponent = halfWaveIndex != 0 ? component : (uint)_physicalAxisOfLogical[component];
                     var localComponent = _module.AddInstruction(
                         SpirvOp.CompositeExtract,
                         _uintType,
@@ -1520,13 +1532,8 @@ public static partial class Gen5SpirvTranslator
                         1 => _localSizeY,
                         _ => _localSizeZ,
                     };
-                    var globalComponent = IAdd(
-                        _module.AddInstruction(
-                            SpirvOp.IMul,
-                            _uintType,
-                            groupComponent,
-                            UInt(localSize)),
-                        localComponent);
+                    var origin = _module.AddInstruction(SpirvOp.IMul, _uintType, groupComponent, UInt(localSize));
+                    var globalComponent = IAdd(origin, localComponent);
                     // Keep inactive invocations masked when the final workgroup is partial.
                     var limit = ComputeThreadLimit(component);
                     var componentInBounds = _module.AddInstruction(
@@ -1539,12 +1546,25 @@ public static partial class Gen5SpirvTranslator
                         _boolType,
                         invocationInBounds,
                         componentInBounds);
+                    if (peerId != 0)
+                    {
+                        var local = _module.AddInstruction(SpirvOp.CompositeExtract, _uintType, peerId, component);
+                        peerInBounds = LogicalAnd(peerInBounds, _module.AddInstruction(SpirvOp.ULessThan, _boolType, IAdd(origin, local), limit));
+                    }
                 }
 
                 Store(_programActive, invocationInBounds);
                 if (_stage == Gen5SpirvStage.Compute && _waveLowering is EmulatedWave64Lowering emulated)
                 {
                     emulated.StartWithRunningLanes(invocationInBounds);
+                }
+                else if (peerId != 0)
+                {
+                    // A scalar write to EXEC can enable lanes in an initially empty half of a live wave.
+                    var either = _module.AddInstruction(SpirvOp.LogicalOr, _boolType, invocationInBounds, peerInBounds);
+                    Store(_programActive, _waveLowering.SubgroupAny(either));
+                    _waveLowering.StoreWaveMask(126, invocationInBounds);
+                    _partialExecAtEntry = true;
                 }
 
                 if (_request.ComputeSystemRegisters is { } registers)
@@ -2109,7 +2129,11 @@ public static partial class Gen5SpirvTranslator
 
                 if (landed && emit)
                 {
-                    Store(SkipPending(), UInt(0));
+                    // Only a skip to this block ends here. A skip taken earlier to a later block kept the blocks that set
+                    // this one from running, and keeps skipping past it.
+                    var pending = Load(_uintType, SkipPending());
+                    Store(SkipPending(), _module.AddInstruction(SpirvOp.Select, _uintType,
+                        _module.AddInstruction(SpirvOp.IEqual, _boolType, pending, UInt((uint)index + 1)), UInt(0), pending));
                 }
 
                 using var skipGuard = GuardPendingSkips(emit, skipsAtEntry);
@@ -10663,7 +10687,7 @@ public static partial class Gen5SpirvTranslator
 
         private bool IsExecKnownFull(uint pc)
         {
-            if (!ExecGuardElision || !_request.EnableExecGuardElision || _pairedLanes || _pixelExecExcludesHelpers)
+            if (!ExecGuardElision || !_request.EnableExecGuardElision || _pairedLanes || _pixelExecExcludesHelpers || _partialExecAtEntry)
             {
                 return false;
             }
@@ -10684,8 +10708,11 @@ public static partial class Gen5SpirvTranslator
                 return false;
             }
 
-            _execFullPcs ??= Ir.Gen5ExecFullAnalysis.Analyze(AnalysisProgram, wave32: _waveLaneCount == 32);
-            if (_execFullPcs.Contains(writePc))
+            // Gen5ExecFullAnalysis takes EXEC as full at entry. In a partial group whose program writes EXEC
+            // (_canExpandLaunchMask, fixed before DeclareModule asks for the relative-move offsets), "full" is only the
+            // launch mask: a lane off at launch can be enabled later without having seen the write. The subset proof,
+            // which compares with the EXEC the write ran with, still holds.
+            if (!_canExpandLaunchMask)
             {
                 _execFullPcs ??= Ir.Gen5ExecFullAnalysis.Analyze(AnalysisProgram, wave32: _waveLaneCount == 32);
                 if (_execFullPcs.Contains(writePc))
