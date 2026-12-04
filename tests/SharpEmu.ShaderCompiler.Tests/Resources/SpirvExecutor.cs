@@ -221,6 +221,9 @@ internal sealed class SpirvExecutor
             case SpirvOp.ConvertUToPtr: return new Pointer(0, string.Empty, string.Empty, _types[w[1]].Element, Arg(3), Physical: true);
             case SpirvOp.ArrayLength: return ((Pointer)Value(values, w[3])).Name == PageTable ? 1ul << 24 : 1ul << 16;
             case SpirvOp.CopyObject or SpirvOp.Bitcast: return Value(values, w[3]);
+            // One invocation runs: it is its subgroup's first and only active lane.
+            case SpirvOp.GroupNonUniformElect: return Bool(true);
+            case SpirvOp.GroupNonUniformBroadcastFirst: return Value(values, w[4]);
             case SpirvOp.UConvert: return Mask(Arg(3));
             case SpirvOp.SConvert: return Mask(unchecked((ulong)Signed(3)));
             case SpirvOp.SNegate: return Mask(unchecked(0 - Arg(3)));

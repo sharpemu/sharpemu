@@ -1219,9 +1219,31 @@ public static partial class Gen5SpirvTranslator
                 var length = _module.AddInstruction(SpirvOp.ArrayLength, _uintType, _faultBuffer, 0);
                 var bitmapWords = ShiftRightLogical(_module.AddInstruction(SpirvOp.ISub, _uintType, length, UInt(32)), UInt(1));
                 var word = IAdd(bitmapWords, ShiftRightLogical(page, UInt(5)));
-                EmitConditional(IsBlockWordInRange(_faultBuffer, word), () =>
-                    _module.AddInstruction(SpirvOp.AtomicOr, _uintType, BlockWordPointer(_faultBuffer, word), UInt(1), UInt(0),
-                        ShiftLeftLogical(UInt(1), BitwiseAnd(page, UInt(31)))));
+                var inRange = IsBlockWordInRange(_faultBuffer, word);
+                // The lanes of a store mostly write one page, so the first lane marks it for every lane on the same page
+                // and only the lanes on other pages mark their own: one atomic per subgroup instead of one per lane.
+                void Mark()
+                {
+                    _module.AddCapability(SpirvCapability.GroupNonUniform);
+                    _module.AddCapability(SpirvCapability.GroupNonUniformBallot);
+                    var firstPage = _module.AddInstruction(SpirvOp.GroupNonUniformBroadcastFirst, _uintType, UInt(3), page);
+                    var marks = LogicalOr(
+                        _module.AddInstruction(SpirvOp.GroupNonUniformElect, _boolType, UInt(3)),
+                        _module.AddInstruction(SpirvOp.INotEqual, _boolType, page, firstPage));
+                    EmitConditional(LogicalAnd(inRange, marks), () =>
+                        _module.AddInstruction(SpirvOp.AtomicOr, _uintType, BlockWordPointer(_faultBuffer, word), UInt(1), UInt(0),
+                            ShiftLeftLogical(UInt(1), BitwiseAnd(page, UInt(31)))));
+                }
+
+                if (_request.Stage != ShaderStage.Pixel)
+                {
+                    Mark();
+                    return;
+                }
+
+                // A helper invocation's stores and atomics have no effect, and it may be the lane a subgroup elects: elected
+                // for a page the other lanes stored to, it would leave that page unmarked. Helpers take no part in the election.
+                EmitConditional(LogicalNot(Load(_boolType, HelperInvocationInput())), Mark);
             });
         }
 
