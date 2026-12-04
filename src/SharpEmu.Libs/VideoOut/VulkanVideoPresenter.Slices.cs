@@ -280,6 +280,7 @@ internal static unsafe partial class VulkanVideoPresenter
         public bool NeedsBdaSweep;
         public bool NeedsBdaTouch;
         public bool WritesDeviceAddresses;
+        public bool ReadsUnmappedMemory;
         public List<GuestSpan>? GpuWordCopies;
         public long BufferSerial;
         public long? CleanBufferEpoch;
@@ -349,6 +350,7 @@ internal static unsafe partial class VulkanVideoPresenter
             NeedsBdaSweep = false;
             NeedsBdaTouch = false;
             WritesDeviceAddresses = false;
+            ReadsUnmappedMemory = false;
             GpuWordCopies?.Clear();
             BufferSerial = 0;
             CleanBufferEpoch = null;
@@ -416,6 +418,7 @@ internal static unsafe partial class VulkanVideoPresenter
         public long Generation;
         // The guest GPU mapping version when the slice was cut, before any worker looked up a buffer for it.
         public long MappingVersion;
+        public long UnmapVersion;
         public int Resume;
         public RecordingHost? Host;
         public List<SliceArenaChunk> Chunks = [];
@@ -598,7 +601,9 @@ internal static unsafe partial class VulkanVideoPresenter
             slice.Dispatched = true;
             slice.DispatchedAt = System.Diagnostics.Stopwatch.GetTimestamp();
             slice.Generation = _scheduler.BeginSliceCut();
-            slice.MappingVersion = GuestGpuMemoryHook.Current?.SpanVersion ?? 0;
+            var mapping = GuestGpuMemoryHook.Current;
+            slice.MappingVersion = mapping?.SpanVersion ?? 0;
+            slice.UnmapVersion = mapping?.UnmapVersion ?? 0;
             _bufferCache.RefreshSnapshot();
             _workers!.Dispatch(slice, urgent);
         }
@@ -822,12 +827,14 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             // A worker read guest mappings that have changed since the cut: an unmap keeps the cache buffers it bound, and a
             // map can make a null binding stale, so the items are recorded again on this thread.
-            if (slice.MappingVersion != (GuestGpuMemoryHook.Current?.SpanVersion ?? 0))
+            var requests = segment.Requests;
+            var mapping = GuestGpuMemoryHook.Current;
+            if (slice.MappingVersion != (mapping?.SpanVersion ?? 0) &&
+                (slice.UnmapVersion != (mapping?.UnmapVersion ?? 0) || requests.ReadsUnmappedMemory))
             {
                 return false;
             }
 
-            var requests = segment.Requests;
             // A copy may now target keys a later item in this segment sampled. Replay it in stream order.
             if (requests.GpuWordCopies is { } copies)
             {

@@ -41,8 +41,11 @@ public sealed class GuestGpuMemory : IDisposable
     private SpanSnapshot _lazySnapshot = SpanSnapshot.Empty;
     private static long _lazyCoveredWrites;
     private long _spanVersion;
+    private long _unmapVersion;
 
     public long SpanVersion => Interlocked.Read(ref _spanVersion);
+
+    public long UnmapVersion => Interlocked.Read(ref _unmapVersion);
     private sealed record GpuAttachment(IGpuQueueRelay? Gpu, IGpuTickScheduler? Scheduler);
 
     private readonly object _attachGate = new();
@@ -654,6 +657,7 @@ public sealed class GuestGpuMemory : IDisposable
                     _spans.Remove(address, size);
                     Volatile.Write(ref _spanSnapshot, _spans.Snapshot());
                     Interlocked.Increment(ref _spanVersion);
+                    Interlocked.Increment(ref _unmapVersion);
                 }
                 finally
                 {
@@ -727,12 +731,18 @@ public sealed class GuestGpuMemory : IDisposable
             using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.MappingApply))
             {
                 var spans = SpanVersion;
+                var unmaps = UnmapVersion;
                 change();
                 // An unmap publishes its spans before the host views go. A reader that took the version in between saw the old
                 // views; a second version tells it that the change has finished since.
                 if (SpanVersion != spans)
                 {
                     Interlocked.Increment(ref _spanVersion);
+                }
+
+                if (UnmapVersion != unmaps)
+                {
+                    Interlocked.Increment(ref _unmapVersion);
                 }
             }
         }

@@ -678,7 +678,10 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 prepared.BufferSources = memo.Sources;
                 memo.SharedSources = prepared.SharedSources = true;
-                _preparationBoundUnreadableBuffer |= memo.BindsUnreadable;
+                if (memo.BindsUnreadable)
+                {
+                    NoteUnreadableBufferBinding();
+                }
             }
 
             return prepared;
@@ -1371,7 +1374,7 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 if ((found && !range.Written) || !range.Planned || range.Size == 0 ||
                     range.Base >= PageOwnerTable.AddressSpaceSize || range.Size > PageOwnerTable.AddressSpaceSize - range.Base ||
-                    (!range.Written && !_guestMemory.CanRead(range.Base, 1)))
+                    (!range.Written && !CanReadDeviceAddressRange(range.Base)))
                 {
                     continue;
                 }
@@ -1401,6 +1404,31 @@ internal static unsafe partial class VulkanVideoPresenter
         // not read its start. A replay checks buffer owners, not mappings, so it would keep that null binding after the page
         // is mapped: such a preparation is not kept for replay. A stage memo finds its buffers again when mappings change.
         private bool _preparationBoundUnreadableBuffer;
+
+        private void NoteUnreadableBufferBinding()
+        {
+            _preparationBoundUnreadableBuffer = true;
+            NoteUnmappedRead();
+        }
+
+        private void NoteUnmappedRead()
+        {
+            if (_worker)
+            {
+                Requests.ReadsUnmappedMemory = true;
+            }
+        }
+
+        private bool CanReadDeviceAddressRange(ulong address)
+        {
+            if (_guestMemory.CanRead(address, 1))
+            {
+                return true;
+            }
+
+            NoteUnmappedRead();
+            return false;
+        }
 
         private static bool BindsUnreadableBuffer(
             ReadOnlySpan<(BufferDescriptorWords Descriptor, ResourceSlotIdentifier Buffer, ulong MappedSize)> sources)
@@ -1551,7 +1579,10 @@ internal static unsafe partial class VulkanVideoPresenter
                     $"A storage buffer descriptor footprint overflows: buffer={index} stride={descriptor.Stride} records={descriptor.RecordCount} hash=0x{program.Hash:X16}.");
                 if (descriptor.Address == 0 || requested == 0 || IsUnmappedBufferStart(prepared, index, descriptor.Address))
                 {
-                    _preparationBoundUnreadableBuffer |= descriptor.Address != 0 && requested != 0;
+                    if (descriptor.Address != 0 && requested != 0)
+                    {
+                        NoteUnreadableBufferBinding();
+                    }
                     sources[index] = (descriptor, default, 0);
                     continue;
                 }
@@ -1905,7 +1936,7 @@ internal static unsafe partial class VulkanVideoPresenter
             if (!_guestMemory.CanRead(address, 1))
             {
                 _ = IsUnresidentPrtPage(address);
-                _preparationBoundUnreadableBuffer = true;
+                NoteUnreadableBufferBinding();
                 return NullStorageBuffer();
             }
 
@@ -2227,7 +2258,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
 
                 // Unmapped read-only pointers resolve to zero through the page table.
-                if (!range.Written && !_guestMemory.CanRead(range.Base, 1))
+                if (!range.Written && !CanReadDeviceAddressRange(range.Base))
                 {
                     continue;
                 }
