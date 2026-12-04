@@ -96,25 +96,38 @@ public sealed class AgcAcquireMemTests
     }
 
     [Theory]
-    [InlineData(0x1000UL, 0x300UL, 3u, 0x10u)]
-    [InlineData(0x1000UL, ulong.MaxValue, 0u, 0x10u)]
-    [InlineData(0x1000UL, 0UL, 0u, 0x10u)]
-    [InlineData(0xFF_FFFF_FF00UL, 0x100UL, 1u, 0xFFFF_FFFFu)]
-    public void TryEncloseAcquireRange_KeepsTheEncodingOfAlignedRangesAndTheWholeMemory(
-        ulong baseAddress, ulong sizeBytes, uint expectedSizeUnits, uint expectedBaseUnits)
+    [InlineData(0x1000UL, 0x300UL, 3UL)]
+    [InlineData(0x100UL, ulong.MaxValue, 0xFF_FFFF_FFFEUL)]
+    [InlineData(0x1000UL, 0UL, 0UL)]
+    [InlineData(0xFF_FFFF_FF00UL, 0x100UL, 1UL)]
+    [InlineData(0xFF_FFFF_FFF0UL, 0x20UL, 2UL)]
+    [InlineData(0x1234_0000_0100UL, 0x0200_0000_0000UL, 0x02_0000_0000UL)]
+    public void AcquireMem_EncodesTheHighWordsOnBothQueues(ulong address, ulong length, ulong expectedSizeUnits)
     {
-        Assert.True(AgcExports.TryEncloseAcquireRange(baseAddress, sizeBytes, out var baseUnits, out var sizeUnits));
-        Assert.Equal(expectedSizeUnits, sizeUnits);
-        Assert.Equal(expectedBaseUnits, baseUnits);
+        var (memory, ctx) = CreateContext();
+        Assert.Equal(PacketAddress, DcbAcquireMem(ctx, memory, address, length));
+        Assert.Equal(expectedSizeUnits, ReadRangeWords(PacketAddress + 8));
+        Assert.Equal(address >> 8, ReadRangeWords(PacketAddress + 16));
+
+        ctx[CpuRegister.Rdi] = CommandBufferAddress;
+        ctx[CpuRegister.Rsi] = GcrControl;
+        ctx[CpuRegister.Rdx] = address;
+        ctx[CpuRegister.Rcx] = length;
+        ctx[CpuRegister.R8] = PollCycles;
+        AgcExports.AcbAcquireMem(ctx);
+        Assert.Equal(PacketAddress + 32, ctx[CpuRegister.Rax]);
+        Assert.Equal(expectedSizeUnits, ReadRangeWords(PacketAddress + 40));
+        Assert.Equal(address >> 8, ReadRangeWords(PacketAddress + 48));
+
+        ulong ReadRangeWords(ulong location) =>
+            ReadUInt32(memory, location) | ((ulong)ReadUInt32(memory, location + 4) << 32);
     }
 
-    [Theory]
-    [InlineData(0x100_0000_0000UL, 0x20UL)]
-    [InlineData(0xFF_FFFF_FFF0UL, 0x20UL)]
-    [InlineData(0UL, 0x100_0000_0000UL)]
-    public void TryEncloseAcquireRange_RejectsRangesPastOneTebibyte(ulong baseAddress, ulong sizeBytes)
+    [Fact]
+    public void AcquireMem_RejectsBaseOutsideTheGuestAddressSpace()
     {
-        Assert.False(AgcExports.TryEncloseAcquireRange(baseAddress, sizeBytes, out _, out _));
+        var (memory, ctx) = CreateContext();
+        Assert.Equal(0UL, DcbAcquireMem(ctx, memory, 1UL << 48, 256));
     }
 
     private static ulong DcbAcquireMem(CpuContext ctx, ICpuMemory memory, ulong baseAddress, ulong sizeBytes)

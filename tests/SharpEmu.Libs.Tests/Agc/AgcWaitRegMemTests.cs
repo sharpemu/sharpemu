@@ -124,8 +124,31 @@ public sealed class AgcWaitRegMemTests
         Assert.Equal(0x07FF_FFFFu, ReadUInt32(memory, PacketAddress + 28));
     }
 
+    [Theory]
+    [InlineData(5u, 0u, 0xFF00_3456u, 0u)]
+    [InlineData(5u, 4u, 0u, 0u)]
+    [InlineData(2u, 0u, 0x7654_3210u, 0xFEDC_BA98u)]
+    public void CbReleaseMem_UsesGdsFieldsOnlyForGdsWrites(uint selection, uint interrupt, uint low, uint high)
+    {
+        var memory = CreateMemory(out var ctx);
+        ctx[CpuRegister.Rdi] = CommandBufferAddress;
+        ctx[CpuRegister.R9] = BaseAddress + 0xC08;
+        WriteUInt64(memory, StackAddress + 8, selection);
+        WriteUInt64(memory, StackAddress + 16, 0xFEDC_BA98_7654_3210);
+        WriteUInt64(memory, StackAddress + 24, 0x3456);
+        WriteUInt64(memory, StackAddress + 32, 0xFF00);
+        WriteUInt64(memory, StackAddress + 40, interrupt);
+
+        AgcExports.CbReleaseMem(ctx);
+
+        Assert.Equal(PacketAddress, ctx[CpuRegister.Rax]);
+        Assert.Equal((selection << 16) | (interrupt << 24), ReadUInt32(memory, PacketAddress + 8));
+        Assert.Equal(low, ReadUInt32(memory, PacketAddress + 20));
+        Assert.Equal(high, ReadUInt32(memory, PacketAddress + 24));
+    }
+
     [Fact]
-    public void CbReleaseMem_RejectsContextInterruptWithCacheOperations()
+    public void CbReleaseMem_EncodesContextInterruptWithCacheOperations()
     {
         var memory = CreateMemory(out var ctx);
 
@@ -140,7 +163,10 @@ public sealed class AgcWaitRegMemTests
         WriteUInt64(memory, StackAddress + 48, 1);
 
         Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_OK, AgcExports.CbReleaseMem(ctx));
-        Assert.Equal(0UL, ctx[CpuRegister.Rax]);
+        Assert.Equal(PacketAddress, ctx[CpuRegister.Rax]);
+        Assert.Equal(0x0400_0001u, ReadUInt32(memory, PacketAddress + 8));
+        Assert.Equal(0u, ReadUInt32(memory, PacketAddress + 12));
+        Assert.Equal(0u, ReadUInt32(memory, PacketAddress + 16));
     }
 
     [Fact]

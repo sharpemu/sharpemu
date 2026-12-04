@@ -93,12 +93,10 @@ public static partial class AgcExports
     {
         using var emitterMeasurement = AgcRegisterPacketProfile.Measure(AgcRegisterPacketProfile.Phase.Emitter);
         var commandBufferAddress = ctx[CpuRegister.Rdi];
-        var offset = (uint)ctx[CpuRegister.Rsi];
+        var offset = (uint)ctx[CpuRegister.Rsi] & 0xFFFFu;
         var valuesAddress = ctx[CpuRegister.Rdx];
         var valueCount = (uint)ctx[CpuRegister.Rcx];
         if (commandBufferAddress == 0 ||
-            offset == 0 ||
-            offset > 0x3FF ||
             !TryGetCbSetShRegisterRangeDirectLayout(valueCount, out var packetDwords, out _))
         {
             AgcRegisterPacketProfile.RecordResult(false);

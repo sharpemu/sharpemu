@@ -12,6 +12,7 @@ namespace SharpEmu.Libs.Gpu.GpuCommands;
 public sealed partial class GpuCommandInterpreter
 {
     private const uint DmaSkippedDestination = 0x3022C;
+    private static int _gdsWriteRangeWarnings;
 
     // Destination selectors 1, 2, 4 and 5 are memory and 3 is GDS; registers are not supported.
     internal void WriteData(ulong destination, ReadOnlySpan<uint> source, uint writeControl)

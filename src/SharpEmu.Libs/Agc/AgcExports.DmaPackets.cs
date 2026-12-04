@@ -10,6 +10,12 @@ public static partial class AgcExports
 {
     // This partial constructs AGC DMA transfer packets.
 
+    private static int _oversizedDmaReported;
+
+    // DMA_DATA counts bytes in 26 bits. A longer transfer has no packet: one written with the count cut short would move
+    // nothing (a zero count) or part of the range, so the builders refuse it before they take room in the buffer.
+    internal const uint MaxDmaDataBytes = 0x03FF_FFFFu;
+
     [SysAbiExport(
         Nid = "1rZSWUv1IRc",
         ExportName = "sceAgcDcbCopyData",
