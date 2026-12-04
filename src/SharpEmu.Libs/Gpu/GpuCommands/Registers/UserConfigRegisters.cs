@@ -50,6 +50,8 @@ public sealed class OrderedAppendRegisters
 // The user-config bank: primitive assembly and the ordered-append counters.
 public sealed class UserConfigRegisters
 {
+    public uint ThreadTraceUserData2 { get; set; }
+    public uint ThreadTraceUserData3 { get; set; }
     public uint PrimitiveType;
     public uint IndexOffset;
     public uint ObjectId;

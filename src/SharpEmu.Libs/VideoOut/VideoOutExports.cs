@@ -295,6 +295,9 @@ public static partial class VideoOutExports
         public int GpuQueueCount { get; set; }
         public int FlipPendingCount { get; set; }
         public int CurrentBuffer { get; set; } = -1;
+        public ICpuMemory? LabelMemory;
+        public IGuestMemoryAllocator? LabelAllocator;
+        public ulong Labels;
         public uint OutputWidth { get; set; } = 1920;
         public uint OutputHeight { get; set; } = 1080;
         public uint RefreshRate { get; set; } = GuestRefreshRate;
@@ -457,7 +460,8 @@ public static partial class VideoOutExports
                 {
                     CancelFlipLocked(request);
                 }
-                _ports.Remove(handle);
+                if (_ports.Remove(handle, out var port) && port.Labels != 0)
+                    port.LabelAllocator!.TryFreeGuestMemory(port.Labels);
                 Monitor.PulseAll(_stateGate);
             }
         });

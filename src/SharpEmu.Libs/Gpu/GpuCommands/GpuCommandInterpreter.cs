@@ -203,6 +203,7 @@ public sealed partial class GpuCommandInterpreter
     {
         var before = TypedRegisters.Context;
         _lastWriteLength = 0;
+        _displayWaitAddress = 0;
         // A register reset leaves labels in memory as they are; only this queue's own soft wait ends.
         EndSoftWait();
         IndirectArguments?.Clear();

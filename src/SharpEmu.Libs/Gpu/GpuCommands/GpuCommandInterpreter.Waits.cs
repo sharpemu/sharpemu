@@ -288,6 +288,17 @@ public sealed partial class GpuCommandInterpreter
             throw _host.Fatal($"A register-space wait is not supported: control=0x{control:X8} address=0x{packet.PacketAddress:X16}.");
         }
 
+        // A driver display wait carries a bounded queue-order wait in its padding. A plain
+        // poll here could block on the same frame's later flip after the CPU recorded it.
+        if (is64Bit && control == 0x06000113 && reference == 0 && mask == ulong.MaxValue &&
+            packet.Remaining >= 29)
+        {
+            Span<uint> tail = stackalloc uint[5];
+            if (TryReadCommand(packet.PacketAddress + 9 * sizeof(uint), System.Runtime.InteropServices.MemoryMarshal.AsBytes(tail)) &&
+                tail[0] == 0xc0017904 && tail[1] == 0x342 && (tail[2] & 0xffffffe0) == 0xcb000020 &&
+                tail[3] == PacketHeader.Make(17, PacketOpcode.Nop) && tail[4] == VideoOut.VideoOutExports.WaitFlipPadMagic)
+                return payloadDwords;
+        }
         WaitOnMemory(control & 0x7u, address, reference, mask, WaitOperation.Decode(control, is64Bit), is64Bit);
         return payloadDwords;
     }

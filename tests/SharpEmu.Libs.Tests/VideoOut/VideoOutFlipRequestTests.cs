@@ -5,6 +5,9 @@ using System.Buffers.Binary;
 using System.Diagnostics;
 using SharpEmu.HLE;
 using SharpEmu.Libs.VideoOut;
+using SharpEmu.Libs.Agc;
+using SharpEmu.Libs.Gpu.GpuCommands;
+using SharpEmu.Libs.Tests.Gpu.GpuCommands;
 using SharpEmu.Libs.Kernel;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using Xunit;
@@ -708,6 +711,44 @@ public sealed class VideoOutFlipRequestTests : IDisposable
         VideoOutExports.CompleteFlip(request);
         Assert.Equal(before + 1, FlipCount());
         Assert.Null(VideoOutExports.GetFlipOutcomeForTests(request));
+    }
+
+    [Fact]
+    public void RecordedFlipsKeepDistinctReleaseTokensAcrossWrap()
+    {
+        uint[] RecordFlip(int index)
+        {
+            const ulong buffer = MemoryBase + 0x300, data = MemoryBase + 0x500;
+            Assert.True(_context.TryWriteUInt64(buffer + 16, data));
+            Assert.True(_context.TryWriteUInt64(buffer + 24, data + 256));
+            _context[CpuRegister.Rdi] = buffer;
+            _context[CpuRegister.Rsi] = (uint)_handle;
+            _context[CpuRegister.Rdx] = unchecked((ulong)index);
+            _context[CpuRegister.Rcx] = 1;
+            AgcExports.DcbSetFlip(_context);
+            Assert.Equal(data, _context[CpuRegister.Rax]);
+            var words = new uint[64];
+            Assert.True(_memory.TryRead(data, System.Runtime.InteropServices.MemoryMarshal.AsBytes(words.AsSpan())));
+            return words;
+        }
+
+        var stream = new StreamRunner();
+        var older = RecordFlip(-1);
+        var olderId = VideoOutExports.NextFlipRequestId - 1;
+        for (var i = 0; i < 255; i++)
+        {
+            Assert.Equal(SubmissionProgress.Complete, stream.Run(RecordFlip(-1)));
+            var request = stream.Host.EndOfPipeWrites[^1].FlipRequestId;
+            VideoOutExports.CompleteFlip(request);
+            VideoOutExports.MarkFlipPresented(request);
+        }
+
+        var newer = RecordFlip(-2); // Both special indices have label zero.
+        var newerId = VideoOutExports.NextFlipRequestId - 1;
+        Assert.Equal(SubmissionProgress.Complete, stream.Run(newer));
+        Assert.Equal(newerId, stream.Host.EndOfPipeWrites[^1].FlipRequestId);
+        Assert.Equal(SubmissionProgress.Complete, stream.Run(older));
+        Assert.Equal(olderId, stream.Host.EndOfPipeWrites[^1].FlipRequestId);
     }
 
     [Fact]

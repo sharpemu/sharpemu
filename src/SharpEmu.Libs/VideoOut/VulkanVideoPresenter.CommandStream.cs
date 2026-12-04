@@ -1208,12 +1208,12 @@ internal static unsafe partial class VulkanVideoPresenter
             finally { _capturePublication = null; }
         }
 
-        private ulong PostGpuFlip(int handle, int index, int flipMode, long flipArgument, FlipPublicationDecision? decision = null)
+        private ulong PostGpuFlip(int handle, int index, int flipMode, long flipArgument, FlipPublicationDecision? decision = null, ulong recordedId = 0)
         {
             ulong request = 0;
             try
             {
-                request = VideoOutExports.AllocateGpuFlipId(handle, index);
+                request = recordedId != 0 ? recordedId : VideoOutExports.AllocateGpuFlipId(handle, index);
                 lock (_gate)
                 {
                     // Failure closes admission before it takes this lock to cancel queued flips.
@@ -1221,7 +1221,7 @@ internal static unsafe partial class VulkanVideoPresenter
                         throw new InvalidOperationException("GPU flip capture has failed.", failure);
                     (_uncapturedGpuFlips ??= new()).Add(request);
                 }
-                _commandThread!.Post(() => CaptureReservedFlip(handle, index, flipMode, flipArgument, request, decision));
+                _commandThread!.Post(() => CaptureReservedFlip(handle, index, flipMode, flipArgument, request, decision, recordedId != 0));
                 _lastAsyncFlipSequence = _commandThread.NextSequence - 1;
                 return request;
             }
@@ -1233,13 +1233,18 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
-        private void CaptureReservedFlip(int handle, int index, int flipMode, long flipArgument, ulong request, FlipPublicationDecision? decision)
+        private void CaptureReservedFlip(int handle, int index, int flipMode, long flipArgument, ulong request, FlipPublicationDecision? decision, bool recorded)
         {
             try
             {
                 _commandThread!.ThrowIfFailed();
                 EnsureBatchedGuestCommands();
                 if (decision is not null) CaptureAndPublishFlip(decision, request);
+                else if (recorded)
+                {
+                    _translation.SyncFlipImages();
+                    CaptureFlip(handle, index, request, flipMode, flipArgument);
+                }
                 else PublishAndCaptureGpuFlip(handle, index, request, flipMode, flipArgument);
                 // No-buffer and lost-device captures do not enqueue a presentation.
                 lock (_gate) _uncapturedGpuFlips?.Remove(request);
@@ -1261,6 +1266,23 @@ internal static unsafe partial class VulkanVideoPresenter
             if (result != 0)
                 throw SubmissionScheduler.Fatal($"Could not submit the GPU flip: result={result} handle={handle} index={index} mode={flipMode} arg={flipArgument}");
             CaptureFlip(handle, index, request, flipMode, flipArgument);
+        }
+
+        public void PrepareRecordedGpuFlip(int queueId, int handle, int index, ulong requestId, int mode, long argument)
+        {
+            if (OnCommandThread)
+            {
+                if (!_guestPublications.HasQueue(queueId) && _translation.TryEndFrameBeforeCapture(handle, index))
+                {
+                    PostGpuFlip(handle, index, mode, argument, recordedId: requestId);
+                    return;
+                }
+                _commandThread!.Run(() => PrepareRecordedGpuFlip(queueId, handle, index, requestId, mode, argument));
+                return;
+            }
+            EnsureBatchedGuestCommands();
+            _translation.PrepareFlip(handle, index);
+            CaptureFlip(handle, index, requestId, mode, argument);
         }
 
         public void PrepareCpuFlip(int handle, int index, ulong requestId)
@@ -1395,6 +1417,20 @@ internal static unsafe partial class VulkanVideoPresenter
             VideoOutExports.CompleteFlip(requestId);
         }
 
+        private static void PresentSpecialFlip(int index, ulong request)
+        {
+            if (!VideoOutExports.IsFlipPresentationPending(request)) return;
+            if (index == -2)
+            {
+                lock (_gate)
+                {
+                    if (_windowWidth != 0 && _windowHeight != 0 && !_closed)
+                        Submit(CreateBlackFrame(_windowWidth, _windowHeight), _windowWidth, _windowHeight);
+                }
+            }
+            VideoOutExports.ReleaseNoBufferFlip(index, request);
+        }
+
         internal Action? FlipCaptureStartedForTest = null;
 
         // Copies the display surface through the store; presentation shows the copy once its tick retires.
@@ -1403,11 +1439,11 @@ internal static unsafe partial class VulkanVideoPresenter
             var publication = _capturePublication ?? _guestPublications.LastRecorded(0);
             FlipCaptureStartedForTest?.Invoke();
             // A no-buffer flip has no image to capture; its completion still retires in order.
-            if (index == -1)
+            if (index is -1 or -2)
             {
                 if (_capturePublication is not null) return;
-                if (publication is null) VideoOutExports.ReleaseNoBufferFlip(index, requestId);
-                else _scheduler.QueueMemoryPublication(() => VideoOutExports.ReleaseNoBufferFlip(index, requestId), publication.Tick);
+                if (publication is null) PresentSpecialFlip(index, requestId);
+                else _scheduler.QueueMemoryPublication(() => PresentSpecialFlip(index, requestId), publication.Tick);
                 return;
             }
             if (!VideoOutExports.TryGetDisplayBufferInfo(handle, index, out var displayBuffer))
@@ -1430,6 +1466,8 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 version = ++_guestFlipVersionSequence;
             }
+
+            _framePacer?.OnGuestFlip();
 
             var submitted = false;
             GuestImageResource? snapshot = null;

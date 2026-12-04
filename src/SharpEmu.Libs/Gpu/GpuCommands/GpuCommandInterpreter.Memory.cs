@@ -3,6 +3,7 @@
 
 using System.Runtime.InteropServices;
 using SharpEmu.Libs.Gpu.GpuCommands.Packets;
+using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Scheduling;
 
@@ -16,6 +17,21 @@ public sealed partial class GpuCommandInterpreter
     internal void WriteData(ulong destination, ReadOnlySpan<uint> source, uint writeControl)
     {
         var control = WriteDataControl.DecodeNative(writeControl);
+        if (control.Destination == 0 && destination == 0xc343 && !control.IncrementAddress)
+        {
+            if (!source.IsEmpty)
+            {
+                TypedRegisters.PrepareUserConfigWrite();
+                TypedRegisters.UserConfig.ThreadTraceUserData3 = source[^1];
+                TypedRegisters.MarkWritten(RegisterStamps.UserConfigBits);
+            }
+            return;
+        }
+        if (control.Destination == 3)
+        {
+            WriteGdsValues(destination, source, !control.IncrementAddress);
+            return;
+        }
         if (control.Destination is not (1 or 2 or 4 or 5))
         {
             throw _host.Fatal($"The write-data destination selector is not supported: selector=0x{control.Destination:X2} address=0x{destination:X16}.");

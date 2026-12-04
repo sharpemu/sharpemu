@@ -261,6 +261,8 @@ public interface ICommandStreamHost
     bool IsFlipDone(int handle, int index);
 
     // A video-out export flip reached its place in the graphics queue: capture the buffer now.
+    void PrepareRecordedGpuFlip(int queueId, int handle, int index, ulong requestId, int mode, long argument) =>
+        PrepareCpuFlip(handle, index, requestId);
     void PrepareCpuFlip(int handle, int index, ulong requestId);
 
     void DrawIndexed(ulong submitId, in DrawIndexedArguments arguments);
