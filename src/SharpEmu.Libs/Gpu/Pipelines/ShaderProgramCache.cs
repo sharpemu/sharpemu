@@ -2844,14 +2844,28 @@ internal sealed partial class ShaderProgramCache
         return frontend.TryDecode(code.CreateContext(), shader, stage, out program, out error);
     }
 
+    private static SpecializedResourceInfo? GraphicsPrewarmResources(ShaderResourcePlan plan, ResourceSpecialization recorded,
+        out ResourceSpecialization specialization)
+    {
+        specialization = ResourceMaterializer.CanonicalPrewarm(plan, recorded);
+        if (plan.StableImageBindings != specialization.StableImageBindings ||
+            plan.Info.Buffers.Count != specialization.BaseBufferCount || plan.Info.Images.Count > specialization.Images.Count)
+        {
+            return null;
+        }
+
+        return ResourceMaterializer.ApplyTo(plan, specialization);
+    }
+
     // A recorded pixel program translated again as its session translated it (CreateEntry, then the specialized
     // translation through the translation cache); the caller compiles its pixel library.
     internal static bool TryCompilePixelPrewarm(PixelPrewarmRecord record, ShaderCodeCapture code, IGuestGpuBackend compiler,
-        IShaderPipelineHost host, out IGuestCompiledShader? compiled, out BindingLayout? layout, out string error,
+        IShaderPipelineHost host, out IGuestCompiledShader? compiled, out BindingLayout? layout, out string error, out bool stale,
         Func<ulong, IShaderFrontend?>? frontendOf = null)
     {
         compiled = null;
         layout = null;
+        stale = false;
         try
         {
             if (!TryDecodeGraphicsPrewarm(code, ShaderStage.Pixel, frontendOf, out var program, out var frontend, out error))
@@ -2873,9 +2887,12 @@ internal sealed partial class ShaderProgramCache
                 normalizeImageDescriptor: frontend?.NormalizeImageDescriptor,
                 imageNormalizationVersion: frontend?.ImageNormalizationVersion,
                 preferHeapRecords: record.PreferHeapRecords);
-            // A record's storage image selects as the session keeps them (RuntimeImageSwizzle.Canonical).
-            var specialization = ResourceMaterializer.CanonicalPrewarm(plan, record.Specialization);
-            var resources = ResourceMaterializer.ApplyTo(plan, specialization);
+            if (GraphicsPrewarmResources(plan, record.Specialization, out var specialization) is not { } resources)
+            {
+                stale = true;
+                return false;
+            }
+
             layout = AllocateLayout(program, plan, resources, record.UserDataBase, record.UserDataCount, record.PushDataCursor, false,
                 usesBufferLengths: frontend?.RequiresExplicitBufferLengths ?? false,
                 tableBlocks: UsesTableBlocks(host, ShaderStage.Pixel));
@@ -2907,11 +2924,12 @@ internal sealed partial class ShaderProgramCache
     // its pre-rasterization libraries.
     internal static bool TryCompileVertexPrewarm(VertexPrewarmRecord record, ShaderCodeCapture code, IGuestGpuBackend compiler,
         IShaderPipelineHost host, out IGuestCompiledShader? compiled, out BindingLayout? layout, out MeshTaskLaunchInfo? task,
-        out string error, Func<ulong, IShaderFrontend?>? frontendOf = null)
+        out string error, out bool stale, Func<ulong, IShaderFrontend?>? frontendOf = null)
     {
         compiled = null;
         layout = null;
         task = null;
+        stale = false;
         try
         {
             var stage = record.Mesh ? ShaderStage.Mesh : ShaderStage.Vertex;
@@ -2952,9 +2970,12 @@ internal sealed partial class ShaderProgramCache
                 normalizeImageDescriptor: frontend?.NormalizeImageDescriptor,
                 imageNormalizationVersion: frontend?.ImageNormalizationVersion,
                 preferHeapRecords: record.PreferHeapRecords);
-            // A record's storage image selects as the session keeps them (RuntimeImageSwizzle.Canonical).
-            var specialization = ResourceMaterializer.CanonicalPrewarm(plan, record.Specialization);
-            var resources = ResourceMaterializer.ApplyTo(plan, specialization);
+            if (GraphicsPrewarmResources(plan, record.Specialization, out var specialization) is not { } resources)
+            {
+                stale = true;
+                return false;
+            }
+
             layout = AllocateLayout(program, plan, resources, record.UserDataBase, record.UserDataCount, record.PushDataCursor, false,
                 usesMeshDrawParameters: record.Mesh, pushDataAtTop: PushDataAtTop(stage), tableBlocks: UsesTableBlocks(host, stage),
                 usesBufferLengths: frontend?.RequiresExplicitBufferLengths ?? false);

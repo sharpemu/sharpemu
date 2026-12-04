@@ -154,7 +154,7 @@ public sealed class HeapRecordPrewarmTests : IDisposable
         using var reloaded = Open();
         var (record, code, _) = Assert.IsType<PixelPrewarmItem>(Assert.Single(reloaded.LoadedGraphicsPrewarm()));
         var compiler = new FakeShaderCompiler(Compile);
-        Assert.True(ShaderProgramCache.TryCompilePixelPrewarm(record, code, compiler, host, out var compiled, out var layout, out var error), error);
+        Assert.True(ShaderProgramCache.TryCompilePixelPrewarm(record, code, compiler, host, out var compiled, out var layout, out var error, out _), error);
         Assert.NotNull(layout);
         Assert.True(Assert.Single(compiler.Requests).Resources.Info.UsesBindlessHeap);
         Assert.Equal(runtime, Assert.IsType<FakeCompiledShader>(compiled).Spirv);

@@ -282,7 +282,7 @@ public sealed class VertexPrewarmTests : IDisposable
         Assert.Equal(state, part.State);
         var compiler = new FakeShaderCompiler(Compile);
         Assert.True(ShaderProgramCache.TryCompileVertexPrewarm(part.Program, part.Code, compiler, host, out var compiled, out var layout,
-            out var task, out var error), error);
+            out var task, out var error, out _), error);
         Assert.Null(task);
         Assert.NotNull(layout);
         Assert.Single(Assert.IsType<FakeCompiledShader>(compiled).Request.VertexInputs);
@@ -320,7 +320,7 @@ public sealed class VertexPrewarmTests : IDisposable
         Assert.Equal(registered.CodeSizeBytes, part.Code.FrontendEntryCodeSize);
         var compiler = new FakeShaderCompiler(Compile);
         Assert.True(ShaderProgramCache.TryCompileVertexPrewarm(part.Program, part.Code, compiler, guest.Host,
-            out var compiled, out _, out _, out var error, domain => domain == frontend.CacheDomain ? frontend : null), error);
+            out var compiled, out _, out _, out var error, out _, domain => domain == frontend.CacheDomain ? frontend : null), error);
         Assert.Equal(Assert.Single(guest.Compiler.Shaders).Spirv, Assert.IsType<FakeCompiledShader>(compiled).Spirv);
     }
 
@@ -421,7 +421,7 @@ public sealed class VertexPrewarmTests : IDisposable
         using var reloaded = Open();
         var part = Assert.IsType<PreRasterizationPrewarmItem>(Assert.Single(reloaded.LoadedGraphicsPrewarm()));
         Assert.True(ShaderProgramCache.TryCompileVertexPrewarm(part.Program, part.Code, new FakeShaderCompiler(Compile), host,
-            out var compiled, out _, out var task, out var error), error);
+            out var compiled, out _, out var task, out var error, out _), error);
         Assert.NotNull(compiled);
         Assert.Equal(runtime, task);
     }
