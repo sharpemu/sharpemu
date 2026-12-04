@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE;
+using SharpEmu.HLE.FileSystem;
 using SharpEmu.Libs.Ampr;
 using SharpEmu.Libs.Kernel;
+using SharpEmu.Libs.Tests.FileSystem;
 using System.Buffers.Binary;
 using Xunit;
 
@@ -14,8 +16,10 @@ public sealed class AprStreamingContractTests
 {
     public AprStreamingContractTests() => AmprFileRegistry.ClearForTests();
 
-    [Fact]
-    public void ResolveStatAndReadFile_UsesSharedAprFileId()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ResolveStatAndReadFile_UsesSharedAprFileId(bool archive)
     {
         const ulong memoryBase = 0x1_0000_0000;
         const ulong pathListAddress = memoryBase + 0x100;
@@ -36,13 +40,23 @@ public sealed class AprStreamingContractTests
             $"sharpemu-apr-{Guid.NewGuid():N}");
         Directory.CreateDirectory(mountRoot);
         var mountPoint = $"/sharpemu_apr_mnt_{Guid.NewGuid():N}";
-        const string fileName = "asset.bin";
+        const string fileName = "data/asset.bin";
         var hostPath = Path.Combine(mountRoot, fileName);
-        var guestPath = $"{mountPoint}/{fileName}";
+        var guestPath = $"{mountPoint}/./{fileName}";
 
         try
         {
-            File.WriteAllBytes(hostPath, fileContents);
+            if (archive)
+            {
+                var archivePath = Path.Combine(mountRoot, "game.zar");
+                File.WriteAllBytes(archivePath, ZArchiveTestWriter.Build([(fileName, fileContents)]));
+                App0Archive.Mount(ZArchive.Open(archivePath)!, mountRoot);
+            }
+            else
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(hostPath)!);
+                File.WriteAllBytes(hostPath, fileContents);
+            }
             KernelMemoryCompatExports.RegisterGuestPathMount(mountPoint, mountRoot);
             var memory = new FakeCpuMemory(memoryBase, 0x4000);
             var context = new CpuContext(memory, Generation.Gen5);
@@ -59,6 +73,25 @@ public sealed class AprStreamingContractTests
             Assert.True(memory.TryRead(idsAddress, idBytes));
             var fileId = BinaryPrimitives.ReadUInt32LittleEndian(idBytes);
             Assert.NotEqual(uint.MaxValue, fileId);
+
+            context[CpuRegister.Rcx] = sizeAddress;
+            context[CpuRegister.R8] = 0;
+            Assert.Equal(0, KernelMemoryCompatExports.KernelAprResolveFilepathsToIdsAndFileSizes(context));
+            Assert.Equal(fileId, ReadUInt32(memory, idsAddress));
+            Assert.Equal((ulong)fileContents.Length, ReadUInt64(memory, sizeAddress));
+
+            const ulong prefixAddress = memoryBase + 0x400;
+            memory.WriteCString(prefixAddress, mountPoint + "/.");
+            memory.WriteCString(pathAddress, fileName);
+            context[CpuRegister.Rdi] = prefixAddress;
+            context[CpuRegister.Rsi] = pathListAddress;
+            context[CpuRegister.Rdx] = 1;
+            context[CpuRegister.Rcx] = idsAddress;
+            context[CpuRegister.R8] = sizeAddress;
+            context[CpuRegister.R9] = 0;
+            Assert.Equal(0, KernelMemoryCompatExports.KernelAprResolveFilepathsWithPrefixToIdsAndFileSizes(context));
+            Assert.Equal(fileId, ReadUInt32(memory, idsAddress));
+            Assert.Equal((ulong)fileContents.Length, ReadUInt64(memory, sizeAddress));
 
             context[CpuRegister.Rdi] = fileId;
             context[CpuRegister.Rsi] = statAddress;
@@ -103,10 +136,12 @@ public sealed class AprStreamingContractTests
             Assert.Equal(0, AmprExports.CompleteCommandBuffer(context, commandBufferAddress));
             Assert.True(memory.TryRead(destinationAddress, destination));
             Assert.Equal(fileContents.AsSpan((int)readOffset, (int)readSize), destination);
+            Assert.Equal(!archive, File.Exists(hostPath));
         }
         finally
         {
             KernelMemoryCompatExports.UnregisterGuestPathMount(mountPoint);
+            if (archive) App0Archive.Unmount();
             if (Directory.Exists(mountRoot))
             {
                 Directory.Delete(mountRoot, recursive: true);
@@ -291,6 +326,67 @@ public sealed class AprStreamingContractTests
             {
                 Directory.Delete(mountRoot, recursive: true);
             }
+        }
+    }
+
+    [Fact]
+    public void ResolveFilepathsWithPrefixForEach_ChecksItsArgumentsAndReadsA32BitCount()
+    {
+        const ulong memoryBase = 0x1_0000_0000;
+        const ulong prefixAddress = memoryBase + 0x80;
+        const ulong pathListAddress = memoryBase + 0x100;
+        const ulong pathAddress = memoryBase + 0x300;
+        const ulong idsAddress = memoryBase + 0x800;
+        const ulong sizesAddress = memoryBase + 0x880;
+        const ulong resultsAddress = memoryBase + 0x900;
+        const ulong tlsAddress = memoryBase + 0x3000;
+        // Above the canonical user range: no host page can stand in for it, whatever the test process maps.
+        const ulong unmappedAddress = 0x0000_8000_0000_1000;
+        var mountRoot = Path.Combine(Path.GetTempPath(), $"sharpemu-apr-foreach-args-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(mountRoot);
+        var mountPoint = $"/sharpemu_apr_foreach_args_mnt_{Guid.NewGuid():N}";
+        try
+        {
+            File.WriteAllBytes(Path.Combine(mountRoot, "asset.bin"), [7, 8, 9]);
+            KernelMemoryCompatExports.RegisterGuestPathMount(mountPoint, mountRoot);
+            var memory = new FakeCpuMemory(memoryBase, 0x4000);
+            var context = new CpuContext(memory, Generation.Gen5) { FsBase = tlsAddress };
+            memory.WriteCString(prefixAddress, mountPoint);
+            memory.WriteCString(pathAddress, "asset.bin");
+            WriteUInt64(memory, pathListAddress, pathAddress);
+            int Resolve(ulong prefix, ulong count, ulong results)
+            {
+                context[CpuRegister.Rdi] = prefix;
+                context[CpuRegister.Rsi] = pathListAddress;
+                context[CpuRegister.Rdx] = count;
+                context[CpuRegister.Rcx] = idsAddress;
+                context[CpuRegister.R8] = sizesAddress;
+                context[CpuRegister.R9] = results;
+                return KernelMemoryCompatExports.KernelAprResolveFilepathsWithPrefixToIdsAndFileSizesForEach(context);
+            }
+
+            Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT, Resolve(prefixAddress, 0, resultsAddress));
+            Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT, Resolve(unmappedAddress, 1, resultsAddress));
+            Assert.Equal(14u, ReadUInt32(memory, tlsAddress + 0x40)); // EFAULT in the thread's errno
+
+            // The count is a 32-bit argument: the upper half of RDX is not part of it.
+            Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT,
+                Resolve(prefixAddress, 0xFFFF_FFFF_0000_0000, resultsAddress));
+            WriteUInt32(memory, resultsAddress, uint.MaxValue);
+            Assert.Equal(1, Resolve(prefixAddress, 0xFFFF_FFFF_0000_0001, resultsAddress));
+            Assert.Equal(0u, ReadUInt32(memory, resultsAddress));
+
+            // A null results array is allowed; the ids and sizes are still written.
+            WriteUInt64(memory, sizesAddress, 0xDEAD_BEEF);
+            WriteUInt32(memory, idsAddress, uint.MaxValue);
+            Assert.Equal(1, Resolve(prefixAddress, 1, 0));
+            Assert.Equal(3ul, ReadUInt64(memory, sizesAddress));
+            Assert.NotEqual(uint.MaxValue, ReadUInt32(memory, idsAddress));
+        }
+        finally
+        {
+            KernelMemoryCompatExports.UnregisterGuestPathMount(mountPoint);
+            Directory.Delete(mountRoot, recursive: true);
         }
     }
 
