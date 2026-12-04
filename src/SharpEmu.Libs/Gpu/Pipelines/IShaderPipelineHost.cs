@@ -170,6 +170,12 @@ internal interface IShaderPipelineHost
     // Reads one guest dword the CPU may see; a range the GPU wrote is downloaded first.
     bool TryReadGuestWord(ulong address, out uint word);
 
+    // The words TryReadGuestWord is about to read for one level of a materialization program: a host that waits for
+    // GPU-written memory per read may bring several of them in at once. The words read are the same.
+    void PrepareGuestWordReads(ReadOnlySpan<ulong> addresses)
+    {
+    }
+
     // Reads one guest dword only when no GPU work may still own the range.
     bool TryReadCleanGuestWord(ulong address, out uint word);
 

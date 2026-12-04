@@ -767,6 +767,13 @@ internal sealed partial class MaterializationProgram
             absolute[position + 1] = isAbsolute;
         }
 
+        // Every address of the level is known before the first read: a host that waits for GPU-written words can bring
+        // the ones in different places in together instead of once per word read.
+        if (count > 1 && inputs.PrepareWordReads is { } prepare && inputs.ReadMemory is not null && !inputs.ReadsClean)
+        {
+            prepare(addresses.AsSpan(0, count));
+        }
+
         var resident = inputs.ReadResidentMemory;
         var start = 0;
         while (start < count)

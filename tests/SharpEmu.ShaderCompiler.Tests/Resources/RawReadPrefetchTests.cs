@@ -65,6 +65,43 @@ public sealed class RawReadPrefetchTests
         Assert.Equal(0u, memory.Reads);
     }
 
+    // A level of a materialization program names every word it reads before its first read, so a host that waits for
+    // GPU-written words can bring them in together. Inputs that read clean memory drop the preparer.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AProgramLevelNamesItsWordsBeforeReadingThem(bool clean)
+    {
+        var (plan, _, _) = Prepare(FlattenedReadReuseTests.RepeatedReadProgram(4), userDataCount: 9);
+        var program = plan.MaterializationProgram ?? throw new InvalidOperationException("The plan has no materialization program.");
+        var memory = new TestWordMemory { Words = [11, 22, 33, 44] };
+        var named = new List<(ulong[] Addresses, uint ReadsBefore)>();
+        var inputs = new ResourceRuntimeInputs
+        {
+            UserData = TableUserData,
+            ReadMemory = memory.Read,
+            ReadCleanMemory = memory.Read,
+            PrepareWordReads = addresses => named.Add((addresses.ToArray(), memory.Reads)),
+        };
+        if (clean)
+        {
+            inputs = inputs.WithReader(inputs.ReadCleanMemory);
+        }
+
+        Assert.True(program.TryRun(plan, inputs, 0, out _, out _, out _, out _));
+
+        Assert.NotEqual(0u, memory.Reads);
+        if (clean)
+        {
+            Assert.Empty(named);
+            return;
+        }
+
+        var level = Assert.Single(named);
+        Assert.Equal(0u, level.ReadsBefore);
+        Assert.Equal(new ulong[] { 0x1000, 0x1004, 0x1008, 0x100C }, level.Addresses.Distinct().Order().ToArray());
+    }
+
     [Fact]
     public void APrefetchSeedsTheCompiledEvaluatorByIndex()
     {

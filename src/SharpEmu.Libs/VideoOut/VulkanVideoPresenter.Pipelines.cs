@@ -186,6 +186,7 @@ internal static unsafe partial class VulkanVideoPresenter
         bool IShaderPipelineHost.ShaderDeviceClockEnabled => ShaderDeviceClockEnabled;
         bool IShaderPipelineHost.ShaderSignedZeroInfNanPreserveFloat32Supported =>
             _supportsShaderSignedZeroInfNanPreserveFloat32;
+        bool IShaderPipelineHost.ShaderRoundingModeRteFloat32Supported => _supportsShaderRoundingModeRteFloat32;
         bool IShaderPipelineHost.RobustBufferAccess2Enabled => _robustBufferAccess2Enabled;
         bool IShaderPipelineHost.NativeFloat16Conversions => _nativeFloat16Conversions;
         bool IShaderPipelineHost.SubgroupVotesAsBallots => _subgroupVotesAsBallots;
@@ -195,6 +196,7 @@ internal static unsafe partial class VulkanVideoPresenter
         // NVIDIA's compiler rejects the elided-EXEC wave64 compute module with NVVM error 3.
         bool IShaderPipelineHost.ExecGuardElisionEnabled => _physicalDeviceVendorId != NvidiaVendorId;
         bool IShaderPipelineHost.PerVertexPixelInputsSupported => _supportsPerVertexPixelInputs;
+        bool IShaderPipelineHost.ShaderStencilExportSupported => _supportsShaderStencilExport;
         bool IShaderPipelineHost.ClipDistanceEnabled => _supportsShaderClipDistance;
         bool IShaderPipelineHost.SupportsDualSourceBlend => _supportsDualSourceBlend;
 
@@ -521,6 +523,140 @@ internal static unsafe partial class VulkanVideoPresenter
 
             word = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(bytes);
             return true;
+        }
+
+        // GuestBufferCache's readback window (512 KiB, aligned): the download of one word's round trip brings in the
+        // GPU-written bytes of its window, so words in one window need one round trip between them.
+        private const int WordReadbackWindowShift = 19;
+
+        // The words PrepareGuestWordReads brings in, for the render thread; command thread only, one round trip at a time.
+        private ulong[] _preparedWords = new ulong[64];
+        private int _preparedWordCount;
+        private Action? _runPreparedWordReads;
+
+        // On the command thread, before a level of materialization word reads: the words whose reads would each make a
+        // render-thread round trip (GPU-written bytes or a held-back publication under them) come in with one round trip
+        // when they lie in more than one readback window, so the reads that follow find them clean. A word its read serves
+        // without a round trip (a clean page, a known write, queued work it waits for) is left to that read, and words of
+        // one window are left to the round trip of the first of them: no round trip is added, and the words read are the same.
+        public void PrepareGuestWordReads(ReadOnlySpan<ulong> addresses)
+        {
+            if (!OnCommandThread || addresses.Length < 2)
+            {
+                return;
+            }
+
+            var count = 0;
+            var firstWindow = 0UL;
+            var severalWindows = false;
+            var anyDirty = false;
+            var cleanPage = ulong.MaxValue;
+            foreach (var address in addresses)
+            {
+                var inPage = (address & (CleanReadPageBytes - 1)) <= CleanReadPageBytes - sizeof(uint);
+                if (inPage && (address & ~(CleanReadPageBytes - 1)) == cleanPage)
+                {
+                    continue;
+                }
+
+                if (!NeedsWordRoundTrip(address, inPage, ref cleanPage, out var publication))
+                {
+                    continue;
+                }
+
+                if (count == _preparedWords.Length)
+                {
+                    Array.Resize(ref _preparedWords, count * 2);
+                }
+
+                _preparedWords[count++] = address;
+                anyDirty |= !publication;
+                var window = address >> WordReadbackWindowShift;
+                if (count == 1)
+                {
+                    firstWindow = window;
+                }
+                else
+                {
+                    severalWindows |= window != firstWindow;
+                }
+            }
+
+            if (!severalWindows)
+            {
+                return;
+            }
+
+            _preparedWordCount = count;
+            var started = System.Diagnostics.Stopwatch.GetTimestamp();
+            _commandThread!.Run(_runPreparedWordReads ??= RunPreparedWordReads);
+            NoteReadRoundTrip(System.Diagnostics.Stopwatch.GetTimestamp() - started, _preparedWords[0], RenderReadSource.Word,
+                publication: !anyDirty);
+        }
+
+        // Whether ReadWordOnCommandThread would read the word through a render-thread round trip now, and whether for a
+        // publication. cleanPage becomes the word's page when no word of that page would.
+        private bool NeedsWordRoundTrip(ulong address, bool inPage, ref ulong cleanPage, out bool publication)
+        {
+            publication = false;
+            if (address > ulong.MaxValue - sizeof(uint))
+            {
+                return false;
+            }
+
+            if (HasPendingMemoryPublication(address, sizeof(uint)))
+            {
+                publication = true;
+                return true;
+            }
+
+            // A page with no GPU-written page and no publication over it: no word of it makes a round trip.
+            var page = address & ~(CleanReadPageBytes - 1);
+            if (inPage && page != 0 && new SharpEmu.HLE.GpuMemory.GuestSpan(page, CleanReadPageBytes).IsValid &&
+                !_bufferCache.MayHaveGpuDirtyPages(page, CleanReadPageBytes))
+            {
+                if (!HasPendingMemoryPublication(page, CleanReadPageBytes))
+                {
+                    cleanPage = page;
+                }
+
+                return false;
+            }
+
+            if (!_guestMemory.CanRead(address, sizeof(uint)) || !_bufferCache.MayHaveGpuDirtyPages(address, sizeof(uint)))
+            {
+                return false;
+            }
+
+            var thread = _commandThread!;
+            if (thread.HasShadow(address, sizeof(uint)) || thread.HasPendingRange(address, sizeof(uint)) ||
+                (_translation.PendingWrites is { } pending && pending.TryGetPending(address, sizeof(uint), out _)))
+            {
+                return false;
+            }
+
+            return _bufferCache.HasGpuDirtyBytes(address, sizeof(uint));
+        }
+
+        // On the render thread: each prepared word as the read of its round trip would bring it in (TryReadGuest), without
+        // the read.
+        private void RunPreparedWordReads()
+        {
+            using var syncScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.CommandMemorySync);
+            for (var index = 0; index < _preparedWordCount; index++)
+            {
+                var address = _preparedWords[index];
+                if (HasPendingMemoryPublication(address, sizeof(uint)))
+                {
+                    CompleteOverlappingPublications(address, sizeof(uint));
+                }
+
+                if (_guestMemory.CanRead(address, sizeof(uint)))
+                {
+                    _ = _bufferCache.TrySynchronizeCpuRead(address, sizeof(uint),
+                        SharpEmu.HLE.GuestMemory.GuestMemoryProfile.ReadbackSource.CommandMemoryRead);
+                }
+            }
         }
 
         // Without waiting, a range with pending command-thread work is refused instead.
