@@ -442,13 +442,17 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
 
     public uint ShaderDataDwordCount => ObjectIdDword + (UsesObjectId ? 1u : 0u);
 
+    // Word 3 of each buffer whose format the shader reads (BufferResource.FormatSlot), as the materializer reads the V#: one
+    // with its type bits set, or an absent one, reads as null (word 3 zero), as the module with the word baked in did.
     public void WriteBufferFormats(uint[] data, IReadOnlyList<BufferResource> buffers, IReadOnlyList<uint[]> descriptors)
     {
         if (BufferFormatCount == 0) return;
         for (var i = 0; i < buffers.Count; i++)
         {
             var slot = buffers[i].FormatSlot;
-            if (slot >= 0) data[BufferFormatsDword + slot] = descriptors[i][3];
+            if (slot >= 0)
+                data[BufferFormatsDword + slot] = i < descriptors.Count && descriptors[i] is { Length: 4 } words && words[3] >> 30 == 0
+                    ? words[3] : 0;
         }
     }
 

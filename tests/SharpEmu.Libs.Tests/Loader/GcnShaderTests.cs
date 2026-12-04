@@ -770,7 +770,8 @@ public sealed class GcnShaderTests
     {
         var program = Decode(0xE00C0000, 0x80010400, 0xBF810000);
         Assert.Equal(4u, Assert.IsType<Gen5BufferMemoryControl>(program.Instructions[0].Control).DwordCount);
-        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, 1234, 0, 8,
+        // A graphics stage: a compute program's formatted loads read their format at run time (RuntimeBufferFormatTests).
+        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Pixel, 1234, 0, 8,
             normalizeBufferDescriptor: GcnBufferDescriptor.Normalize);
         uint[] userData = [0, 0, 0, 0, 0x1000, 16u << 16, 32, (14u << 15) | (7u << 12) | 0xFAC];
         var original = userData.ToArray();

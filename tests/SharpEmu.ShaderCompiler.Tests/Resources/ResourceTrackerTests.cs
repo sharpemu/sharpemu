@@ -1253,7 +1253,8 @@ public sealed class ResourceTrackerTests
     public void BufferSwizzleSpecialization()
     {
         var program = Program(BufferLoad(4, 0, formatted: true), EndProgram(12));
-        var plan = Extract(program);
+        // A graphics stage keeps the selects in the module; a compute load reads them at run time (RuntimeBufferFormatTests).
+        var plan = Extract(program, stage: ShaderStage.Pixel);
         const uint swizzle = 4 | (5 << 3) | (0 << 6) | (1 << 9);
         uint[] userData = [0, 16 << 16, 1, swizzle | (Format32x2Float << 12) | (1u << 24)];
         var snapshot = new ResourceSnapshot();
