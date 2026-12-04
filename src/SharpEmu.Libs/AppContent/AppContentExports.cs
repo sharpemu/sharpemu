@@ -39,7 +39,6 @@ public static class AppContentExports
             }
 
             AddcontMounts.Clear();
-            Volatile.Write(ref _addcontMountIndex, -1);
         }
 
         AddcontEntitlements.ResetRuntimeState();
@@ -54,6 +53,19 @@ public static class AppContentExports
     {
         var initParamAddress = ctx[CpuRegister.Rdi];
         var bootParamAddress = ctx[CpuRegister.Rsi];
+        if (ctx.TargetGeneration == Generation.Gen5)
+        {
+            if (bootParamAddress != 0)
+            {
+                Span<byte> boot = stackalloc byte[40];
+                boot.Clear();
+                if (!ctx.Memory.TryWrite(bootParamAddress, boot))
+                    return ctx.SetReturn(OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+            }
+
+            return ctx.SetReturn(0);
+        }
+
         if (initParamAddress == 0 || bootParamAddress == 0)
         {
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;

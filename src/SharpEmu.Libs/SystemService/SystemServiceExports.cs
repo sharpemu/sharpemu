@@ -281,6 +281,6 @@ public static class SystemServiceExports
     internal static void ResetForTests()
     {
         Volatile.Write(ref _noticeScreenSkipFlag, 0);
-        Volatile.Write(ref _systemLanguage, 1);
+        ConfigureApplicationInfo(null);
     }
 }
