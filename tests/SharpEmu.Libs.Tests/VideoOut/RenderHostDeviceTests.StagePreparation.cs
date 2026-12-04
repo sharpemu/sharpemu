@@ -21,15 +21,21 @@ public sealed unsafe partial class RenderHostDeviceTests
         var program = FixedProgramProvider.EmptyProgram(ShaderStageKind.Compute, 0xB6,
             new ShaderResourceInfo { Images = [SampledImage] });
         var words = new uint[8];
+        // A content is captured on its second miss.
         void Bind(ulong address) => BindOneImage(presenter, program, words, address);
+        void Capture(ulong address)
+        {
+            Bind(address);
+            Bind(address);
+        }
         void Rotate() => presenter.SetField("_memoAgedAt", Environment.TickCount64 - 30_000);
-        Bind(0x1000);
+        Capture(0x1000);
         var set = presenter.GetField<IDictionary>("_stagePreparations")[program]!;
         var last = set.GetType().GetField("Last")!;
         var expired = last.GetValue(set)!;
-        Bind(0x2000);
+        Capture(0x2000);
         var promoted = last.GetValue(set)!;
-        Bind(0x3000);
+        Capture(0x3000);
         Rotate();
         Bind(0x2000);
         Assert.Same(promoted, last.GetValue(set));
@@ -87,10 +93,9 @@ public sealed unsafe partial class RenderHostDeviceTests
         using var presenter = new PresenterUnderTest(_vulkan!);
         using var fatal = new FatalScope();
         presenter.LoadRenderingCommands();
-        // Stand-ins for the heap set (the test device has no descriptor indexing) and a feedback copy in flight, so preparing
+        // A stand-in for the heap set (the test device has no descriptor indexing): with no feedback copies made, preparing
         // the heap only reads its views.
         presenter.SetField("_heapSet", new Silk.NET.Vulkan.DescriptorSet(1));
-        presenter.SetField("_heapFeedbackCopyPending", 1);
         foreach (var name in new[] { "_heapChangedImages", "_heapRegionEntries", "_callRecordEntries" })
         {
             presenter.SetField(name, Activator.CreateInstance(PresenterUnderTest.PresenterType.GetField(name, HostMembers)!.FieldType)!);
@@ -118,7 +123,9 @@ public sealed unsafe partial class RenderHostDeviceTests
                     shaderData.AsSpan((int)layout.HeapViewsDword, (int)HeapView.DwordCount).ToArray());
             });
 
+            // The second miss captures the content; the third preparation reuses it.
             var first = Prepare();
+            _ = Prepare();
             var second = Prepare();
             Assert.False(first.Memoized);
             Assert.NotEqual([HeapView.None.Word0, HeapView.None.Word1], first.Views);
@@ -129,7 +136,6 @@ public sealed unsafe partial class RenderHostDeviceTests
         finally
         {
             presenter.SetField("_heapSet", default(Silk.NET.Vulkan.DescriptorSet));
-            presenter.SetField("_heapFeedbackCopyPending", 0);
         }
 
         presenter.Harness.Shutdown();
