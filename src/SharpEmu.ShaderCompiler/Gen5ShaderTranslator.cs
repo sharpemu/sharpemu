@@ -206,7 +206,7 @@ public static partial class Gen5ShaderTranslator
             return TryDecodeFusedProgram(ctx, address, fusedParts, out program, out error);
         }
 
-        return TryDecodeProgramSegment(
+        var decoded = TryDecodeProgramSegment(
             ctx,
             address,
             maximumBytes: null,
@@ -218,8 +218,16 @@ public static partial class Gen5ShaderTranslator
             // path above and splice their continuation explicitly.
             stopAtSetProgramCounter: true,
             out program,
-            out _,
+            out var termination,
             out error);
+        // A switch lowered to a PC-relative jump table ends the first decode at its jump.
+        if (decoded && termination == ProgramTermination.SetProgramCounter &&
+            TryResolveJumpTableProgram(ctx, address, program, out var resolved))
+        {
+            program = resolved;
+        }
+
+        return decoded;
     }
 
     public static bool TryDecodeFunction(CpuContext context, ulong address,
@@ -396,7 +404,8 @@ public static partial class Gen5ShaderTranslator
         out Gen5ShaderProgram program,
         out ProgramTermination termination,
         out string error,
-        bool coverForwardBranches = false)
+        bool coverForwardBranches = false,
+        IReadOnlyDictionary<uint, uint>? jumpTableTargets = null)
     {
         program = new Gen5ShaderProgram(address, []);
         termination = ProgramTermination.None;
@@ -535,6 +544,15 @@ public static partial class Gen5ShaderTranslator
                     branchTargetPc);
             }
 
+            // A resolved jump table jump is a branch to its furthest case, not the end of the decode.
+            var isJumpTableJump = false;
+            if (jumpTableTargets is not null &&
+                jumpTableTargets.TryGetValue(instruction.Pc, out var jumpTableTarget))
+            {
+                isJumpTableJump = true;
+                furthestForwardBranchTarget = Math.Max(furthestForwardBranchTarget, jumpTableTarget);
+            }
+
             pc += sizeDwords * sizeof(uint);
             // An unconditional backward S_BRANCH with no forward target
             // pending is the last reachable instruction too: compilers place
@@ -549,7 +567,7 @@ public static partial class Gen5ShaderTranslator
                 return true;
             }
 
-            if (stopAtSetProgramCounter &&
+            if (stopAtSetProgramCounter && !isJumpTableJump &&
                 (string.Equals(name, "SSetpcB64", StringComparison.Ordinal) ||
                  IsSwapProgramCounterWithoutReturnAddress(instruction)) &&
                 (!coverForwardBranches || pc > furthestForwardBranchTarget))
