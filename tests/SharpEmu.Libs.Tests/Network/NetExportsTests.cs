@@ -56,6 +56,36 @@ public sealed class NetExportsTests
     }
 
     [Fact]
+    public void SocketInfoIncludesABoundDatagramWithoutAPeer()
+    {
+        const ulong address = 0x1_0000_0000;
+        _ctx[CpuRegister.Rsi] = 2;
+        _ctx[CpuRegister.Rdx] = 2;
+        _ctx[CpuRegister.Rcx] = 17;
+        Assert.Equal(0, NetExports.NetSocket(_ctx));
+        var fd = _ctx[CpuRegister.Rax];
+        try
+        {
+            Assert.True(_ctx.Memory.TryWrite(address, new byte[] { 16, 2, 0, 0, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0 }));
+            _ctx[CpuRegister.Rdi] = fd;
+            _ctx[CpuRegister.Rsi] = address;
+            _ctx[CpuRegister.Rdx] = 16;
+            Assert.Equal(0, NetExports.NetBind(_ctx));
+            _ctx[CpuRegister.Rdx] = 1;
+            _ctx[CpuRegister.Rcx] = 0;
+            Assert.Equal(1, NetExports.NetGetSockInfo(_ctx));
+            Assert.True(_ctx.TryReadUInt32(address + 60, out var ports));
+            Assert.NotEqual(0u, ports & 0xFFFFu);
+            Assert.Equal(0u, ports >> 16);
+        }
+        finally
+        {
+            _ctx[CpuRegister.Rdi] = fd;
+            NetExports.NetSocketClose(_ctx);
+        }
+    }
+
+    [Fact]
     public void NonblockingReceiveWithoutDataReturnsWouldBlock()
     {
         _ctx[CpuRegister.Rsi] = 2;
