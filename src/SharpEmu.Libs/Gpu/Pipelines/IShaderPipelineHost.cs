@@ -92,6 +92,7 @@ internal interface IShaderPipelineHost
 
     // The host subgroup of a pixel shader is one guest wave32 and has arithmetic operations.
     bool PixelSubgroupArithmetic => false;
+    bool FragmentSubgroupQuad => false;
 
     // Whether the host reads a linked program's call records at run time, through descriptor set 1.
     bool RuntimeCallRecordsSupported => false;

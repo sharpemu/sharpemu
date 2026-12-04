@@ -115,10 +115,12 @@ public readonly record struct MeshShaderConfiguration(
             throw new ArgumentOutOfRangeException(nameof(vertexGranularity));
         var vertices = ((ulong)OutputVertexCapacity + vertexGranularity - 1) / vertexGranularity * vertexGranularity;
         var primitives = ((ulong)OutputPrimitiveCapacity + primitiveGranularity - 1) / primitiveGranularity * primitiveGranularity;
-        // Position and each parameter use one location. CullPrimitive (unless culled primitives are made
-        // degenerate) and an optional Layer use one each. Primitive indices do not count toward output storage.
-        var primitiveLocations = (CullsByDegenerateIndices ? 0ul : 1ul) + (writesLayer ? 1ul : 0ul);
-        return checked(((ulong)parameterCount + (ulong)auxiliaryVertexLocations + 1) * 16 * vertices +
+        // The Vulkan "Mesh Shader Output" formula (VUID-RuntimeSpirv-maxMeshOutputMemorySize-08756): every output
+        // built-in and attribute but the primitive indices, four 32-bit scalars per location. Position and each
+        // parameter use one location per vertex; CullPrimitive (unless culled primitives are made degenerate), Layer
+        // and ViewportIndex one each per primitive when declared.
+        var primitiveLocations = (CullsByDegenerateIndices ? 0ul : 1ul) + (layer ? 1ul : 0ul) + (viewport ? 1ul : 0ul);
+        return checked(((ulong)parameterCount + auxiliaryVertexLocations + 1) * 16 * vertices +
             primitiveLocations * 16 * primitives);
     }
 }
@@ -355,6 +357,8 @@ public sealed class ShaderCompileRequest
 
     private static readonly bool DefaultGraphicsPartialSubgroupLanes =
         Environment.GetEnvironmentVariable("SHARPEMU_GRAPHICS_PARTIAL_LANES") == "1";
+
+    public bool FragmentSubgroupQuad { get; init; }
 
     public bool MipStatisticsSubgroupReduction { get; init; }
 

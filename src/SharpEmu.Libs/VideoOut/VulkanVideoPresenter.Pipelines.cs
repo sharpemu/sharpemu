@@ -93,7 +93,7 @@ internal static unsafe partial class VulkanVideoPresenter
             ShaderDescriptorLimits.ComputeImageLimits(_shaderDescriptorLimits) with { FitsAlongsideBindlessHeap = _computeBindingsFitAlongsideHeap };
 
         StableImageDescriptorLimits IShaderPipelineHost.GraphicsImageDescriptorLimits =>
-            ShaderDescriptorLimits.GraphicsImageLimits(_shaderDescriptorLimits);
+            ShaderDescriptorLimits.GraphicsImageLimits(_shaderDescriptorLimits) with { FitsAlongsideBindlessHeap = _graphicsBindingsFitAlongsideHeap };
 
         bool IShaderPipelineHost.TryCopyImage(in ImageRequest source, in ImageRequest destination) =>
             _imageCache.TryCopyImage(source, destination);
@@ -175,6 +175,9 @@ internal static unsafe partial class VulkanVideoPresenter
             : RequiresComputeSubgroup32(input) ? RdnaSubgroupSize
             : 0u;
 
+        private bool _fragmentSubgroupQuad;
+
+        bool IShaderPipelineHost.FragmentSubgroupQuad => _fragmentSubgroupQuad;
         bool IShaderPipelineHost.GraphicsSubgroupOperationsEnabled => GraphicsSubgroupOperationsEnabled;
 
         bool IShaderPipelineHost.SharedInt64AtomicsEnabled => SharedInt64AtomicsEnabled;

@@ -2389,6 +2389,7 @@ internal sealed partial class ShaderProgramCache
             PixelInputCntl = interpolators,
             MipStatisticsSubgroupReduction = host.MipStatisticsSubgroupReduction,
             SubgroupArithmetic = host.PixelSubgroupArithmetic,
+            FragmentSubgroupQuad = host.FragmentSubgroupQuad,
         };
     }
 

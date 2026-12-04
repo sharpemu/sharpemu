@@ -785,6 +785,7 @@ internal static unsafe partial class VulkanVideoPresenter
             public bool ComputeWave64SubgroupNative => _inner.ComputeWave64SubgroupNative;
             public bool ComputeRunsOn32LaneSubgroups(ComputeInputInfo input) => _inner.ComputeRunsOn32LaneSubgroups(input);
             public bool MipStatisticsSubgroupReduction => _inner.MipStatisticsSubgroupReduction;
+            public bool FragmentSubgroupQuad => _inner.FragmentSubgroupQuad;
             public bool PixelSubgroupArithmetic => _inner.PixelSubgroupArithmetic;
             public bool RuntimeCallRecordsSupported => _inner.RuntimeCallRecordsSupported;
             public bool CallMarksSupported => _inner.CallMarksSupported;

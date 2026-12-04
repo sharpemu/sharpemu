@@ -4911,18 +4911,10 @@ public static partial class Gen5SpirvTranslator
 
         private uint ApplyDppSource(Gen5DppControl control, uint value)
         {
-            if (ReadsQuadPermThroughQuadOperations(control))
+            if (UseFragmentQuad && control.Control <= 0xFF)
             {
-                GetDppSourceLane(control, out var quadTarget, out _);
-                var quadIndex = BitwiseAnd(quadTarget, UInt(3));
-                var quadValue = QuadLaneRead(value, quadIndex);
-                if (control.FetchInactive)
-                {
-                    return quadValue;
-                }
-
-                return _module.AddInstruction(
-                    SpirvOp.Select, _uintType, IsQuadLaneActive(quadIndex), quadValue, UInt(0));
+                var source = control.FetchInactive ? value : SelectU(Load(_boolType, _exec), value, UInt(0));
+                return ReadFragmentQuad(source, control.Control);
             }
 
             if (HostSubgroupMayBePartial)
@@ -4957,40 +4949,6 @@ public static partial class Gen5SpirvTranslator
                 shuffled,
                 UInt(0));
         }
-
-        // A quad_perm source lies in the reading lane's own quad. In a pixel shader that quad can hold helper
-        // invocations, which the guest wave runs with EXEC set (they are how derivatives are taken), but Vulkan
-        // leaves it to the implementation whether helpers take part in a shuffle or a ballot: AMD's do not, so a
-        // quad DPP read of a helper read as an invalid source (zero). Quad operations do include helpers.
-        private bool ReadsQuadPermThroughQuadOperations(Gen5DppControl control) =>
-            control.Control <= 0xFF && _stage == Gen5SpirvStage.Pixel && _subgroupInvocationIdInput != 0 &&
-            !_pairedLanes && !_pairedMeshLanes;
-
-        // The value of the given lane (0 to 3) of the reading invocation's quad.
-        private uint QuadLaneRead(uint value, uint quadIndex)
-        {
-            _module.AddCapability(SpirvCapability.GroupNonUniformQuad);
-            uint Broadcast(uint index) => _module.AddInstruction(
-                SpirvOp.GroupNonUniformQuadBroadcast, _uintType, UInt(3), value, UInt(index));
-            var result = Broadcast(3);
-            for (var index = 2; index >= 0; index--)
-            {
-                result = _module.AddInstruction(
-                    SpirvOp.Select,
-                    _uintType,
-                    _module.AddInstruction(SpirvOp.IEqual, _boolType, quadIndex, UInt((uint)index)),
-                    Broadcast((uint)index),
-                    result);
-            }
-
-            return result;
-        }
-
-        // Whether that quad lane is active in the guest (its EXEC bit).
-        private uint IsQuadLaneActive(uint quadIndex) =>
-            IsNotZero(QuadLaneRead(
-                _module.AddInstruction(SpirvOp.Select, _uintType, Load(_boolType, _exec), UInt(1), UInt(0)),
-                quadIndex));
 
         // DPP16: the lane src0 is read from (the reading lane itself when the source is invalid) and whether the source is
         // valid: in range, and active in the guest unless FI (fetch inactive) is set. An invalid source reads as zero;
@@ -5215,13 +5173,13 @@ public static partial class Gen5SpirvTranslator
                 UInt(control.BankMask),
                 ShiftLeftLogical(UInt(1), bank)));
             var sourceAllowsWrite = _module.ConstantBool(true);
-            if (!control.BoundControl && ReadsQuadPermThroughQuadOperations(control))
+            if (!control.BoundControl && UseFragmentQuad && control.Control <= 0xFF)
             {
                 // A quad_perm source is always in range; without FI a disabled one keeps the old destination.
                 if (!control.FetchInactive)
                 {
-                    GetDppSourceLane(control, out var quadTarget, out _);
-                    sourceAllowsWrite = IsQuadLaneActive(BitwiseAnd(quadTarget, UInt(3)));
+                    var active = SelectU(Load(_boolType, _exec), UInt(1), UInt(0));
+                    sourceAllowsWrite = IsNotZero(ReadFragmentQuad(active, control.Control));
                 }
             }
             else if (!control.BoundControl && HostSubgroupMayBePartial)

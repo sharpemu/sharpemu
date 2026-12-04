@@ -193,6 +193,7 @@ public enum SpirvOp : ushort
     GroupNonUniformBitwiseOr = 360,
     GroupNonUniformBitwiseXor = 361,
     GroupNonUniformQuadBroadcast = 365,
+    GroupNonUniformQuadSwap = 366,
     EmitMeshTasksExt = 5294,
     SetMeshOutputsExt = 5295,
     ReadClockKhr = 5056,

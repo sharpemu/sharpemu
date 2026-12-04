@@ -821,6 +821,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     MaxCombinedClipAndCullDistances = properties.Limits.MaxCombinedClipAndCullDistances,
                 };
             }
+            _fragmentSubgroupQuad = (subgroup.SupportedOperations & SubgroupFeatureFlags.QuadBit) != 0 &&
+                (subgroup.SupportedStages & ShaderStageFlags.FragmentBit) != 0;
             SetNativeSubgroupCapabilities(subgroup.SubgroupSize, subgroup.SupportedStages);
             SetMipStatisticsCapabilities(true, subgroup.SupportedOperations, subgroup.SupportedStages);
             _fixedComputeSubgroup32 = subgroup.SubgroupSize == RdnaSubgroupSize &&

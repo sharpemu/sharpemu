@@ -915,6 +915,7 @@ public sealed partial class SpirvModuleBuilder
         SpirvOp.GroupNonUniformElect or SpirvOp.GroupNonUniformAll or SpirvOp.GroupNonUniformAny or
         SpirvOp.GroupNonUniformAllEqual or SpirvOp.GroupNonUniformBroadcast or SpirvOp.GroupNonUniformBroadcastFirst or
         SpirvOp.GroupNonUniformBallot or SpirvOp.GroupNonUniformBallotBitCount or SpirvOp.GroupNonUniformShuffle or
+        SpirvOp.GroupNonUniformQuadBroadcast or SpirvOp.GroupNonUniformQuadSwap or
         SpirvOp.GroupNonUniformShuffleXor or SpirvOp.GroupNonUniformShuffleUp or SpirvOp.GroupNonUniformShuffleDown or
         SpirvOp.GroupNonUniformUMin;
 
