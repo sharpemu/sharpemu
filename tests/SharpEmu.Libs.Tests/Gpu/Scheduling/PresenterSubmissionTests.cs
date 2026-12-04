@@ -93,17 +93,23 @@ public sealed class PresenterSubmissionTests
     }
 
     [Theory]
-    [InlineData(false, "shaderClipDistance")]
-    [InlineData(true, "fragmentShaderBarycentric")]
-    public void ShaderClipDistance_ChecksDeviceSupportBeforeModuleCreation(bool supported, string missingFeature)
+    [InlineData(SpirvCapability.ClipDistance, false, "shaderClipDistance")]
+    [InlineData(SpirvCapability.ClipDistance, true, "fragmentShaderBarycentric")]
+    [InlineData(SpirvCapability.CullDistance, false, "shaderCullDistance")]
+    [InlineData(SpirvCapability.CullDistance, true, "fragmentShaderBarycentric")]
+    [InlineData(SpirvCapability.ShaderViewportIndex, false, "shaderOutputViewportIndex")]
+    [InlineData(SpirvCapability.ShaderViewportIndex, true, "fragmentShaderBarycentric")]
+    public void ShaderOutput_ChecksDeviceSupportBeforeModuleCreation(SpirvCapability capability, bool supported, string missingFeature)
     {
         var presenter = RuntimeHelpers.GetUninitializedObject(PresenterType);
         Set(presenter, "_supportsShaderClipDistance", supported);
+        Set(presenter, "_supportsShaderCullDistance", supported);
+        Set(presenter, "_supportsShaderViewportIndex", supported);
         // Capability declarations are sufficient for this check before the device call.
         uint[] words =
         {
             0x07230203, 0x00010500, 0, 1, 0,
-            (2u << 16) | (uint)SpirvOp.Capability, (uint)SpirvCapability.ClipDistance,
+            (2u << 16) | (uint)SpirvOp.Capability, (uint)capability,
             (2u << 16) | (uint)SpirvOp.Capability, (uint)SpirvCapability.FragmentBarycentricKhr,
         };
         var code = new byte[words.Length * sizeof(uint)];

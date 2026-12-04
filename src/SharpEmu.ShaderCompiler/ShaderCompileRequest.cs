@@ -94,7 +94,22 @@ public readonly record struct MeshShaderConfiguration(
             : ParameterLocations(request.Program, request.RequiredVertexOutputCount);
 
     public ulong OutputMemoryBytes(int parameterCount, uint vertexGranularity, uint primitiveGranularity,
-        int auxiliaryVertexLocations = 0, bool writesLayer = true)
+        uint auxiliaryVertexLocations = 0, bool layer = true) =>
+        OutputMemoryBytes(parameterCount, vertexGranularity, primitiveGranularity, auxiliaryVertexLocations, layer, false);
+
+    // The signed count of auxiliary vertex locations. It has no defaults, so a call with three arguments stays unambiguous.
+    public ulong OutputMemoryBytes(int parameterCount, uint vertexGranularity, uint primitiveGranularity,
+        int auxiliaryVertexLocations, bool writesLayer = true) =>
+        OutputMemoryBytes(parameterCount, vertexGranularity, primitiveGranularity,
+            auxiliaryVertexLocations >= 0 ? (uint)auxiliaryVertexLocations : throw new ArgumentOutOfRangeException(nameof(auxiliaryVertexLocations)),
+            writesLayer, false);
+
+    // Whether a layer is written, without auxiliary vertex locations; writesLayer has no default either.
+    public ulong OutputMemoryBytes(int parameterCount, uint vertexGranularity, uint primitiveGranularity, bool writesLayer) =>
+        OutputMemoryBytes(parameterCount, vertexGranularity, primitiveGranularity, 0u, writesLayer, false);
+
+    public ulong OutputMemoryBytes(int parameterCount, uint vertexGranularity, uint primitiveGranularity,
+        uint auxiliaryVertexLocations, bool layer, bool viewport)
     {
         if (vertexGranularity == 0 || primitiveGranularity == 0)
             throw new ArgumentOutOfRangeException(nameof(vertexGranularity));
@@ -364,6 +379,10 @@ public sealed class ShaderCompileRequest
     // of one binding class reads its element at run time instead of testing every candidate.
     public bool SupportsNonUniformSampledImageIndexing { get; init; }
     public bool ShaderSignedZeroInfNanPreserveFloat32Supported { get; init; }
+
+    // A module may declare round-to-nearest-even 32-bit float operations (shaderRoundingModeRTEFloat32); the native BVH
+    // box planes need it.
+    public bool ShaderRoundingModeRteFloat32Supported { get; init; }
 
     // The device bounds every storage buffer access by its descriptor's range and reads zero past it (robustBufferAccess2),
     // so a guest buffer load needs no bounds check of its own.

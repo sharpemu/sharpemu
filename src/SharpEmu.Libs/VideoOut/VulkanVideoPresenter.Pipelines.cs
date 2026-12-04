@@ -979,6 +979,18 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 throw new NotSupportedException("The shader requires the shaderClipDistance device feature.");
             }
+            if (!_supportsShaderCullDistance && RequiresCapability(code, SpirvCapability.CullDistance))
+            {
+                throw new NotSupportedException("The shader requires the shaderCullDistance device feature.");
+            }
+            if (!_supportsShaderStencilExport && RequiresCapability(code, SpirvCapability.StencilExportExt))
+            {
+                throw new NotSupportedException("The shader requires VK_EXT_shader_stencil_export.");
+            }
+            if (!_supportsShaderViewportIndex && RequiresCapability(code, SpirvCapability.ShaderViewportIndex))
+            {
+                throw new NotSupportedException("The shader requires the shaderOutputViewportIndex device feature.");
+            }
             if (!_supportsFragmentShaderBarycentric && RequiresCapability(code, SpirvCapability.FragmentBarycentricKhr))
             {
                 throw new NotSupportedException(

@@ -205,7 +205,23 @@ public sealed class ShaderPipelineCacheTests : IDisposable
     [InlineData(false, "output")]
     [InlineData(false, "payload-output")]
     [InlineData(false, "exact-output")]
-    [InlineData(false, "output-beyond-degenerate")]
+    [InlineData(false, "position-output")]
+    [InlineData(false, "viewport-output")]
+    [InlineData(false, "exact-viewport-output")]
+    [InlineData(false, "viewport-position-output")]
+    [InlineData(false, "distance-output")]
+    [InlineData(false, "exact-distance-output")]
+    [InlineData(false, "distance-position-output")]
+    [InlineData(false, "shared")]
+    [InlineData(false, "exact-shared")]
+    [InlineData(false, "task-fallback")]
+    [InlineData(false, "exact-task")]
+    [InlineData(false, "private-auxiliary")]
+    [InlineData(false, "private-auxiliary-task")]
+    [InlineData(false, "clip-limit")]
+    [InlineData(false, "cull-limit")]
+    [InlineData(false, "combined-limit")]
+    [InlineData(false, "unused-distances")]
     [InlineData(false, "components")]
     [InlineData(false, "", true)]
     [InlineData(true, "", true)]
@@ -214,7 +230,19 @@ public sealed class ShaderPipelineCacheTests : IDisposable
         var guest = new PipelineTestGuest();
         var vertexAddress = PipelineTestGuest.MemoryBase + 0x1000;
         var pixelAddress = PipelineTestGuest.MemoryBase + 0x2000;
-        guest.RegisterProgram(vertexAddress, PipelineTestGuest.MemoryBase + 0x8000, PipelineTestGuest.EndProgram);
+        var viewport = limit is "viewport-output" or "exact-viewport-output" or "viewport-position-output";
+        var distances = limit is "distance-output" or "exact-distance-output" or "distance-position-output";
+        // These go past the output memory by the CullPrimitive location alone, so they cull with degenerate indices.
+        var degenerateCulling = limit is "output" or "payload-output" or "viewport-output" or "distance-output";
+        // The program exports a point size, two clip and two cull distances; the layered one exports a layer too.
+        var layered = limit is "shared" or "exact-shared" or "task-fallback" or "exact-task";
+        var staged = layered || limit is "private-auxiliary" or "private-auxiliary-task" or "clip-limit" or "cull-limit" or
+            "combined-limit" or "auxiliary-components" or "exact-auxiliary-components";
+        var taskLaunch = limit is "task-fallback" or "exact-task" or "private-auxiliary-task";
+        guest.RegisterProgram(vertexAddress, PipelineTestGuest.MemoryBase + 0x8000,
+            staged ? [layered ? 0xF80000D5 : 0xF80000D1, 0, 0xF80008EF, 0, 0xBF810000] :
+            distances ? [0xF80008DF, 0, 0xBF810000] :
+            viewport ? [0xF80008D4, 0, 0xBF810000] : PipelineTestGuest.EndProgram);
         guest.RegisterProgram(pixelAddress, PipelineTestGuest.MemoryBase + 0x8100, PipelineTestGuest.EndProgram);
         guest.Host.MeshShadersSupported = true;
         guest.Host.MeshLimits = new MeshShaderLimits(128, 256, 256, 32768, 65535, 65535, 65535,
@@ -232,7 +260,26 @@ public sealed class ShaderPipelineCacheTests : IDisposable
             "output" => guest.Host.MeshLimits with { MaxOutputMemoryBytes = 1023 },
             "payload-output" => guest.Host.MeshLimits with { MaxPayloadAndOutputMemoryBytes = 1023 },
             "exact-output" => guest.Host.MeshLimits with { MaxOutputMemoryBytes = 1024, MaxPayloadAndOutputMemoryBytes = 1024 },
-            "output-beyond-degenerate" => guest.Host.MeshLimits with { MaxOutputMemoryBytes = 511 },
+            "position-output" => guest.Host.MeshLimits with { MaxOutputMemoryBytes = 511 },
+            "viewport-output" => guest.Host.MeshLimits with { MaxOutputMemoryBytes = 1535 },
+            "exact-viewport-output" => guest.Host.MeshLimits with { MaxOutputMemoryBytes = 1536 },
+            "viewport-position-output" => guest.Host.MeshLimits with { MaxOutputMemoryBytes = 1023 },
+            // One layer word per vertex in workgroup memory, plus five workgroup dwords; the point size and the distances
+            // stay private to their invocations.
+            "shared" => guest.Host.MeshLimits with { MaxSharedMemoryBytes = 147 },
+            "exact-shared" => guest.Host.MeshLimits with { MaxSharedMemoryBytes = 148 },
+            "task-fallback" => guest.Host.MeshLimits with { MaxSharedMemoryBytes = 148, MaxPayloadAndSharedMemoryBytes = 163 },
+            "exact-task" => guest.Host.MeshLimits with { MaxSharedMemoryBytes = 148, MaxPayloadAndSharedMemoryBytes = 164 },
+            // Without a layer or viewport index nothing is staged per vertex: the five workgroup dwords and the payload.
+            "private-auxiliary" => guest.Host.MeshLimits with { MaxSharedMemoryBytes = 20 },
+            "private-auxiliary-task" => guest.Host.MeshLimits with { MaxSharedMemoryBytes = 20, MaxPayloadAndSharedMemoryBytes = 36 },
+            "clip-limit" => guest.Host.MeshLimits with { MaxClipDistances = 1 },
+            "cull-limit" => guest.Host.MeshLimits with { MaxCullDistances = 1 },
+            "combined-limit" => guest.Host.MeshLimits with { MaxCombinedClipAndCullDistances = 3 },
+            "unused-distances" => guest.Host.MeshLimits with { MaxSharedMemoryBytes = 20 },
+            "distance-output" => guest.Host.MeshLimits with { MaxOutputMemoryBytes = 1535 },
+            "exact-distance-output" => guest.Host.MeshLimits with { MaxOutputMemoryBytes = 1536 },
+            "distance-position-output" => guest.Host.MeshLimits with { MaxOutputMemoryBytes = 1023 },
             _ => guest.Host.MeshLimits,
         };
         var cache = new ShaderPipelineCache(guest.Context, guest.Host, guest.Compiler, guest.Registry);
@@ -243,6 +290,10 @@ public sealed class ShaderPipelineCacheTests : IDisposable
         banks.Context.ShaderStages = triangleStrip ? 0x20u : 0x00400020u;
         banks.UserConfig.PrimitiveType = triangleStrip ? 6u : 4u;
         banks.Context.ShaderInterface.MaxOutputPerSubgroup = triangleStrip ? 192u : 32u;
+        if (staged || limit == "unused-distances")
+            banks.Context.ShaderInterface.VertexOutputControl = (1u << 21) | (1u << 16) | (1u << 22) | 0xC03u | (layered ? 1u << 18 : 0);
+        if (distances) banks.Context.ShaderInterface.VertexOutputControl = (1u << 22) | 0xFu;
+        if (viewport) banks.Context.ShaderInterface.VertexOutputControl = (1u << 21) | (1u << 19);
         banks.Context.ShaderInterface.GeometryMaxVerticesOut = 3;
         banks.Context.ShaderInterface.GeometryOutputPrimitiveType = 2;
         banks.UserConfig.GeometryEngineControl.PrimitiveGroupSize = 8;

@@ -9247,6 +9247,9 @@ public static partial class Gen5SpirvTranslator
             }
         }
 
+        private uint ExtractViewportIndex(uint miscZ) =>
+            _module.AddInstruction(SpirvOp.BitFieldUExtract, _uintType, miscZ, UInt(16), UInt(4));
+
         private void EmitAuxPositionExport(
             Gen5ShaderInstruction instruction,
             Gen5ExportControl export)
@@ -9286,13 +9289,7 @@ public static partial class Gen5SpirvTranslator
                 }
                 if (output.Viewport && _viewportIndexOutput != 0)
                 {
-                    var viewport = _module.AddInstruction(
-                        SpirvOp.BitFieldUExtract,
-                        _uintType,
-                        raw,
-                        UInt(16),
-                        UInt(4));
-                    StoreConditional(_viewportIndexOutput, viewport, _uintType);
+                    StoreConditional(_viewportIndexOutput, ExtractViewportIndex(raw), _uintType);
                 }
 
                 var value = Bitcast(_floatType, raw);

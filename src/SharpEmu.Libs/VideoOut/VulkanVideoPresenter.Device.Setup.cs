@@ -925,6 +925,9 @@ internal static unsafe partial class VulkanVideoPresenter
         private bool _supportsFragmentShaderBarycentric;
         private bool _supportsPerVertexPixelInputs;
         private bool _supportsShaderLayer;
+        private bool _supportsShaderResourceMinLod;
+        private bool _supportsShaderViewportIndex;
+        internal bool _supportsShaderStencilExport;
         internal bool _supportsShaderClipDistance;
         internal bool _supportsMeshShader;
         // Task shaders for task-launched mesh draws (MeshTaskLaunch), off with SHARPEMU_MESH_TASK_LAUNCH=0.
@@ -1316,6 +1319,9 @@ internal static unsafe partial class VulkanVideoPresenter
             _nativeFloat16Conversions &= vulkan12Features.ShaderFloat16;
             Console.Error.WriteLine($"[LOADER][INFO] Vulkan native f16 conversions: {(_nativeFloat16Conversions ? "on" : "off")}");
             _supportsShaderLayer = vulkan12Features.ShaderOutputLayer;
+            _supportsShaderViewportIndex = vulkan12Features.ShaderOutputViewportIndex;
+            _supportsSamplerFilterMinmax = vulkan12Features.SamplerFilterMinmax;
+            _supportsShaderStencilExport = IsDeviceExtensionAvailable("VK_EXT_shader_stencil_export");
             var supportsViewportIndexLayer = IsDeviceExtensionAvailable("VK_EXT_shader_viewport_index_layer") &&
                 vulkan12Features.ShaderOutputViewportIndex && vulkan12Features.ShaderOutputLayer;
             _supportsShaderDrawParameters = drawParametersFeatures.ShaderDrawParameters;
@@ -1523,7 +1529,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     ShaderBufferInt64Atomics = supportsBufferInt64Atomics,
                     ShaderFloat16 = _nativeFloat16Conversions,
                     ShaderOutputLayer = _supportsShaderLayer,
-                    ShaderOutputViewportIndex = supportsViewportIndexLayer,
+                    ShaderOutputViewportIndex = _supportsShaderViewportIndex,
+                    SamplerFilterMinmax = _supportsSamplerFilterMinmax,
                     DescriptorIndexing = _bindlessHeapSupported,
                     RuntimeDescriptorArray = _bindlessHeapSupported,
                     ShaderSampledImageArrayNonUniformIndexing = _bindlessHeapSupported,
