@@ -206,6 +206,8 @@ internal sealed class ProgramSourceEntry
 internal sealed partial class ShaderProgramCache
 {
     private readonly ImageDescriptorTrace _imageDescriptorTrace = new();
+    private ResourceRuntimeInputs? _pixelInputs;
+    private ResourceRuntimeInputs? _preRasterInputs;
     private const uint MaxInstructionScan = 16384;
 
     private readonly CpuContext _context;
@@ -824,20 +826,7 @@ internal sealed partial class ShaderProgramCache
         }
 
         var callPreparation = preparation;
-        var inputs = preparation?.Inputs ?? new ResourceRuntimeInputs
-        {
-            UserData = source.UserData,
-            ShaderBase = source.Address,
-            ReadMemory = _readGuestWord,
-            ReadCleanMemory = _readCleanGuestWord,
-            TraceImageCandidate = SharpEmu.Libs.Gpu.Images.ImageClearTrace.Enabled
-                ? (descriptorSource, candidateKey, heap, address, words) =>
-                    _imageDescriptorTrace.RecordCandidate(source.Hash, descriptorSource, candidateKey, heap, address, words.Span)
-                : null,
-            ReadResidentMemory = _prefetchResidentGuestBytes,
-            ComputeState = ComputeStateOf(source, options),
-            IsRangeMapped = _isRangeMapped,
-        };
+        var inputs = preparation?.Inputs ?? InputsFor(entry.Plan, source, options);
         if (entry.Plan.DeviceRecordCounts is { } counts && !counts.SupportsDescriptors(entry.Plan, inputs))
         {
             if (_speculative)
@@ -1317,6 +1306,32 @@ internal sealed partial class ShaderProgramCache
     private ProgramKey BuildProgramKey(ShaderSource source) =>
         new(source.Stage, source.Hash, (uint)source.UserData.Length, source.CodeSize,
             source.ContinuationAddressOffset, StaticState.ToArray());
+
+    private ResourceRuntimeInputs InputsFor(ShaderResourcePlan plan, ShaderSource source, StageCompileOptions options)
+    {
+        // The readers belong to this cache. A graphics binding has no dispatch state and holds the
+        // original user-data array, so its contents and guest descriptor memory are still read live.
+        ref var last = ref (source.Stage == ShaderStage.Pixel ? ref _pixelInputs : ref _preRasterInputs);
+        bool keep = source.Stage != ShaderStage.Compute && !SharpEmu.Libs.Gpu.Images.ImageClearTrace.Enabled;
+        if (keep && Volatile.Read(ref last) is { } previous && ReferenceEquals(previous.OriginPlan, plan) &&
+            previous.ShaderBase == source.Address && ReferenceEquals(previous.UserData, source.UserData))
+            return previous;
+
+        var inputs = new ResourceRuntimeInputs
+        {
+            OriginPlan = plan, UserData = source.UserData, ShaderBase = source.Address,
+            ReadMemory = _readGuestWord, PrepareWordReads = _prepareGuestWordReads, ReadCleanMemory = _readCleanGuestWord,
+            ReadResidentMemory = _prefetchResidentGuestBytes, IsRangeMapped = _isRangeMapped,
+            ComputeState = ComputeStateOf(source, options),
+            TraceImageCandidate = SharpEmu.Libs.Gpu.Images.ImageClearTrace.Enabled ? TraceCandidates(source.Hash) : null,
+        };
+        if (keep) Volatile.Write(ref last, inputs);
+        return inputs;
+    }
+
+    private Action<uint, uint, ulong, ulong, ReadOnlyMemory<uint>> TraceCandidates(ulong hash) =>
+        (descriptorSource, candidateKey, heap, address, words) =>
+            _imageDescriptorTrace.RecordCandidate(hash, descriptorSource, candidateKey, heap, address, words.Span);
 
     // The compute selector state of a compute stage's inputs, with the dispatch its record counts are proven against.
     private static ComputeSelectorState? ComputeStateOf(ShaderSource source, StageCompileOptions options) =>

@@ -12,6 +12,28 @@ namespace SharpEmu.Libs.Tests.Gpu.GpuCommands;
 
 public sealed class GpuCommandInterpreterMemoryTests
 {
+    [Fact]
+    public void NestedCursorsSurviveGrowthAndTheNextRootStartsFresh()
+    {
+        var stack = new PacketCursorStack();
+        for (uint depth = 1; depth <= PacketCursorStack.MaxDepth; depth++)
+        {
+            stack.Push(new PacketCursor(depth * 0x1000UL, 128));
+            stack.Top.Offset = depth;
+        }
+        while (!stack.IsEmpty)
+        {
+            Assert.Equal((ulong)stack.Depth * 0x1004, stack.CurrentPacketAddress);
+            stack.Pop();
+        }
+        stack.Push(new PacketCursor(0x100, 1));
+        stack.Push(new PacketCursor(0x200, 1));
+        stack.Clear();
+        Assert.Equal(0UL, stack.CurrentPacketAddress);
+        stack.Push(new PacketCursor(0x300, 1));
+        Assert.Equal(0x300UL, stack.CurrentPacketAddress);
+    }
+
     private const uint Nop = PacketOpcode.Nop;
     private const ulong Label = StreamRunner.LabelAddress;
     private const ulong Data = StreamRunner.DataAddress;

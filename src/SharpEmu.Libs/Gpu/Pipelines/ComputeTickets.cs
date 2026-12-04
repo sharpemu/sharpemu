@@ -41,11 +41,12 @@ public sealed class ComputeTickets : IDisposable
     public const int LowWater = 8;
     public const int MaxScanDwords = 4096;
 
-    internal sealed class Ticket
+    internal sealed class Ticket(bool poolable)
     {
+        public readonly bool Poolable = poolable;
         public object? Owner;
         public ulong Address;
-        public ComputeStageRegisters Compute = null!;
+        public readonly ComputeStageRegisters Compute = new();
         public uint GroupsX;
         public uint GroupsY;
         public uint GroupsZ;
@@ -67,7 +68,6 @@ public sealed class ComputeTickets : IDisposable
         public void Reset()
         {
             Owner = null;
-            Compute = null!;
             Kept = null;
             Entry = null;
             BaseSource = null;
@@ -90,6 +90,8 @@ public sealed class ComputeTickets : IDisposable
     private readonly Thread[] _threads;
     private readonly Queue<Ticket> _lead = new();
     private readonly ConcurrentQueue<Ticket> _spare = new();
+    // Only the command thread creates tickets. Overflow tickets serve their request once.
+    private int _poolableTickets;
     private object? _currentOwner;
     private ulong _currentAddress;
     private bool _hasCurrent;
@@ -137,6 +139,8 @@ public sealed class ComputeTickets : IDisposable
     public bool Verify { get; }
 
     internal int LeadCount => _lead.Count;
+
+    internal int SpareCount => _spare.Count;
 
     // The interpreter marks the direct dispatch packet it executes; only that dispatch takes a ticket.
     public void BeginDispatch(object owner, ulong address)
@@ -193,27 +197,47 @@ public sealed class ComputeTickets : IDisposable
     // A dispatch the scan predicted: copied registers, then a worker rebinds it if a kept program matches.
     internal void Request(object owner, ulong address, ComputeStageRegisters compute, uint groupsX, uint groupsY, uint groupsZ, uint initiator)
     {
-        RequestObserver?.Invoke(address, compute, groupsX, groupsY, groupsZ, initiator);
+        if (RequestObserver is { } observer)
+        {
+            if (owner is GpuCommandInterpreter interpreter)
+            {
+                interpreter.DetachTicketShadow(compute);
+            }
+            observer(address, compute, groupsX, groupsY, groupsZ, initiator);
+        }
         if (_lead.Count >= MaxLead)
         {
             return;
         }
 
-        var ticket = _spare.TryDequeue(out var spare) ? spare : new Ticket();
+        var kept = _pipelines.FindWorkerRebind(compute, initiator, forDeferral: false);
+        if (kept is null)
+        {
+            return;
+        }
+
+        if (!_spare.TryDequeue(out var ticket))
+        {
+            var poolable = _poolableTickets < MaxLead + _threads.Length;
+            ticket = new Ticket(poolable);
+            if (poolable)
+            {
+                _poolableTickets++;
+            }
+        }
         ticket.Owner = owner;
         ticket.Address = address;
-        ticket.Compute = compute.Copy();
         ticket.GroupsX = groupsX;
         ticket.GroupsY = groupsY;
         ticket.GroupsZ = groupsZ;
         ticket.Initiator = initiator;
-        ticket.GpuThreadCounts = false;
-        if (!_pipelines.PrepareComputeTicket(ticket))
-        {
-            Recycle(ticket);
-            return;
-        }
-
+        ticket.Kept = kept;
+        ticket.Entry = kept.Entry;
+        ticket.BaseSource = kept.Source;
+        ticket.SystemRegisters = kept.SystemRegisters;
+        ticket.GpuThreadCounts = kept.GpuThreadCounts;
+        ticket.Registrations = kept.Registrations;
+        compute.CopyTo(ticket.Compute);
         Interlocked.Increment(ref Requested);
         _lead.Enqueue(ticket);
         if (_queue is not null)
@@ -287,7 +311,10 @@ public sealed class ComputeTickets : IDisposable
     internal void Recycle(Ticket ticket)
     {
         ticket.Reset();
-        _spare.Enqueue(ticket);
+        if (ticket.Poolable)
+        {
+            _spare.Enqueue(ticket);
+        }
     }
 
     private void DropBefore(object owner, ulong address)

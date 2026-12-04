@@ -25,10 +25,12 @@ internal struct ColorTargetStates
 
 internal struct DrawState
 {
+    public TargetLayoutStamp Targets;
     public ColorTargetStates Colors;
     public uint ColorCount;
     public DepthAttachmentState Depth;
     public bool DepthResolved;
+    public bool WritesStencil;
     public bool PixelActive;
     public RenderingState Rendering;
     public GraphicsPrograms Programs;
@@ -39,14 +41,21 @@ internal struct DrawState
 
     public void Begin(int startInstanceUserData, int baseVertexUserData = -1)
     {
-        BaseVertexUserData = baseVertexUserData;
+        Targets = default;
         ColorCount = 0;
         Depth = default;
         DepthResolved = false;
         PixelActive = true;
         Rendering.ColorAttachmentCount = 0;
         Programs = null!;
+        SetDrawOffsets(startInstanceUserData, baseVertexUserData);
+    }
+
+    // A rented draw already has its initial state. Only these two offsets come from the new packet.
+    public void SetDrawOffsets(int startInstanceUserData, int baseVertexUserData)
+    {
         StartInstanceUserData = startInstanceUserData;
+        BaseVertexUserData = baseVertexUserData;
     }
 
     public static ReadOnlySpan<ColorTargetState> BoundColors(ref DrawState state) =>

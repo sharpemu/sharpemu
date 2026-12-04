@@ -12,7 +12,10 @@ public sealed partial class RenderExecutor
 
     private bool DrawWritesMemory(ShaderStageResources stage) =>
         stage.Program is { } program &&
-        (program.UsesDeviceAddresses || WritesStorageImage(program) || HasBufferWrites(stage));
+        (UsesNonBufferMemory(program) || HasBufferWrites(stage));
+
+    private static bool UsesNonBufferMemory(ShaderProgramInfo program) =>
+        program.UsesDeviceAddresses || WritesStorageImage(program);
 
     private bool HasBufferWrites(ShaderStageResources stage)
     {

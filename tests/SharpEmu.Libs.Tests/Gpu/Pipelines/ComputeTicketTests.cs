@@ -44,6 +44,88 @@ public sealed class ComputeTicketTests
     }
 
     [Fact]
+    public void ARecycledTicketOverwritesItsWholePrivateSnapshotBeforePublication()
+    {
+        using var fatal = new FatalScope();
+        var (cache, tickets) = CreateCache(workers: -1);
+        using var pool = tickets;
+        var compute = KeptBanks(cache, out _).Shader.Compute;
+        var kept = Assert.IsType<KeptComputeProgram>(cache.FindDeferrableKept(compute, Initiator));
+        var clean = compute.Copy();
+        compute.UserScalars.Set(31, 0xfeed, UserScalarKind.Region);
+        for (var pass = 0; pass < 2; pass++)
+        {
+            compute.UserScalars.Set(0, (uint)pass + 1, UserScalarKind.BufferResource);
+            var expected = compute.Copy();
+            tickets.Request(Owner, PacketAddress, compute, 2, 1, 1, Initiator);
+            clean.CopyTo(compute);
+            compute.ThreadsX++;
+            tickets.RunManual();
+            tickets.BeginDispatch(Owner, PacketAddress);
+            var ticket = Assert.IsType<ComputeTickets.Ticket>(tickets.TryTake(kept, expected, Initiator, 2, 1, 1));
+            Assert.Equal(expected.UserScalars.Count, ticket.Compute.UserScalars.Count);
+            Assert.True(expected.UserScalars.ValueSpan(32).SequenceEqual(ticket.Compute.UserScalars.ValueSpan(32)));
+            Assert.True(expected.UserScalars.KindSpan(32).SequenceEqual(ticket.Compute.UserScalars.KindSpan(32)));
+            Assert.Equal((uint)pass + 1, ticket.Program!.Input.Stage.Resources.UserData[0]);
+            Assert.Equal(expected.ThreadsX, ticket.Program.Input.ThreadsX);
+            tickets.Recycle(ticket);
+            tickets.EndDispatch();
+            clean.CopyTo(compute);
+        }
+    }
+
+    [Fact]
+    public void SerialDispatchRefreshesDimensionsAndUserDataAfterDeferral()
+    {
+        using var fatal = new FatalScope();
+        var (cache, tickets) = CreateCache(workers: 0);
+        using var pool = tickets;
+        const uint threadDimensions = Initiator | (1u << 5);
+        var banks = Banks();
+        var first = cache.GetComputeProgram(banks, threadDimensions, 1, 1, 1);
+        var compute = banks.Shader.Compute;
+        var kept = Assert.IsType<KeptComputeProgram>(cache.FindDeferrableKept(compute, threadDimensions));
+        var inputs = new DeferredDispatchInputs();
+        compute.UserScalars.Set(0, 1, UserScalarKind.Unknown);
+        Assert.True(cache.ClaimDeferral(kept, compute, 2, 1, 1, threadDimensions, inputs));
+        compute.UserScalars.Set(0, 2, UserScalarKind.Unknown);
+        Assert.True(cache.RunDeferredRebind(inputs, out var deferred));
+        var serial = cache.GetComputeProgram(banks, threadDimensions, 3, 1, 1);
+        Assert.Equal(0u, first.Input.Stage.Resources.UserData[0]);
+        Assert.Equal(1u, deferred.Input.Stage.Resources.UserData[0]);
+        Assert.Equal(2u, serial.Input.Stage.Resources.UserData[0]);
+        Assert.Equal(2u, deferred.Input.DispatchThreadsX);
+        Assert.Equal(3u, serial.Input.DispatchThreadsX);
+        Assert.Equal(3u, kept.DimensionX);
+        Assert.Equal(2u, kept.Registers!.UserScalars.Values[0]);
+    }
+
+    [Fact]
+    public void TicketSourceEqualityIgnoresOnlyTheReboundUserData()
+    {
+        using var fatal = new FatalScope();
+        var (cache, tickets) = CreateCache(workers: 0);
+        using var pool = tickets;
+        var compute = KeptBanks(cache, out _).Shader.Compute;
+        var kept = Assert.IsType<KeptComputeProgram>(cache.FindDeferrableKept(compute, Initiator));
+        tickets.Request(Owner, PacketAddress, compute, 2, 1, 1, Initiator);
+        tickets.BeginDispatch(Owner, PacketAddress);
+        var ticket = Assert.IsType<ComputeTickets.Ticket>(tickets.TryTake(kept, compute, Initiator, 2, 1, 1));
+        var source = ticket.BaseSource!;
+        bool Matches(ShaderSource changed)
+        {
+            kept.Source = changed;
+            return ShaderPipelineCache.TicketMatches(ticket, kept, compute, Initiator, 2, 1, 1);
+        }
+        Assert.True(Matches(source with { Registered = source.Registered with { }, UserData = [42] }));
+        Assert.False(Matches(source with { Registered = source.Registered with { ScratchDwords = source.Registered.ScratchDwords + 1 } }));
+        Assert.False(Matches(source with { Hash = source.Hash ^ 1 }));
+        Assert.False(Matches(source with { UserDataBase = source.UserDataBase + 1 }));
+        Assert.False(Matches(source with { Stage = SharpEmu.ShaderCompiler.Resources.ShaderStage.Pixel }));
+        tickets.Recycle(ticket);
+    }
+
+    [Fact]
     public void ChangedRegistersRefuseTheTicket()
     {
         using var fatal = new FatalScope();
@@ -160,6 +242,138 @@ public sealed class ComputeTicketTests
 
         Assert.Equal(new[] { "22 2 1 1 41", "33 3 1 1 41" }, requested);
         Assert.Equal(4, runner.Host.Calls.Count(call => call.StartsWith("dispatch", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public void LaterScansCannotChangeAnObserversRetainedRegisters()
+    {
+        var (_, tickets) = CreateCache(workers: 0);
+        using var pool = tickets;
+        var runner = new StreamRunner();
+        runner.Host.ComputeTickets = tickets;
+        var observed = new List<ComputeStageRegisters>();
+        tickets.RequestObserver = (_, compute, _, _, _, _) => observed.Add(compute);
+        uint[] Dispatch() => StreamRunner.Packet(PacketOpcode.DispatchDirect, 1, 1, 1, 0x41);
+        uint[] Set(uint value) => StreamRunner.Packet(PacketOpcode.SetShaderRegister, ShaderRegisterOffset.ComputeUserData0, value);
+        uint[] Sync() => StreamRunner.Packet(PacketOpcode.PfpSyncMe, 0);
+        runner.Run(Dispatch(), Set(7), Dispatch(), Set(11), Dispatch(), Sync(), Dispatch(), Set(22), Dispatch());
+        Assert.Equal(3, observed.Count);
+        Assert.Same(observed[0], observed[1]);
+        Assert.Equal(11u, observed[0].UserScalars.Values[0]);
+        Assert.Equal(22u, observed[2].UserScalars.Values[0]);
+    }
+
+    [Fact]
+    public void AnObserverInstalledDuringTheFirstScanReadCanKeepItsRegisters()
+    {
+        var (_, tickets) = CreateCache(workers: 0);
+        using var pool = tickets;
+        var runner = new StreamRunner();
+        runner.Host.ComputeTickets = tickets;
+        ComputeStageRegisters? retained = null;
+        uint[] Dispatch() => StreamRunner.Packet(PacketOpcode.DispatchDirect, 1, 1, 1, 0x41);
+        uint[] Set(uint word) => StreamRunner.Packet(PacketOpcode.SetShaderRegister, ShaderRegisterOffset.ComputeUserData0, word);
+        var firstDispatch = Dispatch();
+        var scanAddress = StreamRunner.CommandAddress + (uint)firstDispatch.Length * sizeof(uint);
+        runner.Host.BeforeGuestRead = address =>
+        {
+            if (address == scanAddress)
+            {
+                runner.Host.BeforeGuestRead = null;
+                tickets.RequestObserver = (_, compute, _, _, _, _) =>
+                {
+                    retained = compute;
+                    tickets.RequestObserver = null;
+                };
+            }
+        };
+
+        runner.Run(firstDispatch, Set(11), Dispatch(), StreamRunner.Packet(PacketOpcode.PfpSyncMe, 0),
+            Dispatch(), Set(22), Dispatch());
+        Assert.Equal(22u, runner.Interpreter.TypedRegisters.Shader.Compute.UserScalars.Values[0]);
+        Assert.NotNull(retained);
+        Assert.Equal(11u, retained.UserScalars.Values[0]);
+    }
+
+    [Fact]
+    public void DrainingAbandonedTicketsBoundsTheIdlePoolWithoutLimitingAdmissions()
+    {
+        const int pairs = 1536;
+        using var fatal = new FatalScope();
+        using var release = new ManualResetEventSlim();
+        var started = 0;
+        var (cache, tickets) = CreateCache(ComputeTickets.WorkerCount, beginWorker: _ =>
+        {
+            Interlocked.Increment(ref started);
+            release.Wait();
+        });
+        int sparesWhileRunning;
+        try
+        {
+            var runner = new StreamRunner();
+            var banks = runner.Interpreter.TypedRegisters;
+            KeptBanks(cache, out _).Shader.Compute.CopyTo(banks.Shader.Compute);
+            runner.Host.ComputeTickets = tickets;
+            uint dispatched = 0;
+            var peakLead = 0;
+            runner.Host.OnDispatch = () =>
+            {
+                peakLead = Math.Max(peakLead, tickets.LeadCount);
+                var program = cache.GetComputeProgram(banks, Initiator, 1, 1, 1);
+                Assert.Equal(++dispatched, program.Input.Stage.Resources.UserData[0]);
+            };
+            var packets = new List<uint[]>();
+            for (uint index = 1; index <= pairs * 2; index++)
+            {
+                packets.Add(StreamRunner.Packet(PacketOpcode.SetShaderRegister, ShaderRegisterOffset.ComputeUserData0, index));
+                packets.Add(StreamRunner.Packet(PacketOpcode.DispatchDirect, 1, 1, 1, Initiator));
+                if (index % 2 == 0)
+                {
+                    packets.Add(StreamRunner.Packet(PacketOpcode.PfpSyncMe, 0));
+                }
+            }
+
+            runner.Run(packets.ToArray());
+            tickets.NeedsScan(new object(), 0, out _);
+            Assert.Equal((uint)pairs * 2, dispatched);
+            Assert.Equal(1, peakLead);
+            Assert.Equal(pairs, tickets.Requested);
+            Assert.Equal(0, tickets.Served);
+            Assert.Equal(0, tickets.SpareCount);
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref started) == ComputeTickets.WorkerCount, TimeSpan.FromSeconds(10)));
+            release.Set();
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref started) == pairs, TimeSpan.FromSeconds(30)));
+            sparesWhileRunning = tickets.SpareCount;
+        }
+        finally
+        {
+            release.Set();
+            tickets.Dispose();
+        }
+
+        Assert.Equal(pairs, started);
+        Assert.Equal(ComputeTickets.MaxLead + ComputeTickets.WorkerCount, tickets.SpareCount);
+        Assert.InRange(sparesWhileRunning, 1, ComputeTickets.MaxLead + ComputeTickets.WorkerCount);
+    }
+
+    [Fact]
+    public void ASecondScanStartsWithTheLiveRegistersAfterTheSync()
+    {
+        using var fatal = new FatalScope();
+        var (cache, tickets) = CreateCache(workers: 0);
+        using var pool = tickets;
+        var runner = new StreamRunner();
+        var banks = runner.Interpreter.TypedRegisters;
+        KeptBanks(cache, out _).Shader.Compute.CopyTo(banks.Shader.Compute);
+        runner.Host.ComputeTickets = tickets;
+        var values = new List<uint>();
+        runner.Host.OnDispatch = () => values.Add(cache.GetComputeProgram(banks, Initiator, 1, 1, 1).Input.Stage.Resources.UserData[0]);
+        uint[] Dispatch() => StreamRunner.Packet(PacketOpcode.DispatchDirect, 1, 1, 1, Initiator);
+        uint[] Set(uint value) => StreamRunner.Packet(PacketOpcode.SetShaderRegister, ShaderRegisterOffset.ComputeUserData0, value);
+        runner.Run(Dispatch(), Set(11), Dispatch(), StreamRunner.Packet(PacketOpcode.PfpSyncMe, 0),
+            Set(22), Dispatch(), Set(33), Dispatch());
+        Assert.Equal(new uint[] { 0, 11, 22, 33 }, values);
+        Assert.Equal(2, tickets.Served);
     }
 
     // Guests set a dispatch's user data through register tables as often as through register writes; events and annotation
@@ -301,12 +515,13 @@ public sealed class ComputeTicketTests
         Assert.Empty(guest.Compiler.Requests);
     }
 
-    private static (ShaderPipelineCache Cache, ComputeTickets Tickets) CreateCache(int workers, Func<ResolveReadLog, bool>? validate = null, bool verify = false)
+    private static (ShaderPipelineCache Cache, ComputeTickets Tickets) CreateCache(int workers, Func<ResolveReadLog, bool>? validate = null,
+        bool verify = false, Action<ResolveReadLog>? beginWorker = null)
     {
         var guest = new PipelineTestGuest();
         guest.RegisterProgram(CodeAddress, HeaderAddress, PipelineTestGuest.EndProgram);
         var cache = new ShaderPipelineCache(guest.Context, guest.Host, guest.Compiler, guest.Registry);
-        var tickets = new ComputeTickets(cache, static _ => { }, static () => { }, validate ?? (static _ => true), workers, verify);
+        var tickets = new ComputeTickets(cache, beginWorker ?? (static _ => { }), static () => { }, validate ?? (static _ => true), workers, verify);
         cache.Tickets = tickets;
         return (cache, tickets);
     }

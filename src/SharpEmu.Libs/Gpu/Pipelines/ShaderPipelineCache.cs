@@ -131,7 +131,12 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             return meshSource;
         }
 
-        return new ShaderSource(header.Shader, hash, userData, userDataBase, stage);
+        if (Volatile.Read(ref header.LastSource) is { } previous && previous.Stage == stage &&
+            previous.Hash == hash && previous.UserDataBase == userDataBase && ReferenceEquals(previous.UserData, userData))
+            return previous;
+        var source = new ShaderSource(header.Shader, hash, userData, userDataBase, stage);
+        Volatile.Write(ref header.LastSource, source);
+        return source;
     }
 
     // The header a pair found last stays its header while no shader was registered since.
@@ -669,6 +674,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         borrowed = false;
         // Headerless frontends reread each draw's shader; that wrapper is not pixel input state.
         object headerKey = header.Shader is { HeaderAddress: 0, Frontend: not null, InputSemanticsCount: 0 } ? _registry : header;
+        var stencilBound = depthBound && banks.Context.ShaderInterface.DepthShaderControl.StencilRefExportEnable &&
+            DepthTargetResolver.UsesPixelStencilReference(banks.Context, _host.ShaderStencilExportSupported);
         var key = new PixelInputKey(banks.Stamp(RegisterStamp.ColorTargets, RegisterStamp.ShaderInterface), PixelOutputBlend(banks.Context), headerKey,
             header.Registrations, header.Shader.ScratchDwords, source.Hash,
             Pack(targetExportMapping), targetExportMapping.Length, depthBound, stencilBound);
@@ -698,7 +705,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     {
         var shaderInterface = context.ShaderInterface;
         var pixelProgram = _programs.Decode(source);
-        var attributes = GetPixelAttributes(pixelProgram);
+        var inputs = InterpolatedAttributeCache.GetValue(pixelProgram, CollectPixelInputs);
+        var attributes = inputs.Attributes;
         attributeCount = attributes.Length == 0 ? 0 : attributes[^1] + 1;
         var inputCount = shaderInterface.PixelInputControl & 0x3Fu;
         if (inputCount == 0)
@@ -775,18 +783,25 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         return resolved;
     }
 
-    // The interpolated attributes a pixel program reads, ascending. A program never changes, and this
-    // was rebuilt with LINQ on every draw.
-    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Gen5ShaderProgram, uint[]> InterpolatedAttributeCache = new();
+    // The decoded program fixes which attributes it reads; SPI_PS_INPUT_CNTL can still change their locations per draw.
+    private sealed record PixelInputs(uint[] Attributes, bool HasHalfInterpolation);
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Gen5ShaderProgram, PixelInputs> InterpolatedAttributeCache = new();
+
+    private static PixelInputs CollectPixelInputs(Gen5ShaderProgram program)
+    {
+        SortedSet<uint>? attributes = null;
+        var hasHalf = false;
+        foreach (var instruction in program.Instructions)
+        {
+            if (instruction.Control is not Gen5InterpolationControl interpolation) continue;
+            (attributes ??= new()).Add(interpolation.Attribute);
+            hasHalf |= Gen5PixelInputMapping.IsHalfInterpolation(instruction.Opcode);
+        }
+        return new(attributes?.ToArray() ?? [], hasHalf);
+    }
 
     internal uint[] GetPixelAttributes(Gen5ShaderProgram program) =>
-        InterpolatedAttributeCache.GetValue(program, static program => program.Instructions
-            .Select(static instruction => instruction.Control)
-            .OfType<Gen5InterpolationControl>()
-            .Select(static control => control.Attribute)
-            .Distinct()
-            .Order()
-            .ToArray());
+        InterpolatedAttributeCache.GetValue(program, CollectPixelInputs).Attributes;
 
     private bool SameVertexTables(KeptVertexInput kept, VertexTableMetadata tables, uint[] userData)
     {
@@ -1285,7 +1300,12 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 
     // On the command thread: the kept program a direct dispatch would rebind, when a deferred dispatch worker may rebind it
     // (as a ticket worker could), or null.
-    internal KeptComputeProgram? FindDeferrableKept(ComputeStageRegisters compute, uint dispatchInitiator)
+    internal KeptComputeProgram? FindDeferrableKept(ComputeStageRegisters compute, uint dispatchInitiator) =>
+        FindWorkerRebind(compute, dispatchInitiator, forDeferral: true);
+
+    // Tickets can supply the rebind of a predicted kernel. A deferred run must leave the kernel
+    // prediction itself on the command thread.
+    internal KeptComputeProgram? FindWorkerRebind(ComputeStageRegisters compute, uint dispatchInitiator, bool forDeferral)
     {
         if (_registry.HasFrontend || _keptComputes is not { } all || !all.TryGetValue(compute.Address, out var keptList))
         {
@@ -1304,7 +1324,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             }
         }
 
-        return kept is { Entry: { HasShaderCalls: false } entry, Source: not null, Kernel: null } &&
+        return kept is { Entry: { HasShaderCalls: false } entry, Source: not null } && (!forDeferral || kept.Kernel is null) &&
             SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.CanMaterializeFast(entry.Plan)
             ? kept
             : null;
@@ -1337,6 +1357,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         inputs.GroupsZ = dimensionZ;
         inputs.Initiator = dispatchInitiator;
         compute.CopyTo(inputs.Compute);
+        // Only a kept Program reads the last dispatch's user scalars and dimensions. The next
+        // synchronous resolve refreshes them together in KeepComputeProgram.
         kept.Program = null;
         return true;
     }
@@ -1354,7 +1376,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         ReferenceEquals(ticket.Kept, kept) && ReferenceEquals(ticket.Entry, kept.Entry) && ticket.Registrations == ShaderHeaderRegistry.Registrations &&
         ticket.Initiator == dispatchInitiator && ticket.GroupsX == dimensionX && ticket.GroupsY == dimensionY && ticket.GroupsZ == dimensionZ &&
         ticket.GpuThreadCounts == kept.GpuThreadCounts && ticket.SystemRegisters == kept.SystemRegisters &&
-        kept.Source is { } source && ticket.BaseSource is { } baseSource && (baseSource with { UserData = source.UserData }) == source &&
+        kept.Source is { } source && ticket.BaseSource is { } baseSource &&
+        baseSource.Registered == source.Registered && baseSource.Hash == source.Hash && baseSource.UserDataBase == source.UserDataBase && baseSource.Stage == source.Stage &&
         SameComputeShape(ticket.Compute, compute) && SameUserScalars(ticket.Compute.UserScalars, compute.UserScalars, compute.UserScalarCount);
 
     private ComputeProgram TakeComputeTicket(ComputeTickets tickets, ComputeTickets.Ticket ticket, KeptComputeProgram kept, ProgramSourceEntry entry,

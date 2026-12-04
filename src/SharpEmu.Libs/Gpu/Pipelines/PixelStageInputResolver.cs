@@ -90,17 +90,17 @@ public static class PixelStageInputResolver
             }
         }
 
-        var interpolators = new uint[PixelInputInfo.InterpolatorCount];
+        Span<uint> interpolators = stackalloc uint[PixelInputInfo.InterpolatorCount];
         for (var index = 0u; index < inputCount; index++)
         {
             // An unwritten slot maps attribute n to parameter n.
-            interpolators[index] = (shaderInterface.PixelInterpolatorWritten & (1u << (int)index)) != 0
+            interpolators[(int)index] = (shaderInterface.PixelInterpolatorWritten & (1u << (int)index)) != 0
                 ? shaderInterface.PixelInterpolatorSettings[index]
                 : index;
         }
 
-        var outputModes = new byte[PixelInputInfo.TargetCount];
-        var mappings = new ColorComponentMap[PixelInputInfo.TargetCount];
+        Span<byte> outputModes = stackalloc byte[PixelInputInfo.TargetCount];
+        Span<ColorComponentMap> mappings = stackalloc ColorComponentMap[PixelInputInfo.TargetCount];
         for (var index = 0; index < PixelInputInfo.TargetCount; index++)
         {
             outputModes[index] = targetOutputModes[index];
@@ -139,5 +139,9 @@ public static class PixelStageInputResolver
                  !shaderInterface.AlphaToMask),
             ExecuteOnNoop = control.ExecuteOnNoop,
         };
+        interpolators[..(int)inputCount].CopyTo(info.InterpolatorSettings);
+        outputModes.CopyTo(info.TargetOutputModes);
+        mappings.CopyTo(info.TargetExportMappings);
+        return info;
     }
 }

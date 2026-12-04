@@ -87,6 +87,86 @@ public sealed class RepeatDrawTests : IDisposable
         return (repeat, full);
     }
 
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(false, true, true)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(true, false, true)]
+    public void DrawWriteFlagsFollowTheCurrentStageDescriptors(bool pixelActive, bool storageImage, bool deviceAddresses)
+    {
+        var banks = Banks(withPixel: pixelActive);
+        var buffer = new BufferResourceInfo(false, true, false, false, false, 16);
+        var pixel = Program(ShaderStageKind.Pixel, buffers: [buffer], images: [new(ImageResourceClass.Storage, storageImage)],
+            usesDeviceAddresses: deviceAddresses);
+        var vertex = Program(ShaderStageKind.Vertex, buffers: [buffer]);
+        foreach (var (vertexAddress, pixelAddress) in new[] { (0ul, VertexBase), (VertexBase, 0ul), (0ul, 0ul) })
+        {
+            var vs = Stage(vertex, buffers: [BufferDescriptor(vertexAddress, 4, 16)]);
+            var ps = Stage(pixel, buffers: [BufferDescriptor(pixelAddress, 4, 16)]);
+            _pipelines.Graphics = Programs(vertexBuffers: [new(VertexBase, 16, 4)], vertexStage: vs, pixelStage: ps);
+            _executor.DrawIndexed(7, banks, IndirectIndexed(40));
+            var draw = _sink.Draws[^1];
+            var stages = (vertexAddress != 0 ? Silk.NET.Vulkan.PipelineStageFlags.VertexShaderBit : 0) |
+                (pixelActive && pixelAddress != 0 ? Silk.NET.Vulkan.PipelineStageFlags.FragmentShaderBit : 0);
+            Assert.Equal(ResolvedDrawKind.Draw, draw.Kind);
+            Assert.Equal(stages, draw.WriteStages);
+            Assert.Equal(stages != 0 || (pixelActive && (storageImage || deviceAddresses)), draw.WritesMemory);
+        }
+    }
+
+    [Fact]
+    public void VertexWriteDoesNotHideInvalidPixelBuffer()
+    {
+        var buffer = new BufferResourceInfo(false, true, false, false, false, 16);
+        var vs = Stage(Program(ShaderStageKind.Vertex, buffers: [buffer]), buffers: [BufferDescriptor(VertexBase, 4, 16)]);
+        var ps = Stage(Program(ShaderStageKind.Pixel, buffers: [buffer]), buffers: [[0u]]);
+        _pipelines.Graphics = Programs(vertexBuffers: [new(VertexBase, 16, 4)], vertexStage: vs, pixelStage: ps);
+        var error = Assert.Throws<RenderExecutorFatalException>(() => _executor.DrawIndexed(7, Banks(), IndirectIndexed(40)));
+        Assert.Contains("written buffer descriptor is too short", error.Message);
+        Assert.Empty(_sink.Draws);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ReusedDrawTakesOnlyTheNewDrawsOffsetsAndTargets(bool indexed)
+    {
+        _pipelines.Graphics = Programs(vertexBuffers: [new(VertexBase, 16, 4)]);
+        _executor.DrawIndexed(7, Banks(withDepth: true),
+            IndirectIndexed(40) with { StartInstanceUserData = 3, BaseVertexUserData = 4 });
+        var previous = Assert.Single(_sink.Draws);
+        Assert.True(previous.State.Depth.HasTarget);
+        _pool.Return(previous);
+
+        if (indexed)
+            _executor.DrawIndexed(8, Banks(), IndirectIndexed(24) with { StartInstanceUserData = 5, BaseVertexUserData = 6 });
+        else
+            _executor.DrawAuto(8, Banks(), Auto(24) with { StartInstanceUserData = 5, BaseVertexUserData = 6 });
+
+        var next = _sink.Draws[1];
+        Assert.Same(previous, next);
+        Assert.Equal(ResolvedDrawKind.Draw, next.Kind);
+        Assert.False(next.State.Depth.HasTarget);
+        Assert.Equal(1u, next.State.ColorCount);
+        Assert.Equal(5, next.State.StartInstanceUserData);
+        Assert.Equal(6, next.State.BaseVertexUserData);
+    }
+
+    [Fact]
+    public void RepeatedIndirectDrawKeepsItsOriginalAttachmentWitness()
+    {
+        var banks = Banks(withDepth: true).Snapshot();
+        var template = Template(banks, IndirectIndexed(40));
+        var (repeat, full) = RepeatAndResolve(template, banks, IndirectIndexed(24));
+        Assert.NotNull(template.State.Targets.Epoch);
+        Assert.Equal(template.State.Targets, repeat.State.Targets);
+        Assert.Equal(template.State.Targets, full.State.Targets);
+        banks.MarkWritten(1u << (int)RegisterStamp.ColorTargets);
+        _executor.DrawIndexed(9, banks, IndirectIndexed(24));
+        Assert.NotEqual(template.State.Targets, _sink.Draws[^1].State.Targets);
+    }
+
     [Fact]
     public void ARepeatRecordsWhatAFullResolveOfItsArgumentsRecords()
     {

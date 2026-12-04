@@ -125,7 +125,7 @@ public static partial class ResourceMaterializer
         {
             var candidate = plan.NormalizeImageDescriptor is null ? CaptureGuard(plan, materialized) : null;
             var originalSamplers = materialized.Samplers;
-            if (!BuildSpecialization(plan, materialized, out nextSnapshot, out nextSpecialization, out failure, captureIndirectImageFailure))
+            if (!BuildSpecialization(plan, materialized, RecordsPixelMipStatistics(plan), out nextSnapshot, out nextSpecialization, out failure, captureIndirectImageFailure))
                 return false;
             if (candidate is not null && MatchesGuard(plan, materialized, candidate, checkSamplers: false))
             {
@@ -167,6 +167,33 @@ public static partial class ResourceMaterializer
         public required uint[][] Images;
         public required uint[][] Samplers;
         public required ResourceSpecialization Specialization;
+        public required bool RecordsPixelMipStatistics;
+        // Slot changes only affect the per-draw snapshot. Recording also puts the enable bit in the binding layout.
+        public uint IgnoredEnableBits => RecordsPixelMipStatistics ? 0u : ResourceSnapshot.MipStatisticsEnableWordMask;
+        private int _distinctFirstWords;
+
+        // MatchesOutput and MatchesMemo have compared every non-statistics bit. If word zero
+        // distinguishes every descriptor, changing words five and six cannot create an alias.
+        public bool StatisticsKeepGroups()
+        {
+            if (Specialization.ImageDescriptorGroups.Count != 0 || KeyImages.Length > 16) return false;
+            if (KeyImages.Length <= 1) return true;
+            var known = Volatile.Read(ref _distinctFirstWords);
+            if (known != 0) return known > 0;
+            for (int i = 0; i < KeyImages.Length; i++)
+            {
+                var words = KeyImages[i];
+                if (words.Length == 0) return false;
+                for (int j = 0; j < i; j++)
+                    if (words[0] == KeyImages[j][0])
+                    {
+                        Volatile.Write(ref _distinctFirstWords, -1);
+                        return false;
+                    }
+            }
+            Volatile.Write(ref _distinctFirstWords, 1);
+            return true;
+        }
     }
 
     private const int SpecializationMemoEntries = 8;
@@ -181,6 +208,9 @@ public static partial class ResourceMaterializer
         $"fast_materializations={_fastMaterializations.Take()} fast_specialization_hits={_fastSpecializationHits.Take()} fast_statistics_hits={_fastStatisticsHits.Take()}");
 
     private sealed record FastOrigin(ShaderResourcePlan Plan, ResourceRuntimeInputs Inputs);
+
+    private static object OriginOf(ShaderResourcePlan plan, ResourceRuntimeInputs inputs) =>
+        ReferenceEquals(inputs.OriginPlan, plan) ? inputs : new FastOrigin(plan, inputs);
 
     [ThreadStatic]
     private static MaterializationTally.Outcome _lastFastOutcome;
@@ -197,13 +227,18 @@ public static partial class ResourceMaterializer
     public static bool? RevalidateFast(ResourceSnapshot snapshot)
     {
         using var independent = new IndependentReads();
-        if (snapshot.Origin is not FastOrigin origin)
+        var (plan, inputs) = snapshot.Origin switch
+        {
+            ResourceRuntimeInputs { OriginPlan: { } bound } current => (bound, current),
+            FastOrigin origin => (origin.Plan, origin.Inputs),
+            _ => default,
+        };
+        if (inputs is null)
         {
             return null;
         }
 
-        var plan = origin.Plan;
-        _lastRevalidateRefused = origin.Inputs.TablePhase is not null;
+        _lastRevalidateRefused = inputs.TablePhase is not null;
         if (_lastRevalidateRefused)
         {
             return false;
@@ -212,7 +247,7 @@ public static partial class ResourceMaterializer
         var output = TakeOutput();
         try
         {
-            return EvaluateInto(plan, origin.Inputs, output) && SameAsOutput(plan, snapshot, output);
+            return EvaluateInto(plan, inputs, output) && SameAsOutput(plan, snapshot, output);
         }
         finally
         {
@@ -338,11 +373,12 @@ public static partial class ResourceMaterializer
         return true;
     }
 
-    private static bool SameUnlessStatistics(ReadOnlySpan<uint> key, ReadOnlySpan<uint> current)
+    private static bool SameUnlessStatistics(ReadOnlySpan<uint> key, ReadOnlySpan<uint> current,
+        uint ignoredEnableBits = ResourceSnapshot.MipStatisticsEnableWordMask)
     {
         for (var word = 0; word < current.Length; word++)
         {
-            var mask = word == 5 ? ResourceSnapshot.MipStatisticsEnableWordMask : word == 6 ? ResourceSnapshot.MipStatisticsSlotWordMask : 0u;
+            var mask = word == 5 ? ignoredEnableBits : word == 6 ? ResourceSnapshot.MipStatisticsSlotWordMask : 0u;
             if (((current[word] ^ key[word]) & ~mask) != 0)
             {
                 return false;
@@ -469,14 +505,16 @@ public static partial class ResourceMaterializer
         var imageCount = info.Images.Count;
         var samplerCount = info.Samplers.Count;
         var memos = Volatile.Read(ref plan.SpecializationMemos);
+        var recordPixelMipStatistics = RecordsPixelMipStatistics(plan);
         SpecializationMemo? memo = null;
         var statisticsDiffer = false;
         if (memos is not null)
         {
             foreach (var candidate in memos)
             {
-                if (candidate is SpecializationMemo entry && MatchesOutput(entry, output, bufferCount, imageCount, samplerCount, out statisticsDiffer) &&
-                    (!statisticsDiffer || entry.Specialization.ImageDescriptorGroups.SequenceEqual(
+                if (candidate is SpecializationMemo entry && entry.RecordsPixelMipStatistics == recordPixelMipStatistics &&
+                    MatchesOutput(entry, output, bufferCount, imageCount, samplerCount, out statisticsDiffer) &&
+                    (!statisticsDiffer || entry.StatisticsKeepGroups() || entry.Specialization.ImageDescriptorGroups.SequenceEqual(
                         OutputImageGroups(output, bufferCount, imageCount, entry.Specialization.Images, info.Images))))
                 {
                     memo = entry;
@@ -485,7 +523,7 @@ public static partial class ResourceMaterializer
             }
         }
 
-        var buffers = new uint[bufferCount][];
+        var buffers = bufferCount == 0 ? Array.Empty<uint[]>() : new uint[bufferCount][];
         for (var index = 0; index < bufferCount; index++)
         {
             var words = output.Source(index);
@@ -520,7 +558,7 @@ public static partial class ResourceMaterializer
                 UserData = userData,
                 DeviceAddressRanges = ranges,
                 MipStatistics = statistics,
-                Origin = new FastOrigin(plan, inputs),
+                Origin = OriginOf(plan, inputs),
             };
             specialization = memo.Specialization;
             failure = ResourceMaterializationFailure.None;
@@ -540,7 +578,7 @@ public static partial class ResourceMaterializer
         }
 
         var materialized = new MaterializedSnapshot { Buffers = buffers, Images = images, Samplers = samplers, FlattenedTable = table, UserData = userData };
-        return SpecializeAndRemember(plan, inputs, materialized, ranges, memos, ref snapshot, ref specialization, out failure);
+        return SpecializeAndRemember(plan, inputs, materialized, ranges, memos, recordPixelMipStatistics, ref snapshot, ref specialization, out failure);
     }
 
     private static List<uint> OutputImageGroups(MaterializationProgram.Output output, int bufferCount, int imageCount,
@@ -585,7 +623,7 @@ public static partial class ResourceMaterializer
         {
             var current = output.Source(bufferCount + index);
             var key = memo.KeyImages[index];
-            if (current.Length != key.Length || !SameUnlessStatistics(key, current))
+            if (current.Length != key.Length || !SameUnlessStatistics(key, current, memo.IgnoredEnableBits))
             {
                 return false;
             }
@@ -633,12 +671,14 @@ public static partial class ResourceMaterializer
         var memos = Volatile.Read(ref plan.SpecializationMemos);
         SpecializationMemo? memo = null;
         var statisticsDiffer = false;
+        var recordPixelMipStatistics = RecordsPixelMipStatistics(plan);
         if (memos is not null)
         {
             foreach (var candidate in memos)
             {
-                if (candidate is SpecializationMemo entry && MatchesMemo(entry, materialized, out statisticsDiffer) &&
-                    (!statisticsDiffer || entry.Specialization.ImageDescriptorGroups.SequenceEqual(
+                if (candidate is SpecializationMemo entry && entry.RecordsPixelMipStatistics == recordPixelMipStatistics &&
+                    MatchesMemo(entry, materialized, out statisticsDiffer) &&
+                    (!statisticsDiffer || entry.StatisticsKeepGroups() || entry.Specialization.ImageDescriptorGroups.SequenceEqual(
                         DescriptorBindingAliases.Group(materialized.Images, entry.Specialization.Images, plan.Info.Images))))
                 {
                     memo = entry;
@@ -679,18 +719,18 @@ public static partial class ResourceMaterializer
                 UserData = materialized.UserData,
                 DeviceAddressRanges = ranges,
                 MipStatistics = statistics,
-                Origin = new FastOrigin(plan, inputs),
+                Origin = OriginOf(plan, inputs),
             };
             specialization = memo.Specialization;
             failure = ResourceMaterializationFailure.None;
             return true;
         }
 
-        return SpecializeAndRemember(plan, inputs, materialized, ranges, memos, ref snapshot, ref specialization, out failure);
+        return SpecializeAndRemember(plan, inputs, materialized, ranges, memos, recordPixelMipStatistics, ref snapshot, ref specialization, out failure);
     }
 
     private static bool SpecializeAndRemember(ShaderResourcePlan plan, ResourceRuntimeInputs inputs, MaterializedSnapshot materialized,
-        DeviceAddressRange[] ranges, object?[]? memos, ref ResourceSnapshot snapshot, ref ResourceSpecialization specialization,
+        DeviceAddressRange[] ranges, object?[]? memos, bool recordPixelMipStatistics, ref ResourceSnapshot snapshot, ref ResourceSpecialization specialization,
         out ResourceMaterializationFailure failure)
     {
         var keyImages = new uint[materialized.Images.Length][];
@@ -720,7 +760,7 @@ public static partial class ResourceMaterializer
             keyBuffers[index * 2 + 1] = words[3];
         }
 
-        if (!BuildSpecialization(plan, materialized, out var nextSnapshot, out var nextSpecialization, out failure, null))
+        if (!BuildSpecialization(plan, materialized, recordPixelMipStatistics, out var nextSnapshot, out var nextSpecialization, out failure, null))
         {
             return false;
         }
@@ -734,6 +774,7 @@ public static partial class ResourceMaterializer
                 KeyImages = keyImages,
                 KeySamplers = keySamplers,
                 KeyBuffers = keyBuffers,
+                RecordsPixelMipStatistics = recordPixelMipStatistics,
                 Images = nextSnapshot.Images,
                 Samplers = nextSnapshot.Samplers,
                 Specialization = nextSpecialization,
@@ -748,7 +789,7 @@ public static partial class ResourceMaterializer
             FlattenedResourceTable = nextSnapshot.FlattenedTable,
             UserData = nextSnapshot.UserData,
             DeviceAddressRanges = ranges,
-            Origin = new FastOrigin(plan, inputs),
+            Origin = OriginOf(plan, inputs),
         };
         specialization = nextSpecialization;
         failure = ResourceMaterializationFailure.None;
@@ -797,7 +838,7 @@ public static partial class ResourceMaterializer
                     continue;
                 }
 
-                var mask = word == 5 ? ResourceSnapshot.MipStatisticsEnableWordMask : word == 6 ? ResourceSnapshot.MipStatisticsSlotWordMask : 0u;
+                var mask = word == 5 ? memo.IgnoredEnableBits : word == 6 ? ResourceSnapshot.MipStatisticsSlotWordMask : 0u;
                 if (((current[word] ^ key[word]) & ~mask) != 0)
                 {
                     return false;
@@ -1901,6 +1942,7 @@ public static partial class ResourceMaterializer
     private static bool BuildSpecialization(
         ShaderResourcePlan plan,
         MaterializedSnapshot snapshot,
+        bool recordPixelMipStatistics,
         out MaterializedSnapshot specializedSnapshot,
         out ResourceSpecialization specialization,
         out ResourceMaterializationFailure failure,
@@ -2100,7 +2142,7 @@ public static partial class ResourceMaterializer
             var storage = baseImage.ResourceClass == ImageResourceClass.Storage;
             image = image with
             {
-                MipStatistics = RecordMipStatistics && plan.Stage == ShaderStage.Pixel && !storage && ((descriptor[5] >> 25) & 1) != 0,
+                MipStatistics = recordPixelMipStatistics && !storage && (descriptor[5] & ResourceSnapshot.MipStatisticsEnableWordMask) != 0,
             };
             var conversionFormat = byteAtomic || (storage && !baseImage.Atomic && GuestImageFormat.IsPacked16Unorm(format))
                 ? format

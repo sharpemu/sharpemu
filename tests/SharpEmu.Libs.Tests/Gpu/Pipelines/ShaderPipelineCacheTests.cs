@@ -45,6 +45,50 @@ public sealed class ShaderPipelineCacheTests : IDisposable
         Assert.Equal(0u, ShaderPipelineCache.ReadVertexOutputCount([], new PixelInputInfo()));
     }
 
+    [Theory]
+    [InlineData(0x342u, false)]
+    [InlineData(0x343u, true)]
+    [InlineData(0x35Au, false)]
+    [InlineData(0u, false)]
+    public void VertexPackedLocationsFollowEachDrawsPixelInputs(uint opcode, bool highAttribute)
+    {
+        var guest = new PipelineTestGuest();
+        var vertex = PipelineTestGuest.MemoryBase + 0x1000;
+        var pixel = PipelineTestGuest.MemoryBase + 0x2000;
+        guest.RegisterProgram(vertex, PipelineTestGuest.MemoryBase + 0x8000, PipelineTestGuest.EndProgram,
+            userDataAddress: PipelineTestGuest.MemoryBase + 0x9000);
+        // One interpolation at attribute 1, or a pixel program with no half interpolation.
+        uint[] shader = opcode == 0 ? PipelineTestGuest.EndProgram :
+            [0xD4000008u | (opcode << 16), 1u | (highAttribute ? 1u << 8 : 0) | (0x103u << 9) | (0x107u << 18), 0xBF810000];
+        guest.RegisterProgram(pixel, PipelineTestGuest.MemoryBase + 0x8100, shader);
+        var cache = new ShaderPipelineCache(guest.Context, guest.Host, guest.Compiler, guest.Registry);
+        var banks = Banks();
+        banks.Shader.Vertex.ExportAddress = vertex;
+        banks.Shader.Pixel.Address = pixel;
+        var mappings = Enumerable.Repeat(ColorComponentMap.Identity, 8).ToArray();
+
+        void Check(uint location, bool packed, bool written)
+        {
+            var registers = banks.ShaderInterfaceForWrite;
+            registers.PixelInputControl = 2;
+            registers.PixelInterpolatorWritten = written ? 2u : 0;
+            registers.PixelInterpolatorSettings[1] = location | (packed ? 1u << 19 : 0);
+            banks.MarkWritten(RegisterStamps.ContextBits);
+            var result = cache.GetGraphicsPrograms(banks, mappings, pixelActive: true, depthBound: false);
+            Assert.True(result.Available);
+            var index = guest.Host.Modules.FindIndex(module => module.ProgramId == result.Vertex.Id);
+            var request = Assert.IsType<FakeCompiledShader>(guest.Host.CompiledShaders[index]).Request;
+            var expected = opcode != 0 && (highAttribute || (packed && written)) ? 1u << (int)(written ? location : 1) : 0;
+            Assert.Equal(expected, request.PackedParameterMask);
+        }
+
+        Check(3, false, true);
+        Check(3, true, true);
+        Check(19, true, true);
+        Check(19, true, false);
+        Check(3, false, true);
+    }
+
     [Fact]
     public void IeeeModeChangesEveryStageKey()
     {

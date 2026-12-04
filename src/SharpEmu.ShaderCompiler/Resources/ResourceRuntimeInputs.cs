@@ -16,6 +16,8 @@ public delegate void GuestWordReadsPreparer(ReadOnlySpan<ulong> addresses);
 // the two memory readers. The clean reader refuses memory the GPU may still own.
 public sealed class ResourceRuntimeInputs
 {
+    // An unmodified set of program inputs can also identify the plan to revalidate.
+    internal ShaderResourcePlan? OriginPlan { get; init; }
     public IReadOnlyList<uint> UserData { get; init; } = [];
     public ulong ShaderBase { get; init; }
     public GuestWordReader? ReadMemory { get; init; }

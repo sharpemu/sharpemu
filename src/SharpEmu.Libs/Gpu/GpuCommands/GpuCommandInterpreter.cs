@@ -502,23 +502,9 @@ public sealed partial class GpuCommandInterpreter
 
             var packet = new PacketContext(header & ~1u, packetAddress, offset, remaining, total);
             _packetAddress = packetAddress;
-            uint consumed;
-            var handlerStarted = SharpEmu.Libs.Diagnostics.PacketHandlerTally.Enabled ? Stopwatch.GetTimestamp() : 0;
-            var waitedBefore = SharpEmu.Libs.Diagnostics.PacketHandlerTally.WaitedTicks;
-            using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.CommandPacketHandler))
-            {
-                var run = header == PacketHeader.Make(5, PacketOpcode.DrawIndexIndirect) && window is not null
-                    ? TryDrawIndexedRun(in packet, window) : 0;
-                consumed = run == 0 ? handler(this, in packet, payload) + 1 : (uint)run * 5;
-                if (run > 1)
-                    _packetSerial += (uint)run - 1;
-            }
-
-            if (handlerStarted != 0)
-            {
-                SharpEmu.Libs.Diagnostics.PacketHandlerTally.Note(opcode, header,
-                    Stopwatch.GetTimestamp() - handlerStarted - (SharpEmu.Libs.Diagnostics.PacketHandlerTally.WaitedTicks - waitedBefore));
-            }
+            var consumed = Diagnostics.PacketHandlerTally.Enabled
+                ? DispatchProfiled(handler, in packet, header, window, payload)
+                : DispatchPacket(handler, in packet, header, window, payload);
 
             // The handler closed a run whose member was poisoned; the packets run again from the rollback point.
             if (_rewind is { } rewind)
@@ -559,6 +545,32 @@ public sealed partial class GpuCommandInterpreter
             execution.At(cursorIndex).Offset += consumed;
             execution.MadeProgress = true;
         }
+    }
+
+    private uint DispatchPacket(PacketHandler handler, in PacketContext packet, uint header, PacketWindow? window, ReadOnlySpan<uint> payload)
+    {
+        if (header == PacketHeader.Make(5, PacketOpcode.DrawIndexIndirect) && window is not null)
+        {
+            var run = TryDrawIndexedRun(in packet, window);
+            if (run != 0)
+            {
+                _packetSerial += (uint)run - 1;
+                return (uint)run * 5;
+            }
+        }
+        return handler(this, in packet, payload) + 1;
+    }
+
+    private uint DispatchProfiled(PacketHandler handler, in PacketContext packet, uint header, PacketWindow? window, ReadOnlySpan<uint> payload)
+    {
+        var started = Stopwatch.GetTimestamp();
+        var waited = Diagnostics.PacketHandlerTally.WaitedTicks;
+        uint consumed;
+        using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.CommandPacketHandler))
+            consumed = DispatchPacket(handler, in packet, header, window, payload);
+        if (started != 0)
+            Diagnostics.PacketHandlerTally.Note(packet.Opcode, header, Stopwatch.GetTimestamp() - started - (Diagnostics.PacketHandlerTally.WaitedTicks - waited));
+        return consumed;
     }
 
     // The packets a deferred dispatch run may hold: shader register writes in the compute range only (a rollback restores
