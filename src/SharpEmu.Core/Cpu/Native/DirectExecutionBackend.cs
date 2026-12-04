@@ -245,7 +245,6 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 
 	private nint _tlsGetValueAddress;
 
-	private nint _queryPerformanceCounterAddress;
 
 	private int _tlsPatchStubOffset;
 
@@ -1149,11 +1148,6 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 			{
 				throw new InvalidOperationException("Failed to resolve kernel32!TlsGetValue");
 			}
-			_queryPerformanceCounterAddress = kernel32 != 0 ? GetProcAddress(kernel32, "QueryPerformanceCounter") : 0;
-			if (_queryPerformanceCounterAddress == 0)
-			{
-				throw new InvalidOperationException("Failed to resolve kernel32!QueryPerformanceCounter");
-			}
 			_setEventAddress = kernel32 != 0 ? GetProcAddress(kernel32, "SetEvent") : 0;
 		}
 		else
@@ -1161,7 +1155,6 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 			// Win64-ABI-compatible helper stubs so the emitted call sites do
 			// not need to change per platform.
 			_tlsGetValueAddress = PosixHostStubs.TlsGetValueStubAddress;
-			_queryPerformanceCounterAddress = PosixHostStubs.QueryPerformanceCounterStubAddress;
 		}
 		_tlsBaseAddress = (nint)VirtualAlloc(null, 4096u, 12288u, 4u);
 		if (_tlsBaseAddress == 0)
@@ -1548,16 +1541,6 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 				0x48, 0x0F, 0xAC, 0xD0, 0x20,
 				0xC3,
 			],
-			"fgxnMeTNUtY" =>
-			[
-				0x48, 0x83, 0xEC, 0x28,
-				0x48, 0x8D, 0x4C, 0x24, 0x20,
-				0x48, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-				0xFF, 0xD0,
-				0x48, 0x8B, 0x44, 0x24, 0x20,
-				0x48, 0x83, 0xC4, 0x28,
-				0xC3,
-			],
 			"j4ViWNHEgww" =>
 			[
 				0x31, 0xC0,
@@ -1786,11 +1769,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 		}
 
 		code.CopyTo(new Span<byte>(memory, code.Length));
-		if (nid == "fgxnMeTNUtY")
-		{
-			*(nint*)((byte*)memory + 11) = _queryPerformanceCounterAddress;
-		}
-		else if (nid == "-2IRUCO--PM" && tscMultiplier != 0)
+		if (nid == "-2IRUCO--PM" && tscMultiplier != 0)
 		{
 			*(ulong*)((byte*)memory + 11) = tscMultiplier;
 		}
@@ -3395,9 +3374,11 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 	private const ulong MaxUserAddress = 0x00007FFFFFFE0000uL;
 	private const uint MEM_FREE = 0x10000u;
 
-	private unsafe void* TryAllocateNearEntry(nuint size)
+	private unsafe void* TryAllocateNearEntry(nuint size) => TryAllocateNearAddress(_entryPoint, size);
+
+	private static unsafe void* TryAllocateNearAddress(ulong address, nuint size)
 	{
-		ulong baseAddress = _entryPoint & ~(AllocationGranularity - 1);
+		ulong baseAddress = address & ~(AllocationGranularity - 1);
 		ulong lowLimit = baseAddress > NearEntryWindow ? baseAddress - NearEntryWindow : 0;
 		if (lowLimit < AllocationGranularity)
 		{
@@ -3779,6 +3760,17 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 
     private unsafe bool PatchTlsLoadInstruction(nint address, int instructionLength, int destinationRegister)
     {
+        // The first 64 Win64 TLS slots live directly in the TEB. Preserve the MOV, its
+        // destination, flags and stack, including the 128 bytes below a guest leaf's RSP.
+        if (OperatingSystem.IsWindows() && _guestTlsBaseTlsIndex < 64)
+        {
+            Span<byte> load = stackalloc byte[instructionLength];
+            new ReadOnlySpan<byte>((void*)address, instructionLength).CopyTo(load);
+            load[0] = 0x65;
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(load[5..], 0x1480 + 8 * _guestTlsBaseTlsIndex);
+            return WriteTlsInstruction(address, load);
+        }
+
         var handler = _tlsHandlerAddress;
         if (destinationRegister != 0)
         {
@@ -3786,22 +3778,58 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
             if (handler == 0)
                 return false;
         }
-        var displacement = (long)handler - ((long)address + 6);
-        if (displacement < int.MinValue || displacement > int.MaxValue)
-        {
-            Interlocked.Increment(ref _tlsOutOfRangeSites);
-            return false;
-        }
-        // REX.W keeps retained operand-size prefixes from changing the call width.
+        // On hosts without an inline slot, jump to a per-site stub before touching the
+        // stack. Even the return address from an in-place CALL would overwrite a leaf local.
+        const int stubSize = 32;
+        nint stub = AllocateTlsLoadStub(address, stubSize);
+        if (stub == 0) return false;
+        Span<byte> code = new((void*)stub, stubSize);
+        ReadOnlySpan<byte> template = [
+            0x48, 0x8d, 0x64, 0x24, 0x80,                         // lea rsp,[rsp-128]
+            0xff, 0x15, 13, 0, 0, 0,                               // call [rip+13] -> handler
+            0x48, 0x8d, 0xa4, 0x24, 0x80, 0, 0, 0,                 // lea rsp,[rsp+128]
+            0xe9, 0, 0, 0, 0                                      // jmp after guest MOV
+        ];
+        template.CopyTo(code);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(code[20..], checked((int)(address + instructionLength - (stub + 24))));
+        System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(code[24..], (long)handler);
+        uint old = 0;
+        if (!VirtualProtect((void*)stub, stubSize, 32u, &old)) return false;
+        FlushInstructionCache(GetCurrentProcess(), (void*)stub, stubSize);
+
         Span<byte> patch = stackalloc byte[instructionLength];
         patch.Fill(0x90);
         patch[0] = 0x48;
-        patch[1] = 0xE8;
-        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(patch[2..], (int)displacement);
+        patch[1] = 0xe9;
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(patch[2..], checked((int)(stub - (address + 6))));
         return WriteTlsInstruction(address, patch);
     }
 
     private int _tlsOutOfRangeSites;
+    private readonly List<nint> _tlsLoadSlabs = [];
+    private int _tlsLoadSlabUsed;
+
+    private unsafe nint AllocateTlsLoadStub(nint site, int size)
+    {
+        const int slabSize = 0x10000;
+        nint slab = _tlsLoadSlabs.Count == 0 ? 0 : _tlsLoadSlabs[^1];
+        if (slab == 0 || _tlsLoadSlabUsed + size > slabSize || Math.Abs((long)(slab - site)) > (long)NearEntryWindow)
+        {
+            slab = (nint)TryAllocateNearAddress((ulong)site, slabSize);
+            if (slab == 0)
+            {
+                Interlocked.Increment(ref _tlsOutOfRangeSites);
+                return 0;
+            }
+            _tlsLoadSlabs.Add(slab);
+            _tlsLoadSlabUsed = 0;
+        }
+        var address = slab + _tlsLoadSlabUsed;
+        uint old = 0;
+        if (!VirtualProtect((void*)address, (nuint)size, 64u, &old)) return 0;
+        _tlsLoadSlabUsed += size;
+        return address;
+    }
 
     private readonly nint[] _tlsRegisterLoadHelpers = new nint[16];
 
@@ -7932,6 +7960,8 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 			VirtualFree((void*)_tlsHandlerAddress, 0u, 32768u);
 			_tlsHandlerAddress = 0;
 		}
+		foreach (var slab in _tlsLoadSlabs) VirtualFree((void*)slab, 0u, 32768u);
+		_tlsLoadSlabs.Clear();
 		if (_hostRspSlotStorage != 0)
 		{
 			VirtualFree((void*)_hostRspSlotStorage, 0u, 32768u);

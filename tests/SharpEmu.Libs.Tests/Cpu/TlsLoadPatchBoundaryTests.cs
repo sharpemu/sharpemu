@@ -48,7 +48,7 @@ public sealed class TlsLoadPatchBoundaryTests
         fixture.Write([0x64, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0], instructionOffset);
         fixture.Protect(0x1000, 0x1000, 0x20);
         fixture.Scan(0, 0x2000);
-        Assert.Equal(new byte[] { 0x48, 0xE8 }, fixture.Read(2, instructionOffset));
+        Assert.Equal(new byte[] { 0x48, 0xE9 }, fixture.Read(2, instructionOffset));
         Assert.Equal(0x40u, fixture.ProtectionAt(instructionOffset));
         Assert.Equal(0x20u, fixture.ProtectionAt(0x1000));
     }
@@ -71,7 +71,7 @@ public sealed class TlsLoadPatchBoundaryTests
 
         foreach (var offset in offsets)
         {
-            Assert.Equal(new byte[] { 0x48, 0xE8 }, fixture.Read(2, offset));
+            Assert.Equal(new byte[] { 0x48, 0xE9 }, fixture.Read(2, offset));
             Assert.Equal(0x90, fixture.Read(1, offset + 9)[0]);
         }
         Assert.Equal(firstPageProtection, fixture.ProtectionAt(0));
@@ -145,7 +145,7 @@ public sealed class TlsLoadPatchBoundaryTests
         Assert.Equal(Code.INVALID, invalid.Code);
         Assert.Equal(3, invalid.Length);
         fixture.Patch(instructions);
-        Assert.Equal(new byte[] { 0x0F, 0x04, 0xC0, 0x48, 0xE8 }, fixture.Read(5));
+        Assert.Equal(new byte[] { 0x0F, 0x04, 0xC0, 0x48, 0xE9 }, fixture.Read(5));
     }
 
     [Theory]
@@ -195,7 +195,7 @@ public sealed class TlsLoadPatchBoundaryTests
         var patched = fixture.Read(instructions.Length);
         Assert.Equal(leadingBytes, patched[..leadingBytes.Length]);
         Assert.Equal(0x48, patched[leadingBytes.Length]);
-        Assert.Equal(0xE8, patched[leadingBytes.Length + 1]);
+        Assert.Equal(0xE9, patched[leadingBytes.Length + 1]);
         foreach (var options in new[] { DecoderOptions.None, DecoderOptions.AMD })
         {
             var prefixStart = leadingBytes.Length;
@@ -203,8 +203,8 @@ public sealed class TlsLoadPatchBoundaryTests
             var decoder = Decoder.Create(64, new ByteArrayCodeReader(patched[prefixStart..]), options);
             decoder.IP = (ulong)fixture.Address + (ulong)prefixStart;
             var instruction = decoder.Decode();
-            Assert.Equal(Code.Call_rel32_64, instruction.Code);
-            Assert.Equal((ulong)fixture.HandlerAddress, instruction.NearBranch64);
+            Assert.Equal(Code.Jmp_rel32_64, instruction.Code);
+            Assert.Equal(fixture.HandlerAddress, Marshal.ReadIntPtr((nint)instruction.NearBranch64 + 24));
         }
     }
 
@@ -223,6 +223,40 @@ public sealed class TlsLoadPatchBoundaryTests
         Assert.Equal(accumulator ^ PatchFixture.ThreadPointer, execute());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public unsafe void ThreadPointerLoadPreservesLeafLocalBelowStack(bool useWindowsSlot)
+    {
+        if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64) return;
+        using var fixture = new PatchFixture();
+        uint slot = uint.MaxValue;
+        try
+        {
+            if (useWindowsSlot)
+            {
+                slot = TlsAlloc();
+                Assert.NotEqual(uint.MaxValue, slot);
+                Assert.True(TlsSetValue(slot, (nint)PatchFixture.ThreadPointer));
+                fixture.SetSlot(slot);
+            }
+            // Save a local at RSP-8, load the thread pointer into R9 and verify both values together.
+            fixture.Patch([0x48, 0xc7, 0x44, 0x24, 0xf8, 0x36, 0, 0, 0,
+                           0x64, 0x4c, 0x8b, 0x0c, 0x25, 0, 0, 0, 0,
+                           0x4c, 0x89, 0xc8, 0x48, 0x33, 0x44, 0x24, 0xf8, 0xc3]);
+            Assert.Equal(PatchFixture.ThreadPointer ^ 0x36ul, ((delegate* unmanaged<ulong>)fixture.Address)());
+        }
+        finally
+        {
+            fixture.SetSlot(uint.MaxValue);
+            if (slot != uint.MaxValue) TlsFree(slot);
+        }
+    }
+
+    [DllImport("kernel32.dll")] private static extern uint TlsAlloc();
+    [DllImport("kernel32.dll")] private static extern bool TlsSetValue(uint slot, nint value);
+    [DllImport("kernel32.dll")] private static extern bool TlsFree(uint slot);
+
     private sealed unsafe class PatchFixture : IDisposable
     {
         public const ulong ThreadPointer = 0x00007FFE00000000;
@@ -232,8 +266,13 @@ public sealed class TlsLoadPatchBoundaryTests
             .GetField("_tlsPatchStubOffset", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(_backend)!;
         private readonly DirectExecutionBackend _backend = new(new ModuleManager());
 
+        private readonly uint _originalSlot;
+
         public PatchFixture()
         {
+            _originalSlot = (uint)typeof(DirectExecutionBackend)
+                .GetField("_guestTlsBaseTlsIndex", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(_backend)!;
+            SetSlot(uint.MaxValue); // Exercise the portable path with the fixture's synthetic handler.
             Assert.NotEqual(0, Address);
             new Span<byte>((void*)Address, 0x4000).Fill(0x90);
             var handler = new Span<byte>((void*)HandlerAddress, 11);
@@ -244,6 +283,8 @@ public sealed class TlsLoadPatchBoundaryTests
             SetField("_tlsHandlerAddress", HandlerAddress);
             SetField("_tlsPatchStubOffset", 0x100);
         }
+
+        public void SetSlot(uint slot) => SetField("_guestTlsBaseTlsIndex", slot);
 
         private void SetField(string name, object value) => typeof(DirectExecutionBackend)
             .GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(_backend, value);
@@ -284,6 +325,7 @@ public sealed class TlsLoadPatchBoundaryTests
         public void Dispose()
         {
             SetField("_tlsHandlerAddress", (nint)0);
+            SetSlot(_originalSlot);
             _backend.Dispose();
             Assert.True(VirtualFree(Address, 0, 0x8000));
         }
