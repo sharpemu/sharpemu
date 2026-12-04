@@ -871,9 +871,12 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public bool HasGpuWrittenCommandData(ulong address, ulong size) =>
             HasPendingMemoryPublication(address, size) ||
-            (_translation.PendingWrites is { } pending && pending.TryGetPending(address, size, out _)) ||
+            (_translation.PendingWrites is { } pending && pending.HasPending(address, size)) ||
             (OnCommandThread && (_commandThread!.HasShadow(address, size) || _commandThread.HasPendingRangeAfter(address, size, 0))) ||
-            (_bufferCache.MayHaveGpuDirtyPages(address, size) && _bufferCache.HasGpuDirtyBytes(address, size));
+            HasDirtyCommandBytes(address, size);
+
+        private bool HasDirtyCommandBytes(ulong address, ulong size) =>
+            _bufferCache.MayHaveGpuDirtyPages(address, size) && _bufferCache.HasGpuDirtyBytes(address, size);
 
         public bool TryReadGuestWaitOperand(ulong address, Span<byte> destination) =>
             OnCommandThread ? ReadOnCommandThread(address, destination, RenderReadSource.Wait) : TryReadGuestOperand(address, destination);

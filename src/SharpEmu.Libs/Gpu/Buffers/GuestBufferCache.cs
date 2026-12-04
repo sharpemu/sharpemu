@@ -1317,24 +1317,32 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
 
         windows.RemoveRange(merged + 1, windows.Count - merged - 1);
-        var window = 0;
-        for (var index = 0; index < spans.Count && window < windows.Count; index++)
+        var spanIndex = 0;
+        var count = spans.Count;
+        foreach (var window in windows)
         {
-            var spanStart = spans[index].Address;
-            var spanEnd = spanStart + spans[index].Size;
-            while (window < windows.Count && windows[window].End <= spanStart)
+            // Skip distant mappings in one search. Nearby and dense windows use the advancing cursor.
+            if (count - spanIndex > 8 && spans[spanIndex + 8].End <= window.Start)
             {
-                window++;
+                var low = spanIndex + 9;
+                var high = count;
+                while (low < high)
+                {
+                    var middle = low + ((high - low) >> 1);
+                    if (spans[middle].End <= window.Start) low = middle + 1;
+                    else high = middle;
+                }
+                spanIndex = low;
             }
 
-            for (var current = window; current < windows.Count && windows[current].Start < spanEnd; current++)
+            for (; spanIndex < count; spanIndex++)
             {
-                var start = Math.Max(spanStart, windows[current].Start);
-                var end = Math.Min(spanEnd, windows[current].End);
-                if (start < end)
-                {
-                    into.Add(new GuestSpan(start, end - start));
-                }
+                var span = spans[spanIndex];
+                if (span.Address >= window.End) break;
+                var start = Math.Max(span.Address, window.Start);
+                var end = Math.Min(span.End, window.End);
+                if (start < end) into.Add(new GuestSpan(start, end - start));
+                if (span.End > window.End) break; // A later window can intersect the same span.
             }
         }
     }
@@ -2151,6 +2159,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     }
 
     private const ulong ReadbackWindowBytes = 512 * 1024;
+    // Reads from a coherent PCI BAR can be slower than the transfer queue for larger pieces.
+    private const ulong MaxMappedReadbackBytes = 256;
+    private const ulong MaxWaitingMappedReadbackBytes = 128;
     private const long HotWindowLifetime = 4096;
     private const int MaxEagerReadbacks = 16;
     private const int MaxAsyncReadbackAttempts = 4;
@@ -2166,12 +2177,24 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // The completed tick at which the pump next looks at the candidates: the earliest one a candidate waits for, or 0 once a
     // landing freed a download.
     private ulong _nextEagerTick = ulong.MaxValue;
+    // Submits still expire cold candidates while their writers wait. Both bounds can wake a scan early.
+    private ulong _submitWriterTick = ulong.MaxValue;
+    private long _submitExpiry = long.MaxValue;
+    private readonly List<ulong> _settledCandidates = new();
     private long _lastEagerPump;
+    private long _lastMappedWindowPoll;
+    private ulong _lastMappedWindowProbe;
+    private byte[]? _capturedBytes;
+    private (ulong Address, ulong Size, ulong Writer, long Registration) _capturedWindow;
     private long _batchSerial;
     private static long _reportedEagerStarted;
     private static long _reportedEagerUsed;
     private static long _reportedEagerStale;
     private static long _reportedEagerMuted;
+    internal static long MappedDemandReadbacks;
+    internal long MappedWindowsCaptured { get; private set; }
+    internal long MappedWindowsConsumed { get; private set; }
+    private static long _reportedMappedWindowsConsumed;
 
     private readonly record struct HotWindow(ulong Key, ulong Address, ulong Size, long LastHit, int Strikes = 0, long MutedUntil = 0);
 
@@ -2192,8 +2215,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             : guestAddress & ~(ReadbackWindowBytes - 1);
 
     // The write that makes a candidate is in the tick being recorded.
-    private void AddEagerCandidate(ulong key)
+    private void AddEagerCandidate(HotWindow hot)
     {
+        var key = hot.Key;
         _eagerCandidates.Add(key);
         var tick = _scheduler.CurrentTick;
         if (!_eagerWaitTicks.TryGetValue(key, out var waiting) || waiting < tick)
@@ -2202,6 +2226,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
 
         _nextEagerTick = Math.Min(_nextEagerTick, tick);
+        _submitWriterTick = Math.Min(_submitWriterTick, tick);
+        _submitExpiry = Math.Min(_submitExpiry, hot.LastHit + HotWindowLifetime + 1);
     }
 
     private void NoteHotReadback(ulong guestAddress, ulong size)
@@ -2271,7 +2297,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         if (_hotWindows.TryGetValue(key, out var hot) && _batchSerial - hot.LastHit <= HotWindowLifetime &&
             _batchSerial >= hot.MutedUntil)
         {
-            AddEagerCandidate(key);
+            AddEagerCandidate(hot);
         }
     }
 
@@ -2283,24 +2309,26 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             return;
         }
 
-        LandEagerReadbacks(readback);
-        if ((_batchSerial & 1023) == 0)
+        if (_eagerDownloads.Count != 0) LandEagerReadbacks(readback);
+        if ((_batchSerial & 1023) == 0 && _hotWindows.Count != 0)
         {
-            foreach (var key in _hotWindows.Where(pair => _batchSerial - pair.Value.LastHit > HotWindowLifetime && _batchSerial >= pair.Value.MutedUntil)
-                         .Select(pair => pair.Key).ToList())
+            foreach (var (key, hot) in _hotWindows)
             {
-                _hotWindows.Remove(key);
+                if (_batchSerial - hot.LastHit > HotWindowLifetime && _batchSerial >= hot.MutedUntil)
+                    _hotWindows.Remove(key);
             }
         }
 
-        if (_eagerCandidates.Count != 0)
+        if (_eagerCandidates.Count != 0 && _eagerDownloads.Count < MaxEagerReadbacks)
         {
-            StartEagerCandidates(_scheduler.Timeline.CompletedTick);
+            var completed = _scheduler.Timeline.CompletedTick;
+            if (completed >= _submitWriterTick || _batchSerial >= _submitExpiry)
+                StartEagerCandidates(completed);
         }
     }
 
     // On the GPU queue thread between command items: lands the finished eager readbacks and starts the candidates whose
-    // writer has completed. While every candidate still waits for its writer and no readback is in flight it is one compare;
+    // writer has completed. A single mapped candidate can capture completed bytes between timeline samples;
     // readbacks in flight are checked at most every EagerLandCheckTicks.
     internal void PumpEagerReadbacks()
     {
@@ -2311,11 +2339,18 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         var now = System.Diagnostics.Stopwatch.GetTimestamp();
         var due = _eagerCandidates.Count != 0 && _scheduler.Timeline.CompletedTick >= _nextEagerTick;
-        if (!due && (_eagerDownloads.Count == 0 || now - _lastEagerPump < EagerLandCheckTicks))
+        if (!due && _eagerDownloads.Count == 0)
         {
+            if (_eagerCandidates.Count == 1 && _nextEagerTick <= _scheduler.Timeline.LastSubmittedTick && HasMappedBuffers &&
+                now - _lastMappedWindowPoll >= EagerLandCheckTicks)
+            {
+                _lastMappedWindowPoll = now;
+                TryCaptureSubmittedWindow(readback);
+            }
             return;
         }
 
+        if (!due && now - _lastEagerPump < EagerLandCheckTicks) return;
         _lastEagerPump = now;
         if (LandEagerReadbacks(readback))
         {
@@ -2342,9 +2377,53 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         _nextEagerTick = next;
     }
 
+    // Capture a completed mapped writer without starting a second-queue GPU read. A later writer can run
+    // immediately. Only a matching on-queue demand may publish this private copy; normal eager tickets retain
+    // their original admission, completion and publication order.
+    private void TryCaptureSubmittedWindow(VulkanAsyncReadback readback)
+    {
+        var tail = _scheduler.CurrentTick - 1;
+        if (tail <= _lastMappedWindowProbe || _scheduler.Timeline.LastSubmittedTick != tail || _faults.HasUnpublishedWrites) return;
+        var entries = _eagerCandidates.GetEnumerator();
+        if (!entries.MoveNext()) return;
+        var key = entries.Current;
+        if (!_hotWindows.TryGetValue(key, out var hot) || hot.Size > MaxMappedReadbackBytes || _batchSerial < hot.MutedUntil ||
+            _batchSerial - hot.LastHit > HotWindowLifetime || !_eagerWaitTicks.TryGetValue(key, out var waiting) || waiting > tail ||
+            FindOwner(hot.Address, hot.Size) is not { IsMapped: true, IsCoherent: true } buffer || buffer.LastGpuWriteTick > tail)
+            return;
+
+        if (!readback.TryAcquireHostRead(tail, wait: false)) return;
+        // Inspect the dirty pieces at most once per completed submission, even for a fragmented window.
+        _lastMappedWindowProbe = tail;
+        var copies = CollectReadbackWindow(buffer, hot.Address, hot.Size, out var begin, out var end);
+        if (copies.Count != 1 || copies[0].Size > MaxMappedReadbackBytes) return;
+        var piece = copies[0];
+        var writer = buffer.LastGpuWriteTickIn(piece.SourceOffset, piece.Size);
+        if (writer == 0 || writer > tail) return;
+        _capturedBytes ??= new byte[MaxMappedReadbackBytes];
+        buffer.MappedRange(piece.SourceOffset, (int)piece.Size).CopyTo(_capturedBytes);
+        _capturedWindow = (piece.Address, piece.Size, writer, _registry.RegistrationSerial);
+        MappedWindowsCaptured++;
+    }
+
+    private bool TryPublishCapturedWindow(DownloadPiece copy)
+    {
+        var captured = _capturedWindow;
+        if (captured.Size == 0 || captured.Address != copy.Address || captured.Size != copy.Size ||
+            captured.Registration != _registry.RegistrationSerial || _faults.HasUnpublishedWrites ||
+            AsyncReadback is not { Idle: true }) return false;
+
+        _capturedWindow = default;
+        if (!TryPublishCurrentDownload(copy.Buffer, copy.Address, captured.Writer, _capturedBytes.AsSpan(0, (int)copy.Size))) return false;
+        MappedWindowsConsumed++;
+        Interlocked.Increment(ref _reportedMappedWindowsConsumed);
+        return true;
+    }
+
     // True when a readback landed.
     private bool LandEagerReadbacks(VulkanAsyncReadback readback)
     {
+        if (_eagerDownloads.Count == 0) return false;
         var landed = false;
         for (var index = _eagerDownloads.Count - 1; index >= 0; index--)
         {
@@ -2364,42 +2443,52 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // before every candidate was looked at.
     private bool StartEagerCandidates(ulong completed)
     {
-        List<ulong>? settled = null;
+        var nextWriter = ulong.MaxValue;
+        var nextExpiry = long.MaxValue;
+        var settled = _settledCandidates;
+        settled.Clear();
         var capped = false;
         foreach (var key in _eagerCandidates)
         {
             if (_eagerDownloads.Count >= MaxEagerReadbacks)
             {
+                // The unvisited tail can be ready as soon as a guest takes or lands a ticket.
+                nextWriter = 0;
                 capped = true;
                 break;
             }
 
             if (!_hotWindows.TryGetValue(key, out var hot) || _batchSerial - hot.LastHit > HotWindowLifetime)
             {
-                (settled ??= []).Add(key);
+                settled.Add(key);
                 continue;
             }
 
             if (_eagerWaitTicks.TryGetValue(key, out var waitTick) && waitTick > completed)
             {
+                nextWriter = Math.Min(nextWriter, waitTick);
+                nextExpiry = Math.Min(nextExpiry, hot.LastHit + HotWindowLifetime + 1);
                 continue;
             }
 
             if (_batchSerial < hot.MutedUntil || StartEagerReadback(hot) != EagerStart.Deferred)
             {
-                (settled ??= []).Add(key);
+                settled.Add(key);
             }
-        }
-
-        if (settled is not null)
-        {
-            foreach (var key in settled)
+            else
             {
-                _eagerCandidates.Remove(key);
-                _eagerWaitTicks.Remove(key);
+                // An occupied slot or overlapping transfer can become available without a new writer tick.
+                nextWriter = 0;
             }
         }
 
+        foreach (var key in settled)
+        {
+            _eagerCandidates.Remove(key);
+            _eagerWaitTicks.Remove(key);
+        }
+        _submitWriterTick = nextWriter;
+        _submitExpiry = nextExpiry;
         return capped;
     }
 
@@ -2429,13 +2518,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
 
         // The copy starts only once the window's newest writer has finished, so it never waits on the readback queue.
-        var waitTick = 0UL;
-        foreach (var copy in copies)
-        {
-            waitTick = Math.Max(waitTick, copy.Buffer.LastGpuWriteTickIn(copy.SourceOffset, copy.Size));
-        }
-
-        if (waitTick > _scheduler.Timeline.CompletedTick)
+        var waitTick = PendingEagerWriter(buffer, copies);
+        if (waitTick != 0)
         {
             _eagerWaitTicks[hot.Key] = waitTick;
             _nextEagerTick = Math.Min(_nextEagerTick, waitTick);
@@ -2470,6 +2554,18 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         EagerReadbacksStarted++;
         Interlocked.Increment(ref _reportedEagerStarted);
         return EagerStart.Started;
+    }
+
+    private ulong PendingEagerWriter(GpuBuffer buffer, List<DownloadPiece> copies)
+    {
+        // Every piece in this window belongs to buffer. The whole-buffer tick bounds all of its range ticks.
+        if (buffer.LastGpuWriteTick <= _scheduler.Timeline.CompletedTick) return 0;
+        var waitTick = 0UL;
+        foreach (var copy in copies)
+        {
+            waitTick = Math.Max(waitTick, buffer.LastGpuWriteTickIn(copy.SourceOffset, copy.Size));
+        }
+        return waitTick > _scheduler.Timeline.CompletedTick ? waitTick : 0;
     }
 
     private bool OverlapsEagerReadback(ulong guestAddress, ulong size)
@@ -2564,7 +2660,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     internal long StalePiecesKept { get; private set; }
 
     public static string TakeAsyncReadbackReport() => FormattableString.Invariant(
-        $"[PERF][ASYNC_READBACK] applied={Interlocked.Exchange(ref _reportedApplied, 0)} retried={Interlocked.Exchange(ref _reportedRetried, 0)} published_pieces={Interlocked.Exchange(ref _reportedPublishedPieces, 0)} stale_pieces={Interlocked.Exchange(ref _reportedStalePieces, 0)} eager_started={Interlocked.Exchange(ref _reportedEagerStarted, 0)} eager_used={Interlocked.Exchange(ref _reportedEagerUsed, 0)} eager_stale={Interlocked.Exchange(ref _reportedEagerStale, 0)} eager_muted={Interlocked.Exchange(ref _reportedEagerMuted, 0)}");
+        $"[PERF][ASYNC_READBACK] applied={Interlocked.Exchange(ref _reportedApplied, 0)} retried={Interlocked.Exchange(ref _reportedRetried, 0)} published_pieces={Interlocked.Exchange(ref _reportedPublishedPieces, 0)} stale_pieces={Interlocked.Exchange(ref _reportedStalePieces, 0)} eager_started={Interlocked.Exchange(ref _reportedEagerStarted, 0)} eager_used={Interlocked.Exchange(ref _reportedEagerUsed, 0)} eager_stale={Interlocked.Exchange(ref _reportedEagerStale, 0)} eager_muted={Interlocked.Exchange(ref _reportedEagerMuted, 0)} mapped_demand={Interlocked.Exchange(ref MappedDemandReadbacks, 0)} mapped_prefetch_used={Interlocked.Exchange(ref _reportedMappedWindowsConsumed, 0)}");
 
     private sealed record PendingDownload
     {
@@ -2617,6 +2713,17 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         if (markHot && copies.Count != 0)
         {
             NoteHotReadback(guestAddress, size);
+        }
+
+        // Demand takes a real eager ticket first. A private snapshot never lands in a background poll.
+        if (useEager && !isWrite && _capturedWindow.Size != 0 && copies.Count == 1 && TryPublishCapturedWindow(copies[0]))
+        {
+            if (!_tracker.HasGpuDirtyPages(guestAddress, size))
+            {
+                RecordReadback(windowBegin, windowEnd, isWrite, copies, readbackStarted, source);
+                return null;
+            }
+            copies = CollectReadbackWindow(guestAddress, size, out windowBegin, out windowEnd);
         }
 
         if (copies.Count != 0 && !buffer.IsMapped)
@@ -3063,7 +3170,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     private const ulong AsyncReadbackLimit = 64UL << 20;
 
     // Packs pieces into the download ring, waits for the copy, then writes each through the backing alias.
-    private void DownloadBufferMemory(List<DownloadPiece> copies)
+    private void DownloadBufferMemory(List<DownloadPiece> copies, bool allowMappedRead = false)
     {
         for (;;)
         {
@@ -3369,7 +3476,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     // Copies the pieces on the readback queue after only the tick that last wrote their
     // buffers, instead of appending the copy to the main queue and draining all of it.
-    private bool TryDownloadAsync(List<DownloadPiece> copies)
+    private bool TryDownloadAsync(List<DownloadPiece> copies, List<DownloadPiece> retry, bool allowMappedRead)
     {
         if (AsyncReadback is not { } readback || copies.Count == 0)
         {
@@ -3403,11 +3510,29 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         // waiting) so the readback queue has a signal to wait for.
         if (waitTick >= _scheduler.CurrentTick)
         {
+            allowMappedRead &= total <= MaxWaitingMappedReadbackBytes;
             _scheduler.Flush();
         }
         else
         {
             _scheduler.EnsureSubmitted(waitTick);
+        }
+
+        if (allowMappedRead && copies.Count == 1 && total <= MaxMappedReadbackBytes)
+        {
+            var copy = copies[0];
+            var tail = _scheduler.CurrentTick - 1;
+            // Ended guest recordings make device writes available to the host. Acquire the entire submitted tail
+            // before touching its coherent mapping. Only block for the same writer the transfer would wait for.
+            if (copy.Buffer.IsMapped && copy.Buffer.IsCoherent && !_faults.HasUnpublishedWrites &&
+                _scheduler.Timeline.LastSubmittedTick == tail && (tail == waitTick || _scheduler.CompletedTick >= tail) &&
+                copy.Buffer.LastGpuWriteTick <= tail && ReferenceEquals(FindOwner(copy.Address, copy.Size), copy.Buffer) &&
+                readback.TryAcquireHostRead(tail, wait: total <= MaxWaitingMappedReadbackBytes))
+            {
+                Interlocked.Increment(ref MappedDemandReadbacks);
+                PublishCurrentDownload(copy.Buffer, copy.Address, writers[0], copy.Buffer.MappedRange(copy.SourceOffset, (int)copy.Size), retry);
+                return true;
+            }
         }
 
         var pieces = new ReadbackPiece[copies.Count];

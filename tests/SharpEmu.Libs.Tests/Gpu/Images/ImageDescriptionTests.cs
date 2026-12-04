@@ -37,6 +37,30 @@ public sealed class ImageDescriptionTests
         return container;
     }
 
+    [Fact]
+    public void MetadataEquality_ChecksAllFieldsAndClearWordBits()
+    {
+        var original = new MetadataDescription { PackedColorClear = new ClearColorValue { Uint32_0 = 0x7FC0_0001 } };
+        Assert.True(original.SameAs(original));
+        MetadataDescription[] changed =
+        [
+            original with { Range = new GuestSpan(4096, 256) }, original with { Kind = MetadataKind.Dcc },
+            original with { Control = 1 }, original with { DccClearWord = 1 }, original with { Compression = DisplayCompression.Dcc256_256_0 },
+            original with { StencilCompressed = true }, original with { DccClearRegisterValid = true }, original with { DccAlphaMsb = true },
+            original with { NativeColorClear = true }, original with { ColorAlphaOnLeastSignificantBits = true },
+            original with { ColorMetadataBaseLayer = 1 }, original with { PackedColorClearSupported = true },
+            original with { PackedColorClear = original.PackedColorClear with { Uint32_0 = 0x7FC0_0002 } },
+            original with { PackedColorClear = original.PackedColorClear with { Uint32_1 = 0x8000_0000 } },
+            original with { PackedColorClear = original.PackedColorClear with { Uint32_2 = 1 } },
+            original with { PackedColorClear = original.PackedColorClear with { Uint32_3 = 1 } },
+        ];
+        foreach (var other in changed)
+        {
+            Assert.False(original.Equals(other));
+            Assert.False(original.SameAs(other));
+        }
+    }
+
     // An image of resident levels holds only the span of those levels, not the chain before them.
     [Fact]
     public void HeldGuestRange_IsTheSpanOfTheResidentLevels()

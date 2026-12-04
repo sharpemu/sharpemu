@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Runtime.InteropServices;
 using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.GpuCommands;
@@ -101,6 +102,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         "replay_seal_refused=" + TakeSealRefusals() + " replay_miss=" + TakeReplayMisses() + " unreplayable_programs=" + DescribeUnreplayablePrograms() +
         " " + TakeDispatchReplayReport();
 
+    private const uint DepthTargetBit = 1u << RenderingState.ColorAttachmentCapacity;
+
     private sealed class InPlaceDraw
     {
         public bool Valid;
@@ -112,6 +115,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         public ulong PixelProgram;
         public bool PixelActive;
         public uint FoundCount;
+        public TargetLayoutStamp FoundLayout;
+        public uint AdjustedTargets;
         public bool DepthResolved;
         public readonly ResourceSlotIdentifier[] Found = new ResourceSlotIdentifier[RenderingState.ColorAttachmentCapacity];
         public ResourceSlotIdentifier FoundDepth;
@@ -130,8 +135,9 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
 
     private static readonly bool InPlaceByTargets = Environment.GetEnvironmentVariable("SHARPEMU_INPLACE_BY_TARGETS") != "0";
 
-    private bool RepeatsPreviousTargets(ResolvedDraw record, in DrawState state, DrawScopeToken token)
+    private bool RepeatsPreviousTargets(ResolvedDraw record, in DrawState state, DrawScopeToken token, out uint restoreMask)
     {
+        restoreMask = uint.MaxValue;
         var kept = _inPlace;
         if (!kept.Valid || !token.IsActive || token != kept.Token || ImageClearTrace.Enabled || state.PixelActive != kept.PixelActive ||
             state.ColorCount != kept.FoundCount || state.DepthResolved != kept.DepthResolved)
@@ -145,9 +151,11 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 state.Programs.Vertex.Id == kept.VertexProgram && state.Programs.Pixel.Id == kept.PixelProgram;
         }
 
+        var sameLayout = state.Targets.Matches(kept.FoundLayout);
         for (var index = 0; index < state.ColorCount; index++)
         {
-            if (state.Colors[index].Slot != kept.FoundSlots[index] || !SameColorTarget(in state.Colors[index].Resolution, in kept.FoundResolutions[index]))
+            if (state.Colors[index].Slot != kept.FoundSlots[index] ||
+                (!sameLayout && !SameColorTarget(in state.Colors[index].Resolution, in kept.RequestedColors[index])))
             {
                 return false;
             }
@@ -191,19 +199,42 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             current.State.StencilClearValue == kept.State.StencilClearValue;
     }
 
-    private void RestoreFoundTargets(ref DrawState state)
+    private void BindFoundTarget(ref ResourceSlotIdentifier image, ResourceSlotIdentifier found)
+    {
+        image = found;
+        _host.BindRenderTarget(found);
+    }
+
+    private void RestoreFoundTargets(ref DrawState state, uint restoreMask)
+    {
+        if (restoreMask != 0)
+        {
+            RestoreAdjustedTargets(ref state, restoreMask);
+            return;
+        }
+
+        var kept = _inPlace;
+        for (var index = 0; index < state.ColorCount; index++)
+            BindFoundTarget(ref state.Colors[index].Image, kept.Found[index]);
+        if (state.DepthResolved) BindFoundTarget(ref state.Depth.Image, kept.FoundDepth);
+    }
+
+    // Keep large resolution temporaries off the bind-only path.
+    private void RestoreAdjustedTargets(ref DrawState state, uint restoreMask)
     {
         var kept = _inPlace;
         for (var index = 0; index < state.ColorCount; index++)
         {
-            state.Colors[index].Image = kept.Found[index];
-            _host.BindRenderTarget(kept.Found[index]);
+            if ((restoreMask & (1u << index)) != 0)
+                state.Colors[index].Resolution = kept.FoundResolutions[index];
+            BindFoundTarget(ref state.Colors[index].Image, kept.Found[index]);
         }
 
         if (state.DepthResolved)
         {
-            state.Depth.Image = kept.FoundDepth;
-            _host.BindRenderTarget(kept.FoundDepth);
+            if ((restoreMask & DepthTargetBit) != 0)
+                state.Depth.Target = state.Depth.Target with { Target = kept.FoundDepthState.Target };
+            BindFoundTarget(ref state.Depth.Image, kept.FoundDepth);
         }
     }
 
@@ -243,21 +274,47 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     {
         var kept = _inPlace;
         kept.FoundCount = state.ColorCount;
+        kept.FoundLayout = requested.Targets;
+        kept.AdjustedTargets = 0;
         for (var index = 0; index < state.ColorCount; index++)
         {
             kept.Found[index] = state.Colors[index].Image;
             kept.RequestedColors[index] = requested.Colors[index].Resolution;
             kept.FoundResolutions[index] = state.Colors[index].Resolution;
             kept.FoundSlots[index] = state.Colors[index].Slot;
+            ref readonly var original = ref kept.RequestedColors[index];
+            ref readonly var found = ref kept.FoundResolutions[index];
+            // View equality uses floating-point == and rejects a NaN even against itself.
+            if (float.IsNaN(original.Request.View.MinLod)) kept.FoundLayout = default;
+            if (original.Extent.Width != found.Extent.Width || original.Extent.Height != found.Extent.Height ||
+                original.BaseMipLevel != found.BaseMipLevel || original.BaseArrayLayer != found.BaseArrayLayer ||
+                !IdenticalAttachmentRequest(original.Request, found.Request))
+                kept.AdjustedTargets |= 1u << index;
         }
 
         kept.FoundDepthTarget = state.Depth.HasTarget;
         kept.RequestedDepth = requested.Depth.Target;
         kept.FoundDepthState = state.Depth.Target;
+        if (requested.Depth.HasTarget && float.IsNaN(kept.RequestedDepth.Target.Request.View.MinLod)) kept.FoundLayout = default;
+        if (state.DepthResolved && (kept.RequestedDepth.Target.Width != kept.FoundDepthState.Target.Width ||
+            kept.RequestedDepth.Target.Height != kept.FoundDepthState.Target.Height ||
+            !IdenticalAttachmentRequest(kept.RequestedDepth.Target.Request, kept.FoundDepthState.Target.Request)))
+            kept.AdjustedTargets |= DepthTargetBit;
 
         kept.DepthResolved = state.DepthResolved;
         kept.FoundDepth = state.DepthResolved ? state.Depth.Image : default;
     }
+
+    // FindAttachment takes a request by reference. Any difference, including padding or an equal but
+    // distinct trace string, conservatively keeps the complete restore for this slot.
+    private static bool IdenticalAttachmentRequest(in ImageRequest left, in ImageRequest right) =>
+        left.Role == right.Role && ReferenceEquals(left.TraceTextureDescriptor, right.TraceTextureDescriptor) &&
+        left.TraceTextureMetadataAddress == right.TraceTextureMetadataAddress &&
+        left.TraceMetadataCompress == right.TraceMetadataCompress && left.TraceWriteCompress == right.TraceWriteCompress &&
+        IdenticalBytes(left.View, right.View) && IdenticalBytes(left.Description, right.Description);
+
+    private static bool IdenticalBytes<T>(in T left, in T right) where T : unmanaged =>
+        MemoryMarshal.AsBytes(new ReadOnlySpan<T>(in left)).SequenceEqual(MemoryMarshal.AsBytes(new ReadOnlySpan<T>(in right)));
 
     private void KeepTargets(ResolvedDraw record, ref DrawState state)
     {
@@ -412,10 +469,10 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 break;
             case ResolvedDrawKind.Draw:
             {
-                var inPlace = RepeatsPreviousTargets(record, in state, _host.DrawScope);
+                var inPlace = RepeatsPreviousTargets(record, in state, _host.DrawScope, out var restoreMask);
                 if (inPlace)
                 {
-                    RestoreFoundTargets(ref state);
+                    RestoreFoundTargets(ref state, restoreMask);
                 }
                 else
                 {

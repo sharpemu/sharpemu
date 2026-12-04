@@ -119,6 +119,30 @@ public sealed partial class GuestImageCacheTests
     }
 
     [Fact]
+    public void TexelSynchronizationRequiresAValidRangeStartingAtTheImage()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x400000, ReadWrite);
+        var request = Color32(address + 0x330000);
+        var id = harness.Acquire(ref request);
+        harness.MarkGpuWritten(id);
+        var start = request.Description.Data.Address;
+        harness.Worker.Run(() =>
+        {
+            using var buffer = new GpuBuffer(harness.Vulkan.DeviceInfo, harness.Scheduler, GpuBufferUsage.DeviceLocal,
+                start, GpuBuffer.AllFlags, 4);
+            Assert.False(harness.Images.TrySynchronizeBufferFromImage(buffer, start, 0));
+            Assert.False(harness.Images.TrySynchronizeBufferFromImage(buffer, start, ulong.MaxValue));
+            Assert.False(harness.Images.TrySynchronizeBufferFromImage(buffer, address, start + 4 - address));
+            Assert.False(harness.Images.TrySynchronizeBufferFromImage(buffer, start - 1, 5));
+            Assert.True(harness.Images.TrySynchronizeBufferFromImage(buffer, start, 4));
+            harness.Scheduler.Finish();
+        });
+        harness.Shutdown();
+    }
+
+    [Fact]
     public void GarbageCollector_RetiresUnderPressureAndPublishesInOneTick()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;

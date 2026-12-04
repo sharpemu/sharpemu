@@ -443,13 +443,13 @@ public sealed partial class GuestImageCache
 
     private bool DccClearMaterializationIsNoop(CachedImage image, in ImageRequest request)
     {
-        var description = request.Description;
+        ref readonly var description = ref request.Description;
         if (description.Metadata.Kind != MetadataKind.Dcc)
         {
             return true;
         }
 
-        if (!image.Description.Metadata.Equals(description.Metadata))
+        if (!image.Description.Metadata.SameAs(description.Metadata))
         {
             return false;
         }
@@ -608,7 +608,7 @@ public sealed partial class GuestImageCache
 
         if (request.Description.Metadata.Kind == MetadataKind.Dcc && request.Description.Metadata.Range.Size == 0)
         {
-            if (!image.Description.Metadata.Equals(request.Description.Metadata) ||
+            if (!image.Description.Metadata.SameAs(request.Description.Metadata) ||
                 !_surfaceMetadata.TryGetValue(request.Description.Metadata.Range.Address, out var metadata) ||
                 metadata.Kind != SurfaceMetadataKind.Dcc ||
                 metadata.Size < request.Description.DccSliceSize * request.Description.TransferLayers)

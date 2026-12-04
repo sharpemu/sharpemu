@@ -512,7 +512,7 @@ public static partial class AgcExports
             private bool TryRepeat(Worker worker, DeferredDraw work)
             {
                 var host = _owner._host;
-                var started = Stopwatch.GetTimestamp();
+                var started = RenderPhaseProfile.Enabled ? Stopwatch.GetTimestamp() : 0;
                 work.Reads.CopyFrom(worker.TemplateReads);
                 host.BeginWorkerResolve(work.Sequence, work.Reads);
                 work.Reads.Version = worker.TemplateReads.Version;
@@ -525,7 +525,8 @@ public static partial class AgcExports
                     {
                         work.Record = worker.Sink.Draw;
                         work.FrontendImageVersion = worker.TemplateFrontendVersion;
-                        Diagnostics.ItemCostTally.Note(work.CostKind, Diagnostics.ItemCostTally.Resolve, Stopwatch.GetTimestamp() - started);
+                        if (RenderPhaseProfile.Enabled)
+                            Diagnostics.ItemCostTally.Note(work.CostKind, Diagnostics.ItemCostTally.Resolve, Stopwatch.GetTimestamp() - started);
                         return true;
                     }
                 }
@@ -549,7 +550,7 @@ public static partial class AgcExports
             {
                 var host = _owner._host;
                 work.FrontendImageVersion = _owner._pipelines!.FrontendImageVersion;
-                var started = Stopwatch.GetTimestamp();
+                var started = RenderPhaseProfile.Enabled ? Stopwatch.GetTimestamp() : 0;
                 host.BeginWorkerResolve(work.Sequence, work.Reads);
                 try
                 {
@@ -580,7 +581,8 @@ public static partial class AgcExports
                 finally
                 {
                     host.EndWorkerResolve();
-                    Diagnostics.ItemCostTally.Note(work.CostKind, Diagnostics.ItemCostTally.Resolve, Stopwatch.GetTimestamp() - started);
+                    if (RenderPhaseProfile.Enabled)
+                        Diagnostics.ItemCostTally.Note(work.CostKind, Diagnostics.ItemCostTally.Resolve, Stopwatch.GetTimestamp() - started);
                 }
             }
 

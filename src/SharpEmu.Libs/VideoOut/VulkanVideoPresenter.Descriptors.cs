@@ -464,7 +464,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 ReferenceEquals(last.Images, snapshot.Images) && ReferenceEquals(last.Samplers, snapshot.Samplers) && IsFreshStagePreparation(last))
             {
                 memo = last;
-                Interlocked.Increment(ref _stageMemoHits);
+                if (RenderPhaseProfile.Enabled) Interlocked.Increment(ref _stageMemoHits);
                 return true;
             }
 
@@ -482,7 +482,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 found.Ranges = snapshot.DeviceAddressRanges;
                 set.Last = found;
                 memo = found;
-                Interlocked.Increment(ref _stageMemoContentHits);
+                if (RenderPhaseProfile.Enabled) Interlocked.Increment(ref _stageMemoContentHits);
                 return true;
             }
 
@@ -1208,6 +1208,7 @@ internal static unsafe partial class VulkanVideoPresenter
             descriptors.Images = Scratch.Images.Rent(info.Images.Count);
             var movieCandidates = _presenter._hostMovieFramePixels is null ? null : MovieCandidates(resources, snapshot);
             var hostMovie = movieCandidates is null ? Presenter.HostMovieTextureBindings.None : _presenter.FindHostMovieTextureBindings(movieCandidates);
+            var repeats = movieCandidates is null ? FindRepeatedImageBindings(program, info, snapshot.Images, prepared) : null;
             using (DescriptorStallProfile.Measure(DescriptorStallProfile.Operation.ResolveImages, program.Hash, info.Buffers.Count, info.Images.Count, info.Samplers.Count))
             for (var index = 0; index < info.Images.Count; index++)
             {
@@ -1605,12 +1606,15 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
-            foreach (var stage in preparation.Stages)
+            if (RenderPhaseProfile.Enabled)
             {
-                if (!stage.Program.UsesDeviceAddresses) continue;
-                foreach (var range in stage.Stage.Resources.DeviceAddressRanges)
+                foreach (var stage in preparation.Stages)
                 {
-                    _bufferCache.NoteDeviceAddressWindow(range.Base);
+                    if (!stage.Program.UsesDeviceAddresses) continue;
+                    foreach (var range in stage.Stage.Resources.DeviceAddressRanges)
+                    {
+                        _bufferCache.NoteDeviceAddressWindow(range.Base);
+                    }
                 }
             }
 
@@ -2329,10 +2333,10 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     if (_worker)
                     {
-                        Requests.AddImage(new ImageSliceUse(binding.ImageIdentifier, binding.CachedImage, binding.Request));
+                        Requests.AddImageUse(binding.ImageIdentifier, binding.CachedImage, binding.Request);
                     }
 
-                    Interlocked.Increment(ref _stageMemoAcquireReuses);
+                    if (RenderPhaseProfile.Enabled) Interlocked.Increment(ref _stageMemoAcquireReuses);
                     continue;
                 }
 

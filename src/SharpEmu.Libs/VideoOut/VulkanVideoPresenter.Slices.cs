@@ -243,30 +243,28 @@ internal static unsafe partial class VulkanVideoPresenter
             Buffers.Add(use);
         }
 
-        public void AddImage(in ImageSliceUse use)
+        public void AddImage(in ImageSliceUse use) => AddImageUse(use.Image, use.Expected, use.Request);
+
+        public void AddImageUse(ResourceSlotIdentifier image, CachedImage expected, ImageRequest request)
         {
-            var key = (use.Image, use.Request.Role, use.Request.View);
+            var key = (image, request.Role, request.View);
             _imageIndex ??= new();
-            var previous = -1;
-            if (_imageIndex.TryGetValue(key, out var index))
+            ref var latest = ref CollectionsMarshal.GetValueRefOrAddDefault(_imageIndex, key, out var found);
+            var previous = found ? latest : -1;
+            for (var index = previous; index >= 0; index = _previousImageUses[index])
             {
-                previous = index;
-                do
+                ref readonly var known = ref CollectionsMarshal.AsSpan(Images)[index];
+                if (ReferenceEquals(known.Expected, expected) && SameRequest(known.Request, request))
                 {
-                    var known = Images[index];
-                    if (ReferenceEquals(known.Expected, use.Expected) && SameRequest(known.Request, use.Request))
-                    {
-                        _usesShared.Increment();
-                        return;
-                    }
-                    index = _previousImageUses[index];
+                    _usesShared.Increment();
+                    return;
                 }
             }
 
             // Keep distinct metadata requests, but retain each repeated variant only once.
-            _imageIndex[key] = Images.Count;
+            latest = Images.Count;
             _previousImageUses.Add(previous);
-            Images.Add(use);
+            Images.Add(new ImageSliceUse(image, expected, request));
         }
 
         internal static bool SameRequest(in ImageRequest left, in ImageRequest right) =>
@@ -613,7 +611,11 @@ internal static unsafe partial class VulkanVideoPresenter
 
         internal static void NoteTail(int producerState) => _tailByProducer[producerState].Increment();
 
-        internal static void NotePost(string caller) => _posts.AddOrUpdate(caller, 1, static (_, count) => count + 1);
+        internal static void NotePost(string caller)
+        {
+            if (RenderPhaseProfile.Enabled)
+                _posts.AddOrUpdate(caller, 1, static (_, count) => count + 1);
+        }
 
         internal static void NoteRoundTrip(string caller, long ticks)
         {
@@ -1136,7 +1138,7 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 for (var index = 0; index < slice.Items.Count; index++)
                 {
-                    var started = System.Diagnostics.Stopwatch.GetTimestamp();
+                    var started = RenderPhaseProfile.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                     var depthClearMark = -1;
                     try
                     {
@@ -1197,8 +1199,9 @@ internal static unsafe partial class VulkanVideoPresenter
                     }
                     finally
                     {
-                        Diagnostics.ItemCostTally.Note(slice.Items[index].Work!.CostKind, Diagnostics.ItemCostTally.Record,
-                            System.Diagnostics.Stopwatch.GetTimestamp() - started);
+                        if (RenderPhaseProfile.Enabled)
+                            Diagnostics.ItemCostTally.Note(slice.Items[index].Work!.CostKind, Diagnostics.ItemCostTally.Record,
+                                System.Diagnostics.Stopwatch.GetTimestamp() - started);
                     }
                 }
 
@@ -1465,13 +1468,14 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private void SynchronizeColorMetadata(in ImageRequest request)
         {
+            if (!request.Description.Metadata.NativeColorClear) return;
+
             if (!_worker)
             {
                 _imageCache.SynchronizeColorMetadata(request);
             }
-            else if (request.Description.Metadata.NativeColorClear &&
-                     (_bufferCache.HasGpuDirtyBytes(request.Description.Metadata.Range.Address, request.Description.Metadata.Range.Size) ||
-                      Requests.WritesRange(request.Description.Metadata.Range)))
+            else if (_bufferCache.HasGpuDirtyBytes(request.Description.Metadata.Range.Address, request.Description.Metadata.Range.Size) ||
+                     Requests.WritesRange(request.Description.Metadata.Range))
             {
                 throw Serial("native color metadata", resumable: true);
             }
@@ -1479,25 +1483,26 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private void ApplyNativeColorClear(ResourceSlotIdentifier imageIdentifier, in ImageRequest request)
         {
-            if (!_worker)
+            if (!request.Description.Metadata.NativeColorClear) return;
+
+            if (_worker) ApplyNativeColorClearForSlice(imageIdentifier, request);
+            else _imageCache.ApplyNativeColorClear(imageIdentifier, request);
+        }
+
+        private void ApplyNativeColorClearForSlice(ResourceSlotIdentifier imageIdentifier, in ImageRequest request)
+        {
+            // A clear whose only change would be its registration passes: no slice holds a clear code, so the serial
+            // apply records nothing, and the join runs it in stream order. Its use is not part of the join's settled check.
+            switch (_imageCache.PredictNativeColorClear(imageIdentifier, request))
             {
-                _imageCache.ApplyNativeColorClear(imageIdentifier, request);
-            }
-            else if (request.Description.Metadata.NativeColorClear)
-            {
-                // A clear whose only change would be its registration passes: no slice holds a clear code, so the serial
-                // apply records nothing, and the join runs it in stream order. Its use is not part of the join's settled check.
-                switch (_imageCache.PredictNativeColorClear(imageIdentifier, request))
-                {
-                    case NativeColorClearPrediction.Settled:
-                        Requests.NativeColorUses.Add((imageIdentifier, request));
-                        break;
-                    case NativeColorClearPrediction.RegistrationOnly:
-                        Requests.NativeColorEntries.Add((imageIdentifier, request));
-                        break;
-                    default:
-                        throw Serial("native color clear", resumable: true);
-                }
+                case NativeColorClearPrediction.Settled:
+                    Requests.NativeColorUses.Add((imageIdentifier, request));
+                    break;
+                case NativeColorClearPrediction.RegistrationOnly:
+                    Requests.NativeColorEntries.Add((imageIdentifier, request));
+                    break;
+                default:
+                    throw Serial("native color clear", resumable: true);
             }
         }
 
@@ -1550,7 +1555,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private bool TryKeptAttachment(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, out ImageView view, out CachedImage image)
         {
-            foreach (var kept in _attachments)
+            foreach (ref readonly var kept in CollectionsMarshal.AsSpan(_attachments))
             {
                 if (kept.Image == imageIdentifier && SliceRequests.SameRequest(kept.Request, request))
                 {
@@ -1790,7 +1795,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 throw Serial("texture acquire", resumable: true);
             }
 
-            Requests.AddImage(new ImageSliceUse(imageIdentifier, Image(imageIdentifier), request));
+            Requests.AddImageUse(imageIdentifier, Image(imageIdentifier), request);
             return view;
         }
     }

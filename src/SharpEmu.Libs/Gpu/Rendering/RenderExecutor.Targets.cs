@@ -32,6 +32,7 @@ public sealed partial class RenderExecutor
         }
 
         var layout = ResolveTargetLayout(banks);
+        state.Targets = layout.Targets;
         for (var index = 0; index < layout.ColorCount; index++)
         {
             ref readonly var resolution = ref layout.Colors[index];
@@ -46,6 +47,7 @@ public sealed partial class RenderExecutor
             state.DepthResolved = true;
         }
 
+        state.WritesStencil = layout.WritesStencil;
         state.PixelActive = layout.PixelActive;
         if (state.ColorCount == 0 && !state.Depth.HasTarget && !state.PixelActive &&
             VertexStageWritesMemory(banks, ref state))
@@ -110,14 +112,52 @@ public sealed partial class RenderExecutor
     private DrawResolution ResolveTargetLayout(RegisterBanks banks)
     {
         var resolution = _drawResolution;
-        var contextStamp = banks.Stamp(RegisterStamp.ColorTargets, RegisterStamp.DepthTargets, RegisterStamp.ShaderInterface);
-        var programsStamp = banks.Stamp(RegisterStamp.ShaderPrograms);
-        if (resolution.TargetContextStamp == contextStamp && resolution.TargetProgramsStamp == programsStamp)
+        var color = banks.Stamp(RegisterStamp.ColorTargets);
+        var depth = banks.Stamp(RegisterStamp.DepthTargets);
+        var shaderInterface = banks.Stamp(RegisterStamp.ShaderInterface);
+        var programs = banks.Stamp(RegisterStamp.ShaderPrograms);
+        if (color == resolution.ColorStamp && depth == resolution.DepthStamp &&
+            shaderInterface == resolution.TargetInterfaceStamp && programs == resolution.TargetProgramsStamp)
         {
             return resolution;
         }
 
-        var context = banks.Context;
+        return RebuildTargetLayout(banks, resolution, color, depth, shaderInterface, programs);
+    }
+
+    private DrawResolution RebuildTargetLayout(RegisterBanks banks, DrawResolution resolution,
+        ulong color, ulong depth, ulong shaderInterface, ulong programs)
+    {
+        _targetWriteCount = -1;
+        var resolveColors = color != resolution.ColorStamp || RenderTrace.Enabled;
+        var resolveDepth = depth != resolution.DepthStamp || shaderInterface != resolution.TargetInterfaceStamp || RenderTrace.Enabled;
+        if (resolveColors)
+        {
+            // A failed resolve can partially fill Colors. Never serve that array under its previous stamp.
+            resolution.ColorStamp = 0;
+            ResolveColorTargets(banks.Context, resolution);
+        }
+
+        if (resolveDepth)
+        {
+            resolution.Depth = DepthTargetResolver.Resolve(banks.Context, _host.FormatSupport, _fatal, _host.SupportsShaderStencilExport);
+            resolution.WritesStencil = resolution.Depth is { } target && target.Target.HasStencil &&
+                (target.State.AttachmentWriteAspects(target.Target.Format) & ImageAspectFlags.StencilBit) != 0 &&
+                target.Target.Request.Description.Stencil.Size != 0;
+        }
+
+        resolution.PixelActive = HasActivePixelShader(banks, _host.SupportsShaderStencilExport);
+        resolution.ColorStamp = color;
+        resolution.DepthStamp = depth;
+        resolution.TargetInterfaceStamp = shaderInterface;
+        resolution.TargetProgramsStamp = programs;
+        resolution.TargetVersion = (uint)Interlocked.Increment(ref _targetVersions);
+        if (resolveColors || resolveDepth) resolution.Targets = resolution.Targets.Next();
+        return resolution;
+    }
+
+    private void ResolveColorTargets(ContextRegisters context, DrawResolution resolution)
+    {
         resolution.ColorCount = 0;
         for (var slot = 0u; slot < ContextRegisters.ColorTargetCount; slot++)
         {
@@ -161,6 +201,12 @@ public sealed partial class RenderExecutor
             return false;
         }
 
+        return ResolveMultisampleColor(context, record);
+    }
+
+    // Keep the two attachment temporaries off ordinary draws.
+    private static bool ResolveMultisampleColor(ContextRegisters context, ResolvedDraw record)
+    {
         var source = ResolveMultisampleSlot(context, 0);
         var destination = ResolveMultisampleSlot(context, 1);
         if (source is not { } from || destination is not { } to)
@@ -202,6 +248,12 @@ public sealed partial class RenderExecutor
             return false;
         }
 
+        ResolveDepthStencilCopy(in words, record, depthCopy, stencilCopy);
+        return true;
+    }
+
+    private void ResolveDepthStencilCopy(in DepthTargetWords words, ResolvedDraw record, bool depthCopy, bool stencilCopy)
+    {
         var read = ImageRequestBuilders.DepthTargetCopy(in words, _host.FormatSupport, writeBuffer: false)
             ?? throw _host.Fatal("A depth/stencil copy has no readable depth target.");
         var write = ImageRequestBuilders.DepthTargetCopy(in words, _host.FormatSupport, writeBuffer: true)

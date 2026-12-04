@@ -603,21 +603,7 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
             return false;
         }
 
-        var snapshot = Volatile.Read(ref _snapshot);
-        var end = address + size;
-        var current = address;
-        while (current < end)
-        {
-            var record = ViewRecordTree.FindAtOrBelow(snapshot, current);
-            if (record.Size == 0 || current >= record.Address + record.Size)
-            {
-                return false;
-            }
-
-            current = Math.Min(end, record.Address + record.Size);
-        }
-
-        return true;
+        return ViewRecordTree.Covers(Volatile.Read(ref _snapshot), address, address + size);
     }
 
     public bool Contains(ulong address, ulong size)

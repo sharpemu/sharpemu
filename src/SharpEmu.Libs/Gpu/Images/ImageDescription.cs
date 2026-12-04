@@ -39,6 +39,15 @@ public struct MetadataDescription
     public uint ColorMetadataBaseLayer;
     public bool PackedColorClearSupported;
     public ClearColorValue PackedColorClear;
+
+    internal readonly bool SameAs(in MetadataDescription other) =>
+        Range == other.Range && Kind == other.Kind && Control == other.Control && DccClearWord == other.DccClearWord &&
+        Compression == other.Compression && StencilCompressed == other.StencilCompressed &&
+        DccClearRegisterValid == other.DccClearRegisterValid && DccAlphaMsb == other.DccAlphaMsb &&
+        NativeColorClear == other.NativeColorClear && ColorAlphaOnLeastSignificantBits == other.ColorAlphaOnLeastSignificantBits &&
+        ColorMetadataBaseLayer == other.ColorMetadataBaseLayer && PackedColorClearSupported == other.PackedColorClearSupported &&
+        PackedColorClear.Uint32_0 == other.PackedColorClear.Uint32_0 && PackedColorClear.Uint32_1 == other.PackedColorClear.Uint32_1 &&
+        PackedColorClear.Uint32_2 == other.PackedColorClear.Uint32_2 && PackedColorClear.Uint32_3 == other.PackedColorClear.Uint32_3;
 }
 
 public readonly record struct SubresourceCount(uint Levels, uint Layers) : IComparable<SubresourceCount>
@@ -477,9 +486,19 @@ public sealed record DepthFormatRule(GuestDepthFormat DepthFormat, GuestPixelFor
         new(GuestDepthFormat.Z32Float, GuestPixelFormat.Bits32Float, 4, Format.D32Sfloat, [Format.D32SfloatS8Uint, Format.Undefined, Format.Undefined]),
     ];
 
-    public static DepthFormatRule? Find(GuestDepthFormat depthFormat) => Array.Find(Table, rule => rule.DepthFormat == depthFormat);
+    public static DepthFormatRule? Find(GuestDepthFormat depthFormat)
+    {
+        foreach (var rule in Table)
+            if (rule.DepthFormat == depthFormat) return rule;
+        return null;
+    }
 
-    public static DepthFormatRule? FindByGuestFormat(GuestPixelFormat guestFormat) => Array.Find(Table, rule => rule.GuestFormat == guestFormat);
+    public static DepthFormatRule? FindByGuestFormat(GuestPixelFormat guestFormat)
+    {
+        foreach (var rule in Table)
+            if (rule.GuestFormat == guestFormat) return rule;
+        return null;
+    }
 
     public bool IsStencilAttachmentFormat(Format format) =>
         format != Format.Undefined && Array.IndexOf(StencilAttachmentFormats, format) >= 0;

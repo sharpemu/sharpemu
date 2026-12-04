@@ -775,7 +775,8 @@ public sealed unsafe partial class GuestImageCache
 
     public bool TrySynchronizeBufferFromImage(GpuBuffer buffer, ulong address, ulong size)
     {
-        if (!_pageOwners.MayHaveOwners(address, size))
+        // Only an image beginning at address qualifies. Validate the entire caller range before narrowing the lookup.
+        if (!ImagePageOwnerTable.TryGetPageRange(address, size, out _, out _) || !_pageOwners.MayHaveOwners(address, 1))
         {
             return false;
         }
@@ -783,16 +784,18 @@ public sealed unsafe partial class GuestImageCache
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageDownload);
         using var held = _lock.Hold();
         // Only an image that starts at the address qualifies, and it owns the address's page: the query reads that page.
-        var matches = new List<ResourceSlotIdentifier>();
-        foreach (var imageIdentifier in FindImagesInRange(address, 1, pageOverlap: false))
+        var matches = new ImageQueryResults();
+        var owners = FindImagesInRange(address, 1, pageOverlap: false);
+        for (var i = 0; i < owners.Count; i++)
         {
+            var imageIdentifier = owners[i];
             var owner = _slots.TryGet(imageIdentifier);
             if (owner == null || owner.Description.Data.Address != address)
             {
                 continue;
             }
 
-            if (owner != null && CanReadBack(owner))
+            if (CanReadBack(owner))
             {
                 matches.Add(imageIdentifier);
             }

@@ -756,7 +756,7 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         var run = type.GetMethod("RunBatch")!.CreateDelegate<Func<long, int, Action, int>>(thread);
         var gate = type.GetField("_lock", PresenterUnderTest.InstanceMembers)!.GetValue(thread)!;
         var seen = new List<int>();
-        void Post(int n) => post(() => seen.Add(n), "test");
+        void Post(int n) => PresenterUnderTest.AsCommandProducer(thread, () => post(() => seen.Add(n), "test"));
         for (int i = 0; i < 96; i++) Post(i);
         Assert.Equal(32, run(long.MaxValue, 32, static () => { }));
 
@@ -799,8 +799,11 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         presenter.SetField("_betweenCommandItems", (Action)(() => { }));
         var ran = 0;
         var post = threadType.GetMethod("Post")!;
-        for (var index = 0; index < 513; index++)
-            post.Invoke(thread, [(Action)(() => ran++), "test"]);
+        PresenterUnderTest.AsCommandProducer(thread, () =>
+        {
+            for (var index = 0; index < 513; index++)
+                post.Invoke(thread, [(Action)(() => ran++), "test"]);
+        });
 
         var latest = typeof(VulkanVideoPresenter).GetField("_latestPresentation", BindingFlags.Static | BindingFlags.NonPublic)!;
         var original = latest.GetValue(null);
@@ -879,6 +882,41 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         Assert.True(KeptAttachment(host, image, equal));
         Assert.False(KeptAttachment(host, image, cleared));
         Assert.False(KeptAttachment(host, new ResourceSlotIdentifier(2, 1), equal));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OrdinaryImageMetadataNeedsNoCacheOrSegment(bool worker)
+    {
+        var type = PresenterUnderTest.RecordingHostType;
+        var host = RuntimeHelpers.GetUninitializedObject(type);
+        SetHostField(host, "_worker", worker);
+        var request = TracedColorTarget("ordinary");
+        Assert.False(request.Description.Metadata.NativeColorClear);
+        type.GetMethod("SynchronizeColorMetadata", PresenterUnderTest.InstanceMembers)!.Invoke(host, [request]);
+        type.GetMethod("ApplyNativeColorClear", PresenterUnderTest.InstanceMembers)!.Invoke(host, [new ResourceSlotIdentifier(1, 1), request]);
+    }
+
+    [Fact]
+    public void WarmImageUsesKeepDistinctOwnersAcrossMemoHitsAndReset()
+    {
+        var segment = Activator.CreateInstance(SegmentType, nonPublic: true)!;
+        var requests = SegmentType.GetField("Requests")!.GetValue(segment)!;
+        var type = requests.GetType();
+        var add = type.GetMethod("AddImageUse")!;
+        var uses = (List<ImageSliceUse>)type.GetField("Images")!.GetValue(requests)!;
+        var slot = new ResourceSlotIdentifier(3, 1);
+        var request = TracedColorTarget("descriptor");
+        var first = (CachedImage)RuntimeHelpers.GetUninitializedObject(typeof(CachedImage));
+        var second = (CachedImage)RuntimeHelpers.GetUninitializedObject(typeof(CachedImage));
+
+        foreach (var owner in new[] { first, second, first, second })
+            add.Invoke(requests, [slot, owner, request]);
+        Assert.Equal(new[] { first, second }, uses.Select(use => use.Expected));
+        type.GetMethod("Reset")!.Invoke(requests, null);
+        add.Invoke(requests, [slot, second, request]);
+        Assert.Same(second, Assert.Single(uses).Expected);
     }
 
     private static ImageRequest TracedColorTarget(string descriptor) =>
