@@ -87,6 +87,10 @@ public static partial class Gen5SpirvTranslator
                     ? guestDwordCount + ExchangeTotalDwords
                     : guestDwordCount;
 
+            public uint ComputeExchangeDwords => UsesExchange
+                ? ExchangeTotalDwords + (_cooperative ? _context.CooperativeWaveCount : 0)
+                : 0;
+
             public void DeclareResources()
             {
                 var context = _context;
