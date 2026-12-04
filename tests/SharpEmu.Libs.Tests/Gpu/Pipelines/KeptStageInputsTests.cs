@@ -132,7 +132,9 @@ public sealed class KeptStageInputsTests : IDisposable
         public RegisteredShader ReadShader(CpuContext context, ulong codeAddress, string label, ReadOnlySpan<uint> userData = default)
         {
             Reads++;
-            return new RegisteredShader(codeAddress, 0, 4, ScratchDwords, 0, Semantics, SemanticsCount, 0, 0);
+            var words = new uint[SemanticsCount];
+            context.Memory.TryRead(Semantics, System.Runtime.InteropServices.MemoryMarshal.AsBytes(words.AsSpan()));
+            return new RegisteredShader(codeAddress, 0, 4, ScratchDwords, SemanticsCount, 0, 0) { InputSemantics = words };
         }
 
         public bool TryDecode(CpuContext context, RegisteredShader shader, out Gen5ShaderProgram program, out string error)
@@ -147,7 +149,7 @@ public sealed class KeptStageInputsTests : IDisposable
     public void HeaderlessPixelInputsReuseStaticArraysWhileEachDrawStillValidatesItsShader()
     {
         var frontend = new HeaderlessFrontend();
-        var registry = new ShaderHeaderRegistry(_guest.Context, _ => 0, _ => null, frontend);
+        var registry = new ShaderHeaderRegistry(_guest.Context, _ => null, _ => null, frontend);
         var cache = new ShaderPipelineCache(_guest.Context, _guest.Host, _guest.Compiler, registry);
         PixelInputInfo Read() => cache.GetGraphicsPrograms(_banks, [], pixelActive: true, depthBound: false).PixelInput;
         var first = Read();
@@ -164,7 +166,7 @@ public sealed class KeptStageInputsTests : IDisposable
         var changedCode = Read();
         Assert.NotSame(changedScratch.InterpolatorSettings, changedCode.InterpolatorSettings);
 
-        var otherRegistry = new ShaderHeaderRegistry(_guest.Context, _ => 0, _ => null, frontend);
+        var otherRegistry = new ShaderHeaderRegistry(_guest.Context, _ => null, _ => null, frontend);
         cache = new ShaderPipelineCache(_guest.Context, _guest.Host, _guest.Compiler, otherRegistry);
         var otherSession = Read();
         Assert.NotSame(changedCode.InterpolatorSettings, otherSession.InterpolatorSettings);

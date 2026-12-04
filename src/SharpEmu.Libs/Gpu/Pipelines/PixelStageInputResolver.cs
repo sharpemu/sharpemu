@@ -78,7 +78,11 @@ public static class PixelStageInputResolver
             {
                 word = semantics[index];
             }
-            else if (!context.TryReadUInt32(shader.InputSemanticsAddress + index * sizeof(uint), out word))
+            else if (index < shader.InputSemantics.Length)
+            {
+                word = shader.InputSemantics[index];
+            }
+            else
             {
                 throw SubmissionScheduler.Fatal($"The pixel input semantics are unreadable: shader=0x{shader.CodeAddress:X16} index={index}.");
             }

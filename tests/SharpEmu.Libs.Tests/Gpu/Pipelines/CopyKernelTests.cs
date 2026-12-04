@@ -44,7 +44,7 @@ public sealed class CopyKernelTests
         using var fatal = new FatalScope();
         var guest = Guest(4, 2, [3, 4]);
         var frontend = new DescriptorFrontend(guest.Registry.Require(CodeAddress, "compute"), normalized);
-        var registry = new ShaderHeaderRegistry(guest.Context, _ => 0, _ => null, frontend);
+        var registry = new ShaderHeaderRegistry(guest.Context, _ => null, _ => null, frontend);
         var cache = new ShaderPipelineCache(guest.Context, guest.Host, guest.Compiler, registry);
 
         var result = cache.GetComputeProgram(Registers(2, 64), new ShaderInterfaceRegisters(), 0x8001, 1, 1, 1);

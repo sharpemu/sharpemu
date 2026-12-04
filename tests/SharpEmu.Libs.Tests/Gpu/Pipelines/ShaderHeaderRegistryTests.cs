@@ -24,7 +24,7 @@ public sealed class ShaderHeaderRegistryTests : IDisposable
     {
         var guest = new PipelineTestGuest();
         var frontend = new UserDataFrontend();
-        var registry = new ShaderHeaderRegistry(guest.Context, _ => 0, _ => null, frontend);
+        var registry = new ShaderHeaderRegistry(guest.Context, _ => null, _ => null, frontend);
         var first = registry.RequireEntry(Code, "fetch", [1u]);
         var second = registry.RequireEntry(Code, "fetch", [2u]);
         Assert.Equal(4u, first.Shader.CodeSizeBytes);
@@ -52,7 +52,7 @@ public sealed class ShaderHeaderRegistryTests : IDisposable
     {
         public ulong CacheDomain => 1;
         public RegisteredShader ReadShader(CpuContext context, ulong codeAddress, string label, ReadOnlySpan<uint> userData = default) =>
-            new(codeAddress, 0, userData[0] * 4, 0, 0, 0, 0, 0, 0);
+            new(codeAddress, 0, userData[0] * 4, 0, 0, 0, 0);
 
         public bool TryDecode(CpuContext context, RegisteredShader shader, out Gen5ShaderProgram program, out string error)
         {
@@ -73,8 +73,8 @@ public sealed class ShaderHeaderRegistryTests : IDisposable
         guest.RegisterProgram(Code + 0x100, Header + 0x100, [0xBF800000, 0xBF810000]);
         guest.Write(Header + 0x54, BitConverter.GetBytes((ushort)entryScratch));
         guest.Write(Header + 0x154, BitConverter.GetBytes((ushort)continuationScratch));
-        var registry = new ShaderHeaderRegistry(guest.Context, _ => Header,
-            _ => new FusedProgramParts(Code + 0x100, Header + 0x100));
+        var registry = new ShaderHeaderRegistry(guest.Context, _ => guest.Snapshot(Header),
+            _ => new FusedProgramParts(Code + 0x100, 8, (uint)continuationScratch));
         var registered = registry.Require(Code, "test");
         Assert.Equal((uint)entryScratch, registered.ScratchDwords);
         Assert.Equal((uint)continuationScratch, registered.ContinuationScratchDwords);
@@ -101,10 +101,8 @@ public sealed class ShaderHeaderRegistryTests : IDisposable
     {
         var guest = new PipelineTestGuest();
         guest.RegisterProgram(Code, Header, PipelineTestGuest.EndProgram);
-        var continuationHeader = PipelineTestGuest.MemoryBase + PipelineTestGuest.MemorySize - 0x50;
-        guest.WriteWords(continuationHeader + 0x44, 4);
-        var registry = new ShaderHeaderRegistry(guest.Context, _ => Header,
-            _ => new FusedProgramParts(Code + 0x100, continuationHeader));
+        var registry = new ShaderHeaderRegistry(guest.Context, _ => guest.Snapshot(Header),
+            _ => new FusedProgramParts(Code + 0x100, 4, null));
         var failure = Assert.Throws<SchedulerFatalException>(() => registry.Require(Code, "test"));
         Assert.Contains("continuation shader scratch size is unreadable", failure.Message);
     }

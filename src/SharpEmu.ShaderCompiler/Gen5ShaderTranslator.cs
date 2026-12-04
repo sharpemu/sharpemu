@@ -60,7 +60,8 @@ public static partial class Gen5ShaderTranslator
     private sealed record FusedShaderParts(
         ulong EntryHeaderAddress,
         ulong ContinuationAddress,
-        ulong ContinuationHeaderAddress);
+        ulong ContinuationHeaderAddress,
+        FusedProgramDescriptor Descriptor);
 
     private static FusedProgramRegistry GetFusedPrograms(ICpuMemory memory)
     {
@@ -94,12 +95,48 @@ public static partial class Gen5ShaderTranslator
             return;
         }
 
+        // The guest owns the descriptors only for the registering call, so everything the decoder and the
+        // pipeline cache need from them is read now.
+        RegisterFusedProgram(
+            ctx,
+            entryAddress,
+            entryHeaderAddress,
+            continuationAddress,
+            continuationHeaderAddress,
+            FusedProgramDescriptor.Capture(ctx, entryHeaderAddress, continuationHeaderAddress));
+    }
+
+    public static void RegisterFusedProgram(
+        CpuContext ctx,
+        ulong entryAddress,
+        ulong entryHeaderAddress,
+        ulong continuationAddress,
+        ulong continuationHeaderAddress,
+        FusedProgramDescriptor descriptor)
+    {
+        if (entryAddress == 0 ||
+            entryHeaderAddress == 0 ||
+            continuationAddress == 0 ||
+            continuationHeaderAddress == 0)
+        {
+            return;
+        }
+
         var registry = GetFusedPrograms(ctx.Memory);
         registry.Set(entryAddress, new FusedShaderParts(
             entryHeaderAddress,
             continuationAddress,
-            continuationHeaderAddress));
+            continuationHeaderAddress,
+            descriptor));
         Interlocked.Increment(ref _fusedProgramRegistrations);
+    }
+
+    // The captured values of a fused program, when the guest joined two code objects.
+    public static bool TryGetFusedProgramDescriptor(CpuContext ctx, ulong entryAddress, out FusedProgramDescriptor descriptor)
+    {
+        GetFusedPrograms(ctx.Memory).TryGet(entryAddress, out var parts);
+        descriptor = parts?.Descriptor!;
+        return parts is not null;
     }
 
     public static bool UnregisterFusedProgram(CpuContext ctx, ulong entryAddress)
@@ -228,12 +265,10 @@ public static partial class Gen5ShaderTranslator
         out string error)
     {
         program = new Gen5ShaderProgram(entryAddress, []);
-        if (!TryReadDeclaredShaderSize(ctx, parts.EntryHeaderAddress, out var entrySize, out error) ||
-            !TryReadDeclaredShaderSize(
-                ctx,
-                parts.ContinuationHeaderAddress,
-                out var continuationSize,
-                out error))
+        var entrySize = parts.Descriptor.EntrySizeBytes;
+        var continuationSize = parts.Descriptor.ContinuationSizeBytes;
+        if (!IsValidDeclaredShaderSize(parts.EntryHeaderAddress, entrySize, out error) ||
+            !IsValidDeclaredShaderSize(parts.ContinuationHeaderAddress, continuationSize, out error))
         {
             return false;
         }
@@ -303,8 +338,8 @@ public static partial class Gen5ShaderTranslator
 
         // Fused hull bindings can own a copy of a shared LS entry. Its header
         // still names the original code, where PC-relative constants reside.
-        if (ctx.TryReadUInt64(parts.EntryHeaderAddress + 0x10, out var originalEntry) &&
-            originalEntry != 0 && originalEntry != entryAddress)
+        var originalEntry = parts.Descriptor.OriginalEntryAddress;
+        if (originalEntry != 0 && originalEntry != entryAddress)
         {
             for (var index = 0; index < instructions.Count; index++)
                 instructions[index] = instructions[index] with
@@ -333,14 +368,9 @@ public static partial class Gen5ShaderTranslator
         return true;
     }
 
-    private static bool TryReadDeclaredShaderSize(
-        CpuContext ctx,
-        ulong headerAddress,
-        out uint sizeBytes,
-        out string error)
+    private static bool IsValidDeclaredShaderSize(ulong headerAddress, uint sizeBytes, out string error)
     {
-        if (!TryReadUInt32(ctx, headerAddress + ShaderSizeOffset, out sizeBytes) ||
-            sizeBytes == 0 ||
+        if (sizeBytes == 0 ||
             (sizeBytes & (sizeof(uint) - 1)) != 0 ||
             sizeBytes > MaximumDeclaredShaderSizeBytes)
         {

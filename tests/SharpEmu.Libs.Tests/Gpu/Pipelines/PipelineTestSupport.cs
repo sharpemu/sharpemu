@@ -370,11 +370,16 @@ internal sealed class PipelineTestGuest
         Context = new CpuContext(Memory, Generation.Gen5);
         Host = new FakePipelineHost(Memory);
         Compiler = new FakeShaderCompiler(compile);
-        Registry = new ShaderHeaderRegistry(Context, code => _headers.TryGetValue(code, out var header) ? header : 0, _ => null);
+        // The fixture captures a header when it is looked up, so tests may still edit it after registering the program.
+        Registry = new ShaderHeaderRegistry(Context, code => _headers.TryGetValue(code, out var header) ? Snapshot(header) : null, _ => null);
         Programs = new ShaderProgramCache(Context, Compiler, Host);
     }
 
     public FakeCpuMemory Memory { get; }
+
+    // The descriptor snapshot of the header at the address, as the create export captures it.
+    public ShaderDescriptorSnapshot? Snapshot(ulong headerAddress) =>
+        ShaderDescriptorSnapshot.TryCapture(Memory, headerAddress, out var snapshot) ? snapshot : null;
 
     public CpuContext Context { get; }
 

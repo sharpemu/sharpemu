@@ -194,8 +194,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 
     private uint[]? ReadInputSemantics(RegisteredShader shader)
     {
-        var words = new uint[Math.Min(shader.InputSemanticsCount, (uint)PixelInputInfo.InterpolatorCount)];
-        return words.Length == 0 || _context.Memory.TryRead(shader.InputSemanticsAddress, MemoryMarshal.AsBytes(words.AsSpan())) ? words : null;
+        var count = (int)Math.Min(shader.InputSemanticsCount, (uint)PixelInputInfo.InterpolatorCount);
+        return count == 0 ? [] : count <= shader.InputSemantics.Length ? shader.InputSemantics.AsSpan(0, count).ToArray() : null;
     }
 
     public GraphicsPrograms GetGraphicsPrograms(
