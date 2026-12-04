@@ -658,7 +658,8 @@ internal static unsafe partial class VulkanVideoPresenter
         private Sampler ResolveSampler(in GuestSampler sampler, Format viewFormat)
         {
             Span<uint> words = stackalloc uint[4] { sampler.Word0, sampler.Word1, sampler.Word2, sampler.Word3 };
-            return _samplerStore.GetSampler(new SamplerDescriptorWords(words), ViewFormatRules.IsIntegerFormat(viewFormat));
+            return _samplerStore.GetSampler(new SamplerDescriptorWords(words), ViewFormatRules.IsIntegerFormat(viewFormat),
+                _deviceInfo.SupportsMinmaxFiltering(viewFormat));
         }
 
         // Views for every cached binding after the targets are bound; a stale image is found again first.

@@ -31,6 +31,15 @@ public sealed class SamplerStoreTests : IClassFixture<HeadlessVulkanFixture>
     }
 
     [Fact]
+    public void FilterMode_DecodesWord0Bits29To30()
+    {
+        Assert.Equal(0u, Words(0).FilterMode);
+        Assert.Equal((uint)SamplerFilterMode.Min, Words(1u << 29).FilterMode);
+        Assert.Equal((uint)SamplerFilterMode.Max, Words(2u << 29 | 0x1FFF).FilterMode);
+        Assert.Equal(3u, Words(0xFFFFFFFF).FilterMode);
+    }
+
+    [Fact]
     public void GetSampler_CachesByTheFourWordsAndTheViewClass()
     {
         if (!GatePrerequisites.Ready(_vulkan, samplerAnisotropy: true)) return;
@@ -54,10 +63,16 @@ public sealed class SamplerStoreTests : IClassFixture<HeadlessVulkanFixture>
         Assert.NotEqual(first, store.GetSampler(linear, true));
         Assert.Equal(5, store.Count);
 
+        // A min reduction over a view format without SAMPLED_IMAGE_FILTER_MINMAX gets its own blend sampler.
+        var min = Words(1u << 29, 0, (1u << 22) | (1u << 20));
+        var reduced = store.GetSampler(min, false);
+        Assert.NotEqual(reduced, store.GetSampler(min, false, minmaxFilterable: false));
+        Assert.Equal(7, store.Count);
+
         // The reserved ratio encodings clamp to 16x like hardware instead of failing.
         Assert.NotEqual(0UL, store.GetSampler(Words(5u << 9, 0, (3u << 22) | (3u << 20)), false).Handle);
         Assert.Empty(fatal.Messages);
-        Assert.Equal(6, store.Count);
+        Assert.Equal(8, store.Count);
         _vulkan.AssertNoValidationMessages();
     }
 }

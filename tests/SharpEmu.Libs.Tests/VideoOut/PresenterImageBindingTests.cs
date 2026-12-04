@@ -198,14 +198,19 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
         }
         var classes = new byte[5];
         var method = RecordingHostType.GetMethod("ClassifySamplerViews", BindingFlags.Static | BindingFlags.NonPublic)!;
-        method.Invoke(null, [info, images, classes]);
+        Func<Format, bool> allFilterable = _ => true;
+        method.Invoke(null, [info, images, classes, allFilterable]);
         Assert.Equal(new byte[] { 1, 3, 0, 0, 0 }, classes);
+        // A paired view whose format cannot be min/max filtered marks its sampler (bit 4).
+        Func<Format, bool> floatOnly = format => format == Format.R32Sfloat;
+        method.Invoke(null, [info, images, classes, floatOnly]);
+        Assert.Equal(new byte[] { 1 | 4, 3 | 4, 0, 0, 0 }, classes);
         TextureResourceType.GetField("Request")!.SetValue(images.GetValue(0),
             new ImageRequest { View = default(ImageViewDescription) with { Format = Format.R32Sfloat } });
-        method.Invoke(null, [info, images, classes]);
+        method.Invoke(null, [info, images, classes, floatOnly]);
         Assert.Equal(new byte[] { 2, 2, 0, 0, 0 }, classes);
         info.SampledPairs.Clear();
-        method.Invoke(null, [info, images, classes]);
+        method.Invoke(null, [info, images, classes, allFilterable]);
         Assert.All(classes, value => Assert.Equal(0, value));
     }
 

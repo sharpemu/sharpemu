@@ -588,6 +588,66 @@ public sealed class AjmExportsTests : IDisposable
         Assert.Equal(unchecked((uint)Atrac9DecodeState.ResultInvalidParameter), ReadUInt32(MemoryBase + 0x700));
     }
 
+    private uint RunBatchJobControl(uint id, ulong flags, byte[] sideband)
+    {
+        const ulong sidebandAddress = MemoryBase + 0x740;
+        const ulong resultAddress = MemoryBase + 0x780;
+        const ulong stack = MemoryBase + 0x7C0;
+        Assert.True(_memory.TryWrite(sidebandAddress, sideband));
+        Assert.True(_memory.TryWrite(resultAddress, Enumerable.Repeat((byte)0xCC, 16).ToArray()));
+        WriteUInt64(stack + 8, 0x10);
+        _ctx[CpuRegister.Rsp] = stack;
+        _ctx[CpuRegister.Rdi] = BatchInfoAddress;
+        _ctx[CpuRegister.Rsi] = id;
+        _ctx[CpuRegister.Rdx] = flags;
+        _ctx[CpuRegister.Rcx] = sidebandAddress;
+        _ctx[CpuRegister.R8] = (ulong)sideband.Length;
+        _ctx[CpuRegister.R9] = resultAddress;
+        Assert.Equal(0, AjmExports.AjmBatchJobControl(_ctx));
+        return ReadUInt32(resultAddress);
+    }
+
+    private uint CreateAtrac9InstanceForControl()
+    {
+        var contextId = Initialize();
+        Assert.Equal(0, RegisterCodec(contextId, 1));
+        Assert.Equal(0, CreateInstance(contextId, 1, 0x1402, InstanceAddress));
+        InitializeBatch(BatchBufferAddress, 0x100, BatchInfoAddress);
+        return ReadUInt32(InstanceAddress);
+    }
+
+    [Fact]
+    public void BatchJobControl_ResetAndInitializeAcceptsSyncedConfigAtOffsetZero()
+    {
+        var id = CreateAtrac9InstanceForControl();
+        var status = RunBatchJobControl(id, 0x6000, [0xFE, 0x70, 0x17, 0xE0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        Assert.Equal(0u, status);
+    }
+
+    [Fact]
+    public void BatchJobControl_AcceptsSyncedConfigAtOffsetEight()
+    {
+        var id = CreateAtrac9InstanceForControl();
+        var status = RunBatchJobControl(id, 0x6000, [0, 0, 0, 0, 0, 0, 0, 0, 0xFE, 0x70, 0x17, 0xE0, 0, 0, 0, 0]);
+        Assert.Equal(0u, status);
+    }
+
+    [Fact]
+    public void BatchJobControl_RejectsSidebandWithoutSyncByte()
+    {
+        var id = CreateAtrac9InstanceForControl();
+        var status = RunBatchJobControl(id, 0x6000, [0x30, 0x4E, 0x00, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        Assert.Equal(unchecked((uint)Atrac9DecodeState.ResultInvalidParameter), status);
+    }
+
+    [Fact]
+    public void BatchJobControl_UnknownInstanceIsInvalidParameter()
+    {
+        CreateAtrac9InstanceForControl();
+        var status = RunBatchJobControl(0x7FFF, 0x6000, [0xFE, 0x70, 0x17, 0xE0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        Assert.Equal(unchecked((uint)Atrac9DecodeState.ResultInvalidParameter), status);
+    }
+
     [NativeOpusFact]
     public void OpusDecodeExportProducesGuestPcmAndWritesStreamResult()
     {
