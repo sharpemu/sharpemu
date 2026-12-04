@@ -116,6 +116,29 @@ public sealed class GpuCommandInterpreterLoopTests
         Assert.DoesNotContain(Command, runner.Host.OperandReads);
     }
 
+    // The read behind the work before a call or chain names the whole called buffer, and so does the first read of its
+    // packets, so a host that must wait for that work brings the buffer in at once instead of waiting again per read.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CalledBuffer_ReadsNameTheRestOfTheBuffer(bool chain)
+    {
+        var runner = new StreamRunner();
+        // Longer than one packet window, so the window read names more than it reads.
+        var filler = Enumerable.Repeat(PacketHeader.FillerHeader, 300).ToArray();
+        var nested = StreamRunner.Concat(CreateInstanceCountPacket(5), filler, CreateInstanceCountPacket(6));
+        runner.Load(Nested, nested);
+
+        var progress = runner.Run(CreateInstanceCountPacket(2), IndirectBuffer(Nested, (uint)nested.Length, chain), CreateInstanceCountPacket(7));
+
+        Assert.Equal(SubmissionProgress.Complete, progress);
+        Assert.Equal(chain ? 6u : 7u, runner.Interpreter.InstanceCount);
+        var bytes = (ulong)nested.Length * sizeof(uint);
+        Assert.Contains((Nested, sizeof(uint), bytes, true), runner.Host.CommandSpanReads);
+        Assert.Contains(runner.Host.CommandSpanReads, read => !read.Operand && read.Address == Nested && read.Span == bytes);
+        Assert.Contains(Nested, runner.Host.OperandReads);
+    }
+
     [Fact]
     public void IndirectBufferPaddingAndRingChunkAdvance()
     {
@@ -152,8 +175,19 @@ public sealed class GpuCommandInterpreterLoopTests
         Assert.Equal(3u, runner.Interpreter.InstanceCount);
     }
 
-    [Fact]
-    public void BranchPacket_TakesThenOrElse()
+    // A branch with a predicate (label 5 compared with 5) runs then when the compare holds, and else (if-then-else, mode 2)
+    // or nothing (if-then, mode 1) when it fails. One without a predicate (mode 0, the "always" function 0 or no compare
+    // address) runs then and reads no memory, not even an unmapped compare address. The stream continues after the branch,
+    // and a branch that ends its buffer runs then too.
+    [Theory]
+    [InlineData(2u, 3u, Label, 11u)]
+    [InlineData(2u, 4u, Label, 22u)]
+    [InlineData(1u, 3u, Label, 11u)]
+    [InlineData(1u, 4u, Label, 7u)]
+    [InlineData(0u, 3u, 0ul, 11u)]
+    [InlineData(2u, 0u, 0ul, 11u)]
+    [InlineData(1u, 0u, 0xDEAD_0000ul, 11u)]
+    public void BranchPacket_TakesThenOrElse(uint mode, uint function, ulong compare, uint expected)
     {
         var runner = new StreamRunner();
         var thenBuffer = Nested;
@@ -161,20 +195,33 @@ public sealed class GpuCommandInterpreterLoopTests
         runner.Host.WriteWords(thenBuffer, CreateInstanceCountPacket(11));
         runner.Host.WriteWords(elseBuffer, CreateInstanceCountPacket(22));
         runner.Host.WriteQword(Label, 5);
-        uint[] Branch(uint function) => StreamRunner.Packet(
+        var branch = StreamRunner.Packet(
             PacketOpcode.IndirectBuffer,
-            2u | (function << 8),
-            StreamRunner.Low(Label), StreamRunner.High(Label),
+            mode | (function << 8),
+            StreamRunner.Low(compare), StreamRunner.High(compare),
             0xFFFF_FFFFu, 0xFFFF_FFFFu,
             5, 0,
             StreamRunner.Low(thenBuffer), StreamRunner.High(thenBuffer), 2,
             StreamRunner.Low(elseBuffer), StreamRunner.High(elseBuffer), 2);
 
-        runner.Run(Branch(3));
-        Assert.Equal(11u, runner.Interpreter.InstanceCount);
+        runner.Run(CreateInstanceCountPacket(7), branch, WriteData(Label + 0x40, 1));
+        Assert.Equal(expected, runner.Interpreter.InstanceCount);
+        Assert.Equal(1u, runner.Host.ReadDword(Label + 0x40));
+        Assert.Equal(compare == Label, runner.Host.OperandReads.Contains(compare));
 
-        runner.Run(Branch(4));
-        Assert.Equal(22u, runner.Interpreter.InstanceCount);
+        runner.Run(CreateInstanceCountPacket(7), branch);
+        Assert.Equal(expected, runner.Interpreter.InstanceCount);
+    }
+
+    // A type-3 NOP whose count field is all ones (0xFFFF1000, a one-dword NOP) is one dword: the packet right after it runs,
+    // and one that ends the buffer ends the stream.
+    [Fact]
+    public void HeaderOnlyNop_IsOneDword()
+    {
+        var runner = new StreamRunner();
+        Assert.Equal(SubmissionProgress.Complete,
+            runner.Run([PacketHeader.HeaderOnlyNop], WriteData(Label, 17), [PacketHeader.HeaderOnlyNop]));
+        Assert.Equal(17u, runner.Host.ReadDword(Label));
     }
 
     [Fact]

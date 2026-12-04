@@ -142,6 +142,15 @@ internal sealed class RecordingCommandStreamHost : ICommandStreamHost
         return TryReadGuest(address, destination);
     }
 
+    // Reads of a command buffer that name the rest of it (TryReadCommandSpan), in order.
+    public List<(ulong Address, int Length, ulong Span, bool Operand)> CommandSpanReads { get; } = new();
+
+    public bool TryReadCommandSpan(ulong address, Span<byte> destination, ulong spanBytes, bool operand)
+    {
+        CommandSpanReads.Add((address, destination.Length, spanBytes, operand));
+        return operand ? TryReadGuestOperand(address, destination) : TryReadGuest(address, destination);
+    }
+
     // Deterministically inject a completion after the predicate bytes were copied, before requeue.
     public Action<ulong>? AfterWaitOperandRead { get; set; }
 

@@ -255,6 +255,26 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         !_tracker.HasGpuDirtyPages(address, size) ||
         ReadMemoryOrAwaitShutdown(address, size, isWrite: false, source);
 
+    // A CPU read of a range that can cover several buffers, such as the rest of a command buffer: each caching page of it
+    // synchronizes as a read inside that page would, so the range downloads through the buffers that hold it and no buffer
+    // is created or merged for it. False only when a download could not complete.
+    public bool TrySynchronizeCpuReadRange(ulong address, ulong size, GuestMemoryProfile.ReadbackSource source)
+    {
+        var end = address + size;
+        for (var page = address; page < end;)
+        {
+            var next = Math.Min((page | (CachingPageSize - 1)) + 1, end);
+            if (!TrySynchronizeCpuRead(page, next - page, source))
+            {
+                return false;
+            }
+
+            page = next;
+        }
+
+        return true;
+    }
+
     // Lock-free on the GPU queue thread; see GuestPageTracker.MayHaveGpuDirtyPages.
     public bool MayHaveGpuDirtyPages(ulong address, ulong size) => _tracker.MayHaveGpuDirtyPages(address, size);
 

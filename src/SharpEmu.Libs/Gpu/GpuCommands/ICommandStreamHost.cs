@@ -119,6 +119,13 @@ public interface ICommandStreamHost
     // write, unlike the packets themselves. A host that defers work completes it first.
     bool TryReadGuestOperand(ulong address, Span<byte> destination) => TryReadGuest(address, destination);
 
+    // A read of a command buffer whose packets the stream reads next, through TryReadGuestOperand or TryReadGuest:
+    // spanBytes from the address on are that buffer. A host that must wait for earlier work before this read also
+    // brings in the whole span then, so the reads of the packets that follow need no wait of their own. The bytes
+    // read are the same.
+    bool TryReadCommandSpan(ulong address, Span<byte> destination, ulong spanBytes, bool operand) =>
+        operand ? TryReadGuestOperand(address, destination) : TryReadGuest(address, destination);
+
     // Reads the label a wait polls. A stale value only suspends the wait until a retry, so a host
     // that runs work behind the stream need not complete it first.
     bool TryReadGuestWaitOperand(ulong address, Span<byte> destination) => TryReadGuestOperand(address, destination);

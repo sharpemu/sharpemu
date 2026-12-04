@@ -300,7 +300,7 @@ public sealed partial class GpuCommandInterpreter
         }
 
         var stopDepth = execution.Depth;
-        ReadBehindEarlierWork(address);
+        ReadBehindEarlierWork(address, dwordCount);
         execution.Push(new PacketCursor(address, dwordCount, ringChunkBase: address));
         RunPackets(execution, stopDepth);
     }
@@ -311,7 +311,7 @@ public sealed partial class GpuCommandInterpreter
         var execution = RequireExecution();
         if (!followedChunkAdvance)
         {
-            ReadBehindEarlierWork(address);
+            ReadBehindEarlierWork(address, dwordCount);
         }
 
         execution.Pop();
@@ -321,12 +321,22 @@ public sealed partial class GpuCommandInterpreter
 
     // Earlier work in the stream can build the buffer a packet calls or chains to (a GPU pass that writes
     // a dispatch list). An operand read completes that work first, so the packets read next hold what it
-    // wrote. A ring chunk the guest still appends to is read as it is written.
-    private void ReadBehindEarlierWork(ulong address)
+    // wrote; the read names the whole buffer, so a host that waits for that work brings all of it in at once.
+    // A ring chunk the guest still appends to is read as it is written.
+    private void ReadBehindEarlierWork(ulong address, uint dwordCount)
     {
         Span<byte> first = stackalloc byte[sizeof(uint)];
-        _ = _host.TryReadGuestOperand(address, first);
+        _ = _host.TryReadCommandSpan(address, first, CommandSpan(address, BufferEnd(address, dwordCount)), operand: true);
     }
+
+    // The most of a command buffer one read names to the host (ICommandStreamHost.TryReadCommandSpan).
+    internal const ulong MaxCommandSpanBytes = 1UL << 20;
+
+    private static ulong BufferEnd(ulong address, uint dwordCount) => address + (ulong)dwordCount * sizeof(uint);
+
+    // The bytes from the address to the end of its buffer, bounded; zero when the address is at or past the end.
+    private static ulong CommandSpan(ulong address, ulong bufferEnd) =>
+        bufferEnd > address ? Math.Min(bufferEnd - address, MaxCommandSpanBytes) : 0;
 
     public void Suspend() => RequireExecution().Suspended = true;
 
@@ -404,7 +414,7 @@ public sealed partial class GpuCommandInterpreter
             var remaining = cursor.Remaining;
             var offset = cursor.Offset;
 
-            if (header == PacketHeader.FillerHeader)
+            if (header == PacketHeader.FillerHeader || PacketHeader.IsHeaderOnlyNop(header))
             {
                 cursor.Offset++;
                 execution.MadeProgress = true;
@@ -468,7 +478,8 @@ public sealed partial class GpuCommandInterpreter
             {
                 using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.CommandPacketRead))
                 {
-                    payload = ReadPayload(cursorIndex, packetAddress, length - 1);
+                    payload = ReadPayload(cursorIndex, packetAddress, length - 1,
+                        cursor.FollowedChunkAdvance ? 0 : BufferEnd(cursor.Address, cursor.DwordCount));
                 }
             }
 
@@ -697,7 +708,7 @@ public sealed partial class GpuCommandInterpreter
         window.Generation = -1;
         var words = window.Words.AsSpan(0, (int)dwords);
         RenderPhaseProfile.RecordCommandRead(RenderPhaseProfile.CommandReadKind.Header, words.Length * sizeof(uint));
-        if (!TryReadCommand(packetAddress, MemoryMarshal.AsBytes(words)))
+        if (!TryReadCommand(packetAddress, MemoryMarshal.AsBytes(words), BufferEnd(cursor.Address, cursor.DwordCount)))
         {
             return null;
         }
@@ -731,8 +742,9 @@ public sealed partial class GpuCommandInterpreter
             PacketOpcode.DispatchIndirect or PacketOpcode.DispatchDrawPreamble;
     }
 
-    // The payload lives in a per-depth scratch buffer for the handler call only.
-    private ReadOnlySpan<uint> ReadPayload(int depth, ulong packetAddress, uint payloadDwords)
+    // The payload lives in a per-depth scratch buffer for the handler call only. bufferEnd ends the packet's buffer, or is
+    // zero for a ring chunk the guest still appends to.
+    private ReadOnlySpan<uint> ReadPayload(int depth, ulong packetAddress, uint payloadDwords, ulong bufferEnd)
     {
         while (_payloadScratchByDepth.Count <= depth)
         {
@@ -744,7 +756,7 @@ public sealed partial class GpuCommandInterpreter
         {
             RenderPhaseProfile.RecordCommandRead(RenderPhaseProfile.CommandReadKind.Payload, scratch.Length * sizeof(uint));
         }
-        if (payloadDwords != 0 && !TryReadCommand(packetAddress + sizeof(uint), MemoryMarshal.AsBytes(scratch)))
+        if (payloadDwords != 0 && !TryReadCommand(packetAddress + sizeof(uint), MemoryMarshal.AsBytes(scratch), bufferEnd))
         {
             throw _host.Fatal($"The command stream cannot read a packet: address=0x{packetAddress:X16} dwords={payloadDwords + 1}.");
         }
@@ -767,7 +779,9 @@ public sealed partial class GpuCommandInterpreter
         }
     }
 
-    private bool TryReadCommand(ulong address, Span<byte> destination)
+    // bufferEnd, when nonzero, ends the command buffer the read starts into: the host may bring the rest of it in with this
+    // read (ICommandStreamHost.TryReadCommandSpan).
+    private bool TryReadCommand(ulong address, Span<byte> destination, ulong bufferEnd = 0)
     {
         if (!_submittedCommands.IsEmpty && address >= _submittedCommandAddress)
         {
@@ -778,7 +792,11 @@ public sealed partial class GpuCommandInterpreter
                 return true;
             }
         }
-        return _host.TryReadGuest(address, destination);
+
+        var span = CommandSpan(address, bufferEnd);
+        return span > (ulong)destination.Length
+            ? _host.TryReadCommandSpan(address, destination, span, operand: false)
+            : _host.TryReadGuest(address, destination);
     }
 
     internal uint ReadDword(ulong address, RenderPhaseProfile.CommandReadKind readKind = RenderPhaseProfile.CommandReadKind.Operand32)

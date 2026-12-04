@@ -662,7 +662,8 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 if (frame.GetMethod() is { DeclaringType: { } type } method &&
                     type.Name.StartsWith(nameof(SharpEmu.Libs.Gpu.GpuCommands.GpuCommandInterpreter), StringComparison.Ordinal) &&
-                    method.Name is not ("ReadDword" or "ReadQword" or "ReadBytes" or "ReadWaitOperand"))
+                    method.Name is not ("ReadDword" or "ReadQword" or "ReadBytes" or "ReadWaitOperand" or "TryReadCommand" or
+                        "ObtainPacketWindow" or "ReadPayload" or "ReadBehindEarlierWork"))
                 {
                     return method.Name;
                 }
@@ -671,17 +672,110 @@ internal static unsafe partial class VulkanVideoPresenter
             return "unknown";
         }
 
+        // The rest of the command buffer a command read starts into (TryReadCommandSpan), for the round trip that read may
+        // make; zero bytes outside such a read. Command thread only.
+        private ulong _commandSpanAddress;
+        private ulong _commandSpanBytes;
+
+        // Round trips that brought the rest of a command buffer in, for the slice report (command_span_syncs=).
+        private static long _commandSpanSyncs;
+
+        internal static long TakeCommandSpanSyncs() => Interlocked.Exchange(ref _commandSpanSyncs, 0);
+
+        public bool TryReadCommandSpan(ulong address, Span<byte> destination, ulong spanBytes, bool operand)
+        {
+            if (!OnCommandThread || spanBytes <= (ulong)destination.Length)
+            {
+                return operand ? TryReadGuestOperand(address, destination) : TryReadGuest(address, destination);
+            }
+
+            _commandSpanAddress = address;
+            _commandSpanBytes = Math.Min(spanBytes, GpuCommandInterpreter.MaxCommandSpanBytes);
+            try
+            {
+                return operand ? TryReadGuestOperand(address, destination) : TryReadGuest(address, destination);
+            }
+            finally
+            {
+                _commandSpanBytes = 0;
+            }
+        }
+
+        // On the render thread, before the read of a round trip that a command read started: the rest of its command buffer
+        // comes in too, publications first and then the GPU-written bytes, as the reads of its packets would bring them in
+        // one round trip each. A range the guest cannot read is left to those reads.
+        private void SynchronizeCommandSpan(ulong address, ulong size)
+        {
+            if (!_guestMemory.CanRead(address, size))
+            {
+                return;
+            }
+
+            using var syncScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.CommandMemorySync);
+            if (HasPendingMemoryPublication(address, size))
+            {
+                CompleteOverlappingPublications(address, size);
+            }
+
+            if (_bufferCache.MayHaveGpuDirtyPages(address, size))
+            {
+                Interlocked.Increment(ref _commandSpanSyncs);
+                // A failed download leaves the pages GPU-dirty; each read of them then fails as it did before.
+                _ = _bufferCache.TrySynchronizeCpuReadRange(address, size,
+                    SharpEmu.HLE.GuestMemory.GuestMemoryProfile.ReadbackSource.CommandMemoryRead);
+            }
+        }
+
+        // The read a round trip runs on the render thread (RunRenderRead). The command thread sets it before it waits for the
+        // round trip and reads the result after, one round trip at a time, so a round trip allocates no buffer or closure.
+        private byte[] _renderReadBuffer = new byte[256];
+        private ulong _renderReadAddress;
+        private int _renderReadLength;
+        private bool _renderReadOperand;
+        private ulong _renderReadSpanAddress;
+        private ulong _renderReadSpanBytes;
+        private bool _renderReadResult;
+        private Action? _runRenderRead;
+
+        private void RunRenderRead()
+        {
+            if (_renderReadSpanBytes != 0)
+            {
+                SynchronizeCommandSpan(_renderReadSpanAddress, _renderReadSpanBytes);
+            }
+
+            var buffer = _renderReadBuffer.AsSpan(0, _renderReadLength);
+            _renderReadResult = _renderReadOperand ? TryReadGuestOperand(_renderReadAddress, buffer) : TryReadGuest(_renderReadAddress, buffer);
+        }
+
         // A read the render thread runs after everything queued before it, for the command thread.
         private bool ReadOnRenderThread(ulong address, Span<byte> destination, bool operand, RenderReadSource source, bool publication)
         {
             var started = System.Diagnostics.Stopwatch.GetTimestamp();
-            var buffer = new byte[destination.Length];
-            var read = _commandThread!.Run(() => operand ? TryReadGuestOperand(address, buffer) : TryReadGuest(address, buffer));
-            buffer.CopyTo(destination);
-            var elapsed = System.Diagnostics.Stopwatch.GetTimestamp() - started;
+            if (_renderReadBuffer.Length < destination.Length)
+            {
+                _renderReadBuffer = new byte[Math.Max(destination.Length, _renderReadBuffer.Length * 2)];
+            }
+
+            _renderReadAddress = address;
+            _renderReadLength = destination.Length;
+            _renderReadOperand = operand;
+            _renderReadSpanAddress = _commandSpanAddress;
+            _renderReadSpanBytes = _commandSpanBytes;
+            _commandSpanBytes = 0;
+            _renderReadResult = false;
+            _commandThread!.Run(_runRenderRead ??= RunRenderRead);
+            var read = _renderReadResult;
+            _renderReadBuffer.AsSpan(0, destination.Length).CopyTo(destination);
+            NoteReadRoundTrip(System.Diagnostics.Stopwatch.GetTimestamp() - started, address, source, publication);
+            return read;
+        }
+
+        // A round trip the command thread made for a read, in the round trip tallies.
+        private static void NoteReadRoundTrip(long elapsed, ulong address, RenderReadSource source, bool publication)
+        {
             Diagnostics.CommandThreadTally.NoteRoundTrip(elapsed);
             RoundTripTotals.NoteRead((int)source * 2 + (publication ? 0 : 1), elapsed, address, ReadSite());
-            return read;
         }
 
         // Command memory and polled labels: GPU-written pages go through the render thread, the
@@ -1468,6 +1562,7 @@ internal static unsafe partial class VulkanVideoPresenter
             // A no-buffer flip has no image to capture; its completion still retires in order.
             if (index is -1 or -2)
             {
+                _framePacer?.OnGuestFlip();
                 if (_capturePublication is not null) return;
                 if (publication is null) PresentSpecialFlip(index, requestId);
                 else _scheduler.QueueMemoryPublication(() => PresentSpecialFlip(index, requestId), publication.Tick);

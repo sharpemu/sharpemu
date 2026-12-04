@@ -142,7 +142,8 @@ internal static unsafe partial class VulkanVideoPresenter
         FormattableString.Invariant($"wait_origin_ms=ahead:{Ticks(_waitByOrigin[0]):F1},tail:{Ticks(_waitByOrigin[1]):F1},rest:{Ticks(_waitByOrigin[2]):F1} ") +
         FormattableString.Invariant($"stolen={_slicesStolen.Take()} stolen_items={_stolenItems.Take()} rest_chunks={_restChunks.Take()} rest_items={_restItems.Take()} ") +
         FormattableString.Invariant($"tail_producer=busy:{_tailByProducer[0].Take()},idle:{_tailByProducer[1].Take()},blocked:{_tailByProducer[2].Take()},space:{_tailByProducer[3].Take()},run:{_tailByProducer[4].Take()} ") +
-        "round_trips=" + TakeRoundTrips() + " " + Presenter.TakeCommandReadReport() + " " + SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.TakeProgramReport() + " " +
+        "round_trips=" + TakeRoundTrips() + " command_span_syncs=" + Presenter.TakeCommandSpanSyncs() + " " +
+        Presenter.TakeCommandReadReport() + " " + SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.TakeProgramReport() + " " +
         SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.TakeFastReport() + " " + SharpEmu.Libs.Gpu.Pipelines.ShaderPipelineCache.TakePairReport() + " " + SubmissionScheduler.TakeDeferredReport() + " " +
         "serial_reasons=" + TakeSerialReasons() + " " + GuestImageCache.TakeSliceLookupReport() + " " + TakeGcReport() + " " + Diagnostics.ItemCostTally.TakeReport() + " posts=" + TakePosts();
 
@@ -260,7 +261,6 @@ internal static unsafe partial class VulkanVideoPresenter
                     }
                     index = _previousImageUses[index];
                 }
-                while (index >= 0);
             }
 
             // Keep distinct metadata requests, but retain each repeated variant only once.
