@@ -207,8 +207,35 @@ internal static unsafe partial class VulkanVideoPresenter
         // until the budget ends or nothing is queued. Null until the first render tick.
         internal CommandThread? _commandThread;
         private Action? _betweenCommandItems;
+        // SHARPEMU_MIN_GUEST_FPS: holds the guest clock while a frame overruns its budget (GuestFramePacer).
+        private GuestFramePacer? _framePacer;
 
         private bool OnCommandThread => _commandThread is { IsProducerThread: true };
+
+        // Observations the render thread made: guest CPU stores before one reach the items after it. A device-address sweep
+        // uploads them, and a draw or dispatch replay or a kept texture set from before it binds again.
+        internal long Observations { get; private set; }
+
+        internal void NoteObservation()
+        {
+            _bufferCache.NoteObservation();
+            Observations++;
+            _recording?.ForgetTextureSets();
+        }
+
+        // A wait met by a guest label or a rewind made valid. With the stream on its own thread, the items queued after it
+        // observe guest memory before they run (CommandThread.NoteOrderPoint); otherwise the stream runs on this thread.
+        public void NoteGuestOrderPoint()
+        {
+            if (_commandThread is { } thread)
+            {
+                thread.NoteOrderPoint();
+                return;
+            }
+
+            NoteObservation();
+            NoteHeapMemoryChanged();
+        }
 
         private static readonly int ResolveWorkerCount =
             int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_RESOLVE_WORKERS"), out var resolveWorkers) && resolveWorkers >= 0

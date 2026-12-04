@@ -70,6 +70,17 @@ internal sealed class RecordingCommandStreamHost : ICommandStreamHost
         return ReadOcclusionSamples is not null;
     }
 
+    // Waits met by guest labels and valid rewinds (NoteGuestOrderPoint), and what each one runs after it counts.
+    public int OrderPoints { get; private set; }
+
+    public Action? OrderPointRuns { get; set; }
+
+    public void NoteGuestOrderPoint()
+    {
+        OrderPoints++;
+        OrderPointRuns?.Invoke();
+    }
+
     public List<string> Calls { get; } = new();
 
     public List<(string Operation, ulong Address, ulong Size, byte[] Bytes)> TracedWrites { get; } = new();
@@ -262,10 +273,16 @@ internal sealed class RecordingCommandStreamHost : ICommandStreamHost
         Calls.Add($"draw_auto {submitId} {arguments.VertexCount}");
     }
 
-    public void DispatchDirect(ulong submitId, uint groupsX, uint groupsY, uint groupsZ, uint dispatchInitiator, ulong indirectArgumentsAddress = 0) =>
+    // Runs at every dispatch, as the dispatch's shader would.
+    public Action? OnDispatch { get; set; }
+
+    public void DispatchDirect(ulong submitId, uint groupsX, uint groupsY, uint groupsZ, uint dispatchInitiator, ulong indirectArgumentsAddress = 0)
+    {
         Calls.Add(indirectArgumentsAddress == 0
             ? $"dispatch {submitId} {groupsX} {groupsY} {groupsZ} {dispatchInitiator:X}"
             : $"dispatch {submitId} {groupsX} {groupsY} {groupsZ} {dispatchInitiator:X} @{indirectArgumentsAddress:X}");
+        OnDispatch?.Invoke();
+    }
 
     public bool ResolvesIndirectDispatchOnGpu { get; set; }
 

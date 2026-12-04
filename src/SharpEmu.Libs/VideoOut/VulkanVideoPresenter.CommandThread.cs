@@ -64,6 +64,7 @@ internal static partial class VulkanVideoPresenter
             // The store's length; a pooled Data can be longer.
             public int Length;
             public bool Kernel;
+            public bool WordCopy;
             // A store over more than PendingStorePages.LargePages pages, kept as one range in the page index.
             public bool Large;
             // Data came from StoreBufferPool.Shared and returns there once the store lands.
@@ -72,6 +73,8 @@ internal static partial class VulkanVideoPresenter
             public ulong RangeSize;
             public RangeKind Range;
             public long Sequence;
+            // The stream's order points (NoteOrderPoint) when a deferred item was queued.
+            public long OrderPoint;
             public bool Sync;
             public bool CarryableCall;
             public volatile bool Done;
@@ -117,17 +120,17 @@ internal static partial class VulkanVideoPresenter
         private readonly Action<AgcExports.DeferredWork> _runDeferred;
         private readonly Func<SliceResult> _runSlice;
         private readonly Thread _thread;
+        // Counted on the stream thread; the render thread has observed guest memory for the order points up to the second.
+        private long _orderPoints;
+        private long _observedOrderPoints;
         private readonly object _lock = new();
         private List<Item> _incoming = new();
         private List<Item> _draining = new();
         private int _drainIndex;
         private long _drainedSequence;
         private int _queuedSlices;
-        private CommandHandoff<Item>? _handoff;
-        private long _lastHandoffSequence = -1;
         private Item? _landingStore;
         private int _landingThread, _landingWaiters;
-        private int _outstanding;
         private long _enqueued;
         private long _executed;
         private long _waitingForSequence = long.MaxValue;
@@ -275,10 +278,14 @@ internal static partial class VulkanVideoPresenter
 
         public long EnqueueDeferred(AgcExports.DeferredWork work, bool isDraw)
         {
-            var item = new Item { Kind = Kind.Deferred, Work = work, IsDraw = isDraw };
+            var item = NewDeferred(work, isDraw);
             Enqueue(item);
             return item.Sequence;
         }
+
+        // A deferred item carries the order points the stream passed before it.
+        private Item NewDeferred(AgcExports.DeferredWork work, bool isDraw) =>
+            new() { Kind = Kind.Deferred, Work = work, IsDraw = isDraw, OrderPoint = Volatile.Read(ref _orderPoints) };
 
         public void Post(Action action, [CallerMemberName] string caller = "")
         {
@@ -331,14 +338,14 @@ internal static partial class VulkanVideoPresenter
 
         public void PostOwnedWrite(ulong address, byte[] data, bool kernel) => PostStore(address, data, data.Length, kernel, pooled: false);
 
-        // The first length bytes of a buffer rented from StoreBufferPool.Shared, which takes it back once the store lands.
-        public void PostPooledWrite(ulong address, byte[] data, int length, bool kernel) => PostStore(address, data, length, kernel, pooled: true);
+        public void PostWordCopy(ulong address, byte[] data, int length, bool pooled) =>
+            PostStore(address, data, length, kernel: true, pooled: pooled, wordCopy: true);
 
-        private void PostStore(ulong address, byte[] data, int length, bool kernel, bool pooled)
+        private void PostStore(ulong address, byte[] data, int length, bool kernel, bool pooled, bool wordCopy = false)
         {
             var item = new Item
             {
-                Kind = Kind.Write, Address = address, Data = data, Length = length, Kernel = kernel, Pooled = pooled,
+                Kind = Kind.Write, Address = address, Data = data, Length = length, Kernel = kernel, Pooled = pooled, WordCopy = wordCopy,
                 Large = PendingStorePages.IsLarge(address, (ulong)length),
             };
             lock (_writeLock)
@@ -1097,6 +1104,11 @@ internal static partial class VulkanVideoPresenter
                         break;
                     }
                     var end = segment.First + segment.Count;
+                    if (segment.Count != 0)
+                    {
+                        ObserveOrderPoint(slice.Items[end - 1].OrderPoint);
+                    }
+
                     var joinStarted = Stopwatch.GetTimestamp();
                     var joined = _presenter.JoinSegment(slice, segment);
                     var joinTicks = Presenter.NoteJoin(joinStarted);
@@ -1242,8 +1254,23 @@ internal static partial class VulkanVideoPresenter
             }
         }
 
+        // A wait met by a guest label or a rewind made valid: the deferred items queued after it observe guest memory before
+        // they run, or before the prologue of the segment that records them, as an item the stream posts does.
+        public void NoteOrderPoint() => Interlocked.Increment(ref _orderPoints);
+
+        private void ObserveOrderPoint(long orderPoint)
+        {
+            if (orderPoint > _observedOrderPoints)
+            {
+                _observedOrderPoints = orderPoint;
+                _presenter.NoteObservation();
+                _presenter.NoteHeapMemoryChanged();
+            }
+        }
+
         private void Execute(Item item)
         {
+            ObserveOrderPoint(item.OrderPoint);
             if (item.IsDraw)
             {
                 _runDeferred(item.Work!);
@@ -1258,11 +1285,11 @@ internal static partial class VulkanVideoPresenter
                         _runDeferred(item.Work!);
                         break;
                     case Kind.Call:
-                        _presenter._bufferCache.NoteObservation();
+                        _presenter.NoteObservation();
                         item.Action!();
                         break;
                     case Kind.Write:
-                        _presenter._bufferCache.NoteObservation();
+                        _presenter.NoteObservation();
                         // The store can be an end-of-pipe label that tells the guest earlier GPU writes are done. Their
                         // pages must block CPU reads before it lands, not only at the next submission.
                         _presenter._bufferCache.ApplyPendingGpuProtections();

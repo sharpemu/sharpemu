@@ -543,8 +543,19 @@ internal static unsafe partial class VulkanVideoPresenter
         private bool KeepsTextureSet(PreparedStageBindings stage)
         {
             var slot = TextureSetSlot(stage.Program);
-            return slot >= 0 && stage.Memoized && stage.Memo is { Valid: true } memo && ReferenceEquals(_keptTextureSets[slot], memo) &&
-                _keptTextureScope.IsActive && DrawScope == _keptTextureScope && _presenter._hostMovieFramePixels is null;
+            return slot >= 0 && stage.Memoized && stage.Memo is { Valid: true } memo &&
+                ReferenceEquals(_keptTextureSets[slot], memo) && _keptTextureScope.IsActive && DrawScope == _keptTextureScope &&
+                _presenter._hostMovieFramePixels is null;
+        }
+
+        // An observation on the render thread: the images of a committed or kept set may hold guest CPU stores made before
+        // it, so the draws after it bind and refresh them again. A worker's segment refreshes its images in the prologue.
+        internal void ForgetTextureSets()
+        {
+            _keptTextureSets[0] = null;
+            _keptTextureSets[1] = null;
+            _committedTextureSets[0] = null;
+            _committedTextureSets[1] = null;
         }
 
         public void TransitionDepthAttachment(in DepthAttachmentState depth, ImageAspectFlags writeAspects)

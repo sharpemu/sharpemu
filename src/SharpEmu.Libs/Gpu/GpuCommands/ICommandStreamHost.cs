@@ -169,6 +169,13 @@ public interface ICommandStreamHost
     // Starts a slice of a submission; the geometry snapshots were captured when it was submitted.
     void BeginSubmission(int queueId, ulong submissionId, object? geometrySnapshots);
 
+    // The stream passed a point the guest CPU orders its stores against without a new submission: a wait met by a
+    // label in guest memory, or a rewind whose valid bit is set. Commands after it must see the CPU's earlier stores, so
+    // a host that captures guest memory once per stretch of the stream starts a new stretch here.
+    void NoteGuestOrderPoint()
+    {
+    }
+
     void Flush();
 
     void FlushSlice() => Flush();

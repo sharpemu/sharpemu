@@ -86,6 +86,12 @@ public sealed partial class GpuCommandInterpreter
             return;
         }
 
+        // A label in guest memory met the wait: the CPU or the APR writes it after the data the commands behind it read.
+        if (!deferred)
+        {
+            _host.NoteGuestOrderPoint();
+        }
+
         // Met by the label bytes in guest memory, not a deferred label or this queue's own write.
         if (!deferred && Landings is { } landings && _execution is { } execution &&
             landings.Admit(QueueId, address, is64Bit ? 8 : 4, compareFunction, reference, mask, value, CompletedGpuTick) is { } landing)
@@ -258,7 +264,11 @@ public sealed partial class GpuCommandInterpreter
         if (!valid)
         {
             Suspend();
+            return;
         }
+
+        // The CPU sets the valid bit after it wrote the rest of the buffer and the memory its commands read.
+        _host.NoteGuestOrderPoint();
     }
 
     internal uint WaitRegisterMemory32Packet(in PacketContext packet, ReadOnlySpan<uint> payload) =>
