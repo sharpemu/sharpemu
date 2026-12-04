@@ -69,7 +69,8 @@ public sealed partial class GuestImageCache
             deletions--;
             if (profile) _collectionCandidates++;
             var owner = _slots.TryGet(imageIdentifier);
-            if (owner == null || !owner.Registered || owner.DepthOwner.IsValid)
+            // The heap retains the backing until its last descriptor changes. Collection would only force a reupload.
+            if (owner == null || !owner.Registered || owner.DepthOwner.IsValid || owner.HeapChanged != null)
             {
                 if (profile && owner?.DepthOwner.IsValid == true) _collectionAssociations++;
                 continue;

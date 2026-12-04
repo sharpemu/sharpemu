@@ -11,6 +11,108 @@ namespace SharpEmu.Libs.Tests.Gpu.Images;
 
 public sealed partial class GuestImageCacheTests
 {
+    [Fact]
+    public void RetiredHeapImageReleasesItsDeviceMemoryUnderPressure()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(65536, ReadWrite);
+        var request = GrowthRequest(address, 1, GuestTileMode.Linear);
+        var id = harness.Acquire(ref request);
+        var held = harness.Image(id);
+        held.HeapChanged = static _ => { };
+        harness.Finish();
+        var live = _vulkan.DeviceInfo.LiveAllocations;
+        harness.Worker.Run(() =>
+        {
+            harness.Images.SetCollectionThresholds(1, 1, 1, 200);
+            harness.Images.DeleteImageForTest(id);
+        });
+        harness.Finish();
+        Assert.Equal(live, _vulkan.DeviceInfo.LiveAllocations);
+        Assert.True(held.Backing.Exists);
+        held.HeapChanged = null;
+        var erase = Assert.IsType<Action>(held.DeferredErase);
+        held.DeferredErase = null;
+        harness.Worker.Run(erase);
+        harness.Finish();
+        Assert.Equal(live - 1, _vulkan.DeviceInfo.LiveAllocations);
+        _vulkan.AssertNoValidationMessages();
+    }
+
+    // An image moves to a new backing (the budget moving an image placed in system memory to device memory). Descriptor
+    // set 1 can still name views of the retired backing, so while the heap holds the image that backing stays allocated
+    // past the tick until the heap releases it; without the heap it is freed after the tick.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void MovedBackingOfAHeapImageIsFreedOnlyWhenTheHeapReleasesIt(bool heapHeld)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(65536, ReadWrite);
+        var request = GrowthRequest(address, 1, GuestTileMode.Linear);
+        var id = harness.Acquire(ref request);
+        var image = harness.Image(id);
+        var changes = 0;
+        if (heapHeld) image.HeapChanged = _ => changes++;
+        harness.Finish();
+        var live = _vulkan.DeviceInfo.LiveAllocations;
+
+        harness.Worker.Run(() => harness.Images.MoveToDeviceMemoryForTest(id));
+        harness.Finish();
+        Assert.Equal(1, image.BackingGeneration);
+        Assert.False(image.Backing.InSystemMemory);
+        if (heapHeld)
+        {
+            Assert.Equal(1, changes);
+            Assert.Equal(live + 1, _vulkan.DeviceInfo.LiveAllocations);
+            image.HeapChanged = null;
+            var release = Assert.IsType<Action>(image.DeferredBackingRelease);
+            image.DeferredBackingRelease = null;
+            harness.Worker.Run(release);
+            harness.Finish();
+        }
+
+        Assert.Null(image.DeferredBackingRelease);
+        Assert.Equal(live, _vulkan.DeviceInfo.LiveAllocations);
+        _vulkan.AssertNoValidationMessages();
+    }
+
+    [Fact]
+    public void CollectionReclaimsOnlyImagesWhoseHeapEntriesHaveBeenReleased()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(4 * 65536, ReadWrite);
+        var heldRequest = GrowthRequest(address, 1, GuestTileMode.Linear);
+        var plainRequest = GrowthRequest(address + 2 * 65536, 1, GuestTileMode.Linear);
+        var heldId = harness.Acquire(ref heldRequest);
+        var plainId = harness.Acquire(ref plainRequest);
+        var held = harness.Image(heldId);
+        var plain = harness.Image(plainId);
+        held.HeapChanged = static _ => { };
+        harness.Worker.Run(() =>
+        {
+            harness.Images.SetCollectionThresholds(1, 1, 1, 200);
+            harness.Images.ResetRecency([heldId, plainId], 200);
+            harness.Images.RunGarbageCollector();
+        });
+        harness.Finish();
+        Assert.True(held.Registered);
+        Assert.Null(held.DeferredErase);
+        Assert.False(plain.Backing.Exists);
+        held.HeapChanged = null;
+        harness.Worker.Run(() =>
+        {
+            harness.Images.ResetRecency([heldId], 201);
+            harness.Images.RunGarbageCollector();
+        });
+        harness.Finish();
+        Assert.False(held.Backing.Exists);
+        _vulkan.AssertNoValidationMessages();
+    }
+
     // A heap record can name a texture the guest has unloaded (a table it no longer reads keeps the T#): the heap asks
     // whether the texels could be read before it finds the record's image, since an image of unmapped memory cannot
     // be populated. A streamed texture maps only a prefix of its range, which is enough.

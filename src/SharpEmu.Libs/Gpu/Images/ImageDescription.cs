@@ -109,11 +109,15 @@ public struct ImageDescription
     // The bytes of the guest range the image's levels occupy: the whole range, or for an image of
     // resident levels only the span of those levels (the levels before FirstLevel are not part of
     // the image and take no memory in the working-set accounting).
-    public readonly ulong HeldGuestSize => HeldGuestRange.Size;
+    public readonly ulong HeldGuestSize => ResidentLevelFootprint.Size;
 
-    // The guest range the image's levels occupy (HeldGuestSize). A streamed texture's missing levels
-    // lie in memory that other resources may own, so only this range holds the image's data.
-    public readonly GuestSpan HeldGuestRange
+    // The guest range the image's levels occupy. A streamed texture's missing levels lie in memory that
+    // other resources may own, so only this range holds the image's data. Array mip sizes include all
+    // layers, but their bytes can be separated by the full guest slice stride, so an array holds its
+    // whole range (its HeldGuestSize still counts the resident levels only).
+    public readonly GuestSpan HeldGuestRange => Resources.Layers > 1 ? Data : ResidentLevelFootprint;
+
+    private readonly GuestSpan ResidentLevelFootprint
     {
         get
         {

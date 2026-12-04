@@ -245,6 +245,17 @@ public sealed partial class GuestImageCache
         }
 
         ref readonly var cachedInfo = ref cached.Description;
+        if (requested.FirstLevel != 0 || cachedInfo.FirstLevel != 0)
+        {
+            if (ReplacesResidentLevels(requested, cached))
+            {
+                failure = SliceLookupFailure.Park;
+                return false;
+            }
+
+            return true;
+        }
+
         var currentTick = _scheduler.CurrentTick;
         var usedThisFrame = UsedThisFrameForOverlap(cached);
         var safeToDelete = !usedThisFrame && currentTick - Math.Min(currentTick, cached.LastAccessTick) > TicksBeforeRemoval;

@@ -13,6 +13,16 @@ namespace SharpEmu.Libs.Gpu.Images;
 // How a request relates to the images that already cover its range, and the copies that follow.
 public sealed partial class GuestImageCache
 {
+    // Adjacent streamed textures can each describe an entire chain while only their disjoint tails are resident.
+    private static bool ReplacesResidentLevels(in ImageDescription requested, CachedImage cached)
+    {
+        if (cached.Description.FirstLevel == 0 || cached.IsGpuModified)
+            return false;
+        var old = cached.Description.HeldGuestRange;
+        var next = requested.HeldGuestRange;
+        return old.Address < next.End && next.Address < old.End;
+    }
+
     private readonly record struct OverlapResolution(ResourceSlotIdentifier Image, int Mip = -1, int Layer = -1);
 
     private static bool SameExtent(in Extent3D left, in Extent3D right) => left.Width == right.Width && left.Height == right.Height && left.Depth == right.Depth;
