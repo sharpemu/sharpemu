@@ -509,6 +509,8 @@ internal sealed class RecordingRenderHost : IRenderHost
         return HostCopyAccepted;
     }
 
+    public void NoteWholeWrite(ulong address, ulong size) => Calls.Add($"whole_write {address:X} {size:X}");
+
     public Exception Fatal(string message) => new RenderExecutorFatalException(message);
 }
 
@@ -621,6 +623,15 @@ internal sealed class FakePipelineProvider : IShaderPipelineProvider
     public bool IsSlowLinkedCompile(ulong hash) => SlowLinkedPrograms.Contains(hash);
 
     public void RecordLinkedCompile(ulong hash, bool slow, long milliseconds) => RecordedLinkedCompiles.Add((hash, slow));
+
+    public int ComputePipelineStarts { get; private set; }
+
+    // Starts the compile as an asynchronous provider does: the attempt leaves it pending while PendingComputeCompletion runs.
+    public void StartComputePipeline(ComputeInputInfo input, ShaderProgram program)
+    {
+        ComputePipelineStarts++;
+        TryCreateComputePipeline(input, program, out _);
+    }
 
     public bool TryCreateComputePipeline(ComputeInputInfo input, ShaderProgram program, out PipelineHandle handle)
     {

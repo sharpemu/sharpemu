@@ -2144,5 +2144,28 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public bool TryPostWordCopy(ulong destination, ulong source, ulong sourceWords, ulong words) =>
             !_worker && _presenter.TryPostWordCopy(destination, source, sourceWords, words);
+
+        public void NoteGpuWordCopy(ulong destination, ulong size)
+        {
+            if (_worker)
+                (Requests.GpuWordCopies ??= []).Add(new(destination, size));
+            else if (_imageCache.MayOverlapMetadata(destination, size))
+                _imageCache.NoteMetadataBytesWritten(destination, size);
+        }
+
+        public void NoteWholeWrite(ulong address, ulong size)
+        {
+            if (_worker)
+            {
+                if (_imageCache.WouldTakeGpuImagesInsideWholeWrite(address, size))
+                {
+                    throw Serial("whole write");
+                }
+
+                return;
+            }
+
+            _imageCache.TakeImagesInsideWholeWrite(address, size);
+        }
     }
 }

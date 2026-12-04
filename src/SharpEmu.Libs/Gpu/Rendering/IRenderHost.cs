@@ -130,6 +130,9 @@ public interface IRenderHost
 
     bool SupportsTessellation => false;
 
+    // The device writes the stencil reference from a pixel program (VK_EXT_shader_stencil_export).
+    bool SupportsShaderStencilExport => false;
+
     IImageFormatSupport FormatSupport { get; }
 
     // True while a command buffer is recording.
@@ -339,6 +342,14 @@ public interface IRenderHost
     bool TryCopyWordsOnHost(ulong destination, ulong source, ulong sourceWords, ulong words);
 
     bool TryPostWordCopy(ulong destination, ulong source, ulong sourceWords, ulong words) => false;
+
+    void NoteGpuWordCopy(ulong destination, ulong size) { }
+
+    // A dispatch proven to write every byte of the range (a compute fill or copy the host did not take) is about to run: the
+    // images entirely inside the range take its bytes, those with GPU writes of their own too.
+    void NoteWholeWrite(ulong address, ulong size)
+    {
+    }
 
     Exception Fatal(string message);
 }

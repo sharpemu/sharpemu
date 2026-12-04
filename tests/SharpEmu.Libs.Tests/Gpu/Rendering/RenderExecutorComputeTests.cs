@@ -781,6 +781,44 @@ public sealed class RenderExecutorComputeTests : IDisposable
         AssertDispatched(1, 1, 1);
     }
 
+    // A compute fill or copy the host does not take writes every dword of its range when it runs as a dispatch. The host hears of
+    // the range before the dispatch, so the images inside it take the written bytes, those with GPU writes of their own too.
+    [Fact]
+    public void BoundedFillTheHostDoesNotTake_NotesItsWholeWriteBeforeTheDispatch()
+    {
+        ConfigureBoundedFill(start: 0x10, count: 0x300, records: 0x400);
+        _executor.Dispatch(1, Banks(), 16, 1, 1, 0x41);
+
+        AssertDispatched(16, 1, 1);
+        var note = _host.Calls.IndexOf($"whole_write {MetadataAddress + 0x40:X} C00");
+        Assert.InRange(note, 0, _host.Calls.IndexOf("dispatch 16 1 1"));
+    }
+
+    [Fact]
+    public void BoundedCopyTheHostRefuses_NotesItsWholeWriteBeforeTheDispatch()
+    {
+        _host.HostCopyAccepted = false;
+        ConfigureBoundedCopy(count: 0x40, modulus: 0x40, sourceRecords: 0x40, destinationRecords: 0x40);
+        _executor.Dispatch(1, Banks(), 1, 1, 1, 0x41);
+
+        var note = _host.Calls.IndexOf($"whole_write {MetadataAddress:X} 100");
+        Assert.InRange(note, 0, _host.Calls.IndexOf("dispatch 1 1 1"));
+    }
+
+    [Fact]
+    public void ADispatchWithoutAProvenFill_NotesNoWholeWrite()
+    {
+        _host.RegisteredDcc.Add(MetadataAddress + 0x40);
+        ConfigureBoundedFill(start: 0x10, count: 0x300, records: 0x400);
+        _executor.Dispatch(1, Banks(), 16, 1, 1, 0x41);
+        Assert.DoesNotContain(_host.Calls, call => call.StartsWith("whole_write", StringComparison.Ordinal));
+
+        _pipelines.Compute = ComputeProgram(Stage(Program(ShaderStageKind.Compute)));
+        _executor.Dispatch(1, Banks(), 4, 2, 1, 0x41);
+        AssertDispatched(4, 2, 1);
+        Assert.DoesNotContain(_host.Calls, call => call.StartsWith("whole_write", StringComparison.Ordinal));
+    }
+
     [Fact]
     public void BoundedCopyTheHostRefuses_IsDispatched()
     {
