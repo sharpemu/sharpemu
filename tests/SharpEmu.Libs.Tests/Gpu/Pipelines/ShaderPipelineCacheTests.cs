@@ -115,6 +115,39 @@ public sealed class ShaderPipelineCacheTests : IDisposable
         }
     }
 
+    // A pixel program exports its stencil reference only on a device with VK_EXT_shader_stencil_export. Without it the request
+    // exports none, so the module needs no capability the device lacks, and the early-then-late Z order tests depth early.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void StencilReferenceExportFollowsTheDeviceSupport(bool supported)
+    {
+        var guest = new PipelineTestGuest();
+        guest.Host.ShaderStencilExportSupported = supported;
+        var vertexAddress = PipelineTestGuest.MemoryBase + 0x1000;
+        var pixelAddress = PipelineTestGuest.MemoryBase + 0x2000;
+        guest.RegisterProgram(vertexAddress, PipelineTestGuest.MemoryBase + 0x8000, PipelineTestGuest.EndProgram,
+            userDataAddress: PipelineTestGuest.MemoryBase + 0x9000);
+        guest.RegisterProgram(pixelAddress, PipelineTestGuest.MemoryBase + 0x8100, PipelineTestGuest.EndProgram);
+        var cache = new ShaderPipelineCache(guest.Context, guest.Host, guest.Compiler, guest.Registry);
+        var banks = Banks();
+        banks.Shader.Vertex.ExportAddress = vertexAddress;
+        banks.Shader.Pixel.Address = pixelAddress;
+        // DB_SHADER_CONTROL: Z order early-then-late, stencil reference export; the stencil pass replaces with the reference.
+        banks.ShaderInterfaceForWrite.DepthShaderControl = DepthShaderControlRegisters.Decode(0x0812);
+        banks.Context.DepthTarget = SharpEmu.Libs.Tests.Gpu.Images.RegisterWords.Depth(PipelineTestGuest.MemoryBase + 0x10_0000, 64, 64,
+            stencilBase: PipelineTestGuest.MemoryBase + 0x20_0000) with { DepthControl = 0x701 };
+        banks.Context.StencilControl.Pass = 3;
+        banks.Context.StencilMask.WriteMask = 255;
+        var mappings = Enumerable.Repeat(ColorComponentMap.Identity, 8).ToArray();
+
+        Assert.True(cache.GetGraphicsPrograms(banks, mappings, pixelActive: true, depthBound: true).Available);
+        var pixel = guest.Compiler.Requests.Last(request => request.Stage == SharpEmu.ShaderCompiler.Resources.ShaderStage.Pixel);
+        Assert.Equal(supported, pixel.SupportsShaderStencilExport);
+        Assert.Equal(supported, pixel.PixelStencilRefExportEnable);
+        Assert.Equal(!supported, pixel.PixelEarlyDepth);
+    }
+
     // SPI_SHADER_COL_FORMAT says what a compressed export carries. The pixel output names the format of the
     // export that feeds it, and a draw with another format compiles another program.
     [Fact]
@@ -223,6 +256,9 @@ public sealed class ShaderPipelineCacheTests : IDisposable
     [InlineData(false, "combined-limit")]
     [InlineData(false, "unused-distances")]
     [InlineData(false, "components")]
+    [InlineData(false, "exact-components")]
+    [InlineData(false, "auxiliary-components")]
+    [InlineData(false, "exact-auxiliary-components")]
     [InlineData(false, "", true)]
     [InlineData(true, "", true)]
     public void MeshProgramChecksDeviceLimitsAndRetainsPixelStage(bool triangleStrip, string limit, bool depthBound = false)
@@ -318,9 +354,9 @@ public sealed class ShaderPipelineCacheTests : IDisposable
             Assert.Contains("device component limit", error.Message);
             return;
         }
-        // 1024 bytes with the cull output: the "output" limits take the program without it (512 bytes), with
-        // culled primitives made degenerate; below that the program is rejected.
-        if (limit is "output-beyond-degenerate")
+        // These limits lie below the program's output even without the cull output (culled primitives made degenerate):
+        // 512 bytes for the program that exports nothing, which takes 1024 with it. The program is rejected.
+        if (limit is "position-output" or "viewport-position-output" or "distance-position-output")
         {
             var error = Assert.Throws<SchedulerFatalException>(() => Prepare());
             Assert.Contains("mesh output exceeds device memory limits", error.Message);
@@ -336,14 +372,13 @@ public sealed class ShaderPipelineCacheTests : IDisposable
 
         Assert.True(programs.Available);
         Assert.NotNull(programs.MeshInput);
+        Assert.Equal(limit is "exact-task" or "private-auxiliary-task", programs.MeshInput.Geometry.TaskLaunched);
         Assert.Equal(triangleStrip ? 192u : 32u, programs.MeshInput.Geometry.ThreadsPerGroup);
         Assert.Equal(triangleStrip ? 10u : 24u, programs.MeshInput.Geometry.InputVertexCountPerWorkgroup);
         Assert.Equal(triangleStrip, programs.MeshInput.Geometry.InputTriangleStrip);
         Assert.Equal(ShaderStageKind.Mesh, programs.VertexInput.Stage.Program!.Stage);
         Assert.Equal(ShaderStageKind.Pixel, programs.PixelInput.Stage.Program!.Stage);
         Assert.Equal(2, guest.Compiler.Compilations);
-        var meshRequest = Assert.Single(guest.Compiler.Requests, request => request.Mesh is not null);
-        Assert.Equal(limit is "output" or "payload-output", meshRequest.Mesh!.Value.CullsByDegenerateIndices);
         Assert.Equal(depthBound ? 0 : 1, guest.Compiler.Requests[0].PixelOutputs.Count);
         Assert.Equal(degenerateCulling, guest.Compiler.Requests.Single(request => request.Mesh is not null).Mesh!.Value.CullsByDegenerateIndices);
         Assert.Null(programs.SolidClear);

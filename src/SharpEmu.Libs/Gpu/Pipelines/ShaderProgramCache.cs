@@ -2018,26 +2018,10 @@ internal sealed partial class ShaderProgramCache
             if ((ulong)outputLocations * 4 > limits.MaxOutputComponents)
                 throw new ShaderProgramRejectedException($"The mesh output exceeds the device component limit: " +
                     $"components={outputLocations * 4} limit={limits.MaxOutputComponents}.");
-            // A task-launched program's payload counts in the payload-and-output limit.
-            var payloadBytes = mesh.TaskLaunched ? SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.PayloadWordCount * 4 : 0u;
-            ulong OutputBytes(MeshShaderConfiguration configuration) => configuration.OutputMemoryBytes(parameterCount,
-                limits.OutputPerVertexGranularity, limits.OutputPerPrimitiveGranularity, auxiliaryVertexLocations, writesLayer);
-            bool Fits(ulong bytes) => bytes <= limits.MaxOutputMemoryBytes && bytes + payloadBytes <= limits.MaxPayloadAndOutputMemoryBytes;
-            var outputBytes = OutputBytes(mesh);
-            if (!Fits(outputBytes) && !mesh.CullsByDegenerateIndices &&
-                mesh with { CullsByDegenerateIndices = true } is var degenerate && Fits(OutputBytes(degenerate)))
-            {
-                // A Vulkan mesh shader reserves its whole declared output; without the per-primitive cull output
-                // (culled primitives made degenerate instead) the program fits the device's limit.
-                var cullOutputBytes = outputBytes;
-                request = request.WithMesh(degenerate);
-                mesh = degenerate;
-                outputBytes = OutputBytes(mesh);
-                if (_degenerateCullingReported.TryAdd(source.Hash, 0))
-                    Console.Error.WriteLine($"[GPU][INFO] The mesh program culls by degenerate indices to fit the device's output memory: " +
-                        $"hash=0x{source.Hash:X16} bytes={cullOutputBytes} degenerate_bytes={outputBytes} output_limit={limits.MaxOutputMemoryBytes}.");
-            }
-            if (!Fits(outputBytes))
+            // BuildMeshRequest already dropped the per-primitive cull output when the program did not fit with it (culled
+            // primitives made degenerate instead): a Vulkan mesh shader reserves its whole declared output.
+            var outputBytes = MeshOutputBytes(request, limits);
+            if (outputBytes > limits.MaxOutputMemoryBytes || outputBytes + payloadBytes > limits.MaxPayloadAndOutputMemoryBytes)
                 throw new ShaderProgramRejectedException($"The mesh output exceeds device memory limits: bytes={outputBytes} payload={payloadBytes} " +
                     $"output_limit={limits.MaxOutputMemoryBytes} payload_output_limit={limits.MaxPayloadAndOutputMemoryBytes} " +
                     $"vertices={mesh.OutputVertexCapacity} primitives={mesh.OutputPrimitiveCapacity} parameters={parameterCount} " +
@@ -2302,9 +2286,39 @@ internal sealed partial class ShaderProgramCache
         };
     }
 
-    // The mesh request of a program; the prewarm (TryCompileVertexPrewarm) builds the same one.
+    // The mesh request of a program; the prewarm (TryCompileVertexPrewarm) builds the same one. A program whose outputs
+    // do not fit the device's output memory with a CullPrimitiveEXT output culls with degenerate triangles instead (the
+    // limit check then judges that form); every program that fits keeps its translation.
     private static ShaderCompileRequest BuildMeshRequest(IShaderPipelineHost host, ShaderResourcePlan plan,
         SpecializedResourceInfo resources, BindingLayout layout, StageCompileOptions options)
+    {
+        var request = BuildMeshRequest(host, plan, resources, layout, options, degenerateCulledPrimitives: false);
+        var limits = host.MeshLimits;
+        return limits.OutputPerVertexGranularity == 0 || limits.OutputPerPrimitiveGranularity == 0 || MeshOutputsFit(request, limits)
+            ? request
+            : BuildMeshRequest(host, plan, resources, layout, options, degenerateCulledPrimitives: true);
+    }
+
+    // The output storage of a mesh request as the device limit counts it (MeshShaderConfiguration.OutputMemoryBytes).
+    private static ulong MeshOutputBytes(ShaderCompileRequest request, MeshShaderLimits limits)
+    {
+        var outputs = SharpEmu.ShaderCompiler.Vulkan.Gen5SpirvTranslator.ScanAuxPositionOutputs(request.Program, request.PositionExportControl);
+        return request.Mesh!.Value.OutputMemoryBytes(MeshShaderConfiguration.ParameterLocations(request).Length,
+            limits.OutputPerVertexGranularity, limits.OutputPerPrimitiveGranularity, outputs.VertexLocations, outputs.Layer, outputs.Viewport);
+    }
+
+    private static uint MeshPayloadBytes(MeshShaderConfiguration mesh) =>
+        mesh.TaskLaunched ? SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.PayloadWordCount * 4 : 0u;
+
+    private static bool MeshOutputsFit(ShaderCompileRequest request, MeshShaderLimits limits)
+    {
+        var bytes = MeshOutputBytes(request, limits);
+        return bytes <= limits.MaxOutputMemoryBytes &&
+            bytes + MeshPayloadBytes(request.Mesh!.Value) <= limits.MaxPayloadAndOutputMemoryBytes;
+    }
+
+    private static ShaderCompileRequest BuildMeshRequest(IShaderPipelineHost host, ShaderResourcePlan plan,
+        SpecializedResourceInfo resources, BindingLayout layout, StageCompileOptions options, bool degenerateCulledPrimitives)
     {
         var info = options.MeshInfo!;
         return new ShaderCompileRequest(plan, resources, layout)
@@ -2336,7 +2350,8 @@ internal sealed partial class ShaderProgramCache
             Mesh = new MeshShaderConfiguration(info.Geometry.OutputVertexCapacity, info.Geometry.OutputPrimitiveCapacity,
                 info.Geometry.ProvokingVertex, info.Geometry.InputPrimitiveCountPerWorkgroup, info.Geometry.InputVertexCountPerWorkgroup,
                 info.Geometry.LocalDataShareDwords, info.Geometry.InputTriangleStrip, info.Execution.DeviceSubgroupLaneCount,
-                info.Geometry.InputPointList, info.Geometry.InputLineList, TaskLaunched: info.Geometry.TaskLaunched),
+                info.Geometry.InputPointList, info.Geometry.InputLineList, TaskLaunched: info.Geometry.TaskLaunched,
+                CullsByDegenerateIndices: degenerateCulledPrimitives),
         };
     }
 

@@ -265,6 +265,48 @@ public sealed class Gen5MeshShaderTests
         ValidateWithInstalledSdk(shader.Spirv);
     }
 
+    // 128 vertices of fourteen parameters, a position and a point size fill 32,768 bytes of mesh output (16 bytes per
+    // location of each vertex, Vulkan "Mesh Shader Output"), so a CullPrimitiveEXT output per primitive would add
+    // 2,048 more. Degenerate culling declares none and keeps every other output.
+    [Theory]
+    [InlineData(false, 34816ul)]
+    [InlineData(true, 32768ul)]
+    public void DegenerateCullingKeepsEveryOtherOutputOfAFullProgram(bool degenerate, ulong bytes)
+    {
+        var instructions = new List<Gen5ShaderInstruction>();
+        void Add(Gen5ShaderInstruction instruction) => instructions.Add(instruction with { Pc = (uint)instructions.Count * 8 });
+        Gen5ShaderInstruction Export(uint target, uint mask, bool done = false) => new(0, Gen5ShaderEncoding.Exp, "Exp", [0, 0],
+            [Gen5Operand.Vector(0), Gen5Operand.Vector(1), Gen5Operand.Vector(2), Gen5Operand.Vector(3)], [],
+            new Gen5ExportControl(target, mask, false, done, false));
+        Add(ResourceTestProgram.MoveScalar(0, 124, 3 | (1u << 12)));
+        Add(new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Sopp, "SSendmsg", [0xBF900009], [], [], null));
+        Add(Export(12, 15));
+        Add(Export(13, 1));
+        for (var location = 0u; location < 14; location++)
+            Add(Export(32 + location, 15));
+        Add(Export(20, 1, done: true));
+        Add(ResourceTestProgram.EndProgram(0));
+        var (plan, resources, layout) = ResourceTestProgram.Prepare(ResourceTestProgram.Program([.. instructions]), ShaderStage.Mesh,
+            userDataCount: 0);
+        var request = new ShaderCompileRequest(plan, resources, layout)
+        {
+            WaveSize = 32, LocalSizeX = 32, PositionExportControl = (1u << 21) | (1u << 16),
+            Mesh = new MeshShaderConfiguration(128, 128, 0, 1, 3, 0, CullsByDegenerateIndices: degenerate),
+        };
+        var (auxiliary, layer) = Gen5SpirvTranslator.MeshAuxiliaryOutputs(request, out _);
+        Assert.Equal((1u, false), (auxiliary, layer));
+        Assert.Equal(bytes, request.Mesh!.Value.OutputMemoryBytes(MeshShaderConfiguration.ParameterLocations(request).Length,
+            32, 32, auxiliary, layer, false));
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var builtIns = ReadInstructions(shader.Spirv)
+            .Where(instruction => instruction.Op == SpirvOp.Decorate && instruction.Operands[1] == (uint)SpirvDecoration.BuiltIn)
+            .Select(instruction => (SpirvBuiltIn)instruction.Operands[2]).ToHashSet();
+        Assert.Equal(!degenerate, builtIns.Contains(SpirvBuiltIn.CullPrimitiveExt));
+        Assert.Superset(new HashSet<SpirvBuiltIn> { SpirvBuiltIn.Position, SpirvBuiltIn.PointSize, SpirvBuiltIn.PrimitiveTriangleIndicesExt },
+            builtIns);
+        ValidateWithInstalledSdk(shader.Spirv);
+    }
+
     [Fact]
     public void PairedMeshSaveexecDoesNotTruncateTheUpperMask()
     {
