@@ -114,7 +114,8 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
             adoptStartupAddressReservations: options.AdoptStartupAddressReservations);
         if (ConsoleHardware.IsPro && SharpEmu.Libs.VideoOut.Upscaling.SuperResolutionSettings.WantsDlss)
         {
-            const ulong driverApertureStart = 0xF4_0000_0000;
+            // Keep the upper fixed-map area available to the guest and leave the AMM area below the aperture.
+            const ulong driverApertureStart = 0xE8_0000_0000;
             const ulong driverApertureSize = 0x8_0000_0000;
             var released = virtualMemory.PrepareForNativeGpuInterop(driverApertureStart, driverApertureSize);
             Console.Error.WriteLine(released
