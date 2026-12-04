@@ -31,6 +31,10 @@ public static partial class KernelMemoryCompatExports
     private const int O_RDWR = 0x2;
     private const int O_APPEND = 0x8;
     private const int O_CREAT = 0x0200;
+    private const int O_EXCL = 0x0800;
+    private const int KernelReadOnlyFileSystem = unchecked((int)0x8002001E);
+    private const int KernelFileAlreadyExists = unchecked((int)0x80020011);
+    private const int KernelIsDirectory = unchecked((int)0x80020015);
     private const int O_TRUNC = 0x0400;
     private const int O_DIRECTORY = 0x00020000;
     private const int OrbisKernelMapFixed = 0x0010;
@@ -115,7 +119,7 @@ public static partial class KernelMemoryCompatExports
     // Keep mappings in address order for range and virtual-memory queries.
     private static readonly MappedRegionTable _mappedRegions = new();
     private static readonly Dictionary<ulong, string> _mappedRegionNames = new();
-    private static readonly Dictionary<string, string> _guestMounts = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<string, (string Root, bool ReadOnly)> _guestMounts = new(StringComparer.OrdinalIgnoreCase);
     private static readonly HashSet<string> _tracedStatResults = new(StringComparer.Ordinal);
     // Both caches memoize host filesystem probe outcomes, so their key
     // equivalence must match the host filesystem's — see HostFsPath. On a
@@ -233,7 +237,10 @@ public static partial class KernelMemoryCompatExports
         bool IsDirect, ulong DirectStart, ulong BackingOffset = 0, bool IsReserved = false);
     private readonly record struct BatchMapEntry(ulong Start, ulong Offset, ulong Length, byte Protection, byte Type, int Operation);
 
-    public static void RegisterGuestPathMount(string guestMountPoint, string hostRoot)
+    public static void RegisterGuestPathMount(string guestMountPoint, string hostRoot) =>
+        RegisterGuestPathMount(guestMountPoint, hostRoot, false);
+
+    public static void RegisterGuestPathMount(string guestMountPoint, string hostRoot, bool readOnly)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(guestMountPoint);
         ArgumentException.ThrowIfNullOrWhiteSpace(hostRoot);
@@ -248,7 +255,8 @@ public static partial class KernelMemoryCompatExports
         Directory.CreateDirectory(normalizedHostRoot);
         lock (_guestMountGate)
         {
-            _guestMounts[normalizedMountPoint] = normalizedHostRoot;
+            _guestMounts[normalizedMountPoint] = (normalizedHostRoot, readOnly ||
+                (!_writableApp0 && normalizedMountPoint.Equals("/app0", StringComparison.OrdinalIgnoreCase)));
         }
 
         InvalidateResolvedGuestPaths();
@@ -1483,7 +1491,7 @@ public static partial class KernelMemoryCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_OK;
         }
 
-        var hostPath = ResolveGuestPath(guestPath);
+        var hostPath = ResolveGuestPath(guestPath, out var readOnly);
         var access = ResolveOpenAccess(flags);
         var mode = ResolveOpenMode(flags, access);
         // A denied path (empty host path) must not reach FileStream, which would
@@ -1495,6 +1503,20 @@ public static partial class KernelMemoryCompatExports
         }
         try
         {
+            if (readOnly && IsMutatingOpen(flags))
+            {
+                var exists = HostDirectoryExists(hostPath) || HostFileExists(hostPath);
+                if (!exists && (flags & O_CREAT) == 0)
+                    return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_FOUND;
+                if (exists && (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL))
+                    return KernelFileAlreadyExists;
+                if (!exists || access != FileAccess.Read || (flags & O_TRUNC) != 0)
+                    return KernelReadOnlyFileSystem;
+
+                flags &= ~(O_CREAT | O_APPEND);
+                mode = FileMode.Open;
+            }
+
             if (access == FileAccess.Read && HostMovieBridge.IsSelfDecodedMovie(hostPath))
             {
                 App0Archive.Extract(hostPath);
@@ -1518,12 +1540,6 @@ public static partial class KernelMemoryCompatExports
                     hostPath,
                     out binkCompletionShim,
                     out observedBinkMovie);
-
-            if (IsMutatingOpen(flags) && IsReadOnlyGuestMutationPath(guestPath))
-            {
-                LogOpenTrace($"_open readonly path='{guestPath}' host='{hostPath}' flags=0x{flags:X8}");
-                return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_PERMISSION_DENIED;
-            }
 
             var wantsDirectory = (flags & O_DIRECTORY) != 0;
             if (wantsDirectory || HostDirectoryExists(hostPath))
@@ -1709,6 +1725,9 @@ public static partial class KernelMemoryCompatExports
             (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT => Einval,
             (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT => Efault,
             (int)OrbisGen2Result.ORBIS_GEN2_ERROR_PERMISSION_DENIED => Eacces,
+            KernelReadOnlyFileSystem => 30,
+            KernelFileAlreadyExists => 17,
+            KernelIsDirectory => 21,
             _ => notFoundErrno,
         };
         KernelRuntimeCompatExports.TrySetErrno(ctx, errno);
@@ -1953,7 +1972,8 @@ public static partial class KernelMemoryCompatExports
         var prefix = string.Empty;
         if (prefixAddress != 0 && !TryReadNullTerminatedUtf8(ctx, prefixAddress, MaxGuestStringLength, out prefix))
         {
-            _ = TryReadNullTerminatedUtf8(ctx, prefixAddress, MaxGuestStringLength, out prefix);
+            KernelRuntimeCompatExports.TrySetErrno(ctx, Efault);
+            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
         }
 
         var resolvedCount = 0;
@@ -2205,11 +2225,11 @@ public static partial class KernelMemoryCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
         }
 
-        var hostPath = ResolveGuestPath(guestPath);
-        if (IsReadOnlyGuestMutationPath(guestPath))
+        var hostPath = ResolveGuestPath(guestPath, out var readOnly);
+        if (readOnly && hostPath.Length != 0)
         {
             LogOpenTrace($"unlink readonly path='{guestPath}' host='{hostPath}'");
-            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_PERMISSION_DENIED;
+            return KernelReadOnlyFileSystem;
         }
 
         try
@@ -2275,11 +2295,10 @@ public static partial class KernelMemoryCompatExports
             return ctx.SetReturn(kernelEexist);
         }
 
-        var hostPath = ResolveGuestPath(guestPath);
-        if (IsReadOnlyGuestMutationPath(guestPath))
+        var hostPath = ResolveGuestPath(guestPath, out var readOnly);
+        if (readOnly && hostPath.Length != 0)
         {
-            LogOpenTrace($"mkdir readonly path='{guestPath}' host='{hostPath}'");
-            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_PERMISSION_DENIED;
+            return HostFileExists(hostPath) || HostDirectoryExists(hostPath) ? KernelFileAlreadyExists : KernelReadOnlyFileSystem;
         }
 
         try
@@ -2380,29 +2399,56 @@ public static partial class KernelMemoryCompatExports
         var target = isFile ? hostPath : GameFileOverlay.DirectorySource(hostPath) ?? hostPath;
         try
         {
-            if (Directory.Exists(hostPath))
+            if (!isFile && Directory.Exists(target))
             {
-                Directory.SetLastAccessTimeUtc(hostPath, access);
-                Directory.SetLastWriteTimeUtc(hostPath, modified);
+                Directory.SetLastAccessTimeUtc(target, access);
+                Directory.SetLastWriteTimeUtc(target, modified);
             }
             else
             {
-                File.SetLastAccessTimeUtc(hostPath, access);
-                File.SetLastWriteTimeUtc(hostPath, modified);
+                File.SetLastAccessTimeUtc(target, access);
+                File.SetLastWriteTimeUtc(target, modified);
             }
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentOutOfRangeException)
+        catch (ArgumentOutOfRangeException)
         {
-            if (exception is UnauthorizedAccessException)
-            {
-                SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked(hostPath);
-            }
-
+            // Both times were checked against the host's range above; a host that still refuses one is reported so.
+            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked(target);
+            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_PERMISSION_DENIED;
+        }
+        catch (IOException exception)
+        {
+            Console.Error.WriteLine(
+                $"[LOADER][WARN] utimes failed path='{guestPath}' host='{target}': {exception.GetType().Name}: {exception.Message}");
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_PERMISSION_DENIED;
         }
 
         ctx[CpuRegister.Rax] = 0;
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
+    // Windows file times start in 1601; other hosts record any time a timeval converts to.
+    private static readonly DateTime EarliestHostFileTime =
+        OperatingSystem.IsWindows() ? DateTime.FromFileTimeUtc(0) : DateTime.MinValue;
+
+    // A utimes timeval holds microseconds in 0..999999 and seconds a DateTimeOffset can represent, the last second of
+    // year 9999 included, at a time the host can record.
+    internal static bool TryConvertUtimesTimeval(long seconds, long microseconds, out DateTime time)
+    {
+        time = default;
+        if (microseconds is < 0 or >= 1_000_000 ||
+            seconds < DateTimeOffset.MinValue.ToUnixTimeSeconds() ||
+            seconds > DateTimeOffset.MaxValue.ToUnixTimeSeconds())
+        {
+            return false;
+        }
+
+        time = DateTimeOffset.FromUnixTimeSeconds(seconds).AddTicks(microseconds * 10).UtcDateTime;
+        return time >= EarliestHostFileTime;
     }
 
     [SysAbiExport(
@@ -2423,11 +2469,11 @@ public static partial class KernelMemoryCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
         }
 
-        var hostPath = ResolveGuestPath(guestPath);
-        if (IsReadOnlyGuestMutationPath(guestPath))
+        var hostPath = ResolveGuestPath(guestPath, out var readOnly);
+        if (readOnly && hostPath.Length != 0)
         {
             LogOpenTrace($"rmdir readonly path='{guestPath}' host='{hostPath}'");
-            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_PERMISSION_DENIED;
+            return KernelReadOnlyFileSystem;
         }
 
         try
@@ -3505,6 +3551,12 @@ public static partial class KernelMemoryCompatExports
             ReplaceMappedRegionRangeLocked(new MappedRegion(address, length, protection,
                 false, true, directMemoryStart, directMemoryStart));
             GuestGpuMemoryHook.NoteMapped(address, length, mode);
+            // Direct memory the GPU may write gets its buffer owners when mapped, as AMM memory does
+            // (AmprExports.MapAmmRunsLocked): a device-address store into a fresh page before any binding names it would
+            // otherwise be dropped until the fault pass gives the page an owner.
+            // AMM maps are covered by their caller (AmprExports.MapAmmRunsLocked).
+            if ((protection & OrbisProtGpuWrite) != 0 && !AmprExports.ContainsAmmRange(address, length))
+                GuestGpuMemoryHook.Current?.EnsureGpuCoverage(address, length);
             if (!ctx.TryWriteUInt64(inOutAddressPointer, address))
                 return MemoryFault;
             GuestWriteWatch.OnDirectMapping(address, length, protection);
@@ -3571,6 +3623,9 @@ public static partial class KernelMemoryCompatExports
             ReplaceMappedRegionRangeLocked(new MappedRegion(block.Address, block.Size, protection,
                 true, false, 0, block.Offset));
         GuestGpuMemoryHook.NoteMapped(address, length, mode);
+        // Flexible memory the GPU may write gets its owners when mapped, as direct memory does.
+        if ((protection & OrbisProtGpuWrite) != 0)
+            GuestGpuMemoryHook.Current?.EnsureGpuCoverage(address, length);
         return 0;
     }
 
@@ -5071,7 +5126,7 @@ public static partial class KernelMemoryCompatExports
     // already-computed answer.
     // Each entry records the mount-root configuration it was computed under, so a
     // host configuration change cannot serve a stale answer.
-    private static readonly ConcurrentDictionary<string, (string Root, string Path)> _resolvedGuestPaths =
+    private static readonly ConcurrentDictionary<string, (string Root, string Path, bool ReadOnly)> _resolvedGuestPaths =
         new(StringComparer.Ordinal);
     private const int ResolvedGuestPathCacheLimit = 1 << 20;
     // ConcurrentDictionary.Count takes every bucket lock, which on a path resolved by
@@ -5097,8 +5152,11 @@ public static partial class KernelMemoryCompatExports
             Environment.GetEnvironmentVariable("SHARPEMU_DOWNLOAD0_DIR"), "|",
             Environment.GetEnvironmentVariable("SHARPEMU_SAVEDATA_DIR"));
 
-    public static string ResolveGuestPath(string guestPath)
+    public static string ResolveGuestPath(string guestPath) => ResolveGuestPath(guestPath, out _);
+
+    private static string ResolveGuestPath(string guestPath, out bool readOnly)
     {
+        readOnly = false;
         if (string.IsNullOrWhiteSpace(guestPath))
         {
             return guestPath;
@@ -5111,12 +5169,12 @@ public static partial class KernelMemoryCompatExports
             return GameFileOverlay.ResolveFile(memoized.Path);
         }
 
-        var resolved = ResolveGuestPathUncached(guestPath);
+        var resolved = ResolveGuestPathUncached(guestPath, out readOnly);
         // Only a successful resolution is memoized: a denial is a containment
         // decision about the host filesystem's current shape, so it stays live.
         if (!string.IsNullOrEmpty(resolved) &&
             Volatile.Read(ref _resolvedGuestPathCount) < ResolvedGuestPathCacheLimit &&
-            _resolvedGuestPaths.TryAdd(guestPath, (roots, resolved)))
+            _resolvedGuestPaths.TryAdd(guestPath, (roots, resolved, readOnly)))
         {
             Interlocked.Increment(ref _resolvedGuestPathCount);
         }
@@ -5124,9 +5182,19 @@ public static partial class KernelMemoryCompatExports
         return GameFileOverlay.ResolveFile(resolved);
     }
 
-    private static string ResolveGuestPathUncached(string guestPath)
+    private static bool IsOnArchiveMount(string path)
     {
-        if (TryResolveRegisteredGuestMount(guestPath, out var mountedPath, out var mountPrefixMatched))
+        if (App0Archive.Root is not { } root || !path.StartsWith(root, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return path.Length == root.Length || Path.EndsInDirectorySeparator(root) || path[root.Length] is '\\' or '/';
+    }
+
+    private static string ResolveGuestPathUncached(string guestPath, out bool readOnly)
+    {
+        if (TryResolveRegisteredGuestMount(guestPath, out var mountedPath, out var mountPrefixMatched, out readOnly))
         {
             return mountedPath;
         }
@@ -5228,6 +5296,7 @@ public static partial class KernelMemoryCompatExports
         var app0Root = ResolveApp0Root();
         if (!string.IsNullOrWhiteSpace(app0Root))
         {
+            readOnly = !_writableApp0;
             if (string.Equals(guestPath, "$", StringComparison.Ordinal) ||
                 string.Equals(guestPath, "$/", StringComparison.Ordinal) ||
                 string.Equals(guestPath, "$\\", StringComparison.Ordinal))
@@ -5292,8 +5361,10 @@ public static partial class KernelMemoryCompatExports
     private static bool TryResolveRegisteredGuestMount(
         string guestPath,
         out string hostPath,
-        out bool mountPrefixMatched)
+        out bool mountPrefixMatched,
+        out bool readOnly)
     {
+        readOnly = false;
         hostPath = string.Empty;
         mountPrefixMatched = false;
         var normalizedGuestPath = NormalizeGuestStatCachePath(guestPath);
@@ -5313,7 +5384,8 @@ public static partial class KernelMemoryCompatExports
                     (matchedMountPoint is null || mountPoint.Length > matchedMountPoint.Length))
                 {
                     matchedMountPoint = mountPoint;
-                    matchedHostRoot = hostRoot;
+                    matchedHostRoot = hostRoot.Root;
+                    readOnly = hostRoot.ReadOnly;
                 }
             }
         }
@@ -5731,15 +5803,7 @@ public static partial class KernelMemoryCompatExports
 
     public static bool IsReadOnlyGuestMutationPath(string guestPath)
     {
-        if (_writableApp0)
-        {
-            return false;
-        }
-
-        var normalized = NormalizeGuestStatCachePath(guestPath);
-        return normalized is not null &&
-               (string.Equals(normalized, "/app0", StringComparison.OrdinalIgnoreCase) ||
-                normalized.StartsWith("/app0/", StringComparison.OrdinalIgnoreCase));
+        return !string.IsNullOrEmpty(ResolveGuestPath(guestPath, out var readOnly)) && readOnly;
     }
 
     private static bool TryReadCString(CpuContext ctx, ulong address, ulong maxLength, out byte[] bytes)
@@ -8249,11 +8313,11 @@ public static partial class KernelMemoryCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
         }
 
-        var hostPath = ResolveGuestPath(guestPath);
-        if (IsReadOnlyGuestMutationPath(guestPath))
+        var hostPath = ResolveGuestPath(guestPath, out var readOnly);
+        if (readOnly && hostPath.Length != 0)
         {
             LogOpenTrace($"chmod readonly path='{guestPath}' host='{hostPath}' mode=0x{mode:X}");
-            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_PERMISSION_DENIED;
+            return KernelReadOnlyFileSystem;
         }
 
         if (!File.Exists(hostPath) && !Directory.Exists(hostPath))
