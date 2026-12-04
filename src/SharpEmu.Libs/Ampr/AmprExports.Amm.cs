@@ -508,7 +508,9 @@ public static partial class AmprExports
             return 0;
         }
 
-            return command.Kind switch
+        bool OnlyUncachedUnmaps(GuestGpuMemory memory)
+        {
+            for (var i = start; i < end; i++)
             {
                 var entry = captured.Order[i];
                 if (entry.Kind != 4) continue;

@@ -100,6 +100,27 @@ public sealed class EndOfPipeTests
     }
 
     [Fact]
+    public void OnlyPureFlipNotificationsPermitAnUncachedUnmap()
+    {
+        using var scheduler = NewActiveScheduler(_device);
+        var eop = NewEndOfPipe();
+        try
+        {
+            eop.RecordFlipCompletion(1, scheduler.Current, 1, 0, 0, 0, 10);
+            Assert.True(scheduler.HasOnlyPresentationCompletions);
+            eop.RecordWrite32WithFlip(1, scheduler.Current, 0x4000, 1, 1, 0, 0, 0, 11);
+            Assert.False(scheduler.HasOnlyPresentationCompletions);
+        }
+        finally
+        {
+            _device.CompleteOnSubmit = true;
+            scheduler.Finish();
+            scheduler.WaitForAllPriorityOperations();
+        }
+        Assert.Equal(new[] { "complete_flip 10", "complete_flip 11" }, _completion.Snapshot());
+    }
+
+    [Fact]
     public void SignalsKeepADeferredBarrierDeferred()
     {
         using var scheduler = NewActiveScheduler(_device);

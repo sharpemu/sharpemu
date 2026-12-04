@@ -507,7 +507,7 @@ public static partial class KernelMemoryCompatExports
             {
                 _insideMappingTransaction = false;
             }
-        });
+        }, onlyUncachedUnmaps);
         return result;
     }
 

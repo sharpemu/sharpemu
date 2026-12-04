@@ -1033,6 +1033,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         return _registry.HasOverlap(guestAddress, size);
     }
 
+    bool IGuestBufferStore.IsRangeUncached(ulong address, ulong size) =>
+        !IsRegionRegistered(address, size);
+
     public bool HasGpuDirtyPages(ulong guestAddress, ulong size) => _tracker.HasGpuDirtyPages(guestAddress, size);
 
     public bool HasGpuDirtyBytes(ulong guestAddress, ulong size)
@@ -3042,7 +3045,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 };
                 if (planner.IsFull)
                 {
-                    FlushDownloads(batch, planner.PackedSize);
+                    FlushDownloads(batch, planner.PackedSize, retry);
                     planner.Reset();
                 }
             }
@@ -3050,17 +3053,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         if (batch.Count != 0)
         {
-            FlushDownloads(batch, planner.PackedSize);
-        }
-
-        foreach (var copy in copies)
-        {
-            using (WriteGpuModified())
-            {
-                _gpuModifiedRanges.Remove(copy.Address, copy.Size);
-            }
-
-            BumpGpuModifiedVersion();
+            FlushDownloads(batch, planner.PackedSize, retry);
         }
     }
 
@@ -3372,10 +3365,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         readback.Read(pieces, waitTick, (index, bytes) =>
         {
-            if (!_backing.TryWriteBacking(copies[index].Address, bytes))
-            {
-                throw SubmissionScheduler.Fatal($"Could not write the required direct backing: addr=0x{copies[index].Address:X16} size=0x{(ulong)bytes.Length:X16}");
-            }
+            PublishCurrentDownload(copies[index].Buffer, copies[index].Address, writers[index], bytes, retry);
         });
         return true;
     }
@@ -3441,10 +3431,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             if (GpuCommands.VisibilityResultTrace.Enabled)
                 GpuCommands.VisibilityResultTrace.Download(copy.Address,
                     download.Mapped.Slice((int)offset, (int)placement.DataSize), _backing.TryReadBacking);
-            if (!_backing.TryWriteBacking(copy.Address, download.Mapped.Slice((int)offset, (int)placement.DataSize)))
-            {
-                throw SubmissionScheduler.Fatal($"Could not write the required direct backing: addr=0x{copy.Address:X16} size=0x{placement.DataSize:X16}");
-            }
+            PublishCurrentDownload(copy.Buffer, copy.Address, copy.Writer, download.Mapped.Slice((int)offset, (int)placement.DataSize), retry);
             if (MeshDrawTrace.Enabled) MeshDrawTrace.Range("buffer-published", copy.Address, placement.DataSize, $"tick={completionTick}");
         }
 

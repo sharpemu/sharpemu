@@ -982,6 +982,13 @@ public sealed partial class GuestImageCache
         return false;
     }
 
+    bool IGuestImageStore.IsRangeUncached(ulong address, ulong size)
+    {
+        using var held = _lock.Hold();
+        return !MayOverlapMetadata(address, size) &&
+            FindImagesInRange(address, size, pageOverlap: false, includeParked: true).Count == 0;
+    }
+
     // The guest unmapped the range: drop its metadata and every image in it without a readback.
     void IGuestImageStore.Unregister(ulong address, ulong size)
     {
