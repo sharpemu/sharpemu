@@ -1073,10 +1073,12 @@ internal static unsafe partial class VulkanVideoPresenter
             _heapFeedback!.Fill((BindlessHeap.MarkWords + (ulong)word) * sizeof(uint), sizeof(uint), classes);
         }
 
+        private static bool IsUninitializedHeapSampler(ReadOnlySpan<uint> words) => words is [0xFEFEFEFE, 0xFEFEFEFE, ..];
+
         private void WriteHeapSampler(HeapEntry entry)
         {
             var sampler = _heapNullSampler;
-            if (entry.Words.Length == 4 && !(entry.Words[0] == 0xFEFEFEFE && entry.Words[1] == 0xFEFEFEFE))
+            if (entry.Words.Length == 4 && !IsUninitializedHeapSampler(entry.Words))
             {
                 Span<uint> native = stackalloc uint[4] { entry.Words[0], entry.Words[1], entry.Words[2], entry.Words[3] };
                 if (entry.Slot != BindlessHeap.CompareSamplerSlot)
