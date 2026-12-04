@@ -19,6 +19,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             ShutdownScheduler();
             _occlusionQueries?.Dispose();
+            _lodStatistics?.Dispose();
             _occlusionQueries = null;
             if (_debugUtils is not null && _debugMessenger.Handle != 0)
             {

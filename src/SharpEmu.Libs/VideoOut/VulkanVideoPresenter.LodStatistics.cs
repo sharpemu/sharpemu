@@ -1,7 +1,6 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-using System.Collections.Concurrent;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Scheduling;
@@ -43,7 +42,10 @@ internal static unsafe partial class VulkanVideoPresenter
                 GraphicsSubgroupOperationsEnabled,
                 FragmentSubgroupArithmetic);
 
-        bool Gpu.GpuCommands.ICommandStreamHost.TryRecordLodStatistics(ulong destination, uint size)
+        bool Gpu.GpuCommands.ICommandStreamHost.TryRecordLodStatistics(ulong destination, uint size) =>
+            ((Gpu.GpuCommands.ICommandStreamHost)this).TryRecordLodStatistics(0, destination, size);
+
+        bool Gpu.GpuCommands.ICommandStreamHost.TryRecordLodStatistics(int queueId, ulong destination, uint size)
         {
             if (!ResourceMaterializer.RecordMipStatistics)
             {
@@ -61,21 +63,41 @@ internal static unsafe partial class VulkanVideoPresenter
                 return false;
             }
 
-            if (OnCommandThread)
+            var entry = _guestPublications.Add(queueId, destination, MipStatistics.ReportBytes);
+            try
             {
-                _commandThread!.PostRange(() => RecordLodStatistics(destination, size), destination, size, CommandThread.RangeKind.Lod);
-                return true;
+                if (OnCommandThread)
+                    _commandThread!.PostRange(() => RecordLodStatistics(entry), destination, entry.Size, CommandThread.RangeKind.Lod);
+                else
+                    RecordLodStatistics(entry);
             }
-
-            RecordLodStatistics(destination, size);
+            catch (Exception exception)
+            {
+                FailGuestPublications(exception);
+                throw;
+            }
             return true;
         }
 
-        private void RecordLodStatistics(ulong destination, uint size)
+        private void RecordLodStatistics(PendingGuestPublications.Entry entry)
         {
-            Recording.EndRendering();
-            EnsureBatchedGuestCommands();
-            LodStatistics().Record(destination, size);
+            try
+            {
+                Recording.EndRendering();
+                EnsureBatchedGuestCommands();
+                var report = LodStatistics().Record();
+                var tick = _scheduler.QueueMemoryPublication(() => PublishGuestEntry(entry, () =>
+                {
+                    if (!_guestMemory.TryWrite(entry.Address, report))
+                        throw SubmissionScheduler.Fatal($"The LOD statistics report could not be written: address=0x{entry.Address:X16} size={report.Length}.");
+                }), _scheduler.CurrentTick);
+                _guestPublications.Register(entry, tick);
+            }
+            catch (Exception exception)
+            {
+                FailGuestPublications(exception);
+                throw;
+            }
         }
 
         private void WriteBindingLodStatistics(ulong destination, uint size)
@@ -85,22 +107,6 @@ internal static unsafe partial class VulkanVideoPresenter
             if (!((Gpu.GpuCommands.ICommandStreamHost)this).Memory.TryWrite(destination, report))
             {
                 throw SubmissionScheduler.Fatal($"The LOD statistics report could not be written: address=0x{destination:X16} size={report.Length}.");
-            }
-        }
-
-        private void PublishLodStatistics()
-        {
-            if (_lodStatistics is not { } recorder)
-            {
-                return;
-            }
-
-            while (recorder.TryTakeReport(out var destination, out var report))
-            {
-                if (!((Gpu.GpuCommands.ICommandStreamHost)this).Memory.TryWrite(destination, report))
-                {
-                    throw SubmissionScheduler.Fatal($"The LOD statistics report could not be written: address=0x{destination:X16} size={report.Length}.");
-                }
             }
         }
 
@@ -124,7 +130,7 @@ internal static unsafe partial class VulkanVideoPresenter
         }
     }
 
-    private sealed class LodStatisticsRecorder
+    internal sealed class LodStatisticsRecorder : IDisposable
     {
         private const int Slots = 32;
         private const ulong SlotStride = 4096;
@@ -132,7 +138,6 @@ internal static unsafe partial class VulkanVideoPresenter
         private readonly SubmissionScheduler _scheduler;
         private readonly GpuBuffer _publish;
         private readonly ulong[] _slotTicks = new ulong[Slots];
-        private readonly ConcurrentQueue<(ulong Destination, byte[] Report)> _ready = new();
         private int _nextSlot;
         private bool _initialized;
 
@@ -160,14 +165,15 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
-        public void Record(ulong destination, uint size)
+        public byte[] Record()
         {
             EnsureInitialized();
             var slot = _nextSlot;
             _nextSlot = (_nextSlot + 1) % Slots;
-            if (_slotTicks[slot] != 0 && !_scheduler.IsTickComplete(_slotTicks[slot]))
+            if (_slotTicks[slot] != 0)
             {
-                _scheduler.Wait(_slotTicks[slot]);
+                if (!_scheduler.IsTickComplete(_slotTicks[slot])) _scheduler.Wait(_slotTicks[slot]);
+                _scheduler.WaitForPriorityOperations(_slotTicks[slot]);
             }
 
             var offset = (ulong)slot * SlotStride;
@@ -177,29 +183,21 @@ internal static unsafe partial class VulkanVideoPresenter
                 AccessFlags.ShaderReadBit | AccessFlags.ShaderWriteBit | AccessFlags.MemoryReadBit | AccessFlags.MemoryWriteBit, AccessFlags.HostReadBit);
             Reset();
             _slotTicks[slot] = _scheduler.CurrentTick;
-            var reportSize = (int)Math.Min(size, (uint)MipStatistics.ReportBytes);
-            _scheduler.QueueCompletionAction(() =>
+            var report = new byte[MipStatistics.ReportBytes];
+            _scheduler.QueuePriorityCompletionAction(() =>
             {
                 _publish.Invalidate(offset, MipStatistics.CounterBufferBytes);
                 var words = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(
                     _publish.Mapped.Slice((int)offset, (int)MipStatistics.CounterBufferBytes));
-                var report = new byte[reportSize];
                 MipStatistics.PackReport(words, report);
-                _ready.Enqueue((destination, report));
             });
+            return report;
         }
 
-        public bool TryTakeReport(out ulong destination, out byte[] report)
+        public void Dispose()
         {
-            if (_ready.TryDequeue(out var entry))
-            {
-                (destination, report) = entry;
-                return true;
-            }
-
-            destination = 0;
-            report = [];
-            return false;
+            _publish.Dispose();
+            Counters.Dispose();
         }
     }
 }
