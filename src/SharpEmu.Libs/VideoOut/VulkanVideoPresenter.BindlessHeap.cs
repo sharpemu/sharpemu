@@ -1012,6 +1012,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (!image.Registered || image.DepthOwner.IsValid || image.Binding.NeedsRebind ||
                     !_imageCache.TryGetImage(first.ImageIdentifier, out var found) || !ReferenceEquals(found, image))
                 {
+                    // An element that named a view of a retired backing takes a view of the new backing in the descriptor
+                    // the exchange reserved; the write of the last such element releases the retired backing.
                     foreach (var entry in entries.ToArray())
                     {
                         ResolveHeapEntry(entry);
@@ -1044,6 +1046,21 @@ internal static unsafe partial class VulkanVideoPresenter
                     }
                 }
             }
+        }
+
+        // Whether an element names a view the image made before an exchange of its backing (VRAM migration): that view
+        // belongs to the retired backing, which is freed once no element names it.
+        private static bool HoldsRetiredBacking(CachedImage image, List<HeapEntry> entries)
+        {
+            foreach (var entry in entries)
+            {
+                if (entry.BackingGeneration != image.BackingGeneration)
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
     }
 }
