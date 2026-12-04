@@ -2269,7 +2269,10 @@ public static partial class KernelMemoryCompatExports
         ExportName = "unlink",
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libKernel")]
-    public static int PosixUnlink(CpuContext ctx) => KernelUnlink(ctx);
+    public static int PosixUnlink(CpuContext ctx) => PosixPathResult(ctx, KernelUnlink(ctx));
+
+    private static int PosixPathResult(CpuContext ctx, int result) =>
+        result == 0 ? 0 : PosixFailure(ctx, result);
 
     [SysAbiExport(
         Nid = "1-LFLmRFxxM",

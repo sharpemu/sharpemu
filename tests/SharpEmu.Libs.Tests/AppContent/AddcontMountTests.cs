@@ -21,12 +21,13 @@ public sealed class AddcontMountTests : IDisposable
     private const ulong LabelAddress = MemoryBase;
     private const ulong MountPointAddress = MemoryBase + 0x100;
     private const int ErrorParameter = unchecked((int)0x80D90002);
-    private const int ErrorDrmNoEntitlement = unchecked((int)0x80D90007);
+    private const int ErrorNotFound = unchecked((int)0x80D90005);
 
     private readonly string _root = Path.Combine(Path.GetTempPath(), "sharpemu-addcont-" + Guid.NewGuid().ToString("N"));
 
     public AddcontMountTests()
     {
+        KernelMemoryCompatExports.RegisterGuestPathMount("/download0", Path.Combine(_root, "download"));
         Directory.CreateDirectory(Path.Combine(_root, "data"));
         Directory.CreateDirectory(Path.Combine(_root, "addcont"));
         AddcontEntitlements.DataRootOverride = Path.Combine(_root, "data");
@@ -37,6 +38,7 @@ public sealed class AddcontMountTests : IDisposable
     public void Dispose()
     {
         AppContentExports.ResetRuntimeState();
+        KernelMemoryCompatExports.UnregisterGuestPathMount("/download0");
         AddcontEntitlements.DataRootOverride = null;
         AddcontEntitlements.AddcontRootOverride = null;
         KernelMemoryCompatExports.ConfigureApplicationInfo(null);
@@ -70,7 +72,7 @@ public sealed class AddcontMountTests : IDisposable
     public void MountRejectsAnInvalidLabelWithoutMounting()
     {
         var (context, memory) = CreateContext("../evil");
-        Assert.Equal(ErrorParameter, AppContentExports.AppContentAddcontMount(context));
+        Assert.Equal(ErrorNotFound, AppContentExports.AppContentAddcontMount(context));
         Assert.Equal(string.Empty, ReadMountPoint(memory));
         Assert.False(Directory.Exists(Path.Combine(_root, "evil")));
     }
@@ -139,19 +141,29 @@ public sealed class AddcontMountTests : IDisposable
         Assert.Equal(0, AppContentExports.AppContentAddcontMount(context));
         var first = ReadMountPoint(memory);
 
-        Assert.Equal(0, AppContentExports.AppContentAddcontMount(context));
-        Assert.Equal(first, ReadMountPoint(memory));
+        Assert.Equal(unchecked((int)0x80D90003), AppContentExports.AppContentAddcontMount(context));
+        Assert.Equal(string.Empty, ReadMountPoint(memory));
 
         WriteLabel(memory, "5d5c48");
         Assert.Equal(0, AppContentExports.AppContentAddcontMount(context));
         Assert.NotEqual(first, ReadMountPoint(memory));
+        memory.WriteCString(MountPointAddress, first);
+        context[CpuRegister.Rdi] = MountPointAddress;
+        Assert.Equal(0, AppContentExports.AppContentAddcontUnmount(context));
+        WriteLabel(memory, "85y-je");
+        context[CpuRegister.Rdi] = 1;
+        Assert.Equal(ErrorParameter, AppContentExports.AppContentAddcontMount(context));
+        context[CpuRegister.Rdi] = 0;
+        Assert.Equal(0, AppContentExports.AppContentAddcontMount(context));
+        Assert.Equal(first, ReadMountPoint(memory));
+        Assert.True(Directory.Exists(Path.Combine(_root, "download", "pdlc")));
     }
 
     [Fact]
     public void AMissingPackageIsRefusedWithoutAMountPoint()
     {
         var (context, memory) = CreateContext("85y-je");
-        Assert.Equal(ErrorDrmNoEntitlement, AppContentExports.AppContentAddcontMount(context));
+        Assert.Equal(ErrorNotFound, AppContentExports.AppContentAddcontMount(context));
         Assert.Equal(string.Empty, ReadMountPoint(memory));
         Assert.False(Directory.Exists(Path.Combine(_root, "addcont", "85y-je")));
     }
