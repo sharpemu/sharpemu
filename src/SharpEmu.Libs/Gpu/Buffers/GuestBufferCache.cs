@@ -3003,33 +3003,32 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             throw SubmissionScheduler.ReadOnlyViolation("known contents");
         }
 
-        var bytes = MemoryMarshal.AsBytes(words);
-        var size = (ulong)bytes.Length;
-        if (size == 0)
-        {
+        var size = (ulong)words.Length * sizeof(uint);
+        if (size == 0 || FindOwner(address, size) is not { } owner || !_gpuModifiedRanges.Contains(address, size))
             return;
-        }
 
-        if (!_backing.TryWriteBacking(address, bytes))
+        var writes = owner.GpuWrites;
+        // The command processor can forward its prediction. Guest memory takes it only after
+        // this dispatch completes, while the same writer still owns every predicted byte.
+        var payload = words.ToArray();
+        _scheduler.QueueMemoryPublication(() =>
         {
-            Interlocked.Increment(ref _reportedKnownUnbacked);
-            return;
-        }
+            if (!ReferenceEquals(owner, FindOwner(address, size)) || owner.GpuWrites != writes ||
+                !_gpuModifiedRanges.Contains(address, size))
+                return;
 
-        using (WriteGpuModified())
-        {
-            _gpuModifiedRanges.Remove(address, size);
-        }
-
-        var firstPage = address & ~(TrackerLayout.PageBytes - 1);
-        for (var page = firstPage; page < address + size; page += TrackerLayout.PageBytes)
-        {
-            if (!_gpuModifiedRanges.Overlaps(page, TrackerLayout.PageBytes))
+            if (!_backing.TryWriteBacking(address, MemoryMarshal.AsBytes(payload.AsSpan())))
             {
-                _tracker.ClearGpuDirtyPages(page, TrackerLayout.PageBytes);
+                Interlocked.Increment(ref _reportedKnownUnbacked);
+                return;
             }
-        }
-        Interlocked.Increment(ref _reportedKnownApplied);
+
+            using (WriteGpuModified())
+                _gpuModifiedRanges.Remove(address, size);
+            BumpGpuModifiedVersion();
+            ClearGpuDirtyPagesOfRemovedRange(address, size);
+            Interlocked.Increment(ref _reportedKnownApplied);
+        });
     }
 
     // A store the command stream computed, over GPU-dirty pages: the GPU copy takes it behind the earlier GPU work

@@ -257,6 +257,69 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         Assert.Equal(new byte[] { 0x78, 0x56, 0x34, 0x12 }, harness.Read(dirtyAddress, 4));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SynchronousDownloadKeepsTheWriterRecordedDuringFenceCompletion(bool hostStore)
+    {
+        if (_vulkan is null) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        harness.Worker.Run(() =>
+        {
+            var (buffer, offset) = harness.Cache.ObtainBuffer(address, 16, true);
+            buffer.Fill(offset, 16, 0x11111111);
+            var first = harness.Scheduler.CurrentTick;
+            harness.Scheduler.QueueMemoryPublication(() =>
+            {
+                Assert.True(harness.Scheduler.CurrentTick > first);
+                if (hostStore)
+                    Assert.True(harness.Cache.TryWriteOverGpuBytes(address + 4, BitConverter.GetBytes(0x22222222u)));
+                else
+                {
+                    var (later, next) = harness.Cache.ObtainBuffer(address + 4, 4, true);
+                    later.Fill(next, 4, 0x22222222);
+                }
+            });
+            Assert.True(harness.Cache.TrySynchronizeCpuRead(address, 16));
+            Assert.False(harness.Cache.HasGpuDirtyBytes(address, 16));
+        });
+        Assert.Equal(0x11111111u, harness.ReadUInt32(address));
+        Assert.Equal(0x22222222u, harness.ReadUInt32(address + 4));
+        Assert.Equal(0x11111111u, harness.ReadUInt32(address + 8));
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PredictedWordsStayGpuOwnedUntilTheirWriterCompletes(bool overwrite)
+    {
+        if (_vulkan is null) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        harness.Worker.Run(() =>
+        {
+            harness.Scheduler.Finish();
+            var previous = harness.Scheduler.CurrentTick - 1;
+            var (buffer, offset) = harness.Cache.ObtainBuffer(address, 8, true);
+            buffer.Fill(offset, 8, 0x22222222);
+            harness.Cache.NoteKnownGpuContents(address, [0x22222222]);
+            harness.Scheduler.Wait(previous);
+            Assert.Equal(0u, BitConverter.ToUInt32(harness.ReadBacking(address, 4)));
+            Assert.True(harness.Cache.HasGpuDirtyBytes(address, 4));
+            if (overwrite) buffer.Fill(offset, 4, 0x33333333);
+            harness.Scheduler.Finish();
+            Assert.Equal(overwrite, harness.Cache.HasGpuDirtyBytes(address, 4));
+        });
+        Assert.True(harness.Cache.DownloadToCpu(address, 8));
+        Assert.Equal(overwrite ? 0x33333333u : 0x22222222u, harness.ReadUInt32(address));
+        Assert.Equal(0x22222222u, harness.ReadUInt32(address + 4));
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
     [Fact]
     public void KnownGpuContentsReachGuestMemoryAndEndGpuOwnershipOfTheirBytes()
     {
@@ -271,6 +334,8 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
             Assert.True(harness.Cache.HasGpuDirtyBytes(address + 0x100, 0x40));
 
             harness.Cache.NoteKnownGpuContents(address + 0x100, [0x11111111, 0x22222222, 0x33333333]);
+            Assert.True(harness.Cache.HasGpuDirtyBytes(address + 0x100, 4));
+            harness.Scheduler.Finish();
 
             // The written words are the CPU's now; the rest of the declared range and other ranges stay with the GPU.
             Assert.False(harness.Cache.HasGpuDirtyBytes(address + 0x100, 12));
@@ -298,6 +363,8 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
             Assert.True(harness.Cache.HasGpuDirtyPages(address, 0x1000));
 
             harness.Cache.NoteKnownGpuContents(address + 0x100, [0xAAAAAAAA, 0xBBBBBBBB]);
+            Assert.True(harness.Cache.HasGpuDirtyBytes(address + 0x100, 4));
+            harness.Scheduler.Finish();
 
             Assert.False(harness.Cache.HasGpuDirtyBytes(address + 0x100, 8));
             Assert.False(harness.Cache.HasGpuDirtyPages(address, 0x1000));

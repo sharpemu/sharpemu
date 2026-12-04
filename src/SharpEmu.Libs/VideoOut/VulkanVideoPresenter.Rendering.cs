@@ -2056,12 +2056,9 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public void NoteKnownGpuContents(ulong address, ReadOnlySpan<uint> words)
         {
-            if (_worker)
-            {
-                Requests.KnownWrites.Add((address, words.ToArray()));
-                return;
-            }
-
+            // A worker segment merges buffer uses from multiple dispatches. Its last writer
+            // is known only on the GPU, so keep its result GPU-owned for ordinary readback.
+            if (_worker) return;
             _bufferCache.NoteKnownGpuContents(address, words);
         }
 
