@@ -278,8 +278,12 @@ internal static unsafe partial class VulkanVideoPresenter
             var indexing = new PhysicalDeviceDescriptorIndexingProperties { SType = StructureType.PhysicalDeviceDescriptorIndexingProperties };
             var properties = new PhysicalDeviceProperties2 { SType = StructureType.PhysicalDeviceProperties2, PNext = &indexing };
             _vk.GetPhysicalDeviceProperties2(_physicalDevice, &properties);
-            var images = (ulong)BindlessHeap.ImageKinds.Length * BindlessHeap.Capacity;
-            var samplers = 2UL * BindlessHeap.Capacity;
+            (_heapImageCapacity, _heapSamplerCapacity, _computeBindingsFitAlongsideHeap) = ShaderDescriptorLimits.SizeBindlessHeap(
+                ShaderDescriptorLimits.ComputeImageLimits(_shaderDescriptorLimits), indexing,
+                (uint)BindlessHeap.ImageKinds.Length * BindlessHeap.Capacity, 2 * BindlessHeap.Capacity);
+            ulong images = _heapImageCapacity, samplers = _heapSamplerCapacity;
+            _graphicsBindingsFitAlongsideHeap = ShaderDescriptorLimits.FitsAlongsideHeap(
+                ShaderDescriptorLimits.GraphicsImageLimits(_shaderDescriptorLimits), indexing, images, samplers, ordinaryStages: 2);
             if (indexing.MaxDescriptorSetUpdateAfterBindSampledImages < images ||
                 indexing.MaxPerStageDescriptorUpdateAfterBindSampledImages < images ||
                 indexing.MaxDescriptorSetUpdateAfterBindSamplers < samplers ||
@@ -354,8 +358,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
             var layout = RequireHeapSetLayout();
             var sizes = stackalloc DescriptorPoolSize[3];
-            sizes[0] = new DescriptorPoolSize { Type = DescriptorType.SampledImage, DescriptorCount = (uint)BindlessHeap.ImageKinds.Length * BindlessHeap.Capacity };
-            sizes[1] = new DescriptorPoolSize { Type = DescriptorType.Sampler, DescriptorCount = 2 * BindlessHeap.Capacity };
+            sizes[0] = new DescriptorPoolSize { Type = DescriptorType.SampledImage, DescriptorCount = _heapImageCapacity };
+            sizes[1] = new DescriptorPoolSize { Type = DescriptorType.Sampler, DescriptorCount = _heapSamplerCapacity };
             sizes[2] = new DescriptorPoolSize { Type = DescriptorType.StorageBuffer, DescriptorCount = 1 };
             var poolInfo = new DescriptorPoolCreateInfo
             {
