@@ -67,7 +67,10 @@ internal static unsafe partial class VulkanVideoPresenter
         private const long PipelineCacheCheckpointIntervalMs = 300_000;
         private const long PipelineCacheRetryMs = 1_000;
         private long _pipelineCacheRetryTick;
-        private const ulong MaxPipelineCacheBytes = 256UL * 1024 * 1024;
+        private Task? _pipelineCacheCheckpoint;
+        // Past this size the next launch starts a fresh cache, so every pipeline only it keeps compiles again (pipeline
+        // library parts never become binaries). A large title's cache passes 256 MiB within a few sessions.
+        private const ulong MaxPipelineCacheBytes = 1024UL * 1024 * 1024;
         private System.Collections.Concurrent.ConcurrentDictionary<string, byte>? _resetPipelineCachePaths;
         private nuint _pipelineCacheSavedBytes;
         private Queue _queue;
