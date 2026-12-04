@@ -815,11 +815,12 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
             images[index] = harness.CreateImage(description);
             var data = Enumerable.Repeat(texels[index], (int)(levels * levels)).Concat(levels > 1 ? [texels[index] + 0.5f] : Array.Empty<float>()).ToArray();
             harness.UploadImage(images[index], MemoryMarshal.AsBytes<float>(data), ImageTestHarness.WholeImageCopies(description, 0));
-            infos[index] = [SampledView(images[index], levels, request.Resources.Info.Images[index].Dimension == ImageDimension.Dim2DArray)];
+            var resource = stableTable && index == 2 ? candidate : index;
+            infos[index] = [SampledView(images[index], levels, request.Resources.Info.Images[resource].Dimension == ImageDimension.Dim2DArray)];
         }
 
         Assert.Equal(0x20u, snapshot.Images[1][0]);
-        Assert.Equal(0x21u, snapshot.Images[2][0]);
+        Assert.Equal(0x21u, snapshot.Images[candidate][0]);
         var samplers = request.Resources.Info.Samplers.Select(_ => runner.CreateSampler(Filter.Nearest)).ToArray();
         var bound = new Dictionary<DescriptorBindingKind, DescriptorImageInfo[]>();
         foreach (var descriptor in request.Bindings.Descriptors)
@@ -830,7 +831,7 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
             }
             else if (ImageDescriptorBinding.ResourceClass(descriptor.Kind) != ImageResourceClass.None)
             {
-                bound[descriptor.Kind] = descriptor.Resources.Select(index => infos[(int)index][0]).ToArray();
+                bound[descriptor.Kind] = descriptor.Resources.Select(index => infos[BoundImage(index)][0]).ToArray();
             }
         }
 
