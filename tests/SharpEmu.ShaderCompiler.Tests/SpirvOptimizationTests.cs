@@ -194,6 +194,46 @@ public sealed class SpirvOptimizationTests
     }
 
     [Fact]
+    public void AJoinReusesOnlyExpressionIdsThatDominateBothBranches()
+    {
+        var module = new SpirvModuleBuilder();
+        var integer = module.TypeInt(32, false);
+        var boolean = module.TypeBool();
+        module.BeginFunction(module.TypeVoid(), module.TypeFunction(module.TypeVoid(), integer, boolean));
+        var input = module.AddFunctionParameter(integer);
+        var condition = module.AddFunctionParameter(boolean);
+        module.AddLabel();
+        uint Add(uint value) => module.AddInstruction(SpirvOp.IAdd, integer, input, module.Constant(integer, value));
+
+        // Enough expressions that a fork shares the predecessor's dictionary.
+        for (uint i = 1; i < 600; i++) Add(i);
+        var common = Add(600);
+        var left = module.AllocateId();
+        var right = module.AllocateId();
+        var join = module.AllocateId();
+        module.AddStatement(SpirvOp.SelectionMerge, join, 0);
+        module.AddStatement(SpirvOp.BranchConditional, condition, left, right);
+        module.AddLabel(left);
+        var leftValue = Add(601);
+        var leftOnly = Add(602);
+        module.AddStatement(SpirvOp.Branch, join);
+        module.AddLabel(right);
+        var rightValue = Add(601);
+        module.AddStatement(SpirvOp.Branch, join);
+
+        module.AddLabel(join);
+        Assert.Equal(common, Add(600));
+        var after = Add(601);
+        Assert.NotEqual(leftValue, rightValue);
+        Assert.NotEqual(leftValue, after);
+        Assert.NotEqual(rightValue, after);
+        Assert.NotEqual(leftOnly, Add(602));
+        Assert.Equal(after, Add(601));
+        module.AddStatement(SpirvOp.Return);
+        module.EndFunction();
+    }
+
+    [Fact]
     public void ExplicitAccessInAnUndeclaredLoopHeaderKeepsTheInheritedReadGuard()
     {
         var module = new SpirvModuleBuilder();
