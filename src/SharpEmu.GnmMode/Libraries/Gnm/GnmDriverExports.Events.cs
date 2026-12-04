@@ -80,6 +80,11 @@ public static partial class GnmDriverExports
     {
         public bool TryWake() => inner.TryWake();
 
+        public long InitialClockGeneration => inner.InitialClockGeneration;
+        public long RemainingTimeoutTicks(long generation) => inner.RemainingTimeoutTicks(generation);
+
+        public void Abandon() => inner.Abandon();
+
         public int Resume() => TranslateEvents(context, events, count, capacity, inner.Resume());
     }
 

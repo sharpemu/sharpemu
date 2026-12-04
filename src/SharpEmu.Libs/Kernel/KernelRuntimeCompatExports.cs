@@ -50,7 +50,7 @@ public static partial class KernelRuntimeCompatExports
     private const uint MemReserve = 0x2000;
     private const uint PageExecuteReadWrite = 0x40;
     private static readonly object _stateGate = new();
-    private static readonly long _processStartCounter = Stopwatch.GetTimestamp();
+    internal static readonly long MonotonicClockOrigin = Stopwatch.GetTimestamp();
     private static readonly RdtscDelegate? _rdtscReader = CreateRdtscReader();
     private static readonly ulong _hostTscFrequency = ResolveKernelTscFrequency();
     private static readonly ulong _guestTscMultiplier = ResolveGuestTscMultiplier(_hostTscFrequency);
@@ -306,8 +306,8 @@ public static partial class KernelRuntimeCompatExports
         }
         else
         {
-            var processStartCounter = _processStartCounter;
-            var elapsedTicks = Stopwatch.GetTimestamp() - processStartCounter;
+            var processStartCounter = MonotonicClockOrigin;
+            var elapsedTicks = GuestClockHold.GuestStopwatchTicks() - processStartCounter;
             if (_stopwatchTicksAreNanoseconds)
             {
                 // Constant divisors let the JIT strength-reduce the division;

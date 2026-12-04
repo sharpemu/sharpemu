@@ -502,6 +502,9 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 
 		public long BlockDeadlineTimestamp { get; set; }
 
+		// An even generation validates the host estimate. An odd one freezes it until release.
+		public long DeadlineClockGeneration { get; set; } = IGuestThreadBlockWaiter.NoGuestClockDeadline;
+
 		public long ImportCount;
 
 		public string? LastImportNid;
@@ -4480,35 +4483,35 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 		}
 	}
 
-	private void RegisterBlockedGuestThreadContinuation(
+	private bool RegisterBlockedGuestThreadContinuation(
 		ulong guestThreadHandle,
-		GuestCpuContinuation continuation,
+		in GuestCpuContinuation continuation,
 		string wakeKey,
 		IGuestThreadBlockWaiter? waiter,
 		long blockDeadlineTimestamp)
 	{
 		if (guestThreadHandle == 0 || continuation.Rip < 65536 || continuation.Rsp == 0)
 		{
-			return;
+			return false;
 		}
 
 		using (LockGate("RegisterBlockedContinuation"))
 		{
 			if (!_guestThreads.TryGetValue(guestThreadHandle, out var thread))
 			{
-				return;
+				return false;
 			}
 
+			var generation = blockDeadlineTimestamp != 0 && waiter is not null
+				? waiter.InitialClockGeneration : IGuestThreadBlockWaiter.NoGuestClockDeadline;
+			TraceFocusedContinuation("register", guestThreadHandle, continuation, wakeKey);
 			thread.BlockedContinuation = continuation;
 			thread.HasBlockedContinuation = true;
 			thread.BlockWakeKey = wakeKey;
 			thread.BlockWaiter = waiter;
 			thread.BlockDeadlineTimestamp = blockDeadlineTimestamp;
-			TraceFocusedContinuation(
-				"register",
-				guestThreadHandle,
-				continuation,
-				wakeKey);
+			thread.DeadlineClockGeneration = generation;
+			return true;
 		}
 	}
 
@@ -4520,18 +4523,25 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 		{
 			foreach (var thread in _guestThreads.Values)
 			{
-				if (thread.State != GuestThreadRunState.Blocked ||
-					!thread.HasBlockedContinuation ||
-					thread.BlockDeadlineTimestamp == 0 ||
-					thread.BlockDeadlineTimestamp > now)
+				var deadline = thread.BlockDeadlineTimestamp;
+				if (deadline > now || deadline == 0 || thread.State != GuestThreadRunState.Blocked ||
+					!thread.HasBlockedContinuation)
 				{
 					continue;
 				}
 
-				thread.State = GuestThreadRunState.Ready;
-				thread.BlockReason = null;
-				thread.BlockDeadlineTimestamp = 0;
-				EnqueueReadyGuestThreadLocked(thread);
+				if (thread.DeadlineClockGeneration != IGuestThreadBlockWaiter.NoGuestClockDeadline)
+				{
+					var generation = GuestClockHold.Generation;
+					if (thread.DeadlineClockGeneration == generation)
+					{
+						if ((generation & 1) != 0) continue;
+					}
+					else if (ExtendGuestDeadlineLocked(thread, now, generation))
+						continue;
+				}
+
+				ReadyTimedOutThreadLocked(thread);
 				wakeCount++;
 			}
 		}
@@ -4542,6 +4552,30 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 		}
 
 		return wakeCount;
+	}
+
+	private static bool ExtendGuestDeadlineLocked(GuestThreadState thread, long now, long generation)
+	{
+		var remaining = thread.BlockWaiter!.RemainingTimeoutTicks(generation);
+		if (remaining <= 0)
+		{
+			// Publication under the event queue lock can precede its scheduler notification.
+			if (remaining == 0) thread.BlockWaiter.TryWake();
+			return false;
+		}
+		thread.BlockDeadlineTimestamp = now + remaining;
+		// The sweep sampled host time before taking the scheduler gate. Recheck a running estimate
+		// at expiry. Only an uninterrupted frozen interval can skip its next guest-time read.
+		if ((generation & 1) != 0) thread.DeadlineClockGeneration = generation;
+		return true;
+	}
+
+	private void ReadyTimedOutThreadLocked(GuestThreadState thread)
+	{
+		thread.State = GuestThreadRunState.Ready;
+		thread.BlockReason = null;
+		thread.BlockDeadlineTimestamp = 0;
+		EnqueueReadyGuestThreadLocked(thread);
 	}
 
 	private void PumpUntilGuestThreadsIdle(CpuContext callerContext, string reason)
@@ -5142,6 +5176,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 		string? savedBlockWakeKey;
 		IGuestThreadBlockWaiter? savedBlockWaiter;
 		long savedBlockDeadlineTimestamp;
+		long savedDeadlineClockGeneration;
 		ulong exceptionStackBase;
 		lock (_guestThreadGate)
 		{
@@ -5282,6 +5317,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 			savedBlockWakeKey = target.BlockWakeKey;
 			savedBlockWaiter = target.BlockWaiter;
 			savedBlockDeadlineTimestamp = target.BlockDeadlineTimestamp;
+			savedDeadlineClockGeneration = target.DeadlineClockGeneration;
 
 			target.State = GuestThreadRunState.Running;
 			target.ExecutorActive = true;
@@ -5340,6 +5376,8 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 			target.BlockWakeKey = savedBlockWakeKey;
 			target.BlockWaiter = savedBlockWaiter;
 			target.BlockDeadlineTimestamp = savedBlockDeadlineTimestamp;
+			target.DeadlineClockGeneration = savedDeadlineClockGeneration;
+			NotifyRestoredDeadlineLocked(target);
 
 			// A condition/event wake can arrive while the parked thread is
 			// temporarily marked Running for signal delivery. WakeBlockedThreads
@@ -5732,10 +5770,15 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 
 	private void ClearGuestThreads()
 	{
+		IGuestThreadBlockWaiter[] waiters;
 		GuestContinuationRunner[] continuationRunners;
 		GuestExecutionRunner[] executionRunners;
 		lock (_guestThreadGate)
 		{
+			waiters = _guestThreads.Values
+				.Select(static thread => thread.BlockWaiter)
+				.OfType<IGuestThreadBlockWaiter>()
+				.ToArray();
 			continuationRunners = _guestThreads.Values
 				.Select(static thread => thread.ContinuationRunner)
 				.Where(static runner => runner is not null)
@@ -5756,6 +5799,11 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 			_activeGuestExceptionDeliveries.Clear();
 		}
 
+		// Timer callbacks may be finishing a scheduler wake. Drain them outside the scheduler lock.
+		foreach (var waiter in waiters)
+		{
+			waiter.Abandon();
+		}
 		foreach (var runner in continuationRunners)
 		{
 			runner.Dispose();
@@ -6303,6 +6351,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 						break;
 					case GuestNativeCallExitReason.Blocked:
 						thread.State = GuestThreadRunState.Blocked;
+						NotifyRestoredDeadlineLocked(thread);
 						thread.BlockReason = blockReason;
 						RecordGuestThreadFlow(thread, GuestThreadFlowProfile.EventKind.Blocked, blockReason);
 						if (thread.HasBlockedContinuation &&
@@ -6421,15 +6470,13 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 	private static void TraceFocusedContinuation(
 		string operation,
 		ulong threadHandle,
-		GuestCpuContinuation continuation,
+		in GuestCpuContinuation continuation,
 		string detail)
 	{
-		if (!string.Equals(
-				Environment.GetEnvironmentVariable("SHARPEMU_TRACE_FOCUSED_CONTINUATION"),
-				"1",
-				StringComparison.Ordinal) ||
-			continuation.Rsp < 0x00006FFFAC000000UL ||
-			continuation.Rsp >= 0x00006FFFAC200000UL)
+		if (continuation.Rsp < 0x00006FFFAC000000UL ||
+			continuation.Rsp >= 0x00006FFFAC200000UL ||
+			!string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_TRACE_FOCUSED_CONTINUATION"),
+				"1", StringComparison.Ordinal))
 		{
 			return;
 		}
@@ -7474,6 +7521,88 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 		_stallWatchdogThread = null;
 	}
 
+	private bool _watchReleasedDeadlines;
+	private bool _clockResumeSubscribed;
+	private bool _checkReleasedDeadlines;
+
+	private void SetClockResumeSubscriptionLocked(bool enabled)
+	{
+		if (enabled == _clockResumeSubscribed) return;
+		if (enabled) GuestClockHold.Resumed += OnGuestClockResumed;
+		else GuestClockHold.Resumed -= OnGuestClockResumed;
+		_clockResumeSubscribed = enabled;
+	}
+
+	private void OnGuestClockResumed()
+	{
+		lock (_guestThreadGate)
+		{
+			if (!_clockResumeSubscribed) return;
+			_checkReleasedDeadlines = true;
+			Monitor.PulseAll(_guestThreadGate);
+		}
+	}
+
+	private void NotifyRestoredDeadlineLocked(GuestThreadState thread)
+	{
+		// Release may have happened before the continuation became visible, including during exception delivery.
+		if (!_watchReleasedDeadlines || thread.BlockDeadlineTimestamp == 0 ||
+			thread.DeadlineClockGeneration == IGuestThreadBlockWaiter.NoGuestClockDeadline)
+			return;
+
+		var generation = GuestClockHold.Generation;
+		var remaining = thread.BlockWaiter!.RemainingTimeoutTicks(generation);
+
+		SetClockResumeSubscriptionLocked(true);
+		// Recheck after subscribing so a release racing the park cannot be lost.
+		if (remaining >= 0 || generation != GuestClockHold.Generation)
+		{
+			_checkReleasedDeadlines = true;
+			Monitor.PulseAll(_guestThreadGate);
+		}
+	}
+
+	private int CheckReleasedDeadlinesLocked()
+	{
+		// With the periodic dispatcher disabled, service only deadlines affected by a clock hold.
+		// The final resume signals this monitor again when a new hold interrupts the interval.
+		var next = long.MaxValue;
+		var now = Stopwatch.GetTimestamp();
+		var generation = GuestClockHold.Generation;
+		if ((generation & 1) == 0)
+		{
+			var hasFiniteWait = false;
+			foreach (var thread in _guestThreads.Values)
+			{
+				if (thread.State != GuestThreadRunState.Blocked || !thread.HasBlockedContinuation ||
+					thread.BlockDeadlineTimestamp == 0 || thread.DeadlineClockGeneration == IGuestThreadBlockWaiter.NoGuestClockDeadline)
+					continue;
+				var remaining = thread.BlockWaiter!.RemainingTimeoutTicks(generation);
+				if (remaining < 0)
+				{
+					hasFiniteWait = true;
+					continue;
+				}
+				remaining = Math.Max(remaining, thread.BlockDeadlineTimestamp - now);
+				if (remaining <= 0)
+				{
+					thread.BlockWaiter.TryWake();
+					ReadyTimedOutThreadLocked(thread);
+				}
+				else
+				{
+					hasFiniteWait = true;
+					next = Math.Min(next, remaining);
+				}
+			}
+			SetClockResumeSubscriptionLocked(hasFiniteWait);
+		}
+		_checkReleasedDeadlines = next != long.MaxValue;
+		return _checkReleasedDeadlines
+			? (int)Math.Clamp(Math.Ceiling(next * 1000.0 / Stopwatch.Frequency), 1, int.MaxValue)
+			: Timeout.Infinite;
+	}
+
 	// Ready work must not depend on another guest import to start execution.
 	private void StartReadyThreadDispatcher()
 	{
@@ -7487,6 +7616,15 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 			StringComparison.Ordinal);
 		var nextSnapshotTimestamp = Stopwatch.GetTimestamp() + Stopwatch.Frequency;
 		_readyDispatchStop = false;
+		lock (_guestThreadGate)
+		{
+			_watchReleasedDeadlines = _stallWatchdogThread is null;
+			if (_watchReleasedDeadlines)
+			{
+				foreach (var thread in _guestThreads.Values)
+					if (thread.State == GuestThreadRunState.Blocked) NotifyRestoredDeadlineLocked(thread);
+			}
+		}
 		_readyDispatchThread = new Thread(new ThreadStart(delegate
 		{
 			while (!_readyDispatchStop)
@@ -7495,11 +7633,12 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 				lock (_guestThreadGate)
 				{
 					if (_readyDispatchStop) break;
+					var waitMilliseconds = _checkReleasedDeadlines ? CheckReleasedDeadlinesLocked() : Timeout.Infinite;
 					if (!TryClaimReadyGuestThreadLocked(out readyThread))
 					{
 						// Queue checks and notifications share this gate to prevent lost wakes.
-						// A timed wait is needed only for the optional diagnostic snapshots.
-						Monitor.Wait(_guestThreadGate, logSnapshots ? 1000 : Timeout.Infinite);
+						if (logSnapshots && (waitMilliseconds < 0 || waitMilliseconds > 1000)) waitMilliseconds = 1000;
+						Monitor.Wait(_guestThreadGate, waitMilliseconds);
 					}
 				}
 				if (readyThread is not null)
@@ -7541,6 +7680,12 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 		lock (_guestThreadGate)
 		{
 			_readyDispatchStop = true;
+			if (_watchReleasedDeadlines)
+			{
+				SetClockResumeSubscriptionLocked(false);
+				_watchReleasedDeadlines = false;
+				_checkReleasedDeadlines = false;
+			}
 			Monitor.PulseAll(_guestThreadGate);
 		}
 		Thread? readyDispatchThread = _readyDispatchThread;
@@ -7565,7 +7710,8 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 	{
 		ProfileGuestThreadReady(thread);
 		_readyGuestThreads.Enqueue(thread);
-		Interlocked.Increment(ref _readyGuestThreadCount);
+		// All queue and count mutations hold this gate. Publish the count to lock-free readers.
+		Volatile.Write(ref _readyGuestThreadCount, _readyGuestThreadCount + 1);
 		Monitor.PulseAll(_guestThreadGate);
 	}
 

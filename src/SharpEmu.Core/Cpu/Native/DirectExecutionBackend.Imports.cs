@@ -864,18 +864,9 @@ public sealed partial class DirectExecutionBackend
 					out var blockWakeKey,
 					out var blockWaiter,
 					out var blockDeadlineTimestamp) &&
-				TryYieldGuestThreadToHostStub(argPackPtr, num, num7, importStubEntry.Nid, blockReason))
+				YieldBlockedImport(argPackPtr, num, num7, importStubEntry.Nid, blockReason,
+					blockContinuation, hasBlockContinuation, blockWakeKey, blockWaiter, blockDeadlineTimestamp))
 			{
-				if (hasBlockContinuation)
-				{
-					RegisterBlockedGuestThreadContinuation(
-						GuestThreadExecution.CurrentGuestThreadHandle,
-						blockContinuation,
-						blockWakeKey,
-						blockWaiter,
-						blockDeadlineTimestamp);
-				}
-
 				cpuContext[CpuRegister.Rax] = 0uL;
 			}
 			if (flag || flag2 || flag3)
@@ -1672,18 +1663,9 @@ public sealed partial class DirectExecutionBackend
 				out var blockWaiter,
 				out var blockDeadlineTimestamp);
 		if (consumedThreadBlock &&
-			TryYieldGuestThreadToHostStub(argPackPtr, dispatchIndex, returnRip, importStubEntry.Nid, blockReason))
+			YieldBlockedImport(argPackPtr, dispatchIndex, returnRip, importStubEntry.Nid, blockReason,
+				blockContinuation, hasBlockContinuation, blockWakeKey, blockWaiter, blockDeadlineTimestamp))
 		{
-			if (hasBlockContinuation)
-			{
-				RegisterBlockedGuestThreadContinuation(
-					GuestThreadExecution.CurrentGuestThreadHandle,
-					blockContinuation,
-					blockWakeKey,
-					blockWaiter,
-					blockDeadlineTimestamp);
-			}
-
 			cpuContext[CpuRegister.Rax] = 0uL;
 		}
 		if (probeLeafReturn)
@@ -2139,6 +2121,25 @@ public sealed partial class DirectExecutionBackend
 		Console.Error.WriteLine(
 			$"[LOADER][INFO] Guest entry exit at import#{dispatchIndex}: nid={nid} ret=0x{returnRip:X16} reason={reason} value=0x{value:X16}");
 		return true;
+	}
+
+	private bool YieldBlockedImport(nint argPackPtr, long dispatchIndex, ulong returnRip, string nid, string reason,
+		in GuestCpuContinuation continuation, bool hasContinuation, string wakeKey, IGuestThreadBlockWaiter? waiter, long deadline)
+	{
+		try
+		{
+			var yielded = TryYieldGuestThreadToHostStub(argPackPtr, dispatchIndex, returnRip, nid, reason);
+			if (yielded && hasContinuation && RegisterBlockedGuestThreadContinuation(
+				GuestThreadExecution.CurrentGuestThreadHandle, continuation, wakeKey, waiter, deadline))
+			{
+				waiter = null; // The thread table now owns the continuation.
+			}
+			return yielded;
+		}
+		finally
+		{
+			waiter?.Abandon();
+		}
 	}
 
 	private unsafe bool TryYieldGuestThreadToHostStub(nint argPackPtr, long dispatchIndex, ulong returnRip, string nid, string reason)

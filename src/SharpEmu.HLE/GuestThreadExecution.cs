@@ -47,6 +47,15 @@ public interface IGuestThreadBlockWaiter
     int Resume();
 
     bool TryWake();
+
+    // A clock-aware deadline returns guest ticks after a hold or -1 if its host deadline still applies.
+    // Other wait sources have no deadline for the guest clock dispatcher to track.
+    const long NoGuestClockDeadline = long.MinValue;
+    long InitialClockGeneration => NoGuestClockDeadline;
+    long RemainingTimeoutTicks(long generation) => NoGuestClockDeadline;
+
+    // The backend discarded this continuation before it could resume.
+    void Abandon() { }
 }
 
 public interface IGuestThreadScheduler
@@ -529,9 +538,7 @@ public static class GuestThreadExecution
             return Stopwatch.GetTimestamp();
         }
 
-        var ticks = timeout.TotalSeconds >= long.MaxValue / (double)Stopwatch.Frequency
-            ? long.MaxValue
-            : (long)Math.Ceiling(timeout.TotalSeconds * Stopwatch.Frequency);
+        var ticks = TimeoutStopwatchTicks(timeout);
         var now = Stopwatch.GetTimestamp();
         if (long.MaxValue - now <= ticks)
         {
@@ -540,6 +547,11 @@ public static class GuestThreadExecution
 
         return now + Math.Max(1, ticks);
     }
+
+    internal static long TimeoutStopwatchTicks(TimeSpan timeout) =>
+        timeout.TotalSeconds >= long.MaxValue / (double)Stopwatch.Frequency
+            ? long.MaxValue
+            : (long)Math.Ceiling(timeout.TotalSeconds * Stopwatch.Frequency);
 
     private static bool TryCaptureCurrentBlockContinuation(CpuContext context, out GuestCpuContinuation continuation)
     {
