@@ -223,6 +223,12 @@ public sealed class ShaderPipelineCacheTests : IDisposable
         {
             "workgroup" => guest.Host.MeshLimits with { MaxWorkGroupSizeX = 31 },
             "components" => guest.Host.MeshLimits with { MaxOutputComponents = 7 },
+            "exact-components" => guest.Host.MeshLimits with { MaxOutputComponents = 8 },
+            // Seven interface locations: position, the point size, two clip and two cull distance elements (a float[2]
+            // array takes two locations), and CullPrimitive.
+            "auxiliary-components" => guest.Host.MeshLimits with { MaxOutputComponents = 27 },
+            "exact-auxiliary-components" => guest.Host.MeshLimits with { MaxOutputComponents = 28 },
+            // 32 vertices of position and 32 primitives of CullPrimitive; the program exports no layer.
             "output" => guest.Host.MeshLimits with { MaxOutputMemoryBytes = 1023 },
             "payload-output" => guest.Host.MeshLimits with { MaxPayloadAndOutputMemoryBytes = 1023 },
             "exact-output" => guest.Host.MeshLimits with { MaxOutputMemoryBytes = 1024, MaxPayloadAndOutputMemoryBytes = 1024 },

@@ -446,6 +446,8 @@ public sealed partial class ResourceTracker
                 value = invariant;
             }
 
+            // A word with no possible bits outside the reserved field, such as the adjust mask
+            // shifted into place on its own, sets no field the host reads.
             if ((PossibleBits(value) & ~SamplerDword3ReservedMask) == 0)
             {
                 return _graph.Constant(0u);
@@ -596,8 +598,10 @@ public sealed partial class ResourceTracker
             (_plan.ValidateRuntimeValue(dword) || DependsOnScalarMemoryWord(dword))) &&
         handle.Operands.Any(DependsOnScalarMemoryWord);
 
-    private bool IsLaneDerivedBufferHandle(ScalarValue? handle)
+    // countOnly: the address and word 3 are host-known and only the record count comes from the lanes.
+    private bool IsLaneDerivedBufferHandle(ScalarValue? handle, out bool countOnly)
     {
+        countOnly = false;
         if (handle is not { Kind: ScalarValueKind.BufferHandle, Operands.Length: 4 })
         {
             return false;

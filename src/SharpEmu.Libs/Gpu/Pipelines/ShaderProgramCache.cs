@@ -2020,11 +2020,21 @@ internal sealed partial class ShaderProgramCache
             if (!Fits(outputBytes))
                 throw new ShaderProgramRejectedException($"The mesh output exceeds device memory limits: bytes={outputBytes} payload={payloadBytes} " +
                     $"output_limit={limits.MaxOutputMemoryBytes} payload_output_limit={limits.MaxPayloadAndOutputMemoryBytes} " +
-                    $"hash=0x{source.Hash:X16} vertices={mesh.OutputVertexCapacity} primitives={mesh.OutputPrimitiveCapacity} " +
-                    $"parameters={parameterCount} auxiliary={auxiliaryVertexLocations} layer={writesLayer} " +
-                    $"input_primitives={mesh.InputPrimitiveCountPerWorkgroup} input_vertices={mesh.InputVertexCountPerWorkgroup} lds_dwords={mesh.LocalDataShareDwords} " +
-                    $"auxiliary_outputs={SharpEmu.ShaderCompiler.Vulkan.Gen5SpirvTranslator.DescribeMeshAuxiliaryOutputs(request)} " +
+                    $"vertices={mesh.OutputVertexCapacity} primitives={mesh.OutputPrimitiveCapacity} parameters={parameterCount} " +
+                    $"auxiliary_locations={outputs.VertexLocations} layer={outputs.Layer} viewport={outputs.Viewport} " +
+                    $"degenerate_culling={mesh.CullsByDegenerateIndices} hash=0x{source.Hash:X16} shader=0x{source.Address:X16} " +
+                    $"input_primitives={mesh.InputPrimitiveCountPerWorkgroup} input_vertices={mesh.InputVertexCountPerWorkgroup} " +
+                    $"lds_dwords={mesh.LocalDataShareDwords} point_size={outputs.PointSize} clip={outputs.ClipCount} cull={outputs.CullCount} " +
                     $"parameter_components=[{string.Join(' ', parameterLocations.Select(location => $"{location}:{ExportedComponents(request.Program, location):X}"))}].");
+            // Reported once a program fits only without its cull output, and only when it does fit that way.
+            if (mesh.CullsByDegenerateIndices && _degenerateCullingReported.TryAdd(source.Hash, 0))
+            {
+                var cullOutputBytes = (mesh with { CullsByDegenerateIndices = false }).OutputMemoryBytes(parameterCount,
+                    limits.OutputPerVertexGranularity, limits.OutputPerPrimitiveGranularity, outputs.VertexLocations, outputs.Layer,
+                    outputs.Viewport);
+                Console.Error.WriteLine($"[GPU][INFO] The mesh program culls by degenerate indices to fit the device's output memory: " +
+                    $"hash=0x{source.Hash:X16} bytes={cullOutputBytes} degenerate_bytes={outputBytes} output_limit={limits.MaxOutputMemoryBytes}.");
+            }
         }
         var permutationDump = ShaderPermutationDump.WriteInputs(
             source, key, sourceWasCached, _programs.Keys, entry.Permutations,

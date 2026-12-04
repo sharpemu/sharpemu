@@ -110,7 +110,14 @@ public static partial class Gen5SpirvTranslator
 
             _meshPositionOutput = DeclareMeshOutput(_vec4Type, mesh.OutputVertexCapacity,
                 SpirvBuiltIn.Position);
-            var auxiliary = DescribeMeshAuxiliaryOutputs(_request);
+            var auxiliary = ScanAuxPositionOutputs(_request.Program, _request.PositionExportControl);
+            if (auxiliary.Layer || auxiliary.Viewport)
+            {
+                // The provoking vertex supplies both fields from the same misc export component.
+                _meshLayerViewportValues = DeclareMeshWorkgroupArray(_uintType, mesh.OutputVertexCapacity);
+            }
+            // The ShaderLayer and ShaderViewportIndex capabilities name the device features these outputs need, so the
+            // presenter rejects the module on a device without them (VulkanVideoPresenter.CreateShaderModule).
             if (auxiliary.Layer)
             {
                 _meshLayerValues = _module.AddGlobalVariable(
@@ -165,6 +172,15 @@ public static partial class Gen5SpirvTranslator
                     SpirvStorageClass.TaskPayloadWorkgroupExt);
                 _interfaces.Add(_meshTaskPayload);
             }
+        }
+
+        private uint DeclareMeshWorkgroupArray(uint elementType, uint length)
+        {
+            var values = _module.AddGlobalVariable(
+                _module.TypePointer(SpirvStorageClass.Workgroup, _module.TypeArrayDistinct(elementType, length)),
+                SpirvStorageClass.Workgroup);
+            _interfaces.Add(values);
+            return values;
         }
 
         private uint DeclareMeshOutput(uint elementType, uint length, SpirvBuiltIn builtIn,

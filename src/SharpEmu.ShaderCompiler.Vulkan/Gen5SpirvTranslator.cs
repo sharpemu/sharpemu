@@ -55,6 +55,30 @@ public static partial class Gen5SpirvTranslator
         return physicalAxisOfLogical;
     }
 
+    public readonly record struct AuxiliaryPositionOutputs(bool PointSize, bool Layer, bool Viewport, uint ClipCount, uint CullCount)
+    {
+        // The output storage these take per vertex: output memory packs the clip and the cull distances four to a
+        // location, as drivers do (NVIDIA accepts such programs at its 32 KiB mesh output limit).
+        public uint VertexLocations => (PointSize ? 1u : 0u) + (ClipCount + 3) / 4 + (CullCount + 3) / 4;
+        // The interface locations these take per vertex, which count against the output component limit: the outer vertex
+        // dimension is implicit and each distance array element occupies one location, as the point size does.
+        public uint InterfaceLocations => (PointSize ? 1u : 0u) + ClipCount + CullCount;
+        // Mesh staging: a primitive takes its layer and viewport index from its provoking vertex, so each vertex keeps
+        // that packed word in workgroup memory. The point size and distances stay private to the exporting invocation.
+        public uint SharedWordsPerVertex => Layer || Viewport ? 1u : 0u;
+    }
+
+    public static AuxiliaryPositionOutputs ScanAuxPositionOutputs(Gen5ShaderProgram program, uint control) =>
+        CompilationContext.ScanAuxPositionOutputs(program, control);
+
+    // MeshAuxiliaryOutputs with the viewport index; the one-argument form keeps upstream's signature.
+    public static (uint VertexLocations, bool Layer) MeshAuxiliaryOutputs(ShaderCompileRequest request, out bool viewport)
+    {
+        var outputs = ScanAuxPositionOutputs(request.Program, request.PositionExportControl);
+        viewport = outputs.Viewport;
+        return (outputs.VertexLocations, outputs.Layer);
+    }
+
     public static int[] ComputeGroupAxisOrder(uint sizeX, uint sizeY, uint sizeZ, bool groupX, bool groupY, bool groupZ)
     {
         var order = ComputeWorkgroupAxisOrder(sizeX, sizeY, sizeZ);
@@ -9137,6 +9161,49 @@ public static partial class Gen5SpirvTranslator
                     SpirvBuiltIn.CullDistance,
                     "gl_CullDistance");
             }
+        }
+
+        // The outputs the program's exports to the auxiliary position targets (13 to 15) write.
+        internal static AuxiliaryPositionOutputs ScanAuxPositionOutputs(Gen5ShaderProgram program, uint control)
+        {
+            var needPointSize = false;
+            var needLayer = false;
+            var needViewport = false;
+            var clipCount = 0u;
+            var cullCount = 0u;
+
+            foreach (var export in program.Instructions
+                         .Select(static instruction => instruction.Control)
+                         .OfType<Gen5ExportControl>()
+                         .Where(static export => export.Target is >= 13 and < 16))
+            {
+                var positionIndex = export.Target - 12;
+                for (var component = 0u; component < 4; component++)
+                {
+                    if ((export.EnableMask & (1u << (int)component)) == 0)
+                    {
+                        continue;
+                    }
+
+                    var output = DecodePositionExportComponent(
+                        control,
+                        positionIndex,
+                        component);
+                    needPointSize |= output.PointSize;
+                    needLayer |= output.Layer;
+                    needViewport |= output.Viewport;
+                    if (output.ClipDistance != uint.MaxValue)
+                    {
+                        clipCount = Math.Max(clipCount, output.ClipDistance + 1);
+                    }
+                    if (output.CullDistance != uint.MaxValue)
+                    {
+                        cullCount = Math.Max(cullCount, output.CullDistance + 1);
+                    }
+                }
+            }
+
+            return new(needPointSize, needLayer, needViewport, clipCount, cullCount);
         }
 
         private uint DeclareBuiltInOutput(

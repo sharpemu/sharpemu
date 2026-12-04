@@ -51,6 +51,39 @@ public sealed class VectorCompareResourceTests
         Assert.Equal(userData[19], Assert.Single(snapshot.Samplers)[3]);
     }
 
+    // The quad mask can also be the whole of sampler word 3: shifted into the reserved field it
+    // sets no border colour pointer or type, so the word reads as zero. Unshifted it reaches the
+    // border colour pointer and still has no value the host can compute.
+    [Theory]
+    [InlineData(12u, true)]
+    [InlineData(0u, false)]
+    public void QuadMaskSamplerAdjustmentAloneReadsAsZero(uint shift, bool valid)
+    {
+        var program = Program(
+            Sop1(0, "SWqmB64", 126, Gen5Operand.Scalar(126)),
+            Vopc(4, "VCmpEqU32", Operand(1), 4),
+            Sop1(8, "SQuadmaskB64", 106, Gen5Operand.Scalar(106)),
+            Sop2(12, "SLshlB32", 19, Gen5Operand.Scalar(106), Operand(shift)),
+            Image(16, "ImageSampleA", 8, 16) with { Words = [0xF0800709u, 0u] },
+            EndProgram(24));
+        if (!valid)
+        {
+            Assert.Throws<ResourcePlanException>(() => ShaderResourcePlan.Extract(program, ShaderStage.Pixel, Hash, 0, 20));
+            return;
+        }
+        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Pixel, Hash, 0, 20);
+        var userData = new uint[20];
+        userData[8] = 0x20;
+        userData[9] = 71u << 20;
+        userData[11] = (9u << 28) | Gen5ShaderTranslator.IdentityImageDstSelect;
+        userData[16] = 4;
+        userData[19] = 0xC0000123;
+        var snapshot = new ResourceSnapshot();
+        var specialization = new ResourceSpecialization();
+        Assert.True(ResourceMaterializer.Materialize(plan, Inputs(userData), ref snapshot, ref specialization));
+        Assert.Equal(0u, Assert.Single(snapshot.Samplers)[3]);
+    }
+
     [Fact]
     public void BitreplicateB64B32Compiles()
     {
