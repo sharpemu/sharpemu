@@ -2547,11 +2547,29 @@ internal sealed partial class ShaderProgramCache
             var request = BuildComputeRequest(plan, resources, layout, record.Info, record.SystemRegisters,
                 sharedInt64Atomics, execGuardElision, signedZeroInfNanPreserve, hostWave64Supported, hostComputeSubgroup32,
                 imageInt64Atomics, shaderDeviceClock, bufferInt64Atomics, robustBufferAccess2, nativeFloat16Conversions,
-                nonUniformSampledImageIndexing: nonUniformSampledImageIndexing);
-            // Keyed as the session keys the program (BuildProgramKey), so a later session loads it instead of translating it.
-            var options = new StageCompileOptions { ComputeInfo = record.Info };
+                maxComputeSharedMemoryBytes: maxComputeSharedMemoryBytes, subgroupVotesAsBallots: subgroupVotesAsBallots,
+                nonUniformSampledImageIndexing: nonUniformSampledImageIndexing, roundingModeRteFloat32: roundingModeRteFloat32);
+            // A linked record compiles without the translation cache. Its session looks the program up under the caller's
+            // key, which carries the caller's device record count option; the record keeps only whether the linked plan has
+            // counts (it never does), so a store under the key rebuilt below would never be read.
+            if (record.Linked is not null)
+            {
+                return compiler.TryCompileProgram(request, out compiled, out error) && compiled is not null;
+            }
+
+            // A plain record translates through the translation cache under the key its session's translation has
+            // (BuildProgramKey: the compute static state of its input, with the device record counts it was planned with;
+            // CompilePermutation adds its user data, specialization and push data cursor), so the next prewarm of this build,
+            // and the session's request for the variant, take the SPIR-V from disk instead of translating it again (seconds
+            // each for the largest programs).
+            var options = new StageCompileOptions { ComputeInfo = record.Info, ComputeSystemRegisters = record.SystemRegisters };
+            if (!record.DeviceRecordCounts)
+            {
+                options = options.WithoutDeviceRecordCounts();
+            }
+
             var state = new List<uint>();
-            BuildStaticState(ShaderStage.Compute, record.DeviceRecordCounts ? options : options.WithoutDeviceRecordCounts(), state);
+            BuildStaticState(ShaderStage.Compute, options, state);
             var key = new ProgramKey(ShaderStage.Compute, record.Hash, record.UserDataCount, record.CodeSize,
                 record.ContinuationAddressOffset, [.. state]);
             return TranslationDiskCache.TryTranslate(compiler, request,
