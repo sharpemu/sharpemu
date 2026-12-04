@@ -53,7 +53,12 @@ public static partial class Gen5SpirvTranslator
                 _multiWave = _waveCount > 1 && !_cooperative;
                 _waveStride = _multiWave ? ExchangeDwordCount + 1 : ExchangeDwordCount;
                 _canBePartial = context._stage == Gen5SpirvStage.Compute && GroupCanBePartial(context, threads);
+                NeedsBarrierParticipants = _canBePartial && _waveCount == 1 && !_cooperative &&
+                    (context.UsesLds() || context._request.Program.Instructions.Any(static i => i.Opcode == "SBarrier"));
             }
+
+            // A partial group can still have guest or LDS barriers without any explicit wave operations.
+            public bool NeedsBarrierParticipants { get; }
 
             // A compute group runs only some of its lanes where a thread count can end inside it (a count the
             // dispatch supplies, or a fixed one that is not a multiple of the group's size on its axis), and where
@@ -127,8 +132,9 @@ public static partial class Gen5SpirvTranslator
                     return;
                 }
 
-                _exchangeParity = _context.DeclareFunctionUint(
-                    _context._module.Constant(_context._uintType, 0));
+                // StartWithRunningLanes publishes the entry mask in the first bank. A faster
+                // half can start the next exchange before its peer has finished reading it.
+                _exchangeParity = _context.DeclareFunctionUint(_context.UInt(_canBePartial ? 1u : 0u));
                 _context._module.AddName(_exchangeParity, "wave64ExchangeParity");
                 if (_canBePartial)
                 {

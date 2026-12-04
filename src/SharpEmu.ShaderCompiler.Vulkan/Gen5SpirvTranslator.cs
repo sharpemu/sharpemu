@@ -11300,6 +11300,7 @@ public static partial class Gen5SpirvTranslator
             _enableGraphicsSubgroupOperations &&
             ((_stage == Gen5SpirvStage.Mesh && _request.Mesh?.DeviceSubgroupLaneCount > 0) ||
              _request.CooperativeWave64Workgroup ||
+             _waveLowering is EmulatedWave64Lowering { NeedsBarrierParticipants: true } ||
              UsesSubgroupShuffle() ||
              UsesSubgroupBroadcast() ||
              UsesWaveControl() ||
