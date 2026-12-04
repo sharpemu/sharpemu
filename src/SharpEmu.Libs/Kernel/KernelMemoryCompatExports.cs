@@ -1939,7 +1939,8 @@ public static partial class KernelMemoryCompatExports
     {
         var prefixAddress = ctx[CpuRegister.Rdi];
         var pathListAddress = ctx[CpuRegister.Rsi];
-        var count = ctx[CpuRegister.Rdx];
+        // A 32-bit argument: the upper half of RDX is not part of the count.
+        var count = (uint)ctx[CpuRegister.Rdx];
         var idsAddress = ctx[CpuRegister.Rcx];
         var sizesAddress = ctx[CpuRegister.R8];
         var resultsAddress = ctx[CpuRegister.R9];
@@ -1950,7 +1951,7 @@ public static partial class KernelMemoryCompatExports
         }
 
         var prefix = string.Empty;
-        if (prefixAddress != 0)
+        if (prefixAddress != 0 && !TryReadNullTerminatedUtf8(ctx, prefixAddress, MaxGuestStringLength, out prefix))
         {
             _ = TryReadNullTerminatedUtf8(ctx, prefixAddress, MaxGuestStringLength, out prefix);
         }
