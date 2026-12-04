@@ -53,8 +53,21 @@ public static partial class Gen5SpirvTranslator
             // parameter dword, which an interpolated f32 input cannot give, so they read per vertex too.
             for (var index = 0; index < _request.Program.Instructions.Count; index++)
             {
-                if (instruction.Control is Gen5InterpolationControl interpolation &&
-                    (instruction.Opcode == "VInterpMovF32" || IsPackedPixelAttribute(interpolation.Attribute)))
+                var instruction = _request.Program.Instructions[index];
+                if (instruction.Control is not Gen5InterpolationControl interpolation)
+                    continue;
+                var half = IsHalfInterpolation(instruction.Opcode);
+                if (half && !_request.SupportsPerVertexPixelInputs && !IsFlatPixelInput(interpolation.Attribute))
+                    throw new NotSupportedException($"{instruction.Opcode} requires per-vertex inputs for attribute {interpolation.Attribute}.");
+                // The host interpolant represents the completed P1/P2 pair. An independently
+                // observed P1 still needs the first two vertices and the guest barycentric.
+                var custom = interpolation.Attribute < 32 && (_request.PixelCustomInterpolationMask & (1u << (int)interpolation.Attribute)) != 0;
+                var liveFirst = instruction.Opcode == "VInterpP1F32" && (custom || !IsFlatPixelInput(interpolation.Attribute)) &&
+                    FirstPhaseNeedsVertices(index, interpolation);
+                if (liveFirst && !_request.SupportsPerVertexPixelInputs)
+                    throw new NotSupportedException($"A live interpolation first phase requires per-vertex inputs for attribute {interpolation.Attribute}.");
+                if (instruction.Opcode == "VInterpMovF32" || liveFirst || IsPackedPixelAttribute(interpolation.Attribute) ||
+                    (half && _request.SupportsPerVertexPixelInputs))
                 {
                     _perVertexAttributes.Add(interpolation.Attribute);
                 }
@@ -326,9 +339,10 @@ public static partial class Gen5SpirvTranslator
             uint LoadVertex(uint vertex)
             {
                 var type = packed ? _uintType : _floatType;
-                var pointer = _module.AddInstruction(SpirvOp.AccessChain,
-                    _module.TypePointer(SpirvStorageClass.Input, type),
-                    input, UInt(vertex), UInt(interpolation.Channel));
+                var pointerType = _module.TypePointer(SpirvStorageClass.Input, type);
+                var pointer = flatInput
+                    ? _module.AddInstruction(SpirvOp.AccessChain, pointerType, input, UInt(interpolation.Channel))
+                    : _module.AddInstruction(SpirvOp.AccessChain, pointerType, input, UInt(vertex), UInt(interpolation.Channel));
                 var value = Load(type, pointer);
                 if (!half) return type == _uintType ? Bitcast(_floatType, value) : value;
                 // The f16 forms take the half of the vertex's dword that attr_word selects.
@@ -372,7 +386,6 @@ public static partial class Gen5SpirvTranslator
             {
                 // Same weights as the f32 pair. P1LV takes P0 from the selected half of SRC2 and P2 adds
                 // the P1 result held in SRC2 (an f32); P2's value is narrowed by the caller.
-                var source = Bitcast(_floatType, GetRawSource(instruction, 0));
                 uint addend;
                 if (instruction.Opcode == "VInterpP1llF16")
                 {
@@ -387,9 +400,19 @@ public static partial class Gen5SpirvTranslator
                     addend = Bitcast(_floatType, GetRawSource(instruction, 1));
                 }
 
-                var product = _module.AddInstruction(SpirvOp.FMul, _floatType,
-                    LoadParameter(instruction.Opcode == "VInterpP2F16" ? 1u : 0u), source);
-                result = _module.AddInstruction(SpirvOp.FAdd, _floatType, product, addend);
+                // A flat slot has zero vertex deltas: the result is the addend itself, whatever the weight (an
+                // infinite or NaN weight times zero would make it NaN) and with its sign of zero.
+                if (flat)
+                {
+                    result = addend;
+                }
+                else
+                {
+                    var source = Bitcast(_floatType, GetRawSource(instruction, 0));
+                    var product = _module.AddInstruction(SpirvOp.FMul, _floatType,
+                        LoadParameter(instruction.Opcode == "VInterpP2F16" ? 1u : 0u), source);
+                    result = _module.AddInstruction(SpirvOp.FAdd, _floatType, product, addend);
+                }
             }
             else
             {

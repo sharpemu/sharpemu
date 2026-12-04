@@ -297,7 +297,7 @@ public sealed unsafe partial class RenderHostDeviceTests
     private void VerifyFragmentDraw(byte[] fragment, int expected, byte[]? vertexShader = null, bool requiresBarycentrics = true)
     {
         if (!Ready()) return;
-        if (!_vulkan.SupportsFragmentShaderBarycentric)
+        if (requiresBarycentrics && !_vulkan.SupportsFragmentShaderBarycentric)
         {
             Assert.False(GatePrerequisites.DeviceRequired, "The required device lacks fragmentShaderBarycentric.");
             Console.Error.WriteLine("[TEST][SKIP] The device lacks fragmentShaderBarycentric.");

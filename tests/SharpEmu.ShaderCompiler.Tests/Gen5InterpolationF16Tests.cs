@@ -71,6 +71,7 @@ public sealed class Gen5InterpolationF16Tests
             SupportsPerVertexPixelInputs = true,
         };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        Assert.NotEmpty(shader.Spirv);
         Gen5ScalarLaneTransferTests.ValidateWithInstalledSdk(shader.Spirv);
     }
 

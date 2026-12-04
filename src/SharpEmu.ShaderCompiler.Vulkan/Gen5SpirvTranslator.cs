@@ -1058,8 +1058,7 @@ public static partial class Gen5SpirvTranslator
                 // (interpolated with the barycentrics, or vertex 0 for a flat slot).
                 var shared = new Dictionary<uint, uint>();
                 bool IsFlatSlot(uint attribute) =>
-                    ((attribute < (uint)_pixelInputCntl.Length ? _pixelInputCntl[attribute] : 0u) & 0x400u) != 0 ||
-                    _flatParameterAttributes.Contains(attribute);
+                    IsFlatPixelInput(attribute) || _flatParameterAttributes.Contains(attribute);
                 foreach (var group in attributes.GroupBy(attribute =>
                              (attribute < (uint)_pixelInputCntl.Length ? _pixelInputCntl[attribute] : attribute) & 0x1Fu))
                 {
@@ -1097,6 +1096,10 @@ public static partial class Gen5SpirvTranslator
                         }
                         else
                         {
+                            if (owners.Count != 0 && !_request.SupportsPerVertexPixelInputs &&
+                                _request.Program.Instructions.Any(i => IsHalfInterpolation(i.Opcode) &&
+                                    i.Control is Gen5InterpolationControl control && group.Contains(control.Attribute)))
+                                throw new NotSupportedException("Sharing flat f16 and smooth inputs at one location requires per-vertex inputs.");
                             owners.Add(flat, attribute);
                         }
                     }
@@ -1118,13 +1121,16 @@ public static partial class Gen5SpirvTranslator
                 for (var index = 0; index < attributes.Length; index++)
                 {
                     var attribute = attributes[index];
+                    // A packed location holds the dwords the vertex program exports as a uvec4 (ParameterType);
+                    // its input has the same type, which an integer input reads flat when it has no per-vertex form.
+                    var packed = IsPackedPixelAttribute(attribute);
                     // V_INTERP_MOV reads one vertex of the primitive, so its attribute is a
                     // per-vertex array rather than an interpolated value.
                     var variable = _module.AddGlobalVariable(
                         _perVertexAttributes.Contains(attribute)
                             ? _module.TypePointer(SpirvStorageClass.Input,
-                                _module.TypeArray(IsPackedPixelAttribute(attribute) ? _uvec4Type : _vec4Type, 3))
-                            : inputVec4Pointer,
+                                _module.TypeArray(packed ? _uvec4Type : _vec4Type, 3))
+                            : packed ? _module.TypePointer(SpirvStorageClass.Input, _uvec4Type) : inputVec4Pointer,
                         SpirvStorageClass.Input);
                     // VINTRP ATTR selects the PS input slot. SPI_PS_INPUT_CNTL
                     // maps that slot to a VS parameter export location.
@@ -4031,7 +4037,7 @@ public static partial class Gen5SpirvTranslator
                 return false;
             }
 
-            if (_perVertexAttributes.Contains(interpolation.Attribute))
+            if (_perVertexAttributes.Contains(interpolation.Attribute) || IsHalfInterpolation(instruction.Opcode))
             {
                 return TryEmitInterpolationParameter(instruction, interpolation, input, destination, out error);
             }
@@ -4040,6 +4046,36 @@ public static partial class Gen5SpirvTranslator
             {
                 EmitPerVertexSourcedInterpolation(interpolation, input, destination, flatSource);
                 return true;
+            }
+
+            if (IsPackedPixelAttribute(interpolation.Attribute))
+            {
+                // Only a flat slot reads a packed location without per-vertex inputs (DeclareInterpolationParameters):
+                // its uvec4 input holds the provoking vertex's dwords, P0. A flat slot's vertex deltas are zero, as in
+                // TryEmitInterpolationParameter: P10 and P20 read zero, P1 gives P0 and P2 keeps the value it adds to.
+                uint ProvokingDword() => _module.AddInstruction(SpirvOp.CompositeExtract, _uintType,
+                    Load(_uvec4Type, input), interpolation.Channel);
+                switch (instruction.Opcode)
+                {
+                    case "VInterpMovF32":
+                        var selector = instruction.Words[0] & 0xFFu;
+                        if (selector >= 3)
+                        {
+                            error = "reserved interpolation parameter selector";
+                            return false;
+                        }
+
+                        StoreV(destination, selector == 2 ? ProvokingDword() : UInt(0));
+                        return true;
+                    case "VInterpP1F32":
+                        StoreV(destination, ProvokingDword());
+                        return true;
+                    case "VInterpP2F32":
+                        return true;
+                    default:
+                        error = $"unsupported interpolation opcode {instruction.Opcode}";
+                        return false;
+                }
             }
 
             var vector = Load(_vec4Type, input);
