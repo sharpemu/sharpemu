@@ -693,7 +693,20 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     public void FillBuffer(ulong guestAddress, ulong size, uint value, bool isGds) =>
         FillBuffer(guestAddress, size, value, isGds, publishFill: false);
 
+    // A fill of a DCC clear code over registered DCC metadata writes keys a later lookup turns into a clear; the image
+    // cache learns of the write once the keys are in guest memory (GuestImageCache.NoteMetadataBytesWritten).
     private void FillBuffer(ulong guestAddress, ulong size, uint value, bool isGds, bool publishFill)
+    {
+        var dccKeys = !isGds && !publishFill && guestAddress != 0 && size != 0 && GuestImageCache.IsDccClearFill(value) &&
+                      RequireImageCache().OverlapsDccMetadata(guestAddress, size);
+        FillBufferCore(guestAddress, size, value, isGds, publishFill);
+        if (dccKeys)
+        {
+            RequireImageCache().NoteMetadataBytesWritten(guestAddress, size);
+        }
+    }
+
+    private void FillBufferCore(ulong guestAddress, ulong size, uint value, bool isGds, bool publishFill)
     {
         if (!isGds) CompleteGuestPublications?.Invoke(guestAddress, size, PublicationAccess.Write);
         if ((guestAddress & 3) != 0 || size == 0 || (size & 3) != 0 || size > ulong.MaxValue - guestAddress)
@@ -753,7 +766,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         var (destination, destinationOffset) = ObtainBuffer(guestAddress, size, true, true, bufferIdentifier);
         destination.Fill(destinationOffset, size, value);
-        if (size >= 0x10000 && images.TryClearImageFromBuffer(guestAddress, size, value))
+        // An image that takes the fill as its clear holds the bytes; a published fill still writes guest memory, which a
+        // later metadata inspection reads.
+        if (size >= 0x10000 && images.TryClearImageFromBuffer(guestAddress, size, value) && !publishFill)
         {
             return;
         }
@@ -813,8 +828,26 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             throw SubmissionScheduler.ReadOnlyViolation("dcc metadata fill");
         }
 
-        if (guestAddress == 0 || (guestAddress & 3) != 0 || size == 0 || (size & 3) != 0 || size > ulong.MaxValue - guestAddress ||
-            HasGpuDirtyBytes(guestAddress, size))
+        FillDccMetadataCore(guestAddress, size, value);
+        // After the keys are in guest memory: a worker that reads the newer metadata generation also reads the keys.
+        if (guestAddress != 0 && size != 0 && GuestImageCache.IsDccClearFill(value))
+        {
+            RequireImageCache().NoteMetadataBytesWritten(guestAddress, size);
+        }
+    }
+
+    private void FillDccMetadataCore(ulong guestAddress, ulong size, uint value)
+    {
+        if (guestAddress == 0 || (guestAddress & 3) != 0 || size == 0 || (size & 3) != 0 || size > ulong.MaxValue - guestAddress)
+        {
+            FillBuffer(guestAddress, size, value, false, publishFill: true);
+            return;
+        }
+
+        // The fill is a write: earlier GPU writes over the range publish before it, as for any fill, or one landing
+        // later would put older keys back over the ones written here.
+        CompleteGuestPublications?.Invoke(guestAddress, size, PublicationAccess.Write);
+        if (HasGpuDirtyBytes(guestAddress, size))
         {
             FillBuffer(guestAddress, size, value, false, publishFill: true);
             return;
