@@ -348,7 +348,14 @@ public static partial class FontExports
     // shortcut: one render character per code point and left-to-right levels; extend when a title needs shaping or bidi.
     [SysAbiExport(Nid = "6DFUkCwQLa8", ExportName = "sceFontCharacterGetBidiLevel",
         Target = Generation.Gen5, LibraryName = "libSceFont")]
-    public static int CharacterGetBidiLevel(CpuContext ctx) => WriteCharacterState(ctx);
+    public static int CharacterGetBidiLevel(CpuContext ctx)
+    {
+        const int invalidParameter = unchecked((int)0x80460002);
+        var valid = TryGetTextCharacter(ctx, ctx[CpuRegister.Rdi], out _);
+        if (ctx[CpuRegister.Rsi] == 0 || !ctx.TryWriteUInt32(ctx[CpuRegister.Rsi], 0))
+            return ctx.SetReturn(invalidParameter);
+        return ctx.SetReturn(valid ? 0 : invalidParameter);
+    }
 
     [SysAbiExport(Nid = "coCrV6IWplE", ExportName = "sceFontCharacterGetSyllableStringState",
         Target = Generation.Gen5, LibraryName = "libSceFont")]
