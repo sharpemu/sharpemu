@@ -55,6 +55,63 @@ public sealed class RenderExecutorStateTests : IDisposable
     }
 
     [Theory]
+    [InlineData(ChannelLayout.Bits5_6_5, 13, 0)]
+    [InlineData(ChannelLayout.Bits5_5_5_1, 0, 14)]
+    public void ConstantColorBlendUsesThePackedTargetsComponentOrder(ChannelLayout layout, byte source, byte destination)
+    {
+        var banks = Banks();
+        banks.Context.BlendColor = new() { Red = 0.125f, Green = 0.25f, Blue = 0.75f, Alpha = 0.5f };
+        banks.Context.BlendControls[0] = new() { Enable = true, ColorSourceFactor = source, ColorDestinationFactor = destination };
+        banks.Context.ColorTargets[0] = RegisterWords.Color(ColorBase, 64, 64, layout: layout);
+        _executor.DrawIndexed(1, banks, Indexed(3));
+        var packed = Assert.Single(_host.DynamicStates);
+        Assert.Equal((0.75f, 0.25f, 0.125f, 0.5f), (packed.BlendRed, packed.BlendGreen, packed.BlendBlue, packed.BlendAlpha));
+
+        banks.Context.ColorTargets[0] = RegisterWords.Color(ColorBase, 64, 64);
+        banks.MarkWritten(1u << (int)RegisterStamp.ColorTargets);
+        _executor.DrawIndexed(2, banks, Indexed(3));
+        var rgba = _host.DynamicStates[1];
+        Assert.Equal((0.125f, 0.25f, 0.75f, 0.5f), (rgba.BlendRed, rgba.BlendGreen, rgba.BlendBlue, rgba.BlendAlpha));
+    }
+
+    [Theory]
+    [InlineData(13, 0.25f, 0.75f, 0.5f, 0.125f)]
+    [InlineData(19, 0.125f, 0.25f, 0.75f, 0.5f)]
+    public void BlendConstantsDistinguishComponentColorFromScalarAlpha(byte factor, float r, float g, float b, float a)
+    {
+        var banks = Banks();
+        var target = RegisterWords.Color(ColorBase, 64, 64, layout: ChannelLayout.Bits5_5_5_1);
+        banks.Context.ColorTargets[0] = target with { Info = target.Info | (2u << 11) };
+        banks.Context.BlendColor = new() { Red = 0.125f, Green = 0.25f, Blue = 0.75f, Alpha = 0.5f };
+        banks.Context.BlendControls[0] = new() { Enable = true, SeparateAlpha = false, ColorSourceFactor = factor };
+        var state = DrawAndTakeState(banks);
+        Assert.Equal((r, g, b, a), (state.BlendRed, state.BlendGreen, state.BlendBlue, state.BlendAlpha));
+    }
+
+    [Theory]
+    [InlineData(0xFFu, 0x0Fu, 0, false, 0.75f)] // No export to the identity target.
+    [InlineData(0xFFu, 0xFFu, 2, false, 0.75f)] // MIN ignores both factors.
+    [InlineData(0xFFu, 0xFFu, 3, false, 0.75f)] // MAX ignores both factors.
+    [InlineData(0xFFu, 0xFFu, 0, true, 0.75f)]  // Blend bypass.
+    [InlineData(0x2Fu, 0xFFu, 0, false, 0.75f)] // Both targets agree on green.
+    [InlineData(0x1Fu, 0xFFu, 0, false, 0.125f)] // Only host red has two different requirements.
+    public void ConstantColorBlendMergesOnlyChannelsUsedByBothTargets(uint mask, uint exports, byte function, bool bypass, float expectedRed)
+    {
+        var banks = Banks();
+        banks.Context.ColorTargets[0] = RegisterWords.Color(ColorBase, 64, 64, layout: ChannelLayout.Bits5_5_5_1);
+        var second = RegisterWords.Color(SecondColorBase, 64, 64);
+        banks.Context.ColorTargets[1] = second with { Info = second.Info | (bypass ? 1u << 16 : 0) };
+        banks.Context.RenderTargetMask = mask;
+        banks.Context.ShaderInterface.ColorShaderMask = 0xFF;
+        banks.Context.BlendColor = new() { Red = 0.125f, Green = 0.25f, Blue = 0.75f, Alpha = 0.5f };
+        banks.Context.BlendControls[0] = new() { Enable = true, ColorSourceFactor = 13 };
+        banks.Context.BlendControls[1] = new() { Enable = true, ColorDestinationFactor = 14, ColorFunction = function };
+        _pipelines.Graphics = Programs(pixelStage: Stage(new ShaderProgramInfo { Stage = ShaderStageKind.Pixel, PixelColorExportMasks = exports }));
+        var state = DrawAndTakeState(banks);
+        Assert.Equal((expectedRed, 0.25f, 0.125f, 0.5f), (state.BlendRed, state.BlendGreen, state.BlendBlue, state.BlendAlpha));
+    }
+
+    [Theory]
     [InlineData(false, 0.5f, 0.5f, 0f, 1f)]
     [InlineData(true, 0.5f, 0.5f, 0.5f, 1f)]
     [InlineData(false, -0.5f, 0.5f, 1f, 0f)]

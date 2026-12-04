@@ -342,6 +342,34 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
 
     private static uint Pixel(byte[] bytes, uint x, uint y) => BitConverter.ToUInt32(bytes, (int)(((y * Size) + x) * 4));
 
+    [Theory]
+    [InlineData(ChannelLayout.Bits5_6_5, false, 0x001F)]
+    [InlineData(ChannelLayout.Bits5_5_5_1, true, 0x801F)]
+    public void PackedTargetsBlendGuestRedIntoTheLowFiveBits(ChannelLayout layout, bool oneMinus, ushort expected)
+    {
+        if (!Ready()) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        presenter.LoadRenderingCommands();
+        var harness = presenter.Harness;
+        var target = harness.MapBacked(0x10000, ReadWrite);
+        var vertices = harness.MapBacked(0x10000, ReadWrite);
+        harness.Write(vertices, Triangle(-1f, -1f, 3f, -1f, -1f, 3f));
+        var words = RegisterWords.Color(target, Size, Size, layout: layout);
+        var banks = Banks(words);
+        banks.Context.BlendColor = oneMinus ? new() { Green = 1, Blue = 1 } : new() { Red = 1, Alpha = 1 };
+        banks.Context.BlendControls[0] = new() { Enable = true, SeparateAlpha = false, ColorSourceFactor = (byte)(oneMinus ? 14 : 13) };
+        var provider = new FixedProgramProvider((IShaderPipelineHost)presenter.Instance, vertices,
+            interpolationShader: SpirvFixedShaders.CreateSolidFragment(1, 1, 1, 1), vertexShader: CreatePositionVertexShader());
+        var executor = new RenderExecutor(presenter.RenderHost, provider);
+        presenter.Run(() => executor.DrawAuto(1, banks, Draw()));
+        presenter.Run(() => presenter.InvokeMethod("FlushBatchedGuestCommands"));
+        harness.Finish();
+        var pixels = harness.ReadImageBytes(TargetImage(presenter, words));
+        Assert.Equal(expected, BitConverter.ToUInt16(pixels, (int)((Size / 2 * Size + Size / 2) * 2)));
+        harness.Shutdown();
+        _vulkan!.AssertNoValidationMessages();
+    }
+
     private static CachedImage TargetImage(PresenterUnderTest presenter, ColorTargetWords words)
     {
         var resolution = ImageRequestBuilders.ColorTarget(words, 0xF, 0, ignoreTargetMask: false)!.Value;
@@ -518,6 +546,8 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
                 return Assert.IsType<(BufferDescriptorWords, ResourceSlotIdentifier, ulong)[]>(
                     stage.GetType().GetProperty("BufferSources")!.GetValue(stage));
             }
+            // The second miss captures the content; the next two reuse it.
+            _ = Prepare(first);
             _ = Prepare(first);
             var captured = Prepare(first);
             var again = Prepare(first);

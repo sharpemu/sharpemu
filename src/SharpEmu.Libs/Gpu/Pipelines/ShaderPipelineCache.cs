@@ -1821,11 +1821,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             // A target the pixel program never exports keeps its contents, as on hardware; the
             // host output would otherwise write an undefined value (e.g. depth-only passes that
             // leave a color target bound and export only to the null target).
-            var exportTarget = color.Slot == 0 && context.BlendControls[0].UsesSecondarySource &&
-                (context.ColorTargets[0].Info & (1u << 16)) == 0
-                ? 0 : PixelExportRouting.ExportForSlot(context.ShaderInterface, color.Slot);
-            var exported = pixelStage is not null &&
-                (exportTarget >= 0 && ((pixelStage.PixelColorExportMasks >> (exportTarget * 4)) & 0xFu) != 0);
+            var exported = PixelExportRouting.IsSlotExported(context, color.Slot, pixelStage?.PixelColorExportMasks ?? 0, out var exportTarget);
             var colorMask = exported ? color.Resolution.ExportMapping.ApplyMask(context.RenderTargetMaskForSlot(color.Slot)) : 0;
             parameters.SetColorMask(index, colorMask);
             if (RenderTrace.Enabled && RenderTrace.Pipeline())

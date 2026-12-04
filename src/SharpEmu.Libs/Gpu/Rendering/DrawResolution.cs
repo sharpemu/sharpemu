@@ -29,6 +29,7 @@ internal readonly record struct DynamicStateKey(
     ulong ContextStamp,
     ulong DynamicStamp,
     uint TargetVersion,
+    uint BlendExportMasks,
     uint ColorCount,
     uint BoundSlots,
     bool FirstColorFound,
