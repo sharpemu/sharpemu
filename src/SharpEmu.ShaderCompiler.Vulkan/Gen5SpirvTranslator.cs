@@ -5732,7 +5732,8 @@ public static partial class Gen5SpirvTranslator
             var shapes = new List<(DeviceFormatStoreShape Shape, List<uint> Formats)>();
             for (uint format = 1; format <= 0x7F; format++)
             {
-                if (!TryGetDeviceFormatStoreShape(format, control.DwordCount, out var shape))
+                var format = splitDescriptorFormat ? SplitDescriptorFormats[field] : field;
+                if (format == 0 || !TryGetDeviceFormatStoreShape(format, components, out var shape, packedHalves))
                 {
                     continue;
                 }
@@ -5740,7 +5741,7 @@ public static partial class Gen5SpirvTranslator
                 var known = shapes.FindIndex(entry => entry.Shape.Equals(shape));
                 if (known < 0)
                 {
-                    shapes.Add((shape, [format]));
+                    shapes.Add((shape, [field], format));
                 }
                 else
                 {
