@@ -512,24 +512,19 @@ public static class NetExports
         ExportName = "send",
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libKernel")]
-    public static int PosixSend(CpuContext ctx)
+    public static int PosixSend(CpuContext ctx) => SendConnected(ctx, posix: true);
+
+    [SysAbiExport(Nid = "beRjXBn-z+o", ExportName = "sceNetSend",
+        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceNet")]
+    public static int NetSend(CpuContext ctx) => SendConnected(ctx, posix: false);
+
+    private static int SendConnected(CpuContext ctx, bool posix)
     {
-        var id = unchecked((int)ctx[CpuRegister.Rdi]);
-        var bufferAddress = ctx[CpuRegister.Rsi];
-        var length = unchecked((int)ctx[CpuRegister.Rdx]);
-        if (!_sockets.TryGetValue(id, out var socket))
+        int Fail(int errno)
         {
-            return SetNetError(ctx, NetErrorBadFileDescriptor, NetErrnoBadFileDescriptor);
-        }
-
-        if (length < 0 || (length != 0 && bufferAddress == 0))
-        {
-            return SetNetError(ctx, NetErrorInvalidArgument, NetErrnoInvalidArgument);
-        }
-
-        if (length == 0)
-        {
-            return ctx.SetReturn(0);
+            KernelRuntimeCompatExports.TrySetErrno(ctx, errno);
+            return posix ? ctx.SetReturn(-1, typeof(long))
+                : SetNetError(ctx, unchecked((int)0x80410100) | errno, errno);
         }
 
         var payload = new byte[length];
@@ -537,25 +532,30 @@ public static class NetExports
         {
             return SetNetError(ctx, NetErrorInvalidArgument, NetErrnoInvalidArgument);
         }
-
+        var size = ctx[CpuRegister.Rdx];
+        var flags = (uint)ctx[CpuRegister.Rcx];
+        if ((flags & ~(1u | 4u | 0x80u | 0x20000u)) != 0)
+            return Fail(45);
+        if (size > int.MaxValue)
+            return Fail(40);
         try
         {
-            var sent = socket.Send(payload, SocketFlags.None);
-            TraceNet("socket.send", id, unchecked((uint)length), unchecked((uint)sent), 0);
-            return ctx.SetReturn(sent);
+            if (socket.SocketType == SocketType.Dgram && size > 65535)
+                return Fail(40);
+            var payload = new byte[(int)Math.Min(size, 1u << 20)];
+            if (payload.Length != 0 && !ctx.Memory.TryRead(ctx[CpuRegister.Rsi], payload))
+                return Fail(14);
+            if ((flags & 0x80) != 0 && !socket.Poll(0, SelectMode.SelectWrite))
+                return Fail(35);
+            return ctx.SetReturn(socket.Send(payload, (SocketFlags)(flags & 5)));
         }
-        catch (SocketException exception)
-            when (exception.SocketErrorCode == SocketError.WouldBlock)
+        catch (SocketException ex)
         {
-            return SetNetError(ctx, NetErrorWouldBlock, NetErrnoWouldBlock);
-        }
-        catch (SocketException)
-        {
-            return SetNetError(ctx, NetErrorInvalidArgument, NetErrnoInvalidArgument);
+            return Fail(KernelSocketCompatExports.MapSocketErrorToPosixErrno(ex.SocketErrorCode));
         }
         catch (ObjectDisposedException)
         {
-            return SetNetError(ctx, NetErrorBadFileDescriptor, NetErrnoBadFileDescriptor);
+            return Fail(9);
         }
     }
 

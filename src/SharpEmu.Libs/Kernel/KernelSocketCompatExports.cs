@@ -1164,7 +1164,7 @@ internal static class KernelSocketCompatExports
         return redirectApplied || IsNetRedirectConfigured() || IPAddress.IsLoopback(ipAddress);
     }
 
-    private static int MapSocketErrorToPosixErrno(SocketError socketError)
+    internal static int MapSocketErrorToPosixErrno(SocketError socketError)
     {
         return socketError switch
         {

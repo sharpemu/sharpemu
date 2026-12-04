@@ -7,6 +7,7 @@ using System.Net;
 using System.Net.Sockets;
 using SharpEmu.HLE;
 using SharpEmu.Libs.Kernel;
+using SharpEmu.Libs.Network;
 using Xunit;
 
 namespace SharpEmu.Libs.Tests.Kernel;
@@ -20,7 +21,7 @@ public sealed class KernelSocketConnectionTests
     {
         if (Environment.GetEnvironmentVariable(WorkerVariable) != "1")
         {
-            await RunIsolatedWorker();
+            await RunIsolatedWorker(nameof(ConnectDoesNotRequireAnAvailableThreadPoolWorker));
             return;
         }
 
@@ -340,7 +341,7 @@ public sealed class KernelSocketConnectionTests
         }
     }
 
-    private static async Task RunIsolatedWorker()
+    private static async Task RunIsolatedWorker(string testName)
     {
         var processPath = Environment.ProcessPath;
         var dotnet = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ??
@@ -355,7 +356,7 @@ public sealed class KernelSocketConnectionTests
         start.ArgumentList.Add("test");
         start.ArgumentList.Add(typeof(KernelSocketConnectionTests).Assembly.Location);
         start.ArgumentList.Add("--filter");
-        start.ArgumentList.Add($"FullyQualifiedName={typeof(KernelSocketConnectionTests).FullName}.{nameof(ConnectDoesNotRequireAnAvailableThreadPoolWorker)}");
+        start.ArgumentList.Add($"FullyQualifiedName={typeof(KernelSocketConnectionTests).FullName}.{testName}");
         start.Environment[WorkerVariable] = "1";
         using var process = Process.Start(start)!;
         var output = process.StandardOutput.ReadToEndAsync();
