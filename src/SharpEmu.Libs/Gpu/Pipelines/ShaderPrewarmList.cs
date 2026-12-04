@@ -1579,7 +1579,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
         writer.Write(info.PositionY);
         writer.Write(info.PositionZ);
         writer.Write(info.PositionW);
-        writer.Write(info.FrontFace);
+        writer.Write(info.FrontFaceFlags);
         writer.Write(info.NoPerspective);
         writer.Write(info.KillEnable);
         writer.Write(info.DepthStencilExportFlags);
@@ -1654,7 +1654,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
                 PositionY = reader.ReadBoolean(),
                 PositionZ = reader.ReadBoolean(),
                 PositionW = reader.ReadBoolean(),
-                FrontFace = reader.ReadBoolean(),
+                FrontFaceFlags = reader.ReadByte(),
                 NoPerspective = reader.ReadBoolean(),
                 KillEnable = reader.ReadBoolean(),
                 DepthStencilExportFlags = reader.ReadByte(),
@@ -1980,7 +1980,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
         writer.Write(info.PositionY);
         writer.Write(info.PositionZ);
         writer.Write(info.PositionW);
-        writer.Write(info.FrontFace);
+        writer.Write(info.FrontFaceFlags);
         writer.Write(info.NoPerspective);
         writer.Write(info.KillEnable);
         writer.Write(info.DepthStencilExportFlags);
@@ -2006,7 +2006,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
         PositionY = reader.ReadBoolean(),
         PositionZ = reader.ReadBoolean(),
         PositionW = reader.ReadBoolean(),
-        FrontFace = reader.ReadBoolean(),
+        FrontFaceFlags = reader.ReadByte(),
         NoPerspective = reader.ReadBoolean(),
         KillEnable = reader.ReadBoolean(),
         DepthStencilExportFlags = reader.ReadByte(),

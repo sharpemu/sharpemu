@@ -326,6 +326,19 @@ public sealed class PixelInputInfo
     public bool PositionZ { get; init; }
     public bool PositionW { get; init; }
     public bool FrontFace { get; init; }
+    // SPI_BARYC_CNTL.FRONT_FACE_ALL_BITS for a program that reads FRONT_FACE: the register holds an integer mask (all bits
+    // for a front face, zero for a back face) instead of +1.0 or -1.0.
+    public bool FrontFaceAllBits { get; init; }
+    // Both front-face settings occupy the historical front-face byte of a prewarm record and one static key word.
+    internal byte FrontFaceFlags
+    {
+        get => (byte)((FrontFace ? 1 : 0) | (FrontFaceAllBits ? 2 : 0));
+        init
+        {
+            FrontFace = (value & 1) != 0;
+            FrontFaceAllBits = (value & 2) != 0;
+        }
+    }
     public bool NoPerspective { get; init; }
     public bool KillEnable { get; init; }
     public bool DepthExportEnable { get; init; }

@@ -169,6 +169,7 @@ public static partial class Gen5SpirvTranslator
         private readonly int[] _physicalGroupAxisOfLogical;
         private readonly uint _pixelInputEnable;
         private readonly uint _pixelInputAddress;
+        private readonly bool _pixelFrontFaceAllBits;
         private readonly uint[] _pixelInputCntl;
         private readonly List<uint> _interfaces = [];
         private readonly Dictionary<uint, uint> _pixelInputs = [];

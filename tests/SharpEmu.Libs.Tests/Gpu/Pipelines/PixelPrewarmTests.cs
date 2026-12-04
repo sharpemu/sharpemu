@@ -68,6 +68,7 @@ public sealed class PixelPrewarmTests : IDisposable
             PositionX = true,
             PositionW = true,
             FrontFace = true,
+            FrontFaceAllBits = true,
             KillEnable = true,
             DepthExportEnable = true,
             StencilRefExportEnable = true,

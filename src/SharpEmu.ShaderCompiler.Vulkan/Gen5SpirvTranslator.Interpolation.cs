@@ -163,19 +163,16 @@ public static partial class Gen5SpirvTranslator
         private bool TryEmitPackedParameterExport(Gen5ShaderInstruction instruction, Gen5ExportControl export,
             uint destination, out string error)
         {
-            if (export.Compressed)
-            {
-                error = "A packed FP16 parameter export needs two halves per component, but EXP supplies only one.";
-                return false;
-            }
             error = string.Empty;
             Span<uint> components = stackalloc uint[4];
             var previous = Load(_uvec4Type, destination);
             for (var component = 0; component < components.Length; component++)
             {
-                components[component] = (export.EnableMask & (1u << component)) != 0
-                    ? LoadV(instruction.Sources[component].Value)
-                    : _module.AddInstruction(SpirvOp.CompositeExtract, _uintType, previous, (uint)component);
+                components[component] = (export.EnableMask & (1u << component)) == 0
+                    ? _module.AddInstruction(SpirvOp.CompositeExtract, _uintType, previous, (uint)component)
+                    : export.Compressed
+                        ? Bitcast(_uintType, LoadCompressedExportComponent(instruction, component))
+                        : LoadV(instruction.Sources[component].Value);
             }
             var value = _module.AddInstruction(SpirvOp.CompositeConstruct, _uvec4Type,
                 components[0], components[1], components[2], components[3]);
@@ -219,10 +216,11 @@ public static partial class Gen5SpirvTranslator
             }
         }
 
-        // Front facing reads as 1.0f and back facing as 0, which satisfies both the float greater-than
-        // and the integer not-equal tests compilers emit for it.
+        // FRONT_FACE holds +1.0 for a front face and -1.0 for a back face, or with SPI_BARYC_CNTL.FRONT_FACE_ALL_BITS all bits
+        // and zero. Two-sided materials test its sign or multiply a normal by it, so a back face must not read as zero.
         private uint LoadFrontFaceInput() => _module.AddInstruction(
-            SpirvOp.Select, _uintType, Load(_boolType, _frontFacingInput), UInt(0x3F800000u), UInt(0));
+            SpirvOp.Select, _uintType, Load(_boolType, _frontFacingInput),
+            UInt(_pixelFrontFaceAllBits ? 0xFFFFFFFFu : 0x3F800000u), UInt(_pixelFrontFaceAllBits ? 0u : 0xBF800000u));
 
         // ANCILLARY stores the render-target layer in bits 16 through 26.
         private uint LoadAncillaryInput() =>
@@ -329,6 +327,7 @@ public static partial class Gen5SpirvTranslator
             error = string.Empty;
             var custom = interpolation.Attribute < 32 &&
                 (_request.PixelCustomInterpolationMask & (1u << (int)interpolation.Attribute)) != 0;
+            // Whether the location is packed decides the input's type, which every slot at the location shares.
             var packed = IsPackedPixelAttribute(interpolation.Attribute);
             // The f16 forms read one half of each vertex's dword, also from a slot without FP16_INTERP_MODE.
             var half = IsHalfInterpolation(instruction.Opcode);

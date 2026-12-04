@@ -417,6 +417,9 @@ public sealed class ShaderCompileRequest
     public bool PixelDepthExportEnable { get; init; }
     public bool PixelEarlyDepth { get; init; }
     public uint PixelInputEnable { get; init; }
+    // SPI_BARYC_CNTL.FRONT_FACE_ALL_BITS: FRONT_FACE reads as all bits for a front face and zero for a back face, else as
+    // +1.0 and -1.0.
+    public bool PixelFrontFaceAllBits { get; init; }
     public uint PixelCustomInterpolationMask { get; init; }
 
     // False when the device cannot read one vertex's value of a pixel input (PerVertexKHR).

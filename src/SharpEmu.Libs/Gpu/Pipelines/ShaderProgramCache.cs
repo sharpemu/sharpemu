@@ -2387,6 +2387,7 @@ internal sealed partial class ShaderProgramCache
             SupportsShaderStencilExport = host.ShaderStencilExportSupported,
             PixelEarlyDepth = info.EarlyDepth,
             PixelInputEnable = options.PixelInputEnable,
+            PixelFrontFaceAllBits = info.FrontFaceAllBits,
             PixelCustomInterpolationMask = info.CustomInterpolationMask,
             SupportsPerVertexPixelInputs = host.PerVertexPixelInputsSupported,
             PixelInputAddress = options.PixelInputAddress,

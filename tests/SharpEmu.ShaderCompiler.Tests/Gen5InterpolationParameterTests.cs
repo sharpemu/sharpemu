@@ -171,6 +171,29 @@ public sealed class Gen5InterpolationParameterTests
         ValidateWhenAvailable(shader.Spirv);
     }
 
+    // FRONT_FACE reads +1.0 and -1.0, or all bits and zero with SPI_BARYC_CNTL.FRONT_FACE_ALL_BITS.
+    [Theory]
+    [InlineData(false, 0x3F800000u, 0xBF800000u)]
+    [InlineData(true, 0xFFFFFFFFu, 0u)]
+    public void FrontFaceInput_SelectsTheBarycentricControlFormat(bool allBits, uint front, uint back)
+    {
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(
+            Request(0, false, inputs: 0x1002, opcode: "VInterpP2F32", frontFaceAllBits: allBits), out var shader, out var error), error);
+        var instructions = Instructions(shader.Spirv);
+        var constants = instructions.Where(instruction => instruction.Opcode == SpirvOp.Constant &&
+            instruction.Operands.Length == 3).ToDictionary(instruction => instruction.Operands[1], instruction => instruction.Operands[2]);
+        var frontFacing = Assert.Single(instructions, instruction => instruction.Opcode == SpirvOp.Decorate &&
+            instruction.Operands[1] == (uint)SpirvDecoration.BuiltIn &&
+            instruction.Operands[2] == (uint)SpirvBuiltIn.FrontFacing).Operands[0];
+        var loaded = Assert.Single(instructions, instruction => instruction.Opcode == SpirvOp.Load &&
+            instruction.Operands[2] == frontFacing).Operands[1];
+        var select = Assert.Single(instructions, instruction => instruction.Opcode == SpirvOp.Select &&
+            instruction.Operands[2] == loaded);
+        Assert.Equal(front, constants[select.Operands[3]]);
+        Assert.Equal(back, constants[select.Operands[4]]);
+        ValidateWhenAvailable(shader.Spirv);
+    }
+
     [Fact]
     public void SlotsReadingOneParameter_ShareOneInput()
     {
@@ -299,7 +322,7 @@ public sealed class Gen5InterpolationParameterTests
 
     private static ShaderCompileRequest Request(
         uint selector, bool custom, uint inputs = 2, string opcode = "VInterpMovF32",
-        uint inputCntl = 0x401, bool supportsPerVertex = true, uint? enabledInputs = null)
+        uint inputCntl = 0x401, bool supportsPerVertex = true, uint? enabledInputs = null, bool frontFaceAllBits = false)
     {
         var interpolation = new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Vintrp, opcode,
             [selector], [Gen5Operand.Vector(selector)], [Gen5Operand.Vector(4)], new Gen5InterpolationControl(1, 2));
@@ -312,6 +335,7 @@ public sealed class Gen5InterpolationParameterTests
             PixelInputCntl = [0, inputCntl],
             PixelCustomInterpolationMask = custom ? 2u : 0u,
             SupportsPerVertexPixelInputs = supportsPerVertex,
+            PixelFrontFaceAllBits = frontFaceAllBits,
         };
     }
 
