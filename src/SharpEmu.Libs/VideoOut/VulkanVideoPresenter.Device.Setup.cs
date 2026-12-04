@@ -1416,6 +1416,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var depthClipControlExtension = (byte*)SilkMarshal.StringToPtr(DepthClipControlExtensionName);
             var depthClipEnableExtension = (byte*)SilkMarshal.StringToPtr(DepthClipEnableExtensionName);
             var barycentricExtension = (byte*)SilkMarshal.StringToPtr(FragmentShaderBarycentricExtensionName);
+            var stencilExportExtension = (byte*)SilkMarshal.StringToPtr("VK_EXT_shader_stencil_export");
             var viewportIndexLayerExtension = (byte*)SilkMarshal.StringToPtr("VK_EXT_shader_viewport_index_layer");
             var maintenance5Extension = (byte*)SilkMarshal.StringToPtr(Maintenance5ExtensionName);
             var imageViewMinLodExtension = (byte*)SilkMarshal.StringToPtr(ImageViewMinLodExtensionName);
@@ -1432,9 +1433,11 @@ internal static unsafe partial class VulkanVideoPresenter
             var dynamicExtensionPointers = new List<nint>();
             try
             {
-                var extensions = stackalloc byte*[26 + FsrDeviceFeatures.ExtensionCount + streamlineDeviceExtensions.Count + (_xess?.DeviceExtensions.Count ?? 0)];
+                var extensions = stackalloc byte*[32 + FsrDeviceFeatures.ExtensionCount + streamlineDeviceExtensions.Count + (_xess?.DeviceExtensions.Count ?? 0)];
                 var extensionCount = 0u;
                 extensions[extensionCount++] = swapchainExtension;
+                if (_supportsShaderStencilExport)
+                    extensions[extensionCount++] = stencilExportExtension;
                 if (useMemoryBudget)
                     extensions[extensionCount++] = memoryBudgetExtension;
                 if (usePriority)
@@ -1862,6 +1865,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 SilkMarshal.Free((nint)depthClipEnableExtension);
                 SilkMarshal.Free((nint)pushDescriptorExtension);
                 SilkMarshal.Free((nint)barycentricExtension);
+                SilkMarshal.Free((nint)stencilExportExtension);
                 SilkMarshal.Free((nint)viewportIndexLayerExtension);
                 SilkMarshal.Free((nint)meshExtension);
                 foreach (var pointer in dynamicExtensionPointers)

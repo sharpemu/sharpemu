@@ -64,7 +64,7 @@ public static class PixelStageInputResolver
         ReadOnlySpan<byte> targetOutputModes,
         ReadOnlySpan<ColorComponentMap> targetExportMapping,
         uint inputCount,
-        uint[]? semantics = null)
+        uint[]? semantics = null, bool stencilBound = true)
     {
         var activeInputs = shaderInterface.PixelInputEnable & shaderInterface.PixelInputAddress;
         var customMask = 0u;
@@ -106,7 +106,8 @@ public static class PixelStageInputResolver
         }
 
         var control = shaderInterface.DepthShaderControl;
-        return new PixelInputInfo
+        var stencilExport = stencilBound && control.StencilRefExportEnable;
+        var info = new PixelInputInfo
         {
             InputCount = inputCount,
             SystemInputBase = CountSystemInputRegisters(shaderInterface, shader.CodeAddress),
@@ -114,8 +115,6 @@ public static class PixelStageInputResolver
             PerspectiveCenterRegister = (activeInputs & InputPerspectiveCenter) != 0
                 ? ((activeInputs & InputPerspectiveSample) != 0 ? 2u : 0u)
                 : PixelInputInfo.NoPerspectiveCenterRegister,
-            InterpolatorSettings = interpolators,
-            TargetOutputModes = outputModes,
             TargetExportFormats = shaderInterface.TargetOutputModes.ToArray(),
             TargetExportMappings = mappings,
             ScratchDwords = shader.ScratchDwords,
@@ -128,6 +127,7 @@ public static class PixelStageInputResolver
             NoPerspective = (activeInputs & InputLinearCenter) != 0,
             KillEnable = control.KillEnable,
             DepthExportEnable = control.DepthExportEnable,
+            StencilRefExportEnable = stencilExport,
             SampleMaskExportEnable = control.MaskExportEnable,
             EarlyDepth = control.DepthExportOrder == 1 && !control.KillEnable && !control.DepthExportEnable && !control.MaskExportEnable,
             ExecuteOnNoop = control.ExecuteOnNoop,

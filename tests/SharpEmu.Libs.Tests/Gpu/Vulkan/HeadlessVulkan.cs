@@ -51,6 +51,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
     public bool SupportsCullDistance { get; }
     public bool SupportsTessellation { get; }
     public bool SupportsFragmentShaderBarycentric { get; private init; }
+    public bool SupportsStencilExport { get; private init; }
     public bool SupportsFillRectangle { get; private init; }
     public bool SupportsMeshShaders { get; private init; }
     public bool SupportsTaskShaders { get; private init; }
@@ -566,6 +567,9 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             vulkan13Features.PNext = &robustness2Features;
         }
         var extensionNames = new List<string>();
+        const string stencilExport = "VK_EXT_shader_stencil_export";
+        var useStencilExport = HasDeviceExtensions(vk, physical, [stencilExport]);
+        if (useStencilExport) extensionNames.Add(stencilExport);
         const string memoryBudget = "VK_EXT_memory_budget";
         var useMemoryBudget = HasDeviceExtensions(vk, physical, [memoryBudget]);
         if (useMemoryBudget) extensionNames.Add(memoryBudget);
@@ -658,6 +662,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
         {
             MemoryBudgetSupported = useMemoryBudget,
             SupportsFragmentShaderBarycentric = barycentric,
+            SupportsStencilExport = useStencilExport,
             SupportsFillRectangle = fillRectangle,
             SupportsMeshShaders = meshShaders,
             SupportsTaskShaders = taskShaders,

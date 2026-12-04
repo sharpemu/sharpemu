@@ -669,7 +669,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         object headerKey = header.Shader is { HeaderAddress: 0, Frontend: not null, InputSemanticsCount: 0 } ? _registry : header;
         var key = new PixelInputKey(banks.Stamp(RegisterStamp.ColorTargets, RegisterStamp.ShaderInterface), PixelOutputBlend(banks.Context), headerKey,
             header.Registrations, header.Shader.ScratchDwords, source.Hash,
-            Pack(targetExportMapping), targetExportMapping.Length, depthBound);
+            Pack(targetExportMapping), targetExportMapping.Length, depthBound, stencilBound);
         if (kept.Info is { } info && kept.Key == key)
         {
             outputs = kept.Outputs;
@@ -679,7 +679,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             return borrowed ? info : info.WithoutStage();
         }
 
-        var resolved = ResolvePixelInput(banks.Context, source, header, targetExportMapping, depthBound, out outputs, out attributeCount,
+        var resolved = ResolvePixelInput(banks.Context, source, header, targetExportMapping, depthBound, stencilBound, out outputs, out attributeCount,
             out dropUnwritten, out kept.PackedParameterMask, kept.Outputs);
         kept.Key = key;
         kept.CompileOptions = null;
@@ -691,7 +691,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     }
 
     private PixelInputInfo ResolvePixelInput(ContextRegisters context, ShaderSource source, ShaderHeaderEntry header,
-        ReadOnlySpan<ColorComponentMap> targetExportMapping, bool depthBound, out Gen5PixelOutputBinding[] outputs, out uint attributeCount,
+        ReadOnlySpan<ColorComponentMap> targetExportMapping, bool depthBound, bool stencilBound, out Gen5PixelOutputBinding[] outputs, out uint attributeCount,
         out bool dropUnwritten, out uint packedParameterMask, Gen5PixelOutputBinding[] priorOutputs)
     {
         var shaderInterface = context.ShaderInterface;
@@ -716,9 +716,10 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         Span<ColorComponentMap> outputMappings = stackalloc ColorComponentMap[PixelInputInfo.TargetCount];
         outputs = ResolveBoundTargets(context, targetExportMapping, dropUnwritten ? pixelProgram.PixelColorExportMasks : null, outputModes, outputMappings, priorOutputs);
         var info = PixelStageInputResolver.Resolve(_context, source.Registered, shaderInterface, outputModes, outputMappings, inputCount,
-            InputSemantics(header));
-        packedParameterMask = Gen5PixelInputMapping.PackedLocations(
-            pixelProgram, info.InterpolatorSettings.AsSpan(0, (int)info.InputCount));
+            InputSemantics(header), stencilBound);
+        packedParameterMask = inputs.HasHalfInterpolation
+            ? Gen5PixelInputMapping.PackedLocations(pixelProgram, info.InterpolatorSettings.AsSpan(0, (int)info.InputCount))
+            : 0;
         // SPI_PS_INPUT_CNTL can map an input to any parameter export, beyond the input count;
         // the vertex program must declare every location the pixel program reads.
         attributeCount = Math.Max(attributeCount, ReadVertexOutputCount(attributes, info));
@@ -2186,4 +2187,5 @@ internal readonly record struct PixelInputKey(
     ulong Hash,
     ulong ExportMappings,
     int ExportMappingCount,
-    bool DepthBound);
+    bool DepthBound,
+    bool StencilBound);

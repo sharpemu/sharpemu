@@ -25,6 +25,7 @@ internal static class Gen5EvaluableLowering
         ["SWaitcnt"] = (Gen5EvalOp.Nop, Form.Control, 0),
         ["SWaitcntDepctr"] = (Gen5EvalOp.Nop, Form.Control, 0),
         ["SInstPrefetch"] = (Gen5EvalOp.Nop, Form.Control, 0),
+        ["STtraceDataImm"] = (Gen5EvalOp.Nop, Form.Control, 0),
         ["STtraceData"] = (Gen5EvalOp.Nop, Form.Control, 0),
         ["SSetprio"] = (Gen5EvalOp.Nop, Form.Control, 0),
         ["SClause"] = (Gen5EvalOp.Nop, Form.Control, 0),

@@ -395,6 +395,10 @@ public sealed class ShaderCompileRequest
     public Gen5ComputeSystemRegisters? ComputeSystemRegisters { get; init; }
 
     public IReadOnlyList<Gen5PixelOutputBinding> PixelOutputs { get; init; } = [];
+    public bool PixelStencilRefExportEnable { get; init; }
+    // The device writes the stencil reference from a pixel program (VK_EXT_shader_stencil_export). Without it the program
+    // exports no reference, and the draw's fixed reference applies.
+    public bool SupportsShaderStencilExport { get; init; }
     public bool PixelDepthExportEnable { get; init; }
     public bool PixelEarlyDepth { get; init; }
     public uint PixelInputEnable { get; init; }

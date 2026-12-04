@@ -941,6 +941,7 @@ public static partial class Gen5ShaderTranslator
             0x20 => "SInstPrefetch",
             0x21 => "SClause",
             0x23 => "SWaitcntDepctr",
+            0x28 => "STtraceDataImm",
             _ => string.Empty,
         };
 

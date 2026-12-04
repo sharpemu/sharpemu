@@ -2364,6 +2364,8 @@ internal sealed partial class ShaderProgramCache
             NativeFloat16Conversions = host.NativeFloat16Conversions,
             PixelOutputs = options.PixelOutputs,
             PixelDepthExportEnable = info.DepthExportEnable,
+            PixelStencilRefExportEnable = info.StencilRefExportEnable,
+            SupportsShaderStencilExport = host.ShaderStencilExportSupported,
             PixelEarlyDepth = info.EarlyDepth,
             PixelInputEnable = options.PixelInputEnable,
             PixelCustomInterpolationMask = info.CustomInterpolationMask,

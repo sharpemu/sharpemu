@@ -204,6 +204,7 @@ public enum SpirvCapability : uint
     Tessellation = 3,
     ShaderLayer = 69,
     InterpolationFunction = 52,
+    StencilExportExt = 5013,
     FragmentBarycentricKhr = 5284,
     ClipDistance = 32,
     CullDistance = 33,
@@ -287,6 +288,7 @@ public enum SpirvExecutionMode : uint
     OriginUpperLeft = 7,
     EarlyFragmentTests = 9,
     DepthReplacing = 12,
+    StencilRefReplacingExt = 5027,
     LocalSize = 17,
     DenormPreserve = 4459,
     SignedZeroInfNanPreserve = 4461,
@@ -352,6 +354,7 @@ public enum SpirvBuiltIn : uint
     SampleId = 18,
     SampleMask = 20,
     FragDepth = 22,
+    FragStencilRefExt = 5014,
     PrimitiveTriangleIndicesExt = 5296,
     CullPrimitiveExt = 5299,
 }

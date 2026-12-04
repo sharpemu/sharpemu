@@ -256,6 +256,7 @@ public struct DepthShaderControlRegisters
     public byte DepthExportOrder;
     public bool KillEnable;
     public bool DepthExportEnable;
+    public bool StencilRefExportEnable;
     public bool MaskExportEnable;
     public bool DualExportEnable;
     public bool ExecuteOnNoop;
@@ -268,6 +269,7 @@ public struct DepthShaderControlRegisters
         DepthExportOrder = (byte)RegisterField.Get(value, 4, 0x3),
         KillEnable = RegisterField.Bit(value, 6),
         DepthExportEnable = RegisterField.Bit(value, 0),
+        StencilRefExportEnable = RegisterField.Bit(value, 1),
         MaskExportEnable = RegisterField.Bit(value, 8),
         DualExportEnable = RegisterField.Bit(value, 9),
         ExecuteOnNoop = RegisterField.Bit(value, 10),

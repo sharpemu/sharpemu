@@ -329,6 +329,16 @@ public sealed class PixelInputInfo
     public bool NoPerspective { get; init; }
     public bool KillEnable { get; init; }
     public bool DepthExportEnable { get; init; }
+    public bool StencilRefExportEnable { get; init; }
+    internal byte DepthStencilExportFlags
+    {
+        get => (byte)((DepthExportEnable ? 1 : 0) | (StencilRefExportEnable ? 2 : 0));
+        init
+        {
+            DepthExportEnable = (value & 1) != 0;
+            StencilRefExportEnable = (value & 2) != 0;
+        }
+    }
     public bool SampleMaskExportEnable { get; init; }
     public bool SampleShading { get; init; }
     public bool EarlyDepth { get; init; }

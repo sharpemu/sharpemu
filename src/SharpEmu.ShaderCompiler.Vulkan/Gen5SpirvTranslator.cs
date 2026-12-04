@@ -209,6 +209,7 @@ public static partial class Gen5SpirvTranslator
         private uint _exec;
         private uint _reachedPixelExport;
         private uint _pixelDepthOutput;
+        private uint _pixelStencilReference;
         private uint _pixelValidMaskActive;
         private uint _programCounter;
         private uint _programActive;
@@ -581,6 +582,10 @@ public static partial class Gen5SpirvTranslator
                     if (_request.PixelEarlyDepth)
                     {
                         _module.AddExecutionMode(main, SpirvExecutionMode.EarlyFragmentTests);
+                    }
+                    if (_pixelStencilReference != 0)
+                    {
+                        _module.AddExecutionMode(main, SpirvExecutionMode.StencilRefReplacingExt);
                     }
                     if (_pixelDepthOutput != 0)
                     {
@@ -1167,7 +1172,7 @@ public static partial class Gen5SpirvTranslator
                     {
                         _module.AddDecoration(variable, SpirvDecoration.PerVertexKhr);
                     }
-                    else if ((cntl & 0x400u) != 0 || _flatParameterAttributes.Contains(attribute))
+                    else if ((cntl & 0x400u) != 0 || _flatParameterAttributes.Contains(attribute) || packed)
                     {
                         _module.AddDecoration(variable, SpirvDecoration.Flat);
                     }
@@ -1200,6 +1205,18 @@ public static partial class Gen5SpirvTranslator
                     _module.AddName(_pixelDepthOutput, "gl_FragDepth");
                     _module.AddDecoration(_pixelDepthOutput, SpirvDecoration.BuiltIn, (uint)SpirvBuiltIn.FragDepth);
                     _interfaces.Add(_pixelDepthOutput);
+                }
+
+                if (_request.PixelStencilRefExportEnable && _request.SupportsShaderStencilExport &&
+                    _request.Program.Instructions.Any(static instruction =>
+                        instruction.Control is Gen5ExportControl { Target: 8 } export && (export.EnableMask & 2) != 0))
+                {
+                    _module.AddCapability(SpirvCapability.StencilExportExt);
+                    _module.AddExtension("SPV_EXT_shader_stencil_export");
+                    _pixelStencilReference = _module.AddGlobalVariable(
+                        _module.TypePointer(SpirvStorageClass.Output, _intType), SpirvStorageClass.Output);
+                    _module.AddDecoration(_pixelStencilReference, SpirvDecoration.BuiltIn, (uint)SpirvBuiltIn.FragStencilRefExt);
+                    _interfaces.Add(_pixelStencilReference);
                 }
 
                 var declaredPixelOutputs =
@@ -2934,12 +2951,19 @@ public static partial class Gen5SpirvTranslator
             {
                 return TryEmitMeshAllocation(instruction, out error);
             }
+            if (instruction.Opcode == "SWaitcnt" && instruction.Encoding == Gen5ShaderEncoding.Sopk)
+            {
+                EmitVectorStoreCompletion(instruction);
+                return true;
+            }
+
             if (instruction.Opcode is
                 "SNop" or
                 "SSetregB32" or
                 "SWaitcnt" or
                 "SInstPrefetch" or
                 "STtraceData" or
+                "STtraceDataImm" or
                 // Wave scheduling priority hint; no effect on results.
                 "SSetprio" or
                 // NGG shaders bracket their exports with s_sendmsg
@@ -8944,6 +8968,16 @@ public static partial class Gen5SpirvTranslator
 
                 if (export.Target == 8)
                 {
+                    if (_pixelStencilReference != 0 && (export.EnableMask & 2) != 0)
+                    {
+                        EmitExecConditional(() =>
+                        {
+                            var reference = export.Compressed
+                                ? ShiftRightLogical(LoadV(instruction.Sources[0].Value), UInt(16))
+                                : LoadV(instruction.Sources[1].Value);
+                            Store(_pixelStencilReference, Bitcast(_intType, BitwiseAnd(reference, UInt(255))));
+                        });
+                    }
                     if (_pixelDepthOutput != 0 && (export.EnableMask & 1) != 0)
                     {
                         var depth = Bitcast(_floatType, LoadV(instruction.Sources[0].Value));
