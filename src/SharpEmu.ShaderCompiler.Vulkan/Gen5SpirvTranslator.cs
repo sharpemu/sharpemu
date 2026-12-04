@@ -7686,9 +7686,8 @@ public static partial class Gen5SpirvTranslator
                 // SAMPLE_B prefixes the body with a bias. SAMPLE_L instead
                 // carries LOD as the final body component (x, y, lod for 2D),
                 // per the RDNA image-address table.
-                var lodOrBias = hasBias
-                    ? LoadImageFloatAddress(image, addressCursor++)
-                    : 0u;
+                var lodOrBias = hasBias ? LoadImageFloatAddress(image, addressCursor) : 0u;
+                if (hasBias) addressCursor += ImageFullAddressSlots(image);
                 var reference = 0u;
                 if (hasCompare)
                 {
@@ -7702,23 +7701,18 @@ public static partial class Gen5SpirvTranslator
                     addressCursor += ImageFullAddressSlots(image);
                 }
 
-                var gradientX = hasGradients
-                    ? BuildFloatCoordinates(
-                        image,
-                        addressCursor,
-                        spatialComponentCount,
-                        resource)
-                    : 0u;
-                var gradientY = hasGradients
-                    ? BuildFloatCoordinates(
-                        image,
-                        addressCursor + (int)spatialComponentCount,
-                        spatialComponentCount,
-                        resource)
-                    : 0u;
+                var gradientX = 0u;
+                var gradientY = 0u;
                 if (hasGradients)
                 {
-                    addressCursor += checked((int)(spatialComponentCount * 2));
+                    // G16 selects the derivative width independently of A16. Each direction starts a new register.
+                    var gradientImage = image with { A16 = instruction.Opcode.EndsWith("G16", StringComparison.Ordinal) };
+                    var firstRegister = ImageAddressRegister(image, addressCursor);
+                    var firstSlot = firstRegister * ImageFullAddressSlots(gradientImage);
+                    var stride = AlignFullImageAddress(gradientImage, (int)spatialComponentCount);
+                    gradientX = BuildFloatCoordinates(gradientImage, firstSlot, spatialComponentCount, cubeFaceCoordinates: false);
+                    gradientY = BuildFloatCoordinates(gradientImage, firstSlot + stride, spatialComponentCount, cubeFaceCoordinates: false);
+                    addressCursor += 2 * ImageAddressRegister(gradientImage, stride) * ImageFullAddressSlots(image);
                 }
 
                 var coordinates = BuildFloatCoordinates(
@@ -7875,6 +7869,13 @@ public static partial class Gen5SpirvTranslator
                     addressCursor += ImageFullAddressSlots(image);
                 }
 
+                var bias = 0u;
+                if (instruction.Opcode == "ImageGather4CBCl")
+                {
+                    bias = LoadImageFloatAddress(image, addressCursor);
+                    addressCursor += ImageFullAddressSlots(image);
+                }
+
                 var reference = 0u;
                 if (hasCompare)
                 {
@@ -7914,6 +7915,28 @@ public static partial class Gen5SpirvTranslator
                         imageObject,
                         coordinates);
                     sampled = UnpackImageGather(resource, image.Dmask, sampled);
+                    writeAllComponents = true;
+                    goto GatherComplete;
+                }
+
+                if (bias != 0)
+                {
+                    if (resource.Dimension != SpirvImageDim.Dim2D)
+                    {
+                        error = "biased comparison gather requires a 2D or 2D-array view";
+                        return false;
+                    }
+
+                    var lod = bias;
+                    if (_stage == Gen5SpirvStage.Pixel)
+                    {
+                        var queried = _module.AddInstruction(SpirvOp.ImageQueryLod, _vec2Type, imageObject, SpatialCoordinates(resource, coordinates));
+                        var implicitLod = _module.AddInstruction(SpirvOp.CompositeExtract, _floatType, queried, 1u);
+                        lod = _module.AddInstruction(SpirvOp.FAdd, _floatType, implicitLod, bias);
+                    }
+                    var minimum = LoadImageFloatAddress(image, addressCursor + (int)coordinateComponentCount);
+                    sampled = EmitGatherAtLevel(image, resource, imageObject, coordinates, Ext(40, _floatType, lod, minimum),
+                        reference, resource.EmulatedCompareFunction);
                     writeAllComponents = true;
                     goto GatherComplete;
                 }
