@@ -1293,6 +1293,8 @@ internal static partial class VulkanVideoPresenter
                     case Kind.Call:
                         _presenter.NoteObservation();
                         item.Action!();
+                        // A fill or copy (PostRange) may rewrite heap records that later draws compare.
+                        _presenter.NoteStreamWrite(item.Address, item.RangeSize);
                         break;
                     case Kind.Write:
                         _presenter.NoteObservation();
@@ -1300,6 +1302,9 @@ internal static partial class VulkanVideoPresenter
                         // pages must block CPU reads before it lands, not only at the next submission.
                         _presenter._bufferCache.ApplyPendingGpuProtections();
                         ApplyWrite(item);
+                        // Earlier stream items may have registered keys since the copy was posted.
+                        if (item.WordCopy) _presenter._imageCache.NoteMetadataCopy(item.Address, (ulong)item.Length);
+                        _presenter.NoteStreamWrite(item.Address, (ulong)item.Length);
                         break;
                 }
             }
@@ -1402,13 +1407,6 @@ internal static partial class VulkanVideoPresenter
                 StoreBufferPool.Shared.Return(item.Data!);
                 item.Data = null;
             }
-        }
-
-        private bool DrainHandoff()
-        {
-            if (Volatile.Read(ref _handoff)?.Drain(_draining) != true) return false;
-            _lastHandoffSequence = _draining[^1].Sequence;
-            return true;
         }
 
         public void ReportFailure(Exception exception) => Interlocked.CompareExchange(ref _failure, exception, null);

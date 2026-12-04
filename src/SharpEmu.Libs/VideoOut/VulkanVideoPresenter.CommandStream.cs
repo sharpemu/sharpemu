@@ -974,6 +974,8 @@ internal static unsafe partial class VulkanVideoPresenter
             if (_occlusionQueueId != queueId)
                 _recording?.EndRendering();
             _occlusionQueueId = queueId;
+            // The guest CPU may have written heap records before this submission.
+            NoteHeapMemoryChanged();
             _imageCache.SetMetadataTraceSubmission(queueId, submissionId);
             using var contextScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.QueueContext);
             _activeGuestQueue = new VulkanGuestQueueIdentity(_commandQueueNames[queueId], submissionId);

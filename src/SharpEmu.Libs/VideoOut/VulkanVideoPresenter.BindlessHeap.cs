@@ -379,6 +379,9 @@ internal static unsafe partial class VulkanVideoPresenter
             public HeapEntry[]? Snapshot;
             public uint[]? Records;
             public ulong ValidatedTick;
+            public long ValidatedEpoch = -1;
+            // The image cache's collection tick when a revalidation last touched the view's images.
+            public ulong TouchedCollection = ulong.MaxValue;
         }
 
         // Whether RevalidateHeapEntry touches an entry's image in the image cache's recency (TouchImage). The cache keeps
@@ -724,11 +727,12 @@ internal static unsafe partial class VulkanVideoPresenter
                             $"[GPU][WARN] Bindless heap view has no elements left: heap=0x{heap.Base:X16} records={heap.Records} stride={heap.Stride}; its records read as null.");
                     }
                 }
-
                 // Only a view some draw reads is compared with the guest's records: an idle view's memory may hold
                 // anything, and is read again when a draw comes back to it. A run that moved to this heap is compared
                 // now: the records that are the same textures at the new address keep their elements.
-                if (_heapRegionEntries.TryGetValue(region, out var entries) && (moved || tick - entries.ValidatedTick >= HeapRevalidationTicks))
+                // A sampler view has no frame scan: its held records are compared at each new epoch instead.
+                else if (_heapRegionEntries.TryGetValue(region, out var entries) && (moved || tick - entries.ValidatedTick >= HeapRevalidationTicks ||
+                             (heap.Sampler && entries.ValidatedEpoch != _heapMemoryEpoch)))
                 {
                     RevalidateHeapRegion(region, entries);
                 }
@@ -1257,18 +1261,30 @@ internal static unsafe partial class VulkanVideoPresenter
         private void RevalidateHeapRegion(BindlessHeapViewTable.Region region, HeapRegionEntries entries)
         {
             entries.ValidatedTick = _scheduler.CurrentTick;
+            entries.ValidatedEpoch = _heapMemoryEpoch;
+            var collection = _imageCache.CollectionTick;
+            var touches = entries.TouchedCollection != collection;
+            entries.TouchedCollection = collection;
             // The arrays are replaced, never changed, when the entries change: a nested preparation leaves these intact.
             var order = entries.Snapshot ??= [.. entries.Order];
             var records = entries.Records ??= Array.ConvertAll(order, entry => entry.Index - region.View.First);
             Span<uint> scratch = stackalloc uint[8];
-            if (HeapBulkReadsActive)
+            _heapRevalidationTouches = touches;
+            try
             {
-                var visitor = new HeapRunVisitor(this, order, region);
-                VisitHeapRuns(ref visitor, records, 0, order.Length, region.Heap.Sampler, (_heapRunBytes ??= new byte[HeapRunMaxBytes]).AsSpan(), scratch);
-                return;
-            }
+                if (HeapBulkReadsActive)
+                {
+                    var visitor = new HeapRunVisitor(this, order, region);
+                    VisitHeapRuns(ref visitor, records, 0, order.Length, region.Heap.Sampler, (_heapRunBytes ??= new byte[HeapRunMaxBytes]).AsSpan(), scratch);
+                    return;
+                }
 
-            foreach (var entry in order)
+                foreach (var entry in order)
+                {
+                    RevalidateHeapEntry(entry, scratch[..ReadHeapRecord(entry, scratch)]);
+                }
+            }
+            finally
             {
                 _heapRevalidationTouches = true;
             }

@@ -24,6 +24,8 @@ internal sealed class BindlessHeapViewTable(uint capacity)
         public uint Size { get; init; }
         public ulong LastUsedTick;
         public long LastUsedFrame;
+        // Largest valid raw V# count watched for stream writes at this region's current base.
+        public uint StreamWriteRecords;
 
         public uint Extent => Math.Max(Size, View.Records);
 
