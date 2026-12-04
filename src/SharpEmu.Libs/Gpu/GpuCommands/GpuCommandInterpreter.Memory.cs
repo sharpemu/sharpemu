@@ -13,7 +13,7 @@ public sealed partial class GpuCommandInterpreter
 {
     private const uint DmaSkippedDestination = 0x3022C;
 
-    // Destination selectors 1, 2, 4 and 5 are memory; registers and GDS are not supported.
+    // Destination selectors 1, 2, 4 and 5 are memory and 3 is GDS; registers are not supported.
     internal void WriteData(ulong destination, ReadOnlySpan<uint> source, uint writeControl)
     {
         var control = WriteDataControl.DecodeNative(writeControl);
@@ -38,6 +38,44 @@ public sealed partial class GpuCommandInterpreter
         }
 
         WriteDataValues(destination, source, !control.IncrementAddress);
+    }
+
+    // A GDS destination is a 16-bit dword offset; the host fills GDS by byte offset.
+    private void WriteGdsValues(ulong destination, ReadOnlySpan<uint> source, bool writeOneAddress)
+    {
+        if (source.IsEmpty)
+        {
+            return;
+        }
+
+        if (writeOneAddress)
+        {
+            WriteGdsDword(destination & 0xFFFFu, source[^1]);
+            return;
+        }
+
+        for (var index = 0; index < source.Length; index++)
+        {
+            WriteGdsDword((destination + (ulong)index) & 0xFFFFu, source[index]);
+        }
+    }
+
+    // The 16-bit field reaches 256 KB but GDS holds 64 KB, and the host treats a GDS fill past its end as fatal. A dword
+    // past the end is dropped with a warning, as every GDS write-data was before these destinations were written.
+    private void WriteGdsDword(ulong dword, uint value)
+    {
+        var offset = dword * sizeof(uint);
+        if (offset + sizeof(uint) > ManagedCommandStreamHost.GdsBytes)
+        {
+            if (Interlocked.Increment(ref _gdsWriteRangeWarnings) <= 16)
+            {
+                Console.Error.WriteLine($"[LOADER][WARN] command_stream.gds_write_out_of_range offset=0x{offset:X}");
+            }
+
+            return;
+        }
+
+        _host.FillBuffer(offset, sizeof(uint), value, isGds: true);
     }
 
     private void WriteDataValues(ulong destination, ReadOnlySpan<uint> source, bool writeOneAddress)
@@ -105,7 +143,8 @@ public sealed partial class GpuCommandInterpreter
                 $"wait={waitForPrevious} confirm={writeConfirm} block={blockEngine} destination=0x{destination:X16}.");
         }
 
-        if ((uint)destination == DmaSkippedDestination)
+        // Only the register address itself; a memory address whose low dword matches it is a real destination.
+        if (destination == DmaSkippedDestination)
         {
             return;
         }

@@ -118,7 +118,10 @@ public static partial class AgcExports
             return ReturnPointer(ctx, 0);
         }
 
-        if (commandBufferAddress == 0 || byteCount == 0 || (byteCount & 3) != 0)
+        // A copy between two memory ranges moves any number of bytes (a table of 1,024 u16 pairs followed by one
+        // half-float is 4,098 bytes); only fills and GDS transfers move whole dwords.
+        var memoryCopy = destination is 0 or 3 && source is 0 or 3;
+        if (commandBufferAddress == 0 || ((byteCount & 3) != 0 && !memoryCopy))
         {
             return ReturnPointer(ctx, 0);
         }
