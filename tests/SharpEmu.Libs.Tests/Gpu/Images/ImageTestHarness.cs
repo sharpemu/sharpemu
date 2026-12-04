@@ -143,6 +143,7 @@ internal static class GatePrerequisites
             : referenceSpirv && !vulkan.SupportsSpirv16 ? "a Vulkan 1.3 device for the SPIR-V 1.6 reference modules"
             : shaderFloat64 && !vulkan.ShaderFloat64 ? "the shaderFloat64 device feature"
             : shaderInt64 && !vulkan.ShaderInt64 ? "the shaderInt64 device feature"
+            : shaderFloat64 && !vulkan.ShaderFloat64 ? "the shaderFloat64 device feature"
             : robustBufferAccess2 && !vulkan.RobustBufferAccess2 ? "the robustBufferAccess2 device feature"
             : null;
         if (missing is null)

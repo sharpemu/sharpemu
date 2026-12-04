@@ -436,6 +436,70 @@ public sealed partial class DeviceAddressShaderTests(HeadlessVulkanFixture fixtu
         run.Finish(output, nameof(PrivateFlatStores_AreIsolatedBetweenInvocations));
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void WaterfallReadsTheBufferDescriptorEachLaneSelected(bool branch, bool subgroup32)
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
+        var ops = new List<Gen5ShaderInstruction>();
+        uint Add(Gen5ShaderInstruction i)
+        {
+            var pc = (uint)ops.Count * 8;
+            ops.Add(i with { Pc = pc });
+            return pc;
+        }
+        Add(MoveVector(0, 2, 0));
+        Add(GlobalMemory(0, "GlobalLoadDwordx4", AddressLow, 2, 8, 8, 0, dwords: 4));
+        Add(GlobalMemory(0, "GlobalLoadDwordx4", AddressLow, 2, 12, 12, 16, dwords: 4));
+        Add(Vop2(0, "VAndB32", 3, Operand(1), Gen5Operand.Vector(0)));
+        Add(Vopc(0, "VCmpEqU32", Operand(0), 3));
+        Add(Sop1(0, "SMovB64", 30, Gen5Operand.Scalar(126)));
+        if (branch)
+        {
+            Add(Sop1(0, "SAndSaveexecB64", 26, Gen5Operand.Scalar(106)));
+            for (uint i = 0; i < 4; i++) Add(Vop1(0, "VMovB32", 20 + i, Gen5Operand.Vector(8 + i)));
+            Add(Sop2(0, "SXorB64", 126, Gen5Operand.Scalar(26), Gen5Operand.Scalar(126)));
+            for (uint i = 0; i < 4; i++) Add(Vop1(0, "VMovB32", 20 + i, Gen5Operand.Vector(12 + i)));
+            Add(Sop1(0, "SMovB64", 126, Gen5Operand.Scalar(30)));
+        }
+        else
+        {
+            for (uint i = 0; i < 4; i++)
+                Add(Vop3(0, "VCndmaskB32", 20 + i, Gen5Operand.Vector(12 + i), Gen5Operand.Vector(8 + i), Gen5Operand.Scalar(106)));
+        }
+
+        var loop = Add(ReadFirstLane(0, 16, 20));
+        for (uint i = 1; i < 4; i++) Add(ReadFirstLane(0, 16 + i, 20 + i));
+        Add(Vopc(0, "VCmpEqU32", Gen5Operand.Scalar(16), 20));
+        Add(Sop1(0, "SAndSaveexecB64", 28, Gen5Operand.Scalar(106)));
+        Add(BufferAccess(0, "BufferLoadDword", 16, vectorData: 24));
+        Add(Sop2(0, "SXorB64", 126, Gen5Operand.Scalar(28), Gen5Operand.Scalar(126)));
+        var back = (uint)ops.Count * 8;
+        Add(Branch(0, "SCbranchExecnz", (short)(((int)loop - (int)back - 4) / 4)));
+        Add(Sop1(0, "SMovB64", 126, Gen5Operand.Scalar(30)));
+        Add(Vop2(0, "VLshlrevB32", 3, Operand(2), Gen5Operand.Vector(0)));
+        Add(BufferAccess(0, "BufferStoreDword", ResultRegister, vectorData: 24, offsetEnabled: true, vectorAddress: 3));
+        Add(EndProgram(0));
+        var run = new Run(vulkan, Program([.. ops]), 64, waveSize: 64, subgroup32: subgroup32);
+        var data = new byte[96];
+        for (int i = 0; i < 2; i++)
+        {
+            WriteWord(data, i * 16, (uint)GuestBase + 64 + (uint)i * 4);
+            WriteWord(data, i * 16 + 4, (uint)(GuestBase >> 32) | 0x40000);
+            WriteWord(data, i * 16 + 8, 1);
+            WriteWord(data, i * 16 + 12, 0x16204);
+            WriteWord(data, 64 + i * 4, i == 0 ? 31u : 97u);
+        }
+        run.MapPage(GuestBase, data);
+        run.Dispatch(GuestBase);
+        var values = run.ResultWords();
+        for (var i = 0; i < 64; i++) Assert.Equal(i % 2 == 0 ? 31u : 97u, values[i]);
+        run.Finish(output, nameof(WaterfallReadsTheBufferDescriptorEachLaneSelected));
+    }
+
     [Fact]
     public void DescriptorLoadedThroughRuntimeScalarAddress_ReadsTheBuffer()
     {
@@ -1151,6 +1215,8 @@ public sealed partial class DeviceAddressShaderTests(HeadlessVulkanFixture fixtu
         }
 
         public uint ResultWord(uint offset) => ReadWord(_runner.ReadBack(_result, 0, ResultBytes), (int)offset);
+
+        public uint[] ResultWords() => System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(_runner.ReadBack(_result, 0, ResultBytes)).ToArray();
 
         public uint PageWord(ulong guestAddress, ulong offset)
         {

@@ -15,7 +15,7 @@ using static SharpEmu.ShaderCompiler.Tests.Resources.ResourceTestProgram;
 
 namespace SharpEmu.Libs.Tests.Gpu.Vulkan;
 
-public class Wave64HalfMaskDeviceTests(HeadlessVulkanFixture fixture) : IClassFixture<HeadlessVulkanFixture>
+public partial class Wave64HalfMaskDeviceTests(HeadlessVulkanFixture fixture) : IClassFixture<HeadlessVulkanFixture>
 {
     protected virtual bool HostSubgroup32 => false;
 
@@ -396,7 +396,7 @@ public class Wave64HalfMaskDeviceTests(HeadlessVulkanFixture fixture) : IClassFi
         throw new InvalidOperationException("no LocalSize execution mode");
     }
 
-    protected bool Ready() => GatePrerequisites.Ready(fixture.Vulkan, shaderInt64: true);
+    protected bool Ready(bool doublePrecision = false) => GatePrerequisites.Ready(fixture.Vulkan, shaderInt64: true, shaderFloat64: doublePrecision);
 
     [Fact]
     public void MasksAcrossTheHalfBoundary_StayExactPerLaneAndWhenCounted()

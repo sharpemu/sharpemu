@@ -880,10 +880,143 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
         var vulkan = fixture.Vulkan;
         if (!GatePrerequisites.Ready(vulkan)) return;
         var (_, snapshot, request) = DirectImageTableTests.PrepareDirect(mask, split, guarded);
+        Assert.Equal(expected, ReadDirectImageResults(vulkan, snapshot, request, 1)[0]);
+    }
+
+    [Theory]
+    [InlineData(true, true, false)]
+    [InlineData(true, true, true)]
+    [InlineData(true, false, true)]
+    [InlineData(false, false, true)]
+    public void FirstLaneImageTableReadsObeyTheCompareAndTheBackEdge(bool compare, bool repeat, bool subgroup32)
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
+        var instructions = new List<Gen5ShaderInstruction>();
+        uint Add(Gen5ShaderInstruction i)
+        {
+            uint pc = (uint)instructions.Count * 8;
+            instructions.Add(i with { Pc = pc });
+            return pc;
+        }
+        Add(Vop2(0, "VAndB32", 12, Operand(1), Gen5Operand.Vector(0)));
+        Add(Vop2(0, "VLshlrevB32", 12, Gen5Operand.Vector(12), Operand(1)));
+        Add(MoveVector(0, 4, 0));
+        Add(Sop1(0, "SMovB64", 30, Gen5Operand.Scalar(126)));
+        var loop = Add(ReadFirstLane(0, 18, 12));
+        if (compare)
+        {
+            Add(Vopc(0, "VCmpEqU32", Gen5Operand.Scalar(18), 12));
+            Add(Sop1(0, "SAndSaveexecB64", 28, Gen5Operand.Scalar(106)));
+        }
+        Add(Sop1(0, "SFF1I32B32", 19, Gen5Operand.Scalar(18)));
+        Add(Sop2(0, "SLshlB32", 106, Gen5Operand.Scalar(19), Operand(5)));
+        Add(Sop2(0, "SAddI32", 106, Gen5Operand.Scalar(106), Operand(344)));
+        Add(ScalarLoad(0, 0, 4, 8, dynamicOffsetRegister: 106));
+        Add(MoveVector(0, 1, 0));
+        Add(MoveVector(0, 2, 0));
+        Add(Image(0, "ImageLoad", 4, dmask: 1, vectorAddress: 1));
+        if (repeat)
+        {
+            Add(Sop2(0, "SXorB64", 126, Gen5Operand.Scalar(28), Gen5Operand.Scalar(126)));
+            var pc = (uint)instructions.Count * 8;
+            Add(Branch(0, "SCbranchExecnz", (short)(((int)loop - (int)pc - 4) / 4)));
+        }
+        Add(Sop1(0, "SMovB64", 126, Gen5Operand.Scalar(30)));
+        Add(MoveScalar(0, 20, 0));
+        Add(MoveScalar(0, 21, 0));
+        Add(MoveScalar(0, 22, 256));
+        Add(MoveScalar(0, 23, 0));
+        Add(Vop2(0, "VLshlrevB32", 5, Operand(2), Gen5Operand.Vector(0)));
+        Add(BufferAccess(0, "BufferStoreDword", 20, vectorData: 4, offsetEnabled: true, vectorAddress: 5));
+        Add(EndProgram(0));
+        var (_, snapshot, request) = DirectImageTableTests.PrepareDirectProgram(Program([.. instructions]), 64, subgroup32);
+        var lanes = ReadDirectImageResults(vulkan, snapshot, request, 64);
+        for (var i = 0; i < lanes.Length; i++)
+            Assert.Equal((i & 1) == 0 || !compare ? 11u : repeat ? 22u : 0u, lanes[i]);
+    }
+
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, true)]
+    [InlineData(true, true, true)]
+    [InlineData(false, false, false, false)]
+    [InlineData(true, true, false, false)]
+    public void PerLaneImageDescriptorWordsSelectTheirOwnTexture(bool branch, bool skipEmpty, bool sameAddress, bool repeat = true)
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
+        var ops = new List<Gen5ShaderInstruction>();
+        uint Add(Gen5ShaderInstruction i)
+        {
+            var pc = (uint)ops.Count * 8;
+            ops.Add(i with { Pc = pc });
+            return pc;
+        }
+        Add(MoveVector(0, 4, 0));
+        Add(ScalarLoad(0, 0, 32, 8, 344));
+        Add(ScalarLoad(0, 0, 40, 8, 376));
+        Add(Vop2(0, "VAndB32", 3, Operand(1), Gen5Operand.Vector(0)));
+        Add(Vopc(0, "VCmpEqU32", Operand(0), 3));
+        Add(Sop1(0, "SMovB64", 30, Gen5Operand.Scalar(126)));
+        if (branch)
+        {
+            Add(Sop1(0, "SAndSaveexecB64", 26, Gen5Operand.Scalar(106)));
+            if (skipEmpty) Add(Branch(0, "SCbranchExecz", 17));
+            for (uint i = 0; i < 8; i++) Add(MoveVectorFromScalar(0, 8 + i, 32 + i));
+            Add(Sop2(0, "SXorB64", 126, Gen5Operand.Scalar(26), Gen5Operand.Scalar(126)));
+            if (skipEmpty) Add(Branch(0, "SCbranchExecz", 17));
+            for (uint i = 0; i < 8; i++) Add(MoveVectorFromScalar(0, 8 + i, 40 + i));
+            Add(Sop1(0, "SMovB64", 126, Gen5Operand.Scalar(30)));
+        }
+        else
+        {
+            for (uint i = 0; i < 8; i++)
+                Add(Vop3(0, "VCndmaskB32", 8 + i, Gen5Operand.Scalar(40 + i), Gen5Operand.Scalar(32 + i), Gen5Operand.Scalar(106)));
+        }
+        var loop = Add(ReadFirstLane(0, 48, 8));
+        for (uint i = 1; i < 8; i++) Add(ReadFirstLane(0, 48 + i, 8 + i));
+        Add(Sop1(0, "SMovB64", 24, Gen5Operand.Scalar(126)));
+        for (uint i = 0; i < 8; i++)
+        {
+            Add(Vopc(0, "VCmpEqU32", Gen5Operand.Scalar(48 + i), 8 + i));
+            Add(Sop2(0, "SAndB64", 24, Gen5Operand.Scalar(24), Gen5Operand.Scalar(106)));
+        }
+        Add(Sop1(0, "SAndSaveexecB64", 28, Gen5Operand.Scalar(24)));
+        Add(MoveVector(0, 1, 0));
+        Add(MoveVector(0, 2, 0));
+        Add(Image(0, "ImageLoad", 48, dmask: 1, vectorAddress: 1));
+        Add(Sop2(0, "SXorB64", 126, Gen5Operand.Scalar(28), Gen5Operand.Scalar(126)));
+        var back = (uint)ops.Count * 8;
+        if (repeat) Add(Branch(0, "SCbranchExecnz", (short)(((int)loop - (int)back - 4) / 4)));
+        Add(Sop1(0, "SMovB64", 126, Gen5Operand.Scalar(30)));
+        Add(MoveScalar(0, 20, 0));
+        Add(MoveScalar(0, 21, 0));
+        Add(MoveScalar(0, 22, 256));
+        Add(MoveScalar(0, 23, 0));
+        Add(Vop2(0, "VLshlrevB32", 5, Operand(2), Gen5Operand.Vector(0)));
+        Add(BufferAccess(0, "BufferStoreDword", 20, vectorData: 4, offsetEnabled: true, vectorAddress: 5));
+        Add(EndProgram(0));
+        bool Descriptor(ulong address, out uint word)
+        {
+            if (!DirectImageTableTests.ReadDescriptor(address, out word)) return false;
+            if (sameAddress && address == 0x1000 + 376) word = 0x1000;
+            if (sameAddress && address == 0x1000 + 376 + 8) word = 1;
+            return true;
+        }
+        var (_, snapshot, request) = DirectImageTableTests.PrepareDirectProgram(Program([.. ops]), 64, true, Descriptor);
+        var lanes = ReadDirectImageResults(vulkan, snapshot, request, 64, sameAddress);
+        for (var i = 0; i < lanes.Length; i++) Assert.Equal(i % 2 == 0 ? 11u : repeat ? 22u : 0u, lanes[i]);
+    }
+
+    private static uint[] ReadDirectImageResults(HeadlessVulkan vulkan, ResourceSnapshot snapshot, ShaderCompileRequest request, uint count, bool sameAddress = false)
+    {
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
         using var harness = new ImageTestHarness(vulkan);
         using var runner = new LayoutComputeRunner(harness, request, shader.Spirv);
-        var result = runner.CreateBuffer(new byte[ResultBytes]);
+        var result = runner.CreateBuffer(new byte[count * sizeof(uint)]);
         var images = new CachedImage[snapshot.Images.Length];
         var views = new DescriptorImageInfo[images.Length];
         for (var index = 0; index < images.Length; index++)
@@ -905,8 +1038,9 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
             runner.Dispatch([0x1000, 0], new Dictionary<DescriptorBindingKind, GpuBuffer[]> { [DescriptorBindingKind.Buffers] = [result] },
                 1, flattenedTable: snapshot.FlattenedResourceTable, boundImages: bound);
         });
-        Assert.Equal(expected, BinaryPrimitives.ReadUInt32LittleEndian(runner.ReadBack(result, 0, sizeof(uint))));
+        var values = MemoryMarshal.Cast<byte, uint>(runner.ReadBack(result, 0, count * sizeof(uint))).ToArray();
         harness.AssertNoValidationMessages();
+        return values;
     }
 
     [Theory]
