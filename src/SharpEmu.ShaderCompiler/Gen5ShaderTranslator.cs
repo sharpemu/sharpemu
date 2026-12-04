@@ -1055,6 +1055,9 @@ public static partial class Gen5ShaderTranslator
             0x5F => "VFractF16",
             0x60 => "VSinF16",
             0x61 => "VCosF16",
+            0x63 => "VCvtNormI16F16",
+            0x64 => "VCvtNormU16F16",
+            0x65 => "VSwapB32",
             _ => string.Empty,
         };
 
@@ -1089,6 +1092,8 @@ public static partial class Gen5ShaderTranslator
             0x03 => "VAddF32",
             0x04 => "VSubF32",
             0x05 => "VSubrevF32",
+            0x06 => "VFmacLegacyF32",
+            0x07 => "VMulLegacyF32",
             0x08 => "VMulF32",
             0x09 => "VMulI32I24",
             0x0B => "VMulU32U24",
@@ -1240,6 +1245,8 @@ public static partial class Gen5ShaderTranslator
             0x8C => "VCmpGtI16",
             0x8D => "VCmpNeI16",
             0x8E => "VCmpGeI16",
+            0x8F => "VCmpClassF16",
+            0x9F => "VCmpxClassF16",
             0x98 => "VCmpxClassF32",
             0xA9 => "VCmpLtU16",
             0xAA => "VCmpEqU16",
@@ -1390,6 +1397,8 @@ public static partial class Gen5ShaderTranslator
             0x103 => "VAddF32",
             0x104 => "VSubF32",
             0x105 => "VSubrevF32",
+            0x106 => "VFmacLegacyF32",
+            0x107 => "VMulLegacyF32",
             0x108 => "VMulF32",
             0x109 => "VMulI32I24",
             0x10B => "VMulU32U24",
@@ -1419,6 +1428,7 @@ public static partial class Gen5ShaderTranslator
             0x135 => "VMulF16",
             0x139 => "VMaxF16",
             0x13A => "VMinF16",
+            0x140 => "VFmaLegacyF32",
             0x141 => "VMadF32",
             0x142 => "VMadI32I24",
             0x143 => "VMadU32U24",
@@ -1518,6 +1528,8 @@ public static partial class Gen5ShaderTranslator
             0x1DD => "VTruncF16",
             0x1DE => "VRndneF16",
             0x1DF => "VFractF16",
+            0x1E3 => "VCvtNormI16F16",
+            0x1E4 => "VCvtNormU16F16",
             0x1E0 => "VSinF16",
             0x1E1 => "VCosF16",
             0x1D6 => "VRsqF16",
@@ -1553,9 +1565,10 @@ public static partial class Gen5ShaderTranslator
             0x347 => "VAddLshlU32",
             0x36D => "VAdd3U32",
             0x36F => "VLshlOrU32",
-            // V_SUB_NC_I32 / V_ADD_NC_I32 (VOP3-only).
-            0x376 => "VSubI32",
-            0x37F => "VAddI32",
+            // V_SUB_NC_I32 / V_ADD_NC_I32 (VOP3-only). Without CLAMP they wrap like V_SUB_NC_U32 / V_ADD_NC_U32 and
+            // take those names; CLAMP (bit 15) saturates them in the signed range, which only their own names express.
+            0x376 => ((word >> 15) & 1) != 0 ? "VSubNcI32" : "VSubI32",
+            0x37F => ((word >> 15) & 1) != 0 ? "VAddNcI32" : "VAddI32",
             0x178 => "VXor3B32",
             // VOP1 opcodes 0x50-0x53 are available through VOP3 as opcodes 0x1D0-0x1D3.
             0x1D0 => "VCvtF16U16",
@@ -2777,7 +2790,7 @@ public static partial class Gen5ShaderTranslator
                         (extra >> 29) & 0x7,
                         0,
                         false,
-                        0,
+                        (word >> 11) & 3,
                         isExecCompare ? null : word & 0xFF);
                     break;
                 }
@@ -3269,6 +3282,13 @@ public static partial class Gen5ShaderTranslator
             }
         }
 
+        if (opcode == "VSwapB32")
+        {
+            var source = sources[0];
+            var destination = destinations[0];
+            sources = [source, destination];
+            destinations = [destination, source];
+        }
         return new Gen5ShaderInstruction(pc, encoding, opcode, words, sources, destinations, control);
     }
 
