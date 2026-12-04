@@ -1205,7 +1205,7 @@ public sealed partial class ResourceTracker
         var isBuffer = memory.Kind is MemoryResourceKind.Buffer or MemoryResourceKind.ScalarBuffer;
         var isAddress = memory.Kind is MemoryResourceKind.ScalarAddress or MemoryResourceKind.Flat or MemoryResourceKind.Global or MemoryResourceKind.Scratch;
         var isImage = memory.Kind == MemoryResourceKind.Image;
-        if (memory.Opcode is "ImageBvhIntersectRay" or "ImageBvh64IntersectRay")
+        if (memory.Opcode is "ImageBvhIntersectRay" or "ImageBvh64IntersectRay" or "ImageBvh8IntersectRay")
         {
             // BVH nodes are read through the device-address page table: traversal
             // reaches bottom-level trees whose bases only exist in guest memory.
@@ -1245,9 +1245,7 @@ public sealed partial class ResourceTracker
 
         if (isBuffer)
         {
-            var deviceFormatStore = memory.Kind == MemoryResourceKind.Buffer &&
-                memory.Opcode.StartsWith("BufferStoreFormat", StringComparison.Ordinal) &&
-                !memory.Opcode.Contains("D16", StringComparison.Ordinal);
+            var deviceFormatStore = IsDeviceFormatStore(memory);
 
             // A front GS/HS shader can carry a second code object after
             // S_SETPC_B64. Until AGC supplies its continuation descriptor,
@@ -1277,12 +1275,7 @@ public sealed partial class ResourceTracker
                     HasUndefinedOrigin(dword, "VCvtU32F32") ||
                     HasUndefinedOrigin(dword, "VRcpIflagF32")))
                 {
-                    memory.BufferDescriptor = new GuestBufferDescriptor
-                    {
-                        Provenance = BufferDescriptorProvenance.Runtime,
-                    };
-                    memory.DeviceDescriptor = deviceFormatStore;
-                    NoteDeviceAddresses(memory);
+                    MarkRuntimeDescriptor(memory, deviceFormatStore);
                     return;
                 }
             }
@@ -1323,16 +1316,14 @@ public sealed partial class ResourceTracker
                     return;
                 }
 
-                memory.BufferDescriptor = new GuestBufferDescriptor
-                {
-                    Provenance = BufferDescriptorProvenance.Runtime,
-                };
-                NoteDeviceAddresses(memory);
+                MarkRuntimeDescriptor(memory, deviceFormatStore);
                 return;
             }
 
             // The GPU can read V# words from its SGPRs when memory loads or lane-derived
-            // arithmetic produce the descriptor during execution.
+            // arithmetic produce the descriptor during execution. Of the typed accesses, only
+            // a load the device lowering runs, and only when no more than its record count
+            // comes from the lanes.
             if ((memory.Kind == MemoryResourceKind.ScalarBuffer && !IsHostBufferHandle(access.Handle)) ||
                 (memory.Kind == MemoryResourceKind.Buffer &&
                     (IsDeviceLoadedBufferHandle(access.Handle) ||

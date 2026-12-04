@@ -18,7 +18,7 @@ namespace SharpEmu.Libs.Tests.Gpu.Vulkan;
 
 // Device-address loads, stores and atomics compiled through a compile request and run
 // against a page table on the device.
-public sealed class DeviceAddressShaderTests(HeadlessVulkanFixture fixture, ITestOutputHelper output) : IClassFixture<HeadlessVulkanFixture>
+public sealed partial class DeviceAddressShaderTests(HeadlessVulkanFixture fixture, ITestOutputHelper output) : IClassFixture<HeadlessVulkanFixture>
 {
     private const ulong PageSize = Gen5SpirvTranslator.DeviceAddressPageSize;
     private const ulong GuestBase = 64 * PageSize;

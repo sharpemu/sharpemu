@@ -448,6 +448,37 @@ public static partial class Gen5ShaderTranslator
                 }
             }
 
+            if (name == "DsBvhStackPush8Pop1RtnB32" &&
+                (((word & 0x2ffff) is < 8 or > 31) || ((words[1] >> 16) & 255) > 248 ||
+                 (words[1] >> 24) == (words[1] & 255)))
+            {
+                error = $"invalid BVH stack operands or capacity pc=0x{pc:X}";
+                return false;
+            }
+
+            if (name == "ImageBvh8IntersectRay")
+            {
+                var data = (words[1] >> 8) & 255;
+                var addressRegister = words[1] & 255;
+                var contiguous = words.Length == 2;
+                if ((word & 0x8F00) != 0x8F00 || (words[1] >> 30) != 0 ||
+                    words.Length is not (2 or 4) || data > 246 || (contiguous && addressRegister > 245))
+                {
+                    error = $"invalid BVH8 operand encoding pc=0x{pc:X}";
+                    return false;
+                }
+
+                var origin = contiguous ? addressRegister + 4 : words[2] >> 24;
+                var direction = contiguous ? addressRegister + 7 : words[3] & 255;
+                if (origin > 253 || direction > 253 || (origin < direction + 3 && direction < origin + 3) ||
+                    new uint[] { data + 2, data + 3, data + 6, data + 7 }.Any(reg =>
+                        (reg >= origin && reg < origin + 3) || (reg >= direction && reg < direction + 3)))
+                {
+                    error = $"overlapping or out-of-range BVH8 instance outputs pc=0x{pc:X}";
+                    return false;
+                }
+            }
+
             var instruction = CreateInstruction(pc, encoding, name, words);
             if (instruction.Control is Gen5GlobalMemoryControl
                 {
@@ -2130,6 +2161,7 @@ public static partial class Gen5ShaderTranslator
             0xB9 => "ImageSampleCClAO",
             0xBD => "ImageSampleCBAO",
             0xBE => "ImageSampleCBClAO",
+            0xE5 => "ImageBvh8IntersectRay",
             0xE6 => "ImageBvhIntersectRay",
             0xE7 => "ImageBvh64IntersectRay",
             _ => string.Empty,
@@ -3147,10 +3179,20 @@ public static partial class Gen5ShaderTranslator
                 if (opcode.StartsWith("ImageBvh", StringComparison.Ordinal))
                 {
                     var a16 = ((extra >> 30) & 1) != 0;
-                    var rayControl = new Gen5RayIntersectControl(vectorAddress, addressRegisters, vectorData, scalarResource, a16);
+                    var bvh8 = opcode == "ImageBvh8IntersectRay";
+                    if (bvh8 && words.Length == 4)
+                    {
+                        // NSA names a base pair, extent, mask, two three-register bases and node.
+                        var origin = addressRegisters[4];
+                        var direction = addressRegisters[5];
+                        var node = addressRegisters[6];
+                        addressRegisters.RemoveRange(4, addressRegisters.Count - 4);
+                        addressRegisters.AddRange([origin, origin + 1, origin + 2, direction, direction + 1, direction + 2, node]);
+                    }
+                    var rayControl = new Gen5RayIntersectControl(vectorAddress, addressRegisters, vectorData, scalarResource, a16) { Bvh8 = bvh8 };
                     // Node pointer (2 dwords for BVH64), extent, origin, then direction and
                     // inverse direction, which A16 packs as halves into three dwords.
-                    var addressCount = (opcode == "ImageBvh64IntersectRay" ? 2 : 1) + 1 + 3 + (a16 ? 3 : 6);
+                    var addressCount = bvh8 ? 11 : (opcode == "ImageBvh64IntersectRay" ? 2 : 1) + 1 + 3 + (a16 ? 3 : 6);
                     var raySources = new List<Gen5Operand>(addressCount + 1);
                     for (var component = 0; component < addressCount; component++)
                     {
@@ -3160,7 +3202,10 @@ public static partial class Gen5ShaderTranslator
                     raySources.Add(Gen5Operand.Scalar(scalarResource));
                     sources = raySources;
                     destinations = Enumerable
-                        .Range((int)vectorData, (int)Gen5RayIntersectControl.ResultDwords)
+                        .Range((int)vectorData, (int)rayControl.DestinationDwords)
+                        .Select(index => (uint)index)
+                        .Concat(bvh8 ? Enumerable.Range(4, 6).Select(rayControl.GetAddressRegister) : [])
+                        .Distinct()
                         .Select(index => Gen5Operand.Vector((uint)index))
                         .ToArray();
                     control = rayControl;

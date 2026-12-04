@@ -340,10 +340,16 @@ public static class Gen5VectorObservationAnalysis
             }
         }
 
+        if (instruction.Control is Gen5RayIntersectControl { Bvh8: true } intersection)
+        {
+            for (var component = 4; component < 10; component++)
+                writes = writes.With(intersection.GetAddressRegister(component));
+        }
+
         var (data, count) = instruction.Control switch
         {
             Gen5ImageControl image => (image.VectorData, 5u),
-            Gen5RayIntersectControl ray => (ray.VectorData, Gen5RayIntersectControl.ResultDwords),
+            Gen5RayIntersectControl ray => (ray.VectorData, ray.DestinationDwords),
             _ => (0u, 0u),
         };
         var store = instruction.Opcode.StartsWith("ImageStore", StringComparison.Ordinal);

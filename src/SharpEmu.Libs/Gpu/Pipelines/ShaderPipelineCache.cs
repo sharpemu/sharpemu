@@ -1354,18 +1354,6 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         inputs.Initiator = dispatchInitiator;
         compute.CopyTo(inputs.Compute);
         kept.Program = null;
-        if (kept.Registers is { } registers && SameComputeShape(registers, compute))
-        {
-            registers.UserScalars.CopyFrom(compute.UserScalars, compute.UserScalarCount);
-        }
-        else
-        {
-            kept.Registers = compute.Copy();
-        }
-
-        kept.DimensionX = dimensionX;
-        kept.DimensionY = dimensionY;
-        kept.DimensionZ = dimensionZ;
         return true;
     }
 
@@ -1495,7 +1483,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                 if (!_rayTracingComputePrograms.TryGetValue(program, out var usesRayTracing))
                 {
                     usesRayTracing = program.Instructions.Any(instruction =>
-                        instruction.Opcode is "ImageBvhIntersectRay" or "ImageBvh64IntersectRay");
+                        instruction.Opcode is "ImageBvhIntersectRay" or "ImageBvh64IntersectRay" or "ImageBvh8IntersectRay");
                     _rayTracingComputePrograms.Add(program, usesRayTracing);
                     if (usesRayTracing)
                         Console.Error.WriteLine($"[GPU][WARN][RAY_TRACING_SKIPPED] Compute dispatch skipped: hash=0x{source.Hash:X16}. " +

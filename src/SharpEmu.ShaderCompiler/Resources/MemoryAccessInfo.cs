@@ -185,7 +185,7 @@ public sealed class MemoryAccessTable
                 case Gen5ImageControl image:
                     table.Add(FromImage(instruction, image));
                     break;
-                case Gen5RayIntersectControl:
+                case Gen5RayIntersectControl ray:
                     // BVH nodes use device addresses, not an image binding.
                     table.Add(new MemoryAccessInfo
                     {
@@ -193,8 +193,8 @@ public sealed class MemoryAccessTable
                         Opcode = instruction.Opcode,
                         Kind = MemoryResourceKind.None,
                         Access = MemoryAccess.None,
-                        DataDwords = Gen5RayIntersectControl.ResultDwords,
-                        ComponentCount = Gen5RayIntersectControl.ResultDwords,
+                        DataDwords = ray.DestinationDwords,
+                        ComponentCount = ray.DestinationDwords,
                     });
                     break;
                 case Gen5DataShareControl share:

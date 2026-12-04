@@ -2938,7 +2938,10 @@ public static partial class Gen5SpirvTranslator
             if (instruction.Control is Gen5RayIntersectControl rayIntersect)
             {
                 _deviceAddressInstructionPc = instruction.Pc;
-                EmitRayIntersect(rayIntersect, instruction.Opcode == "ImageBvh64IntersectRay");
+                if (rayIntersect.Bvh8)
+                    EmitExecConditional(() => EmitBvh8(rayIntersect));
+                else
+                    EmitRayIntersect(rayIntersect, instruction.Opcode == "ImageBvh64IntersectRay");
                 return true;
             }
 

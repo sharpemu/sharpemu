@@ -86,7 +86,7 @@ public static class DeviceAddressRangePlanner
         for (var index = 0; index < plan.Memory.Count; index++)
         {
             var memory = plan.Memory[index];
-            if (memory.DeviceDescriptor || memory.Opcode is "ImageBvhIntersectRay" or "ImageBvh64IntersectRay")
+            if (memory.DeviceDescriptor || memory.Opcode is "ImageBvhIntersectRay" or "ImageBvh64IntersectRay" or "ImageBvh8IntersectRay")
             {
                 readsBounded = false;
                 windowable = false;
