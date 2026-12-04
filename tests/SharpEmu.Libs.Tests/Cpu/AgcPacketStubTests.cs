@@ -137,10 +137,12 @@ public sealed unsafe class AgcPacketStubTests
                     exportBuilt,
                     $"{nid}: the stub declined with room (room={room} reserved={reserved}) where the export built the packet");
                 Assert.Equal(pristine, stubBlock.Normalized());
+                harness.Capture.AssertDeclinedWith(nullBuffer ? 0UL : (ulong)stubBlock.Pointer, arguments[0], arguments[1], arguments[2], arguments[3]);
                 continue;
             }
 
             stubRan++;
+            harness.Capture.AssertAnsweredKeepingCalleeSaved();
             Assert.True(exportBuilt, $"{nid}: the stub built a packet where the export had to call back (room={room} reserved={reserved})");
             Assert.False(nullBuffer, nid + ": the stub accepted a null buffer");
             Assert.Equal(context[CpuRegister.Rax] - (ulong)managedBlock.Pointer, stubRax - (ulong)stubBlock.Pointer);
@@ -170,10 +172,13 @@ public sealed unsafe class AgcPacketStubTests
         var manager = new ModuleManager();
         manager.RegisterExports(SharpEmu.Generated.SysAbiExportRegistry.CreateExports(Generation.Gen5));
         var random = new System.Random(unchecked(StableSeed(nid) ^ 0x77A1));
+        // The range builder writes the low 16 bits of any register offset: past 0x3FF and with high bits set too.
+        var rangeOffsets = new ulong[] { 0, 1, 0x3FF, 0x400, 0xFFFF, 0x1_0000, 0x1_0001, 0x7FFF_FFFF, 0xFFFF_FFFF, 0x1_0000_0000, 0xDEAD_BEEF_0000_0123 };
         var stubRan = 0;
-        var declinedWithRoom = 0;
         var nullSourceRan = 0;
-        var nullSourceDeclines = 0;
+        var highOffsetRan = 0;
+        var overlapRan = 0;
+        var multiRunRan = 0;
         for (var iteration = 0; iteration < 1500; iteration++)
         {
             var reserved = (uint)random.Next(3) * 3;
@@ -228,26 +233,34 @@ public sealed unsafe class AgcPacketStubTests
                 _ => (uint)random.Next(1, 0x3F0),
             };
             var consecutive = random.Next(4) != 0;
-            unsafe
+            if (!isRange)
             {
                 var source = (uint*)(managedBlock.Pointer + ValuesOffset);
-                if (!isRange)
+                for (var index = 0; index < 64; index++)
                 {
-                    for (var index = 0; index < 64; index++)
-                    {
-                        source[index * 2] = consecutive ? firstOffset + (uint)index : (uint)random.Next(0, 0x400);
-                        source[index * 2 + 1] = (uint)random.NextInt64();
-                    }
-
-                    if (consecutive && random.Next(5) == 0 && count > 1)
-                    {
-                        source[2 * random.Next(1, count)] += 1;
-                        consecutive = false;
-                    }
-
-                    // The stub leaves a run that would wrap past 32 bits to the export.
-                    consecutive &= (ulong)firstOffset + (ulong)count < 0x1_0000_0000UL;
+                    source[index * 2] = consecutive ? unchecked(firstOffset + (uint)index) : (uint)random.Next(0, 0x400);
+                    source[index * 2 + 1] = (uint)random.NextInt64();
                 }
+
+                if (consecutive && random.Next(5) == 0 && count > 1)
+                {
+                    source[2 * random.Next(1, count)] += 1;
+                }
+            }
+
+            // What the builder writes: the marker and the range, or one packet per run of the table in its order.
+            var writtenDwords = packetDwords;
+            var runs = 1;
+            if (!isRange && !valuesNull)
+            {
+                var table = (uint*)(managedBlock.Pointer + sourceOffset);
+                runs = count == 0 ? 0 : 1;
+                for (var index = 1; index < count; index++)
+                {
+                    runs += table[index * 2] == unchecked(table[(index - 1) * 2] + 1) ? 0 : 1;
+                }
+
+                writtenDwords = count + 2 * runs;
             }
 
             stubBlock.CopyFrom(managedBlock);
@@ -256,7 +269,14 @@ public sealed unsafe class AgcPacketStubTests
             var pristine = stubBlock.Normalized();
 
             ulong Source(Block block) => valuesNull ? 0UL : (ulong)(block.Pointer + sourceOffset);
-            var offsetArgument = isRange ? (ulong)(random.Next(8) == 0 ? random.Next(0, 0x500) : random.Next(1, 0x3FF)) : 0UL;
+            var offsetArgument = isRange
+                ? random.Next(3) switch
+                {
+                    0 => rangeOffsets[random.Next(rangeOffsets.Length)],
+                    1 => (ulong)random.NextInt64() | ((ulong)random.Next(2) << 63),
+                    _ => (ulong)random.Next(1, 0x3FF),
+                }
+                : 0UL;
             var buffer = nullBuffer ? 0UL : (ulong)managedBlock.Pointer;
             var context = new CpuContext(new RawMemory(managedBlock), Generation.Gen5);
             context[CpuRegister.Rdi] = buffer;
@@ -289,28 +309,42 @@ public sealed unsafe class AgcPacketStubTests
             var stubRax = isRange
                 ? harness.Call(nullBuffer ? 0UL : (ulong)stubBlock.Pointer, offsetArgument, stubSource, (ulong)count, 0)
                 : harness.Call(nullBuffer ? 0UL : (ulong)stubBlock.Pointer, stubSource, (ulong)count, 0, 0);
+
+            // The stub's cases: a buffer with room for everything the builder writes and its reserve, a count in the
+            // stub's range (for the range builder, any offset and a source anywhere in the block, the packet area too).
+            var available = unchecked((uint)((long)room / 4));
+            var native = !nullBuffer && count >= 1 && (ulong)available >= (ulong)reserved + (ulong)writtenDwords &&
+                (isRange
+                    ? count <= (valuesNull ? AgcExports.RangeStubMaxReservedValues : AgcExports.RangeStubMaxValues)
+                    : !valuesNull && count <= AgcExports.ShRegistersStubMaxRegisters);
             if (stubRax == Sentinel)
             {
                 // A decline never touches the buffer; the export then runs.
                 Assert.Equal(pristine, stubBlock.Normalized());
-                if (!nullBuffer && room >= packetDwords * 4 + (int)reserved * 4 && count is >= 1 and <= 32 && !valuesNull && !valuesInside &&
-                    (isRange ? offsetArgument is >= 1 and <= 0x3FF : consecutive))
-                {
-                    declinedWithRoom++;
-                }
-
-                // The range builder with a null source is the stub's for every count the export takes.
                 Assert.False(
-                    isRange && valuesNull && !nullBuffer && room >= packetDwords * 4 + (int)reserved * 4 &&
-                        count is >= 1 and <= AgcExports.RangeStubMaxReservedValues && offsetArgument is >= 1 and <= 0x3FF,
-                    $"{nid}: the stub declined a null-source range of {count} values the export reserves in place");
-                nullSourceDeclines += isRange && valuesNull ? 1 : 0;
+                    native,
+                    $"{nid}: the stub declined a call it covers (count={count} runs={runs} room={room} reserved={reserved} " +
+                    $"offset=0x{offsetArgument:X} null={valuesNull} inside={valuesInside})");
+                var stubBuffer = nullBuffer ? 0UL : (ulong)stubBlock.Pointer;
+                if (isRange)
+                {
+                    harness.Capture.AssertDeclinedWith(stubBuffer, offsetArgument, stubSource, (ulong)count);
+                }
+                else
+                {
+                    harness.Capture.AssertDeclinedWith(stubBuffer, stubSource, (ulong)count, 0);
+                }
 
                 continue;
             }
 
             stubRan++;
+            harness.Capture.AssertAnsweredKeepingCalleeSaved();
             nullSourceRan += valuesNull ? 1 : 0;
+            highOffsetRan += isRange && offsetArgument is 0 or > 0x3FF ? 1 : 0;
+            overlapRan += valuesInside && !valuesNull ? 1 : 0;
+            multiRunRan += !isRange && runs > 1 ? 1 : 0;
+            Assert.True(native, $"{nid}: the stub built where it must decline (count={count} room={room} reserved={reserved})");
             Assert.True(exportBuilt, $"{nid}: the stub built a packet where the export had to call back");
             Assert.False(nullBuffer, nid + ": the stub accepted a null buffer");
             Assert.False(valuesNull && !isRange, nid + ": the stub accepted null pairs");
@@ -319,8 +353,122 @@ public sealed unsafe class AgcPacketStubTests
         }
 
         Assert.True(stubRan > 150, $"{nid}: the stub took the fast path only {stubRan} times");
-        Assert.True(!isRange || nullSourceRan > 40, $"{nid}: the stub reserved a null-source payload only {nullSourceRan} times ({nullSourceDeclines} declines)");
-        Assert.True(declinedWithRoom < 40, $"{nid}: the stub declined {declinedWithRoom} calls the export builds as one in-place packet");
+        Assert.True(!isRange || nullSourceRan > 40, $"{nid}: the stub reserved a null-source payload only {nullSourceRan} times");
+        Assert.True(!isRange || highOffsetRan > 100, $"{nid}: the stub wrote an offset outside 1..0x3FF only {highOffsetRan} times");
+        Assert.True(overlapRan > 20, $"{nid}: the stub read a source inside the packet area only {overlapRan} times");
+        Assert.True(isRange || multiRunRan > 100, $"{nid}: the stub wrote several runs only {multiRunRan} times");
+    }
+
+    // The range builder writes the low 16 bits of the register offset, whatever the offset: the stub writes the same
+    // packet for every one of them, with and without a source, from apart and from inside the packet area.
+    [Fact]
+    public void TheRangeStubWritesEveryRegisterOffsetAsTheExportDoes()
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        {
+            return;
+        }
+
+        const string RangeNid = "n2fD4A+pb+g";
+        const int Values = 5;
+        Assert.True(AgcExports.TryGetVariablePacketStub(RangeNid, out var kind));
+        using var harness = new StubHarness(kind);
+        var manager = new ModuleManager();
+        manager.RegisterExports(SharpEmu.Generated.SysAbiExportRegistry.CreateExports(Generation.Gen5));
+        foreach (var offset in new ulong[] { 0, 1, 0x3FF, 0x400, 0xFFFF, 0x1_0000, 0x1_2345, 0xFFFF_FFFF, 0xDEAD_BEEF_0000_0123 })
+        {
+            foreach (var sourceOffset in new int?[] { ValuesOffset, PacketOffset + 8, PacketOffset + 20, null })
+            {
+                using var managedBlock = new Block();
+                using var stubBlock = new Block();
+                managedBlock.Reset(0, 0x700, unchecked((int)offset) ^ (sourceOffset ?? 1));
+                stubBlock.CopyFrom(managedBlock);
+                managedBlock.Rebase();
+                stubBlock.Rebase();
+                ulong Source(Block block) => sourceOffset is { } at ? (ulong)(block.Pointer + at) : 0UL;
+                var context = new CpuContext(new RawMemory(managedBlock), Generation.Gen5);
+                context[CpuRegister.Rdi] = (ulong)managedBlock.Pointer;
+                context[CpuRegister.Rsi] = offset;
+                context[CpuRegister.Rdx] = Source(managedBlock);
+                context[CpuRegister.Rcx] = Values;
+                var previousScheduler = GuestThreadExecution.Scheduler;
+                GuestThreadExecution.Scheduler = null;
+                try
+                {
+                    manager.Dispatch(RangeNid, context);
+                }
+                finally
+                {
+                    GuestThreadExecution.Scheduler = previousScheduler;
+                }
+
+                var stubRax = harness.Call((ulong)stubBlock.Pointer, offset, Source(stubBlock), Values, 0);
+                Assert.True(stubRax != Sentinel, $"declined offset 0x{offset:X} (source {sourceOffset})");
+                harness.Capture.AssertAnsweredKeepingCalleeSaved();
+                Assert.Equal(context[CpuRegister.Rax] - (ulong)managedBlock.Pointer, stubRax - (ulong)stubBlock.Pointer);
+                Assert.Equal(managedBlock.Normalized(), stubBlock.Normalized());
+                Assert.Equal((uint)offset & 0xFFFFu, *(uint*)(stubBlock.Pointer + PacketOffset + 12));
+            }
+        }
+    }
+
+    // A source that starts or ends outside the user range is the export's, which fails the read and answers a null
+    // packet. The stub declines before it moves the cursor or writes, also where the source's end wraps past 2^64
+    // back into range (2^64 - 1 with one value ends at 2).
+    [Fact]
+    public void TheRangeStubLeavesASourceOutsideTheUserRangeToTheExport()
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        {
+            return;
+        }
+
+        const string RangeNid = "n2fD4A+pb+g";
+        const ulong Offset = 0x40;
+        Assert.True(AgcExports.TryGetVariablePacketStub(RangeNid, out var kind));
+        using var harness = new StubHarness(kind);
+        var manager = new ModuleManager();
+        manager.RegisterExports(SharpEmu.Generated.SysAbiExportRegistry.CreateExports(Generation.Gen5));
+        var sources = new (ulong Source, ulong Count)[]
+        {
+            (ulong.MaxValue, 1),
+            (ulong.MaxValue - 2, 1),
+            (0xFFFF_FFFF_FFFF_FFF4, 4),
+            (0x8000_0000_0000, 1),
+            (0x7FFF_FFFF_FFFC, 2),
+            (0xFFFF, 1),
+        };
+        foreach (var (source, count) in sources)
+        {
+            using var managedBlock = new Block();
+            using var stubBlock = new Block();
+            managedBlock.Reset(0, 0x700, 11);
+            stubBlock.CopyFrom(managedBlock);
+            managedBlock.Rebase();
+            stubBlock.Rebase();
+            var pristine = stubBlock.Normalized();
+            var context = new CpuContext(new RawMemory(managedBlock), Generation.Gen5);
+            context[CpuRegister.Rdi] = (ulong)managedBlock.Pointer;
+            context[CpuRegister.Rsi] = Offset;
+            context[CpuRegister.Rdx] = source;
+            context[CpuRegister.Rcx] = count;
+            var previousScheduler = GuestThreadExecution.Scheduler;
+            GuestThreadExecution.Scheduler = null;
+            try
+            {
+                manager.Dispatch(RangeNid, context);
+            }
+            finally
+            {
+                GuestThreadExecution.Scheduler = previousScheduler;
+            }
+
+            Assert.Equal(0UL, context[CpuRegister.Rax]);
+            var stubRax = harness.Call((ulong)stubBlock.Pointer, Offset, source, count, 0);
+            Assert.True(stubRax == Sentinel, $"the stub took source 0x{source:X} with {count} values");
+            Assert.Equal(pristine, stubBlock.Normalized());
+            harness.Capture.AssertDeclinedWith((ulong)stubBlock.Pointer, Offset, source, count);
+        }
     }
 
     public static IEnumerable<object[]> PatchNids() =>
@@ -435,10 +583,12 @@ public sealed unsafe class AgcPacketStubTests
                     // Declined with RDI and RSI intact (the fallback answers from them) and nothing written.
                     Assert.False(fastCase, $"{nid}: the stub declined a patch the export makes (offset=0x{offset:X} header=0x{header:X8} arg=0x{argument:X})");
                     Assert.Equal(pristine, new ReadOnlySpan<byte>(stubRegion, PatchRegionBytes).ToArray());
+                    harness.Capture.AssertDeclinedWith(stubPacket, argument, 0, 0);
                     continue;
                 }
 
                 stubRan++;
+                harness.Capture.AssertAnsweredKeepingCalleeSaved();
                 Assert.True(fastCase, $"{nid}: the stub patched where the export declines (offset=0x{offset:X} header=0x{header:X8} arg=0x{argument:X} result={managedResult})");
                 Assert.Equal(OrbisGen2Result.ORBIS_GEN2_OK, managedResult);
                 Assert.Equal(context[CpuRegister.Rax], stubRax);
@@ -563,10 +713,12 @@ public sealed unsafe class AgcPacketStubTests
                 {
                     Assert.False(fastCase, $"declined an answer the export gives (out=0x{outOffset:X} packet=0x{packetOffset:X} type=0x{type:X})");
                     Assert.Equal(pristine, new ReadOnlySpan<byte>(stubRegion, PatchRegionBytes).ToArray());
+                    harness.Capture.AssertDeclinedWith(stubOut, stubPacket, type, 0);
                     continue;
                 }
 
                 stubRan++;
+                harness.Capture.AssertAnsweredKeepingCalleeSaved();
                 ranByType[(uint)type != 0 ? 2 : (header & AgcExports.PayloadAddressCountMask) == AgcExports.PayloadAddressCountMask ? 1 : 0]++;
                 Assert.True(fastCase, $"answered where the export cannot (out=0x{outOffset:X} packet=0x{packetOffset:X} type=0x{type:X} result={managedResult})");
                 Assert.Equal(OrbisGen2Result.ORBIS_GEN2_OK, managedResult);
@@ -770,6 +922,8 @@ public sealed unsafe class AgcPacketStubTests
 
     private sealed class StubHarness : IDisposable
     {
+        private const int FallbackOffset = 0x100;
+        private const int StubOffset = 0x200;
         private const int AdapterOffset = 0x600;
         private readonly byte* _page;
         private readonly delegate* unmanaged<ulong, ulong, ulong, ulong, ulong, ulong> _entry;
@@ -795,7 +949,7 @@ public sealed unsafe class AgcPacketStubTests
                 ? DirectExecutionBackend.EmitGuestAgcPacketStub(spec, fallback)
                 : kind == AgcVariablePacketStub.ShRegisters
                     ? DirectExecutionBackend.EmitGuestAgcShRegistersStub(fallback)
-                    : DirectExecutionBackend.EmitGuestAgcVariablePacketStub(kind!.Value, fallback), echoArguments: false)
+                    : DirectExecutionBackend.EmitGuestAgcShRegisterRangeStub(fallback), echoArguments: false)
         {
         }
 
@@ -803,55 +957,39 @@ public sealed unsafe class AgcPacketStubTests
         {
             _page = (byte*)HostMemory.Alloc(null, 4096, HostMemory.MEM_COMMIT | HostMemory.MEM_RESERVE, HostMemory.PAGE_EXECUTE_READWRITE);
             Assert.True(_page != null);
-            // Fallback trampoline at +0x100: mov rax, sentinel / [xor rax, rdi / xor rax, rsi] / ret.
-            _page[0x100] = 0x48;
-            _page[0x101] = 0xB8;
-            *(ulong*)(_page + 0x102) = Sentinel;
-            var end = 0x10A;
-            if (echoArguments)
-            {
-                foreach (var b in new byte[] { 0x48, 0x31, 0xF8, 0x48, 0x31, 0xF0 })
-                {
-                    _page[end++] = b;
-                }
-            }
-
-            _page[end] = 0xC3;
-            var stub = emit((nint)(_page + 0x100));
+            // The fallback records the registers it was handed, then answers the sentinel.
+            Place(Capture.EmitFallback(Sentinel, echoArguments), FallbackOffset, StubOffset);
+            var stub = emit((nint)(_page + FallbackOffset));
             Assert.True(stub.Count < 0x400);
-            Assert.True(0x200 + stub.Count <= AdapterOffset);
-            for (var i = 0; i < stub.Count; i++)
-            {
-                _page[0x200 + i] = stub[i];
-            }
-
-            var entry = _page + 0x200;
-            if (OperatingSystem.IsWindows())
-            {
-                var adapter = new List<byte>
-                {
-                    0x57, 0x56, 0x48, 0x83, 0xEC, 0x08,
-                    0x48, 0x89, 0xCF, 0x48, 0x89, 0xD6, 0x4C, 0x89, 0xC2, 0x4C, 0x89, 0xC9,
-                    0x4C, 0x8B, 0x44, 0x24, 0x40,
-                    0x48, 0xB8,
-                };
-                adapter.AddRange(BitConverter.GetBytes((ulong)entry));
-                adapter.AddRange([0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x08, 0x5E, 0x5F, 0xC3]);
-                for (var i = 0; i < adapter.Count; i++)
-                {
-                    _page[AdapterOffset + i] = adapter[i];
-                }
-
-                entry = _page + AdapterOffset;
-            }
-
+            Place(stub, StubOffset, AdapterOffset);
+            Place(Capture.EmitAdapter((ulong)(_page + StubOffset)), AdapterOffset, 4096);
             Assert.True(HostMemory.Protect(_page, 4096, HostMemory.PAGE_EXECUTE_READ, out _));
             HostMemory.FlushInstructionCache(_page, 4096);
-            _entry = (delegate* unmanaged<ulong, ulong, ulong, ulong, ulong, ulong>)entry;
+            _entry = (delegate* unmanaged<ulong, ulong, ulong, ulong, ulong, ulong>)(_page + AdapterOffset);
         }
 
-        public ulong Call(ulong buffer, ulong rsi, ulong rdx, ulong rcx, ulong r8) => _entry(buffer, rsi, rdx, rcx, r8);
+        /// <summary>The registers the stub handed its fallback, and the callee-saved ones it returned with.</summary>
+        public StubRegisterCapture Capture { get; } = new();
 
-        public void Dispose() => HostMemory.Free(_page, 0, HostMemory.MEM_RELEASE);
+        public ulong Call(ulong buffer, ulong rsi, ulong rdx, ulong rcx, ulong r8)
+        {
+            Capture.Reset();
+            return _entry(buffer, rsi, rdx, rcx, r8);
+        }
+
+        public void Dispose()
+        {
+            HostMemory.Free(_page, 0, HostMemory.MEM_RELEASE);
+            Capture.Dispose();
+        }
+
+        private void Place(List<byte> code, int offset, int end)
+        {
+            Assert.True(offset + code.Count <= end);
+            for (var i = 0; i < code.Count; i++)
+            {
+                _page[offset + i] = code[i];
+            }
+        }
     }
 }
