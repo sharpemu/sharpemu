@@ -5169,6 +5169,7 @@ public static partial class KernelMemoryCompatExports
         if (_resolvedGuestPaths.TryGetValue(guestPath, out var memoized) &&
             string.Equals(memoized.Root, roots, StringComparison.Ordinal))
         {
+            readOnly = memoized.ReadOnly || IsOnArchiveMount(memoized.Path);
             return GameFileOverlay.ResolveFile(memoized.Path);
         }
 
@@ -5182,6 +5183,7 @@ public static partial class KernelMemoryCompatExports
             Interlocked.Increment(ref _resolvedGuestPathCount);
         }
 
+        readOnly |= IsOnArchiveMount(resolved);
         return GameFileOverlay.ResolveFile(resolved);
     }
 
