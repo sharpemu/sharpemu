@@ -2675,14 +2675,15 @@ public static partial class Gen5SpirvTranslator
             uint objectType;
             if (UsesSampler(instruction.Opcode))
             {
-                uint sampler;
-                if (fixedElement is null && request.HeapSamplerByMemoryIndex.TryGetValue(memoryIndex, out var heapSampler))
+                // A heap or call-record sampler has no dense words of its own (its dense binding holds zeros, the null
+                // sampler), so a candidate case of an image table, which fixes only the image, samples with it too.
+                if (request.HeapSamplerByMemoryIndex.TryGetValue(memoryIndex, out var heapSampler))
                 {
                     var samplerSlot = imageInfo.DepthCompare ? BindlessHeap.CompareSamplerSlot : BindlessHeap.SamplerSlot;
                     (_, sampler) = LoadHeapElement(samplerSlot, _module.TypeSampler(), HeapRecordIndex(heapSampler));
                     fromHeap = true;
                 }
-                else if (fixedElement is null && request.CallRecordSamplerByMemoryIndex.TryGetValue(memoryIndex, out var recordSampler))
+                else if (request.CallRecordSamplerByMemoryIndex.TryGetValue(memoryIndex, out var recordSampler))
                 {
                     (_, sampler) = LoadHeapElement(recordSampler.Slot, _module.TypeSampler(), CallRecordElement(recordSampler.Field), mark: false);
                     fromHeap = true;
