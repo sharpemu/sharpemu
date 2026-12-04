@@ -185,8 +185,9 @@ public sealed partial class ResourceTracker
         return users;
     }
 
-    // Samplers the program loads at constant offsets past the table bound it. A key with no bound of its own (one a
-    // waterfall loop reads from a lane-varying value) takes theirs.
+    // Samplers the program loads at constant offsets past the table tighten a bound the key has proven. A key with no
+    // bound of its own (one a waterfall loop reads from a lane-varying value) stays unbounded: where the samplers sit says
+    // nothing about which entries the shader reads, so no dense table is planned for it.
     private uint BoundBySamplerLoads(uint bound, ScalarValue heapHandle, uint tableOffset, out ScalarValue? samplerHeapHandle)
     {
         samplerHeapHandle = null;
@@ -208,7 +209,11 @@ public sealed partial class ResourceTracker
                 if (offset > tableOffset)
                 {
                     var samplerBound = (uint)Math.Min(MaxDenseIndirectImageEntries, (offset - tableOffset) >> (int)DenseIndirectImageShift);
-                    bound = bound == 0 ? samplerBound : Math.Min(bound, samplerBound);
+                    if (bound != 0)
+                    {
+                        bound = Math.Min(bound, samplerBound);
+                    }
+
                     samplerHeapHandle ??= word.Operands[0];
                 }
             }

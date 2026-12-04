@@ -39,7 +39,22 @@ internal sealed class BindlessHeapViewTable(uint capacity)
     private readonly List<Region> _regions = [];
     private readonly Dictionary<BindlessHeapDescriptor, Region> _byHeap = [];
 
+    // The most records shaders have read the view of each heap (ViewKey) through, which the view holds beyond what the draws
+    // name. They are kept by heap rather than by run, so they outlive a run that moves to another heap's elements or is given up.
+    private readonly Dictionary<BindlessHeapDescriptor, uint> _requested = [];
+
     public IReadOnlyList<Region> Regions => _regions;
+
+    // Records that shaders read through the view of this heap (BindlessHeapDescriptor.ViewKey) at a record it had no element
+    // for: its next views hold at least that many, as far as the table and the guest heap records (below
+    // BindlessHeap.CallRecordFirstIndex) allow.
+    public void Request(in BindlessHeapDescriptor viewKey, uint records)
+    {
+        if (records != 0 && (!_requested.TryGetValue(viewKey, out var known) || records > known))
+        {
+            _requested[viewKey] = records;
+        }
+    }
 
     // The run of the heap view. A view without one takes over the run of a view of its shape last used at or before
     // completedTick (moved: the run holds this heap's records from now on, and its elements are to be compared with them),
@@ -57,7 +72,9 @@ internal sealed class BindlessHeapViewTable(uint capacity)
         moved = false;
         grownFrom = null;
         var heap = descriptor.ViewKey;
-        var records = Math.Min(descriptor.ViewRecords, capacity);
+        // A shader that read past the view's records asked for the ones it needs (Request); the view holds them from this draw on.
+        var wanted = _requested.TryGetValue(heap, out var requested) ? Math.Min(requested, BindlessHeap.CallRecordFirstIndex) : 0;
+        var records = Math.Min(Math.Max(descriptor.ViewRecords, wanted), capacity);
         var size = records;
         if (_byHeap.TryGetValue(heap, out var region))
         {

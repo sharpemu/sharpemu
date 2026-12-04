@@ -2526,7 +2526,7 @@ public static partial class Gen5SpirvTranslator
                 if (fixedElement is null && request.HeapSamplerByMemoryIndex.TryGetValue(memoryIndex, out var heapSampler))
                 {
                     var samplerSlot = imageInfo.DepthCompare ? BindlessHeap.CompareSamplerSlot : BindlessHeap.SamplerSlot;
-                    (_, sampler) = LoadHeapElement(samplerSlot, _module.TypeSampler(), HeapRecordIndex(heapSampler));
+                    (_, sampler) = LoadHeapElement(samplerSlot, _module.TypeSampler(), HeapRecordIndex(heapSampler, sampler: true));
                     fromHeap = true;
                 }
                 else if (fixedElement is null && request.CallRecordSamplerByMemoryIndex.TryGetValue(memoryIndex, out var recordSampler))
@@ -2626,7 +2626,7 @@ public static partial class Gen5SpirvTranslator
         // The numeric class of a set-1 image element (BindlessHeap.ClassCode), which the host keeps after the mark bitsets.
         private uint HeapElementClass(uint index)
         {
-            var word = IAdd(UInt(BindlessHeap.MarkWords), ShiftRightLogical(index, UInt(BindlessHeap.ClassWordShift)));
+            var word = IAdd(UInt(BindlessHeap.ClassWordBase), ShiftRightLogical(index, UInt(BindlessHeap.ClassWordShift)));
             var shift = _module.AddInstruction(SpirvOp.IMul, _uintType,
                 BitwiseAnd(index, UInt(BindlessHeap.ClassesPerWord - 1)), UInt(BindlessHeap.ClassBits));
             return BitwiseAnd(ShiftRightLogical(Load(_uintType, BlockWordPointer(HeapFeedback(), word)), shift), UInt(BindlessHeap.ClassMask));
@@ -2650,8 +2650,9 @@ public static partial class Gen5SpirvTranslator
         // The element of set 1 a heap read picks: the dynamic offset its key read kept plus the read's immediate is a
         // byte offset in the heap, whose record the draw's heap view (HeapView, two dwords of shader data) has an element
         // for. A read the view has no element for (past its records, or not at its descriptor's offset in a record)
-        // reads the null element.
-        private uint HeapRecordIndex(HeapRecordUse use)
+        // reads the null element. A read at the view's descriptor offset past its records also tells the host how many
+        // records it needs (ReportHeapRecordRequest), so the view the next draw gets holds them.
+        private uint HeapRecordIndex(HeapRecordUse use, bool sampler = false)
         {
             var key = _indirectKeyScratch.TryGetValue(use.KeyMemoryIndex, out var scratch) ? Load(_uintType, scratch) : UInt(0);
             var offset = IAdd(key, UInt(use.Immediate));
@@ -2666,8 +2667,35 @@ public static partial class Gen5SpirvTranslator
             var record = _module.AddInstruction(SpirvOp.UDiv, _uintType, offset, stride);
             var atField = _module.AddInstruction(SpirvOp.IEqual, _boolType,
                 _module.AddInstruction(SpirvOp.ISub, _uintType, offset, _module.AddInstruction(SpirvOp.IMul, _uintType, record, stride)), fieldOffset);
-            var inView = LogicalAnd(atField, _module.AddInstruction(SpirvOp.ULessThan, _boolType, record, records));
+            var belowRecords = _module.AddInstruction(SpirvOp.ULessThan, _boolType, record, records);
+            var inView = LogicalAnd(atField, belowRecords);
+            ReportHeapRecordRequest(sampler, first, record, records, LogicalAnd(atField, LogicalNot(belowRecords)));
             return _module.AddInstruction(SpirvOp.Select, _uintType, inView, IAdd(first, record), UInt(BindlessHeap.CallRecordNullIndex));
+        }
+
+        // A lane that reads a record its view has no element for raises the view's requested record count (the feedback word
+        // BindlessHeap.RequestWord names) to the record it needs, which the host reads back to grow the view. Only a lane the
+        // guest runs reports, since the idle lanes of a waterfall hold keys nothing reads, and a view without records is the
+        // placeholder of a heap the host has no V# for, whose first element belongs to no view. The atomic is conditional, so a
+        // read inside its view pays nothing.
+        private void ReportHeapRecordRequest(bool sampler, uint first, uint record, uint records, uint pastView)
+        {
+            var feedback = HeapFeedback();
+            var exec = _execKnownFull ? 0 : Load(_boolType, _exec);
+            var wanted = LogicalAnd(pastView, _module.AddInstruction(SpirvOp.INotEqual, _boolType, records, UInt(0)));
+            if (exec != 0)
+            {
+                wanted = LogicalAnd(wanted, exec);
+            }
+
+            var word = IAdd(UInt(sampler ? BindlessHeap.SamplerRequestWordBase : BindlessHeap.ImageRequestWordBase), first);
+            EmitConditional(wanted, () =>
+            {
+                _module.AddInstruction(
+                    SpirvOp.AtomicUMax, _uintType, BlockWordPointer(feedback, word), UInt(1), UInt(0), IAdd(record, UInt(1)));
+                _module.AddInstruction(
+                    SpirvOp.AtomicOr, _uintType, BlockWordPointer(feedback, UInt(BindlessHeap.RequestFlagWord)), UInt(1), UInt(0), UInt(1));
+            });
         }
 
         // One runtime array of set 1, declared at its first use. The integer declarations of an image array share its binding.

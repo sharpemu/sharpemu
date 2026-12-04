@@ -68,7 +68,22 @@ public static class BindlessHeap
 
     public static uint MarkWords => (uint)ArrayCount * FeedbackWordsPerArray;
 
-    public static uint FeedbackWords => MarkWords + ClassWords;
+    // Set by a shader that reported a request (below), right after the marks, so the host reads it back with them and copies
+    // the request words only when there is one.
+    public static uint RequestFlagWord => MarkWords;
+
+    // The element classes (ClassCode), after the request flag.
+    public static uint ClassWordBase => RequestFlagWord + 1;
+
+    // After the classes the shader reports, for each heap view, how many records it needs: an atomic maximum of the record
+    // past the view's end it read, in the word of the view's first element (the image views' words, then the sampler views').
+    public const uint RequestWords = 2 * Capacity;
+
+    public static uint ImageRequestWordBase => ClassWordBase + ClassWords;
+
+    public static uint SamplerRequestWordBase => ImageRequestWordBase + Capacity;
+
+    public static uint FeedbackWords => ImageRequestWordBase + RequestWords;
 
     // An integer texture is read by loads, which no cube or depth-compare class serves.
     public static bool HoldsIntegers(int slot) =>

@@ -119,6 +119,55 @@ public sealed class BindlessHeapViewTableTests
         Assert.Same(r128, next);
     }
 
+    // A shader that read past its view reports the records it needs: the heap's next view holds them, as far as the guest
+    // heap records of set 1 go, and the request belongs to the heap, so a run that moves keeps it.
+    [Fact]
+    public void RequestedRecordsGrowTheNextViewOfTheHeap()
+    {
+        var table = new BindlessHeapViewTable(BindlessHeap.Capacity);
+        // A raw V# over one record, as a table read through an address plans it.
+        var raw = new BindlessHeapDescriptor(false, 0x1000, BindlessHeap.ImageRecordBytes, 0);
+        var small = table.Acquire(raw, tick: 1, completedTick: 0, Unreleased, out _)!;
+        Assert.Equal(1u, small.View.Records);
+
+        table.Request(small.Heap, 40);
+        var grown = table.Acquire(raw, tick: 2, completedTick: 0, Unreleased, out _, out var grownFrom)!;
+
+        Assert.Equal(40u, grown.View.Records);
+        Assert.Equal(small, grownFrom);
+        // A smaller request does not shrink it, and a larger one grows it again.
+        table.Request(grown.Heap, 10);
+        Assert.Equal(40u, table.Acquire(raw, tick: 3, completedTick: 0, Unreleased, out _)!.View.Records);
+        table.Request(grown.Heap, 90);
+        Assert.Equal(90u, table.Acquire(raw, tick: 4, completedTick: 0, Unreleased, out _)!.View.Records);
+
+        // The same heap's view at another address is another heap: the request does not follow the address.
+        var other = new BindlessHeapDescriptor(false, 0x9000, BindlessHeap.ImageRecordBytes, 0);
+        Assert.Equal(1u, table.Acquire(other, tick: 5, completedTick: 0, Unreleased, out _)!.View.Records);
+
+        // A garbage index cannot take more than the guest heap records of set 1.
+        table.Request(raw.ViewKey, uint.MaxValue);
+        Assert.Equal(BindlessHeap.CallRecordFirstIndex,
+            table.Acquire(raw, tick: 6, completedTick: 0, Unreleased, out _)!.View.Records);
+    }
+
+    // The request is kept by heap: a run another heap takes over is not grown for the first one's request.
+    [Fact]
+    public void ARequestSurvivesTheMoveOfItsRun()
+    {
+        var table = new BindlessHeapViewTable(1000);
+        var raw = new BindlessHeapDescriptor(false, 0x1000, BindlessHeap.ImageRecordBytes, 0);
+        var region = table.Acquire(raw, tick: 1, completedTick: 0, Unreleased, out _)!;
+        table.Request(region.Heap, 5);
+
+        var other = new BindlessHeapDescriptor(false, 0x9000, BindlessHeap.ImageRecordBytes, 0);
+        table.Acquire(other, tick: 3, completedTick: 2, static _ => { }, out var moved);
+        Assert.True(moved);
+
+        var back = table.Acquire(raw, tick: 4, completedTick: 3, static _ => { }, out _)!;
+        Assert.Equal(5u, back.View.Records);
+    }
+
     // The records of a run are read again in guest memory where its heap holds their descriptors, each of the size the
     // heap's reads take. Material records can hold 16-byte T#s several hundred bytes in: read as 32 bytes,
     // the next T# followed each one, and the record lost its view the first time it was read again.

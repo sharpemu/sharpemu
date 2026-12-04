@@ -52,8 +52,9 @@ public sealed class BindlessHeapTests
     }
 
     // A T# table read through a 64-bit address at a lane-chosen offset (s_load from user data, no bound on the key) is a
-    // heap record too: the address and the most entries a dense table may have make a raw V# over it, whose packed
-    // records the shader picks by the load's dynamic offset.
+    // heap record too: the address and the records up to the load's immediate make a raw V# over it, whose packed records
+    // the shader picks by the load's dynamic offset. The shader reports the records it reads past that view, so the host
+    // can grow it.
     [Fact]
     public void AnImageReadFromAnAddressTableAtALaneChosenOffsetIsAHeapRecord()
     {
@@ -73,20 +74,22 @@ public sealed class BindlessHeapTests
         var specialization = new ResourceSpecialization();
         Assert.True(ResourceMaterializer.Materialize(plan, Inputs(userData), ref snapshot, ref specialization));
         var view = Assert.Single(snapshot.Heaps);
-        Assert.Equal(new BindlessHeapDescriptor(false, 0x0001_0000, 4096 * BindlessHeap.ImageRecordBytes, 0), view);
-        Assert.Equal(4096u, view.ViewRecords);
+        var records = heap.Immediate / BindlessHeap.ImageRecordBytes + 1;
+        Assert.Equal(new BindlessHeapDescriptor(false, 0x0001_0000, records * BindlessHeap.ImageRecordBytes, 0), view);
+        Assert.Equal(records, view.ViewRecords);
 
         var request = Request(program, bindlessHeap: true);
         Assert.Contains(heap.KeyMemoryIndex, request.IndirectOffsetKeyMemoryIndices);
         var module = Compile(request);
         Assert.Contains((uint)SpirvDecoration.NonUniform, module.Decorations);
         Assert.Contains(SpirvOp.UDiv, module.Opcodes);
+        Assert.Contains(SpirvOp.AtomicUMax, module.Opcodes);
     }
 
-    // The samplers the program loads past such a table bound it, so it is first planned as a dense table. One that names
-    // more images than a draw may bind is planned again with heap records, and its view spans the table only.
+    // The samplers the program loads past such a table say nothing about the entries the shader reads: a key with no bound
+    // of its own is no dense table, and the table is a heap record without preferring heap records.
     [Fact]
-    public void AnAddressTableHeapEndsAtTheSamplersPastIt()
+    public void SamplersPastAnUnboundedAddressTableDoNotBoundIt()
     {
         var program = DirectImageTableTests.CreateProgram(split: false, bitScan: false);
         program = program with
@@ -99,17 +102,13 @@ public sealed class BindlessHeapTests
             }).ToArray(),
         };
 
-        var dense = Extract(program, stage: ShaderStage.Pixel, bindlessHeap: true);
-        Assert.Empty(dense.HeapRecords);
-        Assert.True(dense.DescriptorSources[(int)dense.Info.Images[0].Source].IndirectImage!.Dense);
-
-        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Pixel, Hash, 0, 64, bindlessHeap: true, scalarDataOnDevice: false,
-            preferHeapRecords: true);
+        var plan = Extract(program, stage: ShaderStage.Pixel, bindlessHeap: true);
 
         var record = Assert.Single(plan.HeapRecords);
         var heap = plan.DescriptorSources[(int)record.Source].Heap!;
         var view = plan.DescriptorSources[(int)heap.HeapSource];
-        Assert.Equal(255u * BindlessHeap.ImageRecordBytes, view.Dwords[2].ConstantU32);
+        Assert.Equal((heap.Immediate / BindlessHeap.ImageRecordBytes + 1) * BindlessHeap.ImageRecordBytes, view.Dwords[2].ConstantU32);
+        Assert.Contains(SpirvOp.AtomicUMax, Compile(Request(program, ShaderStage.Pixel, bindlessHeap: true)).Opcodes);
     }
 
     // A sampler read from a heap V# at a lane-chosen offset indexes the sampler array of set 1; its words still load.
@@ -438,7 +437,7 @@ public sealed class BindlessHeapTests
             }
         }
 
-        Assert.Equal(BindlessHeap.MarkWords + (1005u >> (int)BindlessHeap.ClassWordShift), module.HeapClassWord(module.ElementIndexes(arrays[0].Array)[0]));
+        Assert.Equal(BindlessHeap.ClassWordBase + (1005u >> (int)BindlessHeap.ClassWordShift), module.HeapClassWord(module.ElementIndexes(arrays[0].Array)[0]));
     }
 
     // A sampled read has the float declaration alone, and takes the null element of a record that holds an integer view.
