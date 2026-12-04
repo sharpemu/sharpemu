@@ -75,6 +75,9 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
     // ShaderCompileRequest.NativeFloat16Conversions are available.
     public bool NativeFloat16Conversions { get; private init; }
 
+    // As on the presenter's device: shaderRoundingModeRTEFloat32 (ShaderCompileRequest.ShaderRoundingModeRteFloat32Supported).
+    public bool ShaderRoundingModeRteFloat32 { get; private init; }
+
     public bool SupportsGraphicsPipelineLibrary { get; private init; }
 
     private static readonly string[] RenderingExtensionNames =
@@ -155,11 +158,11 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
         }
     }
 
-    public static HeadlessVulkan? TryCreate(bool pipelineBinaries = false)
+    public static HeadlessVulkan? TryCreate(bool pipelineBinaries = false, bool bindlessHeap = false)
     {
         try
         {
-            return Create(pipelineBinaries);
+            return Create(pipelineBinaries, bindlessHeap);
         }
         catch (Exception)
         {
@@ -237,7 +240,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
         }
     }
 
-    private static HeadlessVulkan? Create(bool pipelineBinaries)
+    private static HeadlessVulkan? Create(bool pipelineBinaries, bool bindlessHeap)
     {
         var vk = Vk.GetApi();
         uint instanceVersion = Vk.Version10;
@@ -511,6 +514,31 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             vulkan13Features.PNext = &float16Features;
         }
         var robustBufferAccess2 = (bool)robustness2Features.RobustBufferAccess2 && baseFeatures.RobustBufferAccess;
+        var indexing = new PhysicalDeviceDescriptorIndexingFeatures { SType = StructureType.PhysicalDeviceDescriptorIndexingFeatures };
+        if (bindlessHeap)
+        {
+            var probe = new PhysicalDeviceFeatures2 { SType = StructureType.PhysicalDeviceFeatures2, PNext = &indexing };
+            vk.GetPhysicalDeviceFeatures2(physical, &probe);
+            if (!robustness2Features.NullDescriptor || !indexing.DescriptorBindingUpdateUnusedWhilePending ||
+                !indexing.DescriptorBindingSampledImageUpdateAfterBind || !indexing.DescriptorBindingPartiallyBound ||
+                !indexing.RuntimeDescriptorArray || !indexing.ShaderSampledImageArrayNonUniformIndexing)
+            {
+                vk.DestroyInstance(instance, null);
+                return null;
+            }
+            indexing = new PhysicalDeviceDescriptorIndexingFeatures
+            {
+                SType = StructureType.PhysicalDeviceDescriptorIndexingFeatures,
+                DescriptorBindingUpdateUnusedWhilePending = true,
+                DescriptorBindingSampledImageUpdateAfterBind = true,
+                DescriptorBindingPartiallyBound = true,
+                RuntimeDescriptorArray = true,
+                ShaderSampledImageArrayNonUniformIndexing = true,
+                PNext = vulkan13Features.PNext,
+            };
+            vulkan13Features.PNext = &indexing;
+        }
+        // As on the presenter's device: null descriptors whenever the device has them (the bindless heap requires them).
         var nullDescriptor = (bool)robustness2Features.NullDescriptor;
         if (robustBufferAccess2 || nullDescriptor)
         {

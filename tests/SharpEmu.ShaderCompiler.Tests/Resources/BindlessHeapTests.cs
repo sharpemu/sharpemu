@@ -10,6 +10,41 @@ namespace SharpEmu.ShaderCompiler.Tests.Resources;
 
 public sealed class BindlessHeapTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TheLastRecordOfAFullHeapIsSeparateFromCallRecords(bool sampler)
+    {
+        const uint records = 131072;
+        var bytes = sampler ? BindlessHeap.SamplerRecordBytes : BindlessHeap.ImageRecordBytes;
+        var heap = new BindlessHeapDescriptor(sampler, 0x4000_0000, records, bytes);
+        var view = HeapView.Of(heap, 0, Math.Min(heap.ViewRecords, BindlessHeap.CallRecordFirstIndex));
+        var program = sampler ? ResourceTrackerTests.LaneIndexedSamplerProgram() : ResourceTrackerTests.LaneIndexedImageProgram();
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(Request(program, ShaderStage.Pixel, bindlessHeap: true),
+            out var shader, out var error), error);
+        Gen5MipStatisticsTests.ValidateWhenAvailable(shader.Spirv);
+        var module = new Expressions(shader.Spirv);
+        var slot = sampler ? BindlessHeap.SamplerSlot : 0;
+        var array = Assert.Single(module.Arrays(BindlessHeap.DescriptorBinding(slot))).Array;
+        var indexes = module.ElementIndexes(array, slot);
+        Assert.NotEmpty(indexes);
+        foreach (var index in indexes)
+        {
+            var (offset, word0, word1) = module.HeapViewInputs(index);
+            var values = new Dictionary<uint, uint> { [word0] = view.Word0, [word1] = view.Word1, [offset] = (records - 2) * bytes };
+            if (!sampler)
+            {
+                values[module.HeapClassInput(index)] = 0;
+            }
+            Assert.Equal(records - 2, module.Evaluate(index, values));
+            values[offset] += bytes;
+            Assert.Equal(records - 1, module.Evaluate(index, values));
+            Assert.True(records - 1 < BindlessHeap.CallRecordFirstIndex);
+            values[offset] += bytes;
+            Assert.Equal(BindlessHeap.CallRecordNullIndex, module.Evaluate(index, values));
+        }
+    }
+
     // With the heap set (bindlessHeap), an image read from a heap V# at a lane-chosen offset is a heap record: its reads
     // stay on the host, and the shader takes the element of the record its key picks from descriptor set 1 and marks it
     // for the host. The program has one heap view, whose elements the draw names in two dwords of shader data.
@@ -128,7 +163,9 @@ public sealed class BindlessHeapTests
     {
         var module = Compile(Request(ResourceTrackerTests.LaneIndexedImageProgram(dimension: 2), bindlessHeap: true));
 
-        Assert.Equal([(uint)BindlessHeap.VolumeLayerSlot, (uint)BindlessHeap.VolumeSlot, BindlessHeap.FeedbackBinding], module.SetOneBindings);
+        Assert.Equal([0u, 0u, BindlessHeap.FeedbackBinding], module.SetOneBindings);
+        Assert.Contains(BindlessHeap.DescriptorRow(BindlessHeap.VolumeSlot), module.Constants);
+        Assert.Contains(BindlessHeap.DescriptorRow(BindlessHeap.VolumeLayerSlot), module.Constants);
         Assert.Contains(SpirvOp.ImageQueryLevels, module.Opcodes);
         Assert.Contains((uint)SpirvCapability.ImageQuery, module.Capabilities);
     }
@@ -148,7 +185,8 @@ public sealed class BindlessHeapTests
         Gen5MipStatisticsTests.ValidateWhenAvailable(shader.Spirv);
         var module = new Expressions(shader.Spirv);
         var descriptorBytes = sampler ? BindlessHeap.SamplerRecordBytes : BindlessHeap.ImageRecordBytes;
-        var indexes = module.ElementIndexes(Assert.Single(module.Arrays(sampler ? (uint)BindlessHeap.SamplerSlot : 0u)).Array);
+        var slot = sampler ? BindlessHeap.SamplerSlot : 0;
+        var indexes = module.ElementIndexes(Assert.Single(module.Arrays(BindlessHeap.DescriptorBinding(slot))).Array, slot);
         Assert.NotEmpty(indexes);
         var table = new HeapView(First: 1000, Stride: 440, FieldOffset: 64, Records: 49);
         var packed = new HeapView(First: 7, Stride: descriptorBytes, FieldOffset: 0, Records: 4096);
@@ -296,7 +334,7 @@ public sealed class BindlessHeapTests
         // Loads read integer textures; the cube and depth-compare classes are sampled.
         Assert.Equal([true, true, true, true, false, false, false, false],
             Enumerable.Range(0, BindlessHeap.ImageClasses.Length).Select(BindlessHeap.HoldsIntegers).ToArray());
-        Assert.Equal(BindlessHeap.Capacity * BindlessHeap.ClassBits, BindlessHeap.ClassWords * 32);
+        Assert.Equal(BindlessHeap.LogicalElements * BindlessHeap.ClassBits, BindlessHeap.ClassWords * 32);
         Assert.Equal(BindlessHeap.ClassesPerWord, 1u << (int)BindlessHeap.ClassWordShift);
     }
 
@@ -542,9 +580,22 @@ public sealed class BindlessHeapTests
             return sampled.Opcode == SpirvOp.TypeFloat ? "float" : sampled.Operands[1] != 0 ? "int" : "uint";
         }
 
-        // The indexes of the element pointers into a set-1 array.
-        public List<uint> ElementIndexes(uint array) =>
-            _elementPointers.Where(pointer => pointer.Base == array).Select(pointer => pointer.Index).ToList();
+        // The logical index of each descriptor lookup. Verify that the descriptor itself is read from
+        // the matching feedback row before evaluating the guest offset and bounds checks below.
+        public List<uint> ElementIndexes(uint array, int slot = 0) =>
+            _elementPointers.Where(pointer => pointer.Base == array).Select(pointer =>
+            {
+                var lookup = _definitions[_loads[pointer.Index]];
+                Assert.Equal(SpirvOp.AccessChain, lookup.Opcode);
+                Assert.Equal((BindlessHeap.DescriptorSet, BindlessHeap.FeedbackBinding), _bindings[lookup.Operands[0]]);
+                var word = _definitions[lookup.Operands[^1]];
+                Assert.Equal(SpirvOp.IAdd, word.Opcode);
+                Assert.Equal(BindlessHeap.DescriptorRow(slot), _constants[word.Operands[0]]);
+                return word.Operands[1];
+            }).ToList();
+
+        // How many element pointers the module takes into an array.
+        public int ElementPointers(uint array) => _elementPointers.Count(pointer => pointer.Base == array);
 
         // The load of the class word an image element index is chosen by: the one value its computation shifts that is
         // read from the feedback buffer.

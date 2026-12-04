@@ -145,6 +145,8 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             public int Slot;
             public uint Index;
+            public ulong NativeHandle;
+            public uint Descriptor;
             // The heap view whose run holds the element; null for a call record's element.
             public BindlessHeapViewTable.Region? Region;
             public uint[] Words = [];
@@ -157,6 +159,66 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         private bool _bindlessHeapSupported;
+        // A descriptor can be used by a submitted command until its tick completes. The render thread allocates and
+        // reserves; a descriptor is released on the thread that completes its tick.
+        private sealed class DescriptorSlots(uint capacity)
+        {
+            private readonly System.Collections.Concurrent.ConcurrentStack<uint> _available = new();
+            private uint _next = 1;
+            // The released descriptors in _available, each counted after its push: never more than the stack holds.
+            private long _released;
+            // Descriptors held back for writes that must not fail (TryReserve), not taken or given back yet.
+            private long _reserved;
+
+            private long Free => (long)capacity - _next + Interlocked.Read(ref _released);
+
+            // Holds count descriptors back from unreserved allocations; false when fewer are free.
+            public bool TryReserve(int count)
+            {
+                if (Free - _reserved < count)
+                {
+                    return false;
+                }
+
+                _reserved += count;
+                return true;
+            }
+
+            public void Unreserve(int count) => _reserved -= count;
+
+            // A reserved allocation takes a descriptor TryReserve held back, so it always finds one.
+            public uint Allocate(bool reserved = false)
+            {
+                if (reserved)
+                {
+                    _reserved--;
+                }
+                else if (Free <= _reserved)
+                {
+                    throw Exhausted();
+                }
+
+                if (_available.TryPop(out var descriptor))
+                {
+                    Interlocked.Decrement(ref _released);
+                    return descriptor;
+                }
+
+                return _next < capacity ? _next++ : throw Exhausted();
+            }
+
+            public void Release(uint descriptor)
+            {
+                _available.Push(descriptor);
+                Interlocked.Increment(ref _released);
+            }
+
+            private Exception Exhausted() => SubmissionScheduler.Fatal(
+                $"The bindless heap has used all {capacity} descriptors ({_reserved} reserved for rewrites of moved images).");
+        }
+
+        private DescriptorSlots _imageDescriptors = null!;
+        private DescriptorSlots _samplerDescriptors = null!;
 
         // shaderSampledImageArrayNonUniformIndexing as enabled on the device; it stays enabled when the heap layout is refused.
         private bool _nonUniformSampledImageIndexing;
@@ -236,19 +298,19 @@ internal static unsafe partial class VulkanVideoPresenter
             var stages = ShaderStageFlags.VertexBit | ShaderStageFlags.FragmentBit | ShaderStageFlags.ComputeBit |
                 (_supportsMeshShader ? ShaderStageFlags.MeshBitExt : 0) |
                 (_supportsTessellation ? ShaderStageFlags.TessellationControlBit | ShaderStageFlags.TessellationEvaluationBit : 0);
-            var count = BindlessHeap.ArrayCount + 1;
+            const int count = 3;
             var bindings = stackalloc DescriptorSetLayoutBinding[count];
             var flags = stackalloc DescriptorBindingFlags[count];
-            for (var slot = 0; slot < BindlessHeap.ArrayCount; slot++)
+            for (var i = 0; i < 2; i++)
             {
-                bindings[slot] = new DescriptorSetLayoutBinding
+                bindings[i] = new DescriptorSetLayoutBinding
                 {
-                    Binding = (uint)slot,
-                    DescriptorType = slot < BindlessHeap.ImageKinds.Length ? DescriptorType.SampledImage : DescriptorType.Sampler,
-                    DescriptorCount = BindlessHeap.Capacity,
+                    Binding = i == 0 ? 0u : (uint)BindlessHeap.SamplerSlot,
+                    DescriptorType = i == 0 ? DescriptorType.SampledImage : DescriptorType.Sampler,
+                    DescriptorCount = (uint)(i == 0 ? images : samplers),
                     StageFlags = stages,
                 };
-                flags[slot] = HeapElementFlags;
+                flags[i] = HeapElementFlags;
             }
 
             bindings[count - 1] = new DescriptorSetLayoutBinding
@@ -314,9 +376,11 @@ internal static unsafe partial class VulkanVideoPresenter
             DescriptorSet set;
             Check(_vk.AllocateDescriptorSets(_device, &allocate, &set), "vkAllocateDescriptorSets(bindless heap)");
             _heapSet = set;
+            _imageDescriptors = new DescriptorSlots(sizes[0].DescriptorCount);
+            _samplerDescriptors = new DescriptorSlots(sizes[1].DescriptorCount);
             Console.Error.WriteLine(
-                $"[LOADER][INFO] Bindless heap: set={BindlessHeap.DescriptorSet} image_arrays={BindlessHeap.ImageKinds.Length} " +
-                $"sampler_arrays=2 capacity={BindlessHeap.Capacity}");
+                $"[LOADER][INFO] Bindless heap: set={BindlessHeap.DescriptorSet} image_descriptors={sizes[0].DescriptorCount} " +
+                $"sampler_descriptors={sizes[1].DescriptorCount} view_capacity={BindlessHeap.CallRecordFirstIndex}");
             SetDebugName(ObjectType.DescriptorSet, set.Handle, "SharpEmu bindless heap");
 
             _heapFeedback = new GpuBuffer(_deviceInfo, _scheduler, GpuBufferUsage.DeviceLocal, 0, GpuBuffer.AllFlags, FeedbackBytes);
@@ -343,47 +407,40 @@ internal static unsafe partial class VulkanVideoPresenter
             };
             _heapRegionReleased = ReleaseHeapRegion;
 
-            // Every element is a null view or the null sampler until its record is read.
-            var nullImages = new DescriptorImageInfo[BindlessHeap.Capacity];
-            Array.Fill(nullImages, new DescriptorImageInfo { ImageLayout = ImageLayout.General });
-            var nullSamplers = new DescriptorImageInfo[BindlessHeap.Capacity];
-            Array.Fill(nullSamplers, new DescriptorImageInfo { Sampler = _heapNullSampler });
-            var feedback = new DescriptorBufferInfo { Buffer = _heapFeedback.Handle, Offset = 0, Range = FeedbackBytes };
-            var writes = new WriteDescriptorSet[BindlessHeap.ArrayCount + 1];
-            fixed (DescriptorImageInfo* images = nullImages)
-            fixed (DescriptorImageInfo* samplers = nullSamplers)
-            fixed (WriteDescriptorSet* writePointer = writes)
-            {
-                for (var slot = 0; slot < BindlessHeap.ArrayCount; slot++)
-                {
-                    var image = slot < BindlessHeap.ImageKinds.Length;
-                    writes[slot] = new WriteDescriptorSet
-                    {
-                        SType = StructureType.WriteDescriptorSet,
-                        DstSet = set,
-                        DstBinding = (uint)slot,
-                        DescriptorCount = BindlessHeap.Capacity,
-                        DescriptorType = image ? DescriptorType.SampledImage : DescriptorType.Sampler,
-                        PImageInfo = image ? images : samplers,
-                    };
-                }
+            _heapRegionReleased = ReleaseHeapRegion;
 
-                writes[BindlessHeap.ArrayCount] = new WriteDescriptorSet
-                {
-                    SType = StructureType.WriteDescriptorSet,
-                    DstSet = set,
-                    DstBinding = BindlessHeap.FeedbackBinding,
-                    DescriptorCount = 1,
-                    DescriptorType = DescriptorType.StorageBuffer,
-                    PBufferInfo = &feedback,
-                };
-                _vk.UpdateDescriptorSets(_device, (uint)writes.Length, writePointer, 0, null);
-            }
+            // Unresolved records map to zero. Every other slot is written before its index is published.
+            var image = new DescriptorImageInfo { ImageLayout = ImageLayout.General };
+            var sampler = new DescriptorImageInfo { Sampler = _heapNullSampler };
+            var feedback = new DescriptorBufferInfo { Buffer = _heapFeedback.Handle, Range = FeedbackBytes };
+            var writes = stackalloc WriteDescriptorSet[3];
+            writes[0] = new WriteDescriptorSet
+            {
+                SType = StructureType.WriteDescriptorSet, DstSet = set, DescriptorCount = 1,
+                DescriptorType = DescriptorType.SampledImage, PImageInfo = &image,
+            };
+            writes[1] = new WriteDescriptorSet
+            {
+                SType = StructureType.WriteDescriptorSet, DstSet = set, DstBinding = (uint)BindlessHeap.SamplerSlot, DescriptorCount = 1,
+                DescriptorType = DescriptorType.Sampler, PImageInfo = &sampler,
+            };
+            writes[2] = new WriteDescriptorSet
+            {
+                SType = StructureType.WriteDescriptorSet, DstSet = set, DstBinding = BindlessHeap.FeedbackBinding, DescriptorCount = 1,
+                DescriptorType = DescriptorType.StorageBuffer, PBufferInfo = &feedback,
+            };
+            _vk.UpdateDescriptorSets(_device, 3, writes, 0, null);
         }
 
         private void DestroyBindlessHeap()
         {
-            // The image cache disposes every slot after this, the ones the heap holds too.
+            if (_imageCache is { } images && ReferenceEquals(images.HeapBackingMoves, this))
+            {
+                images.HeapBackingMoves = null;
+            }
+
+            // The image cache disposes every slot after this, the ones the heap holds too. Backings an exchange retired while
+            // the heap named them are not slots: they are freed after the current tick, as an exchange without the heap does.
             foreach (var image in _heapEntriesByImage.Keys)
             {
                 image.HeapChanged = null;
@@ -560,10 +617,11 @@ internal static unsafe partial class VulkanVideoPresenter
                     }
                     else
                     {
-                        WriteHeapImage(entry.Slot, entry.Index, default);
+                        WriteHeapImage(entry, default);
                     }
 
-                    released?.Invoke();
+                    // The view's last element of a retired backing may go here while an element of the new backing stays.
+                    SettleHeapImage(previous);
                 }
             }
 
@@ -793,7 +851,10 @@ internal static unsafe partial class VulkanVideoPresenter
                     view = AcquireHeapImage(entry, numericClass);
                 }
 
-                WriteHeapImage(entry.Slot, entry.Index, view);
+                WriteHeapImage(entry, view);
+                // The element names the new view's backing only once set 1 holds the view: until then it still names the
+                // view it held, whose backing stays allocated.
+                entry.BackingGeneration = generation;
             }
 
             // A deleted image is freed once no element of the heap names its view.
@@ -918,21 +979,72 @@ internal static unsafe partial class VulkanVideoPresenter
             return released;
         }
 
-        private void WriteHeapImage(int slot, uint index, ImageView view)
+        void IHeapBackingMoves.CancelRewrite(CachedImage image)
+        {
+            if (!_heapEntriesByImage.TryGetValue(image, out var entries))
+            {
+                return;
+            }
+
+            foreach (var entry in entries)
+            {
+                if (entry.RewriteReserved)
+                {
+                    entry.RewriteReserved = false;
+                    _imageDescriptors.Unreserve(1);
+                }
+            }
+        }
+
+        private void WriteHeapImage(HeapEntry entry, ImageView view)
         {
             var info = new DescriptorImageInfo { ImageView = view, ImageLayout = ImageLayout.General };
-            var write = new WriteDescriptorSet
+            WriteHeapDescriptor(entry, view.Handle, info, DescriptorType.SampledImage, _imageDescriptors);
+            WriteHeapElementClass(entry.Index);
+        }
+
+        private void WriteHeapDescriptor(HeapEntry entry, ulong handle, DescriptorImageInfo info, DescriptorType type, DescriptorSlots slots)
+        {
+            // The next write of an element whose image's backing moved takes the descriptor reserved for it, or gives it back.
+            var reserved = entry.RewriteReserved;
+            entry.RewriteReserved = false;
+            if (reserved && (handle == 0 || entry.NativeHandle == handle))
             {
-                SType = StructureType.WriteDescriptorSet,
-                DstSet = _heapSet,
-                DstBinding = (uint)slot,
-                DstArrayElement = index,
-                DescriptorCount = 1,
-                DescriptorType = DescriptorType.SampledImage,
-                PImageInfo = &info,
-            };
-            _vk.UpdateDescriptorSets(_device, 1, &write, 0, null);
-            WriteHeapElementClass(index);
+                slots.Unreserve(1);
+                reserved = false;
+            }
+
+            if (entry.NativeHandle == handle)
+            {
+                return;
+            }
+            uint descriptor = 0;
+            if (handle != 0)
+            {
+                descriptor = slots.Allocate(reserved);
+                var write = new WriteDescriptorSet
+                {
+                    SType = StructureType.WriteDescriptorSet,
+                    DstSet = _heapSet,
+                    DstBinding = BindlessHeap.DescriptorBinding(entry.Slot),
+                    DstArrayElement = descriptor,
+                    DescriptorCount = 1,
+                    DescriptorType = type,
+                    PImageInfo = &info,
+                };
+                _vk.UpdateDescriptorSets(_device, 1, &write, 0, null);
+            }
+
+            // The queue publishes the new index after earlier draws using the old descriptor.
+            _ = BeginBatchedGuestCommands();
+            _heapFeedback!.Fill(((ulong)BindlessHeap.DescriptorRow(entry.Slot) + entry.Index) * sizeof(uint), sizeof(uint), descriptor);
+            var previous = entry.Descriptor;
+            if (previous != 0)
+            {
+                _bufferCache.QueueResourceRetirement(() => slots.Release(previous));
+            }
+            entry.Descriptor = descriptor;
+            entry.NativeHandle = handle;
         }
 
         // The numeric class of the element at index, for the shaders: that of the integer view an array holds there (the
@@ -978,17 +1090,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var info = new DescriptorImageInfo { Sampler = sampler };
-            var write = new WriteDescriptorSet
-            {
-                SType = StructureType.WriteDescriptorSet,
-                DstSet = _heapSet,
-                DstBinding = (uint)entry.Slot,
-                DstArrayElement = entry.Index,
-                DescriptorCount = 1,
-                DescriptorType = DescriptorType.Sampler,
-                PImageInfo = &info,
-            };
-            _vk.UpdateDescriptorSets(_device, 1, &write, 0, null);
+            WriteHeapDescriptor(entry, sampler.Handle == _heapNullSampler.Handle ? 0 : sampler.Handle, info, DescriptorType.Sampler, _samplerDescriptors);
         }
 
         // Heap images whose contents, layout or registration changed: a replaced image is found again, a CPU-written one
@@ -1016,7 +1118,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
 
                 var first = entries[0];
-                if (!image.Registered || image.DepthOwner.IsValid || image.Binding.NeedsRebind ||
+                if (!image.Registered || image.DepthOwner.IsValid || image.Binding.NeedsRebind || HoldsRetiredBacking(image, entries) ||
                     !_imageCache.TryGetImage(first.ImageIdentifier, out var found) || !ReferenceEquals(found, image))
                 {
                     // An element that named a view of a retired backing takes a view of the new backing in the descriptor

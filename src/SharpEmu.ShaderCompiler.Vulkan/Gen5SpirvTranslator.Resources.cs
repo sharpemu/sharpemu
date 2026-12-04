@@ -2704,7 +2704,7 @@ public static partial class Gen5SpirvTranslator
                 SpirvStorageClass.UniformConstant);
             _module.AddName(variable, numericClass == ImageNumericClass.Float ? $"heapArray{slot}" : $"heapArray{slot}{numericClass}");
             _module.AddDecoration(variable, SpirvDecoration.DescriptorSet, BindlessHeap.DescriptorSet);
-            _module.AddDecoration(variable, SpirvDecoration.Binding, (uint)slot);
+            _module.AddDecoration(variable, SpirvDecoration.Binding, BindlessHeap.DescriptorBinding(slot));
             _interfaces.Add(variable);
             _heapArrays[(slot, numericClass)] = variable;
             return variable;
@@ -2715,8 +2715,11 @@ public static partial class Gen5SpirvTranslator
             ImageNumericClass numericClass = ImageNumericClass.Float)
         {
             var array = HeapArray(slot, elementType, numericClass);
+            var word = IAdd(UInt(BindlessHeap.DescriptorRow(slot)), index);
+            var descriptor = Load(_uintType, BlockWordPointer(HeapFeedback(), word));
+            _module.AddDecoration(descriptor, SpirvDecoration.NonUniform);
             var pointer = _module.AddInstruction(
-                SpirvOp.AccessChain, _module.TypePointer(SpirvStorageClass.UniformConstant, elementType), array, index);
+                SpirvOp.AccessChain, _module.TypePointer(SpirvStorageClass.UniformConstant, elementType), array, descriptor);
             _module.AddDecoration(pointer, SpirvDecoration.NonUniform);
             var value = Load(elementType, pointer);
             _module.AddDecoration(value, SpirvDecoration.NonUniform);
