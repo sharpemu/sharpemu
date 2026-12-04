@@ -448,8 +448,8 @@ public sealed class AmprAmmTests
         {
             (c => c.Map(a, Page, 0, CpuReadWrite), AmmRecordSize),
             (c => c.MapWithGpuMaskId(a, Page, 0, CpuReadWrite, 1), AmmRecordSize),
-            (c => c.MapDirect(a, 0, Page, 0, CpuReadWrite), AmmRecordSize),
-            (c => c.MapDirectWithGpuMaskId(a, 0, Page, 0, CpuReadWrite), AmmRecordSize),
+            (c => c.MapDirect(a, 0, Page, 0, CpuReadWrite), 48),
+            (c => c.MapDirectWithGpuMaskId(a, 0, Page, 0, CpuReadWrite), 48),
             (c => c.Unmap(a, Page), AmmRecordSize),
             (c => c.Remap(b, a, Page, CpuReadWrite), AmmRecordSize),
             (c => c.RemapWithGpuMaskId(b, a, Page, CpuReadWrite, 1), AmmRecordSize),
@@ -459,10 +459,10 @@ public sealed class AmprAmmTests
             (c => c.ModifyProtectWithGpuMaskId(a, Page, CpuRead, 3, 1), AmmRecordSize),
             (c => c.ModifyMtypeProtect(a, Page, 1, CpuRead, 3), AmmRecordSize),
             (c => c.ModifyMtypeProtectWithGpuMaskId(a, Page, 1, CpuRead, 3, 1), AmmRecordSize),
-            (c => c.MapAsPrt(a, Page), AmmPrtRecordSize),
+            (c => c.MapAsPrt(a, Page), 12),
             (c => c.AllocatePaForPrt(a, Page, 0, CpuReadWrite), AmmPrtRecordSize),
             (c => c.RemapIntoPrt(b, a, Page, CpuReadWrite), AmmRecordSize),
-            (c => c.UnmapToPrt(a, Page), AmmPrtRecordSize),
+            (c => c.UnmapToPrt(a, Page), 12),
         };
         foreach (var (record, size) in recorders)
         {
@@ -475,8 +475,8 @@ public sealed class AmprAmmTests
 
         Assert.Equal((int)AmmRecordSize, amm.Measure(AmprExports.AmmMeasureCommandSizeMap, a, Page, 0, CpuReadWrite));
         Assert.Equal((int)AmmRecordSize, amm.Measure(AmprExports.AmmMeasureCommandSizeMapWithGpuMaskId, a, Page, 0, CpuReadWrite, 1));
-        Assert.Equal((int)AmmRecordSize, amm.Measure(AmprExports.AmmMeasureCommandSizeMapDirect, a, 0, Page, 0, CpuReadWrite));
-        Assert.Equal((int)AmmRecordSize, amm.Measure(AmprExports.AmmMeasureCommandSizeMapDirectWithGpuMaskId, a, 0, Page, 0, CpuReadWrite, 1));
+        Assert.Equal(48, amm.Measure(AmprExports.AmmMeasureCommandSizeMapDirect, a, 0, Page, 0, CpuReadWrite));
+        Assert.Equal(48, amm.Measure(AmprExports.AmmMeasureCommandSizeMapDirectWithGpuMaskId, a, 0, Page, 0, CpuReadWrite, 1));
         Assert.Equal((int)AmmRecordSize, amm.Measure(AmprExports.AmmMeasureCommandSizeUnmap, a, Page));
         Assert.Equal((int)AmmRecordSize, amm.Measure(AmprExports.AmmMeasureCommandSizeRemap, b, a, Page, CpuReadWrite));
         Assert.Equal((int)AmmRecordSize, amm.Measure(AmprExports.AmmMeasureCommandSizeRemapWithGpuMaskId, b, a, Page, CpuReadWrite, 1));
@@ -486,7 +486,7 @@ public sealed class AmprAmmTests
         Assert.Equal((int)AmmRecordSize, amm.Measure(AmprExports.AmmMeasureCommandSizeModifyProtectWithGpuMaskId, a, Page, CpuRead, 3, 1));
         Assert.Equal((int)AmmRecordSize, amm.Measure(AmprExports.AmmMeasureCommandSizeModifyMtypeProtect, a, Page, 1, CpuRead, 3));
         Assert.Equal((int)AmmRecordSize, amm.Measure(AmprExports.AmmMeasureCommandSizeModifyMtypeProtectWithGpuMaskId, a, Page, 1, CpuRead, 3, 1));
-        Assert.Equal((int)AmmPrtRecordSize, amm.Measure(AmprExports.AmmMeasureCommandSizeMapAsPrt, a, Page));
+        Assert.Equal(12, amm.Measure(AmprExports.AmmMeasureCommandSizeMapAsPrt, a, Page));
         Assert.Equal((int)AmmPrtRecordSize, amm.Measure(AmprExports.AmmMeasureCommandSizeAllocatePaForPrt, a, Page, 0, CpuReadWrite));
     }
 

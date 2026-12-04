@@ -352,16 +352,30 @@ public static partial class AmprExports
             return SetAmmResult(ctx, KernelEperm);
         }
 
-        // The record carries the kind, protection, range and the source range or direct offset. A protect
-        // command puts its mask and memory type in the last eight bytes instead.
-        Span<byte> record = stackalloc byte[(int)AmmCommandRecordSize(command.Kind)];
+        Span<byte> record = stackalloc byte[(int)AmmCommandRecordSize(command.Kind, command.DirectOffset.HasValue)];
         record.Clear();
-        if (record.Length == (int)AmmPrtRecordSize)
+        if (command.Kind is AmmCommandKind.AllocatePaForPrt or AmmCommandKind.MapAsPrt or AmmCommandKind.UnmapToPrt)
         {
-            BinaryPrimitives.WriteUInt64LittleEndian(record, command.Address | (ulong)command.Kind | ((ulong)(uint)command.Type << 5));
-            BinaryPrimitives.WriteUInt64LittleEndian(record[0x08..], command.Size | ((ulong)(uint)command.Protection & (AmmPageSize - 1)));
+            var header = command.Kind switch
+            {
+                AmmCommandKind.MapAsPrt => 0x8221u,
+                AmmCommandKind.UnmapToPrt => 0x228u,
+                _ => 0x326u | (((uint)command.Type & 31) << 27) |
+                    ((((uint)command.Protection | (((uint)command.Protection >> 1) & 0x141)) & 0x7fff) << 12),
+            };
+            var length = command.Kind == AmmCommandKind.UnmapToPrt
+                ? (uint)(command.Size >> 9) & 0xffffffe0
+                : (uint)(command.Size >> 12) & 0x1ffffffc;
+            if (command.Kind == AmmCommandKind.AllocatePaForPrt)
+            {
+                length |= 0x40000000;
+                BinaryPrimitives.WriteUInt32LittleEndian(record[12..], 0x3fb);
+            }
+            BinaryPrimitives.WriteUInt32LittleEndian(record, header);
+            BinaryPrimitives.WriteUInt32LittleEndian(record[4..], (uint)(command.Address >> 14));
+            BinaryPrimitives.WriteUInt32LittleEndian(record[8..], length | (uint)(command.Address >> 46 & 3));
         }
-        else
+        else if (!command.DirectOffset.HasValue)
         {
             BinaryPrimitives.WriteUInt32LittleEndian(record, (uint)command.Kind);
             BinaryPrimitives.WriteUInt32LittleEndian(record[0x04..], unchecked((uint)command.Protection));
@@ -381,15 +395,8 @@ public static partial class AmprExports
         lock (state)
         {
             command.RecordOffset = state.WriteOffset;
-        }
-
-        if (!AppendCommandBufferRecord(ctx, commandBuffer, record))
-        {
-            return SetAmmResult(ctx, KernelEbusy);
-        }
-
-        lock (state)
-        {
+            if (!AppendCommandBufferRecord(ctx, commandBuffer, record))
+                return SetAmmResult(ctx, KernelEbusy);
             state.AmmCommands.Add(command);
         }
 
@@ -397,10 +404,13 @@ public static partial class AmprExports
         return SetAmmResult(ctx, 0);
     }
 
-    private static ulong AmmCommandRecordSize(AmmCommandKind kind) =>
-        kind is AmmCommandKind.MapAsPrt or AmmCommandKind.UnmapToPrt or AmmCommandKind.AllocatePaForPrt
-            ? AmmPrtRecordSize
-            : AmmRecordSize;
+    private static ulong AmmCommandRecordSize(AmmCommandKind kind, bool direct = false) => kind switch
+    {
+        AmmCommandKind.MapAsPrt or AmmCommandKind.UnmapToPrt => 12,
+        AmmCommandKind.AllocatePaForPrt => 16,
+        AmmCommandKind.Map when direct => 48,
+        _ => AmmRecordSize,
+    };
 
     private static bool IsAmmRange(ulong address, ulong size) =>
         size != 0 && address % AmmPageSize == 0 && size % AmmPageSize == 0 &&
