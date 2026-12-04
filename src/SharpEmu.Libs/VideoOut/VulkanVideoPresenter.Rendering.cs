@@ -166,6 +166,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 owner._preparation = null;
                 if (!owner._worker)
                 {
+                    owner._contentUploads?.EndPreparation();
                     owner._bufferCache.EndPreparation();
                 }
 
@@ -666,6 +667,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _preparation = (_sparePreparation ??= new RenderPreparation(this)).Open(_bufferCache.GetTransferRing(GpuBufferUsage.Stream, 0).RetainUpcomingAllocations());
             // An owner merged while the scope is open retires only after it closes: the scope's bindings may still name it.
             _bufferCache.BeginPreparation();
+            _contentUploads?.BeginPreparation();
             return _preparation;
         }
 
@@ -760,7 +762,7 @@ internal static unsafe partial class VulkanVideoPresenter
             PrepareStencilFeedback(bindings);
 
             var command = BeginBatchedGuestTransferCommands();
-            foreach (var binding in bindings)
+            for (var index = 0; index < bindings.Length; index++)
             {
                 if (binding.IsHostMovie || binding.CachedImage is not { } image)
                 {
