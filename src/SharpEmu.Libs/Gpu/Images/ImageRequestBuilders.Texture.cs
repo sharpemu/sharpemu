@@ -185,7 +185,8 @@ public static partial class ImageRequestBuilders
     {
         // The image's levels count from its first resident guest level.
         var baseLevel = descriptor.BaseLevel - firstLevel;
-        var mapping = shape.Storage || shaderConversion ? default : ViewFormatRules.ComponentMapping(DestinationSwizzle(descriptor));
+        var mapping = shape.Storage || shaderConversion ? default :
+            ViewFormatRules.ComponentMapping(DestinationSwizzle(descriptor), GuestPixelFormats.HostComponentOrder(descriptor.Format));
         var usage = shape.Storage ? ImageUsageFlags.StorageBit : ImageUsageFlags.SampledBit;
         if (shape.Volume)
         {

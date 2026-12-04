@@ -249,22 +249,22 @@ public static class ViewFormatRules
         return true;
     }
 
-    private static ComponentSwizzle ToComponentSwizzle(uint selector) => (ComponentSelector)selector switch
+    private static ComponentSwizzle ToComponentSwizzle(uint selector, ColorComponentMap order) => (ComponentSelector)selector switch
     {
         ComponentSelector.Zero => ComponentSwizzle.Zero,
         ComponentSelector.One => ComponentSwizzle.One,
-        ComponentSelector.Red => ComponentSwizzle.R,
-        ComponentSelector.Green => ComponentSwizzle.G,
-        ComponentSelector.Blue => ComponentSwizzle.B,
-        ComponentSelector.Alpha => ComponentSwizzle.A,
+        >= ComponentSelector.Red and <= ComponentSelector.Alpha =>
+            (ComponentSwizzle)((uint)ComponentSwizzle.R + order.Map(selector - (uint)ComponentSelector.Red)),
         _ => throw SubmissionScheduler.Fatal($"The component selector is unknown: selector={selector}."),
     };
 
-    public static ComponentMapping ComponentMapping(uint swizzle) => new(
-        ToComponentSwizzle(DestinationSelect(swizzle, 0)),
-        ToComponentSwizzle(DestinationSelect(swizzle, 1)),
-        ToComponentSwizzle(DestinationSelect(swizzle, 2)),
-        ToComponentSwizzle(DestinationSelect(swizzle, 3)));
+    public static ComponentMapping ComponentMapping(uint swizzle) => ComponentMapping(swizzle, ColorComponentMap.Identity);
+
+    internal static ComponentMapping ComponentMapping(uint swizzle, ColorComponentMap order) => new(
+        ToComponentSwizzle(DestinationSelect(swizzle, 0), order),
+        ToComponentSwizzle(DestinationSelect(swizzle, 1), order),
+        ToComponentSwizzle(DestinationSelect(swizzle, 2), order),
+        ToComponentSwizzle(DestinationSelect(swizzle, 3), order));
 
     public static Format SrgbStorageFormat(Format imageFormat) => imageFormat switch
     {
