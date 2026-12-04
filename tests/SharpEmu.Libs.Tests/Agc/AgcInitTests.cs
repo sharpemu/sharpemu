@@ -14,6 +14,22 @@ public sealed class AgcInitTests
     private const ulong BaseAddress = 0x1_0000_0000;
 
     [Fact]
+    public void GraphicsModeQueryUpdatesOnlyTheDestinationByte()
+    {
+        var memory = new FakeCpuMemory(BaseAddress, 2);
+        var ctx = new CpuContext(memory, Generation.Gen5) { [CpuRegister.Rdi] = BaseAddress + 1 };
+        Assert.True(memory.TryWrite(BaseAddress, new byte[] { 0xAB, 0xFF }));
+        Assert.Equal(0, AgcExports.GetIsTrinityMode(ctx));
+        var bytes = new byte[2];
+        Assert.True(memory.TryRead(BaseAddress, bytes));
+        Assert.Equal(new byte[] { 0xAB, 0 }, bytes);
+        ctx[CpuRegister.Rdi] = BaseAddress + 2;
+        Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT, AgcExports.GetIsTrinityMode(ctx));
+        ctx[CpuRegister.Rdi] = 0;
+        Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT, AgcExports.GetIsTrinityMode(ctx));
+    }
+
+    [Fact]
     public void Init_Version12_WritesGraphicsState()
     {
         var memory = new FakeCpuMemory(BaseAddress, 0x1000);

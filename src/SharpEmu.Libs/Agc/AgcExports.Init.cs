@@ -126,17 +126,12 @@ public static partial class AgcExports
         LibraryName = "libSceAgc")]
     public static int GetIsTrinityMode(CpuContext ctx)
     {
+        // The mode byte is always written: a null or unwritable destination is a memory fault.
         var output = ctx[CpuRegister.Rdi];
-        if (output != 0)
-        {
-            Span<byte> value = [SharpEmu.Libs.Kernel.ConsoleHardware.IsPro ? (byte)1 : (byte)0];
-            if (!ctx.Memory.TryWrite(output, value))
-            {
-                return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
-            }
-        }
-
-        return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_OK);
+        Span<byte> value = [SharpEmu.Libs.Kernel.ConsoleHardware.IsPro ? (byte)1 : (byte)0];
+        return SetReturn(ctx, output != 0 && ctx.Memory.TryWrite(output, value)
+            ? OrbisGen2Result.ORBIS_GEN2_OK
+            : OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
     }
 
     private static int ReturnRegisterDefaults(CpuContext ctx, bool internalDefaults)
