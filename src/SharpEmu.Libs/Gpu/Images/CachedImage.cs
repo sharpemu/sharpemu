@@ -591,6 +591,7 @@ public sealed unsafe partial class CachedImage : IDisposable
         {
             var before = GpuWriteSequence;
             GpuWriteSequence = Interlocked.Increment(ref _gpuWriteCounter);
+            ContentSequence = GpuWriteSequence;
             NoteLayerWrite(before, firstLayer, layerCount);
         }
 
@@ -626,6 +627,10 @@ public sealed unsafe partial class CachedImage : IDisposable
 
         written.AsSpan((int)first, (int)Math.Min(count, layers - first)).Fill(GpuWriteSequence);
     }
+
+    // The GPU write the image contents reflect. A copy from a same-layout alias takes the
+    // source's sequence, so the alias is not copied back while neither image is written again.
+    public long ContentSequence { get; set; }
 
     public void ClearGpuModified() => _gpuModified = false;
 

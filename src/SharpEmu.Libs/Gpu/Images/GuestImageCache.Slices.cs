@@ -854,6 +854,11 @@ public sealed partial class GuestImageCache
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageAcquire);
         _preparedStencilBuffers = request.Role == ImageRole.DepthTarget ? PrepareStencilBuffers(imageIdentifier, in request) : null;
+        if (request.Role == ImageRole.Texture)
+        {
+            HandOverNewerImagesToTexture(imageIdentifier);
+        }
+
         try
         {
             ApplySliceUseLocked(imageIdentifier, in request);

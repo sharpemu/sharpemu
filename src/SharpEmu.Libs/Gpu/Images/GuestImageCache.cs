@@ -227,6 +227,76 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         }
     }
 
+    // The same hand-over for a texture that already exists: it holds guest contents, and an image of another shape
+    // has drawn into its memory since (a transient heap; Ghost of Yotei's upscaler samples R16F 1080p memory that its
+    // dynamic-resolution R8 targets draw each frame, and kept the bytes of the frame the texture was made in).
+    // Another size of the same surface that drew since gives its shared rectangle, as it does to a new size.
+    private void HandOverNewerImagesToTexture(ResourceSlotIdentifier imageIdentifier)
+    {
+        GuestSpan range;
+        using (var held = _lock.Hold())
+        {
+            if (_slots.TryGet(imageIdentifier) is not { } image)
+            {
+                return;
+            }
+
+            if (image.Registered)
+            {
+                SyncResizedSibling(imageIdentifier);
+            }
+
+            if (!HasNewerImageOfAnotherShape(imageIdentifier, image))
+            {
+                return;
+            }
+
+            range = image.Description.Data;
+        }
+
+        if (!PublishPartlyWrittenImages(range.Address, range.Size, wholeImages: true))
+        {
+            return;
+        }
+
+        using (var held = _lock.Hold())
+        {
+            _slots.TryGet(imageIdentifier)?.MarkBufferModified();
+        }
+    }
+
+    // Whether a texture use must first take what another image drew into its memory (HandOverNewerImagesToTexture).
+    private bool HasNewerImageContents(ResourceSlotIdentifier imageIdentifier, CachedImage image) =>
+        image.Registered && (FindNewerResizedSibling(imageIdentifier).IsValid || HasNewerImageOfAnotherShape(imageIdentifier, image));
+
+    // Whether this guest-content texture shares its start address with a GPU-written image of another extent or pitch, the
+    // overlap a new image takes over at its creation (LookUpImage); same-layout aliases and resize siblings keep their own
+    // copies (SynchronizeAliases, SyncResizedSibling). Such images are over the texture's first byte. The caller holds the lock.
+    private bool HasNewerImageOfAnotherShape(ResourceSlotIdentifier imageIdentifier, CachedImage image)
+    {
+        ref readonly var info = ref image.Description;
+        if (!image.Registered || image.IsGpuModified || image.DepthOwner.IsValid || info.IsDepth || ImageDescription.IsEmptyRange(info.Data))
+        {
+            return false;
+        }
+
+        foreach (var otherIdentifier in FindImagesInRange(info.Data.Address, 1, pageOverlap: false))
+        {
+            if (otherIdentifier != imageIdentifier &&
+                _slots.TryGet(otherIdentifier) is { Registered: true, IsGpuModified: true, SafeToDownload: true, RawWriteAfterGpuWrite: false } other &&
+                !other.DepthOwner.IsValid && !other.Description.IsDepth && other.Description.Data.Address == info.Data.Address &&
+                (other.Description.Extent.Width != info.Extent.Width || other.Description.Extent.Height != info.Extent.Height ||
+                 other.Description.Pitch != info.Pitch) &&
+                !IsSameLayoutAlias(info, other.Description) && !IsResizeSibling(info, other.Description) &&
+                !HasNewerHandedOverImage(otherIdentifier, other))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private ResourceSlotIdentifier LookUpImage(ref ImageRequest request, bool exactFormat)
     {
         using var held = _lock.Hold();
@@ -433,16 +503,22 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
                 inserted.MarkBufferModified();
             }
 
-            foreach (var candidate in candidates)
+            // A synced resize sibling already holds the newest content in its own layout: handing
+            // the other size over through guest memory would refresh it from bytes laid out for
+            // the other extent (port of edea2afa onto #1130's handover).
+            if (!SyncResizedSibling(result))
             {
-                if (_slots.TryGet(candidate) is { IsGpuModified: true } overlapped &&
-                    overlapped.Description.Data.Address == inserted.Description.Data.Address &&
-                    (overlapped.Description.Extent.Width != inserted.Description.Extent.Width ||
-                     overlapped.Description.Extent.Height != inserted.Description.Extent.Height ||
-                     overlapped.Description.Pitch != inserted.Description.Pitch))
+                foreach (var candidate in candidates)
                 {
-                    _insertedOverGpuImages = result;
-                    break;
+                    if (_slots.TryGet(candidate) is { IsGpuModified: true } overlapped &&
+                        overlapped.Description.Data.Address == inserted.Description.Data.Address &&
+                        (overlapped.Description.Extent.Width != inserted.Description.Extent.Width ||
+                         overlapped.Description.Extent.Height != inserted.Description.Extent.Height ||
+                         overlapped.Description.Pitch != inserted.Description.Pitch))
+                    {
+                        _insertedOverGpuImages = result;
+                        break;
+                    }
                 }
             }
         }
@@ -595,6 +671,11 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         }
 
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageAcquire);
+        if (request.Role == ImageRole.Texture)
+        {
+            HandOverNewerImagesToTexture(imageIdentifier);
+        }
+
         using var held = _lock.Hold();
         var image = _slots[imageIdentifier];
         TouchImage(image);
@@ -611,6 +692,12 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     private void AcquireTextureCore(ResourceSlotIdentifier imageIdentifier, CachedImage image, in ImageRequest request)
     {
         var hasData = !ImageDescription.IsEmptyRange(image.Description.Data);
+        if (hasData)
+        {
+            // Before a storage use marks the image written: that would make it the newest alias.
+            SynchronizeAliases(imageIdentifier);
+        }
+
         if (request.Role == ImageRole.StorageImage)
         {
             MarkImageGpuWrite(image);
@@ -695,6 +782,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     {
         // A view of some layers writes those layers alone (CachedImage.LayerWriteSequence).
         var (firstLayer, layerCount) = image.Description.IsVolume ? (0u, uint.MaxValue) : (request.View.BaseLayer, request.View.LayerCount);
+        SynchronizeAliases(imageIdentifier);
         MarkImageGpuWrite(image, packedAttachment, firstLayer, layerCount);
         image.Uses.RenderTarget = true;
         TraceVolumeState("color-acquire", image, request);
@@ -793,6 +881,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             ReleaseLeftStencilPlane(imageIdentifier, image.Description.Stencil);
         }
 
+        SynchronizeAliases(imageIdentifier);
         MarkImageGpuWrite(image, advanceOrder: writes);
         image.Uses.DepthTarget = true;
         TraceVolumeState("depth-acquire", image, request);
