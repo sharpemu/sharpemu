@@ -38,6 +38,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
         StorageImageExtendedFormats = features.ShaderStorageImageExtendedFormats;
         StorageImageMultisample = features.ShaderStorageImageMultisample;
         ShaderInt64 = features.ShaderInt64;
+        ShaderFloat64 = features.ShaderFloat64;
         SupportsClipDistance = features.ShaderClipDistance;
         SupportsCullDistance = features.ShaderCullDistance;
         SupportsTessellation = features.TessellationShader;
@@ -126,6 +127,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
     public bool StorageImageExtendedFormats { get; }
 
     public bool ShaderInt64 { get; }
+    public bool ShaderFloat64 { get; }
 
     public bool ValidationEnabled => _debugUtils is not null;
 
@@ -462,6 +464,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             ShaderResourceMinLod = baseFeatures.ShaderResourceMinLod,
             ShaderSampledImageArrayDynamicIndexing = baseFeatures.ShaderSampledImageArrayDynamicIndexing,
             ShaderInt64 = baseFeatures.ShaderInt64,
+            ShaderFloat64 = baseFeatures.ShaderFloat64,
             ShaderClipDistance = baseFeatures.ShaderClipDistance,
             ShaderCullDistance = baseFeatures.ShaderCullDistance,
             RobustBufferAccess = baseFeatures.RobustBufferAccess,
