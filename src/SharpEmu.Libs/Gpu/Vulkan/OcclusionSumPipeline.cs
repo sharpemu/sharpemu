@@ -11,6 +11,7 @@ namespace SharpEmu.Libs.Gpu.Vulkan;
 internal sealed unsafe class OcclusionSumPipeline : IDisposable
 {
     private readonly GpuDeviceInfo _device;
+    private readonly ulong _shaderHash;
     private DescriptorSetLayout _setLayout;
     private PipelineLayout _layout;
     private Pipeline _pipeline;
@@ -40,6 +41,7 @@ internal sealed unsafe class OcclusionSumPipeline : IDisposable
             };
             Check(device.Vk.CreatePipelineLayout(device.Device, &layoutInfo, null, out _layout));
             var spirv = SpirvOcclusionSum.Create();
+            _shaderHash = GpuCheckpoints.HashProgram(spirv);
             fixed (byte* code = spirv)
             {
                 var info = new ShaderModuleCreateInfo
@@ -118,6 +120,9 @@ internal sealed unsafe class OcclusionSumPipeline : IDisposable
             };
             _device.Vk.CmdPushConstants(command, _layout, ShaderStageFlags.ComputeBit, 0, 28, push);
             NativeBindingEpoch.Advance();
+            if (GpuCheckpoints.Enabled)
+                GpuCheckpoints.Record(command, RecordedOperation.OcclusionSum, scheduler.CurrentTick,
+                    1, 1, 1, count, firstWord, cs: _shaderHash);
             _device.Vk.CmdDispatch(command, 1, 1, 1);
             output.NoteGpuWrite(outputOffset, 8);
             Barrier(command);

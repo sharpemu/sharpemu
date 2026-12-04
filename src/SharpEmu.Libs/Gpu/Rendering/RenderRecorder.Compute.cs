@@ -3,7 +3,9 @@
 
 using SharpEmu.HLE;
 using SharpEmu.HLE.Diagnostics;
+using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Pipelines;
+using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.ShaderCompiler.Vulkan;
 using Silk.NET.Vulkan;
 
@@ -17,8 +19,11 @@ internal sealed partial class RenderRecorder
 
     public void Record(ResolvedDispatch record)
     {
+        var labelled = false;
         try
         {
+            labelled = GuestCommandLabels.Enabled && !record.Skipped && BeginCommandLabel(new CommandLabel(CommandLabelKind.Dispatch,
+                record.Program.Input.Stage.Program?.Hash ?? 0, 0, record.Sequence, record.SubmitId));
             RecordDispatch(record);
         }
         finally
@@ -27,6 +32,12 @@ internal sealed partial class RenderRecorder
             if (_returnsRecords)
             {
                 _pool.Return(record);
+            }
+
+            // Last: a failing label call must not skip the release above.
+            if (labelled)
+            {
+                _host.EndCommandLabel();
             }
         }
     }
@@ -84,6 +95,11 @@ internal sealed partial class RenderRecorder
             if (record.GroupsX == 0 || record.GroupsY == 0 || record.GroupsZ == 0)
             {
                 return;
+            }
+
+            if (Diagnostics.SkipReport.Enabled && record.MetadataClear is { } written)
+            {
+                ReportIgnoredMetadataWrites(written, program.Hash);
             }
         }
 
@@ -179,12 +195,13 @@ internal sealed partial class RenderRecorder
             _host.BindPipeline(PipelineBindPoint.Compute, in pipeline);
             if (threadDispatch is not null)
             {
+                if (Vulkan.GpuCheckpoints.Enabled)
+                    RecordIndirectDispatchCheckpoint(record, program.Hash);
                 threadDispatch.Dispatch();
             }
-            else if (record.IndirectArgumentsAddress == 0 || !TryDispatchIndirect(record, arguments, input))
+            else if (record.IndirectArgumentsAddress == 0 || !TryDispatchIndirect(record, arguments, input, program))
             {
-                var (groupsX, groupsY, groupsZ) = PhysicalGroups(input, record);
-                _host.Dispatch(groupsX, groupsY, groupsZ);
+                DispatchDirect(record, input, program);
             }
 
             _host.EndCheckedDispatch();
@@ -300,8 +317,7 @@ internal sealed partial class RenderRecorder
 
         _host.BeginCheckedDispatch();
         _host.BindPipeline(PipelineBindPoint.Compute, in pipeline);
-        var (groupsX, groupsY, groupsZ) = PhysicalGroups(input, record);
-        _host.Dispatch(groupsX, groupsY, groupsZ);
+        DispatchDirect(record, input, stage.Program!);
         _host.EndCheckedDispatch();
         chain.Commit(_host.TryDeferShaderAccessBarrier(), _host.DeferredBarrierPromotions);
         if (computeProgram.KnownWrite is { } known)
@@ -400,6 +416,28 @@ internal sealed partial class RenderRecorder
         return false;
     }
 
+    // The dispatch runs, but the image cache keeps no HTile, CMask, FMask or DCC bytes: a clear or change the guest
+    // makes through them is lost unless a path above took it.
+    private void ReportIgnoredMetadataWrites(MetadataBufferProbe[] probes, ulong shader)
+    {
+        foreach (var probe in probes)
+        {
+            if (probe.Written && _host.TryFindMetadata(probe.Address, probe.Size, out var metadata))
+            {
+                Diagnostics.SkipReport.Note(Diagnostics.SkipKind.MetadataWriteIgnored, IgnoredMetadataWriteReason(in probe, in metadata), shader,
+                    probe.Address, probe.Size);
+            }
+        }
+    }
+
+    internal static string IgnoredMetadataWriteReason(in MetadataBufferProbe probe, in SurfaceMetadataRange metadata)
+    {
+        var whole = probe.Address <= metadata.Address && probe.Size != 0 && probe.Address + probe.Size >= metadata.Address + metadata.Size;
+        var access = probe.Read ? "rewritten in place" : "written";
+        var extent = whole ? "the whole surface" : "part of the surface";
+        return $"{metadata.Kind} {access} over {extent} by a dispatch; no clear or state change taken";
+    }
+
     private bool TryClearMetadata(MetadataBufferProbe[] probes, bool hasExclusiveOr, bool readsOnlyGuardStores)
     {
         foreach (var probe in probes)
@@ -436,10 +474,27 @@ internal sealed partial class RenderRecorder
         return false;
     }
 
-    private bool TryDispatchIndirect(ResolvedDispatch record, IIndirectDispatchArguments? arguments, ComputeInputInfo input) =>
-        arguments is not null
+    private bool TryDispatchIndirect(ResolvedDispatch record, IIndirectDispatchArguments? arguments, ComputeInputInfo input, ShaderProgramInfo program)
+    {
+        if (Vulkan.GpuCheckpoints.Enabled)
+            RecordIndirectDispatchCheckpoint(record, program.Hash);
+        return arguments is not null
             ? _host.TryDispatchIndirect(arguments, GroupAxisOrder(input))
             : _host.TryDispatchIndirect(record.IndirectArgumentsAddress, GroupAxisOrder(input));
+    }
+
+    private void RecordIndirectDispatchCheckpoint(ResolvedDispatch record, ulong hash) =>
+        _host.RecordCheckpoint(RecordedOperation.DispatchIndirect, record.SubmitId, 0, 0, 0,
+            record.Debug.Argument3, record.IndirectArgumentsAddress, cs: hash);
+
+    private void DispatchDirect(ResolvedDispatch record, ComputeInputInfo input, ShaderProgramInfo program)
+    {
+        var (groupsX, groupsY, groupsZ) = PhysicalGroups(input, record);
+        if (Vulkan.GpuCheckpoints.Enabled)
+            _host.RecordCheckpoint(RecordedOperation.DispatchDirect, record.SubmitId, groupsX, groupsY, groupsZ,
+                record.Debug.Argument3, record.ShaderAddress, cs: program.Hash);
+        _host.Dispatch(groupsX, groupsY, groupsZ);
+    }
 
     private static int[] GroupAxisOrder(ComputeInputInfo input) =>
         Gen5SpirvTranslator.ComputeGroupAxisOrder(input.ThreadsX, input.ThreadsY, input.ThreadsZ, input.GroupIdX, input.GroupIdY, input.GroupIdZ);

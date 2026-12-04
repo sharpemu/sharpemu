@@ -61,6 +61,30 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    [Fact]
+    public void FindMetadata_NamesTheRegisteredHtileAWriteTouches()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var metadataAddress = address + 0x10000;
+        var depth = LinearRequest(address + 0x4000, 4, Format.D32Sfloat,
+            GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 4, 1);
+        depth = AsDepthTarget(depth, Format.D32Sfloat);
+        depth.Description.Metadata.Kind = MetadataKind.Htile;
+        depth.Description.Metadata.Range = new GuestSpan(metadataAddress, 0x100);
+        var depthIdentifier = harness.Acquire(ref depth);
+        harness.Worker.Run(() => harness.Images.AcquireDepthTargetView(depthIdentifier, depth));
+
+        Assert.True(harness.Images.TryFindMetadata(metadataAddress + 0x80, 0x40, out var inside));
+        Assert.Equal(new SurfaceMetadataRange(SurfaceMetadataKind.HTile, metadataAddress, 0x100), inside);
+        Assert.True(harness.Images.TryFindMetadata(metadataAddress - 0x40, 0x80, out var before));
+        Assert.Equal(metadataAddress, before.Address);
+        Assert.False(harness.Images.TryFindMetadata(metadataAddress + 0x100, 0x40, out _));
+        Assert.False(harness.Images.TryFindMetadata(address + 0x8000, 0x100, out _));
+        harness.Shutdown();
+    }
+
     [Theory]
     [InlineData(0x10000ul)]
     [InlineData(0x200000ul)]

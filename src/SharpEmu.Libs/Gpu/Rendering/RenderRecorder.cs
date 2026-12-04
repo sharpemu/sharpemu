@@ -315,10 +315,15 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
 
     public long NextSequence() => ++_sequence;
 
+    // The guest marker scope of the next recorded command (GuestCommandLabels); an instant scope labels that command only.
+    internal GuestMarkerScope? GuestMarkerScope { get; set; }
+
     public void Record(ResolvedDraw record)
     {
+        var labelled = false;
         try
         {
+            labelled = GuestCommandLabels.Enabled && BeginCommandLabel(record);
             RecordDraw(record);
         }
         finally
@@ -328,7 +333,45 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             {
                 _pool.Return(record);
             }
+
+            // Last: a failing label call must not skip the release above.
+            if (labelled)
+            {
+                _host.EndCommandLabel();
+            }
         }
+    }
+
+    private bool BeginCommandLabel(ResolvedDraw record)
+    {
+        var programs = record.State.Programs;
+        var label = record.Kind switch
+        {
+            ResolvedDrawKind.Draw or ResolvedDrawKind.Tessellation => new CommandLabel(CommandLabelKind.Draw,
+                programs?.VertexInput.Stage.Program?.Hash ?? 0, record.State.PixelActive ? programs?.PixelInput.Stage.Program?.Hash ?? 0 : 0,
+                record.Sequence, record.SubmitId),
+            ResolvedDrawKind.ClearColorTargets => new CommandLabel(CommandLabelKind.Clear, 0, 0, record.Sequence, record.SubmitId),
+            ResolvedDrawKind.MultisampleResolve => new CommandLabel(CommandLabelKind.Resolve, 0, 0, record.Sequence, record.SubmitId),
+            ResolvedDrawKind.DepthStencilCopy => new CommandLabel(CommandLabelKind.DepthCopy, 0, 0, record.Sequence, record.SubmitId),
+            _ => (CommandLabel?)null,
+        };
+        return label is { } command && BeginCommandLabel(in command);
+    }
+
+    private bool BeginCommandLabel(in CommandLabel label)
+    {
+        if (!_host.IsRecording)
+        {
+            return false;
+        }
+
+        _host.BeginCommandLabel(GuestMarkerScope, in label);
+        if (GuestMarkerScope is { Instant: true } instant)
+        {
+            GuestMarkerScope = instant.Parent;
+        }
+
+        return true;
     }
 
     private void RecordDraw(ResolvedDraw record)
@@ -502,6 +545,19 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     private void SetDrawDebugPhase(ulong submitId, in DrawCall draw, uint phase) =>
         _host.SetDebugInformation(draw.Operation, submitId, phase, draw.Count, 0, draw.InstanceCount, draw.FirstInstance);
 
+    private void RecordDrawCheckpoint(ResolvedDraw record, in DrawState state)
+    {
+        ref readonly var draw = ref record.Draw;
+        var indirect = record.Emission.IndirectArgumentsAddress;
+        var operation = indirect == 0 ? draw.Operation
+            : record.Emission.Indexed ? RecordedOperation.DrawIndexedIndirect : RecordedOperation.DrawAutoIndirect;
+        var firstVertex = record.Emission.Indexed ? unchecked((uint)record.Emission.VertexOffset) : record.Emission.FirstVertex;
+        _host.RecordCheckpoint(operation, record.SubmitId, draw.Count, draw.InstanceCount,
+            firstVertex, record.Emission.FirstInstance, indirect != 0 ? indirect : record.Index.Address,
+            state.Programs.VertexInput.Stage.Program?.Hash ?? 0,
+            state.PixelActive ? state.Programs.PixelInput.Stage.Program?.Hash ?? 0 : 0);
+    }
+
     private IPreparedBindings PrepareBindings(in ShaderStageResources stage)
     {
         var bindings = _host.PrepareBindings(stage);
@@ -650,6 +706,11 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 throw _host.Fatal(rejection.Message);
             }
 
+            if (Diagnostics.SkipReport.Enabled)
+            {
+                Diagnostics.SkipReport.Note(Diagnostics.SkipKind.DrawDropped, $"image type {(int)rejection.WarningKey.ImageType} cannot back view type {(int)rejection.WarningKey.ViewType}",
+                    rejection.WarningKey.ShaderHash);
+            }
             if (_reportedDrawImageTypeMismatches.Add(rejection.WarningKey))
             {
                 Console.Error.WriteLine($"[GPU][WARN][DRAW_SKIPPED] {rejection.Message} " +
@@ -778,6 +839,9 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         {
             _host.InsertDrawTraceMarker(IndexedDrawTrace.CreateLabel(trace, submitId, record.PacketAddress));
         }
+
+        if (Vulkan.GpuCheckpoints.Enabled)
+            RecordDrawCheckpoint(record, in state);
 
         if (indirectMesh is not null)
         {
@@ -1140,6 +1204,9 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         {
             SetDrawDebugPhase(submitId, in draw, 0x500);
         }
+
+        if (Vulkan.GpuCheckpoints.Enabled)
+            RecordDrawCheckpoint(record, in state);
 
         if (emission.IndirectArgumentsAddress != 0 && emission.Indexed)
         {

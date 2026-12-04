@@ -122,6 +122,8 @@ public sealed class EndOfPipe
     {
         ValidateSignal(signal);
         signal.Buffer.SetDebugInfo((uint)signal.DebugOperation, signal.SubmitId, signal.Arg0, signal.Arg1, signal.Arg2, signal.Arg3, signal.DebugData);
+        if (Vulkan.GpuCheckpoints.Enabled)
+            signal.Buffer.RecordCheckpoint(signal.DebugOperation, signal.SubmitId, signal.Arg0, signal.Arg1, signal.Arg2, signal.Arg3, signal.DebugData);
 
         var scheduler = signal.Buffer.Owner;
         if (signal.Completion != EndOfPipeCompletion.None && (!scheduler.Active || signal.Buffer != scheduler.Current))

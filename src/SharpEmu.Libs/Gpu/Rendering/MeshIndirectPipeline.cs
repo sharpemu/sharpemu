@@ -12,6 +12,7 @@ namespace SharpEmu.Libs.Gpu.Rendering;
 internal sealed unsafe class MeshIndirectPipeline : IDisposable
 {
     private readonly GpuDeviceInfo _device;
+    private readonly ulong _shaderHash;
     private DescriptorSetLayout _setLayout;
     private PipelineLayout _layout;
     private Pipeline _pipeline;
@@ -46,6 +47,7 @@ internal sealed unsafe class MeshIndirectPipeline : IDisposable
             };
             Check(device.Vk.CreatePipelineLayout(device.Device, &layoutInfo, null, out _layout));
             var spirv = SpirvMeshIndirect.Create();
+            _shaderHash = Vulkan.GpuCheckpoints.HashProgram(spirv);
             fixed (byte* code = spirv)
             {
                 var moduleInfo = new ShaderModuleCreateInfo
@@ -226,7 +228,7 @@ internal sealed unsafe class MeshIndirectPipeline : IDisposable
         public ulong ParametersAddress => _output!.DeviceAddress + 16;
         public Silk.NET.Vulkan.Buffer CommandBuffer => _output!.Handle;
 
-        public void Record(CommandBuffer command)
+        public void Record(CommandBuffer command, ulong tick)
         {
             var vk = _owner._device.Vk;
             var before = new MemoryBarrier2
@@ -243,7 +245,11 @@ internal sealed unsafe class MeshIndirectPipeline : IDisposable
             fixed (uint* push = &_push[0])
                 vk.CmdPushConstants(command, _owner._layout, ShaderStageFlags.ComputeBit, 0, SpirvMeshIndirect.PushWordCount * 4, push);
             NativeBindingEpoch.Advance();
-            vk.CmdDispatch(command, Math.Max(1u, (_capacity + 63) / 64), 1, 1);
+            var groupsX = Math.Max(1u, (_capacity + 63) / 64);
+            if (Vulkan.GpuCheckpoints.Enabled)
+                Vulkan.GpuCheckpoints.Record(command, RecordedOperation.PrepareIndirectMesh, tick,
+                    groupsX, 1, 1, _capacity, 0, cs: _owner._shaderHash);
+            vk.CmdDispatch(command, groupsX, 1, 1);
             var after = new MemoryBarrier2
             {
                 SType = StructureType.MemoryBarrier2, SrcAccessMask = AccessFlags2.ShaderWriteBit,

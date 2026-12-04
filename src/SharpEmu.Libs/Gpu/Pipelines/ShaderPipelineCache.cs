@@ -237,6 +237,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         }
         if (mesh is null)
         {
+            Diagnostics.SkipReport.Note(Diagnostics.SkipKind.DrawDropped, "mesh draw with an unsupported configuration", address: vertex.ExportAddress);
             var key = (context.ShaderStages, userConfig.PrimitiveType,
                 shaderInterface.MaxOutputPerSubgroup, shaderInterface.GeometryMaxVerticesOut);
             lock (_reportedMeshSkips)
@@ -1490,7 +1491,11 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                             "The shader contains BVH ray-intersection instructions. Ray-traced effects can be missing or incorrect. " +
                             "Set SHARPEMU_SKIP_RT=0 before launch to disable this skip.");
                 }
-                if (usesRayTracing) return new ComputeProgram { Available = false };
+                if (usesRayTracing)
+                {
+                    Diagnostics.SkipReport.Note(Diagnostics.SkipKind.DispatchDropped, "ray-tracing dispatch skipped (SHARPEMU_SKIP_RT)", source.Hash);
+                    return new ComputeProgram { Available = false };
+                }
             }
         }
         var input = ComputeStageInputResolver.Resolve(compute, source.Registered, dispatchInitiator, !_host.ComputeWave64Supported, dimensionX, dimensionY, dimensionZ,
@@ -1557,6 +1562,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             return;
         }
 
+        Diagnostics.SkipReport.Note(source.Stage == ShaderStage.Compute ? Diagnostics.SkipKind.DispatchDropped : Diagnostics.SkipKind.DrawDropped,
+            "shader rejected by the program cache (see the COMPUTE_SKIPPED or DRAW_SKIPPED warning)", source.Hash);
         bool reported;
         lock (_reportedShaderSkips)
         {

@@ -483,6 +483,13 @@ internal sealed class RecordingRenderHost : IRenderHost
         return ClearableMetadata.Contains(address);
     }
 
+    public bool TryFindMetadata(ulong address, ulong size, out SurfaceMetadataRange metadata)
+    {
+        Calls.Add($"find_metadata {address:X} {size:X}");
+        metadata = default;
+        return false;
+    }
+
     public bool TryClearImageFromBuffer(ulong address, ulong size, uint packedClear)
     {
         Calls.Add($"clear_image {address:X} {size:X} {packedClear:X8}");

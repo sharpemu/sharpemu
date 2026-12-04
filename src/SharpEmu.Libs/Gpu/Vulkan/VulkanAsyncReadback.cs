@@ -152,7 +152,7 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
             }
 
             ulong value;
-            return _device.Vk.GetSemaphoreCounterValue(_device.Device, _timeline, &value) == Result.Success && value >= ticket.Value;
+            return ReadTimeline(&value) == Result.Success && value >= ticket.Value;
         }
     }
 
@@ -174,7 +174,7 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
             if (GpuWaitSpin.TrySpin(() =>
                 {
                     ulong value;
-                    return vk.GetSemaphoreCounterValue(_device.Device, _timeline, &value) == Result.Success && value >= ticket.Value;
+                    return ReadTimeline(&value) == Result.Success && value >= ticket.Value;
                 }))
             {
                 return;
@@ -252,11 +252,14 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
         var offsets = new ulong[pieces.Length];
         var sizes = new ulong[pieces.Length];
         var offset = 0UL;
+        var signalValue = _signaled + 1;
         for (var index = 0; index < pieces.Length; index++)
         {
             var piece = pieces[index];
             offset = AlignUp(offset, Alignment);
             var region = new BufferCopy(piece.SourceOffset, offset, piece.Size);
+            if (GpuCheckpoints.Enabled)
+                GpuCheckpoints.RecordReadbackCopy(command, signalValue, piece.SourceOffset, offset, piece.Size);
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
             {
                 vk.CmdCopyBuffer(command, piece.Source.Handle, staging.Handle, 1, &region);
@@ -287,7 +290,7 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
         }
         Require(vk.EndCommandBuffer(command), "vkEndCommandBuffer(readback)");
 
-        var signalValue = ++_signaled;
+        _signaled = signalValue;
         // The semaphore wait orders the copies after every write the main queue made
         // up to waitTick and makes those writes visible to them.
         var wait = new SemaphoreSubmitInfo
@@ -342,8 +345,23 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
 
     private static ulong AlignUp(ulong value, ulong alignment) => (value + alignment - 1) / alignment * alignment;
 
+    private Result ReadTimeline(ulong* value)
+    {
+        var result = _device.Vk.GetSemaphoreCounterValue(_device.Device, _timeline, value);
+        if (result == Result.ErrorDeviceLost)
+        {
+            if (GpuCheckpoints.Enabled)
+                GpuCheckpoints.DumpOnce();
+            if (DeviceFaultReport.Requested)
+                DeviceFaultReport.Write();
+        }
+        return result;
+    }
+
     private static void Require(Result result, string operation)
     {
+        if (GpuCheckpoints.Enabled && result == Result.ErrorDeviceLost)
+            GpuCheckpoints.DumpOnce();
         if (result != Result.Success)
         {
             throw SubmissionScheduler.Fatal($"{operation} failed: {result}.");

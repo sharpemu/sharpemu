@@ -841,7 +841,9 @@ public static partial class AgcExports
         ExportName = "sceAgcDcbPushMarker",
         Target = Generation.Gen5,
         LibraryName = "libSceAgc")]
-    public static int DcbPushMarker(CpuContext ctx)
+    public static int DcbPushMarker(CpuContext ctx) => WriteMarker(ctx, RPushMarker);
+
+    private static int WriteMarker(CpuContext ctx, uint markerCode)
     {
         var commandBufferAddress = ctx[CpuRegister.Rdi];
         var markerAddress = ctx[CpuRegister.Rsi];
@@ -860,7 +862,7 @@ public static partial class AgcExports
         // A marker from a thread other than the buffer's writer is skipped (null pointer): it must not reserve space inside
         // that writer's unpublished inline packet.
         if (!TryAllocateCommandDwords(ctx, commandBufferAddress, packetDwords, out var commandAddress, isMarker: true) ||
-            !TryWriteUInt32(ctx, commandAddress, Pm4(packetDwords, ItNop, RPushMarker)))
+            !TryWriteUInt32(ctx, commandAddress, Pm4(packetDwords, ItNop, markerCode)))
         {
             return ReturnPointer(ctx, 0);
         }
@@ -891,7 +893,8 @@ public static partial class AgcExports
         ExportName = "sceAgcDcbSetMarker",
         Target = Generation.Gen5,
         LibraryName = "libSceAgc")]
-    public static int SetDrawCommandBufferMarker(CpuContext ctx) => DcbPushMarker(ctx);
+    // A point marker, not a region: it writes its own NOP code, so it opens no scope its writer never closes.
+    public static int SetDrawCommandBufferMarker(CpuContext ctx) => WriteMarker(ctx, RSetMarker);
 
     [SysAbiExport(
         Nid = "cpCILPya5Zk",

@@ -59,6 +59,8 @@ public sealed partial class GpuCommandInterpreter
     private IDeferredDispatchRuns? _runs;
     private DeferredRewind? _rewind;
     private readonly List<(uint Offset, uint Value, bool Written)> _runUndo = new();
+    // The queue's debug markers, decoded only while the host labels guest commands.
+    private readonly Rendering.GuestMarkerStack? _markers;
 
     public GpuCommandInterpreter(ICommandStreamHost host, int queueId, int interruptEventId)
     {
@@ -66,6 +68,7 @@ public sealed partial class GpuCommandInterpreter
         QueueId = queueId;
         InterruptEventId = interruptEventId;
         TypedRegisters = new RegisterBanks(host.Fatal);
+        _markers = host.TracksGuestMarkers ? new() : null;
     }
 
     public int QueueId { get; }
@@ -220,6 +223,7 @@ public sealed partial class GpuCommandInterpreter
         InstanceCount = 1;
         DrawIndexOffset = 0;
         ConditionalWaitEnabled = false;
+        _markers?.Reset();
         _host.OnQueueReset(QueueId);
     }
 
@@ -262,6 +266,12 @@ public sealed partial class GpuCommandInterpreter
         _submittedCommandAddress = address;
         _execution = execution;
         _runs = _host.DispatchRuns;
+        if (_markers is { } markers)
+        {
+            // Queues take turns on one stream thread: this queue's commands run under its own markers.
+            _host.SetGuestMarkerScope(markers.Current);
+        }
+
         try
         {
             RunPackets(execution, 0);
@@ -438,7 +448,7 @@ public sealed partial class GpuCommandInterpreter
             // Draws, dispatches and transfers may produce a newer GPU value at the same address.
             if (opcode is not (PacketOpcode.WaitRegisterMemory or PacketOpcode.WaitRegisterMemory64) &&
                 !(opcode == PacketOpcode.Nop && PacketHeader.CustomCode(header) is
-                    0 or PacketCustomCode.PushMarker or PacketCustomCode.PopMarker or
+                    0 or PacketCustomCode.PushMarker or PacketCustomCode.PopMarker or PacketCustomCode.SetMarker or
                     PacketCustomCode.WaitMemory32 or PacketCustomCode.WaitMemory64))
             {
                 _lastWriteLength = 0;
@@ -556,7 +566,8 @@ public sealed partial class GpuCommandInterpreter
                 return true;
             case PacketOpcode.Nop:
                 var custom = PacketHeader.CustomCode(header);
-                if (custom is PacketCustomCode.ShaderRegisterTable or PacketCustomCode.PushMarker or PacketCustomCode.PopMarker)
+                if (custom is PacketCustomCode.ShaderRegisterTable or PacketCustomCode.PushMarker or PacketCustomCode.PopMarker or
+                    PacketCustomCode.SetMarker)
                 {
                     return true;
                 }
@@ -706,7 +717,8 @@ public sealed partial class GpuCommandInterpreter
             return PacketHeader.CustomCode(header) switch
             {
                 PacketCustomCode.Zero => payload.IsEmpty || (payload[0] & 0xFFFF_0000u) != MarkerMagic,
-                PacketCustomCode.PushMarker or PacketCustomCode.PopMarker or PacketCustomCode.IndexCount or PacketCustomCode.DrawIndexAuto or
+                PacketCustomCode.PushMarker or PacketCustomCode.PopMarker or PacketCustomCode.SetMarker or PacketCustomCode.IndexCount or
+                    PacketCustomCode.DrawIndexAuto or
                     PacketCustomCode.ShaderRegisterTable or PacketCustomCode.ContextRegisterTable or PacketCustomCode.UserConfigRegisterTable => true,
                 _ => false,
             };

@@ -294,6 +294,10 @@ internal static unsafe partial class VulkanVideoPresenter
         public void SetDebugInformation(RecordedOperation operation, ulong submitId, uint argument0, uint argument1, uint argument2, uint argument3, ulong argument4) =>
             CurrentRecording().SetDebugInfo((uint)operation, submitId, argument0, argument1, argument2, argument3, argument4);
 
+        public void RecordCheckpoint(RecordedOperation operation, ulong submitId, uint arg0, uint arg1, uint arg2, uint arg3, ulong arg4,
+            ulong vs, ulong ps, ulong cs) =>
+            CurrentRecording().RecordCheckpoint(operation, submitId, arg0, arg1, arg2, arg3, arg4, vs, ps, cs);
+
         // The part of the range that is mapped from its start; unmapped starts are fatal as the executor cannot bind them.
         public ulong ClampMappedSize(ulong address, ulong size)
             => ClampMappedSize(address, size, null, -1);
@@ -1527,6 +1531,33 @@ internal static unsafe partial class VulkanVideoPresenter
             _presenter.InsertDebugLabel(command, label);
         }
 
+        // The buffer whose command label is open. Labels record like state (no barrier is flushed for them), so a deferred
+        // barrier still lands next to the command that needs it, inside its label.
+        private nint _commandLabelBuffer;
+
+        void IRenderHost.BeginCommandLabel(GuestMarkerScope? scope, in CommandLabel label)
+        {
+            if (CommandLabelTracker.Active is not { } labels)
+            {
+                return;
+            }
+
+            using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.CommandLabels);
+            Span<byte> name = stackalloc byte[CommandLabel.MaximumBytes];
+            _commandLabelBuffer = BeginBatchedGuestStateCommands().Handle;
+            labels.Begin(_commandLabelBuffer, scope, label.Format(name));
+        }
+
+        void IRenderHost.EndCommandLabel()
+        {
+            if (CommandLabelTracker.Active is { } labels && _commandLabelBuffer != 0)
+            {
+                using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.CommandLabels);
+                labels.End(_commandLabelBuffer);
+                _commandLabelBuffer = 0;
+            }
+        }
+
         void IRenderHost.DrawIndexed(uint indexCount, uint instanceCount, uint firstIndex, int vertexOffset, uint firstInstance)
         {
             using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawRecording);
@@ -1933,6 +1964,9 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         public bool IsMetadata(ulong address) => _imageCache.IsMetadata(address);
+
+        public bool TryFindMetadata(ulong address, ulong size, out SurfaceMetadataRange metadata) =>
+            _imageCache.TryFindMetadata(address, size, out metadata);
 
         public bool ClearMetadata(ulong address)
         {

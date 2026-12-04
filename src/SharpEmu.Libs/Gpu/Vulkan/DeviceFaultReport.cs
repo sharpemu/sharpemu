@@ -3,20 +3,68 @@
 
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
+using System.Text;
+using SharpEmu.Libs.Gpu.Buffers;
+using SharpEmu.Libs.Gpu.Scheduling;
 using Silk.NET.Vulkan;
 
 namespace SharpEmu.Libs.Gpu.Vulkan;
 
-// Local diagnostic (SHARPEMU_DEVICE_FAULT_REPORT=1): on a lost device, print the driver's fault report
-// (VK_EXT_device_fault) and the buffers whose device address ranges hold or precede each reported address.
+// Device fault report (SHARPEMU_DEVICE_FAULT_REPORT=1): on a lost device, print the driver's fault report
+// (VK_EXT_device_fault), the live and released buffers around each reported address, and recent BDA table writes.
 internal static unsafe class DeviceFaultReport
 {
     internal static readonly bool Requested = Environment.GetEnvironmentVariable("SHARPEMU_DEVICE_FAULT_REPORT") == "1";
 
-    private static readonly ConcurrentDictionary<ulong, (ulong Size, string Usage, ulong CpuAddress, long Created)> Buffers = new();
-    private static readonly ConcurrentQueue<(ulong Address, ulong Size, string Usage, ulong CpuAddress, long Created, long Released)> Released = new();
+    internal enum ReleaseReason
+    {
+        DirectDispose,
+        CollectionClean,
+        CollectionDownloaded,
+        OverlapMerge,
+        Shutdown,
+        ShutdownDownloaded,
+    }
+
+    private readonly record struct TickSnapshot(ulong Current, ulong Submitted, ulong KnownCompleted)
+    {
+        public static TickSnapshot Capture(SubmissionScheduler scheduler)
+        {
+            var current = scheduler.CurrentTick;
+            return new(current, scheduler.LastSubmittedTickInLedger(current), scheduler.CompletedTick);
+        }
+
+        public override string ToString() => $"current={Current},submitted={Submitted},known_completed={KnownCompleted}";
+    }
+
+    private readonly record struct BufferEvent(long Sequence, DateTimeOffset Time, TickSnapshot Ticks)
+    {
+        public static BufferEvent Capture(SubmissionScheduler scheduler) =>
+            new(Interlocked.Increment(ref _sequence), DateTimeOffset.UtcNow, TickSnapshot.Capture(scheduler));
+
+        public override string ToString() => $"{Time:O} {Ticks}";
+    }
+
+    private readonly record struct TrackedBuffer(ulong Size, GpuBufferUsage Usage, ulong CpuAddress, BufferEvent Created,
+        ReleaseReason Reason = ReleaseReason.DirectDispose, ulong ClearTick = 0);
+    private readonly record struct ReleasedBuffer(ulong Address, TrackedBuffer Buffer, BufferEvent Released);
+    private readonly record struct BdaWrite(ulong FirstPage, ulong PageCount, ulong FirstAddress, ulong Tick)
+    {
+        public bool Covers(ulong page) => page >= FirstPage && page - FirstPage < PageCount;
+        public ulong AddressAt(ulong page) => FirstAddress == 0 ? 0 : FirstAddress + (page - FirstPage) * GuestBufferCache.CachingPageSize;
+    }
+
+    private static class History
+    {
+        internal static readonly ConcurrentDictionary<ulong, TrackedBuffer> Buffers = new();
+        internal static readonly ConcurrentQueue<ReleasedBuffer> Released = new();
+        internal static readonly ConcurrentQueue<BdaWrite> BdaWrites = new();
+        internal static readonly ManualResetEventSlim Done = new(false);
+    }
+
     private static Vk? _vk;
     private static Device _device;
+    private static SubmissionScheduler? _scheduler;
     private static int _written;
     private static long _sequence;
 
@@ -24,35 +72,57 @@ internal static unsafe class DeviceFaultReport
     {
         _device = device;
         _written = 0;
-        Done.Reset();
+        History.Done.Reset();
         _vk = vk;
         Console.Error.WriteLine($"[GPU][FAULT] VK_EXT_device_fault enabled vendor_binary={(vendorBinary ? 1 : 0)}");
     }
 
     internal static void Detach(Device device)
     {
-        if (_device.Handle != device.Handle) return;
+        if (_vk is null || _device.Handle != device.Handle) return;
         _vk = null;
-        Buffers.Clear();
-        Released.Clear();
+        _scheduler = null;
+        History.Buffers.Clear();
+        History.Released.Clear();
+        History.BdaWrites.Clear();
     }
 
-    internal static void Track(ulong deviceAddress, ulong size, string usage, ulong cpuAddress)
+    internal static void SetScheduler(Device device, SubmissionScheduler scheduler)
     {
-        if (!Requested || deviceAddress == 0) return;
-        Buffers[deviceAddress] = (size, usage, cpuAddress, Interlocked.Increment(ref _sequence));
+        if (_device.Handle == device.Handle)
+            Volatile.Write(ref _scheduler, scheduler);
     }
 
-    internal static void Untrack(ulong deviceAddress)
+    // The history is read only by a report the driver can give (Attach): without VK_EXT_device_fault none is kept.
+    internal static void Track(ulong deviceAddress, ulong size, GpuBufferUsage usage, ulong cpuAddress, SubmissionScheduler scheduler)
     {
-        if (!Requested || deviceAddress == 0 || !Buffers.TryRemove(deviceAddress, out var buffer)) return;
-        Released.Enqueue((deviceAddress, buffer.Size, buffer.Usage, buffer.CpuAddress, buffer.Created, Interlocked.Increment(ref _sequence)));
-        while (Released.Count > 4096 && Released.TryDequeue(out _))
+        if (_vk is not null)
+            History.Buffers[deviceAddress] = new(size, usage, cpuAddress, BufferEvent.Capture(scheduler));
+    }
+
+    internal static void MarkRetirement(ulong deviceAddress, ReleaseReason reason, ulong clearTick)
+    {
+        if (_vk is not null && History.Buffers.TryGetValue(deviceAddress, out var buffer))
+            History.Buffers.TryUpdate(deviceAddress, buffer with { Reason = reason, ClearTick = clearTick }, buffer);
+    }
+
+    internal static void Untrack(ulong deviceAddress, SubmissionScheduler scheduler)
+    {
+        if (_vk is null || !History.Buffers.TryRemove(deviceAddress, out var buffer)) return;
+        History.Released.Enqueue(new(deviceAddress, buffer, BufferEvent.Capture(scheduler)));
+        while (History.Released.Count > 4096 && History.Released.TryDequeue(out _))
         {
         }
     }
 
-    private static readonly ManualResetEventSlim Done = new(false);
+    internal static void NoteBdaWrite(ulong firstPage, ulong pageCount, ulong firstAddress, ulong tick)
+    {
+        if (_vk is null) return;
+        History.BdaWrites.Enqueue(new(firstPage, pageCount, firstAddress, tick));
+        while (History.BdaWrites.Count > 262144 && History.BdaWrites.TryDequeue(out _))
+        {
+        }
+    }
 
     // Every lost-device fatal waits here, so the first report is complete before any of them stops the process.
     internal static void Write()
@@ -61,13 +131,15 @@ internal static unsafe class DeviceFaultReport
         if (vk is null) return;
         if (Interlocked.Exchange(ref _written, 1) != 0)
         {
-            Done.Wait(TimeSpan.FromSeconds(20));
+            History.Done.Wait(TimeSpan.FromSeconds(20));
             return;
         }
 
-        var report = new System.Text.StringBuilder();
+        var report = new StringBuilder();
         try
         {
+            var now = Volatile.Read(ref _scheduler) is { } scheduler ? TickSnapshot.Capture(scheduler) : (TickSnapshot?)null;
+            report.AppendLine($"[GPU][FAULT] now={DateTimeOffset.UtcNow:O} {now?.ToString() ?? "scheduler unavailable"}");
             var get = (delegate* unmanaged<Device, DeviceFaultCountsEXT*, DeviceFaultInfoEXT*, Result>)
                 vk.GetDeviceProcAddr(_device, "vkGetDeviceFaultInfoEXT").Handle;
             if (get is null)
@@ -97,9 +169,10 @@ internal static unsafe class DeviceFaultReport
                 result = get(_device, &counts, &info);
                 report.AppendLine($"[GPU][FAULT] info result={result} description=\"{Text(info.Description)}\"");
                 if (result != Result.Success && result != Result.Incomplete) return;
-                var live = Buffers.ToArray();
+                var live = History.Buffers.ToArray();
                 Array.Sort(live, (left, right) => left.Key.CompareTo(right.Key));
-                var released = Released.ToArray();
+                var released = History.Released.ToArray();
+                var bdaWrites = History.BdaWrites.ToArray();
                 var seen = new HashSet<(DeviceFaultAddressTypeEXT, ulong)>();
                 for (var index = 0u; index < counts.AddressInfoCount; index++)
                 {
@@ -107,7 +180,8 @@ internal static unsafe class DeviceFaultReport
                     if (!seen.Add((address.AddressType, address.ReportedAddress))) continue;
                     report.AppendLine(
                         $"[GPU][FAULT] address[{index}] type={address.AddressType} reported=0x{address.ReportedAddress:X16} precision=0x{address.AddressPrecision:X}");
-                    DescribeBuffers(report, live, released, address.ReportedAddress);
+                    DescribeBuffers(report, live, released, bdaWrites, now, address.ReportedAddress);
+                    DescribeTableWritersOf(report, bdaWrites, address.ReportedAddress, address.AddressPrecision);
                 }
 
                 for (var index = 0u; index < counts.VendorInfoCount; index++)
@@ -138,14 +212,13 @@ internal static unsafe class DeviceFaultReport
             }
             finally
             {
-                Done.Set();
+                History.Done.Set();
             }
         }
     }
 
-    private static void DescribeBuffers(System.Text.StringBuilder report,
-        KeyValuePair<ulong, (ulong Size, string Usage, ulong CpuAddress, long Created)>[] live,
-        (ulong Address, ulong Size, string Usage, ulong CpuAddress, long Created, long Released)[] released, ulong address)
+    private static void DescribeBuffers(StringBuilder report, KeyValuePair<ulong, TrackedBuffer>[] live,
+        ReleasedBuffer[] released, BdaWrite[] bdaWrites, TickSnapshot? now, ulong address)
     {
         var low = 0;
         var high = live.Length;
@@ -162,24 +235,85 @@ internal static unsafe class DeviceFaultReport
             var end = start + buffer.Size;
             var relation = address < end ? "inside" : $"past_end_by=0x{address - end:X}";
             report.AppendLine(
-                $"[GPU][FAULT]   buffer 0x{start:X16}..0x{end:X16} size=0x{buffer.Size:X} usage={buffer.Usage} cpu=0x{buffer.CpuAddress:X16} seq={buffer.Created} {relation}");
+                $"[GPU][FAULT]   buffer 0x{start:X16}..0x{end:X16} size=0x{buffer.Size:X} usage={buffer.Usage} cpu=0x{buffer.CpuAddress:X16} seq={buffer.Created.Sequence} {relation} created={buffer.Created}");
         }
 
         if (low < live.Length)
         {
             var (start, buffer) = (live[low].Key, live[low].Value);
             report.AppendLine(
-                $"[GPU][FAULT]   next buffer 0x{start:X16} size=0x{buffer.Size:X} usage={buffer.Usage} cpu=0x{buffer.CpuAddress:X16} gap=0x{start - address:X}");
+                $"[GPU][FAULT]   next buffer 0x{start:X16} size=0x{buffer.Size:X} usage={buffer.Usage} cpu=0x{buffer.CpuAddress:X16} gap=0x{start - address:X} seq={buffer.Created.Sequence} created={buffer.Created}");
         }
 
         foreach (var entry in released)
         {
-            if (address >= entry.Address && address - entry.Address < entry.Size)
+            var buffer = entry.Buffer;
+            if (address >= entry.Address && address - entry.Address < buffer.Size)
             {
                 report.AppendLine(
-                    $"[GPU][FAULT]   released buffer 0x{entry.Address:X16} size=0x{entry.Size:X} usage={entry.Usage} cpu=0x{entry.CpuAddress:X16} seq={entry.Created}..{entry.Released}");
+                    $"[GPU][FAULT]   released buffer 0x{entry.Address:X16} size=0x{buffer.Size:X} usage={buffer.Usage} cpu=0x{buffer.CpuAddress:X16} seq={buffer.Created.Sequence}..{entry.Released.Sequence} created={buffer.Created} released={entry.Released} reason={buffer.Reason} bda_clear_tick={buffer.ClearTick}");
+                if (buffer.CpuAddress != 0)
+                    DescribeBdaWrites(report, bdaWrites, now, buffer.CpuAddress + (address - entry.Address));
             }
         }
+    }
+
+    // Which guest pages' device-address table entries were last written to point at the faulting device page, and whether
+    // a later write (unregistration zero fill or another buffer) replaced each of them. Entries map one guest caching page.
+    private static void DescribeTableWritersOf(StringBuilder report, BdaWrite[] writes, ulong address, ulong precision)
+    {
+        var page = GuestBufferCache.CachingPageSize;
+        var low = address & ~(Math.Max(precision, 1) - 1);
+        var high = low + Math.Max(precision, 1);
+        var found = 0;
+        for (var index = writes.Length - 1; index >= 0 && found < 8; index--)
+        {
+            var write = writes[index];
+            if (write.FirstAddress == 0) continue;
+            var end = write.FirstAddress + write.PageCount * page;
+            if (high <= write.FirstAddress || low >= end) continue;
+            var slot = write.FirstPage + (low > write.FirstAddress ? (low - write.FirstAddress) / page : 0);
+            var replaced = "none";
+            for (var later = index + 1; later < writes.Length; later++)
+            {
+                if (writes[later].Covers(slot))
+                {
+                    replaced = $"0x{writes[later].AddressAt(slot):X16}@{writes[later].Tick}";
+                    break;
+                }
+            }
+            found++;
+            report.AppendLine($"[GPU][FAULT]   table writer slot=0x{slot:X} guest=0x{slot * page:X16} wrote=0x{write.AddressAt(slot):X16}@{write.Tick} " +
+                $"run=0x{write.FirstAddress:X16}+{write.PageCount}p later={replaced}");
+        }
+
+        if (found == 0)
+            report.AppendLine($"[GPU][FAULT]   table writer none of the last {writes.Length} table writes pointed at this page");
+    }
+
+    private static void DescribeBdaWrites(StringBuilder report, BdaWrite[] writes, TickSnapshot? now, ulong inferredGuestAddress)
+    {
+        var page = inferredGuestAddress >> GuestBufferCache.CachingPageBits;
+        BdaWrite? recorded = null;
+        BdaWrite? submitted = null;
+        BdaWrite? completed = null;
+        for (var index = writes.Length - 1; index >= 0; index--)
+        {
+            var write = writes[index];
+            if (!write.Covers(page)) continue;
+            recorded ??= write;
+            if (now is not { } ticks) break;
+            if (write.Tick <= ticks.Submitted) submitted ??= write;
+            if (write.Tick <= ticks.KnownCompleted)
+            {
+                completed = write;
+                break;
+            }
+        }
+
+        string Describe(BdaWrite? write) => write is { } entry ? $"0x{entry.AddressAt(page):X16}@{entry.Tick}" : "unknown";
+        report.AppendLine($"[GPU][FAULT]     bda slot=0x{page:X} inferred_guest=0x{inferredGuestAddress:X16} " +
+            $"last_recorded={Describe(recorded)} last_submitted={Describe(submitted)} last_known_completed={Describe(completed)}");
     }
 
     private static string Text(byte* text) => Marshal.PtrToStringUTF8((nint)text) ?? string.Empty;

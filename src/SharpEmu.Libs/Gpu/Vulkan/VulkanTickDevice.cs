@@ -75,6 +75,7 @@ internal sealed unsafe class VulkanCommandPool : IGpuCommandBufferSource, IDispo
     public void EndBuffer(nint buffer, bool hostRead)
     {
         var command = new CommandBuffer(buffer);
+        CommandLabelTracker.Active?.Close(buffer);
         _profile?.WriteMarker(command, VulkanCommandProfile.IntervalKind.Tail);
         if (hostRead)
         {
@@ -257,6 +258,8 @@ internal sealed unsafe class VulkanTickDevice : IGpuTickDevice
             }
 
             var result = _vk.QueueSubmit2(_queue, 1, &submitInfo, default);
+            if (result == Result.ErrorDeviceLost)
+                GpuCheckpoints.DumpOnce();
             if (result == Result.Success && CommandProfile is { } profile)
             {
                 foreach (var buffer in buffers)

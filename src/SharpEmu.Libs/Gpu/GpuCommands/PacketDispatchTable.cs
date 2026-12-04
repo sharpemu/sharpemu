@@ -78,6 +78,7 @@ public static class PacketDispatchTable
         table[PacketCustomCode.WaitMemory32] = static (interpreter, in packet, payload) => interpreter.WrappedWaitPacket(in packet, payload);
         table[PacketCustomCode.PushMarker] = static (interpreter, in packet, payload) => interpreter.PushMarkerPacket(in packet, payload);
         table[PacketCustomCode.PopMarker] = static (interpreter, in packet, payload) => interpreter.PopMarkerPacket(in packet, payload);
+        table[PacketCustomCode.SetMarker] = static (interpreter, in packet, payload) => interpreter.SetMarkerPacket(in packet, payload);
         table[PacketCustomCode.ShaderRegisterTable] = static (interpreter, in packet, payload) => interpreter.RegisterTableNopPacket(in packet, payload);
         table[PacketCustomCode.ContextRegisterTable] = static (interpreter, in packet, payload) => interpreter.RegisterTableNopPacket(in packet, payload);
         table[PacketCustomCode.UserConfigRegisterTable] = static (interpreter, in packet, payload) => interpreter.RegisterTableNopPacket(in packet, payload);

@@ -14,6 +14,10 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             if (result == Result.ErrorDeviceLost)
             {
+                if (Gpu.Vulkan.GpuCheckpoints.Enabled)
+                    Gpu.Vulkan.GpuCheckpoints.DumpOnce();
+                if (Gpu.Vulkan.DeviceFaultReport.Requested)
+                    Gpu.Vulkan.DeviceFaultReport.Write();
                 throw new VulkanDeviceLostException(operation);
             }
 
@@ -38,6 +42,10 @@ internal static unsafe partial class VulkanVideoPresenter
                 return false;
             }
 
+            if (Gpu.Vulkan.GpuCheckpoints.Enabled)
+                Gpu.Vulkan.GpuCheckpoints.DumpOnce();
+            if (Gpu.Vulkan.DeviceFaultReport.Requested)
+                Gpu.Vulkan.DeviceFaultReport.Write();
             _deviceLost = true;
             if (!_deviceLostLogged)
             {

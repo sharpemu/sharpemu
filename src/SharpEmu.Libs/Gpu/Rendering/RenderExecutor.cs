@@ -894,6 +894,11 @@ public sealed partial class RenderExecutor
             return true;
         }
 
+        if (Diagnostics.SkipReport.Enabled)
+        {
+            Diagnostics.SkipReport.Note(Diagnostics.SkipKind.DrawDropped, $"unsupported tessellation configuration: {error}", address: banks.Shader.Vertex.HullAddress);
+        }
+
         if (Interlocked.Exchange(ref _tessellationWarningShown, 1) == 0)
         {
             Console.Error.WriteLine(
@@ -932,6 +937,7 @@ public sealed partial class RenderExecutor
         }
 
         _pipelines.DumpRejectedGraphics(banks, autoDraw);
+        Diagnostics.SkipReport.Note(Diagnostics.SkipKind.DrawDropped, "unsupported geometry stage configuration", address: vertex.ExportAddress);
         if (Interlocked.Exchange(ref _geometryWarningShown, 1) == 0)
         {
             Console.Error.WriteLine(

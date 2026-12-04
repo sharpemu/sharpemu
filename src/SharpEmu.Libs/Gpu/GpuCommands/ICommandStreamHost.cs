@@ -196,6 +196,12 @@ public interface ICommandStreamHost
     // Prints recorded writers of a range for the image-clear trace.
     void TraceWritersOf(string subject, ulong address, ulong size) { }
 
+    // Whether the interpreters decode the guest's debug markers (GuestCommandLabels).
+    bool TracksGuestMarkers => false;
+
+    // The marker scope the queue's next commands run under; an instant scope labels the next command only.
+    void SetGuestMarkerScope(GuestMarkerScope? scope) { }
+
     void ReadGds(Span<uint> destination, uint wordOffset, uint wordCount);
 
     // Return completed samples for counter zero. False keeps the legacy fallback.

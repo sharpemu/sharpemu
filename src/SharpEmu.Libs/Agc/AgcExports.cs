@@ -66,6 +66,7 @@ public static partial class AgcExports
     private const uint RWaitMem32 = 0x0A;
     private const uint RPushMarker = 0x0B;
     private const uint RPopMarker = 0x0C;
+    private const uint RSetMarker = 0x0D;
     private const uint RShRegsIndirect = 0x11;
     private const uint RCxRegsIndirect = 0x12;
     private const uint RUcRegsIndirect = 0x13;

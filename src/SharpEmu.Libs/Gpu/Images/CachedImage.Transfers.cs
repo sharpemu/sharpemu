@@ -339,6 +339,9 @@ public sealed unsafe partial class CachedImage
         {
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
             {
+                if (GpuCheckpoints.Enabled)
+                    GpuCheckpoints.Record(command, RecordedOperation.ImageReadback, _scheduler.CurrentTick, (uint)copies.Length,
+                        (uint)offset, (uint)(offset >> 32), 0, size);
                 _device.Vk.CmdCopyImageToBuffer(command, Backing.Handle, ImageLayout.General, buffer, (uint)copies.Length, regions);
             }
         }

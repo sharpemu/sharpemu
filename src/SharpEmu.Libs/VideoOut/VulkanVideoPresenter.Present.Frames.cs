@@ -293,9 +293,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 (!_tracedPresentedSwapchain ||
                  periodicDumpInterval > 0 && presentedCount % periodicDumpInterval == 0);
             _tracedPresentedSwapchain |= traceDestination;
-            BeginDebugLabel(
-                _commandBuffer,
-                $"SharpEmu present image 0x{source.Address:X16}");
+            BeginPresentDebugLabel(source.Address);
 
             var sourceToTransfer = new ImageMemoryBarrier2
             {
@@ -512,6 +510,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 };
                 using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
                 {
+                    if (Gpu.Vulkan.GpuCheckpoints.Enabled)
+                        Gpu.Vulkan.GpuCheckpoints.Record(_commandBuffer, Gpu.Scheduling.RecordedOperation.PresentCopy,
+                            _scheduler.CurrentTick, sourceWidth, sourceHeight, destinationWidth, destinationHeight, 0);
                     _vk.CmdCopyImage(
                         _commandBuffer,
                         source.Image,
@@ -526,6 +527,9 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
                 {
+                    if (Gpu.Vulkan.GpuCheckpoints.Enabled)
+                        Gpu.Vulkan.GpuCheckpoints.Record(_commandBuffer, Gpu.Scheduling.RecordedOperation.PresentBlit,
+                            _scheduler.CurrentTick, sourceWidth, sourceHeight, destinationWidth, destinationHeight, 0);
                     _vk.CmdBlitImage(
                         _commandBuffer,
                         source.Image,
@@ -665,6 +669,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 };
                 using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
                 {
+                    if (Gpu.Vulkan.GpuCheckpoints.Enabled)
+                        Gpu.Vulkan.GpuCheckpoints.Record(_commandBuffer, Gpu.Scheduling.RecordedOperation.ImageReadback,
+                            _scheduler.CurrentTick, _extent.Width, _extent.Height, 1, 0, 0);
                     _vk.CmdCopyImageToBuffer(
                         _commandBuffer,
                         presentationTarget,
@@ -721,7 +728,10 @@ internal static unsafe partial class VulkanVideoPresenter
                 null,
                 2,
                 barriers);
-            EndDebugLabel(_commandBuffer);
+            if (_vulkanDebugUtilsEnabled)
+            {
+                EndDebugLabel(_commandBuffer);
+            }
         }
 
         private void TraceSwapchainReadback()

@@ -153,6 +153,8 @@ internal static class RenderPhaseProfile
         CommandPacketRead,
         CommandPacketHandler,
         CommandSpaceWait,
+        // Guest command debug labels (GuestCommandLabels), formatting and the debug-utils calls.
+        CommandLabels,
         Count,
     }
 

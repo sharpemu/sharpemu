@@ -258,9 +258,18 @@ public sealed partial class RenderExecutor
                     final = final.Intersect(in clip);
                 }
             }
-            else if (RenderTrace.Enabled && RenderTrace.ClipRuleWarning())
+            else
             {
-                RenderTrace.Write($"Leaving the scissor unchanged for an unsupported clip rectangle rule: rule=0x{viewport.ClipRectangleRule:X4}");
+                if (Diagnostics.SkipReport.Enabled)
+                {
+                    Diagnostics.SkipReport.Note(Diagnostics.SkipKind.Unsupported,
+                        $"clip rectangle rule 0x{viewport.ClipRectangleRule:X4} is ignored (scissor left unchanged)");
+                }
+
+                if (RenderTrace.Enabled && RenderTrace.ClipRuleWarning())
+                {
+                    RenderTrace.Write($"Leaving the scissor unchanged for an unsupported clip rectangle rule: rule=0x{viewport.ClipRectangleRule:X4}");
+                }
             }
         }
 

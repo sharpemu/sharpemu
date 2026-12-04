@@ -102,7 +102,7 @@ result filters, mutex warning sampling, and diagnostic selection.
 | Group | Variables |
 | --- | --- |
 | Behavior switches | 17 |
-| GPU and Vulkan | 63 |
+| GPU and Vulkan | 65 |
 | GnmMode | 5 (plus 2 shared switches listed below; trophy key also exposed in GUI) |
 | Audio and video | 6 |
 | Input | 5 |
@@ -110,7 +110,7 @@ result filters, mutex warning sampling, and diagnostic selection.
 | Loader | 11 |
 | Debugger | 1 |
 | Log channels | 76 |
-| Traces | 31 |
+| Traces | 32 |
 | Data dumps | 15 |
 | Performance measurement | 20 |
 | Internal | 1 |
@@ -200,6 +200,7 @@ These variables change the GPU path or the Vulkan presenter.
 | `SHARPEMU_CAPTURE_PIXEL_VGPR_POINTS` | list (`pc:source:destination` triples) | At each given instruction PC, the pixel shader copies the source VGPR register to the destination register. Register numbers must be less than 256. `SHARPEMU_CAPTURE_PIXEL_VGPR_ADDRESS` must match the shader address. | `Gen5SpirvTranslator.cs` |
 | `SHARPEMU_CAPTURE_PIXEL_VGPR_SOURCES` | list (one to four register numbers) | Gives the source VGPR registers that the translator copies at `SHARPEMU_CAPTURE_PIXEL_VGPR_PC`. The copies go to the registers that start at the destination base. | `Gen5SpirvTranslator.cs` |
 | `SHARPEMU_DETILE` | `1` or `0` | Controls the detile step for tiled surfaces. The default detiles only the trusted swizzle modes. `1` also detiles the approximate modes and `0` uploads all surfaces as raw data. | `GnmTiling.cs` |
+| `SHARPEMU_DEVICE_FAULT_REPORT` | `1` | Enables `VK_EXT_device_fault` (and `VK_NV_device_diagnostics_config` resource tracking and shader debug info when offered by the driver) and prints the driver's fault report on a lost device, including nearby live and released buffers (with release timing and reason), recent BDA page-table writes, and any vendor crash binary (`sharpemu-device-fault-<pid>.bin`). Default is off. See [GPU crash diagnostics](gpu-crash-diagnostics.md). | `DeviceFaultReport.cs`, `VulkanVideoPresenter.Device.Setup.cs`, `GpuBuffer.cs`, `GuestBufferCache.cs` |
 | `SHARPEMU_DISABLE_FILL_CLEAR` | `1` | Stops the adaptation that treats a transparent premultiplied fill draw as a target overwrite. The default keeps the adaptation on. | `ShaderPipelineCache.Adaptations.cs` |
 | `SHARPEMU_ENABLE_CHUNKED_DRAWS` | `1` | The Vulkan presenter reads the value into a field. No code uses the field, so the variable has no effect. | `VulkanVideoPresenter.Draws.Recording.cs` |
 | `SHARPEMU_FORCE_ATTRIBUTE_FRAGMENT` | number (attribute location) | The Vulkan presenter reads the number into a field. No code uses the field, so the variable has no effect. | `VulkanVideoPresenter.Draws.Recording.cs` |
@@ -244,7 +245,8 @@ These variables change the GPU path or the Vulkan presenter.
 | `SHARPEMU_SKIP_TALL_COMPUTE_Z` | number | Effect not clear from the code. The Vulkan presenter reads the number into a field for a minimum Z group count. No code uses that field. The default is 0. | `VulkanVideoPresenter.cs` |
 | `SHARPEMU_SRT_NATIVE` | `0` | `0` turns off the compiled shader resource (SRT) evaluator. By default, the resource plan of each shader is compiled once to .NET code (`DynamicMethod`) on a low-priority background thread named `SRT compiler`; until it is ready, the plan is evaluated by the interpreter, so the first use of a new shader does not wait for the compilation. With `0`, every plan always uses the interpreter. The compiled path is also off when the runtime does not support dynamic code, for example in a Native AOT build. | `CompiledResourceEvaluator.cs`, `ShaderResourcePlan.cs`, `RuntimeValueEvaluator.cs` |
 | `SHARPEMU_SUSPEND_POINTS_IN_FLIGHT` | `0` | `0` makes `sceAgcSuspendPoint` wait until the frame boundary it queued is processed. The default lets one boundary wait behind the graphics commands, so the guest CPU can run one frame ahead. A wait that follows its own queue's store to the same label still sees that value when the title rewrites the label for the next frame (Dead Cells). | `CommandStreamQueue.cs`, `GpuCommandInterpreter.cs` |
-| `SHARPEMU_VK_DEBUG_LABELS` | `1` | Turns on Vulkan object names and command labels for capture tools. `SHARPEMU_VK_VALIDATION=1` also turns them on. Default is off because the labels add overhead to each draw. | `VulkanVideoPresenter.Draws.Recording.cs` |
+| `SHARPEMU_VK_CHECKPOINTS` | `1` | Writes NVIDIA checkpoint markers into the recorded command buffers and, when the device is lost, prints the last finished command and the commands in flight, with their guest shader hashes. Needs `VK_NV_device_diagnostic_checkpoints`. Default is off. See [GPU crash diagnostics](gpu-crash-diagnostics.md). | `GpuCheckpoints.cs` |
+| `SHARPEMU_VK_DEBUG_LABELS` | `1` | Turns on Vulkan object names, guest pass debug markers, per-command labels (with guest shader hashes), and the stderr guest marker census for capture tools; see [guest GPU labels](gpu-labels.md). `SHARPEMU_VK_VALIDATION=1` and `SHARPEMU_TRACE_DRAW_INDEX_COUNT` still enable Vulkan object names and draw trace markers on their own without enabling per-command guest labels. Default is off because the labels add overhead to each draw. | `CommandLabel.cs`, `CommandLabelTracker.cs`, `VulkanVideoPresenter.Draws.Recording.cs`, `VulkanVideoPresenter.Device.Setup.cs` |
 | `SHARPEMU_VK_DEVICE` | text (part of a device name) | Selects the Vulkan device whose name contains this text. The comparison ignores case. When unset, the presenter gives a score to each device and prefers a discrete GPU. | `VulkanVideoPresenter.Device.Setup.cs`, `VulkanVideoPresenter.cs` |
 | `SHARPEMU_VK_PIPELINE_CACHE_PATH` | path | Sets the path of the Vulkan pipeline cache file. The path can contain environment variables. Default is `user/pipeline_cache/<title id>/` below the user data root. The shader prewarm list goes to the same directory. With the per-shader cache, the files go to a `.shards` directory next to this path. | `VulkanVideoPresenter.Device.Setup.cs`, `VulkanPipelineCacheStorage.cs` |
 | `SHARPEMU_VK_PIPELINE_CACHE` (exposed in GUI) | `0`, `1` or `file` | Selects the Vulkan pipeline cache file, which keeps the driver's compiled pipelines. `1` or `file` saves and loads one cache file. `0` keeps the cache in memory only on every system. The default is memory only on Windows: the GPU driver keeps its own shader cache on disk, and the shader prewarm list (`SHARPEMU_SHADER_PREWARM`) rebuilds it after an update. Linux keeps a cache file by default. | `VulkanVideoPresenter.Device.Setup.cs` |
@@ -438,6 +440,7 @@ Each variable records a detailed sequence of events. Traces can be large.
 | `SHARPEMU_PROBE_IMPORT_RET` | text (NID or `*`) | Set an import NID, or `*` for all imports. For the first 8 applicable import calls, the emulator writes the bytes and the disassembly before the return address. The default is off. | `DirectExecutionBackend.cs`, `DirectExecutionBackend.Imports.cs`, `DirectExecutionBackend.Diagnostics.cs` |
 | `SHARPEMU_RTC_PROBE_RANGE` | hex address range (`start-end`) | Set a range of guest addresses. When a caller of `sceRtcGetCurrentTick` returns into this range, the emulator writes 0x100 bytes of code near that return address. It does this one time only. | `RtcExports.cs` |
 | `SHARPEMU_TRACE_AGC_EQ_ACCESSORS` | `1` | Set to `1` to write an `agc.eq_accessor` line for calls to the AGC event accessor functions. Each line shows the accessor, the event address, the result and the event bytes. After 64 lines, the emulator writes only at power-of-two counts. | `AgcExports.Events.cs` |
+| `SHARPEMU_SKIP_REPORT` | `1` or a folder | Writes a ranked report of the guest work the emulator ignored, dropped or approximated (`skip-report-<time>.json` and `.txt`) every 10 seconds and at exit. `1` writes to `user/logs`. Default is off. See [skip-report.md](skip-report.md). | `SkipReport.cs` |
 | `SHARPEMU_TRACE_DCC_WRITERS` | `1` | Writes a `[GPU][DCC_WRITER]` line with the shader program and a call stack for each GPU buffer write that overlaps DCC metadata. It also writes `[GPU][BOUNDED_FILL_REFUSED]` lines when a fill shader is not changed into a buffer fill. Each kind writes a maximum of 64 lines. | `DccWriterTrace.cs` |
 | `SHARPEMU_TRACE_FOCUSED_CONTINUATION` | `1` | Set to `1` to write `focused_continuation` lines for guest thread continuations. The emulator writes a line only when the stack pointer is in the range 0x6FFFAC000000 to 0x6FFFAC200000. | `DirectExecutionBackend.cs` |
 | `SHARPEMU_TRACE_FRAME_PACKETS` | `1` | Writes a `[FRAMEPKT]` line at a flip with the draw count and the dispatch count of the frame. It shows the first 8 flips, each 60th flip, and each flip that has no draws. Default is off. | `AgcExports.CommandStream.cs` |

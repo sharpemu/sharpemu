@@ -17,6 +17,7 @@ internal sealed unsafe class DispatchThreadsPipeline : IDisposable
     private const ulong GroupBytes = 4 * sizeof(uint);
     private const ulong CountBytes = 3 * sizeof(uint);
     private readonly GpuDeviceInfo _device;
+    private readonly ulong _shaderHash;
     private DescriptorSetLayout _setLayout;
     private PipelineLayout _layout;
     private Pipeline _pipeline;
@@ -50,6 +51,7 @@ internal sealed unsafe class DispatchThreadsPipeline : IDisposable
             };
             Check(device.Vk.CreatePipelineLayout(device.Device, &layoutInfo, null, out _layout));
             var spirv = SpirvDispatchThreads.Create();
+            _shaderHash = Vulkan.GpuCheckpoints.HashProgram(spirv);
             fixed (byte* code = spirv)
             {
                 var moduleInfo = new ShaderModuleCreateInfo
@@ -193,7 +195,7 @@ internal sealed unsafe class DispatchThreadsPipeline : IDisposable
 
         public Silk.NET.Vulkan.Buffer GroupsBuffer => _groups!.Handle;
 
-        public void Record(CommandBuffer command)
+        public void Record(CommandBuffer command, ulong tick)
         {
             var vk = _owner._device.Vk;
             // The arguments' shader writer and the shader data upload come before the read.
@@ -212,6 +214,8 @@ internal sealed unsafe class DispatchThreadsPipeline : IDisposable
                 vk.CmdPushConstants(command, _owner._layout, ShaderStageFlags.ComputeBit, 0, SpirvDispatchThreads.PushWordCount * 4, push);
             // The guest dispatch binds its own pipeline and sets again.
             NativeBindingEpoch.Advance();
+            if (Vulkan.GpuCheckpoints.Enabled)
+                Vulkan.GpuCheckpoints.Record(command, RecordedOperation.DispatchThreadCounts, tick, 1, 1, 1, 0, 0, cs: _owner._shaderHash);
             vk.CmdDispatch(command, 1, 1, 1);
             var after = new MemoryBarrier2
             {

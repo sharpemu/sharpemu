@@ -35,7 +35,8 @@ public sealed class AgcMarkerPacketTests
         var payloadDwords = (marker.Length + 4) / 4;
         var bytes = new byte[(payloadDwords + 1) * 4];
         Assert.True(memory.TryRead(packetAddress, bytes));
-        Assert.Equal(0xC000102Cu | ((uint)(payloadDwords - 1) << 16),
+        // A point marker has its own NOP code (0x0D), not the push code (0x0B).
+        Assert.Equal(0xC0001034u | ((uint)(payloadDwords - 1) << 16),
             BinaryPrimitives.ReadUInt32LittleEndian(bytes));
         Assert.Equal(Encoding.ASCII.GetBytes(marker), bytes[4..(4 + marker.Length)]);
         Assert.All(bytes[(4 + marker.Length)..], value => Assert.Equal((byte)0, value));

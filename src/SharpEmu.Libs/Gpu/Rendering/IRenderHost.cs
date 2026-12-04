@@ -136,6 +136,9 @@ public interface IRenderHost
 
     void SetDebugInformation(RecordedOperation operation, ulong submitId, uint argument0, uint argument1, uint argument2, uint argument3, ulong argument4);
 
+    void RecordCheckpoint(RecordedOperation operation, ulong submitId, uint arg0, uint arg1, uint arg2, uint arg3, ulong arg4,
+        ulong vs = 0, ulong ps = 0, ulong cs = 0) { }
+
     bool TryReadGuest(ulong address, Span<byte> destination);
 
     // The part of the range that is mapped from its start; zero when the start is unmapped.
@@ -250,6 +253,12 @@ public interface IRenderHost
 
     void InsertDrawTraceMarker(string label) { }
 
+    // Debug labels around one guest command (GuestCommandLabels): the recording command buffer first opens and closes guest
+    // marker labels until it runs under scope, then opens the command's own label, which EndCommandLabel closes.
+    void BeginCommandLabel(GuestMarkerScope? scope, in CommandLabel label) { }
+
+    void EndCommandLabel() { }
+
     void DrawMeshTasks(uint groupCountX, uint groupCountY, uint groupCountZ) =>
         throw new NotSupportedException("The render host does not support mesh shaders.");
 
@@ -320,6 +329,9 @@ public interface IRenderHost
     void CopyDepthStencilImage(ResourceSlotIdentifier source, ResourceSlotIdentifier destination, in SubresourceRange range, in Extent3D extent, ImageAspectFlags aspects);
 
     bool IsMetadata(ulong address);
+
+    // The metadata range (HTile, CMask, FMask or DCC bytes) a buffer binding overlaps, when one is registered there.
+    bool TryFindMetadata(ulong address, ulong size, out SurfaceMetadataRange metadata);
 
     // Whether a buffer binding of this size at the address spans the whole metadata surface registered there, as a
     // clear of it does. A small buffer that merely starts where a surface's metadata once lived does not.

@@ -9,6 +9,7 @@ using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Gpu;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.Images;
+using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.ShaderCompiler;
 using SharpEmu.Libs.Gpu.Vulkan;
@@ -916,6 +917,21 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
             RunGuestCacheCollection(endsFrame: false);
+        }
+
+        bool ICommandStreamHost.TracksGuestMarkers => GuestCommandLabels.Enabled;
+
+        // On the stream thread the scope goes with the work enqueued next; otherwise the commands record at once.
+        void ICommandStreamHost.SetGuestMarkerScope(GuestMarkerScope? scope)
+        {
+            if (OnCommandThread)
+            {
+                _commandThread!.GuestMarkerScope = scope;
+            }
+            else
+            {
+                _translation.SetGuestMarkerScope(scope);
+            }
         }
 
         public void EmitGlobalBarrier()

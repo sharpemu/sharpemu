@@ -50,7 +50,7 @@ public sealed unsafe partial class RenderHostDeviceTests
                 _vulkan.Vk.CmdUpdateBuffer(command, arguments.Handle, 0, 16, words);
                 uint* sentinel = stackalloc uint[8] { 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7 };
                 _vulkan.Vk.CmdUpdateBuffer(command, limits.Handle, 0, 32, sentinel);
-                prepared.Record(command);
+                prepared.Record(command, scheduler.CurrentTick);
                 var barrier = new MemoryBarrier
                 {
                     SType = StructureType.MemoryBarrier, SrcAccessMask = AccessFlags.ShaderWriteBit | AccessFlags.TransferWriteBit,

@@ -273,8 +273,20 @@ internal static partial class VulkanVideoPresenter
 
         // The producer side, on the command stream thread.
 
+        // The guest marker scope of the work enqueued next (GuestCommandLabels); set on the producer thread.
+        public GuestMarkerScope? GuestMarkerScope { get; set; }
+
         public long EnqueueDeferred(AgcExports.DeferredWork work, bool isDraw)
         {
+            if (GuestCommandLabels.Enabled && work is not AgcExports.GlobalBarrierWork)
+            {
+                work.GuestMarkerScope = GuestMarkerScope;
+                if (GuestMarkerScope is { Instant: true } instant)
+                {
+                    GuestMarkerScope = instant.Parent;
+                }
+            }
+
             var item = new Item { Kind = Kind.Deferred, Work = work, IsDraw = isDraw };
             Enqueue(item);
             return item.Sequence;

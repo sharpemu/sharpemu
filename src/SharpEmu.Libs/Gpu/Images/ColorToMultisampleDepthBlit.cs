@@ -5,6 +5,7 @@ using SharpEmu.Libs.VideoOut;
 using System.Runtime.InteropServices;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Scheduling;
+using SharpEmu.Libs.Gpu.Vulkan;
 using SharpEmu.ShaderCompiler.Vulkan;
 using Silk.NET.Vulkan;
 
@@ -23,6 +24,8 @@ public sealed unsafe class ColorToMultisampleDepthBlit : IDisposable
     private readonly GpuDeviceInfo _device;
     private readonly SubmissionScheduler _scheduler;
     private readonly TickDescriptorPools _pools;
+    private readonly ulong _vertexHash;
+    private readonly ulong _fragmentHash;
     private readonly List<CachedPipeline> _pipelines = new();
     private DescriptorSetLayout _descriptorLayout;
     private PipelineLayout _pipelineLayout;
@@ -61,6 +64,8 @@ public sealed unsafe class ColorToMultisampleDepthBlit : IDisposable
 
         _vertexShader = CreateShader(vertexSpirv, "blit vertex");
         _fragmentShader = CreateShader(fragmentSpirv, "blit fragment");
+        _vertexHash = GpuCheckpoints.HashProgram(vertexSpirv);
+        _fragmentHash = GpuCheckpoints.HashProgram(fragmentSpirv);
         _pools = new TickDescriptorPools(device, scheduler, [new DescriptorPoolSize(DescriptorType.SampledImage, SetsPerPool)], SetsPerPool);
     }
 
@@ -327,6 +332,9 @@ public sealed unsafe class ColorToMultisampleDepthBlit : IDisposable
         }
         using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
         {
+            if (GpuCheckpoints.Enabled)
+                GpuCheckpoints.Record(command, RecordedOperation.ColorToMultisampleDepthBlit, _scheduler.CurrentTick,
+                    3, 1, extent.Width, extent.Height, 0, vs: _vertexHash, ps: _fragmentHash);
             vk.CmdDraw(command, 3, 1, 0, 0);
         }
         using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
