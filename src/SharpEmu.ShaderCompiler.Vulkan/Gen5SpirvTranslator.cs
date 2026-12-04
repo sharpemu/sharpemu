@@ -2549,16 +2549,11 @@ public static partial class Gen5SpirvTranslator
         private bool _structuredLoopLatchConditional;
         private uint _structuredLoopContinued;
 
-        // continue; or if (taken) continue; -- a branch back to the innermost loop's header before its latch.
+        // continue; or if (taken) continue; -- a branch back to the innermost loop's header before its latch. With a
+        // skip pending, the skip guard around its block keeps it from running while the skip is taken.
         private bool TryContinueLoop(Gen5ShaderInstruction terminator, bool conditional, bool emit, out string error)
         {
             error = string.Empty;
-            if (_pendingSkips.Count != _structuredLoopSkips)
-            {
-                error = $"a forward branch is pending at the loop continue at 0x{terminator.Pc:X}";
-                return false;
-            }
-
             if (!emit)
             {
                 return true;
@@ -2612,15 +2607,14 @@ public static partial class Gen5SpirvTranslator
             return false;
         }
 
-        // do { blocks [header, latch] } while (latch condition), bounded by the same step guard as
-        // the dispatcher so a guest loop that never ends cannot wedge the GPU queue.
+        // do { blocks [header, latch] } while (latch condition). Each body entry counts one
+        // iteration, including an entry that leaves through an early break or continue.
         private bool TryStructureLoop(IReadOnlyList<ShaderBlock> blocks, int header, int latch, bool emit, out string error)
         {
             var outerExit = _structuredLoopExit;
             var outerMerge = _structuredLoopMerge;
             var outerHeader = _structuredLoopHeader;
             var outerContinue = _structuredLoopContinue;
-            var outerSkips = _structuredLoopSkips;
             var outerLatchConditional = _structuredLoopLatchConditional;
             var outerContinued = _structuredLoopContinued;
             try
@@ -2633,7 +2627,6 @@ public static partial class Gen5SpirvTranslator
                 _structuredLoopMerge = outerMerge;
                 _structuredLoopHeader = outerHeader;
                 _structuredLoopContinue = outerContinue;
-                _structuredLoopSkips = outerSkips;
                 _structuredLoopLatchConditional = outerLatchConditional;
                 _structuredLoopContinued = outerContinued;
             }
@@ -2643,7 +2636,6 @@ public static partial class Gen5SpirvTranslator
         {
             _structuredLoopExit = latch + 1;
             _structuredLoopHeader = header;
-            _structuredLoopSkips = _pendingSkips.Count;
             _structuredLoopLatchConditional = _request.Program.Instructions[blocks[latch].EndIndex - 1].Opcode != "SBranch";
             _structuredLoopContinued = 0;
             if (!emit)
@@ -6953,12 +6945,22 @@ public static partial class Gen5SpirvTranslator
                 EmitConditional(
                     full,
                     () => Store(pointer, value),
-                    () => EmitAtomicWordUpdate(
-                        pointer,
-                        observed => BitwiseOr(
-                            BitwiseAnd(observed, _module.AddInstruction(SpirvOp.Not, _uintType, mask)),
-                            value)));
+                    () => EmitMaskedWordExchange(pointer, value, mask));
             });
+        }
+
+        // The masked bits of one word, kept with the other lanes' bits by a compare-exchange loop that retries until its
+        // exchange succeeds: a store that stopped early would lose its bytes (EmitAtomicWordUpdate). A fragment helper
+        // invocation stores nothing, and its atomics have no effect and return undefined values, so its exchange might
+        // never succeed: helpers skip the loop, on the buffer and the device-address paths alike.
+        private void EmitMaskedWordExchange(uint pointer, uint value, uint mask)
+        {
+            void Exchange() => EmitAtomicWordUpdate(pointer, observed => BitwiseOr(
+                BitwiseAnd(observed, _module.AddInstruction(SpirvOp.Not, _uintType, mask)), value));
+            if (_stage == Gen5SpirvStage.Pixel)
+                EmitConditional(LogicalNot(Load(_boolType, HelperInvocationInput())), Exchange);
+            else
+                Exchange();
         }
 
         // Compare-exchange loop: the merge runs on the observed word until the

@@ -1291,8 +1291,12 @@ public static partial class Gen5SpirvTranslator
             }
 
             var (pointer, valid) = ResolveCompactDeviceAddress(address64, allowed);
-            return LoadMappedDeviceDword(pointer, LogicalAnd(allowed, valid));
+            return LoadMappedDeviceDword(pointer, allowed, valid, volatileAccess);
         }
+
+        // Physical storage buffer loads require Aligned (2); Volatile (1) forces a fresh read of a polled word.
+        private uint LoadPhysicalDword(uint pointer, bool volatileAccess) =>
+            _module.AddInstruction(SpirvOp.Load, _uintType, DeviceWordPointer(pointer), volatileAccess ? 3u : 2u, 4u);
 
         private void StoreDeviceDword(uint address64, uint value, uint allowed)
         {
@@ -1300,6 +1304,7 @@ public static partial class Gen5SpirvTranslator
             EmitConditional(LogicalAnd(allowed, valid), () =>
             {
                 _module.AddStatement(SpirvOp.Store, DeviceWordPointer(pointer), value, 2u, 4u);
+                MarkDeviceAddressWrite(address64);
             });
         }
 
@@ -1316,11 +1321,8 @@ public static partial class Gen5SpirvTranslator
                     EmitConditional(
                         full,
                         () => _module.AddStatement(SpirvOp.Store, wordPointer, value, 2u, 4u),
-                        () => EmitAtomicWordUpdate(
-                            wordPointer,
-                            observed => BitwiseOr(
-                                BitwiseAnd(observed, _module.AddInstruction(SpirvOp.Not, _uintType, mask)),
-                                value)));
+                        () => EmitMaskedWordExchange(wordPointer, value, mask));
+                    MarkDeviceAddressWrite(address64);
                 });
             });
         }
@@ -1449,10 +1451,10 @@ public static partial class Gen5SpirvTranslator
                 IAdd64(Widen(byteOffset), Widen(lastByteOffset)),
                 size64);
 
-        private uint LoadDeviceBufferWord(uint baseAddress, uint size64, uint byteOffset)
-            => LoadDeviceBufferWord(baseAddress, size64, byteOffset, _module.ConstantBool(true));
+        private uint LoadDeviceBufferWord(uint baseAddress, uint size64, uint byteOffset, bool volatileAccess = false)
+            => LoadDeviceBufferWord(baseAddress, size64, byteOffset, _module.ConstantBool(true), volatileAccess);
 
-        private uint LoadDeviceBufferWord(uint baseAddress, uint size64, uint byteOffset, uint accessAllowed)
+        private uint LoadDeviceBufferWord(uint baseAddress, uint size64, uint byteOffset, uint accessAllowed, bool volatileAccess = false)
         {
             var alignedOffset = BitwiseAnd(byteOffset, UInt(~3u));
             var inRange = LogicalAnd(
