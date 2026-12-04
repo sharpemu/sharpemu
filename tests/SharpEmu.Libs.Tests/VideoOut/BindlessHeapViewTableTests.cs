@@ -124,7 +124,8 @@ public sealed class BindlessHeapViewTableTests
     [Fact]
     public void RequestedRecordsGrowTheNextViewOfTheHeap()
     {
-        var table = new BindlessHeapViewTable(BindlessHeap.Capacity);
+        // Room for a view of every guest heap record beside the views the test already holds.
+        var table = new BindlessHeapViewTable(2 * BindlessHeap.Capacity);
         // A raw V# over one record, as a table read through an address plans it.
         var raw = new BindlessHeapDescriptor(false, 0x1000, BindlessHeap.ImageRecordBytes, 0, Demand: 7);
         var small = table.Acquire(raw, tick: 1, completedTick: 0, Unreleased, out _)!;
