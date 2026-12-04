@@ -14,6 +14,15 @@ namespace SharpEmu.Libs.Tests.Agc;
 // console as a retail one.
 public sealed class AgcPacketSizeGetterTests
 {
+    [Fact]
+    public void DebugExceptionReturnsToTheGuestOnRepeatedRequests()
+    {
+        var ctx = NewContext();
+        Assert.Equal(0, AgcExports.DebugRaiseException(ctx));
+        Assert.Equal(0, AgcExports.DebugRaiseException(ctx));
+        Assert.Equal(0UL, ctx[CpuRegister.Rax]);
+    }
+
     private static CpuContext NewContext() =>
         new(new FakeCpuMemory(0x2_0000_0000, 0x1000), Generation.Gen5);
 
