@@ -6144,7 +6144,7 @@ public static partial class Gen5SpirvTranslator
             {
                 // A mesh wave is a host subgroup too, so the selected lane is readable.
                 var broadcast = BroadcastWaveLane(sourceValue, selectedLane);
-                StoreS(destination, ReadLaneSpillSlot(instruction, selectedLane, broadcast));
+                StoreS(destination, ReadRunningLaneOrSpillSlot(instruction, selectedLane, broadcast));
             }
             else if (HostSubgroupMayBePartial)
             {
@@ -6161,6 +6161,32 @@ public static partial class Gen5SpirvTranslator
             }
 
             return true;
+        }
+
+        // A V_READLANE reads a running lane's own register, as the emulated wave64 does, whether its lane is a constant or
+        // comes from a register (a waterfall's S_FF1 lane). V_WRITELANE wrote a spill there too, and a register the program
+        // writes again after its spill holds the new value, which the spill slot does not: a waterfall over such a register
+        // (a ray-tracing resolve pass) never matched its own lane and spun. A constant-lane reload whose lane its spill wrote
+        // last on every path to it (ReloadsItsSpill) reads the slot, which every invocation that ran the spill holds,
+        // whatever its EXEC. A lane past the thread count never ran and reads the slot.
+        private uint ReadRunningLaneOrSpillSlot(Gen5ShaderInstruction instruction, uint selectedLane, uint broadcast)
+        {
+            var spilled = ReadLaneSpillSlot(instruction, selectedLane, broadcast);
+            if (spilled == broadcast ||
+                TryGetConstantLane(instruction, out _) && ReloadsItsSpill(instruction.Pc))
+            {
+                return spilled;
+            }
+
+            // Only running invocations execute here, so this ballot holds the running lanes. The entry's ballot of true,
+            // which an identical ballot would reuse, also counts the lanes past the thread count.
+            _module.AddCapability(SpirvCapability.GroupNonUniformBallot);
+            var running = _module.AddInstruction(
+                SpirvOp.GroupNonUniformBallot, _uvec4Type, UInt(3), Load(_boolType, _programActive));
+            var word = _module.AddInstruction(
+                SpirvOp.VectorExtractDynamic, _uintType, running, ShiftRightLogical(selectedLane, UInt(5)));
+            var runs = IsNotZero(BitwiseAnd(ShiftRightLogical(word, BitwiseAnd(selectedLane, UInt(31))), UInt(1)));
+            return _module.AddInstruction(SpirvOp.Select, _uintType, runs, broadcast, spilled);
         }
 
         private bool TryGetFixedLane(Gen5Operand operand, out uint lane)

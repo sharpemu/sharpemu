@@ -408,6 +408,33 @@ public sealed class Gen5ScalarLaneTransferTests
         Assert.Equal(expectSlot, text.Contains("v86_lane3", StringComparison.Ordinal));
     }
 
+    // v4 = 1 runs with the launch EXEC, then EXEC is set to lanes 48-63 alone and M0 = readfirstlane(v4) feeds a
+    // relative read. A wave64 group of 48 threads launches lanes 48-63 off: they never ran v4 = 1, so M0 is not known to
+    // be 1 and the read stays dynamic. In a full group the same lanes ran the write, and the read stays bounded to v1.
+    [Theory]
+    [InlineData(48u, true)]
+    [InlineData(64u, false)]
+    public void ALaneEnabledAfterLaunchKeepsARelativeReadDynamic(uint threads, bool dynamic)
+    {
+        var program = ResourceTestProgram.Program(
+            ResourceTestProgram.Vop1(0, "VMovB32", 4, ResourceTestProgram.Operand(1)),
+            ResourceTestProgram.MoveScalar(4, 126, 0),
+            ResourceTestProgram.MoveScalar(8, 127, 0xFFFF0000),
+            ResourceTestProgram.ReadFirstLane(16, 124, 4),
+            new Gen5ShaderInstruction(20, Gen5ShaderEncoding.Vop1, "VMovrelsB32", [0u],
+                [Gen5Operand.Vector(0), Gen5Operand.Scalar(124)], [Gen5Operand.Vector(5)], null),
+            ResourceTestProgram.EndProgram(24));
+        var (plan, resources, layout) = ResourceTestProgram.Prepare(program, ShaderStage.Compute);
+        var request = new ShaderCompileRequest(plan, resources, layout) { WaveSize = 64, LocalSizeX = threads };
+        Assert.True(
+            Gen5SpirvTranslator.TryCompileProgram(request, out var compiled, out var compileError), compileError);
+
+        // A dynamic relative read goes through the register reader function; a bounded one names its registers.
+        var text = System.Text.Encoding.ASCII.GetString(compiled.Spirv);
+        Assert.Equal(dynamic, text.Contains("RelativeRegister", StringComparison.Ordinal));
+        ValidateWithInstalledSdk(compiled.Spirv);
+    }
+
     private static Gen5ShaderInstruction ScalarInstruction(
         uint pc,
         Gen5ShaderEncoding encoding,
