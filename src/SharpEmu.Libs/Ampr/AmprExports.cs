@@ -975,6 +975,10 @@ public static partial class AmprExports
         public required CounterCommand[] CounterCommands { get; init; }
         public required AmmCommand[] AmmCommands { get; init; }
         public required (ulong Offset, int Kind, int Index)[] Order { get; init; }
+
+        // The buffer's place in submission order, given when it is submitted.
+        public OrderedWork? Ordered { get; set; }
+        public uint Priority { get; set; }
     }
 
     private static int TryCaptureCommands(CpuContext ctx, ulong commandBuffer, out CapturedCommands? captured)
@@ -1073,7 +1077,12 @@ public static partial class AmprExports
                 case 0:
                     {
                         var readCommand = captured.ReadCommands[commandEntry.Index];
-                        var readResult = CompleteReadFileRecord(ctx, captured.CommandBuffer, readCommand);
+                        if (!WaitForEarlierWork(captured, next, readCommand.Destination, readCommand.Size, unmap: false, stopAtUnmetWait))
+                        {
+                            return false;
+                        }
+
+                        var readResult = RunReadPieces(ctx, captured, ref next);
                         if (readResult != (int)OrbisGen2Result.ORBIS_GEN2_OK)
                         {
                             executionResult = readResult;
@@ -1140,13 +1149,10 @@ public static partial class AmprExports
                     break;
 
                 case 4:
-                    var ammResult = ExecuteAmmCommand(ctx, captured.AmmCommands[commandEntry.Index]);
-                    if (ammResult != (int)OrbisGen2Result.ORBIS_GEN2_OK)
-                    {
-                        executionResult = ammResult;
-                        errorOffset = checked((uint)commandEntry.Offset);
-                        return true;
-                    }
+                case 5: // A counter write in a buffer with mapping commands.
+                    if (!RunAmmCommands(ctx, captured, ref next, stopAtUnmetWait, out executionResult, out errorOffset))
+                        return false;
+                    if (executionResult != 0) return true;
                     break;
             }
         }
@@ -1178,45 +1184,27 @@ public static partial class AmprExports
 
         if (!AmprFileRegistry.TryGetHostPath(fileId, out var hostPath))
         {
-            var app0Root = KernelMemoryCompatExports.ResolveGuestPath("$/");
-            if (!string.IsNullOrEmpty(app0Root))
+            return true;
+        }
+
+        if (stopAtUnmetWait)
+        {
+            if (_traceAmpr)
             {
-                AmprFileRegistry.EnsureApp0Indexed(app0Root);
+                AmprActivity.Held(0);
             }
 
-            if (!AmprFileRegistry.TryGetHostPath(fileId, out hostPath))
-            {
-                // An unknown id stalls the guest's stream silently, so warn even without tracing.
-                if (Interlocked.Increment(ref _unknownReadFileIdWarnings) <= 16)
-                {
-                    Console.Error.WriteLine(
-                        $"[LOADER][WARN] ampr.read_unknown_file_id id=0x{fileId:X8} size=0x{size:X} offset=0x{fileOffset:X}");
-                }
-
-                TraceAmprRead(ctx, commandBuffer, fileId, destination, size, fileOffset, bytesRead: 0, hostPath, (int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_FOUND);
-                return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_FOUND;
-            }
+            return false;
         }
 
-        // Resolve the sequential-read sentinel at execution time to preserve command order.
-        if (fileOffset == unchecked((ulong)(long)-1))
+        var started = _traceAmpr ? Stopwatch.GetTimestamp() : 0;
+        SubmissionOrder.WaitUntilClear(captured.Ordered, record, address, size, unmap);
+        if (_traceAmpr)
         {
-            fileOffset = PakDirectoryTracker.ResolveSequentialOffset(fileId, size);
-        }
-        else if (fileOffset > long.MaxValue)
-        {
-            fileOffset = 0;
+            AmprActivity.Held(Stopwatch.GetTimestamp() - started);
         }
 
-        var result = TryReadFileToGuestMemory(ctx, hostPath, fileOffset, destination, size, out var bytesRead);
-        TraceAmprRead(ctx, commandBuffer, fileId, destination, size, fileOffset, bytesRead, hostPath, result);
-        if (result != (int)OrbisGen2Result.ORBIS_GEN2_OK)
-        {
-            return result;
-        }
-
-        PakDirectoryTracker.OnReadCompleted(ctx, fileId, destination, fileOffset, bytesRead);
-        return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+        return true;
     }
 
     private static bool WriteCommandBufferPointers(CpuContext ctx, ulong commandBuffer, ulong buffer, ulong size)

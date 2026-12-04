@@ -428,6 +428,8 @@ public sealed class GuestBufferObtainMemoTests(HeadlessVulkanFixture fixture) : 
 
         public bool ClearMetadata(ulong address) => false;
 
+        public bool MayOverlapMetadata(ulong address, ulong size) => false;
+
         public bool OverlapsDccMetadata(ulong address, ulong size) => false;
 
         public void InvalidateMemory(ulong address, ulong size)
