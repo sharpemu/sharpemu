@@ -2652,6 +2652,13 @@ public sealed class AmprAmmTests
             return unchecked((int)result);
         }
 
+        public AmprExports.AmprSubmission SubmitRaw(CpuContext caller, uint priority = 0)
+        {
+            Assert.Equal(0, AmprExports.SubmitCommandBuffer(caller, _scratch + 0x1000, AmprExports.AmprEngine.Amm, priority, null, out var submission));
+            ClearRecorded();
+            return submission!;
+        }
+
         public uint SubmitWithId(int variant)
         {
             Context[CpuRegister.Rdi] = CommandBuffer;
