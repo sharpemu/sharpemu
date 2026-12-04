@@ -43,7 +43,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 foreach (var publication in Publications) publication();
             }
         }
-        public bool HasPendingMemoryPublication(ulong address, ulong size) => _guestPublications.HasLabelOverlap(address, size);
+        public bool HasPendingMemoryPublication(ulong address, ulong size) => _guestPublications.HasOverlap(address, size);
 
         public bool TryReadDeferredLabel(int queueId, ulong address, ulong size, out bool deferred, out ulong value)
         {

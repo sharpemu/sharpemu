@@ -413,6 +413,7 @@ public sealed unsafe partial class GuestImageCache
             depth.DownloadToBuffer(copies, buffer.Handle, offset, info.Data.Size);
         }
 
+        buffer.NoteGpuWrite(offset, info.Data.Size);
         association.MarkBufferHoldsGpuContents();
         return true;
     }
@@ -809,7 +810,6 @@ public sealed unsafe partial class GuestImageCache
                 if (_slots[imageIdentifier].Description.Data.Size == size)
                 {
                     selected = imageIdentifier;
-                    break;
                 }
             }
         }
@@ -930,6 +930,7 @@ public sealed unsafe partial class GuestImageCache
         }
 
         DownloadToBuffer(image, buffer, bufferOffset, copySize, plan);
+        buffer.NoteGpuWrite(bufferOffset, copySize);
         image.MarkBufferHoldsGpuContents();
         return true;
     }

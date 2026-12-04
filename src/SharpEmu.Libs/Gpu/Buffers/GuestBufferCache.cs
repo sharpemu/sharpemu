@@ -138,7 +138,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     public IGuestImageCache? ImageCache { get; set; }
 
     // An overlaid read gets pending dump values copied in by OverlayGuestPublications instead of waiting.
-    internal enum PublicationAccess { Read, OverlaidRead, Write }
+    internal enum PublicationAccess { Read, OverlaidRead, HostRead, Write }
 
     internal Action<ulong, ulong, PublicationAccess>? CompleteGuestPublications { get; set; }
 
@@ -874,6 +874,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             return false;
         }
 
+        CompleteGuestPublications?.Invoke(source, sourceSize, PublicationAccess.HostRead);
         using var managedWriteClaim = ReserveGpuWrite(destination, size);
         var images = RequireImageCache();
         var sourceRegion = images.QueryRegion(source, sourceSize);
@@ -926,7 +927,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     public void CopyBuffer(ulong dstVaddr, ulong srcVaddr, ulong size, bool dstGds, bool srcGds)
     {
         if (!dstGds) CompleteGuestPublications?.Invoke(dstVaddr, size, PublicationAccess.Write);
-        if (!srcGds) CompleteGuestPublications?.Invoke(srcVaddr, size, PublicationAccess.Read);
+        if (!srcGds) CompleteGuestPublications?.Invoke(srcVaddr, size, PublicationAccess.HostRead);
         var dstMemory = !dstGds;
         var srcMemory = !srcGds;
         if ((dstMemory && dstVaddr == 0) || (srcMemory && srcVaddr == 0) || size == 0 ||
@@ -3398,7 +3399,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         {
             if (BufferUploadProfile.Enabled)
                 BufferUploadProfile.Record(guestAddress, size, 0, 0, 0, System.Diagnostics.Stopwatch.GetTimestamp() - startedAt);
-            return isTexelBuffer && SynchronizeTexelFromImage(buffer, guestAddress, size);
+            return isTexelBuffer && RequireImageCache().TrySynchronizeBufferFromImage(buffer, guestAddress, size);
         }
 
         if (isWritten && !isTexelBuffer && _tracker.IsGpuOwned(guestAddress, size))
@@ -3413,7 +3414,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         {
             if (BufferUploadProfile.Enabled)
                 BufferUploadProfile.Record(guestAddress, size, 0, 0, 0, System.Diagnostics.Stopwatch.GetTimestamp() - startedAt);
-            return SynchronizeTexelFromImage(buffer, guestAddress, size);
+            return RequireImageCache().TrySynchronizeBufferFromImage(buffer, guestAddress, size);
         }
 
         _tracker.UploadBatch = (long)_scheduler.CurrentTick;
@@ -3592,7 +3593,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         var trackingStarted = RenderPhaseProfile.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         _tracker.ForEachUploadRange(guestAddress, size, isWritten, collector.Collect, collector.Upload, preserveCpuWriteHotPages);
         RecordCollectedUpload(collector, buffer, guestAddress, size, trackingStarted, startedAt);
-        return isTexelBuffer && SynchronizeTexelFromImage(buffer, guestAddress, size);
+        return isTexelBuffer && RequireImageCache().TrySynchronizeBufferFromImage(buffer, guestAddress, size);
     }
 
     private void RecordCollectedUpload(UploadCollector collector, GpuBuffer buffer, ulong guestAddress, ulong size, long trackingStarted, long startedAt)
@@ -3681,17 +3682,6 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 native, PipelineStageFlags.TransferBit, PipelineStageFlags.AllCommandsBit, DependencyFlags.ByRegionBit,
                 0, null, 1, &after, 0, null, BarrierSource.Upload);
         }
-    }
-
-    private bool SynchronizeTexelFromImage(GpuBuffer buffer, ulong guestAddress, ulong size)
-    {
-        var copiedFromImage = RequireImageCache().TrySynchronizeBufferFromImage(buffer, guestAddress, size);
-        if (copiedFromImage)
-        {
-            buffer.NoteGpuWrite(buffer.Offset(guestAddress), size);
-        }
-
-        return copiedFromImage;
     }
 
     private GpuBuffer? FindOwner(ulong guestAddress, ulong size)

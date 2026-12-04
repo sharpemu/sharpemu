@@ -102,7 +102,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _bufferCache = new GuestBufferCache(_deviceInfo, _scheduler, _relay, memory.Pages, guest, backing);
             _bufferCache.GpuMemory = memory;
             _bufferCache.CompleteGuestPublications = (address, size, access) => CompleteOverlappingPublications(address, size,
-                includeLabels: access == GuestBufferCache.PublicationAccess.Write,
+                includeLabels: access is GuestBufferCache.PublicationAccess.Write or GuestBufferCache.PublicationAccess.HostRead,
                 skipGpuSlots: access == GuestBufferCache.PublicationAccess.OverlaidRead);
             _bufferCache.OverlayGuestPublications = OverlayPendingDumps;
             _bufferCache.PublicationOrdinal = () => _guestPublications.Ordinal;
@@ -142,6 +142,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 _commandStream.StopAccepting();
                 // The command stream thread ends after its slice; the rest drains here.
                 _commandThread?.Stop(() => RunCommandStreamSlices(long.MaxValue));
+                _framePacer?.Dispose();
+                _framePacer = null;
                 if (_translation is not null)
                 {
                     _translation.Sink = null;
