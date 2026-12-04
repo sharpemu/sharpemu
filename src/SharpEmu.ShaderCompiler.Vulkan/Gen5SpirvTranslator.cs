@@ -2151,6 +2151,22 @@ public static partial class Gen5SpirvTranslator
                         continue;
                     }
 
+                    // break; -- out of the innermost loop from inside its body, through the loop merge.
+                    if (resolved && _structuredLoopExit >= 0 && branchTarget == _structuredLoopExit &&
+                        !(branchTarget == next || (next == end && branchTarget == leave)) &&
+                        terminator.Control is not ShaderCallFaultControl)
+                    {
+                        if (emit)
+                        {
+                            _module.AddStatement(SpirvOp.Branch, _structuredLoopMerge);
+                            // The rest of the block is unreachable; it still closes its constructs.
+                            _module.AddLabel(_module.AllocateId());
+                        }
+
+                        index = next;
+                        continue;
+                    }
+
                     if (!resolved || !(branchTarget == next || (next == end && branchTarget == leave)))
                     {
                         if (branchTarget > next && !(latch >= 0 && branchTarget >= end) &&
@@ -2226,6 +2242,22 @@ public static partial class Gen5SpirvTranslator
                 // Outside a loop body, the last block of a range always exits to leave, so a branch there from inside
                 // the range is one past its end: if (!taken) { the rest of the range }.
                 var exitsAtLeave = latch < 0 && leave != end;
+                if (exitsAtLeave && target == leave && SkipLandsBefore(skipsAtEntry, index, end))
+                {
+                    // A skip from this range lands in its rest, at this level, so the rest cannot move into a construct
+                    // of its own (if (!taken) { rest }): the branch to leave becomes a skip too.
+                    if (emit)
+                    {
+                        TryGetBranchCondition(terminator.Opcode, out var skips);
+                        Store(SkipPending(), _module.AddInstruction(SpirvOp.Select, _uintType, skips,
+                            UInt((uint)target + 1), UInt(0)));
+                    }
+
+                    _pendingSkips.Add(target);
+                    index = next;
+                    continue;
+                }
+
                 if (exitsAtLeave && target == leave)
                 {
                     if (!emit)
@@ -2397,6 +2429,20 @@ public static partial class Gen5SpirvTranslator
             return _skipPending;
         }
 
+        // Whether a skip from this range (the pending skips from skipsAtEntry on) lands after index and before end.
+        private bool SkipLandsBefore(int skipsAtEntry, int index, int end)
+        {
+            for (var skip = skipsAtEntry; skip < _pendingSkips.Count; skip++)
+            {
+                if (_pendingSkips[skip] > index && _pendingSkips[skip] < end)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
         // Opens if (skipPending == 0) around the next block and its construct while a skip from this range is
         // pending; disposing it closes the selection.
         private SkipGuard GuardPendingSkips(bool emit, int skipsAtEntry)
@@ -2434,11 +2480,10 @@ public static partial class Gen5SpirvTranslator
         private uint _structuredLoopMerge;
 
         // The innermost structured loop's header block and continue label, for a branch back to the header before
-        // its latch, and the skips pending when its body began. Under a conditional latch such a continue sets
-        // _structuredLoopContinued, so the continue block goes back to the header whatever the latch condition.
+        // its latch. Under a conditional latch such a continue sets _structuredLoopContinued, so the continue block
+        // goes back to the header whatever the latch condition.
         private int _structuredLoopHeader = -1;
         private uint _structuredLoopContinue;
-        private int _structuredLoopSkips;
         private bool _structuredLoopLatchConditional;
         private uint _structuredLoopContinued;
 
@@ -4594,6 +4639,15 @@ public static partial class Gen5SpirvTranslator
                     return true;
                 }
 
+                // A formatted store has no such fallback. The runtime V# sits in its SGPRs when the store runs, as on
+                // the hardware, so the store reads it there and goes through the device-address table, which every
+                // runtime descriptor's program binds.
+                if (instruction.Opcode.StartsWith("BufferStoreFormat", StringComparison.Ordinal) &&
+                    !instruction.Opcode.Contains("D16", StringComparison.Ordinal) && _pageTable != 0)
+                {
+                    return TryEmitDeviceDescriptorBufferMemory(instruction, control, out error);
+                }
+
                 error = $"runtime buffer descriptor has no candidate table for {instruction.Opcode}";
                 return false;
             }
@@ -4673,8 +4727,16 @@ public static partial class Gen5SpirvTranslator
             return _module.AddInstruction(SpirvOp.Select, _uintType, inRange, mapped, UInt(0));
         }
 
-        // DST_SEL_X..W = SQ_SEL_X (4), SQ_SEL_Y (5), SQ_SEL_Z (6), SQ_SEL_W (7).
-        private const uint TypedIdentitySwizzle = 4u | (5u << 3) | (6u << 6) | (7u << 9);
+        // The word 3 a typed load converts with: the instruction format, and DST_SEL SQ_SEL_X (4), SQ_SEL_Y (5), SQ_SEL_Z (6),
+        // SQ_SEL_W (7) in order for the components the format has, SQ_SEL_0 past them.
+        private static uint TypedLoadWord3(uint typedFormat)
+        {
+            Gfx10UnifiedFormat.TryDecodeBuffer(typedFormat, out var dataFormat, out _);
+            var swizzle = 0u;
+            for (var destination = 0u; destination < Gfx10UnifiedFormat.ComponentCount(dataFormat); destination++)
+                swizzle |= (4u + destination) << (int)(destination * 3);
+            return (typedFormat << 12) | swizzle;
+        }
 
         private bool TryEmitDeviceDescriptorBufferMemory(
             Gen5ShaderInstruction instruction,
