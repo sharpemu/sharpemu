@@ -245,6 +245,7 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
             return handle;
         }
 
+        public ShaderStageResources? FragmentResources { get; set; }
         public ComputeProgram? Compute { get; init; }
 
         // Compute pipelines come from the presenter's TryCreateComputePipeline, one per program as the pipeline cache keeps

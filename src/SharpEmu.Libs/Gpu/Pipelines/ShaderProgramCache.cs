@@ -2154,7 +2154,7 @@ internal sealed partial class ShaderProgramCache
                     Outputs = [.. options.PixelOutputs],
                     InputEnable = options.PixelInputEnable,
                     InputAddress = options.PixelInputAddress,
-                    Specialization = specialization.Clone(),
+                    Specialization = (snapshot?.CompactImageSpecialization ?? specialization).Clone(),
                     DeviceRecordCounts = plan.DeviceRecordCounts is not null,
                     PreferHeapRecords = plan.PreferredHeapRecords,
                 };
@@ -2183,7 +2183,7 @@ internal sealed partial class ShaderProgramCache
                 RequiredVertexOutputCount = options.RequiredVertexOutputCount,
                 PackedParameterMask = options.PackedParameterMask,
                 MeshOutputLocationMask = options.MeshOutputLocationMask,
-                Specialization = specialization.Clone(),
+                Specialization = (snapshot?.CompactImageSpecialization ?? specialization).Clone(),
                 DeviceRecordCounts = plan.DeviceRecordCounts is not null,
                 PreferHeapRecords = plan.PreferredHeapRecords,
             });
@@ -2232,7 +2232,7 @@ internal sealed partial class ShaderProgramCache
                 UserDataCount = (uint)source.UserData.Length,
                 PushDataCursor = pushDataCursor,
                 Options = options,
-                Specialization = specialization,
+                Specialization = snapshot?.CompactImageSpecialization ?? specialization,
                 PreferHeapRecords = plan.PreferredHeapRecords,
             });
         }
