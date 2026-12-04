@@ -27,6 +27,10 @@ internal sealed class RecordingCommandStreamHost : ICommandStreamHost
 
     public ICpuMemory Memory => GuestMemory;
 
+    public IndirectArgumentWrites? ArgumentWrites { get; set; }
+    IndirectArgumentWrites? ICommandStreamHost.IndirectArgumentWrites => ArgumentWrites;
+    bool ICommandStreamHost.TryReadIndirectBacking(ulong address, Span<byte> destination) => GuestMemory.TryRead(address, destination);
+
     public Func<int, ulong>? ReadOcclusionSamples { get; set; }
 
     public SharpEmu.Libs.Gpu.Pipelines.ComputeTickets? ComputeTickets { get; set; }

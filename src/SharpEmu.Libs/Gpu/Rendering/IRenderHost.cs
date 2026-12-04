@@ -269,6 +269,9 @@ public interface IRenderHost
     // returns null takes the dispatch through TryDispatchIndirect(ulong, ...) or the direct dispatch fallback.
     IIndirectDispatchArguments? PrepareIndirectDispatchArguments(ulong argumentsAddress) => null;
 
+    internal IIndirectDispatchArguments PrepareFetchedDispatchArguments(byte[] words) =>
+        throw new NotSupportedException("The render host cannot bind fetched indirect arguments.");
+
     // Records the command from prepared arguments without acquiring more guest resources; the group counts are
     // permuted to the pipeline's physical axis order as for TryDispatchIndirect(ulong, ...).
     bool TryDispatchIndirect(IIndirectDispatchArguments arguments, ReadOnlySpan<int> physicalAxisOfLogical) => false;

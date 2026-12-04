@@ -63,10 +63,15 @@ public sealed partial class GpuCommandInterpreter
     public GpuCommandInterpreter(ICommandStreamHost host, int queueId, int interruptEventId)
     {
         _host = host;
+        _indirectArguments = new(host);
         QueueId = queueId;
         InterruptEventId = interruptEventId;
         TypedRegisters = new RegisterBanks(host.Fatal);
     }
+
+    private readonly IndirectArgumentWindow _indirectArguments;
+    internal IndirectArgumentWindow? IndirectArguments => ReferenceEquals(_packetHandlers, PacketDispatchTable.Opcodes) &&
+        _host.IndirectArgumentWrites is not null ? _indirectArguments : null;
 
     public int QueueId { get; }
 
@@ -200,6 +205,7 @@ public sealed partial class GpuCommandInterpreter
         _lastWriteLength = 0;
         // A register reset leaves labels in memory as they are; only this queue's own soft wait ends.
         EndSoftWait();
+        IndirectArguments?.Clear();
         Registers.Reset();
         TypedRegisters.Reset();
         IndexTypeAndSize = 0;
@@ -242,6 +248,7 @@ public sealed partial class GpuCommandInterpreter
 
         if (execution.IsEmpty && dwordCount != 0)
         {
+            IndirectArguments?.Clear();
             execution.Push(new PacketCursor(address, dwordCount, ringChunkBase: address));
         }
 
@@ -268,6 +275,7 @@ public sealed partial class GpuCommandInterpreter
         }
         finally
         {
+            if (execution.IsEmpty) IndirectArguments?.Clear();
             _execution = null;
             _submittedCommands = default;
             _submittedRegisterTables = null;
@@ -470,7 +478,8 @@ public sealed partial class GpuCommandInterpreter
 
             // Any packet but a run packet closes an open run first, and breaks the chain of same-program dispatches that
             // opens one.
-            if (_runs is { } runs && !IsRunPacket(header, payload))
+            if (_runs is { } runs && (!IsRunPacket(header, payload) || (_indirectArguments.HasReads &&
+                opcode == PacketOpcode.EventWrite && (payload[0] & 0x3Fu) is 0x07 or 0x0F or 0x10)))
             {
                 runs.BreakChain();
                 if (runs.Active && CloseRun(execution))
@@ -904,6 +913,7 @@ public sealed partial class GpuCommandInterpreter
     // The caller name labels the packet handler in the image-clear trace.
     internal void WriteBytes(ulong address, ReadOnlySpan<byte> source, [CallerMemberName] string caller = "")
     {
+        _host.IndirectArgumentWrites?.Invalidate(address, (ulong)source.Length);
         if (_host.TryDeferOrderedWrite(QueueId, address, source))
         {
             _lastWriteLength = 0;

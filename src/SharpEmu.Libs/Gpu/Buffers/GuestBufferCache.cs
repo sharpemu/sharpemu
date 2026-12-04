@@ -204,9 +204,12 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         _ => throw SubmissionScheduler.Fatal("The utility buffer usage is invalid."),
     };
 
+    internal GpuCommands.IndirectArgumentWrites IndirectArgumentWrites { get; } = new();
+
     // A CPU write fault: true when the range is tracked and any GPU data reached guest memory.
     bool IGuestBufferStore.MarkCpuWrite(ulong address, ulong size)
     {
+        IndirectArgumentWrites.Invalidate(address, size);
         var tracked = _tracker.InvalidateRegion(address, size, out var needsGpuFlush);
         var completed = !needsGpuFlush || ReadMemoryOrAwaitShutdown(address, size, isWrite: true,
             GuestMemoryProfile.ReadbackSource.CpuWriteInvalidation);
@@ -219,6 +222,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // CPU-dirty again. GPU-dirty pages stay as they are, since a download now would replace the new bytes.
     void IGuestBufferStore.MarkCpuWriteLanded(ulong address, ulong size)
     {
+        IndirectArgumentWrites.Invalidate(address, size);
         var tracked = _tracker.MarkLandedCpuWrite(address, size);
         if (GuestGpuMemoryHook.Traces(address, size))
             GuestGpuMemoryHook.Trace(address, size, $"buffer-write-landed tracked={tracked}");
@@ -228,6 +232,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     bool IGuestBufferStore.NoteEmulatorWrite(ulong address, ulong size)
     {
+        IndirectArgumentWrites.Invalidate(address, size);
         var tracked = _tracker.MarkCpuWriteKeepingProtection(address, size, out var needsGpuFlush);
         return needsGpuFlush ? _tracker.MarkLandedCpuWrite(address, size) : tracked;
     }

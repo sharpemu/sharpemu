@@ -30,6 +30,7 @@ public sealed partial class GpuCommandInterpreter
             return;
         }
 
+        IndirectArguments?.Clear();
         // SHARPEMU_END_OF_PIPE_SOFT_WAITS: this packet's wait already passed on an earlier try. Only its advisory delay
         // resumes: the label is not read or compared again, so a later change of the label cannot undo the pass.
         if (_softWait is { } soft)

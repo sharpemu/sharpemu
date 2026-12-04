@@ -65,7 +65,7 @@ internal sealed partial class RenderRecorder
             bool consumed;
             using (VideoOut.RenderPhaseProfile.MeasureDetail(VideoOut.RenderPhaseProfile.Phase.DispatchConsume))
             {
-                consumed = TryConsume(record, program);
+                consumed = !record.WritesFetchedArguments && TryConsume(record, program);
             }
 
             var kinds = (record.MetadataClear is not null ? 1 : 0) | (record.ConstantFill is not null ? 2 : 0) | (record.BoundedFill is not null ? 4 : 0) |
@@ -141,9 +141,8 @@ internal sealed partial class RenderRecorder
         {
             // The indirect arguments are registered before the resources bind, so acquiring them merges no owner the
             // dispatch already bound.
-            using var arguments = record.IndirectArgumentsAddress != 0
-                ? _host.PrepareIndirectDispatchArguments(record.IndirectArgumentsAddress)
-                : null;
+            using var arguments = record.FetchedArguments is { } fetched ? _host.PrepareFetchedDispatchArguments(fetched)
+                : record.IndirectArgumentsAddress != 0 ? _host.PrepareIndirectDispatchArguments(record.IndirectArgumentsAddress) : null;
             var bindings = PrepareBindings(input.Stage);
             if (program.UsesDeviceAddresses)
             {

@@ -65,6 +65,7 @@ public sealed partial class GpuCommandInterpreter
             throw _host.Fatal($"The semaphore packet is too short: length={packet.Length} address=0x{packet.PacketAddress:X16}.");
         }
 
+        IndirectArguments?.Clear();
         var semaphore = Packets.MemorySemaphorePacket.Decode(payload[0], payload[1], payload[2]);
         if (!semaphore.IsSupported || !semaphore.IsAligned)
         {

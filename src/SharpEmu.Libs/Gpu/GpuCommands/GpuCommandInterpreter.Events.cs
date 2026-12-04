@@ -184,6 +184,7 @@ public sealed partial class GpuCommandInterpreter
 
     private void AcquireMemory(bool cacheAction)
     {
+        IndirectArguments?.Clear();
         _acquireMemoryPackets.Increment();
         if (cacheAction)
         {

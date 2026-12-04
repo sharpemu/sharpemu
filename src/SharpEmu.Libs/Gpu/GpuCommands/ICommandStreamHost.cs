@@ -103,6 +103,9 @@ public interface ICommandStreamHost
 {
     ICpuMemory Memory { get; }
 
+    internal IndirectArgumentWrites? IndirectArgumentWrites => null;
+    internal bool TryReadIndirectBacking(ulong address, Span<byte> bytes) => false;
+
     IRenderHost? RenderHost => this as IRenderHost;
 
     bool TryRecordLodStatistics(ulong destination, uint size) => false;

@@ -35,6 +35,9 @@ public static partial class AgcExports
         public bool Cancelled;
         // 1 once the worker no longer touches the member.
         public int Resolved;
+        public IndirectArgumentWindow? ArgumentWindow;
+        public long WindowGeneration;
+        public IndirectArgumentWindow.Read[] ArgumentReads = [];
         public readonly List<PendingMark> Marks = new();
         public readonly ResolveReadLog Reads = new();
         public readonly ManualResetEventSlim Done = new(false);
@@ -47,6 +50,8 @@ public static partial class AgcExports
             Cancelled = false;
             Resolved = 0;
             FrontendImageVersion = 0;
+            ArgumentWindow = null;
+            ArgumentReads = [];
             Marks.Clear();
             Reads.ClearForPool();
             Done.Reset();
@@ -286,6 +291,9 @@ public static partial class AgcExports
                 }
 
                 var index = _issued;
+                item.ArgumentWindow = _owner._executor!.IndirectArguments;
+                item.WindowGeneration = item.ArgumentWindow?.Generation ?? 0;
+                item.ArgumentReads = item.ArgumentWindow?.WorkerReads ?? [];
                 item.SubmitId = site.SubmitId;
                 item.Index = index;
                 item.TableMark = _tableCount;
@@ -500,6 +508,15 @@ public static partial class AgcExports
                     record.Sequence = item.Sequence;
                     executor.CollectDispatchWrites(record, item.Marks);
                     item.Record = record;
+                    foreach (var read in item.ArgumentReads)
+                    {
+                        if (read.Invalidated || !Overlaps(item.Marks, read.Address, (uint)read.Size)) continue;
+                        // A run member never fetched the record itself: the command thread ends the record's window in
+                        // stream order (IndirectArgumentWindow.BeforeShaderWrite).
+                        record.WritesFetchedArguments = true;
+                        item.Refused = true;
+                        break;
+                    }
                 }
                 catch (Exception)
                 {
@@ -544,6 +561,7 @@ public static partial class AgcExports
 
                     foreach (var mark in item.Marks)
                     {
+                        item.ArgumentWindow?.NoteWrite(mark.Address, mark.Size, item.WindowGeneration);
                         pending.Mark(mark.Address, mark.Size, item.Sequence, mark.Kind);
                     }
 

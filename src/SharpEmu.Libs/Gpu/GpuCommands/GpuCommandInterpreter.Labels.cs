@@ -90,6 +90,7 @@ public sealed partial class GpuCommandInterpreter
         uint interruptSelector,
         uint interruptContextId)
     {
+        IndirectArguments?.Clear();
         if (cachePolicy != 0)
         {
             throw _host.Fatal($"The end-of-pipe cache policy is not supported: policy={cachePolicy} destination=0x{destination:X16}.");
@@ -400,6 +401,7 @@ public sealed partial class GpuCommandInterpreter
             return;
         }
 
+        IndirectArguments?.Clear();
         WarnUnknownReleaseMemGcr(gcrControl);
         var gl2WriteBack = (gcrControl & GcrGl2Writeback) != 0;
 
@@ -486,6 +488,7 @@ public sealed partial class GpuCommandInterpreter
             case 0x07:
             case 0x0F:
             case 0x10:
+                IndirectArguments?.Clear();
                 Diagnostics.DispatchRunTally.NoteSync();
                 _host.EmitGlobalBarrier();
                 break;
@@ -499,6 +502,8 @@ public sealed partial class GpuCommandInterpreter
                     throw _host.Fatal($"The event type is unknown: type=0x{eventType:X8} index=0x{eventIndex:X8}.");
                 }
 
+                // The global barrier orders every earlier write before later work, the indirect operands included.
+                IndirectArguments?.Clear();
                 Diagnostics.DispatchRunTally.NoteSync();
                 _host.EmitGlobalBarrier();
                 break;
@@ -645,6 +650,7 @@ public sealed partial class GpuCommandInterpreter
 
     private void FinishFlip(EndOfPipeWrite write, bool deferred)
     {
+        IndirectArguments?.Clear();
         var hasLabel = write.Kind != EndOfPipeWriteKind.Flip;
         if (deferred && _host.TryPostPublicationFlip(QueueId,
             write with { WaitForGpu = hasLabel && CompletionLabelsRequireGpu }, out var immediate))
@@ -673,6 +679,7 @@ public sealed partial class GpuCommandInterpreter
 
     internal void WaitForFlip(uint videoOutHandle, uint displayBufferIndex)
     {
+        IndirectArguments?.Clear();
         _host.Flush();
         if (!_host.IsFlipDone((int)videoOutHandle, (int)displayBufferIndex))
         {

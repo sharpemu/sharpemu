@@ -1819,7 +1819,8 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawRecording);
-            var binding = ((PreparedDispatchArguments)arguments).Use();
+            if (_worker && physicalAxisOfLogical is not [0, 1, 2]) throw Serial("permuted indirect dispatch");
+            var binding = DispatchArgumentBinding(arguments);
             RecordIndirectDispatch(new VkBuffer(binding.Handle), binding.Offset, physicalAxisOfLogical);
             return true;
         }
@@ -1829,6 +1830,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var permuted = physicalAxisOfLogical is not [0, 1, 2];
             var permutedArguments = permuted ? UploadTransient(stackalloc byte[3 * sizeof(uint)], 16) : default;
             var command = BeginBatchedGuestCommands();
+            _gpuCommandProfile?.WriteMarker(command, VulkanCommandProfile.IntervalKind.Preparation);
             var barrier = new BufferMemoryBarrier2
             {
                 SType = StructureType.BufferMemoryBarrier2,

@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Images;
@@ -78,6 +79,32 @@ public sealed partial class RenderExecutor
 
         var layout = ResolveTargetLayout(banks);
         return layout.ColorCount != 0 || layout.Depth is not null;
+    }
+
+    private GuestSpan[]? _targetWrites;
+    private int _targetWriteCount = -1;
+
+    // Deferred draws have read-only shader buffers. Their attachments still count as writes
+    // in this queue's interval. A grouped call declines when its own records share a target.
+    internal bool PrepareDeferredTargetWrites(RegisterBanks banks, ulong argumentPage = 0)
+    {
+        if (IndirectArguments is not { } window) return true;
+        var layout = ResolveTargetLayout(banks);
+        if (_targetWriteCount < 0) CacheTargetWrites(layout);
+        return window.BeforeTargetWrites(_targetWrites.AsSpan(0, _targetWriteCount), argumentPage);
+    }
+
+    private void CacheTargetWrites(DrawResolution layout)
+    {
+        var writes = _targetWrites ??= new GuestSpan[RenderingState.ColorAttachmentCapacity + 2];
+        var count = layout.ColorCount;
+        for (var i = 0; i < count; i++) writes[i] = layout.Colors[i].Request.Description.Data;
+        if (layout.Depth is { } depth)
+        {
+            writes[count++] = depth.Target.Request.Description.Data;
+            if (layout.WritesStencil) writes[count++] = depth.Target.Request.Description.Stencil;
+        }
+        _targetWriteCount = count;
     }
 
     private DrawResolution ResolveTargetLayout(RegisterBanks banks)

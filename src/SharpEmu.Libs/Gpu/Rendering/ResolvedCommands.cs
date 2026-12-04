@@ -240,6 +240,8 @@ internal sealed class ResolvedDispatch
     public uint GroupsY;
     public uint GroupsZ;
     public ulong IndirectArgumentsAddress;
+    public byte[]? FetchedArguments;
+    public bool WritesFetchedArguments;
     // The indirect arguments count threads the GPU converts to groups (IRenderHost.PrepareThreadDispatch).
     public bool GpuThreadCounts;
     public MetadataBufferProbe[]? MetadataClear;
@@ -262,6 +264,8 @@ internal sealed class ResolvedDispatch
         GroupsY = 0;
         GroupsZ = 0;
         IndirectArgumentsAddress = 0;
+        FetchedArguments = null;
+        WritesFetchedArguments = false;
         GpuThreadCounts = false;
         MetadataClear = null;
         MetadataClearHasExclusiveOr = false;

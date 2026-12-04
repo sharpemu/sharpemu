@@ -1311,6 +1311,9 @@ internal static unsafe partial class VulkanVideoPresenter
         // SHARPEMU_CPU_INDIRECT_DISPATCH=1 reads the counts back on the CPU as before.
         public bool ResolvesIndirectDispatchOnGpu => !_cpuIndirectDispatch;
 
+        IndirectArgumentWrites? ICommandStreamHost.IndirectArgumentWrites => _bufferCache.IndirectArgumentWrites;
+        bool ICommandStreamHost.TryReadIndirectBacking(ulong address, Span<byte> bytes) => _guestBacking?.TryReadBacking(address, bytes) == true;
+
         // RenderExecutor records indexed indirect draws with vkCmdDrawIndexedIndirect.
         // SHARPEMU_CPU_INDIRECT_DRAW=1 reads the arguments back on the CPU as before.
         public bool ResolvesIndirectDrawOnGpu => !_cpuIndirectDraw;

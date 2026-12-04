@@ -201,6 +201,7 @@ public static partial class AgcExports
             }
         }
 
+        internal IndirectArgumentWindow? IndirectArguments => _executor?.IndirectArguments;
         internal PendingGpuWrites? PendingWrites => _executor?.PendingWrites;
 
         internal SubmittedVertexData? FindSubmittedVertexData(VertexInputInfo input)
@@ -395,6 +396,7 @@ public static partial class AgcExports
             state.SawIndexedDraw |= indexed;
             if (_resolvePool is { } pool && Producing && _executor.DrawHasTargets(banks) && DrawKnownNotToWrite(banks))
             {
+                _executor.PrepareDeferredTargetWrites(banks);
                 var deferStarted = DcbParseProfile.Begin();
                 DeferDraw(pool, submitId, banks, indexed, in indexedArguments, in autoArguments);
                 DcbParseProfile.RecordDraw(deferStarted);
@@ -451,6 +453,7 @@ public static partial class AgcExports
             _activeCommandStreamHost = _host;
             var state = GetQueueState(queueId);
             state.AttachInterpreter(interpreter);
+            if (_executor is not null) _executor.IndirectArguments = interpreter.IndirectArguments;
             state.ActiveSubmissionId = submissionId;
             var snapshots = geometrySnapshots as SubmittedGeometrySnapshots;
             state.ActiveIndexSnapshots = snapshots?.IndexSnapshots;
@@ -509,7 +512,8 @@ public static partial class AgcExports
             if (_resolvePool is not { } pool || _executor is null || !Producing ||
                 state.ActiveVertexSnapshots is { Count: > 0 } || state.ActiveIndexSnapshots is { Count: > 0 } ||
                 !_drawWrites.TryGetValue((banks.Shader.Vertex.ExportAddress, banks.Shader.Pixel.Address), out var known) ||
-                !known.Group || known.Registrations != ShaderHeaderRegistry.Registrations || !_executor.CanGroupIndexed(banks, in first)) return false;
+                !known.Group || known.Registrations != ShaderHeaderRegistry.Registrations || !_executor.CanGroupIndexed(banks, in first) ||
+                !_executor.PrepareDeferredTargetWrites(banks, first.IndirectArgumentsAddress)) return false;
             Diagnostics.DispatchRunTally.NoteDraw();
             RecordIndexedDrawState(in first);
             RecordKnownColorTargets(state, banks);
