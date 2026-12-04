@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.ShaderCompiler.Resources;
 using SharpEmu.ShaderCompiler.Tests.Resources;
 using SharpEmu.ShaderCompiler.Vulkan;
 using Xunit;
@@ -28,6 +29,8 @@ public sealed class Gen5DeviceBufferFormatStoreTests
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
         var module = new SpirvModuleInspector(shader.Spirv);
         Assert.Contains((ushort)SpirvOp.AtomicCompareExchange, module.Opcodes);
+        // One masked store per dword serves every format: the format selects bits and masks, it does not branch.
+        Assert.DoesNotContain(module.SwitchTargets, targets => targets.ContainsKey(1) && targets.ContainsKey(56));
         Gen5MipStatisticsTests.ValidateWhenAvailable(shader.Spirv);
     }
 
