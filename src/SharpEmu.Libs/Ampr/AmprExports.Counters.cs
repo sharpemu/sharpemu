@@ -33,7 +33,12 @@ public static partial class AmprExports
 
     private static ulong CounterValueBytes(uint access) => access == CounterAccessSize8 ? sizeof(ulong) : (ulong)sizeof(uint);
 
-    private static ulong WriteCounterRecordSize(uint access) => CounterRecordHeaderSize + CounterValueBytes(access);
+    private static ulong WriteCounterRecordSize(uint access, ulong value, uint operation)
+    {
+        var narrowed = value & FieldMask(CounterField(access).Bits);
+        if (access == 1 && operation == 0 && narrowed < 0x1000) return 4;
+        return narrowed <= uint.MaxValue ? 8UL : 12UL;
+    }
 
     private static ulong WaitCounterRecordSize(uint access, bool masked) =>
         CounterRecordHeaderSize + (masked ? 2UL : 1UL) * CounterValueBytes(access);
@@ -50,6 +55,16 @@ public static partial class AmprExports
         var access = (uint)(byte)ctx[CpuRegister.Rdx];
         var value = ctx[CpuRegister.Rcx];
         var operation = (uint)(byte)ctx[CpuRegister.R8];
+        return WriteCounter(ctx, commandBuffer, counter, access, value, operation);
+    }
+
+    [SysAbiExport(Nid = "3wn42MWTzTs", ExportName = "sceAmprCommandBufferWriteCounterOnCompletion",
+        Target = Generation.Gen5, LibraryName = "libSceAmpr")]
+    public static int CommandBufferWriteCounterOnCompletion(CpuContext ctx) =>
+        WriteCounter(ctx, ctx[CpuRegister.Rdi], (byte)ctx[CpuRegister.Rsi], 1, (uint)ctx[CpuRegister.Rdx], 0);
+
+    private static int WriteCounter(CpuContext ctx, ulong commandBuffer, uint counter, uint access, ulong value, uint operation)
+    {
         if (commandBuffer == 0 || !IsValidWriteCounter(counter, access, operation))
         {
             return SetAmprResult(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
@@ -63,10 +78,8 @@ public static partial class AmprExports
             Operation = operation,
             Value = value,
         };
-        if (!AppendCounterRecord(ctx, commandBuffer, command))
-        {
-            return SetAmprResult(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
-        }
+        var result = AppendCounterRecord(ctx, commandBuffer, command);
+        if (result != OrbisGen2Result.ORBIS_GEN2_OK) return SetAmprResult(ctx, result);
 
         TraceAmpr(ctx, "write_counter", commandBuffer, counter, value);
         ctx[CpuRegister.Rax] = 0;
@@ -110,10 +123,8 @@ public static partial class AmprExports
             Mask = maskOperation != 0 ? mask : ulong.MaxValue,
             Masked = maskOperation != 0,
         };
-        if (!AppendCounterRecord(ctx, commandBuffer, command))
-        {
-            return SetAmprResult(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
-        }
+        var result = AppendCounterRecord(ctx, commandBuffer, command);
+        if (result != OrbisGen2Result.ORBIS_GEN2_OK) return SetAmprResult(ctx, result);
 
         TraceAmpr(ctx, "wait_counter", commandBuffer, counter, reference);
         ctx[CpuRegister.Rax] = 0;
@@ -135,7 +146,17 @@ public static partial class AmprExports
             return SetAmprResult(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
         }
 
-        ctx[CpuRegister.Rax] = WriteCounterRecordSize(access);
+        ctx[CpuRegister.Rax] = WriteCounterRecordSize(access, ctx[CpuRegister.Rdx], operation);
+        return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
+    [SysAbiExport(Nid = "4muPEJ-x5N8", ExportName = "sceAmprMeasureCommandSizeWriteCounterOnCompletion",
+        Target = Generation.Gen5, LibraryName = "libSceAmpr")]
+    public static int MeasureCommandSizeWriteCounterOnCompletion(CpuContext ctx)
+    {
+        if ((byte)ctx[CpuRegister.Rdi] >= 128)
+            return SetAmprResult(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+        ctx[CpuRegister.Rax] = WriteCounterRecordSize(1, (uint)ctx[CpuRegister.Rsi], 0);
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
 
@@ -210,15 +231,7 @@ public static partial class AmprExports
         var (bits, shift) = CounterField(command.Access);
         lock (_counterGate)
         {
-            var current = ReadCounterLocked(command.Counter, command.Access);
-            var next = (command.Operation switch
-            {
-                0 => command.Value,
-                1 => current | command.Value,
-                2 => current & ~command.Value,
-                3 => current ^ command.Value,
-                _ => unchecked(current + command.Value),
-            }) & FieldMask(bits);
+            var next = CounterResult(ReadCounterLocked(command.Counter, command.Access), command);
             var low = command.Counter % CounterSlots;
             if (bits == 64)
             {
@@ -232,11 +245,24 @@ public static partial class AmprExports
         }
     }
 
-    private static bool IsCounterWaitMet(CounterCommand command)
+    // A counter field's value after the write.
+    private static ulong CounterResult(ulong current, CounterCommand command) => (command.Operation switch
+    {
+        0 => command.Value,
+        1 => current | command.Value,
+        2 => current & ~command.Value,
+        3 => current ^ command.Value,
+        _ => unchecked(current + command.Value),
+    }) & FieldMask(CounterField(command.Access).Bits);
+
+    private static bool IsCounterWaitMet(CounterCommand command) =>
+        CounterValueMeets(ReadCounter(command.Counter, command.Access), command);
+
+    private static bool CounterValueMeets(ulong value, CounterCommand command)
     {
         var unused = 64 - CounterField(command.Access).Bits;
         var reference = (command.Value & command.Mask) << unused;
-        var current = (ReadCounter(command.Counter, command.Access) & command.Mask) << unused;
+        var current = (value & command.Mask) << unused;
         return IsWaitConditionSatisfied(current, reference, command.Operation);
     }
 
@@ -249,43 +275,57 @@ public static partial class AmprExports
         }
     }
 
-    private static bool AppendCounterRecord(CpuContext ctx, ulong commandBuffer, CounterCommand command)
+    // The bytes of the counter slots a field takes.
+    private static (int Start, int Length) CounterBytes(CounterCommand command)
     {
-        var recordSize = command.IsWait ? WaitCounterRecordSize(command.Access, command.Masked) : WriteCounterRecordSize(command.Access);
-        var valueBytes = (int)CounterValueBytes(command.Access);
-        Span<byte> record = stackalloc byte[(int)recordSize];
-        record.Clear();
-        record[0] = (byte)(command.IsWait ? WaitCounterRecordType : WriteCounterRecordType);
-        record[1] = (byte)command.Counter;
-        record[2] = (byte)command.Access;
-        record[3] = (byte)command.Operation;
-        WriteCounterField(record.Slice((int)CounterRecordHeaderSize, valueBytes), command.Value);
-        if (command.IsWait && command.Masked)
-        {
-            WriteCounterField(record.Slice((int)CounterRecordHeaderSize + valueBytes, valueBytes), command.Mask);
-        }
+        var (bits, shift) = CounterField(command.Access);
+        return ((int)(command.Counter % CounterSlots) * sizeof(uint) + shift / 8, bits / 8);
+    }
 
+    private static OrbisGen2Result AppendCounterRecord(CpuContext ctx, ulong commandBuffer, CounterCommand command)
+    {
         if (!TryGetCommandBufferState(ctx, commandBuffer, out _, out _, out var state) || state is null)
-        {
-            return false;
-        }
+            return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
 
+        var size = command.IsWait ? WaitCounterRecordSize(command.Access, command.Masked)
+            : WriteCounterRecordSize(command.Access, command.Value, command.Operation);
+        Span<byte> record = stackalloc byte[(int)size];
+        record.Clear();
+        if (command.IsWait)
+        {
+            var valueBytes = (int)CounterValueBytes(command.Access);
+            record[0] = (byte)WaitCounterRecordType;
+            record[1] = (byte)command.Counter;
+            record[2] = (byte)command.Access;
+            record[3] = (byte)command.Operation;
+            WriteCounterField(record.Slice((int)CounterRecordHeaderSize, valueBytes), command.Value);
+            if (command.Masked)
+                WriteCounterField(record.Slice((int)CounterRecordHeaderSize + valueBytes, valueBytes), command.Mask);
+        }
+        else
+        {
+            // The operands, in the size the narrowed value gives the record: a copy of the record carries the write.
+            var narrowed = command.Value & FieldMask(CounterField(command.Access).Bits);
+            record[0] = (byte)WriteCounterRecordType;
+            record[1] = (byte)command.Counter;
+            if (size == 4)
+            {
+                BinaryPrimitives.WriteUInt16LittleEndian(record[2..], (ushort)narrowed);
+            }
+            else
+            {
+                record[2] = (byte)command.Access;
+                record[3] = (byte)command.Operation;
+                WriteCounterField(record[(int)CounterRecordHeaderSize..], narrowed);
+            }
+        }
         lock (state)
         {
             command.RecordOffset = state.WriteOffset;
+            var result = AppendRecordLocked(ctx, commandBuffer, state, record);
+            if (result == OrbisGen2Result.ORBIS_GEN2_OK) state.CounterCommands.Add(command);
+            return result;
         }
-
-        if (!AppendCommandBufferRecord(ctx, commandBuffer, record))
-        {
-            return false;
-        }
-
-        lock (state)
-        {
-            state.CounterCommands.Add(command);
-        }
-
-        return true;
     }
 
     private static void WriteCounterField(Span<byte> field, ulong value)
