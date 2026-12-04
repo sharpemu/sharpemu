@@ -61,6 +61,9 @@ public static class BindlessHeap
     public static readonly int VolumeLayerSlot = Array.FindIndex(ImageClasses, static heapClass =>
         heapClass is { Dimension: ImageDimension.Dim2DArray, Cube: false, Compare: false });
 
+    // A size query encoded 1D reads its record through the 2D-array class (VolumeLayerSlot) instead.
+    public static readonly int OneDimensionalSlot = Array.FindIndex(ImageClasses, static heapClass => heapClass.Dimension == ImageDimension.Dim1D);
+
     public static int SamplerSlot => ImageKinds.Length;
 
     public static int CompareSamplerSlot => ImageKinds.Length + 1;

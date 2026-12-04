@@ -2642,6 +2642,14 @@ public static partial class Gen5SpirvTranslator
                 heapImageSlot = BindlessHeap.VolumeLayerSlot;
                 imageClass = VolumeLayerClass();
             }
+            else if (fromHeap && heapImageSlot == BindlessHeap.OneDimensionalSlot && instruction.Opcode == "ImageGetResinfo")
+            {
+                // IMAGE_GET_RESINFO reports the T#'s own size whatever dimension the instruction names, and compilers
+                // commonly encode it 1D. A record's 2D texture has no 1D view, so the query reads it through the 2D-array
+                // class, which serves one-row, 2D and 2D-array textures alike.
+                heapImageSlot = BindlessHeap.VolumeLayerSlot;
+                imageClass = VolumeLayerClass();
+            }
             uint elementPointer;
             uint imageValue;
             if (fromHeap)
@@ -2669,6 +2677,8 @@ public static partial class Gen5SpirvTranslator
                 imageValue = Load(imageClass.ImageType, elementPointer);
                 if (dynamicElement != 0)
                 {
+                    // The candidate key can differ per lane: the index, the pointer and the image are NonUniform.
+                    _module.AddDecoration(dynamicElement, SpirvDecoration.NonUniform);
                     _module.AddDecoration(elementPointer, SpirvDecoration.NonUniform);
                     _module.AddDecoration(imageValue, SpirvDecoration.NonUniform);
                 }

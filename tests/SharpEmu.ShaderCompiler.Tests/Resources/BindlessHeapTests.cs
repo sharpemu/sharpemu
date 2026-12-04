@@ -268,6 +268,25 @@ public sealed class BindlessHeapTests
         Assert.Contains((uint)SpirvCapability.ImageQuery, module.Capabilities);
     }
 
+    // A size query reports the T#'s own size whatever dimension the instruction names, and compilers commonly encode it 1D.
+    // A 1D query of a heap record reads the record through the 2D-array class, since a record's 2D texture has no 1D view.
+    // The program's resource keeps the instruction's class, so the plan's resource table does not change.
+    [Fact]
+    public void AOneDimensionalHeapSizeQueryReadsTheRecordThroughTheLayeredClass()
+    {
+        var program = ResourceTrackerTests.LaneIndexedImageProgram(dimension: 0, opcode: "ImageGetResinfo");
+        var plan = Extract(program, stage: ShaderStage.Compute, bindlessHeap: true);
+        Assert.Equal(ImageDimension.Dim1D, Assert.Single(plan.Info.Images).Dimension);
+
+        var module = Compile(Request(program, bindlessHeap: true));
+
+        Assert.Contains(BindlessHeap.DescriptorRow(BindlessHeap.VolumeLayerSlot), module.Constants);
+        Assert.DoesNotContain(BindlessHeap.DescriptorRow(BindlessHeap.OneDimensionalSlot), module.Constants);
+        // A 1D sample keeps the 1D class.
+        var sampled = Compile(Request(ResourceTrackerTests.LaneIndexedImageProgram(dimension: 0), bindlessHeap: true));
+        Assert.Contains(BindlessHeap.DescriptorRow(BindlessHeap.OneDimensionalSlot), sampled.Constants);
+    }
+
     // A heap read takes the element its draw's heap view has for the record it reads: the view's first element plus the
     // record number, when the read is at the view's descriptor in a record the view holds. Any other read (past the
     // view's records, between two descriptors, or of a view the draw gave no elements) takes the null element, so no read
