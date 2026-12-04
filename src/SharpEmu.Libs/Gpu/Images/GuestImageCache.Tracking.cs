@@ -149,7 +149,7 @@ public sealed partial class GuestImageCache
         EraseAfterCurrentTick(imageIdentifier, bytes, callerHoldsLock: true, discardBacking);
     }
 
-    // Frees the slot once the current tick completes, or at once when no tick is recording.
+    // An open preparation can still commit the image's view after a submission advances the tick.
     private void EraseAfterCurrentTick(ResourceSlotIdentifier imageIdentifier, long bytes, bool callerHoldsLock, bool discardBacking)
     {
         if (_scheduler.Active)

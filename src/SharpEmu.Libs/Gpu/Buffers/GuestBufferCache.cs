@@ -2760,7 +2760,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     private long _unregistrations;
     private int _preparationsOpen;
-    private readonly List<ResourceSlotIdentifier> _retireAfterPreparation = [];
+    private readonly List<Action> _retireAfterPreparation = [];
 
     // Changes whenever an owner is unregistered. A binding made before a change may name a retired owner.
     internal long OwnerGeneration => _unregistrations;
@@ -2779,9 +2779,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         var retired = _retireAfterPreparation.ToArray();
         _retireAfterPreparation.Clear();
-        foreach (var bufferIdentifier in retired)
+        foreach (var retirement in retired)
         {
-            CompleteRetirementAfterSubmittedWork(bufferIdentifier);
+            QueueResourceRetirement(retirement);
         }
     }
 
@@ -2789,21 +2789,25 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // on. Work already recorded or in flight can still reach it through its device address
     // (an async readback waits only for its last recorded writer), so it is destroyed once
     // that work completes.
-    private void CompleteRetirementAfterSubmittedWork(ResourceSlotIdentifier bufferIdentifier)
+    private void CompleteRetirementAfterSubmittedWork(ResourceSlotIdentifier bufferIdentifier) =>
+        QueueResourceRetirement(() => _registry.CompleteRetirement(bufferIdentifier));
+
+    // Prepared buffer and image descriptors can both survive a wait before they are committed.
+    internal void QueueResourceRetirement(Action retirement)
     {
         if (_preparationsOpen != 0)
         {
-            _retireAfterPreparation.Add(bufferIdentifier);
+            _retireAfterPreparation.Add(retirement);
             return;
         }
 
         if (_scheduler.Active)
         {
-            _scheduler.QueueCompletionAction(() => _registry.CompleteRetirement(bufferIdentifier));
+            _scheduler.QueueCompletionAction(retirement);
         }
         else
         {
-            _registry.CompleteRetirement(bufferIdentifier);
+            retirement();
         }
     }
 
