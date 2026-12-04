@@ -2227,34 +2227,36 @@ internal static unsafe partial class VulkanVideoPresenter
                     return true;
                 }
 
-                var data = new byte[checked((int)size)];
-                fixed (byte* dataPointer = data)
+                // Native memory, freed after the write: a large title's cache is hundreds of MiB, and a managed copy per
+                // checkpoint was a large-object array that only a full collection returns.
+                var exported = (byte*)System.Runtime.InteropServices.NativeMemory.Alloc(size);
+                try
                 {
                     result = _vk.GetPipelineCacheData(
                         _device,
                         cache,
                         &size,
-                        dataPointer);
+                        exported);
+                    if (result != Result.Success)
+                    {
+                        Console.Error.WriteLine(
+                            $"[LOADER][WARN] Vulkan pipeline cache export failed: {result}");
+                        return false;
+                    }
+
+                    var data = new ReadOnlySpan<byte>(exported, checked((int)size));
+                    WritePipelineCacheFile(path, data);
+                    if (completion is not null && data.Length != 0)
+                    {
+                        ShaderPrewarmList.WriteStamp(completion.StampPath,
+                            ShaderPrewarmList.CacheStamp(completion.CoverageStamp, data));
+                    }
+                }
+                finally
+                {
+                    System.Runtime.InteropServices.NativeMemory.Free(exported);
                 }
 
-                if (result != Result.Success)
-                {
-                    Console.Error.WriteLine(
-                        $"[LOADER][WARN] Vulkan pipeline cache export failed: {result}");
-                    return false;
-                }
-
-                if (size != (nuint)data.Length)
-                {
-                    Array.Resize(ref data, checked((int)size));
-                }
-
-                WritePipelineCacheFile(path, data);
-                if (completion is not null && data.Length != 0)
-                {
-                    ShaderPrewarmList.WriteStamp(completion.StampPath,
-                        ShaderPrewarmList.CacheStamp(completion.CoverageStamp, data));
-                }
                 savedBytes = size;
                 return true;
             }
@@ -2275,7 +2277,11 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var temporaryPath = path + $".{Environment.ProcessId}.{Environment.CurrentManagedThreadId}.tmp";
-            File.WriteAllBytes(temporaryPath, PipelineCacheSignature.Wrap(DriverCacheSignature(), data));
+            using (var stream = new FileStream(temporaryPath, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20))
+            {
+                PipelineCacheSignature.WriteTo(stream, DriverCacheSignature(), data);
+            }
+
             File.Move(temporaryPath, path, overwrite: true);
         }
 
