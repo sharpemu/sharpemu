@@ -1445,14 +1445,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
             using var waitScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.GraphicsPipelineDriver);
             using var stall = HostCompileStall.Shared.Begin();
-            try
-            {
-                pending.Compile.Wait();
-            }
-            catch (AggregateException)
-            {
-                // A failed compile throws when its pipeline is taken.
-            }
+            // A failed compile throws when its pipeline is taken.
+            HostWindowPump.Wait(pending.Compile);
         }
 
         public bool TryCreateGraphicsPipeline(GraphicsPipelineDescription description, out PipelineHandle handle)

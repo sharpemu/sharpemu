@@ -280,6 +280,8 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
         Action closing,
         Action? idle = null)
     {
+        // A draw this thread records may wait seconds for a host compile; the wait keeps reading the window's events.
+        using var pump = HostWindowPump.Register(PumpEvents);
         initialize();
         var timer = Stopwatch.StartNew();
         var last = timer.Elapsed.TotalSeconds;

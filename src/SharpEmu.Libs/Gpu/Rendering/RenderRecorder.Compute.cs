@@ -115,6 +115,8 @@ internal sealed partial class RenderRecorder
                         using var stall = HostCompileStall.Shared.Begin();
                         if (_pipelines.GetComputePipelineCompletion(computeProgram.Program) is { } completion)
                         {
+                            // On the window's thread the window keeps reading its messages meanwhile.
+                            VideoOut.HostWindowPump.Wait(completion);
                             completion.GetAwaiter().GetResult();
                         }
                         else

@@ -355,14 +355,8 @@ public sealed partial class RenderExecutor
             // A completed compile whose pipeline is not ready yet polls with sleeps, as no compile does: the wait never spins.
             if (completion() is { IsCompleted: false } task)
             {
-                try
-                {
-                    task.Wait(TimeSpan.FromSeconds((double)left / System.Diagnostics.Stopwatch.Frequency));
-                }
-                catch (AggregateException)
-                {
-                    // A failed compile surfaces where the pipeline is taken, as for an unlinked dispatch.
-                }
+                // A failed compile surfaces where the pipeline is taken, as for an unlinked dispatch.
+                VideoOut.HostWindowPump.Wait(task, TimeSpan.FromSeconds((double)left / System.Diagnostics.Stopwatch.Frequency));
             }
             else
             {

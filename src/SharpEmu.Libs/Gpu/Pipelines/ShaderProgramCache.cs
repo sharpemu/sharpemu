@@ -740,8 +740,9 @@ internal sealed partial class ShaderProgramCache
         using (GuestClockHold.Scope.Begin())
         using (HostCompileStall.Shared.Begin())
         {
-            // A failed link or translation is reported by the next resolve, as it is without the wait.
-            _ = Task.WaitAny(work);
+            // A failed link or translation is reported by the next resolve, as it is without the wait. On the window's
+            // thread the window keeps reading its messages meanwhile.
+            HostWindowPump.Wait(work);
         }
 
         var waited = System.Diagnostics.Stopwatch.GetTimestamp() - started;
