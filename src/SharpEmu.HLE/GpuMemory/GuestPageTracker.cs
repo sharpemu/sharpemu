@@ -157,6 +157,11 @@ public sealed class GuestPageTracker
 
     public bool HasGpuDirtyPages(ulong vaddr, ulong size)
     {
+        if (IsOutsideTrackedSpace(vaddr, size))
+        {
+            return false;
+        }
+
         RejectUploadCallbackReentry();
         return VisitRegions(vaddr, size, create: false, (region, offset, bytes) =>
         {
@@ -170,6 +175,11 @@ public sealed class GuestPageTracker
     // caller to HasGpuDirtyPages. Allocation- and lock-free.
     public bool MayHaveGpuDirtyPages(ulong vaddr, ulong size)
     {
+        if (IsOutsideTrackedSpace(vaddr, size))
+        {
+            return false;
+        }
+
         ValidateRange(vaddr, size);
         var remaining = size;
         var index = vaddr / BlockBytes;
@@ -193,6 +203,11 @@ public sealed class GuestPageTracker
     // Lock-free: whether the GPU ever wrote a page of the range, downloaded since or not.
     public bool MayHaveGpuWrittenPages(ulong vaddr, ulong size)
     {
+        if (IsOutsideTrackedSpace(vaddr, size))
+        {
+            return false;
+        }
+
         ValidateRange(vaddr, size);
         var remaining = size;
         var index = vaddr / BlockBytes;
@@ -215,6 +230,11 @@ public sealed class GuestPageTracker
 
     public bool IsGpuOwned(ulong vaddr, ulong size)
     {
+        if (IsOutsideTrackedSpace(vaddr, size))
+        {
+            return false;
+        }
+
         ValidateRange(vaddr, size);
         var remaining = size;
         var index = vaddr / BlockBytes;
@@ -289,6 +309,11 @@ public sealed class GuestPageTracker
     // True when every page of the range has a region, so the range is under tracking.
     public bool HasRegion(ulong vaddr, ulong size)
     {
+        if (IsOutsideTrackedSpace(vaddr, size))
+        {
+            return false;
+        }
+
         ValidateRange(vaddr, size);
         for (var index = vaddr / BlockBytes; index <= (vaddr + size - 1) / BlockBytes; index++)
         {
@@ -1005,6 +1030,11 @@ public sealed class GuestPageTracker
             return created;
         }
     }
+
+    // The guest stack and emulator-owned allocations sit above the tracked space. The GPU never writes there and
+    // nothing tracks them, so the read-only queries answer no; a null or empty range is still a caller bug.
+    private static bool IsOutsideTrackedSpace(ulong vaddr, ulong size) =>
+        vaddr != 0 && size != 0 && vaddr + size > vaddr && !new GuestSpan(vaddr, size).IsValid;
 
     private static void ValidateRange(ulong vaddr, ulong size)
     {
