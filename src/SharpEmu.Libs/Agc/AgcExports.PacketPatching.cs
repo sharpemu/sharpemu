@@ -13,6 +13,62 @@ public static partial class AgcExports
 
     private const OrbisGen2Result InvalidAcquireMemPacketResult = unchecked((OrbisGen2Result)0x8A6C000C);
 
+    [SysAbiExport(Nid = "K2mciNVxUCE", ExportName = "sceAgcSetNop",
+        Target = Generation.Gen5, LibraryName = "libSceAgc")]
+    public static int SetNop(CpuContext ctx)
+    {
+        var packet = ctx[CpuRegister.Rdi];
+        if (packet == 0 || (packet & 3) != 0)
+            return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+        if (!TryReadUInt32(ctx, packet, out var header))
+            return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+        if ((header >> 30) == 2)
+            return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_OK);
+        if ((header >> 30) != 3)
+            return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+        // A header-only NOP is one dword and already a NOP: a marker word would land on the next packet's header.
+        if (PacketHeader.IsHeaderOnlyNop(header))
+            return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_OK);
+
+        // One NOP over all 0x4001 dwords of a longest packet would read as header-only, so a header-only NOP ends it.
+        var length = Pm4Length(header);
+        if (length == PacketHeader.MaxLength)
+        {
+            if (!TryWriteUInt32(ctx, packet + (ulong)(length - 1) * sizeof(uint), PacketHeader.HeaderOnlyNop))
+                return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+            length--;
+        }
+
+        // Plain NOPs can carry a marker in the first payload word.
+        return SetReturn(ctx, TryWriteCommandDwords(ctx, packet, Pm4(length, ItNop, RZero), 0)
+            ? OrbisGen2Result.ORBIS_GEN2_OK : OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    }
+
+    [SysAbiExport(Nid = "ORWsxIbk4TE", ExportName = "sceAgcCondExecPatchSetEnd",
+        Target = Generation.Gen5, LibraryName = "libSceAgc")]
+    public static int CondExecPatchSetEnd(CpuContext ctx)
+    {
+        var packet = ctx[CpuRegister.Rdi];
+        var end = ctx[CpuRegister.Rsi];
+        const uint packetBytes = 5 * sizeof(uint);
+        if (packet == 0 || ((packet | end) & 3) != 0 || end < packet ||
+            end - packet < packetBytes || end - packet > packetBytes + 0x3FFF * sizeof(uint))
+            return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+
+        if (!TryGetPacketIdentity(ctx, packet, out var opcode, out _, out var header))
+            return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+        if ((header >> 30) != 3 || opcode != ItCondExec || Pm4Length(header) != 5)
+            return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+
+        var dwords = (uint)(end - packet - packetBytes) / sizeof(uint);
+        return SetReturn(ctx, TryPatchUInt32Bits(ctx, packet + 16, 0x3FFF, dwords)
+            ? OrbisGen2Result.ORBIS_GEN2_OK : OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    }
+
+    [SysAbiExport(Nid = "k-JpyR2dYAM", ExportName = "sceAgcAsyncCondExecPatchSetEnd",
+        Target = Generation.Gen5, LibraryName = "libSceAgc")]
+    public static int AsyncCondExecPatchSetEnd(CpuContext ctx) => CondExecPatchSetEnd(ctx);
+
     [SysAbiExport(Nid = "W0WEyog0f74", ExportName = "sceAgcAcquireMemSetEngine",
         Target = Generation.Gen5, LibraryName = "libSceAgc")]
     public static int AcquireMemSetEngine(CpuContext ctx)

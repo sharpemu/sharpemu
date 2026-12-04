@@ -254,6 +254,21 @@ public static partial class AgcExports
         return (int)ctx[CpuRegister.Rax];
     }
 
+    private static int _debugExceptionReported;
+
+    [SysAbiExport(Nid = "T6xuVw0KUJo", ExportName = "sceAgcDebugRaiseException",
+        Target = Generation.Gen5, LibraryName = "libSceAgc")]
+    public static int DebugRaiseException(CpuContext ctx)
+    {
+        if (Interlocked.Exchange(ref _debugExceptionReported, 1) == 0)
+            Console.Error.WriteLine("[AGC][WARN] Guest requested a graphics debug exception.");
+        return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_OK);
+    }
+
+    [SysAbiExport(Nid = "qyM2bxYFPAk", ExportName = "sceAgcAcbCondExec",
+        Target = Generation.Gen5, LibraryName = "libSceAgc")]
+    public static int AcbCondExec(CpuContext ctx) => DcbCondExec(ctx);
+
     // The interpreter reads the predicate when this packet executes.
     // A zero value skips the specified number of following dwords.
     [SysAbiExport(
