@@ -446,7 +446,10 @@ public sealed class GpuTilerTests : IClassFixture<HeadlessVulkanFixture>
                 for (var x = 0; x < 37; x++)
                 {
                     uint value = values[layer, row, x];
-                    var expected = useFloat32Depth ? BitConverter.SingleToUInt32Bits(value * (1.0f / 65535.0f)) : value * 256 + (value + 128) / 257;
+                    // The shader widens as the CPU path does: code / 65535 rounded once (not a multiply by the rounded
+                    // reciprocal, which is one unit off for 512 codes), so either conversion yields the same depth.
+                    var code = (ushort)value;
+                    var expected = useFloat32Depth ? DepthFormatRule.EncodeD16AsD32(code) : DepthFormatRule.EncodeD16AsD24(code);
                     Assert.Equal(expected, BitConverter.ToUInt32(wide, layer * 2048 + row * 160 + x * 4));
                     Assert.Equal(value, BitConverter.ToUInt16(narrow, layer * 1024 + row * 80 + x * 2));
                 }
