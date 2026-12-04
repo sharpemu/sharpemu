@@ -25,6 +25,13 @@ internal static unsafe partial class VulkanVideoPresenter
 {
     private const string PushDescriptorExtensionName = "VK_KHR_push_descriptor";
 
+    internal static Task<Pipeline> StartComputeCompile(Func<Pipeline> compile) =>
+        Task.Factory.StartNew(() =>
+        {
+            Thread.CurrentThread.Priority = ThreadPriority.BelowNormal;
+            return compile();
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
     // One created pipeline with the layout it binds and the description its rectangle-list variants derive from.
     private sealed class RenderPipelineEntry
     {
@@ -2137,7 +2144,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var cacheSource = linkedCache?.Cache ?? GetGuestPipelineCacheSource(ComputeCacheKey(description.Stage.Hash, computeModule.Handle));
-            started.Compile = Task.Factory.StartNew(
+            started.Compile = StartComputeCompile(
                 () =>
                 {
                     ComputeCompileProfile.Record(ComputeCompileProfile.Part.StartDelay, started.StartTimestamp);
@@ -2182,10 +2189,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     {
                         if (linkedAdmitted) ReleaseLinkedAdmission(started.SpirvBytes);
                     }
-                },
-                CancellationToken.None,
-                TaskCreationOptions.LongRunning,
-                TaskScheduler.Default);
+                });
             _pendingComputePipelines.Add(key, started);
             if (linked)
             {
@@ -2286,6 +2290,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private void DestroyRenderPipelines()
         {
+            _dispatchThreadsPipeline?.Dispose();
+            _dispatchThreadsPipeline = null;
             _meshIndirectPipeline?.Dispose();
             _meshIndirectPipeline = null;
             foreach (var entry in _pipelineEntries.Values)

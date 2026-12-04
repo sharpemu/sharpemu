@@ -7,11 +7,14 @@ public sealed class TickTimeline
 {
     private readonly IGpuTickDevice _device;
     private ulong _gpuTick;
+    private ulong _lastSubmittedTick;
     private ulong _currentTick = 1;
 
     public TickTimeline(IGpuTickDevice device) => _device = device;
 
     public ulong CurrentTick => Volatile.Read(ref _currentTick);
+
+    internal ulong LastSubmittedTick => Volatile.Read(ref _lastSubmittedTick);
 
     public ulong CompletedTick => Volatile.Read(ref _gpuTick);
 
@@ -20,6 +23,9 @@ public sealed class TickTimeline
     public bool IsTickComplete(ulong tick) => CompletedTick >= tick;
 
     public ulong ReserveTick() => Interlocked.Increment(ref _currentTick) - 1;
+
+    // The scheduler publishes accepted timeline signals in queue order.
+    internal void NoteSubmitted(ulong tick) => Volatile.Write(ref _lastSubmittedTick, tick);
 
     public void RefreshCompletedTick()
     {

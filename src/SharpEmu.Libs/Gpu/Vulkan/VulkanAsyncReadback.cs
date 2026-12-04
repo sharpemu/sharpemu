@@ -151,9 +151,62 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
                 return true;
             }
 
-            ulong value;
-            return _device.Vk.GetSemaphoreCounterValue(_device.Device, _timeline, &value) == Result.Success && value >= ticket.Value;
+            return HasReached(ticket);
         }
+    }
+
+    private bool HasReached(Ticket ticket)
+    {
+        var result = _device.Vk.GetSemaphoreCounterValue(_device.Device, _timeline, out var value);
+        return CounterReachedTicket(result, value, ticket.Value);
+    }
+
+    internal static bool CounterReachedTicket(Result result, ulong value, ulong target)
+    {
+        Require(result, "vkGetSemaphoreCounterValue(readback)");
+        return value >= target;
+    }
+
+    // A host wait acquires the HOST_READ barrier at the end of the main-queue recording.
+    internal bool TryAcquireHostRead(ulong tick, bool wait)
+    {
+        // Readback submission and publication run on the render thread. Keep the copy-queue order
+        // when an earlier ticket still owns a slot, including a completed ticket awaiting publication.
+        lock (_gate)
+        {
+            return SlotsIdle() && AcquireHostRead(tick, wait);
+        }
+    }
+
+    internal bool Idle
+    {
+        get { lock (_gate) return SlotsIdle(); }
+    }
+
+    private bool SlotsIdle() => !_disposed && !Array.Exists(_slots, static slot => slot.Busy);
+
+    private bool AcquireHostRead(ulong tick, bool wait)
+    {
+        var semaphore = new VkSemaphore(_scheduler.Timeline.Handle);
+        var info = new SemaphoreWaitInfo
+        {
+            SType = StructureType.SemaphoreWaitInfo,
+            SemaphoreCount = 1,
+            PSemaphores = &semaphore,
+            PValues = &tick,
+        };
+        var result = _device.Vk.WaitSemaphores(_device.Device, &info, 0);
+        if (result == Result.Timeout)
+        {
+            if (!wait) return false;
+            var started = VideoOut.GpuWaitSiteProfile.Begin();
+            using (VideoOut.RenderPhaseProfile.MeasureDetail(VideoOut.RenderPhaseProfile.Phase.GpuCompletionWait))
+                result = _device.Vk.WaitSemaphores(_device.Device, &info, ulong.MaxValue);
+            VideoOut.GpuWaitSiteProfile.End(started);
+        }
+
+        Require(result, "vkWaitSemaphores(mapped readback)");
+        return true;
     }
 
     public void Wait(Ticket ticket)
@@ -171,11 +224,7 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
         try
         {
             var vk = _device.Vk;
-            if (GpuWaitSpin.TrySpin(() =>
-                {
-                    ulong value;
-                    return vk.GetSemaphoreCounterValue(_device.Device, _timeline, &value) == Result.Success && value >= ticket.Value;
-                }))
+            if (GpuWaitSpin.TrySpin(() => HasReached(ticket)))
             {
                 return;
             }

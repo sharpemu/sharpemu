@@ -10,6 +10,18 @@ namespace SharpEmu.Libs.Tests.VideoOut;
 public sealed class PipelineBuildGateTests
 {
     [Fact]
+    public async Task LiveComputeCompileRunsOnABelowNormalWorker()
+    {
+        ThreadPriority? priority = null;
+        await VulkanVideoPresenter.StartComputeCompile(() =>
+        {
+            priority = Thread.CurrentThread.Priority;
+            return default;
+        });
+        Assert.Equal(ThreadPriority.BelowNormal, priority);
+    }
+
+    [Fact]
     public void ASecondCreationOfAKeyWaitsForTheFirstBuild()
     {
         var gate = new PipelineBuildGate();
