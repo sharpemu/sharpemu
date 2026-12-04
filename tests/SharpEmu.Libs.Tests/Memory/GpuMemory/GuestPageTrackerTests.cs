@@ -87,6 +87,22 @@ public sealed class GuestPageTrackerTests : IDisposable
     }
 
     [NativePageProtectionFact]
+    public void DeviceAddressPublicationOnlyReturnsCleanIntersectingBytes()
+    {
+        var address = AllocateAligned(4 * Page, Region);
+        _tracker.ForEachUploadRange(address, 4 * Page, false, (_, _) => { }, () => { });
+        _tracker.MarkCpuDirtyPages(address + Page, 4);
+        var runs = new List<GuestSpan>();
+        _tracker.MarkGpuDirtyUnlessCpuDirty(address + 4, 4 * Page - 8, runs);
+        Assert.Equal(new GuestSpan[] { new(address + 4, Page - 4), new(address + 2 * Page, 2 * Page - 4) }, runs);
+        Assert.True(_tracker.HasCpuDirtyPages(address + Page, 4));
+        Assert.False(_tracker.HasGpuDirtyPages(address + Page, 4));
+        _tracker.ClearGpuDirtyPages(address, 4 * Page);
+        _tracker.UntrackMemory(address, 4 * Page);
+        Release(address, 4 * Page);
+    }
+
+    [NativePageProtectionFact]
     public void QueriesDoNotRequireMappedOwnership()
     {
         const ulong address = 0x2_0300_0000;

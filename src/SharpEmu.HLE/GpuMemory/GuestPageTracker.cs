@@ -262,6 +262,28 @@ public sealed class GuestPageTracker
 
     public void MarkGpuDirtyPages(ulong vaddr, ulong size) => Mark(vaddr, size, WriteOrigin.Gpu, enable: true, create: true);
 
+    // Check and change ownership under the same region lock as a CPU write. The caller
+    // publishes only the accepted intervals to the buffer and image caches after unlocking.
+    public void MarkGpuDirtyUnlessCpuDirty(ulong address, ulong size, List<GuestSpan> accepted)
+    {
+        RejectUploadCallbackReentry();
+        VisitRegions(address, size, create: false, (region, offset, bytes) =>
+        {
+            using var held = region.Lock.Hold();
+            var requested = default(PageMask);
+            requested.SetRange((int)(offset / PageBytes), (int)((offset + bytes + PageBytes - 1) / PageBytes));
+            var eligible = requested & ~region.CpuDirtyPages(in requested);
+            foreach (var (startPage, endPage) in eligible)
+            {
+                var start = region.BaseAddress + Math.Max(offset, (ulong)startPage * PageBytes);
+                var end = region.BaseAddress + Math.Min(offset + bytes, (ulong)endPage * PageBytes);
+                region.ChangeState(WriteOrigin.Gpu, enable: true, start, end - start);
+                accepted.Add(new GuestSpan(start, end - start));
+            }
+            return false;
+        });
+    }
+
     public void ClearGpuDirtyPages(ulong vaddr, ulong size) => Mark(vaddr, size, WriteOrigin.Gpu, enable: false, create: false);
 
     // True when every page of the range has a region, so the range is under tracking.

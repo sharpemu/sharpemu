@@ -72,6 +72,13 @@ public sealed class BufferSnapshot
         return false;
     }
 
+    internal bool Overlaps(ulong address, ulong size)
+    {
+        var index = Array.BinarySearch(_ends, address);
+        index = index < 0 ? ~index : index + 1;
+        return index < Count && _addresses[index] < address + size;
+    }
+
     public bool TryFind(ulong address, ulong size, out GpuBuffer buffer, out ResourceSlotIdentifier identifier)
     {
         buffer = null!;
@@ -152,7 +159,11 @@ public sealed unsafe partial class GuestBufferCache
     public long RegionStamp(ulong guestAddress, ulong size) => _registry.RegionStamp(guestAddress, size);
 
     // Whether TryCopyWordsOnHost would copy, without copying.
-    public bool WouldCopyWordsOnHost(ulong destination, ulong source, ulong sourceWords, ulong words)
+    public bool WouldCopyWordsOnHost(ulong destination, ulong source, ulong sourceWords, ulong words) =>
+        WouldCopyWordsOnHost(destination, source, sourceWords, words, null, false);
+
+    internal bool WouldCopyWordsOnHost(ulong destination, ulong source, ulong sourceWords, ulong words,
+        BufferSnapshot? snapshot, bool recordedWriter)
     {
         if (destination == 0 || source == 0 || sourceWords == 0 || words == 0 || ((destination | source) & 3) != 0 ||
             words > MaxHostCopyWords || sourceWords > MaxHostCopyWords)
@@ -168,9 +179,7 @@ public sealed unsafe partial class GuestBufferCache
             return false;
         }
 
-        var images = RequireImageCache();
-        return !HasGpuDirtyBytes(source, sourceSize) && !HasGpuDirtyBytes(destination, size) &&
-               !images.QueryRegion(source, sourceSize).GpuImageBytes && !images.QueryRegion(destination, size).GpuImageBytes;
+        return CanCopyWordRangesOnHost(destination, size, source, sourceSize, snapshot, recordedWriter, out _);
     }
 
     public bool ValidateSliceBuffers(List<BufferSliceUse> uses)

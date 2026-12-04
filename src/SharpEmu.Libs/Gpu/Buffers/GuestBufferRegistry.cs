@@ -230,6 +230,9 @@ internal sealed class GuestBufferRegistry<TBuffer> : IDisposable where TBuffer :
         _recency.AddLast(entry.RecencyNode!);
     }
 
+    public bool HasRetirementCandidate(ulong latestTick) =>
+        _recency.First is { } oldest && oldest.Value.LastUseTick <= latestTick;
+
     public void VisitRetirementCandidates(ulong latestTick, Func<ResourceSlotIdentifier, bool> visit)
     {
         for (var node = _recency.First; node != null;)
