@@ -1571,6 +1571,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 
     private void ReportShaderSkip(ShaderSource source, string rejection)
     {
+        // No rejection: the program is still linking or translating on a worker (DeferLinking).
+        UnavailableProgramTally.Note(source.Stage, source.Hash, pending: rejection.Length == 0);
         if (rejection.Length == 0)
         {
             return;
