@@ -2343,6 +2343,9 @@ public sealed partial class ResourceMaterializationCache
 
     private bool KeepsImageGroups(Entry entry)
     {
+        if (entry.Plan.StableImageBindings || entry.Plan.ImageLimits.FitsMaterialized(entry.Plan, entry.Specialization))
+            return true;
+
         var probes = entry.ImageStatisticsWords!;
         var images = entry.Snapshot.Images;
         var current = new uint[images.Length][];

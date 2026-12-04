@@ -2420,6 +2420,50 @@ public static partial class Gen5SpirvTranslator
             return false;
         }
 
+        // The missing-key fallback occupies element zero and can have a different type from the
+        // other candidates. Index each consecutive run with identical sampling semantics independently.
+        // The plan (with the bindless heap) or the device (shaderSampledImageArrayNonUniformIndexing) allows the index.
+        private int SampledCandidateRun(IReadOnlyList<(uint Resource, uint Element)> elements, int start)
+        {
+            var info = _request.Resources.Info;
+            var first = info.Images[(int)elements[start].Resource];
+            var kind = ImageDescriptorBinding.ForImage(first);
+            if (!(info.NonUniformImageIndexing || _request.SupportsNonUniformSampledImageIndexing) ||
+                (_mipStatistics != 0 && _stage == Gen5SpirvStage.Pixel) ||
+                kind is null || !_imageClasses.TryGetValue(kind.Value, out var imageClass) || imageClass.IsStorage)
+                return 1;
+
+            var end = start + 1;
+            for (; end < elements.Count; end++)
+            {
+                var image = info.Images[(int)elements[end].Resource];
+                if (ImageDescriptorBinding.ForImage(image) != kind || image.ConversionFormat != first.ConversionFormat ||
+                    image.ShaderSwizzle != first.ShaderSwizzle || image.EmulatedCompareFunction != first.EmulatedCompareFunction ||
+                    image.DepthCompare != first.DepthCompare)
+                    break;
+            }
+            return end - start;
+        }
+
+        private uint SampledCandidateElement(IReadOnlyList<(uint Resource, uint Element)> elements, int first, int count, uint offset)
+        {
+            _module.AddCapability(SpirvCapability.ShaderNonUniform);
+            _module.AddCapability(SpirvCapability.SampledImageArrayNonUniformIndexing);
+            for (var i = 1; i < count; i++)
+            {
+                if (elements[first + i].Element == elements[first].Element + (uint)i) continue;
+                var tableType = _module.TypeArray(_uintType, (uint)count);
+                var values = Enumerable.Range(first, count).Select(index => UInt(elements[index].Element)).ToArray();
+                var table = _module.AddGlobalVariable(_module.TypePointer(SpirvStorageClass.Private, tableType),
+                    SpirvStorageClass.Private, _module.ConstantComposite(tableType, values));
+                _interfaces.Add(table);
+                var slot = _module.AddInstruction(SpirvOp.AccessChain,
+                    _module.TypePointer(SpirvStorageClass.Private, _uintType), table, offset);
+                return Load(_uintType, slot);
+            }
+            return IAdd(offset, UInt(elements[first].Element));
+        }
+
         private bool HasFlattenedTable => _flattenedTable != 0 || _request.Bindings is { UsesTableBlock: true, UsesFlattenedTable: true };
 
         // Resolves the image an instruction reads through its class array, joined with
@@ -2434,6 +2478,7 @@ public static partial class Gen5SpirvTranslator
             (uint Resource, uint Element)? fixedElement = null,
             bool heapVolumeLayers = false,
             ImageNumericClass heapNumericClass = ImageNumericClass.Float,
+            int? compareView = null,
             uint dynamicElement = 0)
         {
             error = string.Empty;

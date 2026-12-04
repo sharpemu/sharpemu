@@ -368,6 +368,81 @@ public sealed class SpirvBindingDeclarationTests
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void IndirectSampleUsesOneNonUniformImageOperationWhenSupported(bool indexing)
+    {
+        var (request, _) = IndirectImageAfterPlainImageRequest();
+        request.Resources.Info.NonUniformImageIndexing = indexing;
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var inspector = new SpirvModuleInspector(shader.Spirv);
+        Assert.Equal(indexing, inspector.Capabilities.Contains((uint)SpirvCapability.SampledImageArrayNonUniformIndexing));
+        // One direct sample followed by either one indirect sample or two candidate cases.
+        Assert.Equal(indexing ? 2 : 3, inspector.ExplicitLodSamples);
+    }
+
+    // Two candidates of one run with different sizes (4x4 and 8x2) and level counts (one and three), read by a gather at
+    // a level, which queries the levels and the size of the image: each lane's own, so the OpImage those queries read
+    // is NonUniform like the image it came from. The run comes from the device's non-uniform indexing, not the plan's.
+    [Fact]
+    public void QueriesOfAnIndexedCandidateImageReadItNonUniform()
+    {
+        var (request, _) = IndirectImageAfterPlainImageRequest(
+            indirectOpcode: "ImageGather4L", distinctCandidates: true, deviceIndexing: true);
+        request.Resources.Info.NonUniformImageIndexing = false;
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var capabilities = new SpirvModuleInspector(shader.Spirv).Capabilities;
+        Assert.Contains((uint)SpirvCapability.SampledImageArrayNonUniformIndexing, capabilities);
+        var (queried, nonUniform) = QueriedImages(shader.Spirv);
+        Assert.NotEmpty(queried);
+        Assert.All(queried, image => Assert.Contains(image, nonUniform));
+        Gen5MipStatisticsTests.ValidateWhenAvailable(shader.Spirv);
+    }
+
+    // The OpImage results that size and level queries read, and the ids decorated NonUniform.
+    private static (List<uint> Queried, HashSet<uint> NonUniform) QueriedImages(byte[] spirv)
+    {
+        var images = new HashSet<uint>();
+        var queried = new List<uint>();
+        var nonUniform = new HashSet<uint>();
+        for (var offset = 5 * sizeof(uint); offset < spirv.Length;)
+        {
+            var word = BinaryPrimitives.ReadUInt32LittleEndian(spirv.AsSpan(offset));
+            var operands = spirv.AsSpan(offset + sizeof(uint), (int)(word >> 16) * sizeof(uint) - sizeof(uint));
+            uint Word(int index) =>
+                BinaryPrimitives.ReadUInt32LittleEndian(spirv.AsSpan(offset + (index + 1) * sizeof(uint)));
+            switch ((SpirvOp)(word & 0xFFFF))
+            {
+                case SpirvOp.Decorate
+                    when operands.Length == 2 * sizeof(uint) && Word(1) == (uint)SpirvDecoration.NonUniform:
+                    nonUniform.Add(Word(0));
+                    break;
+                case SpirvOp.Image:
+                    images.Add(Word(1));
+                    break;
+                case SpirvOp.ImageQueryLevels or SpirvOp.ImageQuerySizeLod or SpirvOp.ImageQuerySize
+                    when images.Contains(Word(2)):
+                    queried.Add(Word(2));
+                    break;
+            }
+
+            offset += (int)(word >> 16) * sizeof(uint);
+        }
+
+        return (queried, nonUniform);
+    }
+
+    [Fact]
+    public void MixedIndirectTableSamplesEachCompatibleRunOnce()
+    {
+        var (request, _) = IndirectImageAfterPlainImageRequest(mixedRun: true);
+        request.Resources.Info.NonUniformImageIndexing = true;
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        Assert.Equal(3, new SpirvModuleInspector(shader.Spirv).ExplicitLodSamples);
+        Gen5MipStatisticsTests.ValidateWhenAvailable(shader.Spirv);
+    }
+
+    [Theory]
     [InlineData(ImageType2D, ImageType2DArray)]
     [InlineData(ImageType2DArray, ImageType2D)]
     public void IndirectImage_Mixed2DAnd2DArrayCandidatesShareTheArrayBindingClass(uint firstImageType, uint secondImageType)

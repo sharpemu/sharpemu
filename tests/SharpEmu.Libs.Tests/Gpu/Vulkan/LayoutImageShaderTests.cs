@@ -770,17 +770,27 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
     [InlineData(false, false, 2.0f, 9u, 13u, 1u)]
     [InlineData(false, false, 1.0f, 13u, 9u, 0u)]
     [InlineData(false, false, 2.0f, 13u, 9u, 1u)]
+    [InlineData(false, false, 1.0f, 9u, 9u, 0u, true)]
+    [InlineData(true, false, 2.5f, 9u, 9u, 1u, true)]
+    [InlineData(false, false, 1.0f, 9u, 9u, 0u, true, true)]
+    [InlineData(false, false, 3.0f, 9u, 9u, 1u, true, true)]
+    [InlineData(false, false, 1.0f, 9u, 9u, 0u, true, false, true)]
+    [InlineData(false, false, 2.0f, 9u, 9u, 1u, true, false, true)]
+    [InlineData(false, false, 2.0f, 9u, 13u, 1u, true, false, true)]
+    [InlineData(false, false, 1.0f, 13u, 9u, 0u, true, false, true)]
     public void IndirectImage_SelectsTheMappedCandidateOnTheDevice(bool loadMip, bool gpuDependentSelector, float expected,
         uint firstImageType = 9, uint secondImageType = 9, uint selectedRecord = 1)
     {
-        var vulkan = fixture.Vulkan;
+        using var indexingDevice = indexing ? HeadlessVulkan.TryCreate(bindlessHeap: true) : null;
+        var vulkan = indexing ? indexingDevice : fixture.Vulkan;
         if (!GatePrerequisites.Ready(vulkan))
         {
             return;
         }
 
         var (request, snapshot) = SpirvBindingDeclarationTests.IndirectImageAfterPlainImageRequest(ResultBytes, loadMip, gpuDependentSelector,
-            firstImageType, secondImageType, firstImageType == 13 || secondImageType == 13 ? 5u : 1u);
+            firstImageType, secondImageType, firstImageType == 13 || secondImageType == 13 ? 5u : 1u, mixedRun, stableTable);
+        request.Resources.Info.NonUniformImageIndexing = indexing;
         var (registers, memory) = SpirvBindingDeclarationTests.IndirectImageAfterPlainImageInputs(ResultBytes, loadMip, firstImageType, secondImageType);
         registers[8] = selectedRecord;
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
