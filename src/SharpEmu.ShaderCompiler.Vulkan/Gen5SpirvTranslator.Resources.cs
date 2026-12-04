@@ -2673,6 +2673,7 @@ public static partial class Gen5SpirvTranslator
             }
 
             uint objectType;
+            uint sampler = 0;
             if (UsesSampler(instruction.Opcode))
             {
                 // A heap or call-record sampler has no dense words of its own (its dense binding holds zeros, the null

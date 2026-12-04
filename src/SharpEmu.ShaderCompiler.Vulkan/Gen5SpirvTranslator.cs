@@ -587,6 +587,11 @@ public static partial class Gen5SpirvTranslator
                         SpirvExecutionMode.SignedZeroInfNanPreserve,
                         32);
                 }
+                if (_boxRoundingModeRte)
+                {
+                    _module.AddCapability(SpirvCapability.RoundingModeRte);
+                    _module.AddExecutionMode(main, SpirvExecutionMode.RoundingModeRte, 32);
+                }
                 if (_halfType != 0)
                 {
                     _module.AddExecutionMode(main, SpirvExecutionMode.RoundingModeRte, 16);
@@ -2698,6 +2703,22 @@ public static partial class Gen5SpirvTranslator
             _module.AddStatement(SpirvOp.BranchConditional, again, headerLabel, mergeLabel);
             _module.AddLabel(mergeLabel);
             return true;
+        }
+
+        // s_waitcnt_vscnt (SOPK 0x17) with the null register and a zero count waits until every vector store of the wave
+        // has completed. Before an atomic or a GLC store that tells other waves the data is ready (a BVH refit's child
+        // bounds before the parent's count), those stores must be visible first: a device-scope acquire-release over
+        // uniform and image memory keeps that order. A memory barrier, not a control barrier: the dispatcher's lanes need
+        // not meet. Nonzero counts leave stores in flight and order nothing.
+        private void EmitVectorStoreCompletion(Gen5ShaderInstruction instruction)
+        {
+            var word = instruction.Words.Count == 0 ? 0u : instruction.Words[0];
+            if (((word >> 23) & 0x1F) != 0x17 || ((word >> 16) & 0x7F) != 125 || (word & 0x3F) != 0)
+            {
+                return;
+            }
+
+            _module.AddStatement(SpirvOp.MemoryBarrier, UInt(1), UInt(0x8 | 0x40 | 0x800));
         }
 
         // Disable forward structuring to use the dispatcher fallback with a compute prefix.
@@ -6944,6 +6965,10 @@ public static partial class Gen5SpirvTranslator
         // exchange succeeds. Returns the observed (pre-exchange) word at the
         // point the loop exits, which is a valid use here because it is
         // defined by the OpPhi in `header`, and `header` dominates `mergeLabel`.
+        // It ends without a bound: a failed exchange returns the word as another writer left it, which becomes the next
+        // comparand, so a lane fails again only after another write to the word succeeded in between. Among the lanes that
+        // contend for a word one succeeds in each round, and every guest loop that keeps writing it is bounded
+        // (_maxDispatcherSteps), so the retries are too.
         private uint EmitAtomicWordUpdate(uint pointer, Func<uint, uint> merge, uint scope = 1)
         {
             var preheader = _module.AllocateId();
@@ -7798,14 +7823,20 @@ public static partial class Gen5SpirvTranslator
                 {
                     // A color format cannot back a Vulkan depth-compare view; compare
                     // the sampled first channel like RDNA does for such formats.
-                    var texel = _module.AddInstruction(
-                        explicitLod ? SpirvOp.ImageSampleExplicitLod : SpirvOp.ImageSampleImplicitLod,
-                        resource.VectorType,
-                        [.. operands]);
-                    var depth = EmulatedDepthCompare(
-                        reference,
-                        _module.AddInstruction(SpirvOp.CompositeExtract, _floatType, texel, 0u),
-                        resource.EmulatedCompareFunction);
+                    uint CompareSample(uint combined)
+                    {
+                        operands[0] = combined;
+                        var texel = _module.AddInstruction(
+                            explicitLod ? SpirvOp.ImageSampleExplicitLod : SpirvOp.ImageSampleImplicitLod,
+                            resource.VectorType, [.. operands]);
+                        return EmulatedDepthCompare(reference, _module.AddInstruction(
+                            SpirvOp.CompositeExtract, _floatType, texel, 0u), resource.EmulatedCompareFunction, resource.CompareSampler);
+                    }
+
+                    var depth = hasZeroLod && resource.Dimension == SpirvImageDim.Dim2D && !resource.Cube &&
+                        resource.EmulatedCompareFunction == RuntimeDepthCompare.SamplerFunction
+                        ? CompareColorAtZeroLod(resource, imageObject, coordinates, constantOffset, reference, CompareSample)
+                        : CompareSample(imageObject);
                     sampled = _module.AddInstruction(
                         SpirvOp.CompositeConstruct,
                         resource.VectorType,
@@ -10460,6 +10491,181 @@ public static partial class Gen5SpirvTranslator
             return slots;
         }
 
+        private HashSet<uint>? _spillReloads;
+
+        // Whether the constant-lane V_READLANE at pc reads a lane that its V_WRITELANE spill wrote last on every path to it;
+        // a body that serves several sites needs that at every site's copy.
+        private bool ReloadsItsSpill(uint pc)
+        {
+            _spillReloads ??= FindSpillReloads();
+            return _spillReloads.Contains(pc) &&
+                (_sharedCalls is not { } shared || !shared.TryGetSitePcs(pc, out var sitePcs) || sitePcs.All(_spillReloads.Contains));
+        }
+
+        // The constant-lane V_READLANEs of spill slots whose lane, on every path from the entry, was last written by a
+        // constant-lane V_WRITELANE to that lane. Any other write that may reach the register (an ALU or memory result, a
+        // V_WRITELANE through a lane register, a relative move) and every call or computed jump leave the lane to the
+        // register, as does a block the graph reaches only through such a jump.
+        private HashSet<uint> FindSpillReloads()
+        {
+            var reloads = new HashSet<uint>();
+            if (_laneSpillSlots.Count == 0)
+            {
+                return reloads;
+            }
+
+            // A vector write can invalidate every spill in its register. Track the lanes as bits so the
+            // instruction's destinations are checked once per spill register, even when it holds many spills.
+            var registers = _laneSpillSlots.Keys.Select(static slot => slot.Register).Distinct().ToArray();
+            var tracked = new ulong[registers.Length];
+            foreach (var (register, lane) in _laneSpillSlots.Keys)
+            {
+                tracked[Array.IndexOf(registers, register)] |= 1UL << (int)lane;
+            }
+            var instructions = AnalysisProgram.Instructions;
+            var graph = Ir.IrControlFlowGraph.Build(instructions, Ir.Gen5IrBranchResolver.Instance);
+            var blocks = new List<Gen5ShaderInstruction>[graph.Blocks.Count];
+            for (var block = 0; block < blocks.Length; block++)
+            {
+                blocks[block] = [];
+            }
+
+            foreach (var instruction in instructions)
+            {
+                if (graph.BlockOf(instruction.Pc) is var block and >= 0)
+                {
+                    blocks[block].Add(instruction);
+                }
+            }
+
+            // Per block, the slots whose spill is the last write on every path out of it; every slot until shown otherwise.
+            var leaving = new ulong[blocks.Length][];
+            for (var block = 0; block < blocks.Length; block++)
+            {
+                leaving[block] = tracked.ToArray();
+            }
+
+            for (var changed = true; changed;)
+            {
+                changed = false;
+                for (var block = 0; block < blocks.Length; block++)
+                {
+                    var state = Entering(block);
+                    foreach (var instruction in blocks[block])
+                    {
+                        Apply(instruction, state, null);
+                    }
+
+                    if (!state.AsSpan().SequenceEqual(leaving[block]))
+                    {
+                        leaving[block] = state;
+                        changed = true;
+                    }
+                }
+            }
+
+            for (var block = 0; block < blocks.Length; block++)
+            {
+                var state = Entering(block);
+                foreach (var instruction in blocks[block])
+                {
+                    Apply(instruction, state, reloads);
+                }
+            }
+
+            return reloads;
+
+            ulong[] Entering(int block)
+            {
+                var state = new ulong[registers.Length];
+                var predecessors = graph.Predecessors[block];
+                if (block == 0 || predecessors.Count == 0)
+                {
+                    return state;
+                }
+
+                tracked.CopyTo(state, 0);
+                foreach (var predecessor in predecessors)
+                {
+                    for (var index = 0; index < state.Length; index++)
+                    {
+                        state[index] &= leaving[predecessor][index];
+                    }
+                }
+
+                return state;
+            }
+
+            void Apply(Gen5ShaderInstruction instruction, ulong[] state, HashSet<uint>? found)
+            {
+                if (instruction.Opcode == "VReadlaneB32")
+                {
+                    if (found is not null && instruction.Sources is [{ Kind: Gen5OperandKind.VectorRegister } source, ..] &&
+                        TryGetConstantLane(instruction, out var readLane) && Array.IndexOf(registers, source.Value) is var read and >= 0 &&
+                        (state[read] & (1UL << (int)readLane)) != 0)
+                    {
+                        found.Add(instruction.Pc);
+                    }
+
+                    return;
+                }
+
+                if (instruction.Opcode is "SSetpcB64" or "SSwappcB64" or "SCbranchCallMismatch" ||
+                    instruction.Control is ShaderCallMatchControl or ShaderCallEntryControl or ShaderCallFaultControl or
+                        ShaderCallGroupControl or ShaderLinkedBranchControl)
+                {
+                    Array.Clear(state);
+                    return;
+                }
+
+                var spill = instruction.Opcode == "VWritelaneB32" && TryGetVectorDestination(instruction, out var register) &&
+                    TryGetConstantLane(instruction, out var lane) ? (register, lane) : ((uint Register, uint Lane)?)null;
+                for (var index = 0; index < registers.Length; index++)
+                {
+                    if (spill is { } written && written.Register == registers[index])
+                    {
+                        state[index] |= tracked[index] & (1UL << (int)written.Lane);
+                    }
+                    else if (state[index] != 0 && MayWriteVectorRegister(instruction, registers[index]))
+                    {
+                        state[index] = 0;
+                    }
+                }
+            }
+        }
+
+        // Conservative: an ALU result is one register, two for a 64-bit one and up to four for the multi-SAD ops; a memory
+        // result can be up to 16; a relative move may write any register.
+        private static bool MayWriteVectorRegister(Gen5ShaderInstruction instruction, uint register)
+        {
+            var opcode = instruction.Opcode;
+            if (opcode.StartsWith("VMovrel", StringComparison.Ordinal) && opcode != "VMovrelsB32" ||
+                opcode.Contains("Raw", StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            var width = instruction.Encoding is Gen5ShaderEncoding.Vop1 or Gen5ShaderEncoding.Vop2 or Gen5ShaderEncoding.Vop3 or
+                Gen5ShaderEncoding.Vop3p or Gen5ShaderEncoding.Vopc or Gen5ShaderEncoding.Vintrp
+                ? opcode.Contains("sad", StringComparison.Ordinal) ? 4u : opcode.Contains("64", StringComparison.Ordinal) ? 2u : 1u
+                : 16u;
+            bool Covers(uint first) => register >= first && register - first < width;
+            for (var index = 0; index < instruction.Destinations.Count; index++)
+            {
+                var destination = instruction.Destinations[index];
+                if (destination.Kind == Gen5OperandKind.VectorRegister && Covers(destination.Value))
+                    return true;
+            }
+            return instruction.Control switch
+            {
+                Gen5ImageControl image => Covers(image.VectorData),
+                Gen5RayIntersectControl ray => Covers(ray.VectorData),
+                Gen5BufferMemoryControl buffer => Covers(buffer.VectorData),
+                Gen5GlobalMemoryControl global => Covers(global.DestinationVectorRegister),
+                _ => false,
+            };
+        }
+
         // The lane select operand (source 1) of V_READLANE/V_WRITELANE when it is a constant.
         private bool TryGetConstantLane(Gen5ShaderInstruction instruction, out uint lane)
         {
@@ -11176,9 +11382,61 @@ public static partial class Gen5SpirvTranslator
             return UInt(0);
         }
 
-        // Reads value from another lane of the host subgroup. Without subgroup
-        // support the invocation is a one-lane wave, so the only lane is itself;
-        // emitting the shuffle there would need a capability the module lacks.
+        private uint CompareColorAtZeroLod(SpirvImageResource resource, uint sampledImage, uint coordinates,
+            uint offset, uint reference, Func<uint, uint> compareSample)
+        {
+            var packed = LoadShaderDataDwordAtEntry(_request.Bindings.CompareSamplersDword + resource.CompareSampler / 8);
+            var linear = BitwiseAnd(packed, UInt(8u << (int)(resource.CompareSampler % 8 * 4)));
+            var image = ExtractImage(resource, sampledImage);
+            var levels = _module.AddInstruction(SpirvOp.ImageQueryLevels, _intType, image);
+            // A single exposed mip has the same footprint regardless of sampler and view LOD clamps.
+            var useGather = _module.AddInstruction(SpirvOp.LogicalAnd, _boolType,
+                _module.AddInstruction(SpirvOp.INotEqual, _boolType, linear, UInt(0)),
+                _module.AddInstruction(SpirvOp.IEqual, _boolType, levels, _module.Constant(_intType, 1)));
+            uint Combine()
+            {
+                // A sampled-image ID must be constructed in the block that consumes it.
+                var combined = _module.AddInstruction(SpirvOp.SampledImage, resource.ObjectType, image, resource.SamplerValue);
+                if (resource.NonUniformImage) _module.AddDecoration(combined, SpirvDecoration.NonUniform);
+                return combined;
+            }
+            var filterLabel = _module.AllocateId();
+            var sampleLabel = _module.AllocateId();
+            var done = _module.AllocateId();
+            _module.AddStatement(SpirvOp.SelectionMerge, done, 0);
+            _module.AddStatement(SpirvOp.BranchConditional, useGather, filterLabel, sampleLabel);
+            _module.AddLabel(filterLabel);
+            var combined = Combine();
+            if (offset != 0) _module.AddCapability(SpirvCapability.ImageGatherExtended);
+            var gathered = offset == 0
+                ? _module.AddInstruction(SpirvOp.ImageGather, resource.VectorType, combined, coordinates, UInt(0))
+                : _module.AddInstruction(SpirvOp.ImageGather, resource.VectorType, combined, coordinates, UInt(0), 8u, offset);
+            var sizeType = _module.TypeVector(_intType, resource.Arrayed ? 3u : 2u);
+            var size = _module.AddInstruction(SpirvOp.ImageQuerySizeLod, sizeType, image, UInt(0));
+            uint Weight(uint axis)
+            {
+                var extent = _module.AddInstruction(SpirvOp.ConvertSToF, _floatType,
+                    _module.AddInstruction(SpirvOp.CompositeExtract, _intType, size, axis));
+                var coord = _module.AddInstruction(SpirvOp.CompositeExtract, _floatType, coordinates, axis);
+                return Ext(10, _floatType, _module.AddInstruction(SpirvOp.FSub, _floatType,
+                    _module.AddInstruction(SpirvOp.FMul, _floatType, coord, extent), Float(0.5f)));
+            }
+            uint Tap(uint index) => EmulatedDepthCompare(reference,
+                _module.AddInstruction(SpirvOp.CompositeExtract, _floatType, gathered, index),
+                resource.EmulatedCompareFunction, resource.CompareSampler);
+            var x = Weight(0);
+            // Gather orders the lower row as w,z and the upper row as x,y.
+            var lower = Ext(46, _floatType, Tap(3), Tap(2), x);
+            var upper = Ext(46, _floatType, Tap(0), Tap(1), x);
+            var filtered = Ext(46, _floatType, lower, upper, Weight(1));
+            _module.AddStatement(SpirvOp.Branch, done);
+            _module.AddLabel(sampleLabel);
+            var sampled = compareSample(Combine());
+            _module.AddStatement(SpirvOp.Branch, done);
+            _module.AddLabel(done);
+            return _module.AddInstruction(SpirvOp.Phi, _floatType, filtered, filterLabel, sampled, sampleLabel);
+        }
+
         // 1.0 when "reference <function> texel" holds, else 0.0. The function is the
         // guest sampler's depth compare field, which uses VkCompareOp's order.
         private uint EmulatedDepthCompare(uint reference, uint texel, int function, uint sampler)
