@@ -38,6 +38,28 @@ public sealed class UserServiceExportsTests
         Assert.Equal(expected, UserServiceExports.UserServiceGetUserNumber(ctx));
     }
 
+    [Theory]
+    [InlineData(1, 8)]
+    [InlineData(16, 16)]
+    [InlineData(0, 40)]
+    [InlineData(48, 40)]
+    public void GamePresetsWritesOnlyTheRequestedPrefix(int requested, int written)
+    {
+        const ulong address = 0x1_0000_0000;
+        var memory = new FakeCpuMemory(address, 64);
+        var ctx = new CpuContext(memory, Generation.Gen5);
+        var bytes = Enumerable.Repeat((byte)0xaa, 48).ToArray();
+        BitConverter.GetBytes((ulong)requested).CopyTo(bytes, 0);
+        Assert.True(memory.TryWrite(address, bytes));
+        ctx[CpuRegister.Rdi] = 0x10000000;
+        ctx[CpuRegister.Rsi] = address;
+        Assert.Equal(0, UserServiceExports.UserServiceGetGamePresets(ctx));
+        Assert.True(memory.TryRead(address, bytes));
+        Assert.Equal(40ul, BitConverter.ToUInt64(bytes));
+        Assert.All(bytes[8..written], value => Assert.Equal(0, value));
+        Assert.All(bytes[written..], value => Assert.Equal(0xaa, value));
+    }
+
     [Fact]
     public void TriggerEffectAndVibrationIntensitiesReportTheStandardSetting()
     {
