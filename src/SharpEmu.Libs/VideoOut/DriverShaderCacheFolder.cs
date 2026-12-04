@@ -20,6 +20,13 @@ internal static class DriverShaderCacheFolder
     internal const string PathVariable = "__GL_SHADER_DISK_CACHE_PATH";
     internal const string Suffix = ".driver";
 
+    // The driver's budget for a cache folder is about 1 GiB unless the process sets this one (in bytes) before the driver
+    // loads; a large title fills that within minutes, after which the driver stores no new program. A full folder keeps
+    // its contents and its dictionary. Every process that uses the game's folder sets it here with the path, so none runs
+    // with a smaller limit; a size already set is kept. It is a cap, not a reservation.
+    internal const string SizeVariable = "__GL_SHADER_DISK_CACHE_SIZE";
+    internal const long FolderBytes = 10L << 30;
+
     // The folder to give the driver: null when the switch is off or a path is already set.
     internal static string? Resolve(string? mode, string? configuredPath, string pipelineCachePath) =>
         mode != "0" && string.IsNullOrEmpty(configuredPath) ? pipelineCachePath + Suffix : null;
@@ -44,8 +51,8 @@ internal static class DriverShaderCacheFolder
     // before Vk.GetApi. Returns the folder, or null when nothing was set.
     internal static string? Apply(string pipelineCachePath)
     {
-        var folder = Resolve(Environment.GetEnvironmentVariable("SHARPEMU_DRIVER_CACHE_FOLDER"),
-            Environment.GetEnvironmentVariable(PathVariable), pipelineCachePath);
+        var mode = Environment.GetEnvironmentVariable("SHARPEMU_DRIVER_CACHE_FOLDER");
+        var folder = Resolve(mode, Environment.GetEnvironmentVariable(PathVariable), pipelineCachePath);
         if (folder is null)
         {
             return null;
@@ -56,7 +63,7 @@ internal static class DriverShaderCacheFolder
             var usedBefore = Directory.Exists(folder);
             Directory.CreateDirectory(folder);
             var files = new DirectoryInfo(folder).GetFiles("*", SearchOption.AllDirectories);
-            if (usedBefore && files.Length == 0)
+            if (UsesDriverDefault(mode, usedBefore, files.Length))
             {
                 Console.Error.WriteLine($"[LOADER][WARN] Driver shader cache: the driver stored nothing in {folder} in earlier sessions, " +
                     "so its own default cache folder is used.");
@@ -64,6 +71,11 @@ internal static class DriverShaderCacheFolder
             }
 
             Environment.SetEnvironmentVariable(PathVariable, folder);
+            if (ResolveSize(Environment.GetEnvironmentVariable(SizeVariable)) is { } size)
+            {
+                Environment.SetEnvironmentVariable(SizeVariable, size);
+            }
+
             Console.Error.WriteLine($"[LOADER][INFO] Driver shader cache: folder={folder} files={files.Length} " +
                 $"bytes={files.Sum(static file => file.Length)} limit={Environment.GetEnvironmentVariable(SizeVariable)}");
             if (VulkanLoaderLoaded())
