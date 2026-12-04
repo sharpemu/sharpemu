@@ -371,6 +371,7 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         private Dictionary<BindlessHeapViewTable.Region, HeapRecordScan>? _heapRecordScans;
+        private int _heapRequestReports;
         private uint[] _heapMarked = [];
         // Every mark the shaders have set so far (the feedback's marks, kept until a run gives its elements up): an element
         // the record scan made stops being the scan's once a shader has read its record.
@@ -1169,7 +1170,12 @@ internal static unsafe partial class VulkanVideoPresenter
                         continue;
                     }
 
-                    views.Request(region.Heap, requests[word]);
+                    views.Request(region.Demand, requests[word]);
+                    if (_heapRequestReports++ < 32)
+                    {
+                        Console.Error.WriteLine(
+                            $"[GPU][INFO] Heap view grows on demand: view=0x{region.Demand:X16} heap=0x{region.Heap.Base:X16} records={region.View.Records}->{requests[word]}");
+                    }
                 }
             }
         }

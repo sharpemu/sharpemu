@@ -110,7 +110,7 @@ public sealed class BindlessHeapTests
         Assert.True(ResourceMaterializer.Materialize(plan, Inputs(userData), ref snapshot, ref specialization));
         var view = Assert.Single(snapshot.Heaps);
         var records = heap.Immediate / BindlessHeap.ImageRecordBytes + 1;
-        Assert.Equal(new BindlessHeapDescriptor(false, 0x0001_0000, records * BindlessHeap.ImageRecordBytes, 0), view);
+        Assert.Equal(new BindlessHeapDescriptor(false, 0x0001_0000, records * BindlessHeap.ImageRecordBytes, 0), view with { Demand = 0 });
         Assert.Equal(records, view.ViewRecords);
 
         var request = Request(program, bindlessHeap: true);
@@ -288,7 +288,7 @@ public sealed class BindlessHeapTests
 
         Assert.True(ResourceMaterializer.Materialize(plan, Inputs(userData), ref snapshot, ref specialization));
 
-        Assert.Equal([new BindlessHeapDescriptor(false, 0x0001_0000, 4096, 32)], snapshot.Heaps);
+        Assert.Equal([new BindlessHeapDescriptor(false, 0x0001_0000, 4096, 32)], snapshot.Heaps.Select(static heap => heap with { Demand = 0 }));
         var image = Assert.Single(specialization.Images);
         Assert.Equal((ImageNumericClass.Float, ImageDimension.Dim2D, false), (image.NumericClass, image.Dimension, image.Cube));
     }
@@ -311,7 +311,7 @@ public sealed class BindlessHeapTests
             : ResourceMaterializer.Materialize(plan, Inputs(userData), ref snapshot, ref specialization);
 
         Assert.True(materialized);
-        Assert.Equal([new BindlessHeapDescriptor(false, 0x0001_0000, 4096, 32)], snapshot.Heaps);
+        Assert.Equal([new BindlessHeapDescriptor(false, 0x0001_0000, 4096, 32)], snapshot.Heaps.Select(static heap => heap with { Demand = 0 }));
     }
 
     // A 3D read of a heap record also has the record's 2D-array element: a record that holds a 2D texture has a null 3D
@@ -446,7 +446,11 @@ public sealed class BindlessHeapTests
         var snapshot = new ResourceSnapshot();
         var specialization = new ResourceSpecialization();
         Assert.True(ResourceMaterializer.Materialize(plan, Inputs(userData), ref snapshot, ref specialization));
-        Assert.Equal([new BindlessHeapDescriptor(false, 0x0001_0000, 49, 440), new BindlessHeapDescriptor(false, 0x0001_0000, 49, 440, 64)], snapshot.Heaps);
+        Assert.Equal([new BindlessHeapDescriptor(false, 0x0001_0000, 49, 440), new BindlessHeapDescriptor(false, 0x0001_0000, 49, 440, 64)],
+            snapshot.Heaps.Select(static heap => heap with { Demand = 0 }));
+        // Each view of the program is its own: the records its shader reads past it are kept apart from the other's.
+        Assert.NotEqual(0ul, snapshot.Heaps[0].Demand);
+        Assert.NotEqual(snapshot.Heaps[0].Demand, snapshot.Heaps[1].Demand);
     }
 
     // Where a view's descriptors are in guest memory. The records of a table are its elements: the T# 64 bytes into
@@ -538,7 +542,7 @@ public sealed class BindlessHeapTests
         var specialization = new ResourceSpecialization();
         Assert.True(ResourceMaterializer.Materialize(plan, Inputs(userData), ref snapshot, ref specialization));
         var heap = Assert.Single(snapshot.Heaps);
-        Assert.Equal(new BindlessHeapDescriptor(false, 0x0001_0000, 257, 1016, 0, R128: true), heap);
+        Assert.Equal(new BindlessHeapDescriptor(false, 0x0001_0000, 257, 1016, 0, R128: true), heap with { Demand = 0 });
         Assert.Equal(BindlessHeap.R128RecordBytes, heap.DescriptorBytes);
         Assert.Equal(BindlessHeap.ImageRecordBytes, (heap with { R128 = false }).DescriptorBytes);
         Assert.Equal(BindlessHeap.SamplerRecordBytes, (heap with { Sampler = true, R128 = false }).DescriptorBytes);
