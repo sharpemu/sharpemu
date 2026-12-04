@@ -20,6 +20,14 @@ public interface IGuestBackedSpace
     bool IsBackedView(ulong address);
     bool IsBackedRange(ulong address, ulong size);
 
+    // Bounds [begin, end) of the guest mapping that contains the address, when it is known.
+    bool TryGetMappingBounds(ulong address, out ulong begin, out ulong end)
+    {
+        begin = 0;
+        end = 0;
+        return false;
+    }
+
     // Wait for view replacement, then confirm that the restored page allows the access.
     bool CanRetryRestoredViewAccess(ulong address, GuestPageProtection access) => false;
 

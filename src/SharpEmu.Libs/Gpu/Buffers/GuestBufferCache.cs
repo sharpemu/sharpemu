@@ -3227,7 +3227,11 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     private OverlapSpan ResolveOverlaps(ulong guestAddress, ulong size)
     {
-        var range = new BufferMergeRange(guestAddress, guestAddress + size);
+        // Growth stays inside the guest mapping that holds the request.
+        var hasBounds = _backing.TryGetMappingBounds(guestAddress, out var mappingBegin, out var mappingEnd);
+        var range = hasBounds
+            ? new BufferMergeRange(guestAddress, guestAddress + size, mappingBegin, mappingEnd)
+            : new BufferMergeRange(guestAddress, guestAddress + size);
         var first = _registry.FindFirstOverlappingIndex(range.Begin);
         var last = first;
         for (; last < _registry.RegisteredCount && _registry.GetRegisteredAddress(last) < range.End; last++)
