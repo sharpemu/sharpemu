@@ -230,6 +230,18 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     private ResourceSlotIdentifier LookUpImage(ref ImageRequest request, bool exactFormat)
     {
         using var held = _lock.Hold();
+        if (ReadsStencilPlane(request))
+        {
+            foreach (var candidate in FindImagesInRange(request.Description.Data.Address, 1, pageOverlap: false))
+            {
+                if (IsStencilPlaneRecordFor(candidate, request))
+                {
+                    TouchImage(_slots[candidate]);
+                    return candidate;
+                }
+            }
+        }
+
         if (TryReuseLookup(ref request, exactFormat, out var reused))
         {
             if (ImageClearTrace.Enabled) ImageTraceRange.NoteImageLookup(request.Description.Data.Address, request.Description.Data.Size);
@@ -518,6 +530,30 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     // is mapped (ResidentImageBacking reads a mapped prefix). A descriptor read from a table the guest no longer uses may
     // name memory it has unmapped since.
     public bool IsBackedImageRange(GuestSpan data) => ImageDescription.IsValidRange(data) && _backing.IsBackedRange(data.Address, 1);
+
+    // A stencil view (R8 or S8) of a registered depth image's stencil plane reads the stencil the GPU wrote there. The
+    // plane's record (AssociateStencilRange) holds no format of its own, so a backing match never selects it, and an
+    // ordinary image made over the plane holds the guest's older bytes. The record leads to the depth image
+    // (ImageRequestBuilders.ValidateTextureOwner), whose stencil the binding copies (AcquireStencilStorage).
+    private static bool ReadsStencilPlane(in ImageRequest request) =>
+        request.Role is ImageRole.Texture or ImageRole.StorageImage && ViewFormatRules.IsStencilViewFormat(request.View.Format);
+
+    private bool IsStencilPlaneRecordFor(ResourceSlotIdentifier candidate, in ImageRequest request)
+    {
+        ref readonly var wanted = ref request.Description;
+        if (_slots.TryGet(candidate) is not { } record || !record.DepthOwner.IsValid ||
+            record.Description.Data.Address != wanted.Data.Address || wanted.Data.Size > record.Description.Data.Size ||
+            _slots.TryGet(record.DepthOwner) is not { Registered: true } depth || depth.DepthOwner.IsValid || !depth.Backing.Exists)
+        {
+            return false;
+        }
+
+        return depth.Description.IsDepth && depth.Description.HasStencil &&
+            depth.Description.Stencil.Address == wanted.Data.Address && wanted.Data.Size <= depth.Description.Stencil.Size &&
+            depth.Backing.ImageType == ImageType.Type2D && depth.Backing.Samples == 1 && depth.Backing.MipLevels == 1 &&
+            wanted.Samples <= 1 && wanted.Resources.Levels == 1 && wanted.Resources.Layers == depth.Backing.Layers &&
+            wanted.Extent.Width <= depth.Backing.Extent.Width && wanted.Extent.Height <= depth.Backing.Extent.Height;
+    }
 
     // The registered depth image that owns the stencil plane starting at this span, with the
     // newest GPU write when several do (a copied depth buffer shares its source's plane).

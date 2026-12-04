@@ -702,7 +702,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (image.Description.HasStencil && ViewFormatRules.IsStencilViewFormat(binding.Request.View.Format) &&
                     !SamplesStencilAspect(binding, image))
                 {
-                    image = AcquireStencilStorage(binding, image);
+                    image = AcquireStencilStorage(binding, image, writeBack: binding.IsStorage);
                     binding.View = image.GetOrCreateView(binding.Request.View with { Aspect = ImageAspectFlags.ColorBit });
                 }
                 else
@@ -721,10 +721,10 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
-        // A stencil storage binding whose depth image moved to another stencil plane after the binding was resolved, with
+        // A stencil binding whose depth image moved to another stencil plane after the binding was resolved, with
         // no depth image holding the requested plane now: the binding is found again (the old plane is its own image then).
         private bool HoldsMovedStencilPlane(TextureResource binding) =>
-            binding.IsStorage && ViewFormatRules.IsStencilViewFormat(binding.Request.View.Format) &&
+            ViewFormatRules.IsStencilViewFormat(binding.Request.View.Format) &&
             _imageCache.TryGetImage(binding.ImageIdentifier, out var image) && image.Description.HasStencil &&
             !FitsStencilPlane(binding.Request.Description, image) &&
             !_imageCache.TryFindStencilOwner(binding.Request.Description.Data, out _);

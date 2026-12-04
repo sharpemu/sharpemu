@@ -43,6 +43,7 @@ public sealed partial class GuestImageCache
         DepthMetadataUnregistered,
         DepthStencil,
         DepthStencilAssociation,
+        TargetAlias,
     }
 
     private static readonly string[] SliceLookupFailureNames =
@@ -50,6 +51,7 @@ public sealed partial class GuestImageCache
         "display", "target_dcc_sync", "no_candidate", "format", "resources", "view_type", "unregistered", "texture_metadata", "texture_dcc_sync", "dcc_clear",
         "null_image", "depth_recreate", "grow", "park", "unresolved", "changed_at_join", "metadata_changed_at_join",
         "depth_unregistered", "depth_owner", "depth_rebind", "depth_metadata_address", "depth_metadata_size", "depth_metadata_kind", "depth_metadata_compression", "depth_metadata_unregistered", "depth_stencil", "depth_stencil_association",
+        "target_alias",
     ];
     private static readonly string[] SliceLookupRoleNames = ["texture", "storage", "color", "depth", "display"];
     private static readonly long[] SliceLookupFailures = new long[SliceLookupFailureNames.Length];
@@ -111,6 +113,20 @@ public sealed partial class GuestImageCache
         if (request.Role == ImageRole.DisplaySurface)
         {
             return SliceLookupFailed(SliceLookupFailure.Display, request.Role);
+        }
+
+        // A stencil view of a depth image's stencil plane finds the plane's record, as the serial lookup does (LookUpImage):
+        // the record leads to the depth image (ImageRequestBuilders.ValidateTextureOwner).
+        if (ReadsStencilPlane(request))
+        {
+            foreach (var candidate in CollectImagesInRange(request.Description.Data.Address, 1))
+            {
+                if (IsStencilPlaneRecordFor(candidate, request))
+                {
+                    result = candidate;
+                    return true;
+                }
+            }
         }
 
         if (request.Role == ImageRole.ColorTarget && request.Description.DccSliceSize is var targetSliceSize and not 0 &&
@@ -181,6 +197,14 @@ public sealed partial class GuestImageCache
         {
             result = ResourceSlotIdentifier.Invalid;
             return SliceLookupFailed(SliceLookupFailure.Unregistered, request.Role);
+        }
+
+        // Which target of a kept pair a use of the memory names depends on the writes before it in stream order, and a
+        // segment's own writes are applied only at its join: the serial path takes every use of a pair's memory.
+        if (image.KeptAlias is { Registered: true })
+        {
+            result = ResourceSlotIdentifier.Invalid;
+            return SliceLookupFailed(SliceLookupFailure.TargetAlias, request.Role);
         }
 
         if (request.Role is ImageRole.Texture or ImageRole.StorageImage)
@@ -759,6 +783,7 @@ public sealed partial class GuestImageCache
         IReadOnlyList<(ResourceSlotIdentifier Image, ImageViewDescription View)>? depthClears = null)
     {
         using var held = _lock.Read();
+        InertDccKeys lastInert = default;
         foreach (var use in uses)
         {
             var image = _slots.TryGet(use.Image);
@@ -783,13 +808,19 @@ public sealed partial class GuestImageCache
                 return SliceLookupFailed(SliceLookupFailure.ChangedAtJoin, use.Request.Role);
             }
 
-            var requestChanged = use.Request.Description.HasMetadata &&
-                                 !MetadataUnchangedSince(metadataGeneration, use.Request.Description.Metadata.Range.Address);
-            var imageChanged = image.Description.HasMetadata &&
-                               !MetadataUnchangedSince(metadataGeneration, image.Description.Metadata.Range.Address);
-            if ((requestChanged || imageChanged) &&
-                !ConsumedClearsOnly(in use, image, metadataGeneration, requestChanged, imageChanged,
-                    use.Request.Role == ImageRole.DepthTarget && HasDepthClear(depthClears, use.Image, use.Request.View)))
+            // Clear keys a host fill wrote change DCC and native CMask metadata, whose clears are read from them; an HTile use
+            // is changed by its own events alone, as on main.
+            if (metadataGeneration == _metadataGeneration) continue;
+            var request = use.Request;
+            var requestChanged = request.Description.HasMetadata && !MetadataUnchangedSince(metadataGeneration,
+                request.Description.Metadata.Range.Address, MetadataKeyRangeSize(request.Description), ReadsKeyBytes(request.Description.Metadata.Kind));
+            var imageChanged = image.Description.HasMetadata && !MetadataUnchangedSince(metadataGeneration,
+                image.Description.Metadata.Range.Address, MetadataKeyRangeSize(image.Description), ReadsKeyBytes(image.Description.Metadata.Kind));
+            if (!requestChanged && !imageChanged) continue;
+
+            var clearApplied = request.Role == ImageRole.DepthTarget && HasDepthClear(depthClears, use.Image, request.View);
+            if ((requestChanged && !ConsumedClearsOnly(request.Description, request, metadataGeneration, clearApplied, ref lastInert)) ||
+                (imageChanged && !ConsumedClearsOnly(image.Description, request, metadataGeneration, clearApplied, ref lastInert)))
             {
                 return SliceLookupFailed(SliceLookupFailure.MetadataChangedAtJoin, use.Request.Role);
             }
