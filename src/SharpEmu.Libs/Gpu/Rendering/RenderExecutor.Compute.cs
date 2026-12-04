@@ -192,21 +192,7 @@ public sealed partial class RenderExecutor
             program.Bindings?.Find(ShaderCompiler.Resources.DescriptorBindingKind.GlobalDataShare) is not null,
             record.MetadataClear is not null || record.ConstantFill is not null || record.BoundedFill is not null || record.BoundedCopy is not null || record.ImageClear is not null,
             computeProgram.KnownWrite is not null);
-        StartComputePipeline(record);
         Record(record);
-    }
-
-    // The command thread resolves dispatches ahead of the render workers that record them, so the pipeline's compile
-    // starts here and runs while earlier work is recorded, instead of when the worker reaches the dispatch and waits for
-    // it. A dispatch a decoded clear, fill or copy may stand in for starts nothing, as it may never need the pipeline.
-    private void StartComputePipeline(ResolvedDispatch record)
-    {
-        if (record.MetadataClear is null && record.ConstantFill is null && record.BoundedFill is null && record.BoundedCopy is null &&
-            record.ImageClear is null && (record.IndirectArgumentsAddress != 0 || record.GpuThreadCounts ||
-                (record.GroupsX != 0 && record.GroupsY != 0 && record.GroupsZ != 0)))
-        {
-            _pipelines.StartComputePipeline(record.Program.Input, record.Program.Program);
-        }
     }
 
     // Whether a direct dispatch runs no group (Dispatch records it skipped).
@@ -299,8 +285,30 @@ public sealed partial class RenderExecutor
         record.IndirectArgumentsAddress = 0;
         record.GpuThreadCounts = false;
         record.HasStorageWrites = hasStorageWrites;
-        StartComputePipeline(record);
+        if (!serialOnly)
+        {
+            StartComputePipeline(record);
+        }
+
         return record;
+    }
+
+    // A dispatch queued for the render thread, which records dispatches in order and waits for each pipeline it needs,
+    // starts its pipeline's compile when it resolves. The compiles of the dispatches queued behind one that waits for its
+    // module then run on the free compiler slots meanwhile, instead of one at a time as the render thread reaches each.
+    // A dispatch decoded as a fill, copy or clear, which the recorder may consume without its pipeline, or that runs no
+    // group starts nothing. (Every direct dispatch carries metadata probes, which match only when the recorder checks them.)
+    internal void StartComputePipeline(ResolvedDispatch record)
+    {
+        if (!record.Skipped && record.Program is { Available: true, Consumed: false, ImageCopy: null } computeProgram &&
+            record.ConstantFill is null && record.BoundedFill is null && record.BoundedCopy is null && record.ImageClear is null &&
+            (record.IndirectArgumentsAddress != 0 || record.GpuThreadCounts ||
+             (record.GroupsX != 0 && record.GroupsY != 0 && record.GroupsZ != 0)))
+        {
+            // Only a provider that compiles asynchronously starts anything: a synchronous compile here would run before the
+            // dispatch is queued.
+            _pipelines.StartComputePipeline(computeProgram.Input, computeProgram.Program);
+        }
     }
 
     // A program linked with the callees of its hit-group tables can take the driver minutes to compile, and the game
@@ -376,6 +384,7 @@ public sealed partial class RenderExecutor
             _linkedCompileWaits.TryAdd(program.Hash, (waiting, knownSlow));
             var bound = knownSlow ? Math.Min(LinkedCompileWait, KnownSlowLinkedCompileWait) : LinkedCompileWait;
             using (VideoOut.RenderPhaseProfile.MeasureDetail(VideoOut.RenderPhaseProfile.Phase.ComputePipelineWait))
+            using (SharpEmu.HLE.GuestClockHold.Scope.Begin())
             using (HostCompileStall.Shared.Begin())
             {
                 ready = WaitForLinkedModule(() => _pipelines.TryCreateComputePipeline(input, handle, out _),

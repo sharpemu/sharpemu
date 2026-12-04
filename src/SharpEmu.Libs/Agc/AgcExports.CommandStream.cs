@@ -308,6 +308,7 @@ public static partial class AgcExports
                     sink.NoteKnownWrite(known, record.Sequence);
                 }
 
+                owner._executor!.StartComputePipeline(record);
                 sink.EnqueueDeferred(new ResolvedDispatchWork(record), isDraw: false);
             }
         }

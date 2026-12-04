@@ -57,6 +57,29 @@ public sealed class RenderExecutorComputeTests : IDisposable
         public void Record(ResolvedDispatch record) => Command = record;
     }
 
+    // A dispatch queued for the render thread starts its pipeline compile when it resolves, so the compiles of queued
+    // dispatches overlap instead of starting one at a time as the recorder reaches them.
+    [Fact]
+    public void QueuedDispatch_StartsItsPipelineCompileBeforeItIsRecorded()
+    {
+        _pipelines.PendingComputeCompletion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously).Task;
+        var sink = new CapturedDispatch();
+        var resolver = new RenderExecutor(_host, _pipelines, sink);
+        resolver.Dispatch(5, Banks(), 4, 2, 1, 0x41);
+        Assert.NotNull(sink.Command);
+        Assert.Equal(0, _pipelines.ComputePipelineAttempts);
+        resolver.StartComputePipeline(sink.Command);
+        Assert.Equal(1, _pipelines.ComputePipelineAttempts);
+        // Through the provider's start, which compiles only when the provider compiles asynchronously.
+        Assert.Equal(1, _pipelines.ComputePipelineStarts);
+
+        // A dispatch rebound on a worker starts its compile as it resolves.
+        Assert.NotNull(resolver.ResolveDeferredDispatch(6, Banks().Shader.Compute, 4, 2, 1, 0x41, _pipelines.Compute, serialOnly: false));
+        Assert.Equal(2, _pipelines.ComputePipelineAttempts);
+        Assert.Equal(2, _pipelines.ComputePipelineStarts);
+        Assert.DoesNotContain("preparation_begin", _host.Calls);
+    }
+
     [Fact]
     public void CompletedPipeline_RetriesPublicationBeforeDispatch()
     {
