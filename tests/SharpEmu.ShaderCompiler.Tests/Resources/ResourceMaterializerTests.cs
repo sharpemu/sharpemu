@@ -120,12 +120,23 @@ public sealed class ResourceMaterializerTests
     [InlineData(64u, 3u, true)]
     [InlineData(62u, 1u, false)]
     [InlineData(20u, 3u, false)]
-    [InlineData(5u, 1u, false)]
+    [InlineData(5u, 1u, true)]
     [InlineData(5u, 3u, false)]
-    public void AtomicImageOfAFormatWithoutItsTexelWidthIsBoundAsNull(uint format, uint dmask, bool supported)
+    [InlineData(6u, 1u, false)]
+    [InlineData(22u, 1u, true, "ImageAtomicFmax")]
+    [InlineData(22u, 1u, true)]
+    [InlineData(64u, 1u, false)]
+    [InlineData(13u, 1u, false, "ImageAtomicFmax")]
+    [InlineData(5u, 1u, false, "ImageAtomicFmax")]
+    [InlineData(5u, 1u, false, "ImageAtomicFmin")]
+    public void AtomicImageOfAFormatWithoutItsTexelWidthIsBoundAsNull(uint format, uint dmask, bool supported,
+        string opcode = "ImageAtomicUmax")
     {
-        // One data dword is an atomic on a 32 bit texel (format 20, R32_UINT); two are an atomic on a 64 bit texel
-        // (formats 62 to 64, 32_32). A width and a format that do not match bind a null storage image of that width.
+        // One data dword is an atomic on a 32 bit texel (formats 20 and 21, R32_UINT and R32_SINT, or a 32-bit float
+        // format such as 22, 32_FLOAT), which an R32_UINT storage view addresses; two are an atomic on a 64 bit texel
+        // (formats 62 to 64, 32_32). A width and a format that do not match bind a null storage image of that width, as
+        // a one-dword atomic on 32_32_FLOAT (64) or 16_FLOAT (13) does. A direct R8_UINT resource instead uses a software
+        // byte read-modify-write, which has no float atomics.
         var instructions = new List<Gen5ShaderInstruction>();
         uint pc = 0;
         uint[] words = [0x1000, format << 20, 3 | (3 << 14), 0xFAC | (1u << 16) | (ImageType2D << 28), 0, 0, 0, 0];
@@ -141,7 +152,7 @@ public sealed class ResourceMaterializerTests
             pc += 8;
         }
 
-        instructions.Add(Image(pc, "ImageAtomicUmax", 16, vectorAddress: 1, dmask: dmask));
+        instructions.Add(Image(pc, opcode, 16, vectorAddress: 1, dmask: dmask));
         pc += 8;
         instructions.Add(EndProgram(pc));
         var plan = Extract(Program([.. instructions]));
@@ -156,7 +167,11 @@ public sealed class ResourceMaterializerTests
         Assert.Equal(
             dmask == 3 ? ImageNumericClass.Uint64 : ImageNumericClass.Uint,
             Assert.Single(specialization.Images).NumericClass);
-        Assert.Equal(!supported, snapshot.Images[0].All(word => word == 0));
+        Assert.Equal(!supported, Assert.Single(snapshot.Images).All(word => word == 0));
+        var byteAtomic = format == GuestImageFormat.Format8Uint && dmask == 1 && opcode == "ImageAtomicUmax";
+        var material = Assert.Single(ResourceMaterializer.ApplyTo(plan, specialization).Info.Images);
+        Assert.Equal(!byteAtomic, material.Atomic);
+        Assert.Equal(byteAtomic ? GuestImageFormat.Format8Uint : GuestImageFormat.Invalid, material.ConversionFormat);
     }
 
     [Theory]

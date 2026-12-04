@@ -28,6 +28,7 @@ public enum DescriptorBindingKind : uint
     // Only programs with shader calls bind this: the readable address their branchless device-address loads read for an
     // access they do not make.
     DeviceAddressFallback,
+    ImageAtomicLocks,
 }
 
 // Thirty-two dwords of push data shared by the stages of one pipeline.
@@ -801,6 +802,11 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
         if (info.UsesCallRecords)
         {
             descriptors.Add(new DescriptorBinding(DescriptorBindingKind.CallRecords, []));
+        }
+
+        if (info.Images.Any(image => image.ConversionFormat == GuestImageFormat.Format8Uint))
+        {
+            descriptors.Add(new DescriptorBinding(DescriptorBindingKind.ImageAtomicLocks, []));
         }
 
         if (info.UsesDeviceAddressFallback)

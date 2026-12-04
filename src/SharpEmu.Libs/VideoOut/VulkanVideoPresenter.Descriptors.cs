@@ -2686,6 +2686,12 @@ internal static unsafe partial class VulkanVideoPresenter
                                     }
 
                                     break;
+                                case DescriptorBindingKind.ImageAtomicLocks:
+                                {
+                                    var locks = _bufferCache.ImageAtomicLocks;
+                                    bufferInfos[bufferIndex++] = new DescriptorBufferInfo(locks.Handle, 0, locks.Size);
+                                    break;
+                                }
                                 case DescriptorBindingKind.MipStatistics:
                                     bufferInfos[bufferIndex++] = _presenter.MipStatisticsDescriptor();
                                     break;

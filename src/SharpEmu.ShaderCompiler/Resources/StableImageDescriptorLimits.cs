@@ -36,6 +36,7 @@ public readonly record struct StableImageDescriptorLimits(
         ulong buffers = (ulong)info.Buffers.Count + 3;
         if (info.UsesDeviceAddresses) buffers += 2; // Page table and fault buffer.
         if (info.UsesDeviceAddressFallback) buffers++;
+        if (info.Images.Any(image => image.Atomic && !image.Atomic64)) buffers++;
         if (BindingLayout.UsesGlobalDataShare(plan.Graph.Program)) buffers++;
         return sampled <= SampledImages && storage <= StorageImages && samplers <= Samplers &&
             buffers <= StorageBuffers && sampled + storage + buffers <= Resources;

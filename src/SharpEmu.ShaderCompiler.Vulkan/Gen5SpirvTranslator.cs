@@ -7477,6 +7477,17 @@ public static partial class Gen5SpirvTranslator
                     return false;
                 }
 
+                if (resource.ConversionFormat == GuestImageFormat.Format8Uint)
+                {
+                    if (!TryGetAtomicOp(instruction.Opcode["ImageAtomic".Length..], out var op))
+                    {
+                        error = $"unsupported byte image atomic {instruction.Opcode}";
+                        return false;
+                    }
+                    EmitByteImageAtomic(image, resource, imageObject, op);
+                    return true;
+                }
+
                 if (resource.ComponentKind == ImageComponentKind.Uint64)
                 {
                     return TryEmitWideImageAtomic(instruction, image, resource, out error);

@@ -174,6 +174,7 @@ public static partial class Gen5SpirvTranslator
         private uint _flattenedTable;
         private uint _pageTable;
         private uint _faultBuffer;
+        private uint _imageAtomicLocks;
         private uint _globalDataShare;
         private uint _samplerArray;
         private uint _samplerType;
@@ -379,6 +380,9 @@ public static partial class Gen5SpirvTranslator
                         break;
                     case DescriptorBindingKind.DeviceAddressPageTable:
                         _pageTable = DeclareDeviceAddressPageTable(number);
+                        break;
+                    case DescriptorBindingKind.ImageAtomicLocks:
+                        _imageAtomicLocks = DeclareWordBlock("imageAtomicLocks", number);
                         break;
                     case DescriptorBindingKind.FaultBuffer:
                         _faultBuffer = DeclareWordBlock("faultBuffer", number);
@@ -735,6 +739,8 @@ public static partial class Gen5SpirvTranslator
             var elementPointer = _module.TypePointer(SpirvStorageClass.UniformConstant, imageType);
             var variable = _module.AddGlobalVariable(_module.TypePointer(SpirvStorageClass.UniformConstant, arrayType), SpirvStorageClass.UniformConstant);
             _module.AddName(variable, $"{binding.Kind}");
+            if (isStorage && binding.Resources.Any(index => _request.Resources.Info.Images[(int)index].ConversionFormat == GuestImageFormat.Format8Uint))
+                _module.AddDecoration(variable, SpirvDecoration.Coherent);
             _module.AddDecoration(variable, SpirvDecoration.DescriptorSet, 0);
             _module.AddDecoration(variable, SpirvDecoration.Binding, bindingNumber);
             _interfaces.Add(variable);

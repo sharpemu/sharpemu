@@ -4,6 +4,9 @@
 using SharpEmu.HLE;
 using SharpEmu.Libs.Ampr;
 using SharpEmu.Libs.Kernel;
+using SharpEmu.Libs.Tests.Gpu.Buffers;
+using SharpEmu.Libs.Tests.Gpu.Images;
+using SharpEmu.Libs.Tests.Gpu.Vulkan;
 using SharpEmu.Libs.Tests.Kernel;
 using System.Buffers.Binary;
 using Xunit;
@@ -734,6 +737,469 @@ public sealed class AmprAmmTests
         amm.Submit();
         amm.Write(source, 0xC1);
         Assert.Equal(0xC1UL, amm.Read(source));
+    }
+
+    [AmmFact]
+    public void DeviceReadsRemainingAliasUntilLastPhysicalPageHolderIsUnmapped()
+    {
+        // Reserve the fixed guest aperture before the Vulkan driver or validation layer allocates host VA.
+        using var amm = new AmmHarness();
+        amm.RequireArea();
+        using var device = new HeadlessVulkanFixture();
+        if (!GatePrerequisites.Ready(device.Vulkan)) return;
+
+        using var gpu = new CacheHarness(device.Vulkan!, backing: _ => (IGuestBackedSpace)amm.Context.Memory);
+        ulong ReadOnDevice(ulong address)
+        {
+            var source = gpu.Worker.Run(() => gpu.Cache.ObtainBufferForImage(address, sizeof(ulong)));
+            return BinaryPrimitives.ReadUInt64LittleEndian(gpu.ReadBack(source.Buffer, source.Offset, sizeof(ulong)));
+        }
+
+        const ulong original = AreaStart + 0x1900_0000, alias = original + 0x100000, next = alias + 0x100000;
+        amm.Give(0x20_0000, auto: true);
+        amm.Record(c => c.Map(next + 0x100000, 0x7F * Page, 0, CpuGpuReadWrite));
+        amm.Record(c => c.Map(original, Page, 0, CpuGpuReadWrite));
+        amm.Record(c => c.MultiMap(alias, original, Page, CpuGpuReadWrite));
+        amm.Submit();
+        amm.Write(original, 0xAABBCCDDEEFF0011UL);
+        amm.Record(c => c.Unmap(original, Page));
+        amm.Submit();
+        amm.Record(c => c.Map(next, Page, 0, CpuGpuReadWrite));
+        Assert.Equal(Eagain, amm.Submit(expect: Eagain));
+        Assert.Equal(0xAABBCCDDEEFF0011UL, ReadOnDevice(alias));
+        amm.Record(c => c.Unmap(alias, Page));
+        amm.Record(c => c.Map(next, Page, 0, CpuGpuReadWrite));
+        amm.Submit();
+        amm.Write(next, 0x5544332211007766UL);
+        Assert.Equal(0x5544332211007766UL, ReadOnDevice(next));
+        gpu.Shutdown();
+    }
+
+    [AmmFact]
+    public void DeviceAmmBuffersDrainOnceAndKeepGpuWorkInOrder()
+    {
+        const int count = 23;
+        const ulong size = 65536, start = AreaStart + 0x4000000, fresh = start + 0x400000;
+        using var amm = new AmmHarness();
+        amm.RequireArea();
+
+        amm.Give(0x200000, auto: true);
+        amm.Record(c => c.MapAsPrt(start, count * size));
+        amm.Submit();
+        using var device = new HeadlessVulkanFixture();
+        if (!GatePrerequisites.Ready(device.Vulkan)) return;
+        using var gpu = new CacheHarness(device.Vulkan!, memory: (PhysicalVirtualMemory)amm.Context.Memory);
+        var relay = new MappingTestRelay(gpu);
+        gpu.Gpu.AttachGpuQueue(relay, gpu.Scheduler);
+        var previous = GuestGpuMemoryHook.Current;
+        GuestGpuMemoryHook.Attach(gpu.Gpu);
+        try
+        {
+            for (ulong i = 0; i < count; i++) amm.Record(c => c.AllocatePaForPrt(start + i * size, size, 0, CpuGpuReadWrite));
+            amm.Submit();
+            var direct = relay.TakeCounts();
+            const uint sentinel = 0xABCD7654;
+            amm.Write(start, sentinel);
+            // The first drain has to finish this copy before the first unmap removes its source.
+            gpu.Worker.Run(() => gpu.Cache.CopyBuffer(64, start, 4, dstGds: true, srcGds: false));
+            for (ulong i = 0; i < count; i++)
+            {
+                if (i % 2 == 0) amm.Record(c => c.UnmapToPrt(start + i * size, size));
+                else amm.Record(c => c.AllocatePaForPrt(fresh + i * size, size, 0, CpuGpuReadWrite));
+                if (i == 10) amm.Record(c => c.Counter(117, 87));
+            }
+            amm.Submit();
+            var mixed = relay.TakeCounts();
+            Assert.Equal(sentinel, BinaryPrimitives.ReadUInt32LittleEndian(gpu.ReadBack(gpu.Cache.GdsBuffer, 64, 4)));
+            Assert.Equal(87UL, AmprExports.ReadCounter(117, 1));
+            for (ulong i = 0; i < count; i++)
+            {
+                Assert.Equal(i % 2 != 0, gpu.Gpu.Covers(start + i * size, 4));
+                Assert.Equal(i % 2 != 0, gpu.Gpu.Covers(fresh + i * size, 4));
+            }
+
+            amm.Write(fresh + size, 0x12345678);
+            var bound = gpu.Worker.Run(() => gpu.Cache.ObtainBufferForImage(fresh + size, 4));
+            Assert.Equal(0x12345678u, BinaryPrimitives.ReadUInt32LittleEndian(gpu.ReadBack(bound.Buffer, bound.Offset, 4)));
+            for (ulong i = 1; i < count; i += 2)
+            {
+                amm.Record(c => c.Unmap(start + i * size, size));
+                amm.Record(c => c.Unmap(fresh + i * size, size));
+            }
+            amm.Submit();
+            var unmaps = relay.TakeCounts();
+            Assert.Equal((0, 0UL), direct);
+            Assert.Equal((1, 1UL), mixed);
+            Assert.Equal((1, 1UL), unmaps);
+
+            // A second map of the same initially fresh address replaces the first map.
+            amm.Record(c => c.Map(fresh, size, 0, CpuGpuReadWrite));
+            amm.Record(c => c.Map(fresh, size, 0, CpuGpuReadWrite));
+            amm.Submit();
+            Assert.Equal((1, 1UL), relay.TakeCounts());
+
+            amm.Record(c => c.Unmap(fresh, size));
+            amm.Record(c => c.Counter(117, 88));
+            var failingOffset = (uint)amm.Offset;
+            amm.Record(c => c.UnmapToPrt(fresh, size));
+            amm.Record(c => c.Counter(117, 89));
+            Assert.Equal(0, AmprExports.SubmitCommandBuffer(amm.Context, amm.CommandBuffer, AmprExports.AmprEngine.Amm, 0, null, out var failed));
+            Assert.True(failed!.CompletedInline);
+            Assert.Equal(Einval, failed.ExecutionResult);
+            Assert.Equal(failingOffset, failed.ErrorOffset);
+            Assert.Equal(88UL, AmprExports.ReadCounter(117, 1));
+        }
+        finally { GuestGpuMemoryHook.Attach(previous); }
+    }
+
+    [AmmTheory]
+    [InlineData(false, false, true)]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, true)]
+    [InlineData(false, false, false)]
+    public async Task OnlyAnUncachedUnmapCanPassAPresentationCompletion(bool buffer, bool image, bool presentation)
+    {
+        using var amm = new AmmHarness();
+        amm.RequireArea();
+
+        const ulong address = AreaStart + 0x800000;
+        amm.Give(0x200000, auto: true);
+        using var device = new HeadlessVulkanFixture();
+        if (!GatePrerequisites.Ready(device.Vulkan)) return;
+        using var gpu = new CacheHarness(device.Vulkan!, memory: (PhysicalVirtualMemory)amm.Context.Memory);
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var atRelay = new ManualResetEventSlim();
+        var previous = GuestGpuMemoryHook.Current;
+        GuestGpuMemoryHook.Attach(gpu.Gpu);
+        try
+        {
+            amm.Record(c => c.Map(address, Page, 0, CpuGpuReadWrite));
+            amm.Submit();
+            if (image)
+            {
+                var request = ImageCacheTestSupport.Color32(address);
+                gpu.Acquire(ref request);
+            }
+            gpu.Worker.Run(() =>
+            {
+                if (buffer) _ = gpu.Cache.FindBuffer(address, Page);
+                Assert.Equal(!buffer && !image, gpu.Gpu.IsRangeUncached(address, Page));
+                gpu.Scheduler.QueuePriorityCompletionAction(() =>
+                {
+                    entered.Set();
+                    release.Wait();
+                }, presentation);
+                gpu.Scheduler.Flush();
+            });
+            Assert.True(entered.Wait(ReadBuffers.Timeout));
+            var relay = new MappingTestRelay(gpu) { Requested = atRelay.Set };
+            gpu.Gpu.AttachGpuQueue(relay, gpu.Scheduler);
+            amm.Record(c => c.Unmap(address, Page));
+            var unmap = Task.Run(() => amm.Submit());
+            bool passed;
+            try
+            {
+                Assert.True(atRelay.Wait(ReadBuffers.Timeout));
+                passed = await Task.WhenAny(unmap, Task.Delay(300)) == unmap;
+            }
+            finally
+            {
+                release.Set();
+                await unmap.WaitAsync(ReadBuffers.Timeout);
+            }
+            var (relays, drainedTicks) = relay.TakeCounts();
+            Assert.Equal(1, relays);
+            Assert.Equal(presentation && !buffer && !image, passed);
+            Assert.Equal(!passed, drainedTicks > 0);
+            Assert.False(amm.TryRead(address, out _));
+        }
+        finally
+        {
+            release.Set();
+            GuestGpuMemoryHook.Attach(previous);
+        }
+    }
+
+    [AmmFact]
+    public async Task PendingAmmRelayLetsAConcurrentGpuSubmissionFinish()
+    {
+        const ulong address = AreaStart + 0x900000;
+        using var amm = new AmmHarness();
+        amm.RequireArea();
+
+        amm.Give(0x200000, auto: true);
+        using var device = new HeadlessVulkanFixture();
+        if (!GatePrerequisites.Ready(device.Vulkan)) return;
+        using var gpu = new CacheHarness(device.Vulkan!, memory: (PhysicalVirtualMemory)amm.Context.Memory);
+        using var started = new ManualResetEventSlim();
+        using var requested = new ManualResetEventSlim();
+        var relay = new MappingTestRelay(gpu) { Requested = requested.Set };
+        gpu.Gpu.AttachGpuQueue(relay, gpu.Scheduler);
+        var previous = GuestGpuMemoryHook.Current;
+        GuestGpuMemoryHook.Attach(gpu.Gpu);
+        try
+        {
+            amm.Record(c => c.Map(address, Page, 0, CpuGpuReadWrite));
+            amm.Submit();
+            amm.Write(address, 0x8912ABCD);
+            amm.Record(c => c.Unmap(address, Page));
+            var giveContext = new CpuContext(amm.Context.Memory, Generation.Gen5);
+            giveContext[CpuRegister.Rsi] = 0x8000000;
+            giveContext[CpuRegister.Rdx] = giveContext[CpuRegister.Rcx] = 0x200000;
+            giveContext[CpuRegister.R8] = 1;
+            giveContext[CpuRegister.R9] = amm.Scratch + 0x200;
+            var submission = Task.Run(() => gpu.Worker.Run(() =>
+            {
+                started.Set();
+                Assert.True(requested.Wait(ReadBuffers.Timeout));
+                // The concurrent submission depends on replenishing the AMM allocator.
+                // Bound the wait so a lock inversion fails and the relay can unwind.
+                var give = Task.Run(() => AmprExports.AmmGiveDirectMemory(giveContext));
+                Assert.True(give.Wait(TimeSpan.FromSeconds(5)), "The AMM submit held an allocator lock across its relay.");
+                Assert.Equal(0, give.Result);
+                gpu.Cache.CopyBuffer(64, address, 4, dstGds: true, srcGds: false);
+                gpu.Scheduler.Flush();
+            }));
+            Assert.True(started.Wait(ReadBuffers.Timeout));
+            await Task.WhenAll(submission, Task.Run(() => amm.Submit())).WaitAsync(ReadBuffers.Timeout + ReadBuffers.Timeout);
+            Assert.False(gpu.Gpu.Covers(address, 4));
+            Assert.Equal(0x8912ABCDu, BinaryPrimitives.ReadUInt32LittleEndian(gpu.ReadBack(gpu.Cache.GdsBuffer, 64, 4)));
+        }
+        finally { GuestGpuMemoryHook.Attach(previous); }
+    }
+
+    [AmmFact]
+    public void QueuedReadsWaitForSharedMappingsAcrossGuestThreadTrackers()
+    {
+        const int block = 65536;
+        using var amm = new AmmHarness();
+        amm.RequireArea();
+
+        amm.Give(0x1000000, auto: true);
+        var physical = (PhysicalVirtualMemory)amm.Context.Memory;
+        var mapper = new CpuContext(new TrackedCpuMemory(physical), Generation.Gen5);
+        var reader = new CpuContext(new TrackedCpuMemory(physical), Generation.Gen5);
+        using var reads = new ReadBuffers(amm, true, reader);
+        using var device = new HeadlessVulkanFixture();
+        if (!GatePrerequisites.Ready(device.Vulkan)) return;
+        using var gpu = new CacheHarness(device.Vulkan!, memory: physical);
+        var previous = GuestGpuMemoryHook.Current;
+        GuestGpuMemoryHook.Attach(gpu.Gpu);
+        try
+        {
+            // First group replaces split backing. The second group commits three fresh ranges.
+            int[] blocks = [11, 4, 3, 10, 30, 37];
+            ulong Address(int i) => AreaStart + 0x2000000UL + (ulong)i * 0x400000;
+            var payload = new byte[blocks.Max() * block];
+            new System.Random(63).NextBytes(payload);
+            uint file = reads.File("pages.bin", payload);
+            amm.Record(c => c.MapAsPrt(Address(0), 0x1800000));
+            void Commit(int range, int offset, int length) => amm.Record(c =>
+                c.AllocatePaForPrt(Address(range) + (ulong)(offset * block), (ulong)(length * block), 0, CpuGpuReadWrite));
+            void Unmap(int range, int offset, int length) => amm.Record(c =>
+                c.UnmapToPrt(Address(range) + (ulong)(offset * block), (ulong)(length * block)));
+            Commit(0, 0, 16);
+            Unmap(0, 0, 16);
+            Commit(0, 0, 8);
+            Commit(0, 8, 2);
+            Commit(0, 10, 2);
+            Commit(1, 0, 3);
+            for (int i = 0; i < 3; i++) Commit(2, i, 1);
+            amm.Submit();
+
+            var results = new List<int>();
+            for (int first = 0; first < blocks.Length; first += 3)
+            {
+                if (first == 0)
+                {
+                    Unmap(0, 0, 8);
+                    Unmap(0, 10, 2);
+                    Unmap(0, 8, 2);
+                    Unmap(1, 0, 3);
+                    Unmap(2, 1, 1);
+                    Unmap(2, 0, 1);
+                    Unmap(2, 2, 1);
+                }
+                // Hold the mapper in the recorded interval after submission and before backing becomes visible.
+                amm.Write(reads.Label, 0);
+                reads.Wait(reads.Label, 1)(amm.Context, amm.CommandBuffer);
+                for (int i = first; i < first + 3; i++) Commit(i, 0, blocks[i]);
+                var mapping = amm.SubmitRaw(mapper);
+                var pending = new List<AmprExports.AmprSubmission>();
+                try
+                {
+                    Assert.False(mapping.IsCompleted);
+                    for (int i = first; i < first + 3; i++)
+                    {
+                        var status = reads.Status + (ulong)i * 8;
+                        pending.Add(reads.Submit((uint)i, 1, reads.Write(status, 1),
+                            reads.Read(file, Address(i), (ulong)(blocks[i] * block)), reads.Write(status, 2)));
+                    }
+                    Assert.True(SpinWait.SpinUntil(() => amm.Read(reads.Status + (ulong)first * 8) != 0, ReadBuffers.Timeout));
+                    // Let an incorrectly admitted worker reach the write while the destination is absent.
+                    pending[^1].Wait(TimeSpan.FromMilliseconds(150));
+                }
+                finally { amm.Write(reads.Label, 1); }
+                Assert.True(mapping.Wait(ReadBuffers.Timeout));
+                Assert.Equal(0, mapping.ExecutionResult);
+                foreach (var request in pending)
+                {
+                    Assert.True(request.Wait(ReadBuffers.Timeout));
+                    results.Add(request.ExecutionResult);
+                }
+            }
+            Assert.Equal(new int[blocks.Length], results);
+            for (int i = 0; i < blocks.Length; i++)
+            {
+                Assert.Equal(2UL, amm.Read(reads.Status + (ulong)i * 8));
+                var length = (ulong)(blocks[i] * block);
+                var view = gpu.Worker.Run(() => gpu.Cache.ObtainBufferForImage(Address(i), length));
+                Assert.True(gpu.ReadBack(view.Buffer, view.Offset, length).AsSpan().SequenceEqual(payload.AsSpan(0, (int)length)));
+            }
+        }
+        finally { GuestGpuMemoryHook.Attach(previous); }
+    }
+
+    [AmmFact]
+    public async Task ASubmitOutsideTheMappingQueueCannotHoldAnAprRead()
+    {
+        using var amm = new AmmHarness();
+        amm.RequireArea();
+
+        using var reads = new ReadBuffers(amm, true);
+        using var device = new HeadlessVulkanFixture();
+        if (!GatePrerequisites.Ready(device.Vulkan)) return;
+        using var gpu = new CacheHarness(device.Vulkan!, memory: (PhysicalVirtualMemory)amm.Context.Memory);
+        using var atRelay = new ManualResetEventSlim();
+        using var resume = new ManualResetEventSlim();
+        var previous = GuestGpuMemoryHook.Current;
+        GuestGpuMemoryHook.Attach(gpu.Gpu);
+        try
+        {
+            const ulong active = AreaStart + 0x300000, destination = active + 4 * Page;
+            amm.Give(0x200000, auto: true);
+            amm.Record(c => c.Map(active, Page, 0, CpuGpuReadWrite));
+            amm.Record(c => c.Map(destination, Page, 0, CpuReadWrite));
+            amm.Submit();
+            var file = reads.File("queued.bin", [1, 2, 3, 4]);
+            var head = reads.Build(0, (ctx, buffer) => new AmmHarness.Commands(ctx, buffer).Unmap(active, Page));
+            amm.Record(c => c.Unmap(destination, Page));
+
+            gpu.Gpu.AttachGpuQueue(new MappingTestRelay(gpu) { Requested = () =>
+            {
+                atRelay.Set();
+                Assert.True(resume.Wait(ReadBuffers.Timeout));
+            } }, gpu.Scheduler);
+            var headContext = new CpuContext(amm.Context.Memory, Generation.Gen5);
+            var first = Task.Run(() =>
+            {
+                Assert.Equal(0, AmprExports.SubmitCommandBuffer(headContext, head, AmprExports.AmprEngine.Amm, 0, null, out var run));
+                Assert.True(run!.CompletedInline);
+                Assert.Equal(0, run.ExecutionResult);
+            });
+            Task<AmprExports.AmprSubmission>? unmap = null;
+            AmprExports.AmprSubmission? read = null;
+            bool ranWhileQueueBusy;
+            try
+            {
+                Assert.True(atRelay.Wait(ReadBuffers.Timeout));
+                var issuer = new TaskCompletionSource<Thread>(TaskCreationOptions.RunContinuationsAsynchronously);
+                unmap = Task.Factory.StartNew(() =>
+                {
+                    issuer.SetResult(Thread.CurrentThread);
+                    return amm.SubmitRaw(new CpuContext(amm.Context.Memory, Generation.Gen5));
+                }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+                var thread = await issuer.Task.WaitAsync(ReadBuffers.Timeout);
+                // The unmap has reached the contended queue lock. Its pages are still available to the APR queue.
+                Assert.True(SpinWait.SpinUntil(() => (thread.ThreadState & System.Threading.ThreadState.WaitSleepJoin) != 0, ReadBuffers.Timeout));
+                read = reads.Submit(1, 1, reads.Read(file, destination, 4), reads.Write(reads.Status, 2));
+                ranWhileQueueBusy = read.Wait(TimeSpan.FromSeconds(2));
+            }
+            finally
+            {
+                resume.Set();
+                await first.WaitAsync(ReadBuffers.Timeout);
+                if (unmap is not null)
+                {
+                    var run = await unmap.WaitAsync(ReadBuffers.Timeout);
+                    Assert.True(run.Wait(ReadBuffers.Timeout));
+                    Assert.Equal(0, run.ExecutionResult);
+                }
+            }
+            Assert.True(read!.Wait(ReadBuffers.Timeout));
+            Assert.Equal(0, read.ExecutionResult);
+            Assert.True(ranWhileQueueBusy, "APR waited for an unmap outside the AMM queue.");
+            Assert.Equal(2UL, amm.Read(reads.Status));
+        }
+        finally { GuestGpuMemoryHook.Attach(previous); }
+    }
+
+    // AMM memory gets its buffer owners when it is mapped: shaders reach it through device addresses before any binding
+    // names it. A kernel direct map the GPU may write gets none then; its owners come from its bindings and the
+    // device-address fault pass.
+    [AmmFact]
+    public void AnAmmMapGetsBufferOwnersWhenMappedAndAKernelGpuWriteMapDoesNot()
+    {
+        const ulong size = 0x200000, start = AreaStart + 0x800_0000, directOffset = 0x600_0000;
+        using var amm = new AmmHarness();
+        amm.RequireArea();
+        amm.Give(size, auto: true);
+        using var device = new HeadlessVulkanFixture();
+        if (!GatePrerequisites.Ready(device.Vulkan)) return;
+        using var gpu = new CacheHarness(device.Vulkan!, memory: (PhysicalVirtualMemory)amm.Context.Memory);
+        gpu.Cache.GpuMemory = gpu.Gpu;
+        var previous = GuestGpuMemoryHook.Current;
+        GuestGpuMemoryHook.Attach(gpu.Gpu);
+        try
+        {
+            amm.Record(c => c.Map(start, size, 0, CpuGpuReadWrite));
+            amm.Submit();
+            amm.Kernel.Allocate(directOffset, size);
+            var direct = amm.Kernel.Map(directOffset, size);
+            Assert.True(gpu.Gpu.Covers(start, size));
+            Assert.True(gpu.Gpu.Covers(direct, size));
+            gpu.Worker.Run(() =>
+            {
+                Assert.True(gpu.Cache.IsRegionRegistered(start, size));
+                Assert.False(gpu.Cache.IsRegionRegistered(direct, size));
+            });
+        }
+        finally { GuestGpuMemoryHook.Attach(previous); }
+    }
+
+    // Put real transfer work ahead of each relayed callback, like a concurrently recording render worker.
+    private sealed class MappingTestRelay(CacheHarness gpu) : IGpuQueueRelay
+    {
+        private int _relays;
+        private ulong _drained;
+        public Action? Requested { get; init; }
+        public bool IsGpuQueueThread => gpu.Worker.Relay.IsGpuQueueThread;
+        public void Post(Action work) => gpu.Worker.Relay.Post(work);
+        public void RunOnGpuQueue(Action work) => gpu.Worker.Relay.RunOnGpuQueue(work);
+        public bool TryRunOnGpuQueue(Action work) => gpu.Worker.Relay.TryRunOnGpuQueue(work);
+        public bool TryRunAfterPendingWork(Action work)
+        {
+            Requested?.Invoke();
+            return gpu.Worker.Relay.TryRunAfterPendingWork(() => Run(work));
+        }
+
+        private void Run(Action work)
+        {
+            _relays++;
+            gpu.Cache.GdsBuffer.Fill(0, 4, (uint)_relays);
+            var tick = gpu.Scheduler.CurrentTick;
+            work();
+            _drained += gpu.Scheduler.CurrentTick - tick;
+        }
+
+        public (int, ulong) TakeCounts()
+        {
+            var counts = (_relays, _drained);
+            _relays = 0;
+            _drained = 0;
+            return counts;
+        }
     }
 
     // The AMM range is 256 GiB at 0x80_0000_0000 and the multimap range 32 GiB after it, as on AnyPS5. The

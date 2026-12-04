@@ -67,7 +67,7 @@ public static class DescriptorWriter
             DescriptorBindingKind.Buffers or DescriptorBindingKind.GlobalDataShare or DescriptorBindingKind.DeviceAddressPageTable or
                 DescriptorBindingKind.FaultBuffer or DescriptorBindingKind.FlattenedResourceTable or DescriptorBindingKind.ShaderData or
                 DescriptorBindingKind.MipStatistics or DescriptorBindingKind.CallRecords or DescriptorBindingKind.CallMarks or
-                DescriptorBindingKind.DeviceAddressFallback =>
+                DescriptorBindingKind.DeviceAddressFallback or DescriptorBindingKind.ImageAtomicLocks =>
                 Silk.NET.Vulkan.DescriptorType.StorageBuffer,
             _ => throw SubmissionScheduler.Fatal($"The descriptor binding kind is invalid: kind={kind}."),
         };
