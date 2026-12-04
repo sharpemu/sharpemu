@@ -456,6 +456,9 @@ public static partial class Gen5SpirvTranslator
                 _module.AddName(_deviceWordScratch, "deviceAddressWord");
                 _interfaces.Add(_deviceEntryScratch);
                 _interfaces.Add(_deviceWordScratch);
+                _deviceAddressWrittenPage = _module.AddGlobalVariable(_privateUintPointer, SpirvStorageClass.Private, UInt(uint.MaxValue));
+                _module.AddName(_deviceAddressWrittenPage, "deviceAddressWrittenPage");
+                _interfaces.Add(_deviceAddressWrittenPage);
                 if (_compactMemoryAccess && !request.TraceDeviceAddressFaults)
                 {
                     _deviceAddressFaultPage = _module.AddGlobalVariable(_privateUintPointer, SpirvStorageClass.Private, UInt(uint.MaxValue));
@@ -1147,6 +1150,42 @@ public static partial class Gen5SpirvTranslator
 
         private uint _deviceAddressFaultPage;
         private uint _deviceAddressFirstFaultPage;
+        private uint _deviceAddressWrittenPage;
+
+        // A device-address store or atomic marks its page in the fault buffer's write bitmap, the half after the fault bitmap
+        // and before the trace records (BdaFaultProcessor's write scan): the buffer cache then holds the page's bytes as GPU
+        // data, downloads them before it drops the owner and keeps CPU uploads off them. An invocation does not mark the page
+        // it marked last again. A compact program marks through one shared function (EmitDeviceWriteMarkFunction), as its
+        // loads read through one: the mark's branches and atomic at every store are what compact access leaves out.
+        private void MarkDeviceAddressWrite(uint address64)
+        {
+            if (_deviceAddressWrittenPage == 0 || _faultBuffer == 0) return;
+            if (UsesSharedDeviceLoads)
+            {
+                CallDeviceWriteMark(address64);
+                return;
+            }
+
+            EmitDeviceWriteMark(address64);
+        }
+
+        private void EmitDeviceWriteMark(uint address64)
+        {
+            var page = Narrow(_module.AddInstruction(SpirvOp.ShiftRightLogical, _ulongType, And64(address64, ULong(DeviceAddressMask)),
+                ULong(DeviceAddressPageBits)));
+            var fresh = _module.AddInstruction(SpirvOp.INotEqual, _boolType, page, Load(_uintType, _deviceAddressWrittenPage));
+            EmitConditional(fresh, () =>
+            {
+                Store(_deviceAddressWrittenPage, page);
+                // Both bitmaps have the same size; the last 32 words are the trace records.
+                var length = _module.AddInstruction(SpirvOp.ArrayLength, _uintType, _faultBuffer, 0);
+                var bitmapWords = ShiftRightLogical(_module.AddInstruction(SpirvOp.ISub, _uintType, length, UInt(32)), UInt(1));
+                var word = IAdd(bitmapWords, ShiftRightLogical(page, UInt(5)));
+                EmitConditional(IsBlockWordInRange(_faultBuffer, word), () =>
+                    _module.AddInstruction(SpirvOp.AtomicOr, _uintType, BlockWordPointer(_faultBuffer, word), UInt(1), UInt(0),
+                        ShiftLeftLogical(UInt(1), BitwiseAnd(page, UInt(31)))));
+            });
+        }
 
         private void FlushDeviceAddressFault()
         {
@@ -3106,7 +3145,11 @@ public static partial class Gen5SpirvTranslator
         // result is the candidate-local index, candidate 0 when the key is absent or out of range.
         private uint SelectIndirectCandidate(ImageResource imageInfo, int keyMemoryIndex, uint candidateCount)
         {
-            var key = _indirectKeyScratch.TryGetValue(keyMemoryIndex, out var scratch) ? Load(_uintType, scratch) : UInt(0);
+            if ((imageInfo.IndirectMappingOffset & DescriptorConstants.IndirectMapPointer) != 0)
+            {
+                var pointer = imageInfo.IndirectMappingOffset & ~DescriptorConstants.IndirectMapPointer;
+                return SearchImageKey(LoadFlattenedWord(UInt(pointer)), key, candidateCount);
+            }
             var mapping = UInt(imageInfo.IndirectMappingOffset);
             var count = LoadFlattenedWord(mapping);
             var low = UInt(0);
@@ -3132,6 +3175,45 @@ public static partial class Gen5SpirvTranslator
             var mapped = LoadFlattenedWord(IAdd(foundSlot, UInt(1)));
             var inRange = LogicalAnd(found, _module.AddInstruction(SpirvOp.ULessThan, _boolType, mapped, UInt(candidateCount)));
             return _module.AddInstruction(SpirvOp.Select, _uintType, inRange, mapped, UInt(0));
+        }
+
+        // Lower bound in a sorted list of key/slot pairs. Each dispatch supplies the list's length.
+        private uint SearchImageKey(uint mapping, uint key, uint capacity)
+        {
+            var count = LoadFlattenedWord(mapping);
+            var entry = _module.CurrentBlock;
+            var header = _module.AllocateId();
+            var advance = _module.AllocateId();
+            var end = _module.AllocateId();
+            var nextLow = _module.AllocateId();
+            var nextHigh = _module.AllocateId();
+            _module.AddStatement(SpirvOp.Branch, header);
+            _module.DeclareLoopHeader(header);
+            _module.AddLabel(header);
+            var low = _module.AddInstruction(SpirvOp.Phi, _uintType, UInt(0), entry, nextLow, advance);
+            var high = _module.AddInstruction(SpirvOp.Phi, _uintType, count, entry, nextHigh, advance);
+            var searching = _module.AddInstruction(SpirvOp.ULessThan, _boolType, low, high);
+            _module.AddStatement(SpirvOp.LoopMerge, end, advance, 0);
+            _module.AddStatement(SpirvOp.BranchConditional, searching, advance, end);
+
+            _module.AddLabel(advance);
+            var span = _module.AddInstruction(SpirvOp.ISub, _uintType, high, low);
+            var middle = IAdd(low, ShiftRightLogical(span, UInt(1)));
+            var first = IAdd(mapping, UInt(1));
+            var probe = LoadFlattenedWord(IAdd(first, ShiftLeftLogical(middle, UInt(1))));
+            var less = _module.AddInstruction(SpirvOp.ULessThan, _boolType, probe, key);
+            _module.AddStatement(SpirvOp.Select, _uintType, nextLow, less, IAdd(middle, UInt(1)), low);
+            _module.AddStatement(SpirvOp.Select, _uintType, nextHigh, less, high, middle);
+            _module.AddStatement(SpirvOp.Branch, header);
+
+            _module.AddLabel(end);
+            var inside = _module.AddInstruction(SpirvOp.ULessThan, _boolType, low, count);
+            var index = _module.AddInstruction(SpirvOp.Select, _uintType, inside, low, UInt(0));
+            var pair = IAdd(IAdd(mapping, UInt(1)), ShiftLeftLogical(index, UInt(1)));
+            var equal = _module.AddInstruction(SpirvOp.IEqual, _boolType, LoadFlattenedWord(pair), key);
+            var slot = LoadFlattenedWord(IAdd(pair, UInt(1)));
+            var valid = _module.AddInstruction(SpirvOp.ULessThan, _boolType, slot, UInt(capacity));
+            return _module.AddInstruction(SpirvOp.Select, _uintType, LogicalAnd(inside, LogicalAnd(equal, valid)), slot, UInt(0));
         }
 
         // ---- global data share ----

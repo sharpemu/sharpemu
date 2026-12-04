@@ -50,6 +50,7 @@ public static partial class ResourceMaterializer
         public List<IndirectImageTable> IndirectImages = [];
         public List<BufferCandidateTable> BufferCandidateTables = [];
         public BindlessHeapDescriptor[] Heaps = [];
+        public ResourceSpecialization? CompactImageSpecialization;
     }
 
     // One bounded runtime V# table resolved for this draw: the distinct candidate descriptors
@@ -148,6 +149,7 @@ public static partial class ResourceMaterializer
             UserData = nextSnapshot.UserData,
             DeviceAddressRanges = ranges,
             Heaps = nextSnapshot.Heaps,
+            CompactImageSpecialization = nextSnapshot.CompactImageSpecialization,
         };
         specialization = nextSpecialization;
         failure = ResourceMaterializationFailure.None;
@@ -2362,6 +2364,9 @@ public static partial class ResourceMaterializer
             ImageDescriptorGroups = plan.StableImageBindings ? [] : DescriptorBindingAliases.Group(snapshot.Images, images, info.Images),
             SamplerDescriptorGroups = DescriptorBindingAliases.Group(snapshot.Samplers.Take(info.Samplers.Count).ToArray()),
         };
+        specialization = IndexSampledTables(plan, specialization, snapshot);
+        if (CanUseIndependentBindings(plan, specialization))
+            UseIndependentBindings(plan, specialization);
         specializedSnapshot = snapshot;
         return true;
     }

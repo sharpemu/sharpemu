@@ -2222,7 +2222,7 @@ internal sealed partial class ShaderProgramCache
                 PushDataCursor = pushDataCursor,
                 Info = options.ComputeInfo!,
                 SystemRegisters = options.ComputeSystemRegisters,
-                Specialization = specialization.Clone(),
+                Specialization = (snapshot?.CompactImageSpecialization ?? specialization).Clone(),
                 Linked = entry.LinkedPrewarm,
                 DeviceRecordCounts = plan.DeviceRecordCounts is not null,
                 PreferHeapRecords = plan.PreferredHeapRecords,

@@ -38,6 +38,7 @@ public static class DescriptorConstants
     public const uint IdentityDestinationSelect = 4 | (5 << 3) | (6 << 6) | (7 << 9);
     public const uint IdentityImageSwizzle = 0xFAC;
     public const uint InvalidFormat = 0;
+    public const uint IndirectMapPointer = 1u << 31;
     public const uint NoIndex = uint.MaxValue;
 }
 

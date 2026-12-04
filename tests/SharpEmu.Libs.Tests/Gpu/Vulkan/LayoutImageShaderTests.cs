@@ -779,7 +779,8 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
     [InlineData(false, false, 2.0f, 9u, 13u, 1u, true, false, true)]
     [InlineData(false, false, 1.0f, 13u, 9u, 0u, true, false, true)]
     public void IndirectImage_SelectsTheMappedCandidateOnTheDevice(bool loadMip, bool gpuDependentSelector, float expected,
-        uint firstImageType = 9, uint secondImageType = 9, uint selectedRecord = 1)
+        uint firstImageType = 9, uint secondImageType = 9, uint selectedRecord = 1, bool indexing = false, bool mixedRun = false,
+        bool stableTable = false)
     {
         using var indexingDevice = indexing ? HeadlessVulkan.TryCreate(bindlessHeap: true) : null;
         var vulkan = indexing ? indexingDevice : fixture.Vulkan;
@@ -802,7 +803,10 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
 
         // Two-level images hold their base value in mip 0 and that value plus one half in mip 1.
         var levels = loadMip ? 2u : 1u;
-        var images = new CachedImage[3];
+        var candidate = stableTable ? Array.FindIndex(snapshot.Images, 2, words => words[0] == 0x21) : 2;
+        Assert.True(candidate >= 2);
+        int BoundImage(uint slot) => !stableTable || slot < 2 ? (int)slot : slot == candidate ? 2 : 1;
+        var images = new CachedImage[stableTable ? 3 : request.Resources.Info.Images.Count];
         var infos = new Dictionary<int, DescriptorImageInfo[]>();
         float[] texels = [0.5f, 1.0f, 2.0f, 3.0f];
         for (var index = 0; index < images.Length; index++)

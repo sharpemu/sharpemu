@@ -344,17 +344,20 @@ public sealed class SpirvBindingDeclarationTests
         bool distinctCandidates = false,
         bool deviceIndexing = false)
     {
-        var plan = Extract(IndirectImageAfterPlainImageProgram(loadMip, gpuDependentSelector, indirectDimension));
+        var program = IndirectImageAfterPlainImageProgram(
+            loadMip, gpuDependentSelector, indirectDimension, indirectOpcode);
+        var plan = stableTable ? ShaderResourcePlan.Extract(program, ShaderStage.Compute, Hash, 0, 64,
+            bindlessHeap: true, scalarDataOnDevice: false, stableImageLimits: new(1024, 256, 256, 256, 1024)) : Extract(program);
         var (userData, memory) = IndirectImageAfterPlainImageInputs(
             resultBytes,
             loadMip,
             firstImageType,
-            secondImageType);
+            secondImageType,
+            distinctCandidates);
         var snapshot = new ResourceSnapshot();
         var specialization = new ResourceSpecialization();
         Assert.True(ResourceMaterializer.Materialize(plan, Inputs(userData, readCleanMemory: memory.Read), ref snapshot, ref specialization));
         var resources = ResourceMaterializer.ApplyTo(plan, specialization);
-        Assert.Equal(3, resources.Info.Images.Count);
         Assert.Equal(1u, resources.Info.Images[1].IndirectRoot);
         if (stableTable)
             Assert.NotEqual(0u, resources.Info.Images[1].IndirectMappingOffset & DescriptorConstants.IndirectMapPointer);
@@ -378,7 +381,11 @@ public sealed class SpirvBindingDeclarationTests
             false,
             ShaderCompileRequest.RequiresFlattenedTable(plan, resources),
             false);
-        return (new ShaderCompileRequest(plan, resources, layout), snapshot);
+        var request = new ShaderCompileRequest(plan, resources, layout)
+        {
+            SupportsNonUniformSampledImageIndexing = deviceIndexing,
+        };
+        return (request, snapshot);
     }
 
     [Theory]
