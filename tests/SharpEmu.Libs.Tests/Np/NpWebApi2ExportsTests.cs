@@ -43,6 +43,11 @@ public sealed class NpWebApi2ExportsTests
             Assert.Equal(
                 InvalidArgument,
                 NpWebApi2Exports.NpWebApi2PushEventRegisterCallback(context));
+
+            context[CpuRegister.Rdx] = 0x8000_1000;
+            Assert.Equal(0, NpWebApi2Exports.NpWebApi2DeleteUserContext(context));
+            Assert.Equal(InvalidArgument, NpWebApi2Exports.NpWebApi2PushEventRegisterCallback(context));
+            Assert.Equal(InvalidArgument, NpWebApi2Exports.NpWebApi2DeleteUserContext(context));
         }
         finally
         {
