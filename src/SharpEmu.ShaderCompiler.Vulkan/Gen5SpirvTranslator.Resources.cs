@@ -878,10 +878,12 @@ public static partial class Gen5SpirvTranslator
 
         private uint _shaderDataLength;
         private uint _flattenedTableLength;
+        private uint _storageLengthsFunction;
 
         private void InitializeStorageBlockLengths()
         {
             if (_stage is not (Gen5SpirvStage.Mesh or Gen5SpirvStage.Compute)) return;
+            _storageLengthsFunction = _module.CurrentFunction;
             if (_shaderData != 0)
                 _shaderDataLength = _module.AddInstruction(SpirvOp.ArrayLength, _uintType, _shaderData, 0);
             if (_flattenedTable != 0)
@@ -909,8 +911,11 @@ public static partial class Gen5SpirvTranslator
 
         private uint StorageBlockLength(uint block)
         {
-            if (block == _shaderData && _shaderDataLength != 0) return _shaderDataLength;
-            if (block == _flattenedTable && _flattenedTableLength != 0) return _flattenedTableLength;
+            if (_module.CurrentFunction == _storageLengthsFunction)
+            {
+                if (block == _shaderData && _shaderDataLength != 0) return _shaderDataLength;
+                if (block == _flattenedTable && _flattenedTableLength != 0) return _flattenedTableLength;
+            }
             return _module.AddInstruction(SpirvOp.ArrayLength, _uintType, block, 0);
         }
 

@@ -5651,16 +5651,19 @@ public static partial class Gen5SpirvTranslator
             uint descriptorWord3,
             uint unifiedFormat,
             uint components = 0,
-            Func<uint, uint>? componentValue = null)
+            Func<uint, uint>? componentValue = null) =>
+            TryEmitBufferFormatStore(bindingIndex, byteAddress, descriptorWord3, unifiedFormat,
+                components != 0 ? components : control.DwordCount, componentValue ?? (component => LoadV(control.VectorData + component)));
+
+        private bool TryEmitBufferFormatStore(int bindingIndex, uint byteAddress, uint descriptorWord3, uint unifiedFormat,
+            uint components, Func<uint, uint> componentValue)
         {
             if (!Gfx10UnifiedFormat.TryDecodeBuffer(unifiedFormat, out var dataFormat, out var numberFormat))
             {
                 return false;
             }
 
-            // A D16 store passes its component count and unpacks each component's register value (LoadBufferD16Component).
-            componentValue ??= component => LoadV(control.VectorData + component);
-            var componentCount = Math.Min(components != 0 ? components : control.DwordCount, Gfx10UnifiedFormat.ComponentCount(dataFormat));
+            var componentCount = Math.Min(components, Gfx10UnifiedFormat.ComponentCount(dataFormat));
             if (componentCount == 0)
             {
                 return false;
@@ -5717,20 +5720,14 @@ public static partial class Gen5SpirvTranslator
             return true;
         }
 
-        // A runtime V# names its format only when the shader runs, so the registers are converted for every store shape
-        // (DeviceFormatStoreShape) as a formatted store through a bound buffer does, and the shape of the V#'s format selects
-        // the bits and mask of each dword. The formats are disjoint, so at most one shape is selected; with none, every mask
-        // is zero and nothing is stored. One masked store per dword then serves every format.
-        private void EmitDeviceBufferFormatStore(
-            uint baseAddress,
-            uint size,
-            uint byteAddress,
-            uint descriptorWord3,
-            Gen5BufferMemoryControl control)
+        // The store shapes (DeviceFormatStoreShape) of a runtime V#'s formats, each with the format field values that select it
+        // and the unified format it stores as. A split (GCN) word 3 names its format through SplitDescriptorFormats; a field
+        // without a format, or with one that stores nothing, selects no shape.
+        private static List<(DeviceFormatStoreShape Shape, List<uint> Fields, uint Unified)> RuntimeFormatStoreShapes(
+            uint components, bool packedHalves, bool splitDescriptorFormat)
         {
-            var unifiedFormat = BitwiseAnd(ShiftRightLogical(descriptorWord3, UInt(12)), UInt(0x7F));
-            var shapes = new List<(DeviceFormatStoreShape Shape, List<uint> Formats)>();
-            for (uint format = 1; format <= 0x7F; format++)
+            var shapes = new List<(DeviceFormatStoreShape Shape, List<uint> Fields, uint Unified)>();
+            for (uint field = 1; field <= 0x7F; field++)
             {
                 var format = splitDescriptorFormat ? SplitDescriptorFormats[field] : field;
                 if (format == 0 || !TryGetDeviceFormatStoreShape(format, components, out var shape, packedHalves))
