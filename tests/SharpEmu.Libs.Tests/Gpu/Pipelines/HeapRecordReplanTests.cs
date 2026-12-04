@@ -82,6 +82,19 @@ public sealed class HeapRecordReplanTests : IDisposable
     }
 
     [Fact]
+    public void ConfiguredDefaultUsesHeapRecordsForALargeImageTable()
+    {
+        _guest.Host.SupportsBindlessHeap = true;
+        WriteScene(materialCount: 64);
+
+        Assert.True(TryCompile(out _, out var rejection), rejection);
+
+        var enabled = Environment.GetEnvironmentVariable("SHARPEMU_HEAP_RECORD_TABLE_IMAGES") != "0";
+        Assert.Equal(enabled ? 64 : 0, _guest.Programs.HeapRecordTableImages);
+        Assert.Equal(enabled, Assert.Single(_guest.Compiler.Requests).Resources.Info.UsesBindlessHeap);
+    }
+
+    [Fact]
     public void ATableThatFitsStaysOnItsPlannedBinding()
     {
         _guest.Host.SupportsBindlessHeap = true;
@@ -126,6 +139,42 @@ public sealed class HeapRecordReplanTests : IDisposable
         WriteScene(materialCount: 3);
         Assert.True(TryCompile(out _, out rejection), rejection);
         Assert.Single(_guest.Compiler.Requests);
+    }
+
+    // SHARPEMU_HEAP_RECORD_TABLE_IMAGES: a table that fits but binds many images at every use is read from the heap as well,
+    // planned so before its first compile.
+    [Fact]
+    public void ATableThatBindsManyImagesIsReadFromTheHeapAtTheThreshold()
+    {
+        _guest.Host.SupportsBindlessHeap = true;
+        _guest.Programs.HeapRecordTableImages = 4;
+        WriteScene(materialCount: 8);
+
+        Assert.True(TryCompile(out var stage, out var rejection), rejection);
+
+        var request = Assert.Single(_guest.Compiler.Requests);
+        Assert.True(request.Resources.Info.UsesBindlessHeap);
+        Assert.NotEmpty(request.HeapImageByMemoryIndex);
+        Assert.Equal(request.Resources.Info.Images.Count, stage.Resources.Images.Length);
+
+        // Another draw keeps the heap plan's permutation.
+        WriteScene(materialCount: 3);
+        Assert.True(TryCompile(out _, out rejection), rejection);
+        Assert.Single(_guest.Compiler.Requests);
+    }
+
+    // Below the threshold the table keeps its planned binding.
+    [Fact]
+    public void ATableBelowTheThresholdStaysOnItsPlannedBinding()
+    {
+        _guest.Host.SupportsBindlessHeap = true;
+        _guest.Programs.HeapRecordTableImages = 64;
+        WriteScene(materialCount: 8);
+
+        Assert.True(TryCompile(out _, out var rejection), rejection);
+
+        var request = Assert.Single(_guest.Compiler.Requests);
+        Assert.False(request.Resources.Info.UsesBindlessHeap);
     }
 
     // Demon's Souls (compute 0x9FB5CC274B5E4F82): "indirect image table ... has incompatible candidates", and the dispatch was
