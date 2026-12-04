@@ -184,12 +184,27 @@ public static class AppContentExports
             }
         }
 
-        Span<byte> mountPointBytes = stackalloc byte[MountPointSize];
-        mountPointBytes.Clear();
-        Encoding.ASCII.GetBytes(mountPoint).CopyTo(mountPointBytes);
-        if (!ctx.Memory.TryWrite(mountPointAddress, mountPointBytes))
-        {
+    [SysAbiExport(Nid = "3rHWaV-1KC4", ExportName = "sceAppContentAddcontUnmount",
+        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceAppContent")]
+    public static int AppContentAddcontUnmount(CpuContext ctx)
+    {
+        var address = ctx[CpuRegister.Rdi];
+        if (address == 0)
+            return ctx.SetReturn(AppContentErrorParameter);
+        Span<byte> bytes = stackalloc byte[MountPointSize];
+        if (!ctx.Memory.TryRead(address, bytes))
             return ctx.SetReturn(OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+        var mountPoint = ReadLabel(bytes);
+        lock (AddcontMountGate)
+        {
+            foreach (var entry in AddcontMounts)
+            {
+                if (entry.Value != mountPoint)
+                    continue;
+                KernelMemoryCompatExports.UnregisterGuestPathMount(mountPoint);
+                AddcontMounts.Remove(entry.Key);
+                return ctx.SetReturn(0);
+            }
         }
 
         return ctx.SetReturn(OrbisGen2Result.ORBIS_GEN2_OK);

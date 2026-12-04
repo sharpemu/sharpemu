@@ -76,7 +76,62 @@ public sealed class AddcontMountTests : IDisposable
     }
 
     [Fact]
-    public void MountingTheSameLabelTwiceReturnsTheSameMountPoint()
+    public void UnmountRemovesOnlyThePackageMount()
+    {
+        var package = Directory.CreateDirectory(Path.Combine(_root, "addcont", "85y-je"));
+        File.WriteAllBytes(Path.Combine(package.FullName, "asset"), [1]);
+        var (ctx, memory) = CreateContext("85y-je");
+        Assert.Equal(0, AppContentExports.AppContentAddcontMount(ctx));
+        var guestPath = ReadMountPoint(memory) + "/asset";
+        Assert.True(File.Exists(KernelMemoryCompatExports.ResolveGuestPath(guestPath)));
+        ctx[CpuRegister.Rdi] = MountPointAddress;
+        Assert.Equal(0, AppContentExports.AppContentAddcontUnmount(ctx));
+        Assert.False(File.Exists(KernelMemoryCompatExports.ResolveGuestPath(guestPath)));
+        Assert.True(File.Exists(Path.Combine(package.FullName, "asset")));
+        ctx[CpuRegister.Rdi] = 0;
+        Assert.Equal(0, AppContentExports.AppContentAddcontMount(ctx));
+        Assert.True(File.Exists(KernelMemoryCompatExports.ResolveGuestPath(ReadMountPoint(memory) + "/asset")));
+    }
+
+    [Fact]
+    public void ReadOnlyPackageReportsFileErrorsAndAllowsOpeningExistingAssetsWithCreate()
+    {
+        var package = Directory.CreateDirectory(Path.Combine(_root, "addcont", "85y-je"));
+        File.WriteAllBytes(Path.Combine(package.FullName, "asset"), [1, 2, 3]);
+        var (ctx, memory) = CreateContext("85y-je");
+        Assert.Equal(0, AppContentExports.AppContentAddcontMount(ctx));
+        var point = ReadMountPoint(memory);
+        const ulong path = MemoryBase + 0x200;
+        void SetPath(string member, uint flags)
+        {
+            memory.WriteCString(path, point + member);
+            ctx[CpuRegister.Rdi] = path;
+            ctx[CpuRegister.Rsi] = flags;
+        }
+        SetPath("/asset", 0x200);
+        Assert.Equal(0, KernelExports.KernelOpen(ctx));
+        ctx[CpuRegister.Rdi] = ctx[CpuRegister.Rax];
+        Assert.Equal(0, KernelMemoryCompatExports.KernelClose(ctx));
+        SetPath("/asset", 0xa00);
+        Assert.Equal(unchecked((int)0x80020011), KernelExports.KernelOpen(ctx));
+        SetPath("/missing", 1);
+        Assert.Equal(unchecked((int)0x80020002), KernelExports.KernelOpen(ctx));
+        SetPath("/missing", 0x201);
+        Assert.Equal(unchecked((int)0x8002001e), KernelExports.KernelOpen(ctx));
+        SetPath("/asset", 1);
+        Assert.Equal(unchecked((int)0x8002001e), KernelMemoryCompatExports.KernelTruncate(ctx));
+        Assert.Equal(unchecked((int)0x8002001e), KernelMemoryCompatExports.KernelUnlink(ctx));
+        Assert.Equal(-1, KernelMemoryCompatExports.PosixUnlink(ctx));
+        Assert.Equal(ulong.MaxValue, ctx[CpuRegister.Rax]);
+        SetPath("", 0);
+        Assert.Equal(unchecked((int)0x80020015), KernelMemoryCompatExports.KernelTruncate(ctx));
+        Assert.Equal(unchecked((int)0x80020011), KernelMemoryCompatExports.KernelMkdir(ctx));
+        Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(Path.Combine(package.FullName, "asset")));
+        Assert.False(File.Exists(Path.Combine(package.FullName, "missing")));
+    }
+
+    [Fact]
+    public void DuplicateMountIsBusyAndUnmountedNumbersCanBeReused()
     {
         Directory.CreateDirectory(Path.Combine(_root, "addcont", "85y-je"));
         Directory.CreateDirectory(Path.Combine(_root, "addcont", "5d5c48"));
