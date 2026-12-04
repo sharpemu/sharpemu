@@ -853,7 +853,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                 continue;
             }
 
-            if (ColorTargetResolver.Resolve(context, slot, 0, ignoreTargetMask: false, out _) is null)
+            if (ColorTargetResolver.Resolve(context, slot, 0, ignoreTargetMask: false, out _) is not { } color ||
+                !PackedColorTarget.TrySelect(ref color, _host.ColorTargetFormatSupport))
             {
                 continue;
             }
@@ -869,6 +870,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             {
                 throw SubmissionScheduler.Fatal($"The color target format has no pixel output kind: slot={slot} layout={(uint)words.Layout} numberType={(uint)words.NumberType} order={(uint)words.Order}.");
             }
+
+            if (color.Proxy.HasValue) mapping = new Gen5ColorComponentMapping(color.ExportMapping.Packed);
 
             // A bound slot that no export reaches keeps its contents: its color write mask is zero.
             var exportTarget = PixelExportRouting.ExportForSlot(context.ShaderInterface, slot);

@@ -1388,9 +1388,10 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             rendering.Height = Math.Min(rendering.Height, target.Resolution.Extent.Height);
             rendering.Layers = Math.Min(rendering.Layers, view.LayerCount);
             var clear = acquired.MetadataClear ? acquired.MetadataClearValue : target.Resolution.ColorClearValue;
+            if (acquired.Packed is { } binding) clear = binding.Encoding.ConvertClear(clear);
             rendering.ColorAttachments[i] = new RenderingAttachment(
                 acquired.View,
-                view.Format,
+                target.Resolution.AttachmentFormat,
                 clear.Uint32_0,
                 clear.Uint32_1,
                 clear.Uint32_2,
@@ -1399,7 +1400,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 HasDepth: false,
                 DepthClear: false,
                 HasStencil: false,
-                StencilClear: false);
+                StencilClear: false) { Packed = acquired.Packed };
         }
 
         if (state.Depth.HasTarget)

@@ -57,6 +57,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private bool _nativeFloat16Conversions;
         private bool _supportsPipelineBinaries;
         private uint _maxColorAttachments;
+        private bool _storageImageMultisample;
         internal Device _device;
         private PipelineCache _pipelineCache;
         private string? _pipelineCachePath;
@@ -1032,6 +1033,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 ShaderClipDistance = supportedFeatures.ShaderClipDistance,
                 ShaderCullDistance = supportedFeatures.ShaderCullDistance,
                 ShaderImageGatherExtended = supportedFeatures.ShaderImageGatherExtended,
+                ShaderResourceMinLod = supportedFeatures.ShaderResourceMinLod,
+                ShaderStorageImageMultisample = _storageImageMultisample = supportedFeatures.ShaderStorageImageMultisample,
+                ShaderSampledImageArrayDynamicIndexing = supportedFeatures.ShaderSampledImageArrayDynamicIndexing,
                 ShaderStorageImageExtendedFormats = supportedFeatures.ShaderStorageImageExtendedFormats,
                 ShaderStorageImageReadWithoutFormat = supportedFeatures.ShaderStorageImageReadWithoutFormat,
                 ShaderStorageImageWriteWithoutFormat = supportedFeatures.ShaderStorageImageWriteWithoutFormat,
@@ -1862,6 +1866,7 @@ internal static unsafe partial class VulkanVideoPresenter
             BeginStreamlineAttach();
             _deviceInfo = new GpuDeviceInfo(_vk, _physicalDevice, _device)
             {
+                StorageImageMultisampleSupported = _storageImageMultisample,
                 ImageViewMinLodSupported = _supportsImageViewMinLod,
                 MemoryBudgetSupported = useMemoryBudget,
                 SparseQueueFamily = _queueFamilyIndex,

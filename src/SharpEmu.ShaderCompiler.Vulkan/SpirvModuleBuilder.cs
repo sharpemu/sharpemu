@@ -219,6 +219,8 @@ public enum SpirvCapability : uint
     Int64ImageExt = 5016,
     Int16 = 22,
     ImageGatherExtended = 25,
+    StorageImageMultisample = 27,
+    ImageMSArray = 48,
     StorageImageExtendedFormats = 49,
     ImageQuery = 50,
     StorageImageReadWithoutFormat = 55,

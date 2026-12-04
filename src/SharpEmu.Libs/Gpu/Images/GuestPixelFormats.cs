@@ -357,7 +357,7 @@ public static class GuestPixelFormats
         new(GuestPixelFormat.Bits8Srgb, 1, 0, 1, true, false),
         new(GuestPixelFormat.Bits8_8Srgb, 2, 0, 2, true, false),
         new(GuestPixelFormat.Bits8_8_8_8Srgb, 4, 0, 4, true, false),
-        new(GuestPixelFormat.Bits9_9_9_5Float, 4, 0, 0, true, false),
+        new(GuestPixelFormat.Bits9_9_9_5Float, 4, 0, 4, true, false),
         new(GuestPixelFormat.Bits5_6_5UNorm, 2, 0, 2, true, false),
         new(GuestPixelFormat.Bits5_5_5_1UNorm, 2, 0, 2, true, false),
         new(GuestPixelFormat.Bits1_5_5_5UNorm, 2, 0, 2, true, false),

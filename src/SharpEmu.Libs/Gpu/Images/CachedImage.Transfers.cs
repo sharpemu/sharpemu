@@ -46,6 +46,7 @@ public sealed unsafe partial class CachedImage
         {
             // Any GPU write, the guest upload included, leaves contents the piece hashes do not describe.
             _guestPieceHashes = null;
+            SyncedColor = null;
         }
 
         if (range is { } && Description.IsVolume)

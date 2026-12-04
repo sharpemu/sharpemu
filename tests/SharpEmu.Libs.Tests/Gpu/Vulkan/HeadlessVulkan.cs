@@ -36,6 +36,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
         SampleRateShading = features.SampleRateShading;
         SamplerAnisotropy = features.SamplerAnisotropy;
         StorageImageExtendedFormats = features.ShaderStorageImageExtendedFormats;
+        StorageImageMultisample = features.ShaderStorageImageMultisample;
         ShaderInt64 = features.ShaderInt64;
         SupportsClipDistance = features.ShaderClipDistance;
         SupportsCullDistance = features.ShaderCullDistance;
@@ -147,7 +148,14 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
 
     // One shared instance so the live allocation counter spans every buffer and image of a test.
     private bool MemoryBudgetSupported { get; init; }
-    public GpuDeviceInfo DeviceInfo => _deviceInfo ??= new GpuDeviceInfo(Vk, Physical, Device) { MemoryBudgetSupported = MemoryBudgetSupported };
+    public bool StorageImageMultisample { get; }
+    // Minimum and maximum sampler reductions (VK_EXT_sampler_filter_minmax) are enabled.
+    public bool SamplerFilterMinmax { get; private init; }
+    public GpuDeviceInfo DeviceInfo => _deviceInfo ??= new GpuDeviceInfo(Vk, Physical, Device)
+    {
+        MemoryBudgetSupported = MemoryBudgetSupported, StorageImageMultisampleSupported = StorageImageMultisample,
+        SamplerFilterMinmaxSupported = SamplerFilterMinmax,
+    };
 
     public string DeviceName
     {
@@ -448,6 +456,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             OcclusionQueryPrecise = baseFeatures.OcclusionQueryPrecise,
             SampleRateShading = baseFeatures.SampleRateShading,
             SamplerAnisotropy = baseFeatures.SamplerAnisotropy,
+            ShaderStorageImageMultisample = baseFeatures.ShaderStorageImageMultisample,
             ShaderStorageImageExtendedFormats = baseFeatures.ShaderStorageImageExtendedFormats,
             ShaderStorageImageWriteWithoutFormat = baseFeatures.ShaderStorageImageWriteWithoutFormat,
             ShaderInt64 = baseFeatures.ShaderInt64,

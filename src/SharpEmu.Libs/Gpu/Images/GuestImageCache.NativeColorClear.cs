@@ -190,9 +190,9 @@ public sealed unsafe partial class GuestImageCache
     {
         operation = default;
         var metadata = request.Description.Metadata;
-        var view = request.View;
+        // Metadata the guest has unmapped holds no clear to apply (a stale record can still name the image).
         if (!_backing.TryReadBacking(address, bytes[..1]))
-            throw SubmissionScheduler.Fatal($"The color metadata is unreadable: address=0x{address:X16}.");
+            return false;
         var code = bytes[0];
         ClearColorValue color;
         var cmask = metadata.Kind == MetadataKind.Cmask;
@@ -206,7 +206,7 @@ public sealed unsafe partial class GuestImageCache
         {
             var chunk = bytes[..(int)Math.Min((ulong)bytes.Length, sliceSize - offset)];
             if (!_backing.TryReadBacking(address + offset, chunk))
-                throw SubmissionScheduler.Fatal($"The color metadata slice is unreadable: address=0x{address + offset:X16}.");
+                return false;
             if (!scan.Accept(chunk))
             {
                 return false;
@@ -223,6 +223,36 @@ public sealed unsafe partial class GuestImageCache
         ref readonly var description = ref image.Description;
         return description.Resources.Levels == 1 && description.TransferLayers == 1 && request.View.BaseLevel == 0 &&
             request.Description.Extent.Width == description.Extent.Width && request.Description.Extent.Height == description.Extent.Height;
+    }
+
+    private void ClearAttachment(CachedImage image, ImageViewDescription view, Extent2D extent, ClearColorValue clear, CommandBuffer command)
+    {
+        PackedColorBinding? packed = null;
+        if (!_device.SupportsColorAttachment(view.Format) && PackedColorTarget.TryEncoding(view.Format) is { } encoding)
+        {
+            packed = PackedAttachment(image, view, encoding);
+            PackedColors.Prepare(command, packed, extent.Width, extent.Height, view.LayerCount, clear: true);
+            clear = packed.Encoding.ConvertClear(clear);
+        }
+        else
+        {
+            image.Transition(AccessFlags.ColorAttachmentWriteBit,
+                new SubresourceRange(view.BaseLevel, 1, view.BaseLayer, view.LayerCount), command);
+        }
+        var attachment = new RenderingAttachmentInfo
+        {
+            SType = StructureType.RenderingAttachmentInfo, ImageView = packed?.Attachment ?? image.GetOrCreateView(view),
+            ImageLayout = ImageLayout.General, LoadOp = AttachmentLoadOp.Clear, StoreOp = AttachmentStoreOp.Store,
+            ClearValue = new ClearValue { Color = clear },
+        };
+        var rendering = new RenderingInfo
+        {
+            SType = StructureType.RenderingInfo, RenderArea = new Rect2D(default, extent), LayerCount = view.LayerCount,
+            ColorAttachmentCount = 1, PColorAttachments = &attachment,
+        };
+        _device.Vk.CmdBeginRendering(command, &rendering);
+        _device.Vk.CmdEndRendering(command);
+        if (packed != null) PackedColors.Convert(command, packed, extent.Width, extent.Height, view.LayerCount, pack: true, preserveEncoding: false);
     }
 
     private void RecordColorClear(ResourceSlotIdentifier imageIdentifier, in ImageRequest request,
@@ -256,28 +286,8 @@ public sealed unsafe partial class GuestImageCache
             var attachmentView = image.GetOrCreateView(clearView);
             var command = _scheduler.Current;
             command.EndRendering();
-            var native = new CommandBuffer(command.Handle);
-            image.Transition(AccessFlags.ColorAttachmentWriteBit,
-                new SubresourceRange(view.BaseLevel, 1, layer, 1), native);
-            var attachment = new RenderingAttachmentInfo
-            {
-                SType = StructureType.RenderingAttachmentInfo,
-                ImageView = attachmentView,
-                ImageLayout = ImageLayout.General,
-                LoadOp = AttachmentLoadOp.Clear,
-                StoreOp = AttachmentStoreOp.Store,
-                ClearValue = new ClearValue { Color = color },
-            };
-            var rendering = new RenderingInfo
-            {
-                SType = StructureType.RenderingInfo,
-                RenderArea = new Rect2D(default, new Extent2D(description.Extent.Width, description.Extent.Height)),
-                LayerCount = 1,
-                ColorAttachmentCount = 1,
-                PColorAttachments = &attachment,
-            };
-            _device.Vk.CmdBeginRendering(native, &rendering);
-            _device.Vk.CmdEndRendering(native);
+            ClearAttachment(image, clearView, new Extent2D(description.Extent.Width, description.Extent.Height), color,
+                new CommandBuffer(command.Handle));
             WatchImage(imageIdentifier);
             TakeGpuOwnership(image);
         }

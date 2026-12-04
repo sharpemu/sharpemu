@@ -43,10 +43,10 @@ internal static class NativeColorClear
             Format.B8G8R8A8Unorm or Format.B8G8R8A8Srgb or Format.A2R10G10B10UnormPack32 or
                 Format.A1R5G5B5UnormPack16 or Format.R5G6B5UnormPack16 =>
                 new ClearColorValue(rgb, rgb, first, last),
-            Format.R4G4B4A4UnormPack16 => new ClearColorValue(last, rgb, rgb, first),
+            Format.R4G4B4A4UnormPack16 or Format.R5G5B5A1UnormPack16 => new ClearColorValue(last, rgb, rgb, first),
             Format.R8G8B8A8Unorm or Format.R8G8B8A8Srgb or Format.A2B10G10R10UnormPack32 or
                 Format.R16G16B16A16Unorm or Format.R16G16B16A16Sfloat or Format.R32G32B32A32Sfloat or
-                Format.B10G11R11UfloatPack32 => new ClearColorValue(first, rgb, rgb, last),
+                Format.B10G11R11UfloatPack32 or Format.E5B9G9R9UfloatPack32 => new ClearColorValue(first, rgb, rgb, last),
             _ => null,
         };
         color = decoded.GetValueOrDefault();

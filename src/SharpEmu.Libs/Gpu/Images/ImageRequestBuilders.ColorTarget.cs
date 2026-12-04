@@ -19,7 +19,11 @@ public readonly record struct ColorTargetResolution(
     ColorComponentMap ExportMapping,
     bool MetadataClearSupported,
     bool MetadataFixedClearSupported,
-    ClearColorValue ColorClearValue);
+    ClearColorValue ColorClearValue)
+{
+    internal PackedColorTarget? Proxy { get; init; }
+    public Format AttachmentFormat => Proxy?.AttachmentFormat ?? Request.View.Format;
+}
 
 // One layer window of a target view; the whole image has LastLayer + 1 layers.
 public readonly record struct TargetViewRange(uint BaseLayer, uint LayerCount, uint ImageLayers)

@@ -18,6 +18,70 @@ namespace SharpEmu.Libs.Tests.Gpu.Images;
 public sealed partial class GuestImageCacheTests
 {
     [Theory]
+    [InlineData(0x00, false)]
+    [InlineData(0x80, false)]
+    [InlineData(0x80, true)]
+    public void DccClearUsesTheGuestFormatOfAnAtomicStorageView(byte code, bool native)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var metadata = address + 0x10000;
+        var (surface, guest) = code == 0 ? (Format.R32G32Uint, GuestPixelFormat.Bits32_32UInt) :
+            (Format.R32G32Sfloat, GuestPixelFormat.Bits32_32Float);
+        var request = AsStorage(LinearRequest(address, 8, surface, guest,
+            GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 8, 1));
+        request.View = request.View with { Format = Format.R64Uint };
+        request.Description.Metadata.Kind = MetadataKind.Dcc;
+        request.Description.Metadata.Range = new GuestSpan(metadata, 4096);
+        request.Description.Metadata.DccAlphaMsb = true;
+        request.Description.Metadata.NativeColorClear = native;
+        harness.Write(address, Enumerable.Repeat((byte)0xff, 8).ToArray());
+        harness.Write(metadata, Enumerable.Repeat(code, 4096).ToArray());
+
+        var id = harness.Find(ref request);
+        if (native)
+            harness.Worker.Run(() => harness.Images.ApplyNativeColorClear(id, request));
+
+        var bytes = harness.ReadImageBytes(harness.Image(id));
+        Assert.Equal(code == 0 ? 0f : 1f, BitConverter.ToSingle(bytes, 0));
+        Assert.Equal(0f, BitConverter.ToSingle(bytes, 4));
+        Assert.Equal(uint.MaxValue, harness.ReadUInt32(metadata));
+        Assert.Equal(Format.R64Uint, request.View.Format);
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
+    [Fact]
+    public void PackedColorDccClearWritesGuestOrderToTheTitleImage()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x30000, ReadWrite);
+        var metadataAddress = address + 0x20000;
+        var target = AsColorTarget(LinearRequest(address, 4, Format.R4G4B4A4UnormPack16,
+            GuestPixelFormat.Bits4_4_4_4UNorm, GuestImageType.Color2D, new Extent3D(2, 1, 1), 1, 2, 1));
+        target.Description.Metadata.Kind = MetadataKind.Dcc;
+        target.Description.Metadata.Range = new GuestSpan(metadataAddress, 4096);
+        target.Description.Metadata.NativeColorClear = true;
+        target.Description.Metadata.PackedColorClearSupported = true;
+        Assert.True(PackedClearValue.TryDecodeColor(target.View.Format, 0x4321, out target.Description.Metadata.PackedColorClear));
+        harness.Write(metadataAddress, Enumerable.Repeat((byte)0x20, 4096).ToArray());
+        var id = harness.Find(ref target);
+        harness.Worker.Run(() => harness.Images.ApplyNativeColorClear(id, target));
+        byte[] expected = [0x21, 0x43, 0x21, 0x43];
+        Assert.Equal(expected, harness.ReadImageBytes(harness.Image(id)));
+        Assert.Equal(uint.MaxValue, harness.ReadUInt32(metadataAddress));
+        var alias = AsColorTarget(LinearRequest(address, 4, Format.R16Uint, GuestPixelFormat.Bits16UInt,
+            GuestImageType.Color2D, new Extent3D(2, 1, 1), 1, 2, 1));
+        var aliasId = harness.Find(ref alias);
+        Assert.True((harness.Image(aliasId).Backing.Usage & ImageUsageFlags.ColorAttachmentBit) != 0);
+        Assert.Equal(expected, harness.ReadImageBytes(harness.Image(aliasId)));
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
+    [Theory]
     [InlineData(MetadataKind.Dcc, MetadataKind.Cmask)]
     [InlineData(MetadataKind.Cmask, MetadataKind.Dcc)]
     public void NativeColorClearReplacesAnotherMetadataKindWithoutChangingItsOwner(MetadataKind previousKind, MetadataKind nextKind)

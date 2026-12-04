@@ -104,16 +104,10 @@ public sealed partial class RenderExecutor
                 continue;
             }
 
-            resolution.Colors[resolution.ColorCount] = color;
+            if (PackedColorTarget.Select(color, _host.FormatSupport) is not { } attachment) continue;
+            resolution.Colors[resolution.ColorCount] = attachment;
             resolution.ColorSlots[resolution.ColorCount++] = resolvedSlot;
         }
-
-        resolution.Depth = DepthTargetResolver.Resolve(context, _host.FormatSupport, _fatal);
-        resolution.PixelActive = HasActivePixelShader(banks);
-        resolution.TargetContextStamp = contextStamp;
-        resolution.TargetProgramsStamp = programsStamp;
-        resolution.TargetVersion = (uint)Interlocked.Increment(ref _targetVersions);
-        return resolution;
     }
 
     private bool VertexStageWritesMemory(RegisterBanks banks, ref DrawState state)
@@ -192,7 +186,6 @@ public sealed partial class RenderExecutor
         record.CopyWriteFormat = write.Format;
         record.CopyExtent = new Extent3D(write.Width, write.Height, 1);
         record.CopyAspects = (depthCopy ? ImageAspectFlags.DepthBit : 0) | (stencilCopy ? ImageAspectFlags.StencilBit : 0);
-        return true;
     }
 
     private static ColorTargetState? ResolveMultisampleSlot(ContextRegisters context, uint slot)

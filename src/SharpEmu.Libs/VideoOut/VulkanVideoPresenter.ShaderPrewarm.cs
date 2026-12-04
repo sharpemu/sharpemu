@@ -773,6 +773,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             private readonly IShaderPipelineHost _inner = presenter;
 
+            public SharpEmu.Libs.Gpu.Buffers.IImageFormatSupport? ColorTargetFormatSupport => _inner.ColorTargetFormatSupport;
             public uint MaxPushDescriptors => _inner.MaxPushDescriptors;
             public StableImageDescriptorLimits ComputeImageDescriptorLimits => _inner.ComputeImageDescriptorLimits;
             public StableImageDescriptorLimits GraphicsImageDescriptorLimits => _inner.GraphicsImageDescriptorLimits;

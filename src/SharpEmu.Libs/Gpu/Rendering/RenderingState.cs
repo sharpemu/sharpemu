@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Runtime.CompilerServices;
+using SharpEmu.Libs.Gpu.Images;
 using Silk.NET.Vulkan;
 
 namespace SharpEmu.Libs.Gpu.Rendering;
@@ -20,10 +21,12 @@ public readonly record struct RenderingAttachment(
     bool HasStencil,
     bool StencilClear)
 {
+    internal PackedColorBinding? Packed { get; init; }
+
     // Compared by handle value: the generated comparison goes through the object comparer of ImageView
     // and boxes both views, which a draw pays for every attachment it re-checks.
     public bool Equals(RenderingAttachment other) =>
-        View.Handle == other.View.Handle &&
+        View.Handle == other.View.Handle && ReferenceEquals(Packed, other.Packed) &&
         Format == other.Format &&
         ClearWord0 == other.ClearWord0 &&
         ClearWord1 == other.ClearWord1 &&

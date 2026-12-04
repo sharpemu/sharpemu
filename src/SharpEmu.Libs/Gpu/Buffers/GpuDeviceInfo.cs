@@ -9,6 +9,10 @@ namespace SharpEmu.Libs.Gpu.Buffers;
 // and the count of live device-memory allocations made through this object.
 public sealed unsafe class GpuDeviceInfo : IImageFormatSupport
 {
+    public bool StorageImageMultisampleSupported { get; init; }
+    public bool SupportsColorAttachment(Format format) =>
+        (GetFormatProperties(format).OptimalTilingFeatures & FormatFeatureFlags.ColorAttachmentBit) != 0;
+
     private PhysicalDeviceMemoryProperties _memoryProperties;
     // Queried for every draw target from the render thread and from other threads; a hit takes no lock.
     // Two threads may query the same missing key once each; the driver answers identically.

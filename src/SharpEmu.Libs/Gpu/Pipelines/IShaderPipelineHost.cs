@@ -73,6 +73,7 @@ public readonly record struct MeshShaderLimits(
 // The host objects the shader and pipeline caches need: modules, pipelines, limits and guest readers.
 internal interface IShaderPipelineHost
 {
+    SharpEmu.Libs.Gpu.Buffers.IImageFormatSupport? ColorTargetFormatSupport => null;
     uint MaxPushDescriptors { get; }
 
     StableImageDescriptorLimits ComputeImageDescriptorLimits => default;

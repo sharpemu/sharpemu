@@ -71,7 +71,7 @@ public static class ViewFormatRules
         Format.R4G4UnormPack8 or Format.R8Sint or Format.R8SNorm or Format.R8Srgb or Format.R8Sscaled or
         Format.R8Uint or Format.R8Unorm or Format.R8Uscaled => Bit8,
 
-        Format.A1R5G5B5UnormPack16 or Format.A4B4G4R4UnormPack16 or Format.A4R4G4B4UnormPack16 or
+        (Format)1000470000 or Format.A1R5G5B5UnormPack16 or Format.A4B4G4R4UnormPack16 or Format.A4R4G4B4UnormPack16 or
         Format.B4G4R4A4UnormPack16 or Format.B5G5R5A1UnormPack16 or Format.B5G6R5UnormPack16 or
         Format.R10X6UnormPack16 or Format.R12X4UnormPack16 or Format.R16Sfloat or Format.R16Sint or
         Format.R16SNorm or Format.R16Sscaled or Format.R16Uint or Format.R16Unorm or Format.R16Uscaled or

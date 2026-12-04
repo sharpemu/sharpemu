@@ -633,6 +633,7 @@ public static class PackedClearValue
             case Format.R5G6B5UnormPack16:
                 (channels[0], channels[2]) = (channels[2], channels[0]);
                 break;
+            case Format.R5G5B5A1UnormPack16:
             case Format.R4G4B4A4UnormPack16:
                 (channels[0], channels[3]) = (channels[3], channels[0]);
                 (channels[1], channels[2]) = (channels[2], channels[1]);
@@ -647,10 +648,10 @@ public static class PackedClearValue
     {
         Format.R8Unorm or Format.R16Unorm or Format.R16Sfloat or Format.R32Sfloat => 1,
         Format.R8G8Unorm or Format.R16G16Unorm or Format.R16G16Sfloat or Format.R32G32Sfloat => 2,
-        Format.R5G6B5UnormPack16 or Format.B10G11R11UfloatPack32 => 3,
+        Format.R5G6B5UnormPack16 or Format.B10G11R11UfloatPack32 or Format.E5B9G9R9UfloatPack32 => 3,
         Format.R8G8B8A8Unorm or Format.R8G8B8A8Srgb or Format.B8G8R8A8Unorm or Format.B8G8R8A8Srgb or
         Format.A2B10G10R10UnormPack32 or Format.A2R10G10B10UnormPack32 or Format.A1R5G5B5UnormPack16 or
-        Format.R4G4B4A4UnormPack16 or Format.R16G16B16A16Unorm or Format.R16G16B16A16Sfloat or
+        Format.R4G4B4A4UnormPack16 or Format.R5G5B5A1UnormPack16 or Format.R16G16B16A16Unorm or Format.R16G16B16A16Sfloat or
         Format.R32G32B32A32Sfloat => 4,
         _ => 0,
     };
@@ -670,6 +671,10 @@ public static class PackedClearValue
                 clear.Float32_0 = clear.Float32_2 = (float)low;
                 clear.Float32_1 = clear.Float32_3 = (float)high;
                 return true;
+            case Format.R4G4B4A4UnormPack16 or Format.R5G5B5A1UnormPack16 when (ushort)packed != (packed >> 16):
+            case Format.E5B9G9R9UfloatPack32:
+                // A raw fill can alternate 16-bit texels or use a noncanonical shared exponent.
+                return false;
             case Format.R32G32Uint:
             case Format.R32G32B32A32Uint:
                 clear.Uint32_0 = clear.Uint32_1 = clear.Uint32_2 = clear.Uint32_3 = packed;
@@ -691,6 +696,19 @@ public static class PackedClearValue
         clear = default;
         switch (format)
         {
+            case Format.R4G4B4A4UnormPack16:
+                clear = new ClearColorValue(((packed >> 12) & 15) / 15f, ((packed >> 8) & 15) / 15f,
+                    ((packed >> 4) & 15) / 15f, (packed & 15) / 15f);
+                return true;
+            case Format.R5G5B5A1UnormPack16:
+                clear = new ClearColorValue(((packed >> 11) & 31) / 31f, ((packed >> 6) & 31) / 31f,
+                    ((packed >> 1) & 31) / 31f, (float)(packed & 1));
+                return true;
+            case Format.E5B9G9R9UfloatPack32:
+                var scale = MathF.ScaleB(1, (int)(packed >> 27) - 24);
+                clear = new ClearColorValue((packed & 511) * scale, ((packed >> 9) & 511) * scale,
+                    ((packed >> 18) & 511) * scale, 1f);
+                return true;
             // A single-plane float target carries its clear as raw float bits.
             case Format.R32Sfloat:
                 clear.Float32_0 = BitConverter.UInt32BitsToSingle(packed);

@@ -223,39 +223,11 @@ public sealed partial class GuestImageCache
                 range.LayerCount,
                 default,
                 ImageUsageFlags.ColorAttachmentBit);
-            var view = image.GetOrCreateView(viewDescription);
-            image.Transition(
-                AccessFlags.ColorAttachmentWriteBit,
-                range,
-                command);
-            var attachment = new RenderingAttachmentInfo
+            for (uint level = range.BaseLevel; level < range.BaseLevel + range.LevelCount; level++)
             {
-                SType = StructureType.RenderingAttachmentInfo,
-                ImageView = view,
-                ImageLayout = ImageLayout.General,
-                LoadOp = AttachmentLoadOp.Clear,
-                StoreOp = AttachmentStoreOp.Store,
-                ClearValue = new ClearValue { Color = clear },
-            };
-            var rendering = new RenderingInfo
-            {
-                SType = StructureType.RenderingInfo,
-                RenderArea = new Rect2D(
-                    new Offset2D(0, 0),
-                    new Extent2D(
-                        Math.Max(description.Extent.Width >> (int)range.BaseLevel, 1),
-                        Math.Max(description.Extent.Height >> (int)range.BaseLevel, 1))),
-                LayerCount = range.LayerCount,
-                ColorAttachmentCount = 1,
-                PColorAttachments = &attachment,
-            };
-            using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
-            {
-                _device.Vk.CmdBeginRendering(command, &rendering);
-            }
-            using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
-            {
-                _device.Vk.CmdEndRendering(command);
+                var extent = new Extent2D(Math.Max(description.Extent.Width >> (int)level, 1),
+                    Math.Max(description.Extent.Height >> (int)level, 1));
+                ClearAttachment(image, viewDescription with { BaseLevel = level, LevelCount = 1 }, extent, clear, command);
             }
         }
         else

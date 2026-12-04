@@ -35,7 +35,10 @@ public readonly record struct ColorAttachmentAcquisition(
     ImageView View,
     uint Samples,
     bool MetadataClear,
-    ClearColorValue MetadataClearValue);
+    ClearColorValue MetadataClearValue)
+{
+    internal PackedColorBinding? Packed { get; init; }
+}
 
 public readonly record struct DepthAttachmentAcquisition(ImageView View, uint Samples, bool MetadataClear);
 
