@@ -666,13 +666,13 @@ internal sealed partial class ShaderPrewarmList : IDisposable
         }
     }
 
-    public void ClearProgress()
+    public void ClearProgress(bool extension = false)
     {
         lock (_progressGate)
         {
             try
             {
-                File.Delete(_progressPath);
+                File.Delete(ProgressPath(extension));
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {

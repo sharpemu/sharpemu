@@ -43,6 +43,24 @@ internal static unsafe partial class VulkanVideoPresenter
         private int _runtimeVertexModules;
         private int _runtimeVertexHits;
 
+        // The items a prewarm under this build stamp completed. Their parts live in the pipeline cache (CompileGraphicsLibrary),
+        // not in pipeline binaries, so a cache file that loaded empty (new, or started fresh when it outgrew its limit) holds
+        // none of them: the progress is cleared and every item builds again, which refills the file with the parts this build
+        // records and no other build's. A memory-only cache keeps the progress as before.
+        private HashSet<ulong> CompletedGraphicsPrewarm(ShaderPrewarmList list, string buildStamp)
+        {
+            if (_pipelineCachePath is not null && _loadedPrewarmCache.Length == 0)
+            {
+                list.ClearProgress(extension: true);
+                return [];
+            }
+
+            return list.ReadProgress(buildStamp + GraphicsProgressVersion, extension: true);
+        }
+
+        // Retires the progress of builds that kept it across a cache file that started fresh, whose parts are not in the file.
+        private const string GraphicsProgressVersion = "|parts-v2";
+
         private void StartGraphicsPrewarm(ShaderPrewarmList list, string buildStamp, IGuestGpuBackend compiler)
         {
             // Only where the device has pipeline binaries, like the compute prewarm; a capture layer that hides the extension
@@ -60,7 +78,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 ? items
                 : items.Where(static item => item is not PixelPrewarmItem).ToList();
             var recorded = pending.Count;
-            if (PrewarmBinarySkip && recorded != 0 && list.ReadProgress(buildStamp, extension: true) is { Count: > 0 } completed)
+            if (PrewarmBinarySkip && recorded != 0 && CompletedGraphicsPrewarm(list, buildStamp) is { Count: > 0 } completed)
             {
                 pending = pending.Where(item => !completed.Contains(item.Identity)).ToList();
             }
@@ -131,7 +149,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 batch.Add(identity);
             }
 
-            list.AppendProgress(stamp, batch, extension: true);
+            list.AppendProgress(stamp + GraphicsProgressVersion, batch, extension: true);
         }
 
         private bool Prewarm(GraphicsPrewarmItem item, IGuestGpuBackend compiler) => item switch

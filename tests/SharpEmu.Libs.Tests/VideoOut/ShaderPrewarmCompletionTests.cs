@@ -49,6 +49,65 @@ public sealed class ShaderPrewarmCompletionTests
         }
     }
 
+    // The graphics prewarm's parts live in the pipeline cache file: a file that loaded empty holds none of them, so the
+    // progress that lists them is cleared and every item builds again into the file. A memory-only cache keeps the progress.
+    [Theory]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, true)]
+    [InlineData(false, false, true)]
+    public void GraphicsProgress_ClearedForAnEmptyCacheFile(bool cacheFile, bool cacheLoaded, bool kept)
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "SharpEmuTests", Guid.NewGuid().ToString("N"));
+        try
+        {
+            using var list = ShaderPrewarmList.Open(directory)!;
+            var stamp = "build" + GraphicsProgressVersion;
+            list.AppendProgress(stamp, [1UL, 2UL], extension: true);
+            list.AppendProgress("build", [9UL]);
+            var host = CreateGraphicsHost(directory, cacheFile, cacheLoaded);
+            var completed = (HashSet<ulong>)Presenter.GetMethod("CompletedGraphicsPrewarm", Members)!.Invoke(host, [list, "build"])!;
+            var expected = kept ? new HashSet<ulong> { 1UL, 2UL } : new HashSet<ulong>();
+            Assert.Equal(expected, completed);
+            Assert.Equal(expected, list.ReadProgress(stamp, extension: true));
+            // The other progress file is not the graphics prewarm's.
+            Assert.Equal(new HashSet<ulong> { 9UL }, list.ReadProgress("build"));
+        }
+        finally
+        {
+            if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    // Progress written before a cache file that loaded empty cleared it may list parts the file does not hold: it is retired.
+    [Fact]
+    public void GraphicsProgress_RetiresProgressOfTheEarlierKey()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "SharpEmuTests", Guid.NewGuid().ToString("N"));
+        try
+        {
+            using var list = ShaderPrewarmList.Open(directory)!;
+            list.AppendProgress("build", [1UL, 2UL], extension: true);
+            var host = CreateGraphicsHost(directory, cacheFile: true, cacheLoaded: true);
+            Assert.Empty((HashSet<ulong>)Presenter.GetMethod("CompletedGraphicsPrewarm", Members)!.Invoke(host, [list, "build"])!);
+        }
+        finally
+        {
+            if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    private static string GraphicsProgressVersion =>
+        (string)Presenter.GetField("GraphicsProgressVersion", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!;
+
+    private static object CreateGraphicsHost(string directory, bool cacheFile, bool cacheLoaded)
+    {
+        var host = CreateHost();
+        Presenter.GetField("_pipelineCachePath", Members)!.SetValue(host,
+            cacheFile ? Path.Combine(directory, "vulkan-pipeline-cache.bin") : null);
+        Presenter.GetField("_loadedPrewarmCache", Members)!.SetValue(host, cacheLoaded ? new byte[] { 1 } : Array.Empty<byte>());
+        return host;
+    }
+
     [Theory]
     [InlineData(false, false, false)]
     [InlineData(true, false, false)]
@@ -74,6 +133,7 @@ public sealed class ShaderPrewarmCompletionTests
 
     [Theory]
     [InlineData("_supportsShaderSignedZeroInfNanPreserveFloat32", true)]
+    [InlineData("_supportsShaderRoundingModeRteFloat32", true)]
     [InlineData("_canRequireComputeSubgroup32", true)]
     [InlineData("_canRequireComputeSubgroup64", true)]
     [InlineData("_maxComputeWorkgroupSubgroups", 4u)]

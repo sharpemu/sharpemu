@@ -806,6 +806,10 @@ public sealed partial class GuestImageCache
                 owner.Description.Extent.Equals(depth.Description.Extent))
             {
                 association = imageIdentifier;
+                if (owner.DepthOwner == depthImageIdentifier)
+                {
+                    break;
+                }
             }
         }
 

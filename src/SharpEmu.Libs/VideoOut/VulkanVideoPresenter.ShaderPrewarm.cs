@@ -52,8 +52,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
         // SHARPEMU_PREWARM_BINARY_SKIP (on by default; =0 turns it off): with pipeline binaries on, the graphics prewarm builds
         // only the items that no prewarm under the current build stamp completed yet (ShaderPrewarmList progress), and none when
-        // every item is listed. Each listed item was built through CreatePipelineWithBinaries, which stored its binaries when the
-        // build took the store threshold (PipelineBinaryStorePolicy) or longer, and the session's own creation loads them. A
+        // every item is listed. Each listed item's parts were compiled into the pipeline cache (CompileGraphicsLibrary), where the
+        // session's links find them, so a cache file that loaded empty clears the progress (CompletedGraphicsPrewarm). A
         // session records a few new items each time, so the next prewarm builds those alone. The progress is keyed by the build
         // stamp alone (the translator and compiler assemblies, the device and the translation switches), not by the coverage
         // stamp, which also hashes the recorded list and so changes with every session. A new build prewarms every item once.
