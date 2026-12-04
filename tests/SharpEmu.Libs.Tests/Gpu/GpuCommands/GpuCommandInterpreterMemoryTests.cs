@@ -202,10 +202,11 @@ public sealed class GpuCommandInterpreterMemoryTests
         AgcExports.DcbDmaData(context);
 
         Assert.Equal(StreamRunner.CommandAddress, context[CpuRegister.Rax]);
-        Assert.Equal(StreamRunner.CommandAddress + 32, runner.Host.ReadQword(commandBufferAddress + 0x10));
-        Assert.Equal(3u | (sourceSelector << 16) | (1u << 24), runner.Host.ReadDword(StreamRunner.CommandAddress + 4));
-        Assert.Equal(engine | 0x01010100u, runner.Host.ReadDword(StreamRunner.CommandAddress + 8));
-        runner.Interpreter.Process(new PacketCursorStack(), StreamRunner.CommandAddress, 8);
+        Assert.Equal(StreamRunner.CommandAddress + 28, runner.Host.ReadQword(commandBufferAddress + 0x10));
+        Assert.Equal(engine | (1u << 13) | (3u << 20) | (sourceSelector << 29) | (1u << 31),
+            runner.Host.ReadDword(StreamRunner.CommandAddress + 4));
+        Assert.Equal(0xC000_0004u, runner.Host.ReadDword(StreamRunner.CommandAddress + 24));
+        runner.Interpreter.Process(new PacketCursorStack(), StreamRunner.CommandAddress, 7);
 
         Assert.Equal(value, runner.Host.ReadDword(Label));
         Assert.Equal(

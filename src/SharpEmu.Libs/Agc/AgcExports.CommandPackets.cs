@@ -423,12 +423,7 @@ public static partial class AgcExports
         ExportName = "sceAgcDcbGetLodStatsGetSize",
         Target = Generation.Gen5,
         LibraryName = "libSceAgc")]
-    public static int DcbGetLodStatsGetSize(CpuContext ctx)
-    {
-        var counterCount = (uint)ctx[CpuRegister.Rdi];
-        ctx[CpuRegister.Rax] = 0x10u + (counterCount * sizeof(uint));
-        return (int)ctx[CpuRegister.Rax];
-    }
+    public static int DcbGetLodStatsGetSize(CpuContext ctx) => ctx.SetReturn(5 * sizeof(uint));
 
     [SysAbiExport(
         Nid = "vuSXe69VILM",

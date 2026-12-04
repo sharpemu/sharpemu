@@ -220,16 +220,11 @@ public static partial class AgcExports
     {
         var commandAddress = ctx[CpuRegister.Rdi];
         var destinationAddress = ctx[CpuRegister.Rsi];
-        if (!TryGetPacketIdentity(ctx, commandAddress, out var op, out var register) ||
-            op != ItNop ||
-            register != RDmaData ||
-            !TryReadUInt32(ctx, commandAddress, out var header))
+        if (!TryGetDmaPatchOffset(ctx, commandAddress, source: false, out var destinationOffset))
         {
             return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
         }
 
-        var packetLength = ((header >> 16) & 0x3FFFu) + 2;
-        var destinationOffset = packetLength == 7 ? 4UL : 16UL;
         return ctx.TryWriteUInt64(commandAddress + destinationOffset, destinationAddress)
             ? SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_OK)
             : SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
@@ -246,19 +241,29 @@ public static partial class AgcExports
     {
         var commandAddress = ctx[CpuRegister.Rdi];
         var sourceValue = ctx[CpuRegister.Rsi];
-        if (!TryGetPacketIdentity(ctx, commandAddress, out var op, out var register) ||
-            op != ItNop ||
-            register != RDmaData ||
-            !TryReadUInt32(ctx, commandAddress, out var header))
+        if (!TryGetDmaPatchOffset(ctx, commandAddress, source: true, out var sourceOffset))
         {
             return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
         }
 
-        var packetLength = ((header >> 16) & 0x3FFFu) + 2;
-        var sourceOffset = packetLength == 7 ? 12UL : 24UL;
         return ctx.TryWriteUInt64(commandAddress + sourceOffset, sourceValue)
             ? SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_OK)
             : SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    }
+
+    private static bool TryGetDmaPatchOffset(CpuContext ctx, ulong address, bool source, out ulong offset)
+    {
+        offset = 0;
+        if (!TryGetPacketIdentity(ctx, address, out var op, out var code, out var header))
+            return false;
+        var length = Pm4Length(header);
+        if (op == PacketOpcode.DmaData && length == 7)
+            offset = source ? 8UL : 16UL;
+        else if (op == ItNop && code == RDmaData && length == 7)
+            offset = source ? 12UL : 4UL;
+        else if (op == ItNop && code == RDmaData && length == 8)
+            offset = source ? 24UL : 16UL;
+        return offset != 0;
     }
 
     [SysAbiExport(

@@ -74,8 +74,9 @@ public sealed class AgcPacketSizeGetterTests
     public void LodStatsGetterHasNoCounterCountArgument(ulong unused)
     {
         var ctx = NewContext();
-        ctx[CpuRegister.Rdi] = (ulong)eventType;
-        Assert.Equal(expected, AgcExports.AcbEventWriteGetSize(ctx));
+        ctx[CpuRegister.Rdi] = unused;
+        Assert.Equal(20, AgcExports.DcbGetLodStatsGetSize(ctx));
+        Assert.Equal(20UL, ctx[CpuRegister.Rax]);
     }
 
     [Fact]

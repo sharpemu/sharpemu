@@ -115,7 +115,11 @@ public static partial class AgcExports
         ["ZvwO9euwYzc"] = IndirectRegistersSpec(ItSetContextRegIndirect),    // sceAgcDcbSetCxRegistersIndirect
         ["hvUfkUIQcOE"] = IndirectRegistersSpec(ItSetUconfigRegIndirect),    // sceAgcDcbSetUcRegistersIndirect
         ["tSBxhAPyytQ"] = new(2, 0, [Const(Pm4(2, ItNumInstances, 0)), Arg(AgcStubRegister.Rsi)]),   // sceAgcDcbSetNumInstances
-        ["8N2tmT3jmC8"] = new(2, 0, [Const(Pm4(2, ItNop, RIndexCount)), Arg(AgcStubRegister.Rsi)]),  // sceAgcDcbSetIndexCount
+        ["8N2tmT3jmC8"] = new(2, 0,                                                                  // INDEX_BUFFER_SIZE takes at least one index.
+        [
+            Const(Pm4(2, ItIndexBufferSize, 0)),
+            new AgcPacketStubWord(0, [new(AgcStubRegister.Rsi, 0, 0xFFFF_FFFFu, 0)], AgcPacketStubWordKind.AtLeastOne),
+        ]),
         ["GIIW2J37e70"] = new(3, 0,                                                                  // sceAgcDcbSetIndexSize
         [
             Const(Pm4(3, ItSetUconfigRegIndex, 0)),
@@ -135,12 +139,11 @@ public static partial class AgcExports
             new AgcPacketStubWord(0, [new(AgcStubRegister.Rdx, 0, 0xFFFF_FFFFu, 0)], AgcPacketStubWordKind.AtLeastOne),
             Arg(AgcStubRegister.Rsi), Arg(AgcStubRegister.Rdx), DrawInitiatorOfRcx(),
         ]),
-        ["q88lQ+GP5Yk"] = new(11, 5,                                                                 // sceAgcDcbDrawIndex: INDEX_BASE, INDEX_BUFFER_SIZE, DRAW_INDEX_2
+        ["q88lQ+GP5Yk"] = new(6, 0,                                                                  // DRAW_INDEX_2 uses the supplied base and count.
         [
-            Const(Pm4(3, ItIndexBase, 0)), Arg(AgcStubRegister.Rdx), Arg(AgcStubRegister.Rdx, 32),
-            Const(Pm4(2, ItIndexBufferSize, 0)), Arg(AgcStubRegister.Rsi),
-            Const(Pm4(6, ItDrawIndex2, 0)), Arg(AgcStubRegister.Rsi), Arg(AgcStubRegister.Rdx), Arg(AgcStubRegister.Rdx, 32), Arg(AgcStubRegister.Rsi),
-            DrawInitiatorOfRcx(),
+            Const(Pm4(6, ItDrawIndex2, 0)),
+            new AgcPacketStubWord(0, [new(AgcStubRegister.Rsi, 0, 0xFFFF_FFFFu, 0)], AgcPacketStubWordKind.AtLeastOne),
+            Arg(AgcStubRegister.Rdx), Arg(AgcStubRegister.Rdx, 32), Arg(AgcStubRegister.Rsi), DrawInitiatorOfRcx(),
         ]),
         ["t1vNu082-jM"] = new(5, 0,                                                                  // sceAgcDcbDrawIndexIndirect
         [
@@ -180,8 +183,6 @@ public static partial class AgcExports
     /// </summary>
     public const int RangeStubMaxReservedValues = 0x3FFF;
 
-    public const int RegistersStubMaxRegisters = 32;
-
     private const string CbSetShRegisterRangeDirectNid = "n2fD4A+pb+g";
     private const string CbSetShRegistersDirectNid = "UZbQjYAwwXM";
 
@@ -218,9 +219,8 @@ public static partial class AgcExports
 
     private const string GetDataPacketPayloadAddressNid = "V++UgBtQhn0";
 
+    /// <summary>Maximum number of register pairs the inline writer accepts. Longer tables use the full export.</summary>
     internal const int ShRegistersStubMaxRegisters = 256;
-
-    internal const int ShRegistersStubMaxSortedRegisters = 16;
 
     private const string CreatePrimStateNid = "D9sr1xGUriE";
 
@@ -274,7 +274,7 @@ public enum AgcVariablePacketStub
     /// <summary>sceAgcCbSetShRegisterRangeDirect(cb, offset, values, count): marker NOP + SET_SH_REG with the values copied in.</summary>
     ShRegisterRange,
 
-    /// <summary>sceAgcCbSetShRegistersDirect(cb, (offset, value) pairs, count) for one run of consecutive ascending offsets.</summary>
+    /// <summary>Emit one SET_SH_REG packet per run of consecutive offsets, preserving table order.</summary>
     ShRegisters,
 }
 

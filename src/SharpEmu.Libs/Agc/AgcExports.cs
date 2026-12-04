@@ -320,6 +320,8 @@ public static partial class AgcExports
         public uint DefaultOwner { get; set; } = DefaultAgcOwner;
         public uint NextOwner { get; set; } = 1;
         public uint NextResource { get; set; } = 1;
+        // Each reset of the resource registry advances this generation.
+        public ulong ResourceRegistrationEpoch { get; set; }
         public ulong WorkSequence { get; set; }
         public ulong SubmissionSequence { get; set; }
     }

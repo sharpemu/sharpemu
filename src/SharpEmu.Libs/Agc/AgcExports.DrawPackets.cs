@@ -68,7 +68,7 @@ public static partial class AgcExports
         var commandBufferAddress = ctx[CpuRegister.Rdi];
         var indexCount = (uint)ctx[CpuRegister.Rsi];
         if (commandBufferAddress == 0 ||
-            !TryEmitCommandDwords(ctx, commandBufferAddress, out var commandAddress, Pm4(2, ItNop, RIndexCount), indexCount))
+            !TryEmitCommandDwords(ctx, commandBufferAddress, out var commandAddress, Pm4(2, ItIndexBufferSize, 0), Math.Max(1u, indexCount)))
         {
             return ReturnPointer(ctx, 0);
         }
@@ -83,7 +83,7 @@ public static partial class AgcExports
         LibraryName = "libSceAgc")]
     public static int DcbSetIndexCountGetSize(CpuContext ctx)
     {
-        ctx[CpuRegister.Rax] = 7u * sizeof(uint);
+        ctx[CpuRegister.Rax] = 2u * sizeof(uint);
         return (int)ctx[CpuRegister.Rax];
     }
 
