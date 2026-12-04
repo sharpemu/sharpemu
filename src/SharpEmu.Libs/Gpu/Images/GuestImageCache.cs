@@ -424,14 +424,12 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         return result;
     }
 
-    // A texture of a chain's resident levels is the whole chain once that memory is all mapped
-    // (a fully loaded or rendered chain sampled from a lower mip), and whenever an image over its
-    // range holds GPU-written contents the guest memory does not show: the request then shares
-    // that image instead of reading guest memory into a separate one.
+    // Mapped space beyond a sampled BC mip tail can hold other textures. Allocate the higher-resolution
+    // levels when a view needs them. Existing images of the whole chain still serve through a rebased view.
     private bool HoldsWholeChain(in ImageRequest request, in ImageQueryResults candidates)
     {
         var range = request.Description.Data;
-        if (_backing.IsBackedRange(range.Address, range.Size))
+        if (!(request.Description.IsBlock && request.Description.IsTiled) && _backing.IsBackedRange(range.Address, range.Size))
         {
             return true;
         }
