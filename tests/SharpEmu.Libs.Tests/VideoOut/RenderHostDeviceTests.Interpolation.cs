@@ -3,6 +3,7 @@
 
 using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Gpu.GpuCommands;
+using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Gpu.Vulkan;
@@ -18,6 +19,346 @@ namespace SharpEmu.Libs.Tests.VideoOut;
 
 public sealed unsafe partial class RenderHostDeviceTests
 {
+    [Fact]
+    public void PixelShaderLoadsTheTextureSelectedByEachDraw()
+    {
+        if (!Ready()) return;
+        using var fatal = new FatalScope();
+        using var device = HeadlessVulkan.TryCreate(bindlessHeap: true);
+        if (!GatePrerequisites.Ready(device)) return;
+        using var presenter = new PresenterUnderTest(device);
+        device.Vk.GetPhysicalDeviceProperties(device.Physical, out var properties);
+        presenter.SetField("_minStorageBufferOffsetAlignment", properties.Limits.MinStorageBufferOffsetAlignment);
+        presenter.LoadRenderingCommands();
+        var harness = presenter.Harness;
+        var target = RegisterWords.Color(harness.MapBacked(0x10000, ReadWrite), Size, Size);
+        var vertices = harness.MapBacked(0x10000, ReadWrite);
+        harness.Write(vertices, Triangle(-1f, -1f, 3f, -1f, -1f, 3f));
+        var material = harness.MapBacked(0x10000, ReadWrite);
+        var heap = harness.MapBacked(0x10000, ReadWrite);
+        for (uint key = 0; key < 2; key++)
+        {
+            var address = harness.MapBacked(0x10000, ReadWrite);
+            harness.Write(address, BitConverter.GetBytes((float)key));
+            var texture = RegisterWords.Texture(address, GuestPixelFormat.Bits32Float, 1, 1, GuestImageType.Color2D);
+            harness.Write(heap + key * 32, MemoryMarshal.AsBytes(texture.AsSpan()).ToArray());
+            harness.Write(material + key * 224 + 4, BitConverter.GetBytes(key));
+        }
+        uint[] userData = [(uint)material, (uint)(material >> 32) | 224u << 16, 2, 0,
+            (uint)heap, (uint)(heap >> 32) | 32u << 16, 2, 0, 0];
+        bool ReadWord(ulong address, out uint word)
+        {
+            Span<byte> bytes = stackalloc byte[4];
+            var read = harness.Memory.TryRead(address, bytes);
+            word = read ? BitConverter.ToUInt32(bytes) : 0;
+            return read;
+        }
+        var program = Program(Vop1(0, "VMovB32", 1, Gen5Operand.Scalar(8)), ReadFirstLane(4, 9, 1),
+            Sop2(8, "SMulI32", 10, Gen5Operand.Scalar(9), Operand(224)),
+            Sop2(16, "SAddU32", 11, Gen5Operand.Scalar(10), Operand(4)),
+            ScalarBufferLoad(20, 0, destination: 12, dynamicOffsetRegister: 11),
+            Sop2(28, "SLshlB32", 13, Gen5Operand.Scalar(12), Operand(5)),
+            ScalarBufferLoad(32, 4, destination: 16, count: 8, dynamicOffsetRegister: 13),
+            MoveVector(40, 0, 0), MoveVector(48, 1, 0), Image(56, "ImageLoad", 16, dmask: 1),
+            MoveVector(64, 5, 0x3F800000), new Gen5ShaderInstruction(72, Gen5ShaderEncoding.Exp, "Exp", [],
+                [Gen5Operand.Vector(4), Gen5Operand.Vector(4), Gen5Operand.Vector(4), Gen5Operand.Vector(5)],
+                [], new Gen5ExportControl(0, 15, false, true, true)), EndProgram(80));
+        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Pixel, Hash, 0, 9,
+            bindlessHeap: true, scalarDataOnDevice: false, stableImageLimits: new(128, 64, 64, 64, 256));
+        var initial = new ResourceSnapshot();
+        var first = new ResourceSpecialization();
+        Assert.True(ResourceMaterializer.Materialize(plan, Inputs(userData, ReadWord, ReadWord), ref initial, ref first));
+        var resources = ResourceMaterializer.ApplyTo(plan, first);
+        Assert.NotEqual(0u, resources.Info.Images[0].IndirectMappingOffset & DescriptorConstants.IndirectMapPointer);
+        var layout = BindingLayout.Allocate(resources.Info, BindingLayout.CollectUserDataRegisters(program, 0, 9), false, true, false);
+        var request = new ShaderCompileRequest(plan, resources, layout) { PixelOutputs = [new(0, 0, Gen5PixelOutputKind.Float)] };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var pixel = new ShaderProgramInfo { Stage = ShaderStageKind.Pixel, Hash = 2, Resources = resources, Bindings = layout,
+            UserDataCount = 9, Buffers = resources.Info.Buffers.Select(b => new BufferResourceInfo(b.Read, b.Written, b.Atomic,
+                b.Formatted, b.Scalar, b.MaxByteExtent)).ToArray(),
+            Images = resources.Info.Images.Select(_ => new ImageResourceInfo(SharpEmu.Libs.Gpu.Rendering.ImageResourceClass.Sampled, false)).ToArray() };
+        var provider = new FixedProgramProvider((IShaderPipelineHost)presenter.Instance, vertices,
+            interpolationShader: shader.Spirv, vertexShader: CreatePositionVertexShader());
+        var executor = new RenderExecutor(presenter.RenderHost, provider);
+        foreach (var key in new uint[] { 0, 1 })
+        {
+            userData[8] = key;
+            var snapshot = new ResourceSnapshot();
+            var specialization = new ResourceSpecialization();
+            Assert.True(ResourceMaterializer.Materialize(plan, Inputs(userData, ReadWord, ReadWord), ref snapshot, ref specialization));
+            Assert.Equal(first, specialization);
+            provider.FragmentResources = new(pixel, snapshot);
+            presenter.Run(() => executor.DrawAuto(1, Banks(target), Draw()));
+            presenter.Run(() => presenter.InvokeMethod("FlushBatchedGuestCommands"));
+            harness.Finish();
+            var color = Pixel(harness.ReadImageBytes(TargetImage(presenter, target)), Size / 2, Size / 2);
+            Assert.Equal(key == 0 ? 0xFF000000u : 0xFFFFFFFFu, color);
+        }
+        harness.Shutdown();
+        device.AssertNoValidationMessages();
+    }
+
+    [Fact]
+    public void IndependentPixelSamplersReadTheirOwnBorderColorsOnTheNextDraw()
+    {
+        if (!Ready()) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        presenter.LoadRenderingCommands();
+        var harness = presenter.Harness;
+        var target = RegisterWords.Color(harness.MapBacked(0x10000, ReadWrite), Size, Size);
+        var vertices = harness.MapBacked(0x10000, ReadWrite);
+        harness.Write(vertices, Triangle(-1f, -1f, 3f, -1f, -1f, 3f));
+        var texture = RegisterWords.Texture(harness.MapBacked(0x10000, ReadWrite), GuestPixelFormat.Bits32Float, 1, 1,
+            GuestImageType.Color2D);
+        var clamp = (uint)SamplerClampMode.ClampBorder;
+        uint[] sampler = [clamp | clamp << 3 | clamp << 6, 0xFFF000, 0, (uint)SamplerBorderColor.OpaqueBlack << 30];
+        uint[] userData = [.. texture, .. sampler, .. sampler];
+        var program = Program(MoveVector(0, 0, 0xC0000000), MoveVector(8, 1, 0xC0000000),
+            Image(16, "ImageSampleLz", 0, 8, dmask: 1), Vop1(24, "VMovB32", 6, Gen5Operand.Vector(4)),
+            Image(28, "ImageSampleLz", 0, 12, dmask: 1), MoveVector(36, 7, 0x3F800000), MoveVector(44, 8, 0),
+            new Gen5ShaderInstruction(52, Gen5ShaderEncoding.Exp, "Exp", [],
+                [Gen5Operand.Vector(6), Gen5Operand.Vector(4), Gen5Operand.Vector(8), Gen5Operand.Vector(7)],
+                [], new Gen5ExportControl(0, 15, false, true, true)), EndProgram(60));
+        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Pixel, Hash, 0, 16,
+            stableImageLimits: new(16, 16, 16, 16, 64));
+        var snapshot = new ResourceSnapshot();
+        var original = new ResourceSpecialization();
+        Assert.True(ResourceMaterializer.Materialize(plan, Inputs(userData), ref snapshot, ref original));
+        var resources = ResourceMaterializer.ApplyTo(plan, original);
+        var layout = BindingLayout.Allocate(resources.Info, BindingLayout.CollectUserDataRegisters(program, 0, 16), false, false, false);
+        Assert.Equal(2, layout.Find(DescriptorBindingKind.Samplers)!.Resources.Count);
+        var request = new ShaderCompileRequest(plan, resources, layout) { PixelOutputs = [new(0, 0, Gen5PixelOutputKind.Float)] };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var pixel = new ShaderProgramInfo { Stage = ShaderStageKind.Pixel, Hash = 2, Resources = resources, Bindings = layout,
+            UserDataCount = 16, Images = [new(SharpEmu.Libs.Gpu.Rendering.ImageResourceClass.Sampled, false)], SamplerCount = 2 };
+        var provider = new FixedProgramProvider((IShaderPipelineHost)presenter.Instance, vertices,
+            interpolationShader: shader.Spirv, vertexShader: CreatePositionVertexShader());
+        var executor = new RenderExecutor(presenter.RenderHost, provider);
+        foreach (var white in new[] { false, true })
+        {
+            userData[15] = (uint)(white ? SamplerBorderColor.OpaqueWhite : SamplerBorderColor.OpaqueBlack) << 30;
+            var current = new ResourceSnapshot();
+            var specialization = new ResourceSpecialization();
+            Assert.True(ResourceMaterializer.Materialize(plan, Inputs(userData), ref current, ref specialization));
+            Assert.Equal(original, specialization);
+            provider.FragmentResources = new(pixel, current);
+            presenter.Run(() => executor.DrawAuto(1, Banks(target), Draw()));
+            presenter.Run(() => presenter.InvokeMethod("FlushBatchedGuestCommands"));
+            harness.Finish();
+            var color = Pixel(harness.ReadImageBytes(TargetImage(presenter, target)), Size / 2, Size / 2);
+            Assert.Equal(white ? 0xFF00FF00u : 0xFF000000u, color);
+        }
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
+    [Theory]
+    [InlineData(true, 0)]
+    [InlineData(false, 128)]
+    public void ArrayImageLodUsesTheSpatialDerivatives(bool varySlice, int expectedRed)
+    {
+        if (!Ready()) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        presenter.LoadRenderingCommands();
+        var harness = presenter.Harness;
+        var target = RegisterWords.Color(harness.MapBacked(0x10000, ReadWrite), Size, Size);
+        var vertices = harness.MapBacked(0x10000, ReadWrite);
+        harness.Write(vertices, Triangle(-1f, -1f, 3f, -1f, -1f, 3f));
+        var texture = RegisterWords.Texture(harness.MapBacked(0x10000, ReadWrite), GuestPixelFormat.Bits32Float,
+            4, 4, GuestImageType.Color2DArray, lastLevel: 2, maxMip: 2, layers: 2);
+        var code = new List<Gen5ShaderInstruction>();
+        uint pc = 0;
+        for (uint i = 0; i < 8; i++, pc += 8) code.Add(MoveScalar(pc, 8 + i, texture[i]));
+        uint[] sampler = [0, 0xFFF000, (uint)SamplerMipFilter.Point << 26, 0];
+        for (uint i = 0; i < 4; i++, pc += 8) code.Add(MoveScalar(pc, 16 + i, sampler[i]));
+        // The pixel's x position arrives in v0. Move it to the slice or leave it as u.
+        code.Add(Vop1(pc, "VMovB32", 2, Gen5Operand.Vector(0))); pc += 4;
+        code.Add(MoveVector(pc, varySlice ? 0u : 2u, 0)); pc += 8;
+        code.Add(MoveVector(pc, 1, 0)); pc += 8;
+        code.Add(Image(pc, "ImageGetLod", 8, 16, dimension: 5, dmask: 1)); pc += 8;
+        code.Add(MoveVector(pc, 5, 0x3E800000)); pc += 8;
+        code.Add(Vop2(pc, "VMulF32", 4, Gen5Operand.Vector(4), Gen5Operand.Vector(5))); pc += 4;
+        code.Add(MoveVector(pc, 6, 0x3F800000)); pc += 8;
+        code.Add(new(pc, Gen5ShaderEncoding.Exp, "Exp", [],
+            [Gen5Operand.Vector(4), Gen5Operand.Vector(4), Gen5Operand.Vector(4), Gen5Operand.Vector(6)],
+            [], new Gen5ExportControl(0, 15, false, true, true))); pc += 8;
+        code.Add(EndProgram(pc));
+
+        var program = Program([.. code]);
+        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Pixel, Hash, 0, 0);
+        var snapshot = new ResourceSnapshot();
+        var spec = new ResourceSpecialization();
+        Assert.True(ResourceMaterializer.Materialize(plan, Inputs([]), ref snapshot, ref spec));
+        var resources = ResourceMaterializer.ApplyTo(plan, spec);
+        var layout = BindingLayout.Allocate(resources.Info, [], false, false, false);
+        var request = new ShaderCompileRequest(plan, resources, layout)
+        {
+            PixelOutputs = [new(0, 0, Gen5PixelOutputKind.Float)],
+            PixelInputEnable = 1u << 8, PixelInputAddress = 1u << 8,
+        };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var pixel = new ShaderProgramInfo { Stage = ShaderStageKind.Pixel, Hash = 2, Resources = resources, Bindings = layout,
+            Images = [new(SharpEmu.Libs.Gpu.Rendering.ImageResourceClass.Sampled, false)], SamplerCount = 1 };
+        var provider = new FixedProgramProvider((IShaderPipelineHost)presenter.Instance, vertices, interpolationShader: shader.Spirv)
+        {
+            FragmentResources = new(pixel, snapshot),
+        };
+        var executor = new RenderExecutor(presenter.RenderHost, provider);
+        presenter.Run(() => executor.DrawAuto(1, Banks(target), Draw()));
+        presenter.Run(() => presenter.InvokeMethod("FlushBatchedGuestCommands"));
+        harness.Finish();
+        var color = Pixel(harness.ReadImageBytes(TargetImage(presenter, target)), Size / 2, Size / 2);
+        Assert.InRange((int)(color & 255), Math.Max(0, expectedRed - 1), expectedRed + 1);
+        Assert.Equal(255u, color >> 24);
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PackedLightingExportPreservesTheExecutedRegisterPath(bool skipPack)
+    {
+        if (!Ready()) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        presenter.LoadRenderingCommands();
+        var harness = presenter.Harness;
+        var vertices = harness.MapBacked(0x10000, ReadWrite);
+        harness.Write(vertices, Triangle(-1f, -1f, 3f, -1f, -1f, 3f));
+        var target = RegisterWords.Color(harness.MapBacked(0x10000, ReadWrite), Size, Size,
+            layout: ChannelLayout.Bits10_10_10_2);
+        var program = Program(
+            Vop2(0, "VMulF32", 1, Operand(BitConverter.SingleToUInt32Bits(1f / Size)), Gen5Operand.Vector(0)),
+            Vop1(8, "VLogF32", 2, Gen5Operand.Vector(1)),
+            Vop1(12, "VExpF32", 3, Gen5Operand.Vector(2)),
+            MoveVector(16, 7, 0x34003800), MoveVector(24, 8, 0x3C000000),
+            Sopc(32, "SCmpEqU32", Operand(0), Operand(skipPack ? 0u : 1u)),
+            Branch(36, "SCbranchScc1", 1),
+            Vop2(40, "VCvtPkrtzF16F32", 7, Gen5Operand.Vector(3), Gen5Operand.Vector(3)),
+            new Gen5ShaderInstruction(44, Gen5ShaderEncoding.Exp, "Exp", [],
+                [Gen5Operand.Vector(7), Gen5Operand.Vector(8), Gen5Operand.Vector(0), Gen5Operand.Vector(0)],
+                [], new Gen5ExportControl(0, 15, true, true, true)), EndProgram(52));
+        var (plan, resources, layout) = Prepare(program, ShaderStage.Pixel);
+        var request = new ShaderCompileRequest(plan, resources, layout)
+        {
+            PixelInputEnable = 1u << 8, PixelInputAddress = 1u << 8,
+            PixelOutputs = [new(0, 0, Gen5PixelOutputKind.Float) { ExportFormat = Gen5PixelExportFormat.Float16 }],
+        };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var provider = new FixedProgramProvider((IShaderPipelineHost)presenter.Instance, vertices,
+            interpolationShader: shader.Spirv, vertexShader: CreatePositionVertexShader());
+        var executor = new RenderExecutor(presenter.RenderHost, provider);
+        presenter.Run(() => executor.DrawAuto(1, Banks(target), Draw()));
+        presenter.Run(() => presenter.InvokeMethod("FlushBatchedGuestCommands"));
+        harness.Finish();
+        var bytes = harness.ReadImageBytes(TargetImage(presenter, target));
+        for (uint x = 0; x < Size; x++)
+        {
+            var word = Pixel(bytes, x, Size / 2);
+            int red = skipPack ? 512 : (int)MathF.Round((x + 0.5f) * 1023f / Size);
+            Assert.InRange((int)(word & 1023), red - 1, red + 1);
+            int green = skipPack ? 256 : red;
+            Assert.InRange((int)((word >> 10) & 1023), green - 1, green + 1);
+            Assert.Equal(3u, word >> 30);
+        }
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
+    // The pixel program writes the stencil reference only with VK_EXT_shader_stencil_export. Without it (on any device) the
+    // program exports none, its module is created, and the pass replaces the stencil with the fixed reference.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void FragmentStencilExportReplacesTheStencilAttachment(bool compressed, bool exportSupported)
+    {
+        if (!Ready() || (exportSupported && !_vulkan.SupportsStencilExport)) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        presenter.SetField("_supportsShaderStencilExport", exportSupported);
+        presenter.LoadRenderingCommands();
+        var harness = presenter.Harness;
+        var vertices = harness.MapBacked(0x10000, ReadWrite);
+        harness.Write(vertices, Triangle(-1f, -1f, 3f, -1f, -1f, 3f));
+        var target = RegisterWords.Color(harness.MapBacked(0x10000, ReadWrite), Size, Size);
+        var depth = RegisterWords.Depth(harness.MapBacked(0x10000, ReadWrite), Size, Size,
+            stencilBase: harness.MapBacked(0x10000, ReadWrite)) with { DepthControl = 0x701 };
+        var banks = Banks(target);
+        banks.Context.DepthTarget = depth;
+        banks.Context.StencilControl.Pass = 3; // replace with the test reference
+        banks.Context.StencilMask.WriteMask = 255;
+        banks.Context.StencilMask.TestValue = 23;
+        banks.Context.ShaderInterface.DepthShaderControl.StencilRefExportEnable = true;
+        var program = Program(MoveVector(0, 0, 0x00A50000), MoveVector(8, 1, 0x35),
+            new Gen5ShaderInstruction(16, Gen5ShaderEncoding.Exp, "Exp", [],
+                [Gen5Operand.Vector(0), Gen5Operand.Vector(1), Gen5Operand.Vector(2), Gen5Operand.Vector(3)],
+                [], new Gen5ExportControl(8, compressed ? 3u : 2u, compressed, true, true)), EndProgram(24));
+        var (plan, resources, layout) = Prepare(program, ShaderStage.Pixel);
+        var request = new ShaderCompileRequest(plan, resources, layout)
+        {
+            PixelStencilRefExportEnable = true,
+            SupportsShaderStencilExport = ((IShaderPipelineHost)presenter.Instance).ShaderStencilExportSupported,
+        };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var provider = new FixedProgramProvider((IShaderPipelineHost)presenter.Instance, vertices, interpolationShader: shader.Spirv,
+            vertexShader: CreatePositionVertexShader());
+        var executor = new RenderExecutor(presenter.RenderHost, provider);
+        presenter.Run(() => executor.DrawAuto(1, banks, Draw()));
+        presenter.Run(() => presenter.InvokeMethod("FlushBatchedGuestCommands"));
+        harness.Finish();
+        var attachment = presenter.Run(() =>
+        {
+            var resolved = ImageRequestBuilders.DepthTarget(depth, _vulkan.DeviceInfo)!.Value.Request;
+            return harness.Images.GetImage(harness.Images.FindImage(ref resolved));
+        });
+        var bytes = harness.ReadImageBytes(attachment, Silk.NET.Vulkan.ImageAspectFlags.StencilBit);
+        Assert.Equal(exportSupported ? (compressed ? 0xA5 : 0x35) : 23, bytes[(Size / 2) * Size + Size / 2]);
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
+    // FRONT_FACE holds +1.0 for a front face and -1.0 for a back face, or all bits and zero with
+    // SPI_BARYC_CNTL.FRONT_FACE_ALL_BITS. The pixel program stores the register unchanged to a 32-bit integer target; one draw
+    // covers the left half with a triangle and the right half with its mirror image, which has the other winding.
+    [Theory]
+    [InlineData(false, 0x3F800000u, 0xBF800000u)]
+    [InlineData(true, 0xFFFFFFFFu, 0u)]
+    public void FrontFaceInput_ReadsTheBarycentricControlFormat(bool allBits, uint front, uint back)
+    {
+        if (!Ready()) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        presenter.LoadRenderingCommands();
+        var harness = presenter.Harness;
+        var program = Program(
+            new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Exp, "Exp", [],
+                [Gen5Operand.Vector(0), Gen5Operand.Vector(0), Gen5Operand.Vector(0), Gen5Operand.Vector(0)],
+                [], new Gen5ExportControl(0, 15, false, true, true)), EndProgram(8));
+        var (plan, resources, layout) = Prepare(program, ShaderStage.Pixel);
+        var request = new ShaderCompileRequest(plan, resources, layout)
+        {
+            PixelInputEnable = 1u << 12, PixelInputAddress = 1u << 12, PixelFrontFaceAllBits = allBits,
+            PixelOutputs = [new(0, 0, Gen5PixelOutputKind.Uint)],
+        };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var target = RegisterWords.Color(harness.MapBacked(0x10000, ReadWrite), Size, Size,
+            layout: ChannelLayout.Bits32, type: ChannelType.UInt);
+        var vertices = harness.MapBacked(0x10000, ReadWrite);
+        harness.Write(vertices, [.. Triangle(-1f, -1f, 0f, -1f, -1f, 3f), .. Triangle(1f, -1f, 0f, -1f, 1f, 3f)]);
+        var provider = new FixedProgramProvider((IShaderPipelineHost)presenter.Instance, vertices,
+            interpolationShader: shader.Spirv, vertexCount: 2 * VertexCount, vertexShader: CreatePositionVertexShader());
+        var executor = new RenderExecutor(presenter.RenderHost, provider);
+        presenter.Run(() => executor.DrawAuto(1, Banks(target), new DrawAutoArguments(0, 0, 2 * VertexCount, 1, 0, 0, DrawOffsetSource.Packet)));
+        presenter.Run(() => presenter.InvokeMethod("FlushBatchedGuestCommands"));
+        harness.Finish();
+        var bytes = harness.ReadImageBytes(TargetImage(presenter, target));
+        var left = Pixel(bytes, Size / 4, Size / 2);
+        var right = Pixel(bytes, Size * 3 / 4, Size / 2);
+        Assert.Equal(new[] { front, back }.Order(), new[] { left, right }.Order());
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
     [Fact]
     public void FragmentLayer_RejectsMissingDeviceFeatureBeforeModuleCreation()
     {

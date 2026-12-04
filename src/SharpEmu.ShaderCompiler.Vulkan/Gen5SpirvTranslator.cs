@@ -7315,7 +7315,7 @@ public static partial class Gen5SpirvTranslator
 
             if (instruction.Opcode == "ImageGetLod")
             {
-                var coordinateComponentCount = ImageCoordinateComponentCount(resource);
+                var coordinateComponentCount = ImageSpatialComponentCount(resource);
                 var coordinates = BuildFloatCoordinates(
                     image,
                     0,

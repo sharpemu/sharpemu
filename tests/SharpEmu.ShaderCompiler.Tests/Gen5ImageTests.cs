@@ -15,6 +15,14 @@ public sealed class Gen5ImageTests
 
     private const ulong ShaderAddress = 0x1_0000_C000;
 
+    [Fact]
+    public void ArrayLodQueryUsesOnlyTheSpatialCoordinates()
+    {
+        var module = CompileImageOperation("ImageGetLod", 5, descriptorType: 13, arrayed: true);
+        Gen5MipStatisticsTests.ValidateWhenAvailable(module);
+        AssertCoordinateVectorWidth(ReadSpirvInstructions(module), SpirvOp.ImageQueryLod, 3, 2);
+    }
+
     [Theory]
     [InlineData("ImageStore", SpirvOp.ImageWrite, 1)]
     [InlineData("ImageLoad", SpirvOp.ImageFetch, 3)]
@@ -377,7 +385,7 @@ public sealed class Gen5ImageTests
             [],
             null);
         var program = new Gen5ShaderProgram(ShaderAddress, [.. imageInstructions, end]);
-        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, ResourceTestProgram.Hash, 0, 20,
+        var plan = ShaderResourcePlan.Extract(program, opcode == "ImageGetLod" ? ShaderStage.Pixel : ShaderStage.Compute, ResourceTestProgram.Hash, 0, 20,
             runtimeImageSwizzles: runtimeImageSwizzles);
         var userData = new uint[20];
         userData[8] = 0x20;

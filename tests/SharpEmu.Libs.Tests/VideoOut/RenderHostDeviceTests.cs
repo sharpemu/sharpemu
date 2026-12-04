@@ -210,7 +210,7 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
                     Attributes = [new VertexAttributeResource(new BufferDescriptorWords((uint)vertexAddress, (uint)(vertexAddress >> 32) | (vertexStride << 16), vertexCount, (vertexComponents == 4 ? 77u : Float2Format) << 12), 0, (int)vertexComponents, 0, 0, 0, 0)],
                     Stage = new ShaderStageResources(_vertex, _snapshot),
                 },
-                PixelInput = new PixelInputInfo { InputCount = 0, Stage = new ShaderStageResources(_pixel, _snapshot) },
+                PixelInput = new PixelInputInfo { InputCount = 0, Stage = FragmentResources ?? new ShaderStageResources(_pixel, _snapshot) },
             };
         }
 
