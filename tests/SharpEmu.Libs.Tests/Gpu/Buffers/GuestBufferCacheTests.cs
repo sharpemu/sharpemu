@@ -1814,12 +1814,13 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         harness.Shutdown();
     }
 
-    [Fact]
-    public void ProcessFaultBufferPreservesRequestsBeyondOutputCapacity()
+    [Theory]
+    [InlineData(1056)]
+    [InlineData(2080)]
+    public void ProcessFaultBufferPreservesRequestsBeyondOutputCapacity(int pageCount)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
-        using var harness = new CacheHarness(_vulkan);
-        const int pageCount = 1056;
+        using var harness = new CacheHarness(_vulkan, backingBytes: 64UL * 1024 * 1024);
         var address = harness.MapBacked((ulong)(pageCount + 32) * Page, ReadWrite);
         var firstPage = ((address / Page) + 31) & ~31UL;
         var bitmap = Enumerable.Repeat((byte)255, pageCount / 8).ToArray();
@@ -1829,19 +1830,20 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
             var offset = staging.Copy(bitmap, 4);
             harness.Cache.FaultBuffer.CopyFrom(harness.Scheduler.Current, staging, offset,
                 firstPage / 8, (ulong)bitmap.Length, Silk.NET.Vulkan.AccessFlags.HostWriteBit);
-            harness.Cache.ProcessFaultBuffer();
-            harness.Scheduler.Finish();
         });
 
-        var remaining = harness.ReadBack(harness.Cache.FaultBuffer, firstPage / 8, (ulong)bitmap.Length);
-        Assert.Equal(pageCount - 1023, remaining.Sum(value => System.Numerics.BitOperations.PopCount((uint)value)));
-        harness.Worker.Run(() =>
+        // The list holds 1,023 page addresses per scan. Every overflow bit must survive for the next one.
+        for (var pending = pageCount; pending > 0; pending -= 1023)
         {
-            harness.Cache.ProcessFaultBuffer();
-            harness.Scheduler.Finish();
-        });
-        Assert.All(harness.ReadBack(harness.Cache.FaultBuffer, firstPage / 8, (ulong)bitmap.Length),
-            value => Assert.Equal(0, value));
+            harness.Worker.Run(() =>
+            {
+                harness.Cache.ProcessFaultBuffer();
+                harness.Scheduler.Finish();
+            });
+            var remaining = harness.ReadBack(harness.Cache.FaultBuffer, firstPage / 8, (ulong)bitmap.Length);
+            Assert.Equal(Math.Max(0, pending - 1023), remaining.Sum(value => System.Numerics.BitOperations.PopCount((uint)value)));
+        }
+
         for (var page = 0; page < pageCount; page++)
             Assert.True(harness.Cache.IsRegionRegistered((firstPage + (ulong)page) * Page, Page));
         harness.Shutdown();

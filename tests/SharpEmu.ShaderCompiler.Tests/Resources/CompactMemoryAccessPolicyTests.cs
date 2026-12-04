@@ -107,7 +107,8 @@ public sealed class CompactMemoryAccessPolicyTests
         var compact = Opcodes(shader.Spirv);
         var standard = Opcodes(Compile(program, compact: false));
         // The invocation reports its first and last missing pages when it ends, not one per dword; a load no longer branches.
-        Assert.True(compact.Count(op => op == SpirvOp.AtomicOr) <= 2);
+        // A store's write-bitmap mark is one call to a shared function, which holds the module's only other atomic OR.
+        Assert.True(compact.Count(op => op == SpirvOp.AtomicOr) <= 3);
         Assert.True(standard.Count(op => op == SpirvOp.AtomicOr) >= count);
         var compactBranches = compact.Count(op => op == SpirvOp.BranchConditional);
         var standardBranches = standard.Count(op => op == SpirvOp.BranchConditional);
