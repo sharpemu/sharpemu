@@ -2269,6 +2269,7 @@ public static partial class ResourceMaterializer
             }
         }
 
+        IndirectImageLayout.Order(images, info.Images.Count, snapshot.Images, snapshot.FlattenedTable);
         if (!BuildSamplerPlan(info, images, out var samplerPlan))
         {
             return Fail("specialized sampler layout exceeds its resource limit");
@@ -2414,6 +2415,54 @@ public static partial class ResourceMaterializer
     // Applies a specialization to the plan's tables: buffer strides and formats, image
     // classes and indirect candidates, point samplers and the sampler each access uses.
     public static bool RecordMipStatistics { get; set; }
+
+    private static bool RecordsPixelMipStatistics(ShaderResourcePlan plan) => plan.Stage == ShaderStage.Pixel && RecordMipStatistics;
+
+    private static bool HasRuntimeFormat(BufferResource buffer, uint format) => buffer.FormatSlot >= 0 &&
+        (!buffer.Written || format == 0 || Gfx10UnifiedFormat.TryDecodeBuffer(format, out _, out _));
+
+    public static ResourceSpecialization CanonicalPrewarm(ShaderResourcePlan plan, ResourceSpecialization specialization)
+    {
+        var canonical = RuntimeImageSwizzle.Canonical(plan, specialization);
+        canonical = RuntimeDepthCompare.Canonical(plan, canonical);
+        if (CanUseIndependentBindings(plan, canonical))
+        {
+            canonical = canonical.Clone();
+            UseIndependentBindings(plan, canonical);
+        }
+        if (canonical.Images.Count > plan.Info.Images.Count &&
+            !canonical.Images.Any(image => (image.IndirectMappingOffset & DescriptorConstants.IndirectMapPointer) != 0))
+        {
+            canonical = canonical.Clone();
+            IndirectImageLayout.Order(canonical.Images, plan.Info.Images.Count, null, null);
+        }
+        return IndexSampledTables(plan, canonical, null);
+    }
+
+    private static bool CanUseIndependentBindings(ShaderResourcePlan plan, ResourceSpecialization specialization) =>
+        (specialization.ImageDescriptorGroups.Count != 0 ||
+         (plan.Stage != ShaderStage.Compute && specialization.SamplerDescriptorGroups.Count != 0)) &&
+        plan.ImageLimits.FitsMaterialized(plan, specialization);
+
+    private static void UseIndependentBindings(ShaderResourcePlan plan, ResourceSpecialization specialization)
+    {
+        specialization.ImageDescriptorGroups.Clear();
+        // The graphics budget includes all point and comparison copies on both sides of the link.
+        if (plan.Stage != ShaderStage.Compute) specialization.SamplerDescriptorGroups.Clear();
+    }
+
+    private static byte CompareSamplerUses(ImageResource image, List<ImageSpecialization> images, uint index)
+    {
+        if (!image.DepthCompare) return 1;
+        byte uses = images[(int)index].EmulatedCompareFunction < 0 ? (byte)2 : (byte)1;
+        if (images[(int)index].IndirectRoot == index)
+        {
+            foreach (var candidate in images)
+                if (candidate.IndirectRoot == index)
+                    uses |= candidate.EmulatedCompareFunction < 0 ? (byte)2 : (byte)1;
+        }
+        return uses;
+    }
 
     public static bool PredictNullBufferFormats { get; set; }
 
