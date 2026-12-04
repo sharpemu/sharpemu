@@ -30,6 +30,7 @@ public static partial class VideoOutExports
     private const int OrbisVideoOutErrorUnsupportedOutputMode = unchecked((int)0x80290016);
     private const int OrbisVideoOutErrorUnavailableOutputMode = unchecked((int)0x80290019);
     private const int OrbisVideoOutErrorInvalidOption = unchecked((int)0x8029001A);
+    private const int OrbisVideoOutErrorUnsupportedOperation = unchecked((int)0x8029001C);
     private const int SceVideoOutBusTypeMain = 0;
     private const int SceVideoOutBufferAttributeOptionNone = 0;
     private const int MaxOpenPorts = 4;
