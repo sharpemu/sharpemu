@@ -417,11 +417,7 @@ public static partial class KernelRuntimeCompatExports
     }
 
     internal static ulong ReadProcessTimeMicroseconds()
-    {
-        var elapsedTicks = Stopwatch.GetTimestamp() - _processStartCounter;
-        var micros = elapsedTicks * 1_000_000L / Stopwatch.Frequency;
-        return unchecked((ulong)Math.Max(0, micros));
-    }
+        => (ulong)((UInt128)ReadProcessTimeCounter() * 1_000_000 / TscFrequency);
 
     [SysAbiExport(
         Nid = "fgxnMeTNUtY",
@@ -435,9 +431,6 @@ public static partial class KernelRuntimeCompatExports
     }
 
     internal static ulong ReadProcessTimeCounter()
-        => ReadProcessTimeCounterAt(Stopwatch.GetTimestamp());
-
-    internal static ulong ReadProcessTimeCounterAt(long timestamp)
     {
         var elapsedTicks = timestamp - _processStartCounter;
         return unchecked((ulong)Math.Max(0, elapsedTicks));
@@ -450,7 +443,7 @@ public static partial class KernelRuntimeCompatExports
         LibraryName = "libKernel")]
     public static int KernelGetProcessTimeCounterFrequency(CpuContext ctx)
     {
-        ctx[CpuRegister.Rax] = unchecked((ulong)Stopwatch.Frequency);
+        ctx[CpuRegister.Rax] = TscFrequency;
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
 

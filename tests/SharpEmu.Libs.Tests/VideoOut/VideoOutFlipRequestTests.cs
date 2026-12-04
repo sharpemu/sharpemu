@@ -436,7 +436,7 @@ public sealed class VideoOutFlipRequestTests : IDisposable
         Assert.True(BinaryPrimitives.ReadUInt64LittleEndian(status) >= 1);
         var processCounter = BinaryPrimitives.ReadUInt64LittleEndian(status[0x18..]);
         Assert.NotEqual(0UL, processCounter);
-        Assert.Equal((ulong)((UInt128)processCounter * 1_000_000 / (ulong)Stopwatch.Frequency),
+        Assert.Equal((ulong)((UInt128)processCounter * 1_000_000 / KernelRuntimeCompatExports.TscFrequency),
             BinaryPrimitives.ReadUInt64LittleEndian(status[0x08..]));
         Assert.NotEqual(0UL, BinaryPrimitives.ReadUInt64LittleEndian(status[0x10..]));
     }

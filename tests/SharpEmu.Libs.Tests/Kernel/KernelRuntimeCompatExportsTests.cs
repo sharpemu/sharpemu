@@ -12,6 +12,8 @@ namespace SharpEmu.Libs.Tests.Kernel;
 // sceKernelGetTscFrequency must describe the same clock that sceKernelReadTsc returns. ReadTsc
 // only returns the CPU's RDTSC when the host RDTSC reader is available (64-bit Windows) and
 // otherwise falls back to the QPC-based Stopwatch, so the frequency selection has to follow suit.
+// The counter runs on the guest clock, so these tests run in its collection (see GuestClockHoldCollection).
+[Collection(GuestClockHoldCollection.Name)]
 public sealed class KernelRuntimeCompatExportsTests
 {
     private const ulong MemoryBase = 0x1_0000_0000;
@@ -31,6 +33,108 @@ public sealed class KernelRuntimeCompatExportsTests
             frequencyHz = 0;
             return false;
         };
+
+    [Fact]
+    public void ProcessCounterUsesTheGuestTimestampFrequency()
+    {
+        var context = new CpuContext(new FakeCpuMemory(MemoryBase, 1), Generation.Gen5);
+        Assert.Equal(0, KernelRuntimeCompatExports.KernelGetProcessTimeCounterFrequency(context));
+        Assert.Equal(KernelRuntimeCompatExports.TscFrequency, context[CpuRegister.Rax]);
+    }
+
+    [Fact]
+    public void ProcessTimespecAndMicrosecondsUseTheSameElapsedCounter()
+    {
+        var before = KernelRuntimeCompatExports.ReadProcessTimeMicroseconds();
+        KernelRuntimeCompatExports.GetClockTime(15, out var seconds, out var nanoseconds);
+        var after = KernelRuntimeCompatExports.ReadProcessTimeMicroseconds();
+        Assert.Equal(0, nanoseconds % 1_000);
+        Assert.InRange((ulong)(seconds * 1_000_000 + nanoseconds / 1_000), before, after);
+    }
+
+    // The process time counts from kernel initialization, as the monotonic clock does, not from its first query. Both
+    // leave out the time the guest clock was held. The process time starts once the kernel has calibrated its TSC, a
+    // little after the monotonic clock, and the two counters' rates may differ a little.
+    [Fact]
+    public void ProcessTimeCountsFromKernelInitialization()
+    {
+        const int monotonic = 4;
+        // Long after initialization, so a count from a first query here would read far less than the monotonic clock.
+        KernelRuntimeCompatExports.GetClockTime(monotonic, out var seconds, out var nanoseconds);
+        var sinceStart = TimeSpan.FromTicks(seconds * TimeSpan.TicksPerSecond + nanoseconds / 100);
+        if (sinceStart < TimeSpan.FromMilliseconds(1500))
+            Thread.Sleep(TimeSpan.FromMilliseconds(1500) - sinceStart);
+        var process = (long)KernelRuntimeCompatExports.ReadProcessTimeMicroseconds();
+        KernelRuntimeCompatExports.GetClockTime(monotonic, out seconds, out nanoseconds);
+        var elapsed = seconds * 1_000_000 + nanoseconds / 1_000;
+        var drift = 20_000 + elapsed / 50;
+        Assert.InRange(process, elapsed - 500_000 - drift, elapsed + drift);
+    }
+
+    // While the guest clock is held the process time stands still, but the TSC runs on: guest code reads it natively too.
+    [Fact]
+    public void AHeldClockStopsTheProcessTimeButNotTheTsc()
+    {
+        GuestClockHold.Pause();
+        try
+        {
+            var tsc = KernelRuntimeCompatExports.ReadTscCounter();
+            var process = KernelRuntimeCompatExports.ReadProcessTimeCounter();
+            Thread.Sleep(50);
+            Assert.True(KernelRuntimeCompatExports.ReadTscCounter() - tsc >= KernelRuntimeCompatExports.TscFrequency / 40);
+            Assert.Equal(process, KernelRuntimeCompatExports.ReadProcessTimeCounter());
+        }
+        finally
+        {
+            GuestClockHold.Resume();
+        }
+    }
+
+    // A one-second sleep that begins during a hold with 300 ms remaining must wait for one full second of guest
+    // time to elapse. At least 1.3 seconds of wall time pass.
+    [Fact]
+    public void SleepLastsItsGuestTimeThroughAHold()
+    {
+        var context = new CpuContext(new FakeCpuMemory(MemoryBase, 1), Generation.Gen5);
+        context[CpuRegister.Rdi] = 1;
+        using var holding = new ManualResetEventSlim();
+        using var sleeping = new ManualResetEventSlim();
+        var sleeper = Thread.CurrentThread;
+        var holder = new Thread(() =>
+        {
+            GuestClockHold.Pause();
+            holding.Set();
+            sleeping.Wait(5000);
+            // The hold lasts 300 ms more from when the sleep has begun.
+            SpinWait.SpinUntil(() => (sleeper.ThreadState & System.Threading.ThreadState.WaitSleepJoin) != 0, 5000);
+            Thread.Sleep(300);
+            GuestClockHold.Resume();
+        });
+        holder.Start();
+        Assert.True(holding.Wait(5000));
+        Assert.True(GuestClockHold.Paused);
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        var guestStarted = GuestClockHold.GuestStopwatchTicks();
+        sleeping.Set();
+        Assert.Equal(0, KernelRuntimeCompatExports.KernelSleep(context));
+        var guest = System.Diagnostics.Stopwatch.GetElapsedTime(guestStarted, GuestClockHold.GuestStopwatchTicks());
+        var wall = System.Diagnostics.Stopwatch.GetElapsedTime(started);
+        holder.Join();
+        Assert.True(guest >= TimeSpan.FromSeconds(1), $"guest={guest.TotalMilliseconds:F0} ms");
+        Assert.True(wall.TotalMilliseconds >= 1290, $"wall={wall.TotalMilliseconds:F0} ms");
+    }
+
+    // A sleep converts to ticks through a wide product, clamped at the end: at a 1 GHz counter a 16-minute nanosleep still
+    // counts in ticks, and a usleep of more microseconds than the counter can multiply is not cut short.
+    [Fact]
+    public void SleepTicksUseAWideProductAndClampOnlyTheResult()
+    {
+        const long gigahertz = 1_000_000_000;
+        Assert.Equal(960L * gigahertz,
+            KernelRuntimeCompatExports.SleepTicks(960UL * TimeSpan.TicksPerSecond, TimeSpan.TicksPerSecond, gigahertz));
+        Assert.Equal(10_000_000_000_000L, KernelRuntimeCompatExports.SleepTicks(10_000_000_000UL, 1_000_000, gigahertz));
+        Assert.Equal(long.MaxValue, KernelRuntimeCompatExports.SleepTicks(ulong.MaxValue, 1_000_000, gigahertz));
+    }
 
     [Fact]
     public void WithoutHostRdtsc_ReportsStopwatchFrequency_NotHardwareTsc()
