@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Pad;
+using SharpEmu.Libs.SystemUi;
 using SDL;
 using Silk.NET.Vulkan;
 using static SDL.SDL3;
@@ -99,6 +100,7 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
         }
         HostWindowInput.Connect(_bridge is null ? this : _bridge.Output);
         HostControllerLink.Connect(_bridge?.ControllerLink);
+        SystemMenu.AttachWindow(ToggleFullscreen, () => _fullscreen);
         if (!GamepadBridgeClient.IsConfigured)
         {
             OpenFirstGamepad();
@@ -307,6 +309,8 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
                     {
                         SampleGamepad(updateDevices: false);
                     }
+
+                    SystemMenu.Poll(pollTimestamp);
                 }
 
                 var now = timer.Elapsed.TotalSeconds;
@@ -342,6 +346,7 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
         }
 
         _disposed = true;
+        SystemMenu.DetachWindow();
         PerfOverlay.Shutdown();
         SDL_ShowCursor();
         HostWindowInput.Disconnect();
@@ -625,6 +630,14 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
             else if (keyEvent.key == SDL_Keycode.SDLK_F2)
             {
                 PerfOverlay.CycleCorner();
+            }
+            else if (keyEvent.key == SDL_Keycode.SDLK_F3)
+            {
+                SystemMenu.Toggle();
+            }
+            else if (keyEvent.key == SDL_Keycode.SDLK_F5)
+            {
+                Screenshots.Take(ScreenshotTrigger.Keyboard);
             }
             else if (IsCaptureKey(keyEvent.key))
             {

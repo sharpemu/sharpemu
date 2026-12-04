@@ -256,6 +256,16 @@ public static partial class VideoOutExports
         RequestHostShutdown("host-interrupt");
     }
 
+    internal static void RequestQuitFromSystemMenu()
+    {
+        if (Interlocked.Exchange(ref _presentationWindowCloseNotified, 1) != 0)
+        {
+            return;
+        }
+
+        RequestHostShutdown("system-menu-quit");
+    }
+
     private static void RequestHostShutdown(string reason)
     {
         Console.Error.WriteLine($"[LOADER][INFO] Host shutdown requested: {reason}");

@@ -14,6 +14,7 @@ using SharpEmu.Core.Cpu.Debugging;
 using SharpEmu.Core.Cpu;
 using SharpEmu.HLE;
 using SharpEmu.Libs.Kernel;
+using SharpEmu.Libs.SystemUi;
 
 namespace SharpEmu.Core.Cpu.Native;
 
@@ -47,6 +48,11 @@ public sealed partial class DirectExecutionBackend
 	{
         *(nint*)transferStubAddress = 0;
         _preparedContextTransferStub = 0;
+		if (GuestExecutionPause.IsEngaged)
+		{
+			GuestExecutionPause.WaitWhileEngaged();
+		}
+
 		try
 		{
 			if (!(GCHandle.FromIntPtr(backendHandle).Target is DirectExecutionBackend directExecutionBackend))
