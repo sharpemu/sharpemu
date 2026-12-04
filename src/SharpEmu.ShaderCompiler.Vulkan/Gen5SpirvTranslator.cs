@@ -5050,6 +5050,7 @@ public static partial class Gen5SpirvTranslator
                                         _module.TypePointer(SpirvStorageClass.PhysicalStorageBuffer, _ulongType),
                                         pointer),
                                     control);
+                                MarkDeviceAddressWrite(firstAddress);
                             });
                         }, EmitDwordAtomics);
                     });
@@ -5074,6 +5075,7 @@ public static partial class Gen5SpirvTranslator
                                 maxValue: atomicSuffix == "Fmax",
                                 scope: 1,
                                 semantics: 0x48);
+                            MarkDeviceAddressWrite(address);
                             if (control.Glc)
                                 StoreV(control.VectorData, original);
                         });
@@ -5105,6 +5107,7 @@ public static partial class Gen5SpirvTranslator
                             0x48,
                             () => LoadV(control.VectorData),
                             () => LoadV(control.VectorData + 1));
+                        MarkDeviceAddressWrite(address);
                         if (control.Glc)
                             StoreV(control.VectorData, original);
                     });
@@ -5519,9 +5522,68 @@ public static partial class Gen5SpirvTranslator
                 (destination, value) => StoreV(vectorData + destination, value));
         }
 
-        // The destination registers of a formatted untyped load, converted with the descriptor format and swizzle; store,
-        // when given, writes each one as soon as it is known.
-        private uint[] BufferFormatLoadValues(
+        // A scalar formatted load needs only the component selected by DST_SEL_X.
+        private uint LoadSelectedBufferComponent(int binding, uint address, uint word3, uint dataFormat, uint numberFormat)
+        {
+            var selector = BitwiseAnd(word3, UInt(7));
+            var layout = LoadGfx10ComponentLayout(dataFormat, selector);
+            var componentAddress = IAdd(address, BitwiseAnd(layout, UInt(0xFF)));
+            var bitOffset = BitwiseAnd(ShiftRightLogical(layout, UInt(8)), UInt(0xFF));
+            var bitCount = BitwiseAnd(ShiftRightLogical(layout, UInt(16)), UInt(0xFF));
+            var packed = LoadUnalignedBufferWord(binding, componentAddress);
+            var raw = _module.AddInstruction(SpirvOp.BitFieldUExtract, _uintType, packed, bitOffset, bitCount);
+            var converted = ConvertGfx10BufferComponent(raw, bitCount, numberFormat, dataFormat);
+            var bytes = ShiftRightLogical(IAdd(IAdd(bitOffset, bitCount), UInt(7)), UInt(3));
+            var inRange = IsBufferElementInRange(binding, componentAddress, _module.AddInstruction(SpirvOp.ISub, _uintType, bytes, UInt(1)));
+            var value = _module.AddInstruction(SpirvOp.Select, _uintType, inRange, converted, UInt(0));
+            var one = Gfx10FormatOne(numberFormat);
+            var absent = SelectUInt(selector, 7, one, UInt(0));
+            value = _module.AddInstruction(SpirvOp.Select, _uintType, IsNotZero(bitCount), value, absent);
+            return _module.AddInstruction(SpirvOp.Select, _uintType,
+                _module.AddInstruction(SpirvOp.UGreaterThanEqual, _boolType, selector, UInt(4)),
+                value, SelectUInt(selector, 1, one, UInt(0)));
+        }
+
+        private readonly Dictionary<int, uint> _boundFormatLoads = [];
+
+        private uint[] BufferFormatLoadValues(int bindingIndex, uint byteAddress, uint descriptorWord3,
+            uint componentCount, Action<uint, uint>? store = null)
+        {
+            if (componentCount != 1 || _request.Bindings.UsesTableBlock || _request.Bindings.UsesBufferLengths ||
+                _module.TryGetConstantValue(descriptorWord3, out _))
+            {
+                return EmitBoundFormatLoadBody(bindingIndex, byteAddress, descriptorWord3, componentCount, store);
+            }
+
+            if (!_boundFormatLoads.TryGetValue(bindingIndex, out var function))
+            {
+                function = _module.AllocateId();
+                _boundFormatLoads.Add(bindingIndex, function);
+            }
+
+            var value = _module.AddInstruction(SpirvOp.FunctionCall, _uintType, function, byteAddress, descriptorWord3);
+            store?.Invoke(0, value);
+            return [value];
+        }
+
+        private void EmitBoundFormatLoadFunctions()
+        {
+            foreach (var (binding, function) in _boundFormatLoads)
+            {
+                const uint dontInline = 2;
+                _module.BeginFunction(_uintType, _module.TypeFunction(_uintType, _uintType, _uintType), dontInline, function);
+                _module.AddName(function, $"loadFormatX{binding}");
+                var address = _module.AddFunctionParameter(_uintType);
+                var word3 = _module.AddFunctionParameter(_uintType);
+                _module.AddLabel();
+                var word = EmitBoundFormatLoadBody(binding, address, word3, 1)[0];
+                _module.AddStatement(SpirvOp.ReturnValue, word);
+                _module.EndFunction();
+            }
+        }
+
+        // Convert each component with the descriptor's format and swizzle, then store it if requested.
+        private uint[] EmitBoundFormatLoadBody(
             int bindingIndex,
             uint byteAddress,
             uint descriptorWord3,
@@ -5532,6 +5594,13 @@ public static partial class Gen5SpirvTranslator
                 ShiftRightLogical(descriptorWord3, UInt(12)),
                 UInt(0x7F));
             var (dataFormat, numberFormat) = DecodeGfx10BufferFormat(unifiedFormat);
+
+            if (componentCount == 1 && !_module.TryGetConstantValue(descriptorWord3, out _))
+            {
+                var selected = LoadSelectedBufferComponent(bindingIndex, byteAddress, descriptorWord3, dataFormat, numberFormat);
+                store?.Invoke(0, selected);
+                return [selected];
+            }
 
             var canonical = new uint[4];
             var componentBounds = new uint[4];
