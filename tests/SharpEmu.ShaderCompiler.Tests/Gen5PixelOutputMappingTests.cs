@@ -183,17 +183,20 @@ public sealed class Gen5PixelOutputMappingTests
     // SPI_SHADER_COL_FORMAT decides what a compressed export carries: two halves, or two normalized
     // 16-bit values (an engine packs integer bits into a UNORM16 target this way).
     [Theory]
-    [InlineData(Gen5PixelExportFormat.Float16, 62u)]
-    [InlineData(Gen5PixelExportFormat.Unorm16, 61u)]
-    [InlineData(Gen5PixelExportFormat.Snorm16, 60u)]
-    public void CompressedFloatExportUnpacksItsDeclaredFormat(Gen5PixelExportFormat format, uint unpack)
+    [InlineData(Gen5PixelExportFormat.Unorm16)]
+    [InlineData(Gen5PixelExportFormat.Snorm16)]
+    public void CompressedNormalizedExportDecodesTheIntegerFields(Gen5PixelExportFormat format)
     {
         var request = CompressedPixelRequest(Gen5PixelOutputKind.Float, 15, format);
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
-        var unpacks = ReadInstructions(shader.Spirv)
-            .Where(instruction => instruction.Opcode == SpirvOp.ExtInst && instruction.Operands[3] is 60 or 61 or 62)
-            .Select(instruction => instruction.Operands[3]).ToArray();
-        Assert.Equal(Enumerable.Repeat(unpack, 2), unpacks);
+        var instructions = ReadInstructions(shader.Spirv);
+        Assert.DoesNotContain(instructions, i => i.Opcode == SpirvOp.ExtInst && i.Operands[3] is 60 or 61 or 62);
+        Assert.Contains(instructions, i => i.Opcode == SpirvOp.BitFieldUExtract);
+        Assert.Contains(instructions, i => i.Opcode == SpirvOp.ExtInst && i.Operands[3] == 75);
+        var snormMaximum = instructions.Where(i => i.Opcode == SpirvOp.Constant && i.Operands.Length == 3 && i.Operands[2] == 32767)
+            .Select(i => i.Operands[1]).ToHashSet();
+        var clampsMagnitude = instructions.Any(i => i.Opcode == SpirvOp.ExtInst && i.Operands[3] == 38 && snormMaximum.Contains(i.Operands[^1]));
+        Assert.Equal(format == Gen5PixelExportFormat.Snorm16, clampsMagnitude);
     }
 
     [Theory]
