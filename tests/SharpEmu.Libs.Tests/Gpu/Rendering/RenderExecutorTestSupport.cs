@@ -133,12 +133,18 @@ internal sealed class RecordingRenderHost : IRenderHost
 
     public HashSet<ulong> ClearableMetadata { get; } = new();
 
+    // A render host that answers the metadata queries in place of the sets above, so a device test can check the
+    // presenter's own rules behind a recording host.
+    public IRenderHost? MetadataHost { get; set; }
+
     public HashSet<ulong> RegisteredDcc { get; } = new();
 
     // Metadata the host knows and fills itself although its surface is not registered yet.
     public HashSet<ulong> HostFillableDcc { get; } = new();
 
     public HashSet<ulong> ClearableImages { get; } = new();
+
+    public (uint Level, uint Layer, Extent2D Extent)? ResolvedAttachment { get; set; }
 
     public Func<ulong, ulong, ulong>? ClampOverride { get; set; }
 
@@ -225,6 +231,17 @@ internal sealed class RecordingRenderHost : IRenderHost
     public DrawScopeToken DrawScope => Scope;
 
     public void KeepDepthAttachment(in DepthAttachmentState depth) => Calls.Add($"keep_depth {depth.Image.Index}");
+
+    public ResourceSlotIdentifier FindAttachment(ref ImageRequest request, ref Extent2D extent, bool exactFormat)
+    {
+        var id = FindImage(ref request, exactFormat);
+        if (ResolvedAttachment is { } attachment)
+        {
+            extent = attachment.Extent;
+            request.View = request.View with { BaseLevel = attachment.Level, BaseLayer = attachment.Layer };
+        }
+        return id;
+    }
 
     public ColorAttachmentAcquisition AcquireColorAttachment(in ColorTargetState target)
     {
@@ -474,13 +491,15 @@ internal sealed class RecordingRenderHost : IRenderHost
     public bool IsMetadata(ulong address)
     {
         Calls.Add($"is_metadata {address:X}");
-        return MetadataAddresses.Contains(address);
+        return MetadataHost?.IsMetadata(address) ?? MetadataAddresses.Contains(address);
     }
+
+    public bool CoversMetadata(ulong address, ulong size) => MetadataHost?.CoversMetadata(address, size) ?? IsMetadata(address);
 
     public bool ClearMetadata(ulong address)
     {
         Calls.Add($"clear_metadata {address:X}");
-        return ClearableMetadata.Contains(address);
+        return MetadataHost?.ClearMetadata(address) ?? ClearableMetadata.Contains(address);
     }
 
     public bool TryClearImageFromBuffer(ulong address, ulong size, uint packedClear)

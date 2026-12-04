@@ -1121,6 +1121,25 @@ public sealed class RenderExecutorDrawTests : IDisposable
     }
 
     [Fact]
+    public void DrawAndResolveUseTheBackingSubresourceReturnedByLookup()
+    {
+        var banks = Banks();
+        _host.ResolvedAttachment = (1, 2, new Extent2D(16, 8));
+        _host.Scope = new DrawScopeToken(1, 1, 1);
+        _executor.DrawIndexed(1, banks, Indexed(3));
+        _host.Calls.Clear();
+        _executor.DrawIndexed(2, banks, Indexed(3));
+        Assert.DoesNotContain(_host.Calls, call => call.StartsWith("find_image", StringComparison.Ordinal));
+        Assert.All(_host.BegunRenderings, state => Assert.Equal((16u, 8u), (state.Width, state.Height)));
+
+        banks.Context.ColorControl.Mode = 3;
+        banks.Context.ColorTargets[1] = RegisterWords.Color(SecondColorBase, 64, 64);
+        banks.MarkWritten(RegisterStamps.ContextBits);
+        _executor.DrawIndexed(3, banks, Indexed(3));
+        Assert.Contains("resolve 1:1:2 -> 2:1:2", _host.Calls);
+    }
+
+    [Fact]
     public void MultisampleResolveMode_WithTheSameTargetConsumesTheDraw()
     {
         var banks = Banks();

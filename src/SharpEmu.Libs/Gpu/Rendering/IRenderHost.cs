@@ -148,6 +148,7 @@ public interface IRenderHost
     ulong ClampMappedSize(ulong address, ulong size);
 
     ResourceSlotIdentifier FindImage(ref ImageRequest request, bool exactFormat);
+    ResourceSlotIdentifier FindAttachment(ref ImageRequest request, ref Extent2D extent, bool exactFormat);
 
     void BindRenderTarget(ResourceSlotIdentifier image);
 

@@ -360,6 +360,31 @@ internal static unsafe partial class VulkanVideoPresenter
             return clamped;
         }
 
+        public ResourceSlotIdentifier FindAttachment(ref ImageRequest request, ref Extent2D extent, bool exactFormat)
+        {
+            var id = FindImage(ref request, exactFormat);
+            var image = Image(id);
+            var backing = image.Backing;
+            var view = CachedImage.ClampToHostLevels(request.View, backing.MipLevels, image.Description.Resources.Levels);
+            if (view.BaseLevel >= backing.MipLevels)
+                throw SubmissionScheduler.Fatal($"Attachment mip {view.BaseLevel} exceeds its backing's {backing.MipLevels} levels.");
+            var level = (int)view.BaseLevel;
+            var logical = image.Description.HostExtent;
+            var layers = backing.ImageType == ImageType.Type3D
+                ? Math.Max(1u, Math.Min(backing.Extent.Depth, logical.Depth) >> level)
+                : Math.Min(backing.Layers, image.Description.Resources.Layers);
+            if (view.BaseLayer >= layers || view.LayerCount == 0)
+                throw SubmissionScheduler.Fatal($"Attachment layers {view.BaseLayer}+{view.LayerCount} exceed the backing mip's {layers} layers.");
+            extent.Width = Math.Min(extent.Width, Math.Max(1u, Math.Min(backing.Extent.Width, logical.Width) >> level));
+            extent.Height = Math.Min(extent.Height, Math.Max(1u, Math.Min(backing.Extent.Height, logical.Height) >> level));
+            request.View = view with
+            {
+                Format = request.Role == ImageRole.DepthTarget ? backing.Format : view.Format,
+                LayerCount = Math.Min(view.LayerCount, layers - view.BaseLayer),
+            };
+            return id;
+        }
+
         public ResourceSlotIdentifier FindImage(ref ImageRequest request, bool exactFormat)
         {
             _imageCache.TraceNativeColorMetadata(request);

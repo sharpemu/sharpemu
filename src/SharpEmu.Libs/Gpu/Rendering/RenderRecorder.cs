@@ -115,9 +115,11 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         public bool DepthResolved;
         public readonly ResourceSlotIdentifier[] Found = new ResourceSlotIdentifier[RenderingState.ColorAttachmentCapacity];
         public ResourceSlotIdentifier FoundDepth;
+        public readonly ColorTargetResolution[] RequestedColors = new ColorTargetResolution[RenderingState.ColorAttachmentCapacity];
         public readonly ColorTargetResolution[] FoundResolutions = new ColorTargetResolution[RenderingState.ColorAttachmentCapacity];
         public readonly uint[] FoundSlots = new uint[RenderingState.ColorAttachmentCapacity];
         public bool FoundDepthTarget;
+        public DepthTargetState RequestedDepth;
         public DepthTargetState FoundDepthState;
         public uint AcquiredCount;
         public readonly ImageView[] Views = new ImageView[RenderingState.ColorAttachmentCapacity];
@@ -151,7 +153,13 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             }
         }
 
-        return state.Depth.HasTarget == kept.FoundDepthTarget && (!state.Depth.HasTarget || SameDepthAttachment(in state.Depth.Target, in kept.FoundDepthState));
+        if (sameLayout)
+        {
+            restoreMask = kept.AdjustedTargets;
+            return true;
+        }
+
+        return state.Depth.HasTarget == kept.FoundDepthTarget && (!state.Depth.HasTarget || SameDepthAttachment(in state.Depth.Target, in kept.RequestedDepth));
     }
 
     private static bool SameColorTarget(in ColorTargetResolution current, in ColorTargetResolution kept) =>
@@ -231,18 +239,20 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         return true;
     }
 
-    private void NoteFoundTargets(ref DrawState state)
+    private void NoteFoundTargets(in DrawState requested, ref DrawState state)
     {
         var kept = _inPlace;
         kept.FoundCount = state.ColorCount;
         for (var index = 0; index < state.ColorCount; index++)
         {
             kept.Found[index] = state.Colors[index].Image;
+            kept.RequestedColors[index] = requested.Colors[index].Resolution;
             kept.FoundResolutions[index] = state.Colors[index].Resolution;
             kept.FoundSlots[index] = state.Colors[index].Slot;
         }
 
         kept.FoundDepthTarget = state.Depth.HasTarget;
+        kept.RequestedDepth = requested.Depth.Target;
         kept.FoundDepthState = state.Depth.Target;
 
         kept.DepthResolved = state.DepthResolved;
@@ -411,7 +421,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 {
                     _inPlace.Valid = false;
                     FindTargets(ref state);
-                    NoteFoundTargets(ref state);
+                    NoteFoundTargets(record.State, ref state);
                 }
 
                 RecordDrawCommands(record, ref state, inPlace, out issuedRun);
@@ -432,34 +442,38 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     {
         for (var index = 0; index < state.ColorCount; index++)
         {
-            var request = state.Colors[index].Resolution.Request;
-            var image = _host.FindImage(ref request, exactFormat: false);
-            _host.BindRenderTarget(image);
-            state.Colors[index].Image = image;
+            state.Colors[index] = FindColorTarget(state.Colors[index], exactFormat: false);
         }
 
         if (state.DepthResolved)
         {
-            var request = state.Depth.Target.Target.Request;
-            var image = _host.FindImage(ref request, exactFormat: false);
-            _host.BindRenderTarget(image);
-            state.Depth.Image = image;
+            ref var depth = ref state.Depth;
+            var target = depth.Target.Target;
+            var request = target.Request;
+            var extent = new Extent2D(target.Width, target.Height);
+            depth.Image = _host.FindAttachment(ref request, ref extent, exactFormat: false);
+            depth.Target = depth.Target with { Target = target with { Request = request, Width = extent.Width, Height = extent.Height } };
+            _host.BindRenderTarget(depth.Image);
         }
     }
 
-    private ColorTargetState FindExactTarget(ColorTargetState target)
+    private ColorTargetState FindColorTarget(ColorTargetState target, bool exactFormat)
     {
         var request = target.Resolution.Request;
-        var image = _host.FindImage(ref request, exactFormat: true);
-        _host.BindRenderTarget(image);
-        target.Image = image;
+        var extent = target.Resolution.Extent;
+        target.Image = _host.FindAttachment(ref request, ref extent, exactFormat);
+        target.Resolution = target.Resolution with
+        {
+            Request = request, Extent = extent, BaseMipLevel = request.View.BaseLevel, BaseArrayLayer = request.View.BaseLayer,
+        };
+        _host.BindRenderTarget(target.Image);
         return target;
     }
 
     private void ResolveMultisample(ResolvedDraw record)
     {
-        var from = FindExactTarget(record.ResolveSource);
-        var to = FindExactTarget(record.ResolveDestination);
+        var from = FindColorTarget(record.ResolveSource, exactFormat: true);
+        var to = FindColorTarget(record.ResolveDestination, exactFormat: true);
         if (!from.Image.IsValid || !to.Image.IsValid)
         {
             return;
