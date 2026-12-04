@@ -109,7 +109,11 @@ public static partial class Gen5SpirvTranslator
             var belowOne = half ? 2047f / 2048f : MathF.BitDecrement(1f);
             if (_request.ShaderSignedZeroInfNanPreserveFloat32Supported)
             {
-                return reduced;
+                // The fraction of an infinity or a NaN is then a NaN, and an ordered compare keeps it. The threshold
+                // differs from the clamped value, so a driver cannot fold the select into a minimum that drops NaN; every
+                // half fraction from 1 - 2^-12 up rounds to one.
+                var over = _module.AddInstruction(SpirvOp.FOrdGreaterThanEqual, _boolType, fraction, Float(half ? 1f - 1f / 4096 : 1f));
+                return _module.AddInstruction(SpirvOp.Select, _floatType, over, Float(belowOne), fraction);
             }
 
             var magnitude = BitwiseAnd(Bitcast(_uintType, fraction), UInt(0x7FFFFFFF));

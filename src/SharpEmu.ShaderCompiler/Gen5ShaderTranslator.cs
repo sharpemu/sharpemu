@@ -1594,6 +1594,8 @@ public static partial class Gen5ShaderTranslator
             0x314 => "VLshlrevB16",
             0x305 => "VMulLoU16",
             0x311 => "VPackB32F16",
+            0x312 => "VCvtPknormI16F16",
+            0x313 => "VCvtPknormU16F16",
             0x340 => "VMadU16",
             // VOP3-encoded half-precision parameter interpolation (gfx10.3).
             0x342 => "VInterpP1llF16",

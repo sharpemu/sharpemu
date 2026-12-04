@@ -631,14 +631,10 @@ public static partial class Gen5SpirvTranslator
                     break;
                 }
                 case "VLogF32":
-                    result = EmitFloatResult(
-                        instruction,
-                        Ext(
-                            30,
-                            _floatType,
-                            EmitFlushF32DenormToSignedZero(
-                                GetFloatSource(instruction, 0))));
+                {
+                    result = EmitFloatResult(instruction, EmitLog2F32(GetFloatSource(instruction, 0)));
                     break;
+                }
                 case "VLdexpF32":
                     result = EmitFloatResult(
                         instruction,
@@ -649,13 +645,8 @@ public static partial class Gen5SpirvTranslator
                             Bitcast(_intType, GetRawSource(instruction, 1))));
                     break;
                 case "VExpF32":
-                    result = EmitFloatResult(
-                        instruction,
-                        Ext(
-                            29,
-                            _floatType,
-                            EmitFlushF32DenormToSignedZero(
-                                GetFloatSource(instruction, 0))));
+                    result = EmitFloatResult(instruction, EmitFlushF32DenormToSignedZero(
+                        Ext(29, _floatType, EmitFlushF32DenormToSignedZero(GetFloatSource(instruction, 0)))));
                     break;
                 case "VRsqF32":
                     result = EmitFloatResult(
@@ -1692,6 +1683,15 @@ public static partial class Gen5SpirvTranslator
                     var high = Ext(45, _intType, Bitcast(_intType, GetRawSource(instruction, 1)), minimum, maximum);
                     result = BitwiseOr(BitwiseAnd(Bitcast(_uintType, low), UInt(0xFFFF)),
                         ShiftLeftLogical(Bitcast(_uintType, high), UInt(16)));
+                    break;
+                }
+                case "VCvtPknormI16F16":
+                case "VCvtPknormU16F16":
+                {
+                    var signed = instruction.Opcode == "VCvtPknormI16F16";
+                    var low = NormalizeHalfToInteger(ReadModifiedHalfBits(instruction, 0), signed);
+                    var high = NormalizeHalfToInteger(ReadModifiedHalfBits(instruction, 1), signed);
+                    result = BitwiseOr(low, ShiftLeftLogical(high, UInt(16)));
                     break;
                 }
                 case "VCvtPknormI16F32":
