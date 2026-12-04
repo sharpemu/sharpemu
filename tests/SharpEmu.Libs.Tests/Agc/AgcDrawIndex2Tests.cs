@@ -269,6 +269,55 @@ public sealed class AgcDrawIndex2Tests
         }
     }
 
+    [Theory]
+    [InlineData(0u, 1u)]
+    [InlineData(11u, 11u)]
+    public void DcbDrawIndexFitsInOneSixDwordPacket(uint count, uint maximum)
+    {
+        const ulong cb = BaseAddress + 0x80;
+        const ulong indices = 0x12_3456_7000;
+        var memory = new FakeCpuMemory(BaseAddress, 0x1000);
+        var ctx = new CpuContext(memory, Generation.Gen5);
+        WriteUInt64(memory, cb + 0x10, CommandAddress);
+        WriteUInt64(memory, cb + 0x18, CommandAddress + 24);
+        ctx[CpuRegister.Rdi] = cb;
+        ctx[CpuRegister.Rsi] = count;
+        ctx[CpuRegister.Rdx] = indices;
+
+        AgcExports.DcbDrawIndex(ctx);
+
+        Assert.Equal(CommandAddress, ctx[CpuRegister.Rax]);
+        Assert.True(ctx.TryReadUInt64(cb + 0x10, out var cursor));
+        Assert.Equal(CommandAddress + 24, cursor);
+        var expected = new uint[] { PacketHeader.Make(6, PacketOpcode.DrawIndex2), maximum,
+            unchecked((uint)indices), (uint)(indices >> 32), count, 0 };
+        for (int i = 0; i < expected.Length; i++)
+        {
+            Assert.True(ctx.TryReadUInt32(CommandAddress + (ulong)i * 4, out var word));
+            Assert.Equal(expected[i], word);
+        }
+    }
+
+    [Theory]
+    [InlineData(0u, 1u)]
+    [InlineData(0x1234u, 0x1234u)]
+    public void SetIndexCountGetterMatchesTheEmittedPacket(uint count, uint encoded)
+    {
+        const ulong cb = BaseAddress + 0x80;
+        var ctx = new CpuContext(new FakeCpuMemory(BaseAddress, 0x1000), Generation.Gen5);
+        Assert.Equal(8, AgcExports.DcbSetIndexCountGetSize(ctx));
+        Assert.True(ctx.TryWriteUInt64(cb + 0x10, CommandAddress));
+        Assert.True(ctx.TryWriteUInt64(cb + 0x18, CommandAddress + ctx[CpuRegister.Rax]));
+        ctx[CpuRegister.Rdi] = cb;
+        ctx[CpuRegister.Rsi] = count;
+        AgcExports.DcbSetIndexCount(ctx);
+        Assert.Equal(CommandAddress, ctx[CpuRegister.Rax]);
+        Assert.True(ctx.TryReadUInt32(CommandAddress, out var header));
+        Assert.Equal(PacketHeader.Make(2, PacketOpcode.IndexBufferSize), header);
+        Assert.True(ctx.TryReadUInt32(CommandAddress + 4, out var limit));
+        Assert.Equal(encoded, limit);
+    }
+
     [Fact]
     public void DrawIndex2UsesItsEmbeddedIndexBuffer()
     {

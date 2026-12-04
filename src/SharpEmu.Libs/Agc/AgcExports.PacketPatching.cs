@@ -116,8 +116,10 @@ public static partial class AgcExports
         var cachePolicy = (uint)ctx[CpuRegister.Rsi];
         var target = ctx[CpuRegister.Rdx];
         var dwords = (uint)ctx[CpuRegister.Rcx];
-        if (cachePolicy > 3 || dwords > 0xFFFFFu ||
-            !TryGetPacketIdentity(ctx, packet, out var opcode, out _) ||
+        var expectedDwords = conditional ? ConditionalIndirectBufferDwords : 4u;
+        var targetField = packet + (conditional ? 32UL : 4UL);
+        uint low = 0;
+        if (!TryGetPacketIdentity(ctx, packet, out var opcode, out _) ||
             opcode != ItIndirectBuffer ||
             !TryReadUInt32(ctx, packet, out var header) ||
             ((header >> 16) & 0x3FFFu) != 2 ||

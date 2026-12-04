@@ -133,7 +133,7 @@ public sealed class AgcPackedRegisterPacketTests
     [Fact]
     public void EachPacketTakesOneAllocationAndOneWrite()
     {
-        (uint Offset, uint Value)[] entries = [(0x12, 3), (0x10, 1), (0x20, 4), (0x11, 2)];
+        (uint Offset, uint Value)[] entries = [(0x10, 1), (0x11, 2), (0x12, 3), (0x20, 4)];
         var memory = new CountingMemory(Prepare(0x1000));
         WriteEntries(memory.Inner, entries);
 
@@ -155,6 +155,43 @@ public sealed class AgcPackedRegisterPacketTests
 
         Assert.Equal(PacketAddress + 32, context[CpuRegister.Rax]);
         Assert.Equal((1, 2, 1), (memory.Reads, memory.Writes, memory.CursorWrites));
+    }
+
+    [Theory]
+    [InlineData(4097)]
+    [InlineData(0x4003)]
+    public void ShRegistersDirectPreservesRepeatedRunsAcrossLargeTables(int length)
+    {
+        const ulong table = BaseAddress + 0x30000;
+        var memory = new FakeCpuMemory(BaseAddress, 0x80000);
+        WriteUInt64(memory, CursorAddress, PacketAddress);
+        WriteUInt64(memory, CommandBufferAddress + 0x18, table);
+        for (var i = 0; i < length; i++)
+        {
+            WriteUInt32(memory, table + (ulong)i * 8, (uint)(0x10 + i % 16));
+            WriteUInt32(memory, table + (ulong)i * 8 + 4, (uint)i);
+        }
+        var ctx = new CpuContext(memory, Generation.Gen5)
+        {
+            [CpuRegister.Rdi] = CommandBufferAddress,
+            [CpuRegister.Rsi] = table,
+            [CpuRegister.Rdx] = (uint)length,
+        };
+
+        AgcExports.CbSetShRegistersDirect(ctx);
+
+        Assert.Equal(PacketAddress, ctx[CpuRegister.Rax]);
+        var cursor = PacketAddress;
+        for (var i = 0; i < length; i += 16)
+        {
+            var count = (uint)Math.Min(16, length - i);
+            Assert.Equal(PacketHeader.Make(count + 2, PacketOpcode.SetShaderRegister), ReadUInt32(memory, cursor));
+            Assert.Equal(0x10u, ReadUInt32(memory, cursor + 4));
+            for (var j = 0u; j < count; j++)
+                Assert.Equal((uint)i + j, ReadUInt32(memory, cursor + 8 + 4 * j));
+            cursor += (count + 2) * 4;
+        }
+        Assert.Equal(cursor, ReadUInt64(memory, CursorAddress));
     }
 
     [Fact]
@@ -224,35 +261,32 @@ public sealed class AgcPackedRegisterPacketTests
         Assert.Equal(Snapshot(expected), Snapshot(memory));
     }
 
-    // SET_SH_REG packets for (offset, value) entries: sorted by offset, one packet per run of consecutive offsets (a
+    // SET_SH_REG packets follow the input order, with one packet per run of consecutive offsets (a
     // repeated offset starts a new packet), in order; the result is the first packet's address.
     private static ulong ReferenceShRegisters(ReferenceBuffer buffer, (uint Offset, uint Value)[] entries)
     {
-        var sorted = entries.ToArray();
-        Array.Sort(sorted, static (left, right) => left.Offset.CompareTo(right.Offset));
         ulong firstCommandAddress = 0;
-        for (var start = 0; start < sorted.Length;)
+        for (var start = 0; start < entries.Length;)
         {
             var end = start + 1;
-            while (end < sorted.Length && sorted[end].Offset == sorted[end - 1].Offset + 1)
+            while (end < entries.Length && entries[end].Offset == entries[end - 1].Offset + 1)
             {
                 end++;
             }
 
             var packet = new uint[end - start + 2];
             packet[0] = PacketHeader.Make((uint)packet.Length, PacketOpcode.SetShaderRegister);
-            packet[1] = sorted[start].Offset & 0xFFFFu;
+            packet[1] = entries[start].Offset & 0xFFFFu;
             for (var index = start; index < end; index++)
             {
-                packet[2 + index - start] = sorted[index].Value;
+                packet[2 + index - start] = entries[index].Value;
             }
 
-            if (!buffer.TryEmit(packet, out var commandAddress))
+            if (buffer.TryEmit(packet, out var commandAddress) && firstCommandAddress == 0)
             {
-                return 0;
+                firstCommandAddress = commandAddress;
             }
 
-            firstCommandAddress = firstCommandAddress == 0 ? commandAddress : firstCommandAddress;
             start = end;
         }
 
@@ -353,6 +387,13 @@ public sealed class AgcPackedRegisterPacketTests
         Span<byte> bytes = stackalloc byte[sizeof(ulong)];
         Assert.True(memory.TryRead(address, bytes));
         return BinaryPrimitives.ReadUInt64LittleEndian(bytes);
+    }
+
+    private static uint ReadUInt32(FakeCpuMemory memory, ulong address)
+    {
+        Span<byte> bytes = stackalloc byte[sizeof(uint)];
+        Assert.True(memory.TryRead(address, bytes));
+        return BinaryPrimitives.ReadUInt32LittleEndian(bytes);
     }
 
     private static void WriteUInt32(FakeCpuMemory memory, ulong address, uint value)

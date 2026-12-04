@@ -220,7 +220,7 @@ public static partial class AgcExports
         var cachePolicy = (uint)ctx[CpuRegister.Rdx];
         var target = ctx[CpuRegister.Rcx];
         var sizeDwords = (uint)ctx[CpuRegister.R8];
-        if (dcb == 0 || mode > 1 || cachePolicy > 3)
+        if (dcb == 0)
         {
             return ReturnPointer(ctx, 0);
         }
@@ -232,8 +232,8 @@ public static partial class AgcExports
 
         if (!TryAllocateCommandDwords(ctx, dcb, 4, out var cmd) ||
             !ctx.TryWriteUInt32(cmd, Pm4(4, ItIndirectBuffer, RZero)) ||
-            !ctx.TryWriteUInt32(cmd + 4, (uint)(target & 0xFFFF_FFFFUL)) ||
-            !ctx.TryWriteUInt32(cmd + 8, (uint)((target >> 32) & 0xFFFFUL)) ||
+            !ctx.TryWriteUInt32(cmd + 4, (uint)target) ||
+            !ctx.TryWriteUInt32(cmd + 8, (uint)(target >> 32)) ||
             !ctx.TryWriteUInt32(cmd + 12, control))
         {
             return ReturnPointer(ctx, 0);
@@ -361,20 +361,18 @@ public static partial class AgcExports
         var cachePolicy = (uint)ctx[CpuRegister.Rsi];
         var target = ctx[CpuRegister.Rdx];
         var sizeDwords = (uint)ctx[CpuRegister.Rcx];
-        if (acb == 0 || cachePolicy > 3)
+        if (acb == 0)
         {
             return ReturnPointer(ctx, 0);
         }
 
-        const uint chainMode = 1;
-        var control = 0x0F20_0000u |
+        var control = 0x0F90_0000u |
                       ((cachePolicy & 0x3u) << 28) |
-                      (chainMode << 20) |
                       (sizeDwords & 0xFFFFFu);
         if (!TryAllocateCommandDwords(ctx, acb, 4, out var cmd) ||
             !ctx.TryWriteUInt32(cmd, Pm4(4, ItIndirectBuffer, RZero)) ||
-            !ctx.TryWriteUInt32(cmd + 4, (uint)(target & 0xFFFF_FFFFUL)) ||
-            !ctx.TryWriteUInt32(cmd + 8, (uint)((target >> 32) & 0xFFFFUL)) ||
+            !ctx.TryWriteUInt32(cmd + 4, (uint)target) ||
+            !ctx.TryWriteUInt32(cmd + 8, (uint)(target >> 32)) ||
             !ctx.TryWriteUInt32(cmd + 12, control))
         {
             return ReturnPointer(ctx, 0);
