@@ -278,10 +278,11 @@ internal static unsafe partial class VulkanVideoPresenter
         private static bool SameBytes<T>(in T left, in T right) where T : unmanaged =>
             MemoryMarshal.AsBytes(new ReadOnlySpan<T>(in left)).SequenceEqual(MemoryMarshal.AsBytes(new ReadOnlySpan<T>(in right)));
 
-        public readonly List<(ulong Address, uint[] Words)> KnownWrites = new();
         public readonly List<SubmissionUploadResources> Resources = new();
         public bool NeedsBdaSweep;
         public bool NeedsBdaTouch;
+        public bool WritesDeviceAddresses;
+        public List<GuestSpan>? GpuWordCopies;
         public long BufferSerial;
         public long? CleanBufferEpoch;
         public long? ReadsVersion;
@@ -346,10 +347,11 @@ internal static unsafe partial class VulkanVideoPresenter
             _bufferSet?.Clear();
             _imageIndex?.Clear();
             _previousImageUses.Clear();
-            KnownWrites.Clear();
             Resources.Clear();
             NeedsBdaSweep = false;
             NeedsBdaTouch = false;
+            WritesDeviceAddresses = false;
+            GpuWordCopies?.Clear();
             BufferSerial = 0;
             CleanBufferEpoch = null;
             ReadsVersion = null;
@@ -766,6 +768,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
                 using (RenderPhaseProfile.Measure(RenderPhaseProfile.Phase.QueueSubmit))
                 {
+                    if (segment.Requests.WritesDeviceAddresses) _bufferCache.NoteDeviceAddressWriter();
                     _ = _scheduler.FlushDeferred([segment.Buffer!]);
                 }
 
@@ -811,6 +814,21 @@ internal static unsafe partial class VulkanVideoPresenter
         private bool ValidateSegment(RenderSlice slice, SliceSegment segment)
         {
             var requests = segment.Requests;
+            // A copy may now target keys a later item in this segment sampled. Replay it in stream order.
+            if (requests.GpuWordCopies is { } copies)
+            {
+                foreach (var copy in copies)
+                {
+                    if (_imageCache.MayOverlapMetadata(copy.Address, copy.Size)) return false;
+                    // The join itself can register native keys before submitting the segment.
+                    foreach (var (_, request) in requests.NativeColorEntries)
+                    {
+                        var range = request.Description.Metadata.Range;
+                        if (copy.Address < range.End && range.Address < copy.End) return false;
+                    }
+                }
+            }
+
             foreach (var (frontend, words) in requests.FrontendTextures)
             {
                 if (!frontend.IsTexturePrepared(words, ordered: true, out _, out _))
@@ -1006,6 +1024,7 @@ internal static unsafe partial class VulkanVideoPresenter
             RequestGuestMemoryBarrier(RecordingHost.GlobalMemoryBarrier);
             var uploadsBefore = _bufferCache.UploadsRecorded;
             var pairsBefore = _bufferCache.UploadBarrierPairs;
+            var prologueTick = _scheduler.CurrentTick;
             _bufferCache.BeginUploadBatch();
             try
             {
@@ -1066,10 +1085,11 @@ internal static unsafe partial class VulkanVideoPresenter
                 Recording.ApplySliceDepthClears(requests.DepthClears);
             }
 
-            foreach (var (address, words) in requests.KnownWrites)
-            {
-                _bufferCache.NoteKnownGpuContents(address, words);
-            }
+            // The trailing command buffer executes in the tick that submits the completed prologue.
+            if (prologueTick != _scheduler.CurrentTick)
+                foreach (var use in requests.Buffers)
+                    if (use.Written) _bufferCache.NoteShaderWriteAfterSubmit(use.Buffer, use.Address, use.Size);
+
         }
     }
 

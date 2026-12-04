@@ -428,17 +428,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 Diagnostics.DccWriterTrace.RecordWrite(guestAddress, size);
             }
 
-            if (!_gpuModifiedRanges.Contains(guestAddress, size))
-            {
-                using (WriteGpuModified())
-                {
-                    _gpuModifiedRanges.Add(guestAddress, size);
-                }
-
-                BumpGpuModifiedVersion();
-            }
-
-            NoteHotWindowWrite(buffer, guestAddress, size);
+            TrackWrittenRange(buffer, guestAddress, size);
         }
         else OverlayGuestPublications?.Invoke(buffer, buffer.Offset(guestAddress), guestAddress, size);
 
@@ -448,6 +438,72 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
 
         return (buffer, buffer.Offset(guestAddress));
+    }
+
+    // Binding marked the earlier tick. The shader was recorded after a submission boundary,
+    // so a readback waiting on the binding could publish before this write.
+    internal void NoteShaderWriteAfterSubmit(GpuBuffer buffer, ulong address, ulong size)
+    {
+        if (!ReferenceEquals(buffer, FindOwner(address, size))) return;
+        using var claim = _managedWrites.BeginGpuClaim(address, size);
+        buffer.NoteGpuWrite(buffer.Offset(address), size);
+        _tracker.MarkGpuDirtyPages(address, size);
+        TrackWrittenRange(buffer, address, size);
+    }
+
+    // Pages that device-address stores and atomics wrote (BdaFaultProcessor's write scan): each owner over them now holds GPU
+    // data, as after a write through a binding, so a collection downloads it instead of dropping it and a CPU sync does not
+    // upload guest bytes over it; the images over them take the new bytes. A page the CPU wrote since its upload stays the
+    // CPU's: its bytes reach the GPU at the next sync.
+    public static long DeviceAddressWriteRanges;
+    internal void NoteDeviceAddressWrites(ulong address, ulong size)
+    {
+        if (size == 0) return;
+        var end = address + size;
+        var accepted = new List<GuestSpan>();
+        var index = _registry.FindFirstOverlappingIndex(address);
+        for (; index < _registry.RegisteredCount && _registry.GetRegisteredAddress(index) < end; index++)
+        {
+            var id = _registry.GetRegisteredIdentifier(index);
+            var buffer = _registry.GetBuffer(id);
+            var start = Math.Max(buffer.CpuAddress, address);
+            var finish = Math.Min(buffer.CpuAddress + buffer.Size, end);
+            if (start >= finish) continue;
+
+            TouchBuffer(id);
+            using var claim = _managedWrites.BeginGpuClaim(start, finish - start);
+            var first = accepted.Count;
+            _tracker.MarkGpuDirtyUnlessCpuDirty(start, finish - start, accepted);
+            for (var range = first; range < accepted.Count; range++)
+            {
+                var run = accepted[range];
+                buffer.NoteGpuWrite(buffer.Offset(run.Address), run.Size);
+                TrackWrittenRange(buffer, run.Address, run.Size);
+            }
+        }
+
+        if (accepted.Count == 0) return;
+        Interlocked.Increment(ref DeviceAddressWriteRanges);
+        if (ImageCache is { } images)
+        {
+            foreach (var run in accepted)
+                images.InvalidateMemoryCopiesFromDeviceWrite(run.Address, run.Size);
+        }
+    }
+
+    private void TrackWrittenRange(GpuBuffer buffer, ulong address, ulong size)
+    {
+        if (!_gpuModifiedRanges.Contains(address, size))
+        {
+            using (WriteGpuModified())
+            {
+                _gpuModifiedRanges.Add(address, size);
+            }
+
+            BumpGpuModifiedVersion();
+        }
+
+        NoteHotWindowWrite(buffer, address, size);
     }
 
     // The image cache publishes an image's GPU-only contents into the buffer over the same bytes before a

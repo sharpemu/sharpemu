@@ -1747,7 +1747,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 return cached;
             }
 
-            var spans = new List<GuestSpan>();
+            // Sized for the last list: a title maps tens of thousands of spans and changes them many times a second, and
+            // growing from empty allocated about twice the final array each time.
+            var spans = new List<GuestSpan>(Math.Max(16, _bdaSpans?.Count + 64 ?? 0));
             memory.ForEachSpan((address, size) => spans.Add(new GuestSpan(address, size)));
             _bdaSpans = spans;
             _bdaSpanMemory = memory;
@@ -1899,6 +1901,9 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 _imageCache.InvalidateMemoryCopiesFromGpu(address, size);
             }
+
+            if (!_worker && resource.Written)
+                _preparation?.WritableBuffers.Add((obtained.Buffer!, address, size));
 
             if (_holdingStorage && obtained.Buffer is not null)
             {
@@ -2186,7 +2191,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     }
                     else
                     {
-                        _ = _bufferCache.ObtainBuffer(range.Base, size, isWritten: true, traceShaderHash: program.Hash);
+                        var (buffer, _) = _bufferCache.ObtainBuffer(range.Base, size, isWritten: true, traceShaderHash: program.Hash);
+                        _preparation?.WritableBuffers.Add((buffer, range.Base, size));
                         _imageCache.InvalidateMemoryCopiesFromGpu(range.Base, size);
                     }
                 }
@@ -2249,10 +2255,11 @@ internal static unsafe partial class VulkanVideoPresenter
         private bool NeedsImageRebind(TextureResource binding) => !binding.IsHostMovie &&
             (IsStaleImage(binding.ImageIdentifier, out _) || HoldsMovedStencilPlane(binding));
 
-        private bool ImageBindingsAreCurrent(TextureResource[] images)
+        // A repeated slot holds its earlier slot's image, so the earlier slot answers for it.
+        private bool DistinctImageBindingsAreCurrent(TextureResource[] images, int[]? repeats)
         {
-            foreach (var binding in images)
-                if (NeedsImageRebind(binding)) return false;
+            for (var index = 0; index < images.Length; index++)
+                if ((repeats is null || repeats[index] < 0) && NeedsImageRebind(images[index])) return false;
             return true;
         }
 
@@ -2281,7 +2288,13 @@ internal static unsafe partial class VulkanVideoPresenter
             var program = prepared.Program;
             var info = prepared.Resources.Info;
             var images = prepared.Descriptors.Images;
-            var current = ImageBindingsAreCurrent(images);
+            var current = DistinctImageBindingsAreCurrent(images, prepared.Repeats);
+            if (!current)
+            {
+                // A slot found again may bind another image than the slot it repeated: every slot is acquired on its own.
+                prepared.Repeats = null;
+            }
+
             var nulled = current ? 0 : RefindStageImages(prepared);
             if (nulled != 0 && Interlocked.Increment(ref _nullRebindReports) <= 32)
             {

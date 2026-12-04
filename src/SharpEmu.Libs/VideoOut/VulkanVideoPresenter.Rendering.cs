@@ -140,10 +140,14 @@ internal static unsafe partial class VulkanVideoPresenter
                 FeedbackSnapshots = null;
                 Committed = false;
                 CommandsRecorded = false;
+                WritesDeviceAddresses = false;
+                BindTick = owner._scheduler.CurrentTick;
                 return this;
             }
 
             public List<PreparedStageBindings> Stages { get; } = new();
+            public List<(GpuBuffer Buffer, ulong Address, ulong Size)> WritableBuffers { get; } = [];
+            public ulong BindTick { get; set; }
 
             // Host buffers that took an upload the ring could not hold; the committed draw owns them.
             public List<(VkBuffer Buffer, DeviceMemory Memory)> OverflowBuffers { get; } = new();
@@ -167,6 +171,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
 
                 owner._preparation = null;
+                WritableBuffers.Clear();
                 if (!owner._worker)
                 {
                     owner._contentUploads?.EndPreparation();
@@ -565,6 +570,7 @@ internal static unsafe partial class VulkanVideoPresenter
             if (_worker)
                 throw Serial("tessellation device addresses");
             var (buffer, offset) = _bufferCache.ObtainBuffer(address, size, isWritten, requiresDeviceAddress: true);
+            if (isWritten) _preparation?.WritableBuffers.Add((buffer, address, size));
             return checked(buffer.DeviceAddress + offset);
         }
 
@@ -1541,6 +1547,13 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private void CountDraw()
         {
+            if (!_worker && _preparation is { } prepared && prepared.BindTick != _scheduler.CurrentTick)
+            {
+                foreach (var (buffer, address, size) in prepared.WritableBuffers)
+                    _bufferCache.NoteShaderWriteAfterSubmit(buffer, address, size);
+                prepared.BindTick = _scheduler.CurrentTick;
+            }
+
             if (_preparation is { } preparation)
             {
                 preparation.CommandsRecorded = true;
