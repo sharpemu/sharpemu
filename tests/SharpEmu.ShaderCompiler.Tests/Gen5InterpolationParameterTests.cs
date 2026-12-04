@@ -305,6 +305,27 @@ public sealed class Gen5InterpolationParameterTests
     }
 
     [Theory]
+    [InlineData(ShaderStage.Pixel)]
+    [InlineData(ShaderStage.Vertex)]
+    public void LaneSpillsPastLane31_KeepTheirOwnSlotInAGraphicsRequest(ShaderStage stage)
+    {
+        // A graphics request is wave32 even for a wave64 program: lane 52's spill must not replace lane 20's.
+        var program = ResourceTestProgram.Program(
+            ResourceTestProgram.WriteLane(0, vectorRegister: 13, scalarRegister: 84, lane: 20),
+            ResourceTestProgram.WriteLane(8, vectorRegister: 13, scalarRegister: 85, lane: 52),
+            ResourceTestProgram.ReadLane(16, scalarRegister: 86, vectorRegister: 13, lane: 20),
+            ResourceTestProgram.ReadLane(24, scalarRegister: 87, vectorRegister: 13, lane: 52),
+            ResourceTestProgram.EndProgram(32));
+        var (plan, resources, layout) = ResourceTestProgram.Prepare(program, stage, userDataCount: 0);
+        var request = new ShaderCompileRequest(plan, resources, layout) { WaveSize = 32, EnableGraphicsSubgroupOperations = true };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var text = System.Text.Encoding.ASCII.GetString(shader.Spirv);
+        Assert.Contains("v13_lane20", text, StringComparison.Ordinal);
+        Assert.Contains("v13_lane52", text, StringComparison.Ordinal);
+        ValidateWhenAvailable(shader.Spirv);
+    }
+
+    [Theory]
     [InlineData(ShaderStage.Pixel, 0)]
     [InlineData(ShaderStage.Vertex, 0)]
     [InlineData(ShaderStage.Compute, 2)]

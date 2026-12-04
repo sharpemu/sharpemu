@@ -96,7 +96,8 @@ public static partial class Gen5SpirvTranslator
                 {
                     var oldValue = LoadV(destination);
                     var sourceValue = GetRawSource(instruction, 0);
-                    var selectedLane = BitwiseAnd(GetRawSource(instruction, 1), UInt(LaneSelectMask));
+                    // A write names the guest lane: a lane past the host wave is not folded onto a running one.
+                    var selectedLane = BitwiseAnd(GetRawSource(instruction, 1), UInt(SpillLaneMask));
                     if (TryGetConstantLane(instruction, out var constantLane))
                     {
                         if (_laneSpillSlots.TryGetValue((destination, constantLane), out var slot))

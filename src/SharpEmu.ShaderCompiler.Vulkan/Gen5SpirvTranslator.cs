@@ -10733,12 +10733,17 @@ public static partial class Gen5SpirvTranslator
                 return false;
             }
 
-            lane = value & LaneSelectMask;
+            lane = value & SpillLaneMask;
             return true;
         }
 
         // RDNA wave32 decodes only lane bits [4:0], so lane 63 names lane 31 there.
         private uint LaneSelectMask => _waveLaneCount - 1;
+
+        // A spill slot is named by the guest lane. A graphics request is built as wave32 even for a wave64 program, whose
+        // compiler spills to lanes past 31: folding them would put lane 52 in lane 20's slot (Ghost of Yotei's eye shader
+        // spills its WQM EXEC to lane 20 and a compare mask to lane 52, and the reload of the first read the second).
+        private uint SpillLaneMask => _stage is Gen5SpirvStage.Compute or Gen5SpirvStage.Mesh ? LaneSelectMask : 63u;
 
         private uint ReadLaneSpillSlot(Gen5ShaderInstruction instruction, uint selectedLane, uint value)
         {
@@ -10753,7 +10758,11 @@ public static partial class Gen5SpirvTranslator
                 return _laneSpillSlots.TryGetValue((register, lane), out var slot) ? Load(_uintType, slot) : value;
             }
 
-            return SelectLaneSpillSlot(register, selectedLane, value);
+            // A graphics read folds its lane to the host wave; the slot keeps the guest lane.
+            var guestLane = SpillLaneMask == LaneSelectMask
+                ? selectedLane
+                : BitwiseAnd(GetRawSource(instruction, 1), UInt(SpillLaneMask));
+            return SelectLaneSpillSlot(register, guestLane, value);
         }
 
         // Folds the spill slots of register into value: selected lane == slot lane reads the slot.
