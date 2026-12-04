@@ -1046,7 +1046,13 @@ internal static unsafe partial class VulkanVideoPresenter
                 words.CopyTo(destination);
                 return;
             }
-            EndOfPipe.ReadGdsWords(_bufferCache.GdsBuffer.Mapped, destination, wordOffset, wordCount);
+            var gds = _bufferCache.GdsBuffer;
+            var offset = (ulong)wordOffset * sizeof(uint);
+            var size = (ulong)wordCount * sizeof(uint);
+            var writer = gds.LastGpuWriteTickIn(offset, size);
+            if (writer != 0 && !_scheduler.IsTickKnownComplete(writer)) _scheduler.Wait(writer);
+            gds.Invalidate(offset, size);
+            EndOfPipe.ReadGdsWords(gds.Mapped, destination, wordOffset, wordCount);
         }
 
         public void RecordEndOfPipe(in EndOfPipeWrite write)
