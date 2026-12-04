@@ -1314,33 +1314,34 @@ public sealed class AmprAmmTests
         }
     }
 
+    [AmmTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CompletedRecordReleasesItsRangeWhileTheSubmissionWaits(bool mapperFirst)
+    {
+        using var amm = new AmmHarness();
+        amm.RequireArea();
 
-        // The AMM area is a fixed 256 GiB range with a 32 GiB multimap range after it. A process whose other tests or runtime already hold memory
-        // inside it cannot reserve it, and the cases then have nothing to run against.
-        public bool AreaAvailable => _areaAvailable ??= TryReserveArea();
-
-        private bool? _areaAvailable;
-
-        public CpuContext Context { get; }
-
-        public ulong CommandBuffer { get; }
-
-        public ulong Scratch => _scratch + 0x9000;
-
-        public int PreviousSubmitResult { get; private set; }
-
-        public ulong Offset
+        using var reads = new ReadBuffers(amm, asyncReads: true);
+        using var device = new HeadlessVulkanFixture();
+        if (!GatePrerequisites.Ready(device.Vulkan)) return;
+        using var gpu = new CacheHarness(device.Vulkan!, memory: (PhysicalVirtualMemory)amm.Context.Memory);
+        var previous = GuestGpuMemoryHook.Current;
+        GuestGpuMemoryHook.Attach(gpu.Gpu);
+        try
         {
-            get
+            const ulong address = AreaStart + 0x110000;
+            amm.Give(0x200000, auto: true);
+            var file = reads.File("record.bin", [1, 2, 3, 4]);
+            amm.Record(c => c.Map(address, Page, 0, CpuGpuReadWrite));
+            AmprExports.AmprSubmission producer;
+            if (mapperFirst)
             {
-                Assert.True(Context.TryReadUInt32(CommandBuffer + 4, out var offset));
-                return offset;
+                reads.Write(reads.Status, 1)(amm.Context, amm.CommandBuffer);
+                reads.Wait(reads.Label, 1)(amm.Context, amm.CommandBuffer);
+                producer = amm.SubmitRaw(amm.Context);
             }
-        }
-
-        public ulong Count
-        {
-            get
+            else
             {
                 amm.Submit();
                 producer = reads.Submit(0, 1, reads.Read(file, address, 4),
