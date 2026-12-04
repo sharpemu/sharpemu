@@ -296,8 +296,11 @@ internal static unsafe partial class VulkanVideoPresenter
             _presenter.RunPendingCommands();
         }
 
-        public void SetDebugInformation(RecordedOperation operation, ulong submitId, uint argument0, uint argument1, uint argument2, uint argument3, ulong argument4) =>
-            CurrentRecording().SetDebugInfo((uint)operation, submitId, argument0, argument1, argument2, argument3, argument4);
+        public void SetDebugInformation(RecordedOperation operation, ulong submitId, uint argument0, uint argument1, uint argument2, uint argument3, ulong argument4)
+        {
+            var recording = CurrentRecording();
+            recording.SetDebugInfo((uint)operation, submitId, argument0, argument1, argument2, argument3, argument4);
+        }
 
         // The part of the range that is mapped from its start; unmapped starts are fatal as the executor cannot bind them.
         public ulong ClampMappedSize(ulong address, ulong size)
