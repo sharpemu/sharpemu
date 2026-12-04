@@ -30,7 +30,8 @@ public sealed class AmprSetBufferTests
         Write(context, SecondOutput, 2);
 
         Assert.Equal(0, AmprExports.SubmitCommandBuffer(context, CommandBuffer, AmprExports.AmprEngine.Apr, 0x7201, null, out var submission));
-        Assert.True(submission!.CompletedInline);
+        Assert.Equal(!AmprExports.AsyncAprBuffers, submission!.CompletedInline);
+        Assert.True(submission.Wait(TimeSpan.FromSeconds(10)));
         Assert.Equal(1UL, Read(context, Output));
         Assert.Equal(2UL, Read(context, SecondOutput));
     }

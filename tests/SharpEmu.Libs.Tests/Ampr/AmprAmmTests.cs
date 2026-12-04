@@ -12,6 +12,7 @@ using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Vulkan;
 using SharpEmu.Libs.Tests.Kernel;
 using System.Buffers.Binary;
+using System.Diagnostics;
 using Xunit;
 
 namespace SharpEmu.Libs.Tests.Ampr;
@@ -35,14 +36,11 @@ public sealed class AmprAmmTests
     private const ulong AmmRecordSize = 0x20;
     private const ulong AmmPrtRecordSize = 0x10;
 
-    [Fact]
+    [AmmFact]
     public void AllocatePaForPrtBacksTheRangeSoItCanBeWrittenAndRead()
     {
         using var amm = new AmmHarness();
-        if (!amm.AreaAvailable)
-        {
-            return;
-        }
+        amm.RequireArea();
 
         amm.Give(0x40_0000, auto: true);
         var prt = AreaStart + 0x400_0000;
@@ -59,14 +57,11 @@ public sealed class AmprAmmTests
     }
 
     // The failing title call: a 400 MiB range at 0x8400000000 followed by a copy into it.
-    [Fact]
+    [AmmFact]
     public void AllocatePaForPrtBacksARangeWithoutAPrecedingMapAsPrt()
     {
         using var amm = new AmmHarness(backingBytes: 0x1000_0000);
-        if (!amm.AreaAvailable)
-        {
-            return;
-        }
+        amm.RequireArea();
 
         amm.Give(0x800_0000, auto: true);
         var range = 0x84_0000_0000UL;
@@ -81,14 +76,11 @@ public sealed class AmprAmmTests
         Assert.Equal(0xCDUL, amm.Read(range + size - 8));
     }
 
-    [Fact]
+    [AmmFact]
     public void AllocatePaForPrtFailsAsAWholeWhenThePoolIsTooSmall()
     {
         using var amm = new AmmHarness();
-        if (!amm.AreaAvailable)
-        {
-            return;
-        }
+        amm.RequireArea();
 
         amm.Give(0x20_0000, auto: true);
         var prt = AreaStart + 0x500_0000;
@@ -105,14 +97,11 @@ public sealed class AmprAmmTests
         Assert.Equal(7UL, amm.Read(prt));
     }
 
-    [Fact]
+    [AmmFact]
     public void UnmapToPrtReturnsBackedPagesToThePoolAndKeepsTheRangePrt()
     {
         using var amm = new AmmHarness();
-        if (!amm.AreaAvailable)
-        {
-            return;
-        }
+        amm.RequireArea();
 
         amm.Give(0x40_0000, auto: true);
         var prt = AreaStart + 0x600_0000;
@@ -134,14 +123,11 @@ public sealed class AmprAmmTests
         Assert.Equal(Eagain, amm.Submit(expect: Eagain));
     }
 
-    [Fact]
+    [AmmFact]
     public void UnmapToPrtOnARangeThatIsNotPrtFails()
     {
         using var amm = new AmmHarness();
-        if (!amm.AreaAvailable)
-        {
-            return;
-        }
+        amm.RequireArea();
 
         amm.Give(0x20_0000, auto: true);
         var range = AreaStart + 0x700_0000;
@@ -153,14 +139,11 @@ public sealed class AmprAmmTests
         Assert.Equal(Einval, amm.Submit(expect: Einval));
     }
 
-    [Fact]
+    [AmmFact]
     public void AnAllocateOverBackedPagesChangesTheirProtectionAndBacksTheRest()
     {
         using var amm = new AmmHarness();
-        if (!amm.AreaAvailable)
-        {
-            return;
-        }
+        amm.RequireArea();
 
         amm.Give(0x20_0000, auto: true);
         var prt = AreaStart + 0x800_0000;
@@ -183,14 +166,11 @@ public sealed class AmprAmmTests
         Assert.False(amm.TryRead(prt + 6 * Page, out _));
     }
 
-    [Fact]
+    [AmmFact]
     public void RemapIntoPrtMovesTheSourcePagesIntoAPrtRange()
     {
         using var amm = new AmmHarness();
-        if (!amm.AreaAvailable)
-        {
-            return;
-        }
+        amm.RequireArea();
 
         amm.Give(0x20_0000, auto: true);
         var prt = AreaStart + 0x900_0000;
@@ -210,14 +190,11 @@ public sealed class AmprAmmTests
         amm.Submit();
     }
 
-    [Fact]
+    [AmmFact]
     public void RemapIntoPrtNeedsAPrtDestination()
     {
         using var amm = new AmmHarness();
-        if (!amm.AreaAvailable)
-        {
-            return;
-        }
+        amm.RequireArea();
 
         amm.Give(0x20_0000, auto: true);
         var dest = AreaStart + 0xA00_0000;
@@ -231,14 +208,11 @@ public sealed class AmprAmmTests
         amm.Write(source, 5);
     }
 
-    [Fact]
+    [AmmFact]
     public void RemapMovesPagesAndKeepsTheirContent()
     {
         using var amm = new AmmHarness();
-        if (!amm.AreaAvailable)
-        {
-            return;
-        }
+        amm.RequireArea();
 
         amm.Give(0x20_0000, auto: true);
         var source = AreaStart + 0xB00_0000;
@@ -260,14 +234,11 @@ public sealed class AmprAmmTests
         amm.Write(AreaStart + 0xB40_0000 + 0x7D * Page, 3);
     }
 
-    [Fact]
+    [AmmFact]
     public void RemapOntoItselfChangesTheProtectionOnly()
     {
         using var amm = new AmmHarness();
-        if (!amm.AreaAvailable)
-        {
-            return;
-        }
+        amm.RequireArea();
 
         amm.Give(0x20_0000, auto: true);
         var range = AreaStart + 0xB80_0000;
@@ -282,14 +253,11 @@ public sealed class AmprAmmTests
         Assert.Equal(CpuRead, amm.Protection(range));
     }
 
-    [Fact]
+    [AmmFact]
     public void MultiMapMapsTheSamePagesAtASecondAddress()
     {
         using var amm = new AmmHarness();
-        if (!amm.AreaAvailable)
-        {
-            return;
-        }
+        amm.RequireArea();
 
         amm.Give(0x20_0000, auto: true);
         var source = AreaStart + 0xC00_0000;
@@ -306,14 +274,11 @@ public sealed class AmprAmmTests
     }
 
     // The pages go back to the pool only when the last view of them is unmapped.
-    [Fact]
+    [AmmFact]
     public void AMultiMappedPageStaysOutOfThePoolUntilEveryViewIsUnmapped()
     {
         using var amm = new AmmHarness();
-        if (!amm.AreaAvailable)
-        {
-            return;
-        }
+        amm.RequireArea();
 
         amm.Give(0x20_0000, auto: true);
         var source = AreaStart + 0xD00_0000;
@@ -337,14 +302,11 @@ public sealed class AmprAmmTests
         amm.Submit();
     }
 
-    [Fact]
+    [AmmFact]
     public void MultiMapOverItsOwnSourceIsRejected()
     {
         using var amm = new AmmHarness();
-        if (!amm.AreaAvailable)
-        {
-            return;
-        }
+        amm.RequireArea();
 
         amm.Give(0x20_0000, auto: true);
         var source = AreaStart + 0xE00_0000;
@@ -356,14 +318,11 @@ public sealed class AmprAmmTests
         Assert.Equal(Einval, amm.Submit(expect: Einval));
     }
 
-    [Fact]
+    [AmmFact]
     public void ModifyProtectReplacesOnlyTheMaskedBits()
     {
         using var amm = new AmmHarness();
-        if (!amm.AreaAvailable)
-        {
-            return;
-        }
+        amm.RequireArea();
 
         amm.Give(0x20_0000, auto: true);
         var range = AreaStart + 0xF00_0000;
@@ -382,14 +341,11 @@ public sealed class AmprAmmTests
         Assert.Equal(CpuGpuReadWrite, amm.Protection(range + 3 * Page));
     }
 
-    [Fact]
+    [AmmFact]
     public void ModifyMtypeProtectChangesTheProtectionOfAMappedRange()
     {
         using var amm = new AmmHarness();
-        if (!amm.AreaAvailable)
-        {
-            return;
-        }
+        amm.RequireArea();
 
         amm.Give(0x20_0000, auto: true);
         var range = AreaStart + 0xF80_0000;
@@ -404,14 +360,11 @@ public sealed class AmprAmmTests
         Assert.Equal(CpuRead, amm.Protection(range + Page));
     }
 
-    [Fact]
+    [AmmFact]
     public void ModifyProtectOnAnUnmappedRangeFails()
     {
         using var amm = new AmmHarness();
-        if (!amm.AreaAvailable)
-        {
-            return;
-        }
+        amm.RequireArea();
 
         amm.Give(0x20_0000, auto: true);
         var range = AreaStart + 0xFC0_0000;
@@ -423,14 +376,11 @@ public sealed class AmprAmmTests
         Assert.Equal(Einval, amm.Submit(expect: Einval));
     }
 
-    [Fact]
+    [AmmFact]
     public void MapDirectMapsTheNamedDirectMemoryAndUnmapReleasesIt()
     {
         using var amm = new AmmHarness();
-        if (!amm.AreaAvailable)
-        {
-            return;
-        }
+        amm.RequireArea();
 
         var direct = amm.Give(0x20_0000, auto: false);
         var range = AreaStart + 0x1000_0000;
@@ -445,14 +395,11 @@ public sealed class AmprAmmTests
         Assert.False(amm.TryRead(range, out _));
     }
 
-    [Fact]
+    [AmmFact]
     public void AMapOverMappedPagesReplacesThemAndReturnsTheirPages()
     {
         using var amm = new AmmHarness();
-        if (!amm.AreaAvailable)
-        {
-            return;
-        }
+        amm.RequireArea();
 
         amm.Give(0x20_0000, auto: true);
         var range = AreaStart + 0x1100_0000;
@@ -466,14 +413,11 @@ public sealed class AmprAmmTests
         amm.Write(range + 0x7F * Page, 6);
     }
 
-    [Fact]
+    [AmmFact]
     public void AnUnmapInTheMiddleOfAMapKeepsTheRest()
     {
         using var amm = new AmmHarness();
-        if (!amm.AreaAvailable)
-        {
-            return;
-        }
+        amm.RequireArea();
 
         amm.Give(0x20_0000, auto: true);
         var range = AreaStart + 0x1200_0000;
@@ -491,14 +435,11 @@ public sealed class AmprAmmTests
         Assert.False(amm.TryRead(range + 3 * Page, out _));
     }
 
-    [Fact]
+    [AmmFact]
     public void EveryRecordedCommandTakesOneRecordAndTheMeasureCallsAgree()
     {
         using var amm = new AmmHarness();
-        if (!amm.AreaAvailable)
-        {
-            return;
-        }
+        amm.RequireArea();
 
         amm.Give(0x20_0000, auto: true);
         var a = AreaStart + 0x1300_0000;
@@ -549,14 +490,11 @@ public sealed class AmprAmmTests
         Assert.Equal((int)AmmPrtRecordSize, amm.Measure(AmprExports.AmmMeasureCommandSizeAllocatePaForPrt, a, Page, 0, CpuReadWrite));
     }
 
-    [Fact]
+    [AmmFact]
     public void MeasureCallsRejectWhatTheCommandsWouldReject()
     {
         using var amm = new AmmHarness();
-        if (!amm.AreaAvailable)
-        {
-            return;
-        }
+        amm.RequireArea();
 
         var a = AreaStart + 0x1400_0000;
         Assert.Equal(Einval, amm.Measure(AmprExports.AmmMeasureCommandSizeMap, a, Page, 0, 0x04));
@@ -573,14 +511,11 @@ public sealed class AmprAmmTests
         Assert.Equal(Einval, amm.Measure(AmprExports.AmmMeasureCommandSizeModifyMtypeProtect, a, Page, 1, 0x04, 3));
     }
 
-    [Fact]
+    [AmmFact]
     public void InvalidArgumentsAreRejectedWithoutRecording()
     {
         using var amm = new AmmHarness();
-        if (!amm.AreaAvailable)
-        {
-            return;
-        }
+        amm.RequireArea();
 
         var a = AreaStart + 0x1500_0000;
         var offset = amm.Offset;
@@ -600,14 +535,11 @@ public sealed class AmprAmmTests
         Assert.Equal(0UL, amm.Count);
     }
 
-    [Fact]
+    [AmmFact]
     public void AnUnboundBufferIsPermissionDenied()
     {
         using var amm = new AmmHarness(bindBuffer: false);
-        if (!amm.AreaAvailable)
-        {
-            return;
-        }
+        amm.RequireArea();
 
         var a = AreaStart + 0x1600_0000;
         Assert.Equal(Eperm, amm.Record(c => c.MapAsPrt(a, Page), allowFailure: true));
@@ -616,14 +548,11 @@ public sealed class AmprAmmTests
         Assert.Equal(Eperm, amm.Record(c => c.RemapIntoPrt(a, a + Page, Page, CpuReadWrite), allowFailure: true));
     }
 
-    [Fact]
+    [AmmFact]
     public void AmmUsageStatsReportTheEmptyPagePool()
     {
         using var amm = new AmmHarness();
-        if (!amm.AreaAvailable)
-        {
-            return;
-        }
+        amm.RequireArea();
 
         Assert.Equal(Einval, amm.UsageStats(0));
         Assert.Equal(Efault, amm.UsageStats(0x10));
@@ -648,14 +577,11 @@ public sealed class AmprAmmTests
         Assert.Equal(0xDEADBEEFUL, amm.Read(stats + 8));
     }
 
-    [Fact]
+    [AmmFact]
     public void SubmitVariantsReportAnIdThatWaitAccepts()
     {
         using var amm = new AmmHarness();
-        if (!amm.AreaAvailable)
-        {
-            return;
-        }
+        amm.RequireArea();
 
         amm.Give(0x20_0000, auto: true);
         var range = AreaStart + 0x1700_0000;
@@ -677,14 +603,11 @@ public sealed class AmprAmmTests
         Assert.Equal(Efault, amm.SubmitWithBadId(variant: 2));
     }
 
-    [Fact]
+    [AmmFact]
     public void AFailedCommandIsReportedBySubmitVariant2()
     {
         using var amm = new AmmHarness();
-        if (!amm.AreaAvailable)
-        {
-            return;
-        }
+        amm.RequireArea();
 
         amm.Give(0x20_0000, auto: true);
         amm.Record(c => c.UnmapToPrt(AreaStart + 0x1800_0000, Page));
@@ -694,28 +617,22 @@ public sealed class AmprAmmTests
         Assert.Equal(Einval, amm.PreviousSubmitResult);
     }
 
-    [Fact]
+    [AmmFact]
     public void SetPageTablePoolThresholdSucceeds()
     {
         using var amm = new AmmHarness();
-        if (!amm.AreaAvailable)
-        {
-            return;
-        }
+        amm.RequireArea();
 
         amm.Context[CpuRegister.Rdi] = 50;
         Assert.Equal(0, AmprExports.AmmSetPageTablePoolOccupancyNotificationThreshold(amm.Context));
     }
 
     // The aliasing refcount must not lose pages when a title maps, aliases and unmaps in different orders.
-    [Fact]
+    [AmmFact]
     public void RemapKeepsPoolReferencesWhenSourceAndAliasMove()
     {
         using var amm = new AmmHarness();
-        if (!amm.AreaAvailable)
-        {
-            return;
-        }
+        amm.RequireArea();
 
         amm.Give(0x20_0000, auto: true);
         var source = AreaStart + 0x1900_0000;
@@ -1261,14 +1178,11 @@ public sealed class AmprAmmTests
     // its range; both used to fail because the AMM reservation reached 0xFC_0000_0000. Whether the host has those
     // addresses free depends on what else runs in the process (a GPU driver may hold them), so this checks that the
     // AMM reservation ends below them rather than reserving them for real.
-    [Fact]
+    [AmmFact]
     public void TheAmmReservationEndsBelowTheTopOfTheUserRange()
     {
         using var amm = new AmmHarness();
-        if (!amm.AreaAvailable)
-        {
-            return;
-        }
+        amm.RequireArea();
 
         Assert.True(AmprExports.ContainsAmmRange(0xC0_0000_0000UL - Page, Page));
         Assert.False(AmprExports.ContainsAmmRange(0xC0_0000_0000UL, Page));
@@ -1276,46 +1190,129 @@ public sealed class AmprAmmTests
         Assert.False(AmprExports.ContainsAmmRange(0xFB_1C3A_0000UL, 0xE3C6_0000UL));
     }
 
-    private sealed class AmmHarness : IDisposable
+    [AmmTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DeviceAprPiecesPublishInOrderBeforeCompletionAndUnmap(bool asyncReads)
     {
-        private const ulong CommandBufferObject = 0x100;
-        private readonly BackedKernelMemory _kernel;
-        private readonly ulong _scratch;
-        private readonly ulong _backingBytes;
-        private readonly StringWriter _err = new();
-        private readonly TextWriter _oldErr;
+        using var amm = new AmmHarness();
+        amm.RequireArea();
+        using var device = new HeadlessVulkanFixture();
+        if (!GatePrerequisites.Ready(device.Vulkan)) return;
 
-        public AmmHarness(ulong backingBytes = 0x800_0000, bool bindBuffer = true)
+        using var gpu = new CacheHarness(device.Vulkan!, backing: _ => (IGuestBackedSpace)amm.Context.Memory);
+        using var reads = new ReadBuffers(amm, asyncReads);
+        const int piece = 256 * 1024, size = 2 * piece;
+        const ulong destination = AreaStart + 0x13000000, alias = destination + 0x200000;
+        amm.Give(0x400000, auto: true);
+        amm.Record(c => c.Map(destination, size, 0, CpuGpuReadWrite));
+        amm.Record(c => c.MultiMap(alias, destination, size, CpuGpuReadWrite));
+        amm.Submit();
+        var bytes = new byte[size + 1];
+        new System.Random(17).NextBytes(bytes);
+        var file = reads.File("pieces.bin", bytes);
+        byte[] tail = [1, 2, 3, 4, 5, 6, 7];
+        var overlay = reads.File("overlay.bin", tail);
+
+        var observer = new CpuContext(amm.Context.Memory, Generation.Gen5);
+        var scratch = amm.Allocate(4096);
+        observer[CpuRegister.Rdi] = scratch;
+        Assert.Equal(0, KernelEventQueueCompatExports.KernelCreateEqueue(observer));
+        ulong queue = amm.Read(scratch);
+        observer[CpuRegister.Rdi] = queue;
+        observer[CpuRegister.Rsi] = 17;
+        Assert.Equal(0, KernelEventQueueCompatExports.KernelAddAmprEvent(observer));
+        int PollEvent()
         {
-            AmprExports.ResetAmmStateForTests();
-            _backingBytes = backingBytes;
-            _oldErr = Console.Error;
-            Console.SetError(_err);
-            _kernel = new BackedKernelMemory(backingBytes);
-            Context = _kernel.Context;
-            _scratch = _kernel.Memory.AllocateAt(0, 0x10000, false);
-            Assert.True(_scratch != 0);
-            CommandBuffer = _scratch + CommandBufferObject;
-            var records = _scratch + 0x1000;
-            Context[CpuRegister.Rdi] = CommandBuffer;
-            Assert.Equal(0, AmprExports.AmmCommandBufferConstructor(Context));
-            if (bindBuffer)
+            observer[CpuRegister.Rdi] = queue;
+            observer[CpuRegister.Rsi] = scratch + 64;
+            observer[CpuRegister.Rdx] = 1;
+            observer[CpuRegister.Rcx] = scratch + 128;
+            observer[CpuRegister.R8] = scratch + 192; // zero timeout
+            return KernelEventQueueCompatExports.KernelWaitEqueue(observer);
+        }
+
+        using var release = new ManualResetEventSlim();
+        using var firstPiece = new ManualResetEventSlim();
+        using var otherPiece = new ManualResetEventSlim();
+        using var otherRecord = new ManualResetEventSlim();
+        var timeout = ReadBuffers.Timeout;
+        AmprExports.ResetCounters();
+        AmprExports.BeforeAprPieceReadForTests = (id, offset) =>
+        {
+            if (id == overlay) otherRecord.Set();
+            if (id != file) return;
+            if (offset == piece) otherPiece.Set();
+            if (offset != 1) return;
+            firstPiece.Set();
+            if (!release.Wait(timeout + timeout)) throw new TimeoutException();
+        };
+        var first = Task.Run(() => reads.Submit(0, 0x7517,
+            reads.Read(file, destination, size, 1), reads.Read(overlay, destination + piece - 1, 12),
+            reads.Write(reads.Status, 1), (c, b) =>
             {
-                Context[CpuRegister.Rdi] = CommandBuffer;
-                Context[CpuRegister.Rsi] = records;
-                Context[CpuRegister.Rdx] = 0x8000;
-                Assert.Equal(0, AmprExports.CommandBufferSetBuffer(Context));
-            }
-        }
-        private bool TryReserveArea()
+                c[CpuRegister.Rdi] = b;
+                c[CpuRegister.Rsi] = 115;
+                c[CpuRegister.Rdx] = 1;
+                c[CpuRegister.Rcx] = 17;
+                c[CpuRegister.R8] = 0;
+                c[CpuRegister.R9] = 1;
+                Assert.Equal(0, AmprExports.CommandBufferWriteCounter0400(c));
+            }, (c, b) =>
+            {
+                c[CpuRegister.Rdi] = b;
+                c[CpuRegister.Rsi] = queue;
+                c[CpuRegister.Rdx] = 17;
+                c[CpuRegister.Rcx] = 23;
+                Assert.Equal(0, AmprExports.CommandBufferWriteKernelEventQueueOnCompletion(c));
+            }));
+        Task<AmprExports.AmprSubmission>? second = null;
+        try
         {
-            Context[CpuRegister.Rdi] = Scratch + 0x400;
-            Context[CpuRegister.Rsi] = Scratch + 0x408;
-            Context[CpuRegister.Rdx] = Scratch + 0x410;
-            Context[CpuRegister.Rcx] = Scratch + 0x418;
-            Assert.Equal(0, AmprExports.AmmGetVirtualAddressRanges(Context));
-            return AmprExports.ContainsAmmRange(AreaStart, Page);
+            Assert.True(firstPiece.Wait(timeout), "first host read never began");
+            Assert.True(otherPiece.Wait(timeout), "a second piece of the same record could not run");
+            Assert.True(otherRecord.Wait(timeout), "the adjacent record could not run");
+            second = Task.Run(() => reads.Submit(1, 0x7517, reads.Read(overlay, alias + 32, 7), reads.Write(reads.Label, 2)));
+            if (asyncReads) Assert.False((await second.WaitAsync(timeout)).CompletedInline);
+            amm.Record(c => c.Unmap(destination, size));
+            var unmap = amm.SubmitWithId(2);
+            Assert.True(amm.TryRead(destination, out _), "destination unmapped while read held");
+            Assert.Equal(0UL, amm.Read(reads.Status));
+            Assert.Equal(0UL, amm.Read(reads.Label));
+            Assert.Equal(0UL, AmprExports.ReadCounter(115, 1));
+            Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_ERROR_TIMED_OUT, PollEvent());
+
+            release.Set();
+            var submitted = await first.WaitAsync(timeout);
+            Assert.Equal(!asyncReads, submitted.CompletedInline);
+            Assert.True(submitted.Wait(timeout), "first completion timed out");
+            Assert.Equal(0, submitted.ExecutionResult);
+            Assert.True((await second.WaitAsync(timeout)).Wait(timeout));
+            Assert.Equal(0, amm.Wait(unmap));
+            Assert.False(amm.TryRead(destination, out _));
+            Assert.Equal(1UL, amm.Read(reads.Status));
+            Assert.Equal(2UL, amm.Read(reads.Label));
+            Assert.Equal(17UL, AmprExports.ReadCounter(115, 1));
+            Assert.Equal(0, PollEvent());
+            Assert.Equal(23UL, amm.Read(scratch + 80));
+
+            var expected = bytes[1..];
+            tail.CopyTo(expected, piece - 1);
+            tail.CopyTo(expected, 32);
+            var source = gpu.Worker.Run(() => gpu.Cache.ObtainBufferForImage(alias, size));
+            Assert.Equal(expected, gpu.ReadBack(source.Buffer, source.Offset, size));
         }
+        finally
+        {
+            release.Set();
+            (await first.WaitAsync(timeout)).Wait(timeout);
+            if (second != null) (await second.WaitAsync(timeout)).Wait(timeout);
+            AmprExports.BeforeAprPieceReadForTests = null;
+            observer[CpuRegister.Rdi] = queue;
+            KernelEventQueueCompatExports.KernelDeleteEqueue(observer);
+            gpu.Shutdown();
+        }
+    }
 
 
         // The AMM area is a fixed 256 GiB range with a 32 GiB multimap range after it. A process whose other tests or runtime already hold memory
@@ -2756,6 +2753,11 @@ public sealed class AmprAmmTests
         public void Dispose()
         {
             Console.SetError(_oldErr);
+            if (_abandoned)
+            {
+                return;
+            }
+
             _kernel.Dispose();
             AmprExports.ResetAmmStateForTests();
         }

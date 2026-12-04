@@ -312,7 +312,7 @@ public static partial class AmprExports
                 }
                 else
                 {
-                    Monitor.Pulse(_gate);
+                    Monitor.PulseAll(_gate);
                 }
             }
 
