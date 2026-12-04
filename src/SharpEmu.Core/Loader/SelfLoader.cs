@@ -177,9 +177,15 @@ public sealed class SelfLoader : ISelfLoader
             throw new InvalidDataException("Input image is empty.");
         }
 
+        var loadContext = ParseLayout(imageData);
+        var elfHeader = ReadUnmanaged<ElfHeader>(imageData, loadContext.ElfOffset);
+        ValidateElfHeader(elfHeader);
+
+        var isNextGen = elfHeader.AbiVersion == 2;
+        TitleMemoryBudget? memoryBudget = null;
         bool supportsPs5Pro = false;
         var applicationInfo = readParamJson
-            ? TryLoadParamJson(fs, mountRoot, out supportsPs5Pro)
+            ? TryLoadParamJson(fs, mountRoot, isNextGen, out supportsPs5Pro, out memoryBudget)
             : default;
 
         if (clearVirtualMemory)
@@ -191,10 +197,6 @@ public sealed class SelfLoader : ISelfLoader
             _nextTlsModuleId = 1;
             GuestTlsTemplate.Reset();
         }
-
-        var loadContext = ParseLayout(imageData);
-        var elfHeader = ReadUnmanaged<ElfHeader>(imageData, loadContext.ElfOffset);
-        ValidateElfHeader(elfHeader);
 
         var programHeaders = ParseProgramHeaders(imageData, loadContext, elfHeader);
         var hasTlsSegment = TryGetProgramHeader(programHeaders, ProgramHeaderType.Tls, out var processTlsHeader, out _) &&
@@ -208,7 +210,6 @@ public sealed class SelfLoader : ISelfLoader
 
         var totalImageSize = CalculateTotalImageSize(programHeaders);
         Console.WriteLine($"Total image size needed: 0x{totalImageSize:X} ({totalImageSize} bytes)");
-        var isNextGen = elfHeader.AbiVersion == 2;
         var imageBase = DetermineRequestedImageBase(virtualMemory, totalImageSize, isNextGen, clearVirtualMemory);
 
         if (virtualMemory is PhysicalVirtualMemory physicalVm)
@@ -385,7 +386,8 @@ public sealed class SelfLoader : ISelfLoader
             tlsInfo.MemorySize,
             tlsInfo.StaticOffset,
             importedModuleNames,
-            applicationInfo.ConceptId)
+            applicationInfo.ConceptId,
+            isNextGen ? memoryBudget ?? TitleMemoryBudget.ForPs5() : null)
         {
             SupportsPs5Pro = supportsPs5Pro,
         };
@@ -394,9 +396,12 @@ public sealed class SelfLoader : ISelfLoader
     private static (string? Title, string? TitleId, string? Version, string? ConceptId) TryLoadParamJson(
         IFileSystem? fs,
         string? mountRoot,
-        out bool supportsPs5Pro)
+        bool isNextGen,
+        out bool supportsPs5Pro,
+        out TitleMemoryBudget? memoryBudget)
     {
         supportsPs5Pro = false;
+        memoryBudget = null;
         if (fs == null)
         {
             Console.WriteLine("[LOADER] param.json not found (no filesystem provided).");
@@ -423,7 +428,8 @@ public sealed class SelfLoader : ISelfLoader
             return default;
         }
 
-        var applicationInfo = Ps5ParamJsonReader.TryReadPs5Param(fs, foundPath, out supportsPs5Pro);
+        var applicationInfo = Ps5ParamJsonReader.TryReadPs5Param(
+            fs, foundPath, out supportsPs5Pro, out memoryBudget, readMemoryBudget: isNextGen);
         Console.WriteLine($"[LOADER] Loading param.json at {foundPath}");
         Console.WriteLine(
             $"[LOADER] Title: {applicationInfo.Title ?? "(unknown)"}, " +

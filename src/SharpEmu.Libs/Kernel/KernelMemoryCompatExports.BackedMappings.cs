@@ -21,6 +21,7 @@ public static partial class KernelMemoryCompatExports
     private const ulong SparseReservationThreshold = 0x10_0000_0000UL;
     private const ulong SparseReservationBase = 0x40_0000_0000UL;
     private const ulong UserAddressLimit = 0xFC_0000_0000UL;
+    private static bool _titleBudgetActive;
     private static FlexibleBackingPool _flexibleBacking =
         new(GuestMemoryLayout.FlexibleOffset, GuestMemoryLayout.FlexibleBytes);
     private static IGuestBackedSpace? _backingOwner;
@@ -88,6 +89,23 @@ public static partial class KernelMemoryCompatExports
         }
     }
 
+    public static void ConfigureTitleMemory(IGuestBackedSpace? owner, TitleMemoryBudget? budget)
+    {
+        if (owner == null || budget == null) return;
+        lock (_memoryGate)
+        {
+            if ((_backingOwner != null && !ReferenceEquals(_backingOwner, owner)) ||
+                _directAllocations.AvailableBytes != _directAllocations.Capacity || _flexibleBacking.Used != 0)
+                throw new InvalidOperationException("The previous title's memory is still active.");
+            _backingOwner = owner;
+            _titleBudgetActive = true;
+            _directAllocations = new(budget.Value.DirectBytes);
+            // Host section views start at the OS allocation granularity, including for custom budgets.
+            var offset = (budget.Value.DirectBytes + 0xFFFF) & ~0xFFFFUL;
+            _flexibleBacking = new(offset, budget.Value.FlexibleBytes);
+        }
+    }
+
     internal static FlexibleBackingPool SetFlexibleBackingForTests(FlexibleBackingPool pool)
     {
         lock (_memoryGate)
@@ -119,8 +137,17 @@ public static partial class KernelMemoryCompatExports
                 GuestGpuMemoryHook.NoteUnmapped(region.Address, region.Length);
             _mappedRegions.Clear();
             _mappedRegionNames.Clear();
-            _directAllocations.Reset();
-            _flexibleBacking.Reset();
+            if (_titleBudgetActive)
+            {
+                _directAllocations = new(GuestMemoryLayout.DirectBytes);
+                _flexibleBacking = new(GuestMemoryLayout.FlexibleOffset, GuestMemoryLayout.FlexibleBytes);
+                _titleBudgetActive = false;
+            }
+            else
+            {
+                _directAllocations.Reset();
+                _flexibleBacking.Reset();
+            }
             _nextVirtualAddress = 0;
             _backingOwner = null;
         }

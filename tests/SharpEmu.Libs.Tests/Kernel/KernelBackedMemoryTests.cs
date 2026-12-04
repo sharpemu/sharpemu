@@ -19,6 +19,55 @@ namespace SharpEmu.Libs.Tests.Kernel;
 [Collection(KernelMemoryCompatStateCollection.Name)]
 public sealed class KernelBackedMemoryTests
 {
+    [Theory]
+    [InlineData(2UL, false)]
+    [InlineData(298UL, false)]
+    [InlineData(298UL, true)]
+    public void ConfiguredFlexibleMemoryLimitsTheAllocatorAndBothSizeQueries(ulong flexibleMiB, bool pro)
+    {
+        using var test = new BackedKernelMemory(GuestMemoryLayout.BackingBytes);
+        var size = flexibleMiB << 20;
+        var budget = TitleMemoryBudget.ForPs5(size, pro: pro);
+        if (pro)
+            Assert.Equal(TitleMemoryBudget.ForPs5(size).DirectBytes + (1216UL << 20), budget.DirectBytes);
+        KernelMemoryCompatExports.ConfigureTitleMemory(test.Memory, budget);
+        var ctx = test.Context;
+
+        ulong Query(Func<CpuContext, int> export)
+        {
+            ctx[CpuRegister.Rdi] = test.Output;
+            Assert.Equal(0, export(ctx));
+            Assert.True(ctx.TryReadUInt64(test.Output, out var value));
+            return value;
+        }
+
+        _ = KernelMemoryCompatExports.KernelGetDirectMemorySize(ctx);
+        Assert.Equal(budget.DirectBytes, ctx[CpuRegister.Rax]);
+        Assert.Equal(size, Query(KernelMemoryCompatExports.KernelConfiguredFlexibleMemorySize));
+        Assert.Equal(size, Query(KernelMemoryCompatExports.KernelAvailableFlexibleMemorySize));
+        test.Allocate(budget.DirectBytes - 0x4000, 0x4000);
+        var address = test.Flexible(0x4000);
+        Assert.Equal(size - 0x4000, Query(KernelMemoryCompatExports.KernelAvailableFlexibleMemorySize));
+        Assert.True(ctx.TryWriteUInt64(test.Output, 0));
+        ctx[CpuRegister.Rdi] = test.Output;
+        ctx[CpuRegister.Rsi] = size;
+        ctx[CpuRegister.Rdx] = 0x33;
+        ctx[CpuRegister.Rcx] = 0;
+        Assert.Equal(unchecked((int)0x8002000C), KernelMemoryCompatExports.KernelMapFlexibleMemory(ctx));
+        Assert.Equal(0, test.Unmap(address, 0x4000));
+        Assert.Equal(size, Query(KernelMemoryCompatExports.KernelAvailableFlexibleMemorySize));
+    }
+
+    [Fact]
+    public void ProTitlePageTablesAreCheckedAgainstTheProBudget()
+    {
+        const ulong MiB = 1UL << 20;
+        Assert.Equal(TitleMemoryBudget.ForPs5(), TitleMemoryBudget.ForPs5(448 * MiB, ammTableMiB: 12352));
+        var budget = TitleMemoryBudget.ForPs5(448 * MiB, ammTableMiB: 12352, pro: true);
+        Assert.Equal(1216 * MiB, budget.DirectBytes);
+        Assert.Equal(448 * MiB, budget.FlexibleBytes);
+    }
+
     [Fact]
     public void BatchRemapCanExtendAnUnmappedReservationWithoutOverwritingMappings()
     {

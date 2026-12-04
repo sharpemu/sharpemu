@@ -110,7 +110,7 @@ public static partial class KernelMemoryCompatExports
     private static readonly object _ioTraceGate = new();
     private static readonly object _statCacheGate = new();
     private static readonly object _guestMountGate = new();
-    private static readonly DirectMemoryAllocationMap _directAllocations = new(GuestMemoryLayout.DirectBytes);
+    private static DirectMemoryAllocationMap _directAllocations = new(GuestMemoryLayout.DirectBytes);
     private static readonly Dictionary<ulong, LibcHeapAllocation> _libcAllocations = new();
     // Keep mappings in address order for range and virtual-memory queries.
     private static readonly MappedRegionTable _mappedRegions = new();
@@ -3052,7 +3052,7 @@ public static partial class KernelMemoryCompatExports
         LibraryName = "libKernel")]
     public static int KernelGetDirectMemorySize(CpuContext ctx)
     {
-        ctx[CpuRegister.Rax] = GuestMemoryLayout.DirectBytes;
+        ctx[CpuRegister.Rax] = _directAllocations.Capacity;
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
 
@@ -3098,7 +3098,7 @@ public static partial class KernelMemoryCompatExports
             }
 
             var searchStart = (ulong)searchStartRaw;
-            var searchEnd = Math.Min((ulong)searchEndRaw, GuestMemoryLayout.DirectBytes);
+            var searchEnd = Math.Min((ulong)searchEndRaw, _directAllocations.Capacity);
             if (searchStart >= searchEnd)
             {
                 return MemoryNoSpace;
@@ -3160,9 +3160,7 @@ public static partial class KernelMemoryCompatExports
         ulong available;
         lock (_memoryGate)
         {
-            available = _flexibleBacking.Used >= GuestMemoryLayout.FlexibleBytes
-                ? 0
-                : GuestMemoryLayout.FlexibleBytes - _flexibleBacking.Used;
+            available = _flexibleBacking.Available;
         }
 
         if (!ctx.TryWriteUInt64(outSizeAddress, available))
@@ -3187,7 +3185,7 @@ public static partial class KernelMemoryCompatExports
         }
 
         Span<byte> sizeBytes = stackalloc byte[sizeof(ulong)];
-        BinaryPrimitives.WriteUInt64LittleEndian(sizeBytes, GuestMemoryLayout.FlexibleBytes);
+        BinaryPrimitives.WriteUInt64LittleEndian(sizeBytes, _flexibleBacking.Capacity);
         return ctx.Memory.TryWrite(outSizeAddress, sizeBytes)
             ? (int)OrbisGen2Result.ORBIS_GEN2_OK
             : (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
@@ -3220,7 +3218,7 @@ public static partial class KernelMemoryCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
         }
 
-        var limit = GuestMemoryLayout.DirectBytes;
+        var limit = _directAllocations.Capacity;
         ulong searchStart;
         ulong searchEnd;
 
@@ -3259,7 +3257,7 @@ public static partial class KernelMemoryCompatExports
         lock (_memoryGate)
         {
             _ = ResolveBackingSpace(ctx);
-            if (!TryAllocateDirectMemoryLocked(searchStart, searchEnd, length, align, memoryType, GuestMemoryLayout.DirectBytes, out selectedAddress))
+            if (!TryAllocateDirectMemoryLocked(searchStart, searchEnd, length, align, memoryType, _directAllocations.Capacity, out selectedAddress))
             {
                 TraceDirectMemoryCall(
                     ctx,
@@ -3329,8 +3327,8 @@ public static partial class KernelMemoryCompatExports
         lock (_memoryGate)
         {
             _ = ResolveBackingSpace(ctx);
-            if (!TryAllocateDirectMemoryLocked(0, GuestMemoryLayout.DirectBytes, length,
-                    effectiveAlignment, memoryType, GuestMemoryLayout.DirectBytes, out aligned))
+            if (!TryAllocateDirectMemoryLocked(0, _directAllocations.Capacity, length,
+                    effectiveAlignment, memoryType, _directAllocations.Capacity, out aligned))
                 return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_TRY_AGAIN;
         }
 
@@ -3905,7 +3903,7 @@ public static partial class KernelMemoryCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
         }
 
-        if (offset >= GuestMemoryLayout.DirectBytes)
+        if (offset >= _directAllocations.Capacity)
         {
             // Real hardware returns EACCES here (0x8002000D), not ENOENT.
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_DELETED;

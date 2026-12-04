@@ -215,6 +215,7 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         VideoOutExports.ConfigureApplicationInfo(image.Title, image.TitleId, image.Version,
             proMode: ConsoleHardware.IsPro && image.SupportsPs5Pro);
         KernelMemoryCompatExports.ConfigureApplicationInfo(image.TitleId);
+        KernelMemoryCompatExports.ConfigureTitleMemory(_virtualMemory as IGuestBackedSpace, image.MemoryBudget);
         AddcontEntitlements.ConfigureConceptId(image.ConceptId);
         SaveDataExports.ConfigureApplicationInfo(image.TitleId);
         SystemServiceExports.ConfigureApplicationInfo(image.TitleId, _systemLanguage);

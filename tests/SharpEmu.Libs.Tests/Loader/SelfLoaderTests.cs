@@ -17,6 +17,28 @@ public sealed class SelfLoaderTests
     private const int ProgramHeaderSize = 0x38;
 
     [Theory]
+    [InlineData((byte)2, 312475648UL)]
+    [InlineData((byte)1, null)]
+    public void OnlyNativeExecutablesUseTheTitleMemoryBudget(byte abi, ulong? expected)
+    {
+        var imageData = CreateSelfImage(Ps5SelfMagic, 0x10, 0x1000_0101, 0x32);
+        imageData[SelfHeaderSize + 8] = abi;
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            System.IO.File.WriteAllText(Path.Combine(directory.FullName, "param.json"),
+                """{"kernel":{"flexibleMemorySize":312475648}}""");
+            var image = new SelfLoader().Load(imageData, new VirtualMemory(),
+                new SharpEmu.Core.PhysicalFileSystem(), directory.FullName);
+            Assert.Equal(expected, image.MemoryBudget?.FlexibleBytes);
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [Theory]
     [InlineData(Ps4SelfMagic, (byte)0x00, 0x0000_0101u, (ushort)0x22)]
     [InlineData(Ps5SelfMagic, (byte)0x00, 0x0000_0101u, (ushort)0x22)]
     [InlineData(Ps5SelfMagic, (byte)0x10, 0x1000_0101u, (ushort)0x32)]
