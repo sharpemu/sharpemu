@@ -480,18 +480,13 @@ public static partial class Gen5SpirvTranslator
                 uint enter = 0, leave = 0;
                 for (var axis = 0u; axis < 3; axis++)
                 {
-                    var min = BoxBound(nodeAddress, fp16, child, axis);
-                    var max = BoxBound(nodeAddress, fp16, child, axis + 3);
-                    _module.AddName(min, $"{label}Child{child}Min{axis}");
-                    _module.AddName(max, $"{label}Child{child}Max{axis}");
-                    var planeMin = FMul(FSub(min, origin[(int)axis]), inverseDirection[(int)axis]);
-                    var planeMax = FMul(FSub(max, origin[(int)axis]), inverseDirection[(int)axis]);
-                    var positive = FCompare(SpirvOp.FOrdGreaterThanEqual, inverseDirection[(int)axis], zero);
-                    var near = SelectF(positive, planeMin, planeMax);
-                    var far = SelectF(positive, planeMax, planeMin);
-                    // HLSL max3/min3: NaN operands propagate, so the NaN check below sees them.
-                    enter = axis == 0 ? near : NanMax(enter, near);
-                    leave = axis == 0 ? far : NanMin(leave, far);
+                    var planeMin = Bitcast(_uintType, planes[child, axis]);
+                    var planeMax = Bitcast(_uintType, planes[child, axis + 3]);
+                    var near = SelectU(positive[axis], planeMin, planeMax);
+                    var far = SelectU(positive[axis], planeMax, planeMin);
+                    // gfx1030 reductions ignore an individual NaN plane (including 0 * infinity).
+                    enter = axis == 0 ? near : BoxMaxNumber(enter, near);
+                    leave = axis == 0 ? far : BoxMinNumber(leave, far);
                 }
 
                 var nan = LogicalOr(IsNanBits(enter), IsNanBits(leave));
@@ -518,23 +513,23 @@ public static partial class Gen5SpirvTranslator
             }
 
             for (var child = 0; child < 4; child++)
-            {
                 children[child] = SelectU(boxSort, sorted[child], children[child]);
-                _module.AddName(children[child], $"{label}Output{child}");
-            }
             return children;
         }
 
         // Bound 0-2 is the minimum, 3-5 the maximum of one child box.
-        private uint BoxBound(RayNode nodeAddress, bool fp16, uint child, uint bound)
+        private uint BoxBound(RayNode nodeAddress, bool fp16, uint child, uint bound) =>
+            Bitcast(_floatType, BoxBoundBits(nodeAddress, fp16, child, bound));
+
+        private uint BoxBoundBits(RayNode nodeAddress, bool fp16, uint child, uint bound)
         {
             var index = child * 6 + bound;
             if (!fp16)
-                return LoadNodeFloat(nodeAddress, BoxBoundsDword + index);
+                return LoadNodeDword(nodeAddress, BoxBoundsDword + index);
 
             var packed = LoadNodeDword(nodeAddress, BoxBoundsDword + index / 2);
             var bits = index % 2 == 0 ? BitwiseAnd(packed, UInt(0xFFFF)) : ShiftRightLogical(packed, UInt(16));
-            return Bitcast(_floatType, EmitHalfToFloat(bits));
+            return EmitHalfToFloat(bits);
         }
 
         // The larger and smaller of two float bit patterns; a NaN right operand yields the left one.
