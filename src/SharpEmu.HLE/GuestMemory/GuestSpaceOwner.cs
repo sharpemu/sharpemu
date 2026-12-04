@@ -45,7 +45,10 @@ public sealed class GuestSpaceOwner : IDisposable
     private HostAddressRange? _driverAperture;
 
     public GuestSpaceOwner(IHostViewMemory host, ulong backingSize, bool preReserveGuestAddressSpace = false,
-        HostAddressRange? startupReservation = null)
+        HostAddressRange? startupReservation = null) : this(host, backingSize, preReserveGuestAddressSpace, startupReservation, false) { }
+
+    public GuestSpaceOwner(IHostViewMemory host, ulong backingSize, bool preReserveGuestAddressSpace,
+        HostAddressRange? startupReservation, bool demandCommitted)
     {
         _host = host;
         Granularity = host.Granularity;
@@ -56,7 +59,7 @@ public sealed class GuestSpaceOwner : IDisposable
         _startupReservation = startupReservation;
         _preReserveGuestAddressSpace = preReserveGuestAddressSpace;
         PreReserveGuestAddressSpace();
-        _views = new SharedBackingViews(host, backingSize);
+        _views = new SharedBackingViews(host, backingSize, demandCommitted);
         if (!_views.IsAvailable)
         {
             var megabytes = backingSize / (1024 * 1024);
@@ -597,8 +600,14 @@ public sealed class GuestSpaceOwner : IDisposable
 
         var ownedStart = _owned.Keys[ownedIndex];
         var ownedEnd = ownedStart + _owned.Values[ownedIndex];
-        if (address + size > ownedEnd || !TryTakeFreeRange(address, size) || !_host.FreeHole(address, size))
+        if (address + size > ownedEnd || !TryTakeFreeRange(address, size))
         {
+            return false;
+        }
+
+        if (!_host.FreeHole(address, size))
+        {
+            AddFreeRange(address, size);
             return false;
         }
 

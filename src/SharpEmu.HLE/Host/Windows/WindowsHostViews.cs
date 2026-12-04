@@ -27,6 +27,7 @@ internal sealed unsafe partial class WindowsHostViews : IHostViewMemory
     private const uint PAGE_EXECUTE_READWRITE = 0x40;
     private const uint PAGE_EXECUTE_WRITECOPY = 0x80;
     private const uint SEC_COMMIT = 0x8000000;
+    private const uint SEC_RESERVE = 0x4000000;
     private static readonly nint InvalidHandle = -1;
 
     public WindowsHostViews()
@@ -40,7 +41,13 @@ internal sealed unsafe partial class WindowsHostViews : IHostViewMemory
 
     public ulong Granularity { get; }
 
-    public bool TryCreateBacking(ulong size, out HostBackingObject? backing, out HostViewFailure failure)
+    public bool TryCreateBacking(ulong size, out HostBackingObject? backing, out HostViewFailure failure) =>
+        CreateBacking(size, false, out backing, out failure);
+
+    public bool TryCreateDemandCommittedBacking(ulong size, out HostBackingObject? backing, out HostViewFailure failure) =>
+        CreateBacking(size, true, out backing, out failure);
+
+    private static bool CreateBacking(ulong size, bool demandCommitted, out HostBackingObject? backing, out HostViewFailure failure)
     {
         backing = null;
         failure = HostViewFailure.BackingUnavailable;
@@ -49,7 +56,8 @@ internal sealed unsafe partial class WindowsHostViews : IHostViewMemory
             return false;
         }
 
-        var handle = CreateFileMappingW(InvalidHandle, null, PAGE_EXECUTE_READWRITE | SEC_COMMIT, (uint)(size >> 32), (uint)size, null);
+        var handle = CreateFileMappingW(InvalidHandle, null, PAGE_EXECUTE_READWRITE | (demandCommitted ? SEC_RESERVE : SEC_COMMIT),
+            (uint)(size >> 32), (uint)size, null);
         if (handle == 0)
         {
             return false;
@@ -69,10 +77,14 @@ internal sealed unsafe partial class WindowsHostViews : IHostViewMemory
             return false;
         }
 
-        backing = new HostBackingObject((ulong)alias, size, ReleaseBackingObject) { Handle = handle };
+        backing = new HostBackingObject((ulong)alias, size, ReleaseBackingObject) { Handle = handle, DemandCommitted = demandCommitted };
         failure = HostViewFailure.None;
         return true;
     }
+
+    public bool CommitBacking(HostBackingObject backing, ulong offset, ulong size) =>
+        !backing.DemandCommitted || (offset < backing.Size && size <= backing.Size - offset &&
+            (size == 0 || VirtualAlloc((void*)(backing.AliasBase + offset), (nuint)size, MEM_COMMIT, PAGE_READWRITE) != null));
 
     public ulong ReserveHole(ulong address, ulong size)
     {
@@ -198,6 +210,14 @@ internal sealed unsafe partial class WindowsHostViews : IHostViewMemory
             {
                 UnmapViewOfFile2(process, ptr, MEM_PRESERVE_PLACEHOLDER);
                 failure = HostViewFailure.WrongHostAddress;
+                return false;
+            }
+
+            // Commit through the writable alias even for read-only and executable guest views.
+            if (!CommitBacking(backing, offset, size))
+            {
+                UnmapViewOfFile2(process, ptr, MEM_PRESERVE_PLACEHOLDER);
+                failure = HostViewFailure.BackingUnavailable;
                 return false;
             }
 
@@ -355,6 +375,9 @@ internal sealed unsafe partial class WindowsHostViews : IHostViewMemory
 
     [LibraryImport("kernelbase.dll", SetLastError = true)]
     private static partial void* VirtualAlloc2(void* process, void* baseAddress, nuint size, uint allocationType, uint pageProtection, void* extendedParameters, uint parameterCount);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    private static partial void* VirtualAlloc(void* address, nuint size, uint allocationType, uint protection);
 
     [LibraryImport("kernelbase.dll", SetLastError = true)]
     private static partial void* MapViewOfFile3(nint fileMapping, void* process, void* baseAddress, ulong offset, nuint viewSize, uint allocationType, uint pageProtection, void* extendedParameters, uint parameterCount);
