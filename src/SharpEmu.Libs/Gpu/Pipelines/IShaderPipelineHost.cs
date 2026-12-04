@@ -86,6 +86,7 @@ internal interface IShaderPipelineHost
     bool ComputeWave64SubgroupNative => false;
 
     bool ComputeRunsOn32LaneSubgroups(ComputeInputInfo input) => false;
+    uint MaxComputeSharedMemoryBytes => ShaderCompileRequest.OfflineComputeSharedMemoryBytes;
 
     bool MipStatisticsSubgroupReduction => false;
 

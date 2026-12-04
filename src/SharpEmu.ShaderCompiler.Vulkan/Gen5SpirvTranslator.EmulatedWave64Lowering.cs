@@ -83,7 +83,7 @@ public static partial class Gen5SpirvTranslator
             private bool UsesExchange => _context.UsesSubgroupOperations();
 
             public uint ReserveLdsDwords(uint guestDwordCount) =>
-                UsesExchange && !_cooperative && guestDwordCount < LdsDwordCount
+                UsesExchange && !_cooperative
                     ? guestDwordCount + ExchangeTotalDwords
                     : guestDwordCount;
 
@@ -101,14 +101,10 @@ public static partial class Gen5SpirvTranslator
 
                 if (context._lds != 0 && context._stage != Gen5SpirvStage.Mesh && !_cooperative)
                 {
-                    // Metal exposes 32 KiB of threadgroup memory on the Apple
-                    // GPUs we target. Reuse the tail of guest LDS so the
-                    // cross-subgroup bridge stays within that limit.
+                    // Guest DS instructions can address every allocated word, including the last one.
                     _exchange = context._lds;
                     _exchangeElementPointer = context._ldsElementPointer;
-                    _exchangeOffset = context._ldsDwordMask + 1 < LdsDwordCount
-                        ? context._ldsDwordMask + 1
-                        : LdsDwordCount - ExchangeTotalDwords;
+                    _exchangeOffset = context._ldsDwordCount;
                     return;
                 }
 

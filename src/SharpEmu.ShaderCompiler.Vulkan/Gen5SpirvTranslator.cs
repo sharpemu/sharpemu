@@ -327,6 +327,12 @@ public static partial class Gen5SpirvTranslator
         public bool TryCompile(out Gen5SpirvShader shader, out string error, ref ShaderTranslationProfile.Scope profile)
         {
             shader = default!;
+            if (_computeSharedMemoryError is not null)
+            {
+                error = _computeSharedMemoryError;
+                return false;
+            }
+
             error = string.Empty;
             try
             {

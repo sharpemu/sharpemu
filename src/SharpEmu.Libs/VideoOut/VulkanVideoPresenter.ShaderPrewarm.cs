@@ -473,6 +473,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     _supportsShaderSignedZeroInfNanPreserveFloat32, out var compiled, out var layout, out var error,
                     hostWave64Supported: ((IShaderPipelineHost)this).ComputeWave64SubgroupNative,
                     hostComputeSubgroup32: ((IShaderPipelineHost)this).ComputeRunsOn32LaneSubgroups(record.Info),
+                    maxComputeSharedMemoryBytes: ((IShaderPipelineHost)this).MaxComputeSharedMemoryBytes,
                     imageInt64Atomics: ImageInt64AtomicsEnabled,
                     shaderDeviceClock: ShaderDeviceClockEnabled,
                     bindlessHeap: _bindlessHeapSupported,
@@ -779,6 +780,7 @@ internal static unsafe partial class VulkanVideoPresenter
             public uint MaxPushDescriptors => _inner.MaxPushDescriptors;
             public StableImageDescriptorLimits ComputeImageDescriptorLimits => _inner.ComputeImageDescriptorLimits;
             public StableImageDescriptorLimits GraphicsImageDescriptorLimits => _inner.GraphicsImageDescriptorLimits;
+            public uint MaxComputeSharedMemoryBytes => _inner.MaxComputeSharedMemoryBytes;
             public bool ComputeWave64Supported => _inner.ComputeWave64Supported;
             public bool ComputeWave64SubgroupNative => _inner.ComputeWave64SubgroupNative;
             public bool ComputeRunsOn32LaneSubgroups(ComputeInputInfo input) => _inner.ComputeRunsOn32LaneSubgroups(input);

@@ -159,6 +159,7 @@ public static partial class Gen5SpirvTranslator
     private sealed partial class CompilationContext
     {
         private readonly ShaderCompileRequest _request;
+        private readonly string? _computeSharedMemoryError;
         // A program with shader calls reads device addresses and scratch without branches (ResolveCompactDeviceAddress): the
         // driver compiled the conditional forms several times slower in large linked modules. Every other program keeps them.
         private readonly bool _compactMemoryAccess;
@@ -310,6 +311,26 @@ public static partial class Gen5SpirvTranslator
             {
                 _waveLowering = new EmulatedWave64Lowering(this);
             }
+            if (_stage == Gen5SpirvStage.Compute)
+            {
+                var guestBytes = UsesLds() ? ComputeLdsGuestDwordCount() * sizeof(uint) : 0u;
+                var exchangeBytes = _waveLowering is EmulatedWave64Lowering emulated
+                    ? emulated.ComputeExchangeDwords * (ulong)sizeof(uint) : 0;
+                if (guestBytes + exchangeBytes > request.MaxComputeSharedMemoryBytes)
+                {
+                    if (guestBytes > request.MaxComputeSharedMemoryBytes || !request.HostComputeSubgroup32 || request.CooperativeWave64Workgroup)
+                    {
+                        _computeSharedMemoryError = $"Compute requires {guestBytes} guest LDS bytes and {exchangeBytes} wave exchange bytes, " +
+                            $"exceeding the device limit of {request.MaxComputeSharedMemoryBytes} bytes.";
+                    }
+                    else
+                    {
+                        _pairedLanes = true;
+                        _waveLowering = new PairedWave64Lowering(this);
+                    }
+                }
+            }
+
             _requiredVertexOutputCount = request.RequiredVertexOutputCount;
             _pixelInputEnable = request.PixelInputEnable;
             _pixelInputAddress = request.PixelInputAddress;

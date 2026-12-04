@@ -117,13 +117,15 @@ public partial class Wave64HalfMaskDeviceTests(HeadlessVulkanFixture fixture) : 
         }
 
         var (plan, resources, layout) = Prepare(program, usesDispatchThreadLimits: dispatchLimits is not null);
+        Assert.NotNull(fixture.Vulkan);
         var request = new ShaderCompileRequest(plan, resources, layout)
         {
             LocalSizeX = sizeX, LocalSizeY = sizeY, ThreadCountX = fixedThreadsX ?? sizeX, ThreadCountY = fixedThreadsY ?? sizeY,
-            WaveSize = 64, LocalDataShareDwords = localDataShareDwords, HostComputeSubgroup32 = HostSubgroup32,
+            WaveSize = waveSize, LocalDataShareDwords = localDataShareDwords, HostComputeSubgroup32 = HostSubgroup32,
+            MaxComputeSharedMemoryBytes = Math.Min(maxSharedMemoryBytes, fixture.Vulkan.DeviceInfo.MaxComputeSharedMemoryBytes),
         };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
-        if (HostSubgroup32 && laneLocal is { } oneLanePerInvocation)
+        if (HostSubgroup32 && waveSize == 64 && laneLocal is { } oneLanePerInvocation)
         {
             var halfWavesEnabled = Environment.GetEnvironmentVariable("SHARPEMU_WAVE64_LANE_LOCAL") != "0";
             var paired = Gen5SpirvTranslator.PairsWave64Lanes(Environment.GetEnvironmentVariable("SHARPEMU_WAVE64_PAIRED"), threads);
@@ -139,7 +141,6 @@ public partial class Wave64HalfMaskDeviceTests(HeadlessVulkanFixture fixture) : 
             Assert.Equal(expectedSize, LocalSize(shader.Spirv));
         }
 
-        Assert.NotNull(fixture.Vulkan);
         using var harness = new ImageTestHarness(fixture.Vulkan);
         using var runner = new LayoutComputeRunner(harness, request, probe?.Invoke(shader.Spirv) ?? shader.Spirv);
         var output = runner.CreateBuffer(threads * 4);

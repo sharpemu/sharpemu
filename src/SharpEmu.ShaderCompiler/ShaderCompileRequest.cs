@@ -127,6 +127,8 @@ public readonly record struct MeshShaderConfiguration(
 // program, its resource plan applied to one specialization, and the binding layout.
 public sealed class ShaderCompileRequest
 {
+    // Target for offline translation without a physical device. Device-backed callers supply the queried limit.
+    public const uint OfflineComputeSharedMemoryBytes = 48 * 1024;
     public const uint UnboundedThreadCount = uint.MaxValue;
     public const int WrittenRangeDwordCount = 3;
     public bool TraceDeviceAddressFaults { get; init; }
@@ -340,6 +342,7 @@ public sealed class ShaderCompileRequest
     // True when the pipeline runs on a 64-lane host subgroup, so one subgroup is one guest Wave64.
     public bool HostWave64Supported { get; init; }
     public bool HostComputeSubgroup32 { get; init; }
+    public uint MaxComputeSharedMemoryBytes { get; init; } = OfflineComputeSharedMemoryBytes;
     public bool EnableExecGuardElision { get; init; } = true;
     public bool IeeeMode { get; init; }
     public uint ScratchDwords { get; init; }

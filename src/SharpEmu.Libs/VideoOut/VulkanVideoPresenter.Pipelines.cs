@@ -137,6 +137,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
         bool IShaderPipelineHost.ComputeWave64Supported => Volatile.Read(ref _nativeSubgroupSize) >= 64;
 
+        uint IShaderPipelineHost.MaxComputeSharedMemoryBytes => _deviceInfo!.MaxComputeSharedMemoryBytes;
+
         bool IShaderPipelineHost.ComputeRunsOn32LaneSubgroups(ComputeInputInfo input) =>
             _fixedComputeSubgroup32 || RequiresComputeSubgroup32(input);
 

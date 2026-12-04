@@ -69,6 +69,7 @@ public sealed unsafe class GpuDeviceInfo : IImageFormatSupport
         NonCoherentAtomSize = Math.Max(properties.Limits.NonCoherentAtomSize, 1);
         MaxStorageBufferRange = properties.Limits.MaxStorageBufferRange;
         MaxMemoryAllocationCount = properties.Limits.MaxMemoryAllocationCount;
+        MaxComputeSharedMemoryBytes = properties.Limits.MaxComputeSharedMemorySize;
         MaxComputeWorkGroupCount = (properties.Limits.MaxComputeWorkGroupCount[0], properties.Limits.MaxComputeWorkGroupCount[1], properties.Limits.MaxComputeWorkGroupCount[2]);
         Slabs = new GpuMemorySlabs(this);
         MappedDeviceLocalBudget = PlanMappedDeviceLocalBudget();
@@ -171,6 +172,7 @@ public sealed unsafe class GpuDeviceInfo : IImageFormatSupport
 
     public uint MaxMemoryAllocationCount { get; }
 
+    public uint MaxComputeSharedMemoryBytes { get; }
     public (uint X, uint Y, uint Z) MaxComputeWorkGroupCount { get; }
 
     public uint MemoryTypeCount => _memoryProperties.MemoryTypeCount;
