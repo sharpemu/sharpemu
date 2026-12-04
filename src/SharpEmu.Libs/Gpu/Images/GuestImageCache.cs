@@ -627,7 +627,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             metadata.Size = Math.Max(metadata.Size, request.Description.DccSliceSize * request.Description.TransferLayers);
             metadata.RangeSize = Math.Max(metadata.RangeSize, request.Description.Metadata.Range.Size);
             metadata.NativeColorClear = request.Description.Metadata.NativeColorClear;
-            metadata.DccSliceCount = request.Description.TransferLayers;
+            metadata.SliceCount = request.Description.TransferLayers;
             image.MetadataRegistration = metadata;
         }
 
@@ -700,6 +700,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
                 metadata = ReplaceSurfaceMetadata(address, metadata,
                     new SurfaceMetadata { Kind = SurfaceMetadataKind.HTile, ClearMask = image.Description.HtileClearMask });
             }
+            metadata.SliceCount = image.Description.Resources.Layers;
             metadata.RangeSize = Math.Max(metadata.RangeSize, request.Description.Metadata.Range.Size);
             image.MetadataRegistration = metadata;
         }

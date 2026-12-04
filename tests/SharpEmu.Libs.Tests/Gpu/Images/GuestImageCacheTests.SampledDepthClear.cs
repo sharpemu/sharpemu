@@ -31,6 +31,26 @@ public sealed partial class GuestImageCacheTests
     }
 
     [Fact]
+    public void RawUintTexture_ReadsThePendingHtileClearAsFloatBits()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var depth = HtileDepth(address, address + 0x10000, 1);
+        harness.Acquire(ref depth);
+        harness.Images.NoteDepthClearValue(address + 0x10000, 0.25f);
+        Assert.True(harness.Images.ClearMetadata(address + 0x10000));
+
+        var texture = LinearRequest(address, 64, Format.R32Uint, GuestPixelFormat.Bits32UInt,
+            GuestImageType.Color2D, new Extent3D(4, 4, 1), 1, 4, 1);
+        var id = harness.Acquire(ref texture);
+        Assert.Equal(Format.R32Uint, harness.Image(id).Backing.Format);
+        Assert.Equal(Bytes(Enumerable.Repeat(0x3e800000u, 16).ToArray()),
+            harness.ReadImageBytes(harness.Image(id), ImageAspectFlags.ColorBit));
+        harness.Shutdown();
+    }
+
+    [Fact]
     public void SampledDepth_TakesThePendingHtileClearWithTheValueOfItsLastBind()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;

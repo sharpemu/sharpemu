@@ -73,11 +73,11 @@ public sealed unsafe partial class GuestImageCache
                 _surfaceMetadata[metadata.Range.Address] = registration;
                 changed = true;
             }
-            changed |= !ReferenceEquals(_slots[imageIdentifier].MetadataRegistration, registration) || registration.DccSliceCount != layers ||
+            changed |= !ReferenceEquals(_slots[imageIdentifier].MetadataRegistration, registration) || registration.SliceCount != layers ||
                 registration.ClearMask != 0 || registration.FillSize != 0 || registration.FillValue != uint.MaxValue ||
                 registration.RangeSize < metadata.Range.Size || registration.Size < metadata.Range.Size;
             registration.NativeColorClear = true;
-            registration.DccSliceCount = layers;
+            registration.SliceCount = layers;
             if (changed)
             {
                 NoteMetadataChange(metadata.Range.Address);
@@ -178,7 +178,7 @@ public sealed unsafe partial class GuestImageCache
         _slots.TryGet(imageIdentifier) is { } image &&
         _surfaceMetadata.TryGetValue(metadata.Range.Address, out var registration) &&
         !registration.Invalidated && registration.Kind == metadataKind && registration.NativeColorClear &&
-        ReferenceEquals(image.MetadataRegistration, registration) && registration.DccSliceCount == layers &&
+        ReferenceEquals(image.MetadataRegistration, registration) && registration.SliceCount == layers &&
         registration.ClearMask == 0 && registration.FillSize == 0 && registration.FillValue == uint.MaxValue &&
         registration.RangeSize >= metadata.Range.Size && registration.Size >= metadata.Range.Size &&
         _maximumMetadataSize >= metadata.Range.Size && _metadataWriteRanges.Contains(metadata.Range.Address, metadata.Range.Size) &&

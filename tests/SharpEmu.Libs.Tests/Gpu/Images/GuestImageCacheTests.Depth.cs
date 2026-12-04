@@ -363,6 +363,33 @@ public sealed unsafe partial class GuestImageCacheTests
     }
 
     [Fact]
+    public void RawD32UintTexture_ReadsTheWordsWrittenByTheDepthTarget()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var depth = AsDepthTarget(LinearRequest(address, 8, Format.D32Sfloat, GuestPixelFormat.Bits32Float,
+            GuestImageType.Color2D, new Extent3D(2, 1, 1), 1, 4, 1), Format.D32Sfloat);
+        var depthId = harness.Acquire(ref depth);
+        harness.Worker.Run(() =>
+        {
+            var image = harness.Image(depthId);
+            var command = new CommandBuffer(harness.Scheduler.Current.Handle);
+            image.Transition(AccessFlags.TransferWriteBit, null, command);
+            var clear = new ClearDepthStencilValue(0.375f, 0);
+            var range = new ImageSubresourceRange(ImageAspectFlags.DepthBit, 0, 1, 0, 1);
+            harness.Vulkan.Vk.CmdClearDepthStencilImage(command, image.Backing.Handle, ImageLayout.General, &clear, 1, &range);
+        });
+        harness.MarkGpuWritten(depthId);
+        var texture = LinearRequest(address, 8, Format.R32Uint, GuestPixelFormat.Bits32UInt,
+            GuestImageType.Color2D, new Extent3D(2, 1, 1), 1, 4, 1);
+        var textureId = harness.Acquire(ref texture);
+        Assert.Equal(Format.R32Uint, harness.Image(textureId).Backing.Format);
+        Assert.Equal(Bytes(0x3ec00000u, 0x3ec00000u), harness.ReadImageBytes(harness.Image(textureId), ImageAspectFlags.ColorBit));
+        harness.Shutdown();
+    }
+
+    [Fact]
     public void RawD16UintTexture_RecreatesAnIntegerBacking()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;

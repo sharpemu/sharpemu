@@ -218,6 +218,8 @@ public sealed partial class GuestImageCache
 
         var sourceDepth = source.Description.IsDepth;
         var destinationDepth = destination.Description.IsDepth;
+        if (sourceDepth && !destinationDepth && SampleClearsDepth(source))
+            ClearDepthBeforeSample(source);
         var sourceType = source.Backing.ImageType;
         var destinationType = destination.Backing.ImageType;
         var compatibleTypes = sourceType == destinationType ||
@@ -344,12 +346,22 @@ public sealed partial class GuestImageCache
             requested.Data == cachedInfo.Data && SameExtent(requested.Extent, cachedInfo.Extent) && requested.Resources == cachedInfo.Resources &&
             requested.Type == cachedInfo.Type && requested.Pitch == cachedInfo.Pitch && requested.TileMode == cachedInfo.TileMode &&
             !requested.HasStencil && !cachedInfo.HasStencil && !requested.HasMetadata && !cachedInfo.HasMetadata;
+        // A uint sample reads the float's bits. A Vulkan depth view would return a float to the integer sampler.
+        var rawD32Texture =
+            role == ImageRole.Texture && cachedInfo.IsDepth &&
+            cachedInfo.GuestFormat == GuestPixelFormat.Bits32Float && requested.GuestFormat == GuestPixelFormat.Bits32UInt &&
+            requested.PixelFormat == Format.R32Uint && cached.Backing.Samples == 1 && requested.Samples == 1 &&
+            requested.Data == cachedInfo.Data && SameExtent(requested.Extent, cachedInfo.Extent) && requested.Resources == cachedInfo.Resources &&
+            requested.Type == cachedInfo.Type && requested.Pitch == cachedInfo.Pitch && requested.TileMode == cachedInfo.TileMode &&
+            !requested.HasStencil && !cachedInfo.HasStencil && !requested.HasMetadata &&
+            (!cachedInfo.HasMetadata || (cachedInfo.Metadata.Kind == MetadataKind.Htile && cachedInfo.Resources == SubresourceCount.Single));
         var recreate = cachedInfo.Resources < requested.Resources;
         switch (role)
         {
             case ImageRole.Texture:
                 recreate |= requested.IsDepth && !cachedInfo.IsDepth;
                 recreate |= rawD16Texture;
+                recreate |= rawD32Texture;
                 // A color texture that reads neither the depth nor the stencil plane
                 // reinterprets the memory as color, so its bytes move to a color image.
                 recreate |= cachedInfo.IsDepth && !requested.IsDepth &&

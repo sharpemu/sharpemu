@@ -494,7 +494,7 @@ public sealed partial class GuestImageCache
             return true;
         }
 
-        var count = found.Kind == SurfaceMetadataKind.Dcc ? found.DccSliceCount : 32u;
+        var count = found.SliceCount;
         var first = 0u;
         var end = count;
         if (view.Type != ImageViewType.Type3D && view.LayerCount < count && view.BaseLayer < count)
@@ -529,7 +529,6 @@ public sealed partial class GuestImageCache
             if (!OnlyClearsSince(generation, address) || (!clearApplied && AnyCoveredSliceClear(address, in view)))
             {
                 return false;
-            }
         }
 
         if (imageChanged)
@@ -560,7 +559,7 @@ public sealed partial class GuestImageCache
     // array can have more layers than 32 (a game can bind one of 36). CMask and FMask keep 32.
     private static uint SliceLimit(SurfaceMetadata metadata) => metadata.Kind switch
     {
-        SurfaceMetadataKind.Dcc => metadata.DccSliceCount,
+        SurfaceMetadataKind.Dcc => metadata.SliceCount,
         SurfaceMetadataKind.HTile => uint.MaxValue,
         _ => 32,
     };

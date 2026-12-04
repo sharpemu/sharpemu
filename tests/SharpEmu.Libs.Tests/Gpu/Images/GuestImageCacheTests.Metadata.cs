@@ -894,6 +894,25 @@ public sealed partial class GuestImageCacheTests
     }
 
     [Fact]
+    public void ConsumedClears_ChecksTheUpperLayerOfADepthArray()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var metadata = address + 0x10000;
+        var depth = HtileDepth(address, metadata, 36);
+        depth.Description.HtileClearMask = 0;
+        harness.Acquire(ref depth);
+        var generation = harness.Images.MetadataGeneration;
+        Assert.True(harness.Images.SetMetadataSlice(metadata, 35, true));
+        Assert.False(harness.Images.ConsumedClearsOnlyForTest(generation, metadata, LayerView(34, 2)));
+        Assert.True(harness.Images.ConsumedClearsOnlyForTest(generation, metadata, LayerView(32, 3)));
+        Assert.True(harness.Images.SetMetadataSlice(metadata, 35, false));
+        Assert.True(harness.Images.ConsumedClearsOnlyForTest(generation, metadata, LayerView(35, 1)));
+        harness.Shutdown();
+    }
+
+    [Fact]
     public void ConsumedClears_ExcludeRegistrationsInvalidationsAndAnOverflowedRing()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
