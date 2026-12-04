@@ -242,7 +242,8 @@ public static partial class AgcExports
         return ReturnPointer(ctx, cmd);
     }
 
-    // Matches the 4-dword INDIRECT_BUFFER packet CbBranch writes below.
+    private const uint ConditionalIndirectBufferDwords = 14;
+
     [SysAbiExport(
         Nid = "uZW-mqsxkrM",
         ExportName = "sceAgcCbBranchGetSize",
@@ -250,7 +251,7 @@ public static partial class AgcExports
         LibraryName = "libSceAgc")]
     public static int CbBranchGetSize(CpuContext ctx)
     {
-        ctx[CpuRegister.Rax] = 4u * sizeof(uint);
+        ctx[CpuRegister.Rax] = ConditionalIndirectBufferDwords * sizeof(uint);
         return (int)ctx[CpuRegister.Rax];
     }
 
@@ -317,21 +318,33 @@ public static partial class AgcExports
     public static int CbBranch(CpuContext ctx)
     {
         var commandBufferAddress = ctx[CpuRegister.Rdi];
+        var mode = (uint)ctx[CpuRegister.Rsi] & 3u;
+        var comparison = (uint)ctx[CpuRegister.Rdx] & 7u;
+        var address = ctx[CpuRegister.Rcx];
+        var mask = ctx[CpuRegister.R8];
+        var reference = ctx[CpuRegister.R9];
+        var stack = ctx[CpuRegister.Rsp];
         if (commandBufferAddress == 0 ||
-            !TryReadUInt64(ctx, ctx[CpuRegister.Rsp] + (2 * sizeof(ulong)), out var target) ||
-            !TryReadUInt64(ctx, ctx[CpuRegister.Rsp] + (3 * sizeof(ulong)), out var targetDwords))
+            !TryReadUInt32(ctx, stack + 8, out var thenPolicy) ||
+            !TryReadUInt64(ctx, stack + 16, out var thenAddress) ||
+            !TryReadUInt32(ctx, stack + 24, out var thenCount) ||
+            !TryReadUInt32(ctx, stack + 32, out var elsePolicy) ||
+            !TryReadUInt64(ctx, stack + 40, out var elseAddress) ||
+            !TryReadUInt32(ctx, stack + 48, out var elseCount))
         {
             return ReturnPointer(ctx, 0);
         }
 
-        if (!TryEmitCommandDwords(ctx, commandBufferAddress, out var commandAddress, Pm4(4, ItIndirectBuffer, RZero), (uint)(target & 0xFFFF_FFFFUL), (uint)((target >> 32) & 0xFFFFUL), (uint)targetDwords & 0xFFFFFu))
+        if (!TryEmitCommandDwords(ctx, commandBufferAddress, out var commandAddress,
+                Pm4(ConditionalIndirectBufferDwords, ItIndirectBuffer, RZero),
+                mode | (comparison << 8), (uint)address & ~7u, (uint)(address >> 32),
+                (uint)mask, (uint)(mask >> 32), (uint)reference, (uint)(reference >> 32),
+                (uint)thenAddress & ~3u, (uint)(thenAddress >> 32), IndirectTargetControl(thenPolicy, thenCount),
+                (uint)elseAddress & ~3u, (uint)(elseAddress >> 32), IndirectTargetControl(elsePolicy, elseCount)))
         {
             return ReturnPointer(ctx, 0);
         }
 
-        TraceAgc(
-            $"agc.cb_branch buf=0x{commandBufferAddress:X16} cmd=0x{commandAddress:X16} " +
-            $"target=0x{target:X16} dwords={targetDwords}");
         return ReturnPointer(ctx, commandAddress);
     }
 

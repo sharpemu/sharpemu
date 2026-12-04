@@ -344,7 +344,7 @@ public sealed class AgcCommandBufferChainTests
     }
 
     [Fact]
-    public void BranchPatch_EncodesTargetAndSizeAndKeepsTheCallMode()
+    public void BranchPatch_ChangesOnlyTheThenTarget()
     {
         var memory = new FakeCpuMemory(BaseAddress, MemorySize);
         var ctx = new CpuContext(memory, Generation.Gen5);
@@ -356,9 +356,14 @@ public sealed class AgcCommandBufferChainTests
         ctx[CpuRegister.Rcx] = 0x123;
         Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_OK, AgcExports.Unknown7Wa3ae(ctx));
 
-        Assert.Equal(0x1234_5678u, ReadUInt32(memory, branch + 4));
-        Assert.Equal(0xABCDu, ReadUInt32(memory, branch + 8));
-        Assert.Equal(0x2000_0123u, ReadUInt32(memory, branch + 12));
+        Assert.Equal(PacketHeader.Make(14, PacketOpcode.IndirectBuffer), ReadUInt32(memory, branch));
+        Assert.Equal(1u, ReadUInt32(memory, branch + 4));
+        Assert.Equal(WaitLabelAddress, ReadUInt64(memory, branch + 8));
+        Assert.Equal(0x1234_5678u, ReadUInt32(memory, branch + 32));
+        Assert.Equal(0xABCDu, ReadUInt32(memory, branch + 36));
+        Assert.Equal(0x2000_0123u, ReadUInt32(memory, branch + 40));
+        Assert.Equal(0u, ReadUInt32(memory, branch + 44));
+        Assert.Equal(0x3000_0000u, ReadUInt32(memory, branch + 52));
     }
 
     [Fact]

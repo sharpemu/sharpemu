@@ -101,16 +101,18 @@ public static partial class AgcExports
     #pragma warning disable SHEM006
     [SysAbiExport(Nid = "Ikfdt-rIqCE", ExportName = "sceAgcUnknownIkfdt",
         Target = Generation.Gen5, LibraryName = "libSceAgc")]
-    public static int UnknownIkfdt(CpuContext ctx) => PatchIndirectBufferTarget(ctx);
+    public static int UnknownIkfdt(CpuContext ctx) => PatchIndirectBufferTarget(ctx, conditional: false);
 
     // Uncatalogued name; the NID and import library identify this AGC export.
-    // Observed ABI: the one of sceAgcUnknownIkfdt. A title calls it with the packet sceAgcCbBranch returned,
-    // right after writing the NOP it points the branch at.
+    // The conditional packet contains two target records. This export patches the then record.
     [SysAbiExport(Nid = "7Wa3aeJgeVU", ExportName = "sceAgcUnknown7Wa3ae",
         Target = Generation.Gen5, LibraryName = "libSceAgc")]
-    public static int Unknown7Wa3ae(CpuContext ctx) => PatchIndirectBufferTarget(ctx);
+    public static int Unknown7Wa3ae(CpuContext ctx) => PatchIndirectBufferTarget(ctx, conditional: true);
 
-    private static int PatchIndirectBufferTarget(CpuContext ctx)
+    private static uint IndirectTargetControl(uint cachePolicy, uint dwords) =>
+        ((cachePolicy & 3) << 28) | (dwords & 0xFFFFFu);
+
+    private static int PatchIndirectBufferTarget(CpuContext ctx, bool conditional)
     {
         var packet = ctx[CpuRegister.Rdi];
         var cachePolicy = (uint)ctx[CpuRegister.Rsi];
@@ -121,16 +123,17 @@ public static partial class AgcExports
         uint low = 0;
         if (!TryGetPacketIdentity(ctx, packet, out var opcode, out _) ||
             opcode != ItIndirectBuffer ||
-            !TryReadUInt32(ctx, packet, out var header) ||
-            ((header >> 16) & 0x3FFFu) != 2 ||
-            !TryReadUInt32(ctx, packet + 12, out var control))
+            !TryReadUInt32(ctx, packet, out var header) || Pm4Length(header) != expectedDwords ||
+            (conditional && !TryReadUInt32(ctx, targetField, out low)) ||
+            !TryReadUInt32(ctx, targetField + 8, out var control))
             return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
 
         // Preserve call/chain mode and every other control bit.
-        control = (control & ~0x300F_FFFFu) | (cachePolicy << 28) | dwords;
-        return TryWriteUInt32(ctx, packet + 4, (uint)target) &&
-               TryWriteUInt32(ctx, packet + 8, (uint)(target >> 32) & 0xFFFFu) &&
-               TryWriteUInt32(ctx, packet + 12, control)
+        control = (control & ~0x300F_FFFFu) | IndirectTargetControl(cachePolicy, dwords);
+        var addressLow = conditional ? (low & 3) | ((uint)target & ~3u) : (uint)target;
+        return TryWriteUInt32(ctx, targetField, addressLow) &&
+               TryWriteUInt32(ctx, targetField + 4, (uint)(target >> 32)) &&
+               TryWriteUInt32(ctx, targetField + 8, control)
             ? SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_OK)
             : SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
     }
