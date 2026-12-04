@@ -332,6 +332,15 @@ public sealed partial class ShaderResourcePlan
             plan.Info.UsesCallMarks = true;
         // Storage image selects as shader data (RuntimeImageSwizzle, SHARPEMU_RUNTIME_IMAGE_SWIZZLE unless the caller says).
         plan.Info.UsesRuntimeImageSwizzles = runtimeImageSwizzles ?? RuntimeImageSwizzle.Enabled;
+        // A compute program's formatted loads read their V#'s word 3 from shader data (BindingLayout.BufferFormatsDword), so
+        // one module serves every format a dispatch binds; the specialization keeps the invalid format for these buffers.
+        // Formatted stores and the graphics stages, whose vertex and mesh loads take specialized paths, keep it baked.
+        if (stage == ShaderStage.Compute)
+        {
+            var formatSlot = 0;
+            foreach (var buffer in plan.Info.Buffers)
+                if (buffer.Formatted && !buffer.Written) buffer.FormatSlot = formatSlot++;
+        }
         plan.IndirectImages = tracked.IndirectImages;
         plan.BufferCandidateTables = tracked.BufferCandidateTables;
         plan.DynamicReads = plan.DynamicReads.Where(read => !tracked.IndirectReads.Contains(read)).ToList();

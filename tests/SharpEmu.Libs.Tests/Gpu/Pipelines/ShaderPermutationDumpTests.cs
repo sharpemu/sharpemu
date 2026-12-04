@@ -139,7 +139,7 @@ public sealed class ShaderPermutationDumpTests : IDisposable
     public void ResourceAndPushDataMismatchesRemainDistinct()
     {
         var guest = new PipelineTestGuest();
-        guest.RegisterProgram(CodeAddress, HeaderAddress, PipelineTestGuest.FormatLoadProgram);
+        guest.RegisterProgram(CodeAddress, HeaderAddress, PipelineTestGuest.FormatStoreProgram);
         var integerDescriptor = PipelineTestGuest.BufferDescriptor(PipelineTestGuest.MemoryBase + 0x40000, 16, 4, 75);
         var floatDescriptor = PipelineTestGuest.BufferDescriptor(PipelineTestGuest.MemoryBase + 0x40000, 16, 4, 77);
         Compile(guest, integerDescriptor, PipelineTestGuest.ComputeOptions());
