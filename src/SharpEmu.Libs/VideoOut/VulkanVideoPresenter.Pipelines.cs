@@ -1644,7 +1644,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     }
 
                     var separateAlpha = parameters.GetSeparateAlphaBlend(index);
-                    var dualSource = parameters.GetBlendEnable(index) && !parameters.GetBlendBypass(index) &&
+                    var blendEnabled = parameters.BlendsAttachment(index, rendering.ColorFormats[index]);
+                    var dualSource = blendEnabled &&
                         (parameters.GetColorSourceBlend(index) is >= 15 and <= 18 ||
                          parameters.GetColorDestinationBlend(index) is >= 15 and <= 18 ||
                          (separateAlpha && (parameters.GetAlphaSourceBlend(index) is >= 15 and <= 18 ||
@@ -1657,7 +1658,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     blends[index] = new PipelineColorBlendAttachmentState
                     {
                         ColorWriteMask = RecordingHost.ToVkColorWriteMask(mask),
-                        BlendEnable = parameters.GetBlendEnable(index) && !parameters.GetBlendBypass(index),
+                        BlendEnable = blendEnabled,
                         SrcColorBlendFactor = RecordingHost.ToVkBlendFactor(parameters.GetColorSourceBlend(index)),
                         DstColorBlendFactor = RecordingHost.ToVkBlendFactor(parameters.GetColorDestinationBlend(index)),
                         ColorBlendOp = RecordingHost.ToVkBlendOp(parameters.GetColorBlendFunction(index)),

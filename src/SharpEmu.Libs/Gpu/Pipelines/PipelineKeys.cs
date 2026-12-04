@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Buffers.Binary;
+using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Rendering;
 using Silk.NET.Vulkan;
 
@@ -128,6 +129,9 @@ public sealed class PipelineStaticParameters : IEquatable<PipelineStaticParamete
     public void SetAlphaDestinationBlend(int index, byte value) => _bytes[AlphaDestinationBlendOffset + index] = value;
     public bool GetSeparateAlphaBlend(int index) => GetBool(SeparateAlphaBlendOffset + index);
     public void SetSeparateAlphaBlend(int index, bool value) => SetBool(SeparateAlphaBlendOffset + index, value);
+    internal bool BlendsAttachment(int index, Format format) =>
+        GetBlendEnable(index) && !GetBlendBypass(index) && !ViewFormatRules.IsIntegerFormat(format);
+
     public bool GetBlendEnable(int index) => GetBool(BlendEnableOffset + index);
     public void SetBlendEnable(int index, bool value) => SetBool(BlendEnableOffset + index, value);
     public bool GetBlendBypass(int index) => GetBool(BlendBypassOffset + index);

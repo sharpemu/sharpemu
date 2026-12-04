@@ -345,6 +345,7 @@ public sealed class ShaderPipelineCacheTests : IDisposable
         var meshRequest = Assert.Single(guest.Compiler.Requests, request => request.Mesh is not null);
         Assert.Equal(limit is "output" or "payload-output", meshRequest.Mesh!.Value.CullsByDegenerateIndices);
         Assert.Equal(depthBound ? 0 : 1, guest.Compiler.Requests[0].PixelOutputs.Count);
+        Assert.Equal(degenerateCulling, guest.Compiler.Requests.Single(request => request.Mesh is not null).Mesh!.Value.CullsByDegenerateIndices);
         Assert.Null(programs.SolidClear);
     }
 
@@ -399,6 +400,22 @@ public sealed class ShaderPipelineCacheTests : IDisposable
         PixelStage = description.PixelStage,
         StaticParameters = parameters,
     };
+
+    [Theory]
+    [InlineData(Format.R8Uint)]
+    [InlineData(Format.R16G16Sint)]
+    [InlineData(Format.A2B10G10R10UintPack32)]
+    public void IntegerAttachmentsBypassBlendingIndependently(Format integerFormat)
+    {
+        var state = new PipelineStaticParameters();
+        state.SetBlendEnable(0, true);
+        state.SetBlendEnable(1, true);
+        var replayed = PipelineStaticParameters.FromBytes(state.Bytes);
+        Assert.False(replayed.BlendsAttachment(0, integerFormat));
+        Assert.True(replayed.BlendsAttachment(1, Format.R8G8B8A8Unorm));
+        replayed.SetBlendBypass(1, true);
+        Assert.False(replayed.BlendsAttachment(1, Format.R8G8B8A8Unorm));
+    }
 
     [Fact]
     public void StaticParameters_FoldTheBlendCullAndTopologyRegisters()
