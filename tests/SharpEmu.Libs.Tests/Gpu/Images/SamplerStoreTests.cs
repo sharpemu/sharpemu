@@ -104,6 +104,54 @@ public sealed class SamplerStoreTests : IClassFixture<HeadlessVulkanFixture>
         Assert.NotEqual(0UL, store.GetSampler(Words(5u << 9, 0, (3u << 22) | (3u << 20)), false).Handle);
         Assert.Empty(fatal.Messages);
         Assert.Equal(6, store.Count);
+
+        // Each reduction is its own sampler; a comparison of the same words keeps the weighted average.
+        var minimum = store.GetSampler(Words(1u << 29, 0, (1u << 22) | (1u << 20)), false);
+        var maximum = store.GetSampler(Words(2u << 29, 0, (1u << 22) | (1u << 20)), false);
+        Assert.NotEqual(first, minimum);
+        Assert.NotEqual(minimum, maximum);
+        Assert.NotEqual(0UL, store.GetSampler(Words((1u << 29) | (3u << 12), 0, (1u << 22) | (1u << 20)), false, true).Handle);
+        // A degamma request is reported, not refused: the sampler is made as without it.
+        Assert.NotEqual(0UL, store.GetSampler(Words((1u << 20) | (1u << 31), 0, (1u << 22) | (1u << 20)), false).Handle);
+        Assert.Empty(fatal.Messages);
         _vulkan.AssertNoValidationMessages();
+    }
+
+    // Render workers and the render thread look samplers up at the same time: finding an existing sampler takes no lock
+    // another lookup could hold, so it returns while another thread holds the store's map.
+    [Fact]
+    public async Task GetSampler_FindsAnExistingSamplerWithoutWaitingForAnotherLookup()
+    {
+        if (!GatePrerequisites.Ready(_vulkan, samplerAnisotropy: true)) return;
+        using var fatal = new FatalScope();
+        using var store = new SamplerStore(_vulkan.DeviceInfo);
+        var linear = Words(0, 0, (1u << 22) | (1u << 20));
+        var created = store.GetSampler(linear, false);
+        var map = typeof(SamplerStore).GetField("_samplers", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .GetValue(store)!;
+        var locked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var holder = Task.Run(() =>
+        {
+            lock (map)
+            {
+                locked.SetResult();
+                release.Wait();
+            }
+        });
+        try
+        {
+            await locked.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var lookup = Task.Run(() => store.GetSampler(linear, false));
+            Assert.Equal(created, await lookup.WaitAsync(TimeSpan.FromSeconds(5)));
+        }
+        finally
+        {
+            release.Set();
+            await holder;
+        }
+
+        Assert.Equal(1, store.Count);
+        Assert.Empty(fatal.Messages);
     }
 }

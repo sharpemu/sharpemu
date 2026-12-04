@@ -42,6 +42,15 @@ public enum SamplerBorderColor : uint
     FromTable = 3,
 }
 
+// FILTER_MODE (word 0 bits 30:29): what the filter makes of the texels it weighs. Blend is the weighted average; Minimum
+// and Maximum take the smallest and largest of the texels with a nonzero weight, per component.
+public enum SamplerFilterMode : uint
+{
+    Blend = 0,
+    Minimum = 1,
+    Maximum = 2,
+}
+
 // One Vulkan sampler per distinct guest sampler descriptor and view numeric class,
 // created on first use. The guest border color has no numeric class; Vulkan's has to
 // match the sampled view, and integer views cannot be filtered.

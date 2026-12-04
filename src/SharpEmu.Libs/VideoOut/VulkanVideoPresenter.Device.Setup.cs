@@ -965,6 +965,8 @@ internal static unsafe partial class VulkanVideoPresenter
         private const string ShaderClockExtensionName = "VK_KHR_shader_clock";
         private const string UnifiedImageLayoutsExtensionName = "VK_KHR_unified_image_layouts";
         private bool _supportsImageViewMinLod;
+        // Minimum and maximum sampler reductions (the sampler descriptor's FILTER_MODE).
+        private bool _supportsSamplerFilterMinmax;
         private string _deviceConfigurationSignature = "";
 
         private static string DeviceConfigurationSignature(byte** extensions, uint count, StreamlineRuntime? streamline)
@@ -1886,6 +1888,7 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 StorageImageMultisampleSupported = _storageImageMultisample,
                 ImageViewMinLodSupported = _supportsImageViewMinLod,
+                SamplerFilterMinmaxSupported = _supportsSamplerFilterMinmax,
                 MemoryBudgetSupported = useMemoryBudget,
                 SparseQueueFamily = _queueFamilyIndex,
                 SparseQueue = sparseTable ? _queue : default,

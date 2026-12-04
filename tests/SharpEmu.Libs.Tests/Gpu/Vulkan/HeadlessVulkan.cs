@@ -605,6 +605,11 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
         const string fillRectangleExtension = "VK_NV_fill_rectangle";
         var fillRectangle = HasDeviceExtensions(vk, physical, [fillRectangleExtension]);
         if (fillRectangle) extensionNames.Add(fillRectangleExtension);
+        // The extension carries samplerFilterMinmax without the Vulkan 1.2 feature block, which the promoted feature
+        // structures chained here exclude.
+        const string samplerFilterMinmaxExtension = "VK_EXT_sampler_filter_minmax";
+        var samplerFilterMinmax = HasDeviceExtensions(vk, physical, [samplerFilterMinmaxExtension]);
+        if (samplerFilterMinmax) extensionNames.Add(samplerFilterMinmaxExtension);
         PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT pageable = default;
         PhysicalDeviceMemoryPriorityFeaturesEXT memoryPriority = default;
         var usePriority = HasDeviceExtensions(vk, physical, [GpuResidency.PriorityExtension, GpuResidency.PageableExtension]) &&
@@ -674,6 +679,8 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             RobustBufferAccess2 = robustBufferAccess2,
             SupportsNullDescriptor = nullDescriptor,
             NativeFloat16Conversions = nativeFloat16,
+            ShaderRoundingModeRteFloat32 = floatControls.ShaderRoundingModeRtefloat32,
+            SamplerFilterMinmax = samplerFilterMinmax,
         };
         if (sparseTable)
         {
