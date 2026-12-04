@@ -7,6 +7,7 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Buffers;
+using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using SharpEmu.Libs.Tests.VideoOut;
 using SharpEmu.Libs.VideoOut;
 using Silk.NET.Vulkan;
@@ -254,6 +255,49 @@ public sealed partial class GuestImageCacheTests
         var outside = target;
         outside.Description.Metadata.ColorMetadataBaseLayer = 1;
         Assert.Equal(NativeColorClearPrediction.BadView, harness.Images.PredictNativeColorClear(identifier, outside));
+        harness.Shutdown();
+    }
+
+    // Color metadata the guest unmaps after its image registered it holds no clear to apply: a stale bindless record can
+    // still name the image. The apply and the settled check return without a fatal, whether the slice's first byte is gone
+    // or only a later part of the slice; a prediction refuses metadata whose first byte is gone.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void UnmappedNativeColorMetadataHoldsNoClear(bool firstByteGone)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var fatal = new FatalScope();
+        using var harness = new CacheHarness(_vulkan);
+        var granule = harness.Granularity;
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var metadataSize = firstByteGone ? 4096 : 2 * granule;
+        var metadataAddress = harness.MapBacked(firstByteGone ? granule : 2 * granule, ReadWrite);
+        var target = AsColorTarget(LinearRequest(address, 8, Format.R16G16B16A16Sfloat,
+            GuestPixelFormat.Bits16_16_16_16Float, GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 8, 1));
+        target.Description.Metadata.Kind = MetadataKind.Dcc;
+        target.Description.Metadata.Range = new GuestSpan(metadataAddress, metadataSize);
+        target.Description.Metadata.NativeColorClear = true;
+        target.Description.Metadata.PackedColorClearSupported = true;
+        target.Description.Metadata.PackedColorClear = new ClearColorValue(0f, 0f, 1f, 1f);
+        harness.Write(metadataAddress, Enumerable.Repeat((byte)0xFF, (int)metadataSize).ToArray());
+        var identifier = harness.Find(ref target);
+        harness.Worker.Run(() => harness.Images.ApplyNativeColorClear(identifier, target));
+        Assert.True(harness.Images.NativeColorClearSettled(identifier, target));
+
+        // The guest unmaps the metadata, or only its second granule; the image's data stays mapped. A clear code in what
+        // remains makes the scan reach the unmapped part.
+        var gone = firstByteGone ? metadataAddress : metadataAddress + granule;
+        harness.Gpu.Unregister(gone, granule);
+        Assert.True(harness.Memory.TryUnmapBacked(gone, granule));
+        if (!firstByteGone)
+            harness.Write(metadataAddress, Enumerable.Repeat((byte)0x20, (int)granule).ToArray());
+
+        Assert.Equal(firstByteGone ? NativeColorClearPrediction.BadView : NativeColorClearPrediction.Settled,
+            harness.Images.PredictNativeColorClear(identifier, target));
+        harness.Worker.Run(() => harness.Images.ApplyNativeColorClear(identifier, target));
+        Assert.True(harness.Images.NativeColorClearSettled(identifier, target));
+        Assert.Empty(fatal.Messages);
         harness.Shutdown();
     }
 

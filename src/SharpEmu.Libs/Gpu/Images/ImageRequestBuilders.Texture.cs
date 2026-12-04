@@ -457,7 +457,7 @@ public static partial class ImageRequestBuilders
         if (!shape.R128 && descriptor.MetadataCompress && !description.IsDepth && !shaderConversion &&
             tile == GuestTileMode.RenderTarget && levels == 1 && samples == 1 &&
             type is GuestImageType.Color2D or GuestImageType.Color2DArray or GuestImageType.Color3D &&
-            NativeColorClear.TryDecode(0x40, viewFormat, !descriptor.DccAlphaOnMostSignificantBits, out _))
+            NativeColorClear.TryDecode(0x40, pixelFormat, !descriptor.DccAlphaOnMostSignificantBits, out _))
         {
             var clearMetadataAddress = descriptor.MetadataAddress << 8;
             var sliceSize = NativeColorClear.SliceSize(width, height, description.BytesPerBlock);

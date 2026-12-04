@@ -198,7 +198,7 @@ public sealed unsafe partial class GuestImageCache
         var cmask = metadata.Kind == MetadataKind.Cmask;
         if (code == (cmask ? 0 : 0x20) && request.Role == ImageRole.ColorTarget && metadata.PackedColorClearSupported)
             color = metadata.PackedColorClear;
-        else if (cmask || !NativeColorClear.TryDecode(code, view.Format, metadata.ColorAlphaOnLeastSignificantBits, out color))
+        else if (cmask || !NativeColorClear.TryDecode(code, request.ColorMetadataFormat, metadata.ColorAlphaOnLeastSignificantBits, out color))
             return false;
 
         var scan = new UniformMetadataScan(code, sliceSize);
@@ -280,10 +280,9 @@ public sealed unsafe partial class GuestImageCache
 
             var clearView = view with
             {
-                BaseLayer = layer, LayerCount = 1, Type = ImageViewType.Type2D,
+                Format = request.ColorMetadataFormat, BaseLayer = layer, LayerCount = 1, Type = ImageViewType.Type2D,
                 Mapping = default, Usage = ImageUsageFlags.ColorAttachmentBit, MinLod = 0,
             };
-            var attachmentView = image.GetOrCreateView(clearView);
             var command = _scheduler.Current;
             command.EndRendering();
             ClearAttachment(image, clearView, new Extent2D(description.Extent.Width, description.Extent.Height), color,

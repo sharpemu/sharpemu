@@ -459,7 +459,7 @@ public sealed partial class GuestImageCache
                 return false;
             }
 
-            if (PackedClearValue.TryDecodeDccColor(view.Format, firstByte[0] * 0x01010101u, description.Metadata,
+            if (PackedClearValue.TryDecodeDccColor(request.ColorMetadataFormat, firstByte[0] * 0x01010101u, description.Metadata,
                     allowClearToRegister: request.Role == ImageRole.ColorTarget, out _))
             {
                 return false;

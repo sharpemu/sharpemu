@@ -101,7 +101,7 @@ public sealed partial class GuestImageCache
 
                 var code = firstByte[0];
                 if (!PackedClearValue.TryDecodeDccColor(
-                        request.View.Format,
+                        request.ColorMetadataFormat,
                         code * 0x01010101u,
                         description.Metadata,
                         allowClearToRegister: request.Role == ImageRole.ColorTarget,
@@ -209,12 +209,13 @@ public sealed partial class GuestImageCache
 
         scheduled.EndRendering();
         var command = new CommandBuffer(scheduled.Handle);
-        var needsAttachmentClear = request.View.Format != image.Backing.Format ||
+        var clearFormat = request.ColorMetadataFormat;
+        var needsAttachmentClear = clearFormat != image.Backing.Format ||
                                    (description.IsVolume && !fullImage);
         if (needsAttachmentClear)
         {
             var viewDescription = new ImageViewDescription(
-                request.View.Format,
+                clearFormat,
                 range.LayerCount == 1 ? ImageViewType.Type2D : ImageViewType.Type2DArray,
                 ImageAspectFlags.ColorBit,
                 range.BaseLevel,
