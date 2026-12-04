@@ -18,6 +18,21 @@ public sealed class ImageRequestBuildersTests : IClassFixture<HeadlessVulkanFixt
 {
     private const ulong Base = 0x1_0000_0000;
 
+    [Theory]
+    [InlineData(1u)]
+    [InlineData(2u)]
+    [InlineData(3u)]
+    public void LinearMultisampleTextureIsRejected(uint logSamples)
+    {
+        using var fatal = new FatalScope();
+        uint[] Words(GuestTileMode mode) => RegisterWords.Texture(Base, GuestPixelFormat.Bits8_8_8_8UNorm,
+            256, 256, GuestImageType.Color2DMsaa, mode, lastLevel: logSamples, maxMip: logSamples);
+        var shape = Sampled2D with { Multisampled = true };
+        Assert.Throws<SchedulerFatalException>(() => ImageRequestBuilders.Texture(Words(GuestTileMode.Linear), shape));
+        Assert.Equal(1u << (int)logSamples,
+            ImageRequestBuilders.Texture(Words(GuestTileMode.RenderTarget), shape).Request.Description.Samples);
+    }
+
     [Fact]
     public void InvalidTextureLayerReportsDescriptorAndShaderContext()
     {
