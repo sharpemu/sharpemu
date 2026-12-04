@@ -324,6 +324,21 @@ public static partial class ImageRequestBuilders
         var baseLevel = descriptor.BaseLevel;
         var lastLevel = descriptor.LastLevel;
         var type = TextureType(descriptor.Type);
+        // The hardware addresses a texture by its T#'s type whatever dimension the instruction names: a 2D instruction
+        // reads a 1D texture's single row, and a 1D instruction reads a 2D texture one texel high. A Vulkan view needs an
+        // image of its own dimension, so a linear one-row texture is made in the dimension the shader reads it by.
+        if (descriptor.Height == 0 && descriptor.TileMode == GuestTileMode.Linear &&
+            !shape.Storage && !shape.Volume && !shape.Cube && !shape.Multisampled)
+        {
+            type = (type, shape.OneDimensional) switch
+            {
+                (GuestImageType.Color1D, false) => GuestImageType.Color2D,
+                (GuestImageType.Color1DArray, false) => GuestImageType.Color2DArray,
+                (GuestImageType.Color2D, true) => GuestImageType.Color1D,
+                (GuestImageType.Color2DArray, true) => GuestImageType.Color1DArray,
+                _ => type,
+            };
+        }
         var multisampled = IsMultisampledTexture(type);
         var maxMip = shape.R128 ? lastLevel : descriptor.MaxMip;
         var levels = multisampled ? 1 : maxMip + 1;
