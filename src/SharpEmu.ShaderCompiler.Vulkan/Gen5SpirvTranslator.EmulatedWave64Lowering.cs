@@ -450,6 +450,13 @@ public static partial class Gen5SpirvTranslator
                     halfRegister == register)
                 {
                     context.StoreS64(register, BooleanToHalfWaveMask(condition));
+                    if (register is 106 or 126 && context._executingWave == 0)
+                    {
+                        // The scalar pair is half-local until a whole-wave consumer requests it.
+                        // The ballot input is already this invocation's exact VCC or EXEC bit.
+                        context.Store(register == 126 ? context._exec : context._vcc, condition);
+                    }
+
                     return;
                 }
 

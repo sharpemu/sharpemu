@@ -56,6 +56,30 @@ public sealed class Wave64Subgroup32DeviceTests(HeadlessVulkanFixture fixture) :
     }
 
     [Fact]
+    public void SuccessiveExecComparisons_PreserveSelectedLanesInBothHalves()
+    {
+        if (!Ready()) return;
+        Lane(rowShift: 3);
+        Add(MoveVector(0, 4, 0));
+        Add(Vop2(0, "VAndB32", 3, Operand(1), Gen5Operand.Vector(1)));
+        Add(Vop2(0, "VAndB32", 6, Operand(1), Gen5Operand.Vector(0)));
+        Add(Vopc(0, "VCmpxEqU32", Operand(0), 3));
+        Add(Vopc(0, "VCmpxEqU32", Operand(0), 6));
+        var skip = Add(Branch(0, "SCbranchExecz", 0));
+        Add(Sop1(0, "SBcnt1I32B64", 14, Gen5Operand.Scalar(Exec)));
+        Add(MoveVectorFromScalar(0, 4, 14));
+        var join = Add(Sop1(0, "SMovB64", Exec, AllLanes));
+        Point(skip, join);
+
+        var lanes = Run(sizeX: 8, sizeY: 8);
+        for (int lane = 0; lane < lanes.Length; lane++)
+        {
+            bool selected = (lane % 8 & 1) == 0 && (lane / 8 & 1) == 0;
+            Assert.Equal(selected ? 16u : 0u, lanes[lane]);
+        }
+    }
+
+    [Fact]
     public void EveryWaveOfALargeGroup_CountsItsOwnLanes()
     {
         if (!Ready()) return;
