@@ -1321,7 +1321,8 @@ internal static unsafe partial class VulkanVideoPresenter
             // Rectangle lists build their pipelines at draw time (BindRectangleListVariant, BindNativeRectangleList). Without
             // asynchronous compiles, the draw waits for this one as it waits for an asynchronous one.
             if (!_asyncGraphicsPipelines ||
-                (description.Tessellation is null && description.StaticParameters.Topology == PrimitiveTopology.PatchList))
+                (description.Tessellation is null && description.StaticParameters.Topology == PrimitiveTopology.PatchList &&
+                 !_supportsFillRectangle && !_supportsRectangleGeometry))
             {
                 using var stall = HostCompileStall.Shared.Begin();
                 handle = CreateGraphicsPipeline(description);
@@ -1353,7 +1354,9 @@ internal static unsafe partial class VulkanVideoPresenter
                     var compileStart = Stopwatch.GetTimestamp();
                     try
                     {
-                        return CreateRenderPipeline(description, topology, entry.Layout, worker: started, libraries: entry);
+                        return entry.RectangleList
+                            ? CreateNativeRectanglePipeline(entry, started)
+                            : CreateRenderPipeline(description, topology, entry.Layout, worker: started, libraries: entry);
                     }
                     finally
                     {
@@ -1387,10 +1390,16 @@ internal static unsafe partial class VulkanVideoPresenter
             Interlocked.Increment(ref _perfPipelineCreations);
             SetDebugName(ObjectType.Pipeline, pipeline.Handle,
                 $"SharpEmu graphics {pending.Stages} colors={description.StaticParameters.ColorCount}");
-            pending.Entry.Pipeline = pipeline;
+            if (pending.Entry.RectangleList) pending.Entry.RectangleVariant = pipeline;
+            else pending.Entry.Pipeline = pipeline;
             handle = RegisterPipeline(pending.Entry, () => _pendingGraphicsPipelines.Remove(description));
             return true;
         }
+
+        internal Pipeline CreateNativeRectanglePipeline(RenderPipelineEntry entry, PendingGraphicsPipeline? worker = null) =>
+            CreateRenderPipeline(entry.Description!, PrimitiveTopology.TriangleList, entry.Layout,
+                _supportsFillRectangle ? PolygonMode.FillRectangleNV : PolygonMode.Fill,
+                expandRectangles: !_supportsFillRectangle, worker: worker, libraries: entry);
 
         private static StencilOpState ToVkStencilOpState(in StencilOperations operations) => new()
         {

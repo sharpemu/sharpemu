@@ -961,9 +961,10 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void APixelProgramsPart_CompilesWhenTheProgramIsCreated_AndItsDrawLinksIt(bool throughWorkers)
+    [InlineData(true, true)]
+    public void APixelProgramsPart_CompilesWhenTheProgramIsCreated_AndItsDrawLinksIt(bool throughWorkers, bool rectangle = false)
     {
-        if (!Ready() || !_vulkan.SupportsGraphicsPipelineLibrary)
+        if (!Ready() || !_vulkan.SupportsGraphicsPipelineLibrary || (rectangle && !_vulkan.SupportsFillRectangle))
         {
             return;
         }
@@ -987,7 +988,24 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
             var parts = presenter.GetField<Dictionary<string, Pipeline>>("_graphicsLibraries");
             var pixelPart = Assert.Single(parts.Values);
 
-            presenter.Run(() => executor.DrawAuto(1, Banks(words), Draw()));
+            // A new guest program ID can resolve to exactly the same remapped fragment SPIR-V and layout.
+            var host = (IShaderPipelineHost)presenter.Instance;
+            presenter.Run(() =>
+            {
+                var module = host.CreateShaderModule(new VulkanCompiledGuestShader(SpirvFixedShaders.CreateSolidFragment(1f, 0f, 0f, 1f)),
+                    ShaderStage.Pixel, 3, 3);
+                host.PixelProgramCreated(FixedProgramProvider.EmptyProgram(ShaderStageKind.Pixel, 3), module);
+            });
+            presenter.InvokeMethod("WaitForEarlyPixelLibraries");
+            Assert.Equal(pixelPart, Assert.Single(parts.Values));
+
+            var banks = Banks(words);
+            if (rectangle)
+            {
+                banks.UserConfig.PrimitiveType = 7;
+                banks.Context.ShaderInterface.GeometryOutputPrimitiveType = 3;
+            }
+            presenter.Run(() => executor.DrawAuto(1, banks, Draw()));
             presenter.Run(() => presenter.InvokeMethod("FlushBatchedGuestCommands"));
             harness.Finish();
 
