@@ -28,25 +28,11 @@ public static partial class AgcExports
     public static int AcbEventWrite(CpuContext ctx)
     {
         var commandBufferAddress = ctx[CpuRegister.Rdi];
-        var eventType = (uint)(ctx[CpuRegister.Rsi] & 0xFF);
-        var eventAddress = ctx[CpuRegister.Rdx];
-        if (commandBufferAddress == 0 || eventType >= 0x40)
-        {
-            return ReturnPointer(ctx, 0);
-        }
-
-        var hasAddress = (eventType & ~1u) == 0x38;
-        var packetDwords = hasAddress ? 4u : 2u;
-        if (!TryAllocateCommandDwords(ctx, commandBufferAddress, packetDwords, out var commandAddress) ||
-            !TryWriteUInt32(ctx, commandAddress, Pm4(packetDwords, ItEventWrite, 0)) ||
-            !TryWriteUInt32(ctx, commandAddress + 4, hasAddress ? eventType | 0x100u : eventType & 0x3Fu))
-        {
-            return ReturnPointer(ctx, 0);
-        }
-
-        if (hasAddress &&
-            (!TryWriteUInt32(ctx, commandAddress + 8, (uint)eventAddress & ~7u) ||
-             !TryWriteUInt32(ctx, commandAddress + 12, (uint)(eventAddress >> 32))))
+        var eventType = (byte)ctx[CpuRegister.Rsi];
+        var eventWord = (uint)(eventType & 0x3F) | (eventType == 7 ? 4u << 8 : 0u);
+        if (commandBufferAddress == 0 ||
+            !TryEmitCommandDwords(ctx, commandBufferAddress, out var commandAddress,
+                Pm4(2, ItEventWrite, 0), eventWord))
         {
             return ReturnPointer(ctx, 0);
         }
@@ -86,22 +72,13 @@ public static partial class AgcExports
         return ReturnPointer(ctx, commandAddress);
     }
 
-    // Matches the packet AcbEventWrite writes: 4 dwords for the two event types that carry an address, 2 for the rest.
+    // The compute queue always uses the two-dword EVENT_WRITE.
     [SysAbiExport(
         Nid = "Y-5vneiBtzk",
         ExportName = "sceAgcAcbEventWriteGetSize",
         Target = Generation.Gen5,
         LibraryName = "libSceAgc")]
-    public static int AcbEventWriteGetSize(CpuContext ctx)
-    {
-        ctx[CpuRegister.Rax] = (uint)(ctx[CpuRegister.Rdi] & 0xFF) switch
-        {
-            0x38 or 0x39 => 4u * sizeof(uint),
-            <= 0x3F => 2u * sizeof(uint),
-            _ => 0,
-        };
-        return (int)ctx[CpuRegister.Rax];
-    }
+    public static int AcbEventWriteGetSize(CpuContext ctx) => ctx.SetReturn(2 * sizeof(uint));
 
     // Matches the packet DcbEventWrite writes: 4 dwords for the two event types that carry an address, 2 for the rest.
     [SysAbiExport(
