@@ -156,19 +156,29 @@ public sealed partial class ShortSliceTests
 
     internal static ShaderStageResources MakeAtomicAddStage(PresenterUnderTest presenter, ulong output, out ShaderProgram program)
     {
-        var decoded = Program(MoveVector(0, 4, 1), BufferAtomicAdd(8, 0), EndProgram(16));
+        decoded ??= Program(MoveVector(0, 4, 1), BufferAtomicAdd(8, 0), EndProgram(16));
         var plan = Extract(decoded, userDataCount: 4);
         var snapshot = new ResourceSnapshot();
         var specialization = new ResourceSpecialization();
         uint[] words = [(uint)output, (uint)(output >> 32), sizeof(uint), 0];
         Assert.True(ResourceMaterializer.Materialize(plan, Inputs(words), ref snapshot, ref specialization));
         var resources = ResourceMaterializer.ApplyTo(plan, specialization);
-        var layout = BindingLayout.Allocate(resources.Info, [0, 1, 2, 3], false, false, false, 0, false);
+        var layout = BindingLayout.Allocate(resources.Info,
+            BindingLayout.CollectUserDataRegisters(decoded, 0, 4, plan.Graph.ExcludedUserDataRegisters),
+            BindingLayout.UsesGlobalDataShare(decoded), ShaderCompileRequest.RequiresFlattenedTable(plan, resources),
+            BindingLayout.ReadsShaderBase(decoded), 0, false,
+            callArgumentCount: BindingLayout.CountCallArguments(decoded), callTargetCount: BindingLayout.CountCallTargets(decoded));
         var request = new ShaderCompileRequest(plan, resources, layout) { LocalSizeX = 1, LocalSizeY = 1, LocalSizeZ = 1 };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
-        var info = new ShaderProgramInfo { Stage = ShaderStageKind.Compute, Hash = Hash, UserDataCount = 4, Resources = resources, Bindings = layout };
+        var info = new ShaderProgramInfo
+        {
+            Stage = ShaderStageKind.Compute, Hash = Hash, UserDataCount = 4, Resources = resources, Bindings = layout,
+            UsesDeviceAddresses = resources.Info.UsesDeviceAddresses, WritesDeviceAddresses = resources.Info.WritesDeviceAddresses,
+            Buffers = resources.Info.Buffers.Select(buffer => new BufferResourceInfo(buffer.Read, buffer.Written,
+                buffer.Atomic, buffer.Formatted, buffer.Scalar, buffer.MaxByteExtent)).ToArray(),
+        };
         var pipelines = (IShaderPipelineHost)presenter.Instance;
         program = new ShaderProgram(3, pipelines.CreateShaderModule(new VulkanCompiledGuestShader(shader.Spirv), ShaderStage.Compute, Hash, 3));
-        return new ShaderStageResources(info, snapshot);
+        return new ShaderStageResources(info, snapshot) { CallTargets = Gen5ShaderCallLinker.CallTargets(decoded) };
     }
 }

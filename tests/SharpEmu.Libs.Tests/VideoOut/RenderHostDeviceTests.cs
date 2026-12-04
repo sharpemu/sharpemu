@@ -247,6 +247,35 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
 
         public ComputeProgram? Compute { get; init; }
 
+        // Compute pipelines come from the presenter's TryCreateComputePipeline, one per program as the pipeline cache keeps
+        // them, instead of a new pipeline from CreateComputePipeline for each dispatch.
+        public bool ComputeThroughPresenter { get; init; }
+
+        public int ComputePipelinesCreated { get; private set; }
+
+        private readonly Dictionary<ulong, PipelineHandle> _computePipelines = [];
+
+        public bool TryCreateComputePipeline(ComputeInputInfo input, ShaderProgram program, out PipelineHandle handle)
+        {
+            if (ComputeThroughPresenter)
+            {
+                if (_computePipelines.TryGetValue(program.Id, out handle)) return true;
+                if (!host.TryCreateComputePipeline(new ComputePipelineDescription
+                    {
+                        Program = program, Stage = input.Stage.Program!, Input = input,
+                    }, out handle))
+                {
+                    return false;
+                }
+
+                _computePipelines.Add(program.Id, handle);
+                ComputePipelinesCreated++;
+                return true;
+            }
+            handle = CreateComputePipeline(input, program);
+            return true;
+        }
+
         public ComputeProgram GetComputeProgram(ComputeStageRegisters compute, ShaderInterfaceRegisters shaderInterface, uint dispatchInitiator, uint dimensionX, uint dimensionY, uint dimensionZ) =>
             Compute ?? throw new InvalidOperationException("The test provider has no compute program.");
 
