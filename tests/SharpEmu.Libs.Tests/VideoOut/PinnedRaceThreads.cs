@@ -28,11 +28,6 @@ internal static class PinnedRaceThreads
         }
     }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
-    // A stress test's default count is short and still catches the race it guards; SHARPEMU_STRESS_SCALE multiplies it for
-    // a longer local run.
-    internal static int Scaled(int count) =>
-        int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_STRESS_SCALE"), out var scale) && scale > 1 ? checked(count * scale) : count;
-
     // Only used on dedicated threads which exit with the test. Honor process affinity on constrained runners.
     internal static void Pin(int lane)
     {

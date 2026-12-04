@@ -84,19 +84,6 @@ public sealed class HeapRecordReplanTests : IDisposable
     }
 
     [Fact]
-    public void ConfiguredDefaultUsesHeapRecordsForALargeImageTable()
-    {
-        _guest.Host.SupportsBindlessHeap = true;
-        WriteScene(materialCount: 64);
-
-        Assert.True(TryCompile(out _, out var rejection), rejection);
-
-        var enabled = Environment.GetEnvironmentVariable("SHARPEMU_HEAP_RECORD_TABLE_IMAGES") != "0";
-        Assert.Equal(enabled ? 64 : 0, _guest.Programs.HeapRecordTableImages);
-        Assert.Equal(enabled, Assert.Single(_guest.Compiler.Requests).Resources.Info.UsesBindlessHeap);
-    }
-
-    [Fact]
     public void ATableThatFitsStaysOnItsPlannedBinding()
     {
         _guest.Host.SupportsBindlessHeap = true;

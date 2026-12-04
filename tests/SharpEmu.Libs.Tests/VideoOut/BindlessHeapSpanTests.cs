@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Collections;
-using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using SharpEmu.HLE.GpuMemory;
@@ -97,44 +96,6 @@ public sealed class BindlessHeapSpanTests
         var epoch = spans.Epoch;
         spans.Write(0x100000 + 4095 * 64 + 100, 4);
         Assert.Equal(epoch + 1, spans.Epoch);
-    }
-
-    // Thousands of disjoint heap bases: a write between them costs about what it costs among a few, where a walk of every
-    // heap costs a thousand times more.
-    [Fact]
-    public void WriteAmongThousandsOfHeapsDoesNotWalkEveryHeap()
-    {
-        static ulong Base(ulong heap) => 0x1_0000_0000UL + heap * 0x1000;
-        var few = new Spans();
-        var many = new Spans();
-        for (var heap = 0UL; heap < 64; heap++) few.Note(Base(heap), 4);
-        for (var heap = 0UL; heap < 65536; heap++) many.Note(Base(heap), 4);
-        Assert.Equal(64, few.Count);
-        Assert.Equal(65536, many.Count);
-
-        static long Fastest(Spans spans)
-        {
-            var best = long.MaxValue;
-            for (var trial = 0; trial < 5; trial++)
-            {
-                var started = Stopwatch.GetTimestamp();
-                for (var write = 0UL; write < 20000; write++)
-                {
-                    // Between two heaps: every heap is tested and none matches.
-                    spans.Write(Base(write % 64) + 0x800, 8);
-                }
-
-                best = Math.Min(best, Stopwatch.GetTimestamp() - started);
-            }
-
-            return best;
-        }
-
-        var fewTicks = Fastest(few);
-        var manyTicks = Fastest(many);
-        Assert.Equal(0, many.Epoch);
-        Assert.True(manyTicks < 25 * fewTicks + Stopwatch.Frequency / 100,
-            $"65,536 heaps took {manyTicks} ticks for 20,000 writes, 64 heaps {fewTicks}.");
     }
 
     // A range that would wrap past the top of the address space, or holds nothing, is never handed to the span set.

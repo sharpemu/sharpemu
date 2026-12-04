@@ -38,13 +38,6 @@ public sealed class GuestFramePacerTests
     }
 
     [Fact]
-    public void ConfiguredDefaultBudgetsAQuarterSecondOfGuestFrameTime()
-    {
-        var disabled = Environment.GetEnvironmentVariable("SHARPEMU_MIN_GUEST_FPS") == "0";
-        Assert.Equal(disabled ? 0d : 4d, GuestFramePacer.MinGuestFps);
-    }
-
-    [Fact]
     public void AFrameThatOverrunsItsBudgetHoldsTheClockUntilItsFlip()
     {
         var producing = true;

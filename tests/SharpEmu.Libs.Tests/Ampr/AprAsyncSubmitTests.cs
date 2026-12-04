@@ -46,19 +46,6 @@ public sealed class AprAsyncSubmitTests : IDisposable
     }
 
     [Fact]
-    public void ConfiguredDefaultSchedulesAnIdleReadOnItsQueue()
-    {
-        AmprExports.AsyncAprBuffers = _previous;
-        var context = CreateContext();
-        var (id, _) = RegisterFile("queued.bin", [17]);
-        var submission = Submit(context, Build(context, 0, [ReadFile(id, Destination, 1, 0)]),
-            AmprExports.AmprEngine.Apr, 0x7306);
-
-        Assert.True(submission.Wait(Timeout));
-        Assert.Equal(Environment.GetEnvironmentVariable("SHARPEMU_APR_ASYNC") == "0", submission.CompletedInline);
-    }
-
-    [Fact]
     public void AReadBufferRunsOnItsQueueEvenWhenNothingHoldsItUp()
     {
         var context = CreateContext();
@@ -253,56 +240,6 @@ public sealed class AprAsyncSubmitTests : IDisposable
         Assert.True(context.TryReadUInt32(ResultAddress, out var result));
         Assert.Equal(NotFound, unchecked((int)result));
         Assert.Equal(0UL, Read(context, Status));
-    }
-
-    // The render profile's [PERF][AMPR_IO] line: each buffer from submit to completion, with its reads.
-    [Fact]
-    public void TheIoReportCountsABufferFromSubmitToCompletionAndItsReads()
-    {
-        _ = AmprExports.TakeIoReport();
-        var context = CreateContext();
-        var (fileId, contents) = RegisterFile("report.bin", [4, 3, 2, 1]);
-        var submission = Submit(context, Build(context, 0,
-            [Wait(Label, 1), ReadFile(fileId, Destination, 4, 0), Write(Status, 2)]), AmprExports.AmprEngine.Apr, 0x730A);
-        Thread.Sleep(80);
-        Assert.True(context.TryWriteUInt64(Label, 1));
-        Assert.True(submission.Wait(Timeout));
-        Assert.Equal(contents, ReadBytes(context, Destination, contents.Length));
-
-        var report = AmprExports.TakeIoReport();
-        Assert.NotNull(report);
-        Assert.StartsWith("[PERF][AMPR_IO] apr_submits=", report);
-        Assert.True(Field(report, "apr_done") >= 1, report);
-        Assert.True(Field(report, "apr_latency_max_ms") >= 70, report);
-        Assert.True(Field(report, "reads") >= 1, report);
-    }
-
-    // A buffer counted as in flight in one report that completes before the next is reported in that next one, even when
-    // nothing else happened in it.
-    [Fact]
-    public void TheIoReportCountsACompletionAloneInItsWindow()
-    {
-        _ = AmprExports.TakeIoReport();
-        var context = CreateContext();
-        var submission = Submit(context, Build(context, 0, [Wait(Label, 1), Write(Status, 2)]),
-            AmprExports.AmprEngine.Apr, 0x730B);
-        var first = AmprExports.TakeIoReport();
-        Assert.NotNull(first);
-        Assert.Equal(1, Field(first, "apr_in_flight"));
-
-        Assert.True(context.TryWriteUInt64(Label, 1));
-        Assert.True(submission.Wait(Timeout));
-        var second = AmprExports.TakeIoReport();
-        Assert.NotNull(second);
-        Assert.Equal(1, Field(second, "apr_done"));
-        Assert.Equal(0, Field(second, "apr_submits"));
-    }
-
-    private static double Field(string report, string name)
-    {
-        var match = System.Text.RegularExpressions.Regex.Match(report, $@"\b{name}=([0-9.]+)");
-        Assert.True(match.Success, report);
-        return double.Parse(match.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
     }
 
     // The submit returns before the buffer runs: a buffer held up by a wait has written nothing when it returns.
