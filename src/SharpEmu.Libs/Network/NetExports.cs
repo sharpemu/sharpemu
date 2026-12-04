@@ -48,6 +48,8 @@ public static class NetExports
     private static readonly ConcurrentDictionary<int, NetPool> _pools = new();
     private static readonly ConcurrentDictionary<int, ResolverContext> _resolvers = new();
     private static readonly ConcurrentDictionary<int, Socket> _sockets = new();
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Socket, string> SocketNames = new();
+    internal static bool TryGetHostSocket(int id, out Socket? socket) => _sockets.TryGetValue(id, out socket);
     private static readonly object EpollGate = new();
     private static readonly Dictionary<int, NetEpollContext> _epolls = new();
     private static int _nextPoolId;
