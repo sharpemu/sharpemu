@@ -83,6 +83,7 @@
   "Library.OpenFile": "Abrir archivo…",
 
   "Library.Context.Launch": "Iniciar",
+  "Library.Context.LaunchPro": "Iniciar en modo Pro",
   "Library.Context.Patches": "Parches",
   "Library.Patches.Empty": "No se encontraron parches para esta versión del juego",
   "Library.Patches.OpenFolder": "Abrir carpeta de parches",
@@ -243,6 +244,7 @@
   "Launch.Idle": "Inactivo",
   "Launch.Console": "≡ Consola",
   "Launch.Launch": "▶  Iniciar",
+  "Launch.Pro": "Iniciar en Pro",
   "Launch.CustomEnv.Desc": "Introduce una variable de entorno por línea con el formato NOMBRE=VALOR. Los valores personalizados reemplazan los ajustes de la GUI y del juego con el mismo nombre.",
   "Launch.CustomEnv.Documentation": "Ver variables de entorno no documentadas ↗",
   "Launch.CustomEnv.Placeholder": "SHARPEMU_EJEMPLO=1",

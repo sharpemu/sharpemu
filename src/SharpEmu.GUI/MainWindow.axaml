@@ -241,6 +241,13 @@ SPDX-License-Identifier: GPL-2.0-or-later
                     <TextBlock Classes="materialSymbol compact" Text="play_arrow" />
                   </MenuItem.Icon>
                 </MenuItem>
+                <MenuItem x:Name="CtxLaunchPro"
+                          Header="{Binding [Library.Context.LaunchPro], Source={x:Static local:Localization.Instance}}"
+                          IsVisible="False">
+                  <MenuItem.Icon>
+                    <TextBlock Classes="materialSymbol compact" Text="electric_bolt" />
+                  </MenuItem.Icon>
+                </MenuItem>
                 <MenuItem x:Name="CtxLaunchVariables"
                           Header="{Binding [Launch.Variables.Title], Source={x:Static local:Localization.Instance}}">
                   <MenuItem.Icon>
@@ -473,6 +480,15 @@ SPDX-License-Identifier: GPL-2.0-or-later
                         Classes="playButton"
                         Content="Launch"
                         IsEnabled="False" />
+                <Button x:Name="LaunchProButton"
+                        Classes="playButton proLaunch"
+                        IsVisible="False"
+                        AutomationProperties.Name="{Binding [Launch.Pro], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}">
+                  <StackPanel Orientation="Horizontal" Spacing="8">
+                    <TextBlock Classes="materialSymbol compact" Text="electric_bolt" />
+                    <TextBlock Text="{Binding [Launch.Pro], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}" />
+                  </StackPanel>
+                </Button>
                 <!-- Variables for one launch only: quick tests without touching saved settings. -->
                 <Button x:Name="LaunchVariablesButton"
                         Classes="heroAction glass iconOnly"

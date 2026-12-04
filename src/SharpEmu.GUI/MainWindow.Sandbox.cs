@@ -112,7 +112,7 @@ public partial class MainWindow
         else if (choice is SandboxVolumeChoice.PlayWithoutSandbox && await ConfirmSandboxOffAsync() && !_isRunning)
         {
             _launchWithoutSandboxOnce = true;
-            Launch(launch.EbootPath, launch.DisplayName, launch.TitleId);
+            Launch(launch.EbootPath, launch.DisplayName, launch.TitleId, consoleModelOverride: launch.ConsoleModel);
         }
     }
 }

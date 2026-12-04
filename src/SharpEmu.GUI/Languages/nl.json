@@ -83,6 +83,7 @@
   "Library.OpenFile": "Bestand openen…",
 
   "Library.Context.Launch": "Starten",
+  "Library.Context.LaunchPro": "Starten in Pro-modus",
   "Library.Context.Patches": "Patches",
   "Library.Patches.Empty": "Geen patches gevonden voor deze spelversie",
   "Library.Patches.OpenFolder": "Patchmap openen",
@@ -243,6 +244,7 @@
   "Launch.Idle": "Inactief",
   "Launch.Console": "≡ Console",
   "Launch.Launch": "▶  Starten",
+  "Launch.Pro": "Starten in Pro",
   "Launch.CustomEnv.Desc": "Voer per regel één omgevingsvariabele in als NAAM=WAARDE. Aangepaste waarden overschrijven GUI- en spelspecifieke instellingen met dezelfde naam.",
   "Launch.CustomEnv.Documentation": "Ongedocumenteerde omgevingsvariabelen bekijken ↗",
   "Launch.CustomEnv.Placeholder": "SHARPEMU_VOORBEELD=1",

@@ -83,6 +83,7 @@
   "Library.OpenFile": "ファイルを開く…",
 
   "Library.Context.Launch": "起動",
+  "Library.Context.LaunchPro": "Proモードで起動",
   "Library.Context.Patches": "パッチ",
   "Library.Patches.Empty": "このゲームバージョンに対応するパッチが見つかりません",
   "Library.Patches.OpenFolder": "パッチフォルダーを開く",
@@ -243,6 +244,7 @@
   "Launch.Idle": "待機中",
   "Launch.Console": "≡ コンソール",
   "Launch.Launch": "▶  起動",
+  "Launch.Pro": "Proで起動",
   "Launch.CustomEnv.Desc": "環境変数を 1 行に 1 つ、NAME=VALUE 形式で入力します。カスタム値は、同名の GUI およびゲーム固有の環境設定を上書きします。",
   "Launch.CustomEnv.Documentation": "未文書化の環境変数を表示 ↗",
   "Launch.CustomEnv.Placeholder": "SHARPEMU_EXAMPLE=1",

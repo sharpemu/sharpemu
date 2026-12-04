@@ -85,6 +85,7 @@
   "Library.View.Carousel": "Tek sıra görünüm",
 
   "Library.Context.Launch": "Başlat",
+  "Library.Context.LaunchPro": "Pro Modunda Başlat",
   "Library.Context.Patches": "Yamalar",
   "Library.Patches.Empty": "Bu oyun sürümü için yama bulunamadı",
   "Library.Patches.OpenFolder": "Yama klasörünü aç",
@@ -374,6 +375,7 @@
   "Launch.Idle": "Boşta",
   "Launch.Console": "≡ Konsol",
   "Launch.Launch": "▶  Başlat",
+  "Launch.Pro": "Pro ile Başlat",
   "Launch.CustomEnv.Desc": "Ortam değişkenlerini NAME=VALUE biçiminde her satıra bir tane yazın. Özel değerler, aynı isimdeki GUI ve oyuna özel ortam ayarlarını geçersiz kılar.",
   "Launch.CustomEnv.Documentation": "Belgelenmemiş ortam değişkenlerini görüntüle ↗",
   "Launch.CustomEnv.Placeholder": "SHARPEMU_ORNEK=1",

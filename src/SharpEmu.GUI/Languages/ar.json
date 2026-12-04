@@ -83,6 +83,7 @@
   "Library.OpenFile": "فتح ملف...",
 
   "Library.Context.Launch": "تشغيل",
+  "Library.Context.LaunchPro": "تشغيل في وضع Pro",
   "Library.Context.Patches": "التعديلات",
   "Library.Patches.Empty": "لم يتم العثور على تعديلات لهذا الإصدار من اللعبة",
   "Library.Patches.OpenFolder": "فتح مجلد التعديلات",
@@ -243,6 +244,7 @@
   "Launch.Idle": "خامل",
   "Launch.Console": "≡ نافذة السجلات",
   "Launch.Launch": "▶  تشغيل",
+  "Launch.Pro": "تشغيل بوضع Pro",
   "Launch.CustomEnv.Desc": "أدخل متغير بيئة واحدًا في كل سطر بصيغة NAME=VALUE. القيم المخصصة تتجاوز إعدادات الواجهة وإعدادات اللعبة التي تحمل الاسم نفسه.",
   "Launch.CustomEnv.Documentation": "عرض متغيرات البيئة غير الموثقة ↗",
   "Launch.CustomEnv.Placeholder": "SHARPEMU_EXAMPLE=1",

@@ -85,6 +85,7 @@
   "Library.View.Carousel": "Vue en rangée",
 
   "Library.Context.Launch": "Lancer",
+  "Library.Context.LaunchPro": "Lancer en mode Pro",
   "Library.Context.Patches": "Correctifs",
   "Library.Patches.Empty": "Aucun correctif trouvé pour cette version du jeu",
   "Library.Patches.OpenFolder": "Ouvrir le dossier des correctifs",
@@ -258,6 +259,7 @@
   "Launch.Idle": "Inactif",
   "Launch.Console": "≡ Console",
   "Launch.Launch": "▶  Lancer",
+  "Launch.Pro": "Lancer en Pro",
   "Launch.CustomEnv.Desc": "Saisissez une variable d’environnement par ligne au format NOM=VALEUR. Les valeurs personnalisées remplacent les réglages GUI et spécifiques au jeu portant le même nom.",
   "Launch.CustomEnv.Documentation": "Voir les variables d’environnement non documentées ↗",
   "Launch.CustomEnv.Placeholder": "SHARPEMU_EXEMPLE=1",

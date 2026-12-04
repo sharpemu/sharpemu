@@ -108,6 +108,7 @@
   "Library.View.Carousel": "Row view",
 
   "Library.Context.Launch": "Launch",
+  "Library.Context.LaunchPro": "Launch with Pro Mode",
   "Library.Context.Patches": "Patches",
   "Library.Patches.Empty": "No patches found for this game version",
   "Library.Patches.OpenFolder": "Open patches folder",
@@ -447,6 +448,7 @@
   "Launch.Idle": "Idle",
   "Launch.Console": "≡ Console",
   "Launch.Launch": "▶  Launch",
+  "Launch.Pro": "Launch Pro",
   "Launch.CustomEnv.Desc": "Enter environment variables one per line as NAME=VALUE. Custom values override matching GUI and per-game environment settings.",
   "Launch.CustomEnv.Documentation": "View undocumented environment variables ↗",
   "Launch.CustomEnv.Placeholder": "SHARPEMU_EXAMPLE=1",

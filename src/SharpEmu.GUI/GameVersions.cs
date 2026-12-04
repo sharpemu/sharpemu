@@ -14,6 +14,9 @@ internal static class GameVersions
     public static IReadOnlyList<GameEntry> PackableForGame(IEnumerable<GameEntry> games, GameEntry game) =>
         ForGame(games, game).Where(version => !version.IsArchive).ToArray();
 
+    public static IReadOnlyList<GameEntry> ProEnhancedForGame(IEnumerable<GameEntry> games, GameEntry game) =>
+        ForGame(games, game).Where(version => version.SupportsPs5Pro).ToArray();
+
     public static bool SameGame(GameEntry left, GameEntry right) => Identity(left) == Identity(right);
 
     public static Version? VersionNumber(GameEntry game) =>

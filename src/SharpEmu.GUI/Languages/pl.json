@@ -85,6 +85,7 @@
   "Library.View.Carousel": "Widok listy",
 
   "Library.Context.Launch": "Uruchom",
+  "Library.Context.LaunchPro": "Uruchom w trybie Pro",
   "Library.Context.Patches": "Łatki",
   "Library.Patches.Empty": "Nie znaleziono łatek dla tej wersji gry",
   "Library.Patches.OpenFolder": "Otwórz folder łatek",
@@ -449,6 +450,7 @@
   "Launch.Idle": "Bezczynny",
   "Launch.Console": "≡ Konsola",
   "Launch.Launch": "▶  Uruchom",
+  "Launch.Pro": "Uruchom w Pro",
   "Launch.CustomEnv.Desc": "Wpisz po jednej zmiennej środowiskowej w wierszu w formacie NAZWA=WARTOŚĆ. Własne wartości zastępują ustawienia GUI i ustawienia gry o tej samej nazwie.",
   "Launch.CustomEnv.Documentation": "Wyświetl nieudokumentowane zmienne środowiskowe ↗",
   "Launch.CustomEnv.Placeholder": "SHARPEMU_PRZYKLAD=1",

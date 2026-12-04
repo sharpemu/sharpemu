@@ -81,6 +81,19 @@ public sealed class GameVersionsTests
     }
 
     [Fact]
+    public void ProEnhancedForGame_OnlyOffersProVersionsOfTheSelectedTitle()
+    {
+        var standard = Game("standard", "03.000.000");
+        var olderPro = Game("older-pro", "01.000.000", supportsPs5Pro: true);
+        var newerPro = Game("newer-pro", "02.000.000", supportsPs5Pro: true);
+        var otherPro = Game("other-pro", "04.000.000", "PPSA00002", supportsPs5Pro: true);
+
+        var versions = GameVersions.ProEnhancedForGame([standard, olderPro, otherPro, newerPro], standard);
+
+        Assert.Equal(new[] { newerPro, olderPro }, versions);
+    }
+
+    [Fact]
     public void SetVersionCount_UpdatesTheCardAndResetsWhenAnInstallationIsRemoved()
     {
         var game = Game("game", null);
@@ -101,6 +114,8 @@ public sealed class GameVersionsTests
         Assert.Null(game.VersionText);
     }
 
-    private static GameEntry Game(string folder, string? version, string? titleId = "PPSA00001", bool compatibilityMode = false) =>
-        new("Same game", titleId, version, $"/games/{folder}/eboot.bin", 1024, null, null, compatibilityMode);
+    private static GameEntry Game(string folder, string? version, string? titleId = "PPSA00001",
+        bool compatibilityMode = false, bool supportsPs5Pro = false) =>
+        new("Same game", titleId, version, $"/games/{folder}/eboot.bin", 1024, null, null, compatibilityMode,
+            supportsPs5Pro: supportsPs5Pro);
 }

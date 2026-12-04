@@ -69,6 +69,7 @@
   "Library.View.Carousel": "Sıra görünüşü",
 
   "Library.Context.Launch": "İşə sal",
+  "Library.Context.LaunchPro": "Pro rejimində işə sal",
   "Library.Context.Patches": "Yamalar",
   "Library.Patches.Empty": "Oyunun bu versiyası üçün yama tapılmadı",
   "Library.Patches.OpenFolder": "Yamalar qovluğunu aç",
@@ -435,6 +436,7 @@
   "Launch.Idle": "Gözləmədə",
   "Launch.Console": "≡ Konsol",
   "Launch.Launch": "▶  İşə sal",
+  "Launch.Pro": "Pro ilə işə sal",
   "Launch.Stop": "■  Dayandır",
   "Launch.Running": "İşləyir: {0}",
   "Launch.Stopping": "Dayandırılır…",

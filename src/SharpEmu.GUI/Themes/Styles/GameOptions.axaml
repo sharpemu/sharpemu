@@ -56,7 +56,7 @@ Contextual per-game options reveal, actions, and selected-game motion.
     <Setter Property="Opacity" Value="1" />
   </Style>
 
-  <!-- Primary call to action: the only pill, the only accent-filled button. -->
+  <!-- Filled launch buttons share the pill shape. -->
   <Style Selector="Button.playButton">
     <Setter Property="Height" Value="52" />
     <Setter Property="MinWidth" Value="180" />
@@ -85,6 +85,20 @@ Contextual per-game options reveal, actions, and selected-game motion.
   <Style Selector="Button.playButton:disabled /template/ ContentPresenter#PART_ContentPresenter">
     <Setter Property="Background" Value="{StaticResource ElevatedBrush}" />
     <Setter Property="Foreground" Value="{StaticResource FaintBrush}" />
+  </Style>
+
+  <Style Selector="Button.playButton.proLaunch">
+    <Setter Property="Background" Value="{StaticResource WarningBrush}" />
+    <Setter Property="Foreground" Value="Black" />
+  </Style>
+  <Style Selector="Button.playButton.proLaunch /template/ ContentPresenter#PART_ContentPresenter">
+    <Setter Property="Foreground" Value="Black" />
+  </Style>
+  <Style Selector="Button.playButton.proLaunch:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+    <Setter Property="Background" Value="#FFDB8A" />
+  </Style>
+  <Style Selector="Button.playButton.proLaunch:pressed /template/ ContentPresenter#PART_ContentPresenter">
+    <Setter Property="Background" Value="#E3B35F" />
   </Style>
 
   <!-- While a session is running the same button stops it: a solid pill in the theme's red,

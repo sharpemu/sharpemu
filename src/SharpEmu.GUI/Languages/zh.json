@@ -84,6 +84,7 @@
   "Library.View.Carousel": "横排视图",
 
   "Library.Context.Launch": "启动",
+  "Library.Context.LaunchPro": "以 Pro 模式启动",
   "Library.Context.Patches": "补丁",
   "Library.Patches.Empty": "未找到适用于此游戏版本的补丁",
   "Library.Patches.OpenFolder": "打开补丁文件夹",
@@ -423,6 +424,7 @@
   "Launch.Idle": "空闲",
   "Launch.Console": "≡ 控制台",
   "Launch.Launch": "▶  启动",
+  "Launch.Pro": "Pro 模式启动",
   "Launch.CustomEnv.Desc": "每行输入一个环境变量，格式为 NAME=VALUE。自定义值会覆盖相同名称的 GUI 和单个游戏环境设置。",
   "Launch.CustomEnv.Documentation": "查看未文档化的环境变量 ↗",
   "Launch.CustomEnv.Placeholder": "SHARPEMU_EXAMPLE=1",

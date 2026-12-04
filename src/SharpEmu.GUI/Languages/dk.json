@@ -83,6 +83,7 @@
   "Library.OpenFile": "Åbn fil…",
 
   "Library.Context.Launch": "Start",
+  "Library.Context.LaunchPro": "Start i Pro-tilstand",
   "Library.Context.Patches": "Patches",
   "Library.Patches.Empty": "Ingen patches fundet til denne spilversion",
   "Library.Patches.OpenFolder": "Åbn patchmappe",
@@ -243,6 +244,7 @@
   "Launch.Idle": "Inaktiv",
   "Launch.Console": "≡ Konsol",
   "Launch.Launch": "▶  Start",
+  "Launch.Pro": "Start i Pro",
   "Launch.CustomEnv.Desc": "Indtast én miljøvariabel pr. linje som NAVN=VÆRDI. Brugerdefinerede værdier tilsidesætter GUI- og spilspecifikke indstillinger med samme navn.",
   "Launch.CustomEnv.Documentation": "Vis udokumenterede miljøvariabler ↗",
   "Launch.CustomEnv.Placeholder": "SHARPEMU_EKSEMPEL=1",

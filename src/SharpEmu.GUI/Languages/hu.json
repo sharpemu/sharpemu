@@ -83,6 +83,7 @@
   "Library.OpenFile": "Fájl megnyitása…",
 
   "Library.Context.Launch": "Inditás",
+  "Library.Context.LaunchPro": "Indítás Pro módban",
   "Library.Context.Patches": "Javítások",
   "Library.Patches.Empty": "Nem található javítás ehhez a játékverzióhoz",
   "Library.Patches.OpenFolder": "Javítások mappájának megnyitása",
@@ -256,6 +257,7 @@
   "Launch.Idle": "Tétlen",
   "Launch.Console": "≡ Konzol",
   "Launch.Launch": "▶  Inditás",
+  "Launch.Pro": "Pro indítás",
   "Launch.CustomEnv.Desc": "Soronként egy környezeti változót adj meg NÉV=ÉRTÉK formában. Az egyéni értékek felülírják az azonos nevű GUI- és játékspecifikus beállításokat.",
   "Launch.CustomEnv.Documentation": "Nem dokumentált környezeti változók megtekintése ↗",
   "Launch.CustomEnv.Placeholder": "SHARPEMU_PELDA=1",

@@ -83,6 +83,7 @@
   "Library.OpenFile": "파일 열기…",
 
   "Library.Context.Launch": "실행",
+  "Library.Context.LaunchPro": "Pro 모드로 실행",
   "Library.Context.Patches": "패치",
   "Library.Patches.Empty": "이 게임 버전에 맞는 패치를 찾을 수 없습니다",
   "Library.Patches.OpenFolder": "패치 폴더 열기",
@@ -243,6 +244,7 @@
   "Launch.Idle": "대기 중",
   "Launch.Console": "≡ 콘솔",
   "Launch.Launch": "▶  실행",
+  "Launch.Pro": "Pro로 실행",
   "Launch.CustomEnv.Desc": "환경 변수를 NAME=VALUE 형식으로 한 줄에 하나씩 입력하세요. 사용자 지정 값은 이름이 같은 GUI 및 게임별 환경 설정을 덮어씁니다.",
   "Launch.CustomEnv.Documentation": "문서화되지 않은 환경 변수 보기 ↗",
   "Launch.CustomEnv.Placeholder": "SHARPEMU_EXAMPLE=1",

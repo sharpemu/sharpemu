@@ -83,6 +83,7 @@
   "Library.OpenFile": "Открыть файл…",
 
   "Library.Context.Launch": "Запустить",
+  "Library.Context.LaunchPro": "Запустить в режиме Pro",
   "Library.Context.Patches": "Патчи",
   "Library.Patches.Empty": "Патчи для этой версии игры не найдены",
   "Library.Patches.OpenFolder": "Открыть папку патчей",
@@ -449,6 +450,7 @@
   "Launch.Idle": "Ожидание",
   "Launch.Console": "≡ Консоль",
   "Launch.Launch": "▶  Запустить",
+  "Launch.Pro": "Запустить в Pro",
   "Launch.CustomEnv.Desc": "Введите по одной переменной среды на строку в формате ИМЯ=ЗНАЧЕНИЕ. Пользовательские значения переопределяют одноимённые настройки GUI и игры.",
   "Launch.CustomEnv.Documentation": "Показать недокументированные переменные среды ↗",
   "Launch.CustomEnv.Placeholder": "SHARPEMU_PRIMER=1",

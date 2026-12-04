@@ -85,6 +85,7 @@
   "Library.View.Carousel": "Karussellvaade",
 
   "Library.Context.Launch": "Käivita",
+  "Library.Context.LaunchPro": "Käivita Pro-režiimis",
   "Library.Context.Patches": "Paigad",
   "Library.Patches.Empty": "Sellele mänguversioonile ei leitud paiku",
   "Library.Patches.OpenFolder": "Ava paikade kaust",
@@ -449,6 +450,7 @@
   "Launch.Idle": "Ootel",
   "Launch.Console": "≡ Konsool",
   "Launch.Launch": "▶  Käivita",
+  "Launch.Pro": "Pro-käivitus",
   "Launch.CustomEnv.Desc": "Sisesta üks keskkonnamuutuja rea kohta kujul NIMI=VÄÄRTUS. Kohandatud väärtused alistavad sama nimega GUI ja mängupõhised seaded.",
   "Launch.CustomEnv.Documentation": "Vaata dokumenteerimata keskkonnamuutujaid ↗",
   "Launch.CustomEnv.Placeholder": "SHARPEMU_NAIDE=1",
