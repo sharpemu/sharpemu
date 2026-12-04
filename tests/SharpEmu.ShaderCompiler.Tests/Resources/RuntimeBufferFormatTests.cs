@@ -1,0 +1,127 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using SharpEmu.ShaderCompiler.Vulkan;
+using SharpEmu.ShaderCompiler.Resources;
+using Xunit;
+using static SharpEmu.ShaderCompiler.Tests.Resources.ResourceTestProgram;
+
+namespace SharpEmu.ShaderCompiler.Tests.Resources;
+
+// A compute program's formatted loads read their buffer's V# word 3 (format and destination selects) from shader data, so
+// dispatches over buffers of different formats, or a null buffer, share one specialization and one module.
+[Collection("NullBufferFormatPrediction")]
+public sealed class RuntimeBufferFormatTests
+{
+    private static readonly uint[] Rgba32Float = [0x1000, 0, 64, (74u << 12) | 0x3AC];
+    private static readonly uint[] R32Uint = [0x2000, 0, 64, (5u << 12) | 0x204];
+    // A null V# whose X selects ONE.
+    private static readonly uint[] NullSelectingOne = [0, 0, 0, 1];
+    private static readonly uint[] Output = [0x3000, 0, 64, 0];
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DispatchesOverBuffersOfDifferentFormatsShareOneModule(bool predictNullFormats)
+    {
+        var plan = Plan();
+        Assert.Equal(0, plan.Info.Buffers[0].FormatSlot);
+        Assert.Equal(-1, plan.Info.Buffers[1].FormatSlot);
+        var specializations = WithPrediction(predictNullFormats, () =>
+            new[] { Rgba32Float, R32Uint, NullSelectingOne }.Select(words => Materialize(plan, words)).ToArray());
+        Assert.All(specializations, specialization => Assert.Equal(specializations[0], specialization));
+        Assert.Equal(new BufferSpecialization(DescriptorConstants.InvalidFormat, DescriptorConstants.IdentityDestinationSelect),
+            specializations[0].Buffers[0]);
+
+        var (spirv, layout) = Compile(plan, specializations[0]);
+        Assert.Equal(1u, layout.BufferFormatCount);
+        Assert.Equal(spirv, Compile(plan, specializations[1]).Spirv);
+    }
+
+    // The descriptor path writes each formatted buffer's word 3 as bound, a null buffer's included: its loads read nothing
+    // and return what the selectors name (ONE here), as the module with the word baked in did.
+    [Fact]
+    public void TheHostWritesEachFormattedBuffersWord3()
+    {
+        var plan = Plan();
+        var (_, layout) = Compile(plan, Materialize(plan, R32Uint));
+        var resources = ResourceMaterializer.ApplyTo(plan, Materialize(plan, R32Uint));
+        foreach (var words in new[] { Rgba32Float, R32Uint, NullSelectingOne })
+        {
+            var data = new uint[layout.ShaderDataDwordCount];
+            layout.WriteBufferFormats(data, resources.Info.Buffers, [words, Output]);
+            Assert.Equal(words[3], data[layout.BufferFormatsDword]);
+        }
+    }
+
+    // A prewarm record written with the format baked in translates the module the session now uses.
+    [Fact]
+    public void APrewarmRecordWithABakedFormatTranslatesTheRuntimeModule()
+    {
+        var plan = Plan();
+        var recorded = new ResourceSpecialization
+        {
+            BaseBufferCount = 2,
+            Buffers = [new BufferSpecialization(74, 0x3AC), new BufferSpecialization(DescriptorConstants.InvalidFormat,
+                DescriptorConstants.IdentityDestinationSelect)],
+        };
+        Assert.Equal(Materialize(plan, R32Uint), ResourceMaterializer.CanonicalPrewarm(plan, recorded));
+    }
+
+    // Formatted stores and graphics stages keep the format in the module: a store converts through its own code per
+    // format, and a vertex or mesh stage's loads feed fixed-function or specialized paths.
+    [Fact]
+    public void FormattedStoresAndGraphicsStagesKeepTheirFormat()
+    {
+        var stored = Extract(Program(BufferStore(0, 0, dwords: 4, formatted: true), EndProgram(8)), userDataCount: 8);
+        Assert.Equal(-1, Assert.Single(stored.Info.Buffers).FormatSlot);
+
+        var pixel = Plan(ShaderStage.Pixel);
+        Assert.Equal(-1, pixel.Info.Buffers[0].FormatSlot);
+        Assert.NotEqual(Materialize(pixel, Rgba32Float), Materialize(pixel, R32Uint));
+    }
+
+    private static ShaderResourcePlan Plan(ShaderStage stage = ShaderStage.Compute)
+    {
+        var plan = Extract(Program(
+            BufferLoad(0, 0, dwords: 4, formatted: true),
+            BufferStore(8, 4, dwords: 4),
+            EndProgram(16)), userDataCount: 8, stage: stage);
+        Assert.Equal(2, plan.Info.Buffers.Count);
+        return plan;
+    }
+
+    private static ResourceSpecialization Materialize(ShaderResourcePlan plan, uint[] words)
+    {
+        var snapshot = new ResourceSnapshot();
+        var specialization = new ResourceSpecialization();
+        Assert.True(ResourceMaterializer.Materialize(plan, Inputs([.. words, .. Output]), ref snapshot, ref specialization));
+        return specialization;
+    }
+
+    private static (byte[] Spirv, BindingLayout Layout) Compile(ShaderResourcePlan plan, ResourceSpecialization specialization)
+    {
+        var resources = ResourceMaterializer.ApplyTo(plan, specialization);
+        var program = plan.Graph.Program;
+        var layout = BindingLayout.Allocate(resources.Info,
+            BindingLayout.CollectUserDataRegisters(program, plan.UserDataBase, plan.UserDataCount, plan.Graph.ExcludedUserDataRegisters),
+            false, ShaderCompileRequest.RequiresFlattenedTable(plan, resources), false);
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(new ShaderCompileRequest(plan, resources, layout) { WaveSize = 64, LocalSizeX = 64 },
+            out var shader, out var error), error);
+        return (shader.Spirv, layout);
+    }
+
+    private static T WithPrediction<T>(bool enabled, Func<T> body)
+    {
+        var previous = ResourceMaterializer.PredictNullBufferFormats;
+        ResourceMaterializer.PredictNullBufferFormats = enabled;
+        try
+        {
+            return body();
+        }
+        finally
+        {
+            ResourceMaterializer.PredictNullBufferFormats = previous;
+        }
+    }
+}

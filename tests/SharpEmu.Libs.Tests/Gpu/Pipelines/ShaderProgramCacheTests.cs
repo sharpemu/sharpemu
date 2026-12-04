@@ -290,7 +290,7 @@ public sealed class ShaderProgramCacheTests : IDisposable
     [Fact]
     public void ConcurrentLookups_BuildOneEntryAndOneCompilePerKey()
     {
-        _guest.RegisterProgram(CodeA, HeaderA, PipelineTestGuest.FormatLoadProgram);
+        _guest.RegisterProgram(CodeA, HeaderA, PipelineTestGuest.FormatStoreProgram);
         var descriptors = new[]
         {
             PipelineTestGuest.BufferDescriptor(DataBase, 16, 4, Format32x4Uint),
@@ -350,7 +350,7 @@ public sealed class ShaderProgramCacheTests : IDisposable
     [Fact]
     public void SpecializationChange_IsANewPermutationOfTheSameEntry()
     {
-        _guest.RegisterProgram(CodeA, HeaderA, PipelineTestGuest.FormatLoadProgram);
+        _guest.RegisterProgram(CodeA, HeaderA, PipelineTestGuest.FormatStoreProgram);
 
         var first = Compile(CodeA, PipelineTestGuest.BufferDescriptor(DataBase, 16, 4, Format32x4Uint));
         var same = Compile(CodeA, PipelineTestGuest.BufferDescriptor(DataBase + 0x100, 16, 8, Format32x4Uint));
@@ -362,6 +362,23 @@ public sealed class ShaderProgramCacheTests : IDisposable
         Assert.Equal(2, entry.Permutations.Count);
         Assert.Equal(2, _guest.Compiler.Compilations);
         Assert.Same(entry.Plan, entry.Plan);
+    }
+
+    // A compute formatted load reads the bound format at run time: dispatches over other formats, or a null buffer,
+    // take the first compile.
+    [Fact]
+    public void FormattedLoadsOverOtherFormatsShareOneCompile()
+    {
+        _guest.RegisterProgram(CodeA, HeaderA, PipelineTestGuest.FormatLoadProgram);
+
+        var first = Compile(CodeA, PipelineTestGuest.BufferDescriptor(DataBase, 16, 4, Format32x4Uint));
+        var other = Compile(CodeA, PipelineTestGuest.BufferDescriptor(DataBase, 16, 4, Format32x4Float));
+        var none = Compile(CodeA, [0, 0, 0, 1]);
+
+        Assert.Equal(first.Id, other.Id);
+        Assert.Equal(first.Id, none.Id);
+        Assert.Single(Assert.Single(_guest.Programs.Entries).Permutations);
+        Assert.Equal(1, _guest.Compiler.Compilations);
     }
 
     [Theory]
