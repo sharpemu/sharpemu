@@ -313,6 +313,8 @@ public static class AudioOutExports
             return ctx.SetReturn(AudioOutErrorInvalidPointer);
         }
 
+        // Outputs block on the device: they wait while the guest clock stands still (GuestClockHold).
+        GuestClockHold.WaitWhilePaused();
         var count = checked((int)outputCount);
         Span<byte> parameterBytes =
             stackalloc byte[AudioOutMaximumOutputCount * AudioOutOutputParamSize];
@@ -363,6 +365,8 @@ public static class AudioOutExports
             return ctx.SetReturn(0);
         }
 
+        // An output blocks on the device: it waits while the guest clock stands still (GuestClockHold).
+        GuestClockHold.WaitWhilePaused();
         var buffer = ArrayPool<byte>.Shared.Rent(port.BufferByteLength);
         try
         {
