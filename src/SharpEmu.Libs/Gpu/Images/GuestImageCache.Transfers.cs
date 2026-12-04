@@ -1004,10 +1004,7 @@ public sealed unsafe partial class GuestImageCache
         {
             download.Invalidate(offset, range.Size);
             var published = download.Mapped.Slice((int)offset, (int)range.Size);
-            // A range that lost resident pages since it was queued cannot be compared page by page; its resident pages
-            // take the readback whole, as before the landing.
-            if (!landing.TryLand(backing, published, landingDecided) &&
-                !KernelMemoryCompatExports.TryWritePrtBacking(backing, range.Address, published))
+            if (!landing.TryLand(backing, published, landingDecided))
             {
                 throw SubmissionScheduler.Fatal($"The image readback could not be written to guest memory: address=0x{range.Address:X16} size=0x{range.Size:X}.");
             }

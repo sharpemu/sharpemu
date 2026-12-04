@@ -6,6 +6,11 @@ using SharpEmu.HLE;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Kernel;
+using SharpEmu.Libs.Tests.Gpu.Buffers;
+using SharpEmu.Libs.Tests.Gpu.Images;
+using SharpEmu.Libs.Tests.Gpu.Vulkan;
+using SharpEmu.Libs.Gpu.Images;
+using Silk.NET.Vulkan;
 using SharpEmu.Libs.Tests.Memory.GuestMemory;
 using Xunit;
 
@@ -306,6 +311,51 @@ public sealed class KernelBackedMemoryTests
             Assert.All(actual.Take(0x4000), value => Assert.Equal((byte)0x66, value));
             Assert.All(actual.Skip(0x4000).Take(0x8000), value => Assert.Equal((byte)0, value));
             Assert.All(actual.Skip(0xC000), value => Assert.Equal((byte)0x66, value));
+        }
+        finally { SetPrtAperture(test, address, 0); }
+    }
+
+    [Fact]
+    public void SparseImageLandingKeepsANewerPublishedPageWhenAnotherPageIsUnmapped()
+    {
+        using var device = new HeadlessVulkanFixture();
+        if (device.Vulkan is not { } vulkan) return;
+        using var test = new BackedKernelMemory();
+        using var harness = new CacheHarness(vulkan, memory: test.Memory);
+        const uint size = 0x10000;
+        var address = SharpEmu.Libs.Tests.Memory.HostViews.HostViewTestSupport.ProbeGuestAddress(test.Host, size);
+        test.Allocate(0, size);
+        test.Reserve(size, address);
+        SetPrtAperture(test, address, size);
+        try
+        {
+            test.Map(0, size, address);
+            harness.Gpu.Register(address, size, ImageCacheTestSupport.ReadWrite);
+            var request = ImageCacheTestSupport.LinearRequest(address, size, Format.R32Uint,
+                GuestPixelFormat.Bits32UInt, GuestImageType.Color2D, new Extent3D(128, 128, 1), 1, 4, 1);
+            var image = harness.Acquire(ref request);
+            harness.Worker.Run(() =>
+            {
+                harness.Scheduler.Finish();
+                Assert.True(harness.Images.TryClearImageFromBuffer(address, size, 0x11111111));
+                Assert.True(harness.Images.TryDownloadForTest(image));
+                harness.Scheduler.Wait(harness.Scheduler.CurrentTick - 1);
+                Assert.Equal(0u, harness.ReadUInt32(address));
+                // The old backing was fully resident when the GPU copy was recorded.
+                Assert.Equal(0, test.Unmap(address + 0x4000, 0x4000));
+                Assert.True(test.Memory.TryWriteBacking(address + 0x8000, BitConverter.GetBytes(0x22222222u)));
+                harness.Scheduler.Finish();
+                harness.Scheduler.WaitForAllPriorityOperations();
+            });
+
+            var all = new byte[size];
+            Assert.True(KernelMemoryCompatExports.TryReadPrtBacking(test.Memory, address, all));
+            Assert.Equal(0x11111111u, BitConverter.ToUInt32(all, 0));
+            Assert.Equal(0u, BitConverter.ToUInt32(all, 0x4000));
+            Assert.Equal(0x22222222u, BitConverter.ToUInt32(all, 0x8000));
+            Assert.Equal(0x11111111u, BitConverter.ToUInt32(all, 0xC000));
+            harness.Shutdown();
+            vulkan.AssertNoValidationMessages();
         }
         finally { SetPrtAperture(test, address, 0); }
     }

@@ -4,6 +4,8 @@
 using System.Buffers;
 using System.IO.Hashing;
 using SharpEmu.HLE;
+using SharpEmu.HLE.GpuMemory;
+using SharpEmu.Libs.Kernel;
 
 namespace SharpEmu.Libs.Gpu.Images;
 
@@ -125,7 +127,7 @@ internal sealed class ReadbackLanding
                 for (var windowStart = 0; windowStart < readback.Length; windowStart += WindowBytes)
                 {
                     var current = window.AsSpan(0, Math.Min(WindowBytes, readback.Length - windowStart));
-                    if (!backing.TryReadBacking(_address + (ulong)windowStart, current))
+                    if (!TryReadCurrent(backing, _address + (ulong)windowStart, current))
                     {
                         return false;
                     }
@@ -199,7 +201,7 @@ internal sealed class ReadbackLanding
             }
         }
 
-        if (!backing.TryWriteBacking(address, bytes))
+        if (!backing.TryWriteBacking(address, bytes) && !KernelMemoryCompatExports.TryWritePrtBacking(backing, address, bytes))
         {
             return false;
         }
@@ -244,7 +246,7 @@ internal sealed class ReadbackLanding
         Span<byte> bytes = stackalloc byte[PageBytes];
         var length = Math.Min(PageBytes, _size - page * PageBytes);
         hash = 0;
-        if (!backing.TryReadBacking(_address + (ulong)page * PageBytes, bytes[..length]))
+        if (!TryReadCurrent(backing, _address + (ulong)page * PageBytes, bytes[..length]))
         {
             return false;
         }
@@ -252,6 +254,11 @@ internal sealed class ReadbackLanding
         hash = XxHash3.HashToUInt64(bytes[..length]);
         return true;
     }
+
+    // A residency change can leave holes in a queued window. Compare the resident bytes
+    // and apply the same page mask when landing each accepted run.
+    private static bool TryReadCurrent(IGuestBackedSpace backing, ulong address, Span<byte> bytes) =>
+        backing.TryReadBacking(address, bytes) || KernelMemoryCompatExports.TryReadPrtBacking(backing, address, bytes);
 
     private static ulong HashPage(ReadOnlySpan<byte> bytes, int start) =>
         XxHash3.HashToUInt64(bytes.Slice(start, Math.Min(PageBytes, bytes.Length - start)));
