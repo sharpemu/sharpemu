@@ -1129,11 +1129,11 @@ public sealed partial class DeviceAddressShaderTests(HeadlessVulkanFixture fixtu
     }
 
     // IMAGE_BVH_INTERSECT_RAY v[12:15], v[0:10], s[8:11].
-    private static Gen5ShaderInstruction RayIntersect(uint pc)
+    private static Gen5ShaderInstruction RayIntersect(uint pc, bool wide = false)
     {
         const ulong Address = 0x1_0000_0000;
         var memory = new FakeCpuMemory(Address, 0x1000);
-        Gen5ShaderAtomicDecodeTests.WriteProgram(memory, Address, [0xF1980F01, 0x00020C00]);
+        Gen5ShaderAtomicDecodeTests.WriteProgram(memory, Address, [wide ? 0xF19C0F01u : 0xF1980F01u, 0x00020C00]);
         Assert.True(Gen5ShaderTranslator.TryDecodeProgram(new CpuContext(memory, Generation.Gen5), Address, out var program, out var error), error);
         return program.Instructions[0] with { Pc = pc };
     }
@@ -1158,13 +1158,15 @@ public sealed partial class DeviceAddressShaderTests(HeadlessVulkanFixture fixtu
         private GpuBuffer? _pageTable;
 
         public Run(HeadlessVulkan vulkan, Gen5ShaderProgram program, uint threadCount = 1, ulong tableEntries = TableEntries,
-            uint localSize = 0)
+            uint localSize = 0, uint waveSize = 32, bool subgroup32 = false, bool preserveFloat = false)
         {
             var (plan, resources, layout) = Prepare(program);
             Plan = plan;
             Request = new ShaderCompileRequest(plan, resources, layout)
             {
                 LocalSizeX = localSize == 0 ? threadCount : localSize, ThreadCountX = threadCount, ScratchDwords = 32,
+                WaveSize = waveSize, HostComputeSubgroup32 = subgroup32, ShaderSignedZeroInfNanPreserveFloat32Supported = preserveFloat,
+                ShaderRoundingModeRteFloat32Supported = preserveFloat && vulkan.ShaderRoundingModeRteFloat32,
             };
             Assert.True(resources.Info.UsesDeviceAddresses);
             Assert.True(Gen5SpirvTranslator.TryCompileProgram(Request, out var shader, out var error), error);
