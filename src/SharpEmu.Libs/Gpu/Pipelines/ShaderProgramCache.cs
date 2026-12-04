@@ -393,7 +393,7 @@ internal sealed partial class ShaderProgramCache
         _readCleanGuestWord = host.TryReadCleanGuestWord;
         _readResidentGuestBytes = host.TryReadResidentGuestBytes;
         _prefetchResidentGuestBytes = PrefetchEnabled ? _readResidentGuestBytes : null;
-        _functions = new ShaderFunctionCache(_readResidentGuestBytes);
+        _functions = new ShaderFunctionCache(host.TryReadResidentGuestBytes);
     }
 
     private ImageDescriptorNormalizer? ImageNormalizer(IShaderFrontend? frontend)
