@@ -6983,27 +6983,32 @@ public static partial class Gen5SpirvTranslator
                     // element with one non-uniform index, a single candidate is a case on the selector.
                     var emitted = true;
                     var caseError = string.Empty;
-                    for (var index = 0; index < elements.Count && emitted; index++)
+                    for (var first = 0; first < elements.Count && emitted;)
                     {
-                        var elementCase = elements[index];
-                        EmitConditional(_module.AddInstruction(SpirvOp.IEqual, _boolType, selector, UInt((uint)index)), () =>
+                        var count = SampledCandidateRun(elements, first);
+                        var offset = count == 1 || first == 0 ? selector
+                            : _module.AddInstruction(SpirvOp.ISub, _uintType, selector, UInt((uint)first));
+                        void EmitCase()
                         {
-                            if (!TryResolveLayoutImage(instruction, image, out var caseResource, out var caseImageObject, out var caseDstSelect, out caseError,
-                                    elementCase))
+                            var element = count == 1 ? 0 : SampledCandidateElement(elements, first, count, offset);
+                            if (!TryResolveLayoutImage(instruction, image, out var binding, out var sampled, out var swizzle,
+                                    out caseError, elements[first], dynamicElement: element))
                             {
                                 emitted = false;
                                 return;
                             }
-
-                            // A sampled mip load keeps its mip operand; a storage case is already its own mip view.
-                            var caseMipLevel = instruction.Opcode == "ImageLoadMip" && !caseResource.IsStorage
-                                ? LoadImageIntegerAddress(image, (int)ImageCoordinateComponentCount(caseResource))
+                            var mip = instruction.Opcode == "ImageLoadMip" && !binding.IsStorage
+                                ? LoadImageIntegerAddress(image, (int)ImageCoordinateComponentCount(binding))
                                 : UInt(0);
-                            if (!EmitImageOperation(instruction, image, caseResource, caseImageObject, caseDstSelect, caseMipLevel, out caseError))
-                            {
-                                emitted = false;
-                            }
-                        });
+                            emitted = EmitImageOperation(instruction, image, binding, sampled, swizzle, mip, out caseError);
+                        }
+
+                        // The indirect lookup clamps a missing or invalid index to zero. Storage mip
+                        // selectors are unchecked and must still match a case even for a singleton.
+                        if (count > 1 && count == elements.Count) EmitCase();
+                        else if (count == 1) EmitConditional(_module.AddInstruction(SpirvOp.IEqual, _boolType, selector, UInt((uint)first)), EmitCase);
+                        else EmitConditional(_module.AddInstruction(SpirvOp.ULessThan, _boolType, offset, UInt((uint)count)), EmitCase);
+                        first += count;
                     }
 
                     error = caseError;
@@ -7037,90 +7042,6 @@ public static partial class Gen5SpirvTranslator
             }
 
             return EmitImageOperation(instruction, image, resource, imageObject, dstSelect, mipLevel, out error);
-        }
-
-        // Indirect candidates that are sampled images of one class, read and converted alike, differ only in their element: the
-        // access reads the selector's element with one non-uniform index instead of one case per candidate, which a large
-        // candidate table would multiply into thousands of image operations. A selector past the candidates does nothing, as
-        // no case matches it. Returns false, emitting nothing, when the candidates differ or the device cannot index so.
-        private bool TryEmitIndexedImageCases(Gen5ShaderInstruction instruction, Gen5ImageControl image, uint selector,
-            IReadOnlyList<(uint Resource, uint Element)> elements, out bool emitted, out string error)
-        {
-            emitted = false;
-            error = string.Empty;
-            if (!_request.SupportsNonUniformSampledImageIndexing || elements.Count < 2 ||
-                (_stage == Gen5SpirvStage.Pixel && _mipStatistics != 0))
-            {
-                return false;
-            }
-
-            var info = _request.Resources.Info;
-            var first = info.Images[(int)elements[0].Resource];
-            var kind = ImageDescriptorBinding.ForImage(first);
-            if (kind is null || !_imageClasses.TryGetValue(kind.Value, out var imageClass) || imageClass.IsStorage)
-            {
-                return false;
-            }
-
-            int SwizzleSlot(uint resource) =>
-                _request.Bindings.StorageImageSwizzleCount == 0 ? -1 : RuntimeImageSwizzle.Slot(info.Images, (int)resource);
-            var firstSwizzleSlot = SwizzleSlot(elements[0].Resource);
-            var contiguous = true;
-            for (var index = 0; index < elements.Count; index++)
-            {
-                var candidate = info.Images[(int)elements[index].Resource];
-                if (ImageDescriptorBinding.ForImage(candidate) != kind ||
-                    candidate.ConversionFormat != first.ConversionFormat ||
-                    candidate.ShaderSwizzle != first.ShaderSwizzle ||
-                    candidate.EmulatedCompareFunction != first.EmulatedCompareFunction ||
-                    SwizzleSlot(elements[index].Resource) != firstSwizzleSlot)
-                {
-                    return false;
-                }
-
-                contiguous &= elements[index].Element == elements[0].Element + (uint)index;
-            }
-
-            _module.AddCapability(SpirvCapability.ShaderNonUniform);
-            _module.AddCapability(SpirvCapability.SampledImageArrayNonUniformIndexing);
-            var ok = true;
-            var caseError = string.Empty;
-            var inRange = _module.AddInstruction(SpirvOp.ULessThan, _boolType, selector, UInt((uint)elements.Count));
-            EmitConditional(inRange, () =>
-            {
-                uint element;
-                if (contiguous)
-                {
-                    element = IAdd(selector, UInt(elements[0].Element));
-                }
-                else
-                {
-                    var tableType = _module.TypeArray(_uintType, (uint)elements.Count);
-                    var table = _module.AddGlobalVariable(
-                        _module.TypePointer(SpirvStorageClass.Private, tableType),
-                        SpirvStorageClass.Private,
-                        _module.ConstantComposite(tableType, elements.Select(candidate => UInt(candidate.Element)).ToArray()));
-                    element = Load(_uintType, _module.AddInstruction(SpirvOp.AccessChain, _privateUintPointer, table, selector));
-                }
-
-                _module.AddDecoration(element, SpirvDecoration.NonUniform);
-                if (!TryResolveLayoutImage(instruction, image, out var resource, out var imageObject, out var dstSelect, out caseError,
-                        elements[0], dynamicElement: element))
-                {
-                    ok = false;
-                    return;
-                }
-
-                // A sampled mip load keeps its mip operand.
-                var mipLevel = instruction.Opcode == "ImageLoadMip"
-                    ? LoadImageIntegerAddress(image, (int)ImageCoordinateComponentCount(resource))
-                    : UInt(0);
-                ok = EmitImageOperation(instruction, image, resource, imageObject, dstSelect, mipLevel, out caseError);
-            });
-
-            emitted = ok;
-            error = caseError;
-            return true;
         }
 
         // A heap record can hold an integer texture, which shaders read with loads and size queries: the instruction is the

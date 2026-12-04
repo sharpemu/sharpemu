@@ -804,8 +804,8 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
         var levels = loadMip ? 2u : 1u;
         var images = new CachedImage[3];
         var infos = new Dictionary<int, DescriptorImageInfo[]>();
-        float[] texels = [0.5f, 1.0f, 2.0f];
-        for (var index = 0; index < 3; index++)
+        float[] texels = [0.5f, 1.0f, 2.0f, 3.0f];
+        for (var index = 0; index < images.Length; index++)
         {
             var description = Describe((ulong)index * 0x10000, Format.R32Sfloat, GuestPixelFormat.Bits32Float, levels, levels, levels);
             images[index] = harness.CreateImage(description);

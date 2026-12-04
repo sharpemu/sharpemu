@@ -294,7 +294,8 @@ public sealed class SpirvBindingDeclarationTests
         uint resultBytes,
         bool twoLevels = false,
         uint? firstImageType = null,
-        uint? secondImageType = null)
+        uint? secondImageType = null,
+        bool distinctSecond = false)
     {
         var userData = new uint[64];
         uint[] tables = [0x1000, 224 << 16, 2, 0, 0x2000, 16 << 16, 4, 0, 1];
@@ -317,6 +318,12 @@ public sealed class SpirvBindingDeclarationTests
         {
             secondDescriptor[3] = (secondDescriptor[3] & 0x0FFF_FFFF) | (imageType << 28);
         }
+        if (distinctSecond)
+        {
+            // Another size (8x2 against 4x4) and three levels against one.
+            secondDescriptor[2] = 7 | (1 << 14);
+            secondDescriptor[3] |= 2u << 16;
+        }
 
         ResourceTrackerTests.WriteImage(memory, 0x2020, secondDescriptor);
         memory.At(0x2020) ^= 1;
@@ -330,7 +337,12 @@ public sealed class SpirvBindingDeclarationTests
         bool gpuDependentSelector = false,
         uint? firstImageType = null,
         uint? secondImageType = null,
-        uint indirectDimension = 1)
+        uint indirectDimension = 1,
+        bool mixedRun = false,
+        bool stableTable = false,
+        string indirectOpcode = "ImageSampleLz",
+        bool distinctCandidates = false,
+        bool deviceIndexing = false)
     {
         var plan = Extract(IndirectImageAfterPlainImageProgram(loadMip, gpuDependentSelector, indirectDimension));
         var (userData, memory) = IndirectImageAfterPlainImageInputs(
@@ -344,7 +356,22 @@ public sealed class SpirvBindingDeclarationTests
         var resources = ResourceMaterializer.ApplyTo(plan, specialization);
         Assert.Equal(3, resources.Info.Images.Count);
         Assert.Equal(1u, resources.Info.Images[1].IndirectRoot);
-        Assert.Equal([1u, 2u], resources.Info.Images[1].IndirectResources);
+        if (stableTable)
+            Assert.NotEqual(0u, resources.Info.Images[1].IndirectMappingOffset & DescriptorConstants.IndirectMapPointer);
+        else
+        {
+            Assert.Equal(3, resources.Info.Images.Count);
+            Assert.Equal([1u, 2u], resources.Info.Images[1].IndirectResources);
+        }
+        if (mixedRun)
+        {
+            var info = resources.Info;
+            info.Images.Add(info.Images[2].Clone());
+            info.ImageBindings = [];
+            info.Images[1].ShaderSwizzle ^= 1u << 9;
+            // The last two keys share sampling semantics but name elements in reverse order.
+            info.Images[1].IndirectResources = [1, 3, 2];
+        }
         var layout = BindingLayout.Allocate(
             resources.Info,
             BindingLayout.CollectUserDataRegisters(plan.Graph.Program, 0, 64),
