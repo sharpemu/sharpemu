@@ -28,6 +28,52 @@ public sealed class SamplerStoreTests : IClassFixture<HeadlessVulkanFixture>
         Assert.Equal((0x123u, 0xABCu), (words.MinLod, words.MaxLod));
         Assert.Equal((0x1FFFu, 3u, 2u, 1u), (words.LodBias, words.MagnifyFilter, words.MinifyFilter, words.MipFilter));
         Assert.Equal((7u, 2u), (words.BorderColorIndex, words.BorderColorType));
+        Assert.Equal((0u, false, false), (words.FilterMode, words.ForceDegamma, words.SkipDegamma));
+
+        var flags = Words((1u << 20) | (2u << 29) | (1u << 31));
+        Assert.Equal((2u, true, true), (flags.FilterMode, flags.ForceDegamma, flags.SkipDegamma));
+    }
+
+    // FORCE_DEGAMMA (word 0 bit 20) and SKIP_DEGAMMA (bit 31) are reported by name; other bits of the word ask for neither.
+    [Theory]
+    [InlineData(0u, null)]
+    [InlineData(0x6000_FFFFu, null)]
+    [InlineData(1u << 20, "FORCE_DEGAMMA")]
+    [InlineData(1u << 31, "SKIP_DEGAMMA")]
+    [InlineData((1u << 20) | (1u << 31) | (2u << 29), "FORCE_DEGAMMA and SKIP_DEGAMMA")]
+    public void DegammaRequest_NamesTheConversionsADescriptorAsksFor(uint word0, string? expected) =>
+        Assert.Equal(expected, SamplerStore.DegammaRequest(Words(word0)));
+
+    // FILTER_MODE (word 0 bits 30:29) as the Vulkan reduction: a comparison keeps the weighted average Vulkan requires
+    // with it, an integer view is point-sampled, and the reserved encoding is the default blend.
+    [Theory]
+    [InlineData(0u, false, false, Silk.NET.Vulkan.SamplerReductionMode.WeightedAverage)]
+    [InlineData(1u, false, false, Silk.NET.Vulkan.SamplerReductionMode.Min)]
+    [InlineData(2u, false, false, Silk.NET.Vulkan.SamplerReductionMode.Max)]
+    [InlineData(3u, false, false, Silk.NET.Vulkan.SamplerReductionMode.WeightedAverage)]
+    [InlineData(1u, true, false, Silk.NET.Vulkan.SamplerReductionMode.WeightedAverage)]
+    [InlineData(2u, false, true, Silk.NET.Vulkan.SamplerReductionMode.WeightedAverage)]
+    public void ReductionMode_FollowsTheFilterMode(uint filterMode, bool integerView, bool depthCompare, Silk.NET.Vulkan.SamplerReductionMode expected)
+    {
+        var words = Words((filterMode << 29) | (depthCompare ? 3u << 12 : 0), 0, (1u << 22) | (1u << 20));
+        Assert.Equal(expected, SamplerStore.ReductionMode(words, integerView, depthCompare));
+    }
+
+    [Theory]
+    [InlineData(0u, 0u, 0f)]
+    [InlineData(1u, 1u, 0.00390625f)]
+    [InlineData(1u, 0x1FFFu, 31.99609375f)]
+    [InlineData(1u, 0x2000u, -32f)]
+    [InlineData(2u, 0x3FFFu, -0.00390625f)]
+    public void AnisotropicSamplerPreservesMipSelectionAndSignedBias(uint mip, uint bias, float expected)
+    {
+        var words = Words(3u << 9, 0xABC123, (mip << 26) | (3u << 22) | (3u << 20) | bias);
+        var info = SamplerStore.DescribeSampler(words, false, false);
+        Assert.True(info.AnisotropyEnable);
+        Assert.Equal(mip == 2 ? Silk.NET.Vulkan.SamplerMipmapMode.Linear : Silk.NET.Vulkan.SamplerMipmapMode.Nearest, info.MipmapMode);
+        Assert.Equal(mip == 0 ? 0f : 0x123 / 256f, info.MinLod);
+        Assert.Equal(mip == 0 ? 0f : 0xABC / 256f, info.MaxLod);
+        Assert.Equal(expected, info.MipLodBias);
     }
 
     [Fact]

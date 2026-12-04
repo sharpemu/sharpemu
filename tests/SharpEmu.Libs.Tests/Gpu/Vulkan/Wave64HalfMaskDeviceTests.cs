@@ -47,6 +47,54 @@ public class Wave64HalfMaskDeviceTests(HeadlessVulkanFixture fixture) : IClassFi
         Add(Vop2(0, "VAddI32", 2, Gen5Operand.Vector(0), Gen5Operand.Vector(2)));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void BackwardPermuteReadsActiveSourcesInItsOwnHalf(bool maskUpperSources)
+    {
+        if (!Ready()) return;
+        Lane();
+        Add(Vop2(0, "VAddU32", 3, Operand(0x5000), Gen5Operand.Vector(2)));
+        Add(Vop2(0, "VAddU32", 4, Operand(0xCAFE0000), Gen5Operand.Vector(2)));
+        Add(Vop2(0, "VLshlrevB32", 6, Operand(2), Gen5Operand.Vector(2)));
+        Add(Vop2(0, "VAddU32", 6, Operand(0x103), Gen5Operand.Vector(6)));
+        if (maskUpperSources)
+        {
+            Add(Vopc(0, "VCmpxGtU32", Operand(40), 2));
+        }
+        Add(DataShare(0, "DsBpermuteB32", false, [Gen5Operand.Vector(6), Gen5Operand.Vector(3)], [4],
+            offset0: maskUpperSources ? 32u : 12u));
+        Add(Sop1(0, "SMovB64", Exec, AllLanes));
+        var lanes = Run();
+        for (uint lane = 0; lane < 64; lane++)
+        {
+            uint source = (lane & ~31u) | ((lane + (maskUpperSources ? 8u : 3u)) & 31);
+            uint expected = maskUpperSources && lane >= 40 ? 0xCAFE0000 + lane :
+                maskUpperSources && source >= 40 ? 0 : 0x5000 + source;
+            Assert.Equal(expected, lanes[lane]);
+        }
+    }
+
+    [Theory]
+    [InlineData(0u)]
+    [InlineData(5u)]
+    [InlineData(6u)]
+    [InlineData(31u)]
+    [InlineData(32u)]
+    [InlineData(37u)]
+    [InlineData(38u)]
+    [InlineData(63u)]
+    [InlineData(64u)]
+    public void ThreadIdRightShiftUsesFiveBits(uint shift)
+    {
+        if (!Ready()) return;
+        Lane();
+        Add(Vop2(0, "VLshrrevB32", 4, Operand(shift), Gen5Operand.Vector(2)));
+        var lanes = Run();
+        for (uint lane = 0; lane < 64; lane++)
+            Assert.Equal(lane >> (int)(shift & 31), lanes[lane]);
+    }
+
     protected uint CompareTo(string opcode, uint destination, Gen5Operand left, Gen5Operand right) =>
         Add(new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Vop3, opcode, [0u, 0u], [left, right], [Gen5Operand.Scalar(destination)],
             new Gen5Vop3Control(0, 0, 0, false, 0, destination)));

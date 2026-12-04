@@ -281,13 +281,7 @@ public sealed unsafe class SamplerStore : IDisposable
             info.MipLodBias = 0.0f;
         }
 
-        var result = _device.Vk.CreateSampler(_device.Device, &info, null, out var sampler);
-        if (result != Result.Success || sampler.Handle == 0)
-        {
-            throw SubmissionScheduler.Fatal($"vkCreateSampler failed: result={result} words={words[0]:x8},{words[1]:x8},{words[2]:x8},{words[3]:x8}.");
-        }
-
-        return sampler;
+        return info;
     }
 
     public void Dispose()

@@ -22,6 +22,38 @@ public class ResourceBranchTests
         Branch(4, branch, 3), BufferLoad(8, 0), Branch(16, "SBranch", 2),
         BufferLoad(20, shared ? 0u : 4u), EndProgram(28));
 
+    [Theory]
+    [InlineData(0u)]
+    [InlineData(1u)]
+    public void ConditionalMoveSelectsEachWordOfABufferDescriptor(uint condition)
+    {
+        var code = new List<uint> { 0xBF068108 }; // compare s8 with 1
+        for (uint word = 0; word < 4; word++)
+        {
+            code.Add(0xBE800300 | (16 + word) << 16 | (4 + word));
+            code.Add(0xBE800500 | (16 + word) << 16 | word);
+        }
+        var program = DecodeHarness.Decode([.. code, 0xE0300000, 0x80040000, 0xBF810000]);
+        var plan = Extract(program, userDataCount: 9);
+        var snapshot = Materialize(plan, UserData(condition), CleanRead);
+        Assert.Equal(condition == 1 ? 0x1000u : 0x2000u, snapshot.Buffers[0][0]);
+    }
+
+    [Theory]
+    [InlineData(0u, 2u)]
+    [InlineData(1u, 1u)]
+    public void UniformControlFlowSelectsTheImmediateSampler(uint condition, uint mip)
+    {
+        var program = Program(
+            MoveScalar(0, 16, 0), MoveScalar(4, 17, 0xFFF000), MoveScalar(8, 19, 0),
+            Sopc(12, "SCmpEqU32", Gen5Operand.Scalar(8), Operand(1)),
+            Branch(16, "SCbranchScc0", 2), MoveScalar(20, 18, 1u << 26), Branch(24, "SBranch", 1),
+            MoveScalar(28, 18, 2u << 26), Image(32, "ImageSampleLz", 0, 16), EndProgram(40));
+        var plan = Extract(program, userDataCount: 9);
+        var snapshot = Materialize(plan, [.. ResourceTrackerTests.ImageDescriptor(), condition], CleanRead);
+        Assert.Equal(new uint[] { 0, 0xFFF000, mip << 26, 0 }, Assert.Single(snapshot.Samplers));
+    }
+
     private protected static uint[] UserData(uint condition) => [0x1000, 0, 256, 0, 0x2000, 0, 256, 0, condition];
 
     [Theory]

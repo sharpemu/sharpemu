@@ -6416,15 +6416,17 @@ public static partial class Gen5SpirvTranslator
             return value;
         }
 
-        // V_CVT_PKRTZ_F16_F32 rounds toward zero. Clearing the 13 mantissa bits a half cannot hold makes the
-        // round-to-nearest pack exact inside the half range, but a finite value of 65536 or more would still round
-        // to infinity, where rounding toward zero gives the largest finite half, 65504. A NaN keeps its bits, so a
-        // payload held only in the cleared bits does not become infinity either.
+        // Truncate to an exactly representable half before packing. Half subnormals have a fixed 2^-24
+        // spacing, so each exponent below the normal range drops one more single-precision mantissa bit.
         private uint TruncateFloat32ForPack(uint value)
         {
             var bits = Bitcast(_uintType, value);
-            var raw = BitwiseAnd(bits, UInt(0xFFFF_E000));
             var magnitude = BitwiseAnd(bits, UInt(0x7FFF_FFFF));
+            var exponent = ShiftRightLogical(magnitude, UInt(23));
+            var clamped = Ext(44, _uintType, exponent, UInt(103), UInt(113)); // UClamp
+            var discarded = _module.AddInstruction(SpirvOp.ISub, _uintType, UInt(126), clamped);
+            var raw = BitwiseAnd(bits, ShiftLeftLogical(UInt(uint.MaxValue), discarded));
+            raw = SelectU(UCmp(SpirvOp.ULessThan, exponent, UInt(103)), BitwiseAnd(bits, UInt(0x8000_0000)), raw);
             var overflow = LogicalAnd(
                 UCmp(SpirvOp.UGreaterThanEqual, magnitude, UInt(0x4780_0000)),
                 UCmp(SpirvOp.ULessThan, magnitude, UInt(0x7F80_0000)));
