@@ -231,9 +231,35 @@ public sealed class SaveDataExportsTests : IDisposable
         BinaryPrimitives.WriteUInt64LittleEndian(convert[0x08..], SecondDirNamePtr);
         Assert.True(_memory.TryWrite(DeleteParam, convert));
 
+        Assert.True(Reg().TryWriteUInt64(DeleteParam + 0x18, 48));
         Assert.Equal(NoEvent, SaveDataExports.SaveDataConvert(Reg(rdi: DeleteParam)));
         Assert.Equal(0, Mount());
+        Assert.Equal(unchecked((int)0x809F0003), SaveDataExports.SaveDataConvert(Reg(rdi: DeleteParam)));
+        WriteAscii(MountPointStr, MountPoint);
+        Assert.Equal(0, SaveDataExports.SaveDataUmount2(Reg(rsi: MountPointStr)));
         Assert.Equal(NoNeedConvert, SaveDataExports.SaveDataConvert(Reg(rdi: DeleteParam)));
+        WriteAscii(DirNamePtr, renamed);
+        Assert.True(Reg().TryWriteUInt64(DeleteParam + 0x10, DirNamePtr));
+        Assert.True(Reg().TryWriteUInt64(DeleteParam + 0x18, 128));
+        var collision = Path.Combine(Path.GetDirectoryName(SlotDir)!, renamed);
+        File.WriteAllText(collision, "occupied");
+        Assert.Equal(0, SaveDataExports.SaveDataConvert(Reg(rdi: DeleteParam)));
+        Assert.Equal(0, SaveDataExports.SaveDataGetEventResult(Reg(rsi: EventOut)));
+        Assert.Equal(48ul, SaveDataStorage.ReadMetadata(SlotDir).Blocks);
+        Assert.Equal("occupied", File.ReadAllText(collision));
+        File.Delete(collision);
+        Assert.Equal(0, SaveDataExports.SaveDataConvert(Reg(rdi: DeleteParam)));
+        Assert.Equal(0, SaveDataExports.SaveDataGetEventResult(Reg(rsi: EventOut)));
+        Assert.True(Reg().TryReadUInt32(EventOut, out var type));
+        Assert.Equal(5u, type);
+        var name = new byte[32];
+        Assert.True(_memory.TryRead(EventOut + 0x20, name));
+        Assert.Equal(renamed, Encoding.ASCII.GetString(name).TrimEnd('\0'));
+        Assert.True(Reg().TryWriteUInt64(DeleteParam + 0x08, DirNamePtr));
+        Assert.True(Reg().TryWriteUInt64(DeleteParam + 0x10, 0));
+        Assert.Equal(NoNeedConvert, SaveDataExports.SaveDataConvert(Reg(rdi: DeleteParam)));
+        Assert.True(Reg().TryWriteUInt64(DeleteParam + 0x18, 64));
+        Assert.Equal(unchecked((int)0x809F0020), SaveDataExports.SaveDataConvert(Reg(rdi: DeleteParam)));
         Assert.Equal(ParameterError, SaveDataExports.SaveDataConvert(Reg(rdi: 0)));
     }
 
