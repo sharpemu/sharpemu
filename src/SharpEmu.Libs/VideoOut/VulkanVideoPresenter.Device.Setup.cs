@@ -777,10 +777,15 @@ internal static unsafe partial class VulkanVideoPresenter
                 SType = StructureType.PhysicalDeviceSubgroupProperties,
                 PNext = &subgroupSizeControl,
             };
+            var driver = new PhysicalDeviceDriverProperties
+            {
+                SType = StructureType.PhysicalDeviceDriverProperties,
+                PNext = &subgroup,
+            };
             var properties2 = new PhysicalDeviceProperties2
             {
                 SType = StructureType.PhysicalDeviceProperties2,
-                PNext = &subgroup,
+                PNext = &driver,
             };
             if (IsDeviceExtensionAvailable(MeshShaderExtensionName))
             {

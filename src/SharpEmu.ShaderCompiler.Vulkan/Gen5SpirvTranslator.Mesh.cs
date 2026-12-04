@@ -432,8 +432,8 @@ public static partial class Gen5SpirvTranslator
             var reduceStatus = UsesSubgroupOperations();
             if (reduceStatus)
             {
-                activeCondition = _module.AddInstruction(SpirvOp.GroupNonUniformAny, _boolType, UInt(3), activeCondition);
-                runningCondition = _module.AddInstruction(SpirvOp.GroupNonUniformAny, _boolType, UInt(3), runningCondition);
+                activeCondition = SubgroupVoteAny(activeCondition);
+                runningCondition = SubgroupVoteAny(runningCondition);
             }
             var active = _module.AddInstruction(SpirvOp.Select, _uintType, activeCondition, UInt(1), UInt(0));
             var running = _module.AddInstruction(SpirvOp.Select, _uintType, runningCondition, UInt(2), UInt(0));
@@ -487,11 +487,11 @@ public static partial class Gen5SpirvTranslator
                 Store(MeshArrayElement(_meshAllocation, _uintType, UInt(0), SpirvStorageClass.Workgroup), UInt(0));
                 Store(MeshArrayElement(_meshAllocation, _uintType, UInt(1), SpirvStorageClass.Workgroup), UInt(0));
             });
-            if (_meshLayerValues != 0)
+            if (_meshLayerViewportValues != 0)
             {
                 EmitConditional(_module.AddInstruction(SpirvOp.ULessThan, _boolType,
                     lane, UInt(_request.Mesh!.Value.OutputVertexCapacity)), () =>
-                    Store(MeshArrayElement(_meshLayerValues, _uintType, lane, SpirvStorageClass.Workgroup), UInt(0)));
+                    Store(MeshArrayElement(_meshLayerViewportValues, _uintType, lane, SpirvStorageClass.Workgroup), UInt(0)));
             }
         }
 
@@ -651,7 +651,7 @@ public static partial class Gen5SpirvTranslator
                         continue;
                     }
 
-                    if (output.Viewport)
+                    if (output.Layer || output.Viewport)
                     {
                         var raw = export.Compressed
                             ? Bitcast(_uintType, LoadCompressedExportComponent(instruction, (int)component))

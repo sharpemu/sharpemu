@@ -452,7 +452,7 @@ public static partial class Gen5SpirvTranslator
             public uint SubgroupAny(uint condition)
             {
                 var context = RequireLanePass(nameof(SubgroupAny));
-                return context._module.AddInstruction(SpirvOp.GroupNonUniformAny, context._boolType, context.UInt(3), condition);
+                return context.SubgroupVoteAny(condition);
             }
 
             public uint CurrentLaneBit() =>

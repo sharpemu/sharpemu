@@ -693,7 +693,8 @@ public static partial class Gen5SpirvTranslator
                     _module.AddCapability(SpirvCapability.GroupNonUniformShuffle);
                 }
 
-                if (UsesWaveControl() || _stage == Gen5SpirvStage.Mesh)
+                // With SubgroupVotesAsBallots every wave-wide test is a ballot (SubgroupVoteAny).
+                if (!_request.SubgroupVotesAsBallots && (UsesWaveControl() || _stage == Gen5SpirvStage.Mesh))
                 {
                     _module.AddCapability(SpirvCapability.GroupNonUniformVote);
                 }
@@ -721,10 +722,6 @@ public static partial class Gen5SpirvTranslator
 
             if (_request.Program.Instructions.Any(static instruction => instruction.Opcode.StartsWith("VMovrel", StringComparison.Ordinal)))
             {
-                // A dynamically indexed private array cannot live in registers: Metal spills the
-                // whole 2 KiB file to thread memory and every VGPR access becomes a memory access
-                // (Octopath's instanced vertex shader: 112 ms per draw). Keep one variable per
-                // register and resolve V_MOVREL* with a select over the registers the program uses.
                 _dynamicVectorRange = DynamicVectorRange(_request.Program);
                 var dynamicMoves = _request.Program.Instructions.Where(instruction =>
                     instruction.Opcode.StartsWith("VMovrel", StringComparison.Ordinal) &&
@@ -11053,6 +11050,22 @@ public static partial class Gen5SpirvTranslator
 
         private uint SubgroupAny(uint condition) =>
             _waveLowering.SubgroupAny(condition);
+
+        // Whether the condition holds in any active invocation of the host subgroup. A ballot has a bit for exactly the
+        // active invocations whose condition is true, the set OpGroupNonUniformAny covers, so all four words compared with
+        // zero give the vote for any subgroup size. NVIDIA's compiler spends about 45 ms on each vote and little on a ballot;
+        // the host chooses the form (SubgroupVotesAsBallots).
+        private uint SubgroupVoteAny(uint condition)
+        {
+            if (!_request.SubgroupVotesAsBallots)
+            {
+                return _module.AddInstruction(SpirvOp.GroupNonUniformAny, _boolType, UInt(3), condition);
+            }
+
+            var ballot = _module.AddInstruction(SpirvOp.GroupNonUniformBallot, _uvec4Type, UInt(3), condition);
+            uint Word(uint index) => _module.AddInstruction(SpirvOp.CompositeExtract, _uintType, ballot, index);
+            return IsNotZero(BitwiseOr(BitwiseOr(Word(0), Word(1)), BitwiseOr(Word(2), Word(3))));
+        }
 
         private uint GuestWaveLane()
         {

@@ -72,11 +72,7 @@ public static partial class Gen5SpirvTranslator
             public uint SubgroupAny(uint condition) =>
                 _context._subgroupInvocationIdInput == 0
                     ? condition
-                    : _context._module.AddInstruction(
-                        SpirvOp.GroupNonUniformAny,
-                        _context._boolType,
-                        _context.UInt(3),
-                        condition);
+                    : _context.SubgroupVoteAny(condition);
 
             public uint CurrentLaneBit()
             {

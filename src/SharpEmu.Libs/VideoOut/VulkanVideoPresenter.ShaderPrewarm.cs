@@ -431,6 +431,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 _supportsShaderSignedZeroInfNanPreserveFloat32,
                 _supportsShaderRoundingModeRteFloat32,
                 _nativeFloat16Conversions,
+                _subgroupVotesAsBallots,
                 SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.TraceEnabled,
                 Volatile.Read(ref _nativeSubgroupSize),
                 _canRequireComputeSubgroup32,
@@ -482,6 +483,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     bufferInt64Atomics: BufferInt64AtomicsEnabled,
                     robustBufferAccess2: _robustBufferAccess2Enabled,
                     nativeFloat16Conversions: _nativeFloat16Conversions,
+                    subgroupVotesAsBallots: _subgroupVotesAsBallots,
+                    roundingModeRteFloat32: _supportsShaderRoundingModeRteFloat32,
                     frontendOf: Agc.AgcExports.ShaderFrontendForDomain))
             {
                 NoteShaderPrewarmFailure("cs", record.Hash, record.Address, error);
@@ -799,6 +802,7 @@ internal static unsafe partial class VulkanVideoPresenter
             public bool ShaderRoundingModeRteFloat32Supported => _inner.ShaderRoundingModeRteFloat32Supported;
             public bool RobustBufferAccess2Enabled => _inner.RobustBufferAccess2Enabled;
             public bool NativeFloat16Conversions => _inner.NativeFloat16Conversions;
+            public bool SubgroupVotesAsBallots => _inner.SubgroupVotesAsBallots;
             public bool ExecGuardElisionEnabled => _inner.ExecGuardElisionEnabled;
             public bool PerVertexPixelInputsSupported => _inner.PerVertexPixelInputsSupported;
             public bool ShaderStencilExportSupported => _inner.ShaderStencilExportSupported;

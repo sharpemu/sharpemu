@@ -1921,6 +1921,7 @@ internal sealed partial class ShaderProgramCache
         var bufferInt64Atomics = _host.BufferInt64AtomicsEnabled;
         var robustBufferAccess2 = _host.RobustBufferAccess2Enabled;
         var nativeFloat16 = _host.NativeFloat16Conversions;
+        var subgroupVotesAsBallots = _host.SubgroupVotesAsBallots;
         var nonUniformImages = _host.NonUniformSampledImageIndexingEnabled;
         var subgroup32 = _host.ComputeRunsOn32LaneSubgroups(current);
         var usesBufferLengths = source.Registered.Frontend?.RequiresExplicitBufferLengths ?? false;
@@ -2266,6 +2267,7 @@ internal sealed partial class ShaderProgramCache
             ShaderSignedZeroInfNanPreserveFloat32Supported = host.ShaderSignedZeroInfNanPreserveFloat32Supported,
             RobustBufferAccess2 = host.RobustBufferAccess2Enabled,
             NativeFloat16Conversions = host.NativeFloat16Conversions,
+            SubgroupVotesAsBallots = host.SubgroupVotesAsBallots,
             RequiredVertexOutputCount = options.RequiredVertexOutputCount,
             PackedParameterMask = options.PackedParameterMask,
             Tessellation = options.Tessellation,
@@ -2334,6 +2336,7 @@ internal sealed partial class ShaderProgramCache
             SupportsNonUniformSampledImageIndexing = host.NonUniformSampledImageIndexingEnabled,
             RobustBufferAccess2 = host.RobustBufferAccess2Enabled,
             NativeFloat16Conversions = host.NativeFloat16Conversions,
+            SubgroupVotesAsBallots = host.SubgroupVotesAsBallots,
             RequiredVertexOutputCount = options.RequiredVertexOutputCount,
             PositionExportControl = info.Geometry.PositionExportControl,
             PackedParameterMask = options.PackedParameterMask,
@@ -2377,6 +2380,7 @@ internal sealed partial class ShaderProgramCache
             ShaderSignedZeroInfNanPreserveFloat32Supported = host.ShaderSignedZeroInfNanPreserveFloat32Supported,
             RobustBufferAccess2 = host.RobustBufferAccess2Enabled,
             NativeFloat16Conversions = host.NativeFloat16Conversions,
+            SubgroupVotesAsBallots = host.SubgroupVotesAsBallots,
             PixelOutputs = options.PixelOutputs,
             PixelDepthExportEnable = info.DepthExportEnable,
             PixelStencilRefExportEnable = info.StencilRefExportEnable,
@@ -2475,6 +2479,7 @@ internal sealed partial class ShaderProgramCache
             ShaderSignedZeroInfNanPreserveFloat32Supported = signedZeroInfNanPreserve,
             RobustBufferAccess2 = robustBufferAccess2,
             NativeFloat16Conversions = nativeFloat16Conversions,
+            SubgroupVotesAsBallots = subgroupVotesAsBallots,
             ComputeSystemRegisters = systemRegisters,
             LocalDataShareDwords = info.LocalDataShareDwords,
             LocalSizeX = Math.Max(info.ThreadsX, 1),

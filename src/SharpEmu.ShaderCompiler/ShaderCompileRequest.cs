@@ -366,6 +366,10 @@ public sealed class ShaderCompileRequest
     // become subgroup reductions (Gen5SpirvTranslator.WaveReductions).
     public bool SubgroupArithmetic { get; init; }
 
+    // Wave-wide tests (scalar branches on VCC or EXEC) compare a subgroup ballot with zero instead of voting with
+    // OpGroupNonUniformAny. Both cover exactly the active invocations; the host picks the form its driver compiles faster.
+    public bool SubgroupVotesAsBallots { get; init; }
+
     // The device supports 64-bit integer atomics on workgroup memory
     // (VkPhysicalDeviceFeatures.shaderSharedInt64Atomics). When set, the LDS
     // 64-bit atomics are emitted as real 64-bit atomics instead of a pair of
