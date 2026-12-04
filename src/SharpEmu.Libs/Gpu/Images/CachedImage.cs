@@ -700,11 +700,13 @@ public sealed unsafe partial class CachedImage : IDisposable
             normalized = normalized with { Format = image.Format, Aspect = ImageAspectFlags.StencilBit };
         }
 
-        normalized = normalized with { Usage = isStorage ? ImageUsageFlags.StorageBit : 0 };
+        // Reinterpreted sampled views need not support the backing's attachment usage.
+        normalized = normalized with { Usage = isStorage ? ImageUsageFlags.StorageBit :
+            normalized.Format != image.Format ? requested.Usage & (ImageUsageFlags.SampledBit | ImageUsageFlags.ColorAttachmentBit) : 0 };
         normalized = ClampToHostLevels(normalized, image.MipLevels, Description.Resources.Levels);
         var formatCompatible = normalized.Format != Format.Undefined && ViewFormatRules.AreImageViewFormatsCompatible(image.Format, normalized.Format, image.Flags);
-        var usageValid = !isStorage || ((image.Usage & ImageUsageFlags.StorageBit) != 0 &&
-            (_device.GetFormatProperties(normalized.Format).OptimalTilingFeatures & FormatFeatureFlags.StorageImageBit) != 0);
+        var usageValid = (normalized.Usage & image.Usage) == normalized.Usage &&
+            (!isStorage || (_device.GetFormatProperties(normalized.Format).OptimalTilingFeatures & FormatFeatureFlags.StorageImageBit) != 0);
         var sliceView = image.ImageType == ImageType.Type3D && normalized.Type is ImageViewType.Type2D or ImageViewType.Type2DArray;
         var levelsValid = normalized.LevelCount != 0 && normalized.BaseLevel < image.MipLevels && normalized.LevelCount <= image.MipLevels - normalized.BaseLevel;
         var viewLayers = sliceView && levelsValid ? Math.Max(image.Extent.Depth >> (int)normalized.BaseLevel, 1) : image.Layers;
@@ -754,7 +756,7 @@ public sealed unsafe partial class CachedImage : IDisposable
         {
             SType = StructureType.ImageViewUsageCreateInfo,
             PNext = normalized.MinLod > 0 && _device.ImageViewMinLodSupported ? &minLod : null,
-            Usage = isStorage ? image.Usage : image.Usage & ~ImageUsageFlags.StorageBit,
+            Usage = normalized.Usage != 0 ? normalized.Usage : image.Usage & ~ImageUsageFlags.StorageBit,
         };
         var create = new ImageViewCreateInfo
         {

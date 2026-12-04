@@ -282,9 +282,12 @@ public static class ViewFormatRules
         _ => Format.Undefined,
     };
 
-    public static Format PackedStorageFormat(Format imageFormat) => imageFormat switch
+    // A mutable color image can expose its packed texel bits through an integer view of the same class.
+    public static Format PackedStorageFormat(Format imageFormat) => FormatClass(imageFormat) switch
     {
-        Format.B5G6R5UnormPack16 or Format.R5G5B5A1UnormPack16 or Format.R4G4B4A4UnormPack16 => Format.R16Uint,
+        Bit8 => Format.R8Uint,
+        Bit16 => Format.R16Uint,
+        Bit32 => Format.R32Uint,
         _ => Format.Undefined,
     };
 
