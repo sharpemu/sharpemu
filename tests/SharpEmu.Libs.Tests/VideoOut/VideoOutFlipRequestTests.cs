@@ -315,6 +315,29 @@ public sealed class VideoOutFlipRequestTests : IDisposable
         VideoOutExports.MarkFlipPresented(request);
     }
 
+    [Fact]
+    public void CompletingAnOlderFlipReportsItsOwnSubmissionTimestamp()
+    {
+        ulong ReadSubmissionTimestamp()
+        {
+            _ = FlipCount();
+            Assert.True(_context.TryReadUInt64(StatusAddress + 0x40, out var time));
+            return time;
+        }
+
+        var first = Reserve(1);
+        var firstTime = ReadSubmissionTimestamp();
+        var second = Reserve(2);
+        var secondTime = ReadSubmissionTimestamp();
+        Assert.True(secondTime > firstTime);
+        VideoOutExports.CompleteFlip(first);
+        Assert.Equal(firstTime, ReadSubmissionTimestamp());
+        VideoOutExports.MarkFlipPresented(first);
+        VideoOutExports.CompleteFlip(second);
+        Assert.Equal(secondTime, ReadSubmissionTimestamp());
+        VideoOutExports.MarkFlipPresented(second);
+    }
+
     private ulong Reserve(long flipArg)
     {
         Assert.Equal(0, VideoOutExports.TryReserveFlipRequest(_handle, -1, 0, flipArg, gpuQueued: true, out var requestId));

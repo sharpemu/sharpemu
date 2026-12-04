@@ -36,6 +36,7 @@ public static partial class VideoOutExports
         public int BufferIndex;
         public int FlipMode;
         public long FlipArg;
+        public ulong SubmitProcessTimeCounter;
         public bool GpuQueued;
         public long? ReadyTimestamp;
         public ulong EventHint;
@@ -144,6 +145,7 @@ public static partial class VideoOutExports
                 BufferIndex = bufferIndex,
                 FlipMode = flipMode,
                 FlipArg = flipArg,
+                SubmitProcessTimeCounter = port.SubmitProcessTimeCounter,
                 GpuQueued = gpuQueued,
                 EventHint = SceVideoOutInternalEventFlip |
                     ((unchecked((ulong)flipArg) & 0x0000_FFFF_FFFF_FFFFUL) << 16),
@@ -230,6 +232,7 @@ public static partial class VideoOutExports
                 port.FlipCount++;
                 port.FlipProcessTime = KernelRuntimeCompatExports.ReadProcessTimeMicroseconds();
                 port.FlipProcessTimeCounter = KernelRuntimeCompatExports.ReadProcessTimeCounter();
+                port.SubmitProcessTimeCounter = request.SubmitProcessTimeCounter;
                 port.FlipArg = request.FlipArg;
                 port.CurrentBuffer = request.BufferIndex;
                 port.FlipPendingCount = Math.Max(0, port.FlipPendingCount - 1);
