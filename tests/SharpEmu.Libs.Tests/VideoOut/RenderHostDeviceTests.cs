@@ -280,12 +280,21 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
         public ComputeProgram GetComputeProgram(ComputeStageRegisters compute, ShaderInterfaceRegisters shaderInterface, uint dispatchInitiator, uint dimensionX, uint dimensionY, uint dimensionZ) =>
             Compute ?? throw new InvalidOperationException("The test provider has no compute program.");
 
-        public PipelineHandle CreateComputePipeline(ComputeInputInfo input, ShaderProgram program) =>
-            Compute is null ? throw new InvalidOperationException("The test provider has no compute pipeline.") :
-                host.CreateComputePipeline(new ComputePipelineDescription
-                {
-                    Program = program, Stage = input.Stage.Program!, Input = input,
-                });
+        public PipelineHandle CreateComputePipeline(ComputeInputInfo input, ShaderProgram program)
+        {
+            if (Compute is null) throw new InvalidOperationException("The test provider has no compute pipeline.");
+            if (ComputeThroughPresenter)
+            {
+                PipelineHandle handle;
+                while (!TryCreateComputePipeline(input, program, out handle)) Thread.Yield();
+                return handle;
+            }
+
+            return host.CreateComputePipeline(new ComputePipelineDescription
+            {
+                Program = program, Stage = input.Stage.Program!, Input = input,
+            });
+        }
     }
 
     // position = (input.xy, 0, 1)

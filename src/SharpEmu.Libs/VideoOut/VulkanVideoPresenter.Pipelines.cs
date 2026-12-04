@@ -1875,6 +1875,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 throw SubmissionScheduler.Fatal($"The compute pipeline has no module: hash=0x{description.Stage.Hash:X16}.");
             }
 
+            RequireComputeModule(description);
+
             var entryPoint = (byte*)SilkMarshal.StringToPtr("main");
             Pipeline pipeline;
             try
@@ -2063,6 +2065,7 @@ internal static unsafe partial class VulkanVideoPresenter
             if (!_asyncComputePipelines)
             {
                 handle = CreateComputePipeline(description);
+                ReleaseComputeModule(description, PipelineOf(handle));
                 return true;
             }
 
@@ -2096,6 +2099,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     ProfileComputeHash = pending.Hash,
                 }, () => _pendingComputePipelines.Remove(key));
                 ReleaseLinkedPipelineCache(pending.LinkedCache, pending.Hash, save: true);
+                ReleaseComputeModule(description, compiled);
 
                 return true;
             }
@@ -2121,6 +2125,8 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 throw SubmissionScheduler.Fatal($"The compute pipeline has no module: hash=0x{description.Stage.Hash:X16}.");
             }
+
+            RequireComputeModule(description);
 
             var device = _device;
             var linkedCache = linked ? CreateLinkedPipelineCache(description.Stage.Hash) : null;
@@ -2219,6 +2225,38 @@ internal static unsafe partial class VulkanVideoPresenter
 
             return false;
         }
+
+        // A compute program has one pipeline: the pipeline cache keys it by the program and never drops it, so once that
+        // pipeline is published no other is made from the program's module, and the module and the driver's copy of its
+        // SPIR-V go. A linked program keeps its module, since its compile can end without a pipeline.
+        private void ReleaseComputeModule(ComputePipelineDescription description, Pipeline pipeline)
+        {
+            if (pipeline.Handle == 0 || description.Stage.Bindings is { CallTargetCount: not 0 } ||
+                !_shaderModules.TryRemove(description.Program.Id, out var module))
+            {
+                return;
+            }
+
+            _releasedComputePrograms.TryAdd(description.Program.Id, 0);
+            _shaderModuleSpirvBytes.TryRemove(module.Handle, out _);
+            _shaderModuleCacheIdentities.TryRemove(module.Handle, out _);
+            _vk.DestroyShaderModule(_device, module, null);
+        }
+
+        // The programs whose module ReleaseComputeModule destroyed: another pipeline of one would read a destroyed module.
+        private readonly ConcurrentDictionary<ulong, byte> _releasedComputePrograms = new();
+
+        private void RequireComputeModule(ComputePipelineDescription description)
+        {
+            if (_releasedComputePrograms.ContainsKey(description.Program.Id))
+            {
+                throw SubmissionScheduler.Fatal(
+                    $"The compute program's module was released after its pipeline: program=0x{description.Program.Id:X} hash=0x{description.Stage.Hash:X16}.");
+            }
+        }
+
+        private Pipeline PipelineOf(PipelineHandle handle) =>
+            _pipelineEntries.TryGetValue(handle.Pipeline, out var entry) ? entry.Pipeline : default;
 
         // vkCreateComputePipelines is the only call here; Vulkan synchronises host
         // access to the pipeline cache internally, so several may run at once.
