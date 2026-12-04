@@ -88,6 +88,25 @@ public sealed class Gen5ImageTests
             expectedComponents: 3);
     }
 
+    [Fact]
+    public void CubeSampleWithGradients_RebasesOnlyTheFaceCoordinates()
+    {
+        var instructions = ReadSpirvInstructions(CompileImageOperation("ImageSampleD", dimension: 3, descriptorType: 11));
+        var sample = Assert.Single(instructions, item => item.Opcode == SpirvOp.ImageSampleExplicitLod);
+        Assert.Equal(4u, sample.Operands[4]); // Grad
+        var coordinates = FindResult(instructions, SpirvOp.CompositeConstruct, sample.Operands[3]);
+        foreach (var component in coordinates.Operands.Skip(2).Take(2))
+            FindResult(instructions, SpirvOp.FSub, component);
+
+        foreach (var operand in sample.Operands.Skip(5))
+        {
+            var gradient = FindResult(instructions, SpirvOp.CompositeConstruct, operand);
+            Assert.Equal(4, gradient.Operands.Length);
+            foreach (var component in gradient.Operands.Skip(2))
+                FindResult(instructions, SpirvOp.Bitcast, component);
+        }
+    }
+
     [Theory]
     [InlineData(1u)]
     [InlineData(2u)]
@@ -269,18 +288,25 @@ public sealed class Gen5ImageTests
         Assert.Single(instructions, item => item.Opcode == SpirvOp.ImageWrite);
     }
 
-    // A function decodes the map once, in its entry block; each further store adds a pick and a select per channel.
-    [Fact]
-    public void RuntimeSwizzleStoresShareTheMapDecode()
+    // A function decodes the map once, in its entry block, the half-float flag included; each further store adds a pick
+    // and a select per channel. A float store (16_16_16_16_FLOAT here) also keeps the console's half range when the flag
+    // is set: each channel's value takes a range compare and two selects (SaturateToHalfRange), which depend on the
+    // stored value and so are per store. An integer store (32_32_32_32_UINT) has no such step.
+    [Theory]
+    [InlineData(75u, 0)]
+    [InlineData(71u, 4)]
+    public void RuntimeSwizzleStoresShareTheMapDecode(uint unifiedFormat, int saturatedChannels)
     {
-        var one = ReadSpirvInstructions(CompileImageOperation("ImageStore", dimension: 1, 0xF, 0xF2E, runtimeImageSwizzles: true));
-        var two = ReadSpirvInstructions(CompileImageOperation("ImageStore", dimension: 1, 0xF, 0xF2E, runtimeImageSwizzles: true,
-            instructions: 2));
+        var one = ReadSpirvInstructions(CompileImageOperation("ImageStore", dimension: 1, 0xF, 0xF2E, unifiedFormat: unifiedFormat,
+            runtimeImageSwizzles: true));
+        var two = ReadSpirvInstructions(CompileImageOperation("ImageStore", dimension: 1, 0xF, 0xF2E, unifiedFormat: unifiedFormat,
+            runtimeImageSwizzles: true, instructions: 2));
         int Count(IReadOnlyList<ParsedSpirvInstruction> module, SpirvOp opcode) => module.Count(item => item.Opcode == opcode);
         Assert.Equal(2, Count(two, SpirvOp.ImageWrite));
         Assert.Equal(8, Count(two, SpirvOp.VectorExtractDynamic));
-        Assert.Equal(Count(one, SpirvOp.Select) + 4, Count(two, SpirvOp.Select));
-        foreach (var decode in new[] { SpirvOp.BitFieldUExtract, SpirvOp.BitwiseXor, SpirvOp.ULessThan })
+        Assert.Equal(Count(one, SpirvOp.Select) + 4 + 2 * saturatedChannels, Count(two, SpirvOp.Select));
+        Assert.Equal(Count(one, SpirvOp.ULessThan) + saturatedChannels, Count(two, SpirvOp.ULessThan));
+        foreach (var decode in new[] { SpirvOp.BitFieldUExtract, SpirvOp.BitwiseXor })
         {
             Assert.Equal(Count(one, decode), Count(two, decode));
         }

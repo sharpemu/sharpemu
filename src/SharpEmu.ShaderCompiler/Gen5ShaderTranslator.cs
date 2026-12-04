@@ -3004,8 +3004,8 @@ public static partial class Gen5ShaderTranslator
                     sourceVectorRegister,
                     destinationVectorRegister,
                     usesFlatAddress ? uint.MaxValue : scalarAddress,
-                    // GFX10 FLAT offsets are 12-bit signed; bit 12 is DLC.
-                    SignExtend(word & 0xFFF, 12),
+                    // FLAT ignores bit 11. GLOBAL and SCRATCH use it as the sign bit.
+                    usesFlatAddress ? (int)(word & 0x7FF) : SignExtend(word & 0xFFF, 12),
                     globallyCoherent,
                     ((word >> 17) & 1) != 0,
                     usesFlatAddress);

@@ -114,6 +114,16 @@ public sealed class Gen5FlatMemoryTests
         }
     }
 
+    [Theory]
+    [InlineData(0x815u, 0x15)]
+    [InlineData(0xFFFu, 0x7FF)]
+    public void FlatOffset_IgnoresBitEleven(uint offsetField, int expected)
+    {
+        var instruction = DecodeProgram(0xDC30_0000u | offsetField, 0x0800_0009, SEndpgm).Instructions[0];
+        Assert.Equal("FlatLoadDword", instruction.Opcode);
+        Assert.Equal(expected, Assert.IsType<Gen5GlobalMemoryControl>(instruction.Control).OffsetBytes);
+    }
+
     [Fact]
     public void GlobalLoadUbyteWithOddOffset_CompilesToADeviceAddressByteLoad()
     {
@@ -130,6 +140,27 @@ public sealed class Gen5FlatMemoryTests
         Assert.Contains((ushort)SpirvOp.ConvertUToPtr, opcodes);
         // An unsigned byte load is zero-extended, never sign-extracted.
         Assert.DoesNotContain((ushort)SpirvOp.BitFieldSExtract, opcodes);
+    }
+
+    // A device-address store marks its page in the fault buffer's write bitmap (one more atomic OR than the same access as
+    // a load), so the buffer cache learns that the GPU wrote the page.
+    [Fact]
+    public void GlobalStoreDword_MarksItsPageInTheWriteBitmap()
+    {
+        static int AtomicOrs(uint word0, uint word1, string opcode)
+        {
+            var program = DecodeProgram(word0, word1, SEndpgm);
+            Assert.Single(program.Instructions, item => item.Opcode == opcode);
+            var (plan, resources, layout) = ResourceTestProgram.Prepare(program, userDataBase: 0, userDataCount: 2);
+            Assert.True(plan.Info.UsesDeviceAddresses);
+            Assert.True(Gen5SpirvTranslator.TryCompileProgram(new ShaderCompileRequest(plan, resources, layout), out var compiled, out var error), error);
+            return ReadSpirvOpcodes(compiled.Spirv).Count(op => op == (ushort)SpirvOp.AtomicOr);
+        }
+
+        // global_load_dword v1, v0, s[0:1] and global_store_dword v0, v1, s[0:1].
+        var load = AtomicOrs(0xDC30_8000, 0x0100_0000, "GlobalLoadDword");
+        var store = AtomicOrs(0xDC70_8000, 0x0000_0100, "GlobalStoreDword");
+        Assert.Equal(load + 1, store);
     }
 
     [Fact]

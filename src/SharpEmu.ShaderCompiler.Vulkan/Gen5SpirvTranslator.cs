@@ -7059,7 +7059,7 @@ public static partial class Gen5SpirvTranslator
                     image,
                     0,
                     coordinateComponentCount,
-                    resource);
+                    resource.Cube);
                 var queried = _module.AddInstruction(
                     SpirvOp.ImageQueryLod,
                     _vec2Type,
@@ -7409,7 +7409,7 @@ public static partial class Gen5SpirvTranslator
                     image,
                     addressCursor,
                     coordinateComponentCount,
-                    resource);
+                    resource.Cube);
                 // Non-pixel samples require explicit derivatives or a level of detail.
                 // Use level zero when the instruction supplies neither.
                 var explicitLod = hasGradients || hasZeroLod || hasLod ||
@@ -7569,7 +7569,7 @@ public static partial class Gen5SpirvTranslator
                     image,
                     addressCursor,
                     coordinateComponentCount,
-                    resource);
+                    resource.Cube);
 
                 if (resource.Dimension == SpirvImageDim.Dim1D)
                 {
@@ -8347,7 +8347,7 @@ public static partial class Gen5SpirvTranslator
             Gen5ImageControl image,
             int start,
             uint componentCount,
-            SpirvImageResource resource)
+            bool cubeFaceCoordinates)
         {
             var components = new uint[checked((int)componentCount)];
             for (var component = 0; component < components.Length; component++)
@@ -8357,7 +8357,8 @@ public static partial class Gen5SpirvTranslator
                     start + component);
             }
 
-            if (resource.Cube && components.Length >= 2)
+            // The face origin shifts the coordinates by one. Its derivative is zero.
+            if (cubeFaceCoordinates && components.Length >= 2)
             {
                 components[0] = _module.AddInstruction(SpirvOp.FSub, _floatType, components[0], Float(1));
                 components[1] = _module.AddInstruction(SpirvOp.FSub, _floatType, components[1], Float(1));
