@@ -24,10 +24,34 @@ public static partial class Gen5SpirvTranslator
         private const uint InterpolateAtSample = 77;
         private const uint InterpolateAtOffset = 78;
 
+        private static bool IsHalfInterpolation(string opcode) => Gen5PixelInputMapping.IsHalfInterpolation(opcode);
+
+        private bool IsFlatPixelInput(uint attribute) => (PixelInterpolatorControl(attribute) & 0x400u) != 0;
+
+        private bool FirstPhaseNeedsVertices(int index, Gen5InterpolationControl control)
+        {
+            var instructions = _request.Program.Instructions;
+            if (!TryGetVectorDestination(instructions[index], out var register)) return true;
+            for (var next = index + 1; next < instructions.Count; next++)
+            {
+                var instruction = instructions[next];
+                if (instruction.Opcode == "SEndpgm") return false;
+                if (instruction.Opcode == "VInterpP2F32" && instruction.Control == control &&
+                    TryGetVectorDestination(instruction, out var destination) && destination == register &&
+                    instruction.Sources[0] != Gen5Operand.Vector(register))
+                    return false;
+                if (!Gen5VectorObservationAnalysis.PreservesUnreadVector(instruction, register))
+                    return true;
+            }
+            return false;
+        }
+
         private void DeclareInterpolationParameters()
         {
             _packedPixelLocations = Gen5PixelInputMapping.PackedLocations(_request.Program, _pixelInputCntl);
-            foreach (var instruction in _request.Program.Instructions)
+            // V_INTERP_MOV reads one vertex. The f16 forms read one half of each vertex's packed
+            // parameter dword, which an interpolated f32 input cannot give, so they read per vertex too.
+            for (var index = 0; index < _request.Program.Instructions.Count; index++)
             {
                 if (instruction.Control is Gen5InterpolationControl interpolation &&
                     (instruction.Opcode == "VInterpMovF32" || IsPackedPixelAttribute(interpolation.Attribute)))
@@ -289,8 +313,15 @@ public static partial class Gen5SpirvTranslator
             var custom = interpolation.Attribute < 32 &&
                 (_request.PixelCustomInterpolationMask & (1u << (int)interpolation.Attribute)) != 0;
             var packed = IsPackedPixelAttribute(interpolation.Attribute);
-            var half = packed && Gen5PixelInputMapping.IsHalfInterpolation(instruction.Opcode);
-            var flat = packed && (PixelInterpolatorControl(interpolation.Attribute) & 0x400u) != 0;
+            // The f16 forms read one half of each vertex's dword, also from a slot without FP16_INTERP_MODE.
+            var half = IsHalfInterpolation(instruction.Opcode);
+            // This slot's own FP16_INTERP_MODE (SPI_PS_INPUT_CNTL bit 19) decides its delta arithmetic: an unflagged slot
+            // keeps f32 deltas also at a location another, flagged slot packs.
+            var fp16Deltas = half && (PixelInterpolatorControl(interpolation.Attribute) & (1u << 19)) != 0;
+            var flat = (packed || half) && IsFlatPixelInput(interpolation.Attribute);
+            // Without per-vertex inputs only a flat f16 slot gets here; its flat input holds the dword, a uvec4 at a
+            // packed location as the vertex program exports it.
+            var flatInput = flat && !_request.SupportsPerVertexPixelInputs;
 
             uint LoadVertex(uint vertex)
             {
@@ -299,8 +330,10 @@ public static partial class Gen5SpirvTranslator
                     _module.TypePointer(SpirvStorageClass.Input, type),
                     input, UInt(vertex), UInt(interpolation.Channel));
                 var value = Load(type, pointer);
-                if (half) value = EmitHalfToFloat(value, interpolation.HighAttribute);
-                return packed ? Bitcast(_floatType, value) : value;
+                if (!half) return type == _uintType ? Bitcast(_floatType, value) : value;
+                // The f16 forms take the half of the vertex's dword that attr_word selects.
+                var bits = type == _uintType ? value : Bitcast(_uintType, value);
+                return Bitcast(_floatType, EmitHalfToFloat(bits, interpolation.HighAttribute));
             }
 
             uint LoadParameter(uint mode)
@@ -309,7 +342,8 @@ public static partial class Gen5SpirvTranslator
                 var value = LoadVertex((mode + 1) % 3);
                 if (custom || mode >= 2) return value;
                 var delta = _module.AddInstruction(SpirvOp.FSub, _floatType, value, LoadVertex(0));
-                return half
+                // FP16_INTERP_MODE parameters are f16 deltas. The halves of an unflagged dword keep their f32 delta.
+                return fp16Deltas
                     ? Bitcast(_floatType, EmitHalfToFloat(EmitFloatToHalf(Bitcast(_uintType, delta))))
                     : delta;
             }
