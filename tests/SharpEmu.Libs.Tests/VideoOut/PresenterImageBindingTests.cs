@@ -936,6 +936,31 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
         presenter.Harness.Shutdown();
     }
 
+    // A null descriptor's destination selects are all SEL_0, so a sampled read is 0 in every channel. A store through a null
+    // storage descriptor goes to a placeholder of its own and never reaches what a null texture reads.
+    [Fact]
+    public void NullTexture_ReadsZeroAndStaysApartFromNullStorage()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var sampled = new GuestDrawTexture(0, 1, 1, 0, 0, [], false, false,
+            Descriptor: [], Shape: new ShaderImageShape(false, false, false, false, TextureNumericClass.Float));
+        var storage = new GuestDrawTexture(0, 1, 1, 0, 0, [], false, true,
+            Descriptor: [], Shape: new ShaderImageShape(false, false, true, false, TextureNumericClass.Float));
+
+        var sampledResource = presenter.Run(() => AcquireTexture(presenter, sampled));
+        var storageResource = presenter.Run(() => AcquireTexture(presenter, storage));
+        var mapping = ((ImageRequest)GetFieldValue(sampledResource, "Request")).View.Mapping;
+        Assert.Equal([ComponentSwizzle.Zero, ComponentSwizzle.Zero, ComponentSwizzle.Zero, ComponentSwizzle.Zero], new[] { mapping.R, mapping.G, mapping.B, mapping.A });
+        Assert.Equal(default(ComponentMapping), ((ImageRequest)GetFieldValue(storageResource, "Request")).View.Mapping);
+        Assert.NotEqual(0UL, ((ImageView)GetFieldValue(sampledResource, "View")).Handle);
+        Assert.NotEqual(0UL, ((ImageView)GetFieldValue(storageResource, "View")).Handle);
+        Assert.NotSame(GetFieldValue(sampledResource, "CachedImage"), GetFieldValue(storageResource, "CachedImage"));
+        presenter.Run(() => presenter.InvokeMethod("ResetImageBindings"));
+        presenter.Harness.Finish();
+        presenter.Harness.Shutdown();
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

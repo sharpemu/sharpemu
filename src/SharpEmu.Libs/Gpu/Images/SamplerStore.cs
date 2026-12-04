@@ -241,10 +241,10 @@ public sealed unsafe class SamplerStore : IDisposable
             maxLod = words.MaxLod / 256.0f;
         }
 
+        // CreateSampler reports the approximation once per sampler; describing a sampler has no side effect.
         var borderType = (SamplerBorderColor)words.BorderColorType;
         if (borderType == SamplerBorderColor.FromTable)
         {
-            Console.Error.WriteLine($"[LOADER][WARN] A table border color is approximated as transparent black: index={words.BorderColorIndex}.");
             borderType = SamplerBorderColor.TransparentBlack;
         }
 

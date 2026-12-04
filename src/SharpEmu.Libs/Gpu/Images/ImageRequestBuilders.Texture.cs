@@ -79,6 +79,9 @@ public static partial class ImageRequestBuilders
         _ => TextureNumericClass.Float,
     };
 
+    internal static readonly ComponentMapping NullTextureMapping =
+        new(ComponentSwizzle.Zero, ComponentSwizzle.Zero, ComponentSwizzle.Zero, ComponentSwizzle.Zero);
+
     // A null descriptor binds a one-texel image of the numeric class the shader expects.
     public static ImageRequest NullTexture(in ShaderImageShape shape)
     {
@@ -122,6 +125,9 @@ public static partial class ImageRequestBuilders
                     : shape.Arrayed ? ImageViewType.Type2DArray : ImageViewType.Type2D,
             Aspect = depthCompare ? ImageAspectFlags.DepthBit : ImageAspectFlags.ColorBit,
             Usage = storage ? ImageUsageFlags.StorageBit : ImageUsageFlags.SampledBit,
+            // A null descriptor's destination selects are all zero (SEL_0), so the hardware reads 0 in every channel
+            // whatever the placeholder holds. Storage views take no component swizzle.
+            Mapping = storage || depthCompare ? default : NullTextureMapping,
         };
         return new ImageRequest(description, view, storage ? ImageRole.StorageImage : ImageRole.Texture);
     }

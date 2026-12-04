@@ -104,7 +104,7 @@ public sealed partial class GuestImageCache
         using var held = _lock.Read();
         if (ImageDescription.IsEmptyRange(request.Description.Data))
         {
-            return _nullImages.TryGetValue((request.Description.PixelFormat, request.Description.Type, Math.Max(request.Description.Samples, 1u)), out result) ||
+            return _nullImages.TryGetValue(NullImageKey(request), out result) ||
                 SliceLookupFailed(SliceLookupFailure.NullImage, request.Role);
         }
 

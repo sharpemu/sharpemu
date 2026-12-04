@@ -35,7 +35,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     private readonly SlotTable<CachedImage> _slots = new();
     private readonly ImageBackingPool? _backingPool;
     private readonly ImagePageOwnerTable _pageOwners = new();
-    private readonly Dictionary<(Format Format, GuestImageType Type, uint Samples), ResourceSlotIdentifier> _nullImages = new();
+    private readonly Dictionary<(Format Format, GuestImageType Type, uint Samples, bool Storage), ResourceSlotIdentifier> _nullImages = new();
     private RecencyQueue<ResourceSlotIdentifier> _recencyQueue = new();
     private readonly HashSet<ResourceSlotIdentifier> _scheduledReadbacks = new();
     private readonly ReadbackLandings _readbackLandings = new();
@@ -961,10 +961,11 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     private ResourceSlotIdentifier GetNullImage(in ImageRequest request)
     {
         // The placeholder has the type and sample count of the binding: a 1D or 3D view needs an image of that
-        // type, and a multisampled binding a multisampled image.
+        // type, and a multisampled binding a multisampled image. Storage bindings get placeholders of their own: the
+        // hardware drops a store through a null descriptor, so it must not reach what a null texture reads.
         var type = request.Description.Type;
         var samples = Math.Max(request.Description.Samples, 1u);
-        var key = (request.Description.PixelFormat, type, samples);
+        var key = NullImageKey(request);
         if (_nullImages.TryGetValue(key, out var found))
         {
             return found;
@@ -985,6 +986,9 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         _nullImages.Add(key, imageIdentifier);
         return imageIdentifier;
     }
+
+    private static (Format, GuestImageType, uint, bool) NullImageKey(in ImageRequest request) =>
+        (request.Description.PixelFormat, request.Description.Type, Math.Max(request.Description.Samples, 1u), request.Role == ImageRole.StorageImage);
 
     private ResourceSlotIdentifier InsertImage(in ImageDescription description,
         [System.Runtime.CompilerServices.CallerMemberName] string creationPath = "")
