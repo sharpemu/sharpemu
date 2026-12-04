@@ -1,7 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-using System.Collections;
+using System.Buffers;
 using System.IO.Compression;
 using System.Reflection;
 using System.Security.Cryptography;
@@ -109,16 +109,20 @@ internal static class TranslationDiskCache
     ];
     // S_GETPC reads the shader base from push data, so one module serves every load address, and the translator's one
     // other read of the address (ProgramAddress) makes a call's return address, which its control holds in the key,
-    // relative to the program. Only the translator's debugging switches that change the shaders at chosen addresses
-    // (each compares Program.Address in Gen5SpirvTranslator) make the address part of every key. A test of the names
-    // (TITLE, CAPTURE, ADDRESS) would also take switches that never touch a shader and put each program's load address
-    // in its key, so a program that loads elsewhere in each session would miss its translation.
-    private static readonly string[] AddressSelectingVariables =
+    // relative to the program. A diagnostic that selects a shader by a configured address needs the load address in the key.
+    private static readonly string[] CachedAddressSelectingVariables =
     [
         "SHARPEMU_CAPTURE_PIXEL_IMAGE_ADDRESS",
         "SHARPEMU_CAPTURE_PIXEL_VGPR_ADDRESS",
         "SHARPEMU_FORCE_PIXEL_EXPORT_ADDRESS",
         "SHARPEMU_FORCE_PIXEL_EXPORT_VGPR_ADDRESS",
+        "SHARPEMU_TRACE_PACKED_EXPORT_ADDRESS",
+    ];
+    // Fixed-address diagnostics translate outside the persistent cache.
+    internal static readonly string[] UncachedVariables =
+    [
+        "SHARPEMU_FORCE_PACKED_EXPORT_STORE_ONE",
+        "SHARPEMU_FORCE_PACKED_STORE_EXEC_VALUES",
         "SHARPEMU_FORCE_TITLE_COMPARE_4D4",
         "SHARPEMU_FORCE_TITLE_COMPARE_540",
         "SHARPEMU_FORCE_TITLE_EARLY_COLOR",
@@ -152,7 +156,8 @@ internal static class TranslationDiskCache
         _prefix = backend is null ? null : KeyPrefix(translator, backend, variable);
         _addressInKey = CachedAddressSelectingVariables.Any(name => variable(name) is not null);
         _countedBytes = -1;
-        _folder = folder is null || stamp is null || !Enabled ? null : UseBuildFolder(folder, stamp);
+        _folder = folder is null || backend is null || !Enabled || UncachedVariables.Any(name => variable(name) == "1")
+            ? null : UseBuildFolder(folder, FolderName(translator, backend));
     }
 
     internal static string? Folder => _folder;
@@ -241,40 +246,13 @@ internal static class TranslationDiskCache
 
         try
         {
-            using var stream = new MemoryStream();
-            using (var writer = new BinaryWriter(stream, Encoding.UTF8, true))
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            using (var writer = new BinaryWriter(new HashStream(hash), Encoding.UTF8))
             {
-                writer.Write(Version);
-                foreach (var build in Builds) writer.Write(build);
-                writer.Write(stamp);
-                writer.Write(Variables.Length);
-                foreach (var (name, value) in Variables)
-                {
-                    writer.Write(name);
-                    writer.Write(value);
-                }
-
-                writer.Write((int)programKey.Stage);
-                writer.Write(programKey.Hash);
-                writer.Write(programKey.UserDataCount);
-                writer.Write(programKey.CodeSize);
-                writer.Write(programKey.ContinuationAddressOffset);
-                writer.Write(programKey.StaticState.Length);
-                foreach (var word in programKey.StaticState) writer.Write(word);
-                writer.Write(userDataBase);
-                writer.Write(pushDataCursor);
-                writer.Write(JsonSerializer.Serialize(specialization, Json));
-                WriteProgram(writer, request.Program);
-                foreach (var property in RequestProperties)
-                {
-                    var value = property.GetValue(request);
-                    writer.Write(property.Name);
-                    writer.Write(value is null ? "null" : JsonSerializer.Serialize(value, value.GetType(), Json));
-                }
+                WriteKey(writer, prefix, programKey, userDataBase, specialization, pushDataCursor, request);
             }
 
-            var bytes = stream.GetBuffer().AsSpan(0, (int)stream.Length);
-            return Convert.ToHexString(SHA256.HashData(bytes));
+            return Convert.ToHexString(hash.GetHashAndReset());
         }
         catch (Exception error)
         {
@@ -285,6 +263,122 @@ internal static class TranslationDiskCache
             }
 
             return null;
+        }
+    }
+
+    // The fields a key hashes. A large program's are megabytes, so Key hashes them as they are written (HashStream) and
+    // serializes each JSON field as UTF-8 into a buffer its thread keeps (WriteJson) instead of buffering them: the
+    // buffers made every request allocate several times its fields on the large object heap.
+    internal static void WriteKey(BinaryWriter writer, string prefix, ProgramKey programKey, uint userDataBase,
+        ResourceSpecialization specialization, uint pushDataCursor, ShaderCompileRequest request)
+    {
+        writer.Write(prefix);
+        writer.Write((int)programKey.Stage);
+        writer.Write(programKey.Hash);
+        writer.Write(programKey.UserDataCount);
+        writer.Write(programKey.CodeSize);
+        writer.Write(programKey.ContinuationAddressOffset);
+        writer.Write(programKey.StaticState.Length);
+        foreach (var word in programKey.StaticState) writer.Write(word);
+        writer.Write(userDataBase);
+        writer.Write(pushDataCursor);
+        WriteJson(writer, specialization, typeof(ResourceSpecialization));
+        WriteProgram(writer, request.Program);
+        foreach (var property in RequestProperties)
+        {
+            var value = property.GetValue(request);
+            writer.Write(property.Name);
+            if (value is null) writer.Write("null");
+            else WriteJson(writer, value, value.GetType());
+        }
+    }
+
+    [ThreadStatic] private static ArrayBufferWriter<byte>? _json;
+
+    // The bytes BinaryWriter.Write(string) writes for JsonSerializer.Serialize(value, type, Json): the UTF-8 length as a
+    // 7-bit encoded int, then the UTF-8 JSON, which the serializer writes before it makes a string of it.
+    internal static void WriteJson(BinaryWriter writer, object value, Type type)
+    {
+        var buffer = _json ??= new ArrayBufferWriter<byte>();
+        buffer.ResetWrittenCount();
+        using (var json = new Utf8JsonWriter(buffer, new JsonWriterOptions
+        {
+            Encoder = Json.Encoder, Indented = Json.WriteIndented, MaxDepth = Json.MaxDepth, SkipValidation = true,
+        }))
+        {
+            JsonSerializer.Serialize(json, value, type, Json);
+        }
+
+        writer.Write7BitEncodedInt(buffer.WrittenCount);
+        writer.Write(buffer.WrittenSpan);
+    }
+
+    // A write-only stream that hashes what is written to it. BinaryWriter writes a key a few bytes at a time, so the bytes
+    // are gathered into a buffer and hashed in large pieces: one hash call per field made a large program's key cost
+    // milliseconds on the thread that needs the program. The digest is the same either way.
+    private sealed class HashStream(IncrementalHash hash) : Stream
+    {
+        [ThreadStatic] private static byte[]? _spare;
+        private byte[]? _buffer = Interlocked.Exchange(ref _spare, null) ?? new byte[1 << 16];
+        private int _count;
+
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush()
+        {
+            if (_count != 0)
+            {
+                hash.AppendData(_buffer!, 0, _count);
+                _count = 0;
+            }
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => Write(buffer.AsSpan(offset, count));
+
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            var pending = _buffer ?? throw new ObjectDisposedException(nameof(HashStream));
+            if (buffer.Length > pending.Length - _count)
+            {
+                Flush();
+                if (buffer.Length >= pending.Length)
+                {
+                    hash.AppendData(buffer);
+                    return;
+                }
+            }
+
+            buffer.CopyTo(pending.AsSpan(_count));
+            _count += buffer.Length;
+        }
+
+        public override void WriteByte(byte value)
+        {
+            var pending = _buffer ?? throw new ObjectDisposedException(nameof(HashStream));
+            if (_count == pending.Length)
+            {
+                Flush();
+            }
+
+            pending[_count++] = value;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _buffer is { } buffer)
+            {
+                Flush();
+                _buffer = null;
+                _spare = buffer;
+            }
+
+            base.Dispose(disposing);
         }
     }
 
@@ -320,7 +414,8 @@ internal static class TranslationDiskCache
 
             // Controls are decoded records: their runtime type and every property.
             writer.Write(instruction.Control?.GetType().FullName ?? "");
-            writer.Write(instruction.Control is { } control ? JsonSerializer.Serialize(control, control.GetType(), Json) : "");
+            if (instruction.Control is { } control) WriteJson(writer, control, control.GetType());
+            else writer.Write("");
         }
     }
 
@@ -431,7 +526,9 @@ internal static class TranslationDiskCache
                 return null;
             }
 
-            using var reader = new BinaryReader(Inflate(file, 32));
+            // The entry inflates as it is read, so its payload goes straight into its own array and no buffer holds the
+            // whole inflated entry (megabytes on every hit of a large program).
+            using var reader = new BinaryReader(new ZLibStream(new MemoryStream(file, 32, file.Length - 32, false), CompressionMode.Decompress));
             if (reader.ReadInt32() != Version || reader.ReadString() != key)
             {
                 return null;
@@ -526,24 +623,6 @@ internal static class TranslationDiskCache
 
     private static int Checked(int count) =>
         count is >= 0 and <= MaxEntryBytes ? count : throw new InvalidDataException("Translation cache entry count out of range.");
-
-    private static MemoryStream Inflate(byte[] compressed, int offset)
-    {
-        var inflated = new MemoryStream();
-        using (var zlib = new ZLibStream(new MemoryStream(compressed, offset, compressed.Length - offset, false), CompressionMode.Decompress))
-        {
-            var buffer = new byte[81920];
-            int read;
-            while ((read = zlib.Read(buffer, 0, buffer.Length)) > 0)
-            {
-                if (inflated.Length + read > MaxEntryBytes) throw new InvalidDataException("Translation cache entry too large.");
-                inflated.Write(buffer, 0, read);
-            }
-        }
-
-        inflated.Position = 0;
-        return inflated;
-    }
 
     // A hit marks its entry used: Trim drops the entries used longest ago.
     private static void MarkUsed(string path)
