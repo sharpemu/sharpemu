@@ -881,6 +881,96 @@ public class Wave64HalfMaskDeviceTests(HeadlessVulkanFixture fixture) : IClassFi
         }
     }
 
+    public static IEnumerable<object[]> RowPermutationCases =>
+        from cross in new[] { false, true }
+        from modifiers in Enumerable.Range(0, 4)
+        from alias in new[] { false, true }
+        select new object[] { cross, (uint)modifiers, alias };
+
+    [Theory]
+    [MemberData(nameof(RowPermutationCases))]
+    public void RowPermutationReadsTheSelectedLaneOrPreservesTheDestination(bool cross, uint modifiers, bool alias)
+    {
+        if (!Ready()) return;
+        const uint mask = 0x8001_0001;
+        Lane();
+        uint source = alias ? 4u : 3u;
+        if (!alias) Add(MoveVector(0, 4, 91));
+        Add(Vop2(0, "VAddU32", source, Operand(100), Gen5Operand.Vector(2)));
+        Add(MoveScalar(0, Exec, mask));
+        Add(MoveScalar(0, Exec + 1, mask));
+        Add(Vop3(0, cross ? "VPermlanex16B32" : "VPermlane16B32", 4, Gen5Operand.Vector(source), AllLanes, AllLanes) with
+        {
+            Control = new Gen5Vop3Control(0, 0, 0, false, modifiers, null),
+        });
+        Add(Sop1(0, "SMovB64", Exec, AllLanes));
+        var values = Run();
+        for (uint lane = 0; lane < 64; lane++)
+        {
+            var old = alias ? 100 + lane : 91;
+            var selected = (lane | 15) ^ (cross ? 16u : 0);
+            bool Active(uint i) => ((mask >> (int)(i % 32)) & 1) != 0;
+            var expected = !Active(lane) ? old : (modifiers & 1) != 0 || Active(selected)
+                ? 100 + selected : (modifiers & 2) != 0 ? 0 : old;
+            Assert.Equal(expected, values[lane]);
+        }
+    }
+
+    [Theory]
+    [InlineData(0u)]
+    [InlineData(1u)]
+    [InlineData(17u)]
+    [InlineData(33u)]
+    [InlineData(45u)]
+    [InlineData(47u)]
+    [InlineData(64u)]
+    public void PartialSingleWaveCanEnableAllLanesAfterReadingItsLaunchMask(uint running)
+    {
+        if (!Ready()) return;
+        Lane();
+        CompareTo("VCmpEqU32", 10, Gen5Operand.Vector(2), Gen5Operand.Vector(2));
+        Add(Sop1(0, "SNotB64", 20, Gen5Operand.Scalar(10)));
+        Add(Sop1(0, "SBcnt1I32B64", 22, Gen5Operand.Scalar(20)));
+        Add(Sop1(0, "SMovB64", Exec, AllLanes));
+        Add(Sop2(0, "SAddU32", 22, Gen5Operand.Scalar(22), Operand(1)));
+        Add(MoveVectorFromScalar(0, 4, 22));
+
+        // Newly enabled lanes have no value from Lane() at entry. Build their addresses under full EXEC.
+        Add(Vop3(0, "VMbcntLoU32B32", 2, AllLanes, Operand(0)));
+        Add(Vop3(0, "VMbcntHiU32B32", 2, AllLanes, Gen5Operand.Vector(2)));
+        var values = Run(sizeX: 64, sizeY: 1, dispatchLimits: [(running, 1)]);
+        Assert.All(values, value => Assert.Equal(running == 0 ? 0u : 65 - running, value));
+    }
+
+    [Theory]
+    [InlineData(1u)]
+    [InlineData(65u)]
+    public void ExpandingExecRunsAllLanesOfEachLaunchedWave(uint running)
+    {
+        if (!Ready()) return;
+        Add(Sop1(0, "SMovB64", Exec, AllLanes));
+        Add(MoveVector(0, 4, 1));
+        Add(BufferAtomicAdd(0, 4));
+        Add(Sop1(0, "SMovB64", Exec, Operand(0)));
+        var values = Run(sizeX: 128, sizeY: 1, dispatchLimits: [(running, 1)]);
+        Assert.Equal((running + 63) / 64 * 64, values[0]);
+    }
+
+    [Theory]
+    [InlineData(17u)]
+    [InlineData(48u)]
+    public void ALaunchedWaveCanReadANewlyEnabledLanePastTheLocalSize(uint threads)
+    {
+        if (!Ready()) return;
+        Add(Sop1(0, "SMovB64", Exec, AllLanes));
+        Add(Vop3(0, "VMbcntLoU32B32", 2, AllLanes, Operand(0)));
+        Add(Vop3(0, "VMbcntHiU32B32", 2, AllLanes, Gen5Operand.Vector(2)));
+        Add(Vop2(0, "VAddU32", 8, Gen5Operand.Vector(2), Operand(1)));
+        Add(ReadLane(0, 20, 8, 55));
+        Add(MoveVectorFromScalar(0, 4, 20));
+        Assert.All(Run(sizeX: threads, sizeY: 1), value => Assert.Equal(56u, value));
+    }
+
     // A group of 96 threads is one whole wave and one that has no upper half.
     [Fact]
     public void AGroupWithAHalfLastWave_CountsEachWaveOverItsOwnLanes()

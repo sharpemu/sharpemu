@@ -164,8 +164,7 @@ public static partial class Gen5SpirvTranslator
                 context.StoreS64(126, context._module.Constant64(context._ulongType, 1));
             }
 
-            // At entry every invocation of the group is still present; the lanes past the thread count leave right
-            // after, and lanes a group smaller than its waves lacks never run. EXEC starts as the lanes that run, as a
+            // At entry every physical invocation is still present. EXEC starts as the in-bounds lanes, as a
             // partial wave does on hardware. Each half leader publishes the running lanes of its half and clears the
             // slots the half fills in later exchanges, and the lower leader of a wave without an upper half clears
             // that half's slots: a half without running lanes reads as none in every exchange, not as what an earlier
@@ -210,6 +209,13 @@ public static partial class Gen5SpirvTranslator
                 WorkgroupBarrier();
                 var lower = context.Load(context._uintType, ExchangePointer(area, context.UInt(0)));
                 var upper = context.Load(context._uintType, ExchangePointer(area, context.UInt(1)));
+                if (context._canExpandLaunchMask || (!_multiWave && !_cooperative))
+                {
+                    // SPI supplies the initial EXEC. A live wave can enable other lanes afterwards.
+                    context._partialExecAtEntry = true;
+                    context.Store(context._programActive, context.IsNotZero(context.BitwiseOr(lower, upper)));
+                }
+
                 context.StoreS64(126, context.Pair64(lower, upper));
                 if (_runningLanes != 0)
                 {
