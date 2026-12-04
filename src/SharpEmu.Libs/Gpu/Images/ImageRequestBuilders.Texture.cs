@@ -124,9 +124,6 @@ public static partial class ImageRequestBuilders
                     ? shape.Arrayed ? ImageViewType.Type1DArray : ImageViewType.Type1D
                     : shape.Arrayed ? ImageViewType.Type2DArray : ImageViewType.Type2D,
             Aspect = depthCompare ? ImageAspectFlags.DepthBit : ImageAspectFlags.ColorBit,
-            // A null descriptor reads zero in every channel, alpha included: the identity mapping of a one-channel
-            // placeholder would read alpha 1 and draw opaque black. Storage views keep the identity mapping.
-            Mapping = storage || depthCompare ? default : ViewFormatRules.ComponentMapping(0),
             Usage = storage ? ImageUsageFlags.StorageBit : ImageUsageFlags.SampledBit,
             // A null descriptor's destination selects are all zero (SEL_0), so the hardware reads 0 in every channel
             // whatever the placeholder holds. Storage views take no component swizzle.
