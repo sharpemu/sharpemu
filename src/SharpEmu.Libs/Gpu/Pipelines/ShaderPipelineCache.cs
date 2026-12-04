@@ -1098,7 +1098,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     {
         foreach (var attribute in info.Attributes)
         {
-            if (Gfx10UnifiedFormat.TryDecode(attribute.Descriptor.Format, out var dataFormat, out var numberFormat) &&
+            if (Gfx10UnifiedFormat.TryDecodeBuffer(attribute.Descriptor.Format, out var dataFormat, out var numberFormat) &&
                 dataFormat == PositionDataFormat && numberFormat == PositionNumberFormat && attribute.BufferIndex >= 0)
             {
                 var buffer = info.Buffers[attribute.BufferIndex];

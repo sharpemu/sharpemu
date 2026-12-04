@@ -10,6 +10,18 @@ namespace SharpEmu.ShaderCompiler;
 /// </summary>
 public static class Gfx10UnifiedFormat
 {
+    public static bool TryDecodeBuffer(uint format, out uint dataFormat, out uint numberFormat)
+    {
+        // These typed-buffer encodings fill gaps in the image format table.
+        if (format is >= 30 and <= 35 or >= 37 and <= 42 or 46 or 47)
+        {
+            dataFormat = format < 37 ? 6u : format < 44 ? 7u : 8u;
+            numberFormat = (format - 30) % 7;
+            return true;
+        }
+        return TryDecode(format, out dataFormat, out numberFormat);
+    }
+
     public static bool TryDecode(
         uint unifiedFormat,
         out uint dataFormat,

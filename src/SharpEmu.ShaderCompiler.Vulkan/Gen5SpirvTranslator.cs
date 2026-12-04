@@ -4450,7 +4450,7 @@ public static partial class Gen5SpirvTranslator
                     return true;
                 }
 
-                if (!Gfx10UnifiedFormat.TryDecode(descriptorFormat, out _, out var storedNumberFormat))
+                if (!Gfx10UnifiedFormat.TryDecodeBuffer(descriptorFormat, out _, out var storedNumberFormat))
                 {
                     error = $"unsupported buffer store format {descriptorFormat}";
                     return false;
@@ -4475,7 +4475,7 @@ public static partial class Gen5SpirvTranslator
                     return true;
                 }
 
-                if (!Gfx10UnifiedFormat.TryDecode(descriptorFormat, out _, out _))
+                if (!Gfx10UnifiedFormat.TryDecodeBuffer(descriptorFormat, out _, out _))
                 {
                     error = $"unsupported buffer store format {descriptorFormat}";
                     return false;
@@ -4754,7 +4754,7 @@ public static partial class Gen5SpirvTranslator
             var typed = control.Typed || instruction.Opcode.StartsWith("TBuffer", StringComparison.Ordinal);
             if (typed && (!control.Typed || !IsFormatBufferLoad(instruction.Opcode) ||
                 FormatD16Components(instruction.Opcode) != 0 ||
-                !Gfx10UnifiedFormat.TryDecode(control.TypedFormat, out _, out _)))
+                !Gfx10UnifiedFormat.TryDecodeBuffer(control.TypedFormat, out _, out _)))
             {
                 error = $"device buffer descriptor operation {instruction.Opcode} is not supported";
                 return false;
@@ -4764,11 +4764,13 @@ public static partial class Gen5SpirvTranslator
             var (baseAddress, size, stride, descriptorWord3) = LoadDeviceBufferDescriptor(control.ScalarResource);
             if (typed)
             {
-                // A typed load converts with the instruction format instead of the descriptor's, and component i
-                // comes from memory component i: swap the format into word 3 and select X, Y, Z, W in order.
-                descriptorWord3 = BitwiseOr(
-                    BitwiseAnd(descriptorWord3, UInt(~((0x7Fu << 12) | 0xFFFu))),
-                    UInt((control.TypedFormat << 12) | TypedIdentitySwizzle));
+                // A typed load converts with the instruction format instead of the descriptor's: destination i reads
+                // memory component i, and a destination past the format's components reads zero, as through a binding
+                // (TryEmitTypedBufferFormatLoad). The V#'s own format still says whether it is bound; an unbound one
+                // reads nothing, so every destination is zero.
+                size = _module.AddInstruction(SpirvOp.Select, _ulongType,
+                    IsDescriptorBound(descriptorWord3, control.SplitDescriptorFormat), size, ULong(0));
+                descriptorWord3 = UInt(TypedLoadWord3(control.TypedFormat));
             }
             var scalarOffset = instruction.Sources.Count > 2
                 ? GetRawSource(instruction, 2)
@@ -4886,7 +4888,8 @@ public static partial class Gen5SpirvTranslator
 
             if (instruction.Opcode.StartsWith("BufferLoadDword", StringComparison.Ordinal))
             {
-                if (_compactMemoryAccess)
+                // The shared compact helpers emit ordinary loads. A GLC access must stay at the guest instruction.
+                if (_compactMemoryAccess && !control.Glc)
                 {
                     var words = LoadDeviceBufferWords(baseAddress, size, byteAddress, (int)control.DwordCount);
                     for (uint index = 0; index < control.DwordCount; index++)
@@ -4904,7 +4907,7 @@ public static partial class Gen5SpirvTranslator
                         : IAdd(byteAddress, UInt(index * sizeof(uint)));
                     StoreV(
                         control.VectorData + index,
-                        LoadDeviceBufferWord(baseAddress, size, componentAddress));
+                        LoadDeviceBufferWord(baseAddress, size, componentAddress, volatileAccess: control.Glc));
                 }
 
                 return true;
@@ -4952,6 +4955,8 @@ public static partial class Gen5SpirvTranslator
                                 var originalHigh = EmitAtomic(
                                     atomicOp, _uintType, DeviceWordPointer(secondPointer), 1, 0x48,
                                     () => LoadV(control.VectorData + 1), () => UInt(0));
+                                MarkDeviceAddressWrite(firstAddress);
+                                MarkDeviceAddressWrite(secondAddress);
                                 if (control.Glc)
                                 {
                                     StoreV(control.VectorData, originalLow);
@@ -5594,7 +5599,7 @@ public static partial class Gen5SpirvTranslator
             Gen5BufferMemoryControl control,
             uint descriptorWord3)
         {
-            if (!Gfx10UnifiedFormat.TryDecode(control.TypedFormat, out var dataFormat, out var numberFormat))
+            if (!Gfx10UnifiedFormat.TryDecodeBuffer(control.TypedFormat, out var dataFormat, out var numberFormat))
             {
                 return false;
             }
@@ -5648,7 +5653,7 @@ public static partial class Gen5SpirvTranslator
             uint components = 0,
             Func<uint, uint>? componentValue = null)
         {
-            if (!Gfx10UnifiedFormat.TryDecode(unifiedFormat, out var dataFormat, out var numberFormat))
+            if (!Gfx10UnifiedFormat.TryDecodeBuffer(unifiedFormat, out var dataFormat, out var numberFormat))
             {
                 return false;
             }
@@ -5957,7 +5962,7 @@ public static partial class Gen5SpirvTranslator
         private static bool TryGetDeviceFormatStoreShape(uint format, uint dwordCount, out DeviceFormatStoreShape shape, bool packedHalves)
         {
             shape = null!;
-            if (!Gfx10UnifiedFormat.TryDecode(format, out var dataFormat, out var numberFormat))
+            if (!Gfx10UnifiedFormat.TryDecodeBuffer(format, out var dataFormat, out var numberFormat))
             {
                 return false;
             }
@@ -6201,7 +6206,7 @@ public static partial class Gen5SpirvTranslator
             // A specialized descriptor makes the format a translation-time constant.
             if (_module.TryGetConstantValue(unifiedFormat, out var knownFormat) && knownFormat < 128)
             {
-                Gfx10UnifiedFormat.TryDecode(knownFormat, out var knownDataFormat, out var knownNumberFormat);
+                Gfx10UnifiedFormat.TryDecodeBuffer(knownFormat, out var knownDataFormat, out var knownNumberFormat);
                 return (UInt(knownDataFormat), UInt(knownNumberFormat));
             }
 
@@ -6218,7 +6223,7 @@ public static partial class Gen5SpirvTranslator
                 var entries = new uint[formatCount];
                 for (uint format = 0; format < formatCount; format++)
                 {
-                    Gfx10UnifiedFormat.TryDecode(
+                    Gfx10UnifiedFormat.TryDecodeBuffer(
                         format,
                         out var decodedDataFormat,
                         out var decodedNumberFormat);
@@ -7613,13 +7618,13 @@ public static partial class Gen5SpirvTranslator
                     ImageCoordinateComponentCount(resource);
                 var addressCursor = 0;
                 var offset = 0u;
+                var constantOffset = 0u;
                 if (hasOffset)
                 {
                     addressCursor = AlignFullImageAddress(image, addressCursor);
-                    offset = BuildImageOffset(
-                        image,
-                        addressCursor,
-                        spatialComponentCount);
+                    constantOffset = ConstantSampleOffset(image, addressCursor, spatialComponentCount);
+                    if (constantOffset == 0)
+                        offset = BuildImageOffset(image, addressCursor, spatialComponentCount);
                     addressCursor += ImageFullAddressSlots(image);
                 }
 
@@ -7681,11 +7686,12 @@ public static partial class Gen5SpirvTranslator
                             : lodOrBias;
                 if (hasOffset)
                 {
-                    // Vulkan before maintenance8 forbids the dynamic Offset
-                    // image operand on non-gather sampling operations. RDNA
-                    // offsets are per-lane VGPR values, so ConstOffset is not
-                    // equivalent. Fold the texel offset into normalized sample
-                    // coordinates using the queried mip extent instead.
+                    lod = Ext(40, _floatType, lod, minLod);
+                    minLod = 0;
+                }
+                if (hasOffset && constantOffset == 0)
+                {
+                    // Dynamic offsets cannot be image operands on pre-maintenance8 devices.
                     var offsetLod = explicitLod && !hasGradients
                         ? lod
                         : Float(0);
@@ -7699,7 +7705,8 @@ public static partial class Gen5SpirvTranslator
 
                 var imageOperands =
                     hasGradients ? 4u : explicitLod ? 2u : hasBias ? 1u : 0u;
-                var operands = new List<uint>
+                if (constantOffset != 0) imageOperands |= 8; // ConstOffset
+                if (minLod != 0)
                 {
                     imageObject,
                     coordinates,
@@ -7721,7 +7728,8 @@ public static partial class Gen5SpirvTranslator
                     {
                         operands.Add(lodOrBias);
                     }
-
+                    if (constantOffset != 0) operands.Add(constantOffset);
+                    if (minLod != 0) operands.Add(minLod);
                 }
 
                 if (hasCompare && resource.EmulatedCompareFunction >= 0)
@@ -8823,6 +8831,20 @@ public static partial class Gen5SpirvTranslator
             return _module.AddInstruction(SpirvOp.CompositeInsert, vectorType, Bitcast(_intType, clamped), coordinates, layerComponent);
         }
 
+        private uint ConstantSampleOffset(Gen5ImageControl image, int component, uint count)
+        {
+            var packed = LoadV(image.GetAddressRegister(ImageAddressRegister(image, component)));
+            if (!_module.TryGetConstantValue(packed, out var word)) return 0;
+            var values = new uint[count];
+            for (int i = 0; i < values.Length; i++)
+            {
+                var offset = (int)(word >> (8 * i) << 26) >> 26;
+                if (offset is < -8 or > 7) return 0; // Vulkan's guaranteed texel offset range.
+                values[i] = _module.Constant(_intType, unchecked((uint)offset));
+            }
+            return count == 1 ? values[0] : _module.ConstantComposite(_module.TypeVector(_intType, count), values);
+        }
+
         private uint BuildImageOffset(
             Gen5ImageControl image,
             int component,
@@ -8879,10 +8901,7 @@ public static partial class Gen5SpirvTranslator
                 queryComponentCount == 1
                     ? _intType
                     : _module.TypeVector(_intType, queryComponentCount);
-            var image = _module.AddInstruction(
-                SpirvOp.Image,
-                resource.ImageType,
-                sampledImage);
+            var image = ExtractImage(resource, sampledImage);
             var signedLod = _module.AddInstruction(
                 SpirvOp.ConvertFToS,
                 _intType,

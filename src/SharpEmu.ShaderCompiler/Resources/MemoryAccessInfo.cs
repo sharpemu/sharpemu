@@ -247,7 +247,7 @@ public sealed class MemoryAccessTable
         uint numberFormat = 0;
         if (control.Typed)
         {
-            Gfx10UnifiedFormat.TryDecode(control.TypedFormat, out dataFormat, out numberFormat);
+            Gfx10UnifiedFormat.TryDecodeBuffer(control.TypedFormat, out dataFormat, out numberFormat);
         }
 
         return new MemoryAccessInfo

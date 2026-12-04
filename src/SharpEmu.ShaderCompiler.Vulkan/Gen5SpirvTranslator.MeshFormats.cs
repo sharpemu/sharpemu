@@ -10,7 +10,7 @@ public static partial class Gen5SpirvTranslator
         private bool TryEmitSpecializedMeshBufferLoad(int bindingIndex, uint byteAddress,
             uint format, uint swizzle, uint vectorData, uint componentCount)
         {
-            if (!Gfx10UnifiedFormat.TryDecode(format, out var dataFormat, out var numberFormat)) return false;
+            if (!Gfx10UnifiedFormat.TryDecodeBuffer(format, out var dataFormat, out var numberFormat)) return false;
             var one = UInt(numberFormat is 4 or 5 ? 1u : 0x3f800000u);
             var values = new uint[4];
             var bounds = new uint[4];

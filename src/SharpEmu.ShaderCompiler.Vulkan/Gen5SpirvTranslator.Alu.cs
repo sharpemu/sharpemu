@@ -2560,6 +2560,12 @@ public static partial class Gen5SpirvTranslator
                 right);
             var numeric = _module.AddInstruction(
                 SpirvOp.Select, type, compare, left, right);
+            // For equal operands only signed zero can differ in bits. Combine the sign for each tied half.
+            var tiedBits = isMax
+                ? BitwiseAnd(Bitcast(_uintType, left), Bitcast(_uintType, right))
+                : BitwiseOr(Bitcast(_uintType, left), Bitcast(_uintType, right));
+            numeric = _module.AddInstruction(SpirvOp.Select, type,
+                _module.AddInstruction(SpirvOp.FOrdEqual, boolType, left, right), Bitcast(type, tiedBits), numeric);
             var leftNan = _module.AddInstruction(SpirvOp.IsNan, boolType, left);
             var rightNan = _module.AddInstruction(SpirvOp.IsNan, boolType, right);
             var withRight = _module.AddInstruction(

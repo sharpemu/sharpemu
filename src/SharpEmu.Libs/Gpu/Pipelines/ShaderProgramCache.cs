@@ -1634,7 +1634,8 @@ internal sealed partial class ShaderProgramCache
     // it again so the sampled images the bindless heap can serve are heap records, read at run time through descriptor set 1,
     // instead of table candidates. Only a program that gains a heap record changes; the permutations compiled from the old
     // plan belong to a layout no draw can use again. Returns whether the plan was replaced, by this thread or another.
-    private bool PreferHeapRecords(ShaderSource source, StageCompileOptions options, ProgramSourceEntry entry)
+    private bool PreferHeapRecords(ShaderSource source, StageCompileOptions options, ProgramSourceEntry entry,
+        string reason = "its image table selects more images than a draw can bind")
     {
         if (!_host.SupportsBindlessHeap)
         {
@@ -1654,6 +1655,7 @@ internal sealed partial class ShaderProgramCache
             {
                 if (entry.ReplanWithHeapRecords is not { } replan)
                 {
+                    entry.HeapRecordReplanDeclined = true;
                     return false;
                 }
 
@@ -1661,17 +1663,19 @@ internal sealed partial class ShaderProgramCache
             }
             catch (ResourcePlanException)
             {
+                entry.HeapRecordReplanDeclined = true;
                 return false;
             }
 
             if (!plan.Info.UsesBindlessHeap || plan.HeapRecords.Count <= entry.Plan.HeapRecords.Count)
             {
+                entry.HeapRecordReplanDeclined = true;
                 return false;
             }
 
             Console.Error.WriteLine(
                 $"[GPU][INFO] Shader reads its image descriptors from the bindless heap at run time: stage={source.Label} hash=0x{source.Hash:X16} " +
-                $"shader=0x{source.Address:X16} (its image table selects more images than a draw can bind).");
+                $"shader=0x{source.Address:X16} ({reason}).");
             entry.Plan = plan;
             entry.ClearPermutations();
             return true;
@@ -1806,7 +1810,7 @@ internal sealed partial class ShaderProgramCache
 
             var attribute = info.Attributes[location];
             var numberFormat = 0u;
-            if (Gfx10UnifiedFormat.TryDecode(attribute.Descriptor.Format, out _, out var decodedNumberFormat))
+            if (Gfx10UnifiedFormat.TryDecodeBuffer(attribute.Descriptor.Format, out _, out var decodedNumberFormat))
             {
                 numberFormat = decodedNumberFormat;
             }
