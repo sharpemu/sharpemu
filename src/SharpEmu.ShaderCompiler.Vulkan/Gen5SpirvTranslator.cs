@@ -7586,20 +7586,20 @@ public static partial class Gen5SpirvTranslator
                          StringComparison.Ordinal))
             {
                 var hasOffset =
-                    instruction.Opcode.EndsWith("O", StringComparison.Ordinal);
-                var hasCompare =
-                    instruction.Opcode.Contains("SampleC", StringComparison.Ordinal) &&
-                    !instruction.Opcode.StartsWith("ImageSampleCd", StringComparison.Ordinal);
+                    instruction.Opcode.EndsWith("O", StringComparison.Ordinal) || instruction.Opcode.EndsWith("OG16", StringComparison.Ordinal);
+                var hasCompare = MemoryAccessTable.IsImageComparison(instruction.Opcode);
+                var hasMinLod = instruction.Opcode.Contains("Cl", StringComparison.Ordinal);
                 var hasGradients =
                     instruction.Opcode.Contains("SampleD", StringComparison.Ordinal) ||
+                    instruction.Opcode.Contains("SampleCD", StringComparison.Ordinal) ||
                     instruction.Opcode.Contains("SampleCd", StringComparison.Ordinal) ||
                     instruction.Opcode.Contains("SampleCCd", StringComparison.Ordinal);
                 var hasZeroLod =
                     instruction.Opcode.Contains("Lz", StringComparison.Ordinal);
                 var hasLod = !hasZeroLod &&
-                    instruction.Opcode.Contains("SampleL", StringComparison.Ordinal);
+                    (instruction.Opcode.Contains("SampleL", StringComparison.Ordinal) || instruction.Opcode.Contains("SampleCL", StringComparison.Ordinal));
                 var hasBias =
-                    instruction.Opcode.Contains("SampleB", StringComparison.Ordinal);
+                    instruction.Opcode.Contains("SampleB", StringComparison.Ordinal) || instruction.Opcode.Contains("SampleCB", StringComparison.Ordinal);
 
                 if (hasCompare && resource.ConversionFormat != GuestImageFormat.Invalid)
                 {
@@ -7684,7 +7684,8 @@ public static partial class Gen5SpirvTranslator
                         : explicitLod
                             ? Float(0)
                             : lodOrBias;
-                if (hasOffset)
+                var minLod = hasMinLod ? LoadImageFloatAddress(image, addressCursor + (int)coordinateComponentCount) : 0u;
+                if (hasMinLod && explicitLod && !hasGradients)
                 {
                     lod = Ext(40, _floatType, lod, minLod);
                     minLod = 0;
@@ -7708,9 +7709,10 @@ public static partial class Gen5SpirvTranslator
                 if (constantOffset != 0) imageOperands |= 8; // ConstOffset
                 if (minLod != 0)
                 {
-                    imageObject,
-                    coordinates,
-                };
+                    _module.AddCapability(SpirvCapability.MinLod);
+                    imageOperands |= 0x80;
+                }
+                var operands = new List<uint> { imageObject, coordinates };
 
                 if (imageOperands != 0)
                 {

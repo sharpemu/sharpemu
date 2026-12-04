@@ -1089,6 +1089,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     "blends that read SRC1 factors fall back to a single source.");
             }
 
+            _supportsShaderResourceMinLod = supportedFeatures.ShaderResourceMinLod;
+
             if (!supportedFeatures.ShaderImageGatherExtended)
             {
                 Console.Error.WriteLine(

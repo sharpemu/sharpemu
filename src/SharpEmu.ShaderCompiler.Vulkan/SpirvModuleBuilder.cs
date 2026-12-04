@@ -210,6 +210,7 @@ public enum SpirvCapability : uint
     SampledImageArrayDynamicIndexing = 29,
     StorageImageArrayDynamicIndexing = 31,
     SampleRateShading = 35,
+    MinLod = 42,
     Sampled1D = 43,
     Image1D = 44,
     Float16 = 9,

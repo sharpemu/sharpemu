@@ -459,6 +459,8 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             ShaderStorageImageMultisample = baseFeatures.ShaderStorageImageMultisample,
             ShaderStorageImageExtendedFormats = baseFeatures.ShaderStorageImageExtendedFormats,
             ShaderStorageImageWriteWithoutFormat = baseFeatures.ShaderStorageImageWriteWithoutFormat,
+            ShaderResourceMinLod = baseFeatures.ShaderResourceMinLod,
+            ShaderSampledImageArrayDynamicIndexing = baseFeatures.ShaderSampledImageArrayDynamicIndexing,
             ShaderInt64 = baseFeatures.ShaderInt64,
             ShaderClipDistance = baseFeatures.ShaderClipDistance,
             ShaderCullDistance = baseFeatures.ShaderCullDistance,

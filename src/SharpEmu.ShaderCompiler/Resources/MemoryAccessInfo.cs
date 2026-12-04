@@ -302,6 +302,12 @@ public sealed class MemoryAccessTable
         };
     }
 
+    public static bool IsImageComparison(string opcode) =>
+        opcode.StartsWith("ImageGather4C", StringComparison.Ordinal) ||
+        opcode.StartsWith("ImageSampleC", StringComparison.Ordinal) &&
+        !opcode.StartsWith("ImageSampleCl", StringComparison.Ordinal) &&
+        !opcode.StartsWith("ImageSampleCd", StringComparison.Ordinal);
+
     private static MemoryAccessInfo FromImage(Gen5ShaderInstruction instruction, Gen5ImageControl control)
     {
         var opcode = instruction.Opcode;
@@ -310,8 +316,7 @@ public sealed class MemoryAccessTable
         var sampled = opcode.StartsWith("ImageSample", StringComparison.Ordinal) ||
             opcode.StartsWith("ImageGather", StringComparison.Ordinal) ||
             opcode == "ImageGetLod";
-        var compare = (opcode.StartsWith("ImageSampleC", StringComparison.Ordinal) && !opcode.StartsWith("ImageSampleCd", StringComparison.Ordinal)) ||
-            opcode.StartsWith("ImageGather4C", StringComparison.Ordinal);
+        var compare = IsImageComparison(opcode);
         var mimgOpcode = instruction.Words.Count != 0
             ? ((instruction.Words[0] >> 18) & 0x7F) | ((instruction.Words[0] & 1) << 7)
             : 0u;

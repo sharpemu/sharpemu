@@ -1003,6 +1003,10 @@ internal static unsafe partial class VulkanVideoPresenter
                 throw new NotSupportedException(
                     "The shader requires the fragmentShaderBarycentric device feature.");
             }
+            if (!_supportsShaderResourceMinLod && RequiresCapability(code, SpirvCapability.MinLod))
+            {
+                throw new NotSupportedException("The shader requires the shaderResourceMinLod device feature.");
+            }
             if (!_supportsShaderLayer && RequiresCapability(code, SpirvCapability.ShaderLayer))
             {
                 throw new NotSupportedException("The shader requires the shaderOutputLayer device feature.");
@@ -1318,8 +1322,10 @@ internal static unsafe partial class VulkanVideoPresenter
                 return TryTakeGraphicsPipeline(description, pending, out handle);
             }
 
-            // Rectangle lists build their pipelines at draw time (BindRectangleListVariant, BindNativeRectangleList). Without
-            // asynchronous compiles, the draw waits for this one as it waits for an asynchronous one.
+            // On a device without rectangle fill or geometry expansion the direct draw's vertex count chooses a list or
+            // strip, so a rectangle list builds its pipeline at draw time (BindRectangleListVariant, BindNativeRectangleList).
+            // Otherwise the rectangle pipeline is known at lookahead time. Without asynchronous compiles, the draw waits for
+            // this one as it waits for an asynchronous one.
             if (!_asyncGraphicsPipelines ||
                 (description.Tessellation is null && description.StaticParameters.Topology == PrimitiveTopology.PatchList &&
                  !_supportsFillRectangle && !_supportsRectangleGeometry))
