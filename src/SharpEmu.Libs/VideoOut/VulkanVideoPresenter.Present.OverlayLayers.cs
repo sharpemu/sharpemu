@@ -30,12 +30,12 @@ internal static unsafe partial class VulkanVideoPresenter
             public nint[] StagingMapped = [];
         }
 
-        private void RecordOverlayLayers(uint imageIndex, int frameSlot)
+        private void RecordOverlayLayers(uint imageIndex, int frameSlot, bool systemOnly = false)
         {
             foreach (var layer in OverlayLayers.Snapshot())
             {
                 var revision = layer.Revision;
-                if (!layer.IsVisible)
+                if (!layer.IsVisible || systemOnly && layer.Order < OverlayLayer.SystemOrder)
                 {
                     continue;
                 }
@@ -154,6 +154,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             _layerTargets.Clear();
+            _overlayTargetEpoch++;
         }
 
         private void RecordLayerUpload(LayerTarget target, int frameSlot)

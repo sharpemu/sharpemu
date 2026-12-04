@@ -17,6 +17,7 @@ using SharpEmu.Core.Memory;
 using SharpEmu.HLE;
 using SharpEmu.Libs.Diagnostics;
 using SharpEmu.Libs.Kernel;
+using SharpEmu.Libs.SystemUi;
 
 namespace SharpEmu.Core.Cpu.Native;
 
@@ -7356,6 +7357,11 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 				if (_stallWatchdogStop)
 				{
 					break;
+				}
+				if (GuestExecutionPause.IsEngaged)
+				{
+					MarkExecutionProgress();
+					continue;
 				}
 				if (periodicSnapshotTicks > 0 &&
 					Stopwatch.GetTimestamp() - lastPeriodicSnapshot >= periodicSnapshotTicks)

@@ -17,12 +17,15 @@ public enum OverlayButton
     Triangle,
     Square,
     DirectionalPad,
+    DirectionalPadHorizontal,
     L1,
     R1,
     L2,
     R2,
     L3,
     R3,
+    Share,
+    Options,
 }
 
 public readonly record struct OverlayPrompt(OverlayButton Button, string Label, string KeyLabel);

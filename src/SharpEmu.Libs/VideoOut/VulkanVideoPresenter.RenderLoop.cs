@@ -69,7 +69,7 @@ internal static unsafe partial class VulkanVideoPresenter
                         Volatile.Read(ref _presenterCloseRequested) ||
                         _relay.HasPendingCommands ||
                         (commandThread is not null ? commandThread.HasWork : _vulkanReady && _commandStream.HasPending) ||
-                        HasReadyPresentationLocked())
+                        !PresentationPaused && HasReadyPresentationLocked())
                     {
                         return;
                     }
@@ -217,6 +217,11 @@ internal static unsafe partial class VulkanVideoPresenter
                                 ? "SDL drawable resize"
                             : "restored SDL window",
                     Result.SuboptimalKhr);
+                return;
+            }
+
+            if (TryPresentPausedFrame())
+            {
                 return;
             }
 
@@ -450,6 +455,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     $"Unsupported translated guest draw: {presentation.DrawKind}.");
             }
 
+            var frameCaptured = RecordFrameCapture(imageIndex);
             RecordOverlayLayers(imageIndex, frameSlot);
 
             if (PerfOverlay.DrawOnScreen)
@@ -505,6 +511,11 @@ internal static unsafe partial class VulkanVideoPresenter
             VideoOutExports.ReportPresentedFrame();
             PerfOverlay.RecordPresent();
             RenderPhaseProfile.RecordFrame();
+            if (frameCaptured)
+            {
+                DeliverFrameCapture(frameSlot, presentation.IsHdr);
+            }
+
             if (_swapchainReadbackPending)
             {
                 // Diagnostics read back GPU memory and need this frame done.

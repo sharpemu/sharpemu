@@ -5,7 +5,7 @@ using SkiaSharp;
 
 namespace SharpEmu.Libs.Overlay;
 
-public sealed class OverlayPainter : IDisposable
+public sealed partial class OverlayPainter : IDisposable
 {
     private static readonly SKColor XboxA = new(0x3F, 0xB9, 0x50);
     private static readonly SKColor XboxB = new(0xE5, 0x48, 0x4D);
@@ -342,7 +342,9 @@ public sealed class OverlayPainter : IDisposable
             return width;
         }
 
-        if (scheme == OverlayInputScheme.Xbox && prompt.Button != OverlayButton.DirectionalPad)
+        if (scheme == OverlayInputScheme.Xbox &&
+            prompt.Button is not (OverlayButton.DirectionalPad or OverlayButton.DirectionalPadHorizontal or
+                OverlayButton.Share or OverlayButton.Options))
         {
             var (fill, letter, ink) = prompt.Button switch
             {
@@ -398,6 +400,35 @@ public sealed class OverlayPainter : IDisposable
             case OverlayButton.Square:
                 Canvas.DrawRect(SKRect.Create(cx - size * 0.9f, cy - size * 0.9f, size * 1.8f, size * 1.8f), _paint);
                 break;
+            case OverlayButton.Options:
+                for (var line = -1; line <= 1; line++)
+                {
+                    Canvas.DrawLine(cx - size, cy + line * size * 0.7f, cx + size, cy + line * size * 0.7f, _paint);
+                }
+
+                break;
+            case OverlayButton.Share when scheme == OverlayInputScheme.Xbox:
+                var back = SKRect.Create(cx - size * 1.05f, cy - size * 0.95f, size * 1.3f, size * 1.3f);
+                Canvas.DrawRoundRect(back, size * 0.2f, size * 0.2f, _paint);
+                _paint.Style = SKPaintStyle.Fill;
+                _paint.Color = Palette.Elevated;
+                var front = SKRect.Create(cx - size * 0.25f, cy - size * 0.35f, size * 1.3f, size * 1.3f);
+                Canvas.DrawRoundRect(front, size * 0.2f, size * 0.2f, _paint);
+                _paint.Style = SKPaintStyle.Stroke;
+                _paint.Color = Palette.Text;
+                Canvas.DrawRoundRect(front, size * 0.2f, size * 0.2f, _paint);
+                break;
+            case OverlayButton.Share:
+                for (var ray = -1; ray <= 1; ray++)
+                {
+                    var angle = -MathF.PI / 2 + ray * MathF.PI / 4;
+                    var inner = size * 0.45f;
+                    var outer = size * 1.75f;
+                    Canvas.DrawLine(cx + MathF.Cos(angle) * inner, cy + size * 0.85f + MathF.Sin(angle) * inner,
+                        cx + MathF.Cos(angle) * outer, cy + size * 0.85f + MathF.Sin(angle) * outer, _paint);
+                }
+
+                break;
             default:
                 _paint.Style = SKPaintStyle.Fill;
                 if (scheme == OverlayInputScheme.Xbox)
@@ -406,6 +437,20 @@ public sealed class OverlayPainter : IDisposable
                     var thick = size * 0.62f;
                     Canvas.DrawRoundRect(SKRect.Create(cx - thick / 2, cy - arm, thick, arm * 2), Unit, Unit, _paint);
                     Canvas.DrawRoundRect(SKRect.Create(cx - arm, cy - thick / 2, arm * 2, thick), Unit, Unit, _paint);
+                }
+                else if (button == OverlayButton.DirectionalPadHorizontal)
+                {
+                    var half = size * 0.8f;
+                    var gap = size * 0.25f;
+                    path.MoveTo(cx - gap - half * 1.5f, cy);
+                    path.LineTo(cx - gap, cy - half);
+                    path.LineTo(cx - gap, cy + half);
+                    path.Close();
+                    path.MoveTo(cx + gap + half * 1.5f, cy);
+                    path.LineTo(cx + gap, cy - half);
+                    path.LineTo(cx + gap, cy + half);
+                    path.Close();
+                    Canvas.DrawPath(path, _paint);
                 }
                 else
                 {

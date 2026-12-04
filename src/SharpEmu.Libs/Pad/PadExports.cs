@@ -133,18 +133,22 @@ public static class PadExports
         }
     }
 
-    internal static PadState ReadSystemDialogState() => ReadHostInputState(fresh: true);
+    internal static PadState ReadSystemDialogState() =>
+        SystemDialogInput.MaskMenuResidual(ReadHostInputState(fresh: true));
+
+    internal static PadState ReadHostDialogState() => ReadHostInputState(fresh: true);
 
     internal static long InputHistoryPosition => Volatile.Read(ref _historyNext);
 
     internal static void TakeControllerHistory(ref long sequence, List<uint> buttons)
     {
+        var residual = SystemDialogInput.MenuResidualButtons;
         lock (HistoryGate)
         {
-            var first = Math.Max(sequence, _historyNext - HistoryCapacity);
+            var first = Math.Max(Math.Max(sequence, _historyNext - HistoryCapacity), _historyFloor);
             for (var index = first; index < _historyNext; index++)
             {
-                buttons.Add(History[(int)(index % HistoryCapacity)].State.ControllerButtons);
+                buttons.Add(History[(int)(index % HistoryCapacity)].State.ControllerButtons & ~residual);
             }
 
             sequence = _historyNext;
@@ -310,7 +314,7 @@ public static class PadExports
         {
             Console.Error.WriteLine(input.DescribeConnectedGamepad() is { } gamepadName
                 ? $"[LOADER][INFO] Controls: {gamepadName} connected (keyboard fallback also active)."
-                : "[LOADER][INFO] Keyboard controls: Arrow keys = D-pad, WASD = left stick, IJKL = right stick, Z/Enter = Cross, X/Esc = Circle, C = Square, V = Triangle, Q = L1, E = R1, R = L2, F = R2, Tab/Backspace = Options, T/Y = left/right touchpad press. A DualSense or Xbox controller will be used automatically when plugged in.");
+                : "[LOADER][INFO] Keyboard controls: Arrow keys = D-pad, WASD = left stick, IJKL = right stick, Z/Enter = Cross, X/Esc = Circle, C = Square, V = Triangle, Q = L1, E = R1, R = L2, F = R2, Tab/Backspace = Options, T/Y = left/right touchpad press, F3 = system menu, F5 = screenshot. A DualSense or Xbox controller will be used automatically when plugged in.");
         }
 
         return ReturnPadHandleResult(ctx, exportName, userId, type, index, result);
