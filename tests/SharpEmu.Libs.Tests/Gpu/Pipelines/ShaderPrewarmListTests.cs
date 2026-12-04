@@ -248,7 +248,7 @@ public sealed class ShaderPrewarmListTests : IDisposable
         Assert.Equal(0x24DB2A98u, ShaderPrewarmList.SchemaFingerprint);
         Assert.Equal(0x31C0D60Du, ShaderPrewarmList.PixelSchemaFingerprint);
         Assert.Equal(0x31C5863Bu, ShaderPrewarmList.VertexSchemaFingerprint);
-        Assert.Equal(0x84A2BC94u, ShaderPrewarmList.GraphicsSchemaFingerprint);
+        Assert.Equal(0x5FD707F3u, ShaderPrewarmList.GraphicsSchemaFingerprint);
     }
 
     private sealed class SchemaSample

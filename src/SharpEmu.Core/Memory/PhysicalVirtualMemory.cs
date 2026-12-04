@@ -1191,6 +1191,28 @@ public sealed unsafe class PhysicalVirtualMemory : IVirtualMemory, IGuestMemoryA
         }
     }
 
+    public bool TryGetMappingBounds(ulong address, out ulong begin, out ulong end)
+    {
+        _gate.EnterReadLock();
+        try
+        {
+            if (FindRegion(address, 1) is { } region)
+            {
+                begin = region.VirtualAddress;
+                end = region.VirtualAddress + region.Size;
+                return true;
+            }
+        }
+        finally
+        {
+            _gate.ExitReadLock();
+        }
+
+        begin = 0;
+        end = 0;
+        return false;
+    }
+
     public bool IsBackedRange(ulong address, ulong size)
     {
         // A backed range confirmed from the view snapshot needs no lock; a miss (partly

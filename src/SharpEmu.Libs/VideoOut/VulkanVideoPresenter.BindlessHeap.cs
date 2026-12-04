@@ -171,8 +171,16 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private static ulong FeedbackBytes => (ulong)BindlessHeap.FeedbackWords * sizeof(uint);
 
-        // The mark bitsets, which are read back; the element classes after them are the host's own.
-        private static ulong MarkBytes => (ulong)BindlessHeap.MarkWords * sizeof(uint);
+        // What each copy reads back: the mark bitsets and the request flag after them. The element classes and descriptor rows
+        // after the flag are the host's own; the request words after them are read back too, by the copy after one that saw the flag.
+        private static ulong MarkBytes => ((ulong)BindlessHeap.RequestFlagWord + 1) * sizeof(uint);
+
+        private static ulong RequestOffset => (ulong)BindlessHeap.ImageRequestWordBase * sizeof(uint);
+
+        private static ulong RequestBytes => (ulong)BindlessHeap.RequestWords * sizeof(uint);
+
+        // A copy's readback holds the marks and flag, then the request words, which the descriptors between them do not need.
+        private static ulong ReadbackBytes => MarkBytes + RequestBytes;
 
         // One record the shaders marked: the words it was resolved from and what set 1 holds for it.
         private sealed class HeapEntry
@@ -279,6 +287,10 @@ internal static unsafe partial class VulkanVideoPresenter
         private int[]? _heapFeedbackStates;
         private Queue<int>? _heapFeedbackOrder;
         private long _heapFeedbackStarted;
+        // Per copy slot: the copy in flight holds the request words (a shader had raised the request flag before it started).
+        private bool[]? _heapFeedbackRequests;
+        // A shader raised the request flag; the next copy that starts is to hold the request words.
+        private bool _heapRequestsWanted;
 
         // The records of a view are resolved before the first draw that names it, and a record the guest writes a T# into
         // (a texture it streamed in, usually for a draw that comes soon) before the next frame's first draw that names its
@@ -359,6 +371,7 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         private Dictionary<BindlessHeapViewTable.Region, HeapRecordScan>? _heapRecordScans;
+        private int _heapRequestReports;
         private uint[] _heapMarked = [];
         // Every mark the shaders have set so far (the feedback's marks, kept until a run gives its elements up): an element
         // the record scan made stops being the scan's once a shader has read its record.
@@ -531,10 +544,12 @@ internal static unsafe partial class VulkanVideoPresenter
             var readbacks = new GpuBuffer?[HeapFeedbackCopies];
             var states = new int[HeapFeedbackCopies];
             var completions = new Action?[HeapFeedbackCopies];
+            _heapFeedbackRequests = new bool[HeapFeedbackCopies];
+            _heapRequestsWanted = false;
             for (var copy = 0; copy < HeapFeedbackCopies; copy++)
             {
                 var slot = copy;
-                readbacks[slot] = new GpuBuffer(_deviceInfo, _scheduler, GpuBufferUsage.Download, 0, GpuBuffer.AllFlags, MarkBytes);
+                readbacks[slot] = new GpuBuffer(_deviceInfo, _scheduler, GpuBufferUsage.Download, 0, GpuBuffer.AllFlags, ReadbackBytes);
                 completions[slot] = () =>
                 {
                     // A callback from a retired heap must not make a replacement slot appear complete.
@@ -1050,6 +1065,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 _heapShaderMarks.AsSpan(slot * (int)BindlessHeap.FeedbackWordsPerArray + (int)firstWord, (int)(endWord - firstWord)).Clear();
             }
             InvalidateHeapSpans();
+            // What the shaders asked for through the run's first element is not the next view's to inherit.
+            var requestWord = (sampler ? BindlessHeap.SamplerRequestWordBase : BindlessHeap.ImageRequestWordBase) + region.View.First;
+            _heapFeedback!.Fill((ulong)requestWord * sizeof(uint), sizeof(uint), 0);
         }
 
         public void BindBindlessHeap(CommandBuffer command, PipelineBindPoint bindPoint, PipelineLayout layout)
@@ -1081,7 +1099,15 @@ internal static unsafe partial class VulkanVideoPresenter
                 // The slot stays taken through consumption, including any reentrant preparation (which neither takes it
                 // nor starts a copy into it): no GPU copy may overwrite these mapped words until every marked record
                 // has been resolved.
-                ResolveMarkedRecords(MemoryMarshal.Cast<byte, uint>(completed.Mapped[..(int)MarkBytes]));
+                var feedbackWords = MemoryMarshal.Cast<byte, uint>(completed.Mapped[..(int)MarkBytes]);
+                ResolveMarkedRecords(feedbackWords[..(int)BindlessHeap.MarkWords]);
+                _heapRequestsWanted |= feedbackWords[(int)BindlessHeap.RequestFlagWord] != 0;
+                if (_heapFeedbackRequests![slot])
+                {
+                    completed.Invalidate(MarkBytes, RequestBytes);
+                    ResolveRequestedRecords(MemoryMarshal.Cast<byte, uint>(completed.Mapped.Slice((int)MarkBytes, (int)RequestBytes)));
+                }
+
                 order.Dequeue();
                 Volatile.Write(ref states[slot], HeapFeedbackFree);
             }
@@ -1109,7 +1135,49 @@ internal static unsafe partial class VulkanVideoPresenter
                 AccessFlags.ShaderWriteBit | AccessFlags.MemoryWriteBit, AccessFlags.None,
                 AccessFlags.ShaderReadBit | AccessFlags.ShaderWriteBit | AccessFlags.MemoryReadBit | AccessFlags.MemoryWriteBit,
                 AccessFlags.HostReadBit);
+            _heapFeedbackRequests![free] = _heapRequestsWanted;
+            if (_heapRequestsWanted)
+            {
+                // The request words go out with this copy and start over after it, with the flag; a shader that reads past
+                // its view between the copy and the clear reports again at its next draw.
+                _heapRequestsWanted = false;
+                readback.CopyFrom(
+                    _scheduler.Current, feedback, RequestOffset, MarkBytes, RequestBytes,
+                    AccessFlags.ShaderWriteBit | AccessFlags.MemoryWriteBit, AccessFlags.None,
+                    AccessFlags.ShaderReadBit | AccessFlags.ShaderWriteBit | AccessFlags.MemoryReadBit | AccessFlags.MemoryWriteBit,
+                    AccessFlags.HostReadBit);
+                feedback.Fill(RequestOffset, RequestBytes, 0);
+                feedback.Fill((ulong)BindlessHeap.RequestFlagWord * sizeof(uint), sizeof(uint), 0);
+            }
+
             _scheduler.QueueCompletionAction(completions[free]!);
+        }
+
+        // The records the shaders read past their views (the image views' words, then the sampler views'; each word is
+        // indexed by the view's first element). The next draw's view holds them (BindlessHeapViewTable.Request). The words
+        // were cleared right after the copy (PollHeapFeedback), so a shader that still reads past the view reports again.
+        private void ResolveRequestedRecords(ReadOnlySpan<uint> requests)
+        {
+            for (var table = 0; table < 2; table++)
+            {
+                var views = table == 0 ? _heapImageViews : _heapSamplerViews;
+                var baseWord = table == 0 ? 0 : (int)BindlessHeap.Capacity;
+                foreach (var region in views.Regions)
+                {
+                    var word = baseWord + (int)region.View.First;
+                    if (word >= requests.Length || requests[word] == 0)
+                    {
+                        continue;
+                    }
+
+                    views.Request(region.Demand, requests[word]);
+                    if (_heapRequestReports++ < 32)
+                    {
+                        Console.Error.WriteLine(
+                            $"[GPU][INFO] Heap view grows on demand: view=0x{region.Demand:X16} heap=0x{region.Heap.Base:X16} records={region.View.Records}->{requests[word]}");
+                    }
+                }
+            }
         }
 
         private void ResolveMarkedRecords(ReadOnlySpan<uint> marked)
@@ -1648,7 +1716,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             _heapClasses[word] = classes;
             _ = BeginBatchedGuestCommands();
-            _heapFeedback!.Fill((BindlessHeap.MarkWords + (ulong)word) * sizeof(uint), sizeof(uint), classes);
+            _heapFeedback!.Fill((BindlessHeap.ClassWordBase + (ulong)word) * sizeof(uint), sizeof(uint), classes);
         }
 
         private static bool IsUninitializedHeapSampler(ReadOnlySpan<uint> words) => words is [0xFEFEFEFE, 0xFEFEFEFE, ..];

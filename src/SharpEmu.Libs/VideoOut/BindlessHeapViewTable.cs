@@ -22,6 +22,8 @@ internal sealed class BindlessHeapViewTable(uint capacity)
         // at least that many, so a heap that grows keeps its run until it outgrows the room.
         public required HeapView View { get; set; }
         public uint Size { get; init; }
+        // The program view (BindlessHeapDescriptor.Demand) that last read through the run, whose requests it reports.
+        public ulong Demand { get; set; }
         public ulong LastUsedTick;
         public long LastUsedFrame;
         // Largest valid raw V# count watched for stream writes at this region's current base.
@@ -41,7 +43,23 @@ internal sealed class BindlessHeapViewTable(uint capacity)
     private readonly List<Region> _regions = [];
     private readonly Dictionary<BindlessHeapDescriptor, Region> _byHeap = [];
 
+    // The most records each program view (BindlessHeapDescriptor.Demand) has read, which its views hold beyond what the draws
+    // name. They are the program's, not the heap's: a table the guest writes at another address each frame is read the same
+    // way, and its view at a new address holds them from its first draw.
+    private readonly Dictionary<ulong, uint> _requested = [];
+
     public IReadOnlyList<Region> Regions => _regions;
+
+    // Records that the shader of a program view (BindlessHeapDescriptor.Demand) read at a record its view had no element
+    // for: its next views hold at least that many, as far as the table and the guest heap records (below
+    // BindlessHeap.CallRecordFirstIndex) allow.
+    public void Request(ulong demand, uint records)
+    {
+        if (demand != 0 && records != 0 && (!_requested.TryGetValue(demand, out var known) || records > known))
+        {
+            _requested[demand] = records;
+        }
+    }
 
     // The run of the heap view. A view without one takes over the run of a view of its shape last used at or before
     // completedTick (moved: the run holds this heap's records from now on, and its elements are to be compared with them),
@@ -56,10 +74,24 @@ internal sealed class BindlessHeapViewTable(uint capacity)
     public Region? Acquire(in BindlessHeapDescriptor descriptor, ulong tick, ulong completedTick, Action<Region> released, out bool moved,
         out Region? grownFrom, long frame = 0)
     {
+        var region = AcquireRun(descriptor, tick, completedTick, released, out moved, out grownFrom, frame);
+        if (region is not null && descriptor.Demand != 0)
+        {
+            region.Demand = descriptor.Demand;
+        }
+
+        return region;
+    }
+
+    private Region? AcquireRun(in BindlessHeapDescriptor descriptor, ulong tick, ulong completedTick, Action<Region> released, out bool moved,
+        out Region? grownFrom, long frame)
+    {
         moved = false;
         grownFrom = null;
         var heap = descriptor.ViewKey;
-        var records = Math.Min(descriptor.ViewRecords, capacity);
+        // A shader that read past the view's records asked for the ones it needs (Request); the view holds them from this draw on.
+        var wanted = _requested.TryGetValue(descriptor.Demand, out var requested) ? Math.Min(requested, BindlessHeap.CallRecordFirstIndex) : 0;
+        var records = Math.Min(Math.Max(descriptor.ViewRecords, wanted), capacity);
         var size = records;
         if (_byHeap.TryGetValue(heap, out var region))
         {

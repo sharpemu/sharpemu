@@ -1425,10 +1425,20 @@ public static partial class ResourceMaterializer
             }
 
             var view = plan.HeapRecordSources[index];
-            heaps[index] = BindlessHeapDescriptor.FromWords(view.Sampler, words[index].Dwords, view.Immediate, view.R128);
+            heaps[index] = BindlessHeapDescriptor.FromWords(view.Sampler, words[index].Dwords, view.Immediate, view.R128) with
+            {
+                Demand = HeapViewDemand(plan.Hash, index),
+            };
         }
 
         return true;
+    }
+
+    // The key of a program's heap view (BindlessHeapDescriptor.Demand): its program hash and view number, never 0.
+    internal static ulong HeapViewDemand(ulong programHash, int view)
+    {
+        var demand = programHash ^ ((ulong)(view + 1) * 0x9E3779B97F4A7C15UL);
+        return demand == 0 ? 1 : demand;
     }
 
     // The numeric class of a bindless heap record the host can give a view without a conversion in the shader: a valid

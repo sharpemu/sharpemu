@@ -12,6 +12,10 @@ public sealed partial class RenderExecutor
     private const uint DccControlOverwriteCombinerDisable = 1u << 0;
     private const uint DccControlKeyClearEnable = 1u << 1;
 
+    // One line per process for each polygon-mode case, so a log shows which one a title uses.
+    private static int _polygonModeLogged;
+    private static int _ignoredPolygonTypesLogged;
+
     // The register state a draw cannot run with; the target builders check the rest when they resolve.
     private void ValidateDrawRegisters(RegisterBanks banks)
     {
@@ -50,14 +54,30 @@ public sealed partial class RenderExecutor
         }
 
         var mode = context.RasterMode;
-        if (mode.FrontPolygonType is not (0 or 2))
+        // The polygon types only apply with the dual mode on; the pipeline carries the one mode Vulkan can express.
+        // Zero is the reset value, so only other leftovers are logged.
+        if (mode.PolygonMode == 0 && (mode.FrontPolygonType is not (0 or 2) || mode.BackPolygonType is not (0 or 2)) &&
+            Interlocked.Exchange(ref _ignoredPolygonTypesLogged, 1) == 0)
         {
-            throw _host.Fatal($"The front polygon type is not supported: type={mode.FrontPolygonType}.");
+            Console.Error.WriteLine($"[GPU][INFO] Polygon types set with the dual mode off, ignored: front={mode.FrontPolygonType} back={mode.BackPolygonType}.");
         }
 
-        if (mode.BackPolygonType is not (0 or 2))
+        if (mode.PolygonMode != 0)
         {
-            throw _host.Fatal($"The back polygon type is not supported: type={mode.BackPolygonType}.");
+            if (Interlocked.Exchange(ref _polygonModeLogged, 1) == 0)
+            {
+                Console.Error.WriteLine($"[GPU][INFO] Polygon dual mode in use: polyMode={mode.PolygonMode} front={mode.FrontPolygonType} back={mode.BackPolygonType} cullFront={mode.CullFront} cullBack={mode.CullBack}.");
+            }
+
+            if (mode.FrontPolygonType > 2 || mode.BackPolygonType > 2)
+            {
+                throw _host.Fatal($"The polygon type is not supported: polyMode={mode.PolygonMode} front={mode.FrontPolygonType} back={mode.BackPolygonType}.");
+            }
+
+            if (mode.FrontPolygonType != mode.BackPolygonType && !mode.CullFront && !mode.CullBack)
+            {
+                throw _host.Fatal($"Different front and back polygon types are not supported: polyMode={mode.PolygonMode} front={mode.FrontPolygonType} back={mode.BackPolygonType}.");
+            }
         }
 
         if (mode.ProvokingVertexLast)

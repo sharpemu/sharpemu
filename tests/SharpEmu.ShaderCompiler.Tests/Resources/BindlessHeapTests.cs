@@ -86,6 +86,66 @@ public sealed class BindlessHeapTests
         Assert.Contains(BindlessHeap.CallRecordNullIndex, module.Constants);
     }
 
+    // A T# table read through a 64-bit address at a lane-chosen offset (s_load from user data, no bound on the key) is a
+    // heap record too: the address and the records up to the load's immediate make a raw V# over it, whose packed records
+    // the shader picks by the load's dynamic offset. The shader reports the records it reads past that view, so the host
+    // can grow it.
+    [Fact]
+    public void AnImageReadFromAnAddressTableAtALaneChosenOffsetIsAHeapRecord()
+    {
+        var program = DirectImageTableTests.CreateProgram(split: false, bitScan: false);
+
+        var plan = Extract(program, stage: ShaderStage.Compute, bindlessHeap: true);
+
+        var record = Assert.Single(plan.HeapRecords);
+        Assert.False(record.Sampler);
+        var heap = plan.DescriptorSources[(int)record.Source].Heap!;
+        Assert.Equal((0u, BindlessHeap.ImageRecordBytes), (heap.Immediate, heap.RecordBytes));
+        Assert.Equal(24u, plan.Memory[heap.KeyMemoryIndex].Pc);
+
+        var userData = new uint[64];
+        userData[0] = 0x0001_0000;
+        var snapshot = new ResourceSnapshot();
+        var specialization = new ResourceSpecialization();
+        Assert.True(ResourceMaterializer.Materialize(plan, Inputs(userData), ref snapshot, ref specialization));
+        var view = Assert.Single(snapshot.Heaps);
+        var records = heap.Immediate / BindlessHeap.ImageRecordBytes + 1;
+        Assert.Equal(new BindlessHeapDescriptor(false, 0x0001_0000, records * BindlessHeap.ImageRecordBytes, 0), view with { Demand = 0 });
+        Assert.Equal(records, view.ViewRecords);
+
+        var request = Request(program, bindlessHeap: true);
+        Assert.Contains(heap.KeyMemoryIndex, request.IndirectOffsetKeyMemoryIndices);
+        var module = Compile(request);
+        Assert.Contains((uint)SpirvDecoration.NonUniform, module.Decorations);
+        Assert.Contains(SpirvOp.UDiv, module.Opcodes);
+        Assert.Contains(SpirvOp.AtomicUMax, module.Opcodes);
+    }
+
+    // The samplers the program loads past such a table say nothing about the entries the shader reads: a key with no bound
+    // of its own is no dense table, and the table is a heap record without preferring heap records.
+    [Fact]
+    public void SamplersPastAnUnboundedAddressTableDoNotBoundIt()
+    {
+        var program = DirectImageTableTests.CreateProgram(split: false, bitScan: false);
+        program = program with
+        {
+            Instructions = program.Instructions.Where(instruction => instruction.Pc != 44).Select(instruction => instruction.Pc switch
+            {
+                40 => ScalarLoad(40, 0, 12, 4, immediateOffset: 8160),
+                52 => Image(52, "ImageSample", 4, samplerRegister: 12, dmask: 1, vectorAddress: 1),
+                _ => instruction,
+            }).ToArray(),
+        };
+
+        var plan = Extract(program, stage: ShaderStage.Pixel, bindlessHeap: true);
+
+        var record = Assert.Single(plan.HeapRecords);
+        var heap = plan.DescriptorSources[(int)record.Source].Heap!;
+        var view = plan.DescriptorSources[(int)heap.HeapSource];
+        Assert.Equal((heap.Immediate / BindlessHeap.ImageRecordBytes + 1) * BindlessHeap.ImageRecordBytes, view.Dwords[2].ConstantU32);
+        Assert.Contains(SpirvOp.AtomicUMax, Compile(Request(program, ShaderStage.Pixel, bindlessHeap: true)).Opcodes);
+    }
+
     // A sampler read from a heap V# at a lane-chosen offset indexes the sampler array of set 1; its words still load.
     [Fact]
     public void ASamplerReadAtALaneChosenOffsetIsAHeapRecord()
@@ -228,7 +288,7 @@ public sealed class BindlessHeapTests
 
         Assert.True(ResourceMaterializer.Materialize(plan, Inputs(userData), ref snapshot, ref specialization));
 
-        Assert.Equal([new BindlessHeapDescriptor(false, 0x0001_0000, 4096, 32)], snapshot.Heaps);
+        Assert.Equal([new BindlessHeapDescriptor(false, 0x0001_0000, 4096, 32)], snapshot.Heaps.Select(static heap => heap with { Demand = 0 }));
         var image = Assert.Single(specialization.Images);
         Assert.Equal((ImageNumericClass.Float, ImageDimension.Dim2D, false), (image.NumericClass, image.Dimension, image.Cube));
     }
@@ -251,7 +311,7 @@ public sealed class BindlessHeapTests
             : ResourceMaterializer.Materialize(plan, Inputs(userData), ref snapshot, ref specialization);
 
         Assert.True(materialized);
-        Assert.Equal([new BindlessHeapDescriptor(false, 0x0001_0000, 4096, 32)], snapshot.Heaps);
+        Assert.Equal([new BindlessHeapDescriptor(false, 0x0001_0000, 4096, 32)], snapshot.Heaps.Select(static heap => heap with { Demand = 0 }));
     }
 
     // A 3D read of a heap record also has the record's 2D-array element: a record that holds a 2D texture has a null 3D
@@ -386,7 +446,11 @@ public sealed class BindlessHeapTests
         var snapshot = new ResourceSnapshot();
         var specialization = new ResourceSpecialization();
         Assert.True(ResourceMaterializer.Materialize(plan, Inputs(userData), ref snapshot, ref specialization));
-        Assert.Equal([new BindlessHeapDescriptor(false, 0x0001_0000, 49, 440), new BindlessHeapDescriptor(false, 0x0001_0000, 49, 440, 64)], snapshot.Heaps);
+        Assert.Equal([new BindlessHeapDescriptor(false, 0x0001_0000, 49, 440), new BindlessHeapDescriptor(false, 0x0001_0000, 49, 440, 64)],
+            snapshot.Heaps.Select(static heap => heap with { Demand = 0 }));
+        // Each view of the program is its own: the records its shader reads past it are kept apart from the other's.
+        Assert.NotEqual(0ul, snapshot.Heaps[0].Demand);
+        Assert.NotEqual(snapshot.Heaps[0].Demand, snapshot.Heaps[1].Demand);
     }
 
     // Where a view's descriptors are in guest memory. The records of a table are its elements: the T# 64 bytes into
@@ -478,7 +542,7 @@ public sealed class BindlessHeapTests
         var specialization = new ResourceSpecialization();
         Assert.True(ResourceMaterializer.Materialize(plan, Inputs(userData), ref snapshot, ref specialization));
         var heap = Assert.Single(snapshot.Heaps);
-        Assert.Equal(new BindlessHeapDescriptor(false, 0x0001_0000, 257, 1016, 0, R128: true), heap);
+        Assert.Equal(new BindlessHeapDescriptor(false, 0x0001_0000, 257, 1016, 0, R128: true), heap with { Demand = 0 });
         Assert.Equal(BindlessHeap.R128RecordBytes, heap.DescriptorBytes);
         Assert.Equal(BindlessHeap.ImageRecordBytes, (heap with { R128 = false }).DescriptorBytes);
         Assert.Equal(BindlessHeap.SamplerRecordBytes, (heap with { Sampler = true, R128 = false }).DescriptorBytes);
@@ -532,7 +596,7 @@ public sealed class BindlessHeapTests
             }
         }
 
-        Assert.Equal(BindlessHeap.MarkWords + (1005u >> (int)BindlessHeap.ClassWordShift), module.HeapClassWord(module.ElementIndexes(arrays[0].Array)[0]));
+        Assert.Equal(BindlessHeap.ClassWordBase + (1005u >> (int)BindlessHeap.ClassWordShift), module.HeapClassWord(module.ElementIndexes(arrays[0].Array)[0]));
     }
 
     // A sampled read has the float declaration alone, and takes the null element of a record that holds an integer view.
