@@ -4,6 +4,7 @@
 using System.Buffers.Binary;
 using System.Text;
 using SharpEmu.HLE;
+using SharpEmu.Libs.Kernel;
 using SharpEmu.Libs.Np;
 using SharpEmu.Libs.Stubs;
 using SharpEmu.Libs.Tests.Kernel;
@@ -21,7 +22,7 @@ public sealed class NpTrophy2GetGameInfoTests : IDisposable
     private const int GameDataSize = 6 * sizeof(uint);
 
     private const ulong MemoryBase = 0x1_0000_0000;
-    private const int MemorySize = 0x400;
+    private const int MemorySize = 0x1000;
     private const ulong DetailsAddress = MemoryBase + 0x100;
     private const ulong DataAddress = MemoryBase + 0x200;
     private const byte Stale = 0xCD;
@@ -39,6 +40,62 @@ public sealed class NpTrophy2GetGameInfoTests : IDisposable
     }
 
     public void Dispose() => TrophyService.ResetForTests();
+
+    [Fact]
+    public void SingleTrophyQueryFindsTheIdAndWritesOnlyRequestedRecords()
+    {
+        const ulong data = MemoryBase + 0x900;
+        var directory = Directory.CreateTempSubdirectory();
+        var oldRoot = KernelMemoryCompatExports.ResolveGuestPath("/app0");
+        var wasMounted = KernelMemoryCompatExports.UnregisterGuestPathMount("/app0");
+        try
+        {
+            var package = directory.CreateSubdirectory("sce_sys/trophy2");
+            File.WriteAllBytes(Path.Combine(package.FullName, "trophy00.ucp"),
+                BuildPackage("""{"trophies":[{"id":19,"grade":"G"}]}"""));
+            KernelMemoryCompatExports.RegisterGuestPathMount("/app0", directory.FullName);
+            _context[CpuRegister.Rdi] = 2;
+            _context[CpuRegister.Rsi] = 2;
+            _context[CpuRegister.Rdx] = 0;
+            _context[CpuRegister.Rcx] = DetailsAddress;
+            _context[CpuRegister.R8] = data;
+            Assert.Equal(unchecked((int)0x8055390A), NpTrophy2Exports.NpTrophy2GetTrophyInfo(_context));
+            AssertFilled(DetailsAddress, TrophyService.DetailsSize, Stale);
+            AssertFilled(data, TrophyService.DataSize, Stale);
+
+            _context[CpuRegister.Rdx] = 19;
+            _context[CpuRegister.R8] = 0;
+            Assert.Equal(0, NpTrophy2Exports.NpTrophy2GetTrophyInfo(_context));
+            Assert.True(_context.TryReadUInt32(DetailsAddress, out var id));
+            Assert.Equal(19u, id);
+            Assert.True(_context.TryReadUInt32(DetailsAddress + 4, out var grade));
+            Assert.Equal(2u, grade);
+            AssertFilled(DetailsAddress + TrophyService.DetailsSize, 1, Stale);
+            AssertFilled(data, TrophyService.DataSize, Stale);
+
+            _context[CpuRegister.Rcx] = 0;
+            _context[CpuRegister.R8] = data;
+            var trophy = Assert.Single(TrophyService.Trophies);
+            trophy.Unlocked = true;
+            trophy.UnlockedAt = 123456;
+            Assert.Equal(0, NpTrophy2Exports.NpTrophy2GetTrophyInfo(_context));
+            Assert.True(_context.TryReadUInt32(data, out id));
+            Assert.Equal(19u, id);
+            Assert.True(_context.TryReadUInt32(data + 4, out var unlocked));
+            Assert.Equal(1u, unlocked);
+            Assert.True(_context.TryReadUInt64(data + 24, out var timestamp));
+            Assert.Equal(123456UL, timestamp);
+            AssertFilled(data + TrophyService.DataSize, 1, Stale);
+            _context[CpuRegister.R8] = 0;
+            Assert.Equal(unchecked((int)0x80553904), NpTrophy2Exports.NpTrophy2GetTrophyInfo(_context));
+        }
+        finally
+        {
+            KernelMemoryCompatExports.UnregisterGuestPathMount("/app0");
+            if (wasMounted) KernelMemoryCompatExports.RegisterGuestPathMount("/app0", oldRoot);
+            directory.Delete(recursive: true);
+        }
+    }
 
     [Fact]
     public void ReportsAnEmptyTrophySetWhenTheTitleShipsNone()
