@@ -264,12 +264,12 @@ public static partial class VideoOutExports
                     SceVideoOutInternalEventFlip,
                     OrbisKernelEventFilterVideoOut,
                     request.EventHint,
-                    flipEvents[eventIndex].UserData);
+                    flipEvents[eventIndex].UserData, flipEvents[eventIndex].Subscription);
             }
         }
         finally
         {
-            ArrayPool<FlipEventRegistration>.Shared.Return(flipEvents);
+            ArrayPool<FlipEventRegistration>.Shared.Return(flipEvents, clearArray: true);
             request.FlipEvents = null;
         }
     }
@@ -376,7 +376,7 @@ public static partial class VideoOutExports
             }
             if (request.FlipEvents is { } flipEvents)
             {
-                ArrayPool<FlipEventRegistration>.Shared.Return(flipEvents);
+                ArrayPool<FlipEventRegistration>.Shared.Return(flipEvents, clearArray: true);
                 request.FlipEvents = null;
             }
         }

@@ -329,7 +329,8 @@ public static partial class VideoOutExports
         public ulong AddressRight { get; set; }
     }
 
-    private readonly record struct FlipEventRegistration(ulong Equeue, ulong UserData);
+    private readonly record struct FlipEventRegistration(ulong Equeue, ulong UserData,
+        KernelEventQueueCompatExports.DisplayEventSubscription? Subscription = null);
 
     private readonly record struct BufferAttribute(
         ulong PixelFormat,
@@ -386,8 +387,9 @@ public static partial class VideoOutExports
                 Handle = handle,
                 OpenTimestamp = openedAt,
                 DisplayClock = new VideoOutDisplayClock(openedAt,
-                    KernelRuntimeCompatExports.ReadProcessTimeCounterAt(openedAt),
-                    KernelRuntimeCompatExports.ReadTscCounter(), timestampFrequency),
+                    KernelRuntimeCompatExports.ReadProcessTimeCounter(),
+                    KernelRuntimeCompatExports.ReadTscCounter(), timestampFrequency,
+                    KernelRuntimeCompatExports.ReadProcessTimeCounter),
             };
             return handle;
         }
@@ -963,11 +965,11 @@ public static partial class VideoOutExports
             var existingIndex = port.FlipEvents.FindIndex(registration => registration.Equeue == equeue);
             if (existingIndex >= 0)
             {
-                port.FlipEvents[existingIndex] = new FlipEventRegistration(equeue, userData);
+                port.FlipEvents[existingIndex] = port.FlipEvents[existingIndex] with { UserData = userData };
             }
             else
             {
-                port.FlipEvents.Add(new FlipEventRegistration(equeue, userData));
+                port.FlipEvents.Add(new FlipEventRegistration(equeue, userData, new()));
             }
         }
 
@@ -976,6 +978,44 @@ public static partial class VideoOutExports
             TraceVideoOut($"videoout.add_flip_event eq=0x{equeue:X16} handle={handle} udata=0x{userData:X16}");
         }
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
+    // Only main-bus ports can be opened. There is no overlay or sub-port to tie to a master.
+    [SysAbiExport(Nid = "WkYtyOg30do", ExportName = "sceVideoOutSetFlipMaster",
+        Target = Generation.Gen5, LibraryName = "libSceVideoOut")]
+    public static int VideoOutSetFlipMaster(CpuContext ctx)
+    {
+        lock (_stateGate)
+        {
+            return _ports.ContainsKey((int)ctx[CpuRegister.Rdi]) && _ports.ContainsKey((int)ctx[CpuRegister.Rsi])
+                ? OrbisVideoOutErrorUnsupportedOperation : OrbisVideoOutErrorInvalidHandle;
+        }
+    }
+
+    [SysAbiExport(Nid = "T0ynQY3mH-0", ExportName = "sceVideoOutClearFlipMaster",
+        Target = Generation.Gen5, LibraryName = "libSceVideoOut")]
+    public static int VideoOutClearFlipMaster(CpuContext ctx) =>
+        TryGetPort((int)ctx[CpuRegister.Rdi], out _) ? OrbisVideoOutErrorUnsupportedOperation : OrbisVideoOutErrorInvalidHandle;
+
+    [SysAbiExport(Nid = "-Ozn0F1AFRg", ExportName = "sceVideoOutDeleteFlipEvent",
+        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceVideoOut")]
+    public static int VideoOutDeleteFlipEvent(CpuContext ctx)
+    {
+        var queue = ctx[CpuRegister.Rdi];
+        lock (_stateGate)
+        {
+            if (!_ports.TryGetValue((int)ctx[CpuRegister.Rsi], out var port))
+                return OrbisVideoOutErrorInvalidHandle;
+            if (!KernelEventQueueCompatExports.IsValidEqueue(queue))
+                return OrbisVideoOutErrorInvalidEventQueue;
+            var index = port.FlipEvents.FindIndex(entry => entry.Equeue == queue);
+            if (index < 0)
+                return OrbisVideoOutErrorInvalidEvent;
+            KernelEventQueueCompatExports.CancelDisplayEvent(queue, SceVideoOutInternalEventFlip,
+                OrbisKernelEventFilterVideoOut, port.FlipEvents[index].Subscription!);
+            port.FlipEvents.RemoveAt(index);
+            return 0;
+        }
     }
 
     #pragma warning disable SHEM006

@@ -69,7 +69,15 @@ public static class KernelEventQueueCompatExports
         ushort Flags,
         uint Fflags,
         ulong Data,
-        ulong UserData);
+        ulong UserData)
+    {
+        internal DisplayEventSubscription? DisplaySubscription { get; init; }
+    }
+
+    internal sealed class DisplayEventSubscription
+    {
+        public bool Cancelled;
+    }
 
     private readonly record struct KernelEventRegistration(
         ulong Ident,
@@ -212,7 +220,6 @@ public static class KernelEventQueueCompatExports
         }
 
         private KernelQueuedEvent[]? _reservedEvents;
-        private readonly object _completionLock = new();
         private int _reservedCount;
         private WaitCompletion _completion;
 
@@ -922,11 +929,8 @@ public static class KernelEventQueueCompatExports
 
                     Monitor.Wait(_eventQueueGate, (int)Math.Min(remaining, 100));
                 }
-
                 if (!IsLiveEventQueueLocked(state))
-                {
                     return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_DELETED;
-                }
             }
 
             deliveredCount = DequeueEvents(
@@ -1566,12 +1570,29 @@ public static class KernelEventQueueCompatExports
         ulong ident,
         short filter,
         ulong eventHint,
-        ulong userData)
+        ulong userData) => TriggerDisplayEvent(handle, ident, filter, eventHint, userData, null);
+
+    internal static void CancelDisplayEvent(ulong queue, ulong ident, short filter, DisplayEventSubscription subscription)
+    {
+        lock (_eventQueueGate)
+        {
+            subscription.Cancelled = true;
+            if (_pendingEvents.TryGetValue(queue, out var pending))
+            {
+                var index = pending.FindIndex(ident, filter);
+                if (index >= 0 && pending[index].DisplaySubscription == subscription)
+                    pending.Remove(ident, filter);
+            }
+        }
+    }
+
+    internal static bool TriggerDisplayEvent(
+        ulong handle, ulong ident, short filter, ulong eventHint, ulong userData, DisplayEventSubscription? subscription)
     {
         EventQueueState state;
         lock (_eventQueueGate)
         {
-            if (!_eventQueues.TryGetValue(handle, out state!) ||
+            if (subscription?.Cancelled == true || !_eventQueues.TryGetValue(handle, out state!) ||
                 state.Deleted)
             {
                 return false;
@@ -1598,7 +1619,7 @@ public static class KernelEventQueueCompatExports
                 0x20,
                 0,
                 eventData,
-                userData);
+                userData) { DisplaySubscription = subscription };
 
             if (pendingIndex >= 0)
             {
