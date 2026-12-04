@@ -632,7 +632,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             kept.Registrations == ShaderHeaderRegistry.Registrations)
         {
             _pairEntryHits.Increment();
-            if (_programs.TryGetProgramForEntry(entry, source, options, _strictShaders, ref pushDataCursor, out program, out stage, out var rejection))
+            if (_programs.TryGetProgramForEntryForOperation(entry, source, options, _strictShaders, ref pushDataCursor, out program, out stage, out var rejection))
             {
                 return true;
             }
@@ -1257,7 +1257,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             ComputeInfo = input, ComputeSystemRegisters = systemRegisters,
             ComputeDispatch = CountedDispatch(input, systemRegisters, dimensionX, dimensionY, dimensionZ, gpuThreadCounts),
         };
-        if (!_programs.TryGetProgramForEntry(entry, source, options, _strictShaders, ref pushDataCursor, out var handle, out var stage, out rejection))
+        if (!_programs.TryGetProgramForEntryForOperation(entry, source, options, _strictShaders, ref pushDataCursor, out var handle, out var stage, out rejection))
         {
             program = null!;
             return false;
@@ -1265,41 +1265,6 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 
         input.Stage = stage;
         program = new ComputeProgram { Program = handle, Input = input };
-        return true;
-    }
-
-    // SHARPEMU_COMPUTE_TICKETS, on the command thread: the kept program a scanned dispatch would rebind. Programs with shader
-    // calls or without a fast materialization rebind on the command thread only.
-    internal bool PrepareComputeTicket(ComputeTickets.Ticket ticket)
-    {
-        var compute = ticket.Compute;
-        var registrations = ShaderHeaderRegistry.Registrations;
-        KeptComputeProgram? kept = null;
-        if (!_registry.HasFrontend && _keptComputes is { } all && all.TryGetValue(compute.Address, out var keptList))
-        {
-            foreach (var candidate in keptList)
-            {
-                if (candidate.Registrations == registrations && candidate.DispatchInitiator == ticket.Initiator &&
-                    candidate.GpuThreadCounts == ticket.GpuThreadCounts && SameComputeShape(candidate.Registers, compute))
-                {
-                    kept = candidate;
-                    break;
-                }
-            }
-        }
-
-        if (kept is null || kept.Entry is not { } entry || kept.Source is not { } source || entry.HasShaderCalls ||
-            !SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.CanMaterializeFast(entry.Plan))
-        {
-            return false;
-        }
-
-        ticket.Kept = kept;
-        ticket.Entry = entry;
-        ticket.BaseSource = source;
-        ticket.SystemRegisters = kept.SystemRegisters;
-        ticket.GpuThreadCounts = kept.GpuThreadCounts;
-        ticket.Registrations = registrations;
         return true;
     }
 
@@ -1562,7 +1527,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     private bool TryPrepareProgram(ShaderSource source, StageCompileOptions options, ref uint pushDataCursor,
         out ShaderProgram program, out ShaderStageResources stage)
     {
-        if (_programs.TryGetProgram(source, options, _strictShaders, ref pushDataCursor, out program, out stage, out var rejection))
+        if (_programs.TryGetProgramForOperation(source, options, _strictShaders, ref pushDataCursor, out program, out stage, out var rejection))
             return true;
 
         ReportShaderSkip(source, rejection);
