@@ -433,6 +433,16 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
 
     public uint ShaderDataDwordCount => HeapViewsDword + HeapViewCount * HeapView.DwordCount;
 
+    public void WriteBufferFormats(uint[] data, IReadOnlyList<BufferResource> buffers, IReadOnlyList<uint[]> descriptors)
+    {
+        if (BufferFormatCount == 0) return;
+        for (var i = 0; i < buffers.Count; i++)
+        {
+            var slot = buffers[i].FormatSlot;
+            if (slot >= 0) data[BufferFormatsDword + slot] = descriptors[i][3];
+        }
+    }
+
     public bool UsesPushData => PushDataStartDword != PushData.NoStart;
 
     public bool UsesShaderBase => ShaderBaseDword != NoShaderBase;

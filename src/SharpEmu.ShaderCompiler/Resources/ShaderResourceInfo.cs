@@ -54,6 +54,7 @@ public sealed class BufferResource
     public bool Written { get; set; }
     public bool Atomic { get; set; }
     public bool Formatted { get; set; }
+    public int FormatSlot { get; set; } = -1;
     public uint FormatLoadComponents { get; set; }
     public bool Scalar { get; set; }
 
@@ -77,6 +78,8 @@ public sealed class ImageResource
     public bool Atomic { get; set; }
     // An atomic on two data dwords (compare-swap: four), which works on 64-bit texels.
     public bool Atomic64 { get; set; }
+    // A float min, max or compare-swap atomic, which compares the texel as a float.
+    public bool FloatAtomic { get; set; }
     public bool DepthCompare { get; set; }
     // Guest compare function (0..7) evaluated in the shader for a depth-compare
     // image whose format has no Vulkan depth equivalent; -1 when not emulated.

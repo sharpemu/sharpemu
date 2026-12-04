@@ -4220,7 +4220,10 @@ public static partial class Gen5SpirvTranslator
             var specialized = info.Buffers[bindingIndex];
             var descriptorFormat = specialized.DescriptorFormat;
             var descriptorSwizzle = specialized.DescriptorSwizzle;
-            var descriptorWord3 = UInt((specialized.DescriptorFormat << 12) | (specialized.DescriptorSwizzle & 0xFFF));
+            var runtimeFormat = specialized.FormatSlot >= 0 && descriptorFormat == DescriptorConstants.InvalidFormat;
+            var descriptorWord3 = runtimeFormat && (IsFormatBufferLoad(instruction.Opcode) || instruction.Opcode.Contains("StoreFormat", StringComparison.Ordinal))
+                ? LoadShaderDataDwordAtEntry(_request.Bindings.BufferFormatsDword + (uint)specialized.FormatSlot)
+                : UInt((specialized.DescriptorFormat << 12) | (specialized.DescriptorSwizzle & 0xFFF));
 
             var scalarOffset = instruction.Sources.Count > 2
                 ? GetRawSource(instruction, 2)
@@ -4386,6 +4389,12 @@ public static partial class Gen5SpirvTranslator
             if (FormatD16Components(instruction.Opcode) is var storedHalves and not 0 &&
                 instruction.Opcode.StartsWith("BufferStoreFormat", StringComparison.Ordinal))
             {
+                if (runtimeFormat)
+                {
+                    EmitExecConditional(() => EmitRuntimeBoundFormatStore(bindingIndex, byteAddress, descriptorWord3,
+                        control, storedHalves, IsFormatD16High(instruction.Opcode)));
+                    return true;
+                }
                 if (descriptorFormat == 0)
                 {
                     return true;
@@ -4406,6 +4415,11 @@ public static partial class Gen5SpirvTranslator
             if (instruction.Opcode is "BufferStoreFormatX" or "BufferStoreFormatXy" or
                 "BufferStoreFormatXyz" or "BufferStoreFormatXyzw")
             {
+                if (runtimeFormat)
+                {
+                    EmitExecConditional(() => EmitRuntimeBoundFormatStore(bindingIndex, byteAddress, descriptorWord3, control));
+                    return true;
+                }
                 if (descriptorFormat == 0)
                 {
                     return true;
@@ -5658,12 +5672,145 @@ public static partial class Gen5SpirvTranslator
                 }
                 else
                 {
-                    shapes[known].Formats.Add(format);
+                    shapes[known].Fields.Add(field);
                 }
             }
 
+            return shapes;
+        }
+
+        // A runtime V# names its format only when the shader runs, so a bound buffer's store converts through one branch per
+        // store shape, as a formatted store through a bound buffer does. Each branch is selected by the value of word 3's
+        // format field and emitted with the unified format that value names.
+        private void EmitFormatStoreCases(uint descriptorWord3, uint components, bool packedHalves,
+            Action<DeviceFormatStoreShape, uint> emit, bool splitDescriptorFormat = false)
+        {
+            var formatField = BitwiseAnd(ShiftRightLogical(descriptorWord3, UInt(12)), UInt(0x7F));
+            var shapes = RuntimeFormatStoreShapes(components, packedHalves, splitDescriptorFormat);
+
+            // Outlined guest calls require lane-derived branch predicates for NVIDIA reconvergence.
+            if (_divergentConditions)
+            {
+                foreach (var (shape, fields, unified) in shapes)
+                {
+                    var matches = _module.AddInstruction(SpirvOp.IEqual, _boolType, formatField, UInt(fields[0]));
+                    for (var index = 1; index < fields.Count; index++)
+                    {
+                        var match = _module.AddInstruction(SpirvOp.IEqual, _boolType, formatField, UInt(fields[index]));
+                        matches = _module.AddInstruction(SpirvOp.LogicalOr, _boolType, matches, match);
+                    }
+                    EmitConditional(matches, () => emit(shape, unified));
+                }
+                return;
+            }
+
+            // Disjoint field values choose exactly one conversion. Unsupported formats
+            // branch directly to the merge, leaving the buffer untouched.
+            var merge = _module.AllocateId();
+            var labels = shapes.Select(_ => _module.AllocateId()).ToArray();
+            var operands = new List<uint> { formatField, merge };
+            for (var index = 0; index < shapes.Count; index++)
+            {
+                foreach (var field in shapes[index].Fields)
+                {
+                    operands.Add(field);
+                    operands.Add(labels[index]);
+                }
+            }
+            _module.AddStatement(SpirvOp.SelectionMerge, merge, 0);
+            _module.AddStatement(SpirvOp.Switch, operands.ToArray());
+            for (var index = 0; index < shapes.Count; index++)
+            {
+                _module.AddLabel(labels[index]);
+                var (shape, _, unified) = shapes[index];
+                emit(shape, unified);
+                _module.AddStatement(SpirvOp.Branch, merge);
+            }
+            _module.AddLabel(merge);
+        }
+
+        private void EmitRuntimeBoundFormatStore(int binding, uint address, uint word3, Gen5BufferMemoryControl control,
+            uint halves = 0, bool highHalf = false)
+        {
+            if (halves == 0)
+            {
+                var key = (binding, control.DwordCount);
+                if (!_boundFormatStores.TryGetValue(key, out var function))
+                {
+                    function = _module.AllocateId();
+                    _boundFormatStores.Add(key, function);
+                }
+                var values = new uint[4];
+                for (uint i = 0; i < values.Length; i++)
+                    values[i] = i < control.DwordCount ? LoadV(control.VectorData + i) : UInt(0);
+                _module.AddInstruction(SpirvOp.FunctionCall, _voidType, function, address, word3,
+                    _module.AddInstruction(SpirvOp.CompositeConstruct, _uvec4Type, values));
+                return;
+            }
+
+            EmitFormatStoreCases(word3, halves, true, (shape, format) =>
+            {
+                Gfx10UnifiedFormat.TryDecodeBuffer(format, out _, out var number);
+                TryEmitBufferFormatStore(binding, address, word3, format, halves,
+                    component => LoadBufferD16Component(control.VectorData, component + (highHalf ? 1u : 0u), number));
+            });
+        }
+
+        // The binding fixes the destination and the component count fixes the conversion.
+        // Each store supplies its own byte address, descriptor format and register values under EXEC.
+        private readonly Dictionary<(int Binding, uint Components), uint> _boundFormatStores = [];
+
+        private void EmitBoundFormatStoreFunctions()
+        {
+            const uint dontInline = 2;
+            foreach (var (key, function) in _boundFormatStores)
+            {
+                _module.BeginFunction(_voidType, _module.TypeFunction(_voidType, _uintType, _uintType, _uvec4Type), dontInline, function);
+                _module.AddName(function, $"storeFormat{key.Components}x{key.Binding}");
+                var address = _module.AddFunctionParameter(_uintType);
+                var word3 = _module.AddFunctionParameter(_uintType);
+                var data = _module.AddFunctionParameter(_uvec4Type);
+                _module.AddLabel();
+                EmitFormatStoreCases(word3, key.Components, false, (shape, format) =>
+                    TryEmitBufferFormatStore(key.Binding, address, word3, format, key.Components,
+                        i => _module.AddInstruction(SpirvOp.CompositeExtract, _uintType, data, i)));
+                _module.AddStatement(SpirvOp.Return);
+                _module.EndFunction();
+            }
+        }
+
+        // A split (GCN) word 3, which the device reads unconverted, keeps DATA_FORMAT << 3 | NUM_FORMAT in the format field.
+        // Each pair stores as the unified format GCN descriptor normalization maps it to; a pair without one, or with
+        // DATA_FORMAT INVALID, maps to zero and stores nothing.
+        private static readonly uint[] SplitDescriptorFormats = BuildSplitDescriptorFormats();
+
+        private static uint[] BuildSplitDescriptorFormats()
+        {
+            var formats = new uint[0x80];
+            for (var unified = 1u; unified <= 77; unified++)
+            {
+                if (Gfx10UnifiedFormat.TryDecodeBuffer(unified, out var dataFormat, out var numberFormat))
+                    formats[(dataFormat << 3) | numberFormat] = unified;
+            }
+
+            return formats;
+        }
+
+        // A runtime V# names its format only when the shader runs, so the registers are converted for every store shape
+        // (DeviceFormatStoreShape) as a formatted store through a bound buffer does, and the shape of the V#'s format selects
+        // the bits and mask of each dword. The formats are disjoint, so at most one shape is selected; with none, every mask
+        // is zero and nothing is stored. One masked store per dword then serves every format.
+        private void EmitDeviceBufferFormatStore(
+            uint baseAddress,
+            uint size,
+            uint byteAddress,
+            uint descriptorWord3,
+            Gen5BufferMemoryControl control)
+        {
+            var formatField = BitwiseAnd(ShiftRightLogical(descriptorWord3, UInt(12)), UInt(0x7F));
+            var shapes = RuntimeFormatStoreShapes(control.DwordCount, packedHalves: false, control.SplitDescriptorFormat);
             var dwords = 0u;
-            foreach (var (shape, _) in shapes)
+            foreach (var (shape, _, _) in shapes)
             {
                 dwords = Math.Max(dwords, (shape.ElementBytes + 3) / 4);
             }
@@ -5674,12 +5821,12 @@ public static partial class Gen5SpirvTranslator
                 stored[index] = (UInt(0), UInt(0));
             }
 
-            foreach (var (shape, formats) in shapes)
+            foreach (var (shape, fields, _) in shapes)
             {
                 uint matches = 0;
-                foreach (var format in formats)
+                foreach (var field in fields)
                 {
-                    var match = _module.AddInstruction(SpirvOp.IEqual, _boolType, unifiedFormat, UInt(format));
+                    var match = _module.AddInstruction(SpirvOp.IEqual, _boolType, formatField, UInt(field));
                     matches = matches == 0 ? match : _module.AddInstruction(SpirvOp.LogicalOr, _boolType, matches, match);
                 }
 
@@ -5740,7 +5887,7 @@ public static partial class Gen5SpirvTranslator
             public override int GetHashCode() => HashCode.Combine(ElementBytes, Components.Length);
         }
 
-        private static bool TryGetDeviceFormatStoreShape(uint format, uint dwordCount, out DeviceFormatStoreShape shape)
+        private static bool TryGetDeviceFormatStoreShape(uint format, uint dwordCount, out DeviceFormatStoreShape shape, bool packedHalves)
         {
             shape = null!;
             if (!Gfx10UnifiedFormat.TryDecode(format, out var dataFormat, out var numberFormat))
@@ -5758,7 +5905,7 @@ public static partial class Gen5SpirvTranslator
             for (uint component = 0; component < componentCount; component++)
             {
                 Gfx10UnifiedFormat.TryGetComponentLayout(dataFormat, component, out var byteOffset, out var bitOffset, out var bitCount);
-                components[component] = bitCount == 32
+                components[component] = bitCount == 32 && !packedHalves
                     ? new(byteOffset, bitOffset, bitCount, 0, false)
                     : new(byteOffset, bitOffset, bitCount, numberFormat, IsUnsignedMiniFloat(numberFormat, dataFormat));
             }

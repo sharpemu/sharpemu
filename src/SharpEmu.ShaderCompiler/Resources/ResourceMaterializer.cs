@@ -2469,8 +2469,11 @@ public static partial class ResourceMaterializer
     private static bool NullBufferDescriptor(ReadOnlySpan<uint> words) =>
         (words[0] == 0 && (words[1] & 0xFFFF) == 0) || words[2] == 0;
 
+    // With prediction on, a buffer's specialization depends on whether its descriptor is null: a null one without a
+    // format takes a sibling's, and a null one with a format lends none (PredictNullFormattedBuffers). The memo and
+    // guard keys carry that bit, which the words they keep do not show (the record count is not among them).
     private static bool PredictsNullBuffer(ReadOnlySpan<uint> words) =>
-        PredictNullBufferFormats && ((words[3] >> 12) & 0x7F) == DescriptorConstants.InvalidFormat && NullBufferDescriptor(words);
+        PredictNullBufferFormats && NullBufferDescriptor(words);
 
     private static uint BufferMemoKey(ReadOnlySpan<uint> words) =>
         (words[1] >> 16) | (PredictsNullBuffer(words) ? 1u << 16 : 0u);

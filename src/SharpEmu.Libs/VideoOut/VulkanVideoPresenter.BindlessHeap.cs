@@ -5,6 +5,7 @@ using System.Numerics;
 using System.Runtime.InteropServices;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Images;
+using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.ShaderCompiler.Resources;
 using Silk.NET.Vulkan;
@@ -199,6 +200,11 @@ internal static unsafe partial class VulkanVideoPresenter
             nullDescriptor && features.DescriptorIndexing && features.RuntimeDescriptorArray &&
             features.ShaderSampledImageArrayNonUniformIndexing && features.DescriptorBindingSampledImageUpdateAfterBind &&
             features.DescriptorBindingPartiallyBound && features.DescriptorBindingUpdateUnusedWhilePending;
+
+        private uint _heapImageCapacity;
+        private uint _heapSamplerCapacity;
+        private bool _computeBindingsFitAlongsideHeap;
+        private bool _graphicsBindingsFitAlongsideHeap;
 
         private void CreateBindlessHeapLayout()
         {

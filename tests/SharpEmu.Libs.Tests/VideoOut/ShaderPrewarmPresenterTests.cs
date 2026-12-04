@@ -48,10 +48,12 @@ public sealed class ShaderPrewarmPresenterTests(HeadlessVulkanFixture fixture) :
         var vulkan = fixture.Vulkan;
         if (!GatePrerequisites.Ready(vulkan)) return;
 
+        using var presenter = new PresenterUnderTest(vulkan);
         byte[] runtime;
         using (var list = ShaderPrewarmList.Open(_directory)!)
         {
             var guest = new PipelineTestGuest(Compile);
+            guest.Host.ComputeImageDescriptorLimits = ((IShaderPipelineHost)presenter.Instance).ComputeImageDescriptorLimits;
             guest.Host.ShaderPrewarm = list;
             guest.Host.TableBlocks = true;
             guest.RegisterProgram(CodeAddress, HeaderAddress, PipelineTestGuest.FormatLoadProgram);
@@ -65,11 +67,11 @@ public sealed class ShaderPrewarmPresenterTests(HeadlessVulkanFixture fixture) :
 
         using var reloaded = ShaderPrewarmList.Open(_directory)!;
         var (record, code) = Assert.Single(reloaded.LoadedComputes());
-        using var presenter = new PresenterUnderTest(vulkan);
         var prewarmed = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
         presenter.SetField("_prewarmedShaderIdentities", prewarmed);
 
-        presenter.InvokeMethod("PrewarmComputePipeline", record, code, new FakeShaderCompiler(Compile), false, true);
+        Parallel.For(0, 3, _ =>
+            Assert.Equal(true, presenter.InvokeMethod("PrewarmComputePipeline", record, code, new FakeShaderCompiler(Compile), false, true)));
 
         Assert.Equal(0, presenter.GetField<int>("_shaderPrewarmFailed"));
         Assert.Equal(1, presenter.GetField<int>("_shaderPrewarmCompiled"));
@@ -89,11 +91,13 @@ public sealed class ShaderPrewarmPresenterTests(HeadlessVulkanFixture fixture) :
         var vulkan = fixture.Vulkan;
         if (!GatePrerequisites.Ready(vulkan)) return;
 
+        using var presenter = new PresenterUnderTest(vulkan);
         byte[] runtime;
         ShaderProgramInfo info;
         using (var list = ShaderPrewarmList.Open(_directory)!)
         {
             var guest = new PipelineTestGuest(Compile);
+            guest.Host.ComputeImageDescriptorLimits = ((IShaderPipelineHost)presenter.Instance).ComputeImageDescriptorLimits;
             guest.Host.ShaderPrewarm = list;
             guest.RegisterProgram(CodeAddress, HeaderAddress, PipelineTestGuest.FormatLoadProgram);
             var cursor = 0u;
@@ -107,7 +111,6 @@ public sealed class ShaderPrewarmPresenterTests(HeadlessVulkanFixture fixture) :
 
         using var reloaded = ShaderPrewarmList.Open(_directory)!;
         var (record, code) = Assert.Single(reloaded.LoadedComputes());
-        using var presenter = new PresenterUnderTest(vulkan);
         presenter.SetField("_prewarmedShaderIdentities", new ConcurrentDictionary<string, byte>(StringComparer.Ordinal));
         presenter.InvokeMethod("PrewarmComputePipeline", record, code, new FakeShaderCompiler(Compile), false, true);
         var handover = presenter.GetField<ICollection>("_prewarmedComputePipelines");

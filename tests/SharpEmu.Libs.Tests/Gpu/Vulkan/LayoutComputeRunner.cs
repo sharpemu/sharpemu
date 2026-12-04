@@ -233,12 +233,13 @@ internal sealed unsafe class LayoutComputeRunner : IDisposable
         ulong[]? callTargets = null,
         uint[]? bufferStrides = null,
         IReadOnlyList<uint[]>? imageDescriptors = null,
-        uint[]? tessellationData = null)
+        uint[]? tessellationData = null, IReadOnlyList<uint[]>? samplerDescriptors = null, IReadOnlyList<uint[]>? bufferDescriptors = null)
     {
         var vk = _harness.Vk;
         var device = _harness.Device.Device;
         var layout = _request.Bindings;
         var shaderData = new uint[layout.ShaderDataDwordCount];
+        layout.WriteBufferFormats(shaderData, _request.Resources.Info.Buffers, bufferDescriptors ?? []);
         if (layout.UsesBufferLengths && boundBuffers.TryGetValue(DescriptorBindingKind.Buffers, out var bounded))
             for (var index = 0; index < bounded.Length; index++)
                 shaderData[layout.BufferLengthsDword + (uint)index] = checked((uint)(

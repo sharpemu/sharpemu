@@ -429,6 +429,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 ((IShaderPipelineHost)this).SharedInt64AtomicsEnabled,
                 ((IShaderPipelineHost)this).ExecGuardElisionEnabled,
                 _supportsShaderSignedZeroInfNanPreserveFloat32,
+                _supportsShaderRoundingModeRteFloat32,
                 _nativeFloat16Conversions,
                 SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.TraceEnabled,
                 Volatile.Read(ref _nativeSubgroupSize),
@@ -494,6 +495,8 @@ internal static unsafe partial class VulkanVideoPresenter
             Pipeline pipeline = default;
             DriverCacheShard? linkedCache = null;
             var created = false;
+            TaskCompletionSource<bool>? build = null;
+            string? handoverKey = null;
             // A linked record compiles only once the admission of the session's linked compiles (LinkedCompileAdmission)
             // admits it, so the prewarm's linked compiles keep to the same commit budget. The prewarm the game waits for
             // takes only an admission given at once, so none of its threads waits behind the session's, and drops the record
@@ -516,20 +519,27 @@ internal static unsafe partial class VulkanVideoPresenter
 
                 CollectLayoutBindings(bindings, layout, ShaderStage.Compute);
                 setLayout = CreateDescriptorSetLayout(bindings, out var usesPushDescriptors, out _);
+                var identity = VulkanPipelineCacheStorage.CompiledShaderIdentity(payload);
+                var requiredSubgroupSize = ComputeRequiredSubgroupSize(record.Info);
+                if (!linked)
+                {
+                    handoverKey = ComputeHandoverKey(identity, SetSignature(bindings, usesPushDescriptors),
+                        layout.UsesBindlessHeap, requiredSubgroupSize);
+                    var claim = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    var owner = _computePrewarmBuilds.GetOrAdd(handoverKey, claim);
+                    if (owner != claim) return owner.Task.GetAwaiter().GetResult();
+                    build = claim;
+                }
                 pipelineLayout = CreatePipelineLayout(setLayout, ShaderStageFlags.ComputeBit, layout.UsesBindlessHeap);
                 module = CreateShaderModule(payload);
                 linkedCache = linked ? CreateLinkedPipelineCache(record.Hash) : null;
                 var cache = ResolveGuestPipelineCache(linkedCache?.Cache);
-                var identity = VulkanPipelineCacheStorage.CompiledShaderIdentity(payload);
-                var requiredSubgroupSize = ComputeRequiredSubgroupSize(record.Info);
                 pipeline = CompileComputePipeline(_vk, _device, cache, module, pipelineLayout, requiredSubgroupSize, prewarm: !linked);
                 created = true;
                 // A plain record's pipeline waits, with the layouts it was compiled with, for the session's request (a
                 // linked one goes: the session links the callees its own program kept). The handover owns what it took;
                 // finally destroys the rest.
-                if (!linked && _prewarmedComputePipelines.TryAdd(
-                        ComputeHandoverKey(identity, SetSignature(bindings, usesPushDescriptors), layout.UsesBindlessHeap,
-                            requiredSubgroupSize),
+                if (handoverKey != null && _prewarmedComputePipelines.TryAdd(handoverKey,
                         new PrewarmedComputePipeline(pipeline, setLayout, pipelineLayout)))
                 {
                     pipeline = default;
@@ -539,6 +549,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
                 _prewarmedShaderIdentities![identity] = 0;
                 Interlocked.Increment(ref _shaderPrewarmCompiled);
+                build?.SetResult(true);
                 return true;
             }
             catch (Exception exception)
@@ -548,6 +559,11 @@ internal static unsafe partial class VulkanVideoPresenter
             }
             finally
             {
+                if (build != null && !build.Task.IsCompleted)
+                {
+                    _computePrewarmBuilds.TryRemove(handoverKey!, out _);
+                    build.SetResult(false);
+                }
                 if (linked)
                 {
                     ReleaseLinkedAdmission(payload.Length);
@@ -584,6 +600,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private readonly ConcurrentDictionary<string, PrewarmedComputePipeline> _prewarmedComputePipelines =
             new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, TaskCompletionSource<bool>> _computePrewarmBuilds = new(StringComparer.Ordinal);
         private int _prewarmedComputeTaken;
 
         private static string ComputeHandoverKey(string identity, string setSignature, bool bindlessHeap, uint requiredSubgroupSize) =>
@@ -614,6 +631,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private void DestroyPrewarmedComputePipelines()
         {
+            _computePrewarmBuilds.Clear();
             var unclaimed = 0;
             foreach (var key in _prewarmedComputePipelines.Keys)
             {
@@ -772,10 +790,12 @@ internal static unsafe partial class VulkanVideoPresenter
             public bool ImageInt64AtomicsEnabled => _inner.ImageInt64AtomicsEnabled;
             public bool ShaderDeviceClockEnabled => _inner.ShaderDeviceClockEnabled;
             public bool ShaderSignedZeroInfNanPreserveFloat32Supported => _inner.ShaderSignedZeroInfNanPreserveFloat32Supported;
+            public bool ShaderRoundingModeRteFloat32Supported => _inner.ShaderRoundingModeRteFloat32Supported;
             public bool RobustBufferAccess2Enabled => _inner.RobustBufferAccess2Enabled;
             public bool NativeFloat16Conversions => _inner.NativeFloat16Conversions;
             public bool ExecGuardElisionEnabled => _inner.ExecGuardElisionEnabled;
             public bool PerVertexPixelInputsSupported => _inner.PerVertexPixelInputsSupported;
+            public bool ShaderStencilExportSupported => _inner.ShaderStencilExportSupported;
             public bool ClipDistanceEnabled => _inner.ClipDistanceEnabled;
             public bool ShaderDrawParametersSupported => _inner.ShaderDrawParametersSupported;
             public bool MeshShadersSupported => _inner.MeshShadersSupported;

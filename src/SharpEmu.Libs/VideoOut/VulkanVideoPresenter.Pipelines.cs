@@ -83,7 +83,7 @@ internal static unsafe partial class VulkanVideoPresenter
         uint IShaderPipelineHost.MaxPushDescriptors => _maxPushDescriptors;
 
         StableImageDescriptorLimits IShaderPipelineHost.ComputeImageDescriptorLimits =>
-            ShaderDescriptorLimits.ComputeImageLimits(_shaderDescriptorLimits);
+            ShaderDescriptorLimits.ComputeImageLimits(_shaderDescriptorLimits) with { FitsAlongsideBindlessHeap = _computeBindingsFitAlongsideHeap };
 
         StableImageDescriptorLimits IShaderPipelineHost.GraphicsImageDescriptorLimits =>
             ShaderDescriptorLimits.GraphicsImageLimits(_shaderDescriptorLimits);
