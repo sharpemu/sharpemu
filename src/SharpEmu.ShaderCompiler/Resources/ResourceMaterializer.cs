@@ -1950,7 +1950,7 @@ public static partial class ResourceMaterializer
         {
             images.Add(new ImageSpecialization(
                 image.NumericClass, image.Dimension, image.MipCount, image.ConversionFormat, image.ShaderSwizzle,
-                image.IndirectRoot, image.IndirectMappingOffset, image.IndirectSearchIterations, image.Cube));
+                image.IndirectRoot, image.IndirectMappingOffset, image.IndirectSearchIterations, image.Cube, image.EmulatedCompareFunction));
         }
 
         foreach (var table in snapshot.IndirectImages)
@@ -2164,9 +2164,10 @@ public static partial class ResourceMaterializer
                 ConversionFormat = conversionFormat,
                 ShaderSwizzle = shaderSwizzle,
                 NumericClass = numericClass,
-                EmulatedCompareFunction = !storage && baseImage.DepthCompare && !GuestImageFormat.HasDepthEquivalent(format)
-                    ? SamplerCompareFunction(info, snapshot, baseIndex)
-                    : -1,
+                EmulatedCompareFunction = baseImage.NativeCompareView >= 0 ||
+                    (!storage && baseImage.DepthCompare && !GuestImageFormat.HasDepthEquivalent(format) &&
+                     (baseImage.ColorCompareView < 0 || dimension is not (ImageDimension.Dim2D or ImageDimension.Dim2DArray)))
+                    ? RuntimeDepthCompare.SamplerFunction : -1,
             };
         }
 
@@ -2295,8 +2296,7 @@ public static partial class ResourceMaterializer
             var sampler = RequiresPointSampler(specialized.NumericClass, specialized.ConversionFormat)
                 ? samplerPlan.PointSampler[pair.Sampler]
                 : pair.Sampler;
-            var depthCompare = image.DepthCompare && specialized.EmulatedCompareFunction < 0;
-            compareUsage[sampler] |= depthCompare ? (byte)2 : (byte)1;
+            compareUsage[sampler] |= CompareSamplerUses(image, images, pair.Image);
         }
 
         for (var index = 0; index < snapshot.Samplers.Length && index < compareUsage.Length; index++)
@@ -2512,6 +2512,10 @@ public static partial class ResourceMaterializer
         for (var index = 0; index < buffers.Count; index++)
         {
             var buffer = info.Buffers[index];
+            // A buffer with a run-time format word keeps the null descriptor's own specialization, whose accesses
+            // convert through the bound word. The sibling's specialization reads zero from a null buffer only where both
+            // its selectors and the null descriptor's own name zero or a memory component; a null descriptor selecting
+            // ONE reads one.
             if (buffer.Formatted && buffers[index].DescriptorFormat == DescriptorConstants.InvalidFormat &&
                 NullBufferDescriptor(descriptors[index]) && SelectsOnlyZeroOrXyz(predicted.DescriptorSwizzle, buffer.FormatLoadComponents))
             {
@@ -2605,6 +2609,11 @@ public static partial class ResourceMaterializer
             image.IndirectSearchIterations = specialized.IndirectSearchIterations;
             image.Cube = specialized.Cube;
             image.EmulatedCompareFunction = specialized.EmulatedCompareFunction;
+            if (image.Dimension is not (ImageDimension.Dim2D or ImageDimension.Dim2DArray))
+            {
+                image.ColorCompareView = -1;
+                image.NativeCompareView = -1;
+            }
             image.MipStatistics = specialized.MipStatistics;
             if (specialized.EmulatedCompareFunction >= 0)
             {
@@ -2665,8 +2674,7 @@ public static partial class ResourceMaterializer
         var compareUsage = new byte[info.Samplers.Count];
         foreach (var pair in info.SampledPairs)
         {
-            var image = info.Images[(int)pair.Image];
-            compareUsage[pair.Sampler] |= image.DepthCompare ? (byte)2 : (byte)1;
+            compareUsage[pair.Sampler] |= CompareSamplerUses(source.Images[(int)pair.Image], specialization.Images, pair.Image);
         }
 
         var compareSampler = new uint[info.Samplers.Count];

@@ -150,9 +150,10 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
         private readonly bool _ownsHarness;
 
         public Run(HeadlessVulkan vulkan, Gen5ShaderProgram program, uint[] registers, uint threadCount, bool imageInt64Atomics = false,
-            Func<ResourceSpecialization, ResourceSpecialization>? specialize = null)
+            Func<ResourceSpecialization, ResourceSpecialization>? specialize = null, ImageTestHarness? harness = null,
+            StableImageDescriptorLimits imageLimits = default)
         {
-            Plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, 0x5348_4152_5045_4D55, 0, 64);
+            Plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, 0x5348_4152_5045_4D55, 0, 64, stableImageLimits: imageLimits);
             var snapshot = new ResourceSnapshot();
             var specialization = new ResourceSpecialization();
             Assert.True(ResourceMaterializer.Materialize(Plan, Inputs(registers), ref snapshot, ref specialization));
@@ -232,11 +233,13 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
             return bound;
         }
 
-        public void Dispatch(Dictionary<DescriptorBindingKind, DescriptorImageInfo[]> images, Action<CommandBuffer> prepare) =>
+        public void Dispatch(Dictionary<DescriptorBindingKind, DescriptorImageInfo[]> images, Action<CommandBuffer> prepare, ResourceSnapshot? snapshot = null) =>
             Harness.Run(() =>
             {
                 prepare(new CommandBuffer(Harness.Scheduler.Current.Handle));
-                Runner.Dispatch(Registers, new Dictionary<DescriptorBindingKind, GpuBuffer[]> { [DescriptorBindingKind.Buffers] = [Result] }, 1, boundImages: images);
+                var bindings = snapshot ?? Snapshot;
+                Runner.Dispatch(Registers, new Dictionary<DescriptorBindingKind, GpuBuffer[]> { [DescriptorBindingKind.Buffers] = [Result] }, 1, boundImages: images,
+                    imageDescriptors: bindings.Images, samplerDescriptors: bindings.Samplers, bufferDescriptors: bindings.Buffers);
             });
 
         public uint ResultWord(int index) => BinaryPrimitives.ReadUInt32LittleEndian(Runner.ReadBack(Result, 0, ResultBytes).AsSpan(index * 4));

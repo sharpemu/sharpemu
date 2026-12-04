@@ -288,7 +288,10 @@ public static partial class Gen5SpirvTranslator
             int ResourceIndex = -1,
             // The slot of the image's store channel map in shader data (RuntimeImageSwizzle.Slot), or -1 when its stores
             // keep the select of the module.
-            int SwizzleSlot = -1);
+            int SwizzleSlot = -1,
+            uint CompareSampler = 0,
+            uint SamplerValue = 0,
+            bool NonUniformImage = false);
 
         private readonly record struct SpirvVertexInput(
             uint Variable,
@@ -6718,14 +6721,28 @@ public static partial class Gen5SpirvTranslator
             uint dstSelect;
             uint mipLevel;
             {
+                if (_request.Memory.TryGetIndex(instruction.Pc, 0, out var compareMemory) &&
+                    _request.Memory[compareMemory].Resource is var view && view < _request.Resources.Info.Images.Count &&
+                    _request.Resources.Info.Images[(int)view].ColorCompareView is var color && color >= 0)
+                {
+                    var mask = LoadShaderDataDwordAtEntry(_request.Bindings.CompareImagesDword + view / 32);
+                    var useColor = _module.AddInstruction(SpirvOp.INotEqual, _boolType, BitwiseAnd(mask, UInt(1u << (int)(view % 32))), UInt(0));
+                    var success = true;
+                    var failure = string.Empty;
+                    void SampleView(int selected)
+                    {
+                        if (!success) return;
+                        success = TryResolveLayoutImage(instruction, image, out var binding, out var sampled, out var swizzle, out failure, compareView: selected) &&
+                            EmitImageOperation(instruction, image, binding, sampled, swizzle, UInt(0), out failure);
+                    }
+                    EmitConditional(useColor, () => SampleView(color), () => SampleView((int)view));
+                    error = failure;
+                    return success;
+                }
                 if (TryGetImageElementCases(instruction, image, out var selector, out var elements, out error))
                 {
-                    if (TryEmitIndexedImageCases(instruction, image, selector, elements, out var indexed, out error))
-                    {
-                        return indexed;
-                    }
-
-                    // One case per descriptor over a constant element, like a switch on the selector.
+                    // One case per run of candidates read alike (SampledCandidateRun): a run of several reads the selector's
+                    // element with one non-uniform index, a single candidate is a case on the selector.
                     var emitted = true;
                     var caseError = string.Empty;
                     for (var index = 0; index < elements.Count && emitted; index++)
@@ -7700,7 +7717,7 @@ public static partial class Gen5SpirvTranslator
                         compared[texel] = EmulatedDepthCompare(
                             reference,
                             _module.AddInstruction(SpirvOp.CompositeExtract, _floatType, gathered, texel),
-                            resource.EmulatedCompareFunction);
+                            resource.EmulatedCompareFunction, resource.CompareSampler);
                     }
 
                     sampled = _module.AddInstruction(SpirvOp.CompositeConstruct, resource.VectorType, compared);
@@ -7871,6 +7888,15 @@ public static partial class Gen5SpirvTranslator
         // level it tests a 2x2-texel corner of the footprint, so patches behind a thin occluder (a character's legs) drop out of the list.
         private static readonly bool GatherCompareLod = Environment.GetEnvironmentVariable("SHARPEMU_GATHER_COMPARE_LOD") != "0";
 
+        // The image of a sampled image. One a lane picked among candidates (NonUniformImage) stays NonUniform, so the
+        // size and level queries that read it see each lane's own descriptor.
+        private uint ExtractImage(SpirvImageResource resource, uint sampledImage)
+        {
+            var image = _module.AddInstruction(SpirvOp.Image, resource.ImageType, sampledImage);
+            if (resource.NonUniformImage) _module.AddDecoration(image, SpirvDecoration.NonUniform);
+            return image;
+        }
+
         // reference != 0: each texel is the depth comparison against it (in the sampler, or emulated when
         // emulatedCompare >= 0), as image_gather4_c* returns.
         private uint EmitGatherAtLevel(
@@ -7883,10 +7909,7 @@ public static partial class Gen5SpirvTranslator
             int emulatedCompare = -1,
             uint texelOffset = 0)
         {
-            var imageValue = _module.AddInstruction(
-                SpirvOp.Image,
-                resource.ImageType,
-                sampledImage);
+            var imageValue = ExtractImage(resource, sampledImage);
             var lastLevel = _module.AddInstruction(
                 SpirvOp.ISub,
                 _intType,
@@ -7997,7 +8020,7 @@ public static partial class Gen5SpirvTranslator
                     component);
                 if (reference != 0)
                 {
-                    values[index] = EmulatedDepthCompare(reference, values[index], emulatedCompare);
+                    values[index] = EmulatedDepthCompare(reference, values[index], emulatedCompare, resource.CompareSampler);
                 }
             }
 
@@ -10728,8 +10751,19 @@ public static partial class Gen5SpirvTranslator
         // emitting the shuffle there would need a capability the module lacks.
         // 1.0 when "reference <function> texel" holds, else 0.0. The function is the
         // guest sampler's depth compare field, which uses VkCompareOp's order.
-        private uint EmulatedDepthCompare(uint reference, uint texel, int function)
+        private uint EmulatedDepthCompare(uint reference, uint texel, int function, uint sampler)
         {
+            if (function == RuntimeDepthCompare.SamplerFunction)
+            {
+                var packed = LoadShaderDataDwordAtEntry(_request.Bindings.CompareSamplersDword + sampler / 8);
+                var compare = BitwiseAnd(ShiftRightLogical(packed, UInt(sampler % 8 * 4)), UInt(7));
+                // Each bit names a compare function. Unordered passes NOT_EQUAL and ALWAYS.
+                var mask = UInt(0xA0);
+                mask = _module.AddInstruction(SpirvOp.Select, _uintType, _module.AddInstruction(SpirvOp.FOrdGreaterThan, _boolType, reference, texel), UInt(0xF0), mask);
+                mask = _module.AddInstruction(SpirvOp.Select, _uintType, _module.AddInstruction(SpirvOp.FOrdEqual, _boolType, reference, texel), UInt(0xCC), mask);
+                mask = _module.AddInstruction(SpirvOp.Select, _uintType, _module.AddInstruction(SpirvOp.FOrdLessThan, _boolType, reference, texel), UInt(0xAA), mask);
+                return _module.AddInstruction(SpirvOp.ConvertUToF, _floatType, BitwiseAnd(ShiftRightLogical(mask, compare), UInt(1)));
+            }
             SpirvOp op;
             switch (function)
             {

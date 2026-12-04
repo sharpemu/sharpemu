@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Buffers.Binary;
 using SharpEmu.ShaderCompiler;
 using SharpEmu.ShaderCompiler.Resources;
 using SharpEmu.ShaderCompiler.Vulkan;
@@ -78,6 +79,23 @@ public sealed class SpirvBindingDeclarationTests
         Assert.Contains((ushort)SpirvOp.SampledImage, module.Opcodes);
         Assert.Contains((ushort)SpirvOp.ConvertUToPtr, module.Opcodes);
         Assert.Contains((ushort)SpirvOp.AtomicOr, module.Opcodes);
+    }
+
+    [Fact]
+    public void ThirtyTwoBufferBiasesHavePrivateLayout()
+    {
+        var instructions = new List<Gen5ShaderInstruction>();
+        for (uint i = 0; i < PushData.DwordCount; i++)
+        {
+            instructions.Add(ScalarLoad(16 * i, 0, 8, 4, (int)i * 16));
+            instructions.Add(BufferLoad(16 * i + 8, 8));
+        }
+        instructions.Add(EndProgram(16 * PushData.DwordCount));
+        var request = Request(Program([.. instructions]));
+        Assert.Equal((int)PushData.DwordCount, request.Resources.Info.Buffers.Count);
+        Assert.True(request.Bindings.UsesPushData);
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        Gen5MipStatisticsTests.ValidateWhenAvailable(shader.Spirv);
     }
 
     [Fact]
@@ -222,7 +240,8 @@ public sealed class SpirvBindingDeclarationTests
     internal static Gen5ShaderProgram IndirectImageAfterPlainImageProgram(
         bool loadMip = false,
         bool gpuDependentSelector = false,
-        uint indirectDimension = 1)
+        uint indirectDimension = 1,
+        string indirectOpcode = "ImageSampleLz")
     {
         var instructions = new List<Gen5ShaderInstruction>();
         uint pc = 0;
@@ -262,7 +281,7 @@ public sealed class SpirvBindingDeclarationTests
         }
         else
         {
-            Add(Image(pc, "ImageSampleLz", 16, 24, dimension: indirectDimension, dmask: 1));
+            Add(Image(pc, indirectOpcode, 16, 24, dimension: indirectDimension, dmask: 1));
         }
 
         Add(BufferAccess(pc, "BufferStoreDword", 52, 4, 1, vectorData: 4));

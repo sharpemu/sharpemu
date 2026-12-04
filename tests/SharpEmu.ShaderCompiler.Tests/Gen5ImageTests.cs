@@ -127,24 +127,20 @@ public sealed class Gen5ImageTests
         Assert.Contains(instructions, item => item.Opcode == SpirvOp.ImageSampleDrefExplicitLod);
     }
 
-    [Theory]
-    [InlineData(1u, SpirvOp.FOrdLessThan)]
-    [InlineData(4u, SpirvOp.FOrdGreaterThan)]
-    [InlineData(6u, SpirvOp.FOrdGreaterThanEqual)]
-    public void ImageSampleCompareOnAColorFormatComparesInTheShader(
-        uint compareFunction,
-        SpirvOp expectedComparison)
+    [Fact]
+    public void ImageSampleCompareOnAColorFormatUsesOneModuleForAllSamplerFunctions()
     {
         // RGBA8 has no Vulkan depth-compare view, so the shader samples and compares.
-        var instructions = ReadSpirvInstructions(
-            CompileImageOperation(
-                "ImageSampleCLz",
-                dimension: 1,
-                samplerWord0: compareFunction << 12));
+        var module = CompileImageOperation("ImageSampleCLz", dimension: 1);
+        for (var function = 0u; function < 8; function++)
+            Assert.Equal(module, CompileImageOperation("ImageSampleCLz", dimension: 1, samplerWord0: function << 12));
+        var instructions = ReadSpirvInstructions(module);
 
         Assert.DoesNotContain(instructions, item => item.Opcode == SpirvOp.ImageSampleDrefExplicitLod);
         Assert.Contains(instructions, item => item.Opcode == SpirvOp.ImageSampleExplicitLod);
-        Assert.Contains(instructions, item => item.Opcode == expectedComparison);
+        Assert.Contains(instructions, item => item.Opcode == SpirvOp.FOrdLessThan);
+        Assert.Contains(instructions, item => item.Opcode == SpirvOp.FOrdEqual);
+        Assert.Contains(instructions, item => item.Opcode == SpirvOp.FOrdGreaterThan);
     }
 
     [Fact]

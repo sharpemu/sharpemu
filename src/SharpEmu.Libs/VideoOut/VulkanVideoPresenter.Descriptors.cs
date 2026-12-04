@@ -1947,6 +1947,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 BindTessellationBuffers(prepared, tessellation);
             // Each written image's store channel map, from its bound T# (RuntimeImageSwizzle).
             RuntimeImageSwizzle.WriteStoreMaps(shaderData, layout, info.Images, snapshot.Images);
+            RuntimeDepthCompare.Write(shaderData, layout, info.Images, snapshot.Images, snapshot.Samplers);
+            layout.WriteBufferFormats(shaderData, info.Buffers, snapshot.Buffers);
             if (layout.MipStatisticsCount != 0)
             {
                 if (_worker && _presenter._lodStatistics is null)

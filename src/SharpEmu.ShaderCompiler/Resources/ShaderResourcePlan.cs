@@ -59,6 +59,7 @@ public sealed partial class ShaderResourcePlan
     public ShaderResourceInfo Info { get; private set; } = new();
 
     public bool StableImageBindings { get; private set; }
+    internal StableImageDescriptorLimits ImageLimits { get; private set; }
 
     internal RawReadPrefetchPlan? RawReadPrefetch { get; set; }
     private readonly object _compileGate = new();
@@ -328,6 +329,8 @@ public sealed partial class ShaderResourcePlan
         plan.BufferCandidateTables = tracked.BufferCandidateTables;
         plan.DynamicReads = plan.DynamicReads.Where(read => !tracked.IndirectReads.Contains(read)).ToList();
 
+        if (plan.Info.Images.Any(RuntimeDepthCompare.CanPair) && stableImageLimits.Fits(plan, pairedCompare: true))
+            RuntimeDepthCompare.AddViews(plan.Info);
         var materialization = new List<uint>();
         foreach (var buffer in plan.Info.Buffers)
         {
@@ -402,6 +405,7 @@ public sealed partial class ShaderResourcePlan
 
         plan.WrittenRangeSlotByHandle = writtenSlots;
         plan.StableImageBindings = stableImageLimits.Fits(plan);
+        plan.ImageLimits = stableImageLimits;
         return plan;
     }
 

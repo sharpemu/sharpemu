@@ -65,6 +65,30 @@ public sealed class StableImageBindingTests
             Hash, 0, 64, stableImageLimits: new(1024, 1024, 1024, 1024, 4096));
         Assert.NotEmpty(indirect.IndirectImages);
         Assert.False(indirect.StableImageBindings);
+        var candidates = ResourceSpecialization.Default(indirect.Info);
+        var root = 0u;
+        candidates.Images.Add(candidates.Images[(int)root] with { IndirectRoot = root });
+        Assert.True(indirect.ImageLimits.FitsMaterialized(indirect, candidates));
+        Assert.False((indirect.ImageLimits with { SampledImages = 0 }).FitsMaterialized(indirect, candidates));
+    }
+
+    [Theory]
+    [InlineData(ShaderStage.Compute)]
+    [InlineData(ShaderStage.Pixel)]
+    public void MaterializedMipViewsUseTheStagesActualBudget(ShaderStage stage)
+    {
+        var exact = Limits with { StorageImages = 7, StorageBuffers = 7 };
+        var plan = ShaderResourcePlan.Extract(ImageProgram(2, "ImageStoreMip"), stage, Hash, 0, 2,
+            stableImageLimits: exact);
+        var spec = ResourceSpecialization.Default(plan.Info);
+        spec.Images[0] = spec.Images[0] with { MipCount = 4 };
+        spec.Images[1] = spec.Images[1] with { MipCount = 3 };
+        spec.ImageDescriptorGroups.AddRange([0u, 0u]);
+        Assert.True(exact.FitsMaterialized(plan, spec));
+        Assert.False((exact with { StorageImages = 6 }).FitsMaterialized(plan, spec));
+        Assert.False(default(StableImageDescriptorLimits).FitsMaterialized(plan, spec));
+        Assert.Empty(ResourceMaterializer.CanonicalPrewarm(plan, spec).ImageDescriptorGroups);
+        Assert.Equal(2, spec.ImageDescriptorGroups.Count);
     }
 
     [Fact]

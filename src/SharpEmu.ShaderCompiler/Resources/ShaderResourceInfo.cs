@@ -81,6 +81,9 @@ public sealed class ImageResource
     // Guest compare function (0..7) evaluated in the shader for a depth-compare
     // image whose format has no Vulkan depth equivalent; -1 when not emulated.
     public int EmulatedCompareFunction { get; set; } = -1;
+    // The two sampled views of a direct compare use the same guest T#.
+    public int ColorCompareView { get; set; } = -1;
+    public int NativeCompareView { get; set; } = -1;
     public bool Cube { get; set; }
     public bool R128 { get; set; }
     public uint IndirectRoot { get; set; } = DescriptorConstants.NoIndex;

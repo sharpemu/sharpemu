@@ -377,7 +377,7 @@ public static partial class Gen5SpirvTranslator
 
             if (layout.UsesPushData)
             {
-                var arrayType = _module.TypeArray(_uintType, PushData.DwordCount);
+                var arrayType = _module.TypeArrayDistinct(_uintType, PushData.DwordCount);
                 _module.AddDecoration(arrayType, SpirvDecoration.ArrayStride, sizeof(uint));
                 var block = _module.TypeStruct(arrayType);
                 _module.AddDecoration(block, SpirvDecoration.Block);
@@ -2440,7 +2440,7 @@ public static partial class Gen5SpirvTranslator
                 return false;
             }
 
-            var resourceIndex = (int)(fixedElement?.Resource ?? entry.Resource);
+            var resourceIndex = compareView ?? (int)(fixedElement?.Resource ?? entry.Resource);
             if ((uint)resourceIndex >= info.Images.Count)
             {
                 error = $"image {resourceIndex} is outside the image table";
@@ -2546,6 +2546,19 @@ public static partial class Gen5SpirvTranslator
                     {
                         samplerIndex = entry.Sampler;
                     }
+                    if ((compareView.HasValue || fixedElement.HasValue) && entry.Sampler < info.Samplers.Count &&
+                        info.Samplers[(int)samplerIndex].DepthCompare != imageInfo.DepthCompare)
+                    {
+                        var first = info.Samplers[(int)samplerIndex];
+                        var slot = info.Samplers.FindIndex(s => s.Source == first.Source &&
+                            s.ForcePointFiltering == first.ForcePointFiltering && s.DepthCompare == imageInfo.DepthCompare);
+                        if (slot < 0)
+                        {
+                            error = "compare candidate has no matching plain or comparison sampler";
+                            return false;
+                        }
+                        samplerIndex = (uint)slot;
+                    }
 
                     if (samplerIndex == MemoryAccessInfo.NoResource)
                     {
@@ -2589,7 +2602,8 @@ public static partial class Gen5SpirvTranslator
                 imageInfo.EmulatedCompareFunction,
                 resourceIndex,
                 SwizzleSlot: fromHeap || request.Bindings.StorageImageSwizzleCount == 0 ? -1
-                    : RuntimeImageSwizzle.Slot(info.Images, resourceIndex));
+                    : RuntimeImageSwizzle.Slot(info.Images, resourceIndex),
+                CompareSampler: entry.Sampler, SamplerValue: sampler, NonUniformImage: fromHeap || dynamicElement != 0);
             dstSelect = imageInfo.ShaderSwizzle;
             return true;
         }
