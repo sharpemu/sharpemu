@@ -27,30 +27,46 @@ public sealed class WebBrowserDialogExportsTests : IDisposable
     public void Dispose() => WebBrowserDialogExports.ResetForTests();
 
     [Fact]
-    public void HeadlessLifecycle_CompletesOnFirstStatusPoll()
+    public void Gen5StatusAliasesReportNoVisibleBrowserWithoutChangingTheDialog()
     {
-        Assert.Equal(WebBrowserDialogExports.StatusNone,
-            WebBrowserDialogExports.WebBrowserDialogGetStatus(_context));
         Assert.Equal(0, WebBrowserDialogExports.WebBrowserDialogInitialize(_context));
-        Assert.Equal(WebBrowserDialogExports.StatusInitialized,
-            WebBrowserDialogExports.WebBrowserDialogGetStatus(_context));
-
+        Assert.Equal(WebBrowserDialogExports.StatusNone, WebBrowserDialogExports.WebBrowserDialogUpdateStatus(_context));
+        Assert.Equal(WebBrowserDialogExports.StatusInitialized, WebBrowserDialogExports.StatusForTests);
         _context[CpuRegister.Rdi] = MemoryBase + 0x100;
         Assert.Equal(0, WebBrowserDialogExports.WebBrowserDialogOpen(_context));
+        Assert.Equal(WebBrowserDialogExports.StatusNone, WebBrowserDialogExports.WebBrowserDialogGetStatus(_context));
+        Assert.Equal(WebBrowserDialogExports.StatusNone, WebBrowserDialogExports.WebBrowserDialogUpdateStatus(_context));
+        Assert.Equal(WebBrowserDialogExports.StatusRunning, WebBrowserDialogExports.StatusForTests);
+        Assert.Equal(0, WebBrowserDialogExports.WebBrowserDialogClose(_context));
+        Assert.Equal(WebBrowserDialogExports.StatusFinished, WebBrowserDialogExports.StatusForTests);
+    }
+
+    [Fact]
+    public void Gen4HeadlessLifecycleCompletesOnFirstStatusPoll()
+    {
+        var context = new CpuContext(_memory, Generation.Gen4);
+        Assert.Equal(WebBrowserDialogExports.StatusNone,
+            WebBrowserDialogExports.WebBrowserDialogGetStatus(context));
+        Assert.Equal(0, WebBrowserDialogExports.WebBrowserDialogInitialize(context));
+        Assert.Equal(WebBrowserDialogExports.StatusInitialized,
+            WebBrowserDialogExports.WebBrowserDialogGetStatus(context));
+
+        context[CpuRegister.Rdi] = MemoryBase + 0x100;
+        Assert.Equal(0, WebBrowserDialogExports.WebBrowserDialogOpen(context));
         Assert.Equal(WebBrowserDialogExports.StatusRunning, WebBrowserDialogExports.StatusForTests);
         Assert.Equal(WebBrowserDialogExports.StatusFinished,
-            WebBrowserDialogExports.WebBrowserDialogGetStatus(_context));
+            WebBrowserDialogExports.WebBrowserDialogGetStatus(context));
 
         var resultAddress = MemoryBase + 0x200;
-        _context[CpuRegister.Rdi] = resultAddress;
-        Assert.Equal(0, WebBrowserDialogExports.WebBrowserDialogGetResult(_context));
+        context[CpuRegister.Rdi] = resultAddress;
+        Assert.Equal(0, WebBrowserDialogExports.WebBrowserDialogGetResult(context));
         Span<byte> result = stackalloc byte[sizeof(int)];
         Assert.True(_memory.TryRead(resultAddress, result));
         Assert.Equal(0, BinaryPrimitives.ReadInt32LittleEndian(result));
 
-        Assert.Equal(0, WebBrowserDialogExports.WebBrowserDialogTerminate(_context));
+        Assert.Equal(0, WebBrowserDialogExports.WebBrowserDialogTerminate(context));
         Assert.Equal(WebBrowserDialogExports.StatusNone,
-            WebBrowserDialogExports.WebBrowserDialogGetStatus(_context));
+            WebBrowserDialogExports.WebBrowserDialogGetStatus(context));
     }
 
     [Fact]

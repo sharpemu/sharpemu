@@ -8,8 +8,8 @@ namespace SharpEmu.Libs.CommonDialog;
 
 /// <summary>
 /// Headless lifecycle for the system web-browser dialog. SharpEmu does not yet
-/// provide a host browser, so an opened dialog completes on its first status
-/// poll instead of leaving games in an infinite RUNNING loop.
+/// provide a host browser. Gen5 reports no visible dialog. On Gen4 an opened
+/// dialog completes on its first status poll.
 /// </summary>
 public static class WebBrowserDialogExports
 {
@@ -72,17 +72,22 @@ public static class WebBrowserDialogExports
         ExportName = "sceWebBrowserDialogGetStatus",
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceWebBrowserDialog")]
-    public static int WebBrowserDialogGetStatus(CpuContext ctx) => ctx.SetReturn(PollStatus());
+    public static int WebBrowserDialogGetStatus(CpuContext ctx) => ctx.SetReturn(PollStatus(ctx.TargetGeneration));
 
     [SysAbiExport(
         Nid = "h1dR-t5ISgg",
         ExportName = "sceWebBrowserDialogUpdateStatus",
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceWebBrowserDialog")]
-    public static int WebBrowserDialogUpdateStatus(CpuContext ctx) => ctx.SetReturn(PollStatus());
+    public static int WebBrowserDialogUpdateStatus(CpuContext ctx) => ctx.SetReturn(PollStatus(ctx.TargetGeneration));
 
-    private static int PollStatus()
+    private static int PollStatus(Generation generation)
     {
+        if (generation == Generation.Gen5)
+        {
+            return StatusNone;
+        }
+
         Interlocked.CompareExchange(ref _status, StatusFinished, StatusRunning);
         return Volatile.Read(ref _status);
     }
