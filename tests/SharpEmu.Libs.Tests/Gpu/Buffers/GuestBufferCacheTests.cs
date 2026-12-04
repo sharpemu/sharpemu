@@ -1,4 +1,4 @@
-// Copyright (C) 2026 SharpEmu Emulator Project
+﻿// Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE;
@@ -608,7 +608,8 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
             Assert.Equal(replacementIdentifier, harness.Cache.FindBuffer(address, Page));
             Assert.Same(original, harness.Cache.GetBuffer(originalIdentifier));
             Assert.NotEqual(0UL, original.Handle.Handle);
-            Assert.Equal(2 * Page, harness.Cache.TotalUsedMemory);
+            // The request ran past the original: the replacement doubles it (1 + 1 pages) beside the original.
+            Assert.Equal(3 * Page, harness.Cache.TotalUsedMemory);
             harness.Scheduler.Finish();
             Assert.Equal(0UL, original.Handle.Handle);
             Assert.NotEqual(0UL, harness.Cache.GetBuffer(replacementIdentifier).Handle.Handle);
@@ -642,6 +643,9 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         public bool IsBackedView(ulong address) => inner.IsBackedView(address);
 
         public bool IsBackedRange(ulong address, ulong size) => inner.IsBackedRange(address, size);
+
+        public bool TryGetMappingBounds(ulong address, out ulong begin, out ulong end) =>
+            inner.TryGetMappingBounds(address, out begin, out end);
 
         public bool TryWriteBacking(ulong address, ReadOnlySpan<byte> data) => !FailWrites && inner.TryWriteBacking(address, data);
 
@@ -2394,3 +2398,4 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
             Silk.NET.Vulkan.AccessFlags.HostWriteBit);
     }
 }
+
