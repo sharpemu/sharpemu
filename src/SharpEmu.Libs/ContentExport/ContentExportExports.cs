@@ -9,6 +9,10 @@ namespace SharpEmu.Libs.ContentExport;
 // reports success.
 public static class ContentExportExports
 {
+    [SysAbiExport(Nid = "+KDWny9Y-6k", ExportName = "sceContentExportTerm",
+        Target = Generation.Gen5, LibraryName = "libSceContentExport")]
+    public static int ContentExportTerm(CpuContext ctx) => ctx.SetReturn(0);
+
     [SysAbiExport(
         Nid = "0GnN4QCgIfs",
         ExportName = "sceContentExportInit2",
