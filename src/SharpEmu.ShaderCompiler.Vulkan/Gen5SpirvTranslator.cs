@@ -203,6 +203,11 @@ public static partial class Gen5SpirvTranslator
         private uint _readUpperRelativeRegister;
         private uint _upperRelativeVectors;
         private (uint First, uint Last) _dynamicVectorRange;
+        // Only explicit diagnostic overrides synthesize export values outside the guest VGPR file.
+        private readonly bool _overridePackedExport =
+            Environment.GetEnvironmentVariable("SHARPEMU_FORCE_PACKED_EXPORT_STORE_ONE") == "1" ||
+            Environment.GetEnvironmentVariable("SHARPEMU_FORCE_PACKED_EXPORT_ONE") == "1" ||
+            Environment.GetEnvironmentVariable("SHARPEMU_FORCE_PACKED_STORE_EXEC_VALUES") == "1";
         private uint _packedHalfRegisters;
         private uint _scc;
         private uint _vcc;
@@ -9926,7 +9931,10 @@ public static partial class Gen5SpirvTranslator
             Gen5ShaderInstruction instruction,
             int component)
         {
-            if (TryLoadPackedHalfExportComponent(
+            // The last lexical pack can be skipped or masked. The VGPR contains the value
+            // selected by the executed path, including writes that did not come from a pack.
+            if ((_overridePackedExport || Environment.GetEnvironmentVariable("SHARPEMU_TRACE_PACKED_EXPORT") == "1") &&
+                TryLoadPackedHalfExportComponent(
                     instruction,
                     component,
                     out var shadowValue))
@@ -10025,6 +10033,10 @@ public static partial class Gen5SpirvTranslator
                     return false;
                 }
 
+                if (!_overridePackedExport)
+                {
+                    return false;
+                }
                 var packedPointer = PackedHalfPointer(packedSource.Value);
                 if (Environment.GetEnvironmentVariable(
                         "SHARPEMU_FORCE_PACKED_EXPORT_STORE_ONE") == "1" &&

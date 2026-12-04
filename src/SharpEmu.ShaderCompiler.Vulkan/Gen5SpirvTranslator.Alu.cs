@@ -1671,9 +1671,10 @@ public static partial class Gen5SpirvTranslator
                         first,
                         second);
                     result = Ext(58, _uintType, vector);
-                    StorePackedHalf(
-                        destination,
-                        vector);
+                    if (_stage != Gen5SpirvStage.Pixel || _overridePackedExport)
+                    {
+                        StorePackedHalf(destination, vector);
+                    }
                     break;
                 }
                 case "VCvtPkU16U32":
