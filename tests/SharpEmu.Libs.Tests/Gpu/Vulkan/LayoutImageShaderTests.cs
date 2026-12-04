@@ -147,6 +147,8 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
 
     private sealed class Run : IDisposable
     {
+        private readonly bool _ownsHarness;
+
         public Run(HeadlessVulkan vulkan, Gen5ShaderProgram program, uint[] registers, uint threadCount, bool imageInt64Atomics = false,
             Func<ResourceSpecialization, ResourceSpecialization>? specialize = null)
         {
@@ -168,7 +170,8 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
                 LocalSizeX = threadCount, ThreadCountX = threadCount, SupportsImageInt64Atomics = imageInt64Atomics,
             };
             Assert.True(Gen5SpirvTranslator.TryCompileProgram(Request, out var shader, out var error), error);
-            Harness = new ImageTestHarness(vulkan);
+            _ownsHarness = harness is null;
+            Harness = harness ?? new ImageTestHarness(vulkan);
             Runner = new LayoutComputeRunner(Harness, Request, shader.Spirv);
             Result = Runner.CreateBuffer(ResultBytes);
             Registers = registers;
@@ -241,7 +244,7 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
         public void Dispose()
         {
             Runner.Dispose();
-            Harness.Dispose();
+            if (_ownsHarness) Harness.Dispose();
         }
     }
 

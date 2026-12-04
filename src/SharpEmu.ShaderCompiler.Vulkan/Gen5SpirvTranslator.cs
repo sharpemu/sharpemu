@@ -7983,13 +7983,19 @@ public static partial class Gen5SpirvTranslator
                     normalized = true;
                     componentCount = 4;
                     componentBits = [5u, 5u, 5u, 1u];
-                    componentOffsets = [11u, 6u, 1u, 0u];
+                    componentOffsets = [0u, 5u, 10u, 15u];
+                    return true;
+                case GuestImageFormat.Format1x5x3Unorm:
+                    normalized = true;
+                    componentCount = 4;
+                    componentBits = [1u, 5u, 5u, 5u];
+                    componentOffsets = [0u, 1u, 6u, 11u];
                     return true;
                 case GuestImageFormat.Format4x4Unorm:
                     normalized = true;
                     componentCount = 4;
                     componentBits = [4u, 4u, 4u, 4u];
-                    componentOffsets = [12u, 8u, 4u, 0u];
+                    componentOffsets = [0u, 4u, 8u, 12u];
                     return true;
             }
 

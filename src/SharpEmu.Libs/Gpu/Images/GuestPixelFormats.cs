@@ -360,7 +360,7 @@ public static class GuestPixelFormats
         new(GuestPixelFormat.Bits9_9_9_5Float, 4, 0, 0, true, false),
         new(GuestPixelFormat.Bits5_6_5UNorm, 2, 0, 2, true, false),
         new(GuestPixelFormat.Bits5_5_5_1UNorm, 2, 0, 2, true, false),
-        new(GuestPixelFormat.Bits1_5_5_5UNorm, 0, 0, 2, false, false),
+        new(GuestPixelFormat.Bits1_5_5_5UNorm, 2, 0, 2, true, false),
         new(GuestPixelFormat.Bits4_4_4_4UNorm, 2, 0, 2, true, false),
         new(GuestPixelFormat.Fmask8S2F1, 1, 0, 1, true, false),
         new(GuestPixelFormat.Fmask8S4F1, 1, 0, 1, true, false),

@@ -65,19 +65,12 @@ public sealed class TextureTransferLayout
             switch (guestFormat)
             {
                 case GuestPixelFormat.Bits8_8_8_8UNorm: return (Format.B8G8R8A8Unorm, ColorComponentMap.Bgra);
-                case GuestPixelFormat.Bits8_8_8_8SNorm: return (Format.B8G8R8A8SNorm, ColorComponentMap.Bgra);
                 case GuestPixelFormat.Bits8_8_8_8Srgb: return (Format.B8G8R8A8Srgb, ColorComponentMap.Bgra);
                 case GuestPixelFormat.Bits10_10_10_2UNorm: return (Format.A2R10G10B10UnormPack32, ColorComponentMap.Bgra);
             }
         }
 
-        return guestFormat switch
-        {
-            GuestPixelFormat.Bits5_5_5_1UNorm => (Format.A1R5G5B5UnormPack16, ColorComponentMap.Bgra),
-            GuestPixelFormat.Bits1_5_5_5UNorm => (Format.R5G5B5A1UnormPack16, ColorComponentMap.Abgr),
-            GuestPixelFormat.Bits4_4_4_4UNorm => (Format.R4G4B4A4UnormPack16, ColorComponentMap.Abgr),
-            _ => (GuestPixelFormats.HostFormat(guestFormat), ColorComponentMap.Identity),
-        };
+        return (GuestPixelFormats.HostFormat(guestFormat), GuestPixelFormats.HostComponentOrder(guestFormat));
     }
 
     public static RenderTargetFormatInfo RenderTargetFormat(ChannelLayout layout, ChannelType type, ChannelOrder order)
