@@ -5,9 +5,9 @@ using SharpEmu.HLE;
 using SharpEmu.HLE.FileSystem;
 using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Kernel;
-using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Threading;
 using Microsoft.Win32.SafeHandles;
 
@@ -2135,7 +2135,8 @@ public static partial class AmprExports
         ulong fileOffset,
         ulong bytesRead,
         string? hostPath,
-        int result)
+        int result,
+        long ticks = 0)
     {
         if (!_traceAmprReads)
         {
@@ -2145,6 +2146,6 @@ public static partial class AmprExports
         var returnRip = 0UL;
         _ = ctx.TryReadUInt64(ctx[CpuRegister.Rsp], out returnRip);
         Console.Error.WriteLine(
-            $"[LOADER][TRACE] ampr.read_file: cmd=0x{commandBuffer:X16} id=0x{fileId:X8} dst=0x{destination:X16} size=0x{size:X16} offset=0x{fileOffset:X16} read=0x{bytesRead:X16} result=0x{result:X8} path='{hostPath ?? string.Empty}' ret=0x{returnRip:X16}");
+            $"[LOADER][TRACE] ampr.read_file: cmd=0x{commandBuffer:X16} id=0x{fileId:X8} dst=0x{destination:X16} size=0x{size:X16} offset=0x{fileOffset:X16} read=0x{bytesRead:X16} result=0x{result:X8} path='{hostPath ?? string.Empty}' ret=0x{returnRip:X16} us={ticks * 1_000_000 / Stopwatch.Frequency}");
     }
 }

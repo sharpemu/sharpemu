@@ -3,6 +3,8 @@
 
 using SharpEmu.HLE;
 using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Globalization;
 using System.Threading;
 
 namespace SharpEmu.Libs.Ampr;
@@ -34,6 +36,7 @@ public static partial class AmprExports
         out AmprSubmission? submission)
     {
         submission = null;
+        var started = _traceAmpr ? Stopwatch.GetTimestamp() : 0;
         var status = TryCaptureCommands(ctx, commandBuffer, out var captured);
         if (status != (int)OrbisGen2Result.ORBIS_GEN2_OK)
         {
@@ -321,6 +324,7 @@ public static partial class AmprExports
 
                 // The run stays queued until it ends, so a buffer submitted meanwhile queues behind it.
                 var next = run.Next;
+                var started = _traceAmpr ? Stopwatch.GetTimestamp() : 0;
                 RunCommands(run.Context, run.Commands, ref next, stopAtUnmetWait: false, out var executionResult, out var errorOffset);
                 if (_traceAmpr)
                 {
