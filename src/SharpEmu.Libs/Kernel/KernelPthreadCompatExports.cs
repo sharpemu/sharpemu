@@ -653,7 +653,7 @@ public static class KernelPthreadCompatExports
         ExportName = "pthread_mutexattr_settype",
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libKernel")]
-    public static int PosixPthreadMutexattrSettype(CpuContext ctx) => PthreadMutexattrSettypeCore(ctx, ctx[CpuRegister.Rdi], unchecked((int)ctx[CpuRegister.Rsi]));
+    public static int PosixPthreadMutexattrSettype(CpuContext ctx) => PthreadMutexattrSettypeCore(ctx, ctx[CpuRegister.Rdi], unchecked((int)ctx[CpuRegister.Rsi]), posixErrors: true);
 
     [SysAbiExport(
         Nid = "5txKfcMUAok",
@@ -1429,11 +1429,29 @@ public static class KernelPthreadCompatExports
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
 
-    private static int PthreadMutexattrSettypeCore(CpuContext ctx, ulong attrAddress, int type)
+    private static int PthreadMutexattrSettypeCore(CpuContext ctx, ulong attrAddress, int type, bool posixErrors = false)
     {
+        // The POSIX export reports errno values, the sce export the kernel's error codes.
+        var invalidArgument = posixErrors ? PosixInvalidArgument : (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
         if (attrAddress == 0)
         {
-            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
+            return invalidArgument;
+        }
+
+        // FreeBSD libthr (and therefore Orbis) rejects types outside
+        // [ERRORCHECK, ADAPTIVE_NP] with EINVAL and leaves the attribute untouched.
+        // EA's mutex wrapper calls settype(RECURSIVE) then settype(0); normalising
+        // 0 to ERRORCHECK silently turned its recursive mutexes into error-checking
+        // ones, which then spun on trylock and returned DEADLOCK on re-entry.
+        if (type is < MutexTypeErrorCheck or > MutexTypeAdaptiveNp)
+        {
+            if (_tracePthreads)
+            {
+                Console.Error.WriteLine(
+                    $"[LOADER][TRACE] pthread_mutexattr_settype: attr=0x{attrAddress:X16} requested={type} rejected=EINVAL");
+            }
+
+            return invalidArgument;
         }
 
         var resolvedAddress = ResolveMutexAttrHandle(ctx, attrAddress);
@@ -1451,6 +1469,12 @@ public static class KernelPthreadCompatExports
             {
                 _mutexAttrStates[attrAddress] = updatedState;
             }
+        }
+
+        if (_tracePthreads)
+        {
+            Console.Error.WriteLine(
+                $"[LOADER][TRACE] pthread_mutexattr_settype: attr=0x{attrAddress:X16} requested={type} normalized={updatedState.Type}");
         }
 
         return WriteMutexAttrObject(ctx, resolvedAddress, updatedState)
