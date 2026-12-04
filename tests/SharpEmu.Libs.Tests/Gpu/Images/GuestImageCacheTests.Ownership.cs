@@ -630,6 +630,34 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    // The other image may share the texture's extent and pitch and differ only in texel size (Ghost of Yotei's upscaler
+    // samples an R16F 1080p texture over the memory of an R8 1080p target): its bytes are still laid out differently.
+    [Fact]
+    public void AMemoizedTextureOverATargetOfAnotherTexelSize_ReadsEachNewerWrite()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var texture = LinearRequest(address, 0x1000, Format.R16Uint, GuestPixelFormat.Bits16UInt, GuestImageType.Color2D, new Extent3D(64, 32, 1), 1, 2, 1);
+        var textureId = harness.Acquire(ref texture);
+        var target = AsColorTarget(LinearRequest(address, 0x800, Format.R8Uint, GuestPixelFormat.Bits8UInt, GuestImageType.Color2D, new Extent3D(64, 32, 1), 1, 1, 1));
+        var targetId = harness.Acquire(ref target);
+        Assert.NotEqual(textureId, targetId);
+        foreach (var value in new[] { 0x11u, 0x22u })
+        {
+            ClearColor(harness, targetId, value);
+            ReuseOrAcquireTexture(harness, textureId, texture);
+            // The target's 64-byte rows land 256 bytes apart (its linear row alignment); the texture shows them there.
+            var bytes = harness.ReadImageBytes(harness.Image(textureId));
+            for (var row = 0; row < 16; row++)
+            {
+                Assert.All(bytes.Skip(row * 256).Take(64), b => Assert.Equal((byte)value, b));
+            }
+        }
+
+        harness.Shutdown();
+    }
+
     // A dynamic-resolution title draws one surface at alternating sizes, each its own image, and samples the size of
     // the moment. A size that already exists takes the shared rectangle of the newer size as a new one does, instead
     // of the contents from the last time the title used that size (Ghost of Yotei's temporal passes when moving).

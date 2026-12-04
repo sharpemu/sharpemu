@@ -269,7 +269,13 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     private bool HasNewerImageContents(ResourceSlotIdentifier imageIdentifier, CachedImage image) =>
         image.Registered && (FindNewerResizedSibling(imageIdentifier).IsValid || HasNewerImageOfAnotherShape(imageIdentifier, image));
 
-    // Whether this guest-content texture shares its start address with a GPU-written image of another extent or pitch, the
+    // Another extent, pitch, texel size or tiling lays the same bytes out differently. Ghost of Yotei's upscaler samples
+    // an R16F 1080p Standard256B texture over the memory of an R8 1080p render target, the same extent and pitch.
+    private static bool HasAnotherLayout(in ImageDescription image, in ImageDescription other) =>
+        other.Extent.Width != image.Extent.Width || other.Extent.Height != image.Extent.Height || other.Pitch != image.Pitch ||
+        other.BytesPerBlock != image.BytesPerBlock || other.TileMode != image.TileMode;
+
+    // Whether this guest-content texture shares its start address with a GPU-written image of another layout, the
     // overlap a new image takes over at its creation (LookUpImage); same-layout aliases and resize siblings keep their own
     // copies (SynchronizeAliases, SyncResizedSibling). Such images are over the texture's first byte. The caller holds the lock.
     private bool HasNewerImageOfAnotherShape(ResourceSlotIdentifier imageIdentifier, CachedImage image)
@@ -285,8 +291,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             if (otherIdentifier != imageIdentifier &&
                 _slots.TryGet(otherIdentifier) is { Registered: true, IsGpuModified: true, SafeToDownload: true, RawWriteAfterGpuWrite: false } other &&
                 !other.DepthOwner.IsValid && !other.Description.IsDepth && other.Description.Data.Address == info.Data.Address &&
-                (other.Description.Extent.Width != info.Extent.Width || other.Description.Extent.Height != info.Extent.Height ||
-                 other.Description.Pitch != info.Pitch) &&
+                HasAnotherLayout(info, other.Description) &&
                 !IsSameLayoutAlias(info, other.Description) && !IsResizeSibling(info, other.Description) &&
                 !HasNewerHandedOverImage(otherIdentifier, other))
             {
