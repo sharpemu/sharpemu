@@ -324,24 +324,81 @@ internal static class TranslationDiskCache
         }
     }
 
+    internal delegate bool Translation(out IGuestCompiledShader? compiled, out string error);
+
     // Translates request, or takes its program from the cache under key (null: the cache does not take part).
     public static bool TryTranslate(IGuestGpuBackend compiler, ShaderCompileRequest request, string? key,
+        out IGuestCompiledShader? compiled, out string error) =>
+        key is null
+            ? compiler.TryCompileProgram(request, out compiled, out error)
+            : TryTranslate(key, compiler, (out IGuestCompiledShader? shader, out string message) =>
+                compiler.TryCompileProgram(request, out shader, out message), out compiled, out error);
+
+    // The same with the translation given; backend rebuilds stored programs. One translation of a key runs at a time: a
+    // request whose key another request is translating waits for it instead of translating the same program again, then
+    // takes the stored entry like a hit (a program of its own, since a caller may own its payload). A failed translation
+    // fails its waiters with the same error or exception, and its key leaves the table when the translation ends, so the
+    // next request translates again. No lock is held across a translation.
+    internal static bool TryTranslate(string key, IGuestGpuBackend backend, Translation translate,
         out IGuestCompiledShader? compiled, out string error)
     {
-        if (key is null)
+        if (TryLoadCounted(key, backend, out compiled, out error))
         {
-            return compiler.TryCompileProgram(request, out compiled, out error);
-        }
-
-        var cached = TryLoad(key, compiler);
-        if (cached is not null)
-        {
-            compiled = cached;
-            error = string.Empty;
             return true;
         }
 
-        if (!compiler.TryCompileProgram(request, out compiled, out error) || compiled is null)
+        var flight = new TaskCompletionSource<(bool Translated, string Error)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var running = Translating.GetOrAdd(key, flight);
+        if (running != flight)
+        {
+            // Rethrows the exception of a translation that threw.
+            var (translated, failure) = running.Task.GetAwaiter().GetResult();
+            Interlocked.Increment(ref _joins);
+            if (!translated)
+            {
+                compiled = null;
+                error = failure;
+                return false;
+            }
+
+            // A translation whose entry could not be stored (too large, or the disk failed) is translated again.
+            return TryLoadCounted(key, backend, out compiled, out error) || TranslateAndStore(key, translate, out compiled, out error);
+        }
+
+        try
+        {
+            // A translation that ended after this request first looked stored its entry before it left the table.
+            var translated = TryLoadCounted(key, backend, out compiled, out error) || TranslateAndStore(key, translate, out compiled, out error);
+            flight.SetResult((translated, error));
+            return translated;
+        }
+        catch (Exception exception)
+        {
+            flight.TrySetException(exception);
+            throw;
+        }
+        finally
+        {
+            Translating.TryRemove(new KeyValuePair<string, TaskCompletionSource<(bool, string)>>(key, flight));
+        }
+    }
+
+    private static bool TryLoadCounted(string key, IGuestGpuBackend backend, out IGuestCompiledShader? compiled, out string error)
+    {
+        error = string.Empty;
+        compiled = TryLoad(key, backend);
+        if (compiled is null)
+        {
+            return false;
+        }
+
+        Interlocked.Increment(ref _loads);
+        return true;
+    }
+
+    private static bool TranslateAndStore(string key, Translation translate, out IGuestCompiledShader? compiled, out string error)
+    {
+        if (!translate(out compiled, out error) || compiled is null)
         {
             return false;
         }
