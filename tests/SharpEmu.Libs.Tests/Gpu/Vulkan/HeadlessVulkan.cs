@@ -470,6 +470,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             ShaderCullDistance = baseFeatures.ShaderCullDistance,
             RobustBufferAccess = baseFeatures.RobustBufferAccess,
             VertexPipelineStoresAndAtomics = baseFeatures.VertexPipelineStoresAndAtomics,
+            FragmentStoresAndAtomics = baseFeatures.FragmentStoresAndAtomics,
         };
         var priority = 1f;
         var queueInfo = new DeviceQueueCreateInfo

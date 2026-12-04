@@ -131,7 +131,12 @@ public static class PixelStageInputResolver
             DepthExportEnable = control.DepthExportEnable,
             StencilRefExportEnable = stencilExport,
             SampleMaskExportEnable = control.MaskExportEnable,
-            EarlyDepth = control.DepthExportOrder == 1 && !control.KillEnable && !control.DepthExportEnable && !control.MaskExportEnable,
+            // DEPTH_BEFORE_SHADER tests depth before the shader whatever it exports or kills, as early fragment tests do;
+            // otherwise only an early-then-late Z order whose shader cannot kill, replace depth or set coverage tests early:
+            // alpha to mask must gate the depth write, and early fragment tests write depth before the shader's coverage.
+            EarlyDepth = control.DepthBeforeShader ||
+                (control.DepthExportOrder == 1 && !control.KillEnable && !control.DepthExportEnable && !stencilExport && !control.MaskExportEnable &&
+                 !shaderInterface.AlphaToMask),
             ExecuteOnNoop = control.ExecuteOnNoop,
         };
     }

@@ -146,7 +146,7 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
     private sealed class FixedProgramProvider(IShaderPipelineHost host, ulong vertexAddress, bool pushData = false,
         byte[]? interpolationShader = null, uint vertexCount = VertexCount,
         byte[]? vertexShader = null, uint vertexComponents = 2, uint vertexStride = VertexStride,
-        bool announcePixelProgram = false, bool throughWorkers = false) : IShaderPipelineProvider
+        bool announcePixelProgram = false, bool throughWorkers = false, ulong firstProgramId = 1) : IShaderPipelineProvider
     {
         private const uint Float2Format = 64;
         private static readonly uint[] UserRegisters = [0, 1];
@@ -181,10 +181,12 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
                 return;
             }
 
-            _vertexProgram = new ShaderProgram(1, host.CreateShaderModule(new VulkanCompiledGuestShader(
-                vertexShader ?? CreatePositionVertexShader(interpolationShader is not null)), ShaderStage.Vertex, 1, 1));
-            _pixelProgram = new ShaderProgram(2, host.CreateShaderModule(new VulkanCompiledGuestShader(
-                interpolationShader ?? SpirvFixedShaders.CreateSolidFragment(1f, 0f, 0f, 1f)), ShaderStage.Pixel, 2, 2));
+            // A presenter takes each program id once: two providers on one presenter need distinct first ids.
+            var pixelId = firstProgramId + 1;
+            _vertexProgram = new ShaderProgram(firstProgramId, host.CreateShaderModule(new VulkanCompiledGuestShader(
+                vertexShader ?? CreatePositionVertexShader(interpolationShader is not null)), ShaderStage.Vertex, firstProgramId, firstProgramId));
+            _pixelProgram = new ShaderProgram(pixelId, host.CreateShaderModule(new VulkanCompiledGuestShader(
+                interpolationShader ?? SpirvFixedShaders.CreateSolidFragment(1f, 0f, 0f, 1f)), ShaderStage.Pixel, pixelId, pixelId));
             if (announcePixelProgram)
             {
                 host.PixelProgramCreated(_pixel, _pixelProgram.Module);
@@ -297,8 +299,8 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
         }
     }
 
-    // position = (input.xy, 0, 1)
-    private static byte[] CreatePositionVertexShader(bool interpolationOutput = false)
+    // position = (input.xy, z, 1)
+    private static byte[] CreatePositionVertexShader(bool interpolationOutput = false, bool varyY = false, float z = 0f)
     {
         var module = new SpirvModuleBuilder();
         module.AddCapability(SpirvCapability.Shader);
@@ -325,7 +327,7 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
         var x = module.AddInstruction(SpirvOp.CompositeExtract, floatType, value, 0);
         var y = module.AddInstruction(SpirvOp.CompositeExtract, floatType, value, 1);
         var composed = module.AddInstruction(
-            SpirvOp.CompositeConstruct, vec4Type, x, y, module.ConstantFloat(floatType, 0f), module.ConstantFloat(floatType, 1f));
+            SpirvOp.CompositeConstruct, vec4Type, x, y, module.ConstantFloat(floatType, z), module.ConstantFloat(floatType, 1f));
         module.AddStatement(SpirvOp.Store, position, composed);
         if (interpolationOutput)
         {
