@@ -38,6 +38,9 @@ public sealed partial class GuestImageCache
 
     public int SystemMemoryImageCount => _systemMemoryImages.Count;
 
+    // The bindless heap that sets CachedImage.HeapChanged on the images it holds; set while it exists (render thread).
+    internal IHeapBackingMoves? HeapBackingMoves;
+
     private void ManageDeviceMemory(ulong tick)
     {
         var exhaustions = _device.DeviceLocalExhaustions;
@@ -143,10 +146,22 @@ public sealed partial class GuestImageCache
                 continue;
             }
 
+            // Descriptor set 1 can name views of the old backing in elements no draw rebinds. The heap writes them again with
+            // views of the new backing before its next use and frees the old backing once none names it
+            // (CachedImage.DeferredBackingRelease), after the GPU work that read it. The descriptors that rewrite takes are
+            // reserved first: while the heap has no room for them the image stays where it is.
+            var heap = image.HeapChanged is not null ? HeapBackingMoves : null;
+            if (heap is not null && !heap.TryReserveRewrite(image))
+            {
+                waiting = true;
+                continue;
+            }
+
             var replacement = new CachedImage(_device, _scheduler, _backing, image.Description, _backingPool, deviceLocalOnly: true);
             if (!replacement.Backing.Exists)
             {
                 replacement.Dispose();
+                heap?.CancelRewrite(image);
                 return MigrationOutcome.Blocked;
             }
 
@@ -158,7 +173,15 @@ public sealed partial class GuestImageCache
             }
 
             InvalidateLookups(image.Description.Data.Address, image.Description.Data.End);
-            RetireAfterCurrentTick(replacement);
+            if (image.HeapChanged is not null)
+            {
+                image.DeferredBackingRelease += () => RetireAfterCurrentTick(replacement);
+            }
+            else
+            {
+                RetireAfterCurrentTick(replacement);
+            }
+
             _systemMemoryImages.Remove(imageIdentifier);
             moved += size;
             if (free != long.MaxValue)
@@ -173,6 +196,15 @@ public sealed partial class GuestImageCache
         return _systemMemoryImages.Count == 0 ? MigrationOutcome.Done
             : waiting && moved == 0 ? MigrationOutcome.Waiting
             : MigrationOutcome.Progress;
+    }
+
+    // Moves the image to a new device-local backing as the budget moves an image placed in system memory.
+    internal void MoveToDeviceMemoryForTest(ResourceSlotIdentifier imageIdentifier)
+    {
+        using var held = _lock.Hold();
+        _slots[imageIdentifier].Backing.InSystemMemory = true;
+        _systemMemoryImages.Add(imageIdentifier);
+        _ = MigrateSystemMemoryImages(long.MaxValue);
     }
 
     private static bool CanMoveBacking(CachedImage image) =>
@@ -198,4 +230,15 @@ public sealed partial class GuestImageCache
             Console.Error.WriteLine($"[GPU][INFO] {message}");
         }
     }
+}
+
+// The bindless heap's side of moving the backing of an image it holds: each element that names the image takes a new
+// descriptor for a view of the new backing, which the heap reserves before the exchange.
+internal interface IHeapBackingMoves
+{
+    // Reserves a descriptor for each element that names the image; false postpones the move.
+    bool TryReserveRewrite(CachedImage image);
+
+    // Gives back what TryReserveRewrite reserved when the exchange did not happen.
+    void CancelRewrite(CachedImage image);
 }
