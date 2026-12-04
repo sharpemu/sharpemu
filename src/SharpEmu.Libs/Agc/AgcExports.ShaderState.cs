@@ -123,11 +123,17 @@ public static partial class AgcExports
             return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
         }
 
+        // The guest owns the descriptor only for this call, so everything the draw path needs is captured now.
+        if (!Gpu.Pipelines.ShaderDescriptorSnapshot.TryCapture(ctx.Memory, headerAddress, out var snapshot))
+        {
+            return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+        }
+
         if (Gen5ShaderTranslator.UnregisterFusedProgram(ctx, codeAddress))
         {
             TraceAgcShader($"agc.fused_shader_retired code=0x{codeAddress:X16} replacement_header=0x{headerAddress:X16}");
         }
-        _shaderHeadersByCode[codeAddress] = headerAddress;
+        _shaderHeadersByCode[codeAddress] = snapshot;
         Gpu.Pipelines.ShaderHeaderRegistry.NoteRegistration();
 
         TryRegisterEmbeddedFusedProgram(ctx, codeAddress, headerAddress);

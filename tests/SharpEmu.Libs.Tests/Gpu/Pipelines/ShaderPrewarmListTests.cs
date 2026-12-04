@@ -382,6 +382,49 @@ public sealed class ShaderPrewarmListTests : IDisposable
                 code.Fused is { } fused ? unchecked(fused.ContinuationAddress - code.Address) : 0);
     }
 
+    // The descriptor is an optional trailing field: a record written before it existed loads without one (and replays from
+    // its captured header bytes), and a record that has one keeps it across a reload.
+    [Fact]
+    public void AFusedDescriptorSurvivesAReloadAndAnOlderRecordLoadsWithoutOne()
+    {
+        var descriptor = new SharpEmu.ShaderCompiler.FusedProgramDescriptor(0x40, 0x80, 12, 0x1234_5678, [0x10u, 0xAAu]);
+        using (var list = Open())
+            CompileAtRuntime(list, BufferDescriptorWords.Format32UInt);
+        using (var list = Open())
+        {
+            var (original, code) = Assert.Single(list.LoadedComputes());
+            foreach (var (offset, withDescriptor) in new[] { (0x100UL, true), (0x200UL, false) })
+            {
+                var capture = new ShaderCodeCapture
+                {
+                    Hash = code.Hash, CodeSize = code.CodeSize, Address = code.Address,
+                    Generation = code.Generation, Ranges = code.Ranges,
+                    Fused = new FusedCodeParts(HeaderAddress, code.Address + offset, HeaderAddress + offset)
+                    {
+                        Descriptor = withDescriptor ? descriptor : null,
+                    },
+                };
+                list.RecordCompute(capture, new ComputePrewarmRecord
+                {
+                    Hash = original.Hash, CodeSize = original.CodeSize, Address = original.Address,
+                    ContinuationAddressOffset = offset, UserDataBase = original.UserDataBase,
+                    UserDataCount = original.UserDataCount, PushDataCursor = original.PushDataCursor,
+                    Info = original.Info, SystemRegisters = original.SystemRegisters,
+                    Specialization = original.Specialization,
+                });
+            }
+        }
+
+        using var reloaded = Open();
+        var fused = reloaded.LoadedComputes().Where(entry => entry.Code.Fused is not null)
+            .ToDictionary(entry => entry.Record.ContinuationAddressOffset, entry => entry.Code.Fused!.Value);
+        Assert.Null(fused[0x200].Descriptor);
+        var loaded = Assert.IsType<SharpEmu.ShaderCompiler.FusedProgramDescriptor>(fused[0x100].Descriptor);
+        Assert.Equal((descriptor.EntrySizeBytes, descriptor.ContinuationSizeBytes, descriptor.ContinuationScratchDwords, descriptor.OriginalEntryAddress),
+            (loaded.EntrySizeBytes, loaded.ContinuationSizeBytes, loaded.ContinuationScratchDwords, loaded.OriginalEntryAddress));
+        Assert.Equal(descriptor.EntryShRegisters, loaded.EntryShRegisters);
+    }
+
     [Fact]
     public void TheStampMatchesOnlyTheTextLastWritten()
     {

@@ -85,11 +85,11 @@ public sealed class GcnShaderTests
         var memory = Binary(0x7E000280, 0xBF810000);
         var context = new CpuContext(memory, Generation.Gen4);
         var frontend = new GcnShaderFrontend();
-        var registry = new ShaderHeaderRegistry(context, _ => 0, _ => null, frontend);
+        var registry = new ShaderHeaderRegistry(context, _ => null, _ => null, frontend);
         var shader = registry.Require(Address, "compute");
         Assert.Equal(Address + 32, shader.HeaderAddress);
         Assert.Equal(16u, shader.CodeSizeBytes);
-        Assert.Equal(0UL, shader.UserDataAddress);
+        Assert.False(shader.HasUserData);
         Assert.Same(frontend, shader.Frontend);
         Assert.True(frontend.TryDecode(context, shader, out var program, out var error), error);
         Assert.Equal(0u, program.VertexIndexRegister);
@@ -104,7 +104,7 @@ public sealed class GcnShaderTests
     {
         var memory = new Bytes(new byte[256]);
         memory.Write(0x44, 4);
-        var registry = new ShaderHeaderRegistry(new CpuContext(memory, Generation.Gen5), _ => Address, _ => null, new GcnShaderFrontend());
+        var registry = new ShaderHeaderRegistry(new CpuContext(memory, Generation.Gen5), _ => ShaderDescriptorSnapshot.TryCapture(memory, Address, out var snapshot) ? snapshot : null, _ => null, new GcnShaderFrontend());
         var shader = registry.Require(Address + 128, "compute");
         Assert.Null(shader.Frontend);
         Assert.Equal(4u, shader.CodeSizeBytes);
@@ -459,7 +459,7 @@ public sealed class GcnShaderTests
         memory.Write(0x184, 0x7E1002F2); // second layout also supplies v8
         memory.Write(0x188, 0xBE802000);
         var frontend = new GcnShaderFrontend();
-        var registry = new ShaderHeaderRegistry(new CpuContext(memory, Generation.Gen4), _ => 0, _ => null, frontend);
+        var registry = new ShaderHeaderRegistry(new CpuContext(memory, Generation.Gen4), _ => null, _ => null, frontend);
         uint[] firstData = [unchecked((uint)(Address + 0x100)), (uint)(Address >> 32)];
         uint[] secondData = [unchecked((uint)(Address + 0x180)), (uint)(Address >> 32)];
         var first = registry.Require(Address, "vertex", firstData);

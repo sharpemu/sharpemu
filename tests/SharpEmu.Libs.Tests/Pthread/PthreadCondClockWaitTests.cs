@@ -297,7 +297,7 @@ public sealed class PthreadCondClockWaitTests
             var state = GetConditionState(cond);
             var registration = Assert.Single((IEnumerable)state.GetType().GetProperty("WaiterQueue")!.GetValue(state)!);
             Assert.NotNull(registration);
-            var timer = Assert.IsType<Timer>(registration.GetType().GetProperty("TimeoutTimer")!.GetValue(registration));
+            var timer = Assert.IsType<GuestTimer>(registration.GetType().GetProperty("TimeoutTimer")!.GetValue(registration));
             var gate = state.GetType().GetProperty("SyncRoot")!.GetValue(state)!;
             var parked = registration.GetType().GetProperty("TimeoutParked")!;
 
@@ -318,8 +318,8 @@ public sealed class PthreadCondClockWaitTests
             Assert.False((bool)parked.GetValue(registration)!);
             ctx[CpuRegister.Rdi] = cond;
             Assert.Equal(0, KernelPthreadCompatExports.PosixPthreadCondDestroy(ctx));
-            // An already disposed timer cannot queue another callback.
-            Assert.False(timer.Change(Timeout.Infinite, Timeout.Infinite));
+            // An already cancelled timer cannot be armed again.
+            Assert.False(timer.Change(-1));
             Assert.False(waiter.TryWake());
             var previousOwner = GuestThreadExecution.EnterGuestThread(0x706);
             try

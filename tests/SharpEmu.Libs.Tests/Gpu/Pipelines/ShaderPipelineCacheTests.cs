@@ -234,8 +234,8 @@ public sealed class ShaderPipelineCacheTests : IDisposable
         var continuation = address + 0x100;
         guest.RegisterProgram(address, header, [0xBE940400, 0xBE960308, 0xBE970303, 0xBF810000]);
         guest.RegisterProgram(continuation, header + 0x100, PipelineTestGuest.EndProgram);
-        var registry = new ShaderHeaderRegistry(guest.Context, _ => header,
-            _ => new FusedProgramParts(continuation, header + 0x100));
+        var registry = new ShaderHeaderRegistry(guest.Context, _ => guest.Snapshot(header),
+            _ => new FusedProgramParts(continuation, 4, 0));
         guest.Host.MeshShadersSupported = true;
         guest.Host.MeshLimits = new MeshShaderLimits(128, 256, 256, 32768, 65535, 65535, 65535,
             128, 32768, 32768, 32, 32, 128);

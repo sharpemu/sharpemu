@@ -108,7 +108,7 @@ public sealed unsafe partial class RenderHostDeviceTests
         var mappings = new ColorComponentMap[PixelInputInfo.TargetCount];
         Array.Fill(mappings, ColorComponentMap.Identity);
         var stageInput = PixelStageInputResolver.Resolve(new CpuContext(new FakeCpuMemory(0x1_0000_0000, 0x1000), Generation.Gen5),
-            new RegisteredShader(0x1_0000_0100, 0x1_0000_0000, 16, 0, 0, 0, 0, 0, 0), second.Context.ShaderInterface,
+            new RegisteredShader(0x1_0000_0100, 0x1_0000_0000, 16, 0, 0, 0, 0), second.Context.ShaderInterface,
             new byte[PixelInputInfo.TargetCount], mappings, 0);
         Assert.Equal(depthBeforeShader, stageInput.EarlyDepth);
 
