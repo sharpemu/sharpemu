@@ -239,6 +239,14 @@ public static partial class AmprExports
     internal sealed class AmprSubmission
     {
         private readonly ManualResetEventSlim _completed = new();
+        private readonly AmprEngine _engine;
+        private readonly long _submitted = Stopwatch.GetTimestamp();
+
+        internal AmprSubmission(AmprEngine engine)
+        {
+            _engine = engine;
+            IoStats.Submit(engine);
+        }
 
         public int ExecutionResult { get; private set; }
 
@@ -258,6 +266,7 @@ public static partial class AmprExports
             ExecutionResult = executionResult;
             ErrorOffset = errorOffset;
             CompletedInline = inline;
+            IoStats.Complete(_engine, Stopwatch.GetTimestamp() - _submitted);
             _completed.Set();
         }
     }
@@ -280,7 +289,7 @@ public static partial class AmprExports
             bool mayRunInline,
             ulong completionResult)
         {
-            var submission = new AmprSubmission();
+            var submission = new AmprSubmission(engine);
             lock (_gate)
             {
                 // A dependency must take the same place as its buffer in this queue's execution order.
