@@ -57,20 +57,13 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
             _run = ThreadType.GetMethod("RunBatch")!.CreateDelegate<Func<long, int, Action, int>>(_thread);
         }
 
-        internal void Add(int position, bool dispatch = false) => _enqueue(new Marker(position, dispatch), !dispatch);
-        internal void Add(AgcExports.DeferredWork work) => _enqueue(work, work is not AgcExports.GlobalBarrierWork && !work.IsDispatch);
-        internal void Call(Action action) => _post(action, "test");
-        internal void BetweenSegments(Action action) => ThreadType.GetMethod("PostBetweenSegments")!.Invoke(_thread, [action, "test"]);
+        internal void Add(int position, bool dispatch = false) => AsProducer(() => _enqueue(new Marker(position, dispatch), !dispatch));
+        internal void Add(AgcExports.DeferredWork work) => AsProducer(() => _enqueue(work, work is not AgcExports.GlobalBarrierWork && !work.IsDispatch));
+        internal void Call(Action action) => AsProducer(() => _post(action, "test"));
+        internal void BetweenSegments(Action action) => AsProducer(() => ThreadType.GetMethod("PostBetweenSegments")!.Invoke(_thread, [action, "test"]));
         internal void BindToPresenter() => _presenter.SetField("_commandThread", _thread);
-        internal void AsProducer(Action emit)
-        {
-            var field = ThreadType.GetField("_thread", Members)!;
-            var previous = field.GetValue(_thread);
-            field.SetValue(_thread, Thread.CurrentThread);
-            try { emit(); }
-            finally { field.SetValue(_thread, previous); }
-        }
-        internal void Write(ulong address, byte value) => ThreadType.GetMethod("PostOwnedWrite")!.Invoke(_thread, [address, new[] { value }, false]);
+        internal void AsProducer(Action emit) => PresenterUnderTest.AsCommandProducer(_thread, emit);
+        internal void Write(ulong address, byte value) => AsProducer(() => ThreadType.GetMethod("PostOwnedWrite")!.Invoke(_thread, [address, new[] { value }, false]));
         internal int Run(int maxItems = int.MaxValue, Action? betweenItems = null) =>
             _run(long.MaxValue, maxItems, betweenItems ?? (() => { }));
         internal List<(int Count, ManualResetEventSlim Done, object Slice)> Cut()

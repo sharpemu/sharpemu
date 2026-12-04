@@ -44,6 +44,16 @@ internal sealed class PresenterUnderTest : IDisposable
     public static readonly Type PresenterType = typeof(VulkanVideoPresenter).GetNestedType("Presenter", BindingFlags.NonPublic)!;
     public static readonly Type RecordingHostType = typeof(VulkanVideoPresenter).GetNestedType("RecordingHost", BindingFlags.NonPublic)!;
 
+    // These synchronous fixtures drive an unstarted parser's producer and consumer separately.
+    internal static void AsCommandProducer(object command, Action emit)
+    {
+        var field = command.GetType().GetField("_thread", InstanceMembers)!;
+        var parser = (Thread)field.GetValue(command)!;
+        field.SetValue(command, Thread.CurrentThread);
+        try { emit(); }
+        finally { field.SetValue(command, parser); }
+    }
+
     public PresenterUnderTest(HeadlessVulkan vulkan, bool startScheduler = true)
     {
         var forwarder = new SchedulerForwarder();

@@ -124,8 +124,8 @@ internal static partial class VulkanVideoPresenter
         private long _orderPoints;
         private long _observedOrderPoints;
         private readonly object _lock = new();
-        private List<Item> _incoming = new();
-        private List<Item> _draining = new();
+        private readonly CommandHandoff<Item> _handoff = new();
+        private readonly List<Item> _draining = new();
         private int _drainIndex;
         private long _drainedSequence;
         private int _queuedSlices;
@@ -204,7 +204,9 @@ internal static partial class VulkanVideoPresenter
 
         public bool IsProducerThread => Environment.CurrentManagedThreadId == _thread.ManagedThreadId;
 
-        public bool HasWork => Volatile.Read(ref _outstanding) != 0 || _failure is not null;
+        private long Outstanding => Volatile.Read(ref _enqueued) - Volatile.Read(ref _executed);
+
+        public bool HasWork => Outstanding != 0 || _failure is not null;
 
         public long NextSequence => Volatile.Read(ref _enqueued) + 1;
 
@@ -349,6 +351,7 @@ internal static partial class VulkanVideoPresenter
 
         private void PostStore(ulong address, byte[] data, int length, bool kernel, bool pooled, bool wordCopy = false)
         {
+            EnsureProducerThread();
             var item = new Item
             {
                 Kind = Kind.Write, Address = address, Data = data, Length = length, Kernel = kernel, Pooled = pooled, WordCopy = wordCopy,
@@ -361,12 +364,13 @@ internal static partial class VulkanVideoPresenter
                 _pendingWriteCount = _pendingWrites.Count;
             }
 
-            Enqueue(item);
+            EnqueueOwned(item);
         }
 
         // A fill or copy the render thread runs in order; reads of its destination wait for it.
         public long PostRange(Action action, ulong address, ulong size, RangeKind kind)
         {
+            EnsureProducerThread();
             var item = new Item { Kind = Kind.Call, Action = action, Address = address, RangeSize = size, Range = kind };
             if (size != 0)
             {
@@ -378,7 +382,7 @@ internal static partial class VulkanVideoPresenter
                 }
             }
 
-            Enqueue(item);
+            EnqueueOwned(item);
             return item.Sequence;
         }
 
@@ -664,23 +668,32 @@ internal static partial class VulkanVideoPresenter
                 .CopyTo(destination[(int)(start - address)..]);
         }
 
+        private void EnsureProducerThread()
+        {
+            if (!IsProducerThread)
+            {
+                throw new InvalidOperationException("Only the command stream thread can publish render work.");
+            }
+        }
+
         private void Enqueue(Item item)
         {
+            EnsureProducerThread();
+            EnqueueOwned(item);
+        }
+
+        private void EnqueueOwned(Item item)
+        {
             ThrowIfFailed();
-            if (Volatile.Read(ref _outstanding) >= MaxOutstanding)
+            if (Outstanding >= MaxOutstanding)
             {
                 WaitForSpace();
             }
 
-            lock (_lock)
-            {
-                item.Sequence = ++_enqueued;
-                if (item.Kind != Kind.Deferred || _incoming.Count != 0 ||
-                    !(_handoff ??= new CommandHandoff<Item>()).TryPublish(item))
-                    _incoming.Add(item);
-            }
-
-            Interlocked.Increment(ref _outstanding);
+            // Only the interpreter posts. Publish the initialized slot before testing the render thread's idle flag.
+            item.Sequence = _enqueued + 1;
+            _handoff.Add(item);
+            Interlocked.Exchange(ref _enqueued, item.Sequence);
             if (_consumerIdle || item.Sync)
             {
                 Presenter.WakeRenderThread();
@@ -733,7 +746,7 @@ internal static partial class VulkanVideoPresenter
                 {
                     _waitingForSpace = true;
                     Interlocked.MemoryBarrier();
-                    if (Volatile.Read(ref _outstanding) < ResumeBelow || _failure is not null)
+                    if (Outstanding < ResumeBelow || _failure is not null)
                     {
                         break;
                     }
@@ -877,7 +890,7 @@ internal static partial class VulkanVideoPresenter
                 {
                     _unitHead++;
                     var item = unit.Item!;
-                    var started = Stopwatch.GetTimestamp();
+                    var started = RenderPhaseProfile.Enabled ? Stopwatch.GetTimestamp() : 0;
                     Execute(item);
                     CompleteItem(item);
                     NoteItemCost(item, Diagnostics.ItemCostTally.Inline, started);
@@ -896,7 +909,7 @@ internal static partial class VulkanVideoPresenter
         // recording while the render thread joins and the command thread runs ahead.
         private void FillUnits()
         {
-            // The last swap took every item through this sequence. A new post will be seen by the next fill.
+            // The last refill took every item through this sequence. A new post will be seen by the next fill.
             if (_drainIndex == _draining.Count && Volatile.Read(ref _enqueued) == _drainedSequence)
             {
                 return;
@@ -979,16 +992,9 @@ internal static partial class VulkanVideoPresenter
         {
             _draining.Clear();
             _drainIndex = 0;
-            if (Volatile.Read(ref _enqueued) == _lastHandoffSequence) return false;
-            if (DrainHandoff()) return true;
-            lock (_lock)
-            {
-                // A producer may have published between the empty check and this lock.
-                if (DrainHandoff()) return true;
-                (_incoming, _draining) = (_draining, _incoming);
-                _drainedSequence = _enqueued;
-            }
-
+            var published = Volatile.Read(ref _enqueued);
+            _handoff.Drain(_draining, (int)(published - _drainedSequence));
+            _drainedSequence = published;
             return _draining.Count != 0;
         }
 
@@ -1131,7 +1137,8 @@ internal static partial class VulkanVideoPresenter
                             var item = slice.Items[position];
                             _presenter._translation.CompleteDeferred(item.Work!);
                             CompleteItem(item);
-                            Diagnostics.ItemCostTally.Note(item.Work!.CostKind, Diagnostics.ItemCostTally.Joined, 0);
+                            if (RenderPhaseProfile.Enabled)
+                                Diagnostics.ItemCostTally.Note(item.Work!.CostKind, Diagnostics.ItemCostTally.Joined, 0);
                             ran++;
                         }
 
@@ -1214,27 +1221,33 @@ internal static partial class VulkanVideoPresenter
             }
         }
 
-        private static void NoteItemCost(Item item, int stage, long started) =>
-            Diagnostics.ItemCostTally.Note(item.Work?.CostKind ?? Diagnostics.ItemCostTally.Other, stage, Stopwatch.GetTimestamp() - started);
+        private static void NoteItemCost(Item item, int stage, long started)
+        {
+            if (RenderPhaseProfile.Enabled)
+                Diagnostics.ItemCostTally.Note(item.Work?.CostKind ?? Diagnostics.ItemCostTally.Other, stage, Stopwatch.GetTimestamp() - started);
+        }
 
         private void RunInline(Item item, Action betweenItems)
         {
-            var started = Stopwatch.GetTimestamp();
+            var started = RenderPhaseProfile.Enabled ? Stopwatch.GetTimestamp() : 0;
             Execute(item);
             CompleteItem(item);
             NoteItemCost(item, Diagnostics.ItemCostTally.Inline, started);
             betweenItems();
-            _serialItems.Increment();
-            _inlineTicks.Add(Stopwatch.GetTimestamp() - started);
+            if (RenderPhaseProfile.Enabled)
+            {
+                _serialItems.Increment();
+                _inlineTicks.Add(Stopwatch.GetTimestamp() - started);
+            }
         }
 
         private void CompleteItem(Item item)
         {
-            Volatile.Write(ref _executed, item.Sequence);
-            var outstanding = Interlocked.Decrement(ref _outstanding);
+            // Pair the completion with the producer's check after registering a waiter.
+            Interlocked.Exchange(ref _executed, item.Sequence);
             // One pulse per wait: the producer sets its flag again if it keeps waiting.
             var wakeForSync = item.Sync && _waitingForSync;
-            var wakeForSpace = _waitingForSpace && outstanding < ResumeBelow;
+            var wakeForSpace = _waitingForSpace && Outstanding < ResumeBelow;
             var wakeForSequence = item.Sequence >= Volatile.Read(ref _waitingForSequence);
             if (wakeForSync || wakeForSpace || wakeForSequence)
             {
