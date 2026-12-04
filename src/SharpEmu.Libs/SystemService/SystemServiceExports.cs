@@ -37,6 +37,10 @@ public static class SystemServiceExports
         return ctx.SetReturn(OrbisSystemServiceErrorNoEvent);
     }
 
+    [SysAbiExport(Nid = "XbbJC3E+L5M", ExportName = "sceSystemServicePowerTick",
+        Target = Generation.Gen5, LibraryName = "libSceSystemService")]
+    public static int SystemServicePowerTick(CpuContext ctx) => ctx.SetReturn(0);
+
     internal static int SystemLanguage => Volatile.Read(ref _systemLanguage);
 
     public static void ConfigureApplicationInfo(string? titleId, int systemLanguage = 1)
@@ -205,7 +209,6 @@ public static class SystemServiceExports
 
         Span<byte> status = stackalloc byte[SystemServiceStatusSize];
         status.Clear();
-        BinaryPrimitives.WriteInt32LittleEndian(status, 0);
         status[0x06] = 1;
 
         return ctx.Memory.TryWrite(statusAddress, status)

@@ -12,6 +12,15 @@ public sealed class SystemServiceExportsTests
 {
     private const ulong MemoryBase = 0x1_0000_0000;
 
+    [Fact]
+    public void PowerTickSucceedsWithoutGuestArguments()
+    {
+        var ctx = new CpuContext(new FakeCpuMemory(MemoryBase, 1), Generation.Gen5);
+        ctx[CpuRegister.Rax] = ulong.MaxValue;
+        Assert.Equal(0, SystemServiceExports.SystemServicePowerTick(ctx));
+        Assert.Equal(0UL, ctx[CpuRegister.Rax]);
+    }
+
     public SystemServiceExportsTests()
     {
         SystemServiceExports.ResetForTests();
