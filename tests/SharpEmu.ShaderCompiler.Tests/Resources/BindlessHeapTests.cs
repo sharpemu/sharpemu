@@ -105,6 +105,104 @@ public sealed class BindlessHeapTests
         Assert.Equal([(uint)BindlessHeap.SamplerSlot, BindlessHeap.FeedbackBinding], module.SetOneBindings);
     }
 
+    // A loop over material records takes each record's texture from one table and its sampler from another. The texture is
+    // a loop-selected image table, sampled through one candidate case after another; the sampler is a heap record. A case
+    // fixes only the image, so every case samples with the heap sampler: the sampler's dense binding holds zero words, the
+    // null sampler (point filtering, wrap).
+    [Fact]
+    public void EveryCandidateCaseOfALoopSelectedImageSamplesWithItsHeapSampler()
+    {
+        var plan = Extract(LoopSelectedImageWithHeapSamplerProgram(), bindlessHeap: true);
+        var image = Assert.Single(plan.Info.Images);
+        Assert.NotNull(plan.DescriptorSources[(int)image.Source].IndirectImage);
+        Assert.True(Assert.Single(plan.HeapRecords).Sampler);
+
+        var userData = new uint[64];
+        uint[] tables = [0x1000, LoopRecordStride << 16, LoopRecords, 0, 0x2000, 32 << 16, 4, 0];
+        tables.CopyTo(userData, 0);
+        uint[] samplers = [0x3000, BindlessHeap.SamplerRecordBytes << 16, 4, 0];
+        samplers.CopyTo(userData, 40);
+        userData[54] = 64;
+        var memory = new TestWordMemory { Base = 0x1000, Words = new uint[0x2100 / 4], RequireAlignment = true };
+        uint[] imageKeys = [1, 2, 1, 3, 0, 0, 0, 0];
+        for (uint record = 0; record < LoopRecords; record++)
+        {
+            memory.At(0x1000 + record * LoopRecordStride + 4) = imageKeys[record];
+            memory.At(0x1000 + record * LoopRecordStride + 8) = record % 4;
+        }
+
+        for (uint key = 1; key <= 3; key++)
+        {
+            var descriptor = ResourceTrackerTests.ImageDescriptor();
+            descriptor[0] += key * 0x100;
+            ResourceTrackerTests.WriteImage(memory, 0x2000 + key * 32, descriptor);
+        }
+
+        var snapshot = new ResourceSnapshot();
+        var specialization = new ResourceSpecialization();
+        Assert.True(ResourceMaterializer.Materialize(plan, Inputs(userData, readCleanMemory: memory.Read), ref snapshot, ref specialization));
+        var resources = ResourceMaterializer.ApplyTo(plan, specialization);
+        Assert.True(resources.Info.Images.Count > 1);
+        var layout = BindingLayout.Allocate(resources.Info, BindingLayout.CollectUserDataRegisters(plan.Graph.Program, 0, 64), false,
+            ShaderCompileRequest.RequiresFlattenedTable(plan, resources), false);
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(new ShaderCompileRequest(plan, resources, layout), out var shader, out var error),
+            error);
+
+        var module = new Expressions(shader.Spirv);
+        var heapSamplers = Assert.Single(module.Arrays(BindlessHeap.DescriptorBinding(BindlessHeap.SamplerSlot))).Array;
+        Assert.NotEmpty(module.ElementIndexes(heapSamplers, BindlessHeap.SamplerSlot));
+        foreach (var dense in new SpirvModuleInspector(shader.Spirv).Names.Where(name => name.Value == "samplers").Select(name => name.Key))
+        {
+            Assert.Equal(0, module.ElementPointers(dense));
+        }
+    }
+
+    private const uint LoopRecordStride = 224;
+    private const uint LoopRecords = 8;
+
+    // The material table is s[0:3], the texture heap s[4:7] and the sampler table s[40:43]. Record i names its texture at
+    // byte 4 and its sampler at byte 8.
+    private static Gen5ShaderProgram LoopSelectedImageWithHeapSamplerProgram()
+    {
+        var instructions = new List<Gen5ShaderInstruction>();
+        uint pc = 0;
+        void Add(Gen5ShaderInstruction instruction) { instructions.Add(instruction); pc += 8; }
+        static short Back(uint from, uint to) => (short)(((int)to - (int)from - 4) / 4);
+
+        Add(MoveScalar(pc, 9, 0));
+        var outer = pc;
+        Add(Sop2(pc, "SMulI32", 10, Gen5Operand.Scalar(9), Operand(LoopRecordStride)));
+        Add(Sop2(pc, "SAddU32", 11, Gen5Operand.Scalar(10), Operand(4)));
+        Add(ScalarBufferLoad(pc, 0, destination: 12, dynamicOffsetRegister: 11));
+        Add(Sop2(pc, "SLshlB32", 13, Gen5Operand.Scalar(12), Operand(5)));
+        Add(ScalarBufferLoad(pc, 4, destination: 16, count: 8, dynamicOffsetRegister: 13));
+        Add(Sop2(pc, "SAddU32", 11, Gen5Operand.Scalar(10), Operand(8)));
+        Add(ScalarBufferLoad(pc, 0, destination: 12, dynamicOffsetRegister: 11));
+        Add(Sop2(pc, "SLshlB32", 13, Gen5Operand.Scalar(12), Operand(4)));
+        Add(ScalarBufferLoad(pc, 40, destination: 24, count: 4, dynamicOffsetRegister: 13));
+        Add(Image(pc, "ImageSampleLz", 16, 24, dmask: 1));
+        Add(BufferAccess(pc, "BufferStoreDword", 52, 0, 1, vectorData: 4));
+        Add(Sop2(pc, "SAddU32", 9, Gen5Operand.Scalar(9), Operand(1)));
+        Add(Sopc(pc, "SCmpLgU32", Gen5Operand.Scalar(9), Operand(LoopRecords)));
+        Add(Branch(pc, "SCbranchScc1", Back(pc, outer)));
+        Add(EndProgram(pc));
+        return Program([.. instructions]);
+    }
+
+    [Theory]
+    [InlineData(0x1000u, true)]
+    [InlineData(0x40000000u, false)]
+    public void AdjustedHeapSamplerPreservesTheBorderFields(uint bits, bool usesHeap)
+    {
+        var load = ResourceTrackerTests.LaneIndexedSamplerProgram().Instructions.TakeWhile(i => i.Pc < 32);
+        var program = Program([.. load,
+            Sop2(32, "SOrB32", 27, Gen5Operand.Scalar(27), Operand(bits)),
+            Image(36, "ImageSampleA", 8, 24) with { Words = [0xF0800709u, 0u] }, EndProgram(44)]);
+        var plan = Extract(program, stage: ShaderStage.Pixel, bindlessNullDescriptors: true, bindlessHeap: true);
+        Assert.Equal(usesHeap, plan.HeapRecords.Any(record => record.Sampler));
+        Assert.Equal(!usesHeap, plan.NullBindlessDescriptorPcs.Contains(36u));
+    }
+
     // With both opt-ins, a heap record is read from the heap and not as null.
     [Fact]
     public void AHeapRecordIsNotReadAsNull()

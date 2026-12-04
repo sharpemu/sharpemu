@@ -3,6 +3,7 @@
 
 using SharpEmu.ShaderCompiler;
 using SharpEmu.ShaderCompiler.Resources;
+using SharpEmu.ShaderCompiler.Vulkan;
 using Xunit;
 using static SharpEmu.ShaderCompiler.Tests.Resources.ResourceTestProgram;
 
@@ -15,6 +16,64 @@ public sealed class ResourceMaterializerTests
     private const uint Format11x2x10Uint = 34;
     private const uint Format8x2Uscaled = 16;
     private const uint ImageType2D = 9;
+
+    // A sampled image whose material key a shifted selector reaches is a heap record when the bindless heap is set, as
+    // without the shifted form; only a host without the heap enumerates its material table.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ShiftIndexedSampledImagesAreHeapRecordsWithTheHeap(bool bindlessHeap)
+    {
+        var original = ResourceTrackerTests.IndirectImageProgram(false, laneKey: true);
+        var program = Program(original.Instructions.Select(i =>
+            i.Opcode == "SMulI32" ? Sop2(i.Pc, "SLshlB32", 10, Gen5Operand.Scalar(9), Operand(2)) : i).ToArray());
+        var plan = Extract(program, bindlessNullDescriptors: true, bindlessHeap: bindlessHeap);
+        Assert.Equal(bindlessHeap ? 0 : 1, plan.IndirectImages.Count);
+        Assert.Equal(bindlessHeap ? 1 : 0, plan.HeapRecords.Count);
+        // The multiplied selector keeps its table with the heap set.
+        Assert.Single(Extract(original, bindlessNullDescriptors: true, bindlessHeap: true).IndirectImages);
+    }
+
+    [Theory]
+    [InlineData(0u)]
+    [InlineData(4u)]
+    public void ShiftIndexedStorageImagesReadTheSelectedTableEntries(uint stride)
+    {
+        var original = ResourceTrackerTests.IndirectImageProgram(false, laneKey: true);
+        var instructions = original.Instructions.Select(i => i.Opcode switch
+        {
+            "SMulI32" => Sop2(i.Pc, "SLshlB32", 10, Gen5Operand.Scalar(9), Operand(2)),
+            "ImageSample" => Image(i.Pc, "ImageStore", 16),
+            _ => i,
+        }).ToArray();
+        var program = Program(instructions);
+        // The bindless heap serves sampled images only: a stored image keeps the table with the heap set too.
+        Assert.Single(Extract(program, bindlessNullDescriptors: true, bindlessHeap: true).IndirectImages);
+        var plan = Extract(program, bindlessNullDescriptors: true);
+        Assert.Single(plan.IndirectImages);
+        Assert.Empty(plan.NullBindlessDescriptorPcs);
+        uint[] userData = [0x1000, stride << 16, stride == 0 ? 12u : 3u, 0, 0x2000, 32u << 16, 3, 0, 0];
+        var memory = ResourceTrackerTests.LinearMemory();
+        memory.At(0x1004) = 2;
+        memory.At(0x1008) = 1;
+        var first = ResourceTrackerTests.ImageDescriptor();
+        var second = first.ToArray();
+        second[0]++;
+        ResourceTrackerTests.WriteImage(memory, 0x2020, first);
+        ResourceTrackerTests.WriteImage(memory, 0x2040, second);
+        var snapshot = new ResourceSnapshot();
+        var specialization = new ResourceSpecialization();
+        Assert.True(ResourceMaterializer.Materialize(plan, Inputs(userData, readCleanMemory: memory.Read),
+            ref snapshot, ref specialization));
+        Assert.Contains(snapshot.Images, words => words.SequenceEqual(first));
+        Assert.Contains(snapshot.Images, words => words.SequenceEqual(second));
+        Assert.Contains(specialization.Images, image => image.IndirectSearchIterations > 0);
+        var resources = ResourceMaterializer.ApplyTo(plan, specialization);
+        var layout = BindingLayout.Allocate(resources.Info, BindingLayout.CollectUserDataRegisters(program, 0, 64),
+            usesGlobalDataShare: false, usesFlattenedTable: true, usesShaderBase: false);
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(new ShaderCompileRequest(plan, resources, layout), out var shader, out var error), error);
+        Assert.Contains((ushort)SpirvOp.ImageWrite, new SpirvModuleInspector(shader.Spirv).Opcodes);
+    }
 
     [Theory]
     [InlineData(32)]

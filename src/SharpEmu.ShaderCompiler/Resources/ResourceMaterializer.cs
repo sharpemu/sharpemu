@@ -1461,11 +1461,6 @@ public static partial class ResourceMaterializer
         }
 
         var materialStride = (material.Dwords[1] >> 16) & 0x3FFF;
-        if (materialStride != indirect.SelectorStride)
-        {
-            return false;
-        }
-
         var period = 1ul << 32;
         var step = (ulong)BigInteger.GreatestCommonDivisor(indirect.SelectorStride, period);
         var residue = indirect.SelectorOffset % step;
@@ -1520,13 +1515,20 @@ public static partial class ResourceMaterializer
         }
         // A loop counter walks the table record by record: the keys are the ones its records hold, not every dword
         // the stride lattice reaches. Anything past the last record reads as zero, which is key 0.
-        else if (indirect.SharedSelector && records <= MaxIndirectImageProbes)
+        else if (indirect.SharedSelector && materialStride == indirect.SelectorStride && records <= MaxIndirectImageProbes)
         {
             offsets = Enumerable.Range(0, (int)records).Select(index => (ulong)unchecked(indirect.SelectorOffset + (uint)index * materialStride));
         }
-        else if (!indirect.SharedSelector && probeCount <= MaxIndirectImageProbes)
+        // SMEM takes a byte offset. A raw V# (or a differently strided view) still
+        // reaches the offsets determined by the shader's arithmetic.
+        else if (probeCount <= MaxIndirectImageProbes)
         {
             offsets = Enumerable.Range(0, (int)probeCount).Select(index => residue + (ulong)index * step);
+        }
+        else if (materialStride != indirect.SelectorStride || image.Written)
+        {
+            failure = ResourceMaterializationFailure.ImageCapacityExceeded;
+            return false;
         }
         else
         {
@@ -1877,21 +1879,6 @@ public static partial class ResourceMaterializer
 
     private static bool RequiresPointSampler(ImageNumericClass numericClass, uint conversionFormat) =>
         numericClass == ImageNumericClass.Sint || conversionFormat != GuestImageFormat.Invalid;
-
-    // The depth compare function (sampler word 0, bits 12..14) of the sampler paired
-    // with an image; an image sampled with comparison always has one.
-    private static int SamplerCompareFunction(ShaderResourceInfo info, MaterializedSnapshot snapshot, uint image)
-    {
-        foreach (var pair in info.SampledPairs)
-        {
-            if (pair.Image == image && pair.Sampler < snapshot.Samplers.Length && snapshot.Samplers[pair.Sampler].Length != 0)
-            {
-                return (int)((snapshot.Samplers[pair.Sampler][0] >> 12) & 0x7);
-            }
-        }
-
-        return 0;
-    }
 
     private static uint StorageMipCount(ImageResource image, ReadOnlySpan<uint> descriptor)
     {

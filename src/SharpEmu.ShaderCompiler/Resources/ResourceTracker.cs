@@ -1329,7 +1329,8 @@ public sealed partial class ResourceTracker
             if ((memory.Kind == MemoryResourceKind.ScalarBuffer && !IsHostBufferHandle(access.Handle)) ||
                 (memory.Kind == MemoryResourceKind.Buffer &&
                     (IsDeviceLoadedBufferHandle(access.Handle) ||
-                     (!memory.Opcode.StartsWith("TBuffer", StringComparison.Ordinal) && IsLaneDerivedBufferHandle(access.Handle)))))
+                     (IsLaneDerivedBufferHandle(access.Handle, out var laneCountOnly) &&
+                      (!memory.Opcode.StartsWith("TBuffer", StringComparison.Ordinal) || (laneCountOnly && IsDeviceTypedLoad(memory)))))))
             {
                 memory.DeviceDescriptor = true;
                 NoteDeviceAddresses(memory);
@@ -1364,9 +1365,8 @@ public sealed partial class ResourceTracker
             {
                 // Past the binding budget the access reads its V# from its SGPRs when it
                 // runs, as the hardware does, and goes through the device-address table.
-                // Typed stores and packed D16 stores still need a native binding.
-                if (memory.Opcode.StartsWith("TBuffer", StringComparison.Ordinal) ||
-                    (memory.Formatted && memory.Access != MemoryAccess.Read && !deviceFormatStore))
+                // Typed stores and the D16 forms of typed loads and formatted stores still need a native binding.
+                if (NeedsBufferBinding(memory) && !HasDeviceDescriptorLowering(memory))
                 {
                     throw Failure(memory.Pc, $"buffer resource limit exceeded for {memory.Opcode}");
                 }
@@ -1704,12 +1704,13 @@ public sealed partial class ResourceTracker
 
             if (memory.NeedsSampler && access.SamplerHandle is { } samplerHandle)
             {
-                TryPlanHeapRecord(samplerHandle, sampler: true, memory.Pc);
+                TryPlanHeapRecord(samplerHandle, sampler: true, memory.Pc,
+                    sampleAdjust: (memory.ImageSampleFlags & ImageSampleFlags.Adjust) != 0);
             }
         }
     }
 
-    private void TryPlanHeapRecord(ScalarValue handle, bool sampler, uint pc)
+    private void TryPlanHeapRecord(ScalarValue handle, bool sampler, uint pc, bool sampleAdjust = false)
     {
         var width = sampler ? 4 : 8;
         var expected = sampler ? ScalarValueKind.SamplerHandle : ScalarValueKind.ImageHandle;
@@ -1719,6 +1720,14 @@ public sealed partial class ResourceTracker
         }
 
         var reads = handle.Operands.Select(Invariant).ToArray();
+        // A heap record is shared by every access through this handle. Strip adjust-only
+        // bits for the host sampler only if every consumer uses the adjust instruction.
+        if (sampleAdjust && reads[3].Kind != ScalarValueKind.ScalarBufferWord &&
+            !Enumerable.Range(0, _plan.Accesses.Length).Any(i => ReferenceEquals(_plan.Accesses[i]?.SamplerHandle, handle) &&
+                (_plan.Memory[i].ImageSampleFlags & ImageSampleFlags.Adjust) == 0))
+        {
+            reads[3] = Invariant(CanonicalizeSampleAdjustDword3(reads[3]));
+        }
         var first = ScalarReadMemory(reads[0], out _);
         if (first is null)
         {
@@ -1945,10 +1954,14 @@ public sealed partial class ResourceTracker
             }
         }
 
-        if (value.Kind != ScalarValueKind.Operation || value.Operation != ScalarOperation.IMul32)
+        if (value.Kind != ScalarValueKind.Operation) return false;
+        if (allowShift && value.Operation == ScalarOperation.ShiftLeft32 && value.Operands[1].IsConstant)
         {
-            return false;
+            selector = value.Operands[0];
+            stride = 1u << (int)(value.Operands[1].ConstantU32 & 31);
+            return true;
         }
+        if (value.Operation != ScalarOperation.IMul32) return false;
 
         if (value.Operands[0].IsConstant)
         {
