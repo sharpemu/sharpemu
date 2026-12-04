@@ -109,6 +109,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
     public Device Device { get; }
 
     public Queue Queue { get; }
+    public Queue ReadbackQueue { get; private init; }
 
     public uint QueueFamily { get; }
 
@@ -472,13 +473,14 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             VertexPipelineStoresAndAtomics = baseFeatures.VertexPipelineStoresAndAtomics,
             FragmentStoresAndAtomics = baseFeatures.FragmentStoresAndAtomics,
         };
-        var priority = 1f;
+        var priorities = stackalloc float[2] { 1f, 1f };
+        var queueCount = Math.Min(families[family].QueueCount, 2u);
         var queueInfo = new DeviceQueueCreateInfo
         {
             SType = StructureType.DeviceQueueCreateInfo,
             QueueFamilyIndex = family,
-            QueueCount = 1,
-            PQueuePriorities = &priority,
+            QueueCount = queueCount,
+            PQueuePriorities = priorities,
         };
         timelineFeatures.TimelineSemaphore = true;
         vulkan13Features = new PhysicalDeviceVulkan13Features
@@ -664,8 +666,10 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
         }
 
         vk.GetDeviceQueue(device, family, 0, out var queue);
+        vk.GetDeviceQueue(device, family, queueCount - 1, out var readbackQueue);
         var result = new HeadlessVulkan(vk, instance, physical, device, queue, family, apiVersion, enabledFeatures, dynamicRendering)
         {
+            ReadbackQueue = readbackQueue,
             MemoryBudgetSupported = useMemoryBudget,
             SupportsFragmentShaderBarycentric = barycentric,
             SupportsStencilExport = useStencilExport,
