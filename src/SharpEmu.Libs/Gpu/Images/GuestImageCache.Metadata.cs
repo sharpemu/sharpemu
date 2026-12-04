@@ -18,7 +18,7 @@ public sealed partial class GuestImageCache
     private static long _dccSlicesCleared;
 
     public static string TakeDccReport() => FormattableString.Invariant(
-        $"[PERF][DCC_SYNC] gpu_syncs={Interlocked.Exchange(ref _dccSyncs, 0)} cleared={Interlocked.Exchange(ref _dccSlicesCleared, 0)} mixed={Interlocked.Exchange(ref _dccSlicesMixed, 0)} undecodable={Interlocked.Exchange(ref _dccSlicesUndecodable, 0)}");
+        $"[PERF][DCC_SYNC] gpu_syncs={Interlocked.Exchange(ref _dccSyncs, 0)} cleared={Interlocked.Exchange(ref _dccSlicesCleared, 0)} mixed={Interlocked.Exchange(ref _dccSlicesMixed, 0)} undecodable={Interlocked.Exchange(ref _dccSlicesUndecodable, 0)} key_writes={TakeMetadataByteWrites()} key_write_joins={Interlocked.Exchange(ref _metadataByteWriteMatches, 0)} late_skipped={Interlocked.Exchange(ref _dccLateClearsSkipped, 0)}");
 
     private unsafe void MaterializeDccClear(
         ResourceSlotIdentifier imageIdentifier,
@@ -152,13 +152,41 @@ public sealed partial class GuestImageCache
                     continue;
                 }
 
-                Interlocked.Increment(ref _dccSlicesCleared);
+                // A fast clear stands for the state of the surface when its keys were written. When the host wrote them (a
+                // compute clear turned into a fill) and the GPU wrote the surface after that, this lookup comes late: the clear
+                // was due before those writes, and making it now would erase them (a G-buffer written by a prepass after its
+                // keys were filled lost that pass's output for the frame). The keys are consumed without the clear.
+                bool late;
+                using (var held = _lock.Hold())
+                {
+                    var keys = _dccKeyFills.Newest(address, sliceSize);
+                    late = keys >= 0 && writtenBefore[(int)slice] > keys;
+                    // The fill below consumes the keys and their record; a display surface keeps both for its next lookup.
+                    if (request.Role != ImageRole.DisplaySurface)
+                    {
+                        _dccKeyFills.Forget(address, sliceSize);
+                    }
+                }
+
+                if (late)
+                {
+                    Interlocked.Increment(ref _dccLateClearsSkipped);
+                }
+                else
+                {
+                    Interlocked.Increment(ref _dccSlicesCleared);
+                }
 
                 // The fill that consumes the code is a GPU write into the surface's allocation. When the image's range covers the metadata it marks the image stale,
                 // so it comes first: the clear, which takes the ownership, has the last word.
                 if (request.Role != ImageRole.DisplaySurface)
                 {
                     _bufferCache.FillDccMetadata(address, sliceSize, uint.MaxValue);
+                }
+
+                if (late)
+                {
+                    continue;
                 }
 
                 using (var held = _lock.Hold())

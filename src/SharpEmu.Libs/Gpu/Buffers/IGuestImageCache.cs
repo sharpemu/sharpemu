@@ -13,7 +13,12 @@ public interface IGuestImageCache
 
     bool ClearMetadata(ulong address);
 
+    bool MayOverlapMetadata(ulong address, ulong size);
+
     bool OverlapsDccMetadata(ulong address, ulong size);
+
+    // DCC clear keys reached guest memory over the range in stream order (GuestImageCache.NoteMetadataBytesWritten).
+    void NoteMetadataBytesWritten(ulong address, ulong size) { }
 
     void TraceMetadataFill(ulong address, ulong size, uint value) { }
 
@@ -31,6 +36,10 @@ public interface IGuestImageCache
 
     // A possible shader write through a raw buffer: only images that copy memory become stale.
     void InvalidateMemoryCopiesFromGpu(ulong address, ulong size) { }
+
+    // A device-address store the write scan reported somewhere in these pages: images that copy memory take the new bytes;
+    // GPU-modified images keep their contents.
+    void InvalidateMemoryCopiesFromDeviceWrite(ulong address, ulong size) { }
 
     bool TrySynchronizeBufferFromImage(GpuBuffer buffer, ulong address, ulong size);
 

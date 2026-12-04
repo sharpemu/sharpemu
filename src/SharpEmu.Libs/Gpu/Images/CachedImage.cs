@@ -535,6 +535,9 @@ public sealed unsafe partial class CachedImage : IDisposable
 
     private static long _gpuWriteCounter;
 
+    // The newest GPU write sequence handed out so far, to every image.
+    internal static long CurrentGpuWriteSequence => Volatile.Read(ref _gpuWriteCounter);
+
     // Orders GPU writes between images; bumped whenever an acquire lets the GPU write this image.
     public long GpuWriteSequence { get; private set; }
 
