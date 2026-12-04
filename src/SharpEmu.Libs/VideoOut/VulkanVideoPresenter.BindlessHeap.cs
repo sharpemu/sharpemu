@@ -966,7 +966,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     native[0] &= ~(0x7u << 12);
                 }
 
-                sampler = _samplerStore.GetSampler(new SamplerDescriptorWords(native), integerView: false);
+                sampler = _samplerStore.GetSampler(new SamplerDescriptorWords(native), integerView: false,
+                    depthCompare: entry.Slot == BindlessHeap.CompareSamplerSlot);
                 entry.Resolved = true;
             }
 
