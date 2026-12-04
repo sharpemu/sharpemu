@@ -111,6 +111,10 @@ public static partial class Gen5SpirvTranslator
         private readonly bool _hasIndirectControlFlow;
         private readonly Dictionary<uint, Dictionary<uint, uint>> _savedLaneValues = new();
         private readonly bool _usesBufferAtomics;
+        // The program loads buffers past its wave's cache (GLC): other thread groups write what it waits for.
+        private readonly bool _usesGlcBufferLoads;
+        // The program walks a BVH (it has a ray intersection): a device page no buffer backs yet reads as all ones there.
+        private readonly bool _walksBvh;
         private readonly bool _usesCoherentBufferPairs;
         private readonly bool _usesBufferQwordAtomics;
 
@@ -4605,7 +4609,7 @@ public static partial class Gen5SpirvTranslator
                     : IAdd(dwordAddress, UInt(index));
                 StoreV(
                     control.VectorData + index,
-                    LoadBufferWord(bindingIndex, indexedDwordAddress));
+                    LoadBufferWord(bindingIndex, indexedDwordAddress, control.Glc));
             }
 
             return true;
@@ -10139,14 +10143,14 @@ public static partial class Gen5SpirvTranslator
                 _ => _vec4Type,
             };
 
-        private uint LoadBufferWord(int binding, uint dwordAddress)
+        private uint LoadBufferWord(int binding, uint dwordAddress, bool volatileAccess = false)
         {
             // robustBufferAccess2 reads zero past the view's range, as the selects below do. A view ends on a whole dword
             // (StorageBufferViewRange), so the device bounds the load where ArrayLength does; a length of zero leaves both
             // unbounded. A table-block buffer is read through its device address, which robust access does not bound.
             if (_request.RobustBufferAccess2 && !_request.Bindings.UsesTableBlock)
             {
-                return Load(_uintType, BufferWordPointer(binding, RobustDwordIndex(dwordAddress)));
+                return Load(_uintType, BufferWordPointer(binding, RobustDwordIndex(dwordAddress)), volatileAccess);
             }
 
             var inRange = IsBufferWordInRange(binding, dwordAddress);
@@ -10156,7 +10160,7 @@ public static partial class Gen5SpirvTranslator
                 inRange,
                 dwordAddress,
                 UInt(0));
-            var value = Load(_uintType, BufferWordPointer(binding, safeAddress));
+            var value = Load(_uintType, BufferWordPointer(binding, safeAddress), volatileAccess);
             return _module.AddInstruction(
                 SpirvOp.Select,
                 _uintType,
@@ -10192,14 +10196,14 @@ public static partial class Gen5SpirvTranslator
                 IsBufferPairInRange(binding, dwordAddress, pairIndex),
                 () =>
                 {
-                    var pair = Load(_uvec2Type, BufferPairPointer(binding, pairIndex));
+                    var pair = Load(_uvec2Type, BufferPairPointer(binding, pairIndex), volatileAccess: true);
                     StoreV(register, _module.AddInstruction(SpirvOp.CompositeExtract, _uintType, pair, 0));
                     StoreV(register + 1, _module.AddInstruction(SpirvOp.CompositeExtract, _uintType, pair, 1));
                 },
                 () =>
                 {
-                    StoreV(register, LoadBufferWord(binding, dwordAddress));
-                    StoreV(register + 1, LoadBufferWord(binding, IAdd(dwordAddress, UInt(1))));
+                    StoreV(register, LoadBufferWord(binding, dwordAddress, volatileAccess: true));
+                    StoreV(register + 1, LoadBufferWord(binding, IAdd(dwordAddress, UInt(1)), volatileAccess: true));
                 });
         }
 
@@ -10716,7 +10720,11 @@ public static partial class Gen5SpirvTranslator
             _execFullPcs ??= Ir.Gen5ExecFullAnalysis.Analyze(AnalysisProgram, wave32: _waveLaneCount == 32);
             if (_execFullPcs.Contains(writePc))
             {
-                return true;
+                _execFullPcs ??= Ir.Gen5ExecFullAnalysis.Analyze(AnalysisProgram, wave32: _waveLaneCount == 32);
+                if (_execFullPcs.Contains(writePc))
+                {
+                    return true;
+                }
             }
 
             _execSubsets ??= new Ir.Gen5ExecSubsetAnalysis(AnalysisProgram, wave32: _waveLaneCount == 32);
@@ -10815,7 +10823,7 @@ public static partial class Gen5SpirvTranslator
             Store(PackedHalfPointer(register), value);
         }
 
-        private uint Load(uint type, uint pointer)
+        private uint Load(uint type, uint pointer, bool volatileAccess = false)
         {
             if (pointer == 0)
             {
@@ -10832,9 +10840,15 @@ public static partial class Gen5SpirvTranslator
                     UInt(0));
             }
 
+            // A volatile load (memory access 0x1) is made each time it runs: a guest load past the wave's cache can poll a
+            // word another thread group writes, and a copy merged with an earlier read or hoisted out of the loop that
+            // waits for the word would never see the write.
+            var access = volatileAccess ? 1u : 0u;
             return _physicalPointers.Contains(pointer) || _alignedPointers.Contains(pointer)
-                ? _module.AddInstruction(SpirvOp.Load, type, pointer, 2u, 4u)
-                : _module.AddInstruction(SpirvOp.Load, type, pointer);
+                ? _module.AddInstruction(SpirvOp.Load, type, pointer, access | 2u, 4u)
+                : volatileAccess
+                    ? _module.AddInstruction(SpirvOp.Load, type, pointer, access)
+                    : _module.AddInstruction(SpirvOp.Load, type, pointer);
         }
 
         private void Store(uint pointer, uint value)
