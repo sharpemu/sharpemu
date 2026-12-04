@@ -6426,36 +6426,18 @@ public static partial class Gen5SpirvTranslator
                 _floatType,
                 signedRaw);
 
-            var unorm = Bitcast(
-                _uintType,
-                _module.AddInstruction(
-                    SpirvOp.FDiv,
-                    _floatType,
-                    unsignedFloat,
-                    _module.AddInstruction(
-                        SpirvOp.ConvertUToF,
-                        _floatType,
-                        lowMask)));
-            var signedMaximum = ShiftRightLogical(lowMask, UInt(1));
-            var snormFloat = _module.AddInstruction(
-                SpirvOp.FDiv,
-                _floatType,
-                signedFloat,
-                _module.AddInstruction(
-                    SpirvOp.ConvertUToF,
-                    _floatType,
-                    signedMaximum));
-            snormFloat = _module.AddInstruction(
-                SpirvOp.Select,
-                _floatType,
-                _module.AddInstruction(
-                    SpirvOp.FOrdLessThan,
-                    _boolType,
-                    snormFloat,
-                    Float(-1f)),
-                Float(-1f),
-                snormFloat);
-            var snorm = Bitcast(_uintType, snormFloat);
+            var mayNormalize = !_module.TryGetConstantValue(numberFormat, out var knownFormat) || knownFormat <= 1;
+            var normalized = raw;
+            if (mayNormalize)
+            {
+                var signed = Equal(numberFormat, 1);
+                var negative = _module.AddInstruction(SpirvOp.LogicalAnd, _boolType, signed,
+                    IsNotZero(BitwiseAnd(signedBits, UInt(0x80000000))));
+                var magnitude = SelectU(negative, Ext(38, _uintType, ISubU(UInt(0), signedBits),
+                    ShiftRightLogical(lowMask, UInt(1))), raw);
+                var width = SelectU(signed, ISubU(bitCount, UInt(1)), bitCount);
+                normalized = BitwiseOr(SpirvNormalized.DecodeMagnitude(_module, _glsl, magnitude, width), SelectU(negative, UInt(0x80000000), UInt(0)));
+            }
             var uscaled = Bitcast(_uintType, unsignedFloat);
             var sscaled = Bitcast(_uintType, signedFloat);
 
@@ -6501,8 +6483,7 @@ public static partial class Gen5SpirvTranslator
                 floating);
 
             var result = raw;
-            result = SelectUInt(numberFormat, 0, unorm, result);
-            result = SelectUInt(numberFormat, 1, snorm, result);
+            result = SelectU(UCmp(SpirvOp.ULessThanEqual, numberFormat, UInt(1)), normalized, result);
             result = SelectUInt(numberFormat, 2, uscaled, result);
             result = SelectUInt(numberFormat, 3, sscaled, result);
             result = SelectUInt(numberFormat, 4, raw, result);
