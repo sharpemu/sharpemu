@@ -195,6 +195,28 @@ public sealed class TextureTransferLayoutTests
         Assert.True(checkedCount > 30);
     }
 
+    // The pixel output of a 5_5_5_1 target follows its host image: A1R5G5B5 with the first component in the blue bits.
+    [Theory]
+    [InlineData(ChannelOrder.Standard, 0xC4A1u)]
+    [InlineData(ChannelOrder.Alternate, 0x84B1u)]
+    [InlineData(ChannelOrder.Reversed, 0x163Fu)]
+    [InlineData(ChannelOrder.AlternateReversed, 0x943Fu)]
+    public void RenderTargetFormats_FiveFiveFiveOnePixelOutputMatchesItsHostImage(ChannelOrder order, uint expectedTexel)
+    {
+        var target = TextureTransferLayout.RenderTargetFormat(ChannelLayout.Bits5_5_5_1, ChannelType.UNorm, order);
+        Assert.True(SharpEmu.Libs.VideoOut.VulkanVideoPresenter.TryDecodeRenderTargetFormat(
+            (uint)ChannelLayout.Bits5_5_5_1, (uint)ChannelType.UNorm, (uint)order, out var output));
+        Assert.Equal(Format.A1R5G5B5UnormPack16, target.HostFormat);
+        Assert.Equal(target.HostFormat, output.Format);
+        Assert.Equal(KindOf(target.HostFormat), output.OutputKind);
+        Assert.Equal(target.ExportMapping.Packed, output.ExportMapping.Packed);
+
+        uint[] rgba = [1, 5, 17, 31];
+        uint Channel(uint component) => rgba[output.ExportMapping.Map(component)];
+        var texel = ((Channel(3) >> 4) << 15) | (Channel(0) << 10) | (Channel(1) << 5) | Channel(2);
+        Assert.Equal(expectedTexel, texel);
+    }
+
     [Fact]
     public void RenderTargetFormats_CombineHostSwizzleAndOrder()
     {
