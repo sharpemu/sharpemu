@@ -9,6 +9,7 @@ namespace SharpEmu.Libs.Gpu.Buffers;
 
 public sealed partial class GuestBufferCache
 {
+
     // A reservation always belongs to one immutable buffer. Retire replaced generations after the render
     // preparation closes and its commands (including priority readbacks) have completed.
     private sealed class TransferRing

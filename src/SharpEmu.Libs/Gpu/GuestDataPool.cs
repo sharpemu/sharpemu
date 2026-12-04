@@ -27,6 +27,7 @@ internal static class GuestDataPool
     public static (int LeaseCount, ulong CachedBytes) DiagnosticStats() =>
         ((BoundedByteArrayPool)Shared).Stats();
 
+
     private sealed class BoundedByteArrayPool : ArrayPool<byte>
     {
         private readonly object _gate = new();
