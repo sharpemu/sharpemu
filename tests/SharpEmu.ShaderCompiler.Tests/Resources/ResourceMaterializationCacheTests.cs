@@ -349,7 +349,7 @@ public sealed class ResourceMaterializationCacheTests
             words[7] = 0x2_0000;
             uint[] userData = [resourceTable, 0, 0, 0, 0, 0, 0, 0, 0];
             Assert.True(RunWords(cache, plan, memory, userData, out var snapshot));
-            Assert.Equal([new BindlessHeapDescriptor(false, heap, 49, 440)], snapshot.Heaps);
+            Assert.Equal([new BindlessHeapDescriptor(false, heap, 49, 440)], snapshot.Heaps.Select(static view => view with { Demand = 0 }));
         }
 
         Assert.True(cache.Hits + cache.TableRefreshes > 0, $"hits={cache.Hits} misses={cache.Misses} refreshes={cache.TableRefreshes}");

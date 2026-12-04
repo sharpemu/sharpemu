@@ -173,6 +173,7 @@ internal static unsafe partial class VulkanVideoPresenter
         // The copy in flight holds the request words; the next copy is to (a shader raised the request flag).
         private bool _heapRequestsInCopy;
         private bool _heapRequestsWanted;
+        private int _heapRequestReports;
         private uint[] _heapMarked = [];
         // The element classes the feedback buffer holds (BindlessHeap.ClassCode).
         private uint[] _heapClasses = [];
@@ -667,7 +668,12 @@ internal static unsafe partial class VulkanVideoPresenter
                         continue;
                     }
 
-                    views.Request(region.Heap, requests[word]);
+                    views.Request(region.Demand, requests[word]);
+                    if (_heapRequestReports++ < 32)
+                    {
+                        Console.Error.WriteLine(
+                            $"[GPU][INFO] Heap view grows on demand: view=0x{region.Demand:X16} heap=0x{region.Heap.Base:X16} records={region.View.Records}->{requests[word]}");
+                    }
                 }
             }
         }
