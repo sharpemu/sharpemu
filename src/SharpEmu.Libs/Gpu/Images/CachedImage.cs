@@ -422,6 +422,12 @@ public sealed unsafe partial class CachedImage : IDisposable
         return usage;
     }
 
+    // This native R8 image holds the resolved stencil aspect saved when its depth target split.
+    internal bool HoldsSplitStencil;
+
+    // The target of the other kind kept apart over the same memory (GuestImageCache.KeepsTargetAliasApart).
+    internal CachedImage? KeptAlias;
+
     public void AssociateDepth(ResourceSlotIdentifier depthImage) => DepthOwner = depthImage;
 
     internal ulong LastCpuWriteAddress { get; private set; }

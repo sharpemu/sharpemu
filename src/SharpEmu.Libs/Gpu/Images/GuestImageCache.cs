@@ -303,7 +303,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
                 viewMip = -1;
                 viewLayer = -1;
                 var mergedDescription = result.IsValid ? _slots[result].Description : request.Description;
-                var overlap = ResolveOverlap(mergedDescription, request.Role, candidate, result);
+                var overlap = ResolveOverlap(mergedDescription, request.Role, candidate, result, exactFormat);
                 if (overlap.Image.IsValid)
                 {
                     result = overlap.Image;

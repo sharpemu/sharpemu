@@ -96,23 +96,16 @@ public sealed partial class GuestImageCache
         }
     }
 
-    // Converts between 16-bit color and the widened depth format through two temporary buffers.
+    // Pack or unpack a 16-bit guest surface when its depth/stencil attachment has a wider host depth plane.
     private bool CopyDepth16(CachedImage destination, CachedImage source)
     {
-        var sourceDepth = source.Description.IsDepth;
-        var destinationDepth = destination.Description.IsDepth;
-        if (sourceDepth == destinationDepth)
-        {
+        var sourceWide = DepthFormatRule.AspectTransferBytes(source.Backing.Format) == sizeof(uint);
+        var wide = sourceWide ? source : destination;
+        var narrow = sourceWide ? destination : source;
+        var transferBytes = DepthFormatRule.AspectTransferBytes(wide.Backing.Format);
+        if (wide.Description.BytesPerBlock != sizeof(ushort) || narrow.Description.BytesPerBlock != sizeof(ushort) ||
+            transferBytes != sizeof(uint) || (narrow.Description.IsDepth && narrow.Backing.Format != Format.D16Unorm))
             return false;
-        }
-
-        var depth = sourceDepth ? source : destination;
-        var color = sourceDepth ? destination : source;
-        var transferBytes = DepthFormatRule.AspectTransferBytes(depth.Backing.Format);
-        if (depth.Description.BytesPerBlock != sizeof(ushort) || color.Description.BytesPerBlock != sizeof(ushort) || transferBytes != sizeof(uint))
-        {
-            return false;
-        }
 
         if (source.Backing.Samples != 1 || destination.Backing.Samples != 1 ||
             source.Description.Resources.Levels != 1 || destination.Description.Resources.Levels != 1 ||
@@ -124,55 +117,55 @@ public sealed partial class GuestImageCache
                 $"sourceLevels={source.Description.Resources.Levels} destinationLevels={destination.Description.Resources.Levels} sourceLayers={source.Description.Resources.Layers} destinationLayers={destination.Description.Resources.Layers}.");
         }
 
-        var layers = depth.Description.Resources.Layers;
-        var depthSlice = (ulong)depth.Description.Pitch * depth.Description.Extent.Height * transferBytes;
-        var colorSlice = (ulong)color.Description.Pitch * color.Description.Extent.Height * sizeof(ushort);
-        if (layers == 0 || depthSlice > ulong.MaxValue / layers || colorSlice > ulong.MaxValue / layers)
+        var layers = wide.Description.Resources.Layers;
+        var wideSlice = (ulong)wide.Description.Pitch * wide.Description.Extent.Height * transferBytes;
+        var narrowSlice = ((ulong)narrow.Description.Pitch * narrow.Description.Extent.Height * sizeof(ushort) + 3) & ~3UL;
+        if (layers == 0 || wideSlice > ulong.MaxValue / layers || narrowSlice > ulong.MaxValue / layers)
         {
-            throw SubmissionScheduler.Fatal($"The 16-bit depth conversion size overflows: layers={layers} depthSlice={depthSlice} colorSlice={colorSlice}.");
+            throw SubmissionScheduler.Fatal($"The 16-bit depth conversion size overflows: layers={layers} wideSlice={wideSlice} narrowSlice={narrowSlice}.");
         }
 
-        var depthSize = depthSlice * layers;
-        var colorSize = colorSlice * layers;
-        var depthCopies = new BufferImageCopy[layers];
-        var colorCopies = new BufferImageCopy[layers];
+        var wideSize = wideSlice * layers;
+        var narrowSize = narrowSlice * layers;
+        var wideCopies = new BufferImageCopy[layers];
+        var narrowCopies = new BufferImageCopy[layers];
         for (uint layer = 0; layer < layers; layer++)
         {
-            depthCopies[layer] = new BufferImageCopy
+            wideCopies[layer] = new BufferImageCopy
             {
-                BufferOffset = depthSlice * layer,
-                BufferRowLength = depth.Description.Pitch,
-                BufferImageHeight = depth.Description.Extent.Height,
+                BufferOffset = wideSlice * layer,
+                BufferRowLength = wide.Description.Pitch,
+                BufferImageHeight = wide.Description.Extent.Height,
                 ImageSubresource = new ImageSubresourceLayers(ImageAspectFlags.DepthBit, 0, layer, 1),
-                ImageExtent = depth.Description.Extent,
+                ImageExtent = wide.Description.Extent,
             };
-            colorCopies[layer] = new BufferImageCopy
+            narrowCopies[layer] = new BufferImageCopy
             {
-                BufferOffset = colorSlice * layer,
-                BufferRowLength = color.Description.Pitch,
-                BufferImageHeight = color.Description.Extent.Height,
-                ImageSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, 0, layer, 1),
-                ImageExtent = color.Description.Extent,
+                BufferOffset = narrowSlice * layer,
+                BufferRowLength = narrow.Description.Pitch,
+                BufferImageHeight = narrow.Description.Extent.Height,
+                ImageSubresource = new ImageSubresourceLayers(narrow.Description.IsDepth ? ImageAspectFlags.DepthBit : ImageAspectFlags.ColorBit, 0, layer, 1),
+                ImageExtent = narrow.Description.Extent,
             };
         }
 
-        var depthBuffer = _tiler.GetScratchBuffer(depthSize);
-        var colorBuffer = _tiler.GetScratchBuffer(colorSize);
+        var wideBuffer = _tiler.GetScratchBuffer(wideSize);
+        var narrowBuffer = _tiler.GetScratchBuffer(narrowSize);
         var widenLayout = new DepthConversionLayout
         {
-            Width = depth.Description.Extent.Width,
-            Height = depth.Description.Extent.Height,
+            Width = wide.Description.Extent.Width,
+            Height = wide.Description.Extent.Height,
             Layers = layers,
-            SourceRowStride = (ulong)color.Description.Pitch * sizeof(ushort),
-            TargetRowStride = (ulong)depth.Description.Pitch * transferBytes,
-            SourceSliceStride = colorSlice,
-            TargetSliceStride = depthSlice,
+            SourceRowStride = (ulong)narrow.Description.Pitch * sizeof(ushort),
+            TargetRowStride = (ulong)wide.Description.Pitch * transferBytes,
+            SourceSliceStride = narrowSlice,
+            TargetSliceStride = wideSlice,
         };
-        var useFloat32Depth = DepthFormatRule.AspectTransferFormat(depth.Backing.Format) == Format.D32Sfloat;
-        if (sourceDepth)
+        var useFloat32Depth = DepthFormatRule.AspectTransferFormat(wide.Backing.Format) == Format.D32Sfloat;
+        if (sourceWide)
         {
-            source.DownloadToBuffer(depthCopies, depthBuffer.Buffer, depthBuffer.Offset, depthBuffer.Size);
-            _tiler.ConvertDepth16(depthBuffer, colorBuffer, DepthConversionDirection.Narrow, useFloat32Depth, new DepthConversionLayout
+            source.DownloadToBuffer(wideCopies, wideBuffer.Buffer, wideBuffer.Offset, wideBuffer.Size);
+            _tiler.ConvertDepth16(wideBuffer, narrowBuffer, DepthConversionDirection.Narrow, useFloat32Depth, new DepthConversionLayout
             {
                 Width = widenLayout.Width,
                 Height = widenLayout.Height,
@@ -182,13 +175,13 @@ public sealed partial class GuestImageCache
                 SourceSliceStride = widenLayout.TargetSliceStride,
                 TargetSliceStride = widenLayout.SourceSliceStride,
             });
-            destination.UploadFromBuffer(colorCopies, colorBuffer.Buffer, colorBuffer.Offset, colorBuffer.Size);
+            destination.UploadFromBuffer(narrowCopies, narrowBuffer.Buffer, narrowBuffer.Offset, narrowBuffer.Size);
         }
         else
         {
-            source.DownloadToBuffer(colorCopies, colorBuffer.Buffer, colorBuffer.Offset, colorBuffer.Size);
-            _tiler.ConvertDepth16(colorBuffer, depthBuffer, DepthConversionDirection.Widen, useFloat32Depth, widenLayout);
-            destination.UploadFromBuffer(depthCopies, depthBuffer.Buffer, depthBuffer.Offset, depthBuffer.Size);
+            source.DownloadToBuffer(narrowCopies, narrowBuffer.Buffer, narrowBuffer.Offset, narrowBuffer.Size);
+            _tiler.ConvertDepth16(narrowBuffer, wideBuffer, DepthConversionDirection.Widen, useFloat32Depth, widenLayout);
+            destination.UploadFromBuffer(wideCopies, wideBuffer.Buffer, wideBuffer.Offset, wideBuffer.Size);
         }
 
         return true;
@@ -334,7 +327,7 @@ public sealed partial class GuestImageCache
         return true;
     }
 
-    private static bool DepthOverlapRecreates(in ImageDescription requested, ImageRole role, CachedImage cached)
+    private static bool DepthOverlapRecreates(in ImageDescription requested, ImageRole role, CachedImage cached, bool exactFormat)
     {
         ref readonly var cachedInfo = ref cached.Description;
         var stencilMatch = requested.HasStencil == cachedInfo.HasStencil;
@@ -375,14 +368,23 @@ public sealed partial class GuestImageCache
                 break;
             case ImageRole.DepthTarget:
                 recreate |= !cachedInfo.IsDepth;
-                recreate |= cachedInfo.IsDepth && !(stencilMatch && bppMatch);
+                // A matching combined image can keep its stencil plane while a depth-only view is bound.
+                // A widened host depth format still needs conversion to preserve the requested precision.
+                var depthAspectOnly = !exactFormat && !requested.HasStencil && cachedInfo.HasStencil &&
+                    DepthFormatRule.AspectTransferFormat(cached.Backing.Format) == requested.PixelFormat &&
+                    requested.GuestFormat == cachedInfo.GuestFormat && requested.Data == cachedInfo.Data &&
+                    requested.Type == cachedInfo.Type && requested.TileMode == cachedInfo.TileMode &&
+                    requested.Resources == cachedInfo.Resources && requested.Samples == cachedInfo.Samples &&
+                    requested.Pitch == cachedInfo.Pitch && SameExtent(requested.Extent, cachedInfo.Extent) &&
+                    SameMipLayout(requested, cachedInfo, (int)requested.Resources.Levels);
+                recreate |= cachedInfo.IsDepth && (!bppMatch || (!stencilMatch && !depthAspectOnly));
                 break;
         }
 
         return recreate;
     }
 
-    private ResourceSlotIdentifier ResolveDepthOverlap(in ImageDescription requested, ImageRole role, ResourceSlotIdentifier cachedImageIdentifier)
+    private ResourceSlotIdentifier ResolveDepthOverlap(in ImageDescription requested, ImageRole role, ResourceSlotIdentifier cachedImageIdentifier, bool exactFormat)
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageOverlap);
         var cached = _slots[cachedImageIdentifier];
@@ -392,7 +394,13 @@ public sealed partial class GuestImageCache
             return ResourceSlotIdentifier.Invalid;
         }
 
-        if (!DepthOverlapRecreates(requested, role, cached))
+        if (KeepsTargetAliasApart(requested, role, cached))
+        {
+            _keptApartTarget = cached;
+            return ResourceSlotIdentifier.Invalid;
+        }
+
+        if (!DepthOverlapRecreates(requested, role, cached, exactFormat))
         {
             return cachedImageIdentifier;
         }
@@ -471,8 +479,36 @@ public sealed partial class GuestImageCache
             Console.Error.WriteLine($"[GPU][WARN] An unequal-sample depth overlap copy is not supported: cachedSamples={cached.Backing.Samples} replacementSamples={replacement.Backing.Samples}.");
         }
 
+        if (cachedInfo.HasStencil && !requested.HasStencil && requested.IsDepth)
+            PreserveStencilBeforeDepthSplit(cachedImageIdentifier, cached);
+
         ReleaseImage(cachedImageIdentifier);
         return replacementImageIdentifier;
+    }
+
+    private void PreserveStencilBeforeDepthSplit(ResourceSlotIdentifier depthId, CachedImage depth)
+    {
+        var range = depth.Description.Stencil;
+        if (depth.Backing.Samples != 1 || depth.Backing.MipLevels != 1) return;
+        foreach (var id in FindImagesInRange(range.Address, range.Size, pageOverlap: false))
+        {
+            var plane = _slots[id];
+            if (plane.DepthOwner != depthId || plane.Description.Data != range || !plane.IsGpuModified ||
+                plane.IsDefinitelyCpuDirty || plane.IsBufferModified || plane.RawWriteAfterGpuWrite) continue;
+
+            var info = StencilPlaneDescription(plane, depth);
+            info.PixelFormat = Format.R8Uint;
+            info.Stencil = default;
+            info.Metadata = default;
+            info.MipLayout[0] = new MipLevelLayout { Size = range.Size, Pitch = info.Pitch, Height = info.Extent.Height };
+            var retainedId = InsertImage(info);
+            var retained = _slots[retainedId];
+            retained.HoldsSplitStencil = true;
+            depth.CopyStencilStorage(retained, _bufferCache.GetTransferRing(GpuBufferUsage.DeviceLocal, range.Size), writeBack: false);
+            WatchImage(retainedId);
+            TakeGpuOwnership(retained);
+            break;
+        }
     }
 
     // Whether an overlapping cached image counts as used this frame, so it is not safe to park or delete. A recurring alias
@@ -493,7 +529,37 @@ public sealed partial class GuestImageCache
                (lastUse + 1 == _collectionTick && cached.PreviousUseTick != ulong.MaxValue && cached.PreviousUseTick + 2 == _collectionTick);
     }
 
-    private OverlapResolution ResolveOverlap(in ImageDescription requested, ImageRole role, ResourceSlotIdentifier cachedImageIdentifier, ResourceSlotIdentifier mergedImageIdentifier)
+    // A title can place a color target and a depth target in the same memory and draw to both every frame. While the other
+    // target is in use, each keeps its own image, as two color aliases do (UsedThisFrameForOverlap). Replacing one with the
+    // other at each switch would refresh and copy the whole surface twice a frame, and the color target would show the
+    // copied depth bits as color. A color format that holds depth values (R32, R16) still moves between the two images, so
+    // each starts with the other's values. The serial overlap and the render workers' read-only overlap must agree. The serial
+    // lookup links the two images (CachedImage.KeptAlias), and a read that is neither target goes through the one the GPU wrote
+    // last, as the memory would read (NewerKeptAlias).
+    private bool KeepsTargetAliasApart(in ImageDescription requested, ImageRole role, CachedImage cached)
+    {
+        ref readonly var cachedInfo = ref cached.Description;
+        if (role is not (ImageRole.ColorTarget or ImageRole.DepthTarget) || requested.IsDepth == cachedInfo.IsDepth)
+        {
+            return false;
+        }
+
+        var colorFormat = requested.IsDepth ? cachedInfo.PixelFormat : requested.PixelFormat;
+        var cachedTarget = cachedInfo.IsDepth ? cached.Uses.DepthTarget : cached.Uses.RenderTarget;
+        return cachedTarget && !ViewFormatRules.IsDepthCompatible(colorFormat) && UsedThisFrameForOverlap(cached);
+    }
+
+    // The target the serial lookup kept apart from the requested one, linked to the image the lookup ends with.
+    private CachedImage? _keptApartTarget;
+
+    // The kept-apart target of the other kind that the GPU wrote after this image, for a read that is neither target.
+    private static CachedImage? NewerKeptAlias(ImageRole role, CachedImage image) =>
+        role is not (ImageRole.ColorTarget or ImageRole.DepthTarget) &&
+        image.KeptAlias is { Registered: true, IsGpuModified: true } alias && alias.GpuWriteSequence > image.GpuWriteSequence
+            ? alias
+            : null;
+
+    private OverlapResolution ResolveOverlap(in ImageDescription requested, ImageRole role, ResourceSlotIdentifier cachedImageIdentifier, ResourceSlotIdentifier mergedImageIdentifier, bool exactFormat)
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageOverlap);
         var cached = _slots.TryGet(cachedImageIdentifier);
@@ -534,7 +600,7 @@ public sealed partial class GuestImageCache
             requestedBlockExtent.Width == cachedBlockExtent.Width && requestedBlockExtent.Height == cachedBlockExtent.Height &&
             requestedBlock == cachedBlock)
         {
-            var depthImageIdentifier = ResolveDepthOverlap(requested, role, cachedImageIdentifier);
+            var depthImageIdentifier = ResolveDepthOverlap(requested, role, cachedImageIdentifier, exactFormat);
             if (depthImageIdentifier.IsValid)
             {
                 return new OverlapResolution(depthImageIdentifier);
@@ -798,12 +864,17 @@ public sealed partial class GuestImageCache
             throw SubmissionScheduler.Fatal($"A stencil association needs a depth/stencil image: address=0x{depth.Description.Data.Address:X16} format={(int)depth.Description.PixelFormat}.");
         }
 
+        // The depth image keeps its own plane record. Another image over the same memory, made after that record, holds
+        // older bytes of the plane (its own, or the guest's that a new record uploads): adopting it would put them over the
+        // stencil the GPU wrote.
         var association = ResourceSlotIdentifier.Invalid;
         foreach (var imageIdentifier in FindImagesInRange(stencil.Address, stencil.Size, pageOverlap: false))
         {
             var owner = _slots.TryGet(imageIdentifier);
             if (owner != null && owner.Description.Data == stencil &&
-                owner.Description.Extent.Equals(depth.Description.Extent))
+                (owner.Description.Extent.Equals(depth.Description.Extent) || owner.HoldsSplitStencil &&
+                    owner.Description.Extent.Width == depth.Description.Extent.Width && owner.Description.Extent.Height <= depth.Description.Extent.Height &&
+                    owner.Description.Resources.Layers == depth.Description.Resources.Layers))
             {
                 association = imageIdentifier;
                 if (owner.DepthOwner == depthImageIdentifier)
@@ -829,11 +900,12 @@ public sealed partial class GuestImageCache
         // maybe-dirty hash may resolve unchanged, so it still needs preservation.
         if (restoreNativeStencil && !record.DepthOwner.IsValid && record.Backing.Exists &&
             !record.IsDefinitelyCpuDirty && !record.IsBufferModified &&
-            !depth.Description.Metadata.StencilCompressed && depth.Backing.Samples == 1 &&
+            (!depth.Description.Metadata.StencilCompressed || record.HoldsSplitStencil) && depth.Backing.Samples == 1 &&
             record.Backing.Format is Format.R8Uint or Format.R8Unorm &&
             record.Backing.ImageType == ImageType.Type2D && record.Backing.Samples == 1 &&
             record.Backing.MipLevels == 1 && depth.Backing.MipLevels == 1 &&
-            record.Backing.Layers == depth.Backing.Layers && SameExtent(record.Backing.Extent, depth.Backing.Extent))
+            record.Backing.Layers == depth.Backing.Layers && (SameExtent(record.Backing.Extent, depth.Backing.Extent) ||
+                record.HoldsSplitStencil && record.Backing.Extent.Width == depth.Backing.Extent.Width && record.Backing.Extent.Height <= depth.Backing.Extent.Height))
         {
             depth.CopyStencilStorage(record, _bufferCache.GetTransferRing(GpuBufferUsage.DeviceLocal, record.Description.Data.Size), writeBack: true);
         }
@@ -843,6 +915,7 @@ public sealed partial class GuestImageCache
         {
             UnwatchImage(association);
         }
+        record.HoldsSplitStencil = false;
         record.AssociateDepth(depthImageIdentifier);
         return association;
     }

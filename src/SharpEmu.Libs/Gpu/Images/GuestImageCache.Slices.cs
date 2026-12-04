@@ -132,7 +132,7 @@ public sealed partial class GuestImageCache
 
             var viewMip = -1;
             var viewLayer = -1;
-            if (!result.IsValid && !TryResolveOverlapsForSlice(request.Description, request.Role, candidates, out result, out viewMip, out viewLayer, out var failure))
+            if (!result.IsValid && !TryResolveOverlapsForSlice(request.Description, request.Role, candidates, exactFormat, out result, out viewMip, out viewLayer, out var failure))
             {
                 return SliceLookupFailed(failure, request.Role);
             }
@@ -211,7 +211,7 @@ public sealed partial class GuestImageCache
 
     // The serial overlap loop restricted to the outcomes that leave the cache unchanged; false names
     // the mutation the render thread has to perform instead.
-    private bool TryResolveOverlapsForSlice(in ImageDescription requested, ImageRole role, List<ResourceSlotIdentifier> candidates,
+    private bool TryResolveOverlapsForSlice(in ImageDescription requested, ImageRole role, List<ResourceSlotIdentifier> candidates, bool exactFormat,
         out ResourceSlotIdentifier result, out int mip, out int layer, out SliceLookupFailure failure)
     {
         result = ResourceSlotIdentifier.Invalid;
@@ -222,7 +222,7 @@ public sealed partial class GuestImageCache
             mip = -1;
             layer = -1;
             var merged = result.IsValid ? _slots[result].Description : requested;
-            if (!TryResolveOverlapForSlice(merged, role, candidate, result, out var resolved, out var resolvedMip, out var resolvedLayer, out failure))
+            if (!TryResolveOverlapForSlice(merged, role, candidate, result, exactFormat, out var resolved, out var resolvedMip, out var resolvedLayer, out failure))
             {
                 return false;
             }
@@ -239,7 +239,7 @@ public sealed partial class GuestImageCache
         return result.IsValid;
     }
 
-    private bool TryResolveOverlapForSlice(in ImageDescription requested, ImageRole role, ResourceSlotIdentifier candidate, ResourceSlotIdentifier merged,
+    private bool TryResolveOverlapForSlice(in ImageDescription requested, ImageRole role, ResourceSlotIdentifier candidate, ResourceSlotIdentifier merged, bool exactFormat,
         out ResourceSlotIdentifier resolved, out int mip, out int layer, out SliceLookupFailure failure)
     {
         resolved = merged;
@@ -272,7 +272,14 @@ public sealed partial class GuestImageCache
         {
             if (cachedInfo.IsDepth || requested.IsDepth)
             {
-                if (DepthOverlapRecreates(requested, role, cached))
+                // A target kept apart from one of the other kind is linked to it by the serial lookup (KeepsTargetAliasApart).
+                if (KeepsTargetAliasApart(requested, role, cached))
+                {
+                    failure = SliceLookupFailure.TargetAlias;
+                    return false;
+                }
+
+                if (DepthOverlapRecreates(requested, role, cached, exactFormat))
                 {
                     failure = SliceLookupFailure.DepthRecreate;
                     return false;

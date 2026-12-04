@@ -1447,7 +1447,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             var aspects = ViewFormatRules.DepthAspects(target.Format);
             rendering.DepthStencilAttachment = new RenderingAttachment(
                 acquired.View,
-                target.Format,
+                view.Format,
                 BitConverter.SingleToUInt32Bits(depth.Target.State.DepthClearValue),
                 depth.Target.State.StencilClearValue,
                 0,
