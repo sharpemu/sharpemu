@@ -182,6 +182,38 @@ internal static unsafe partial class StagedRecording
         }
     }
 
+    // An outside library (DLSS, FSR or XeSS evaluation) records into the staged buffer through its own driver entry
+    // points, which no thunk sees. Once the record thread has made every staged call, the buffer is recorded on this
+    // thread, thunks included, until the scope ends; the stream then continues after the library's commands.
+    internal static DirectRecording RecordDirectly()
+    {
+        var staged = s_staged;
+        if (staged == 0)
+        {
+            return default;
+        }
+
+        WaitIdle();
+        s_staged = 0;
+        Interlocked.Increment(ref _reportFallbacks);
+        return new DirectRecording(staged);
+    }
+
+    internal readonly ref struct DirectRecording
+    {
+        private readonly nint _staged;
+
+        internal DirectRecording(nint staged) => _staged = staged;
+
+        public void Dispose()
+        {
+            if (_staged != 0)
+            {
+                s_staged = _staged;
+            }
+        }
+    }
+
     // The first failure the record thread met (a failed vkBeginCommandBuffer, vkEndCommandBuffer or submission).
     internal static string? Failure => s_recorder?.Failure;
 

@@ -194,6 +194,66 @@ public sealed unsafe class StagedRecordingTests(HeadlessVulkanFixture fixture) :
         Assert.NotEqual(Environment.CurrentManagedThreadId, calls[3].Thread);
     }
 
+    // An upscaler SDK (DLSS, FSR, XeSS) records into the staged buffer with its own driver entry points. Without the
+    // direct scope its call reaches the driver before the staged calls made ahead of it; inside the scope it comes
+    // after them, and the stream continues after it.
+    [Fact]
+    public void AnOutsideLibraryRecordsAfterEveryStagedCallBeforeItAndBeforeEveryLaterOne()
+    {
+        var library = (delegate* unmanaged<CommandBuffer, uint, uint, uint, void>)Probe.Resolve("vkCmdDispatch");
+        var vk = StagedVk();
+        var command = new CommandBuffer(Staged);
+        using (var gate = new ManualResetEventSlim(false))
+        {
+            // The record thread stops in vkBeginCommandBuffer: a library calling the driver now overtakes the stream.
+            Probe.BeginGate = gate;
+            Assert.True(StagedRecording.BeginBuffer(Staged, CommandBufferUsageFlags.OneTimeSubmitBit));
+            vk.CmdDispatch(command, 1, 1, 1);
+            library(command, 9, 1, 1);
+            gate.Set();
+            Assert.True(StagedRecording.EndBuffer(Staged));
+            StagedRecording.WaitIdle();
+            Probe.BeginGate = null;
+        }
+
+        Assert.Equal(new ulong[] { 9, 1 }, Probe.Calls.Where(call => call.Name == "vkCmdDispatch").Select(call => call.Values[0]));
+
+        vk = StagedVk();
+        using (var gate = new ManualResetEventSlim(false))
+        {
+            Probe.BeginGate = gate;
+            Assert.True(StagedRecording.BeginBuffer(Staged, CommandBufferUsageFlags.OneTimeSubmitBit));
+            vk.CmdDispatch(command, 1, 1, 1);
+            // The drain must wait for the record thread, which waits for this gate.
+            var release = new Thread(() =>
+            {
+                Thread.Sleep(50);
+                gate.Set();
+            });
+            release.Start();
+            using (StagedRecording.RecordDirectly())
+            {
+                library(command, 9, 1, 1);
+                vk.CmdDispatch(command, 2, 1, 1);
+            }
+
+            vk.CmdDispatch(command, 3, 1, 1);
+            Assert.True(StagedRecording.EndBuffer(Staged));
+            StagedRecording.WaitIdle();
+            release.Join();
+            Probe.BeginGate = null;
+        }
+
+        var calls = Probe.Calls.ToArray();
+        Assert.Equal(new[] { "vkBeginCommandBuffer", "vkCmdDispatch", "vkCmdDispatch", "vkCmdDispatch", "vkCmdDispatch", "vkEndCommandBuffer" },
+            calls.Select(call => call.Name));
+        Assert.Equal(new ulong[] { 1, 9, 2, 3 }, calls.Where(call => call.Name == "vkCmdDispatch").Select(call => call.Values[0]));
+        var caller = Environment.CurrentManagedThreadId;
+        Assert.Equal(new[] { false, true, true, false }, calls.Where(call => call.Name == "vkCmdDispatch").Select(call => call.Thread == caller));
+        Assert.All(calls, call => Assert.Equal(Staged, call.Command));
+        Assert.Null(StagedRecording.Failure);
+    }
+
     [Fact]
     public void WithoutTheSwitchNoBufferIsStaged()
     {

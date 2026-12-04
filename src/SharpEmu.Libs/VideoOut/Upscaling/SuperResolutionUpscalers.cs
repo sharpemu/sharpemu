@@ -7,6 +7,7 @@ using Silk.NET.Vulkan;
 using Silk.NET.Vulkan.Extensions.KHR;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Upscaling;
+using SharpEmu.Libs.Gpu.Vulkan;
 using SharpEmu.Libs.VideoOut.Upscaling.Fsr;
 using SharpEmu.Libs.VideoOut.Upscaling.Streamline;
 using SharpEmu.Libs.VideoOut.Upscaling.Xess;
@@ -205,7 +206,7 @@ internal sealed class SuperResolutionService(Vk vk, PhysicalDevice physicalDevic
 
     public bool TryDlss(CommandBuffer command, SuperResolutionFrame frame)
     {
-        if (!PrefersDlss || streamline is null || !streamline.Evaluate(command, frame))
+        if (!PrefersDlss || streamline is null || !EvaluateDirectly(streamline, command, frame))
         {
             return false;
         }
@@ -221,13 +222,33 @@ internal sealed class SuperResolutionService(Vk vk, PhysicalDevice physicalDevic
 
     public bool TryFsr(CommandBuffer command, SuperResolutionFrame frame, ulong tick, ulong completedTick)
     {
-        if (fsr is null || !fsr.Evaluate(command, frame, tick, completedTick))
+        if (fsr is null || !EvaluateDirectly(fsr, command, frame, tick, completedTick))
         {
             return false;
         }
 
         Volatile.Write(ref _idleFrames, 0);
         return true;
+    }
+
+    // The SDKs record with their own driver entry points: the staged calls before them must be made first.
+    private static bool EvaluateDirectly(StreamlineRuntime runtime, CommandBuffer command, SuperResolutionFrame frame)
+    {
+        using var direct = StagedRecording.RecordDirectly();
+        return runtime.Evaluate(command, frame);
+    }
+
+    private static bool EvaluateDirectly(FsrRuntime runtime, CommandBuffer command, SuperResolutionFrame frame, ulong tick, ulong completedTick)
+    {
+        using var direct = StagedRecording.RecordDirectly();
+        return runtime.Evaluate(command, frame, tick, completedTick);
+    }
+
+    private static bool EvaluateDirectly(XessRuntime runtime, CommandBuffer command, SuperResolutionFrame frame, ulong tick, ulong completedTick,
+        object queueGate)
+    {
+        using var direct = StagedRecording.RecordDirectly();
+        return runtime.Evaluate(command, frame, tick, completedTick, queueGate);
     }
 
     public bool WentIdle()
@@ -243,7 +264,7 @@ internal sealed class SuperResolutionService(Vk vk, PhysicalDevice physicalDevic
 
     public bool TryXess(CommandBuffer command, SuperResolutionFrame frame, ulong tick, ulong completedTick, object queueGate)
     {
-        if (xess is null || !xess.Evaluate(command, frame, tick, completedTick, queueGate))
+        if (xess is null || !EvaluateDirectly(xess, command, frame, tick, completedTick, queueGate))
         {
             return false;
         }

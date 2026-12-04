@@ -163,6 +163,8 @@ internal sealed unsafe class VulkanTickDevice : IGpuTickDevice
     // submission, in stream order. Its Vk must come from StagedRecording.Wrap.
     internal bool Staged { get; }
 
+    public bool HandsOffSubmissions => Staged;
+
     // Returns once every submission handed over so far has reached vkQueueSubmit2. Anything else that submits to or
     // presents on this queue calls it first, outside QueueGate.
     public void WaitForSubmits()

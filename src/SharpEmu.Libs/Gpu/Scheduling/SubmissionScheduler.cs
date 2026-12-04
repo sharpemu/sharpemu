@@ -411,7 +411,13 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
 
         _submitted?.Invoke(tick);
         Interlocked.Increment(ref _deferredSubmissions);
-        if (_deferredTicks.Count >= MaxDeferredSubmissions)
+        if (_device.HandsOffSubmissions)
+        {
+            // The record thread submits it once it has recorded it: the GPU starts this work without waiting for
+            // seven more buffers, a readback or the end of the batch loop, and this thread makes no driver call.
+            SubmitDeferred();
+        }
+        else if (_deferredTicks.Count >= MaxDeferredSubmissions)
         {
             _submitsAtLimit.Increment();
             SubmitDeferred();

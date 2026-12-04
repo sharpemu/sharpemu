@@ -105,6 +105,38 @@ public sealed class SubmissionSchedulerTests
         Assert.Equal(4UL, _device.Submits[1].Tick);
     }
 
+    // Staged recording: the device only hands buffers to the record thread, which submits them in call order. A
+    // deferred flush reaches it at once, each buffer under its own tick, so the GPU starts the work when it is recorded.
+    [Fact]
+    public void DeferredFlushesReachADeviceThatHandsOffSubmissionsAtOnceInOrder()
+    {
+        _device.CompleteOnSubmit = true;
+        _device.HandsOffSubmissions = true;
+        using var scheduler = NewActiveScheduler(_device, _rendering);
+        var worker = scheduler.CreateRecordingBuffer(new RecordingRenderingState());
+        scheduler.BeginRecording(worker);
+        scheduler.EndRecording(worker);
+
+        Assert.Equal(1UL, scheduler.FlushDeferred([worker]));
+        var first = Assert.Single(_device.Submits);
+        Assert.Equal(new[] { "b0", "b4" }, first.Buffers.Select(_device.Name));
+        Assert.Equal(1UL, first.Tick);
+
+        for (var flush = 2UL; flush <= 9; flush++)
+        {
+            Assert.Equal(flush, scheduler.FlushDeferred([]));
+            Assert.Equal((int)flush, _device.Submits.Count);
+            Assert.Equal(flush, _device.Submits[^1].Tick);
+            Assert.Single(_device.Submits[^1].Buffers);
+        }
+
+        Assert.Equal(10UL, scheduler.Flush());
+        Assert.Equal(10, _device.Submits.Count);
+        Assert.Single(_device.Submits[^1].Buffers);
+        Assert.Equal(Enumerable.Range(1, 10).Select(tick => (ulong)tick), _device.Submits.Select(submit => submit.Tick));
+        scheduler.Wait(10UL);
+    }
+
     [Fact]
     public void AnUnendedTrailingBufferIsFatal()
     {
