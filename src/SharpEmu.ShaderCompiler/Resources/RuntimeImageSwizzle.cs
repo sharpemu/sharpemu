@@ -23,6 +23,14 @@ public static class RuntimeImageSwizzle
         image.ResourceClass == ImageResourceClass.Storage && image.ConversionFormat == DescriptorConstants.InvalidFormat &&
         image.IndirectRoot == DescriptorConstants.NoIndex;
 
+    // Bit 12 of an image's slot, above its channel map: the bound T# has a 16-bit float format (16, 16_16, 16_16_16_16
+    // FLOAT). The console stores a finite float beyond the half range as the largest half of its sign (65504); a host
+    // conversion makes it infinity, which bloom and exposure passes then spread over the frame. A float store reads the
+    // bit and saturates such values first.
+    public const uint HalfFloatStoreBit = 1u << 12;
+
+    public static bool IsHalfFloatFormat(uint format) => format is 13 or 29 or 71;
+
     // The store channel map of a destination select: per physical channel (3 bits, X first) the logical component whose selector
     // names it first (0-3), or 4 when none does and the channel stores zero. Each code is kept xor its channel, so the identity
     // select's map, and an unwritten slot, is zero.
@@ -98,7 +106,8 @@ public static class RuntimeImageSwizzle
 
             if (slot < layout.StorageImageSwizzleCount)
             {
-                var map = StoreChannelMap(DestinationSelect(index < descriptors.Count ? descriptors[index] : null));
+                var descriptor = index < descriptors.Count ? descriptors[index] : null;
+                var map = StoreChannelMap(DestinationSelect(descriptor)) | (StoresHalfFloats(descriptor) ? HalfFloatStoreBit : 0);
                 shaderData[first + (int)(slot / 2)] |= map << (int)(slot % 2 * 16);
             }
 
@@ -113,6 +122,9 @@ public static class RuntimeImageSwizzle
     }
 
     private static bool TakesMap(ImageResource image) => image.Written && Serves(image);
+
+    private static bool StoresHalfFloats(uint[]? words) =>
+        words is { Length: >= 8 } && (words[0] != 0 || (words[1] & 0xFF) != 0) && IsHalfFloatFormat(GuestImageFormat.FormatOf(words));
 
     private static uint DestinationSelect(uint[]? words) =>
         words is { Length: >= 8 } && (words[0] != 0 || (words[1] & 0xFF) != 0)

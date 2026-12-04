@@ -6211,7 +6211,7 @@ public static partial class Gen5SpirvTranslator
                         var pair = _module.AddInstruction(
                             SpirvOp.CompositeConstruct,
                             _vec2Type,
-                            Bitcast(_floatType, value),
+                            Bitcast(_floatType, SaturateToHalfRange(value)),
                             Float(0f));
                         return BitwiseAnd(Ext(58, _uintType, pair), UInt(0xFFFF));
                     }
@@ -6324,6 +6324,14 @@ public static partial class Gen5SpirvTranslator
                 UInt(0x7F));
             return _module.AddInstruction(SpirvOp.INotEqual, _boolType, descriptorFormat, UInt(0));
         }
+
+        // A split (GCN) word 3 holds DATA_FORMAT << 3 | NUM_FORMAT in the format field: its DATA_FORMAT INVALID leaves it
+        // unbound whatever the number format, as the GCN descriptor normalization reads it.
+        private uint IsDescriptorBound(uint descriptorWord3, bool splitDescriptorFormat) =>
+            splitDescriptorFormat
+                ? _module.AddInstruction(SpirvOp.INotEqual, _boolType,
+                    BitwiseAnd(ShiftRightLogical(descriptorWord3, UInt(15)), UInt(0xF)), UInt(0))
+                : IsDescriptorBound(descriptorWord3);
 
         private (uint DataFormat, uint NumberFormat) DecodeGfx10BufferFormat(
             uint unifiedFormat)
@@ -8732,6 +8740,21 @@ public static partial class Gen5SpirvTranslator
         // (a code xor its channel; 4 stores zero), as GetImageStoreSourceIndex places them for a select baked into the module.
         // The map's decode is of an entry load and constants, so it runs once per function; a store adds a pick and a select
         // per channel. The words are the bits the baked store writes, cast once.
+        private static readonly uint HalfFloatStoreBitOffset =
+            (uint)System.Numerics.BitOperations.TrailingZeroCount(RuntimeImageSwizzle.HalfFloatStoreBit);
+
+        // The bits of a float bound for a 16-bit float format, as the console stores them: a finite value beyond the half
+        // range becomes the largest half of its sign (65504) instead of the infinity a host conversion makes; infinity and
+        // NaN pass unchanged.
+        private uint SaturateToHalfRange(uint bits)
+        {
+            var magnitude = BitwiseAnd(bits, UInt(0x7FFF_FFFF));
+            var beyond = LogicalAnd(
+                UCmp(SpirvOp.UGreaterThan, magnitude, UInt(0x477F_E000)),
+                UCmp(SpirvOp.ULessThan, magnitude, UInt(0x7F80_0000)));
+            return SelectU(beyond, BitwiseOr(BitwiseAnd(bits, UInt(0x8000_0000)), UInt(0x477F_E000)), bits);
+        }
+
         private uint RuntimeSwizzleStoreTexel(Gen5ImageControl image, SpirvImageResource resource)
         {
             var dmask = (image.Dmask & 0xFu) == 0 ? 1u : image.Dmask & 0xFu;
@@ -8757,6 +8780,17 @@ public static partial class Gen5SpirvTranslator
                 var stored = _module.AddInstruction(SpirvOp.ULessThan, _boolType, code, UInt(4));
                 var picked = _module.AddInstruction(SpirvOp.VectorExtractDynamic, _uintType, words, BitwiseAnd(code, UInt(3)));
                 physical[channel] = _module.AddInstruction(SpirvOp.Select, _uintType, stored, picked, UInt(0));
+            }
+
+            if (resource.ComponentKind == ImageComponentKind.Float)
+            {
+                // The bound image has a 16-bit float format (RuntimeImageSwizzle.HalfFloatStoreBit): keep the console's range.
+                var halfFloat = IsNotZero(_module.AddInstruction(SpirvOp.BitFieldUExtract, _uintType, map,
+                    UInt(slot % 2 * 16 + HalfFloatStoreBitOffset), UInt(1)));
+                for (var channel = 0; channel < physical.Length; channel++)
+                {
+                    physical[channel] = SelectU(halfFloat, SaturateToHalfRange(physical[channel]), physical[channel]);
+                }
             }
 
             var texel = _module.AddInstruction(SpirvOp.CompositeConstruct, _uvec4Type, physical);

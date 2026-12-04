@@ -55,7 +55,7 @@ public sealed class RuntimeImageSwizzleTests
     {
         var layout = new BindingLayout { MemoryOffsetDword = 2, StorageImageSwizzleCount = 3 };
         var shaderData = Enumerable.Repeat(0xFFFF_FFFFu, (int)layout.ShaderDataDwordCount).ToArray();
-        uint[] Descriptor(uint select) => [0x1000, 71u << 20, 0, (9u << 28) | select, 0, 0, 0, 0];
+        uint[] Descriptor(uint select) => [0x1000, 77u << 20, 0, (9u << 28) | select, 0, 0, 0, 0];
         List<ImageResource> images =
             [Storage(written: true), new() { ResourceClass = ImageResourceClass.Sampled }, Storage(written: true), Storage(written: true)];
         RuntimeImageSwizzle.WriteStoreMaps(shaderData, layout, images,
@@ -65,6 +65,26 @@ public sealed class RuntimeImageSwizzleTests
         Assert.Equal(layout.StorageImageSwizzlesDword + 2, layout.ShaderDataDwordCount);
         Assert.Throws<InvalidOperationException>(() => RuntimeImageSwizzle.WriteStoreMaps(shaderData, layout, images.Take(2).ToList(),
             [Descriptor(0xF2E), Descriptor(0x9F5)]));
+    }
+
+    // A slot carries HalfFloatStoreBit above its map when the bound T# has a 16-bit float format, and never for a null one.
+    [Theory]
+    [InlineData(13u, true)]
+    [InlineData(29u, true)]
+    [InlineData(71u, true)]
+    [InlineData(22u, false)]
+    [InlineData(64u, false)]
+    [InlineData(77u, false)]
+    [InlineData(56u, false)]
+    [InlineData(65u, false)]
+    public void WriteStoreMapsFlagsImagesOfHalfFloatFormats(uint format, bool halfFloat)
+    {
+        var layout = new BindingLayout { MemoryOffsetDword = 2, StorageImageSwizzleCount = 2 };
+        var shaderData = new uint[layout.ShaderDataDwordCount];
+        RuntimeImageSwizzle.WriteStoreMaps(shaderData, layout, [Storage(written: true), Storage(written: true)],
+            [[0x1000, format << 20, 0, (9u << 28) | 0x9F5, 0, 0, 0, 0], new uint[8]]);
+        var expected = RuntimeImageSwizzle.StoreChannelMap(0x9F5) | (halfFloat ? RuntimeImageSwizzle.HalfFloatStoreBit : 0);
+        Assert.Equal(expected, shaderData[layout.StorageImageSwizzlesDword]);
     }
 
     [Theory]
