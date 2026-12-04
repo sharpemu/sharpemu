@@ -6183,9 +6183,9 @@ public static partial class Gen5SpirvTranslator
             switch (numberFormat)
             {
                 case 0:
-                    return RoundedFloatToUnsigned(value, 0f, 1f, mask);
+                    return SpirvNormalized.Encode(_module, _glsl, value, bitCount, signed: false);
                 case 1:
-                    return BitwiseAnd(RoundedFloatToSigned(value, -1f, 1f, signedMaximum), UInt(mask));
+                    return SpirvNormalized.Encode(_module, _glsl, value, bitCount, signed: true);
                 case 2:
                     return RoundedFloatToUnsigned(value, 0f, mask, 1f);
                 case 3:
@@ -8420,18 +8420,8 @@ public static partial class Gen5SpirvTranslator
             var packed = UInt(0);
             for (var component = 0; component < componentCount; component++)
             {
-                var value = Bitcast(
-                    _floatType,
-                    _module.AddInstruction(SpirvOp.CompositeExtract, _uintType, texel, (uint)component));
-                var maximum = (1u << (int)componentBits[component]) - 1u;
-                var quantized = _module.AddInstruction(
-                    SpirvOp.ConvertFToU,
-                    _uintType,
-                    Ext(1, _floatType, _module.AddInstruction(
-                        SpirvOp.FMul,
-                        _floatType,
-                        Ext(43, _floatType, value, Float(0f), Float(1f)),
-                        Float(maximum))));
+                var value = _module.AddInstruction(SpirvOp.CompositeExtract, _uintType, texel, (uint)component);
+                var quantized = SpirvNormalized.Encode(_module, _glsl, value, componentBits[component], signed: false);
                 var shifted = componentOffsets[component] == 0
                     ? quantized
                     : ShiftLeftLogical(quantized, UInt(componentOffsets[component]));

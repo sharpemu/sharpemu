@@ -57,6 +57,7 @@ public sealed class GuestPixelFormatsTests
         Assert.Equal(TextureNumericClass.Float, GuestPixelFormats.SampledNumericClass(GuestPixelFormat.Bits8_8_8_8UNorm));
         Assert.Equal(TextureNumericClass.Float, GuestPixelFormats.SampledNumericClass(GuestPixelFormat.Bits8_8UScaled));
         Assert.Equal(TextureNumericClass.Float, GuestPixelFormats.SampledNumericClass(GuestPixelFormat.Bits8SNorm));
+        Assert.Equal(ImageNumericClass.Float, GuestImageFormat.SampledNumericClass((uint)GuestPixelFormat.Bits8SNorm));
         Assert.Equal(Format.R8SNorm, GuestPixelFormats.HostFormat(GuestPixelFormat.Bits8SNorm));
         Assert.Equal(GuestPixelFormat.Bits32UInt, GuestPixelFormats.RemapTextureFormat(GuestPixelFormat.Bits11_11_10UInt));
         Assert.Equal(GuestPixelFormat.Bc7Srgb, GuestPixelFormats.RemapTextureFormat(GuestPixelFormat.Bc7Srgb));

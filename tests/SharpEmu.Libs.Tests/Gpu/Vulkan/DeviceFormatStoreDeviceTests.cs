@@ -96,6 +96,7 @@ public sealed class DeviceFormatStoreDeviceTests(HeadlessVulkanFixture fixture, 
     // device prerequisites.
     private byte[]? Run(uint format, int byteOffset, uint[]? values = null)
     {
+        values ??= Values;
         var vulkan = fixture.Vulkan;
         if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return null;
         var program = Program(
@@ -115,9 +116,9 @@ public sealed class DeviceFormatStoreDeviceTests(HeadlessVulkanFixture fixture, 
         BinaryPrimitives.WriteUInt32LittleEndian(page.AsSpan(4), (uint)(GuestBase >> 32));
         BinaryPrimitives.WriteUInt32LittleEndian(page.AsSpan(8), 0x1000);
         BinaryPrimitives.WriteUInt32LittleEndian(page.AsSpan(12), 4 | (5 << 3) | (6 << 6) | (7 << 9) | (format << 12));
-        for (var lane = 0; lane < Values.Length; lane++)
+        for (var lane = 0; lane < values.Length; lane++)
         {
-            BinaryPrimitives.WriteUInt32LittleEndian(page.AsSpan(SourceOffset + lane * 4), Values[lane]);
+            BinaryPrimitives.WriteUInt32LittleEndian(page.AsSpan(SourceOffset + lane * 4), values[lane]);
         }
 
         using var harness = new ImageTestHarness(vulkan);

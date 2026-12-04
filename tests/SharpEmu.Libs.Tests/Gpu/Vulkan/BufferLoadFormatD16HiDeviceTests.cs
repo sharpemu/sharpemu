@@ -201,7 +201,7 @@ public sealed class BufferLoadFormatD16HiDeviceTests(HeadlessVulkanFixture fixtu
     }
 
     // v1 = v0 * 16; [v4 = previous;] v4 = load(s[8:11], v1); store v4 to s[4:7] at v1.
-    private static byte[] Run(HeadlessVulkan vulkan, byte[] data, uint format, string loadOpcode, bool preload)
+    private static byte[] Run(HeadlessVulkan vulkan, byte[] data, uint format, string loadOpcode, bool preload, Action<byte[]>? checkWriteback = null)
     {
         var instructions = new List<Gen5ShaderInstruction>
         {
@@ -214,9 +214,15 @@ public sealed class BufferLoadFormatD16HiDeviceTests(HeadlessVulkanFixture fixtu
             pc += 8;
         }
 
-        instructions.Add(BufferAccess(pc, loadOpcode, 8, 0, 1, vectorData: 4, offsetEnabled: true, vectorAddress: 1));
+        uint words = checkWriteback is null ? 1u : 4u;
+        instructions.Add(BufferAccess(pc, loadOpcode, 8, 0, words, vectorData: 4, offsetEnabled: true, vectorAddress: 1));
         pc += 8;
-        instructions.Add(BufferAccess(pc, "BufferStoreDword", 4, 0, 1, vectorData: 4, offsetEnabled: true, vectorAddress: 1));
+        if (checkWriteback is not null)
+        {
+            instructions.Add(BufferAccess(pc, "BufferStoreFormatXyzw", 8, 0, words, vectorData: 4, offsetEnabled: true, vectorAddress: 1));
+            pc += 8;
+        }
+        instructions.Add(BufferAccess(pc, words == 4 ? "BufferStoreDwordx4" : "BufferStoreDword", 4, 0, words, vectorData: 4, offsetEnabled: true, vectorAddress: 1));
         pc += 8;
         instructions.Add(EndProgram(pc));
         var (plan, resources, layout) = Prepare(Program([.. instructions]));
@@ -246,6 +252,7 @@ public sealed class BufferLoadFormatD16HiDeviceTests(HeadlessVulkanFixture fixtu
         registers[11] = (format << 12) | IdentitySwizzle;
         harness.Run(() => runner.Dispatch(registers, new Dictionary<DescriptorBindingKind, GpuBuffer[]> { [DescriptorBindingKind.Buffers] = buffers }, 1));
         harness.AssertNoValidationMessages();
+        checkWriteback?.Invoke(runner.ReadBack(input, 0, Threads * Stride));
         return runner.ReadBack(output, 0, Threads * Stride);
     }
 }

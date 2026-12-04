@@ -1697,17 +1697,10 @@ public static partial class Gen5SpirvTranslator
                 case "VCvtPknormI16F32":
                 case "VCvtPknormU16F32":
                 {
-                    var vector = _module.AddInstruction(
-                        SpirvOp.CompositeConstruct,
-                        _vec2Type,
-                        GetFloatSource(instruction, 0),
-                        GetFloatSource(instruction, 1));
-                    // GLSL.std.450 PackSnorm2x16 / PackUnorm2x16 match the
-                    // RDNA saturated normalized conversion and packing rules.
-                    result = Ext(
-                        instruction.Opcode == "VCvtPknormI16F32" ? 56u : 57u,
-                        _uintType,
-                        vector);
+                    var signed = instruction.Opcode == "VCvtPknormI16F32";
+                    var low = SpirvNormalized.Encode(_module, _glsl, Bitcast(_uintType, GetFloatSource(instruction, 0)), 16, signed);
+                    var high = SpirvNormalized.Encode(_module, _glsl, Bitcast(_uintType, GetFloatSource(instruction, 1)), 16, signed);
+                    result = BitwiseOr(low, ShiftLeftLogical(high, UInt(16)));
                     break;
                 }
 
