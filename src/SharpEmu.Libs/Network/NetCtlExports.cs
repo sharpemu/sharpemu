@@ -146,6 +146,22 @@ public static class NetCtlExports
         return ctx.SetReturn((int)OrbisGen2Result.ORBIS_GEN2_OK, typeof(long));
     }
 
+    [SysAbiExport(Nid = "Rqm2OnZMCz0", ExportName = "sceNetCtlUnregisterCallback",
+        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceNetCtl")]
+    public static int NetCtlUnregisterCallback(CpuContext ctx)
+    {
+        var id = (uint)ctx[CpuRegister.Rdi];
+        if (id >= MaxCallbacks)
+            return ctx.SetReturn(unchecked((int)0x80412105), typeof(long));
+        lock (CallbackGate)
+        {
+            if (Callbacks[id].Function == 0)
+                return ctx.SetReturn(unchecked((int)0x80412104), typeof(long));
+            Callbacks[id] = default;
+            return ctx.SetReturn(0, typeof(long));
+        }
+    }
+
     [SysAbiExport(
         Nid = "1NE9OWdBIww",
         ExportName = "sceNetCtlRegisterCallbackV6",
