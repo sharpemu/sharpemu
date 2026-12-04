@@ -916,7 +916,20 @@ internal static unsafe partial class VulkanVideoPresenter
             // The record of a table may hold no T# the guest uses (a record it has not filled, one whose memory it uses
             // for other data by now, or the T# of a texture it has unloaded): words that name no mapped guest memory are
             // no image for now.
-            if (ImageDescription.IsEmptyRange(request.Description.Data) || !_imageCache.IsBackedImageRange(request.Description.Data))
+            if (!_imageCache.IsBackedImageRange(request.Description.Data))
+            {
+                // A call record can name the texture before the guest maps its backing.
+                entry.Request = request;
+                var valid = ImageDescription.IsValidRange(request.Description.Data);
+                (valid ? HeapUnbacked : HeapInvalid).Increment();
+                return default;
+            }
+
+            // An element only the record scan made (no shader has asked for it) takes an image only when its lookup leaves the
+            // images the GPU writes over the record's memory as they are. A lookup of another shape there (a render target's
+            // other extent, a compressor's block view of a texture) would replace or copy such an image for a record no shader
+            // reads. That record waits for a shader's mark; a texture streamed over another texture still resolves now.
+            if (IsScanOnly(entry) && !_imageCache.LookupLeavesGpuWrittenImages(request, resolution.ExactFormat))
             {
                 return default;
             }
@@ -964,19 +977,79 @@ internal static unsafe partial class VulkanVideoPresenter
             if (entry.Image is { } image && _heapEntriesByImage.TryGetValue(image, out var entries))
             {
                 entries.Remove(entry);
-                if (entries.Count == 0)
-                {
-                    _heapEntriesByImage.Remove(image);
-                    image.HeapChanged = null;
-                    released = image.DeferredErase;
-                    image.DeferredErase = null;
-                }
             }
 
             entry.Image = null;
             entry.ImageIdentifier = default;
+            entry.Request = default;
             entry.Resolved = false;
-            return released;
+            return image;
+        }
+
+        // Runs the held erase of an image deleted while the heap named it once no element names the image, and the held
+        // release of a backing an exchange retired once no element names a view of it (the heap reserves its rewrite before
+        // an exchange, so an image has at most one such backing). An element of the new backing can come before the last
+        // element of the retired one goes (a shader marks a record of another view first), so this runs after every write
+        // that takes an element from an image.
+        private void SettleHeapImage(CachedImage? image)
+        {
+            if (image is null || !_heapEntriesByImage.TryGetValue(image, out var entries))
+            {
+                return;
+            }
+
+            Action? released = null;
+            if (entries.Count == 0)
+            {
+                _heapEntriesByImage.Remove(image);
+                image.HeapChanged = null;
+                released = image.DeferredErase;
+                image.DeferredErase = null;
+            }
+
+            if (image.DeferredBackingRelease is { } retired && !HoldsRetiredBacking(image, entries))
+            {
+                image.DeferredBackingRelease = null;
+                released += retired;
+            }
+
+            released?.Invoke();
+        }
+
+        // The image cache asks before it exchanges the backing of an image set 1 holds (GuestImageCache.MigrateSystemMemory-
+        // Images). The next heap preparation writes every element that names the image again, with a view of the new
+        // backing, each into a new descriptor: the old one serves commands already recorded until their tick completes.
+        // Those descriptors are reserved here, so the rewrite never runs out halfway; a heap without room for them, or one
+        // that has not finished the rewrite of an earlier exchange, postpones the exchange.
+        bool IHeapBackingMoves.TryReserveRewrite(CachedImage image)
+        {
+            if (image.DeferredBackingRelease is not null)
+            {
+                return false;
+            }
+
+            if (!_heapEntriesByImage.TryGetValue(image, out var entries))
+            {
+                return true;
+            }
+
+            var count = 0;
+            foreach (var entry in entries)
+            {
+                count += entry.RewriteReserved ? 0 : 1;
+            }
+
+            if (!_imageDescriptors.TryReserve(count))
+            {
+                return false;
+            }
+
+            foreach (var entry in entries)
+            {
+                entry.RewriteReserved = true;
+            }
+
+            return true;
         }
 
         void IHeapBackingMoves.CancelRewrite(CachedImage image)
