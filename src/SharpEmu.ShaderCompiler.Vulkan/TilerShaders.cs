@@ -480,7 +480,6 @@ public static class TilerShaders
     }
 
     // Widens 16-bit depth to 24-bit fixed point or 32-bit float, one dword per element.
-    // The float paths use reciprocal multiplication to preserve rounding.
     public static byte[] CreateDepthWiden(bool d32)
     {
         var (shaderModule, main, x, y) = BeginConversion();
@@ -493,9 +492,7 @@ public static class TilerShaders
         uint encoded;
         if (d32)
         {
-            var asFloat = builder.AddInstruction(SpirvOp.ConvertUToF, shaderModule.FloatType, value);
-            var normalized = builder.AddInstruction(SpirvOp.FMul, shaderModule.FloatType, asFloat, builder.ConstantFloat(shaderModule.FloatType, 1.0f / 65535.0f));
-            encoded = builder.AddInstruction(SpirvOp.Bitcast, shaderModule.UintType, normalized);
+            encoded = SpirvNormalized.DecodeMagnitude(builder, shaderModule.GlslInstructionSet, value, shaderModule.GetUnsignedConstant(16));
         }
         else
         {
@@ -522,21 +519,23 @@ public static class TilerShaders
         var word = shaderModule.GetWordPointer(shaderModule.OutputBufferVariable, shaderModule.ShiftRight(destination, 2));
         builder.AddInstruction(SpirvOp.AtomicAnd, shaderModule.UintType, word, shaderModule.GetUnsignedConstant(1), shaderModule.GetUnsignedConstant(0), builder.AddInstruction(SpirvOp.Not, shaderModule.UintType, mask));
         var raw = shaderModule.LoadWord(shaderModule.InputBufferVariable, shaderModule.ShiftRight(source, 2));
-        uint normalized;
+        uint decoded;
         if (d32)
         {
-            var asFloat = builder.AddInstruction(SpirvOp.Bitcast, shaderModule.FloatType, raw);
-            normalized = builder.AddInstruction(SpirvOp.ExtInst, shaderModule.FloatType, shaderModule.GlslInstructionSet, 43, asFloat, builder.ConstantFloat(shaderModule.FloatType, 0.0f), builder.ConstantFloat(shaderModule.FloatType, 1.0f));
+            decoded = SpirvNormalized.Encode(builder, shaderModule.GlslInstructionSet, raw, 16, signed: false);
         }
         else
         {
-            var fixedPoint = builder.AddInstruction(SpirvOp.ConvertUToF, shaderModule.FloatType, shaderModule.And(raw, shaderModule.GetUnsignedConstant(0x00ffffff)));
-            normalized = builder.AddInstruction(SpirvOp.FMul, shaderModule.FloatType, fixedPoint, builder.ConstantFloat(shaderModule.FloatType, 1.0f / 16777215.0f));
+            // 65535 / 16777215 reduces to 257 / 65793. Split before the multiply
+            // so the rounded quotient fits in 32-bit arithmetic at both endpoints.
+            var value = shaderModule.And(raw, shaderModule.GetUnsignedConstant(0xFFFFFF));
+            var divisor = shaderModule.GetUnsignedConstant(65793);
+            var factor = shaderModule.GetUnsignedConstant(257);
+            var whole = shaderModule.Divide(value, divisor);
+            var remainder = builder.AddInstruction(SpirvOp.UMod, shaderModule.UintType, value, divisor);
+            var fraction = shaderModule.Add(shaderModule.Multiply(remainder, factor), shaderModule.GetUnsignedConstant(32896));
+            decoded = shaderModule.Add(shaderModule.Multiply(whole, factor), shaderModule.Divide(fraction, divisor));
         }
-
-        var scaled = builder.AddInstruction(SpirvOp.FMul, shaderModule.FloatType, normalized, builder.ConstantFloat(shaderModule.FloatType, 65535.0f));
-        var rounded = builder.AddInstruction(SpirvOp.ExtInst, shaderModule.FloatType, shaderModule.GlslInstructionSet, 1, scaled);
-        var decoded = builder.AddInstruction(SpirvOp.ConvertFToU, shaderModule.UintType, rounded);
         builder.AddInstruction(SpirvOp.AtomicOr, shaderModule.UintType, word, shaderModule.GetUnsignedConstant(1), shaderModule.GetUnsignedConstant(0), builder.AddInstruction(SpirvOp.ShiftLeftLogical, shaderModule.UintType, decoded, shift));
         builder.AddStatement(SpirvOp.Return);
         builder.EndFunction();

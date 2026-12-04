@@ -8399,12 +8399,7 @@ public static partial class Gen5SpirvTranslator
                     packed,
                     UInt(componentOffsets[component]),
                     UInt(componentBits[component]));
-                var scaled = _module.AddInstruction(
-                    SpirvOp.FMul,
-                    _floatType,
-                    _module.AddInstruction(SpirvOp.ConvertUToF, _floatType, bits),
-                    Float(1f / ((1u << (int)componentBits[component]) - 1u)));
-                channels[component] = Bitcast(_uintType, scaled);
+                channels[component] = SpirvNormalized.DecodeMagnitude(_module, _glsl, bits, UInt(componentBits[component]));
             }
 
             return _module.AddInstruction(SpirvOp.CompositeConstruct, resource.VectorType, channels);
