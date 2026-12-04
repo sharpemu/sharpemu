@@ -23,8 +23,10 @@ public sealed partial class GpuCommandInterpreter
 
     private int TryDrawIndexedRun(in PacketContext packet, PacketWindow window)
     {
-        if (!_host.ResolvesIndirectDrawOnGpu || packet.Remaining < 10 || !window.Holds(packet.PacketAddress, 10) ||
-            IndexTypeAndSize > 1 || IndexBaseAddress == 0 || DrawIndirectArgumentsBase == 0 ||
+        if (packet.Remaining < 10 || !window.Holds(packet.PacketAddress, 10)) return 0;
+        int start = window.IndexOf(packet.PacketAddress);
+        if (window.Words[start + 5] != packet.Header || (window.Words[start + 4] & ~0x20u) != 2u) return 0;
+        if (!_host.ResolvesIndirectDrawOnGpu || IndexTypeAndSize > 1 || IndexBaseAddress == 0 || DrawIndirectArgumentsBase == 0 ||
             IndexedDrawTrace.Enabled || Rendering.RenderTrace.Enabled || Rendering.ScissorTrace.Instance is { Active: true } ||
             !Rendering.RenderExecutor.RunsPlainVertexProgram(TypedRegisters.Context.ShaderStages) ||
             TypedRegisters.UserConfig.PrimitiveType != (uint)Rendering.GuestPrimitiveType.TriangleList)

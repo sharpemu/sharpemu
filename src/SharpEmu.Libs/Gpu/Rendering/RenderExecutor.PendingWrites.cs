@@ -157,7 +157,10 @@ public sealed partial class RenderExecutor
 
         if (state.Depth.HasTarget)
         {
-            Mark(state.Depth.Target.Target.Request.Description.Data, sequence, PendingWriteKind.Target);
+            // A read-only depth bind can still consume an HTile load clear.
+            Mark(state.Depth.Target.Target.Request.Description.Data, sequence, PendingWriteKind.Target, into);
+            if (state.WritesStencil)
+                Mark(state.Depth.Target.Target.Request.Description.Stencil, sequence, PendingWriteKind.Target, into);
         }
     }
 

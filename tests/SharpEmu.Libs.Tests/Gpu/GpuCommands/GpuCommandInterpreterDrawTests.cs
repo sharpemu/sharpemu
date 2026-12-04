@@ -354,6 +354,33 @@ public sealed class GpuCommandInterpreterDrawTests
     }
 
     [Fact]
+    public void IndexedRunWithASelfOverwrittenOperandUsesItsSavedCountUntilSync()
+    {
+        var runner = new StreamRunner();
+        runner.Host.ArgumentWrites = new();
+        runner.Host.ResolvesIndirectDrawOnGpu = true;
+        runner.Host.IndexedRuns = [];
+        runner.Host.WriteWords(Arguments, [3, 1, 0, 0, 0]);
+        runner.Host.OnDraw = () =>
+        {
+            runner.Host.OnDraw = null;
+            Assert.True(runner.Interpreter.IndirectArguments!.BeforeShaderWrite(Arguments + 19, 1));
+            runner.Host.PendingGpuValues[Arguments] = 7 | (1UL << 32);
+        };
+        var first = StreamRunner.Packet(PacketOpcode.DrawIndexIndirect, 0, 0, 0, 2);
+        var next = StreamRunner.Packet(PacketOpcode.DrawIndexIndirect, 32, 0, 0, 2);
+        var extent = StreamRunner.Packet(PacketOpcode.IndexBufferSize, 40);
+        runner.Run(SetBase(Arguments, dispatch: false),
+            StreamRunner.Packet(PacketOpcode.SetUserConfigRegister, UserConfigRegisterOffset.VgtPrimitiveType, 4),
+            StreamRunner.Packet(PacketOpcode.IndexBase, StreamRunner.Low(Indices), StreamRunner.High(Indices)),
+            extent, first, extent, first, next, StreamRunner.Packet(PacketOpcode.PfpSyncMe, 0), first, next);
+
+        Assert.Equal([0u, 32u], Assert.Single(runner.Host.IndexedRuns));
+        Assert.Equal(3, runner.Host.IndexedDraws.Count);
+        Assert.Equal((0UL, 3u), (runner.Host.IndexedDraws[1].IndirectArgumentsAddress, runner.Host.IndexedDraws[1].IndexCount));
+    }
+
+    [Fact]
     public void RefusedIndexedRunLeavesEachIndirectDrawForTheNormalHandler()
     {
         var runner = new StreamRunner();

@@ -7,6 +7,8 @@ using System.Runtime.ExceptionServices;
 using SharpEmu.HLE;
 using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Gpu.GpuCommands;
+using SharpEmu.Libs.Gpu.GpuCommands.Registers;
+using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.Libs.Kernel;
 using SharpEmu.Libs.Tests.Gpu.GpuCommands;
@@ -21,6 +23,110 @@ namespace SharpEmu.Libs.Tests.VideoOut;
 [Collection(SchedulingStateCollection.Name)]
 public sealed class AsyncFlipTests(HeadlessVulkanFixture fixture) : IClassFixture<HeadlessVulkanFixture>
 {
+    private static (Action<RegisterBanks> Record, Dictionary<ulong, ColorTargetWords> Words) TargetHistory(
+        IEqualityComparer<ulong>? comparer = null)
+    {
+        var type = typeof(AgcExports).GetNestedType("SubmittedDcbState", BindingFlags.NonPublic)!;
+        var state = Activator.CreateInstance(type, nonPublic: true)!;
+        var field = type.GetField("<KnownColorTargets>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        if (comparer is not null) field.SetValue(state, new Dictionary<ulong, ColorTargetWords>(comparer));
+        var record = typeof(AgcExports.CommandStreamTranslation).GetMethod("RecordKnownColorTargets",
+            BindingFlags.Static | BindingFlags.NonPublic)!.CreateDelegate<Action<RegisterBanks>>(state);
+        return (record, (Dictionary<ulong, ColorTargetWords>)field.GetValue(state)!);
+    }
+
+    [Fact]
+    public void KnownColorTargetsFollowMasksAliasesAndQueueHistory()
+    {
+        var banks = new RegisterBanks(message => new InvalidOperationException(message));
+        var first = RegisterWords.Color(0x10000, 16, 16);
+        var alias = first with { ClearWord0 = 7 };
+        var third = RegisterWords.Color(0x20000, 32, 32);
+        banks.Context.ColorTargets[0] = first;
+        banks.Context.ColorTargets[1] = alias;
+        banks.Context.ColorTargets[3] = first with { ClearWord0 = 9 };
+        banks.Context.ColorTargets[7] = third;
+        banks.Context.RenderTargetMask = 0x800000ff;
+        banks.MarkWritten(1u << (int)RegisterStamp.ColorTargets);
+        var history = TargetHistory();
+        history.Record(banks);
+        Assert.Equal(alias, history.Words[first.BaseAddress]);
+        Assert.Equal(third, history.Words[third.BaseAddress]);
+        banks.Context.RenderTargetMask = 0xf;
+        banks.MarkWritten(1u << (int)RegisterStamp.ColorTargets);
+        history.Record(banks);
+        history.Record(banks);
+        Assert.Equal(first, history.Words[first.BaseAddress]);
+        Assert.Equal(third, history.Words[third.BaseAddress]);
+        var other = TargetHistory();
+        other.Record(banks);
+        Assert.Single(other.Words);
+        Assert.Equal(first, other.Words[first.BaseAddress]);
+    }
+
+    private sealed class FailOneHash(ulong address) : IEqualityComparer<ulong>
+    {
+        public bool Armed;
+        public bool Equals(ulong x, ulong y) => x == y;
+        public int GetHashCode(ulong key)
+        {
+            if (Armed && key == address)
+            {
+                Armed = false;
+                throw new InvalidOperationException("Injected target table failure");
+            }
+            return key.GetHashCode();
+        }
+    }
+
+    [Fact]
+    public void PriorColorSnapshotRestoresWordsAfterPartialTableUpdate()
+    {
+        var banks = new RegisterBanks(message => new InvalidOperationException(message));
+        var original = RegisterWords.Color(0x10000, 16, 16);
+        var next = RegisterWords.Color(0x20000, 32, 32);
+        var comparer = new FailOneHash(next.BaseAddress);
+        var history = TargetHistory(comparer);
+        banks.Context.RenderTargetMask = 0xff;
+        banks.Context.ColorTargets[0] = original;
+        banks.MarkWritten(1u << (int)RegisterStamp.ColorTargets);
+        var prior = banks.Clone();
+        history.Record(prior);
+        banks.Context.ColorTargets[0] = original with { ClearWord0 = 7 };
+        banks.Context.ColorTargets[1] = next;
+        banks.MarkWritten(1u << (int)RegisterStamp.ColorTargets);
+        comparer.Armed = true;
+        Assert.Throws<InvalidOperationException>(() => history.Record(banks));
+        Assert.Equal(7u, history.Words[original.BaseAddress].ClearWord0);
+        history.Record(prior);
+        Assert.Equal(original, history.Words[original.BaseAddress]);
+        history.Record(banks);
+        Assert.Equal(next, history.Words[next.BaseAddress]);
+    }
+
+    [Fact]
+    public void DisplaySurfaceFlipKeepsPriorBudgetThroughCaptureEntry()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var stream = new FlipStream(fixture.Vulkan!);
+        using var surface = new FlipSurface(stream);
+        using var pacer = new GuestFramePacer(() => true, minGuestFps: 4);
+        stream.Presenter.SetField("_framePacer", pacer);
+        Assert.True(SpinWait.SpinUntil(() => pacer.Holding, 2000));
+        bool? held = null;
+        stream.Presenter.SetField("FlipCaptureStartedForTest", (Action)(() => held = pacer.Holding));
+        ulong request = 0;
+        stream.Run(() =>
+        {
+            request = stream.Host.PrepareFlip(0, stream.Handle, 0, 0, 5);
+            stream.Host.RecordEndOfPipe(new(EndOfPipeWriteKind.Flip, 1, FlipIndex: 0, FlipRequestId: request));
+            stream.Host.Flush();
+        }, _ => { });
+        Assert.Equal(request, surface.Dequeue());
+        VideoOutExports.MarkFlipPresented(request);
+        Assert.True(held);
+    }
+
     [Fact]
     public void PublicPendingCountWaitsForOrderedCapture()
     {

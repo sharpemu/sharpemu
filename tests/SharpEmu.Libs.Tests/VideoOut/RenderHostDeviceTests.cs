@@ -42,6 +42,38 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
         (bool)PresenterUnderTest.RecordingHostType.GetField("DeferGlobalBarriers", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.GetValue(null)!;
 
     [Fact]
+    public void IndirectCommandDataRechecksDirtyBytesAndPendingWritesOnTheSamePage()
+    {
+        if (_vulkan is null) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var harness = presenter.Harness;
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var host = (ICommandStreamHost)presenter.Instance;
+        var translation = AgcExports.CreateCommandStreamTranslation(host.Memory, host);
+        presenter.SetField("_translation", translation);
+        presenter.Run(() =>
+        {
+            var pending = translation.PendingWrites!;
+            _ = harness.Cache.ObtainBuffer(address + 32, 20, isWritten: true);
+            Assert.True(host.HasGpuWrittenCommandData(address + 32, 20));
+            Assert.True(host.HasGpuWrittenCommandData(address + 51, 4));
+            Assert.False(host.HasGpuWrittenCommandData(address + 52, 4));
+
+            pending.Mark(address + 64, 12, 1);
+            Assert.True(host.HasGpuWrittenCommandData(address + 32, 20));
+            Assert.True(host.HasGpuWrittenCommandData(address + 64, 12));
+            pending.Release(1);
+            Assert.False(host.HasGpuWrittenCommandData(address + 64, 12));
+
+            harness.Cache.NoteKnownGpuContents(address + 32, [1u, 2u, 3u]);
+            harness.Scheduler.Finish();
+            Assert.True(host.HasGpuWrittenCommandData(address + 44, 8));
+            Assert.False(host.HasGpuWrittenCommandData(address + 32, 12));
+        });
+        harness.Shutdown();
+    }
+
+    [Fact]
     public void GlobalBarrierEndsDynamicRendering()
     {
         if (!Ready()) return;

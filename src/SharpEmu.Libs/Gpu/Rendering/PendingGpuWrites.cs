@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Numerics;
+using System.Runtime.InteropServices;
+using SharpEmu.HLE.Diagnostics;
 
 namespace SharpEmu.Libs.Gpu.Rendering;
 
@@ -36,17 +38,18 @@ public sealed class PendingGpuWrites
     private int _fineEntries;
     private long _released;
     private long _generation;
+    private Entry? _lastPending;
 
     private static long _marked;
     private static long _remarked;
     private static long _markedBlocks;
     private static long _markedEverything;
     private static long _swept;
-    private static long _readsChecked;
-    private static long _readsPending;
-    private static long _lockedScans;
-    private static long _scannedEntries;
-    private static readonly long[] _pendingByKind = new long[(int)PendingWriteKind.Count];
+    private static readonly ThreadCounter _readsChecked = new();
+    private static readonly ThreadCounter _readsPending = new();
+    private static readonly ThreadCounter _lockedScans = new();
+    private static readonly ThreadCounter _scannedEntries = new();
+    private static readonly ThreadCounter[] _pendingByKind = Enumerable.Range(0, (int)PendingWriteKind.Count).Select(_ => new ThreadCounter()).ToArray();
 
     private sealed class Entry(ulong address, ulong size, Level level, long sequence, bool compact)
     {
@@ -54,8 +57,11 @@ public sealed class PendingGpuWrites
         public readonly ulong Size = size;
         public readonly Level Level = level;
         public long Sequence = sequence;
+        // Only the boolean cache uses this sequence. Renew it after every covered bucket is current.
+        public long WitnessSequence = sequence;
         public long Oldest = sequence;
         public PendingWriteKind Kind;
+        public bool FullyIndexed;
         private List<long>? _sequences = compact ? null : [sequence];
         // Nonnegative bits describe the complete, unpruned history, relative to the first sequence.
         // Promotion freezes the bits before merging them into the ordered history under its lock.
@@ -144,16 +150,44 @@ public sealed class PendingGpuWrites
     private sealed class Level(int shift)
     {
         public readonly int Shift = shift;
-        public readonly int[] Buckets = new int[1 << BucketBits];
+        public readonly uint[] Coverage = new uint[1 << BucketBits];
         public readonly long[] Newest = new long[1 << BucketBits];
         public readonly Dictionary<ulong, List<Entry>> ByBlock = new();
+        // Number of exact block lists sharing each coverage mask. Clear it only after the last list leaves.
+        public readonly Dictionary<int, int> ByBucket = new();
 
         public void NoteNewest(int bucket, long sequence) => RaiseTo(ref Newest[bucket], sequence);
 
+        public List<Entry> GetOrAddBlock(ulong block, int bucket)
+        {
+            if (ByBlock.TryGetValue(block, out var entries)) return entries;
+            entries = new List<Entry>();
+            // Reserve the mask's count before inserting the list. Neither index owns a new block on failure.
+            ref int blocks = ref CollectionsMarshal.GetValueRefOrAddDefault(ByBucket, bucket, out bool existed);
+            try { ByBlock.Add(block, entries); }
+            catch
+            {
+                if (!existed) ByBucket.Remove(bucket);
+                throw;
+            }
+            blocks++;
+            return entries;
+        }
+
+        // A bucket is the union of 32 subranges of its blocks. Aliases can only add candidates.
+        public uint CoveredParts(ulong block, ulong address, ulong lastByte)
+        {
+            if (lastByte < address) return uint.MaxValue;
+            var low = block == address >> Shift ? (int)(address >> (Shift - 5)) & 31 : 0;
+            var high = block == lastByte >> Shift ? (int)(lastByte >> (Shift - 5)) & 31 : 31;
+            return (uint.MaxValue << low) & (uint.MaxValue >> (31 - high));
+        }
+
         public bool MayHavePending(ulong address, ulong size, long released)
         {
+            var lastByte = address + size - 1;
             var first = address >> Shift;
-            var last = (address + size - 1) >> Shift;
+            var last = lastByte >> Shift;
             if (last < first)
             {
                 last = ulong.MaxValue >> Shift;
@@ -162,7 +196,9 @@ public sealed class PendingGpuWrites
             for (var block = first; block <= last; block++)
             {
                 var index = Bucket(block);
-                if (Volatile.Read(ref Buckets[index]) != 0 && Volatile.Read(ref Newest[index]) > released)
+                var covered = Volatile.Read(ref Coverage[index]);
+                if (covered != 0 && Volatile.Read(ref Newest[index]) > released &&
+                    (covered == uint.MaxValue || (covered & CoveredParts(block, address, lastByte)) != 0))
                 {
                     return true;
                 }
@@ -202,7 +238,7 @@ public sealed class PendingGpuWrites
             return false;
         }
 
-        public void Scan(ulong address, ulong size, long released, ref long sequence, ref PendingWriteKind kind)
+        public void Scan(ulong address, ulong size, long released, ref long sequence, ref Entry? match)
         {
             var first = address >> Shift;
             var last = (address + size - 1) >> Shift;
@@ -218,7 +254,7 @@ public sealed class PendingGpuWrites
                     continue;
                 }
 
-                _scannedEntries += entries.Count;
+                _scannedEntries.Add(entries.Count);
                 foreach (var entry in entries)
                 {
                     var entrySequence = Volatile.Read(ref entry.Sequence);
@@ -226,7 +262,7 @@ public sealed class PendingGpuWrites
                         entry.Address < address + size && address < entry.Address + entry.Size)
                     {
                         sequence = entrySequence;
-                        kind = entry.Kind;
+                        match = entry;
                     }
                 }
             }
@@ -275,6 +311,7 @@ public sealed class PendingGpuWrites
                     remarked.Level.NoteNewest(Bucket(block), sequence);
                 }
 
+                RaiseTo(ref remarked.WitnessSequence, sequence);
                 Interlocked.Increment(ref _remarked);
                 return;
             }
@@ -306,6 +343,7 @@ public sealed class PendingGpuWrites
                     remarked.Level.NoteNewest(Bucket(block), sequence);
                 }
 
+                RaiseTo(ref remarked.WitnessSequence, sequence);
                 Interlocked.Increment(ref _remarked);
                 return;
             }
@@ -322,20 +360,16 @@ public sealed class PendingGpuWrites
             var level = entry.Level;
             for (var block = entry.FirstBlock; block <= entry.LastBlock; block++)
             {
-                if (!level.ByBlock.TryGetValue(block, out var entries))
-                {
-                    entries = new List<Entry>();
-                    level.ByBlock.Add(block, entries);
-                }
-
-                entries.Add(entry);
                 var index = Bucket(block);
+                level.GetOrAddBlock(block, index).Add(entry);
                 level.NoteNewest(index, sequence);
-                ref var bucket = ref level.Buckets[index];
-                Volatile.Write(ref bucket, bucket + 1);
+                ref var covered = ref level.Coverage[index];
+                Volatile.Write(ref covered, covered | level.CoveredParts(block, address, address + size - 1));
                 _markedBlocks++;
             }
 
+            // An allocation failure partway through insertion can leave only a subset of the buckets indexed.
+            entry.FullyIndexed = true;
             _marked++;
             if (_entries.Count > _sweepAt)
             {
@@ -431,6 +465,7 @@ public sealed class PendingGpuWrites
 
         foreach (var entry in stale)
         {
+            Volatile.Write(ref entry.WitnessSequence, 0);
             _entries.Remove((entry.Address, entry.Size));
             var level = entry.Level;
             if (level == _fine)
@@ -440,15 +475,24 @@ public sealed class PendingGpuWrites
 
             for (var block = entry.FirstBlock; block <= entry.LastBlock; block++)
             {
-                var entries = level.ByBlock[block];
+                var index = Bucket(block);
+                if (!level.ByBlock.TryGetValue(block, out var entries))
+                {
+                    // A failed insertion may never have reached this block. Preserve the sweep's
+                    // missing-bucket error, and leave any aliased block's membership alone.
+                    _ = level.ByBucket[index];
+                    continue;
+                }
                 entries.Remove(entry);
                 if (entries.Count == 0)
                 {
                     level.ByBlock.Remove(block);
+                    if (--level.ByBucket[index] == 0)
+                    {
+                        level.ByBucket.Remove(index);
+                        Volatile.Write(ref level.Coverage[index], 0);
+                    }
                 }
-
-                ref var bucket = ref level.Buckets[Bucket(block)];
-                Volatile.Write(ref bucket, bucket - 1);
             }
         }
 
@@ -538,7 +582,35 @@ public sealed class PendingGpuWrites
         }
     }
 
-    public bool TryGetPending(ulong address, ulong size, out long sequence)
+    // A cached writer saves the bucket scan. Order its verdict against complete insertions and sweeps.
+    internal bool HasPending(ulong address, ulong size)
+    {
+        var entry = Volatile.Read(ref _lastPending);
+        if (size != 0 && entry is not null && entry.Address < address + size && address < entry.Address + entry.Size &&
+            _gate.TryEnterReadLock(0))
+        {
+            try
+            {
+                if (IsPendingWitness(entry, Volatile.Read(ref entry.WitnessSequence)))
+                {
+                    _readsChecked.Increment();
+                    _readsPending.Increment();
+                    _pendingByKind[(int)entry.Kind].Increment();
+                    return true;
+                }
+            }
+            finally { _gate.ExitReadLock(); }
+        }
+        return TryGetPending(address, size, out _, remember: true);
+    }
+
+    // A delayed release can lower Released after a sweep. Check retirement again after sampling it.
+    private bool IsPendingWitness(Entry entry, long observed) =>
+        observed > Released && Volatile.Read(ref entry.WitnessSequence) != 0;
+
+    public bool TryGetPending(ulong address, ulong size, out long sequence) => TryGetPending(address, size, out sequence, remember: false);
+
+    private bool TryGetPending(ulong address, ulong size, out long sequence, bool remember)
     {
         sequence = 0;
         if (size == 0)
@@ -546,13 +618,13 @@ public sealed class PendingGpuWrites
             return false;
         }
 
-        _readsChecked++;
+        _readsChecked.Increment();
         var released = Volatile.Read(ref _released);
         var everything = Volatile.Read(ref _everythingSince);
         if (everything > released)
         {
             sequence = everything;
-            Interlocked.Increment(ref _readsPending);
+            _readsPending.Increment();
             return true;
         }
 
@@ -564,34 +636,34 @@ public sealed class PendingGpuWrites
             return false;
         }
 
-        var kind = PendingWriteKind.Other;
+        Entry? match = null;
         _gate.EnterReadLock();
         try
         {
-            _lockedScans++;
+            _lockedScans.Increment();
             released = Volatile.Read(ref _released);
             if (fine && wideRead)
             {
                 foreach (var entry in _entries.Values)
                 {
-                    _scannedEntries++;
+                    _scannedEntries.Increment();
                     var entrySequence = Volatile.Read(ref entry.Sequence);
                     if (entry.Level == _fine && entrySequence > released && entrySequence > sequence &&
                         entry.Address < address + size && address < entry.Address + entry.Size)
                     {
                         sequence = entrySequence;
-                        kind = entry.Kind;
+                        match = entry;
                     }
                 }
             }
             else if (fine)
             {
-                _fine.Scan(address, size, released, ref sequence, ref kind);
+                _fine.Scan(address, size, released, ref sequence, ref match);
             }
 
             if (coarse)
             {
-                _coarse.Scan(address, size, released, ref sequence, ref kind);
+                _coarse.Scan(address, size, released, ref sequence, ref match);
             }
         }
         finally
@@ -604,8 +676,9 @@ public sealed class PendingGpuWrites
             return false;
         }
 
-        Interlocked.Increment(ref _readsPending);
-        Interlocked.Increment(ref _pendingByKind[(int)kind]);
+        _readsPending.Increment();
+        if (remember && match!.FullyIndexed) Volatile.Write(ref _lastPending, match);
+        _pendingByKind[(int)match!.Kind].Increment();
         return true;
     }
 
@@ -616,12 +689,12 @@ public sealed class PendingGpuWrites
         var line = new System.Text.StringBuilder(FormattableString.Invariant(
             $"[PERF][PENDING_WRITES] marked={Interlocked.Exchange(ref _marked, 0)} remarked={Interlocked.Exchange(ref _remarked, 0)} blocks={Interlocked.Exchange(ref _markedBlocks, 0)} "));
         line.Append(FormattableString.Invariant(
-            $"everything={Interlocked.Exchange(ref _markedEverything, 0)} swept={Interlocked.Exchange(ref _swept, 0)} reads_checked={Interlocked.Exchange(ref _readsChecked, 0)} reads_pending={Interlocked.Exchange(ref _readsPending, 0)} "));
+            $"everything={Interlocked.Exchange(ref _markedEverything, 0)} swept={Interlocked.Exchange(ref _swept, 0)} reads_checked={_readsChecked.Take()} reads_pending={_readsPending.Take()} "));
         line.Append(FormattableString.Invariant(
-            $"locked_scans={Interlocked.Exchange(ref _lockedScans, 0)} scanned_entries={Interlocked.Exchange(ref _scannedEntries, 0)} pending_by_kind="));
+            $"locked_scans={_lockedScans.Take()} scanned_entries={_scannedEntries.Take()} pending_by_kind="));
         for (var kind = 0; kind < (int)PendingWriteKind.Count; kind++)
         {
-            line.Append(FormattableString.Invariant($"{(kind == 0 ? "" : ",")}{(PendingWriteKind)kind}:{Interlocked.Exchange(ref _pendingByKind[kind], 0)}"));
+            line.Append(FormattableString.Invariant($"{(kind == 0 ? "" : ",")}{(PendingWriteKind)kind}:{_pendingByKind[kind].Take()}"));
         }
 
         return line.ToString();

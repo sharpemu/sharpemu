@@ -223,15 +223,22 @@ public static partial class AgcExports
         // The words of every bound color target, so a flip can replay a retained draw into the display buffer.
         private static void RecordKnownColorTargets(SubmittedDcbState state, RegisterBanks banks)
         {
+            var stamp = banks.Stamp(RegisterStamp.ColorTargets);
+            if (stamp != 0 && stamp == state.KnownColorTargetStamp) return;
+            // The mask and all slot words share this stamp. Publish it only after updating the whole table.
+            state.KnownColorTargetStamp = 0;
             var context = banks.Context;
-            for (var slot = 0u; slot < ContextRegisters.ColorTargetCount; slot++)
+            uint mask = context.RenderTargetMask;
+            for (int slot = 0; mask != 0; slot++, mask >>= 4)
             {
-                var words = context.ColorTargets[slot];
-                if (words.BaseAddress != 0 && context.RenderTargetMaskForSlot(slot) != 0)
+                if ((mask & 0xf) == 0) continue;
+                ref readonly var words = ref context.ColorTargets[slot];
+                if (words.BaseAddress != 0)
                 {
                     state.KnownColorTargets[words.BaseAddress] = words;
                 }
             }
+            state.KnownColorTargetStamp = stamp;
         }
 
         private sealed record ResolvedDrawWork(ResolvedDraw Record) : DeferredWork;
