@@ -90,6 +90,7 @@ public static class AudioOutExports
         // The first of the two controller channels this port plays on, or -1 for the speakers.
         public int ControllerPair { get; init; } = -1;
         public object SubmissionGate { get; } = new();
+        public volatile float PadSpeakerMixLevel = 1f;
         public volatile float Volume = 1.0f;
         public int BufferByteLength =>
             checked((int)BufferLength * Channels * BytesPerSample);
@@ -670,7 +671,7 @@ public static class AudioOutExports
                 port.Channels,
                 port.BytesPerSample,
                 port.IsFloat,
-                port.Volume,
+                port.Volume * port.PadSpeakerMixLevel,
                 port.ControllerPair);
             return;
         }
@@ -705,6 +706,19 @@ public static class AudioOutExports
             Console.Error.WriteLine(
                 $"[LOADER][TRACE] audioout.output#{n} handle={handle} bytes={source.Length} ch={port.Channels} float={port.IsFloat} vol={port.Volume:F2} peak={peak:F4} backend={(port.Backend is null ? "none" : port.BackendName)}");
         }
+    }
+
+    [SysAbiExport(Nid = "wVwPU50pS1c", ExportName = "sceAudioOutSetMixLevelPadSpk",
+        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceAudioOut")]
+    public static int AudioOutSetMixLevelPadSpk(CpuContext ctx)
+    {
+        if (!Ports.TryGetValue((int)ctx[CpuRegister.Rdi], out var port) || port.Type != PortTypePadSpeaker)
+            return ctx.SetReturn(AudioOutErrorInvalidPort);
+        var level = (uint)ctx[CpuRegister.Rsi];
+        if (level > 32768)
+            return ctx.SetReturn((int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+        port.PadSpeakerMixLevel = level / 32768f;
+        return ctx.SetReturn(0);
     }
 
     [SysAbiExport(
