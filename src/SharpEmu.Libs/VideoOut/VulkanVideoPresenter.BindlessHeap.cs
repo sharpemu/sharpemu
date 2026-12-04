@@ -29,6 +29,24 @@ internal static unsafe partial class VulkanVideoPresenter
     internal static bool? HeapBulkReadsOverride;
     internal static bool HeapBulkReadsActive => HeapBulkReadsOverride ?? HeapBulkReadsConfigured;
 
+    // A view is compared again at the next draw that names it whenever guest memory may have changed under it since its
+    // last compare, not only once a frame: a guest submission began (CPU stores before it), a guest-label wait or rewind
+    // passed (CPU stores it signals), or a command write or transfer landed on a heap the views read
+    // (Presenter.NoteStreamWrite). So a record the guest rewrites between two draws of a frame resolves for the later draw,
+    // instead of reading the old texture, or null, until the next frame. Record bytes a transfer or shader leaves on the GPU
+    // are still not seen (heap gpu_dirty).
+
+    // Heap record resolutions per report window ([PERF][SLICES] heap=): elements shaders marked for the first time, records that
+    // resolved to a view, and why the others read null (texture memory unmapped, T# rejected, no valid range, no view of
+    // the slot's class, a format the slot cannot hold). Unresolved records are looked at again on each revalidation.
+    internal static readonly SharpEmu.HLE.Diagnostics.ThreadCounter HeapMarked = new(), HeapResolved = new(), HeapUnbacked = new(), HeapRejected = new(),
+        HeapInvalid = new(), HeapViewMismatch = new(), HeapUnsupported = new(), HeapWritten = new(), HeapWrittenDeferred = new();
+
+    internal static string TakeHeapReport() => FormattableString.Invariant(
+        $"heap=marked:{HeapMarked.Take()},resolved:{HeapResolved.Take()},unbacked:{HeapUnbacked.Take()},rejected:{HeapRejected.Take()},invalid:{HeapInvalid.Take()},view:{HeapViewMismatch.Take()},unsupported:{HeapUnsupported.Take()},written:{HeapWritten.Take()},written_deferred:{HeapWrittenDeferred.Take()},") +
+        FormattableString.Invariant(
+        $"fresh:{Presenter.HeapRevalidationScans.Take()},fresh_changed:{Presenter.ChangedHeapRecords.Take()},gpu_dirty:{Presenter.HeapGpuDirtyScans.Take()} ");
+
     // A run spans at most this many bytes and skips at most HeapRunGapBytes between two records it reads.
     internal const uint HeapRunMaxBytes = 64 << 10;
     internal const uint HeapRunGapBytes = 1 << 10;
@@ -581,7 +599,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private void AddHeapEntry(int slot, uint index, BindlessHeapViewTable.Region region)
         {
-            var entry = new HeapEntry { Slot = slot, Index = index, Region = region };
+            HeapMarked.Increment();
+            var entry = new HeapEntry { Slot = slot, Index = index, Region = region, Written = written };
             _heapEntries[(slot, index)] = entry;
             if (!_heapRegionEntries.TryGetValue(region, out var entries))
             {
@@ -803,7 +822,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             foreach (var entry in order)
             {
-                RevalidateHeapEntry(entry, scratch[..ReadHeapRecord(entry, scratch)]);
+                _heapRevalidationTouches = true;
             }
         }
 
@@ -841,7 +860,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private void ResolveHeapEntry(HeapEntry entry)
         {
-            var released = DetachHeapEntry(entry);
+            var previous = DetachHeapEntry(entry);
             if (entry.Slot >= BindlessHeap.ImageKinds.Length)
             {
                 WriteHeapSampler(entry);
@@ -849,10 +868,17 @@ internal static unsafe partial class VulkanVideoPresenter
             else
             {
                 ImageView view = default;
+                var generation = 0;
                 var numericClass = HeapRecordClass(entry, entry.Words);
                 if (numericClass != ImageNumericClass.Unsupported)
                 {
                     view = AcquireHeapImage(entry, numericClass);
+                    generation = entry.Image?.BackingGeneration ?? 0;
+                    if (view.Handle != 0) HeapResolved.Increment();
+                }
+                else
+                {
+                    HeapUnsupported.Increment();
                 }
 
                 WriteHeapImage(entry, view);
@@ -913,6 +939,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
             catch (TextureDescriptorRejectedException)
             {
+                HeapRejected.Increment();
                 return default;
             }
 
@@ -953,6 +980,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 ViewFormatRules.IsIntegerFormat(viewDescription.Format) != (numericClass != ImageNumericClass.Float) ||
                 (BindlessHeap.ImageClasses[entry.Slot].Compare && !IsDepthViewFormat(viewDescription.Format)))
             {
+                HeapViewMismatch.Increment();
                 return default;
             }
 
@@ -974,11 +1002,12 @@ internal static unsafe partial class VulkanVideoPresenter
             return view;
         }
 
-        // Returns the held erase of an image deleted while the heap named it, when this was its last element.
-        private Action? DetachHeapEntry(HeapEntry entry)
+        // Takes the entry from its image's elements and returns that image. The caller writes the element's descriptor, then
+        // settles the image (SettleHeapImage): nothing the image holds for the heap is released before set 1 stops naming it.
+        private CachedImage? DetachHeapEntry(HeapEntry entry)
         {
-            Action? released = null;
-            if (entry.Image is { } image && _heapEntriesByImage.TryGetValue(image, out var entries))
+            var image = entry.Image;
+            if (image is not null && _heapEntriesByImage.TryGetValue(image, out var entries))
             {
                 entries.Remove(entry);
             }
