@@ -35,6 +35,10 @@ internal static unsafe partial class VulkanVideoPresenter
     private static readonly ThreadCounter _segmentsEmpty = new();
     private static readonly ThreadCounter _slicesSerial = new();
     private static readonly ThreadCounter _slicesInvalid = new();
+    private static readonly string[] SegmentRefusalNames =
+        ["mapping", "word_copies", "frontend", "images", "buffers", "native_uses", "deferred", "depth_clears", "native_entries"];
+    private static readonly ThreadCounter[] _segmentRefusals = [.. SegmentRefusalNames.Select(static _ => new ThreadCounter())];
+    private static readonly ThreadCounter _segmentsKeptAcrossMaps = new();
     private static readonly ThreadCounter _frontendTexturesStale = new();
 
     internal enum RenderReadSource
@@ -125,11 +129,14 @@ internal static unsafe partial class VulkanVideoPresenter
     private static long _renderAllocated;
     private static readonly ThreadCounter _workerAllocated = new();
 
+    private static string TakeSegmentRefusals() =>
+        string.Join(',', SegmentRefusalNames.Select(static (name, index) => FormattableString.Invariant($"{name}:{_segmentRefusals[index].Take()}")));
+
     internal static string TakeSliceReport() =>
         FormattableString.Invariant($"[PERF][SLICES] slices={_slicesRecorded.Take()} segments={_segmentsRecorded.Take()} empty={_segmentsEmpty.Take()} uses_shared={_usesShared.Take()} attachments_kept={RecordingHost.TakeAttachmentsKept()} worker_queries={RecordingHost.TakeWorkerQueries()} native_rechecks_failed={_nativeColorRechecksFailed.Take()} ") +
         SharpEmu.Libs.Gpu.Rendering.RenderRecorder.TakeInPlaceReport() + FormattableString.Invariant($" textures_kept={RecordingHost.TakeTexturesKept()} ") + RecordingHost.TakeTableReport() + TakeHeapReport() +
         FormattableString.Invariant($"bda_sweeps={Interlocked.Exchange(ref GuestBufferCache.BdaSweeps, 0)}/skipped:{Interlocked.Exchange(ref GuestBufferCache.BdaSweepsSkipped, 0)}/bounded:{Interlocked.Exchange(ref GuestBufferCache.BdaBoundedPreparations, 0)} gpu_memory_owners={Interlocked.Exchange(ref GuestBufferCache.CoverageOwners, 0)} bda_faults=guest:{Interlocked.Exchange(ref BdaFaultProcessor.FaultsOnGuestMemory, 0)},unmapped:{Interlocked.Exchange(ref BdaFaultProcessor.FaultsOffGuestMemory, 0)} bda_writes=pages:{Interlocked.Exchange(ref BdaFaultProcessor.DeviceAddressWritePages, 0)},ranges:{Interlocked.Exchange(ref GuestBufferCache.DeviceAddressWriteRanges, 0)},deferred:{Interlocked.Exchange(ref GuestBufferCache.RetirementsDeferredForWriteScan, 0)} heap_table_replans={Interlocked.Exchange(ref SharpEmu.Libs.Gpu.Pipelines.ShaderProgramCache.HeapRecordTableReplans, 0)} retired_buffers={Interlocked.Exchange(ref GuestBufferCache.RetiredBuffers, 0)} {GuestFramePacer.TakeReport()} ") + GuestBufferCache.TakeHeldSliceUseReport() + " " +
-        FormattableString.Invariant($"serial_cuts={_slicesSerial.Take()} invalid={_slicesInvalid.Take()} frontend_textures_stale={_frontendTexturesStale.Take()} ") +
+        FormattableString.Invariant($"serial_cuts={_slicesSerial.Take()} invalid={_slicesInvalid.Take()} invalid_reasons={TakeSegmentRefusals()} kept_across_maps={_segmentsKeptAcrossMaps.Take()} frontend_textures_stale={_frontendTexturesStale.Take()} ") +
         FormattableString.Invariant($"slice_items={_sliceItems.Take()} serial_items={_serialItems.Take()} join_wait_ms={_sliceWaitTicks.Take() * 1000.0 / System.Diagnostics.Stopwatch.Frequency:F1} ") +
         FormattableString.Invariant($"image_barriers={ImageAccessState.Barriers.Take()}/elided:{ImageAccessState.BarriersElided.Take()} ") +
         FormattableString.Invariant($"relay_in_wait={_relayInWait.Take()}/{_relayInWaitTicks.Take() * 1000.0 / System.Diagnostics.Stopwatch.Frequency:F1}ms ") +
@@ -829,10 +836,14 @@ internal static unsafe partial class VulkanVideoPresenter
             // map can make a null binding stale, so the items are recorded again on this thread.
             var requests = segment.Requests;
             var mapping = GuestGpuMemoryHook.Current;
-            if (slice.MappingVersion != (mapping?.SpanVersion ?? 0) &&
-                (slice.UnmapVersion != (mapping?.UnmapVersion ?? 0) || requests.ReadsUnmappedMemory))
+            if (slice.MappingVersion != (mapping?.SpanVersion ?? 0))
             {
-                return false;
+                if (slice.UnmapVersion != (mapping?.UnmapVersion ?? 0) || requests.ReadsUnmappedMemory)
+                {
+                    return RefuseSegment(0);
+                }
+
+                _segmentsKeptAcrossMaps.Increment();
             }
 
             // A copy may now target keys a later item in this segment sampled. Replay it in stream order.
@@ -840,12 +851,12 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 foreach (var copy in copies)
                 {
-                    if (_imageCache.MayOverlapMetadata(copy.Address, copy.Size)) return false;
+                    if (_imageCache.MayOverlapMetadata(copy.Address, copy.Size)) return RefuseSegment(1);
                     // The join itself can register native keys before submitting the segment.
                     foreach (var (_, request) in requests.NativeColorEntries)
                     {
                         var range = request.Description.Metadata.Range;
-                        if (copy.Address < range.End && range.Address < copy.End) return false;
+                        if (copy.Address < range.End && range.Address < copy.End) return RefuseSegment(1);
                     }
                 }
             }
@@ -855,7 +866,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (!frontend.IsTexturePrepared(words, ordered: true, out _, out _))
                 {
                     _frontendTexturesStale.Increment();
-                    return false;
+                    return RefuseSegment(2);
                 }
             }
 
@@ -866,7 +877,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _validateImageTicks.Add(imagesDone - started);
             if (!valid)
             {
-                return false;
+                return RefuseSegment(3);
             }
 
             if (requests.BufferSerial == _bufferCache.RegistrationSerial)
@@ -882,7 +893,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _validateBufferTicks.Add(buffersDone - imagesDone);
             if (!valid)
             {
-                return false;
+                return RefuseSegment(4);
             }
 
             foreach (var (image, request) in requests.NativeColorUses)
@@ -891,7 +902,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (_bufferCache.HasGpuDirtyBytes(range.Address, range.Size) || !_imageCache.NativeColorClearSettled(image, request))
                 {
                     _nativeColorRechecksFailed.Increment();
-                    return false;
+                    return RefuseSegment(5);
                 }
             }
 
@@ -907,18 +918,29 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             _validateDeferredTicks.Add(System.Diagnostics.Stopwatch.GetTimestamp() - buffersDone);
-            if (valid && requests.DepthClears.Count != 0 && !DepthClearsAppliable(requests))
+            if (!valid)
             {
-                return false;
+                return RefuseSegment(6);
+            }
+
+            if (requests.DepthClears.Count != 0 && !DepthClearsAppliable(requests))
+            {
+                return RefuseSegment(7);
             }
 
             // Last, so nothing refuses the segment after its entries are applied.
-            if (valid && requests.NativeColorEntries.Count != 0 && !ApplyNativeColorEntries(requests))
+            if (requests.NativeColorEntries.Count != 0 && !ApplyNativeColorEntries(requests))
             {
-                return false;
+                return RefuseSegment(8);
             }
 
-            return valid;
+            return true;
+        }
+
+        private static bool RefuseSegment(int reason)
+        {
+            _segmentRefusals[reason].Increment();
+            return false;
         }
 
         // The native color clears the segment's worker passed with only their registration out of date. The segment is
