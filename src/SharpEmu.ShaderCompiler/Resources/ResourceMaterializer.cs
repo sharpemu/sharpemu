@@ -2118,7 +2118,8 @@ public static partial class ResourceMaterializer
             var numericClass = GuestImageFormat.SampledNumericClass(format);
             // A signed-integer storage image the program only writes stores the low bits of each register, which are the
             // same bits as unsigned: it is compiled and viewed as the unsigned format of its width (ImageRequestBuilders).
-            // A compute shader can write a 16_SINT image.
+            // A compute shader can write a 16_SINT image. A 64-bit atomic views its texel as one unsigned integer whatever
+            // the number type (below).
             var rawSintStorage = storage && numericClass == ImageNumericClass.Sint && baseImage.Written && !baseImage.Read && !baseImage.Atomic;
             if (storage)
             {

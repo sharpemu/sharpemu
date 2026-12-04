@@ -136,7 +136,7 @@ public sealed partial class ResourceTracker
         PlanIndirectImages();
         PlanHeapRecords();
         PlanCallRecords();
-        for (var index = 0; index < _plan.Memory.Count; index++)
+        foreach (var index in CollectionOrder())
         {
             Collect(index);
         }
@@ -623,9 +623,17 @@ public sealed partial class ResourceTracker
             }
         }
 
-        // Track a lane-built address as a pair. A descriptor with a host address
-        // can also take its record count from the lanes.
-        return !fromLane[3] && fromLane[0] == fromLane[1] && (fromLane[0] || fromLane[2]);
+        // Track a lane-built address as a pair; the SGPRs of a lane-selected V# hold its other
+        // words too. The high word belongs to the pair when it comes from the lanes, even if the host
+        // can evaluate it as well (a v_readfirstlane of uniform user data). A descriptor with a host
+        // address can also take its record count from the lanes.
+        if (fromLane[0])
+        {
+            return fromLane[1] || IsLaneDerivedDescriptorWord(handle.Operands[1]);
+        }
+
+        countOnly = !fromLane[1] && fromLane[2] && !fromLane[3];
+        return countOnly;
     }
 
     private bool IsLaneDerivedDescriptorWord(ScalarValue value)
@@ -977,6 +985,58 @@ public sealed partial class ResourceTracker
         return end > uint.MaxValue ? uint.MaxValue : (uint)end;
     }
 
+    // A buffer access past the binding budget reads its V# on the device (Collect). When a program has more buffer
+    // accesses than the budget has bindings, the accesses only a native binding can run are collected first, then the
+    // formatted stores and typed loads that can also run on the device, then the rest; each group keeps program order.
+    private IEnumerable<int> CollectionOrder()
+    {
+        var indices = Enumerable.Range(0, _plan.Memory.Count);
+        return _plan.Memory.Entries.Count(memory => memory.Kind is MemoryResourceKind.Buffer or MemoryResourceKind.ScalarBuffer) >
+            ShaderResourceInfo.MaxBuffers
+                ? indices.OrderBy(index => CollectionPriority(_plan.Memory[index]))
+                : indices;
+    }
+
+    private static int CollectionPriority(MemoryAccessInfo memory) =>
+        !NeedsBufferBinding(memory) ? 2 : HasDeviceDescriptorLowering(memory) ? 1 : 0;
+
+    // Of the accesses that need a binding within the budget, those the device descriptor lowering also runs past it.
+    private static bool HasDeviceDescriptorLowering(MemoryAccessInfo memory) =>
+        IsDeviceFormatStore(memory) || IsDeviceTypedLoad(memory);
+
+    // A formatted store converts with the format in its V#'s word 3, which the device descriptor lowering reads when the
+    // store runs. That lowering has no 16-bit form.
+    private static bool IsDeviceFormatStore(MemoryAccessInfo memory) =>
+        memory.Kind == MemoryResourceKind.Buffer &&
+        memory.Opcode.StartsWith("BufferStoreFormat", StringComparison.Ordinal) &&
+        !memory.Opcode.Contains("D16", StringComparison.Ordinal);
+
+    // An MTBUF load carries its conversion format in the instruction, so the device descriptor lowering can run it with
+    // only the V#'s address and bounds. It has no 16-bit form and no typed store.
+    private static bool IsDeviceTypedLoad(MemoryAccessInfo memory) =>
+        memory.Typed && memory.DataFormat != 0 &&
+        memory.Opcode.StartsWith("TBufferLoadFormat", StringComparison.Ordinal) &&
+        !memory.Opcode.Contains("D16", StringComparison.Ordinal);
+
+    // A V# the plan cannot bind or enumerate is read from the access's registers when it runs. A raw access goes
+    // through the page table. A formatted store and an MTBUF load, which carries its conversion format in the
+    // instruction, take the device descriptor lowering, which reads the V# for the address and bounds.
+    private void MarkRuntimeDescriptor(MemoryAccessInfo memory, bool deviceFormatStore)
+    {
+        memory.BufferDescriptor = new GuestBufferDescriptor
+        {
+            Provenance = BufferDescriptorProvenance.Runtime,
+        };
+        memory.DeviceDescriptor = deviceFormatStore || IsDeviceTypedLoad(memory);
+        NoteDeviceAddresses(memory);
+    }
+
+    // Typed accesses and formatted stores. Past the budget only a formatted store without D16 (IsDeviceFormatStore) and
+    // a typed load without D16 (IsDeviceTypedLoad) have a device lowering.
+    private static bool NeedsBufferBinding(MemoryAccessInfo memory) =>
+        memory.Kind == MemoryResourceKind.Buffer &&
+        (memory.Opcode.StartsWith("TBuffer", StringComparison.Ordinal) || (memory.Formatted && memory.Access != MemoryAccess.Read));
+
     private uint AddBuffer(uint source, MemoryAccessInfo memory, uint pc)
     {
         for (var index = 0; index < _info.Buffers.Count; index++)
@@ -1063,6 +1123,7 @@ public sealed partial class ResourceTracker
         image.Written |= write;
         image.Atomic |= atomic;
         image.Atomic64 |= atomic && IsWideImageAtomic(memory);
+        image.FloatAtomic |= atomic && memory.Opcode is "ImageAtomicFmin" or "ImageAtomicFmax" or "ImageAtomicFcmpswap";
     }
 
     // IMAGE_ATOMIC_* names a 64-bit texel by two data dwords (compare-swap: the new value and the comparison, four).
@@ -1605,6 +1666,26 @@ public sealed partial class ResourceTracker
         return false;
     }
 
+    // Whether every access through the handle is a sampled image, which a heap record serves once the heap is set.
+    private bool HeapServesImage(ScalarValue handle)
+    {
+        if (!_bindlessHeap)
+        {
+            return false;
+        }
+
+        for (var index = 0; index < _plan.Memory.Count; index++)
+        {
+            if (_plan.Accesses[index]?.Handle is { } other && ReferenceEquals(other, handle) &&
+                (_plan.Memory[index].Kind != MemoryResourceKind.Image || _plan.Memory[index].ImageClass != ImageResourceClass.Sampled))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     // With the heap set, a sampled image or sampler whose dwords are read from one heap V# at an offset the host cannot
     // evaluate becomes a heap record. A descriptor another plan reads keeps that plan.
     private void PlanHeapRecords()
@@ -1847,7 +1928,8 @@ public sealed partial class ResourceTracker
         return true;
     }
 
-    private static bool MatchMaterialOffset(ScalarValue value, out ScalarValue selector, out uint stride, out uint offset)
+    // A shifted selector (allowShift) is matched only for an image the bindless heap cannot serve.
+    private static bool MatchMaterialOffset(ScalarValue value, bool allowShift, out ScalarValue selector, out uint stride, out uint offset)
     {
         selector = null!;
         stride = 0;
@@ -1950,7 +2032,8 @@ public sealed partial class ResourceTracker
         }
 
         var materialHandle = materialRead.Operands[0];
-        if (!MatchMaterialOffset(Invariant(materialRead.Operands[1]), out var selector, out var selectorStride, out var selectorOffset))
+        if (!MatchMaterialOffset(Invariant(materialRead.Operands[1]), !HeapServesImage(handle), out var selector, out var selectorStride,
+                out var selectorOffset))
         {
             return false;
         }

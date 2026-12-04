@@ -1218,6 +1218,103 @@ public sealed class ResourceTrackerTests
         Assert.Single(plan.Memory.Entries, memory => memory.DeviceDescriptor);
     }
 
+    // Past the budget the accesses only a binding can run come first: a D16 formatted store after a budget's worth of
+    // formatted stores keeps a binding, and one of the earlier stores, which the device descriptor lowering can run,
+    // reads its descriptor on the device.
+    [Fact]
+    public void D16StorePastTheBindingBudget_TakesTheBindingOfASpillableStore()
+    {
+        var instructions = new List<Gen5ShaderInstruction>();
+        uint pc = 0;
+        for (uint index = 0; index <= ShaderResourceInfo.MaxBuffers; index++)
+        {
+            for (uint dword = 0; dword < 4; dword++)
+            {
+                instructions.Add(MoveScalar(pc, 8 + dword, index + dword + 0x100));
+                pc += 8;
+            }
+
+            instructions.Add(BufferAccess(pc, index < ShaderResourceInfo.MaxBuffers ? "BufferStoreFormatX" : "BufferStoreFormatD16X", 8));
+            pc += 8;
+        }
+
+        instructions.Add(EndProgram(pc));
+        var plan = Extract(Program([.. instructions]));
+
+        var d16 = Assert.Single(plan.Memory.Entries, memory => memory.Opcode == "BufferStoreFormatD16X");
+        Assert.False(d16.DeviceDescriptor);
+        Assert.Equal(BufferDescriptorProvenance.Static, d16.BufferDescriptor?.Provenance);
+        Assert.Equal(ShaderResourceInfo.MaxBuffers, plan.Info.Buffers.Count);
+        var spilled = Assert.Single(plan.Memory.Entries, memory => memory.DeviceDescriptor);
+        Assert.Equal("BufferStoreFormatX", spilled.Opcode);
+    }
+
+    // A typed load the device descriptor lowering runs can spill like a formatted store: a D16 store after a budget's
+    // worth of such loads keeps a binding, and one load reads its V# on the device. Both the collection order and the
+    // overflow check use that one predicate.
+    [Fact]
+    public void D16StorePastTheBindingBudget_TakesTheBindingOfASpillableTypedLoad()
+    {
+        var instructions = new List<Gen5ShaderInstruction>();
+        uint pc = 0;
+        for (uint index = 0; index <= ShaderResourceInfo.MaxBuffers; index++)
+        {
+            for (uint dword = 0; dword < 4; dword++)
+            {
+                instructions.Add(MoveScalar(pc, 8 + dword, index + dword + 0x100));
+                pc += 8;
+            }
+
+            var access = BufferAccess(pc, index < ShaderResourceInfo.MaxBuffers ? "TBufferLoadFormatX" : "BufferStoreFormatD16X", 8);
+            if (index < ShaderResourceInfo.MaxBuffers)
+                access = access with { Control = ((Gen5BufferMemoryControl)access.Control!) with { Typed = true, TypedFormat = 22 } };
+            instructions.Add(access);
+            pc += 8;
+        }
+
+        instructions.Add(EndProgram(pc));
+        var program = Program([.. instructions]);
+        var plan = Extract(program);
+
+        var d16 = Assert.Single(plan.Memory.Entries, memory => memory.Opcode == "BufferStoreFormatD16X");
+        Assert.False(d16.DeviceDescriptor);
+        Assert.Equal(BufferDescriptorProvenance.Static, d16.BufferDescriptor?.Provenance);
+        Assert.Equal(ShaderResourceInfo.MaxBuffers, plan.Info.Buffers.Count);
+        var spilled = Assert.Single(plan.Memory.Entries, memory => memory.DeviceDescriptor);
+        Assert.Equal("TBufferLoadFormatX", spilled.Opcode);
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(Request(program), out var compiled, out var error), error);
+        Gen5MipStatisticsTests.ValidateWhenAvailable(compiled.Spirv);
+    }
+
+    [Fact]
+    public void FormattedStorePastTheBindingBudget_TakesABindingFirst()
+    {
+        // A formatted store is collected before plain accesses, so the store after more plain loads than the budget binds
+        // keeps a binding and two of the loads read their descriptors on the device.
+        var instructions = new List<Gen5ShaderInstruction>();
+        uint pc = 0;
+        for (uint index = 0; index <= ShaderResourceInfo.MaxBuffers + 1; index++)
+        {
+            for (uint dword = 0; dword < 4; dword++)
+            {
+                instructions.Add(MoveScalar(pc, 8 + dword, index + dword + 0x100));
+                pc += 8;
+            }
+
+            instructions.Add(index <= ShaderResourceInfo.MaxBuffers ? BufferLoad(pc, 8) : BufferStore(pc, 8, formatted: true));
+            pc += 8;
+        }
+
+        instructions.Add(EndProgram(pc));
+        var plan = Extract(Program([.. instructions]));
+
+        var store = Assert.Single(plan.Memory.Entries, memory => memory.Access == MemoryAccess.Write);
+        Assert.False(store.DeviceDescriptor);
+        Assert.NotNull(store.BufferDescriptor);
+        Assert.Equal(ShaderResourceInfo.MaxBuffers, plan.Info.Buffers.Count);
+        Assert.Equal(2, plan.Memory.Entries.Count(memory => memory.DeviceDescriptor));
+    }
+
     [Fact]
     public void GlobalDataShareAccess_AllocatesTheBinding()
     {
