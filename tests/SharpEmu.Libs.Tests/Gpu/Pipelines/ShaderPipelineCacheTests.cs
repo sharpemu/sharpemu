@@ -577,12 +577,12 @@ public sealed class ShaderPipelineCacheTests : IDisposable
     }
 
     [Fact]
-    public void GraphicsPipelineKey_FoldsAll166StaticBytes()
+    public void GraphicsPipelineKey_FoldsAll167StaticBytes()
     {
         var description = Describe();
         var key = ShaderPipelineCache.KeyOf(description);
         Assert.Equal(key, ShaderPipelineCache.KeyOf(With(description, PipelineStaticParameters.FromBytes(description.StaticParameters.Bytes))));
-        Assert.Equal(166, description.StaticParameters.Bytes.Length);
+        Assert.Equal(167, description.StaticParameters.Bytes.Length);
 
         for (var index = 0; index < description.StaticParameters.Bytes.Length; index++)
         {
@@ -914,6 +914,28 @@ public sealed class ShaderPipelineCacheTests : IDisposable
             programs.Vertex, programs.Pixel, SampleCountFlags.Count1Bit | SampleCountFlags.Count4Bit);
 
         Assert.Equal(expected, description.StaticParameters.SampleShadingEnable);
+    }
+
+    // DB_ALPHA_TO_MASK reaches the pipeline as alpha to coverage while the pixel stage runs; ALPHA_TO_MASK_DISABLE turns it off.
+    [Theory]
+    [InlineData(true, false, true, true)]
+    [InlineData(true, true, true, false)]
+    [InlineData(false, false, true, false)]
+    [InlineData(true, false, false, false)]
+    public void AlphaToCoverage_FollowsAlphaToMaskWhileThePixelStageRuns(bool alphaToMask, bool shaderDisable, bool pixelActive, bool expected)
+    {
+        var banks = Banks();
+        banks.Context.ShaderInterface.AlphaToMaskEnable = alphaToMask;
+        banks.Context.ShaderInterface.DepthShaderControl = new DepthShaderControlRegisters { AlphaToMaskDisable = shaderDisable };
+        var programs = Programs();
+        var rendering = new RenderingState { Samples = 1 };
+
+        var description = ShaderPipelineCache.BuildGraphicsDescription(
+            [], default, programs.VertexInput, pixelActive ? programs.PixelInput : null, banks.Context, in rendering, PrimitiveTopology.TriangleList,
+            false, false, programs.Vertex, programs.Pixel, SampleCountFlags.Count1Bit | SampleCountFlags.Count4Bit);
+
+        Assert.Equal(expected, description.StaticParameters.AlphaToCoverageEnable);
+        Assert.Equal(expected, PipelineStaticParameters.FromBytes(description.StaticParameters.Bytes).AlphaToCoverageEnable);
     }
 
     [Fact]

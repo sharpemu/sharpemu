@@ -961,20 +961,22 @@ public sealed partial class RenderExecutor
         return true;
     }
 
-    private static bool PixelShaderHasDepthOrCoverageSideEffects(ShaderInterfaceRegisters shaderInterface)
+    private static bool PixelShaderHasDepthOrCoverageSideEffects(ShaderInterfaceRegisters shaderInterface, bool shaderStencilExport)
     {
         var control = shaderInterface.DepthShaderControl;
-        // The export format describes data; it does not enable shader execution.
-        return control.KillEnable || control.DepthExportEnable ||
-               control.MaskExportEnable || control.DualExportEnable || control.ExecuteOnNoop;
+        // The export format describes data; it does not enable shader execution. Without shader stencil export the program
+        // exports no stencil reference.
+        return control.KillEnable || control.DepthExportEnable || (shaderStencilExport && control.StencilRefExportEnable) ||
+               control.MaskExportEnable || control.DualExportEnable || control.ExecuteOnNoop || shaderInterface.AlphaToMask;
     }
 
-    private static bool HasActivePixelShader(RegisterBanks banks)
+    private static bool HasActivePixelShader(RegisterBanks banks, bool shaderStencilExport)
     {
         var context = banks.Context;
         var shaderInterface = context.ShaderInterface;
         var hasColorOutput = (context.RenderTargetMask & shaderInterface.ColorShaderMask) != 0;
-        return banks.Shader.Pixel.Address != 0 && (hasColorOutput || PixelShaderHasDepthOrCoverageSideEffects(shaderInterface));
+        return banks.Shader.Pixel.Address != 0 &&
+            (hasColorOutput || PixelShaderHasDepthOrCoverageSideEffects(shaderInterface, shaderStencilExport));
     }
 
     private const byte ColorModeEliminateFastClear = 2;

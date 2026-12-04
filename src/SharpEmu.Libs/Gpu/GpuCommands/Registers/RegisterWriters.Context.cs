@@ -21,7 +21,7 @@ internal static partial class RegisterWriters
         foreach (var offset in new[]
                  {
                      DbRenderOverride2, DbDfsmControl, DbRmiL2CacheControl, CbRmiGl2CacheControl,
-                     TaBcBaseAddr, TaBcBaseAddrHi, CbDccControl, PaSuPointSize, PaSuPointMinMax, DbAlphaToMask, VgtDrawPayloadCntl,
+                     TaBcBaseAddr, TaBcBaseAddrHi, CbDccControl, PaSuPointSize, PaSuPointMinMax, VgtDrawPayloadCntl,
                      VgtPrimitiveIdReset, PaClObjPrimIdCntl, PaSuVtxCntl, PaScFovWindowLr, PaScFovWindowTb, PaScModeCntl1,
                      PaScAaMaskX0Y0X1Y0, PaScAaMaskX0Y1X1Y1, PsShaderSampleExclusionMask, PaScBinnerCntl0, PaScBinnerCntl1,
                      PaScConservativeRasterizationCntl,
@@ -50,6 +50,7 @@ internal static partial class RegisterWriters
         direct[SpiTmpringSize] = IgnoreOneValue;
         direct[DbDepthControl] = DepthControlPacket;
         direct[DbEqaa] = EnhancedQualityAntialiasingPacket;
+        direct[DbAlphaToMask] = AlphaToMaskPacket;
         direct[CbColorControl] = ColorControlPacket;
         direct[DbDepthBoundsMin] = DepthBoundsPacket;
         direct[DbDepthBoundsMax] = DepthBoundsPacket;
@@ -170,7 +171,7 @@ internal static partial class RegisterWriters
                      DbDfsmControl, DbRmiL2CacheControl, CbRmiGl2CacheControl, TaBcBaseAddr, TaBcBaseAddrHi, PaSuPointSize, PaSuPointMinMax,
                      SpiTmpringSize, VgtDrawPayloadCntl, VgtPrimitiveIdReset, PaClObjPrimIdCntl, PaScFovWindowLr, PaScFovWindowTb, PaScFsrEnable,
                      FsrRecursions0, FsrRecursions1, PaScModeCntl1, PaScAaMaskX0Y0X1Y0, PaScAaMaskX0Y1X1Y1, PaSuVtxCntl, PsShaderSampleExclusionMask,
-                     PaScBinnerCntl0, PaScBinnerCntl1, PaScConservativeRasterizationCntl, DbAlphaToMask,
+                     PaScBinnerCntl0, PaScBinnerCntl1, PaScConservativeRasterizationCntl,
                  })
         {
             indirect[offset] = IgnoreEntry;
@@ -262,6 +263,51 @@ internal static partial class RegisterWriters
         indirect[CbColorControl] = static (banks, _, value) => banks.Context.ColorControl = ColorControlRegisters.Decode(value);
         indirect[DbDepthControl] = static (banks, _, value) => banks.Context.DepthTarget = banks.Context.DepthTarget with { DepthControl = value };
         indirect[DbEqaa] = static (banks, _, value) => banks.Context.EnhancedQualityAntialiasing = EnhancedQualityAntialiasingRegisters.Decode(value);
+        indirect[DbAlphaToMask] = AlphaToMaskEntry;
+    }
+
+    // DB_ALPHA_TO_MASK keeps ALPHA_TO_MASK_ENABLE; its dither offsets have no host equivalent. The bit decides whether
+    // the pixel shader runs and how it is compiled, which the shader interface stamp keys, so a change advances that
+    // stamp and a rewrite of the same bit leaves it alone.
+    private static void AlphaToMaskEntry(RegisterBanks banks, uint offset, uint value)
+    {
+        var enable = RegisterField.Bit(value, 0);
+        if (banks.Context.ShaderInterface.AlphaToMaskEnable == enable)
+        {
+            return;
+        }
+
+        banks.ShaderInterfaceForWrite.AlphaToMaskEnable = enable;
+        banks.MarkWritten(1u << (int)RegisterStamp.ShaderInterface);
+    }
+
+    private static uint AlphaToMaskPacket(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values)
+    {
+        if (values.Length > RegisterBankLayout.ContextRegisterCount - offset)
+        {
+            throw PacketError(banks, "The context register range leaves the bank", in packet, offset, values.Length);
+        }
+
+        if (!values.IsEmpty)
+        {
+            AlphaToMaskEntry(banks, offset, values[0]);
+        }
+
+        for (var index = 1; index < values.Length; index++)
+        {
+            var register = offset + (uint)index;
+            if (RegisterWriteTable.ContextIndirect[register] is { } writer)
+            {
+                writer(banks, register, values[index]);
+            }
+            else
+            {
+                // A contiguous packet can cross holes on its way to another modeled register.
+                banks.UnmodeledTableRegistersForWrite[register] = values[index];
+            }
+        }
+
+        return (uint)values.Length;
     }
 
     private static uint IgnoreValues(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values) => (uint)values.Length;

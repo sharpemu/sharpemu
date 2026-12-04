@@ -1108,6 +1108,54 @@ public sealed class RenderExecutorDrawTests : IDisposable
         Assert.DoesNotContain(_host.Calls, call => call.StartsWith("prepare_bindings Pixel", StringComparison.Ordinal));
     }
 
+    // Alpha to mask gates the depth write by MRT0's alpha, so a depth-only cutout keeps its pixel shader unless the shader's
+    // ALPHA_TO_MASK_DISABLE turns alpha to mask off.
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public void DepthOnlyDraw_WithAlphaToMask_KeepsItsPixelShader(bool shaderDisablesAlphaToMask, bool pixelActive)
+    {
+        var banks = Banks(withDepth: true);
+        banks.Context.RenderTargetMask = 0;
+        banks.Context.ShaderInterface.DepthShaderControl = new DepthShaderControlRegisters { AlphaToMaskDisable = shaderDisablesAlphaToMask };
+        banks.Context.ShaderInterface.AlphaToMaskEnable = true;
+        _executor.DrawIndexed(1, banks, Indexed(3));
+
+        Assert.Single(_host.BegunRenderings);
+        Assert.Equal(pixelActive, Assert.Single(_pipelines.PipelineRequests).PixelActive);
+    }
+
+    [Theory]
+    [InlineData(true, false, ImageAspectFlags.DepthBit)]
+    [InlineData(false, true, ImageAspectFlags.StencilBit)]
+    [InlineData(true, true, ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit)]
+    public void DepthStencilCopyModeRecordsOnlyTheRequestedAspects(bool depth, bool stencil, ImageAspectFlags aspects)
+    {
+        var banks = Banks();
+        var context = banks.Context;
+        context.ColorControl.Mode = 0;
+        context.DepthRenderOverride = new DepthRenderOverrideRegisters
+        {
+            ForceZDirty = depth,
+            ForceZValid = depth,
+            ForceStencilDirty = stencil,
+            ForceStencilValid = stencil
+        };
+        const ulong destination = DepthBase + 0x10000;
+        context.DepthTarget = RegisterWords.Depth(DepthBase, 64, 64, stencilBase: DepthBase + 0x20000) with
+        {
+            ZWriteBase = destination,
+            StencilWriteBase = DepthBase + 0x30000
+        };
+
+        _executor.DrawIndexed(1, banks, Indexed(3));
+
+        var source = _host.ImageOf(DepthBase);
+        var target = _host.ImageOf(destination);
+        Assert.Contains($"mark_written {target.Index}", _host.Calls);
+        Assert.Contains($"copy_depth_stencil {source.Index} -> {target.Index} {aspects}", _host.Calls);
+    }
+
     [Fact]
     public void MultisampleResolveMode_ResolvesSlotZeroIntoSlotOneInsteadOfDrawing()
     {

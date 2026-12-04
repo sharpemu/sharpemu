@@ -773,7 +773,8 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         private static string MultisampleKey(PipelineMultisampleStateCreateInfo* multisample) =>
-            $"{(int)multisample->RasterizationSamples},{(bool)multisample->SampleShadingEnable},{multisample->MinSampleShading}";
+            $"{(int)multisample->RasterizationSamples},{(bool)multisample->SampleShadingEnable},{multisample->MinSampleShading}," +
+            $"{(bool)multisample->AlphaToCoverageEnable}";
 
         private static string VertexInputKey(GraphicsPipelineCreateInfo* info, PipelineDynamicStateCreateInfo* dynamicState)
         {

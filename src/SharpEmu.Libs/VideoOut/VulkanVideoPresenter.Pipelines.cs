@@ -1877,6 +1877,7 @@ internal static unsafe partial class VulkanVideoPresenter
                         SampleShadingEnable = parameters.SampleShadingEnable,
                         RasterizationSamples = ImageDescription.VulkanSampleCount(parameters.Samples),
                         MinSampleShading = 1f,
+                        AlphaToCoverageEnable = parameters.AlphaToCoverageEnable,
                     };
                     var colorBlend = new PipelineColorBlendStateCreateInfo
                     {

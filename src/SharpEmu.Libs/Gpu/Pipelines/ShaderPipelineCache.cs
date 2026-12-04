@@ -529,7 +529,9 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         {
             var vertexProgramWords = _programs.Decode(vertexSource);
             var pixelProgramWords = _programs.Decode(pixelSource!);
-            if (IsProceduralFullscreenClearPair(vertexProgramWords, vertexInfo, vertexStage, pixelProgramWords, pixelStage))
+            // Under alpha to mask the exported alpha decides the coverage, which a clear would ignore.
+            if (!shaderInterface.AlphaToMask &&
+                IsProceduralFullscreenClearPair(vertexProgramWords, vertexInfo, vertexStage, pixelProgramWords, pixelStage))
             {
                 var color = DecodeSolidClearColor(pixelStage.Resources.UserData);
                 solidClear = new SolidColorClear(color.Red, color.Green, color.Blue, color.Alpha);
@@ -914,6 +916,19 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         {
             outputs[0] = outputs[0] with { DualSourceAlpha = true };
             outputModes[(int)outputs[0].GuestSlot] |= DualSourceAlphaOutputMode;
+        }
+
+        // Alpha to mask takes MRT0's alpha, which Vulkan's alpha to coverage reads from location 0: a draw without a
+        // color target (a depth-only cutout) keeps that export as an output no attachment receives.
+        if (outputCount == 0 && context.ShaderInterface.AlphaToMask)
+        {
+            outputModes[0] = (byte)(((uint)Gen5PixelOutputKind.Float + 1) | (1u << 4));
+            outputMappings[0] = ColorComponentMap.Identity;
+            outputs[outputCount++] = new Gen5PixelOutputBinding(0, 0, Gen5PixelOutputKind.Float)
+            {
+                ExportTarget = 0,
+                ExportFormat = ExportFormatOf(context.ShaderInterface, 0),
+            };
         }
 
         var bound = outputs[..outputCount];
@@ -1872,6 +1887,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         parameters.PrimitiveRestartEnable = primitiveRestartEnabled;
         parameters.Samples = samples;
         parameters.SampleShadingEnable = pixelActive && samples > 1 && pixelInput!.SampleShading;
+        parameters.AlphaToCoverageEnable = pixelActive && context.ShaderInterface.AlphaToMask;
         parameters.WithDepth = withDepth;
         parameters.DepthBoundsTestEnable = depthState.DepthBoundsTestEnabled;
         parameters.StencilTestEnable = depthState.StencilTestEnabled;
