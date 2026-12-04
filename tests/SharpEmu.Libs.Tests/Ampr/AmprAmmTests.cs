@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE;
+using SharpEmu.HLE.GpuMemory;
+using SharpEmu.Core.Memory;
+using SharpEmu.Core.Cpu;
 using SharpEmu.Libs.Ampr;
 using SharpEmu.Libs.Kernel;
 using SharpEmu.Libs.Tests.Gpu.Buffers;
@@ -2769,6 +2772,8 @@ public sealed class AmprAmmTests
 
                 return Result = export(context);
             }
+
+            public void Counter(uint slot, uint value) => Call(AmprExports.CommandBufferWriteCounter0400, slot, 1, value, 0);
 
             public void Map(ulong address, ulong size, int type, int protection) =>
                 Call(AmprExports.AmmCommandBufferMap, address, size, unchecked((ulong)type), unchecked((ulong)protection));

@@ -1122,7 +1122,6 @@ public static partial class AmprExports
                         return false;
                     }
 
-                    var waitResult = WaitForAddress(ctx, waitCommand);
                     if (waitResult != (int)OrbisGen2Result.ORBIS_GEN2_OK)
                     {
                         executionResult = waitResult;
@@ -1131,7 +1130,7 @@ public static partial class AmprExports
                     }
                     break;
 
-                case 5:
+                case 5 when captured.AmmCommands.Length == 0 || captured.CounterCommands[commandEntry.Index].IsWait:
                     var counterCommand = captured.CounterCommands[commandEntry.Index];
                     if (counterCommand.IsWait)
                     {
