@@ -84,6 +84,35 @@ public sealed class GuestBufferAsyncReadbackTests(HeadlessVulkanFixture fixture)
         harness.Shutdown();
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void FirstGuestReadPublishesTheCurrentSizeAtEachFrameDistance(int frames)
+    {
+        if (_vulkan is null || !GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        using var fatal = new FatalScope();
+        Attach(harness, _vulkan, eagerReadbacks: false);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        harness.Write(address, new byte[8]);
+        harness.Worker.Run(() =>
+        {
+            var (buffer, offset) = harness.Cache.ObtainBuffer(address, 8, isWritten: true);
+            buffer.Fill(offset, 4, 0x12345678);
+            buffer.Fill(offset + 4, 4, 1);
+            var writer = harness.Scheduler.CurrentTick;
+            for (var index = 0; index < frames; index++)
+                harness.Cache.FrameTicks.NoteFrameSubmitted(writer);
+        });
+
+        Assert.True(harness.Cache.DownloadToCpu(address, 8));
+        Assert.Equal(0x112345678ul, BitConverter.ToUInt64(harness.Read(address, 8)));
+        Assert.Equal((long)frames, harness.Cache.FrameTicks.LatestSubmittedFrame);
+        Detach(harness);
+        harness.Shutdown();
+    }
+
     [Fact]
     public void AGuestReadCountsItsWaitAndTheFrameAgeOfItsWriter()
     {
