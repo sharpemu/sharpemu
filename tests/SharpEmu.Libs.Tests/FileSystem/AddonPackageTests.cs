@@ -290,6 +290,96 @@ public sealed class AddonPackageTests : IDisposable
         Assert.False(App0Archive.Exists(Path.Combine(addonB, "level", "b.bin")));
     }
 
+    // ---- addcont folders -----------------------------------------------------------------------
+
+    private string MakeAddcontFolder(string addcont, string label, string? paramJson, bool withData = true)
+    {
+        var folder = Path.Combine(addcont, label);
+        Directory.CreateDirectory(Path.Combine(folder, "sce_sys"));
+        if (paramJson is not null)
+        {
+            File.WriteAllText(Path.Combine(folder, "sce_sys", "param.json"), paramJson);
+        }
+
+        if (withData)
+        {
+            File.WriteAllBytes(Path.Combine(folder, "level.bin"), [1]);
+        }
+
+        return folder;
+    }
+
+    private string MakeGameFolder()
+    {
+        var game = Path.Combine(_root, "games", "title");
+        Directory.CreateDirectory(game);
+        var eboot = Path.Combine(game, "eboot.bin");
+        File.WriteAllBytes(eboot, [0]);
+        return eboot;
+    }
+
+    [Fact]
+    public void AddcontFolderBesideAGameFolderIsFoundWithItsParamJsonTitle()
+    {
+        var eboot = MakeGameFolder();
+        MakeAddcontFolder(Path.Combine(_root, "games", "addcont"), "EXTRAPACK0000001", DlcParam);
+
+        var found = Assert.Single(AddonPackages.FindFolders(eboot, TitleId, null));
+        Assert.Equal("EXTRAPACK0000001", found.Label);
+        Assert.Equal("Extra Pack", found.Title);
+        Assert.Equal(TitleId, found.TitleId);
+        Assert.True(found.HasData);
+        Assert.Equal(Path.Combine(_root, "games", "addcont", "EXTRAPACK0000001"), found.Path);
+    }
+
+    [Fact]
+    public void AddcontFolderOfAnotherTitleIsSkipped()
+    {
+        var eboot = MakeGameFolder();
+        var addcont = Path.Combine(_root, "games", "addcont");
+        MakeAddcontFolder(addcont, "MINE", DlcParam);
+        MakeAddcontFolder(addcont, "OTHERS", DlcParam.Replace(TitleId, "PPSA09999"));
+
+        Assert.Equal(["MINE"], AddonPackages.FindFolders(eboot, TitleId, null).Select(a => a.Label));
+    }
+
+    [Fact]
+    public void AddcontFolderWithoutMetadataIsListedAndInvalidLabelsAreNot()
+    {
+        var eboot = MakeGameFolder();
+        var addcont = Path.Combine(_root, "games", "addcont");
+        MakeAddcontFolder(addcont, "NOMETA", null, withData: false);
+        MakeAddcontFolder(addcont, "bad label!", null);
+        MakeAddcontFolder(addcont, "WAYTOOLONGLABEL0123", null);
+
+        var found = Assert.Single(AddonPackages.FindFolders(eboot, TitleId, null));
+        Assert.Equal("NOMETA", found.Label);
+        Assert.Null(found.Title);
+        Assert.False(found.HasData);
+    }
+
+    [Fact]
+    public void AddcontDirectoryVariableOverridesTheFolderBesideTheGame()
+    {
+        var eboot = MakeGameFolder();
+        MakeAddcontFolder(Path.Combine(_root, "games", "addcont"), "BESIDE", DlcParam);
+        var custom = Path.Combine(_root, "custom");
+        MakeAddcontFolder(custom, "CUSTOM", DlcParam);
+
+        Assert.Equal(["CUSTOM"], AddonPackages.FindFolders(eboot, TitleId, custom).Select(a => a.Label));
+    }
+
+    [Fact]
+    public void ImageGameOnlyUsesTheAddcontDirectoryVariable()
+    {
+        MakeAddcontFolder(Path.Combine(_root, "addcont"), "BESIDE", DlcParam);
+        Assert.Empty(AddonPackages.FindFolders(GameImage, TitleId, null));
+
+        var custom = Path.Combine(_root, "custom");
+        MakeAddcontFolder(custom, "CUSTOM", DlcParam);
+        Assert.Equal(["CUSTOM"], AddonPackages.FindFolders(GameImage, TitleId, custom).Select(a => a.Label));
+    }
+
     private string WriteArchive(string name, params (string Path, byte[] Data)[] files)
     {
         var path = Path.Combine(_root, name);

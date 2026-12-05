@@ -39,7 +39,11 @@ public partial class AddonsDialog : SheetView
         try
         {
             var patch = GamePatches.Find(game.Path, Environment.GetEnvironmentVariable(GamePatches.PatchDirectoryVariable));
-            var addons = string.IsNullOrWhiteSpace(game.TitleId) ? [] : AddonPackages.Find(game.Path, game.TitleId);
+            var packages = string.IsNullOrWhiteSpace(game.TitleId) ? [] : AddonPackages.Find(game.Path, game.TitleId);
+            // One entry per label. A folder wins over a package of the same label because the runtime
+            // serves the addcont folder first and only mounts the package when no folder exists.
+            var folders = AddonPackages.FindFolders(game.Path, game.TitleId);
+            var addons = folders.Concat(packages.Where(p => folders.All(f => !string.Equals(f.Label, p.Label, StringComparison.Ordinal)))).ToList();
             return (patch, addons);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException)

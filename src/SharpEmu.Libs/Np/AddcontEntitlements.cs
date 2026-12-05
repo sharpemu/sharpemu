@@ -101,25 +101,7 @@ public static class AddcontEntitlements
     public static void ConfigureConceptId(string? conceptId) =>
         Volatile.Write(ref _conceptId, string.IsNullOrWhiteSpace(conceptId) ? null : conceptId);
 
-    // Entitlement labels are at most 16 characters of letters, digits, '-' and '_'. The
-    // guest chooses the label passed to the mount call, so nothing else may reach a path.
-    public static bool IsValidLabel(string? label)
-    {
-        if (string.IsNullOrEmpty(label) || label.Length > EntitlementLabelLength)
-        {
-            return false;
-        }
-
-        foreach (var character in label)
-        {
-            if (!(char.IsAsciiLetterOrDigit(character) || character is '-' or '_'))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
+    public static bool IsValidLabel(string? label) => AddonPackages.IsValidLabel(label);
 
     // The labels the running title owns, merged from the configuration file, the
     // built-in defaults and the installed addcont packages. Cached per title and concept id.
@@ -246,18 +228,9 @@ public static class AddcontEntitlements
             return [];
         }
 
-        try
-        {
-            return Directory.GetDirectories(root)
-                .Select(Path.GetFileName)
-                .Where(IsValidLabel)
-                .Select(name => name!)
-                .ToArray();
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            return [];
-        }
+        return AddonPackages.EnumerateAddcontFolders(root)
+            .Select(folder => Path.GetFileName(folder)!)
+            .ToArray();
     }
 
     private static bool TryLoadConfiguredLabels(string title, string? conceptId, out string[] labels)

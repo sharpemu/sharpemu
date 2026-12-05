@@ -414,7 +414,7 @@ public sealed class Ps5Package : IGamePackage, IPackageContent
         return (titleId, contentVersion, category is null || category.StartsWith("gd", StringComparison.OrdinalIgnoreCase));
     }
 
-    private static (string? TitleId, string? Title, string? Category, string? ContentVersion) ReadParamJson(byte[] json)
+    internal static (string? TitleId, string? Title, string? Category, string? ContentVersion) ReadParamJson(byte[] json)
     {
         try
         {
