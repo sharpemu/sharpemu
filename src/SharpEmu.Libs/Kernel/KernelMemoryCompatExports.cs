@@ -6189,7 +6189,10 @@ public static partial class KernelMemoryCompatExports
             return true;
         }
 
-        if (!TryReadHostMemory(address, destination))
+        // Libc heap allocations are checked from the allocation table first: the host
+        // page query only knows emulator mappings on Linux and macOS.
+        if (!TryReadTrackedLibcHeap(address, destination) &&
+            !TryReadHostMemory(address, destination))
         {
             return false;
         }
@@ -6255,7 +6258,8 @@ public static partial class KernelMemoryCompatExports
             return true;
         }
 
-        if (!TryWriteHostMemory(address, source))
+        if (!TryWriteTrackedLibcHeap(address, source) &&
+            !TryWriteHostMemory(address, source))
         {
             return false;
         }
@@ -6845,7 +6849,50 @@ public static partial class KernelMemoryCompatExports
                     continue;
                 }
 
-                return TryReadHostMemory(address, destination);
+                // A live tracked allocation is valid host memory on every OS; the gate
+                // keeps it from being freed during the copy.
+                unsafe
+                {
+                    new ReadOnlySpan<byte>((void*)address, destination.Length).CopyTo(destination);
+                }
+
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal static bool TryWriteTrackedLibcHeap(
+        ulong address,
+        ReadOnlySpan<byte> source)
+    {
+        if (source.IsEmpty)
+        {
+            return true;
+        }
+
+        var length = (ulong)source.Length;
+        lock (_libcAllocGate)
+        {
+            foreach (var (allocationAddress, allocation) in _libcAllocations)
+            {
+                var allocationSize = (ulong)allocation.Size;
+                var offset = address >= allocationAddress
+                    ? address - allocationAddress
+                    : ulong.MaxValue;
+                if (offset > allocationSize ||
+                    length > allocationSize - offset)
+                {
+                    continue;
+                }
+
+                unsafe
+                {
+                    source.CopyTo(new Span<byte>((void*)address, source.Length));
+                }
+
+                return true;
             }
         }
 
