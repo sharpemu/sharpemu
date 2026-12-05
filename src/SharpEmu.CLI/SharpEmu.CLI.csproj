@@ -171,7 +171,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
   </Target>
 
   <PropertyGroup>
-    <SharpEmuDemoTag>026c903</SharpEmuDemoTag>
+    <SharpEmuDemoTag>afcf31e</SharpEmuDemoTag>
     <SharpEmuDemoFolderName>demo</SharpEmuDemoFolderName>
     <SharpEmuDemoPackageName>sharpemu-demo.pkg</SharpEmuDemoPackageName>
     <SharpEmuDemoCacheDir>$(BaseIntermediateOutputPath)sharpemu-demo/$(SharpEmuDemoTag)</SharpEmuDemoCacheDir>
