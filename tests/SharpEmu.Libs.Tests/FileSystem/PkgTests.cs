@@ -143,7 +143,7 @@ public sealed class PkgTests
         }
     }
 
-    private static byte[] BuildSfo(params (string Key, string Value)[] values)
+    internal static byte[] BuildSfo(params (string Key, string Value)[] values)
     {
         var keys = new MemoryStream();
         var data = new MemoryStream();
@@ -626,7 +626,7 @@ public sealed class PkgTests
 
     // Logical blocks: 0 header, 1 inodes, 2 super root dir, 3 uroot dir, 4.. file data.
     // Inodes: 0 super root, 1 uroot, 2 eboot.bin. Block 4 is stored compressed, the rest raw.
-    private static byte[] BuildSyntheticImage(byte[] content)
+    internal static byte[] BuildSyntheticImage(byte[] content)
     {
         var fileBlocks = (content.Length + PfscImage.BlockSize - 1) / PfscImage.BlockSize;
         var logical = new List<byte[]>();

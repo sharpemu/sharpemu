@@ -414,7 +414,7 @@ public sealed class PkgZarConverterTests : IDisposable
 
     // A PS4 package with several files in uroot and one level of directories. Logical PFS blocks:
     // 0 header, 1 inodes, 2 super root, 3 uroot, then one block per subdirectory, then file data.
-    private static byte[] BuildPs4()
+    internal static byte[] BuildPs4()
     {
         const int BlockSize = PfscImage.BlockSize;
         var directories = GameFiles.Select(file => file.Path).Where(path => path.Contains('/')).Select(path => path[..path.IndexOf('/')]).Distinct().ToList();

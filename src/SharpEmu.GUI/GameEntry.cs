@@ -90,7 +90,7 @@ public sealed class GameEntry : LibraryTile, INotifyPropertyChanged
     /// <summary>A package that cannot run in place (PS4): listed dimmed, launching it offers to install it.</summary>
     public bool NeedsInstall => _needsInstall;
 
-    /// <summary>A package the emulator runs straight from the file (PS5): shows the "PKG" badge.</summary>
+    /// <summary>A package the emulator runs straight from the file: shows the "PKG" badge.</summary>
     public bool RunsFromPackage => IsPackage && !_needsInstall;
 
     public double TileOpacity => _needsInstall ? 0.5 : 1;

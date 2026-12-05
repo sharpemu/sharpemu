@@ -1,8 +1,6 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-using SharpEmu.HLE.FileSystem.Pkg;
-
 namespace SharpEmu.HLE.FileSystem;
 
 // Each .zar gets one host folder under user/zar-cache, named after the archive. /app0 is mounted
@@ -37,16 +35,13 @@ public static class ZArchiveCache
     public static string GetCacheRoot(string archivePath, string? cacheParent = null) =>
         Path.Combine(
             cacheParent ?? DefaultCacheParent,
-            Path.GetFileNameWithoutExtension(archivePath) + (IsPackagePath(archivePath) ? "-pkg" : string.Empty));
+            Path.GetFileNameWithoutExtension(archivePath) + CacheSuffix(archivePath));
 
-    // A .zar archive or a PS5 .pkg: both run mounted, without being extracted.
-    public static bool IsMountablePath(string? path) => ZArchive.IsArchivePath(path) || Ps5PackageSource.IsPackagePath(path);
+    private static string CacheSuffix(string path) =>
+        path.EndsWith(".pkg", StringComparison.OrdinalIgnoreCase) ? "-pkg" : string.Empty;
 
-    // Any existing .pkg file, PS4 or PS5; the runtime uses it to say a PS4 package must be installed.
-    public static bool IsPackageFile(string? path) => IsPackagePath(path) && File.Exists(path);
-
-    private static bool IsPackagePath(string? path) =>
-        path is not null && path.EndsWith(".pkg", StringComparison.OrdinalIgnoreCase);
+    // A .zar archive or a .pkg (PS4 or PS5): both run mounted, without being extracted.
+    public static bool IsMountablePath(string? path) => App0SourceFactory.IsMountableImage(path);
 
     public static string Prepare(string archivePath) => Prepare(archivePath, DefaultCacheParent);
 
@@ -75,9 +70,9 @@ public static class ZArchiveCache
     // when the file is not a readable archive. The folder stands in for the game folder.
     public static string? ExtractMetadata(string archivePath, string? cacheParent = null)
     {
-        if (IsPackagePath(archivePath))
+        if (!ZArchive.IsArchivePath(archivePath))
         {
-            return ExtractPackageMetadata(archivePath, cacheParent);
+            return ExtractImageMetadata(archivePath, cacheParent);
         }
 
         using var archive = ZArchive.Open(archivePath);
@@ -103,11 +98,11 @@ public static class ZArchiveCache
         return cacheRoot;
     }
 
-    // The same files for a package. Opening one decodes its inner metadata, so a marker in the
-    // folder (cleared with it when the package changes) skips the open on later library scans.
-    private static string? ExtractPackageMetadata(string packagePath, string? cacheParent)
+    // The same files for a package. Opening one decodes its metadata, so a marker in the
+    // folder (cleared with it when the file changes) skips the open on later library scans.
+    private static string? ExtractImageMetadata(string packagePath, string? cacheParent)
     {
-        if (!Ps5PackageSource.IsPackagePath(packagePath))
+        if (!App0SourceFactory.IsMountableImage(packagePath))
         {
             return null;
         }
@@ -119,7 +114,7 @@ public static class ZArchiveCache
             return cacheRoot;
         }
 
-        using var source = Ps5PackageSource.Open(packagePath);
+        using var source = App0SourceFactory.Open(packagePath);
         foreach (var relative in MetadataFiles)
         {
             var node = source.LookUp(relative);

@@ -288,6 +288,14 @@ public sealed class PkgPackage : IGamePackage, IPackageContent
 
     private PkgPfsStream OpenPfsImageStream() => OpenPfsImageStream(_file);
 
+    // For mounting in place (Ps4PackageSource): the decrypted PFS image over a stream of its own, so a
+    // thread can read it without moving anyone else's position.
+    internal PkgPfsStream OpenIndependentPfsImageStream() => OpenPfsImageStream(new PackageSourceStream(_source));
+
+    // The PFS image through the package's own stream, for walking the tree once. The caller disposes it
+    // before the package.
+    internal PkgPfsStream OpenSharedPfsImageStream() => OpenPfsImageStream();
+
     // The decrypted PFS image over `file` (the package itself, or a per-thread view of it).
     private PkgPfsStream OpenPfsImageStream(Stream file)
     {
