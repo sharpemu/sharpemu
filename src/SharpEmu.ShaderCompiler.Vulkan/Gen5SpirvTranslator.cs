@@ -5356,13 +5356,13 @@ public static partial class Gen5SpirvTranslator
 
             var words = LoadDeviceBufferWords(baseAddress, size, byteAddress, needed.Length, needed, bytesInRange: 1);
             uint[] values;
-            if (_module.TryGetConstantValue(descriptorWord3, out _))
+            if (_module.TryGetConstantValue(descriptorWord3, out _) || !_linkedProgram)
             {
                 values = DecodeTypedElement(words, byteAddress, size, descriptorWord3, UInt(componentCount), (int)componentCount);
             }
             else
             {
-                // A run-time V# decodes in the shared function (EmitTypedElementDecoder).
+                // A linked program's run-time V# decodes in the shared function (EmitTypedElementDecoder).
                 if (_typedElementDecoder == 0)
                 {
                     _typedElementDecoder = _module.AllocateId();
@@ -5426,8 +5426,11 @@ public static partial class Gen5SpirvTranslator
 
         private uint _typedElementDecoder;
 
-        // The run-time format decode of a typed device-buffer load as one DontInline function for every such load: the
-        // driver compiles it once. Inline, these decodes held half the selects of a large ray-tracing program.
+        // The run-time format decode of a linked program's typed device-buffer load as one DontInline function for every
+        // such load: the driver compiles it once. Inline, these decodes held half the selects of a large ray-tracing
+        // program. Other programs decode inline: the call takes the loaded dwords, so it waits for them, and the loads
+        // after it cannot start before it returns (Ghost of Yotei 02.002 on an RTX 3080: with the device dwords inline
+        // but the decode called, a one-workgroup triangle search still ran 5.6 ms per dispatch; with both inline 2.3).
         private void EmitTypedElementDecoder()
         {
             if (_typedElementDecoder == 0)

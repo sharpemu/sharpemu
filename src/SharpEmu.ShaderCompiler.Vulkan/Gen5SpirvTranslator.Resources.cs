@@ -168,6 +168,7 @@ public static partial class Gen5SpirvTranslator
         // A program with shader calls reads device addresses and scratch without branches (ResolveCompactDeviceAddress): the
         // driver compiled the conditional forms several times slower in large linked modules. Every other program keeps them.
         private readonly bool _compactMemoryAccess;
+        private readonly bool _linkedProgram;
         private readonly Dictionary<DescriptorBindingKind, LayoutImageClass> _imageClasses = [];
         private readonly Dictionary<int, uint> _indirectKeyScratch = [];
         private readonly Dictionary<(int Slot, ImageNumericClass NumericClass), uint> _heapArrays = [];
@@ -221,7 +222,8 @@ public static partial class Gen5SpirvTranslator
             _module.BeforeBlockExit = FlushDeferredGuards;
             _request = request;
             // The layout decides: ShaderResourcePlan binds the fallback address for a program it lowers compactly.
-            _compactMemoryAccess = Gen5ShaderCallLinker.IsLinked(request.Program) ||
+            _linkedProgram = Gen5ShaderCallLinker.IsLinked(request.Program);
+            _compactMemoryAccess = _linkedProgram ||
                 (request.Bindings.Find(DescriptorBindingKind.DeviceAddressPageTable) is not null &&
                  request.Bindings.Find(DescriptorBindingKind.DeviceAddressFallback) is not null);
             _sharedCalls = sharedCalls;
@@ -1199,12 +1201,12 @@ public static partial class Gen5SpirvTranslator
         // A device-address store or atomic marks its page in the fault buffer's write bitmap, the half after the fault bitmap
         // and before the trace records (BdaFaultProcessor's write scan): the buffer cache then holds the page's bytes as GPU
         // data, downloads them before it drops the owner and keeps CPU uploads off them. An invocation does not mark the page
-        // it marked last again. A compact program marks through one shared function (EmitDeviceWriteMarkFunction), as its
-        // loads read through one: the mark's branches and atomic at every store are what compact access leaves out.
+        // it marked last again. A compact program marks through one shared function (EmitDeviceWriteMarkFunction): the
+        // mark's branches and atomic at every store are what compact access leaves out.
         private void MarkDeviceAddressWrite(uint address64)
         {
             if (_deviceAddressWrittenPage == 0 || _faultBuffer == 0) return;
-            if (UsesSharedDeviceLoads)
+            if (UsesSharedDeviceWriteMarks)
             {
                 CallDeviceWriteMark(address64);
                 return;
