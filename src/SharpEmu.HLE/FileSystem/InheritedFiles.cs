@@ -106,6 +106,15 @@ public static class InheritedFiles
     /// </summary>
     public static SafeFileHandle OpenRead(InheritedFile file) => new(file.Handle, ownsHandle: false);
 
+    /// <summary>
+    /// A positional-read handle for <paramref name="path"/>: the launcher's inherited one when there is one (never
+    /// closed by disposing it), else the file opened for random access with sharing that tolerates other readers.
+    /// </summary>
+    public static SafeFileHandle OpenReadHandle(string path) =>
+        TryGet(path, out var inherited)
+            ? OpenRead(inherited)
+            : File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, FileOptions.RandomAccess);
+
     /// <summary>Length and write time of a file, from the inherited handle when there is one.</summary>
     public static (long Length, DateTime LastWriteTimeUtc) GetStamp(string path)
     {

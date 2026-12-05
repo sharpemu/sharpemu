@@ -23,7 +23,7 @@ public static class SandboxTitleId
     {
         try
         {
-            if (!string.IsNullOrWhiteSpace(ebootPath) && ZArchive.IsArchivePath(System.IO.Path.GetFullPath(ebootPath)))
+            if (!string.IsNullOrWhiteSpace(ebootPath) && App0SourceFactory.IsMountableImage(System.IO.Path.GetFullPath(ebootPath)))
             {
                 return FromJson(ReadArchiveParam(System.IO.Path.GetFullPath(ebootPath)));
             }
@@ -111,12 +111,17 @@ public static class SandboxTitleId
 
     private static byte[]? ReadArchiveParam(string archivePath)
     {
-        using var archive = ZArchive.Open(archivePath);
-        if (archive is null)
+        IApp0Source archive;
+        try
+        {
+            archive = App0SourceFactory.Open(archivePath);
+        }
+        catch (Exception exception) when (exception is IOException or InvalidDataException or UnauthorizedAccessException)
         {
             return null;
         }
 
+        using var _ = archive;
         foreach (var name in new[] { "sce_sys/param.json", "param.json" })
         {
             var node = archive.LookUp(name);

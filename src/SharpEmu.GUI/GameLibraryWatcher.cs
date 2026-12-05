@@ -105,6 +105,7 @@ internal sealed class GameLibraryWatcher : IDisposable
                Path.GetExtension(name).Length == 0 ||
                name.EndsWith(".zar", StringComparison.OrdinalIgnoreCase) ||
                name.EndsWith(".pkg", StringComparison.OrdinalIgnoreCase) ||
+               name.EndsWith(".exfat", StringComparison.OrdinalIgnoreCase) ||
                LibraryFiles.Contains(name);
     }
 

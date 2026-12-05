@@ -115,7 +115,7 @@ public sealed class Ps5PackageSource : IApp0Source
     // True for a readable .pkg file with the PS5 ("\x7FFIH") magic.
     public static bool IsPackagePath(string? path)
     {
-        if (path is null || !string.Equals(System.IO.Path.GetExtension(path), ".pkg", StringComparison.OrdinalIgnoreCase) || !File.Exists(path))
+        if (path is null || !string.Equals(System.IO.Path.GetExtension(path), ".pkg", StringComparison.OrdinalIgnoreCase) || !InheritedFiles.Exists(path))
         {
             return false;
         }
@@ -123,8 +123,8 @@ public sealed class Ps5PackageSource : IApp0Source
         try
         {
             Span<byte> magic = stackalloc byte[4];
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            return stream.Read(magic) == 4 && magic.SequenceEqual<byte>([0x7F, 0x46, 0x49, 0x48]);
+            using var handle = InheritedFiles.OpenReadHandle(path);
+            return RandomAccess.Read(handle, magic, 0) == 4 && magic.SequenceEqual<byte>([0x7F, 0x46, 0x49, 0x48]);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {

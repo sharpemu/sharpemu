@@ -455,27 +455,19 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         return result;
     }
 
-    // A .zar, or a PS5 .pkg read in place, holds the whole application folder. Mount it at a cache folder that gets the files host
+    // A .zar, a .pkg, or an .exfat image read in place holds the whole application folder. Mount it at a cache folder that gets the files host
     // code reads by path (the executable, its modules and sce_sys); everything else is read from the
     // archive when the guest asks for it. The path becomes the cached executable.
     private static ArchiveMountScope? MountArchive(ref string ebootPath)
     {
-        IApp0Source archive;
         var archivePath = Path.GetFullPath(ebootPath);
-        if (ZArchive.IsArchivePath(ebootPath))
-        {
-            archive = ZArchive.Open(archivePath) ??
-                throw new InvalidDataException($"'{archivePath}' is not a valid .zar archive.");
-        }
-        else if (ZArchiveCache.IsPackageFile(ebootPath))
-        {
-            // Refuses PS4 packages, patches and DLC with a message to install them.
-            archive = Ps5PackageSource.Open(archivePath);
-        }
-        else
+        if (!App0SourceFactory.IsMountableImage(ebootPath))
         {
             return null;
         }
+
+        // Refuses patches and DLC packages, and files that are not what their extension says, with a message.
+        var archive = App0SourceFactory.Open(archivePath);
 
         if (!archive.IsFile(archive.LookUp("eboot.bin")))
         {

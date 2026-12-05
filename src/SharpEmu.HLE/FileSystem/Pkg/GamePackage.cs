@@ -13,9 +13,9 @@ public static class GamePackage
     public static IGamePackage Open(string path)
     {
         Span<byte> magic = stackalloc byte[4];
-        using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+        using (var handle = InheritedFiles.OpenReadHandle(path))
         {
-            if (stream.Read(magic) != 4)
+            if (RandomAccess.Read(handle, magic, 0) != 4)
             {
                 throw new InvalidDataException("This file is too short to be a PKG package.");
             }
@@ -68,7 +68,7 @@ public static class GamePackage
     // True for a readable .pkg file with either known magic.
     public static bool IsPackagePath(string path)
     {
-        if (!string.Equals(Path.GetExtension(path), ".pkg", StringComparison.OrdinalIgnoreCase) || !File.Exists(path))
+        if (!string.Equals(Path.GetExtension(path), ".pkg", StringComparison.OrdinalIgnoreCase) || !InheritedFiles.Exists(path))
         {
             return false;
         }
@@ -76,8 +76,8 @@ public static class GamePackage
         try
         {
             Span<byte> magic = stackalloc byte[4];
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            return stream.Read(magic) == 4 && (magic.SequenceEqual(CntMagic) || magic.SequenceEqual(FihMagic));
+            using var handle = InheritedFiles.OpenReadHandle(path);
+            return RandomAccess.Read(handle, magic, 0) == 4 && (magic.SequenceEqual(CntMagic) || magic.SequenceEqual(FihMagic));
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {

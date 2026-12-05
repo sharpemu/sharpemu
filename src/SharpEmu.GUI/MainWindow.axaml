@@ -370,7 +370,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
                         </Border>
                         <Border Classes="pkgBadge"
                                 IsVisible="{Binding RunsFromPackage}">
-                          <TextBlock Classes="pkgBadgeText" Text="PKG" />
+                          <TextBlock Classes="pkgBadgeText" Text="{Binding ImageBadge}" />
                         </Border>
                         <Border Classes="pkgBadge"
                                 IsVisible="{Binding NeedsInstall}">
