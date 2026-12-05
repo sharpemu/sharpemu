@@ -2129,9 +2129,8 @@ public partial class MainWindow : Window
                         continue;
                     }
 
-                    // A PS4 package that is a patch or DLC, or unreadable, stays hidden.
-                    if (file.EndsWith(".pkg", StringComparison.OrdinalIgnoreCase) &&
-                        !Ps5PackageSource.IsPackagePath(fullPath) && !IsBasePackage(fullPath))
+                    // A package that is a patch or DLC, or unreadable, stays hidden.
+                    if (file.EndsWith(".pkg", StringComparison.OrdinalIgnoreCase) && !IsBasePackage(fullPath))
                     {
                         continue;
                     }
@@ -2164,19 +2163,20 @@ public partial class MainWindow : Window
         games.Insert(0, CreateGameEntry(demo));
     }
 
-    // True for a package of a base game; patches, DLC and unreadable packages are not listed.
+    // True for a package of a base game; patches, DLC and unreadable PS4 packages are not listed. A PS5
+    // package that cannot be read stays listed, so launching it reports why.
     private static bool IsBasePackage(string fullPath)
     {
         try
         {
-            using var package = GamePackage.Open(fullPath);
+            using var package = GamePackage.OpenInfo(fullPath);
             return package.IsGameApplication;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException)
         {
             Console.Error.WriteLine(
                 $"[GUI][WARN] Could not read package '{fullPath}': {exception.Message}");
-            return false;
+            return Ps5PackageSource.IsPackagePath(fullPath);
         }
     }
 

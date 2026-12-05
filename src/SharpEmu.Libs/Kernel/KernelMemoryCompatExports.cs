@@ -5187,15 +5187,7 @@ public static partial class KernelMemoryCompatExports
         return GameFileOverlay.ResolveFile(resolved);
     }
 
-    private static bool IsOnArchiveMount(string path)
-    {
-        if (App0Archive.Root is not { } root || !path.StartsWith(root, StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-
-        return path.Length == root.Length || Path.EndsInDirectorySeparator(root) || path[root.Length] is '\\' or '/';
-    }
+    private static bool IsOnArchiveMount(string path) => App0Archive.IsUnderMount(path);
 
     private static string ResolveGuestPathUncached(string guestPath, out bool readOnly)
     {

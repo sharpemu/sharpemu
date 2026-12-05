@@ -26,7 +26,7 @@ public static class App0SourceFactory
         path is not null && DiskImageExtensions.Any(extension => path.EndsWith(extension, StringComparison.OrdinalIgnoreCase));
 
     // An existing file that can be mounted: a .zar, a .pkg with a PS4 or PS5 magic (patches and DLC
-    // are rejected when it is opened), or an .exfat. The launcher's inherited files count
+    // are rejected when it is opened as a game), or an .exfat. The launcher's inherited files count
     // as existing.
     public static bool IsMountableImage(string? path)
     {
@@ -36,6 +36,19 @@ public static class App0SourceFactory
         }
 
         return path!.EndsWith(".pkg", StringComparison.OrdinalIgnoreCase) ? GamePackage.IsPackagePath(path) : true;
+    }
+
+    // Opens a DLC package (.pkg, PS4 or PS5) as add-on content. Throws InvalidDataException when the file
+    // is not a DLC package. The caller disposes the source.
+    public static IApp0Source OpenAddon(string path)
+    {
+        var fullPath = Path.GetFullPath(path);
+        if (!fullPath.EndsWith(".pkg", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidDataException($"'{fullPath}' is not a .pkg package.");
+        }
+
+        return Ps4PackageSource.IsPackagePath(fullPath) ? Ps4PackageSource.OpenAddon(fullPath) : Ps5PackageSource.OpenAddon(fullPath);
     }
 
     // Opens the game folder held by the image. Throws InvalidDataException with a message that says

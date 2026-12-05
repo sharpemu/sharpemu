@@ -291,6 +291,8 @@ public sealed record SandboxPlan(
             builder.Add(app0Root, SandboxAccess.ReadExecute, "SHARPEMU_APP0_DIR", isGame: true);
         }
 
+        AddDlcPackages(builder, inputs, executableDirectory, inheritedFiles);
+
         // Add-on content: SHARPEMU_ADDCONT_DIR, else the addcont folder beside the game folder, when there is one.
         var addcont = inputs.GetVariable("SHARPEMU_ADDCONT_DIR");
         if (!string.IsNullOrWhiteSpace(addcont))
@@ -316,6 +318,37 @@ public sealed record SandboxPlan(
         }
 
         return new GameInfo(SandboxTitleId.Read(inputs.EbootPath, app0Root), appName);
+    }
+
+    // The DLC packages next to the game image are opened by the launcher and handed over like the image itself:
+    // the child cannot list their folder, and an exFAT drive has no ACLs to grant. Mounting one needs the
+    // archive cache folder.
+    private static void AddDlcPackages(
+        Builder builder, SandboxInputs inputs, string executableDirectory, List<string> inheritedFiles)
+    {
+        if (string.IsNullOrWhiteSpace(inputs.EbootPath) ||
+            System.IO.Path.GetFullPath(inputs.EbootPath) is not { } image ||
+            !App0SourceFactory.IsMountableImage(image) ||
+            SandboxTitleId.Read(image, null) is not { } titleId)
+        {
+            return;
+        }
+
+        var found = AddonPackages.Find(image, titleId, inputs.GetVariable(AddonPackages.AddcontDirectoryVariable));
+        if (found.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var addon in found)
+        {
+            if (!inheritedFiles.Contains(addon.Path, StringComparer.OrdinalIgnoreCase))
+            {
+                inheritedFiles.Add(addon.Path);
+            }
+        }
+
+        builder.Add(System.IO.Path.Combine(executableDirectory, "user", "zar-cache"), SandboxAccess.ReadWrite, "archive cache");
     }
 
     private static string Normalize(string path) =>

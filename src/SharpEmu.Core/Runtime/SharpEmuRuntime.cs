@@ -180,6 +180,8 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
 
     public OrbisGen2Result Run(string ebootPath)
     {
+        // The image a game runs from is also where its DLC packages are looked for.
+        var gameImagePath = App0SourceFactory.IsMountableImage(ebootPath) ? Path.GetFullPath(ebootPath) : null;
         using var archiveMount = MountArchive(ref ebootPath);
         var applicationEbootPath = Path.GetFullPath(ebootPath);
         using var app0Binding = BindApp0Root(applicationEbootPath);
@@ -218,6 +220,7 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         KernelMemoryCompatExports.ConfigureApplicationInfo(image.TitleId);
         KernelMemoryCompatExports.ConfigureTitleMemory(_virtualMemory as IGuestBackedSpace, image.MemoryBudget);
         AddcontEntitlements.ConfigureConceptId(image.ConceptId);
+        AddcontEntitlements.ConfigureGameImage(gameImagePath);
         SaveDataExports.ConfigureApplicationInfo(image.TitleId);
         SystemServiceExports.ConfigureApplicationInfo(image.TitleId, _systemLanguage);
         VideoOutExports.StartPresenter();

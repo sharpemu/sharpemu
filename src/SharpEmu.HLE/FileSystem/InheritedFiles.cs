@@ -76,6 +76,9 @@ public static class InheritedFiles
         return files;
     }
 
+    /// <summary>The full paths of the inherited files.</summary>
+    public static IReadOnlyCollection<string> Paths => Registered.Keys.ToArray();
+
     /// <summary>The inherited file standing for <paramref name="path"/>, compared as a full path without case.</summary>
     public static bool TryGet(string? path, out InheritedFile file) => TryGet(Registered, path, out file);
 

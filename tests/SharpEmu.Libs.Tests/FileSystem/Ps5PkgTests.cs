@@ -16,7 +16,7 @@ public sealed partial class Ps5PkgTests
     internal const string DefaultContentId = "UP9000-PPSA01234_00-TESTGAME00000000";
 
     private const string DefaultParamJson =
-        """{"titleId":"PPSA01234","localizedParameters":{"defaultLanguage":"en-US","en-US":{"titleName":"Test: The Game"},"fr-FR":{"titleName":"Le Jeu"}}}""";
+        """{"titleId":"PPSA01234","applicationCategoryType":0,"localizedParameters":{"defaultLanguage":"en-US","en-US":{"titleName":"Test: The Game"},"fr-FR":{"titleName":"Le Jeu"}}}""";
 
     // ---- package level -------------------------------------------------------------------------
 
@@ -60,7 +60,7 @@ public sealed partial class Ps5PkgTests
             Assert.Equal(DefaultContentId, package.ContentId);
             Assert.Equal("PPSA01234", package.TitleId);
             Assert.Equal("Test: The Game", package.Title);
-            Assert.Null(package.Category);
+            Assert.Equal("gd", package.Category);
             Assert.True(package.IsGameApplication);
             // ':' is refused by Windows, so the folder name drops it on every host.
             Assert.Equal("Test The Game", package.GetFolderName("fallback"));

@@ -48,6 +48,10 @@ public static class ZArchiveCache
 
     public static string Prepare(string archivePath) => Prepare(archivePath, DefaultCacheParent);
 
+    // The cache folder of a DLC package mounted as add-on content; it never shares a folder with a game.
+    public static string PrepareAddon(string packagePath) =>
+        Prepare(packagePath, Path.Combine(DefaultCacheParent, "addons"));
+
     public static string Prepare(string archivePath, string cacheParent)
     {
         archivePath = Path.GetFullPath(archivePath);

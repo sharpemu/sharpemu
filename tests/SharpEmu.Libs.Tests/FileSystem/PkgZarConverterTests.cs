@@ -529,7 +529,7 @@ public sealed class PkgZarConverterTests : IDisposable
     {
         const long UblockSize = 0x40000;
         var files = GameFiles.Select(file => (file.Path, Data: Content(file.Path.Length + 7, file.Length))).ToList();
-        files.Add(("sce_sys/param.json", System.Text.Encoding.UTF8.GetBytes("""{"titleId":"PPSA01234","override":true}""")));
+        files.Add(("sce_sys/param.json", System.Text.Encoding.UTF8.GetBytes("""{"titleId":"PPSA01234","applicationCategoryType":0,"override":true}""")));
 
         // Logical layout: files on 4 KiB boundaries, then the metadata tail on a 64 KiB boundary.
         var placed = new List<(string Path, byte[] Data, long Offset)>();

@@ -360,7 +360,8 @@ public sealed class DiskImageSourceTests
         WithFile(pkg, ".pkg", path =>
         {
             var exception = Assert.Throws<InvalidDataException>(() => App0SourceFactory.Open(path));
-            Assert.Contains("not a base game", exception.Message);
+            Assert.Contains("is a game patch", exception.Message);
+            Assert.DoesNotContain("installed", exception.Message);
         });
     }
 
