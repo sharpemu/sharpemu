@@ -239,7 +239,8 @@ public static partial class KernelMemoryCompatExports
         nuint Size,
         nuint Alignment,
         nuint Capacity = 0,
-        LibcHeapKind Kind = LibcHeapKind.HostHGlobal);
+        LibcHeapKind Kind = LibcHeapKind.HostHGlobal,
+        LibcGuestHeap? Heap = null);
     private readonly record struct MappedRegion(ulong Address, ulong Length, int Protection, bool IsFlexible,
         bool IsDirect, ulong DirectStart, ulong BackingOffset = 0, bool IsReserved = false);
     private readonly record struct BatchMapEntry(ulong Start, ulong Offset, ulong Length, byte Protection, byte Type, int Operation);
@@ -6951,18 +6952,10 @@ public static partial class KernelMemoryCompatExports
         alignment = NormalizeLibcAlignment(alignment);
         var actualSize = requestedSize == 0 ? 1u : requestedSize;
 
-        if (CanUseLibcGuestHeap(ctx))
+        if (ResolveLibcGuestHeap(ctx) is { } guestHeap &&
+            TryAllocateGuestLibcHeap(guestHeap, ctx!, actualSize, alignment, zeroFill, out address))
         {
-            bool allocated;
-            lock (_libcAllocGate)
-            {
-                allocated = TryAllocateGuestLibcHeapLocked(ctx!, actualSize, alignment, zeroFill, out address);
-            }
-
-            if (allocated)
-            {
-                return true;
-            }
+            return true;
         }
 
         nuint totalSize;
@@ -7134,12 +7127,12 @@ public static partial class KernelMemoryCompatExports
             {
                 return;
             }
+        }
 
-            if (allocation.Kind != LibcHeapKind.HostHGlobal)
-            {
-                FreeGuestLibcHeapLocked(address, allocation);
-                return;
-            }
+        if (allocation.Kind != LibcHeapKind.HostHGlobal)
+        {
+            FreeGuestLibcHeap(address, allocation);
+            return;
         }
 
         Marshal.FreeHGlobal(allocation.BaseAddress);

@@ -323,33 +323,59 @@ public static partial class KernelMemoryCompatExports
     private static readonly bool _libcHostHeapForced =
         string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_LIBC_HOST_HEAP"), "1", StringComparison.Ordinal);
 
-    private static readonly LibcHeapChunkProvider _libcChunkProvider = static (state, length, alignment) =>
-        state is CpuContext ctx && TryAllocateHleData(ctx, length, alignment, out var address) ? address : 0;
+    private static int _libcGuestHeapChunkLogged;
 
-    private static LibcGuestHeap? _libcGuestHeap;
-    private static ICpuMemory? _libcGuestHeapMemory;
-    private static bool _libcGuestHeapMemoryUsable;
+    private static readonly LibcHeapChunkProvider _libcChunkProvider = static (state, length, alignment) =>
+    {
+        if (state is not CpuContext ctx || !TryAllocateHleData(ctx, length, alignment, out var address))
+        {
+            return 0;
+        }
+
+        if (Interlocked.Exchange(ref _libcGuestHeapChunkLogged, 1) == 0)
+        {
+            Console.Error.WriteLine($"[LOADER][INFO] libc guest heap: first chunk at 0x{address:X16} size=0x{length:X}");
+        }
+
+        return address;
+    };
+
+    // Lock order: a heap's own lock is never held while taking _libcAllocGate, and
+    // chunks are never mapped while holding _libcAllocGate. GPU-side readers take
+    // _libcAllocGate, and mapping a chunk writes through the GPU memory hooks.
+    private static LibcGuestHeapMemory? _libcGuestHeapMemory;
     private static int _libcGuestHeapWarned;
 
-    private static bool CanUseLibcGuestHeap(CpuContext? ctx)
+    // One heap per guest memory: a new memory (a new run, or a test) starts empty
+    // instead of carving from chunks of a disposed address space.
+    private sealed record LibcGuestHeapMemory(ICpuMemory Memory, LibcGuestHeap? Heap);
+
+    private static LibcGuestHeap? ResolveLibcGuestHeap(CpuContext? ctx)
     {
         if (_libcHostHeapForced || ctx is null)
         {
-            return false;
+            return null;
         }
 
         var memory = ctx.Memory;
-        if (!ReferenceEquals(memory, _libcGuestHeapMemory))
+        var cached = Volatile.Read(ref _libcGuestHeapMemory);
+        if (cached is not null && ReferenceEquals(cached.Memory, memory))
         {
-            _libcGuestHeapMemoryUsable = KernelVirtualRangeAllocator.TryResolveAddressSpace(memory, out _);
-            _libcGuestHeapMemory = memory;
+            return cached.Heap;
         }
 
-        return _libcGuestHeapMemoryUsable;
+        var heap = KernelVirtualRangeAllocator.TryResolveAddressSpace(memory, out _)
+            ? new LibcGuestHeap(_libcChunkProvider)
+            : null;
+        // Two threads racing here each get a working heap; every allocation records
+        // the heap that owns it, so frees still go to the right one.
+        Volatile.Write(ref _libcGuestHeapMemory, new LibcGuestHeapMemory(memory, heap));
+        return heap;
     }
 
-    // Caller holds _libcAllocGate.
-    private static unsafe bool TryAllocateGuestLibcHeapLocked(
+    // Caller must not hold _libcAllocGate.
+    private static unsafe bool TryAllocateGuestLibcHeap(
+        LibcGuestHeap heap,
         CpuContext ctx,
         nuint actualSize,
         nuint alignment,
@@ -357,8 +383,15 @@ public static partial class KernelMemoryCompatExports
         out ulong address)
     {
         address = 0;
-        var heap = _libcGuestHeap ??= new LibcGuestHeap(_libcChunkProvider);
-        if (!heap.TryAllocate(ctx, actualSize, alignment, out var blockAddress, out var capacity, out var large))
+        bool allocated;
+        ulong blockAddress, capacity;
+        bool large;
+        lock (heap)
+        {
+            allocated = heap.TryAllocate(ctx, actualSize, alignment, out blockAddress, out capacity, out large);
+        }
+
+        if (!allocated)
         {
             if (Interlocked.Exchange(ref _libcGuestHeapWarned, 1) == 0)
             {
@@ -373,19 +406,32 @@ public static partial class KernelMemoryCompatExports
             NativeMemory.Clear((void*)blockAddress, actualSize);
         }
 
-        _libcAllocations[blockAddress] = new LibcHeapAllocation(
-            (nint)blockAddress,
-            actualSize,
-            alignment,
-            (nuint)capacity,
-            large ? LibcHeapKind.GuestLarge : LibcHeapKind.GuestSmall);
+        lock (_libcAllocGate)
+        {
+            _libcAllocations[blockAddress] = new LibcHeapAllocation(
+                (nint)blockAddress,
+                actualSize,
+                alignment,
+                (nuint)capacity,
+                large ? LibcHeapKind.GuestLarge : LibcHeapKind.GuestSmall,
+                heap);
+        }
+
         address = blockAddress;
         return true;
     }
 
-    // Caller holds _libcAllocGate.
-    private static void FreeGuestLibcHeapLocked(ulong address, in LibcHeapAllocation allocation)
+    // Caller must not hold _libcAllocGate; the allocation is already out of _libcAllocations.
+    private static void FreeGuestLibcHeap(ulong address, in LibcHeapAllocation allocation)
     {
-        _libcGuestHeap?.Free(address, allocation.Capacity, allocation.Kind == LibcHeapKind.GuestLarge);
+        if (allocation.Heap is not { } heap)
+        {
+            return;
+        }
+
+        lock (heap)
+        {
+            heap.Free(address, allocation.Capacity, allocation.Kind == LibcHeapKind.GuestLarge);
+        }
     }
 }
