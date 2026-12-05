@@ -541,7 +541,7 @@ public class GlobalMemoryShaderTests(HeadlessVulkanFixture fixture, ITestOutputH
             flattenedTable[slot + 1] = (uint)(BufferAddress >> 32);
             flattenedTable[slot + 2] = BufferBytes;
         }
-        harness.Run(() => runner.Dispatch(fixture.UserData, bindings, 1, flattenedTable: flattenedTable));
+        harness.Run(() => runner.Dispatch(fixture.UserData, bindings, 1, flattenedTable: flattenedTable, bufferDescriptors: snapshot.Buffers));
         var result = harness.ReadBack(records.Handle, 0, BufferBytes);
         if (traceMissingPage)
         {
