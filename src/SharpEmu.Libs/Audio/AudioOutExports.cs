@@ -3,6 +3,7 @@
 
 using SharpEmu.HLE;
 using SharpEmu.HLE.Host;
+using SharpEmu.Libs.Kernel;
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
@@ -319,7 +320,7 @@ public static class AudioOutExports
         Span<byte> parameterBytes =
             stackalloc byte[AudioOutMaximumOutputCount * AudioOutOutputParamSize];
         parameterBytes = parameterBytes[..checked(count * AudioOutOutputParamSize)];
-        if (!ctx.Memory.TryRead(parameterAddress, parameterBytes))
+        if (!KernelMemoryCompatExports.TryReadCompat(ctx, parameterAddress, parameterBytes))
         {
             return ctx.SetReturn(AudioOutErrorInvalidPointer);
         }
@@ -371,7 +372,7 @@ public static class AudioOutExports
         try
         {
             var source = buffer.AsSpan(0, port.BufferByteLength);
-            if (!ctx.Memory.TryRead(sourceAddress, source))
+            if (!KernelMemoryCompatExports.TryReadCompat(ctx, sourceAddress, source))
             {
                 return ctx.SetReturn((int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
             }
@@ -506,7 +507,7 @@ public static class AudioOutExports
                 try
                 {
                     var source = sourceBuffer.AsSpan(0, output.Port.BufferByteLength);
-                    if (!ctx.Memory.TryRead(output.SourceAddress, source))
+                    if (!KernelMemoryCompatExports.TryReadCompat(ctx, output.SourceAddress, source))
                     {
                         return AudioOutErrorInvalidPointer;
                     }

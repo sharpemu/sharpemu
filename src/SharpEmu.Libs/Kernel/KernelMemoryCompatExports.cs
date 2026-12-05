@@ -232,7 +232,15 @@ public static partial class KernelMemoryCompatExports
         public int NextIndex { get; set; }
     }
 
-    private readonly record struct LibcHeapAllocation(nint BaseAddress, nuint Size, nuint Alignment);
+    private enum LibcHeapKind : byte { HostHGlobal, GuestSmall, GuestLarge }
+
+    private readonly record struct LibcHeapAllocation(
+        nint BaseAddress,
+        nuint Size,
+        nuint Alignment,
+        nuint Capacity = 0,
+        LibcHeapKind Kind = LibcHeapKind.HostHGlobal,
+        LibcGuestHeap? Heap = null);
     private readonly record struct MappedRegion(ulong Address, ulong Length, int Protection, bool IsFlexible,
         bool IsDirect, ulong DirectStart, ulong BackingOffset = 0, bool IsReserved = false);
     private readonly record struct BatchMapEntry(ulong Start, ulong Offset, ulong Length, byte Protection, byte Type, int Operation);
@@ -1170,7 +1178,7 @@ public static partial class KernelMemoryCompatExports
     public static int Malloc(CpuContext ctx)
     {
         ctx[CpuRegister.Rax] =
-            TryAllocateLibcHeap(ctx[CpuRegister.Rdi], DefaultLibcHeapAlignment, zeroFill: false, out var address)
+            TryAllocateLibcHeap(ctx, ctx[CpuRegister.Rdi], DefaultLibcHeapAlignment, zeroFill: false, out var address)
                 ? address
                 : 0;
         TraceLibcAllocation(
@@ -1203,7 +1211,7 @@ public static partial class KernelMemoryCompatExports
     {
         ctx[CpuRegister.Rax] =
             TryMultiplyAllocationSize(ctx[CpuRegister.Rdi], ctx[CpuRegister.Rsi], out var totalSize) &&
-            TryAllocateLibcHeapCore(totalSize, DefaultLibcHeapAlignment, zeroFill: true, out var address)
+            TryAllocateLibcHeapCore(ctx, totalSize, DefaultLibcHeapAlignment, zeroFill: true, out var address)
                 ? address
                 : 0;
         TraceLibcAllocation(
@@ -1229,7 +1237,7 @@ public static partial class KernelMemoryCompatExports
         if (existingAddress == 0)
         {
             ctx[CpuRegister.Rax] =
-                TryAllocateLibcHeap(requestedSize, DefaultLibcHeapAlignment, zeroFill: false, out var freshAddress)
+                TryAllocateLibcHeap(ctx, requestedSize, DefaultLibcHeapAlignment, zeroFill: false, out var freshAddress)
                     ? freshAddress
                     : 0;
             return (int)OrbisGen2Result.ORBIS_GEN2_OK;
@@ -1243,7 +1251,7 @@ public static partial class KernelMemoryCompatExports
         }
 
         ctx[CpuRegister.Rax] =
-            TryReallocateLibcHeap(existingAddress, requestedSize, out var resizedAddress)
+            TryReallocateLibcHeap(ctx, existingAddress, requestedSize, out var resizedAddress)
                 ? resizedAddress
                 : 0;
         TraceLibcAllocation(
@@ -1264,6 +1272,7 @@ public static partial class KernelMemoryCompatExports
     {
         ctx[CpuRegister.Rax] =
             TryAllocateAlignedLibcHeap(
+                ctx,
                 alignmentValue: ctx[CpuRegister.Rdi],
                 requestedSize: ctx[CpuRegister.Rsi],
                 requireSizeMultiple: false,
@@ -1288,6 +1297,7 @@ public static partial class KernelMemoryCompatExports
     {
         ctx[CpuRegister.Rax] =
             TryAllocateAlignedLibcHeap(
+                ctx,
                 alignmentValue: ctx[CpuRegister.Rdi],
                 requestedSize: ctx[CpuRegister.Rsi],
                 requireSizeMultiple: true,
@@ -1346,7 +1356,7 @@ public static partial class KernelMemoryCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_OK;
         }
 
-        if (!TryAllocateLibcHeapCore(requestedSize, alignment, zeroFill: false, out var address))
+        if (!TryAllocateLibcHeapCore(ctx, requestedSize, alignment, zeroFill: false, out var address))
         {
             _ = TryWriteUInt64Compat(ctx, outPointerAddress, 0);
             ctx[CpuRegister.Rax] = Enomem;
@@ -6167,7 +6177,7 @@ public static partial class KernelMemoryCompatExports
         return !string.IsNullOrWhiteSpace(guestPath);
     }
 
-    private static bool TryReadCompat(CpuContext ctx, ulong address, Span<byte> destination)
+    internal static bool TryReadCompat(CpuContext ctx, ulong address, Span<byte> destination)
     {
         if (destination.IsEmpty)
         {
@@ -6179,7 +6189,10 @@ public static partial class KernelMemoryCompatExports
             return true;
         }
 
-        if (!TryReadHostMemory(address, destination))
+        // Libc heap allocations are checked from the allocation table first: the host
+        // page query only knows emulator mappings on Linux and macOS.
+        if (!TryReadTrackedLibcHeap(address, destination) &&
+            !TryReadHostMemory(address, destination))
         {
             return false;
         }
@@ -6245,7 +6258,8 @@ public static partial class KernelMemoryCompatExports
             return true;
         }
 
-        if (!TryWriteHostMemory(address, source))
+        if (!TryWriteTrackedLibcHeap(address, source) &&
+            !TryWriteHostMemory(address, source))
         {
             return false;
         }
@@ -6835,7 +6849,50 @@ public static partial class KernelMemoryCompatExports
                     continue;
                 }
 
-                return TryReadHostMemory(address, destination);
+                // A live tracked allocation is valid host memory on every OS; the gate
+                // keeps it from being freed during the copy.
+                unsafe
+                {
+                    new ReadOnlySpan<byte>((void*)address, destination.Length).CopyTo(destination);
+                }
+
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal static bool TryWriteTrackedLibcHeap(
+        ulong address,
+        ReadOnlySpan<byte> source)
+    {
+        if (source.IsEmpty)
+        {
+            return true;
+        }
+
+        var length = (ulong)source.Length;
+        lock (_libcAllocGate)
+        {
+            foreach (var (allocationAddress, allocation) in _libcAllocations)
+            {
+                var allocationSize = (ulong)allocation.Size;
+                var offset = address >= allocationAddress
+                    ? address - allocationAddress
+                    : ulong.MaxValue;
+                if (offset > allocationSize ||
+                    length > allocationSize - offset)
+                {
+                    continue;
+                }
+
+                unsafe
+                {
+                    source.CopyTo(new Span<byte>((void*)address, source.Length));
+                }
+
+                return true;
             }
         }
 
@@ -6929,18 +6986,24 @@ public static partial class KernelMemoryCompatExports
         }
     }
 
-    private static bool TryAllocateLibcHeap(ulong requestedSize, nuint alignment, bool zeroFill, out ulong address)
+    private static bool TryAllocateLibcHeap(CpuContext? ctx, ulong requestedSize, nuint alignment, bool zeroFill, out ulong address)
     {
         address = 0;
         return TryConvertAllocationSize(requestedSize, out var size) &&
-               TryAllocateLibcHeapCore(size, alignment, zeroFill, out address);
+               TryAllocateLibcHeapCore(ctx, size, alignment, zeroFill, out address);
     }
 
-    private static unsafe bool TryAllocateLibcHeapCore(nuint requestedSize, nuint alignment, bool zeroFill, out ulong address)
+    private static unsafe bool TryAllocateLibcHeapCore(CpuContext? ctx, nuint requestedSize, nuint alignment, bool zeroFill, out ulong address)
     {
         address = 0;
         alignment = NormalizeLibcAlignment(alignment);
         var actualSize = requestedSize == 0 ? 1u : requestedSize;
+
+        if (ResolveLibcGuestHeap(ctx) is { } guestHeap &&
+            TryAllocateGuestLibcHeap(guestHeap, ctx!, actualSize, alignment, zeroFill, out address))
+        {
+            return true;
+        }
 
         nuint totalSize;
         try
@@ -6997,12 +7060,12 @@ public static partial class KernelMemoryCompatExports
         return true;
     }
 
-    private static unsafe bool TryReallocateLibcHeap(ulong existingAddress, ulong requestedSize, out ulong resizedAddress)
+    private static unsafe bool TryReallocateLibcHeap(CpuContext? ctx, ulong existingAddress, ulong requestedSize, out ulong resizedAddress)
     {
         resizedAddress = 0;
         if (existingAddress == 0)
         {
-            return TryAllocateLibcHeap(requestedSize, DefaultLibcHeapAlignment, zeroFill: false, out resizedAddress);
+            return TryAllocateLibcHeap(ctx, requestedSize, DefaultLibcHeapAlignment, zeroFill: false, out resizedAddress);
         }
 
         if (requestedSize == 0)
@@ -7018,9 +7081,17 @@ public static partial class KernelMemoryCompatExports
             {
                 return false;
             }
+
+            if (allocation.Kind != LibcHeapKind.HostHGlobal &&
+                requestedSize <= allocation.Capacity)
+            {
+                _libcAllocations[existingAddress] = allocation with { Size = (nuint)requestedSize };
+                resizedAddress = existingAddress;
+                return true;
+            }
         }
 
-        if (!TryAllocateLibcHeap(requestedSize, allocation.Alignment, zeroFill: false, out resizedAddress))
+        if (!TryAllocateLibcHeap(ctx, requestedSize, allocation.Alignment, zeroFill: false, out resizedAddress))
         {
             return false;
         }
@@ -7035,7 +7106,7 @@ public static partial class KernelMemoryCompatExports
         return true;
     }
 
-    private static bool TryAllocateAlignedLibcHeap(ulong alignmentValue, ulong requestedSize, bool requireSizeMultiple, out ulong address)
+    private static bool TryAllocateAlignedLibcHeap(CpuContext? ctx, ulong alignmentValue, ulong requestedSize, bool requireSizeMultiple, out ulong address)
     {
         address = 0;
         return TryValidateAlignedAllocation(
@@ -7045,7 +7116,7 @@ public static partial class KernelMemoryCompatExports
                    requirePointerSizedAlignment: false,
                    out var alignment,
                    out var size) &&
-               TryAllocateLibcHeapCore(size, alignment, zeroFill: false, out address);
+               TryAllocateLibcHeapCore(ctx, size, alignment, zeroFill: false, out address);
     }
 
     private static bool TryValidateAlignedAllocation(
@@ -7103,6 +7174,12 @@ public static partial class KernelMemoryCompatExports
             {
                 return;
             }
+        }
+
+        if (allocation.Kind != LibcHeapKind.HostHGlobal)
+        {
+            FreeGuestLibcHeap(address, allocation);
+            return;
         }
 
         Marshal.FreeHGlobal(allocation.BaseAddress);
