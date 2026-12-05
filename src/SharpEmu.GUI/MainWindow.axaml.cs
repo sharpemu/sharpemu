@@ -2151,6 +2151,7 @@ public partial class MainWindow : Window
 
     private static void AddBundledDemo(List<GameEntry> games, IReadOnlySet<string> excludedPaths)
     {
+        BundledDemo.RemoveLegacyPackage(AppContext.BaseDirectory);
         var demo = BundledDemo.FindPackage(AppContext.BaseDirectory);
         if (demo is null || excludedPaths.Contains(demo))
         {
