@@ -20,6 +20,7 @@ public static class NetExports
     private const int NetErrorAlreadyExists = unchecked((int)0x80410111);
     private const int NetErrorInvalidArgument = unchecked((int)0x80410116);
     private const int NetErrorTooManyFiles = unchecked((int)0x80410118);
+    private const int NetErrorNoProtocolOption = unchecked((int)0x8041012A);
     private const int NetErrorWouldBlock = unchecked((int)0x80410123);
     private const int NetErrorAddressInUse = unchecked((int)0x80410130);
     private const int NetErrorTooManyOpenFiles = unchecked((int)0x80410118);
@@ -31,6 +32,7 @@ public static class NetExports
     private const int NetErrnoAlreadyExists = 17;
     private const int NetErrnoInvalidArgument = 22;
     private const int NetErrnoTooManyFiles = 24;
+    private const int NetErrnoNoProtocolOption = 42;
     private const int NetErrnoWouldBlock = 35;
     private const int NetErrnoAddressInUse = 48;
     private const int NetErrnoTooManyOpenFiles = 24;
@@ -412,7 +414,172 @@ public static class NetExports
             return ctx.SetReturn(0);
         }
 
+        // ORBIS_NET_SO_BROADCAST (0x0020). EA SPORTS UFC 6's NetLib enables it on
+        // its discovery socket; a rejection here aborts the network bring-up.
+        if (level == 0xFFFF && option == 0x0020)
+        {
+            Span<byte> value = stackalloc byte[sizeof(int)];
+            if (valueLength < value.Length || valueAddress == 0 || !ctx.Memory.TryRead(valueAddress, value))
+            {
+                return SetNetError(ctx, NetErrorInvalidArgument, NetErrnoInvalidArgument);
+            }
+
+            try
+            {
+                socket.EnableBroadcast = BinaryPrimitives.ReadInt32LittleEndian(value) != 0;
+            }
+            catch (SocketException)
+            {
+                // Stream sockets reject broadcast; BSD accepts and ignores it.
+            }
+
+            TraceNet("socket.broadcast", id, BinaryPrimitives.ReadUInt32LittleEndian(value), 0, 0);
+            return ctx.SetReturn(0);
+        }
+
+        // ORBIS_NET_SOL_SOCKET options with a plain int value, applied to the host socket.
+        if (level == 0xFFFF && option is 0x0008 or 0x1001 or 0x1002 or 0x1005 or 0x1006 or 0x0800)
+        {
+            if (!TryReadSocketOptionInt(ctx, valueAddress, valueLength, out var intValue))
+            {
+                return SetNetError(ctx, NetErrorInvalidArgument, NetErrnoInvalidArgument);
+            }
+
+            try
+            {
+                switch (option)
+                {
+                    case 0x0008: // SO_KEEPALIVE
+                        socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, intValue != 0);
+                        break;
+                    case 0x1001: // SO_SNDBUF
+                        if (intValue < 0) return SetNetError(ctx, NetErrorInvalidArgument, NetErrnoInvalidArgument);
+                        socket.SendBufferSize = intValue;
+                        break;
+                    case 0x1002: // SO_RCVBUF
+                        if (intValue < 0) return SetNetError(ctx, NetErrorInvalidArgument, NetErrnoInvalidArgument);
+                        socket.ReceiveBufferSize = intValue;
+                        break;
+                    case 0x1005: // SO_SNDTIMEO
+                        if (intValue < 0) return SetNetError(ctx, NetErrorInvalidArgument, NetErrnoInvalidArgument);
+                        socket.SendTimeout = MicrosecondsToHostTimeoutMilliseconds(intValue);
+                        break;
+                    case 0x1006: // SO_RCVTIMEO
+                        if (intValue < 0) return SetNetError(ctx, NetErrorInvalidArgument, NetErrnoInvalidArgument);
+                        socket.ReceiveTimeout = MicrosecondsToHostTimeoutMilliseconds(intValue);
+                        break;
+                    case 0x0800:
+                        // SO_NOSIGPIPE: the host never raises SIGPIPE for a socket write, so the
+                        // behaviour the title asks for already holds.
+                        break;
+                }
+            }
+            catch (SocketException)
+            {
+                return SetNetError(ctx, NetErrorNoProtocolOption, NetErrnoNoProtocolOption);
+            }
+            catch (ObjectDisposedException)
+            {
+                return SetNetError(ctx, NetErrorBadFileDescriptor, NetErrnoBadFileDescriptor);
+            }
+
+            TraceNet("socket.setsockopt", id, unchecked((uint)option), unchecked((ulong)intValue), 0);
+            return ctx.SetReturn(0);
+        }
+
+        // ORBIS_NET_IPPROTO_TCP / ORBIS_NET_TCP_NODELAY.
+        if (level == 6 && option == 1)
+        {
+            if (!TryReadSocketOptionInt(ctx, valueAddress, valueLength, out var intValue))
+            {
+                return SetNetError(ctx, NetErrorInvalidArgument, NetErrnoInvalidArgument);
+            }
+
+            try
+            {
+                socket.NoDelay = intValue != 0;
+            }
+            catch (SocketException)
+            {
+                // TCP_NODELAY on a datagram socket is a protocol option the socket does not have.
+                return SetNetError(ctx, NetErrorNoProtocolOption, NetErrnoNoProtocolOption);
+            }
+            catch (ObjectDisposedException)
+            {
+                return SetNetError(ctx, NetErrorBadFileDescriptor, NetErrnoBadFileDescriptor);
+            }
+
+            TraceNet("socket.nodelay", id, unchecked((uint)intValue), 0, 0);
+            return ctx.SetReturn(0);
+        }
+
         return SetNetError(ctx, NetErrorInvalidArgument, NetErrnoInvalidArgument);
+    }
+
+    private static bool TryReadSocketOptionInt(CpuContext ctx, ulong valueAddress, int valueLength, out int value)
+    {
+        Span<byte> bytes = stackalloc byte[sizeof(int)];
+        if (valueLength < bytes.Length || valueAddress == 0 || !ctx.Memory.TryRead(valueAddress, bytes))
+        {
+            value = 0;
+            return false;
+        }
+
+        value = BinaryPrimitives.ReadInt32LittleEndian(bytes);
+        return true;
+    }
+
+    // sceNet timeouts are microseconds; the host takes milliseconds, 0 meaning infinite on both sides.
+    // A non-zero timeout shorter than a millisecond rounds up so it does not turn into "wait forever".
+    private static int MicrosecondsToHostTimeoutMilliseconds(int microseconds) =>
+        (int)Math.Min(int.MaxValue, ((long)microseconds + 999) / 1000);
+
+    [SysAbiExport(
+        Nid = "hoOAofhhRvE",
+        ExportName = "sceNetGetsockname",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libSceNet")]
+    public static int NetGetsockname(CpuContext ctx)
+    {
+        var id = unchecked((int)ctx[CpuRegister.Rdi]);
+        var address = ctx[CpuRegister.Rsi];
+        var addressLength = ctx[CpuRegister.Rdx];
+        if (!_sockets.TryGetValue(id, out var socket))
+        {
+            return SetNetError(ctx, NetErrorBadFileDescriptor, NetErrnoBadFileDescriptor);
+        }
+
+        if (address == 0 || addressLength == 0)
+        {
+            return SetNetError(ctx, NetErrorInvalidArgument, NetErrnoInvalidArgument);
+        }
+
+        Span<byte> lengthBytes = stackalloc byte[sizeof(uint)];
+        if (!ctx.Memory.TryRead(addressLength, lengthBytes))
+        {
+            return SetNetError(ctx, NetErrorFault, NetErrnoFault);
+        }
+
+        var endpoint = socket.LocalEndPoint as IPEndPoint;
+        var ip = endpoint?.Address.MapToIPv4() ?? IPAddress.Any;
+        var port = endpoint?.Port ?? 0;
+
+        Span<byte> guestAddress = stackalloc byte[16];
+        guestAddress.Clear();
+        guestAddress[0] = 16;
+        guestAddress[1] = 2;
+        BinaryPrimitives.WriteUInt16BigEndian(guestAddress[2..], unchecked((ushort)port));
+        ip.GetAddressBytes().CopyTo(guestAddress[4..]);
+        var copyLength = (int)Math.Min(BinaryPrimitives.ReadUInt32LittleEndian(lengthBytes), 16u);
+        BinaryPrimitives.WriteUInt32LittleEndian(lengthBytes, 16);
+        if (!ctx.Memory.TryWrite(address, guestAddress[..copyLength]) ||
+            !ctx.Memory.TryWrite(addressLength, lengthBytes))
+        {
+            return SetNetError(ctx, NetErrorFault, NetErrnoFault);
+        }
+
+        TraceNet("socket.getsockname", id, unchecked((ulong)port), 0, 0);
+        return ctx.SetReturn(0);
     }
 
     /// <summary>
@@ -632,6 +799,11 @@ public static class NetExports
             if ((flags & 0x80) != 0 && !socket.Poll(0, SelectMode.SelectWrite))
                 return Fail(35);
             return ctx.SetReturn(socket.Send(payload, (SocketFlags)(flags & 5)));
+        }
+        catch (SocketException ex) when (ex.SocketErrorCode == SocketError.TimedOut)
+        {
+            // SO_SNDTIMEO expiring reports EWOULDBLOCK, like the receive path.
+            return Fail(35);
         }
         catch (SocketException ex)
         {

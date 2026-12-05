@@ -298,7 +298,7 @@ public sealed class VertexPrewarmTests : IDisposable
         guest.RegisterProgram(CodeAddress, HeaderAddress, [0xBE802100, 0xBF810000]);
         guest.RegisterProgram(fetchAddress, HeaderAddress - 0x100, [0x7E0802F2, 0xBE802000]);
         uint[] userData = [unchecked((uint)fetchAddress), (uint)(fetchAddress >> 32)];
-        var registered = new RegisteredShader(CodeAddress, 0, 8, 0, 0, 0, 0, fetchAddress, 8)
+        var registered = new RegisteredShader(CodeAddress, 0, 8, 0, 0, fetchAddress, 8)
         {
             Frontend = frontend,
             FrontendUserData = userData,

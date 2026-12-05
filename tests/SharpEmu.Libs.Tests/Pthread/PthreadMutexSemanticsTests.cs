@@ -219,6 +219,35 @@ public sealed class PthreadMutexSemanticsTests
         Assert.NotEqual(0, KernelPthreadCompatExports.PthreadMutexUnlock(context));
     }
 
+    // libthr rejects a type outside [ERRORCHECK, ADAPTIVE_NP] and keeps the attribute: a recursive type set before a
+    // rejected settype(0) still makes a recursive mutex. The sce export reports the kernel error, the POSIX one errno.
+    [Fact]
+    public void MutexattrSettype_RejectsAnOutOfRangeTypeAndKeepsTheAttribute()
+    {
+        const ulong memoryBase = 0x1_0003_0000;
+        const ulong attrAddress = memoryBase + 0x100;
+        const ulong mutexAddress = memoryBase + 0x200;
+        var memory = new AllocatingCpuMemory(memoryBase, 0x4000);
+        var context = new CpuContext(memory, Generation.Gen5);
+
+        context[CpuRegister.Rdi] = attrAddress;
+        Assert.Equal(0, KernelPthreadCompatExports.PthreadMutexattrInit(context));
+        context[CpuRegister.Rsi] = 2;
+        Assert.Equal(0, KernelPthreadCompatExports.PthreadMutexattrSettype(context));
+        context[CpuRegister.Rsi] = 0;
+        Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT, KernelPthreadCompatExports.PthreadMutexattrSettype(context));
+        context[CpuRegister.Rsi] = 5;
+        Assert.Equal(22, KernelPthreadCompatExports.PosixPthreadMutexattrSettype(context));
+
+        context[CpuRegister.Rdi] = mutexAddress;
+        context[CpuRegister.Rsi] = attrAddress;
+        Assert.Equal(0, KernelPthreadCompatExports.PthreadMutexInit(context));
+        Assert.Equal(0, KernelPthreadCompatExports.PthreadMutexLock(context));
+        Assert.Equal(0, KernelPthreadCompatExports.PthreadMutexLock(context));
+        Assert.Equal(0, KernelPthreadCompatExports.PthreadMutexUnlock(context));
+        Assert.Equal(0, KernelPthreadCompatExports.PthreadMutexUnlock(context));
+    }
+
     [Fact]
     public async Task ContendedMutex_HandsOffOneHostWaiterAtATime()
     {

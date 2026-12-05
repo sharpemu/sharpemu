@@ -290,7 +290,7 @@ public sealed class HeapRecordPrewarmTests : IDisposable
         {
             Stage = ShaderStage.Pixel,
             CodeKey = code.Key,
-            Registered = new RegisteredShader(code.Address, 0, code.CodeSize, 0, 0, 0, 0, 0, 0),
+            Registered = new RegisteredShader(code.Address, 0, code.CodeSize, 0, 0, 0, 0),
             Hash = code.Hash,
             UserDataBase = 0,
             UserDataCount = 4,

@@ -31,7 +31,7 @@ public sealed class ImageDescriptorTraceTests
     {
         var plan = Extract(Program(Image(0, "ImageLoad", 0, dimension: 5), EndProgram(8)), userDataCount: 8);
         var words = VolumeWords();
-        var shader = new ShaderSource(new RegisteredShader(0x1000, 0, 12, 0, 0, 0, 0, 0, 0),
+        var shader = new ShaderSource(new RegisteredShader(0x1000, 0, 12, 0, 0, 0, 0),
             0xDB080010, words, 0, ShaderStage.Compute);
         var text = Capture(() => new ImageDescriptorTrace().Record(shader, plan,
             new ResourceSnapshot { Images = [complete ? words : words[..7]], UserData = words }));

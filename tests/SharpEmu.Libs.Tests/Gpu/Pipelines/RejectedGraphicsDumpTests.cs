@@ -148,8 +148,8 @@ public sealed class RejectedGraphicsDumpTests : IDisposable
         guest.RegisterProgram(CodeAddress, HeaderAddress, PipelineTestGuest.EndProgram);
         guest.RegisterProgram(continuation, continuationHeader, [0xBF800000, 0xBF810000]);
         var registry = new ShaderHeaderRegistry(guest.Context,
-            address => address == CodeAddress ? HeaderAddress : 0,
-            address => address == CodeAddress ? new FusedProgramParts(continuation, continuationHeader) : null);
+            address => address == CodeAddress ? guest.Snapshot(HeaderAddress) : null,
+            address => address == CodeAddress ? new FusedProgramParts(continuation, 8, 0) : null);
         var ranges = registry.ReadDiagnosticCode(CodeAddress);
         Assert.Equal(new[] { CodeAddress, continuation }, ranges.Select(range => range.Address));
         Assert.Equal(new byte[] { 0, 0, 0x81, 0xBF }, ranges[0].Code);

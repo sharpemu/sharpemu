@@ -43,6 +43,15 @@ public static class KernelPthreadExtendedCompatExports
     // so the emitted pthread_getspecific stub and this managed path read exactly
     // the same storage.
 
+    // The affinity mask the guest gave a thread (the default when it set none).
+    internal static ulong GetThreadAffinityMask(ulong thread)
+    {
+        lock (_stateGate)
+        {
+            return GetOrCreateThreadStateLocked(thread).AffinityMask;
+        }
+    }
+
     internal static void GetThreadStartScheduling(
         CpuContext ctx,
         ulong attrAddress,
