@@ -92,7 +92,6 @@
   "Library.Addons.Update": "Mise à jour",
   "Library.Addons.UpdateNone": "aucune",
   "Library.Addons.Scanning": "Recherche en cours...",
-  "Library.Addons.FolderGame": "Les mises à jour et les DLC ne sont appliqués qu'aux jeux lancés depuis une image (.pkg, .zar, .exfat), pas depuis un dossier.",
   "Library.Addons.Content": "Contenu additionnel ({0})",
   "Library.Addons.ContentNone": "Aucun contenu additionnel trouvé.",
   "Library.Addons.KeyOnly": "clé uniquement",

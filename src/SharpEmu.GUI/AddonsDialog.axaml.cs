@@ -25,14 +25,6 @@ public partial class AddonsDialog : SheetView
         UpdateText.Text = text.Get("Library.Addons.Scanning");
         ContentHeader.Text = text.Format("Library.Addons.Content", 0);
 
-        // Only a game run from an image gets its update and DLC applied.
-        if (!App0SourceFactory.IsMountableImage(game.Path))
-        {
-            UpdateText.Text = text.Get("Library.Addons.FolderGame");
-            ContentHeader.IsVisible = false;
-            return;
-        }
-
         Opened += async (_, _) =>
         {
             var found = await Task.Run(() => Search(game));
