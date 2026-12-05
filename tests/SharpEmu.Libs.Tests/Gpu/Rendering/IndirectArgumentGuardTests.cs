@@ -1,0 +1,133 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using SharpEmu.Libs.Gpu.Rendering;
+using Xunit;
+
+namespace SharpEmu.Libs.Tests.Gpu.Rendering;
+
+public sealed class IndirectArgumentGuardTests
+{
+    [Fact]
+    public void RenderRecorder_GuardsDrawIndexedBeforeCommitAndRendering()
+    {
+        var host = new RecordingRenderHost { GuardsIndirectArguments = true };
+        var pipelines = new FakePipelineProvider
+        {
+            Graphics = RenderExecutorFixtures.Programs(),
+        };
+        var executor = new RenderExecutor(host, pipelines);
+        var banks = RenderExecutorFixtures.Banks();
+        var argsAddr = RecordingRenderHost.MemoryBase + 0x60_0000;
+        var indexAddr = RecordingRenderHost.MemoryBase + 0x40_0000;
+        var args = new SharpEmu.Libs.Gpu.GpuCommands.DrawIndexedArguments(
+            0x1000, 0x27, 24576u, indexAddr, 0u, 1u, 0, 0,
+            SharpEmu.Libs.Gpu.GpuCommands.DrawOffsetSource.IndirectArguments,
+            IndirectArgumentsAddress: argsAddr);
+
+        executor.DrawIndexed(1, banks, in args);
+
+        var guardIndex = host.Calls.FindIndex(c => c.StartsWith("guard_indexed ", StringComparison.Ordinal));
+        var commitIndex = host.Calls.FindIndex(c => c.StartsWith("commit Graphics ", StringComparison.Ordinal));
+        var beginRenderIndex = host.Calls.FindIndex(c => c.StartsWith("begin_rendering ", StringComparison.Ordinal));
+        var drawIndex = host.Calls.FindIndex(c => c.StartsWith("draw_indexed_indirect ", StringComparison.Ordinal));
+
+        Assert.True(guardIndex >= 0);
+        Assert.True(guardIndex < commitIndex, $"Guard must run before Graphics CommitBindings (push constants): {string.Join(" | ", host.Calls)}");
+        Assert.True(guardIndex < beginRenderIndex, "Guard must run outside dynamic rendering.");
+        Assert.True(beginRenderIndex < drawIndex);
+        Assert.Contains("bound=24576 count=1 ", host.Calls[guardIndex]);
+        Assert.Equal($"draw_indexed_indirect {host.GuardScratchHandle:X}:0", host.Calls[drawIndex]);
+    }
+
+    [Fact]
+    public void RenderRecorder_GuardsDrawIndexedRunWithConsecutiveScratchSlots()
+    {
+        var host = new RecordingRenderHost { GuardsIndirectArguments = true, ShareIndexedBindings = true };
+        var pipelines = new FakePipelineProvider
+        {
+            Graphics = RenderExecutorFixtures.Programs(),
+        };
+        var executor = new RenderExecutor(host, pipelines);
+        var banks = RenderExecutorFixtures.Banks();
+        var argsAddr = RecordingRenderHost.MemoryBase + 0x60_0000;
+        var indexAddr = RecordingRenderHost.MemoryBase + 0x40_0000;
+        var args = new SharpEmu.Libs.Gpu.GpuCommands.DrawIndexedArguments(
+            0x1000, 0x27, 24576u, indexAddr, 0u, 1u, 0, 0,
+            SharpEmu.Libs.Gpu.GpuCommands.DrawOffsetSource.IndirectArguments,
+            IndirectArgumentsAddress: argsAddr);
+
+        executor.DrawIndexedCore(1, banks, in args, offsets: [0u, 20u, 40u]);
+
+        var guardCalls = host.Calls.Where(c => c.StartsWith("guard_indexed ", StringComparison.Ordinal)).ToArray();
+        var drawCalls = host.Calls.Where(c => c.StartsWith("draw_indexed_indirect ", StringComparison.Ordinal)).ToArray();
+        Assert.Single(guardCalls);
+        Assert.Contains("count=3 ", guardCalls[0]);
+        Assert.Equal(3, drawCalls.Length);
+        Assert.Equal($"draw_indexed_indirect {host.GuardScratchHandle:X}:0", drawCalls[0]);
+        Assert.Equal($"draw_indexed_indirect {host.GuardScratchHandle:X}:20", drawCalls[1]);
+        Assert.Equal($"draw_indexed_indirect {host.GuardScratchHandle:X}:40", drawCalls[2]);
+    }
+
+    [Fact]
+    public void RenderRecorder_GuardsDrawAutoAndUsesOriginalArgumentsOnHostsWithoutGuardSupport()
+    {
+        var argsAddr = RecordingRenderHost.MemoryBase + 0x60_0000;
+        var args = new SharpEmu.Libs.Gpu.GpuCommands.DrawAutoArguments(
+            0x1000, 0x24, uint.MaxValue, 1u, 0u, 0u,
+            SharpEmu.Libs.Gpu.GpuCommands.DrawOffsetSource.IndirectArguments,
+            IndirectArgumentsAddress: argsAddr);
+
+        var guardedHost = new RecordingRenderHost { GuardsIndirectArguments = true };
+        var pipelines = new FakePipelineProvider
+        {
+            Graphics = RenderExecutorFixtures.Programs(),
+        };
+        new RenderExecutor(guardedHost, pipelines).DrawAuto(1, RenderExecutorFixtures.Banks(), in args);
+
+        var guardIndex = guardedHost.Calls.FindIndex(c => c.StartsWith("guard_draw ", StringComparison.Ordinal));
+        var commitIndex = guardedHost.Calls.FindIndex(c => c.StartsWith("commit Graphics ", StringComparison.Ordinal));
+        var drawIndex = guardedHost.Calls.FindIndex(c => c.StartsWith("draw_indirect ", StringComparison.Ordinal));
+        Assert.True(guardIndex >= 0 && guardIndex < commitIndex && commitIndex < drawIndex);
+        Assert.Equal($"draw_indirect {guardedHost.GuardScratchHandle:X}:0", guardedHost.Calls[drawIndex]);
+
+        var unguardedHost = new RecordingRenderHost { GuardsIndirectArguments = false };
+        new RenderExecutor(unguardedHost, pipelines).DrawAuto(1, RenderExecutorFixtures.Banks(), in args);
+        Assert.DoesNotContain(unguardedHost.Calls, c => c.StartsWith("guard_draw ", StringComparison.Ordinal));
+        Assert.Contains(unguardedHost.Calls, c => c.StartsWith("draw_indirect ", StringComparison.Ordinal) && !c.Contains($"{unguardedHost.GuardScratchHandle:X}"));
+    }
+
+    [Fact]
+    public void RenderRecorder_GuardsDispatchIndirectBeforeCommitAndCheckedWindow()
+    {
+        var host = new RecordingRenderHost { GuardsIndirectArguments = true, DeferBarriers = true };
+        var pipelines = new FakePipelineProvider
+        {
+            Compute = RenderExecutorFixtures.ComputeProgram(threadsX: 8, threadsY: 8, threadsZ: 1),
+        };
+        var executor = new RenderExecutor(host, pipelines);
+        var banks = RenderExecutorFixtures.Banks();
+        banks.Shader.Compute.ThreadsX = 8;
+        banks.Shader.Compute.ThreadsY = 8;
+        banks.Shader.Compute.ThreadsZ = 1;
+        var argsAddr = RecordingRenderHost.MemoryBase + 0x70_0000;
+
+        executor.Dispatch(1, banks, 0, 0, 0, 0x01u, argsAddr);
+
+        var guardIndex = host.Calls.FindIndex(c => c.StartsWith("guard_dispatch ", StringComparison.Ordinal));
+        var commitIndex = host.Calls.FindIndex(c => c.StartsWith("commit Compute ", StringComparison.Ordinal));
+        var checkedBeginIndex = host.Calls.IndexOf("checked_begin");
+        var bindPipelineIndex = host.Calls.FindIndex(c => c.StartsWith("bind_pipeline Compute ", StringComparison.Ordinal));
+        var dispatchIndex = host.Calls.FindIndex(c => c.StartsWith("dispatch_indirect ", StringComparison.Ordinal));
+        var checkedEndIndex = host.Calls.IndexOf("checked_end");
+
+        Assert.True(guardIndex >= 0);
+        Assert.True(guardIndex < commitIndex);
+        Assert.True(commitIndex < checkedBeginIndex);
+        Assert.True(checkedBeginIndex < bindPipelineIndex);
+        Assert.True(bindPipelineIndex < dispatchIndex);
+        Assert.True(dispatchIndex < checkedEndIndex);
+        Assert.Contains("axes=0,1,2 ", host.Calls[guardIndex]);
+        Assert.Equal($"dispatch_indirect {host.GuardScratchHandle:X}:0", host.Calls[dispatchIndex]);
+    }
+}
