@@ -10,7 +10,7 @@ internal static class BundledDemo
 {
     internal const string FolderName = "demo";
 
-    internal const string PackageName = "sharpemu-demo.pkg";
+    internal const string PackageName = "IV0000-SEMU00001_00-SHARPEMUDEMO0000.pkg";
 
     internal static string? FindPackage(string baseDirectory)
     {
