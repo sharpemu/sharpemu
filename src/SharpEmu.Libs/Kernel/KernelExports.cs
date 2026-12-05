@@ -244,7 +244,10 @@ public static class KernelExports
             name,
             priority,
             affinityMask);
-        if (threadIdAddress != 0 && !ctx.TryWriteUInt64(threadIdAddress, threadHandle))
+        // The handle often lands in a struct from the HLE libc malloc, which lives in
+        // host memory outside the guest regions, so fall back to a checked host write.
+        if (threadIdAddress != 0 &&
+            !KernelMemoryCompatExports.TryWriteUInt64Compat(ctx, threadIdAddress, threadHandle))
         {
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
         }
