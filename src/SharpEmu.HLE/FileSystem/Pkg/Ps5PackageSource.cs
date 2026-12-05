@@ -115,7 +115,7 @@ public sealed class Ps5PackageSource : IApp0Source
     // True for a readable .pkg file with the PS5 ("\x7FFIH") magic.
     public static bool IsPackagePath(string? path)
     {
-        if (path is null || !string.Equals(System.IO.Path.GetExtension(path), ".pkg", StringComparison.OrdinalIgnoreCase) || !File.Exists(path))
+        if (path is null || !string.Equals(System.IO.Path.GetExtension(path), ".pkg", StringComparison.OrdinalIgnoreCase) || !InheritedFiles.Exists(path))
         {
             return false;
         }
@@ -123,8 +123,8 @@ public sealed class Ps5PackageSource : IApp0Source
         try
         {
             Span<byte> magic = stackalloc byte[4];
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            return stream.Read(magic) == 4 && magic.SequenceEqual<byte>([0x7F, 0x46, 0x49, 0x48]);
+            using var handle = InheritedFiles.OpenReadHandle(path);
+            return RandomAccess.Read(handle, magic, 0) == 4 && magic.SequenceEqual<byte>([0x7F, 0x46, 0x49, 0x48]);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -133,11 +133,24 @@ public sealed class Ps5PackageSource : IApp0Source
     }
 
     // Opens a PS5 base game package for mounting. PS4 packages, patches and DLC are refused with a
-    // message that says to install them.
+    // message that says what to do instead.
     public static Ps5PackageSource Open(string path) => Open(path, DefaultCacheBytes, DefaultReadAhead);
 
-    internal static Ps5PackageSource Open(string path, long cacheBytes, int readAhead)
+    // Opens a PS5 DLC package for mounting as add-on content. Base games are refused.
+    public static Ps5PackageSource OpenAddon(string path) => Open(path, DefaultCacheBytes, DefaultReadAhead, addon: true);
+
+    internal static Ps5PackageSource Open(string path, long cacheBytes, int readAhead, bool addon = false)
     {
+        // The category is checked before the files are read, so a DLC that cannot be read (retail) is still
+        // reported as a DLC.
+        using (var info = GamePackage.OpenInfo(path))
+        {
+            if (info is Ps5Package && (addon ? !GamePackage.IsAddon(info) : !info.IsGameApplication))
+            {
+                throw new InvalidDataException(addon ? $"'{path}' is not a DLC package." : GamePackage.NotBaseGameMessage(path, info));
+            }
+        }
+
         var package = GamePackage.Open(path);
         if (package is not Ps5Package ps5)
         {
@@ -147,9 +160,11 @@ public sealed class Ps5PackageSource : IApp0Source
 
         try
         {
-            if (!ps5.IsGameApplication)
+            if (addon ? !GamePackage.IsAddon(ps5) : !ps5.IsGameApplication)
             {
-                throw new InvalidDataException($"'{path}' is not a base game package: patches and DLC must be installed.");
+                throw new InvalidDataException(addon
+                    ? $"'{path}' is not a DLC package."
+                    : GamePackage.NotBaseGameMessage(path, ps5));
             }
 
             return new Ps5PackageSource(path, ps5, cacheBytes, readAhead);

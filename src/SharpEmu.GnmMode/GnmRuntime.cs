@@ -4,6 +4,7 @@
 using SharpEmu.Core.Loader;
 using SharpEmu.GnmMode.Loader;
 using SharpEmu.HLE.FileSystem;
+using SharpEmu.HLE.FileSystem.Pkg;
 
 namespace SharpEmu.GnmMode;
 
@@ -20,10 +21,11 @@ public static partial class GnmRuntime
     {
         try
         {
-            if (ZArchive.IsArchivePath(ebootPath))
+            if (UsesImage(ebootPath))
             {
-                using var archive = ZArchive.Open(ebootPath);
-                if (archive is null || !UsesGnmMode(archive))
+                // A .zar, .pkg or .exfat: the game's files are read from inside the image.
+                using var archive = App0SourceFactory.OpenPatched(ebootPath, out _);
+                if (!UsesGnmMode(archive))
                     return default;
                 var node = archive.LookUp("sce_sys/param.sfo");
                 if (!archive.IsFile(node) || archive.GetFileSize(node) > int.MaxValue)
@@ -53,20 +55,35 @@ public static partial class GnmRuntime
 
     public static bool UsesCompatibilityMode(string path) => UsesGnmMode(path);
 
+    // An image the factory can mount whose game is not a PS5 one by its container alone: a PS5 package
+    // always holds a PS5 game, so it never needs opening to find out.
+    private static bool UsesImage(string path) =>
+        App0SourceFactory.IsMountableImage(path) && !Ps5PackageSource.IsPackagePath(path);
+
     private static bool UsesGnmMode(string path)
     {
         if (!InheritedFiles.Exists(path))
             return false;
-        if (ZArchive.IsArchivePath(path))
+        if (UsesImage(path))
         {
-            using var archive = ZArchive.Open(path);
-            return archive is not null && UsesGnmMode(archive);
+            try
+            {
+                using var archive = App0SourceFactory.OpenPatched(path, out _);
+                return UsesGnmMode(archive);
+            }
+            catch (Exception exception) when (exception is IOException or InvalidDataException or UnauthorizedAccessException)
+            {
+                // An image that cannot be opened here fails with its own message when it is mounted for the run.
+                return false;
+            }
         }
+        if (App0SourceFactory.HasImageExtension(path))
+            return false;
         using var stream = File.OpenRead(path);
         return GnmLoader.IsGnmExecutable(stream);
     }
 
-    private static bool UsesGnmMode(ZArchive archive)
+    private static bool UsesGnmMode(IApp0Source archive)
     {
         var node = archive.LookUp("eboot.bin");
         if (!archive.IsFile(node))

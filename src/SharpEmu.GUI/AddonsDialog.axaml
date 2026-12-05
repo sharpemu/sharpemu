@@ -1,0 +1,58 @@
+<!--
+Copyright (C) 2026 SharpEmu Emulator Project
+SPDX-License-Identifier: GPL-2.0-or-later
+-->
+
+<local:SheetView xmlns="https://github.com/avaloniaui"
+                 xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                 xmlns:local="clr-namespace:SharpEmu.GUI"
+                 x:Class="SharpEmu.GUI.AddonsDialog"
+                 SheetWidth="640">
+  <local:SheetView.Styles>
+    <Style Selector="TextBlock.addonName">
+      <Setter Property="FontSize" Value="16" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+      <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+    </Style>
+    <Style Selector="TextBlock.addonDetail">
+      <Setter Property="FontSize" Value="12" />
+      <Setter Property="Foreground" Value="{StaticResource SecondaryTextBrush}" />
+      <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+    </Style>
+  </local:SheetView.Styles>
+
+  <Grid Margin="32,28" RowDefinitions="Auto,Auto,Auto,*,Auto" MaxHeight="560">
+    <StackPanel Spacing="6">
+      <TextBlock Classes="sheetTitle"
+                 Text="{Binding [Library.Addons.Title], Source={x:Static local:Localization.Instance}}" />
+      <TextBlock x:Name="GameNameText"
+                 FontSize="16"
+                 Foreground="{StaticResource SecondaryTextBrush}"
+                 TextWrapping="Wrap" />
+    </StackPanel>
+
+    <StackPanel x:Name="UpdatePanel" Grid.Row="1" Margin="0,20,0,0" Spacing="4">
+      <TextBlock x:Name="UpdateHeader" Classes="addonName" />
+      <TextBlock x:Name="UpdateText" Classes="addonDetail" TextWrapping="Wrap" />
+    </StackPanel>
+
+    <TextBlock x:Name="ContentHeader"
+               Grid.Row="2"
+               Margin="0,20,0,0"
+               Classes="addonName" />
+
+    <ScrollViewer Grid.Row="3"
+                  Margin="0,10,0,0"
+                  MaxHeight="300"
+                  HorizontalScrollBarVisibility="Disabled">
+      <StackPanel x:Name="ContentList" Spacing="10" />
+    </ScrollViewer>
+
+    <Button x:Name="CloseButton"
+            Grid.Row="4"
+            Margin="0,20,0,0"
+            HorizontalAlignment="Right"
+            Classes="ghost"
+            Content="{Binding [Common.Close], Source={x:Static local:Localization.Instance}}" />
+  </Grid>
+</local:SheetView>

@@ -316,6 +316,12 @@ SPDX-License-Identifier: GPL-2.0-or-later
                     <TextBlock Classes="materialSymbol compact" Text="extension" />
                   </MenuItem.Icon>
                 </MenuItem>
+                <MenuItem x:Name="CtxAddons"
+                          Header="{Binding [Library.Context.Addons], Source={x:Static local:Localization.Instance}}">
+                  <MenuItem.Icon>
+                    <TextBlock Classes="materialSymbol compact" Text="add_box" />
+                  </MenuItem.Icon>
+                </MenuItem>
                 <Separator />
                 <MenuItem x:Name="CtxRemove"
                           Header="{Binding [Library.Context.Remove], Source={x:Static local:Localization.Instance}}"
@@ -370,7 +376,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
                         </Border>
                         <Border Classes="pkgBadge"
                                 IsVisible="{Binding RunsFromPackage}">
-                          <TextBlock Classes="pkgBadgeText" Text="PKG" />
+                          <TextBlock Classes="pkgBadgeText" Text="{Binding ImageBadge}" />
                         </Border>
                         <Border Classes="pkgBadge"
                                 IsVisible="{Binding NeedsInstall}">

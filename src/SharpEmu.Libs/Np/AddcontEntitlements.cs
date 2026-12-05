@@ -3,6 +3,7 @@
 
 using System.Collections.Frozen;
 using System.Text.Json;
+using SharpEmu.HLE.FileSystem;
 using SharpEmu.Libs.Kernel;
 
 namespace SharpEmu.Libs.Np;
@@ -22,6 +23,9 @@ namespace SharpEmu.Libs.Np;
 //   PPSA04264 and PPSA04263 for GTA V) shares one concept id and so matches the same row.
 // - An addcont directory (SHARPEMU_ADDCONT_DIR, else <app0>/../addcont): every
 //   subfolder is one installed add-on package and its folder name is its label.
+// - DLC .pkg files of the title (PS4 and PS5) in the folder of the game image, below it, or in
+//   SHARPEMU_ADDCONT_DIR: the label is read from the package. A package that holds files is mounted
+//   from the package itself when the game mounts that label; a key-only one only grants the label.
 public static class AddcontEntitlements
 {
     public readonly record struct Entitlement(string Label, uint PackageType, uint DownloadStatus);
@@ -45,6 +49,12 @@ public static class AddcontEntitlements
     // The concept id of the running title (null for a PS4 title or a missing param.json).
     private static string? _conceptId;
 
+    // The game image whose folder is searched for DLC packages, and the packages found (searched once).
+    private static readonly Lazy<IReadOnlyList<AddonPackage>> EmptyAddons = new(() => []);
+    private static string? _gameImagePath;
+    private static Lazy<IReadOnlyList<AddonPackage>> _addons = EmptyAddons;
+    private static readonly object AddonMountGate = new();
+
     // One immutable snapshot per (title, concept id), swapped as a whole so a racing
     // reader never pairs a title with another title's labels.
     private sealed class Snapshot(string title, string? conceptId, Entitlement[] owned)
@@ -66,31 +76,32 @@ public static class AddcontEntitlements
     {
         Volatile.Write(ref _conceptId, null);
         Volatile.Write(ref _snapshot, null);
+        ConfigureGameImage(null);
     }
+
+    // Records the game image (a .pkg, .zar or .exfat file, or the game folder) whose folder holds the DLC
+    // packages. The search runs once, when the labels are first needed.
+    public static void ConfigureGameImage(string? gameImagePath)
+    {
+        lock (AddonMountGate)
+        {
+            _gameImagePath = string.IsNullOrWhiteSpace(gameImagePath) ? null : gameImagePath;
+            var path = _gameImagePath;
+            _addons = path is null && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(AddonPackages.AddcontDirectoryVariable))
+                ? EmptyAddons
+                : new Lazy<IReadOnlyList<AddonPackage>>(() => AddonPackages.Find(path, KernelMemoryCompatExports.ApplicationTitleId));
+            Volatile.Write(ref _snapshot, null);
+        }
+    }
+
+    // The DLC packages found for the running title.
+    public static IReadOnlyList<AddonPackage> DiscoveredAddons => _addons.Value;
 
     // Records the concept id of the loaded title; the cached snapshot rebuilds when it changes.
     public static void ConfigureConceptId(string? conceptId) =>
         Volatile.Write(ref _conceptId, string.IsNullOrWhiteSpace(conceptId) ? null : conceptId);
 
-    // Entitlement labels are at most 16 characters of letters, digits, '-' and '_'. The
-    // guest chooses the label passed to the mount call, so nothing else may reach a path.
-    public static bool IsValidLabel(string? label)
-    {
-        if (string.IsNullOrEmpty(label) || label.Length > EntitlementLabelLength)
-        {
-            return false;
-        }
-
-        foreach (var character in label)
-        {
-            if (!(char.IsAsciiLetterOrDigit(character) || character is '-' or '_'))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
+    public static bool IsValidLabel(string? label) => AddonPackages.IsValidLabel(label);
 
     // The labels the running title owns, merged from the configuration file, the
     // built-in defaults and the installed addcont packages. Cached per title and concept id.
@@ -124,6 +135,7 @@ public static class AddcontEntitlements
         }
 
         labels.AddRange(EnumerateAddcontLabels());
+        labels.AddRange(DiscoveredAddons.Select(addon => addon.Label));
 
         var owned = labels
             .Select(NormalizeLabel)
@@ -168,7 +180,44 @@ public static class AddcontEntitlements
         }
 
         hostRoot = Path.Combine(AddcontRoot(), label);
-        return Directory.Exists(hostRoot);
+        if (Directory.Exists(hostRoot))
+        {
+            return true;
+        }
+
+        return TryMountAddonPackage(label, out hostRoot);
+    }
+
+    // Mounts the DLC package of a label that holds files, served from the package itself, and returns
+    // its host folder. False for a label without a package or whose package is key-only.
+    private static bool TryMountAddonPackage(string label, out string hostRoot)
+    {
+        hostRoot = string.Empty;
+        var addon = DiscoveredAddons.FirstOrDefault(candidate => candidate.HasData && string.Equals(candidate.Label, label, StringComparison.Ordinal));
+        if (addon is null)
+        {
+            return false;
+        }
+
+        lock (AddonMountGate)
+        {
+            try
+            {
+                var cacheRoot = ZArchiveCache.PrepareAddon(addon.Path);
+                if (!App0Archive.IsAddonMounted(cacheRoot))
+                {
+                    App0Archive.MountAddon(App0SourceFactory.OpenAddon(addon.Path), cacheRoot);
+                }
+
+                hostRoot = cacheRoot;
+                return true;
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException)
+            {
+                Console.Error.WriteLine($"[APPCONTENT][WARN] Could not mount DLC package '{addon.Path}': {exception.Message}");
+                return false;
+            }
+        }
     }
 
     private static string[] EnumerateAddcontLabels()
@@ -179,18 +228,9 @@ public static class AddcontEntitlements
             return [];
         }
 
-        try
-        {
-            return Directory.GetDirectories(root)
-                .Select(Path.GetFileName)
-                .Where(IsValidLabel)
-                .Select(name => name!)
-                .ToArray();
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            return [];
-        }
+        return AddonPackages.EnumerateAddcontFolders(root)
+            .Select(folder => Path.GetFileName(folder)!)
+            .ToArray();
     }
 
     private static bool TryLoadConfiguredLabels(string title, string? conceptId, out string[] labels)

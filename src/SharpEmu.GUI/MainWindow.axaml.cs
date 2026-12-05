@@ -462,6 +462,7 @@ public partial class MainWindow : Window
             await CopyToClipboardAsync((GameList.SelectedItem as GameEntry)?.TitleId);
         CtxGameSettings.Click += (_, _) => OpenSelectedGameSettings();
         CtxPatches.Click += async (_, _) => await OpenSelectedGamePatchesAsync();
+        CtxAddons.Click += async (_, _) => await OpenSelectedGameAddonsAsync();
         CtxMods.Click += async (_, _) => await OpenSelectedGameModsAsync();
         CtxTrophies.Click += (_, _) => OpenSelectedGameTrophies();
         InitializeTrophies();
@@ -2050,7 +2051,7 @@ public partial class MainWindow : Window
     /// </summary>
     private static long ComputeInstallSize(string ebootPath)
     {
-        // An archive or package is the whole game; the folder it sits in may hold other games.
+        // An archive, package or disk image is the whole game; the folder it sits in may hold other games.
         if (ZArchiveCache.IsMountablePath(ebootPath) || ebootPath.EndsWith(".pkg", StringComparison.OrdinalIgnoreCase))
         {
             try
@@ -2111,15 +2112,15 @@ public partial class MainWindow : Window
 
             try
             {
-                // A game is a folder with eboot.bin, a .zar archive of one, or a PS5 .pkg run in place.
+                // A game is a folder with eboot.bin, or a .zar archive, .pkg package or .exfat volume of one,
+                // run in place.
                 foreach (var file in Directory.EnumerateFiles(folder, "eboot.bin", enumeration)
                     .Concat(Directory.EnumerateFiles(folder, "*.zar", enumeration))
-                    .Concat(Directory.EnumerateFiles(folder, "*.pkg", enumeration)))
+                    .Concat(Directory.EnumerateFiles(folder, "*.pkg", enumeration))
+                    .Concat(Directory.EnumerateFiles(folder, "*.exfat", enumeration)))
                 {
                     var fullPath = Path.GetFullPath(file);
-                    var needsInstall = file.EndsWith(".pkg", StringComparison.OrdinalIgnoreCase)
-                        && !Ps5PackageSource.IsPackagePath(fullPath);
-                    if (needsInstall && !GamePackage.IsPackagePath(fullPath))
+                    if (file.EndsWith(".pkg", StringComparison.OrdinalIgnoreCase) && !GamePackage.IsPackagePath(fullPath))
                     {
                         continue;
                     }
@@ -2129,12 +2130,13 @@ public partial class MainWindow : Window
                         continue;
                     }
 
-                    // A PS4 package is listed dimmed, to install; patches, DLC and unreadable files stay hidden.
-                    var entry = needsInstall ? CreateInstallablePackageEntry(fullPath) : CreateGameEntry(fullPath);
-                    if (entry is not null)
+                    // A package that is a patch or DLC, or unreadable, stays hidden.
+                    if (file.EndsWith(".pkg", StringComparison.OrdinalIgnoreCase) && !IsBasePackage(fullPath))
                     {
-                        games.Add(entry);
+                        continue;
                     }
+
+                    games.Add(CreateGameEntry(fullPath));
                 }
             }
             catch (Exception exception)
@@ -2162,43 +2164,21 @@ public partial class MainWindow : Window
         games.Insert(0, CreateGameEntry(demo));
     }
 
-    // A PS4 .pkg cannot run in place. Its name and title id come from the package header; with
-    // none, the file name stands in. Returns null for a patch, DLC or unreadable package.
-    private static GameEntry? CreateInstallablePackageEntry(string fullPath)
+    // True for a package of a base game; patches, DLC and unreadable PS4 packages are not listed. A PS5
+    // package that cannot be read stays listed, so launching it reports why.
+    private static bool IsBasePackage(string fullPath)
     {
-        string? title;
-        string? titleId;
         try
         {
-            using var package = GamePackage.Open(fullPath);
-            if (!package.IsGameApplication)
-            {
-                return null;
-            }
-
-            title = package.Title;
-            titleId = package.TitleId;
+            using var package = GamePackage.OpenInfo(fullPath);
+            return package.IsGameApplication;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException)
         {
             Console.Error.WriteLine(
                 $"[GUI][WARN] Could not read package '{fullPath}': {exception.Message}");
-            return null;
+            return Ps5PackageSource.IsPackagePath(fullPath);
         }
-
-        long size = 0;
-        try
-        {
-            size = new FileInfo(fullPath).Length;
-        }
-        catch (IOException)
-        {
-        }
-
-        return new GameEntry(
-            string.IsNullOrWhiteSpace(title) ? Path.GetFileNameWithoutExtension(fullPath) : title,
-            string.IsNullOrWhiteSpace(titleId) ? null : titleId,
-            null, fullPath, size, null, null, needsInstall: true);
     }
 
     private static GameEntry CreateGameEntry(string fullPath)
@@ -3135,7 +3115,7 @@ public partial class MainWindow : Window
             FileTypeFilter = new[]
             {
                 new FilePickerFileType(Localization.Instance.Get("Dialog.PsExecutables"))
-                    { Patterns = new[] { "eboot.bin", "*.bin", "*.self", "*.elf", "*.zar", "*.pkg" } },
+                    { Patterns = new[] { "eboot.bin", "*.bin", "*.self", "*.elf", "*.zar", "*.pkg", "*.exfat" } },
                 FilePickerFileTypes.All,
             },
         });

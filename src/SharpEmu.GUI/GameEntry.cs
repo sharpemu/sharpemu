@@ -82,16 +82,25 @@ public sealed class GameEntry : LibraryTile, INotifyPropertyChanged
     public string Path { get; }
 
     // Keep an archive's type while the library watcher catches up with a moved or removed file.
-    // A .pkg is run in place like an archive: one file holds the whole game.
-    public bool IsArchive => Path.EndsWith(".zar", StringComparison.OrdinalIgnoreCase) || IsPackage;
+    // A .pkg or .exfat is run in place like an archive: one file holds the whole game.
+    public bool IsArchive => Path.EndsWith(".zar", StringComparison.OrdinalIgnoreCase) || IsPackage || IsDiskImage;
 
     public bool IsPackage => Path.EndsWith(".pkg", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>A raw exFAT volume holding the game folder.</summary>
+    public bool IsDiskImage => SharpEmu.HLE.FileSystem.App0SourceFactory.IsDiskImage(Path);
+
+    /// <summary>The file kind shown on the tile badge and in the version list.</summary>
+    public string ImageBadge =>
+        IsPackage ? "PKG" :
+        Path.EndsWith(".exfat", StringComparison.OrdinalIgnoreCase) ? "EXFAT" :
+        "ZAR";
 
     /// <summary>A package that cannot run in place (PS4): listed dimmed, launching it offers to install it.</summary>
     public bool NeedsInstall => _needsInstall;
 
-    /// <summary>A package the emulator runs straight from the file (PS5): shows the "PKG" badge.</summary>
-    public bool RunsFromPackage => IsPackage && !_needsInstall;
+    /// <summary>A package or disk image the emulator runs straight from the file: shows a badge with its kind.</summary>
+    public bool RunsFromPackage => (IsPackage || IsDiskImage) && !_needsInstall;
 
     public double TileOpacity => _needsInstall ? 0.5 : 1;
 

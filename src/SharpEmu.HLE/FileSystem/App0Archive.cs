@@ -14,6 +14,8 @@ public static class App0Archive
     private static readonly object Gate = new();
     private static IApp0Source? _archive;
     private static string? _root;
+    // Add-on (DLC) packages mounted beside the main one, each at its own host root.
+    private static IReadOnlyList<(string Root, IApp0Source Archive)> _addons = [];
 
     public static bool IsMounted => Volatile.Read(ref _archive) is not null;
 
@@ -36,16 +38,103 @@ public static class App0Archive
             _archive?.Dispose();
             Volatile.Write(ref _archive, null);
             _root = null;
+            foreach (var (_, addon) in _addons)
+            {
+                addon.Dispose();
+            }
+
+            Volatile.Write(ref _addons, []);
         }
+    }
+
+    // Mounts one more archive at its own host root, for an add-on package. A mount already at that root is
+    // replaced. The main mount stays the default for everything that does not name a host path.
+    public static void MountAddon(IApp0Source archive, string root)
+    {
+        var fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+        lock (Gate)
+        {
+            var kept = new List<(string Root, IApp0Source Archive)>();
+            foreach (var addon in _addons)
+            {
+                if (string.Equals(addon.Root, fullRoot, StringComparison.OrdinalIgnoreCase))
+                {
+                    addon.Archive.Dispose();
+                }
+                else
+                {
+                    kept.Add(addon);
+                }
+            }
+
+            kept.Add((fullRoot, archive));
+            Volatile.Write(ref _addons, kept);
+        }
+    }
+
+    // True when a host path is a mount root or lies below one (the main mount or an add-on mount).
+    public static bool IsUnderMount(string hostPath)
+    {
+        if (string.IsNullOrEmpty(hostPath))
+        {
+            return false;
+        }
+
+        if (Volatile.Read(ref _root) is { } root && IsUnder(root, hostPath))
+        {
+            return true;
+        }
+
+        foreach (var (addonRoot, _) in Volatile.Read(ref _addons))
+        {
+            if (IsUnder(addonRoot, hostPath))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsUnder(string root, string path) =>
+        path.StartsWith(root, StringComparison.OrdinalIgnoreCase) &&
+        (path.Length == root.Length || Path.EndsInDirectorySeparator(root) || path[root.Length] is '\\' or '/');
+
+    public static bool IsAddonMounted(string root)
+    {
+        var fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+        return Volatile.Read(ref _addons).Any(addon => string.Equals(addon.Root, fullRoot, StringComparison.OrdinalIgnoreCase));
     }
 
     // The archive and the node a host path names, when it lies under the mount and the archive has it.
     public static bool TryResolve(string hostPath, out IApp0Source archive, out int node)
     {
-        archive = Volatile.Read(ref _archive)!;
         node = ZArchive.InvalidNode;
-        var root = Volatile.Read(ref _root);
-        if (archive is null || root is null || string.IsNullOrEmpty(hostPath))
+        archive = null!;
+        if (Volatile.Read(ref _archive) is { } main && Volatile.Read(ref _root) is { } mainRoot &&
+            TryResolveIn(main, mainRoot, hostPath, out node))
+        {
+            archive = main;
+            return true;
+        }
+
+        foreach (var (root, addon) in Volatile.Read(ref _addons))
+        {
+            if (TryResolveIn(addon, root, hostPath, out node))
+            {
+                archive = addon;
+                return true;
+            }
+        }
+
+        archive = Volatile.Read(ref _archive)!;
+        return false;
+    }
+
+    private static bool TryResolveIn(IApp0Source archive, string root, string hostPath, out int node)
+    {
+        node = ZArchive.InvalidNode;
+        if (string.IsNullOrEmpty(hostPath))
         {
             return false;
         }

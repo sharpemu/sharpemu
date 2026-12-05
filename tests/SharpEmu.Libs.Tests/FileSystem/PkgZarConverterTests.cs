@@ -414,7 +414,7 @@ public sealed class PkgZarConverterTests : IDisposable
 
     // A PS4 package with several files in uroot and one level of directories. Logical PFS blocks:
     // 0 header, 1 inodes, 2 super root, 3 uroot, then one block per subdirectory, then file data.
-    private static byte[] BuildPs4()
+    internal static byte[] BuildPs4()
     {
         const int BlockSize = PfscImage.BlockSize;
         var directories = GameFiles.Select(file => file.Path).Where(path => path.Contains('/')).Select(path => path[..path.IndexOf('/')]).Distinct().ToList();
@@ -529,7 +529,7 @@ public sealed class PkgZarConverterTests : IDisposable
     {
         const long UblockSize = 0x40000;
         var files = GameFiles.Select(file => (file.Path, Data: Content(file.Path.Length + 7, file.Length))).ToList();
-        files.Add(("sce_sys/param.json", System.Text.Encoding.UTF8.GetBytes("""{"titleId":"PPSA01234","override":true}""")));
+        files.Add(("sce_sys/param.json", System.Text.Encoding.UTF8.GetBytes("""{"titleId":"PPSA01234","applicationCategoryType":0,"override":true}""")));
 
         // Logical layout: files on 4 KiB boundaries, then the metadata tail on a 64 KiB boundary.
         var placed = new List<(string Path, byte[] Data, long Offset)>();
