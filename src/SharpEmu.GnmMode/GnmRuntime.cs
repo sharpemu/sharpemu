@@ -62,7 +62,8 @@ public static partial class GnmRuntime
             using var archive = ZArchive.Open(path);
             return archive is not null && UsesGnmMode(archive);
         }
-        using var stream = File.OpenRead(path);
+        // A sandboxed game cannot open a package the launcher passed by handle; read that handle instead.
+        using var stream = new FileStream(InheritedFiles.OpenReadHandle(path), FileAccess.Read, bufferSize: 0);
         return GnmLoader.IsGnmExecutable(stream);
     }
 
