@@ -264,7 +264,7 @@ public sealed record SandboxPlan(
             var ebootPath = System.IO.Path.GetFullPath(inputs.EbootPath);
             if (App0SourceFactory.IsMountableImage(ebootPath))
             {
-                // The launcher opens the archive or package (.zar, .pkg) and the child reads it through the inherited handle: no ACE, so it
+                // The launcher opens the archive, package or disk image (.zar, .pkg, .exfat) and the child reads it through the inherited handle: no ACE, so it
                 // works on any drive. The runtime mounts it at a folder under user/zar-cache beside the executable.
                 inheritedFiles.Add(ebootPath);
                 archiveName = System.IO.Path.GetFileNameWithoutExtension(ebootPath);

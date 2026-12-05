@@ -30,17 +30,20 @@ public static class ZArchiveCache
     // explicitly (SharpEmu.HLE cannot see SharpEmu.Libs).
     private static string DefaultCacheParent => Path.Combine(AppContext.BaseDirectory, "user", "zar-cache");
 
-    // The cache folder an archive or package uses, without creating or checking it. A package gets
-    // a suffix so it never shares a folder with an archive of the same name.
+    // The cache folder an archive, package or disk image uses, without creating or checking it. All but
+    // an archive get a suffix so they never share a folder with an archive of the same name.
     public static string GetCacheRoot(string archivePath, string? cacheParent = null) =>
         Path.Combine(
             cacheParent ?? DefaultCacheParent,
             Path.GetFileNameWithoutExtension(archivePath) + CacheSuffix(archivePath));
 
     private static string CacheSuffix(string path) =>
-        path.EndsWith(".pkg", StringComparison.OrdinalIgnoreCase) ? "-pkg" : string.Empty;
+        path.EndsWith(".pkg", StringComparison.OrdinalIgnoreCase) ? "-pkg" :
+        path.EndsWith(".exfat", StringComparison.OrdinalIgnoreCase) ? "-exfat" :
+        string.Empty;
 
-    // A .zar archive or a .pkg (PS4 or PS5): both run mounted, without being extracted.
+    // A .zar archive, a .pkg (PS4 or PS5) or an .exfat image: all run mounted, without being
+    // extracted.
     public static bool IsMountablePath(string? path) => App0SourceFactory.IsMountableImage(path);
 
     public static string Prepare(string archivePath) => Prepare(archivePath, DefaultCacheParent);
@@ -98,7 +101,7 @@ public static class ZArchiveCache
         return cacheRoot;
     }
 
-    // The same files for a package. Opening one decodes its metadata, so a marker in the
+    // The same files for a package or disk image. Opening one decodes its metadata, so a marker in the
     // folder (cleared with it when the file changes) skips the open on later library scans.
     private static string? ExtractImageMetadata(string packagePath, string? cacheParent)
     {

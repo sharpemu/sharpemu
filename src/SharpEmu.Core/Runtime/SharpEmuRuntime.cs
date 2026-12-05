@@ -455,7 +455,7 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         return result;
     }
 
-    // A .zar, or a .pkg read in place holds the whole application folder. Mount it at a cache folder that gets the files host
+    // A .zar, a .pkg, or an .exfat image read in place holds the whole application folder. Mount it at a cache folder that gets the files host
     // code reads by path (the executable, its modules and sce_sys); everything else is read from the
     // archive when the guest asks for it. The path becomes the cached executable.
     private static ArchiveMountScope? MountArchive(ref string ebootPath)

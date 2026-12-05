@@ -2050,7 +2050,7 @@ public partial class MainWindow : Window
     /// </summary>
     private static long ComputeInstallSize(string ebootPath)
     {
-        // An archive or package is the whole game; the folder it sits in may hold other games.
+        // An archive, package or disk image is the whole game; the folder it sits in may hold other games.
         if (ZArchiveCache.IsMountablePath(ebootPath) || ebootPath.EndsWith(".pkg", StringComparison.OrdinalIgnoreCase))
         {
             try
@@ -2111,10 +2111,12 @@ public partial class MainWindow : Window
 
             try
             {
-                // A game is a folder with eboot.bin, or a .zar archive or .pkg package of one, run in place.
+                // A game is a folder with eboot.bin, or a .zar archive, .pkg package or .exfat volume of one,
+                // run in place.
                 foreach (var file in Directory.EnumerateFiles(folder, "eboot.bin", enumeration)
                     .Concat(Directory.EnumerateFiles(folder, "*.zar", enumeration))
-                    .Concat(Directory.EnumerateFiles(folder, "*.pkg", enumeration)))
+                    .Concat(Directory.EnumerateFiles(folder, "*.pkg", enumeration))
+                    .Concat(Directory.EnumerateFiles(folder, "*.exfat", enumeration)))
                 {
                     var fullPath = Path.GetFullPath(file);
                     if (file.EndsWith(".pkg", StringComparison.OrdinalIgnoreCase) && !GamePackage.IsPackagePath(fullPath))
@@ -3112,7 +3114,7 @@ public partial class MainWindow : Window
             FileTypeFilter = new[]
             {
                 new FilePickerFileType(Localization.Instance.Get("Dialog.PsExecutables"))
-                    { Patterns = new[] { "eboot.bin", "*.bin", "*.self", "*.elf", "*.zar", "*.pkg" } },
+                    { Patterns = new[] { "eboot.bin", "*.bin", "*.self", "*.elf", "*.zar", "*.pkg", "*.exfat" } },
                 FilePickerFileTypes.All,
             },
         });

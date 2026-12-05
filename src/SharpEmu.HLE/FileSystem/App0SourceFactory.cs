@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE.FileSystem.Images;
 using SharpEmu.HLE.FileSystem.Pkg;
 
 namespace SharpEmu.HLE.FileSystem;
@@ -8,17 +9,25 @@ namespace SharpEmu.HLE.FileSystem;
 // The one place that knows which single-file game images run in place, and how to open each:
 //   .zar     a ZArchive
 //   .pkg     a fake package: "\x7FFIH" is PS5 (Ps5PackageSource), "\x7FCNT" is PS4 (Ps4PackageSource)
+//   .exfat   a raw exFAT volume holding the game folder (at its root, or in its one top-level folder)
 // Everything that decides "can this be mounted" (runtime, library, launcher) asks here.
 public static class App0SourceFactory
 {
-    public static readonly IReadOnlyList<string> Extensions = [".zar", ".pkg"];
+    public static readonly IReadOnlyList<string> Extensions = [".zar", ".pkg", ".exfat"];
+
+    // Extensions of images that are not archives or packages: disk images of a game folder.
+    public static readonly IReadOnlyList<string> DiskImageExtensions = [".exfat"];
 
     // True when the file name says it is a mountable image. Looks at the name only.
     public static bool HasImageExtension(string? path) =>
         path is not null && Extensions.Any(extension => path.EndsWith(extension, StringComparison.OrdinalIgnoreCase));
 
-    // An existing file that can be mounted: a .zar, or a .pkg with a PS4 or PS5 magic (patches and DLC
-    // are rejected when it is opened). The launcher's inherited files count as existing.
+    public static bool IsDiskImage(string? path) =>
+        path is not null && DiskImageExtensions.Any(extension => path.EndsWith(extension, StringComparison.OrdinalIgnoreCase));
+
+    // An existing file that can be mounted: a .zar, a .pkg with a PS4 or PS5 magic (patches and DLC
+    // are rejected when it is opened), or an .exfat. The launcher's inherited files count
+    // as existing.
     public static bool IsMountableImage(string? path)
     {
         if (!HasImageExtension(path) || !InheritedFiles.Exists(path))
@@ -49,6 +58,19 @@ public static class App0SourceFactory
             return Ps5PackageSource.Open(fullPath);
         }
 
-        throw new InvalidDataException($"'{fullPath}' is not a mountable game image (.zar or .pkg).");
+        if (IsDiskImage(fullPath))
+        {
+            // The reader (and so the file handle) is released by the source, or at once when the volume is not valid.
+            try
+            {
+                return GameRootSource.Normalize(new ExfatImageSource(fullPath, new FileImageReader(fullPath)));
+            }
+            catch (InvalidDataException exception)
+            {
+                throw new InvalidDataException($"'{fullPath}' cannot be mounted: {exception.Message}", exception);
+            }
+        }
+
+        throw new InvalidDataException($"'{fullPath}' is not a mountable game image (.zar, .pkg or .exfat).");
     }
 }

@@ -23,7 +23,7 @@ public static partial class GnmRuntime
         {
             if (UsesImage(ebootPath))
             {
-                // A .zar or .pkg: the game's files are read from inside the image.
+                // A .zar, .pkg or .exfat: the game's files are read from inside the image.
                 using var archive = App0SourceFactory.Open(ebootPath);
                 if (!UsesGnmMode(archive))
                     return default;
