@@ -290,11 +290,17 @@ public sealed class SelfLoaderTests
     public void Load_ResolvesNidLibraryModuleImportByNid()
     {
         var name = ImportNid + "#A#B";
+        var memory = new VirtualMemory();
 
         var image = new SelfLoader().Load(
-            CreateElfWithDynamicTable(ValidDynamicEntries(name), name), new VirtualMemory());
+            CreateElfWithDynamicTable(ValidDynamicEntries(name), name), memory);
 
-        Assert.Contains(ImportNid, image.ImportStubs.Values);
+        var (stubAddress, nid) = Assert.Single(image.ImportStubs);
+        Assert.Equal(ImportNid, nid);
+
+        Span<byte> gotEntry = stackalloc byte[sizeof(ulong)];
+        Assert.True(memory.TryRead(image.EntryPoint + GotAt, gotEntry));
+        Assert.Equal(stubAddress, BinaryPrimitives.ReadUInt64LittleEndian(gotEntry));
     }
 
     [Fact]
@@ -429,8 +435,9 @@ public sealed class SelfLoaderTests
         ulong fileSize,
         ulong memorySize)
     {
+        const ProgramHeaderFlags flags = ProgramHeaderFlags.Read | ProgramHeaderFlags.Write;
         BinaryPrimitives.WriteUInt32LittleEndian(header, type);
-        BinaryPrimitives.WriteUInt32LittleEndian(header[0x04..], 5);
+        BinaryPrimitives.WriteUInt32LittleEndian(header[0x04..], (uint)flags);
         BinaryPrimitives.WriteUInt64LittleEndian(header[0x08..], fileOffset);
         BinaryPrimitives.WriteUInt64LittleEndian(header[0x10..], virtualAddress);
         BinaryPrimitives.WriteUInt64LittleEndian(header[0x20..], fileSize);
