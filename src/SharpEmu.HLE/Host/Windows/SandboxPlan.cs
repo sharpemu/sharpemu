@@ -104,7 +104,7 @@ public sealed record SandboxPlan(
 
         var inheritedFiles = new List<string>();
         builder.Add(executableDirectory, SandboxAccess.ReadExecute, "emulator folder");
-        var game = AddGame(builder, inputs, executableDirectory, inheritedFiles);
+        var game = AddGame(builder, inputs, executableDirectory, inheritedFiles, environment);
 
         // Everything the emulator keeps (settings read, saves, caches, logs, mods, temp) lives under user/. The data
         // root itself is not granted: it may be the emulator folder (read-only here) or a folder of the user's own.
@@ -255,7 +255,8 @@ public sealed record SandboxPlan(
     }
 
     private static GameInfo AddGame(
-        Builder builder, SandboxInputs inputs, string executableDirectory, List<string> inheritedFiles)
+        Builder builder, SandboxInputs inputs, string executableDirectory, List<string> inheritedFiles,
+        IDictionary<string, string> environment)
     {
         string? app0Root = null;
         string? archiveName = null;
@@ -291,6 +292,7 @@ public sealed record SandboxPlan(
             builder.Add(app0Root, SandboxAccess.ReadExecute, "SHARPEMU_APP0_DIR", isGame: true);
         }
 
+        AddPatch(builder, inputs, executableDirectory, inheritedFiles, environment);
         AddDlcPackages(builder, inputs, executableDirectory, inheritedFiles);
 
         // Add-on content: SHARPEMU_ADDCONT_DIR, else the addcont folder beside the game folder, when there is one.
@@ -318,6 +320,42 @@ public sealed record SandboxPlan(
         }
 
         return new GameInfo(SandboxTitleId.Read(inputs.EbootPath, app0Root), appName);
+    }
+
+    // A patch of the game: a package is handed over as an inherited handle, a folder is granted for reading
+    // and named in SHARPEMU_PATCH_DIR (the child cannot list the folders around it).
+    private static void AddPatch(
+        Builder builder, SandboxInputs inputs, string executableDirectory, List<string> inheritedFiles,
+        IDictionary<string, string> environment)
+    {
+        var patchDirectory = inputs.GetVariable(GamePatches.PatchDirectoryVariable);
+        if (!string.IsNullOrWhiteSpace(patchDirectory))
+        {
+            builder.Add(Normalize(patchDirectory), SandboxAccess.ReadExecute, GamePatches.PatchDirectoryVariable);
+        }
+
+        if (string.IsNullOrWhiteSpace(inputs.EbootPath) ||
+            System.IO.Path.GetFullPath(inputs.EbootPath) is not { } image ||
+            !App0SourceFactory.IsMountableImage(image) ||
+            GamePatches.Find(image, patchDirectory) is not { } patch)
+        {
+            return;
+        }
+
+        if (patch.IsFolder)
+        {
+            builder.Add(Normalize(patch.Path), SandboxAccess.ReadExecute, "game patch");
+            if (string.IsNullOrWhiteSpace(patchDirectory))
+            {
+                environment[GamePatches.PatchDirectoryVariable] = Normalize(patch.Path);
+            }
+        }
+        else if (!inheritedFiles.Contains(patch.Path, StringComparer.OrdinalIgnoreCase))
+        {
+            inheritedFiles.Add(patch.Path);
+        }
+
+        builder.Add(System.IO.Path.Combine(executableDirectory, "user", "zar-cache"), SandboxAccess.ReadWrite, "archive cache");
     }
 
     // The DLC packages next to the game image are opened by the launcher and handed over like the image itself:

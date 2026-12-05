@@ -114,6 +114,31 @@ public static class AddonPackages
         }
     }
 
+    // The folders in a folder and up to MaxDepth subfolder levels below it, for patches that are folders.
+    internal static IEnumerable<string> EnumerateFolders(string root)
+    {
+        if (!Directory.Exists(root))
+        {
+            return [];
+        }
+
+        try
+        {
+            var options = new EnumerationOptions
+            {
+                RecurseSubdirectories = true,
+                MaxRecursionDepth = MaxDepth - 1,
+                IgnoreInaccessible = true,
+                AttributesToSkip = FileAttributes.Hidden | FileAttributes.System | FileAttributes.ReparsePoint,
+            };
+            return Directory.EnumerateDirectories(root, "*", options).ToList();
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return [];
+        }
+    }
+
     // The add-on package at `path` when it is DLC of `titleId`; null for anything else or an unreadable file.
     internal static AddonPackage? Read(string path, string titleId)
     {

@@ -24,7 +24,7 @@ public static partial class GnmRuntime
             if (UsesImage(ebootPath))
             {
                 // A .zar, .pkg or .exfat: the game's files are read from inside the image.
-                using var archive = App0SourceFactory.Open(ebootPath);
+                using var archive = App0SourceFactory.OpenPatched(ebootPath, out _);
                 if (!UsesGnmMode(archive))
                     return default;
                 var node = archive.LookUp("sce_sys/param.sfo");
@@ -68,7 +68,7 @@ public static partial class GnmRuntime
         {
             try
             {
-                using var archive = App0SourceFactory.Open(path);
+                using var archive = App0SourceFactory.OpenPatched(path, out _);
                 return UsesGnmMode(archive);
             }
             catch (Exception exception) when (exception is IOException or InvalidDataException or UnauthorizedAccessException)

@@ -48,17 +48,23 @@ public static class ZArchiveCache
 
     public static string Prepare(string archivePath) => Prepare(archivePath, DefaultCacheParent);
 
+    // The cache folder of a game run with a patch laid over it: a different patch (or none) starts it over.
+    public static string Prepare(string archivePath, AppliedPatch? patch) =>
+        Prepare(archivePath, DefaultCacheParent, patch?.Stamp);
+
     // The cache folder of a DLC package mounted as add-on content; it never shares a folder with a game.
     public static string PrepareAddon(string packagePath) =>
         Prepare(packagePath, Path.Combine(DefaultCacheParent, "addons"));
 
-    public static string Prepare(string archivePath, string cacheParent)
+    public static string Prepare(string archivePath, string cacheParent) => Prepare(archivePath, cacheParent, null);
+
+    internal static string Prepare(string archivePath, string cacheParent, string? patchStamp)
     {
         archivePath = Path.GetFullPath(archivePath);
         var (length, lastWriteTimeUtc) = InheritedFiles.GetStamp(archivePath);
         var cacheRoot = GetCacheRoot(archivePath, cacheParent);
         var stampPath = Path.Combine(cacheRoot, StampName);
-        var stamp = $"{archivePath}|{length}|{lastWriteTimeUtc.Ticks}";
+        var stamp = $"{archivePath}|{length}|{lastWriteTimeUtc.Ticks}" + (patchStamp is null ? string.Empty : "|patch|" + patchStamp);
         if (!File.Exists(stampPath) || File.ReadAllText(stampPath) != stamp)
         {
             if (Directory.Exists(cacheRoot))

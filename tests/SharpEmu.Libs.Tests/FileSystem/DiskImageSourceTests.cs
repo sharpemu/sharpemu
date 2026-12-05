@@ -361,6 +361,7 @@ public sealed class DiskImageSourceTests
         {
             var exception = Assert.Throws<InvalidDataException>(() => App0SourceFactory.Open(path));
             Assert.Contains("is a game patch", exception.Message);
+            Assert.Contains("base game", exception.Message);
             Assert.DoesNotContain("installed", exception.Message);
         });
     }

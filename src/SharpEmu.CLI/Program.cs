@@ -355,6 +355,16 @@ internal static partial class Program
         Log.Info(HostSystemInfo.Summary);
 
         ebootPath = Path.GetFullPath(ebootPath);
+        try
+        {
+            ebootPath = GamePatches.ResolveLaunchPath(ebootPath);
+        }
+        catch (InvalidDataException exception)
+        {
+            Log.Error(exception.Message);
+            return 2;
+        }
+
         runtimeOptions = runtimeOptions with
         {
             ModsDirectory = new SharpEmu.Core.Mods.GameModRepository(

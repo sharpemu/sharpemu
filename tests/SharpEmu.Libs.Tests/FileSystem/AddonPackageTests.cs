@@ -134,7 +134,7 @@ public sealed class AddonPackageTests : IDisposable
         var patch = Write("ps4-patch.pkg", PkgTests.BuildSyntheticPkg(image, (0x1000, PkgTests.BuildSfo(("CATEGORY", "gp")))));
         Assert.Contains("is a DLC", Assert.Throws<InvalidDataException>(() => App0SourceFactory.Open(dlc)).Message);
         Assert.Contains("game patch", Assert.Throws<InvalidDataException>(() => App0SourceFactory.Open(patch)).Message);
-        Assert.Contains("not supported yet", Assert.Throws<InvalidDataException>(() => App0SourceFactory.Open(patch)).Message);
+        Assert.Contains("put it next to its base game", Assert.Throws<InvalidDataException>(() => App0SourceFactory.Open(patch)).Message);
 
         using (App0SourceFactory.OpenAddon(dlc))
         {

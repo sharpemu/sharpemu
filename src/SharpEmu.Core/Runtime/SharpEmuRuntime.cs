@@ -180,6 +180,8 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
 
     public OrbisGen2Result Run(string ebootPath)
     {
+        // A patch package starts the base game it belongs to, with the patch applied.
+        ebootPath = GamePatches.ResolveLaunchPath(ebootPath);
         // The image a game runs from is also where its DLC packages are looked for.
         var gameImagePath = App0SourceFactory.IsMountableImage(ebootPath) ? Path.GetFullPath(ebootPath) : null;
         using var archiveMount = MountArchive(ref ebootPath);
@@ -470,7 +472,11 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         }
 
         // Refuses patches and DLC packages, and files that are not what their extension says, with a message.
-        var archive = App0SourceFactory.Open(archivePath);
+        var archive = App0SourceFactory.OpenPatched(archivePath, out var patch);
+        if (patch is not null)
+        {
+            Console.Error.WriteLine($"[PATCH] applying {patch.Path} (v{patch.Version} over v{patch.BaseVersion})");
+        }
 
         if (!archive.IsFile(archive.LookUp("eboot.bin")))
         {
@@ -478,7 +484,7 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
             throw new FileNotFoundException("The archive has no eboot.bin at its root.", archivePath);
         }
 
-        var cacheRoot = ZArchiveCache.Prepare(archivePath);
+        var cacheRoot = ZArchiveCache.Prepare(archivePath, patch);
         App0Archive.Mount(archive, cacheRoot);
         try
         {

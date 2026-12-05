@@ -38,6 +38,30 @@ public static class App0SourceFactory
         return path!.EndsWith(".pkg", StringComparison.OrdinalIgnoreCase) ? GamePackage.IsPackagePath(path) : true;
     }
 
+    // Opens the game image with its patch laid over it, when a PS4 patch of a higher version is found in the
+    // image's folder or SHARPEMU_PATCH_DIR. `patch` is the one applied, else null. A patch that cannot be
+    // opened is skipped with a warning.
+    public static IApp0Source OpenPatched(string path, out AppliedPatch? patch)
+    {
+        var baseSource = Open(path);
+        patch = null;
+        try
+        {
+            if (GamePatches.Find(path, Environment.GetEnvironmentVariable(GamePatches.PatchDirectoryVariable)) is { } found)
+            {
+                var overlay = new PatchedApp0Source(baseSource, GamePatches.OpenSource(found));
+                patch = found;
+                return overlay;
+            }
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            Console.Error.WriteLine($"[PATCH][WARN] Patch ignored: {exception.Message}");
+        }
+
+        return baseSource;
+    }
+
     // Opens a DLC package (.pkg, PS4 or PS5) as add-on content. Throws InvalidDataException when the file
     // is not a DLC package. The caller disposes the source.
     public static IApp0Source OpenAddon(string path)

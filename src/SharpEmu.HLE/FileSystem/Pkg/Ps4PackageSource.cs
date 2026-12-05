@@ -86,7 +86,10 @@ public sealed class Ps4PackageSource : TreeApp0Source
     // Opens a PS4 DLC package for mounting as add-on content. Base games and patches are refused.
     public static Ps4PackageSource OpenAddon(string path) => Open(path, DefaultCacheBytes, addon: true);
 
-    internal static Ps4PackageSource Open(string path, long cacheBytes, bool addon = false)
+    // Opens a PS4 patch package (category gp) to lay over its base game. Games and DLC are refused.
+    public static Ps4PackageSource OpenPatch(string path) => Open(path, DefaultCacheBytes, patch: true);
+
+    internal static Ps4PackageSource Open(string path, long cacheBytes, bool addon = false, bool patch = false)
     {
         var package = GamePackage.Open(path);
         if (package is not PkgPackage ps4)
@@ -97,9 +100,11 @@ public sealed class Ps4PackageSource : TreeApp0Source
 
         try
         {
-            if (addon ? !GamePackage.IsAddon(ps4) : !ps4.IsGameApplication)
+            if (patch ? !GamePackage.IsPatch(ps4) : addon ? !GamePackage.IsAddon(ps4) : !ps4.IsGameApplication)
             {
-                throw new InvalidDataException(addon
+                throw new InvalidDataException(patch
+                    ? $"'{path}' is not a game patch."
+                    : addon
                     ? $"'{path}' is not a DLC package."
                     : GamePackage.NotBaseGameMessage(path, ps4));
             }

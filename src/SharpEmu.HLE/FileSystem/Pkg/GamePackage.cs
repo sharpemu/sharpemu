@@ -127,7 +127,7 @@ public static class GamePackage
     // The message for a package that cannot run as the game: a patch or add-on content.
     public static string NotBaseGameMessage(string path, IGamePackage package) =>
         IsPatch(package)
-            ? $"'{path}' is a game patch: patches are not supported yet."
+            ? $"'{path}' is a game patch: put it next to its base game and start the game."
             : $"'{path}' is a DLC: keep it in the game's folder (or SHARPEMU_ADDCONT_DIR) and start the game; it is picked up automatically.";
 
     // True for a readable .pkg file with either known magic.
