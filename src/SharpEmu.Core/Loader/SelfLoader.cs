@@ -65,6 +65,31 @@ public sealed class SelfLoader : ISelfLoader
     private const long DtSceSymTabSize = 0x6100003F;
     private const long DtSceNeededModule = 0x6100000F;
     private const long DtSceNeededModuleNext = 0x61000045;
+    private const long DtHash = 0x04;
+    private const long DtRelaEnt = 0x09;
+    private const long DtSymEnt = 0x0B;
+    private const long DtPltRel = 0x14;
+    private const long DtDebug = 0x15;
+    private const long DtTextRel = 0x16;
+    private const long DtSceHash = 0x61000025;
+    private const long DtScePltRel = 0x6100002B;
+    private const long DtSceRelaEnt = 0x61000033;
+    private const long DtSceSymEnt = 0x6100003B;
+
+    private static readonly (string Name, long Standard, long Offset)[] DynamicTableTwins =
+    [
+        ("DT_STRTAB", DtStrTab, DtSceStrTab),
+        ("DT_STRSZ", DtStrSize, DtSceStrSize),
+        ("DT_SYMTAB", DtSymTab, DtSceSymTab),
+        ("DT_SYMENT", DtSymEnt, DtSceSymEnt),
+        ("DT_RELA", DtRela, DtSceRela),
+        ("DT_RELASZ", DtRelaSize, DtSceRelaSize),
+        ("DT_RELAENT", DtRelaEnt, DtSceRelaEnt),
+        ("DT_JMPREL", DtJmpRel, DtSceJmpRel),
+        ("DT_PLTRELSZ", DtPltRelSize, DtScePltRelSize),
+        ("DT_PLTREL", DtPltRel, DtScePltRel),
+        ("DT_HASH", DtHash, DtSceHash),
+    ];
 
     private const uint RelocationTypeNone = 0;
     private const uint RelocationTypeAbsolute64 = 1;
@@ -679,6 +704,8 @@ public sealed class SelfLoader : ISelfLoader
             return EmptyImportStubs;
         }
 
+        ValidateDynamicTable(dynamicTable);
+
         var elfData = imageData;
 
         var dynamicInfo = ParseDynamicInfo(dynamicTable);
@@ -1198,6 +1225,11 @@ public sealed class SelfLoader : ISelfLoader
                     Console.Error.WriteLine($"[LOADER][FOCUS][SKIP] symbol name read failed offset={symbol.NameOffset}");
                 }
                 continue;
+            }
+
+            if (!IsPs5ImportName(symbolName))
+            {
+                throw new InvalidDataException($"Import '{symbolName}' is not in the PS5 NID#library#module form.");
             }
 
             var nid = ExtractNid(symbolName);
@@ -1904,6 +1936,83 @@ public sealed class SelfLoader : ISelfLoader
         header = default;
         headerIndex = -1;
         return false;
+    }
+
+    private static void ValidateDynamicTable(ReadOnlySpan<byte> dynamicTable)
+    {
+        var values = new Dictionary<long, ulong>();
+        for (var offset = 0; offset + DynamicEntrySize <= dynamicTable.Length; offset += DynamicEntrySize)
+        {
+            var tag = BinaryPrimitives.ReadInt64LittleEndian(dynamicTable.Slice(offset, sizeof(long)));
+            if (tag == DtNull)
+            {
+                break;
+            }
+
+            values.TryAdd(tag, BinaryPrimitives.ReadUInt64LittleEndian(dynamicTable.Slice(offset + sizeof(long), sizeof(ulong))));
+        }
+
+        foreach (var (name, standard, alternate) in DynamicTableTwins)
+        {
+            if (values.ContainsKey(standard) && values.ContainsKey(alternate))
+            {
+                throw new InvalidDataException($"The dynamic table gives {name} twice, by its standard tag and its PS4 offset tag.");
+            }
+        }
+
+        if (!TryGetDynamicValue(values, DtPltRel, DtScePltRel, out var pltRel) || pltRel != DtRela)
+        {
+            throw new InvalidDataException(
+                $"DT_PLTREL must be DT_RELA (7); the dynamic table has {(values.ContainsKey(DtPltRel) || values.ContainsKey(DtScePltRel) ? pltRel.ToString(System.Globalization.CultureInfo.InvariantCulture) : "none")}.");
+        }
+
+        if (values.TryGetValue(DtDebug, out var debug) && debug != 0)
+        {
+            throw new InvalidDataException($"DT_DEBUG must be 0 in a PS5 image; the dynamic table has 0x{debug:X}.");
+        }
+
+        if (values.ContainsKey(DtTextRel))
+        {
+            throw new InvalidDataException("DT_TEXTREL is not allowed in a PS5 image.");
+        }
+
+        foreach (var (name, standard, alternate, size) in new[]
+                 {
+                     ("DT_SYMENT", DtSymEnt, DtSceSymEnt, ElfSymbolSize),
+                     ("DT_RELAENT", DtRelaEnt, DtSceRelaEnt, ElfRelocationSize),
+                 })
+        {
+            if (!TryGetDynamicValue(values, standard, alternate, out var entrySize) || entrySize != (ulong)size)
+            {
+                throw new InvalidDataException($"{name} must be {size} in a PS5 image.");
+            }
+        }
+
+        foreach (var (name, standard, alternate) in new[]
+                 {
+                     ("DT_SYMTAB", DtSymTab, DtSceSymTab),
+                     ("DT_RELA", DtRela, DtSceRela),
+                     ("DT_JMPREL", DtJmpRel, DtSceJmpRel),
+                 })
+        {
+            if (!values.ContainsKey(standard) && !values.ContainsKey(alternate))
+            {
+                throw new InvalidDataException($"{name} is missing from the dynamic table of a PS5 image.");
+            }
+        }
+    }
+
+    private static bool TryGetDynamicValue(Dictionary<long, ulong> values, long standard, long alternate, out ulong value) =>
+        values.TryGetValue(standard, out value) || values.TryGetValue(alternate, out value);
+
+    private static bool IsPs5ImportName(string symbolName)
+    {
+        var first = symbolName.IndexOf('#');
+        var second = first < 0 ? -1 : symbolName.IndexOf('#', first + 1);
+        return first > 0 &&
+            second > first + 1 &&
+            second < symbolName.Length - 1 &&
+            symbolName.IndexOf('#', second + 1) < 0;
     }
 
     private static DynamicInfo ParseDynamicInfo(ReadOnlySpan<byte> dynamicTable)
