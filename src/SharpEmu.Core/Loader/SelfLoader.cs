@@ -20,6 +20,12 @@ public sealed class SelfLoader : ISelfLoader
     private const uint ElfMagic = 0x7F454C46;
     private const uint Ps4SelfMagic = 0x4F153D1D;
     private const uint Ps5SelfMagic = 0x5414F5EE;
+    private const byte ElfVersionCurrent = 1;
+    private const byte ElfOsAbiFreeBsd = 9;
+    private const byte Ps4AbiVersion = 0;
+    private const byte Ps5AbiVersion = 2;
+    private const ushort ElfTypePs5Executable = 0xFE10;
+    private const ushort ElfTypePs5Module = 0xFE18;
     private const ulong SelfSegmentFlag = 0x800;
     private const int PageSize = 0x1000;
     private const ulong ImportStubBaseAddress = 0x0000_7000_0000_0000UL;
@@ -2824,6 +2830,40 @@ public sealed class SelfLoader : ISelfLoader
         if (!header.IsLittleEndian)
         {
             throw new InvalidDataException("Only little-endian ELF images are currently supported.");
+        }
+
+        if (header.IdentVersion != ElfVersionCurrent)
+        {
+            throw new InvalidDataException($"Not a PS5 image: EI_VERSION is {header.IdentVersion}; ELF images use 1.");
+        }
+
+        if (header.Abi != ElfOsAbiFreeBsd)
+        {
+            throw new InvalidDataException($"Not a PS5 image: EI_OSABI is {header.Abi}; PS5 images use 9 (FreeBSD).");
+        }
+
+        if (header.AbiVersion is not (Ps4AbiVersion or Ps5AbiVersion))
+        {
+            throw new InvalidDataException(
+                $"Not a PS5 image: EI_ABIVERSION is {header.AbiVersion}; PS5 images use 2 and PS4-ABI modules 0.");
+        }
+
+        if (header.Type is not (ElfTypePs5Executable or ElfTypePs5Module))
+        {
+            throw new InvalidDataException(
+                $"Not a PS5 executable or module: e_type 0x{header.Type:X4}. PS5 executables use 0xFE10 and modules 0xFE18; " +
+                "rebuild it as a PS5 ELF in a fake SELF.");
+        }
+
+        if (header.Version != ElfVersionCurrent)
+        {
+            throw new InvalidDataException($"Unsupported ELF e_version {header.Version}; ELF images use 1.");
+        }
+
+        if (header.SectionHeaderEntrySize is not (0 or ElfSectionHeaderSize))
+        {
+            throw new InvalidDataException(
+                $"Unsupported ELF e_shentsize {header.SectionHeaderEntrySize}; expected 0 or {ElfSectionHeaderSize}.");
         }
 
         if (header.ProgramHeaderEntrySize != ProgramHeaderSize)
