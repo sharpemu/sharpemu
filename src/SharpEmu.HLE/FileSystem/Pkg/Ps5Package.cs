@@ -29,6 +29,7 @@ public sealed class Ps5Package : IGamePackage, IPackageContent
     private readonly string? _paramTitle;
     private readonly string? _paramTitleId;
     private readonly string? _paramCategory;
+    private readonly string? _paramContentVersion;
 
     private Ps5InnerImage? _inner;
     private List<Ps5InnerFile>? _files;
@@ -45,7 +46,7 @@ public sealed class Ps5Package : IGamePackage, IPackageContent
         {
             if (file.Name == "param.json")
             {
-                (_paramTitleId, _paramTitle, _paramCategory) = ReadParamJson(file.Bytes);
+                (_paramTitleId, _paramTitle, _paramCategory, _paramContentVersion) = ReadParamJson(file.Bytes);
                 break;
             }
         }
@@ -59,6 +60,9 @@ public sealed class Ps5Package : IGamePackage, IPackageContent
 
     // param.json localizedParameters[defaultLanguage].titleName, else the en-US one.
     public string? Title => _paramTitle;
+
+    // param.json contentVersion ("01.008.000"): the version of the game, which a patch raises. Null when absent.
+    public string? ContentVersion => _paramContentVersion;
 
     // param.json decides: a game carries applicationCategoryType ("gd"), DLC has a param.json without it
     // ("ac"). A package without a readable param.json stays null and counts as a game.
@@ -402,7 +406,15 @@ public sealed class Ps5Package : IGamePackage, IPackageContent
         return (inner, files);
     }
 
-    private static (string? TitleId, string? Title, string? Category) ReadParamJson(byte[] json)
+    // The title id, content version and whether a param.json describes a game (not DLC), for folders that
+    // hold the same file as a package. Missing or unreadable fields are null.
+    internal static (string? TitleId, string? ContentVersion, bool IsGame) ReadParamIdentity(byte[] json)
+    {
+        var (titleId, _, category, contentVersion) = ReadParamJson(json);
+        return (titleId, contentVersion, category is null || category.StartsWith("gd", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static (string? TitleId, string? Title, string? Category, string? ContentVersion) ReadParamJson(byte[] json)
     {
         try
         {
@@ -410,7 +422,7 @@ public sealed class Ps5Package : IGamePackage, IPackageContent
             var root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object)
             {
-                return (null, null, null);
+                return (null, null, null, null);
             }
 
             var titleId = root.TryGetProperty("titleId", out var id) && id.ValueKind == JsonValueKind.String ? id.GetString() : null;
@@ -440,12 +452,15 @@ public sealed class Ps5Package : IGamePackage, IPackageContent
                 }
             }
 
+            var contentVersion = root.TryGetProperty("contentVersion", out var version) && version.ValueKind == JsonValueKind.String
+                ? version.GetString()
+                : null;
             var category = root.TryGetProperty("applicationCategoryType", out _) ? "gd" : "ac";
-            return (titleId, title, category);
+            return (titleId, title, category, contentVersion);
         }
         catch (JsonException)
         {
-            return (null, null, null);
+            return (null, null, null, null);
         }
     }
 

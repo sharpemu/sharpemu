@@ -66,8 +66,8 @@ public static class AddonPackages
         return found;
     }
 
-    // The folders searched: the game image's folder (the game folder itself for a directory) and the
-    // add-on folder, when set.
+    // The folders searched: the game image's folder (the game folder itself for a directory), the folder
+    // around a game folder (an update or DLC put next to it), and the add-on folder, when set.
     internal static IEnumerable<string> SearchRoots(string? gameImagePath, string? addcontDirectory)
     {
         var image = SafeFullPath(gameImagePath);
@@ -77,6 +77,13 @@ public static class AddonPackages
             if (!string.IsNullOrEmpty(root))
             {
                 yield return root;
+                // A game folder (not an image file) also looks beside itself, but never across a whole drive.
+                if (!App0SourceFactory.HasImageExtension(image) &&
+                    System.IO.Path.GetDirectoryName(root) is { Length: > 0 } parent &&
+                    System.IO.Path.GetPathRoot(parent) != parent)
+                {
+                    yield return parent;
+                }
             }
         }
 

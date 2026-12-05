@@ -62,6 +62,31 @@ public static class App0SourceFactory
         return baseSource;
     }
 
+    // Opens a game folder (given as its eboot.bin or the folder) with its patch laid over it, when a patch of a
+    // higher version is found beside the game or in SHARPEMU_PATCH_DIR. Null, with `patch` null, when there is
+    // none or it cannot be opened (a warning is logged): the folder then runs as it is.
+    public static IApp0Source? OpenPatchedFolder(string path, out AppliedPatch? patch)
+    {
+        patch = null;
+        try
+        {
+            if (GamePatches.GameFolder(path) is not { } folder ||
+                GamePatches.Find(path, Environment.GetEnvironmentVariable(GamePatches.PatchDirectoryVariable)) is not { } found)
+            {
+                return null;
+            }
+
+            var overlay = new PatchedApp0Source(new FolderApp0Source(folder), GamePatches.OpenSource(found));
+            patch = found;
+            return overlay;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            Console.Error.WriteLine($"[PATCH][WARN] Patch ignored: {exception.Message}");
+            return null;
+        }
+    }
+
     // Opens a DLC package (.pkg, PS4 or PS5) as add-on content. Throws InvalidDataException when the file
     // is not a DLC package. The caller disposes the source.
     public static IApp0Source OpenAddon(string path)

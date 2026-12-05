@@ -33,9 +33,14 @@ public static class ZArchiveCache
     // The cache folder an archive, package or disk image uses, without creating or checking it. All but
     // an archive get a suffix so they never share a folder with an archive of the same name.
     public static string GetCacheRoot(string archivePath, string? cacheParent = null) =>
-        Path.Combine(
-            cacheParent ?? DefaultCacheParent,
-            Path.GetFileNameWithoutExtension(archivePath) + CacheSuffix(archivePath));
+        Path.Combine(cacheParent ?? DefaultCacheParent, CacheName(archivePath) + CacheSuffix(archivePath));
+
+    // An image is named after its file; a folder game, given as its eboot.bin, after its folder.
+    private static string CacheName(string path) =>
+        !App0SourceFactory.HasImageExtension(path) &&
+        Path.GetFileName(Path.GetDirectoryName(Path.GetFullPath(path))) is { Length: > 0 } folder
+            ? folder
+            : Path.GetFileNameWithoutExtension(path);
 
     private static string CacheSuffix(string path) =>
         path.EndsWith(".pkg", StringComparison.OrdinalIgnoreCase) ? "-pkg" :

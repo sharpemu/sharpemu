@@ -322,7 +322,7 @@ public sealed record SandboxPlan(
         return new GameInfo(SandboxTitleId.Read(inputs.EbootPath, app0Root), appName);
     }
 
-    // A patch of the game: a package is handed over as an inherited handle, a folder is granted for reading
+    // A patch of the game (an image's or a game folder's): a package is handed over as an inherited handle, a folder is granted for reading
     // and named in SHARPEMU_PATCH_DIR (the child cannot list the folders around it).
     private static void AddPatch(
         Builder builder, SandboxInputs inputs, string executableDirectory, List<string> inheritedFiles,
@@ -336,7 +336,6 @@ public sealed record SandboxPlan(
 
         if (string.IsNullOrWhiteSpace(inputs.EbootPath) ||
             System.IO.Path.GetFullPath(inputs.EbootPath) is not { } image ||
-            !App0SourceFactory.IsMountableImage(image) ||
             GamePatches.Find(image, patchDirectory) is not { } patch)
         {
             return;
@@ -358,7 +357,7 @@ public sealed record SandboxPlan(
         builder.Add(System.IO.Path.Combine(executableDirectory, "user", "zar-cache"), SandboxAccess.ReadWrite, "archive cache");
     }
 
-    // The DLC packages next to the game image are opened by the launcher and handed over like the image itself:
+    // The DLC packages next to the game image or game folder are opened by the launcher and handed over like the image itself:
     // the child cannot list their folder, and an exFAT drive has no ACLs to grant. Mounting one needs the
     // archive cache folder.
     private static void AddDlcPackages(
@@ -366,7 +365,6 @@ public sealed record SandboxPlan(
     {
         if (string.IsNullOrWhiteSpace(inputs.EbootPath) ||
             System.IO.Path.GetFullPath(inputs.EbootPath) is not { } image ||
-            !App0SourceFactory.IsMountableImage(image) ||
             SandboxTitleId.Read(image, null) is not { } titleId)
         {
             return;

@@ -182,8 +182,8 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
     {
         // A patch package starts the base game it belongs to, with the patch applied.
         ebootPath = GamePatches.ResolveLaunchPath(ebootPath);
-        // The image a game runs from is also where its DLC packages are looked for.
-        var gameImagePath = App0SourceFactory.IsMountableImage(ebootPath) ? Path.GetFullPath(ebootPath) : null;
+        // The image or folder a game runs from is also where its DLC packages are looked for.
+        var gameImagePath = Path.GetFullPath(ebootPath);
         using var archiveMount = MountArchive(ref ebootPath);
         var applicationEbootPath = Path.GetFullPath(ebootPath);
         using var app0Binding = BindApp0Root(applicationEbootPath);
@@ -460,19 +460,30 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         return result;
     }
 
-    // A .zar, a .pkg, or an .exfat image read in place holds the whole application folder. Mount it at a cache folder that gets the files host
+    // A .zar, a .pkg, or an .exfat image read in place holds the whole application folder, as does a game folder
+    // with a patch laid over it. Mount it at a cache folder that gets the files host
     // code reads by path (the executable, its modules and sce_sys); everything else is read from the
     // archive when the guest asks for it. The path becomes the cached executable.
     private static ArchiveMountScope? MountArchive(ref string ebootPath)
     {
         var archivePath = Path.GetFullPath(ebootPath);
-        if (!App0SourceFactory.IsMountableImage(ebootPath))
+        IApp0Source archive;
+        AppliedPatch? patch;
+        if (App0SourceFactory.IsMountableImage(ebootPath))
+        {
+            // Refuses patches and DLC packages, and files that are not what their extension says, with a message.
+            archive = App0SourceFactory.OpenPatched(archivePath, out patch);
+        }
+        else if (App0SourceFactory.OpenPatchedFolder(archivePath, out patch) is { } patchedFolder)
+        {
+            // A game folder is mounted only to lay its patch over it; without one it runs from the folder itself.
+            archive = patchedFolder;
+        }
+        else
         {
             return null;
         }
 
-        // Refuses patches and DLC packages, and files that are not what their extension says, with a message.
-        var archive = App0SourceFactory.OpenPatched(archivePath, out var patch);
         if (patch is not null)
         {
             Console.Error.WriteLine($"[PATCH] applying {patch.Path} (v{patch.Version} over v{patch.BaseVersion})");
