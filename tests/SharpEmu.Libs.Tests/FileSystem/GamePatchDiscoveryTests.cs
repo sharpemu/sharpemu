@@ -121,6 +121,173 @@ public sealed class GamePatchDiscoveryTests : IDisposable
         Assert.Null(GamePatches.Find(game, null));
     }
 
+    // ---- PS5 and folder games -------------------------------------------------------------------
+
+    private const string Ps5TitleId = "PPSA09999";
+
+    private static byte[] Ps5Json(string version, string titleId = Ps5TitleId, bool game = true) =>
+        Encoding.UTF8.GetBytes(
+            "{\"titleId\":\"" + titleId + "\"," + (game ? "\"applicationCategoryType\":0," : string.Empty) +
+            "\"contentVersion\":\"" + version + "\"}");
+
+    private byte[] Ps5Package(string version, string titleId = Ps5TitleId, bool game = true) =>
+        Ps5PkgTests.BuildPackage(new Ps5PkgTests.Spec { ParamJson = Encoding.UTF8.GetString(Ps5Json(version, titleId, game)) }).Bytes;
+
+    // A game folder: its eboot.bin and sce_sys/param.json (or param.sfo). Returns the eboot.bin path.
+    private string Folder(string name, string paramName, byte[] param, byte eboot = 1)
+    {
+        Write($"{name}/sce_sys/{paramName}", param);
+        return Write($"{name}/eboot.bin", [eboot]);
+    }
+
+    [Fact]
+    public void Ps5FolderPatchIsFoundForAFolderGame()
+    {
+        var game = Folder("Games/game", "param.json", Ps5Json("01.000.000"));
+        Write("Games/game-same/sce_sys/param.json", Ps5Json("01.000.000"));
+        Write("Games/game-older/sce_sys/param.json", Ps5Json("00.900.000"));
+        Write("Games/other/sce_sys/param.json", Ps5Json("09.000.000", "PPSA00002"));
+        Write("Games/dlc/sce_sys/param.json", Ps5Json("09.000.000", game: false));
+        Assert.Null(GamePatches.Find(game, null));
+
+        Write("Games/game-105/sce_sys/param.json", Ps5Json("01.005.000"));
+        var best = Path.Combine(_root, "Games", "game-108");
+        Write("Games/game-108/sce_sys/param.json", Ps5Json("01.008.000"));
+
+        foreach (var launch in new[] { game, Path.GetDirectoryName(game)! })
+        {
+            var patch = GamePatches.Find(launch, null);
+            Assert.NotNull(patch);
+            Assert.True(patch!.IsFolder);
+            Assert.Equal(best, patch.Path);
+            Assert.Equal("01.008.000", patch.Version);
+            Assert.Equal("01.000.000", patch.BaseVersion);
+            Assert.Equal(Ps5TitleId, patch.TitleId);
+        }
+    }
+
+    [Fact]
+    public void FolderGameBaseIsNeverItsOwnPatch()
+    {
+        var game = Folder("Games/game", "param.json", Ps5Json("01.000.000"));
+        Assert.Null(GamePatches.Find(game, null));
+
+        // A patch folder inside the game folder is found; the game folder is not.
+        Write("Games/game/updates/p/sce_sys/param.json", Ps5Json("01.002.000"));
+        Assert.Equal(Path.Combine(_root, "Games", "game", "updates", "p"), GamePatches.Find(game, null)!.Path);
+    }
+
+    [Fact]
+    public void Ps4FolderPatchIsFoundForAFolderGame()
+    {
+        var game = Folder("Games/game", "param.sfo", Sfo("gd", "01.00"));
+        Write("Games/game-patch/sce_sys/param.sfo", Sfo("gp", "01.08"));
+        Write("Games/not-a-patch/sce_sys/param.sfo", Sfo("gd", "05.00"));
+
+        var patch = GamePatches.Find(game, null);
+        Assert.Equal(Path.Combine(_root, "Games", "game-patch"), patch!.Path);
+        Assert.Equal("01.08", patch.Version);
+    }
+
+    [Fact]
+    public void Ps5PackagePatchesAFolderGameAndAPackageGame()
+    {
+        var folderGame = Folder("Games/game", "param.json", Ps5Json("01.000.000"));
+        var patchPath = Write("Games/game-update.pkg", Ps5Package("01.008.000"));
+        Write("Games/lower.pkg", Ps5Package("00.500.000"));
+        Write("Games/other.pkg", Ps5Package("09.000.000", "PPSA00002"));
+        Write("Games/dlc.pkg", Ps5Package("09.000.000", game: false));
+
+        var patch = GamePatches.Find(folderGame, null);
+        Assert.Equal(patchPath, patch!.Path);
+        Assert.False(patch.IsFolder);
+        Assert.Equal("01.008.000", patch.Version);
+
+        var packageGame = Write("pkgs/base.pkg", Ps5Package("01.000.000"));
+        var packagePatch = Write("pkgs/patch.pkg", Ps5Package("01.008.000"));
+        Assert.Equal(packagePatch, GamePatches.Find(packageGame, null)!.Path);
+        Assert.Null(GamePatches.Find(packagePatch, null));
+
+        using var source = GamePatches.OpenSource(patch);
+        Assert.NotNull(source);
+        Assert.True(source.IsFile(source.LookUp("eboot.bin")));
+        Assert.Contains("|01.008.000|", patch.Stamp);
+    }
+
+    [Fact]
+    public void Ps5FolderPatchStampFollowsItsParamJson()
+    {
+        var game = Folder("Games/game", "param.json", Ps5Json("01.000.000"));
+        var patchJson = Write("Games/patch/sce_sys/param.json", Ps5Json("01.001.000"));
+        var patch = GamePatches.Find(game, null)!;
+        var before = patch.Stamp;
+        File.SetLastWriteTimeUtc(patchJson, DateTime.UtcNow.AddDays(-3));
+        Assert.NotEqual(before, patch.Stamp);
+    }
+
+    [Fact]
+    public void OpenPatchedFolderLaysThePatchOverTheGameFolder()
+    {
+        var game = Folder("Games/game", "param.json", Ps5Json("01.000.000"));
+        Write("Games/game/data.bin", [1, 1]);
+        Write("Games/game/keep.bin", [5]);
+        Folder("Games/patch", "param.json", Ps5Json("01.008.000"), eboot: 9);
+        Write("Games/patch/data.bin", [2, 2, 2]);
+
+        using var source = App0SourceFactory.OpenPatchedFolder(game, out var patch)!;
+        Assert.Equal("01.008.000", patch!.Version);
+        Assert.Equal([9], ReadAll(source, "eboot.bin"));
+        Assert.Equal([2, 2, 2], ReadAll(source, "data.bin"));
+        Assert.Equal([5], ReadAll(source, "keep.bin"));
+        Assert.Contains("01.008.000", Encoding.UTF8.GetString(ReadAll(source, "sce_sys/param.json")));
+    }
+
+    [Fact]
+    public void OpenPatchedFolderWithoutAPatchIsNull()
+    {
+        var game = Folder("Games/game", "param.json", Ps5Json("01.000.000"));
+        Assert.Null(App0SourceFactory.OpenPatchedFolder(game, out var patch));
+        Assert.Null(patch);
+    }
+
+    [Fact]
+    public void ImagesWithAParamJsonHaveABaseVersion()
+    {
+        var image = Write("game.exfat", DiskImageBuilders.BuildExfat(
+            DiskImageBuilders.DirItem("sce_sys", DiskImageBuilders.FileItem("param.json", Ps5Json("01.000.000"))),
+            DiskImageBuilders.FileItem("eboot.bin", [1])));
+        Write("patch/sce_sys/param.json", Ps5Json("01.003.000"));
+        Assert.Equal((Ps5TitleId, "01.000.000"), GamePatches.ReadBaseInfo(image));
+        Assert.Equal("01.003.000", GamePatches.Find(image, null)!.Version);
+    }
+
+    [Fact]
+    public void LaunchingAPs5PackageStartsItsLowerVersionBaseOrItself()
+    {
+        var baseGame = Write("base.pkg", Ps5Package("01.000.000"));
+        var middle = Write("middle.pkg", Ps5Package("01.005.000"));
+        var patch = Write("patch.pkg", Ps5Package("01.008.000"));
+        Write("other.pkg", Ps5Package("00.100.000", "PPSA00002"));
+
+        Assert.Equal(baseGame, GamePatches.ResolveLaunchPath(patch));
+        Assert.Equal(baseGame, GamePatches.ResolveLaunchPath(middle));
+        Assert.Equal(baseGame, GamePatches.ResolveLaunchPath(baseGame));
+
+        // Without a lower version beside it, the package is a complete game and starts itself.
+        File.Delete(baseGame);
+        Assert.Equal(middle, GamePatches.ResolveLaunchPath(middle));
+        Assert.Equal(middle, GamePatches.ResolveLaunchPath(patch));
+    }
+
+    [Theory]
+    [InlineData("01.008.000", "01.000.000", 1)]
+    [InlineData("01.008.000", "01.008", 0)]
+    [InlineData("01.08", "01.008.000", 0)]
+    [InlineData("01.008.001", "01.08", 1)]
+    [InlineData("01.07", "01.008.000", -1)]
+    public void VersionsOfDifferentLengthsCompareByNumber(string left, string right, int sign) =>
+        Assert.Equal(sign, Math.Sign(GamePatches.Compare(left, right)));
+
     // ---- overlay --------------------------------------------------------------------------------
 
     [Fact]
