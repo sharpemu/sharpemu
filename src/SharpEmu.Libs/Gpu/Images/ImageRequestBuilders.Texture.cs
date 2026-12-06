@@ -190,7 +190,7 @@ public static partial class ImageRequestBuilders
         ulong shaderHash, int imageIndex, uint firstLevel)
     {
         // The image's levels count from its first resident guest level.
-        var baseLevel = descriptor.BaseLevel - firstLevel;
+        var baseLevel = Math.Max(descriptor.BaseLevel, firstLevel) - firstLevel;
         var mapping = shape.Storage || shaderConversion ? default :
             ViewFormatRules.ComponentMapping(DestinationSwizzle(descriptor), GuestPixelFormats.HostComponentOrder(descriptor.Format));
         var usage = shape.Storage ? ImageUsageFlags.StorageBit : ImageUsageFlags.SampledBit;
@@ -491,10 +491,18 @@ public static partial class ImageRequestBuilders
         // streamed texture has not even mapped them: the request holds only the levels from there.
         // The image cache returns it to the whole chain when that memory is mapped, so a texture view
         // of a lower mip of a rendered or fully loaded chain stays the same image (WithWholeMipChain).
-        var firstLevel = !storage && !volume && samples == 1 && baseLevel > 0 && baseLevel < levels &&
-                         description.Metadata.Kind == MetadataKind.None && !description.IsDepth
-            ? baseLevel
-            : 0u;
+        // A streamed texture also keeps BASE_LEVEL at 0 and raises MIN_LOD: the hardware never samples below
+        // floor(MIN_LOD), and the levels under it are not mapped (Horizon Zero Dawn). The view keeps one level at least.
+        var firstLevel = 0u;
+        if (!storage && !volume && samples == 1 && description.Metadata.Kind == MetadataKind.None && !description.IsDepth)
+        {
+            firstLevel = Math.Max(baseLevel, descriptor.MinLod / 256);
+            firstLevel = Math.Min(firstLevel, Math.Min(viewLastLevel, levels - 1));
+            if (firstLevel > baseLevel)
+            {
+                viewLevels = viewLastLevel - firstLevel + 1;
+            }
+        }
         if (firstLevel != 0)
         {
             description.FirstLevel = firstLevel;

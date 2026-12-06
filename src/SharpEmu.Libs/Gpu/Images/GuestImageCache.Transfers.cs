@@ -53,6 +53,8 @@ public sealed unsafe partial class GuestImageCache
     // only the levels from FirstLevel, and a tiled chain lays those at the start of the range with
     // level 0 last, so the mapped prefix is all the upload needs: it neither reads nor invents the
     // rest. Every other image reads its whole range.
+    private static int _unbackedReadsReported;
+
     private static ulong GuestReadSize(in ImageDescription info, ColorTransferPlan plan)
     {
         if (info.FirstLevel == 0 || !plan.Valid || !plan.Tiled || plan.Tiles.Count == 0)
@@ -583,6 +585,16 @@ public sealed unsafe partial class GuestImageCache
                 var readSize = GuestReadSize(image, request);
                 image.GuestReadSize = readSize;
                 _tiler.RelieveScratchPressure();
+                if (!_backing.IsBackedRange(image.Description.Data.Address, readSize) &&
+                    Interlocked.Increment(ref _unbackedReadsReported) <= 32)
+                {
+                    var warnDescription = image.Description;
+                    Console.Error.WriteLine(
+                        $"[GPU][WARN] Image read range is not backed: address=0x{warnDescription.Data.Address:X} readSize=0x{readSize:X} dataSize=0x{warnDescription.Data.Size:X} " +
+                        $"format={warnDescription.PixelFormat} extent={warnDescription.Extent.Width}x{warnDescription.Extent.Height}x{warnDescription.Extent.Depth} " +
+                        $"levels={warnDescription.Resources.Levels} firstLevel={warnDescription.FirstLevel} viewBase={request.View.BaseLevel} " +
+                        $"viewLevels={request.View.LevelCount} minLod={request.View.MinLod} role={request.Role}");
+                }
                 var (source, sourceOffset) = _bufferCache.ObtainBufferForImage(image.Description.Data.Address, readSize);
                 sourceFinished = measureUpload ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                 UploadFromBuffer(image, request, source, sourceOffset, backingBytes, firstLayer);

@@ -83,4 +83,65 @@ public sealed class TextureOutsideGuestMemoryTests
         using (ImageRequestBuilders.RejectInvalidDescriptors())
             Assert.Throws<TextureDescriptorRejectedException>(() => description.Validate());
     }
+
+    // Horizon Zero Dawn streams with MIN_LOD (4.8 fixed point) while BASE_LEVEL stays 0: the levels under it are unmapped.
+    private static ImageRequest StreamedTexture(uint minLod, uint maxMip = 12) =>
+        ImageRequestBuilders.Texture(
+            RegisterWords.Texture(0x2_0000_0000, GuestPixelFormat.Bc7UNorm, 4096, 4096, GuestImageType.Color2D,
+                GuestTileMode.Standard64KB, maxMip: maxMip, lastLevel: maxMip, minLod: minLod), Shape).Request;
+
+    [Fact]
+    public void AWholeMinLodStartsTheResidentLevelsThere()
+    {
+        var request = StreamedTexture(3 * 256);
+
+        Assert.Equal(3u, request.Description.FirstLevel);
+        Assert.Equal(10u, request.Description.Resources.Levels);
+        Assert.Equal(0u, request.View.BaseLevel);
+        Assert.Equal(10u, request.View.LevelCount);
+        Assert.Equal(0f, request.View.MinLod);
+    }
+
+    [Fact]
+    public void AFractionalMinLodKeepsItsFractionInTheView()
+    {
+        var request = StreamedTexture(3 * 256 + 128);
+
+        Assert.Equal(3u, request.Description.FirstLevel);
+        Assert.Equal(0.5f, request.View.MinLod);
+    }
+
+    [Fact]
+    public void AZeroMinLodKeepsTheWholeChain()
+    {
+        var request = StreamedTexture(0);
+
+        Assert.Equal(0u, request.Description.FirstLevel);
+        Assert.Equal(13u, request.Description.Resources.Levels);
+        Assert.Equal(0u, request.View.BaseLevel);
+        Assert.Equal(13u, request.View.LevelCount);
+    }
+
+    [Fact]
+    public void AMinLodPastTheLastLevelKeepsTheLastLevel()
+    {
+        var request = StreamedTexture(15 * 256);
+
+        Assert.Equal(12u, request.Description.FirstLevel);
+        Assert.Equal(1u, request.Description.Resources.Levels);
+        Assert.Equal(0u, request.View.BaseLevel);
+        Assert.Equal(1u, request.View.LevelCount);
+    }
+
+    [Fact]
+    public void TheWholeMipChainViewsFromTheResidentLevelWithTheTrueMinLod()
+    {
+        var whole = ImageRequestBuilders.WithWholeMipChain(StreamedTexture(3 * 256 + 128));
+
+        Assert.Equal(0u, whole.Description.FirstLevel);
+        Assert.Equal(13u, whole.Description.Resources.Levels);
+        Assert.Equal(3u, whole.View.BaseLevel);
+        Assert.Equal(10u, whole.View.LevelCount);
+        Assert.Equal(3.5f, whole.View.MinLod);
+    }
 }
