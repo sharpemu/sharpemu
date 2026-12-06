@@ -4,6 +4,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using SharpEmu.HLE.Host;
+using SharpEmu.Libs.Overlay;
 using SharpEmu.Libs.Pad;
 using SharpEmu.Libs.SystemUi;
 using SDL;
@@ -98,6 +99,7 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
         {
             Console.Error.WriteLine($"[LOADER][WARN] SDL initial fullscreen sync failed: {GetError()}");
         }
+        PublishDisplayScale();
         HostWindowInput.Connect(_bridge is null ? this : _bridge.Output);
         HostControllerLink.Connect(_bridge?.ControllerLink);
         SystemMenu.AttachWindow(ToggleFullscreen, () => _fullscreen);
@@ -420,6 +422,12 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
                         PublishDisplayRefreshRate();
                     }
 
+                    if (windowEvent.Type is SDL_EventType.SDL_EVENT_WINDOW_DISPLAY_CHANGED or
+                        SDL_EventType.SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED)
+                    {
+                        PublishDisplayScale();
+                    }
+
                     break;
                 case SDL_EventType.SDL_EVENT_WINDOW_HDR_STATE_CHANGED:
                     _hdrStateChangePending = true;
@@ -525,6 +533,14 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
         }
 
         HostWindowInput.SetGamepad(name, state);
+    }
+
+    private void PublishDisplayScale()
+    {
+        if (_window is not null)
+        {
+            OverlayStyle.HostDisplayScale = SDL_GetWindowDisplayScale(_window);
+        }
     }
 
     private void SyncTextInput()

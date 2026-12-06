@@ -47,6 +47,7 @@ internal static class Screenshots
     {
         while (Completed.TryDequeue(out var result))
         {
+            SystemMenuHintLayer.Instance.Hide();
             ScreenshotNotificationLayer.Instance.Show(result, SystemDialogInput.CurrentScheme());
         }
     }
@@ -74,7 +75,8 @@ internal static class Screenshots
     {
         var name = string.Concat(titleId.Select(static c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c));
         var info = new SKImageInfo(frame.Width, frame.Height, SKColorType.Bgra8888, SKAlphaType.Opaque);
-        var handle = GCHandle.Alloc(frame.Pixels, GCHandleType.Pinned);
+        var pixels = frame.IsHdr ? ToneMapPq(frame.Pixels, frame.SdrWhiteLevel) : frame.Pixels;
+        var handle = GCHandle.Alloc(pixels, GCHandleType.Pinned);
         try
         {
             var directory = Path.Combine(SharpEmuPaths.DataRoot, "user", "screenshots", name);
@@ -111,6 +113,60 @@ internal static class Screenshots
         {
             handle.Free();
         }
+    }
+
+    private static byte[] ToneMapPq(byte[] source, float sdrWhiteLevel)
+    {
+        const double m1 = 2610.0 / 16384.0;
+        const double m2 = 2523.0 / 32.0;
+        const double c1 = 3424.0 / 4096.0;
+        const double c2 = 2413.0 / 128.0;
+        const double c3 = 2392.0 / 128.0;
+        const float knee = 0.8f;
+        const int encodeSize = 4096;
+        var whiteNits = Math.Max(1f, sdrWhiteLevel) * 80.0;
+        Span<float> decode = stackalloc float[256];
+        for (var code = 0; code < decode.Length; code++)
+        {
+            var powered = Math.Pow(code / 255.0, 1 / m2);
+            var nits = Math.Pow(Math.Max(powered - c1, 0) / (c2 - c3 * powered), 1 / m1) * 10000;
+            decode[code] = (float)(nits / whiteNits);
+        }
+
+        var encode = new byte[encodeSize];
+        for (var index = 0; index < encode.Length; index++)
+        {
+            var linear = index / (double)(encodeSize - 1);
+            var srgb = linear <= 0.0031308 ? linear * 12.92 : 1.055 * Math.Pow(linear, 1 / 2.4) - 0.055;
+            encode[index] = (byte)Math.Clamp((int)Math.Round(srgb * 255), 0, 255);
+        }
+
+        var pixels = new byte[source.Length];
+        for (var offset = 0; offset < source.Length; offset += 4)
+        {
+            var blue2020 = decode[source[offset]];
+            var green2020 = decode[source[offset + 1]];
+            var red2020 = decode[source[offset + 2]];
+            var red = Math.Max(0f, 1.660491f * red2020 - 0.587641f * green2020 - 0.072850f * blue2020);
+            var green = Math.Max(0f, -0.124550f * red2020 + 1.132900f * green2020 - 0.008349f * blue2020);
+            var blue = Math.Max(0f, -0.018151f * red2020 - 0.100579f * green2020 + 1.118730f * blue2020);
+            var peak = Math.Max(red, Math.Max(green, blue));
+            if (peak > knee)
+            {
+                var mapped = knee + (1 - knee) * (1 - MathF.Exp(-(peak - knee) / (1 - knee)));
+                var scale = mapped / peak;
+                red *= scale;
+                green *= scale;
+                blue *= scale;
+            }
+
+            pixels[offset] = encode[(int)(Math.Min(blue, 1f) * (encodeSize - 1) + 0.5f)];
+            pixels[offset + 1] = encode[(int)(Math.Min(green, 1f) * (encodeSize - 1) + 0.5f)];
+            pixels[offset + 2] = encode[(int)(Math.Min(red, 1f) * (encodeSize - 1) + 0.5f)];
+            pixels[offset + 3] = 0xFF;
+        }
+
+        return pixels;
     }
 
     private static string UniquePath(string directory, string stem)

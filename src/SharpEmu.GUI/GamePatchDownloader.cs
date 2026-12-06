@@ -19,7 +19,7 @@ internal static class GamePatchDownloader
     private sealed record PatchIndex(int FormatVersion, PatchFile[] Files);
     private sealed record PatchFile(string File, string[] TitleIds, string[] Versions);
 
-    internal static async Task<int> DownloadAsync(string titleId, string? version, string directory,
+    internal static async Task<(int Downloaded, int Unchanged)> DownloadAsync(string titleId, string? version, string directory,
         CancellationToken cancellationToken = default, HttpClient? client = null, bool compatibilityMode = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(titleId);
@@ -60,12 +60,19 @@ internal static class GamePatchDownloader
             downloads.Add((file.File, bytes));
         }
 
-        if (downloads.Count == 0) return 0;
+        if (downloads.Count == 0) return default;
         cancellationToken.ThrowIfCancellationRequested();
         Directory.CreateDirectory(directory);
+        var unchanged = 0;
         foreach (var download in downloads)
         {
             var path = Path.Combine(directory, download.File);
+            if (await MatchesLocalFileAsync(path, download.Bytes, cancellationToken))
+            {
+                unchanged++;
+                continue;
+            }
+
             var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
@@ -78,6 +85,24 @@ internal static class GamePatchDownloader
                 if (File.Exists(temporary)) File.Delete(temporary);
             }
         }
-        return downloads.Count;
+        return (downloads.Count - unchanged, unchanged);
+    }
+
+    private static async Task<bool> MatchesLocalFileAsync(string path, byte[] remote, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var local = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete,
+                bufferSize: 4096, useAsync: true);
+            if (local.Length != remote.Length) return false;
+
+            var bytes = new byte[remote.Length];
+            var count = await local.ReadAtLeastAsync(bytes, bytes.Length, throwOnEndOfStream: false, cancellationToken);
+            return count == bytes.Length && bytes.AsSpan().SequenceEqual(remote);
+        }
+        catch (FileNotFoundException)
+        {
+            return false;
+        }
     }
 }
