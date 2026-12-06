@@ -72,6 +72,18 @@ public sealed class GuiSettingsTests
     }
 
     [Fact]
+    public void NotifyNightlyUpdates_DefaultsOffAndRoundTrips()
+    {
+        Assert.False(new GuiSettings().NotifyNightlyUpdates);
+        Assert.False(GuiSettings.NormalizeFromJson("{}").NotifyNightlyUpdates);
+
+        var original = new GuiSettings { NotifyNightlyUpdates = true };
+        var restored = GuiSettings.NormalizeFromJson(System.Text.Json.JsonSerializer.Serialize(original));
+
+        Assert.True(restored.NotifyNightlyUpdates);
+    }
+
+    [Fact]
     public void InvalidConsoleGeometryUsesDefaults()
     {
         var settings = GuiSettings.NormalizeFromJson("""

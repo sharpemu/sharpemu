@@ -186,6 +186,44 @@ public sealed class LocalizationTests : IDisposable
         }
     }
 
+    [Fact]
+    public void EmbeddedLanguages_ContainEveryEnglishUpdaterKey()
+    {
+        var assembly = typeof(Localization).Assembly;
+        var resourceNames = assembly.GetManifestResourceNames()
+            .Where(name =>
+                name.StartsWith("Languages.", StringComparison.Ordinal) &&
+                name.EndsWith(".json", StringComparison.Ordinal))
+            .Order()
+            .ToArray();
+        var english = ReadEmbeddedLanguage(assembly, "Languages.en.json")
+            .Where(pair => pair.Key.StartsWith("Updater.", StringComparison.Ordinal))
+            .ToDictionary(StringComparer.Ordinal);
+        Assert.Contains("Updater.Notice", english.Keys);
+
+        foreach (var resourceName in resourceNames)
+        {
+            var language = ReadEmbeddedLanguage(assembly, resourceName);
+            var missing = english.Keys
+                .Where(key => !language.TryGetValue(key, out var value) || string.IsNullOrWhiteSpace(value))
+                .Order()
+                .ToArray();
+            var lostPlaceholders = english
+                .Where(pair =>
+                    pair.Value.Contains("{0}", StringComparison.Ordinal) &&
+                    language.TryGetValue(pair.Key, out var value) &&
+                    !value.Contains("{0}", StringComparison.Ordinal))
+                .Select(pair => pair.Key)
+                .Order()
+                .ToArray();
+
+            Assert.True(missing.Length == 0, $"{resourceName} is missing updater keys: {string.Join(", ", missing)}");
+            Assert.True(
+                lostPlaceholders.Length == 0,
+                $"{resourceName} drops {{0}} in: {string.Join(", ", lostPlaceholders)}");
+        }
+    }
+
     // A catalog switch without strings shows its raw key in Game options.
     [Fact]
     public void EmbeddedLanguages_LabelEveryEnvironmentSetting()
