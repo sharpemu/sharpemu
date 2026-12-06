@@ -63,23 +63,33 @@ public static class PkgCrypto
             throw new InvalidDataException("PKG image key is not a whole number of AES blocks.");
         }
 
-        Span<byte> ivKeyInput = stackalloc byte[64];
-        imageKeyEntryRow[..PkgEntry.Size_].CopyTo(ivKeyInput);
-        dk3[..32].CopyTo(ivKeyInput[32..]);
-        var ivKey = SHA256.HashData(ivKeyInput);
-
-        using var aes = Aes.Create();
-        aes.Key = ivKey[16..32];
         byte[] decrypted;
         try
         {
-            decrypted = aes.DecryptCbc(imageKey, ivKey.AsSpan(0, 16), PaddingMode.None);
+            decrypted = DecryptEntry(imageKeyEntryRow, dk3, imageKey);
         }
         catch (CryptographicException exception)
         {
             throw new InvalidDataException("Could not decrypt the PKG image key.", exception);
         }
         return Truncate(RsaDecrypt(decrypted, PkgKeys.FakeModulus, PkgKeys.FakePrivateExponent), 32);
+    }
+
+    public static byte[] DecryptEntry(ReadOnlySpan<byte> entryRow, ReadOnlySpan<byte> dk3, ReadOnlySpan<byte> data)
+    {
+        if (data.Length % 16 != 0)
+        {
+            throw new InvalidDataException("PKG entry data is not a whole number of AES blocks.");
+        }
+
+        Span<byte> ivKeyInput = stackalloc byte[64];
+        entryRow[..PkgEntry.Size_].CopyTo(ivKeyInput);
+        dk3[..32].CopyTo(ivKeyInput[32..]);
+        var ivKey = SHA256.HashData(ivKeyInput);
+
+        using var aes = Aes.Create();
+        aes.Key = ivKey[16..32];
+        return aes.DecryptCbc(data, ivKey.AsSpan(0, 16), PaddingMode.None);
     }
 
     // The PFS data and tweak keys: HMAC-SHA256(ekpfs, le32(1) || seed), tweak first, data second.

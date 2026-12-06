@@ -93,6 +93,10 @@ public readonly record struct PkgEntry(
     public const uint EntryKeysId = 0x10;
     public const uint ImageKeyId = 0x20;
 
+    public bool IsEncrypted => (Flags1 & 0x80000000) != 0;
+
+    public int KeyIndex => (int)((Flags2 & 0xF000) >> 12);
+
     public static PkgEntry Parse(ReadOnlySpan<byte> row)
     {
         if (row.Length < Size_)

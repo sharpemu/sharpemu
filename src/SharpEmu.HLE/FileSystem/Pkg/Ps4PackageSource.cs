@@ -51,7 +51,7 @@ public sealed class Ps4PackageSource : TreeApp0Source
             {
                 var components = name.Split('/');
                 PkgPackage.ResolveSafe(string.Empty, components);
-                var bytes = package.ReadEntry(entry);
+                var bytes = package.ReadDecryptedEntry(entry);
                 AddPath(["sce_sys", .. components], bytes.Length, null, bytes);
             }
         }

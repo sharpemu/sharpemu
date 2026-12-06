@@ -11,6 +11,7 @@ public static class ZArchiveCache
 {
     private const string StampName = ".sharpemu-archive";
     private const string MetadataMarkerName = ".sharpemu-metadata";
+    private const int CacheFormat = 2;
 
     // The files the library shows for a game: its parameters, icon and key art.
     private static readonly string[] MetadataFiles =
@@ -69,7 +70,7 @@ public static class ZArchiveCache
         var (length, lastWriteTimeUtc) = InheritedFiles.GetStamp(archivePath);
         var cacheRoot = GetCacheRoot(archivePath, cacheParent);
         var stampPath = Path.Combine(cacheRoot, StampName);
-        var stamp = $"{archivePath}|{length}|{lastWriteTimeUtc.Ticks}" + (patchStamp is null ? string.Empty : "|patch|" + patchStamp);
+        var stamp = $"{archivePath}|{length}|{lastWriteTimeUtc.Ticks}|format|{CacheFormat}" + (patchStamp is null ? string.Empty : "|patch|" + patchStamp);
         if (!File.Exists(stampPath) || File.ReadAllText(stampPath) != stamp)
         {
             if (Directory.Exists(cacheRoot))
