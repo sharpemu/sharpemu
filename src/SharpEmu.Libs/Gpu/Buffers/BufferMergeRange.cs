@@ -6,8 +6,6 @@ namespace SharpEmu.Libs.Gpu.Buffers;
 // Tracks allocation bounds without moving buffers or changing their owners.
 internal struct BufferMergeRange(ulong begin, ulong end, ulong limitBegin, ulong limitEnd)
 {
-    public const ulong MaximumGrowth = 256UL << 20;
-
     // A buffer this large is never grown, and one that a request only partly overlaps is trimmed instead of merged.
     public const ulong LargeBufferSize = 1UL << 30;
 
@@ -53,10 +51,8 @@ internal struct BufferMergeRange(ulong begin, ulong end, ulong limitBegin, ulong
         {
             _grewBuffer = true;
             // Whole caching pages: the registry refuses an unaligned range.
-            // Doubling a buffer of several GiB reserves as much again in device memory (Horizon Zero Dawn asked for
-            // 6.8 GB); a buffer grows by at most MaximumGrowth, and never past SizeLimit, so a region filled in chunks
-            // is recreated a few times and then stays below the large-buffer size (a larger one is trimmed, not grown).
-            var growth = Math.Min(bufferEnd - bufferBegin, MaximumGrowth) & ~pageMask;
+            // Growth never passes SizeLimit: a buffer past the large-buffer size is trimmed, not grown.
+            var growth = (bufferEnd - bufferBegin) & ~pageMask;
             growth = Math.Min(growth, Room() & ~pageMask);
             if (appendsToBuffer)
             {

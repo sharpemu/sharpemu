@@ -912,16 +912,6 @@ internal static unsafe partial class VulkanVideoPresenter
                     ? memo.Found : ResourceSlotIdentifier.Invalid;
                 GuestImageCache.CountBindingMemo(hit: false);
                 resolution = originalResolution;
-                // A T# whose data the guest has not mapped describes no texture; a shader that sampled it would fault on
-                // the console. Games leave such words in slots their shaders skip (Horizon Zero Dawn's base address of a
-                // float), so it binds as null rather than stopping on the image upload.
-                var data = resolution.Request.Description.Data;
-                if (!ImageDescription.IsEmptyRange(data) && !_imageCache.IsBackedImageRange(data))
-                {
-                    ReportSkippedTexture(program, index, words, $"unmapped guest memory at 0x{data.Address:X}");
-                    resolution = ImageRequestBuilders.Texture(new uint[8], shape, program.Hash, index);
-                }
-
                 var request = resolution.Request;
                 var metadataBaseLayer = request.View.BaseLayer;
                 imageIdentifier = LookUpImage(ref request, resolution.ExactFormat, nativeClearFollows: true);
