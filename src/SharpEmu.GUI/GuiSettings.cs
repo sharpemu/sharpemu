@@ -96,6 +96,8 @@ public sealed class GuiSettings
 
     public bool CheckForUpdatesOnStartup { get; set; } = true;
 
+    public bool NotifyNightlyUpdates { get; set; }
+
     /// <summary>
     /// Run games in a Windows AppContainer sandbox (Windows only). Off by default; SHARPEMU_SANDBOX=0/1 in the
     /// environment overrides it (<see cref="SharpEmu.HLE.Host.Windows.SandboxLaunchPolicy"/>).

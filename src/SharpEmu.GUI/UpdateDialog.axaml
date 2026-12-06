@@ -1,0 +1,133 @@
+<!--
+Copyright (C) 2026 SharpEmu Emulator Project
+SPDX-License-Identifier: GPL-2.0-or-later
+-->
+
+<local:SheetView xmlns="https://github.com/avaloniaui"
+                 xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                 xmlns:local="clr-namespace:SharpEmu.GUI"
+                 x:Class="SharpEmu.GUI.UpdateDialog"
+                 SheetWidth="880">
+  <local:SheetView.Styles>
+    <Style Selector="Button.updateTab">
+      <Setter Property="MinHeight" Value="36" />
+      <Setter Property="Padding" Value="18,0" />
+      <Setter Property="FontSize" Value="15" />
+    </Style>
+    <Style Selector="Button.updateTab.active">
+      <Setter Property="Background" Value="{StaticResource SegmentActiveBrush}" />
+    </Style>
+    <Style Selector="Button.updateEntry">
+      <Setter Property="HorizontalAlignment" Value="Stretch" />
+      <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+      <Setter Property="MinHeight" Value="58" />
+      <Setter Property="Padding" Value="14,8" />
+    </Style>
+    <Style Selector="Button.updateEntry.selected">
+      <Setter Property="Background" Value="{StaticResource SegmentActiveBrush}" />
+    </Style>
+    <Style Selector="Button.commitRow">
+      <Setter Property="HorizontalAlignment" Value="Stretch" />
+      <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+      <Setter Property="Padding" Value="10,6" />
+    </Style>
+    <Style Selector="TextBlock.entryTitle">
+      <Setter Property="FontSize" Value="15" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+      <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+    </Style>
+    <Style Selector="TextBlock.entryMeta">
+      <Setter Property="FontSize" Value="12" />
+      <Setter Property="Foreground" Value="{StaticResource SecondaryTextBrush}" />
+      <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+    </Style>
+    <Style Selector="Border.badge > TextBlock">
+      <Setter Property="FontSize" Value="12" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+    </Style>
+  </local:SheetView.Styles>
+
+  <Grid Margin="32,28" RowDefinitions="Auto,Auto,Auto,*,Auto" MaxHeight="640">
+    <StackPanel Spacing="6">
+      <TextBlock Classes="sheetTitle"
+                 Text="{Binding [Updater.Dialog.Title], Source={x:Static local:Localization.Instance}}" />
+      <TextBlock x:Name="InstalledText"
+                 FontSize="15"
+                 Foreground="{StaticResource SecondaryTextBrush}"
+                 TextWrapping="Wrap" />
+    </StackPanel>
+
+    <Grid Grid.Row="1" Margin="0,18,0,0" ColumnDefinitions="Auto,*,Auto" ColumnSpacing="18">
+      <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+        <Button x:Name="ReleasesTab"
+                Classes="ghost updateTab"
+                Content="{Binding [Updater.Tab.Releases], Source={x:Static local:Localization.Instance}}" />
+        <Button x:Name="NightlyTab"
+                Classes="ghost updateTab"
+                Content="{Binding [Updater.Tab.Nightly], Source={x:Static local:Localization.Instance}}" />
+      </StackPanel>
+      <StackPanel Grid.Column="2" Spacing="2" VerticalAlignment="Center" MaxWidth="360">
+        <StackPanel Orientation="Horizontal" Spacing="10" HorizontalAlignment="Right">
+          <TextBlock VerticalAlignment="Center"
+                     FontWeight="Medium"
+                     Text="{Binding [Updater.NightlyNotify.Label], Source={x:Static local:Localization.Instance}}" />
+          <ToggleSwitch x:Name="NightlyNotifyToggle"
+                        OnContent=""
+                        OffContent=""
+                        AutomationProperties.Name="{Binding [Updater.NightlyNotify.Label], Source={x:Static local:Localization.Instance}}" />
+        </StackPanel>
+        <TextBlock FontSize="12"
+                   TextAlignment="Right"
+                   TextWrapping="Wrap"
+                   Foreground="{StaticResource SecondaryTextBrush}"
+                   Text="{Binding [Updater.NightlyNotify.Desc], Source={x:Static local:Localization.Instance}}" />
+      </StackPanel>
+    </Grid>
+
+    <TextBlock x:Name="StatusText"
+               Grid.Row="2"
+               Margin="0,14,0,0"
+               IsVisible="False"
+               Foreground="{StaticResource MutedBrush}"
+               TextWrapping="Wrap" />
+
+    <Grid Grid.Row="3" Margin="0,16,0,0" ColumnDefinitions="300,*" ColumnSpacing="18">
+      <ScrollViewer HorizontalScrollBarVisibility="Disabled">
+        <StackPanel x:Name="EntryList" Spacing="6" />
+      </ScrollViewer>
+      <Border Grid.Column="1"
+              Background="{StaticResource FieldBrush}"
+              BorderBrush="{StaticResource CardBorderBrush}"
+              BorderThickness="1"
+              CornerRadius="{StaticResource RadiusSm}"
+              Padding="12">
+        <Grid RowDefinitions="Auto,*">
+          <TextBlock x:Name="CommitSummaryText"
+                     FontWeight="SemiBold"
+                     TextWrapping="Wrap"
+                     Margin="4,0,4,8" />
+          <ScrollViewer Grid.Row="1" HorizontalScrollBarVisibility="Disabled">
+            <StackPanel x:Name="CommitList" Spacing="2" />
+          </ScrollViewer>
+        </Grid>
+      </Border>
+    </Grid>
+
+    <Grid Grid.Row="4" Margin="0,18,0,0" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="12">
+      <ProgressBar x:Name="DownloadProgress"
+                   Maximum="100"
+                   Height="8"
+                   VerticalAlignment="Center"
+                   IsVisible="False" />
+      <Button x:Name="InstallButton"
+              Grid.Column="1"
+              Classes="accent"
+              IsEnabled="False"
+              Content="{Binding [Updater.DownloadRestart], Source={x:Static local:Localization.Instance}}" />
+      <Button x:Name="CloseButton"
+              Grid.Column="2"
+              Classes="ghost"
+              Content="{Binding [Common.Close], Source={x:Static local:Localization.Instance}}" />
+    </Grid>
+  </Grid>
+</local:SheetView>

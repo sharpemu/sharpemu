@@ -2,14 +2,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Formats.Tar;
 using System.IO.Compression;
+using System.Net;
 using System.Net.Http.Headers;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
-using System.Reflection;
+using SharpEmu.Logging;
 
 namespace SharpEmu.GUI;
 
@@ -17,45 +19,99 @@ namespace SharpEmu.GUI;
 public static class Updater
 {
     public const string ApplyArgument = "--sharpemu-apply-update";
-    private const string LatestReleaseUrl = "https://api.github.com/repos/sharpemu/sharpemu/releases/latest";
     private static readonly TimeSpan CheckTimeout = TimeSpan.FromSeconds(10);
     private static readonly HttpClient Http = CreateHttpClient();
 
+    private const int NightlyLimit = 30;
+    private const int NightlyPageLimit = 3;
+    private const int NightlyPageSize = 100;
+    private static readonly Regex CommitLinkPattern = new(@"/commit/([0-9a-f]{40})\b", RegexOptions.CultureInvariant);
+    private static readonly Regex BodyFieldPattern = new(@"^([A-Za-z]+):[ \t]*(\S.*?)[ \t]*\r?$", RegexOptions.CultureInvariant | RegexOptions.Multiline);
+    private static readonly Regex FullShaPattern = new("^[0-9a-f]{40}$", RegexOptions.CultureInvariant);
+
     public sealed record UpdateInfo(string Sha, string Name, string DownloadUrl, long Size, string Sha256, string TagName);
 
-    public static async Task<UpdateInfo?> CheckAsync(string? currentSha, CancellationToken cancellationToken = default)
+    public sealed record UpdateEntry(BuildChannel Channel, string Title, string Sha, DateTimeOffset Date, UpdateInfo Asset);
+
+    public sealed record UpdateCommit(string Sha, string Subject, string Author, DateTimeOffset Date, string Url);
+
+    public sealed record UpdateComparison(
+        string Status,
+        int AheadBy,
+        int BehindBy,
+        int TotalCommits,
+        IReadOnlyList<UpdateCommit> Commits,
+        string HtmlUrl);
+
+    public sealed class RateLimitedException() : Exception("The GitHub API request limit was reached.");
+
+    public static bool IsSupported =>
+        BuildInfo.Channel != BuildChannel.Unofficial &&
+        BuildInfo.CommitSha is not null &&
+        TryGetPlatform(out _);
+
+    public static bool IsInstalled(UpdateEntry entry, string? currentSha) =>
+        currentSha is not null && entry.Sha.StartsWith(currentSha, StringComparison.OrdinalIgnoreCase);
+
+    public static async Task<IReadOnlyList<UpdateEntry>> GetReleasesAsync(CancellationToken cancellationToken = default)
     {
         var platform = CurrentPlatform();
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(CheckTimeout);
+        var json = await GetStringAsync(ProjectLinks.ReleasesApiUrl, cancellationToken);
+        return ParseReleaseEntries(json, platform.Rid, platform.Extension);
+    }
 
-        using var response = await Http.GetAsync(LatestReleaseUrl, timeout.Token);
-        response.EnsureSuccessStatusCode();
-        var update = ParseRelease(
-            await response.Content.ReadAsStringAsync(timeout.Token),
-            null,
-            platform.Rid,
-            platform.Extension);
-        var currentVersion = Assembly.GetExecutingAssembly()
-            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
-        if (update is null || currentSha is null ||
-            string.Equals(update.Sha, currentSha, StringComparison.OrdinalIgnoreCase))
+    public static async Task<IReadOnlyList<UpdateEntry>> GetNightliesAsync(CancellationToken cancellationToken = default)
+    {
+        var platform = CurrentPlatform();
+        var entries = new List<UpdateEntry>();
+        for (var page = 1; page <= NightlyPageLimit && entries.Count < NightlyLimit; page++)
+        {
+            var json = await GetStringAsync(ProjectLinks.NightlyReleasesApiUrl(page, NightlyPageSize), cancellationToken);
+            entries.AddRange(ParseNightlyEntries(json, platform.Rid, platform.Extension, DateTimeOffset.UtcNow));
+            using var document = JsonDocument.Parse(json);
+            if (document.RootElement.GetArrayLength() < NightlyPageSize)
+            {
+                break;
+            }
+        }
+
+        return entries.Take(NightlyLimit).ToList();
+    }
+
+    public static async Task<DateTimeOffset> GetCommitDateAsync(string sha, CancellationToken cancellationToken = default)
+    {
+        using var document = JsonDocument.Parse(await GetStringAsync(ProjectLinks.CommitApiUrl(sha), cancellationToken));
+        return document.RootElement.GetProperty("commit").GetProperty("committer").GetProperty("date").GetDateTimeOffset();
+    }
+
+    public static async Task<UpdateComparison> CompareAsync(
+        string baseSha,
+        string headSha,
+        CancellationToken cancellationToken = default) =>
+        ParseComparison(await GetStringAsync(ProjectLinks.CompareApiUrl(baseSha, headSha), cancellationToken));
+
+    public static async Task<UpdateEntry?> FindNewestUpdateAsync(
+        string currentSha,
+        bool includeNightly,
+        CancellationToken cancellationToken = default)
+    {
+        var releases = GetReleasesAsync(cancellationToken);
+        var nightlies = includeNightly
+            ? GetNightliesAsync(cancellationToken)
+            : Task.FromResult<IReadOnlyList<UpdateEntry>>([]);
+        var currentDate = GetCommitDateAsync(currentSha, cancellationToken);
+        await Task.WhenAll(releases, nightlies, currentDate);
+
+        var newest = (await releases).Concat(await nightlies)
+            .Where(entry => !IsInstalled(entry, currentSha) && entry.Date > currentDate.Result)
+            .MaxBy(entry => entry.Date);
+        if (newest is null)
         {
             return null;
         }
 
-        if (currentVersion is not null &&
-            TryParseVersion(currentVersion, out var installed) &&
-            TryParseVersion(update.TagName, out var available) &&
-            available.CompareTo(installed) <= 0)
-        {
-            return null;
-        }
-
-        var comparison = await CompareCommitsAsync(currentSha, update.Sha, timeout.Token);
-        return comparison.Status == "ahead" && comparison.ReleaseDate > comparison.CurrentDate
-            ? update
-            : null;
+        var comparison = await CompareAsync(currentSha, newest.Sha, cancellationToken);
+        return comparison.Status == "ahead" ? newest : null;
     }
 
     public static async Task DownloadAndRestartAsync(
@@ -232,119 +288,189 @@ public static class Updater
         return true;
     }
 
-    private static UpdateInfo? ParseRelease(
-        string json,
-        string? currentSha,
-        string rid,
-        string extension)
+    internal static IReadOnlyList<UpdateEntry> ParseReleaseEntries(string json, string rid, string extension)
     {
         using var document = JsonDocument.Parse(json);
-        var releaseSha = ExtractReleaseSha(document.RootElement);
-        var candidates = new List<(DateTimeOffset Created, UpdateInfo Update)>();
-        foreach (var asset in document.RootElement.GetProperty("assets").EnumerateArray())
+        var suffix = $"-{rid}{extension}";
+        var entries = new List<UpdateEntry>();
+        foreach (var release in document.RootElement.EnumerateArray())
         {
-            var name = asset.GetProperty("name").GetString() ?? "";
-            var marker = $"-{rid}";
-            var markerIndex = name.LastIndexOf(marker, StringComparison.OrdinalIgnoreCase);
-            if (!name.EndsWith(extension, StringComparison.OrdinalIgnoreCase) ||
-                markerIndex < 0)
+            if (IsDraft(release) ||
+                GetString(release, "tag_name") is not { } tag ||
+                GetDate(release, "published_at") is not { } published ||
+                CommitLinkPattern.Match(GetString(release, "body") ?? "") is not { Success: true } commit)
             {
                 continue;
             }
 
-            var suffix = name[(markerIndex + marker.Length)..^extension.Length].TrimStart('-');
-            var assetSha = suffix.Length >= 7 && suffix.All(Uri.IsHexDigit)
-                ? suffix
-                : releaseSha;
-            if (assetSha is null ||
-                !asset.TryGetProperty("digest", out var digestProperty) ||
-                digestProperty.ValueKind != JsonValueKind.String)
+            var sha = commit.Groups[1].Value;
+            var asset = FindAsset(
+                release,
+                sha,
+                tag,
+                name => name.StartsWith("sharpemu-", StringComparison.OrdinalIgnoreCase) &&
+                        name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase));
+            if (asset is not null)
+            {
+                entries.Add(new UpdateEntry(BuildChannel.Release, tag, sha, published, asset));
+            }
+        }
+
+        return entries;
+    }
+
+    internal static IReadOnlyList<UpdateEntry> ParseNightlyEntries(
+        string json,
+        string stream,
+        string extension,
+        DateTimeOffset now)
+    {
+        using var document = JsonDocument.Parse(json);
+        var tagPattern = new Regex($"^{Regex.Escape(stream)}-([0-9a-f]{{7,40}})$", RegexOptions.CultureInvariant);
+        var entries = new List<UpdateEntry>();
+        foreach (var release in document.RootElement.EnumerateArray())
+        {
+            if (IsDraft(release) ||
+                GetString(release, "tag_name") is not { } tag ||
+                tagPattern.Match(tag) is not { Success: true } tagMatch)
             {
                 continue;
             }
 
-            var digest = digestProperty.GetString() ?? "";
-            if (!digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase) ||
+            var fields = BodyFieldPattern.Matches(GetString(release, "body") ?? "")
+                .GroupBy(match => match.Groups[1].Value, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(group => group.Key, group => group.First().Groups[2].Value, StringComparer.OrdinalIgnoreCase);
+            if (!fields.TryGetValue("Commit", out var sha) ||
+                !FullShaPattern.IsMatch(sha) ||
+                !fields.TryGetValue("Committed", out var committedText) ||
+                !DateTimeOffset.TryParse(committedText, out var committed))
+            {
+                continue;
+            }
+
+            if (fields.TryGetValue("Expires", out var expiresText) &&
+                DateTimeOffset.TryParse(expiresText, out var expires) &&
+                expires <= now)
+            {
+                continue;
+            }
+
+            var assetName = $"sharpemu-{tag}{extension}";
+            var asset = FindAsset(
+                release,
+                sha,
+                tag,
+                name => string.Equals(name, assetName, StringComparison.OrdinalIgnoreCase));
+            if (asset is not null)
+            {
+                entries.Add(new UpdateEntry(BuildChannel.Nightly, tagMatch.Groups[1].Value, sha, committed, asset));
+            }
+        }
+
+        return entries;
+    }
+
+    internal static UpdateComparison ParseComparison(string json)
+    {
+        using var document = JsonDocument.Parse(json);
+        var root = document.RootElement;
+        var commits = new List<UpdateCommit>();
+        if (root.TryGetProperty("commits", out var commitArray) && commitArray.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in commitArray.EnumerateArray())
+            {
+                var commit = item.GetProperty("commit");
+                var message = GetString(commit, "message") ?? "";
+                var newline = message.IndexOf('\n');
+                commits.Add(new UpdateCommit(
+                    GetString(item, "sha") ?? "",
+                    (newline < 0 ? message : message[..newline]).Trim(),
+                    commit.TryGetProperty("author", out var author) ? GetString(author, "name") ?? "" : "",
+                    commit.TryGetProperty("committer", out var committer) && GetDate(committer, "date") is { } date
+                        ? date
+                        : default,
+                    GetString(item, "html_url") ?? ""));
+            }
+        }
+
+        return new UpdateComparison(
+            GetString(root, "status") ?? "",
+            GetInt(root, "ahead_by"),
+            GetInt(root, "behind_by"),
+            GetInt(root, "total_commits"),
+            commits,
+            GetString(root, "html_url") ?? "");
+    }
+
+    internal static void ThrowIfRateLimited(HttpResponseMessage response)
+    {
+        if (response.StatusCode == HttpStatusCode.TooManyRequests ||
+            (response.StatusCode == HttpStatusCode.Forbidden &&
+             response.Headers.TryGetValues("X-RateLimit-Remaining", out var remaining) &&
+             remaining.Contains("0")))
+        {
+            throw new RateLimitedException();
+        }
+    }
+
+    private static async Task<string> GetStringAsync(string url, CancellationToken cancellationToken)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(CheckTimeout);
+        using var response = await Http.GetAsync(url, timeout.Token);
+        ThrowIfRateLimited(response);
+        response.EnsureSuccessStatusCode();
+        return await response.Content.ReadAsStringAsync(timeout.Token);
+    }
+
+    private static UpdateInfo? FindAsset(JsonElement release, string sha, string tag, Func<string, bool> matches)
+    {
+        if (!release.TryGetProperty("assets", out var assets) || assets.ValueKind != JsonValueKind.Array)
+        {
+            return null;
+        }
+
+        foreach (var asset in assets.EnumerateArray())
+        {
+            var name = GetString(asset, "name") ?? "";
+            var digest = GetString(asset, "digest") ?? "";
+            var url = GetString(asset, "browser_download_url");
+            if (!matches(name) ||
+                url is null ||
+                !asset.TryGetProperty("size", out var size) ||
+                size.ValueKind != JsonValueKind.Number ||
+                !digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase) ||
                 digest.Length != "sha256:".Length + 64 ||
                 !digest["sha256:".Length..].All(Uri.IsHexDigit))
             {
                 continue;
             }
 
-            candidates.Add((
-                asset.GetProperty("created_at").GetDateTimeOffset(),
-                new UpdateInfo(
-                    assetSha,
-                    name,
-                    asset.GetProperty("browser_download_url").GetString()!,
-                    asset.GetProperty("size").GetInt64(),
-                    digest["sha256:".Length..],
-                    document.RootElement.GetProperty("tag_name").GetString() ?? "")));
+            return new UpdateInfo(sha, name, url, size.GetInt64(), digest["sha256:".Length..], tag);
         }
 
-        var latest = candidates.OrderByDescending(candidate => candidate.Created).FirstOrDefault().Update;
-        return latest is null || string.Equals(latest.Sha, currentSha, StringComparison.OrdinalIgnoreCase)
-            ? null
-            : latest;
+        return null;
     }
 
-    private static async Task<CommitComparison> CompareCommitsAsync(
-        string currentSha,
-        string releaseSha,
-        CancellationToken cancellationToken)
-    {
-        var url = $"https://api.github.com/repos/sharpemu/sharpemu/compare/{currentSha}...{releaseSha}";
-        using var response = await Http.GetAsync(url, cancellationToken);
-        response.EnsureSuccessStatusCode();
-        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
-        var root = document.RootElement;
-        var currentDate = root.GetProperty("base_commit").GetProperty("commit").GetProperty("committer").GetProperty("date").GetDateTimeOffset();
-        var releaseDate = currentDate;
-        if (root.TryGetProperty("commits", out var commits) && commits.GetArrayLength() > 0)
-        {
-            releaseDate = commits[commits.GetArrayLength() - 1]
-                .GetProperty("commit").GetProperty("committer").GetProperty("date").GetDateTimeOffset();
-        }
+    private static bool IsDraft(JsonElement release) =>
+        release.TryGetProperty("draft", out var draft) && draft.ValueKind == JsonValueKind.True;
 
-        return new CommitComparison(root.GetProperty("status").GetString() ?? "", currentDate, releaseDate);
-    }
+    private static string? GetString(JsonElement element, string name) =>
+        element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
+            ? value.GetString()
+            : null;
 
-    private static string? ExtractReleaseSha(JsonElement release)
-    {
-        if (!release.TryGetProperty("body", out var bodyProperty) ||
-            bodyProperty.ValueKind != JsonValueKind.String)
-        {
-            return null;
-        }
+    private static DateTimeOffset? GetDate(JsonElement element, string name) =>
+        element.TryGetProperty(name, out var value) &&
+        value.ValueKind == JsonValueKind.String &&
+        value.TryGetDateTimeOffset(out var date)
+            ? date
+            : null;
 
-        var body = bodyProperty.GetString();
-        var match = Regex.Match(
-            body ?? "",
-            @"\bcommit\s+([0-9a-f]{7,40})\b",
-            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-        if (!match.Success)
-        {
-            return null;
-        }
-
-        var sha = match.Groups[1].Value;
-        return sha.Length > 7 ? sha[..7] : sha;
-    }
-
-    private static bool TryParseVersion(string value, out ReleaseVersion version)
-    {
-        var match = Regex.Match(value.TrimStart('v'), @"^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?");
-        if (!match.Success || !int.TryParse(match.Groups[1].Value, out var major) ||
-            !int.TryParse(match.Groups[2].Value, out var minor) ||
-            !int.TryParse(match.Groups[3].Value, out var patch))
-        {
-            version = default;
-            return false;
-        }
-
-        version = new ReleaseVersion(major, minor, patch, match.Groups[4].Value);
-        return true;
-    }
+    private static int GetInt(JsonElement element, string name) =>
+        element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Number
+            ? value.GetInt32()
+            : 0;
 
     private static void TryDeleteDirectory(string path)
     {
@@ -395,27 +521,19 @@ public static class Updater
         return client;
     }
 
-    private static PlatformInfo CurrentPlatform()
-    {
-        if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
-        {
-            throw new PlatformNotSupportedException("SharpEmu releases require an x64 process.");
-        }
+    private static PlatformInfo CurrentPlatform() =>
+        TryGetPlatform(out var platform)
+            ? platform
+            : throw new PlatformNotSupportedException("SharpEmu updates require a Windows or Linux x64 process.");
 
-        if (OperatingSystem.IsWindows()) return new("win-x64", ".zip", "SharpEmu.exe");
-        if (OperatingSystem.IsLinux()) return new("linux-x64", ".tar.gz", "SharpEmu");
-        throw new PlatformNotSupportedException();
+    private static bool TryGetPlatform([NotNullWhen(true)] out PlatformInfo? platform)
+    {
+        platform = RuntimeInformation.ProcessArchitecture != Architecture.X64 ? null
+            : OperatingSystem.IsWindows() ? new("win-x64", ".zip", "SharpEmu.exe")
+            : OperatingSystem.IsLinux() ? new("linux-x64", ".tar.gz", "SharpEmu")
+            : null;
+        return platform is not null;
     }
 
     private sealed record PlatformInfo(string Rid, string Extension, string ExecutableName);
-    private sealed record CommitComparison(string Status, DateTimeOffset CurrentDate, DateTimeOffset ReleaseDate);
-    private readonly record struct ReleaseVersion(int Major, int Minor, int Patch, string PreRelease) : IComparable<ReleaseVersion>
-    {
-        public int CompareTo(ReleaseVersion other) =>
-            (Major, Minor, Patch) != (other.Major, other.Minor, other.Patch)
-                ? (Major, Minor, Patch).CompareTo((other.Major, other.Minor, other.Patch))
-                : string.IsNullOrEmpty(PreRelease) == string.IsNullOrEmpty(other.PreRelease)
-                    ? string.CompareOrdinal(PreRelease, other.PreRelease)
-                    : string.IsNullOrEmpty(PreRelease) ? 1 : -1;
-    }
 }

@@ -170,8 +170,8 @@ public partial class MainWindow : Window
     private int _autoScrollTicks;
     private int _activePageIndex;
     private int _optionsSectionIndex;
-    private Updater.UpdateInfo? _availableUpdate;
-    private string _updateStatusKey = "Updater.Status.Ready";
+    private Updater.UpdateEntry? _pendingUpdate;
+    private string _updateStatusKey = Updater.IsSupported ? "Updater.Status.Ready" : "Updater.Status.Unofficial";
     private object?[] _updateStatusArgs = [BuildInfo.CommitSha ?? "dev"];
 
     // Discord Rich Presence state.
@@ -428,7 +428,10 @@ public partial class MainWindow : Window
                 PortableDataToggle.IsChecked = !enabled;
             }
         };
-        UpdateButton.Click += async (_, _) => await OnUpdateButtonAsync();
+        UpdateButton.Click += async (_, _) => await OpenUpdateDialogAsync(
+            BuildInfo.Channel == BuildChannel.Nightly ? BuildChannel.Nightly : BuildChannel.Release);
+        UpdateNoticeButton.Click += async (_, _) => await OpenUpdateDialogAsync(
+            _pendingUpdate?.Channel ?? BuildChannel.Release);
         SelectLogFilePathButton.Click += async (_, _) => await SelectLogFilePathAsync();
         OpenLogsFolderButton.Click += (_, _) => OpenLogsFolder();
         DefaultProfileBox.TextChanged += (_, _) =>
@@ -1620,63 +1623,53 @@ public partial class MainWindow : Window
         return index < 0 ? 0 : index;
     }
 
-    private async Task OnUpdateButtonAsync()
+    private async Task OpenUpdateDialogAsync(BuildChannel tab)
     {
-        if (_availableUpdate is null)
+        var notifyNightly = _settings.NotifyNightlyUpdates;
+        var result = await Sheets.ShowAsync(new UpdateDialog(_settings, ScheduleSettingsSave, tab));
+        if (result is true)
         {
-            await CheckForUpdatesAsync();
+            SetUpdateStatus("Updater.Status.Installing");
+            Close();
             return;
         }
 
-        UpdateButton.IsEnabled = false;
-        try
+        if (notifyNightly != _settings.NotifyNightlyUpdates && _settings.CheckForUpdatesOnStartup)
         {
-            var progress = new Progress<int>(value =>
-                SetUpdateStatus("Updater.Status.Downloading", value));
-            await Updater.DownloadAndRestartAsync(_availableUpdate, progress);
-            SetUpdateStatus("Updater.Status.Installing");
-            Close();
-        }
-        catch (InvalidDataException)
-        {
-            SetUpdateStatus("Updater.Status.ChecksumFailed");
-            UpdateButton.IsEnabled = true;
-        }
-        catch
-        {
-            SetUpdateStatus("Updater.Status.Failed");
-            UpdateButton.IsEnabled = true;
+            await CheckForUpdatesAsync();
         }
     }
 
     private async Task CheckForUpdatesAsync()
     {
-        _availableUpdate = null;
-        UpdateButton.IsEnabled = false;
+        _pendingUpdate = null;
+        UpdateNoticeButton.IsVisible = false;
+        if (!Updater.IsSupported || BuildInfo.CommitSha is not { } currentSha)
+        {
+            SetUpdateStatus("Updater.Status.Unofficial");
+            return;
+        }
+
         SetUpdateStatus("Updater.Status.Checking");
         try
         {
-            _availableUpdate = await Updater.CheckAsync(BuildInfo.CommitSha);
+            _pendingUpdate = await Updater.FindNewestUpdateAsync(currentSha, _settings.NotifyNightlyUpdates);
+            UpdateNoticeButton.IsVisible = _pendingUpdate is not null;
             SetUpdateStatus(
-                _availableUpdate is null ? "Updater.Status.Current" : "Updater.Status.Available",
-                _availableUpdate?.Sha ?? BuildInfo.CommitSha ?? "dev");
+                _pendingUpdate is null ? "Updater.Status.Current" : "Updater.Status.Available",
+                _pendingUpdate?.Title ?? currentSha);
         }
         catch (OperationCanceledException)
         {
             SetUpdateStatus("Updater.Status.Timeout");
         }
-        catch (PlatformNotSupportedException)
+        catch (Updater.RateLimitedException)
         {
-            SetUpdateStatus("Updater.Status.Unsupported");
+            SetUpdateStatus("Updater.Status.RateLimited");
         }
         catch
         {
             SetUpdateStatus("Updater.Status.Failed");
-        }
-        finally
-        {
-            UpdateButton.IsEnabled = true;
-            RefreshUpdateText();
         }
     }
 
@@ -1690,8 +1683,7 @@ public partial class MainWindow : Window
     private void RefreshUpdateText()
     {
         UpdateStatusText.Text = Localization.Instance.Format(_updateStatusKey, _updateStatusArgs);
-        UpdateButton.Content = Localization.Instance.Get(
-            _availableUpdate is null ? "Updater.Check" : "Updater.DownloadRestart");
+        UpdateButton.Content = Localization.Instance.Get("Updater.Check");
     }
 
     private void UpdateLogFilePathText()
