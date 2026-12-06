@@ -39,6 +39,8 @@ public static class BuildInfo
     /// </summary>
     public static bool IsOfficialRelease { get; }
 
+    public static BuildChannel Channel { get; }
+
     static BuildInfo()
     {
         var metadata = ReadMetadata();
@@ -64,6 +66,7 @@ public static class BuildInfo
         var gitRef = Normalize(metadata.GetValueOrDefault("SharpEmu.BuildRef"));
 
         IsOfficialRelease = IsOfficial(Configuration, Repository, eventName, gitRef, CommitSha);
+        Channel = ResolveChannel(Configuration, Repository, eventName, gitRef, CommitSha);
     }
 
     internal static bool IsOfficial(string? configuration, string? repository, string? eventName, string? gitRef, string? commitSha)
@@ -75,6 +78,25 @@ public static class BuildInfo
             (isPush && gitRef is not null && gitRef.StartsWith("refs/tags/v", StringComparison.Ordinal));
 
         return IsCanonicalReleaseBuild(configuration, repository, commitSha) && isReleaseTrigger;
+    }
+
+    internal static BuildChannel ResolveChannel(string? configuration, string? repository, string? eventName, string? gitRef, string? commitSha)
+    {
+        if (!IsCanonicalReleaseBuild(configuration, repository, commitSha) ||
+            !string.Equals(eventName, "push", StringComparison.OrdinalIgnoreCase) ||
+            gitRef is null)
+        {
+            return BuildChannel.Unofficial;
+        }
+
+        if (gitRef.StartsWith("refs/tags/v", StringComparison.Ordinal))
+        {
+            return BuildChannel.Release;
+        }
+
+        return string.Equals(gitRef, "refs/heads/main", StringComparison.OrdinalIgnoreCase)
+            ? BuildChannel.Nightly
+            : BuildChannel.Unofficial;
     }
 
     private static bool IsCanonicalReleaseBuild(string? configuration, string? repository, string? commitSha) =>
