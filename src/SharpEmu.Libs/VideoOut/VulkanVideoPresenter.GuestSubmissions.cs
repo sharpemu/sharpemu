@@ -15,13 +15,16 @@ internal static unsafe partial class VulkanVideoPresenter
         // This partial owns guest GPU submission execution and lifetime.
 
         // Batched submissions each carry up to a frame's worth of work, so a cap of
-        // 8 made draw preparation wait on the GPU once per frame; at 64 a title that
-        // submits about two hundred times a frame still waited about once a frame, so
-        // the cap is 256. SHARPEMU_MAX_INFLIGHT_SUBMISSIONS overrides it.
+        // 8 made draw preparation wait on the GPU once per frame. A deeper queue costs
+        // the guest's reads of GPU-written memory instead: each waits behind all the work
+        // queued before it. At 256 a title that submits about four hundred times a frame
+        // and reads GPU results back a hundred times a frame waited 6.7 ms more per frame
+        // on those reads and saved 1.5 ms of capacity waits, so the cap stays 64.
+        // SHARPEMU_MAX_INFLIGHT_SUBMISSIONS overrides it.
         private static readonly int MaxInFlightGuestSubmissions =
             int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_MAX_INFLIGHT_SUBMISSIONS"), out var inFlight) && inFlight > 0
                 ? inFlight
-                : 256;
+                : 64;
         // Scheduler ticks: the last submitted tick and the highest tick known retired.
         private ulong _submitTimeline;
         private ulong _completedTimeline;
