@@ -173,4 +173,35 @@ public sealed class PrewarmPoolTests
         Assert.Equal(1, finishes);
         Assert.True(lane.Done);
     }
+
+    // After the game is released (ShaderPrewarmHoldBudget) the prewarm goes on beside the running game, and one big driver
+    // compile can take gigabytes: four at once beside the game ran India out of memory (7757/7758). Then one item at a time.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void InTheBackgroundOneItemRunsAtATime(bool background)
+    {
+        var running = 0;
+        var max = 0;
+        var left = 12;
+        var gate = new object();
+        var lane = new PrewarmPool.Lane(12,
+            (out float start) => { start = 0; return Volatile.Read(ref left) > 0; },
+            _ =>
+            {
+                if (Interlocked.Decrement(ref left) < 0) return false;
+                var now = Interlocked.Increment(ref running);
+                lock (gate) max = Math.Max(max, now);
+                Thread.Sleep(30);
+                Interlocked.Decrement(ref running);
+                return true;
+            },
+            static () => { });
+        var pool = new PrewarmPool(static () => false, () => background);
+        pool.Add(lane, 4, "test background");
+        pool.Start();
+        pool.Stop();
+        if (background) Assert.Equal(1, max);
+        else Assert.True(max > 1, $"max {max}");
+    }
 }
