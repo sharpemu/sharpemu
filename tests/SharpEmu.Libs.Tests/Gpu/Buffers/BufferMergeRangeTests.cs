@@ -184,4 +184,47 @@ public sealed class BufferMergeRangeTests
         Assert.Equal(begin, range.Begin);
         Assert.Equal(begin + size + PageSize + BufferMergeRange.MaximumGrowth, range.End);
     }
+
+    // A buffer that already has the large size is not grown at all: a request that runs past it is trimmed out of it.
+    [Fact]
+    public void ABufferAtTheSizeLimitDoesNotGrow()
+    {
+        const ulong begin = 0x2_0000_0000;
+        const ulong size = 0xCB144000;
+        var range = new BufferMergeRange(begin + size - PageSize, begin + size + PageSize, begin, begin + 0x4_0000_0000)
+        {
+            SizeLimit = BufferMergeRange.LargeBufferSize,
+        };
+
+        range.IncludeBuffer(begin, begin + size, 0);
+
+        Assert.Equal(begin, range.Begin);
+        Assert.Equal(begin + size + PageSize, range.End);
+    }
+
+    [Fact]
+    public void GrowthStopsAtTheSizeLimit()
+    {
+        var limit = 10 * PageSize;
+        var range = new BufferMergeRange(100 * PageSize, 106 * PageSize) { SizeLimit = limit };
+
+        range.IncludeBuffer(98 * PageSize, 103 * PageSize, 0);
+
+        Assert.Equal(98 * PageSize, range.Begin);
+        Assert.Equal(98 * PageSize + limit, range.End);
+    }
+
+    [Fact]
+    public void GrowthStopsBeforeANeighbouringLargeBuffer()
+    {
+        var range = new BufferMergeRange(100 * PageSize, 106 * PageSize) { NeighborCeiling = 108 * PageSize, NeighborFloor = 99 * PageSize };
+
+        Assert.False(range.IncludeBuffer(98 * PageSize, 103 * PageSize, 0));
+        Assert.Equal(98 * PageSize, range.Begin);
+        Assert.Equal(108 * PageSize, range.End);
+
+        var prepending = new BufferMergeRange(100 * PageSize, 106 * PageSize) { NeighborFloor = 99 * PageSize };
+        Assert.True(prepending.IncludeBuffer(103 * PageSize, 108 * PageSize, 0));
+        Assert.Equal(99 * PageSize, prepending.Begin);
+    }
 }

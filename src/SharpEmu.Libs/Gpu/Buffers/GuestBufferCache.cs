@@ -19,7 +19,10 @@ namespace SharpEmu.Libs.Gpu.Buffers;
 
 public readonly record struct DownloadPiece(GpuBuffer Buffer, ulong SourceOffset, ulong Address, ulong Size);
 
-public readonly record struct OverlapSpan(int First, int Last, ulong Begin, ulong End, bool HasStreamLeap);
+// A large buffer a request runs into: the part of it on one side of Point stays with it, the rest goes to the request.
+internal readonly record struct BufferTrim(ResourceSlotIdentifier Identifier, bool Tail, ulong Point);
+
+internal readonly record struct OverlapSpan(int First, int Last, ulong Begin, ulong End, bool HasStreamLeap, List<BufferTrim>? Trims = null);
 
 // Guest memory mirrored in device buffers: upload on use, download on CPU fault, page table for BDA.
 public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDisposable
@@ -3048,6 +3051,11 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             Interlocked.Add(ref _mappedBuffers, insert ? 1 : -1);
         }
 
+        if (buffer.Size >= LargeBufferSize)
+        {
+            _largeBuffers += insert ? 1 : -1;
+        }
+
         if (GuestGpuMemoryHook.Traces(buffer.CpuAddress, buffer.Size))
             GuestGpuMemoryHook.Trace(buffer.CpuAddress, buffer.Size,
                 $"device-address-registration insert={insert} buffer={bufferIdentifier} submission_tick={_scheduler.CurrentTick} collection_tick={_retirementPolicy.CurrentTick}");
@@ -3347,6 +3355,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     public static readonly ThreadCounter Promotions = new();
     public static readonly ThreadCounter PromotedBufferBytes = new();
     public static readonly ThreadCounter PromotionsBudgetFull = new();
+    public static readonly ThreadCounter LargeBufferTrims = new();
     public static readonly ThreadCounter MappedCreations = new();
     public static long PromotedLiveBytes;
     public static readonly ThreadCounter RelayHopBegin = new();
@@ -3616,29 +3625,142 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         batch.Clear();
     }
 
-    private OverlapSpan ResolveOverlaps(ulong guestAddress, ulong size)
+    // A buffer of LargeBufferSize or more is never merged into a larger one: a request that only partly overlaps it
+    // takes over the overlapped pages, and the large buffer keeps the rest (see CreateBuffer).
+    internal ulong LargeBufferSize { get; set; } = BufferMergeRange.LargeBufferSize;
+
+    private int _largeBuffers;
+
+    // Large buffers near the request: a trim for each one the request runs into from one side, and the addresses growth
+    // must not cross so that it never swallows a large neighbour.
+    private void ClassifyLargeBuffers(ulong begin, ulong end, List<BufferTrim> trims, ref ulong floor, ref ulong ceiling)
+    {
+        var window = LargeBufferSize;
+        for (var index = _registry.FindFirstOverlappingIndex(begin > window ? begin - window : 0);
+             index < _registry.RegisteredCount && _registry.GetRegisteredAddress(index) < end + window; index++)
+        {
+            var identifier = _registry.GetRegisteredIdentifier(index);
+            var buffer = _registry.GetBuffer(identifier);
+            if (buffer.Size < LargeBufferSize)
+            {
+                continue;
+            }
+
+            var bufferBegin = buffer.CpuAddress;
+            var bufferEnd = bufferBegin + buffer.Size;
+            if (bufferEnd <= begin)
+            {
+                floor = Math.Max(floor, bufferEnd);
+            }
+            else if (bufferBegin >= end)
+            {
+                ceiling = Math.Min(ceiling, bufferBegin);
+            }
+            else if (bufferBegin < begin && bufferEnd < end)
+            {
+                trims.Add(new BufferTrim(identifier, Tail: true, begin));
+                floor = Math.Max(floor, begin);
+            }
+            else if (bufferBegin > begin && bufferEnd > end)
+            {
+                trims.Add(new BufferTrim(identifier, Tail: false, end));
+                ceiling = Math.Min(ceiling, end);
+            }
+        }
+    }
+
+    private OverlapSpan ResolveOverlaps(ulong guestAddress, ulong size, bool allowTrim = true)
     {
         // Growth stays inside the guest mapping that holds the request.
         var hasBounds = _backing.TryGetMappingBounds(guestAddress, out var mappingBegin, out var mappingEnd);
+        var trims = new List<BufferTrim>();
+        var floor = 0UL;
+        var ceiling = ulong.MaxValue;
+        if (allowTrim && _largeBuffers != 0)
+        {
+            ClassifyLargeBuffers(guestAddress, guestAddress + size, trims, ref floor, ref ceiling);
+        }
+
         var range = hasBounds
             ? new BufferMergeRange(guestAddress, guestAddress + size, mappingBegin, mappingEnd)
-            : new BufferMergeRange(guestAddress, guestAddress + size);
+            {
+                SizeLimit = LargeBufferSize, NeighborFloor = floor, NeighborCeiling = ceiling,
+            }
+            : new BufferMergeRange(guestAddress, guestAddress + size)
+            {
+                SizeLimit = LargeBufferSize, NeighborFloor = floor, NeighborCeiling = ceiling,
+            };
         var first = _registry.FindFirstOverlappingIndex(range.Begin);
         var last = first;
         for (; last < _registry.RegisteredCount && _registry.GetRegisteredAddress(last) < range.End; last++)
         {
-            var buffer = _registry.GetBuffer(_registry.GetRegisteredIdentifier(last));
+            var identifier = _registry.GetRegisteredIdentifier(last);
+            if (IsTrimmed(trims, identifier))
+            {
+                continue;
+            }
+
+            var buffer = _registry.GetBuffer(identifier);
             if (range.IncludeBuffer(buffer.CpuAddress, buffer.CpuAddress + buffer.Size, buffer.StreamScore))
             {
                 first = _registry.FindFirstOverlappingIndex(range.Begin);
-                if (first < _registry.RegisteredCount)
+                if (first < _registry.RegisteredCount && !IsTrimmed(trims, _registry.GetRegisteredIdentifier(first)))
                 {
                     range.IncludeEarlierBuffer(_registry.GetRegisteredAddress(first));
                 }
             }
         }
 
-        return new OverlapSpan(first, last, range.Begin, range.End, range.HasStreamExpansion);
+        return new OverlapSpan(first, last, range.Begin, range.End, range.HasStreamExpansion, trims.Count == 0 ? null : trims);
+    }
+
+    private static bool IsTrimmed(List<BufferTrim> trims, ResourceSlotIdentifier identifier)
+    {
+        foreach (var trim in trims)
+        {
+            if (trim.Identifier == identifier)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // The views that keep the part of each trimmed buffer the new buffer does not take. Null when any of them cannot
+    // be made (or a trim does not fit the span), and every buffer is then merged as usual.
+    private List<GpuBuffer>? TryCreateTrimViews(in OverlapSpan overlap)
+    {
+        var views = new List<GpuBuffer>();
+        foreach (var trim in overlap.Trims!)
+        {
+            var buffer = _registry.GetBuffer(trim.Identifier);
+            var bufferEnd = buffer.CpuAddress + buffer.Size;
+            var fits = trim.Tail
+                ? trim.Point > buffer.CpuAddress && trim.Point < bufferEnd && overlap.Begin == trim.Point && overlap.End >= bufferEnd
+                : trim.Point > buffer.CpuAddress && trim.Point < bufferEnd && overlap.End == trim.Point && overlap.Begin <= buffer.CpuAddress;
+            GpuBuffer? view = null;
+            if (fits)
+            {
+                view = trim.Tail
+                    ? buffer.TryCreateView(0, trim.Point - buffer.CpuAddress)
+                    : buffer.TryCreateView(trim.Point - buffer.CpuAddress, bufferEnd - trim.Point);
+            }
+
+            if (view is null)
+            {
+                foreach (var created in views)
+                {
+                    created.Dispose();
+                }
+
+                return null;
+            }
+
+            views.Add(view);
+        }
+
+        return views;
     }
 
     private void MergeOverlappingBuffer(ResourceSlotIdentifier newBufferIdentifier, ResourceSlotIdentifier overlappingBufferIdentifier, bool accumulateStreamScore)
@@ -3657,6 +3779,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         DeleteBuffer(overlappingBufferIdentifier);
     }
 
+    private const ulong LargeBufferTraceSize = 1UL << 30;
+    private static int _largeBufferTraces;
+
     private ResourceSlotIdentifier CreateBuffer(ulong guestAddress, ulong size)
     {
         if (_scheduler.Current.IsInvalid)
@@ -3668,11 +3793,22 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         guestAddress &= ~(CachingPageSize - 1);
         size = end - guestAddress;
         var overlap = ResolveOverlaps(guestAddress, size);
+        var views = overlap.Trims is null ? null : TryCreateTrimViews(overlap);
+        if (overlap.Trims is not null && views is null)
+        {
+            overlap = ResolveOverlaps(guestAddress, size, allowTrim: false);
+        }
+
         var overlapping = new List<ResourceSlotIdentifier>();
         var promotedOverlap = 0UL;
         for (var index = overlap.First; index < overlap.Last; index++)
         {
             var identifier = _registry.GetRegisteredIdentifier(index);
+            if (views is not null && IsTrimmed(overlap.Trims!, identifier))
+            {
+                continue;
+            }
+
             overlapping.Add(identifier);
             if (IsPromoted(_registry.GetBuffer(identifier)))
             {
@@ -3681,6 +3817,16 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
 
         var mergedSize = overlap.End - overlap.Begin;
+        if (mergedSize >= LargeBufferTraceSize && Interlocked.Increment(ref _largeBufferTraces) <= 32)
+        {
+            var mappingKnown = _backing.TryGetMappingBounds(guestAddress, out var mappingBegin, out var mappingEnd);
+            Console.Error.WriteLine(
+                $"[GPU][INFO] Large guest buffer: request=0x{guestAddress:X}+0x{size:X} merged=0x{overlap.Begin:X}+0x{mergedSize:X} " +
+                $"stream={overlap.HasStreamLeap} mapping={(mappingKnown ? $"0x{mappingBegin:X}-0x{mappingEnd:X}" : "unknown")} " +
+                $"overlapping={string.Join(',', overlapping.Select(id => $"0x{_registry.GetBuffer(id).CpuAddress:X}+0x{_registry.GetBuffer(id).Size:X}"))}" +
+                $"{Environment.NewLine}{Environment.StackTrace}");
+        }
+
         var keepsPromotion = promotedOverlap != 0 && FitsMappedBudget(mergedSize, promotedOverlap);
         if (promotedOverlap != 0 && !keepsPromotion)
         {
@@ -3692,9 +3838,37 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         var bufferIdentifier = _registry.AllocateBuffer(new GpuBuffer(
             _device, _scheduler, mapped ? GpuBufferUsage.MappedDeviceLocal : GpuBufferUsage.DeviceLocal, overlap.Begin,
             GpuBuffer.AllFlags | BufferUsageFlags.ShaderDeviceAddressBit, mergedSize, allowSlab: !mapped || AllocatesMappedBuffers), overlap.Begin, mergedSize);
+        if (views is not null)
+        {
+            // The large buffer's overlapped pages are copied into the new buffer; the rest stays where it is, in a view
+            // of the same memory that replaces the large buffer as the owner of its range.
+            var newBuffer = _registry.GetBuffer(bufferIdentifier);
+            for (var index = 0; index < views.Count; index++)
+            {
+                var trim = overlap.Trims![index];
+                var old = _registry.GetBuffer(trim.Identifier);
+                var oldBegin = old.CpuAddress;
+                var oldEnd = oldBegin + old.Size;
+                var takenBegin = trim.Tail ? trim.Point : oldBegin;
+                var takenEnd = trim.Tail ? oldEnd : trim.Point;
+                newBuffer.CopyFrom(_scheduler.Current, old, takenBegin - oldBegin, takenBegin - newBuffer.CpuAddress, takenEnd - takenBegin);
+                LargeBufferTrims.Increment();
+            }
+        }
+
         foreach (var oldId in overlapping)
         {
             MergeOverlappingBuffer(bufferIdentifier, oldId, !overlap.HasStreamLeap);
+        }
+
+        if (views is not null)
+        {
+            for (var index = 0; index < views.Count; index++)
+            {
+                DeleteBuffer(overlap.Trims![index].Identifier);
+                var view = views[index];
+                Register(_registry.AllocateBuffer(view, view.CpuAddress, view.Size));
+            }
         }
 
         Register(bufferIdentifier);

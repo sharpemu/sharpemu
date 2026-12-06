@@ -47,6 +47,17 @@ public unsafe class GpuBuffer : IDisposable
     private readonly ulong _memoryOffset;
     private readonly GpuMemorySlabs.Block? _slab;
     private readonly bool _inSystemMemory;
+    private readonly BufferUsageFlags _flags;
+
+    // The memory behind a buffer and its views. The last one to be disposed gives it back.
+    private sealed class Backing(ulong size, bool inSystemMemory)
+    {
+        public int References = 1;
+        public readonly ulong Size = size;
+        public readonly bool InSystemMemory = inSystemMemory;
+    }
+
+    private readonly Backing? _backing;
 
     // allowSlab: the caller records on the scheduler's current command buffer, which clears a recycled slab block.
     public GpuBuffer(GpuDeviceInfo device, SubmissionScheduler scheduler, GpuBufferUsage usage, ulong cpuAddress, BufferUsageFlags flags, ulong size,
@@ -62,6 +73,7 @@ public unsafe class GpuBuffer : IDisposable
         Usage = usage;
         CpuAddress = cpuAddress;
         Size = size;
+        _flags = flags;
 
         var vk = device.Vk;
         var sharedFamilies = device.SharedQueueFamilies;
@@ -166,6 +178,7 @@ public unsafe class GpuBuffer : IDisposable
             NoteFallback(device, usage, size, requirements.MemoryTypeBits, candidates[0], allocateInfo.MemoryTypeIndex, _slab is not null,
                 slabFailed && firstFailure == Result.Success ? "the slab chunk allocation failed" : firstFailure.ToString());
         }
+        _backing = new Backing(_allocationSize, _inSystemMemory);
         if (_slab is null && (properties & MemoryPropertyFlags.HostVisibleBit) != 0)
         {
             void* pointer;
@@ -200,6 +213,94 @@ public unsafe class GpuBuffer : IDisposable
         _handle = sparse;
         Size = size;
         Usage = GpuBufferUsage.DeviceLocal;
+    }
+
+    private GpuBuffer(GpuBuffer parent, VkBuffer handle, ulong offset, ulong size, ulong deviceAddress)
+    {
+        _device = parent._device;
+        _scheduler = parent._scheduler;
+        _handle = handle;
+        Usage = parent.Usage;
+        CpuAddress = parent.CpuAddress + offset;
+        Size = size;
+        _flags = parent._flags;
+        _backing = parent._backing;
+        _memory = parent._memory;
+        _slab = parent._slab;
+        _memoryOffset = parent._memoryOffset + offset;
+        _allocationSize = parent._allocationSize - offset;
+        _deviceAddress = deviceAddress;
+        MemoryTypeIndex = parent.MemoryTypeIndex;
+        IsCoherent = parent.IsCoherent;
+        Residency = parent.Residency;
+        AddStreamScore(parent.StreamScore);
+        LastGpuWriteTick = parent.LastGpuWriteTick;
+        // Writes still in flight keep their ticks, so a readback of the view waits for them.
+        const ulong step = 4UL << 20;
+        for (var position = 0UL; position < size; position += step)
+        {
+            var length = Math.Min(step, size - position);
+            var tick = parent.LastGpuWriteTickIn(offset + position, length);
+            if (tick > parent._writeTicks.Floor)
+            {
+                _writeTicks.Assign(position, length, tick);
+            }
+        }
+
+        if (DeviceFaultReport.Requested)
+            DeviceFaultReport.Track(_deviceAddress, Size, Usage.ToString(), CpuAddress);
+    }
+
+    // A second Vulkan buffer over [offset, offset + size) of this buffer's memory, for a buffer whose tail or head
+    // another owner takes over: the contents stay in place and nothing is reallocated or copied. Null when the
+    // memory cannot be aliased there (mapped, no device address, or an offset the driver cannot bind at).
+    internal GpuBuffer? TryCreateView(ulong offset, ulong size)
+    {
+        if (_mapped != null || _backing is null || _deviceAddress == 0 || _handle.Handle == 0 ||
+            size == 0 || offset > Size || size > Size - offset || (_flags & BufferUsageFlags.ShaderDeviceAddressBit) == 0)
+        {
+            return null;
+        }
+
+        var vk = _device.Vk;
+        var sharedFamilies = _device.SharedQueueFamilies;
+        VkBuffer handle;
+        fixed (uint* families = sharedFamilies)
+        {
+            var bufferInfo = new BufferCreateInfo
+            {
+                SType = StructureType.BufferCreateInfo,
+                Size = size,
+                Usage = _flags,
+                SharingMode = sharedFamilies is { Length: > 1 } ? SharingMode.Concurrent : SharingMode.Exclusive,
+                QueueFamilyIndexCount = sharedFamilies is { Length: > 1 } ? (uint)sharedFamilies.Length : 0,
+                PQueueFamilyIndices = sharedFamilies is { Length: > 1 } ? families : null,
+            };
+            if (vk.CreateBuffer(_device.Device, &bufferInfo, null, out handle) != Result.Success)
+            {
+                return null;
+            }
+        }
+
+        vk.GetBufferMemoryRequirements(_device.Device, handle, out var requirements);
+        if ((_memoryOffset + offset) % requirements.Alignment != 0 || (requirements.MemoryTypeBits & (1u << (int)MemoryTypeIndex)) == 0 ||
+            offset + requirements.Size > _allocationSize ||
+            vk.BindBufferMemory(_device.Device, handle, _memory, _memoryOffset + offset) != Result.Success)
+        {
+            vk.DestroyBuffer(_device.Device, handle, null);
+            return null;
+        }
+
+        var addressInfo = new BufferDeviceAddressInfo { SType = StructureType.BufferDeviceAddressInfo, Buffer = handle };
+        var address = vk.GetBufferDeviceAddress(_device.Device, &addressInfo);
+        if (address == 0)
+        {
+            vk.DestroyBuffer(_device.Device, handle, null);
+            return null;
+        }
+
+        Interlocked.Increment(ref _backing.References);
+        return new GpuBuffer(this, handle, offset, size, address);
     }
 
     public VkBuffer Handle => _handle;
@@ -612,19 +713,23 @@ public unsafe class GpuBuffer : IDisposable
 
         DeviceFaultReport.Untrack(_deviceAddress);
         _device.InvalidateDescriptorResources();
-        if (_inSystemMemory)
-        {
-            _device.NoteSystemMemoryBuffer(_allocationSize, added: false);
-        }
-
         _device.Vk.DestroyBuffer(_device.Device, _handle, null);
-        if (_slab is { } slab)
+        // A trimmed view shares the memory of the buffer it was cut from: the last of them frees it.
+        if (_backing is null || Interlocked.Decrement(ref _backing.References) == 0)
         {
-            _device.Slabs.Release(slab);
-        }
-        else if (_memory.Handle != 0)
-        {
-            _device.FreeMemory(_memory);
+            if (_backing?.InSystemMemory ?? _inSystemMemory)
+            {
+                _device.NoteSystemMemoryBuffer(_backing?.Size ?? _allocationSize, added: false);
+            }
+
+            if (_slab is { } slab)
+            {
+                _device.Slabs.Release(slab);
+            }
+            else if (_memory.Handle != 0)
+            {
+                _device.FreeMemory(_memory);
+            }
         }
 
         _handle = default;
