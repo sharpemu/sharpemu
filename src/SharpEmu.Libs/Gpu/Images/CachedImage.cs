@@ -452,7 +452,12 @@ public sealed unsafe partial class CachedImage : IDisposable
         }
         else if (GuestRangeOverlap.Pages(held.Address, held.Size, address, size))
         {
-            _maybeCpuDirty = true;
+            // A definitely dirty image is uploaded again whatever its hash says; a maybe-dirty mark on top of it
+            // would send the next refresh down the hash path and skip that upload.
+            if (!_cpuDirty)
+            {
+                _maybeCpuDirty = true;
+            }
         }
         else
         {

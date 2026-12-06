@@ -190,6 +190,29 @@ public sealed unsafe class CachedImageTests : IClassFixture<HeadlessVulkanFixtur
         harness.AssertNoValidationMessages();
     }
 
+    // Horizon Zero Dawn: a byte write, then a write that only shares a page, left the image both definitely and maybe
+    // dirty; the refresh took the hash path, skipped the upload, and the next one failed to resolve the hash.
+    [Fact]
+    public void APageOnlyWriteDoesNotDowngradeADefinitelyDirtyImage()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var fatal = new FatalScope();
+        using var harness = new ImageTestHarness(_vulkan);
+        var imageBase = ArrayBackedSpace.Base + 0x800;
+        var image = harness.CreateImage(Color2D(64, 64, address: imageBase));
+        image.RefreshComplete();
+
+        image.InvalidateCpuWrite(imageBase + 0x100, 4);
+        image.InvalidateCpuWrite(ArrayBackedSpace.Base + 0x100, 0x10);
+
+        Assert.True(image.IsDefinitelyCpuDirty);
+        Assert.False(image.IsMaybeCpuDirty);
+        Assert.False(image.NeedsMaybeCpuHash);
+        image.RefreshComplete();
+        Assert.False(image.IsCpuDirty);
+        harness.AssertNoValidationMessages();
+    }
+
     [Fact]
     public void HashGuestEdges_ReadsThePartialPagesThroughTheBacking()
     {
