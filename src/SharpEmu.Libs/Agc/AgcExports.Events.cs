@@ -182,6 +182,15 @@ public static partial class AgcExports
         return ReturnPointer(ctx, 0);
     }
 
+    // AsyncCommandBuffer::setFlip(handle, index, mode, arg) takes the draw buffer's arguments and records the same
+    // packets: the interpreter handles the flip marker and its end-of-pipe label on either queue.
+    [SysAbiExport(
+        Nid = "ebixW91gpPw",
+        ExportName = "sceAgcAcbSetFlip",
+        Target = Generation.Gen5,
+        LibraryName = "libSceAgc")]
+    public static int AcbSetFlip(CpuContext ctx) => DcbSetFlip(ctx);
+
     [SysAbiExport(
         Nid = "w2rJhmD+dsE",
         ExportName = "sceAgcDriverAddEqEvent",

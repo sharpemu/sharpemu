@@ -752,6 +752,27 @@ public sealed class VideoOutFlipRequestTests : IDisposable
     }
 
     [Fact]
+    public void AnAsyncCommandBufferFlipRecordsTheDrawBufferPacketsAndSubmitsTheFlip()
+    {
+        const ulong buffer = MemoryBase + 0x300, data = MemoryBase + 0x500;
+        Assert.True(_context.TryWriteUInt64(buffer + 16, data));
+        Assert.True(_context.TryWriteUInt64(buffer + 24, data + 256));
+        _context[CpuRegister.Rdi] = buffer;
+        _context[CpuRegister.Rsi] = (uint)_handle;
+        _context[CpuRegister.Rdx] = unchecked((ulong)-1);
+        _context[CpuRegister.Rcx] = 1;
+        AgcExports.AcbSetFlip(_context);
+        Assert.Equal(data, _context[CpuRegister.Rax]);
+        var requestId = VideoOutExports.NextFlipRequestId - 1;
+        var words = new uint[64];
+        Assert.True(_memory.TryRead(data, System.Runtime.InteropServices.MemoryMarshal.AsBytes(words.AsSpan())));
+
+        var stream = new StreamRunner();
+        Assert.Equal(SubmissionProgress.Complete, stream.Run(words));
+        Assert.Equal(requestId, stream.Host.EndOfPipeWrites[^1].FlipRequestId);
+    }
+
+    [Fact]
     public void AbandonedReservationDoesNotPublishCompletion()
     {
         var before = FlipCount();
