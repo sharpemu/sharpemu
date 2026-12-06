@@ -1,0 +1,63 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using SharpEmu.HLE.GpuMemory;
+using SharpEmu.Libs.Gpu.Images;
+using SharpEmu.Libs.Tests.Gpu.Vulkan;
+using Xunit;
+
+namespace SharpEmu.Libs.Tests.Gpu.Images;
+
+public sealed class TextureOutsideGuestMemoryTests
+{
+    private static readonly ShaderImageShape Shape = new(false, false, false, false, TextureNumericClass.Float);
+
+    // Horizon Zero Dawn binds a stale table entry whose T# points past guest GPU memory; it must bind as null.
+    [Fact]
+    public void ATextureOutsideGuestMemoryBindsAsNull()
+    {
+        var words = RegisterWords.Texture(TrackerLayout.SpaceBytes + 0x1000_0000, GuestPixelFormat.Bits8_8_8_8UNorm, 256, 256);
+
+        var description = ImageRequestBuilders.Texture(words, Shape).Request.Description;
+
+        Assert.True(ImageDescription.IsEmptyRange(description.Data));
+    }
+
+    [Fact]
+    public void ATextureInsideGuestMemoryKeepsItsRange()
+    {
+        var words = RegisterWords.Texture(0x2_0000_0000, GuestPixelFormat.Bits8_8_8_8UNorm, 256, 256);
+
+        var description = ImageRequestBuilders.Texture(words, Shape).Request.Description;
+
+        Assert.Equal(0x2_0000_0000UL, description.Data.Address);
+    }
+
+    // A 1D T# has no height; Horizon Zero Dawn leaves 2352 in the field of a 1D array T# it never samples.
+    [Theory]
+    [InlineData(GuestImageType.Color1D)]
+    [InlineData(GuestImageType.Color1DArray)]
+    public void AOneDimensionalTextureIgnoresItsHeightField(GuestImageType type)
+    {
+        var words = RegisterWords.Texture(0x2_0000_0000, GuestPixelFormat.Bits8_8_8_8UNorm, 1128, 2352, type,
+            GuestTileMode.Depth, layers: 4);
+        var oneDimensional = new ShaderImageShape(false, false, false, false, TextureNumericClass.Float) { OneDimensional = true };
+
+        var description = ImageRequestBuilders.Texture(words, oneDimensional).Request.Description;
+
+        Assert.Equal(1u, description.Extent.Height);
+        Assert.Equal(1u, description.Extent.Depth);
+    }
+
+    // A depth swizzle has no layout for a block-compressed format; Horizon Zero Dawn leaves such words in a slot it skips.
+    [Fact]
+    public void ACompressedTextureWithADepthSwizzleBindsAsNull()
+    {
+        var words = RegisterWords.Texture(0x2_0000_0000, GuestPixelFormat.Bc7UNorm, 2776, 2350, GuestImageType.Color2D,
+            GuestTileMode.Depth, maxMip: 10, lastLevel: 10);
+
+        var description = ImageRequestBuilders.Texture(words, Shape).Request.Description;
+
+        Assert.True(ImageDescription.IsEmptyRange(description.Data));
+    }
+}

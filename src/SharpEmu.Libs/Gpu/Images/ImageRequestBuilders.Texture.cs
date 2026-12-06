@@ -274,6 +274,7 @@ public static partial class ImageRequestBuilders
     private readonly record struct TextureKey(uint W0, uint W1, uint W2, uint W3, uint W4, uint W5, uint W6, uint W7, ShaderImageShape Shape);
 
     private const int TextureCacheLimit = 8192;
+    private static int _outOfMemoryTextures;
 
     // Every texture binding of every draw resolves its T# here, and the tiled layout math
     // allocates several arrays each time; the result depends only on the words and shape
@@ -324,10 +325,14 @@ public static partial class ImageRequestBuilders
         var baseLevel = descriptor.BaseLevel;
         var lastLevel = descriptor.LastLevel;
         var type = TextureType(descriptor.Type);
+        // A 1D T# has no height: the hardware ignores the field, and games leave stale bits in it (Horizon Zero Dawn
+        // binds a 1D array T# reading 2352 rows for a texture its shader never samples).
+        if (type is GuestImageType.Color1D or GuestImageType.Color1DArray)
+            height = 1;
         // The hardware addresses a texture by its T#'s type whatever dimension the instruction names: a 2D instruction
         // reads a 1D texture's single row, and a 1D instruction reads a 2D texture one texel high. A Vulkan view needs an
         // image of its own dimension, so a linear one-row texture is made in the dimension the shader reads it by.
-        if (descriptor.Height == 0 && descriptor.TileMode == GuestTileMode.Linear &&
+        if (height == 1 && descriptor.TileMode == GuestTileMode.Linear &&
             !shape.Storage && !shape.Volume && !shape.Cube && !shape.Multisampled)
         {
             type = (type, shape.OneDimensional) switch
@@ -398,6 +403,22 @@ public static partial class ImageRequestBuilders
         }
         else
         {
+            // The hardware has no swizzle for this format (a depth swizzle of a block-compressed format): the T# describes
+            // no texture, and a shader that sampled it would fault on the console too. Games leave such words in slots
+            // their shaders skip (Horizon Zero Dawn 0x1A6BA386452A2E45), so it binds as null.
+            if (!volume && tile != GuestTileMode.Linear && !TileGeometry.TryGetTextureBlockLayout(format, tile, false, out _))
+            {
+                if (Interlocked.Increment(ref _outOfMemoryTextures) <= 16)
+                {
+                    Console.Error.WriteLine(
+                        $"[GPU][WARN] Texture descriptor with no hardware layout binds as null: hash=0x{shaderHash:X16} image={imageIndex} " +
+                        $"address=0x{address:X} type={type} format={format} extent={width}x{height} tile={tile} " +
+                        $"words={string.Join(",", padded.ToArray().Select(word => word.ToString("X8")))}");
+                }
+
+                return NullTextureResolution(shape);
+            }
+
             pitch = TileGeometry.TexturePitch(format, width, tile);
             size = TileGeometry.TextureTotalSize(format, width, height, volume ? depth : imageLayers, levels, tile, volume);
         }
@@ -493,6 +514,24 @@ public static partial class ImageRequestBuilders
                 description.Metadata.ColorMetadataBaseLayer = volume ? 0 : view.BaseLayer;
             }
         }
+        // A T# whose texels lie outside guest GPU memory cannot name a texture the game wrote: it is a table entry the
+        // shader loads but does not sample on this draw (stale or never initialized). It binds as null, as a T# with a
+        // zero address does, instead of stopping on the image store's range check.
+        if (!description.Data.IsValid ||
+            (description.HasStencil && !description.Stencil.IsValid) ||
+            (description.Metadata.Kind != MetadataKind.None && !description.Metadata.Range.IsValid))
+        {
+            if (Interlocked.Increment(ref _outOfMemoryTextures) <= 16)
+            {
+                Console.Error.WriteLine(
+                    $"[GPU][WARN] Texture descriptor outside guest GPU memory binds as null: hash=0x{shaderHash:X16} image={imageIndex} " +
+                    $"address=0x{description.Data.Address:X} size=0x{description.Data.Size:X} type={type} format={description.GuestFormat} " +
+                    $"extent={width}x{height} tile={tile} words={string.Join(",", padded.ToArray().Select(word => word.ToString("X8")))}");
+            }
+
+            return NullTextureResolution(shape);
+        }
+
         var request = new ImageRequest(description, view, storage ? ImageRole.StorageImage : ImageRole.Texture);
         if (ImageClearTrace.Enabled && volume)
         {

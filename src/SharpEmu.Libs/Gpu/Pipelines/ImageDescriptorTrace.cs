@@ -28,14 +28,48 @@ internal sealed class ImageDescriptorTrace
         }
     }
 
+    private static void RecordTraced(ShaderSource shader, ShaderResourcePlan plan, ResourceSnapshot snapshot)
+    {
+        using var output = new StringWriter();
+        output.WriteLine($"[GPU][TRACE] DescriptorTrace hash=0x{shader.Hash:X16} stage={shader.Label} images={snapshot.Images.Length} " +
+            $"userData={string.Join(',', snapshot.UserData.Select(word => word.ToString("X8")))}");
+        for (var index = 0; index < Math.Min(plan.Info.Images.Count, snapshot.Images.Length); index++)
+        {
+            var resource = plan.Info.Images[index];
+            var source = resource.Source < plan.DescriptorSources.Count ? plan.DescriptorSources[(int)resource.Source] : null;
+            output.WriteLine($"[GPU][TRACE] DescriptorTrace image={index} source={resource.Source} indirect={source?.IndirectImage != null} " +
+                $"words={string.Join(',', snapshot.Images[index].Select(word => word.ToString("X8")))} " +
+                $"dwords={(source is null ? "" : string.Join(',', source.Dwords.Select(value => $"{value.Kind}:0x{value.Payload:X}")))}");
+        }
+        for (var slot = 0; slot < plan.TableReads.Count; slot++)
+        {
+            var read = plan.TableReads[slot];
+            var value = read.Value;
+            var memory = (uint)value.MemoryIndex < (uint)plan.Memory.Count ? plan.Memory[value.MemoryIndex] : null;
+            var word = read.FlatOffset < snapshot.FlattenedResourceTable.Length ? $"0x{snapshot.FlattenedResourceTable[(int)read.FlatOffset]:X8}" : "none";
+            output.WriteLine($"[GPU][TRACE] DescriptorTrace slot=0x{slot:X} flat={read.FlatOffset} kind={value.Kind} memory={value.MemoryIndex} " +
+                $"pc=0x{memory?.Pc ?? 0:X} offset={memory?.Offset ?? 0} component={memory?.ComponentIndex ?? 0} " +
+                $"operands={string.Join(',', value.Operands.Select(operand => $"{operand.Kind}:0x{operand.Payload:X}"))} value={word}");
+        }
+        Console.Error.Write(output.ToString());
+    }
+
     internal static void WriteHistory()
     {
         if (!ImageClearTrace.Enabled) return;
         lock (_gate) _recent.WriteTo(Console.Error, "ImageDescriptorHistory");
     }
 
+    // SHARPEMU_TRACE_DESCRIPTOR_HASH=<hex>: print every image descriptor of one shader with the table reads it came from.
+    private static readonly ulong? _tracedHash = ulong.TryParse(
+        Environment.GetEnvironmentVariable("SHARPEMU_TRACE_DESCRIPTOR_HASH")?.Replace("0x", "", StringComparison.OrdinalIgnoreCase),
+        System.Globalization.NumberStyles.HexNumber, null, out var traced) ? traced : null;
+    private static int _tracedRecords;
+
     internal void Record(ShaderSource shader, ShaderResourcePlan plan, ResourceSnapshot snapshot)
     {
+        if (_tracedHash is { } tracedHash && tracedHash == shader.Hash && Interlocked.Increment(ref _tracedRecords) <= 24)
+            RecordTraced(shader, plan, snapshot);
         if (!ImageClearTrace.Enabled) return;
         for (var index = 0; index < Math.Min(plan.Info.Images.Count, snapshot.Images.Length); index++)
         {
