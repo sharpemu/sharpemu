@@ -36,6 +36,26 @@ public sealed class PageGuardTests : IDisposable
     }
 
     [Fact]
+    public void WriteWatchLimit_NamesTheHoldersInTheFatalMessage()
+    {
+        using var guard = new PageGuard(_space);
+        var described = new List<ulong>();
+        guard.RegisterWatchDescriber(address => { described.Add(address); return "holder-one: slot 7"; });
+        guard.RegisterWatchDescriber(_ => throw new InvalidOperationException("broken describer"));
+        for (var count = 0; count < 127; count++)
+            guard.AddWatch(0x10000, 0x1000, blockReads: false);
+        Assert.Empty(_fatals);
+
+        guard.AddWatch(0x10000, 0x1000, blockReads: false);
+
+        var fatal = Assert.Single(_fatals);
+        Assert.Contains("Cannot add a write watch. The count is at its limit at 0x0000000000010000.", fatal);
+        Assert.Contains("holder-one: slot 7", fatal);
+        Assert.Contains("broken describer", fatal);
+        Assert.Equal(new[] { 0x10000UL }, described);
+    }
+
+    [Fact]
     public void AddWatch_CoalescesPagesIntoOneProtectCall()
     {
         using var guard = new PageGuard(_space);

@@ -57,6 +57,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         _reportAllocationFailure = () => ReportImageMemory("allocation-failure", true);
         _scheduler = scheduler;
         _pages = pages;
+        pages.RegisterWatchDescriber(DescribeImageWatches);
         _bufferCache = bufferCache;
         _backing = backing;
         _readbackLinearImages = readbackLinearImages;
@@ -64,6 +65,63 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         _tiler = new GpuTiler(device, scheduler, size => bufferCache.GetTransferRing(GpuBufferUsage.Stream, size));
         _backingPool = ImageBackingPool.Enabled ? new ImageBackingPool(device) : null;
         device.ReleaseIdleMemory = ReleaseIdleMemoryOnAllocationFailure;
+    }
+
+    // Diagnostic for a page whose watch count overflowed. It runs on the failing thread, which may hold the cache lock,
+    // so it reads the slots without locking and prints whatever it can.
+    internal string DescribeImageWatches(ulong address)
+    {
+        const int MaxLines = 200;
+        var text = new System.Text.StringBuilder();
+        try
+        {
+            var page = address & ~(TrackerLayout.PageBytes - 1);
+            var pageEnd = page + TrackerLayout.PageBytes;
+            var total = 0;
+            var groups = new Dictionary<(ulong Address, ulong Size, Format Format), int>();
+            var lines = new List<string>();
+            _slots.ForEach((identifier, image) =>
+            {
+                if (!image.IsWatched || image.WatchBegin >= pageEnd || image.WatchEnd <= page)
+                {
+                    return;
+                }
+
+                total++;
+                var description = image.Description;
+                groups[(description.Data.Address, description.Data.Size, description.PixelFormat)] =
+                    groups.GetValueOrDefault((description.Data.Address, description.Data.Size, description.PixelFormat)) + 1;
+                if (lines.Count >= MaxLines)
+                {
+                    return;
+                }
+
+                var held = description.HeldGuestRange;
+                var uses = image.Uses;
+                lines.Add($"  slot={identifier.Index}/{identifier.Generation} data=0x{description.Data.Address:X}+0x{description.Data.Size:X} " +
+                    $"held=0x{held.Address:X}+0x{held.Size:X} watch=0x{image.WatchBegin:X}..0x{image.WatchEnd:X} first_level={description.FirstLevel} " +
+                    $"levels={description.Resources.Levels} layers={description.Resources.Layers} extent={description.Extent.Width}x{description.Extent.Height}x{description.Extent.Depth} " +
+                    $"type={description.Type} format={description.PixelFormat} tile={description.TileMode} samples={description.Samples} " +
+                    $"uses=[texture={uses.Texture} storage={uses.Storage} render_target={uses.RenderTarget} depth={uses.DepthTarget}] " +
+                    $"gpu_modified={image.IsGpuModified} last_access_tick={image.LastAccessTick}");
+            });
+            text.AppendLine($"GuestImageCache: {total} registered image(s) watch the page at 0x{page:X16} ({lines.Count} listed)");
+            foreach (var line in lines)
+            {
+                text.AppendLine(line);
+            }
+
+            foreach (var ((groupAddress, groupSize, format), count) in groups.OrderByDescending(group => group.Value))
+            {
+                text.AppendLine($"  group data=0x{groupAddress:X}+0x{groupSize:X} format={format} count={count}");
+            }
+        }
+        catch (Exception exception)
+        {
+            text.AppendLine($"GuestImageCache describer failed: {exception.GetType().Name}: {exception.Message}");
+        }
+
+        return text.ToString().TrimEnd();
     }
 
     public ulong TotalUsedMemory => _totalUsedMemory;

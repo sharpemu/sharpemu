@@ -49,7 +49,22 @@ public sealed class GuestPageTracker
     private List<TrackedRegion> _pendingGpuProtections = [];
     private List<TrackedRegion> _applyingGpuProtections = [];
 
-    public GuestPageTracker(PageGuard pages) => _pages = pages;
+    public GuestPageTracker(PageGuard pages)
+    {
+        _pages = pages;
+        pages.RegisterWatchDescriber(DescribeWatches);
+    }
+
+    private string DescribeWatches(ulong address)
+    {
+        var index = address / BlockBytes;
+        if (index >= (ulong)_regions.Length || Volatile.Read(ref _regions[index]) is not { } region)
+        {
+            return $"GuestPageTracker (buffers and tracked memory): no region at 0x{address:X16}";
+        }
+
+        return $"GuestPageTracker (buffers and tracked memory; at most one write watch and one read watch per page): {region.DescribePage(address)}";
+    }
 
     public bool DefersGpuWriteProtection { get; set; }
 
