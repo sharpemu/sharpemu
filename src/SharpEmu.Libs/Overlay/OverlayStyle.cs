@@ -48,6 +48,7 @@ public static class OverlayStyle
     public const float BannerMargin = 14;
     public const float BannerPadding = 18;
     public const float BannerRightMargin = 28;
+    public const float PanelRadius = BannerHeight / 2;
 
     public static readonly SKColor Notice = new(0xF5, 0xC4, 0x6E);
 
