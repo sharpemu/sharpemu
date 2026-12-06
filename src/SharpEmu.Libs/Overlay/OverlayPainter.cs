@@ -60,6 +60,12 @@ public sealed partial class OverlayPainter : IDisposable
         Outline(new SKRect(0, 0, width, height), 0, Palette.Raised);
     }
 
+    public void Banner(SKRect bounds, float radius)
+    {
+        RoundRect(bounds, radius, Palette.Background);
+        Outline(bounds, radius, Palette.Raised);
+    }
+
     public void Band(SKRect rect, bool lineAbove)
     {
         Rect(rect, Palette.Menu);

@@ -11,7 +11,7 @@ public abstract class OverlayLayer
 
     private long _revision;
 
-    public long Revision => Interlocked.Read(ref _revision);
+    public virtual long Revision => Interlocked.Read(ref _revision);
 
     public virtual int Order => 0;
 
