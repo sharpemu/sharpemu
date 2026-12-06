@@ -331,6 +331,11 @@ jobs:
       actions: read
       contents: read
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
       - name: Download build artifacts
         uses: actions/download-artifact@v8
         with:
@@ -393,6 +398,11 @@ jobs:
               exit 1
             fi
 
+            local previous changes
+            previous="$(STREAM="${stream}" TAG="${tag}" GH_TOKEN="${SOURCE_TOKEN}" gh api "repos/${NIGHTLY_REPO}/releases?per_page=100" \
+              --jq '[.[] | select(.tag_name | test("^" + env.STREAM + "-[0-9a-f]{7,40}$")) | select(.tag_name != env.TAG) | (.body // "") | capture("Commit: (?<sha>[0-9a-f]{40})").sha] | first // empty')"
+            changes="$(GH_TOKEN="${SOURCE_TOKEN}" bash .github/scripts/release-changes.sh "${GITHUB_REPOSITORY}" "${previous}" "${GITHUB_SHA}" 100)"
+
             {
               printf 'Source: %s\n' "${GITHUB_REPOSITORY}"
               printf 'Commit: %s\n' "${GITHUB_SHA}"
@@ -400,6 +410,9 @@ jobs:
               printf 'Expires: %s\n' "${expires}"
               printf 'Version: %s\n' "${VERSION}"
               printf 'Run: %s\n' "${RUN_URL}"
+              if [ -n "${changes}" ]; then
+                printf '\n## Changes\n\n%s\n' "${changes}"
+              fi
             } > "notes-${stream}.md"
 
             GH_TOKEN="${NIGHTLY_TOKEN}" gh release create "${tag}" "${archive}" \
