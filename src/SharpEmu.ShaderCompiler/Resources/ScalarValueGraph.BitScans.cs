@@ -1,11 +1,139 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.ShaderCompiler.Ir;
+
 namespace SharpEmu.ShaderCompiler.Resources;
 
 public sealed partial class ScalarValueGraph
 {
     private readonly Dictionary<ScalarValue, uint> _bitScanInstructions = [];
+
+    // Whether targetBlock cannot be reached with selector equal to -1 (0xFFFFFFFF), either because the bit-scan input
+    // is guarded against zero before the scan or because every path from the scan to targetBlock branches away on -1.
+    internal bool ExcludesNoBitScanResult(ScalarValue selector, int targetBlock)
+    {
+        if (HasNonZeroBitScanInput(selector))
+        {
+            return true;
+        }
+
+        if (targetBlock < 0 || !_bitScanInstructions.TryGetValue(selector, out var instructionAddress))
+        {
+            return false;
+        }
+
+        var scanBlock = ControlFlow.BlockOf(instructionAddress);
+        if (scanBlock < 0 || targetBlock == scanBlock)
+        {
+            return false;
+        }
+
+        var instructions = Program.Instructions;
+        if (instructions.Any(static instruction => instruction.Opcode is "SSetpcB64" or "SSwappcB64" or "SRfeB64" or
+            "SCbranchJoin" or "SCbranchIFork" or "SCbranchGFork"))
+        {
+            return false;
+        }
+
+        var blockCount = ControlFlow.Blocks.Count;
+        var reachableWithoutScan = new bool[blockCount];
+        if (scanBlock != 0)
+        {
+            var entryQueue = new Queue<int>();
+            reachableWithoutScan[0] = true;
+            entryQueue.Enqueue(0);
+            while (entryQueue.TryDequeue(out var current))
+            {
+                foreach (var successor in ControlFlow.Successors[current])
+                {
+                    if (successor == scanBlock || reachableWithoutScan[successor])
+                    {
+                        continue;
+                    }
+
+                    if (successor == targetBlock)
+                    {
+                        return false;
+                    }
+
+                    reachableWithoutScan[successor] = true;
+                    entryQueue.Enqueue(successor);
+                }
+            }
+        }
+
+        var lastByBlock = new Gen5ShaderInstruction?[blockCount];
+        var instructionPcs = new HashSet<uint>(instructions.Count);
+        foreach (var instruction in instructions)
+        {
+            instructionPcs.Add(instruction.Pc);
+            var owner = ControlFlow.BlockOf(instruction.Pc);
+            if (owner >= 0)
+            {
+                lastByBlock[owner] = instruction;
+            }
+        }
+
+        // Rewrite in ShaderResourcePlan.Extract clones loop phis and interns a sibling scan node at the same PC, while
+        // BranchConditions keeps the original node built during graph construction.
+        var replacements = new Dictionary<ScalarValue, ScalarValue>();
+        foreach (var (scanNode, scanPc) in _bitScanInstructions)
+        {
+            if (scanPc == instructionAddress)
+            {
+                replacements[scanNode] = Constant(uint.MaxValue);
+            }
+        }
+        var visited = new bool[blockCount];
+        var pending = new Queue<int>();
+        visited[scanBlock] = true;
+        pending.Enqueue(scanBlock);
+        var resolver = Gen5IrBranchResolver.Instance;
+
+        while (pending.TryDequeue(out var current))
+        {
+            if (!reachableWithoutScan[current] && lastByBlock[current] is { } last &&
+                resolver.IsConditional(last) && resolver.TryGetBranchTarget(last, out var target) &&
+                instructionPcs.Contains(target) && ControlFlow.BlockByStartPc.TryGetValue(target, out var takenBlock) &&
+                current + 1 < blockCount && BranchConditions.TryGetValue(last.Pc, out var condition))
+            {
+                var evaluated = Substitute(condition, replacements, new Dictionary<ScalarValue, ScalarValue>());
+                if (evaluated.IsConstant)
+                {
+                    var feasible = evaluated.Payload != 0 ? takenBlock : current + 1;
+                    if (feasible == targetBlock)
+                    {
+                        return false;
+                    }
+
+                    if (!visited[feasible])
+                    {
+                        visited[feasible] = true;
+                        pending.Enqueue(feasible);
+                    }
+
+                    continue;
+                }
+            }
+
+            foreach (var successor in ControlFlow.Successors[current])
+            {
+                if (successor == targetBlock)
+                {
+                    return false;
+                }
+
+                if (!visited[successor])
+                {
+                    visited[successor] = true;
+                    pending.Enqueue(successor);
+                }
+            }
+        }
+
+        return true;
+    }
 
     internal bool HasNonZeroBitScanInput(ScalarValue selector)
     {
