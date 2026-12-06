@@ -206,8 +206,22 @@ internal static unsafe partial class VulkanVideoPresenter
     internal static bool ShaderPrewarmBackgroundSpent => ShaderPrewarmBackgroundEnds(ShaderPrewarmInBackground,
         System.Diagnostics.Stopwatch.GetElapsedTime(Volatile.Read(ref _shaderPrewarmBackgroundSince)), ShaderPrewarmBackgroundBudget);
 
-    internal static bool ShaderPrewarmHoldEnds(bool decided, bool running, TimeSpan held, TimeSpan budget) =>
-        (decided && !running) || held >= budget;
+    // The budget does not end the hold while a compute record that earlier sessions first used within this many seconds is
+    // still uncompiled: those are what the game asks for on its way into the world (Yotei's world entry is ~100-150 s into a
+    // warm session). On a slow host the prewarm had compiled none of them at the budget (a laptop cold first boot, 2403),
+    // and the first world frame then compiled them while the window stood still for 156 s; held here, the splash shows
+    // their progress and the prewarm's workers compile them side by side. On India they are mostly done at the budget.
+    internal static readonly float ShaderPrewarmHoldHorizonSeconds = 120f;
+
+    // The held-for records (StartBy within the horizon) not compiled yet; the prewarm counts them down.
+    private static int _shaderPrewarmDueLeft;
+
+    internal static void SetShaderPrewarmDue(int count) => Volatile.Write(ref _shaderPrewarmDueLeft, count);
+
+    internal static void NoteShaderPrewarmDueDone() => Interlocked.Decrement(ref _shaderPrewarmDueLeft);
+
+    internal static bool ShaderPrewarmHoldEnds(bool decided, bool running, TimeSpan held, TimeSpan budget, int dueLeft = 0) =>
+        (decided && !running) || (held >= budget && dueLeft <= 0);
 
     internal static void WaitForShaderPrewarm(string holder)
     {
@@ -223,7 +237,8 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             while (_thread is not null &&
                    !ShaderPrewarmHoldEnds(_shaderPrewarmDecided, _shaderPrewarmRunning,
-                       System.Diagnostics.Stopwatch.GetElapsedTime(started), ShaderPrewarmHoldBudget) &&
+                       System.Diagnostics.Stopwatch.GetElapsedTime(started), ShaderPrewarmHoldBudget,
+                       Volatile.Read(ref _shaderPrewarmDueLeft)) &&
                    !_closed && _presenterStartupFailure is null &&
                    !HostSessionControl.IsShutdownRequested && !Volatile.Read(ref _presenterCloseRequested))
             {
@@ -242,7 +257,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     var total = Volatile.Read(ref _shaderPrewarmTotal);
                     var done = Volatile.Read(ref _shaderPrewarmProgress);
                     Console.Error.WriteLine(
-                        $"[LOADER][INFO] Shader prewarm: {done}/{total} ({(total == 0 ? 0 : done * 100 / total)}%)");
+                        $"[LOADER][INFO] Shader prewarm: {done}/{total} ({(total == 0 ? 0 : done * 100 / total)}%) " +
+                        $"due_left={Volatile.Read(ref _shaderPrewarmDueLeft)}");
                 }
             }
         }

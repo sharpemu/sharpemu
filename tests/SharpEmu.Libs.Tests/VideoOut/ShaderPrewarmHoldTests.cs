@@ -28,6 +28,25 @@ public sealed class ShaderPrewarmHoldTests
     public void HoldEndsAtTheBudgetWhileThePrewarmStillRuns() =>
         Assert.True(VulkanVideoPresenter.ShaderPrewarmHoldEnds(decided: true, running: true, Budget, Budget));
 
+    // At the budget the hold goes on while records earlier sessions used on the way into the world are uncompiled: on a slow
+    // host the first world frame compiled them inline and stood still for 156 s (laptop 2403).
+    [Fact]
+    public void HoldLastsAtTheBudgetWhileRecordsDueBeforeTheWorldAreLeft() =>
+        Assert.False(VulkanVideoPresenter.ShaderPrewarmHoldEnds(decided: true, running: true, Budget, Budget, dueLeft: 5));
+
+    [Fact]
+    public void HoldEndsAtTheBudgetOnceTheRecordsDueBeforeTheWorldAreDone() =>
+        Assert.True(VulkanVideoPresenter.ShaderPrewarmHoldEnds(decided: true, running: true, Budget, Budget, dueLeft: 0));
+
+    [Fact]
+    public void HoldEndsWhenThePrewarmFinishesWithRecordsLeft() =>
+        Assert.True(VulkanVideoPresenter.ShaderPrewarmHoldEnds(decided: true, running: false, Budget, Budget, dueLeft: 5));
+
+    // Yotei's warm world entry is ~100-150 s into a session; the horizon covers the load, not the whole recorded play.
+    [Fact]
+    public void HoldHorizonCoversTheWayIntoTheWorld() =>
+        Assert.InRange(VulkanVideoPresenter.ShaderPrewarmHoldHorizonSeconds, 90f, 180f);
+
     // Long enough for a new translator's whole prewarm (28.7 s on India, 7721), short of the 224 s driver-compile hold.
     [Fact]
     public void BudgetCoversANewTranslatorsPrewarm() =>

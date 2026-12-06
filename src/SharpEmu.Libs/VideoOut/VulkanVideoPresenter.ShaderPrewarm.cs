@@ -182,6 +182,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             Volatile.Write(ref _shaderPrewarmTotal, pending.Count + graphics.Count);
+            SetShaderPrewarmDue(pending.Count(static item => item.StartBy <= ShaderPrewarmHoldHorizonSeconds));
             Volatile.Write(ref _shaderPrewarmProgress, 0);
             Volatile.Write(ref _shaderPrewarmComputeTotal, pending.Count);
             Interlocked.Add(ref _shaderPrewarmGraphicsTotal, graphics.Count);
@@ -225,6 +226,10 @@ internal static unsafe partial class VulkanVideoPresenter
                         finally
                         {
                             work.Release(gate);
+                            if (item.StartBy <= ShaderPrewarmHoldHorizonSeconds)
+                            {
+                                NoteShaderPrewarmDueDone();
+                            }
                         }
 
                         if (compiled)
