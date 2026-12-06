@@ -218,7 +218,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _commandBuffer = CurrentRecordingBuffer();
             RecordUpload(imageIndex, frameSlot);
             var waitStage = PipelineStageFlags.TransferBit;
-            RecordOverlayLayers(imageIndex, frameSlot, systemOnly: true);
+            RecordOverlayLayers(imageIndex, frameSlot, paused.IsHdr, systemOnly: true);
             if (PerfOverlay.DrawOnScreen)
             {
                 RecordOverlayBlit(imageIndex, frameSlot);

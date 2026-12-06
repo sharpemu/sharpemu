@@ -16,6 +16,9 @@ internal static unsafe partial class VulkanVideoPresenter
     private sealed partial class Presenter
     {
         private const uint MaxLayerDescriptorSets = 64;
+        private const int PqLutSize = 16384;
+
+        private static readonly float[] SrgbToLinear = BuildSrgbToLinear();
 
         private readonly Dictionary<OverlayLayer, LayerTarget> _layerTargets = new(ReferenceEqualityComparer.Instance);
         private readonly List<LayerDraw> _layerDraws = [];
@@ -25,6 +28,8 @@ internal static unsafe partial class VulkanVideoPresenter
         private Pipeline _layerPipeline;
         private DescriptorPool _layerDescriptorPool;
         private Sampler _layerSampler;
+        private readonly byte[] _pqLut = new byte[PqLutSize];
+        private float _pqLutWhiteLevel = -1;
 
         private sealed class LayerTarget
         {
@@ -37,7 +42,9 @@ internal static unsafe partial class VulkanVideoPresenter
             public int UsedHeight;
             public long ImageRevision = -1;
             public long PixelsRevision = -1;
+            public bool ImagePq;
             public byte[] Pixels = [];
+            public byte[] PqPixels = [];
             public VkBuffer[] Staging = [];
             public DeviceMemory[] StagingMemory = [];
             public nint[] StagingMapped = [];
@@ -50,8 +57,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 ? Format.B8G8R8A8Srgb
                 : Format.B8G8R8A8Unorm;
 
-        private void RecordOverlayLayers(uint imageIndex, int frameSlot, bool systemOnly = false)
+        private void RecordOverlayLayers(uint imageIndex, int frameSlot, bool hdrFrame, bool systemOnly = false)
         {
+            var pq = hdrFrame && _hdrOutputActive;
             _layerDraws.Clear();
             foreach (var layer in OverlayLayers.Snapshot())
             {
@@ -81,7 +89,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     continue;
                 }
 
-                if (target.ImageRevision != revision)
+                if (target.ImageRevision != revision || target.ImagePq != pq)
                 {
                     if (target.PixelsRevision != revision)
                     {
@@ -95,8 +103,9 @@ internal static unsafe partial class VulkanVideoPresenter
                         target.PixelsRevision = revision;
                     }
 
-                    RecordLayerUpload(target, frameSlot);
+                    RecordLayerUpload(target, frameSlot, pq);
                     target.ImageRevision = revision;
+                    target.ImagePq = pq;
                 }
 
                 _layerDraws.Add(new LayerDraw(
@@ -124,6 +133,60 @@ internal static unsafe partial class VulkanVideoPresenter
                 bgra[offset] = (byte)Math.Min(255, (bgra[offset] * 255 + alpha / 2) / alpha);
                 bgra[offset + 1] = (byte)Math.Min(255, (bgra[offset + 1] * 255 + alpha / 2) / alpha);
                 bgra[offset + 2] = (byte)Math.Min(255, (bgra[offset + 2] * 255 + alpha / 2) / alpha);
+            }
+        }
+
+        private static float[] BuildSrgbToLinear()
+        {
+            var table = new float[256];
+            for (var index = 0; index < table.Length; index++)
+            {
+                var value = index / 255.0;
+                table[index] = (float)(value <= 0.04045 ? value / 12.92 : Math.Pow((value + 0.055) / 1.055, 2.4));
+            }
+
+            return table;
+        }
+
+        private void EnsurePqLut()
+        {
+            if (_pqLutWhiteLevel == _hdrSdrWhiteLevel)
+            {
+                return;
+            }
+
+            const double m1 = 2610.0 / 16384.0;
+            const double m2 = 2523.0 / 32.0;
+            const double c1 = 3424.0 / 4096.0;
+            const double c2 = 2413.0 / 128.0;
+            const double c3 = 2392.0 / 128.0;
+            var whiteNits = _hdrSdrWhiteLevel * 80.0;
+            for (var index = 0; index < PqLutSize; index++)
+            {
+                var luminance = Math.Pow(index / (double)(PqLutSize - 1) * whiteNits / 10000.0, m1);
+                var code = Math.Pow((c1 + c2 * luminance) / (1 + c3 * luminance), m2);
+                _pqLut[index] = (byte)Math.Clamp((int)Math.Round(code * 255), 0, 255);
+            }
+
+            _pqLutWhiteLevel = _hdrSdrWhiteLevel;
+        }
+
+        private void EncodePq(ReadOnlySpan<byte> source, Span<byte> destination)
+        {
+            EnsurePqLut();
+            const float scale = PqLutSize - 1;
+            for (var offset = 0; offset < source.Length; offset += 4)
+            {
+                var blue = SrgbToLinear[source[offset]];
+                var green = SrgbToLinear[source[offset + 1]];
+                var red = SrgbToLinear[source[offset + 2]];
+                var red2020 = 0.627404f * red + 0.329283f * green + 0.043313f * blue;
+                var green2020 = 0.069097f * red + 0.919540f * green + 0.011362f * blue;
+                var blue2020 = 0.016391f * red + 0.088013f * green + 0.895595f * blue;
+                destination[offset] = _pqLut[(int)(Math.Clamp(blue2020, 0f, 1f) * scale + 0.5f)];
+                destination[offset + 1] = _pqLut[(int)(Math.Clamp(green2020, 0f, 1f) * scale + 0.5f)];
+                destination[offset + 2] = _pqLut[(int)(Math.Clamp(red2020, 0f, 1f) * scale + 0.5f)];
+                destination[offset + 3] = source[offset + 3];
             }
         }
 
@@ -475,9 +538,20 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
-        private void RecordLayerUpload(LayerTarget target, int frameSlot)
+        private void RecordLayerUpload(LayerTarget target, int frameSlot, bool pq)
         {
             var pixels = target.Pixels;
+            if (pq)
+            {
+                if (target.PqPixels.Length != pixels.Length)
+                {
+                    target.PqPixels = new byte[pixels.Length];
+                }
+
+                EncodePq(pixels, target.PqPixels);
+                pixels = target.PqPixels;
+            }
+
             fixed (byte* source = pixels)
             {
                 System.Buffer.MemoryCopy(
