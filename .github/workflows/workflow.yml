@@ -256,6 +256,7 @@ jobs:
       - name: Build release notes
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
           MAX_COMMITS: 200
           RELEASE_TAG: ${{ needs.init.outputs.release-tag }}
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}
@@ -265,15 +266,7 @@ jobs:
           set -euo pipefail
 
           previous_tag="$(git describe --tags --abbrev=0 --match 'v*' "${RELEASE_TAG}^" 2>/dev/null || true)"
-
-          if [ -n "${previous_tag}" ]; then
-            range="${previous_tag}..${RELEASE_TAG}"
-          else
-            range="${RELEASE_TAG}"
-          fi
-
-          git log --no-merges --reverse --pretty=tformat:"%H%x1f%h%x1f%s" "${range}" > commits.txt
-          total="$(wc -l < commits.txt)"
+          changes="$(bash .github/scripts/release-changes.sh "${GITHUB_REPOSITORY}" "${previous_tag}" "${RELEASE_TAG}" "${MAX_COMMITS}")"
 
           {
             printf 'Automated SharpEmu v%s build for commit [`%s`](%s/commit/%s).\n\n' \
@@ -285,16 +278,10 @@ jobs:
               printf '## Changes\n\n'
             fi
 
-            if [ "${total}" -eq 0 ]; then
+            if [ -z "${changes}" ]; then
               printf '_No commits since %s._\n' "${previous_tag}"
             else
-              head -n "${MAX_COMMITS}" commits.txt | while IFS=$'\x1f' read -r sha short subject; do
-                printf -- '- %s ([`%s`](%s/commit/%s))\n' "${subject}" "${short}" "${REPO_URL}" "${sha}"
-              done
-
-              if [ "${total}" -gt "${MAX_COMMITS}" ]; then
-                printf '\n_…and %s more commits._\n' "$((total - MAX_COMMITS))"
-              fi
+              printf '%s\n' "${changes}"
             fi
 
             printf '\n'
