@@ -340,6 +340,14 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
                 ReleaseImage(result);
                 result = ResourceSlotIdentifier.Invalid;
             }
+            else if (IsUnmappedSupersetOfStreamedChain(request, resolved))
+            {
+                // The image holds finer levels of the chain than the request needs, and the game streamed them out: a refresh
+                // of it would read unmapped memory. The request's own image holds only the levels still mapped.
+                resolved.Binding.NeedsRebind |= resolved.Binding.IsBound || resolved.Binding.IsTarget;
+                ReleaseImage(result);
+                result = ResourceSlotIdentifier.Invalid;
+            }
             else if (!resolved.SupportsViewType(request.View) &&
                      resolved.Description.Extent.Height == 1 && resolved.Description.Extent.Depth == 1 &&
                      ((resolved.Backing.ImageType == ImageType.Type1D &&
@@ -501,6 +509,20 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         }
 
         return false;
+    }
+
+    // A read-only copy of a streamed chain that starts at a finer level than the request serves it through a rebased view
+    // only while the memory of its levels stays mapped. The levels the copy holds are those of its held range.
+    private bool IsUnmappedSupersetOfStreamedChain(in ImageRequest request, CachedImage cached)
+    {
+        if (request.Role != ImageRole.Texture || request.Description.FirstLevel == 0 || cached.Description.FirstLevel >= request.Description.FirstLevel ||
+            cached.IsGpuModified || cached.IsBufferModified || cached.Uses.RenderTarget || cached.Uses.Storage)
+        {
+            return false;
+        }
+
+        var held = cached.Description.HeldGuestRange;
+        return !_backing.IsBackedRange(held.Address, held.Size);
     }
 
     // Uploads guest changes of an image that was found earlier.
