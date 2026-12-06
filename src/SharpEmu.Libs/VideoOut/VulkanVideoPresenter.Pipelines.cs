@@ -2365,6 +2365,16 @@ internal static unsafe partial class VulkanVideoPresenter
 
                     try
                     {
+                    // The prewarm can still be compiling this program after it released the game (ShaderPrewarmHoldBudget):
+                    // its pipeline is waited for and taken instead of compiled a second time beside it.
+                    if (!started.Linked && JoinPrewarmedComputePipeline(computeModule.Handle, bindings, usesPushDescriptors,
+                            bindlessHeap, requiredSubgroupSize) is { } joined)
+                    {
+                        Interlocked.Exchange(ref started.CompileMilliseconds, (long)Stopwatch.GetElapsedTime(started.StartTimestamp).TotalMilliseconds);
+                        started.CompletedTimestamp = ComputeCompileProfile.Start();
+                        return joined;
+                    }
+
                     // Each compile blocks its thread inside the Metal compiler service,
                     // so the number in flight is bounded instead of one thread per
                     // program the frame happens to touch.

@@ -636,6 +636,36 @@ internal static unsafe partial class VulkanVideoPresenter
             return true;
         }
 
+        // The prewarm's pipeline for this module and layout once its compile, if the prewarm is running one, ends; null when
+        // the prewarm builds none. The pipeline keeps to the requester's layouts: the handover key holds the set signature,
+        // heap use and subgroup size, so they are defined the same, and the prewarm's own layouts go.
+        private Pipeline? JoinPrewarmedComputePipeline(ulong module, List<DescriptorSetLayoutBinding> bindings, bool usesPushDescriptors,
+            bool bindlessHeap, uint requiredSubgroupSize)
+        {
+            if (!_shaderModuleCacheIdentities.TryGetValue(module, out var identity) ||
+                !_computePrewarmBuilds.TryGetValue(
+                    ComputeHandoverKey(identity, SetSignature(bindings, usesPushDescriptors), bindlessHeap, requiredSubgroupSize),
+                    out var build))
+            {
+                return null;
+            }
+
+            // On the request's compile thread, off the command stream, as its own compile would run.
+            build.Task.Wait();
+
+            if (!TakePrewarmedComputePipeline(module, bindings, usesPushDescriptors, bindlessHeap, requiredSubgroupSize, out var prewarmed))
+            {
+                return null;
+            }
+
+            Interlocked.Increment(ref _prewarmedComputeJoined);
+            _vk.DestroyPipelineLayout(_device, prewarmed.Layout, null);
+            _vk.DestroyDescriptorSetLayout(_device, prewarmed.SetLayout, null);
+            return prewarmed.Pipeline;
+        }
+
+        private int _prewarmedComputeJoined;
+
         private void DestroyPrewarmedComputePipeline(PrewarmedComputePipeline prewarmed)
         {
             _vk.DestroyPipeline(_device, prewarmed.Pipeline, null);
@@ -659,7 +689,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var taken = Volatile.Read(ref _prewarmedComputeTaken);
             if (taken + unclaimed != 0)
             {
-                Console.Error.WriteLine($"[LOADER][INFO] Prewarmed compute pipelines: taken={taken} unclaimed={unclaimed}");
+                Console.Error.WriteLine($"[LOADER][INFO] Prewarmed compute pipelines: taken={taken} joined={Volatile.Read(ref _prewarmedComputeJoined)} unclaimed={unclaimed}");
             }
         }
 
