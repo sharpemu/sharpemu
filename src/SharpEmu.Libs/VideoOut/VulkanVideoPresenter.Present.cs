@@ -189,7 +189,22 @@ internal static unsafe partial class VulkanVideoPresenter
     // Whether the game's hold at a prewarm ends: the prewarm was decided and is not running, or the hold used its budget.
     // The game runs while the prewarm goes on: its pool runs one item at a time (PrewarmPool).
     private static bool _shaderPrewarmInBackground;
+    private static long _shaderPrewarmBackgroundSince;
     internal static bool ShaderPrewarmInBackground => Volatile.Read(ref _shaderPrewarmInBackground);
+
+    // The prewarm compiles beside the game at most this long after the release, then stops: the records it takes are the
+    // ones sessions used soonest, so it covers the load to world entry, where the game itself uses little memory. In the
+    // world a background driver compile of a large module holds ~3 GB (a cold first boot sat 2.5-3 GB above the held run
+    // for 10+ min while ~700 records due up to 30 min into earlier sessions compiled one by one, India 7763-7765; a 16 GB
+    // laptop has no such room). What it leaves compiles at its first use, and the next boot's prewarm, not certified
+    // complete, takes it from the driver cache or compiles it again.
+    internal static readonly TimeSpan ShaderPrewarmBackgroundBudget = TimeSpan.FromSeconds(90);
+
+    internal static bool ShaderPrewarmBackgroundEnds(bool background, TimeSpan inBackground, TimeSpan budget) =>
+        background && inBackground >= budget;
+
+    internal static bool ShaderPrewarmBackgroundSpent => ShaderPrewarmBackgroundEnds(ShaderPrewarmInBackground,
+        System.Diagnostics.Stopwatch.GetElapsedTime(Volatile.Read(ref _shaderPrewarmBackgroundSince)), ShaderPrewarmBackgroundBudget);
 
     internal static bool ShaderPrewarmHoldEnds(bool decided, bool running, TimeSpan held, TimeSpan budget) =>
         (decided && !running) || held >= budget;
@@ -240,6 +255,7 @@ internal static unsafe partial class VulkanVideoPresenter
             if (stillRunning)
             {
                 Volatile.Write(ref _shaderPrewarmReleased, true);
+                Volatile.Write(ref _shaderPrewarmBackgroundSince, System.Diagnostics.Stopwatch.GetTimestamp());
                 Volatile.Write(ref _shaderPrewarmInBackground, true);
             }
         }

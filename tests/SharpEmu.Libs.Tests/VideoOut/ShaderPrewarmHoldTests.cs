@@ -32,4 +32,28 @@ public sealed class ShaderPrewarmHoldTests
     [Fact]
     public void BudgetCoversANewTranslatorsPrewarm() =>
         Assert.InRange(Budget, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(60));
+
+    // After the release the prewarm compiles beside the game only for a while: on a cold first boot it held ~700 records due
+    // up to 30 min into earlier sessions and kept 2.5-3 GB of driver memory beside the world for 10+ min (India 7763-7765).
+    private static readonly TimeSpan BackgroundBudget = VulkanVideoPresenter.ShaderPrewarmBackgroundBudget;
+
+    [Fact]
+    public void BackgroundGoesOnWithinItsBudget() =>
+        Assert.False(VulkanVideoPresenter.ShaderPrewarmBackgroundEnds(background: true, BackgroundBudget - TimeSpan.FromSeconds(1),
+            BackgroundBudget));
+
+    [Fact]
+    public void BackgroundEndsAtItsBudget() =>
+        Assert.True(VulkanVideoPresenter.ShaderPrewarmBackgroundEnds(background: true, BackgroundBudget, BackgroundBudget));
+
+    // A prewarm the game waited for to its end never ran in the background: nothing stops it.
+    [Fact]
+    public void AHeldPrewarmHasNoBackgroundBudget() =>
+        Assert.False(VulkanVideoPresenter.ShaderPrewarmBackgroundEnds(background: false, TimeSpan.FromHours(1), BackgroundBudget));
+
+    // The release comes ~45 s after the first submission and the world ~90 s later on India (136-150 s, 7763-7765): the
+    // budget covers that load, where the game itself holds little memory, and ends near world entry.
+    [Fact]
+    public void BackgroundBudgetEndsNearWorldEntry() =>
+        Assert.InRange(BackgroundBudget, TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(120));
 }

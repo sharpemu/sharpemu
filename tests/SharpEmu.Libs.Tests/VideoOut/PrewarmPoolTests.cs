@@ -204,4 +204,29 @@ public sealed class PrewarmPoolTests
         if (background) Assert.Equal(1, max);
         else Assert.True(max > 1, $"max {max}");
     }
+
+    // The pool stops once its stop condition holds (teardown, or the background budget spent): the item running ends, no
+    // other starts, and Stop finishes the lane.
+    [Fact]
+    public void AStoppedPoolStartsNoFurtherItem()
+    {
+        var ran = 0;
+        var stop = false;
+        var finished = 0;
+        var lane = new PrewarmPool.Lane(12,
+            (out float start) => { start = 0; return true; },
+            _ =>
+            {
+                if (Interlocked.Increment(ref ran) == 3) Volatile.Write(ref stop, true);
+                return true;
+            },
+            () => Interlocked.Increment(ref finished));
+        var pool = new PrewarmPool(() => Volatile.Read(ref stop), static () => true);
+        pool.Add(lane, 4, "test stop");
+        pool.Start();
+        pool.Stop();
+        Assert.Equal(3, ran);
+        Assert.Equal(1, finished);
+        Assert.False(lane.Done);
+    }
 }
