@@ -47,6 +47,7 @@ internal static class Screenshots
     {
         while (Completed.TryDequeue(out var result))
         {
+            SystemMenuHintLayer.Instance.Hide();
             ScreenshotNotificationLayer.Instance.Show(result, SystemDialogInput.CurrentScheme());
         }
     }

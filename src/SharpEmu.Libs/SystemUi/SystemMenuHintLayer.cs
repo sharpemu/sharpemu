@@ -1,22 +1,18 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-using System.Diagnostics;
 using SharpEmu.Libs.Overlay;
 using SharpEmu.Libs.Pad;
 using SkiaSharp;
 
 namespace SharpEmu.Libs.SystemUi;
 
-internal sealed class SystemMenuHintLayer : OverlayLayer
+internal sealed class SystemMenuHintLayer : OverlayBannerLayer
 {
     internal static readonly SystemMenuHintLayer Instance = OverlayLayers.Register(new SystemMenuHintLayer());
 
-    private const float Width = 470;
-    private const float Height = 92;
-    private const float Margin = 28;
-    private const long Pending = long.MaxValue;
-    private static readonly long VisibleTicks = Stopwatch.Frequency * 4;
+    private const float GlyphScale = 0.9f;
+    private const float Gap = 12;
     private static readonly OverlayPrompt KeyboardPrompt = new(OverlayButton.Confirm, string.Empty, "F3");
     private static readonly OverlayPrompt[] ControllerPrompts =
     [
@@ -25,76 +21,63 @@ internal sealed class SystemMenuHintLayer : OverlayLayer
         new(OverlayButton.R3, string.Empty, string.Empty),
     ];
 
-    private long _expiresAt;
-
     private SystemMenuHintLayer()
     {
     }
 
-    public override int Order => SystemOrder;
-    public override bool IsVisible => Stopwatch.GetTimestamp() < _expiresAt;
+    protected override double VisibleSeconds => 7;
 
-    internal void Show()
+    protected override float Height => OverlayStyle.BannerHeight + 20;
+
+    internal void Show() => Begin();
+
+    private static string Title => OverlayText.Get("Overlay.SystemMenu.OpenHint", "Open the in-game menu");
+
+    private static string Hold(OverlayInputScheme scheme) =>
+        scheme == OverlayInputScheme.Keyboard ? string.Empty : OverlayText.Get("Overlay.SystemMenu.HoldHint", "Hold");
+
+    private static float PromptsWidth(OverlayPainter p, OverlayInputScheme scheme)
     {
-        _expiresAt = Pending;
-        Invalidate();
-    }
-
-    internal void Hide() => _expiresAt = 0;
-
-    public override SKRectI Bounds(int surfaceWidth, int surfaceHeight)
-    {
-        var unit = OverlayStyle.UnitFor(surfaceHeight);
-        var margin = (int)(Margin * unit);
-        var width = Math.Min(surfaceWidth - margin * 2, (int)(Width * unit));
-        var height = (int)(Height * unit);
-        if (width < 160 || height + margin * 2 > surfaceHeight)
-        {
-            return SKRectI.Empty;
-        }
-
-        return SKRectI.Create(surfaceWidth - margin - width, margin, width, height);
-    }
-
-    public override int Render(SKCanvas canvas, int width, int height, float unit)
-    {
-        if (_expiresAt == Pending)
-        {
-            // A slow game startup can leave the window open before it presents its first frame.
-            _expiresAt = Stopwatch.GetTimestamp() + VisibleTicks;
-        }
-
-        using var painter = new OverlayPainter(canvas, OverlayPalette.Current, unit);
-        painter.Surface(width, height);
-        var scheme = SystemDialogInput.CurrentScheme();
-        var pad = painter.U(16);
-        var title = OverlayText.Get("Overlay.SystemMenu.OpenHint", "Open the in-game menu");
-        painter.Text(title, pad, pad + painter.U(21), OverlayStyle.Title, painter.Palette.Text, width - pad * 2);
-
-        var middle = height - pad - painter.U(12);
         if (scheme == OverlayInputScheme.Keyboard)
         {
-            painter.PromptGlyph(KeyboardPrompt, scheme, pad, middle);
-            return height;
+            return p.PromptGlyphWidth(KeyboardPrompt, scheme, GlyphScale);
         }
 
-        var x = pad;
-        var gap = painter.U(18);
+        var gap = p.U(Gap);
+        return ControllerPrompts.Sum(prompt => p.PromptGlyphWidth(prompt, scheme, GlyphScale)) +
+               gap * (ControllerPrompts.Length - 1) + gap + MathF.Ceiling(p.Measure(Hold(scheme), OverlayStyle.Caption)) + 1;
+    }
+
+    protected override float MeasureContent(OverlayPainter p) =>
+        Math.Max(p.Measure(Title, OverlayStyle.Label), PromptsWidth(p, SystemDialogInput.CurrentScheme()));
+
+    protected override void DrawContent(OverlayPainter p, SKRect content)
+    {
+        var scheme = SystemDialogInput.CurrentScheme();
+        var gap = p.U(Gap);
+        p.Text(Title, content.Left, content.Top + p.U(23), OverlayStyle.Label, p.Palette.Text, content.Width);
+
+        var middle = content.Top + p.U(45);
+        var x = content.Left;
+        if (scheme == OverlayInputScheme.Keyboard)
+        {
+            p.PromptGlyph(KeyboardPrompt, scheme, x, middle, GlyphScale);
+            return;
+        }
+
         for (var i = 0; i < ControllerPrompts.Length; i++)
         {
             if (i > 0)
             {
-                painter.Text("+", x + gap / 2, middle + painter.U(5), OverlayStyle.Caption,
-                    painter.Palette.Secondary, gap, SKTextAlign.Center);
+                p.Text("+", x + gap / 2, middle + p.U(5), OverlayStyle.Caption, p.Palette.Secondary, gap,
+                    SKTextAlign.Center);
                 x += gap;
             }
 
-            x += painter.PromptGlyph(ControllerPrompts[i], scheme, x, middle);
+            x += p.PromptGlyph(ControllerPrompts[i], scheme, x, middle, GlyphScale);
         }
 
-        x += painter.U(12);
-        var hold = OverlayText.Get("Overlay.SystemMenu.HoldHint", "Hold");
-        painter.Text(hold, x, middle + painter.U(5), OverlayStyle.Caption, painter.Palette.Secondary, width - pad - x);
-        return height;
+        x += gap;
+        p.Text(Hold(scheme), x, middle + p.U(5), OverlayStyle.Caption, p.Palette.Secondary, content.Right - x);
     }
 }
