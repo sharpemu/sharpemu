@@ -405,7 +405,7 @@
   "Options.Pssr.DlssFiles.Refresh": "再確認",
   "Options.Pssr.Tab": "PSSR",
   "Options.Page.Pssr.Desc": "ゲームがPS5 Proモードで動作するとき、PS5 ProのアップスケーラーであるPSSRの代わりに使うアップスケーラーです。",
-  "Options.Pssr.ProOnly": "これらの設定はPS5 Proモードでのみ有効です。変更するには「一般」→「コンソールのモデル」でPS5 Proを選択してください。",
+  "Options.Pssr.ProOnly": "PSSR 設定は、PS5 Pro モードで PSSR 対応ゲームをプレイする場合にのみ適用されます。",
   "Options.Pssr.Group.General": "全般",
   "Options.Pssr.Group.Dlss": "DLSS",
   "Options.Pssr.Group.Fsr": "FSR",

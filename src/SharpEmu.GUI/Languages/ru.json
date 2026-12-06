@@ -207,7 +207,7 @@
   "Options.Pssr.DlssFiles.Refresh": "Проверить снова",
   "Options.Pssr.Tab": "PSSR",
   "Options.Page.Pssr.Desc": "Апскейлеры, заменяющие PSSR — апскейлер PS5 Pro, — когда игра работает в режиме PS5 Pro.",
-  "Options.Pssr.ProOnly": "Эти настройки действуют только в режиме PS5 Pro. Чтобы изменить их, выберите PS5 Pro в разделе Основные → Модель консоли.",
+  "Options.Pssr.ProOnly": "Настройки PSSR применяются только в режиме PS5 Pro и в играх с поддержкой PSSR.",
   "Options.Pssr.Group.General": "Общие",
   "Options.Pssr.Group.Dlss": "DLSS",
   "Options.Pssr.Group.Fsr": "FSR",

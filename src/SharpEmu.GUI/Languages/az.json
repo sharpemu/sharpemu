@@ -210,7 +210,7 @@
   "Options.Pssr.DlssFiles.Refresh": "Yenidən yoxla",
   "Options.Pssr.Tab": "PSSR",
   "Options.Page.Pssr.Desc": "Oyun PS5 Pro rejimində işləyərkən PS5 Pro-nun miqyaslayıcısı PSSR-in yerinə keçən miqyaslayıcılar.",
-  "Options.Pssr.ProOnly": "Bu ayarlar yalnız PS5 Pro rejimində tətbiq olunur. Dəyişmək üçün Ümumi → Konsol modeli bölməsində PS5 Pro seçin.",
+  "Options.Pssr.ProOnly": "PSSR ayarları yalnız PS5 Pro rejimində və bu funksiyanı dəstəkləyən oyunlarda tətbiq olunur.",
   "Options.Pssr.Group.General": "Ümumi",
   "Options.Pssr.Group.Dlss": "DLSS",
   "Options.Pssr.Group.Fsr": "FSR",

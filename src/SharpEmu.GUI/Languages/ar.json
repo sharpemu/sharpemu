@@ -405,7 +405,7 @@
   "Options.Pssr.DlssFiles.Refresh": "تحقق مجددًا",
   "Options.Pssr.Tab": "PSSR",
   "Options.Page.Pssr.Desc": "مُكبِّرات تحل محل PSSR، مُكبِّر PS5 Pro، عندما تعمل لعبة في وضع PS5 Pro.",
-  "Options.Pssr.ProOnly": "تنطبق هذه الإعدادات في وضع PS5 Pro فقط. اختر PS5 Pro من عام ← طراز وحدة التحكم لتغييرها.",
+  "Options.Pssr.ProOnly": "تنطبق إعدادات PSSR فقط في وضع PS5 Pro وعلى الألعاب التي تدعمه.",
   "Options.Pssr.Group.General": "عام",
   "Options.Pssr.Group.Dlss": "DLSS",
   "Options.Pssr.Group.Fsr": "FSR",

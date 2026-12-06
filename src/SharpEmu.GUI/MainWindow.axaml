@@ -1601,7 +1601,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
                                Text="{Binding [Options.Page.Pssr.Desc], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}" />
                   </StackPanel>
 
-                  <Border x:Name="PssrProOnlyNotice" Classes="optionsGroup" IsVisible="False">
+                  <Border Classes="optionsGroup">
                     <Grid ColumnDefinitions="Auto,*" ColumnSpacing="12" Margin="18,14">
                       <TextBlock Grid.Column="0"
                                  Classes="materialSymbol"
@@ -1617,7 +1617,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
                   </Border>
 
                   <TextBlock Classes="optionsGroupHeader" Text="{Binding [Options.Pssr.Group.General], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}" />
-                  <Border x:Name="PssrGeneralGroup" Classes="optionsGroup">
+                  <Border Classes="optionsGroup">
                     <StackPanel>
                       <local:SettingRow x:Name="PssrUpscalerRow"
                                         Classes="optionRow"
@@ -1637,7 +1637,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
                   </Border>
 
                   <TextBlock Classes="optionsGroupHeader" Text="{Binding [Options.Pssr.Group.Dlss], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}" />
-                  <Border x:Name="PssrDlssGroup" Classes="optionsGroup">
+                  <Border Classes="optionsGroup">
                     <StackPanel>
                       <local:SettingRow x:Name="DlssFilesRow"
                                         Classes="optionRow"
@@ -1692,7 +1692,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
                   </Border>
 
                   <TextBlock Classes="optionsGroupHeader" Text="{Binding [Options.Pssr.Group.Fsr], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}" />
-                  <Border x:Name="PssrFsrGroup" Classes="optionsGroup">
+                  <Border Classes="optionsGroup">
                     <StackPanel>
                       <local:SettingRow Classes="optionRow"
                                         Label="{Binding [Options.Pssr.Fsr.Label], Source={x:Static local:Localization.Instance}}"
@@ -1724,7 +1724,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
                   </Border>
 
                   <TextBlock Classes="optionsGroupHeader" Text="{Binding [Options.Pssr.Group.Xess], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}" />
-                  <Border x:Name="PssrXessGroup" Classes="optionsGroup">
+                  <Border Classes="optionsGroup">
                     <StackPanel>
                       <local:SettingRow Classes="optionRow"
                                         Label="{Binding [Options.Pssr.Xess.Label], Source={x:Static local:Localization.Instance}}"

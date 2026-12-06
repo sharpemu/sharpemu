@@ -226,7 +226,7 @@
   "Options.Pssr.DlssFiles.Refresh": "Sprawdź ponownie",
   "Options.Pssr.Tab": "PSSR",
   "Options.Page.Pssr.Desc": "Skalery zastępujące PSSR, skaler PS5 Pro, gdy gra działa w trybie PS5 Pro.",
-  "Options.Pssr.ProOnly": "Te ustawienia działają tylko w trybie PS5 Pro. Aby je zmienić, wybierz PS5 Pro w Ogólne → Model konsoli.",
+  "Options.Pssr.ProOnly": "Ustawienia PSSR obowiązują tylko w trybie PS5 Pro i w grach obsługujących PSSR.",
   "Options.Pssr.Group.General": "Ogólne",
   "Options.Pssr.Group.Dlss": "DLSS",
   "Options.Pssr.Group.Fsr": "FSR",

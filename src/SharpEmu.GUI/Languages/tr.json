@@ -185,7 +185,7 @@
   "Options.Pssr.DlssFiles.Refresh": "Yeniden kontrol et",
   "Options.Pssr.Tab": "PSSR",
   "Options.Page.Pssr.Desc": "Bir oyun PS5 Pro modunda çalışırken PS5 Pro'nun ölçekleyicisi PSSR'ın yerine geçen ölçekleyiciler.",
-  "Options.Pssr.ProOnly": "Bu ayarlar yalnız PS5 Pro modunda geçerlidir. Değiştirmek için Genel → Konsol modeli altında PS5 Pro'yu seçin.",
+  "Options.Pssr.ProOnly": "PSSR ayarları sadece Pro modu ve destekleyen oyunlar için geçerlidir.",
   "Options.Pssr.Group.General": "Genel",
   "Options.Pssr.Group.Dlss": "DLSS",
   "Options.Pssr.Group.Fsr": "FSR",

@@ -406,7 +406,7 @@
   "Options.Pssr.DlssFiles.Refresh": "Volver a comprobar",
   "Options.Pssr.Tab": "PSSR",
   "Options.Page.Pssr.Desc": "Escaladores que sustituyen a PSSR, el escalador de PS5 Pro, cuando un juego se ejecuta en modo PS5 Pro.",
-  "Options.Pssr.ProOnly": "Estos ajustes solo se aplican en modo PS5 Pro. Elige PS5 Pro en General → Modelo de consola para cambiarlos.",
+  "Options.Pssr.ProOnly": "Los ajustes de PSSR solo se aplican en modo PS5 Pro y en juegos compatibles.",
   "Options.Pssr.Group.General": "General",
   "Options.Pssr.Group.Dlss": "DLSS",
   "Options.Pssr.Group.Fsr": "FSR",

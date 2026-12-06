@@ -406,7 +406,7 @@
   "Options.Pssr.DlssFiles.Refresh": "Újraellenőrzés",
   "Options.Pssr.Tab": "PSSR",
   "Options.Page.Pssr.Desc": "Felskálázók, amelyek a PS5 Pro felskálázóját, a PSSR-t helyettesítik, ha egy játék PS5 Pro módban fut.",
-  "Options.Pssr.ProOnly": "Ezek a beállítások csak PS5 Pro módban érvényesek. A módosításukhoz válaszd a PS5 Pro lehetőséget itt: Általános → Konzolmodell.",
+  "Options.Pssr.ProOnly": "A PSSR-beállítások csak PS5 Pro módban és a PSSR-t támogató játékoknál érvényesek.",
   "Options.Pssr.Group.General": "Általános",
   "Options.Pssr.Group.Dlss": "DLSS",
   "Options.Pssr.Group.Fsr": "FSR",

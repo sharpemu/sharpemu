@@ -30,7 +30,6 @@ public partial class MainWindow
         ConsoleModelBox.SelectionChanged += (_, _) =>
         {
             _settings.ConsoleModel = SelectedComboText(ConsoleModelBox, "PS5");
-            UpdatePssrAvailability();
             ScheduleSettingsSave();
         };
         PssrUpscalerBox.SelectionChanged += (_, _) =>
@@ -75,7 +74,6 @@ public partial class MainWindow
     {
         ConsoleModelBox.SelectedIndex = ChoiceIndex(_settings.ConsoleModel, _consoleModelChoices.Select(choice => choice.Value).ToArray());
         PssrUpscalerBox.SelectedIndex = ChoiceIndex(_settings.PssrUpscaler, _pssrUpscalerChoices.Select(choice => choice.Value).ToArray());
-        UpdatePssrAvailability();
         UpdateDlssFilesStatus();
         UpdateFsrFilesStatus();
         UpdateXessFilesStatus();
@@ -105,20 +103,6 @@ public partial class MainWindow
         {
             DlssVendorNotice.Text = localization.Format("Options.Pssr.Dlss.NvidiaOnly", gpu);
         }
-    }
-
-    private void UpdatePssrAvailability()
-    {
-        var pro = string.Equals(_settings.ConsoleModel, "PS5Pro", StringComparison.OrdinalIgnoreCase);
-        PssrProOnlyNotice.IsVisible = !pro;
-        PssrGeneralGroup.IsEnabled = pro;
-        PssrDlssGroup.IsEnabled = pro;
-        PssrFsrGroup.IsEnabled = pro;
-        PssrXessGroup.IsEnabled = pro;
-        PssrGeneralGroup.Opacity = pro ? 1 : 0.5;
-        PssrDlssGroup.Opacity = pro ? 1 : 0.5;
-        PssrFsrGroup.Opacity = pro ? 1 : 0.5;
-        PssrXessGroup.Opacity = pro ? 1 : 0.5;
     }
 
     private string UpscalerExecutableDirectory() =>
