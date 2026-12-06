@@ -42,6 +42,15 @@ public sealed class ShaderPrewarmHoldTests
     public void HoldEndsWhenThePrewarmFinishesWithRecordsLeft() =>
         Assert.True(VulkanVideoPresenter.ShaderPrewarmHoldEnds(decided: true, running: false, Budget, Budget, dueLeft: 5));
 
+    // While the hold waits for due records, items due later do not start: they would outlast the hold (India 7771-7773).
+    [Theory]
+    [InlineData(false, 5, 121f, true)]
+    [InlineData(false, 5, 120f, false)]
+    [InlineData(false, 0, 121f, false)]
+    [InlineData(true, 5, 121f, false)]
+    public void TheHoldDefersItemsDueAfterTheWorld(bool released, int dueLeft, float start, bool defers) =>
+        Assert.Equal(defers, VulkanVideoPresenter.ShaderPrewarmDefers(released, dueLeft, start));
+
     // Yotei's warm world entry is ~100-150 s into a session; the horizon covers the load, not the whole recorded play.
     [Fact]
     public void HoldHorizonCoversTheWayIntoTheWorld() =>

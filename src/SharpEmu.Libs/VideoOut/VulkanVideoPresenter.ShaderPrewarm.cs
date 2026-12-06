@@ -205,9 +205,17 @@ internal static unsafe partial class VulkanVideoPresenter
                     },
                     mayWait =>
                     {
-                        if (!work.TryTake(() => _shaderPrewarmStopping, out var item, out var gate, mayWait))
+                        (ComputePrewarmRecord Record, ShaderCodeCapture Code, float StartBy) item;
+                        SemaphoreSlim? gate;
+                        // The hold's deferral (ShaderPrewarmDefersNow) looks at the record the worker takes: between a look
+                        // at the next record and the take, another worker can take it and leave a later one first.
+                        lock (work)
                         {
-                            return false;
+                            if ((work.TryPeek(out var next) && ShaderPrewarmDefersNow(next.StartBy)) ||
+                                !work.TryTake(() => _shaderPrewarmStopping, out item, out gate, mayWait))
+                            {
+                                return false;
+                            }
                         }
 
                         bool compiled;
@@ -256,7 +264,8 @@ internal static unsafe partial class VulkanVideoPresenter
         // The compute and graphics prewarms share one pool of below-normal threads. It stops at teardown, or once it has run
         // beside the game for its budget (ShaderPrewarmBackgroundBudget); teardown finishes the lanes either way.
         private PrewarmPool PrewarmWorkers => _prewarmPool ??= new PrewarmPool(
-            () => _shaderPrewarmStopping || BackgroundPrewarmSpent(), static () => ShaderPrewarmInBackground);
+            () => _shaderPrewarmStopping || BackgroundPrewarmSpent(), static () => ShaderPrewarmInBackground,
+            static start => ShaderPrewarmDefersNow(start));
 
         private int _shaderPrewarmBackgroundEnded;
 
@@ -272,8 +281,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 Console.Error.WriteLine(
                     $"[LOADER][INFO] Shader prewarm: background budget of {ShaderPrewarmBackgroundBudget.TotalSeconds:F0}s spent, " +
                     $"stopping: compute {Volatile.Read(ref _shaderPrewarmComputeDone)}/{Volatile.Read(ref _shaderPrewarmComputeTotal)} " +
-                    $"graphics {Volatile.Read(ref _shaderPrewarmGraphicsDone)}/{Volatile.Read(ref _shaderPrewarmGraphicsTotal)}. " +
-                    "The rest compile at first use.");
+                    $"graphics {Volatile.Read(ref _shaderPrewarmGraphicsDone)}/{Volatile.Read(ref _shaderPrewarmGraphicsTotal)}, " +
+                    $"{_prewarmPool?.Running ?? 0} still compiling. The rest compile at first use.");
             }
 
             return true;

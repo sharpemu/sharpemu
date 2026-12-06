@@ -223,6 +223,18 @@ internal static unsafe partial class VulkanVideoPresenter
     internal static bool ShaderPrewarmHoldEnds(bool decided, bool running, TimeSpan held, TimeSpan budget, int dueLeft = 0) =>
         (decided && !running) || (held >= budget && dueLeft <= 0);
 
+    // While records due before the world are left and the game is not released, the prewarm starts no item due later. The
+    // hold ends when the last due record is done, and the items other workers had started meanwhile went on beside the game:
+    // a driver compile cannot be stopped, and the one-at-a-time background (PrewarmPool) only gates new starts. On India the
+    // hold ended with large-module compiles of records due later still running; they held up to ~8 GB more beside the world
+    // entry until ~3 min after the release, and the memory guard ended a cold boot (7771-7773: game private 24.6 GB, 16.4 GB
+    // once they ended; 7767-7769 without the due hold: 17.7 GB at most).
+    internal static bool ShaderPrewarmDefers(bool released, int dueLeft, float start) =>
+        !released && dueLeft > 0 && start > ShaderPrewarmHoldHorizonSeconds;
+
+    internal static bool ShaderPrewarmDefersNow(float start) =>
+        ShaderPrewarmDefers(Volatile.Read(ref _shaderPrewarmReleased), Volatile.Read(ref _shaderPrewarmDueLeft), start);
+
     internal static void WaitForShaderPrewarm(string holder)
     {
         if (_shaderPrewarmWaitDisabled || Volatile.Read(ref _shaderPrewarmReleased))

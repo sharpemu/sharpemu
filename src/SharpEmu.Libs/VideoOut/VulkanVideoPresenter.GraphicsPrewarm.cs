@@ -111,9 +111,14 @@ internal static unsafe partial class VulkanVideoPresenter
                 },
                 _ =>
                 {
-                    if (!work.TryDequeue(out var item))
+                    GraphicsPrewarmItem? item;
+                    // One step with the hold's deferral, as the compute records' take.
+                    lock (work)
                     {
-                        return false;
+                        if (!work.TryPeek(out item) || ShaderPrewarmDefersNow(item.FirstUse) || !work.TryDequeue(out item))
+                        {
+                            return false;
+                        }
                     }
 
                     if (TracePrewarmItems)

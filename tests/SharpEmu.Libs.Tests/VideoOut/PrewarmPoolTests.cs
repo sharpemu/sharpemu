@@ -229,4 +229,46 @@ public sealed class PrewarmPoolTests
         Assert.Equal(1, finished);
         Assert.False(lane.Done);
     }
+
+    // While the hold waits for the records due before the world, an item due later waits without a worker: one started then
+    // would still be compiling beside the game after the release (India 7771-7773). The lane checks the item it takes (as
+    // the prewarm's lanes do), the pool keeps a worker whose next item is deferred from spinning.
+    [Fact]
+    public void ADeferredItemStartsOnlyOnceTheDeferralEnds()
+    {
+        var log = new ConcurrentQueue<string>();
+        var items = new ConcurrentQueue<float>([0, 5, 200, 300]);
+        var defer = true;
+        bool Defers(float start) => Volatile.Read(ref defer) && start > 120;
+        var finishes = 0;
+        var lane = new PrewarmPool.Lane(4,
+            (out float start) => items.TryPeek(out start),
+            _ =>
+            {
+                float start;
+                lock (items)
+                {
+                    if (!items.TryPeek(out start) || Defers(start) || !items.TryDequeue(out start))
+                    {
+                        return false;
+                    }
+                }
+
+                Thread.Sleep(20);
+                log.Enqueue($"c{start}");
+                return true;
+            },
+            () => Interlocked.Increment(ref finishes));
+        var pool = new PrewarmPool(static () => false, null, Defers);
+        pool.Add(lane, 3, "test defer");
+        pool.Start();
+        Assert.True(SpinWait.SpinUntil(() => log.Count >= 2, 5000));
+        Thread.Sleep(300);
+        Assert.Equal(new[] { "c0", "c5" }, log.Order());
+        Assert.Equal(0, Volatile.Read(ref finishes));
+        Volatile.Write(ref defer, false);
+        pool.Stop();
+        Assert.Equal(new[] { "c0", "c200", "c300", "c5" }, log.Order());
+        Assert.Equal(1, finishes);
+    }
 }
