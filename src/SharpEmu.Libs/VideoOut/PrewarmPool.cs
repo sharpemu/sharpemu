@@ -129,7 +129,7 @@ internal sealed class PrewarmPool(Func<bool> stopping, Func<bool>? background = 
         }
     }
 
-    // In the background a worker waits until no other runs an item; false when the pool stops meanwhile.
+    // In the background a worker waits until no other runs an item; false when the pool stops meanwhile or has stopped.
     private bool EnterTurn()
     {
         lock (_gate)
@@ -140,6 +140,8 @@ internal sealed class PrewarmPool(Func<bool> stopping, Func<bool>? background = 
                 Monitor.Wait(_gate, 100);
             }
 
+            // The item that just ended can have spent the background budget.
+            if (stopping()) return false;
             _running++;
             return true;
         }

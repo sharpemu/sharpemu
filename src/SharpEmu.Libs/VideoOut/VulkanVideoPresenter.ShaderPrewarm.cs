@@ -248,8 +248,31 @@ internal static unsafe partial class VulkanVideoPresenter
             return true;
         }
 
-        // The compute and graphics prewarms share one pool of below-normal threads.
-        private PrewarmPool PrewarmWorkers => _prewarmPool ??= new PrewarmPool(() => _shaderPrewarmStopping, static () => ShaderPrewarmInBackground);
+        // The compute and graphics prewarms share one pool of below-normal threads. It stops at teardown, or once it has run
+        // beside the game for its budget (ShaderPrewarmBackgroundBudget); teardown finishes the lanes either way.
+        private PrewarmPool PrewarmWorkers => _prewarmPool ??= new PrewarmPool(
+            () => _shaderPrewarmStopping || BackgroundPrewarmSpent(), static () => ShaderPrewarmInBackground);
+
+        private int _shaderPrewarmBackgroundEnded;
+
+        private bool BackgroundPrewarmSpent()
+        {
+            if (!ShaderPrewarmBackgroundSpent)
+            {
+                return false;
+            }
+
+            if (Interlocked.Exchange(ref _shaderPrewarmBackgroundEnded, 1) == 0)
+            {
+                Console.Error.WriteLine(
+                    $"[LOADER][INFO] Shader prewarm: background budget of {ShaderPrewarmBackgroundBudget.TotalSeconds:F0}s spent, " +
+                    $"stopping: compute {Volatile.Read(ref _shaderPrewarmComputeDone)}/{Volatile.Read(ref _shaderPrewarmComputeTotal)} " +
+                    $"graphics {Volatile.Read(ref _shaderPrewarmGraphicsDone)}/{Volatile.Read(ref _shaderPrewarmGraphicsTotal)}. " +
+                    "The rest compile at first use.");
+            }
+
+            return true;
+        }
 
         // The whole pipelines sessions created (RecordGraphics), built again with their stage programs. Each one goes to the
         // device pipeline cache, where the session's creation of the same pipeline finds the driver's compile; the stage
