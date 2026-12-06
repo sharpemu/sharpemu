@@ -9,7 +9,6 @@ public static partial class ResourceMaterializer
 {
     // The last source lines of this file that returned false on this thread, newest last: a failed materialization
     // reports where it gave up, since most paths leave the failure as Other.
-    private static int _directCandidateSyncReads;
     [ThreadStatic] private static int[]? _failTrail;
     [ThreadStatic] private static int _failTrailNext;
 

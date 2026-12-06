@@ -954,24 +954,10 @@ public static partial class ResourceMaterializer
                 var cleanInputs = inputs.WithReader(inputs.ReadCleanMemory);
                 if (indirect.DirectCandidates is { } directCandidates)
                 {
-                    var candidateSources = directCandidates.Select(candidate => candidate.Source).ToArray();
-                    if (!RuntimeValueEvaluator.EvaluateSources(plan, candidateSources, cleanInputs, [], evaluateTable: false,
-                            out var descriptors, out _))
+                    if (!RuntimeValueEvaluator.EvaluateSources(plan, directCandidates.Select(candidate => candidate.Source).ToArray(),
+                        cleanInputs, [], evaluateTable: false, out var descriptors, out _))
                     {
-                        // A clean read refuses descriptors the GPU may still own (GPU-written candidate tables); the
-                        // synchronizing reader waits for that work instead of failing the whole materialization.
-                        if (!RuntimeValueEvaluator.EvaluateSources(plan, candidateSources, inputs, [], evaluateTable: false,
-                                out descriptors, out _))
-                        {
-                            return Fail();
-                        }
-
-                        if (Interlocked.Increment(ref _directCandidateSyncReads) <= 4)
-                        {
-                            Console.Error.WriteLine(
-                                $"[GPU][INFO] Direct image candidates read through the synchronizing reader: image={imageIndex} " +
-                                $"candidates={candidateSources.Length}");
-                        }
+                        return Fail();
                     }
                     var directTable = new IndirectImageTable { Resource = (uint)imageIndex };
                     for (var candidateIndex = 0; candidateIndex < descriptors.Count; candidateIndex++)
