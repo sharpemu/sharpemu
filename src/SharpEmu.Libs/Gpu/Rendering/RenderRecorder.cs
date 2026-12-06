@@ -603,6 +603,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     private static readonly bool SkipMixedSampleDraws =
         Environment.GetEnvironmentVariable("SHARPEMU_SKIP_MIXED_SAMPLE_DRAWS") == "1";
     private static int _mixedSampleDrawsLogged;
+    private static readonly HashSet<string> _multisampleDrawsLogged = new();
 
     private void RecordDrawCommands(ResolvedDraw record, ref DrawState state, bool inPlace, out bool issuedRun)
     {
@@ -797,6 +798,27 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                     indirectArguments = _host.ObtainBuffer(emission.IndirectArgumentsAddress,
                         indirectBytes, isWritten: false);
                 }
+            }
+        }
+
+        // Diagnostic: every distinct multisampled draw setup, with the registers that decide per-sample shading and
+        // where the samples lie (DB_EQAA.PS_ITER_SAMPLES, PA_SC_AA_CONFIG, PA_SC_AA_SAMPLE_LOCS).
+        if (state.Rendering.Samples > 1 || context.AntialiasingConfig.SampleCountLog2 != 0)
+        {
+            var eqaa = context.EnhancedQualityAntialiasing;
+            var aa = context.AntialiasingConfig;
+            var setup =
+                $"raster={state.Rendering.Samples} color={(state.Rendering.ColorSamples != 0 ? state.Rendering.ColorSamples : state.Rendering.Samples)} " +
+                $"colors={state.ColorCount} depth={state.Depth.HasTarget} extent={state.Rendering.Width}x{state.Rendering.Height} " +
+                $"ps=0x{(state.PixelActive ? pixelInput.Stage.Program?.Hash ?? 0 : 0):X16} " +
+                $"ps.sampleInputs={(state.PixelActive && pixelInput is not null && pixelInput.SampleShading)} " +
+                $"eqaa.psIterLog2={eqaa.PixelShaderIterationSamples} eqaa.maxAnchorLog2={eqaa.MaxAnchorSamples} eqaa.maskExportLog2={eqaa.MaskExportSamples} " +
+                $"aa.samplesLog2={aa.SampleCountLog2} aa.exposedLog2={aa.ExposedSamplesLog2} " +
+                $"sampleLocs={string.Join(",", context.SampleLocations.Locations.Select(word => word.ToString("X8")))}";
+            lock (_multisampleDrawsLogged)
+            {
+                if (_multisampleDrawsLogged.Count < 128 && _multisampleDrawsLogged.Add(setup))
+                    Console.Error.WriteLine($"[GPU][INFO] multisample draw setup: {setup}");
             }
         }
 
