@@ -49,8 +49,8 @@ public sealed class GamePatchDownloaderTests : IDisposable
         var xml = Xml(expectedVersion, expectedTitle);
         var handler = new RepositoryHandler(Index(expectedVersion, titleId: expectedTitle), xml, compatibilityMode: compatibilityMode);
         using var client = new HttpClient(handler);
-        var count = await GamePatchDownloader.DownloadAsync(titleId, version, Destination, client: client, compatibilityMode: compatibilityMode);
-        Assert.Equal(1, count);
+        var result = await GamePatchDownloader.DownloadAsync(titleId, version, Destination, client: client, compatibilityMode: compatibilityMode);
+        Assert.Equal((1, 0), result);
         var repository = compatibilityMode ? "ps4patches" : "ps5patches";
         var patches = compatibilityMode ? "orbis_patches" : "prospero_patches";
         Assert.Equal(new[] { $"/sharpemu/{repository}/main/patches.json", $"/sharpemu/{repository}/main/{patches}/Match.xml" }, handler.Requests);
@@ -73,7 +73,7 @@ public sealed class GamePatchDownloaderTests : IDisposable
         var handler = new RepositoryHandler(compatibilityMode ? Index("01.09", titleId: "CUSA00001") : Index(), Xml(),
             compatibilityMode: compatibilityMode);
         using var client = new HttpClient(handler);
-        Assert.Equal(0, await GamePatchDownloader.DownloadAsync(titleId, version, Destination, client: client, compatibilityMode: compatibilityMode));
+        Assert.Equal((0, 0), await GamePatchDownloader.DownloadAsync(titleId, version, Destination, client: client, compatibilityMode: compatibilityMode));
         Assert.Single(handler.Requests);
         Assert.Equal($"/sharpemu/{(compatibilityMode ? "ps4patches" : "ps5patches")}/main/patches.json", handler.Requests[0]);
         Assert.False(Directory.Exists(Destination));
@@ -89,7 +89,7 @@ public sealed class GamePatchDownloaderTests : IDisposable
         var titleId = compatibilityMode ? "CUSA00001" : "PPSA00001";
         var handler = new RepositoryHandler(Index("mask", titleId: titleId), Xml("mask", titleId), compatibilityMode: compatibilityMode);
         using var client = new HttpClient(handler);
-        Assert.Equal(1, await GamePatchDownloader.DownloadAsync(titleId, version, Destination, client: client, compatibilityMode: compatibilityMode));
+        Assert.Equal((1, 0), await GamePatchDownloader.DownloadAsync(titleId, version, Destination, client: client, compatibilityMode: compatibilityMode));
         Assert.True(Assert.Single(new GamePatchRepository(Destination).Load(titleId)).IsPatternVersion);
     }
 
@@ -157,15 +157,25 @@ public sealed class GamePatchDownloaderTests : IDisposable
         Assert.False(Directory.Exists(Destination));
     }
 
-    [Fact]
-    public async Task ExistingSelectionSurvivesAnUnchangedDownload()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OnlyDifferentPatchBytesAreWritten(bool changed)
     {
         Directory.CreateDirectory(Destination);
-        await File.WriteAllTextAsync(Path.Combine(Destination, "Match.xml"), Xml());
+        var path = Path.Combine(Destination, "Match.xml");
+        // Equal-length XML can differ without changing the patch selection ID.
+        var local = changed ? Xml().Replace("  <Metadata", "\t <Metadata") : Xml();
+        await File.WriteAllTextAsync(path, local);
+        File.SetLastWriteTimeUtc(path, new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+        var before = File.GetLastWriteTimeUtc(path);
         var repository = new GamePatchRepository(Destination);
         repository.SetEnabled("PPSA00001", Assert.Single(repository.Load("PPSA00001")), true);
         using var client = new HttpClient(new RepositoryHandler(Index(), Xml()));
-        Assert.Equal(1, await GamePatchDownloader.DownloadAsync("PPSA00001", "01.004.000", Destination, client: client));
+        var result = await GamePatchDownloader.DownloadAsync("PPSA00001", "01.004.000", Destination, client: client);
+        Assert.Equal(changed ? (1, 0) : (0, 1), result);
+        Assert.Equal(changed, before != File.GetLastWriteTimeUtc(path));
+        Assert.Equal(Xml(), await File.ReadAllTextAsync(path));
         Assert.Contains(Assert.Single(repository.Load("PPSA00001")).Id, repository.LoadEnabled("PPSA00001"));
         Assert.Empty(Directory.GetFiles(Destination, "*.tmp"));
     }

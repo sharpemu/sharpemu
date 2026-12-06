@@ -67,6 +67,8 @@ public partial class GamePatchesDialog : SheetView
 
     public event Action<string>? Warning;
 
+    private string DownloadActionKey => _options.Count == 0 ? "Library.Patches.Download" : "Library.Patches.Update";
+
     private async Task ReloadAsync()
     {
         if (_loading || _game?.TitleId is not { } titleId) return;
@@ -112,6 +114,7 @@ public partial class GamePatchesDialog : SheetView
     private void UpdateBusyState()
     {
         ReloadButton.IsEnabled = !_loading && !_downloading;
+        DownloadButton.Content = Localization.Instance.Get(DownloadActionKey);
         DownloadButton.IsEnabled = !_readOnly && !_loading && !_downloading && _game?.TitleId is not null;
         PatchList.IsEnabled = !_loading && !_downloading;
     }
@@ -119,25 +122,31 @@ public partial class GamePatchesDialog : SheetView
     private async Task DownloadAsync()
     {
         if (_loading || _downloading || _readOnly || _game?.TitleId is not { } titleId) return;
+        var updating = _options.Count > 0;
+        var actionKey = DownloadActionKey;
         _downloading = true;
         UpdateBusyState();
         StatusText.Text = string.Empty;
         HintText.Text = Localization.Instance.Get("Library.Patches.Downloading");
         try
         {
-            var count = await GamePatchDownloader.DownloadAsync(titleId, _game.Version, _repository.DirectoryPath,
+            var (downloaded, unchanged) = await GamePatchDownloader.DownloadAsync(titleId, _game.Version, _repository.DirectoryPath,
                 _downloadCancellation.Token, compatibilityMode: _game.CompatibilityMode);
             if (_closed) return;
             StatusText.Text = string.Empty;
-            if (count > 0)
+            if (downloaded > 0)
             {
                 SearchBox.Text = string.Empty;
                 await ReloadAsync();
             }
-            if (!_closed)
-                await ShowDownloadMessageAsync(count > 0
-                    ? Localization.Instance.Get("Library.Patches.DownloadComplete")
-                    : Localization.Instance.Format("Library.Patches.DownloadNotFound", _game.Name, _game.Version ?? "?"));
+            if (_closed) return;
+            var localization = Localization.Instance;
+            var message = downloaded > 0
+                ? localization.Get(updating ? "Library.Patches.UpdateComplete" : "Library.Patches.DownloadComplete")
+                : unchanged > 0
+                    ? localization.Get("Library.Patches.UpToDate")
+                    : localization.Format("Library.Patches.DownloadNotFound", _game.Name, _game.Version ?? "?");
+            await ShowDownloadMessageAsync(actionKey, message);
         }
         catch (OperationCanceledException) when (_closed)
         {
@@ -147,7 +156,7 @@ public partial class GamePatchesDialog : SheetView
         {
             if (_closed) return;
             ReportError(exception.Message);
-            await ShowDownloadMessageAsync(Localization.Instance.Format("Library.Patches.DownloadFailed", exception.Message));
+            await ShowDownloadMessageAsync(actionKey, Localization.Instance.Format("Library.Patches.DownloadFailed", exception.Message));
         }
         finally
         {
@@ -160,7 +169,7 @@ public partial class GamePatchesDialog : SheetView
         }
     }
 
-    private Task ShowDownloadMessageAsync(string message)
+    private Task ShowDownloadMessageAsync(string actionKey, string message)
     {
         var close = new Button
         {
@@ -180,7 +189,7 @@ public partial class GamePatchesDialog : SheetView
                 {
                     new TextBlock
                     {
-                        Text = Localization.Instance.Get("Library.Patches.Download"),
+                        Text = Localization.Instance.Get(actionKey),
                         FontSize = 20,
                         FontWeight = FontWeight.Bold,
                     },
