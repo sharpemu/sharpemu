@@ -361,22 +361,26 @@ jobs:
           chmod +x "${linux_dir}/SharpEmu"
           tar -czf "nightly-assets/sharpemu-linux-x64-${SHORT_SHA}.tar.gz" -C "${linux_dir}" .
 
+      - name: Create nightly publisher token
+        id: nightly-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.NIGHTLY_APP_ID }}
+          private-key: ${{ secrets.NIGHTLY_APP_PRIVATE_KEY }}
+          owner: sharpemu
+          repositories: sharpemu-nightly
+
       - name: Publish nightly releases
         shell: bash
         env:
           NIGHTLY_REPO: sharpemu/sharpemu-nightly
-          NIGHTLY_TOKEN: ${{ secrets.NIGHTLY_TOKEN }}
+          NIGHTLY_TOKEN: ${{ steps.nightly-token.outputs.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           SHORT_SHA: ${{ needs.init.outputs.short-sha }}
           SOURCE_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.init.outputs.version }}
         run: |
           set -euo pipefail
-
-          if [ -z "${NIGHTLY_TOKEN}" ]; then
-            echo "::error::NIGHTLY_TOKEN is not set; nightly builds cannot be published to ${NIGHTLY_REPO}."
-            exit 1
-          fi
 
           committed="$(GH_TOKEN="${SOURCE_TOKEN}" gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}" --jq '.commit.committer.date')"
 
