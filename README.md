@@ -10,7 +10,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
 </p>
 
 <p align="center">
-  An experimental PlayStation 5 emulator for Windows and Linux, with experimental backward compatibility support for PlayStation 4 games.
+  A PlayStation 5 emulator for Windows and Linux, with experimental backward compatibility support for PlayStation 4 games.
 </p>
 
 ---
@@ -46,12 +46,10 @@ SPDX-License-Identifier: GPL-2.0-or-later
 > x64 emulation. macOS support is maintained separately in
 > [sharpemu/sharpemu-mac](https://github.com/sharpemu/sharpemu-mac).
 
-> [!WARNING]  
-> SharpEmu is an experimental PS5 and support backwards mode for PS4 emulator developed from scratch in C#. The current focus is on accuracy and infrastructure setup rather than game-specific compatibility.
+> [!NOTE]  
+> SharpEmu is a PS5 emulator developed from scratch in C#, with an experimental backward compatibility mode for PS4 games. The current focus is on accuracy and infrastructure setup rather than game-specific compatibility.
 
 ## Info
-
-SharpEmu is an emulator project currently in its early stages of development.
 
 This project is developed purely for research and educational purposes. There are no commercial goals associated with it. We enjoy learning about system architecture and reverse engineering.
 
@@ -88,8 +86,8 @@ A selection of games tested with SharpEmu. This is not an exhaustive list of sup
 The emulator can currently load the `eboot.bin` of real games, execute native CPU instructions, and partially handle gpu-related functionality. Included 3D games.
 
 SharpEmu supports Windows and Linux hosts, with video output through Vulkan.
-Platform support is still experimental, so compatibility and performance vary by
-game, operating system, and GPU driver. For macOS, see
+Compatibility and performance vary by game, operating system, and GPU driver.
+For macOS, see
 [sharpemu/sharpemu-mac](https://github.com/sharpemu/sharpemu-mac).
 
 ## Using
@@ -136,7 +134,7 @@ See [Game patches](docs/patches.md) for downloading, enabling and writing game p
 
 ## Disclaimer
 
-SharpEmu is an experimental emulator intended for research and educational purposes.
+SharpEmu is an emulator intended for research and educational purposes.
 
 This project does not contain any copyrighted system firmware, game data, or proprietary PlayStation assets.
 
