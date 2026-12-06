@@ -544,9 +544,6 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         NoteHotWindowWrite(buffer, address, size);
     }
 
-    // Whether the guest has mapped memory under the range.
-    public bool IsGuestBacked(ulong guestAddress, ulong size) => IsValidRange(guestAddress, size) && _backing.IsBackedRange(guestAddress, size);
-
     // The image cache publishes an image's GPU-only contents into the buffer over the same bytes before a
     // partial write drops them; the buffer then owns them, as after any GPU write. Null without backing.
     public GpuBuffer? ObtainBufferForImageWriteBack(ulong guestAddress, ulong size)

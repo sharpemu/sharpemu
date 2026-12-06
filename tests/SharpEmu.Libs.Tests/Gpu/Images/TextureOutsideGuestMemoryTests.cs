@@ -71,4 +71,16 @@ public sealed class TextureOutsideGuestMemoryTests
 
         Assert.True(ImageDescription.IsEmptyRange(description.Data));
     }
+
+    // A direct binding validates its texture inside the rejection scope, so an impossible description is skipped, not fatal.
+    [Fact]
+    public void AnInvalidDescriptionIsRejectedInsideTheRejectionScope()
+    {
+        var description = ImageRequestBuilders.Texture(
+            RegisterWords.Texture(0x2_0000_0000, GuestPixelFormat.Bits8_8_8_8UNorm, 256, 256), Shape).Request.Description;
+        description.BytesPerBlock = 0;
+
+        using (ImageRequestBuilders.RejectInvalidDescriptors())
+            Assert.Throws<TextureDescriptorRejectedException>(() => description.Validate());
+    }
 }

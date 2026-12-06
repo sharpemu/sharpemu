@@ -811,7 +811,37 @@ internal static unsafe partial class VulkanVideoPresenter
             (image.ColorCompareView >= 0 && RuntimeDepthCompare.UsesColor(words)) ||
             (image.NativeCompareView >= 0 && !RuntimeDepthCompare.UsesColor(words)) ? NullImageWords : words;
 
-        private static int _unmappedTextureWarnings;
+        private static int _skippedTextureWarnings;
+
+        // A direct binding is held to the rule the bindless heap applies (RejectInvalidDescriptors): the console reads a
+        // T# only when an image instruction runs, and games leave words that describe no texture in slots their shaders
+        // skip. Such a descriptor binds as null; a shader that did sample it would fault on the console too.
+        private static TextureRequestResolution ResolveDirectTexture(uint[] words, ShaderImageShape shape, ShaderProgramInfo program, int index)
+        {
+            try
+            {
+                using (ImageRequestBuilders.RejectInvalidDescriptors())
+                {
+                    var resolution = program.Frontend is { } frontend
+                        ? frontend.ResolveTexture(words, shape, program.Hash, index)
+                        : ImageRequestBuilders.Texture(words, shape, program.Hash, index);
+                    resolution.Request.Description.Validate();
+                    return resolution;
+                }
+            }
+            catch (TextureDescriptorRejectedException rejection)
+            {
+                ReportSkippedTexture(program, index, words, rejection.Message);
+                return ImageRequestBuilders.Texture(new uint[8], shape, program.Hash, index);
+            }
+        }
+
+        private static void ReportSkippedTexture(ShaderProgramInfo program, int index, uint[] words, string reason)
+        {
+            if (Interlocked.Increment(ref _skippedTextureWarnings) <= 32)
+                Console.Error.WriteLine($"[GPU][WARN] Texture descriptor that describes no texture binds as null: hash=0x{program.Hash:X16} " +
+                    $"image={index} words={string.Join(",", words.Select(word => word.ToString("X8")))} reason={reason}");
+        }
 
         private TextureResource ResolveImageBinding(ImageResource image, uint[] words, ShaderProgramInfo program, int index)
         {
@@ -836,11 +866,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 memo = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrNullRef(memos, key);
                 known = true;
             }
-            var originalResolution = known
-                ? memo.OriginalResolution
-                : program.Frontend is { } frontend
-                    ? frontend.ResolveTexture(words, shape, program.Hash, index)
-                    : ImageRequestBuilders.Texture(words, shape, program.Hash, index);
+            var originalResolution = known ? memo.OriginalResolution : ResolveDirectTexture(words, shape, program, index);
             TraceImageLookup(image, words, program, index, originalResolution.Request);
             CompleteOverlappingPublications(originalResolution.Request.Description.Data.Address,
                 originalResolution.Request.Description.Data.Size, includeLabels: false);
@@ -890,11 +916,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 // the console. Games leave such words in slots their shaders skip (Horizon Zero Dawn's base address of a
                 // float), so it binds as null rather than stopping on the image upload.
                 var data = resolution.Request.Description.Data;
-                if (!ImageDescription.IsEmptyRange(data) && !_bufferCache.IsGuestBacked(data.Address, 1))
+                if (!ImageDescription.IsEmptyRange(data) && !_imageCache.IsBackedImageRange(data))
                 {
-                    if (Interlocked.Increment(ref _unmappedTextureWarnings) <= 16)
-                        Console.Error.WriteLine($"[GPU][WARN] Texture descriptor over unmapped guest memory binds as null: hash=0x{program.Hash:X16} " +
-                            $"image={index} address=0x{data.Address:X} size=0x{data.Size:X} words={string.Join(",", words.Select(word => word.ToString("X8")))}");
+                    ReportSkippedTexture(program, index, words, $"unmapped guest memory at 0x{data.Address:X}");
                     resolution = ImageRequestBuilders.Texture(new uint[8], shape, program.Hash, index);
                 }
 

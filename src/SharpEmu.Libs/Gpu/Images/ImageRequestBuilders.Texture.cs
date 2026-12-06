@@ -39,7 +39,7 @@ public static partial class ImageRequestBuilders
         public void Dispose() => _rejectInvalidDescriptors--;
     }
 
-    private static Exception InvalidDescriptor(string message) =>
+    internal static Exception InvalidDescriptor(string message) =>
         _rejectInvalidDescriptors > 0 ? new TextureDescriptorRejectedException(message) : SubmissionScheduler.Fatal(message);
     internal static ShaderImageShape ShapeOf(ImageResource image) => new(
         Volume: image.Dimension == ImageDimension.Dim3D,
