@@ -38,6 +38,9 @@ public readonly record struct ColorAttachmentAcquisition(
     ClearColorValue MetadataClearValue)
 {
     internal PackedColorBinding? Packed { get; init; }
+
+    // The image the view belongs to.
+    internal CachedImage? Backing { get; init; }
 }
 
 public readonly record struct DepthAttachmentAcquisition(ImageView View, uint Samples, bool MetadataClear);
@@ -138,6 +141,11 @@ public interface IRenderHost
     // A draw may bind color attachments with fewer samples than its depth attachment
     // (VK_NV_framebuffer_mixed_samples or VK_AMD_mixed_attachment_samples).
     bool SupportsMixedAttachmentSamples => false;
+
+    // Called before the attachments of a draw whose one-sample color attachments pair with a multisample depth attachment on a
+    // device without SupportsMixedAttachmentSamples: the host draws the scope through multisample temporaries
+    // (RenderingState.SubstitutedColorSamples). A host that cannot refuses here, before the draw consumes any state.
+    void PrepareMixedSampleFallback() { }
 
     IImageFormatSupport FormatSupport { get; }
 

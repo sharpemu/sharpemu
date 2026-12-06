@@ -492,7 +492,23 @@ internal static unsafe partial class VulkanVideoPresenter
                 attachment.View,
                 attachment.Image.Backing.Samples,
                 attachment.Clear,
-                attachment.ClearValue) { Packed = attachment.Packed };
+                attachment.ClearValue) { Packed = attachment.Packed, Backing = attachment.Image };
+        }
+
+        void IRenderHost.PrepareMixedSampleFallback()
+        {
+            if (_worker)
+            {
+                throw Serial("mixed sample fallback");
+            }
+
+            if (!_deviceInfo.StorageImageMultisampleSupported)
+            {
+                throw SubmissionScheduler.Fatal(
+                    "Mixed color and depth sample counts are not supported: the device offers neither VK_NV_framebuffer_mixed_samples " +
+                    "nor VK_AMD_mixed_attachment_samples, and cannot store to multisample images (shaderStorageImageMultisample) " +
+                    "for the temporary-multisample fallback.");
+            }
         }
 
         DepthAttachmentAcquisition IRenderHost.AcquireDepthAttachment(in DepthAttachmentState depth)
@@ -813,7 +829,7 @@ internal static unsafe partial class VulkanVideoPresenter
         // skip the descriptor commit that would end the scope, so they ask too.
         private bool ReadsPackedAttachment(TextureResource[]? bindings)
         {
-            if (!_packAfterDraw || bindings is null)
+            if ((!_packAfterDraw && _mixedScope is null) || bindings is null)
             {
                 return false;
             }
@@ -821,7 +837,8 @@ internal static unsafe partial class VulkanVideoPresenter
             foreach (var binding in bindings)
             {
                 if (!binding.IsHostMovie && binding.CachedImage is { } image &&
-                    OverlapsPackedAttachment(image.Description.Data.Address, image.Description.Data.Size))
+                    (OverlapsPackedAttachment(image.Description.Data.Address, image.Description.Data.Size) ||
+                     (_mixedScope is { } mixed && MixedSampleColorResolver.Overlaps(mixed, image.Description.Data.Address, image.Description.Data.Size))))
                 {
                     return true;
                 }
@@ -1350,6 +1367,31 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private bool _packAfterDraw;
 
+        // The open rendering scope's temporaries while it draws mixed color and depth sample counts through them.
+        private MixedSampleColorResolver.Scope? _mixedScope;
+
+        // Replaces the real attachments of a mixed-sample scope by multisample temporaries holding their content, recorded
+        // before the scope's occlusion query begins so the copies count no samples.
+        private MixedSampleColorResolver.Scope BeginMixedSamples(CommandBuffer command, in RenderingState state)
+        {
+            var targets = new MixedSampleTarget[state.ColorAttachmentCount];
+            for (var index = 0; index < targets.Length; index++)
+            {
+                var attachment = state.ColorAttachments[index];
+                if (attachment.Backing is not { } real || attachment.Packed is not null)
+                {
+                    throw SubmissionScheduler.Fatal(
+                        $"A mixed-sample scope has no plain color image to substitute: attachment={index} packed={attachment.Packed is not null}.");
+                }
+
+                targets[index] = new MixedSampleTarget(real, attachment.Format, attachment.BackingRange, attachment.IsClear,
+                    new ClearColorValue { Uint32_0 = attachment.ClearWord0, Uint32_1 = attachment.ClearWord1,
+                        Uint32_2 = attachment.ClearWord2, Uint32_3 = attachment.ClearWord3 });
+            }
+
+            return _imageCache.MixedSamples.Begin(command, targets, state.Width, state.Height, state.Layers, state.Samples);
+        }
+
         public void BeginRendering(in RenderingState state)
         {
             using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawRenderingSetup);
@@ -1384,6 +1426,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _renderingWritesMemory = _nextDrawWritesMemory;
             _nextDrawWritesMemory = false;
             var colors = stackalloc RenderingAttachmentInfo[RenderingState.ColorAttachmentCapacity];
+            var mixed = state.SubstitutedColorSamples != 0 ? BeginMixedSamples(command, in state) : null;
             for (var index = 0; index < state.ColorAttachmentCount; index++)
             {
                 var attachment = state.ColorAttachments[index];
@@ -1396,9 +1439,10 @@ internal static unsafe partial class VulkanVideoPresenter
                 colors[index] = new RenderingAttachmentInfo
                 {
                     SType = StructureType.RenderingAttachmentInfo,
-                    ImageView = attachment.View,
+                    ImageView = mixed is null ? attachment.View : mixed.Items[index].Attachment,
                     ImageLayout = ImageLayout.General,
-                    LoadOp = attachment.IsClear ? AttachmentLoadOp.Clear : AttachmentLoadOp.Load,
+                    // A substituted attachment was cleared in its real image and broadcast into the temporary.
+                    LoadOp = attachment.IsClear && mixed is null ? AttachmentLoadOp.Clear : AttachmentLoadOp.Load,
                     StoreOp = AttachmentStoreOp.Store,
                     ClearValue = new ClearValue
                     {
@@ -1469,6 +1513,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             _renderingActive = true;
             _renderingState = state;
+            _mixedScope = mixed;
             KeepCommittedTextureSets();
         }
 
@@ -1503,6 +1548,14 @@ internal static unsafe partial class VulkanVideoPresenter
             else
             {
                 _presenter._occlusionQueries?.End(command);
+            }
+
+            // A mixed-sample scope rendered into multisample temporaries: the pixels its draws covered reach the real images here,
+            // before anything else reads or writes them (every reader ends the scope first, as for a packed target below).
+            if (_mixedScope is { } mixedScope)
+            {
+                _mixedScope = null;
+                _imageCache.MixedSamples.End(command, mixedScope);
             }
 
             // A packed color target renders into its proxy for the whole scope, and the scope's draws reach the title image

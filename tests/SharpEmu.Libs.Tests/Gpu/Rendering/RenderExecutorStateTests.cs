@@ -556,12 +556,33 @@ public sealed class RenderExecutorStateTests : IDisposable
     }
 
     [Fact]
-    public void Attachments_SingleSampleColorWithMultisampledDepthIsFatal()
+    public void Attachments_SingleSampleColorWithMultisampledDepthSubstitutesWithoutTheExtensions()
     {
         var banks = Banks(withDepth: true);
         banks.Context.DepthTarget = RegisterWords.Depth(DepthBase, 64, 64, samplesLog2: 2);
-        var fatal = Assert.Throws<RenderExecutorFatalException>(() => _executor.DrawIndexed(1, banks, Indexed(3)));
-        Assert.Contains("color=1 depth=4", fatal.Message);
+        _executor.DrawIndexed(1, banks, Indexed(3));
+
+        var rendering = _host.BegunRenderings[0];
+        Assert.Equal(1, _host.MixedSampleFallbackPreparations);
+        Assert.Equal(1u, rendering.SubstitutedColorSamples);
+        Assert.Equal(0u, rendering.ColorSamples);
+        Assert.Equal(4u, rendering.Samples);
+        Assert.Equal(1u, rendering.ColorAttachmentCount);
+    }
+
+    [Fact]
+    public void Attachments_SingleSampleColorWithMultisampledDepthKeepsTheExtensionPathWhenAvailable()
+    {
+        _host.SupportsMixedAttachmentSamples = true;
+        var banks = Banks(withDepth: true);
+        banks.Context.DepthTarget = RegisterWords.Depth(DepthBase, 64, 64, samplesLog2: 2);
+        _executor.DrawIndexed(1, banks, Indexed(3));
+
+        var rendering = _host.BegunRenderings[0];
+        Assert.Equal(0, _host.MixedSampleFallbackPreparations);
+        Assert.Equal(0u, rendering.SubstitutedColorSamples);
+        Assert.Equal(1u, rendering.ColorSamples);
+        Assert.Equal(4u, rendering.Samples);
     }
 
     [Fact]

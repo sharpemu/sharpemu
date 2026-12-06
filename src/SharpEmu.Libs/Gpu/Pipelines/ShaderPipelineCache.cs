@@ -1920,7 +1920,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         parameters.Samples = samples;
         // Mixed attachments: the pixel program runs per pixel into the smaller color attachments.
         parameters.ColorSamples = rendering.ColorSamples;
-        parameters.SampleShadingEnable = pixelActive && samples > 1 && rendering.ColorSamples == 0 && pixelInput!.SampleShading;
+        parameters.SampleShadingEnable = pixelActive && samples > 1 && rendering.ColorSamples == 0 && rendering.SubstitutedColorSamples == 0 && pixelInput!.SampleShading;
         parameters.AlphaToCoverageEnable = pixelActive && context.ShaderInterface.AlphaToMask;
         parameters.WithDepth = withDepth;
         parameters.DepthBoundsTestEnable = depthState.DepthBoundsTestEnabled;

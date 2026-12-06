@@ -23,6 +23,12 @@ public readonly record struct RenderingAttachment(
 {
     internal PackedColorBinding? Packed { get; init; }
 
+    // The real image behind this attachment while a mixed-sample scope renders through a temporary (SubstitutedColorSamples).
+    internal CachedImage? Backing { get; init; }
+
+    // The mip level and layers of the real image the attachment views.
+    internal SubresourceRange BackingRange { get; init; }
+
     // Compared by handle value: the generated comparison goes through the object comparer of ImageView
     // and boxes both views, which a draw pays for every attachment it re-checks.
     public bool Equals(RenderingAttachment other) =>
@@ -64,6 +70,9 @@ public struct RenderingState : IEquatable<RenderingState>
     public uint Samples;
     // Sample count of the color attachments when it is below the depth attachment's; 0 when they match.
     public uint ColorSamples;
+    // Sample count of the color attachments when the device cannot mix it with the depth attachment's: the host draws the scope
+    // through temporaries of the depth sample count and resolves them back (MixedSampleColorResolver); 0 otherwise.
+    public uint SubstitutedColorSamples;
 
     public readonly Format DepthFormat => DepthStencilAttachment.HasDepth ? DepthStencilAttachment.Format : Format.Undefined;
 
@@ -72,7 +81,7 @@ public struct RenderingState : IEquatable<RenderingState>
     public readonly bool Equals(RenderingState other)
     {
         if (Width != other.Width || Height != other.Height || Layers != other.Layers ||
-            ColorAttachmentCount != other.ColorAttachmentCount || Samples != other.Samples || ColorSamples != other.ColorSamples ||
+            ColorAttachmentCount != other.ColorAttachmentCount || Samples != other.Samples || ColorSamples != other.ColorSamples || SubstitutedColorSamples != other.SubstitutedColorSamples ||
             !DepthStencilAttachment.Equals(other.DepthStencilAttachment))
         {
             return false;
@@ -93,7 +102,7 @@ public struct RenderingState : IEquatable<RenderingState>
 
     public override readonly int GetHashCode()
     {
-        var hash = HashCode.Combine(Width, Height, Layers, ColorAttachmentCount, Samples, DepthStencilAttachment, ColorSamples);
+        var hash = HashCode.Combine(Width, Height, Layers, ColorAttachmentCount, Samples, DepthStencilAttachment, HashCode.Combine(ColorSamples, SubstitutedColorSamples));
         for (var i = 0; i < ColorAttachmentCount; i++)
         {
             hash = HashCode.Combine(hash, ColorAttachments[i]);

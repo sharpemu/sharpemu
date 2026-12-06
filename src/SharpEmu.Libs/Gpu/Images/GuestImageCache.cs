@@ -30,6 +30,8 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     private readonly GpuTiler _tiler;
     private PackedColorConverter? _packedColors;
     internal PackedColorConverter PackedColors => _packedColors ??= new(_device, _scheduler);
+    private MixedSampleColorResolver? _mixedSamples;
+    internal MixedSampleColorResolver MixedSamples => _mixedSamples ??= new(_device, _scheduler, _backing);
     private readonly GuestBufferCache _bufferCache;
     private readonly IGuestBackedSpace _backing;
     private readonly SlotTable<CachedImage> _slots = new();
@@ -172,6 +174,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         _slots.ForEach((_, image) => image.Dispose());
         _backingPool?.Dispose();
         _packedColors?.Dispose();
+        _mixedSamples?.Dispose();
         _tiler.Dispose();
         _blit.Dispose();
     }
