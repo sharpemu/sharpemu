@@ -136,7 +136,9 @@ public static partial class Gen5SpirvTranslator
                 _barycentricInputs.Add(bit, variable);
             }
 
-            if ((enabledInputs & 0x11u) != 0)
+            // Reading SampleId makes the draw shade per sample, which hangs the device when the color attachments hold fewer
+            // samples than the draw rasterizes; such a draw shades once per pixel and reads the sample-rate inputs at the center.
+            if ((enabledInputs & 0x11u) != 0 && !_pixelPerPixelSampleInputs)
             {
                 _module.AddCapability(SpirvCapability.SampleRateShading);
                 _interpolationSampleId = _module.AddGlobalVariable(
@@ -310,7 +312,9 @@ public static partial class Gen5SpirvTranslator
 
         private uint LoadBarycentricCoordinates(int bit, uint variable) => bit switch
         {
-            0 or 4 => _module.AddInstruction(SpirvOp.ExtInst, _vec3Type, _glsl, InterpolateAtSample,
+            0 or 4 when _pixelPerPixelSampleInputs => _module.AddInstruction(SpirvOp.ExtInst, _vec3Type, _glsl, InterpolateAtOffset,
+                variable, _module.ConstantNull(_vec2Type)),
+            0 or 4 =>_module.AddInstruction(SpirvOp.ExtInst, _vec3Type, _glsl, InterpolateAtSample,
                 variable, Load(_intType, _interpolationSampleId)),
             2 or 6 => _module.AddInstruction(SpirvOp.ExtInst, _vec3Type, _glsl, InterpolateAtCentroid, variable),
             _ => _module.AddInstruction(SpirvOp.ExtInst, _vec3Type, _glsl, InterpolateAtOffset,

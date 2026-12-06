@@ -208,6 +208,23 @@ public sealed class Gen5ImageTests
     }
 
     [Theory]
+    [InlineData("ImageGather4")]
+    [InlineData("ImageGather4Lz")]
+    [InlineData("ImageGather4O")]
+    public void ImageGatherOnAVolumeFetchesTheFootprintInsteadOfGathering(string opcode)
+    {
+        var module = CompileImageOperation(opcode, dimension: 2, descriptorType: 10, unifiedFormat: 22u);
+        Gen5MipStatisticsTests.ValidateWhenAvailable(module);
+        var instructions = ReadSpirvInstructions(module);
+
+        var imageType = Assert.Single(instructions, item => item.Opcode == SpirvOp.TypeImage);
+        Assert.Equal((uint)SpirvImageDim.Dim3D, imageType.Operands[2]);
+        Assert.DoesNotContain(instructions, item => item.Opcode == SpirvOp.ImageGather);
+        Assert.DoesNotContain(instructions, item => item.Opcode == SpirvOp.ImageDrefGather);
+        Assert.Equal(4, instructions.Count(item => item.Opcode == SpirvOp.ImageFetch));
+    }
+
+    [Theory]
     [InlineData(0xFACu, 0xFu, 4, 5, 6, 7)]
     [InlineData(0x9F5u, 0xFu, 7, 4, 5, 6)]
     [InlineData(0xF2Eu, 0xFu, 6, 5, 4, 7)]

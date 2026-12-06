@@ -373,6 +373,9 @@ public struct ImageDescription
     {
         if (!IsValidOptionalRange(Data))
         {
+            Console.Error.WriteLine(
+                $"[GPU][INFO] invalid image range: type={Type} format={GuestFormat} extent={Extent.Width}x{Extent.Height}x{Extent.Depth} " +
+                $"samples={Samples} tile={TileMode} pitch={Pitch} at:{Environment.NewLine}{Environment.StackTrace}");
             throw SubmissionScheduler.Fatal($"The image data range is invalid: address=0x{Data.Address:X16} size=0x{Data.Size:X16}.");
         }
 

@@ -158,6 +158,18 @@ public interface IShaderPipelineProvider
         int baseVertexUserData = -1) =>
         GetGraphicsPrograms(banks, targetExportMapping, pixelActive, depthBound);
 
+    // mixedSamples: the draw's color attachments hold fewer samples than it rasterizes, so its pixel program shades once per
+    // pixel. Providers that do not translate programs ignore it.
+    GraphicsPrograms GetGraphicsPrograms(
+        RegisterBanks banks,
+        ReadOnlySpan<ColorComponentMap> targetExportMapping,
+        bool pixelActive,
+        bool depthBound,
+        int startInstanceUserData,
+        int baseVertexUserData,
+        bool mixedSamples) =>
+        GetGraphicsPrograms(banks, targetExportMapping, pixelActive, depthBound, startInstanceUserData, baseVertexUserData);
+
     // taskLaunch: an automatic indirect draw launched by the task stage (MeshTaskLaunch). Providers without task launches
     // never see it: the decision is made only while MeshTaskLaunch is active.
     GraphicsPrograms GetMeshGraphicsPrograms(

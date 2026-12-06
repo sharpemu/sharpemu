@@ -1147,7 +1147,20 @@ public sealed partial class RenderExecutor
         }
 
         state.Programs = _pipelines.GetGraphicsPrograms(banks, targetExportMapping, state.PixelActive, state.Depth.HasTarget, state.StartInstanceUserData,
-            state.BaseVertexUserData);
+            state.BaseVertexUserData, HasMixedSamples(ref state));
+    }
+
+    // The color attachments hold fewer samples than the depth attachment (RenderRecorder.AcquireAttachments sets ColorSamples
+    // for the same case): the draw shades once per pixel, so its pixel program must not read the sample id.
+    private static bool HasMixedSamples(ref DrawState state)
+    {
+        if (state.ColorCount == 0 || !state.Depth.HasTarget)
+        {
+            return false;
+        }
+
+        var colorSamples = state.Colors[0].Resolution.Samples;
+        return colorSamples != 0 && colorSamples < state.Depth.Target.Target.Samples;
     }
 
     [System.Runtime.CompilerServices.InlineArray(RenderingState.ColorAttachmentCapacity)]

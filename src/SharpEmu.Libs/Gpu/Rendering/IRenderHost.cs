@@ -135,6 +135,10 @@ public interface IRenderHost
     // The device writes the stencil reference from a pixel program (VK_EXT_shader_stencil_export).
     bool SupportsShaderStencilExport => false;
 
+    // A draw may bind color attachments with fewer samples than its depth attachment
+    // (VK_NV_framebuffer_mixed_samples or VK_AMD_mixed_attachment_samples).
+    bool SupportsMixedAttachmentSamples => false;
+
     IImageFormatSupport FormatSupport { get; }
 
     // True while a command buffer is recording.

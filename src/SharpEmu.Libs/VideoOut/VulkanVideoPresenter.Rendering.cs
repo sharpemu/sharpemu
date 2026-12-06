@@ -237,6 +237,21 @@ internal static unsafe partial class VulkanVideoPresenter
         private RenderPreparation? _sparePreparation;
         private RenderPipelineEntry? _boundGraphicsPipeline;
         private ulong _profileComputePipeline;
+        internal ulong _profileComputeHash;
+
+        // SHARPEMU_GPU_CHECKPOINTS=1 only; disabled, each call is one static readonly bool test.
+        internal void MarkGraphicsCheckpoint(CommandBuffer command, GpuHangReport.RecordKind kind)
+        {
+            if (!GpuHangReport.Enabled) return;
+            var entry = _boundGraphicsPipeline;
+            GpuHangReport.Mark(command, kind, entry?.ProfileVertexHash ?? 0, entry?.ProfilePixelHash ?? 0, entry?.Id ?? 0);
+        }
+
+        internal void MarkComputeCheckpoint(CommandBuffer command, GpuHangReport.RecordKind kind)
+        {
+            if (!GpuHangReport.Enabled) return;
+            GpuHangReport.Mark(command, kind, _profileComputeHash, 0, _profileComputePipeline);
+        }
 
         internal bool _renderingActive;
         private RenderingState _renderingState;
@@ -263,6 +278,7 @@ internal static unsafe partial class VulkanVideoPresenter
         bool IRenderHost.SupportsNativeRectangles => _presenter._supportsFillRectangle || _presenter._supportsRectangleGeometry;
         bool IRenderHost.SupportsTessellation => _presenter._supportsTessellation;
         bool IRenderHost.SupportsShaderStencilExport => _presenter._supportsShaderStencilExport;
+        bool IRenderHost.SupportsMixedAttachmentSamples => _presenter._supportsMixedAttachmentSamples;
 
         bool IRenderHost.TryCopyImage(in ImageRequest source, in ImageRequest destination)
         {
@@ -1588,6 +1604,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             BindPipelineShadowed(command, bindPoint, entry.Pipeline);
             _profileComputePipeline = entry.Id;
+            _profileComputeHash = entry.ProfileComputeHash;
         }
 
         private void CountDraw()
@@ -1691,6 +1708,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _gpuCommandProfile?.WriteMarker(command, VulkanCommandProfile.IntervalKind.Preparation);
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
             {
+                MarkGraphicsCheckpoint(command, GpuHangReport.RecordKind.Draw);
                 _vk.CmdDraw(command, count, instanceCount, firstVertex, firstInstance);
             }
             TraceOcclusionDraw();
@@ -1724,6 +1742,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _gpuCommandProfile?.WriteMarker(command, VulkanCommandProfile.IntervalKind.Preparation);
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
             {
+                MarkGraphicsCheckpoint(command, GpuHangReport.RecordKind.DrawIndexed);
                 _vk.CmdDrawIndexed(command, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
             }
             TraceOcclusionDraw(indexCount);
@@ -1769,6 +1788,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _gpuCommandProfile?.WriteMarker(command, VulkanCommandProfile.IntervalKind.Preparation);
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
             {
+                MarkGraphicsCheckpoint(command, GpuHangReport.RecordKind.DrawIndexedIndirect);
                 _vk.CmdDrawIndexedIndirect(command, new VkBuffer(arguments.Handle), arguments.Offset, 1, 20);
             }
             TraceOcclusionDraw();
@@ -1796,6 +1816,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _gpuCommandProfile?.WriteMarker(command, VulkanCommandProfile.IntervalKind.Preparation);
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
             {
+                MarkGraphicsCheckpoint(command, GpuHangReport.RecordKind.DrawIndirect);
                 _vk.CmdDrawIndirect(command, new VkBuffer(arguments.Handle), arguments.Offset, 1, 16);
             }
             TraceOcclusionDraw();
@@ -1814,6 +1835,7 @@ internal static unsafe partial class VulkanVideoPresenter
             using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawRecording);
             var command = BeginBatchedGuestCommands();
             _gpuCommandProfile?.WriteMarker(command, VulkanCommandProfile.IntervalKind.Preparation);
+            MarkGraphicsCheckpoint(command, GpuHangReport.RecordKind.MeshDraw);
             _presenter._cmdDrawMeshTasks(command, groupCountX, groupCountY, groupCountZ);
             TraceOcclusionDraw();
             if (MeshDrawTrace.Active) MeshDrawTrace.RecordedCommand((ulong)command.Handle);
@@ -1830,6 +1852,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _gpuCommandProfile?.WriteMarker(command, VulkanCommandProfile.IntervalKind.Preparation);
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
             {
+                MarkComputeCheckpoint(command, GpuHangReport.RecordKind.Dispatch);
                 _vk.CmdDispatch(command, groupsX, groupsY, groupsZ);
             }
             _gpuCommandProfile?.WriteMarker(command, VulkanCommandProfile.IntervalKind.Dispatch,
@@ -1912,6 +1935,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
             {
+                MarkComputeCheckpoint(command, GpuHangReport.RecordKind.DispatchIndirect);
                 _vk.CmdDispatchIndirect(command, buffer, offset);
             }
             _gpuCommandProfile?.WriteMarker(command, VulkanCommandProfile.IntervalKind.DispatchIndirect, _profileComputePipeline);

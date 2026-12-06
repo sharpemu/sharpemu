@@ -889,6 +889,17 @@ internal static unsafe partial class VulkanVideoPresenter
 
             builder.Append(";z").Append((int)rendering->DepthAttachmentFormat).Append(',').Append((int)rendering->StencilAttachmentFormat)
                 .Append(';').Append(MultisampleKey(info->PMultisampleState)).Append(";d").Append(DynamicKey(info->PDynamicState));
+            // Mixed attachment samples chain behind the rendering info.
+            if (rendering->PNext is not null && ((BaseInStructure*)rendering->PNext)->SType == StructureType.AttachmentSampleCountInfoAmd)
+            {
+                var samples = (AttachmentSampleCountInfoAMD*)rendering->PNext;
+                builder.Append(";m").Append((int)samples->DepthStencilAttachmentSamples);
+                for (var index = 0; index < samples->ColorAttachmentCount; index++)
+                {
+                    builder.Append(',').Append((int)samples->PColorAttachmentSamples[index]);
+                }
+            }
+
             return builder.ToString();
         }
 

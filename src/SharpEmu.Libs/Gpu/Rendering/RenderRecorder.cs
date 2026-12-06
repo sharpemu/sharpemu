@@ -600,6 +600,10 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         }
     }
 
+    private static readonly bool SkipMixedSampleDraws =
+        Environment.GetEnvironmentVariable("SHARPEMU_SKIP_MIXED_SAMPLE_DRAWS") == "1";
+    private static int _mixedSampleDrawsLogged;
+
     private void RecordDrawCommands(ResolvedDraw record, ref DrawState state, bool inPlace, out bool issuedRun)
     {
         issuedRun = false;
@@ -793,6 +797,30 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                     indirectArguments = _host.ObtainBuffer(emission.IndirectArgumentsAddress,
                         indirectBytes, isWritten: false);
                 }
+            }
+        }
+
+        if (state.Rendering.ColorSamples != 0)
+        {
+            if (Interlocked.Increment(ref _mixedSampleDrawsLogged) <= 16)
+            {
+                Console.Error.WriteLine(
+                    $"[GPU][INFO] mixed-sample draw: color={state.Rendering.ColorSamples} raster={state.Rendering.Samples} " +
+                    $"vs=0x{vertexInput.Stage.Program?.Hash ?? 0:X16} ps=0x{(state.PixelActive ? pixelInput.Stage.Program?.Hash ?? 0 : 0):X16} " +
+                    $"colors={state.ColorCount} extent={state.Rendering.Width}x{state.Rendering.Height} skip={SkipMixedSampleDraws} " +
+                    $"topology={record.Topology} count={draw.Count} indirect=0x{emission.IndirectArgumentsAddress:X} indexed={emission.Indexed} " +
+                    $"depthTest={state.Depth.HasTarget} " +
+                    (state.PixelActive && pixelInput is not null
+                        ? $"ps.sampleShading={pixelInput.SampleShading} ps.kill={pixelInput.KillEnable} ps.depthExport={pixelInput.DepthExportEnable} " +
+                          $"ps.sampleMaskExport={pixelInput.SampleMaskExportEnable} ps.stencilExport={pixelInput.StencilRefExportEnable} " +
+                          $"ps.earlyDepth={pixelInput.EarlyDepth} ps.inputs={pixelInput.InputCount} ps.scratch={pixelInput.ScratchDwords}"
+                        : "ps=inactive"));
+            }
+
+            // Diagnostic: isolates GPU hangs to the mixed-sample path.
+            if (SkipMixedSampleDraws)
+            {
+                return;
             }
         }
 
@@ -1492,7 +1520,14 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             }
             else if (attachmentSamples != target.Samples)
             {
-                throw _host.Fatal($"Mixed color and depth sample counts are not supported: color={attachmentSamples} depth={target.Samples}.");
+                // Rasterization runs at the depth sample count; the color attachments keep theirs.
+                if (!_host.SupportsMixedAttachmentSamples || attachmentSamples > target.Samples)
+                {
+                    throw _host.Fatal($"Mixed color and depth sample counts are not supported: color={attachmentSamples} depth={target.Samples}.");
+                }
+
+                rendering.ColorSamples = attachmentSamples;
+                attachmentSamples = target.Samples;
             }
 
             var loadState = depth.LoadState;

@@ -334,6 +334,7 @@ public static partial class Gen5SpirvTranslator
 
             _requiredVertexOutputCount = request.RequiredVertexOutputCount;
             _pixelInputEnable = request.PixelInputEnable;
+            _pixelPerPixelSampleInputs = request.PixelPerPixelSampleInputs;
             _pixelInputAddress = request.PixelInputAddress;
             _pixelFrontFaceAllBits = request.PixelFrontFaceAllBits;
             _pixelInputCntl = new uint[32];
@@ -2448,7 +2449,7 @@ public static partial class Gen5SpirvTranslator
                 return false;
             }
 
-            if (imageInfo.MipMode == ImageMipMode.DynamicStorage && instruction.Opcode is "ImageLoadMip" or "ImageStoreMip")
+            if (imageInfo.MipMode == ImageMipMode.DynamicStorage && (Gen5ShaderTranslator.IsImageLoadMipOperation(instruction.Opcode) || instruction.Opcode == "ImageStoreMip"))
             {
                 // A mip past the last descriptor matches no case and does nothing.
                 var coordinateComponentCount = imageClass.Arrayed ? ImageSpatialComponentCountOf(imageClass.Dimension) + 1 : ImageSpatialComponentCountOf(imageClass.Dimension);
@@ -2618,7 +2619,7 @@ public static partial class Gen5SpirvTranslator
 
             // Several descriptors (per-mip elements, indirect candidates) need the caller's constant case.
             var severalDescriptors =
-                (imageInfo.MipMode == ImageMipMode.DynamicStorage && instruction.Opcode is "ImageLoadMip" or "ImageStoreMip") ||
+                (imageInfo.MipMode == ImageMipMode.DynamicStorage && (Gen5ShaderTranslator.IsImageLoadMipOperation(instruction.Opcode) || instruction.Opcode == "ImageStoreMip")) ||
                 (request.IndirectRootByMemoryIndex.ContainsKey(memoryIndex) && imageInfo.IndirectSearchIterations != 0);
             if (fixedElement is null && severalDescriptors)
             {

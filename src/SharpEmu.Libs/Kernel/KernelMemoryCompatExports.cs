@@ -3840,6 +3840,13 @@ public static partial class KernelMemoryCompatExports
         {
             if (!TryFindVirtualQueryRegionLocked(queryAddress, findNext: (flags & 0x1) != 0, out region))
             {
+                if (ShouldTraceDirectMemory())
+                {
+                    _ = ctx.TryReadUInt64(ctx[CpuRegister.Rsp], out var missRip);
+                    Console.Error.WriteLine(
+                        $"[LOADER][TRACE] virtual_query: ret=0x{missRip:X16} addr=0x{queryAddress:X16} flags={flags} no_region");
+                }
+
                 return gen5 ? MemoryAccessDenied : (int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_FOUND;
             }
 
@@ -3847,6 +3854,13 @@ public static partial class KernelMemoryCompatExports
             {
                 memoryType = allocation.MemoryType;
             }
+        }
+
+        if (ShouldTraceDirectMemory())
+        {
+            _ = ctx.TryReadUInt64(ctx[CpuRegister.Rsp], out var returnRip);
+            Console.Error.WriteLine(
+                $"[LOADER][TRACE] virtual_query: ret=0x{returnRip:X16} addr=0x{queryAddress:X16} flags={flags} region=0x{region.Address:X16}+0x{region.Length:X} direct={region.IsDirect} flexible={region.IsFlexible} dstart=0x{region.DirectStart:X} type={memoryType} prot=0x{region.Protection:X}");
         }
 
         Span<byte> payload = stackalloc byte[OrbisVirtualQueryInfoSize];

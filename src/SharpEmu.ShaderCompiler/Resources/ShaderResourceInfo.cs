@@ -82,6 +82,10 @@ public sealed class ImageResource
     // A float min, max or compare-swap atomic, which compares the texel as a float.
     public bool FloatAtomic { get; set; }
     public bool DepthCompare { get; set; }
+    // A PCK load reads the image: its descriptor's 9-bit format (RawFormat) is part of the specialization, so the
+    // emitter can turn the converted texel back into the raw component bits.
+    public bool RawLoad { get; set; }
+    public uint RawFormat { get; set; }
     // Guest compare function (0..7) evaluated in the shader for a depth-compare
     // image whose format has no Vulkan depth equivalent; -1 when not emulated.
     public int EmulatedCompareFunction { get; set; } = -1;

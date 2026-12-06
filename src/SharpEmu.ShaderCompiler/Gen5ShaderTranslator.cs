@@ -2086,6 +2086,10 @@ public static partial class Gen5ShaderTranslator
         {
             0x00 => "ImageLoad",
             0x01 => "ImageLoadMip",
+            0x02 => "ImageLoadPck",
+            0x03 => "ImageLoadPckSgn",
+            0x04 => "ImageLoadMipPck",
+            0x05 => "ImageLoadMipPckSgn",
             0x08 => "ImageStore",
             0x09 => "ImageStoreMip",
             0x0E => "ImageGetResinfo",
@@ -2281,6 +2285,17 @@ public static partial class Gen5ShaderTranslator
 
     public static bool IsImageLoadOperation(string name) =>
         name.StartsWith("ImageLoad", StringComparison.Ordinal);
+
+    // IMAGE_LOAD_MIP, IMAGE_LOAD_MIP_PCK and IMAGE_LOAD_MIP_PCK_SGN take the mip level after the coordinates.
+    public static bool IsImageLoadMipOperation(string name) =>
+        name is "ImageLoadMip" or "ImageLoadMipPck" or "ImageLoadMipPckSgn";
+
+    // The PCK loads return each component's raw bits (zero- or sign-extended) instead of the format-converted value.
+    public static bool IsImageLoadPackedOperation(string name) =>
+        name is "ImageLoadPck" or "ImageLoadPckSgn" or "ImageLoadMipPck" or "ImageLoadMipPckSgn";
+
+    public static bool IsImageLoadPackedSignedOperation(string name) =>
+        name is "ImageLoadPckSgn" or "ImageLoadMipPckSgn";
 
     public static bool IsStorageImageOperation(string name) =>
         name.StartsWith("ImageStore", StringComparison.Ordinal) ||

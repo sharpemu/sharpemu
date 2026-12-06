@@ -174,6 +174,8 @@ internal sealed class PixelPrewarmRecord
     // The program's image table selects more images than a draw can bind, so its plan reads them from the bindless heap
     // (ShaderProgramCache.PreferHeapRecords). The prewarm plans it the same way, or its compile would never be reused.
     public bool PreferHeapRecords { get; init; }
+    // The program was translated to shade once per pixel (mixed attachment samples); an optional flag of the record.
+    public bool PerPixelSampleInputs { get; init; }
 
     public (ulong Hash, uint CodeSize, ulong Address, ulong ContinuationAddressOffset) CodeKey =>
         (Hash, CodeSize, Address, ContinuationAddressOffset);
@@ -1199,6 +1201,13 @@ internal sealed partial class ShaderPrewarmList : IDisposable
                     if (property.Name == nameof(PixelPrewarmRecord.PreferHeapRecords)) continue;
                 }
 
+                // The per-pixel sample flag is an optional bit of the same trailing byte (SerializePixel, SerializeStage).
+                if ((type == typeof(PixelPrewarmRecord) && property.Name == nameof(PixelPrewarmRecord.PerPixelSampleInputs)) ||
+                    (type == typeof(StageCompileOptions) && property.Name == nameof(StageCompileOptions.PixelPerPixelSampleInputs)))
+                {
+                    continue;
+                }
+
                 // Packed parameter masks are optional in both pre-rasterization record encodings.
                 if ((type == typeof(VertexPrewarmRecord) || type == typeof(StageCompileOptions)) &&
                     property.Name == nameof(StageCompileOptions.PackedParameterMask))
@@ -1462,6 +1471,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
             writer.Write(image.Cube);
             writer.Write(image.EmulatedCompareFunction);
             writer.Write(image.MipStatistics);
+            writer.Write(image.RawFormat);
         }
 
         writer.Write(specialization.BufferCandidateTables.Count);
@@ -1504,7 +1514,8 @@ internal sealed partial class ShaderPrewarmList : IDisposable
                 reader.ReadUInt32(),
                 reader.ReadBoolean(),
                 reader.ReadInt32(),
-                reader.ReadBoolean()));
+                reader.ReadBoolean(),
+                reader.ReadUInt32()));
         }
 
         for (var count = CheckedCount(reader.ReadInt32(), limit); count > 0; count--)
@@ -1605,7 +1616,8 @@ internal sealed partial class ShaderPrewarmList : IDisposable
         writer.Write(record.InputAddress);
         WriteSpecialization(writer, record.Specialization);
         writer.Write(record.DeviceRecordCounts);
-        if (record.PreferHeapRecords) writer.Write((byte)1);
+        var flags = (record.PreferHeapRecords ? 1 : 0) | (record.PerPixelSampleInputs ? 2 : 0);
+        if (flags != 0) writer.Write((byte)flags);
         writer.Flush();
         return stream.ToArray();
     }
@@ -1689,14 +1701,17 @@ internal sealed partial class ShaderPrewarmList : IDisposable
             var specialization = ReadSpecialization(reader, payload.Length);
             var deviceRecordCounts = reader.ReadBoolean();
             var preferHeapRecords = false;
+            var perPixelSampleInputs = false;
             if (reader.BaseStream.Position + 1 == reader.BaseStream.Length)
             {
-                if (reader.ReadByte() != 1)
+                var flags = reader.ReadByte();
+                if (flags is 0 or > 3)
                 {
                     return null;
                 }
 
-                preferHeapRecords = true;
+                preferHeapRecords = (flags & 1) != 0;
+                perPixelSampleInputs = (flags & 2) != 0;
             }
 
             if (reader.BaseStream.Position != reader.BaseStream.Length)
@@ -1720,6 +1735,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
                 Specialization = specialization,
                 DeviceRecordCounts = deviceRecordCounts,
                 PreferHeapRecords = preferHeapRecords,
+                PerPixelSampleInputs = perPixelSampleInputs,
             };
         }
         catch (Exception exception) when (exception is EndOfStreamException or ArgumentException or IOException)
@@ -1789,7 +1805,8 @@ internal sealed partial class ShaderPrewarmList : IDisposable
         writer.Write(options.DeviceRecordCounts);
         WriteSpecialization(writer, record.Specialization);
         if (options.PackedParameterMask != 0) writer.Write(options.PackedParameterMask);
-        var extension = (record.PreferHeapRecords ? 1 : 0) | (options.PackedParameterMask != 0 ? 2 : 0);
+        var extension = (record.PreferHeapRecords ? 1 : 0) | (options.PackedParameterMask != 0 ? 2 : 0) |
+            (options.PixelPerPixelSampleInputs ? 4 : 0);
         if (extension != 0) writer.Write((byte)extension);
         writer.Flush();
         return stream.ToArray();
@@ -1855,7 +1872,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
         var specialization = ReadSpecialization(reader, limit);
         var remaining = reader.BaseStream.Length - reader.BaseStream.Position;
         var extension = remaining == 0 ? 0 : payload[^1];
-        if (remaining != 0 && (extension is 0 or > 3 || remaining != ((extension & 2) != 0 ? 5 : 1)))
+        if (remaining != 0 && (extension is 0 or > 7 || remaining != ((extension & 2) != 0 ? 5 : 1)))
         {
             throw new ArgumentException("Unknown prewarm stage extension.");
         }
@@ -1868,6 +1885,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
             PixelOutputs = outputs,
             PixelInputEnable = pixelInputEnable,
             PixelInputAddress = pixelInputAddress,
+            PixelPerPixelSampleInputs = (extension & 4) != 0,
         };
         if (!deviceRecordCounts) options = options.WithoutDeviceRecordCounts();
 

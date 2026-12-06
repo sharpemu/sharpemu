@@ -62,6 +62,8 @@ public struct RenderingState : IEquatable<RenderingState>
     public uint Layers;
     public uint ColorAttachmentCount;
     public uint Samples;
+    // Sample count of the color attachments when it is below the depth attachment's; 0 when they match.
+    public uint ColorSamples;
 
     public readonly Format DepthFormat => DepthStencilAttachment.HasDepth ? DepthStencilAttachment.Format : Format.Undefined;
 
@@ -70,7 +72,7 @@ public struct RenderingState : IEquatable<RenderingState>
     public readonly bool Equals(RenderingState other)
     {
         if (Width != other.Width || Height != other.Height || Layers != other.Layers ||
-            ColorAttachmentCount != other.ColorAttachmentCount || Samples != other.Samples ||
+            ColorAttachmentCount != other.ColorAttachmentCount || Samples != other.Samples || ColorSamples != other.ColorSamples ||
             !DepthStencilAttachment.Equals(other.DepthStencilAttachment))
         {
             return false;
@@ -91,7 +93,7 @@ public struct RenderingState : IEquatable<RenderingState>
 
     public override readonly int GetHashCode()
     {
-        var hash = HashCode.Combine(Width, Height, Layers, ColorAttachmentCount, Samples, DepthStencilAttachment);
+        var hash = HashCode.Combine(Width, Height, Layers, ColorAttachmentCount, Samples, DepthStencilAttachment, ColorSamples);
         for (var i = 0; i < ColorAttachmentCount; i++)
         {
             hash = HashCode.Combine(hash, ColorAttachments[i]);

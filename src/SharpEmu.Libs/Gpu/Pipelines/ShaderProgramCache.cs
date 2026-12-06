@@ -45,6 +45,8 @@ public sealed class StageCompileOptions
     public IReadOnlyList<Gen5PixelOutputBinding> PixelOutputs { get; init; } = [];
     public uint PixelInputEnable { get; init; }
     public uint PixelInputAddress { get; init; }
+    // The draw's color attachments hold fewer samples than it rasterizes: the program shades once per pixel.
+    public bool PixelPerPixelSampleInputs { get; init; }
     public ComputeInputInfo? ComputeInfo { get; init; }
     public Gen5ComputeSystemRegisters? ComputeSystemRegisters { get; init; }
     public DispatchBufferFootprint.Dispatch? ComputeDispatch { get; init; }
@@ -897,11 +899,17 @@ internal sealed partial class ShaderProgramCache
                     outcome = MaterializationTally.Outcome.Full;
                 }
 
-                if (!materialized && materializationFailure is ResourceMaterializationFailure.IncompatibleImageCandidates or ResourceMaterializationFailure.ImageCapacityExceeded &&
-                    preparation is null && PreferHeapRecords(source, options, entry))
+                if (!materialized &&
+                    (materializationFailure is ResourceMaterializationFailure.IncompatibleImageCandidates or ResourceMaterializationFailure.ImageCapacityExceeded ||
+                     materializedPlan.IndirectImages.Count != 0) &&
+                    preparation is null && PreferHeapRecords(source, options, entry,
+                        materializationFailure is ResourceMaterializationFailure.IncompatibleImageCandidates or ResourceMaterializationFailure.ImageCapacityExceeded
+                            ? "its image table selects more images than a draw can bind"
+                            : "its image table cannot be enumerated on the host"))
                 {
-                    // The table binds every image it can select, and this one selects more than a draw may bind. The
-                    // heap records of the new plan read their descriptors at run time instead.
+                    // The table binds every image it can select, and this one either exceeds what a draw may bind or
+                    // probes past the guest's mapped records. The heap records of the new plan read their descriptors
+                    // at run time instead.
                     outcome = MaterializationTally.Outcome.Full;
                     materialized = ResourceMaterializer.Materialize(materializedPlan = entry.Plan, inputs, ref snapshot, ref specialization,
                         out materializationFailure, captureIndirectImageFailure);
@@ -953,7 +961,7 @@ internal sealed partial class ShaderProgramCache
                         throw new GpuCommands.SerialResolveRequiredException("speculative materialization failure");
                     }
 
-                    var message = $"The shader resources could not be materialized: stage={source.Label} hash=0x{source.Hash:X16} shader=0x{source.Address:X16} reason={materializationFailure}.";
+                    var message = $"The shader resources could not be materialized: stage={source.Label} hash=0x{source.Hash:X16} shader=0x{source.Address:X16} reason={materializationFailure} trail={ResourceMaterializer.FailureTrail()}.";
                     if (materializationFailure is ResourceMaterializationFailure.IncompatibleImageCandidates or ResourceMaterializationFailure.ImageCapacityExceeded)
                         throw new ShaderProgramRejectedException(message);
                     throw SubmissionScheduler.Fatal(message);
@@ -1739,6 +1747,9 @@ internal sealed partial class ShaderProgramCache
         };
     }
 
+    // Marks the static state of a pixel program translated to shade once per pixel (mixed attachment samples).
+    private const uint PerPixelSampleInputsIdentity = 0x5050534Du;
+
     private static void BuildStaticState(ShaderStage stage, StageCompileOptions options) => BuildStaticState(stage, options, StaticState);
 
     // Into a list of the caller's: the prewarm builds its own.
@@ -1761,6 +1772,7 @@ internal sealed partial class ShaderProgramCache
                     state.Add(output.Index);
                     state.Add(output.DualSourceAlpha ? 1u : 0u);
                 }
+                if (options.PixelPerPixelSampleInputs) state.Add(PerPixelSampleInputsIdentity);
                 break;
             case ShaderStage.Mesh:
                 StageStaticKey.Build(options.MeshInfo ?? throw new ArgumentException("The mesh lookup has no mesh input info."), options.RequiredVertexOutputCount, state);
@@ -2354,6 +2366,7 @@ internal sealed partial class ShaderProgramCache
                     Outputs = [.. options.PixelOutputs],
                     InputEnable = options.PixelInputEnable,
                     InputAddress = options.PixelInputAddress,
+                    PerPixelSampleInputs = options.PixelPerPixelSampleInputs,
                     Specialization = (snapshot?.CompactImageSpecialization ?? specialization).Clone(),
                     DeviceRecordCounts = plan.DeviceRecordCounts is not null,
                     PreferHeapRecords = plan.PreferredHeapRecords,
@@ -2589,6 +2602,7 @@ internal sealed partial class ShaderProgramCache
             SupportsShaderStencilExport = host.ShaderStencilExportSupported,
             PixelEarlyDepth = info.EarlyDepth,
             PixelInputEnable = options.PixelInputEnable,
+            PixelPerPixelSampleInputs = options.PixelPerPixelSampleInputs,
             PixelFrontFaceAllBits = info.FrontFaceAllBits,
             PixelCustomInterpolationMask = info.CustomInterpolationMask,
             SupportsPerVertexPixelInputs = host.PerVertexPixelInputsSupported,
@@ -2902,6 +2916,7 @@ internal sealed partial class ShaderProgramCache
                 PixelOutputs = record.Outputs,
                 PixelInputEnable = record.InputEnable,
                 PixelInputAddress = record.InputAddress,
+                PixelPerPixelSampleInputs = record.PerPixelSampleInputs,
             };
             var request = BuildPixelRequest(host, plan, resources, layout, options);
             var state = new List<uint>();

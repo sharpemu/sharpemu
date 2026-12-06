@@ -168,6 +168,7 @@ public static partial class Gen5SpirvTranslator
         private readonly int[] _physicalAxisOfLogical;
         private readonly int[] _physicalGroupAxisOfLogical;
         private readonly uint _pixelInputEnable;
+        private readonly bool _pixelPerPixelSampleInputs;
         private readonly uint _pixelInputAddress;
         private readonly bool _pixelFrontFaceAllBits;
         private readonly uint[] _pixelInputCntl;
@@ -7158,7 +7159,7 @@ public static partial class Gen5SpirvTranslator
                                 emitted = false;
                                 return;
                             }
-                            var mip = instruction.Opcode == "ImageLoadMip" && !binding.IsStorage
+                            var mip = Gen5ShaderTranslator.IsImageLoadMipOperation(instruction.Opcode) && !binding.IsStorage
                                 ? LoadImageIntegerAddress(image, (int)ImageCoordinateComponentCount(binding))
                                 : UInt(0);
                             emitted = EmitImageOperation(instruction, image, binding, sampled, swizzle, mip, out caseError);
@@ -7197,7 +7198,7 @@ public static partial class Gen5SpirvTranslator
                 }
 
                 // A sampled mip load reads its level from the address operand after the coordinates.
-                mipLevel = instruction.Opcode == "ImageLoadMip"
+                mipLevel = Gen5ShaderTranslator.IsImageLoadMipOperation(instruction.Opcode)
                     ? LoadImageIntegerAddress(image, (int)ImageCoordinateComponentCount(resource))
                     : UInt(0);
             }
@@ -7211,7 +7212,7 @@ public static partial class Gen5SpirvTranslator
         private bool IsHeapLoad(Gen5ShaderInstruction instruction, out HeapRecordUse heapImage)
         {
             heapImage = default;
-            if (instruction.Opcode is not ("ImageLoad" or "ImageLoadMip" or "ImageGetResinfo") ||
+            if ((!Gen5ShaderTranslator.IsImageLoadOperation(instruction.Opcode) && instruction.Opcode != "ImageGetResinfo") ||
                 !_request.Memory.TryGetIndex(instruction.Pc, 0, out var memoryIndex) ||
                 !_request.HeapImageByMemoryIndex.TryGetValue(memoryIndex, out heapImage))
             {
@@ -7264,7 +7265,7 @@ public static partial class Gen5SpirvTranslator
             heapImage = default;
             volumeType = 0;
             var opcode = instruction.Opcode;
-            var sameOperands = opcode is "ImageLoad" or "ImageLoadMip" || opcode.StartsWith("ImageGather4", StringComparison.Ordinal) ||
+            var sameOperands = Gen5ShaderTranslator.IsImageLoadOperation(opcode) || opcode.StartsWith("ImageGather4", StringComparison.Ordinal) ||
                 (opcode.StartsWith("ImageSample", StringComparison.Ordinal) && !opcode.Contains("SampleD", StringComparison.Ordinal) &&
                  !opcode.Contains("SampleCD", StringComparison.Ordinal) && !opcode.Contains("SampleCd", StringComparison.Ordinal) &&
                  !opcode.Contains("SampleCCd", StringComparison.Ordinal));
@@ -7319,7 +7320,7 @@ public static partial class Gen5SpirvTranslator
         }
 
         private uint HeapReadMipLevel(Gen5ShaderInstruction instruction, Gen5ImageControl image, SpirvImageResource resource) =>
-            instruction.Opcode == "ImageLoadMip"
+            Gen5ShaderTranslator.IsImageLoadMipOperation(instruction.Opcode)
                 ? LoadImageIntegerAddress(image, (int)ImageCoordinateComponentCount(resource))
                 : UInt(0);
 
@@ -7609,7 +7610,7 @@ public static partial class Gen5SpirvTranslator
             }
 
             if (resource.IsStorage &&
-                instruction.Opcode is not ("ImageLoad" or "ImageLoadMip"))
+                !Gen5ShaderTranslator.IsImageLoadOperation(instruction.Opcode))
             {
                 error = $"unsupported storage image opcode {instruction.Opcode}";
                 return false;
@@ -7617,7 +7618,9 @@ public static partial class Gen5SpirvTranslator
 
             uint sampled;
             var writeAllComponents = false;
-            if (instruction.Opcode is "ImageLoad" or "ImageLoadMip")
+            // A PCK load's texel is already four unsigned integers of raw component bits.
+            var rawLoad = false;
+            if (Gen5ShaderTranslator.IsImageLoadOperation(instruction.Opcode))
             {
                 if (resource.IsStorage)
                 {
@@ -7673,6 +7676,25 @@ public static partial class Gen5SpirvTranslator
                 }
 
                 sampled = UnpackImageTexel(resource, sampled);
+                if (Gen5ShaderTranslator.IsImageLoadPackedOperation(instruction.Opcode))
+                {
+                    var rawFormat = (uint)resource.ResourceIndex < (uint)_request.Resources.Info.Images.Count
+                        ? _request.Resources.Info.Images[resource.ResourceIndex].RawFormat
+                        : 0u;
+                    if (!TryRawImageTexel(
+                            resource,
+                            rawFormat,
+                            sampled,
+                            image.Dmask,
+                            Gen5ShaderTranslator.IsImageLoadPackedSignedOperation(instruction.Opcode),
+                            out sampled,
+                            out error))
+                    {
+                        return false;
+                    }
+
+                    rawLoad = true;
+                }
             }
             else if (instruction.Opcode.StartsWith(
                          "ImageSample",
@@ -8022,6 +8044,39 @@ public static partial class Gen5SpirvTranslator
                     goto GatherComplete;
                 }
 
+                if (resource.Dimension == SpirvImageDim.Dim3D)
+                {
+                    // Vulkan only allows OpImageGather on 2D, Cube and Rect images (VUID-StandaloneSpirv-OpImage-04777),
+                    // and NVIDIA's shader compiler aborts on a 3D one. Fetch the 2x2 footprint of the sampled slice instead.
+                    if (gatherHorizontal)
+                    {
+                        error = "unsupported 3D horizontal image gather";
+                        return false;
+                    }
+
+                    if (hasCompare && resource.EmulatedCompareFunction < 0)
+                    {
+                        error = "unsupported 3D image gather with a hardware depth comparison";
+                        return false;
+                    }
+
+                    sampled = EmitVolumeGather(
+                        image,
+                        resource,
+                        imageObject,
+                        coordinates,
+                        offset,
+                        hasCompare ? reference : 0u,
+                        resource.EmulatedCompareFunction);
+                    if (!hasCompare)
+                    {
+                        sampled = UnpackImageGather(resource, image.Dmask, sampled);
+                    }
+
+                    writeAllComponents = true;
+                    goto GatherComplete;
+                }
+
                 var operands = new List<uint>
                 {
                     imageObject,
@@ -8112,10 +8167,10 @@ public static partial class Gen5SpirvTranslator
 
                 var value = _module.AddInstruction(
                     SpirvOp.CompositeExtract,
-                    resource.ComponentType,
+                    rawLoad ? _uintType : resource.ComponentType,
                     sampled,
                     component);
-                var raw = resource.ComponentKind switch
+                var raw = (rawLoad ? ImageComponentKind.Uint : resource.ComponentKind) switch
                 {
                     ImageComponentKind.Uint => value,
                     _ => Bitcast(_uintType, value),
@@ -8160,7 +8215,7 @@ public static partial class Gen5SpirvTranslator
                         : UInt(0);
                     StoreV(
                         image.VectorData + (uint)(index / 2),
-                        PackImageD16(resource, low, high));
+                        PackImageD16(rawLoad ? resource with { ComponentKind = ImageComponentKind.Uint } : resource, low, high));
                 }
             }
             else
@@ -8244,6 +8299,98 @@ public static partial class Gen5SpirvTranslator
                 values[1],
                 values[1],
                 values[0]);
+        }
+
+        // GATHER4 on a 3D image: the 2x2 footprint at the nearest slice, fetched from level 0 in gather order
+        // (x0,y1), (x1,y1), (x1,y0), (x0,y0). Texel coordinates are clamped to the image, so the sampler's
+        // wrap modes are not honored.
+        private uint EmitVolumeGather(
+            Gen5ImageControl image,
+            SpirvImageResource resource,
+            uint sampledImage,
+            uint coordinates,
+            uint texelOffset,
+            uint reference,
+            int emulatedCompare)
+        {
+            var imageValue = ExtractImage(resource, sampledImage);
+            var vec3Int = _module.TypeVector(_intType, 3);
+            var vec3Float = _module.TypeVector(_floatType, 3);
+            var size = _module.AddInstruction(
+                SpirvOp.ImageQuerySizeLod,
+                vec3Int,
+                imageValue,
+                _module.Constant(_intType, 0));
+            var sizeFloat = _module.AddInstruction(SpirvOp.ConvertSToF, vec3Float, size);
+            var scaled = _module.AddInstruction(SpirvOp.FMul, vec3Float, coordinates, sizeFloat);
+            var half = _module.AddInstruction(
+                SpirvOp.CompositeConstruct, vec3Float, Float(0.5f), Float(0.5f), Float(0f));
+            var cornerInt = _module.AddInstruction(
+                SpirvOp.ConvertFToS,
+                vec3Int,
+                Ext(8, vec3Float, _module.AddInstruction(SpirvOp.FSub, vec3Float, scaled, half)));
+
+            uint Scalar(uint vector, uint index) =>
+                _module.AddInstruction(SpirvOp.CompositeExtract, _intType, vector, index);
+            var x0 = Scalar(cornerInt, 0);
+            var y0 = Scalar(cornerInt, 1);
+            var z = Scalar(cornerInt, 2);
+            if (texelOffset != 0)
+            {
+                x0 = _module.AddInstruction(SpirvOp.IAdd, _intType, x0, Scalar(texelOffset, 0));
+                y0 = _module.AddInstruction(SpirvOp.IAdd, _intType, y0, Scalar(texelOffset, 1));
+            }
+
+            var one = _module.Constant(_intType, 1);
+            var x1 = _module.AddInstruction(SpirvOp.IAdd, _intType, x0, one);
+            var y1 = _module.AddInstruction(SpirvOp.IAdd, _intType, y0, one);
+            uint Clamp(uint value, uint axis) => Ext(
+                45,
+                _intType,
+                value,
+                _module.Constant(_intType, 0),
+                _module.AddInstruction(SpirvOp.ISub, _intType, Scalar(size, axis), one));
+            x0 = Clamp(x0, 0);
+            x1 = Clamp(x1, 0);
+            y0 = Clamp(y0, 1);
+            y1 = Clamp(y1, 1);
+            z = Clamp(z, 2);
+
+            uint component = 0;
+            if (resource.ConversionFormat == GuestImageFormat.Invalid)
+            {
+                while (component < 3 &&
+                       (image.Dmask & (1u << (int)component)) == 0)
+                {
+                    component++;
+                }
+            }
+
+            (uint X, uint Y)[] taps = [(x0, y1), (x1, y1), (x1, y0), (x0, y0)];
+            var values = new uint[4];
+            for (var index = 0; index < values.Length; index++)
+            {
+                var position = _module.AddInstruction(
+                    SpirvOp.CompositeConstruct, vec3Int, taps[index].X, taps[index].Y, z);
+                var texel = _module.AddInstruction(
+                    SpirvOp.ImageFetch,
+                    resource.VectorType,
+                    imageValue,
+                    position,
+                    2u,
+                    _module.Constant(_intType, 0));
+                values[index] = _module.AddInstruction(
+                    SpirvOp.CompositeExtract,
+                    resource.ComponentType,
+                    texel,
+                    component);
+                if (reference != 0)
+                {
+                    values[index] = EmulatedDepthCompare(reference, values[index], emulatedCompare, resource.CompareSampler);
+                }
+            }
+
+            return _module.AddInstruction(SpirvOp.CompositeConstruct, resource.VectorType, values);
         }
 
         // The four texels a gather reads, (i, j+1), (i+1, j+1), (i+1, j) and (i, j), taken from one level of
@@ -8497,6 +8644,158 @@ public static partial class Gen5SpirvTranslator
             }
 
             return _module.AddInstruction(SpirvOp.CompositeConstruct, resource.VectorType, packed, UInt(0), UInt(0), UInt(0));
+        }
+
+        // The width and number format (legacy NUM_FORMAT codes: 0 unorm, 1 snorm, 2 uscaled, 3 sscaled, 4 uint, 5 sint,
+        // 7 float, 9 srgb) of each component the texel a PCK load reads is made of.
+        private static bool TryGetRawImageComponents(
+            SpirvImageResource resource,
+            uint rawFormat,
+            out (uint Bits, uint NumberFormat)[] components,
+            out string error)
+        {
+            error = string.Empty;
+            components = [];
+            if (resource.ConversionFormat is GuestImageFormat.Format8Uscaled or GuestImageFormat.Format8x2Uscaled)
+            {
+                var count = resource.ConversionFormat == GuestImageFormat.Format8Uscaled ? 1 : 2;
+                components = new (uint, uint)[count];
+                Array.Fill(components, (8u, 2u));
+                return true;
+            }
+
+            if (TryGetPackedImageConversion(resource, out var packedCount, out var packedBits, out _, out var normalized))
+            {
+                components = new (uint, uint)[packedCount];
+                for (var component = 0; component < packedCount; component++)
+                {
+                    components[component] = (packedBits[component], normalized ? 0u : 4u);
+                }
+
+                return true;
+            }
+
+            if (rawFormat == 0)
+            {
+                // The format of the descriptor is unknown: an integer view already holds the texel's bits.
+                if (resource.ComponentKind == ImageComponentKind.Float)
+                {
+                    error = "image load with raw component bits reads a float view of a descriptor whose format is unknown";
+                    return false;
+                }
+
+                components = [(32u, resource.ComponentKind == ImageComponentKind.Sint ? 5u : 4u), (32u, 4u), (32u, 4u), (32u, 4u)];
+                return true;
+            }
+
+            if (!Gfx10UnifiedFormat.TryDecode(rawFormat, out var dataFormat, out var numberFormat) || dataFormat == 0)
+            {
+                error = $"image load with raw component bits reads unsupported image format {rawFormat}";
+                return false;
+            }
+
+            var list = new List<(uint, uint)>(4);
+            for (uint component = 0; component < 4 &&
+                 Gfx10UnifiedFormat.TryGetComponentLayout(dataFormat, component, out _, out _, out var bits); component++)
+            {
+                list.Add((bits, numberFormat));
+            }
+
+            if (list.Count == 0)
+            {
+                error = $"image load with raw component bits reads image format {rawFormat} (data format {dataFormat}) with no known layout";
+                return false;
+            }
+
+            components = [.. list];
+            return true;
+        }
+
+        // IMAGE_LOAD_PCK*: the texel's components as the raw bits of their stored form, zero-extended (signExtend: sign-extended).
+        // The fetch returned the converted values (unorm, snorm and float as floats, integers as themselves), so each
+        // component is converted back to the code its n-bit field holds.
+        private bool TryRawImageTexel(
+            SpirvImageResource resource,
+            uint rawFormat,
+            uint texel,
+            uint dmask,
+            bool signExtend,
+            out uint raw,
+            out string error)
+        {
+            raw = 0;
+            if (!TryGetRawImageComponents(resource, rawFormat, out var components, out error))
+            {
+                return false;
+            }
+
+            var isFloat = resource.ComponentKind == ImageComponentKind.Float;
+            var channels = new uint[4];
+            for (uint component = 0; component < 4; component++)
+            {
+                if ((dmask & (1u << (int)component)) == 0 || component >= components.Length)
+                {
+                    channels[component] = UInt(0);
+                    continue;
+                }
+
+                var (width, numberFormat) = components[component];
+                var value = _module.AddInstruction(SpirvOp.CompositeExtract, resource.ComponentType, texel, component);
+                var integerView = !isFloat || numberFormat is 4 or 5;
+                uint bits;
+                if (integerView)
+                {
+                    bits = resource.ComponentKind == ImageComponentKind.Uint ? value : Bitcast(_uintType, value);
+                }
+                else
+                {
+                    switch (numberFormat)
+                    {
+                        case 0 or 1 when width <= 16:
+                            bits = SpirvNormalized.Encode(_module, _glsl, Bitcast(_uintType, value), width, numberFormat == 1);
+                            break;
+                        case 2 or 3:
+                            bits = Bitcast(_uintType, _module.AddInstruction(
+                                SpirvOp.ConvertFToS, _intType, Ext(1, _floatType, value)));
+                            break;
+                        case 7 when width == 32:
+                            bits = Bitcast(_uintType, value);
+                            break;
+                        case 7 when width == 16:
+                            bits = BitwiseAnd(
+                                Ext(58, _uintType, _module.AddInstruction(SpirvOp.CompositeConstruct, _vec2Type, value, Float(0))),
+                                UInt(0xFFFF));
+                            break;
+                        case 7 when width is 10 or 11:
+                            // Unsigned 10/11-bit floats share half's 5-bit exponent; their 5/6-bit mantissa is the top of
+                            // half's 10-bit one, so a value fetched from such a texel converts back exactly.
+                            bits = _module.AddInstruction(
+                                SpirvOp.ShiftRightLogical,
+                                _uintType,
+                                Ext(58, _uintType, _module.AddInstruction(
+                                    SpirvOp.CompositeConstruct, _vec2Type, Ext(40, _floatType, value, Float(0)), Float(0))),
+                                UInt(16 - width));
+                            break;
+                        default:
+                            error = $"image load with raw component bits reads a {width}-bit component of number format {numberFormat} " +
+                                $"(image format {rawFormat}), which has no conversion back to its bits";
+                            return false;
+                    }
+                }
+
+                if (width < 32)
+                {
+                    bits = signExtend
+                        ? Bitcast(_uintType, _module.AddInstruction(
+                            SpirvOp.BitFieldSExtract, _intType, Bitcast(_intType, bits), UInt(0), UInt(width)))
+                        : BitwiseAnd(bits, UInt((1u << (int)width) - 1));
+                }
+
+                channels[component] = bits;
+            }
+
+            raw = _module.AddInstruction(SpirvOp.CompositeConstruct, _uvec4Type, channels);
+            return true;
         }
 
         private uint UnpackImageTexel(

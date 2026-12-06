@@ -154,6 +154,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 owner._gpuCommandProfile?.WriteMarker(command, Gpu.Vulkan.VulkanCommandProfile.IntervalKind.Preparation);
                 using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
                 {
+                    owner.MarkComputeCheckpoint(command, Gpu.Vulkan.GpuHangReport.RecordKind.DispatchIndirect);
                     owner._vk.CmdDispatchIndirect(command, resources.GroupsBuffer, 0);
                 }
                 owner._gpuCommandProfile?.WriteMarker(command, Gpu.Vulkan.VulkanCommandProfile.IntervalKind.DispatchIndirect, owner._profileComputePipeline);
