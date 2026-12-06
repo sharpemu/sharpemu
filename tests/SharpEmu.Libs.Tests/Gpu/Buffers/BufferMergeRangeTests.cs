@@ -170,5 +170,18 @@ public sealed class BufferMergeRangeTests
         Assert.Equal(0UL, down.Begin % PageSize);
         Assert.Equal(Base - 4 * PageSize, down.Begin);
     }
-}
 
+    // A request past a 3.4 GB buffer used to double it into a 6.8 GB allocation the device refused (Horizon Zero Dawn).
+    [Fact]
+    public void ABufferOfSeveralGigabytesGrowsByTheMaximumStep()
+    {
+        const ulong begin = 0x2_0000_0000;
+        const ulong size = 0xCB144000;
+        var range = new BufferMergeRange(begin + size - PageSize, begin + size + PageSize, begin, begin + 0x4_0000_0000);
+
+        range.IncludeBuffer(begin, begin + size, 0);
+
+        Assert.Equal(begin, range.Begin);
+        Assert.Equal(begin + size + PageSize + BufferMergeRange.MaximumGrowth, range.End);
+    }
+}
