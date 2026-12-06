@@ -45,6 +45,98 @@ internal sealed class FontFace(SKTypeface typeface)
         return Measure(font, glyphId, out _, out _);
     }
 
+    // Outline of a character in pixels at the given scale: pen origin at (0, 0), y up (FreeType convention), so Skia's
+    // y-down coordinates are negated. Tags follow FreeType: bit0 = on-curve, off-curve with bit1 clear = conic control,
+    // bit1 set = cubic control. Returns an empty outline for a character without contours (a space).
+    public FontOutline BuildOutline(uint code, float width, float height)
+    {
+        var (source, glyphId) = Resolve(code);
+        var points = new List<float>();
+        var tags = new List<byte>();
+        var ends = new List<ushort>();
+        using var font = CreateFont(source.Typeface, width, height);
+        using var path = glyphId == 0 && (code & 0x80000000) == 0 ? null : font.GetGlyphPath(glyphId);
+        if (path is null)
+        {
+            return new([], [], []);
+        }
+
+        var contourStart = 0;
+        void Add(SKPoint point, byte tag)
+        {
+            points.Add(point.X);
+            points.Add(-point.Y);
+            tags.Add(tag);
+        }
+        void EndContour()
+        {
+            var count = tags.Count - contourStart;
+            if (count > 1 &&
+                points[^2] == points[contourStart * 2] && points[^1] == points[contourStart * 2 + 1] &&
+                (tags[^1] & 1) != 0)
+            {
+                points.RemoveRange(points.Count - 2, 2);
+                tags.RemoveAt(tags.Count - 1);
+                count--;
+            }
+            if (count < 2)
+            {
+                points.RemoveRange(contourStart * 2, points.Count - contourStart * 2);
+                tags.RemoveRange(contourStart, tags.Count - contourStart);
+            }
+            else
+            {
+                ends.Add((ushort)(tags.Count - 1));
+            }
+            contourStart = tags.Count;
+        }
+
+        using var iterator = path.CreateRawIterator();
+        var p = new SKPoint[4];
+        var open = false;
+        SKPathVerb verb;
+        while ((verb = iterator.Next(p)) != SKPathVerb.Done)
+        {
+            switch (verb)
+            {
+                case SKPathVerb.Move:
+                    if (open) EndContour();
+                    Add(p[0], 1);
+                    open = true;
+                    break;
+                case SKPathVerb.Line:
+                    Add(p[1], 1);
+                    break;
+                case SKPathVerb.Quad:
+                    Add(p[1], 0);
+                    Add(p[2], 1);
+                    break;
+                case SKPathVerb.Conic:
+                {
+                    var quads = new SKPoint[5];
+                    var count = SKPath.ConvertConicToQuads(p[0], p[1], p[2], iterator.ConicWeight(), quads, 1);
+                    for (var i = 1; i < count * 2 + 1 && i < quads.Length; i += 2)
+                    {
+                        Add(quads[i], 0);
+                        Add(quads[i + 1], 1);
+                    }
+                    break;
+                }
+                case SKPathVerb.Cubic:
+                    Add(p[1], 2);
+                    Add(p[2], 2);
+                    Add(p[3], 1);
+                    break;
+                case SKPathVerb.Close:
+                    if (open) EndContour();
+                    open = false;
+                    break;
+            }
+        }
+        if (open) EndContour();
+        return new(points.ToArray(), tags.ToArray(), ends.ToArray());
+    }
+
     private static SKFont CreateFont(SKTypeface face, float width, float height) => new(face, height, width / height)
     {
         Edging = SKFontEdging.Antialias,
@@ -130,5 +222,7 @@ internal sealed class FontFace(SKTypeface typeface)
         public TrueTypeMetrics? Metrics => _metrics.Value;
     }
 }
+
+internal sealed record FontOutline(float[] Points, byte[] Tags, ushort[] ContourEnds);
 
 internal sealed record FontGlyph(int Width, int Height, float BearingX, float BearingY, float Advance, byte[] Coverage);
