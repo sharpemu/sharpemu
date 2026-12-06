@@ -187,6 +187,10 @@ internal static unsafe partial class VulkanVideoPresenter
     internal static readonly TimeSpan ShaderPrewarmHoldBudget = TimeSpan.FromSeconds(45);
 
     // Whether the game's hold at a prewarm ends: the prewarm was decided and is not running, or the hold used its budget.
+    // The game runs while the prewarm goes on: its pool runs one item at a time (PrewarmPool).
+    private static bool _shaderPrewarmInBackground;
+    internal static bool ShaderPrewarmInBackground => Volatile.Read(ref _shaderPrewarmInBackground);
+
     internal static bool ShaderPrewarmHoldEnds(bool decided, bool running, TimeSpan held, TimeSpan budget) =>
         (decided && !running) || held >= budget;
 
@@ -233,7 +237,11 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             // A hold that used its budget releases every later holder as well; the prewarm finishes in the background.
             stillRunning = _shaderPrewarmRunning;
-            if (stillRunning) Volatile.Write(ref _shaderPrewarmReleased, true);
+            if (stillRunning)
+            {
+                Volatile.Write(ref _shaderPrewarmReleased, true);
+                Volatile.Write(ref _shaderPrewarmInBackground, true);
+            }
         }
 
         if (reporter)

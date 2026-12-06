@@ -10,9 +10,13 @@ using SharpEmu.Libs.Gpu.Scheduling;
 // to be ready at its first use. At boot the compute records need far more threads than the graphics parts, and a few
 // long compute compiles can hold every compute thread while short records due in the first seconds wait, so the threads
 // follow the deadlines instead of half going to each lane.
-internal sealed class PrewarmPool(Func<bool> stopping)
+// Once the game runs beside the prewarm (background: the hold ran out, ShaderPrewarmHoldBudget), one item runs at a time:
+// a large module's driver compile takes gigabytes, and four of them beside the game in the world ran a 32 GB host out of
+// memory (India 7757/7758).
+internal sealed class PrewarmPool(Func<bool> stopping, Func<bool>? background = null)
 {
     private readonly object _gate = new();
+    private int _running;
     private readonly List<Thread> _threads = [];
     private Lane[] _lanes = [];
     private bool _started;
@@ -103,13 +107,50 @@ internal sealed class PrewarmPool(Func<bool> stopping)
                 return;
             }
 
-            if (next.Run(mayWait: false) || lanes.Any(lane => lane != next && lane.TryPeek(out _) && lane.Run(mayWait: false)))
+            if (!EnterTurn())
             {
-                continue;
+                return;
             }
 
-            // Each item left waits on a busy linked caller and no other lane has one: wait for a caller.
-            next.Run(mayWait: true);
+            try
+            {
+                if (next.Run(mayWait: false) || lanes.Any(lane => lane != next && lane.TryPeek(out _) && lane.Run(mayWait: false)))
+                {
+                    continue;
+                }
+
+                // Each item left waits on a busy linked caller and no other lane has one: wait for a caller.
+                next.Run(mayWait: true);
+            }
+            finally
+            {
+                ExitTurn();
+            }
+        }
+    }
+
+    // In the background a worker waits until no other runs an item; false when the pool stops meanwhile.
+    private bool EnterTurn()
+    {
+        lock (_gate)
+        {
+            while (background?.Invoke() == true && _running > 0)
+            {
+                if (stopping()) return false;
+                Monitor.Wait(_gate, 100);
+            }
+
+            _running++;
+            return true;
+        }
+    }
+
+    private void ExitTurn()
+    {
+        lock (_gate)
+        {
+            _running--;
+            Monitor.PulseAll(_gate);
         }
     }
 

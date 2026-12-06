@@ -249,7 +249,7 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         // The compute and graphics prewarms share one pool of below-normal threads.
-        private PrewarmPool PrewarmWorkers => _prewarmPool ??= new PrewarmPool(() => _shaderPrewarmStopping);
+        private PrewarmPool PrewarmWorkers => _prewarmPool ??= new PrewarmPool(() => _shaderPrewarmStopping, static () => ShaderPrewarmInBackground);
 
         // The whole pipelines sessions created (RecordGraphics), built again with their stage programs. Each one goes to the
         // device pipeline cache, where the session's creation of the same pipeline finds the driver's compile; the stage
