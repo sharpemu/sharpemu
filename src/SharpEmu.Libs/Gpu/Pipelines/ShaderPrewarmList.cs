@@ -176,6 +176,9 @@ internal sealed class PixelPrewarmRecord
     public bool PreferHeapRecords { get; init; }
     // The program was translated to shade once per pixel (mixed attachment samples); an optional flag of the record.
     public bool PerPixelSampleInputs { get; init; }
+    // The program interpolates its sample inputs at sample 0's programmed location (PixelSampleZero). Part of the schema, so a
+    // list recorded without it is discarded.
+    public ulong SampleZeroState { get; init; }
 
     public (ulong Hash, uint CodeSize, ulong Address, ulong ContinuationAddressOffset) CodeKey =>
         (Hash, CodeSize, Address, ContinuationAddressOffset);
@@ -1614,6 +1617,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
 
         writer.Write(record.InputEnable);
         writer.Write(record.InputAddress);
+        writer.Write(record.SampleZeroState);
         WriteSpecialization(writer, record.Specialization);
         writer.Write(record.DeviceRecordCounts);
         var flags = (record.PreferHeapRecords ? 1 : 0) | (record.PerPixelSampleInputs ? 2 : 0);
@@ -1698,6 +1702,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
 
             var inputEnable = reader.ReadUInt32();
             var inputAddress = reader.ReadUInt32();
+            var sampleZeroState = reader.ReadUInt64();
             var specialization = ReadSpecialization(reader, payload.Length);
             var deviceRecordCounts = reader.ReadBoolean();
             var preferHeapRecords = false;
@@ -1736,6 +1741,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
                 DeviceRecordCounts = deviceRecordCounts,
                 PreferHeapRecords = preferHeapRecords,
                 PerPixelSampleInputs = perPixelSampleInputs,
+                SampleZeroState = sampleZeroState,
             };
         }
         catch (Exception exception) when (exception is EndOfStreamException or ArgumentException or IOException)
@@ -1802,6 +1808,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
 
         writer.Write(options.PixelInputEnable);
         writer.Write(options.PixelInputAddress);
+        writer.Write(options.PixelSampleZeroState);
         writer.Write(options.DeviceRecordCounts);
         WriteSpecialization(writer, record.Specialization);
         if (options.PackedParameterMask != 0) writer.Write(options.PackedParameterMask);
@@ -1862,6 +1869,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
 
         var pixelInputEnable = reader.ReadUInt32();
         var pixelInputAddress = reader.ReadUInt32();
+        var pixelSampleZeroState = reader.ReadUInt64();
         var deviceRecordCounts = reader.ReadBoolean();
 
         if ((stage == ShaderStage.Vertex && vertexInfo is null) || (stage == ShaderStage.Pixel && pixelInfo is null))
@@ -1886,6 +1894,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
             PixelInputEnable = pixelInputEnable,
             PixelInputAddress = pixelInputAddress,
             PixelPerPixelSampleInputs = (extension & 4) != 0,
+            PixelSampleZeroState = pixelSampleZeroState,
         };
         if (!deviceRecordCounts) options = options.WithoutDeviceRecordCounts();
 

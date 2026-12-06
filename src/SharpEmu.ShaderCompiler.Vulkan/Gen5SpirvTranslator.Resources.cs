@@ -335,6 +335,7 @@ public static partial class Gen5SpirvTranslator
             _requiredVertexOutputCount = request.RequiredVertexOutputCount;
             _pixelInputEnable = request.PixelInputEnable;
             _pixelPerPixelSampleInputs = request.PixelPerPixelSampleInputs;
+            _pixelSampleZero = request.PixelSampleZeroState;
             _pixelInputAddress = request.PixelInputAddress;
             _pixelFrontFaceAllBits = request.PixelFrontFaceAllBits;
             _pixelInputCntl = new uint[32];

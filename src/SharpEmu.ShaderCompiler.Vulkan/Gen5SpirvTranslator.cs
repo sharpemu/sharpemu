@@ -169,6 +169,7 @@ public static partial class Gen5SpirvTranslator
         private readonly int[] _physicalGroupAxisOfLogical;
         private readonly uint _pixelInputEnable;
         private readonly bool _pixelPerPixelSampleInputs;
+        private readonly ulong _pixelSampleZero;
         private readonly uint _pixelInputAddress;
         private readonly bool _pixelFrontFaceAllBits;
         private readonly uint[] _pixelInputCntl;
@@ -1681,6 +1682,14 @@ public static partial class Gen5SpirvTranslator
                     _floatType,
                     fragCoord,
                     component);
+                if (component < 2 && PixelSampleZero.MovesPosition(_pixelSampleZero))
+                {
+                    // POS_FLOAT_LOCATION asks for the iterated sample: the fragment's window position is its pixel center at
+                    // the host's one sample, and sample 0 lies at the programmed offset from it.
+                    value = _module.AddInstruction(SpirvOp.FAdd, _floatType, value,
+                        _module.AddInstruction(SpirvOp.CompositeExtract, _floatType, EmitSampleZeroOffset(fragCoord), component));
+                }
+
                 if (component == 3)
                 {
                     value = _module.AddInstruction(SpirvOp.FDiv, _floatType, Float(1f), value);

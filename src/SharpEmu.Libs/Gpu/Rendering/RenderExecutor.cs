@@ -1147,11 +1147,26 @@ public sealed partial class RenderExecutor
         }
 
         state.Programs = _pipelines.GetGraphicsPrograms(banks, targetExportMapping, state.PixelActive, state.Depth.HasTarget, state.StartInstanceUserData,
-            state.BaseVertexUserData, HasMixedSamples(ref state));
+            state.BaseVertexUserData, SampleShadingOf(banks, ref state));
     }
 
     // The color attachments hold fewer samples than the depth attachment (RenderRecorder.AcquireAttachments sets ColorSamples
     // for the same case): the draw shades once per pixel, so its pixel program must not read the sample id.
+    private static DrawSampleShading SampleShadingOf(RegisterBanks banks, ref DrawState state)
+    {
+        var mixed = HasMixedSamples(ref state);
+        var context = banks.Context;
+        var rasterSamples = 1u;
+        if (state.ColorCount != 0) rasterSamples = Math.Max(rasterSamples, state.Colors[0].Resolution.Samples);
+        if (state.Depth.HasTarget) rasterSamples = Math.Max(rasterSamples, state.Depth.Target.Target.Samples);
+        // PA_SC_MODE_CNTL_1.PS_ITER_SAMPLE is bit 16; PA_SC_AA_CONFIG.MSAA_NUM_SAMPLES is a log2.
+        var aaSamples = 1u << Math.Min((int)context.AntialiasingConfig.SampleCountLog2, 4);
+        var readsSampleZero = PixelSampleZero.ReadsSampleZero(aaSamples, rasterSamples, mixed, ((context.ScanModeControl1 >> 16) & 1) != 0);
+        var shaderInterface = context.ShaderInterface;
+        return new DrawSampleShading(mixed, PixelSampleZero.Create(readsSampleZero, context.SampleLocations.Locations,
+            shaderInterface.PixelInputAddress, shaderInterface.PixelInputEnable, shaderInterface.BarycentricControl));
+    }
+
     private static bool HasMixedSamples(ref DrawState state)
     {
         if (state.ColorCount == 0 || !state.Depth.HasTarget)
