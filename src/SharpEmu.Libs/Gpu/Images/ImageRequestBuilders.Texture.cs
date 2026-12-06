@@ -373,6 +373,13 @@ public static partial class ImageRequestBuilders
         var viewLevels = multisampled ? 1 : viewLastLevel - baseLevel + 1;
         var depth = descriptor.Depth + 1;
         var format = descriptor.Format;
+        // An FMASK with one fragment maps every sample to fragment 0, which is what a null texture reads: the host keeps
+        // multisampled color uncompressed and has no FMASK surface to bind.
+        if (format is GuestPixelFormat.Fmask8S2F1 or GuestPixelFormat.Fmask8S4F1 or GuestPixelFormat.Fmask8S8F1 or
+            GuestPixelFormat.Fmask16S16F1)
+        {
+            return NullTextureResolution(shape);
+        }
         var surfaceFormat = TextureTransferLayout.SurfaceFormat(format);
         var shaderConversion = surfaceFormat.ConversionFormat != GuestPixelFormat.Invalid;
         var volume = type == GuestImageType.Color3D;

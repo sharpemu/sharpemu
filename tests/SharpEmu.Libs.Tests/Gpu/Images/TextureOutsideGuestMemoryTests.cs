@@ -60,4 +60,15 @@ public sealed class TextureOutsideGuestMemoryTests
 
         Assert.True(ImageDescription.IsEmptyRange(description.Data));
     }
+
+    // Horizon Zero Dawn samples a 16-sample, one-fragment FMASK; every sample reads fragment 0, as a null texture does.
+    [Fact]
+    public void AOneFragmentFmaskBindsAsNull()
+    {
+        var words = RegisterWords.Texture(0x2_0000_0000, GuestPixelFormat.Fmask16S16F1, 256, 256);
+
+        var description = ImageRequestBuilders.Texture(words, Shape).Request.Description;
+
+        Assert.True(ImageDescription.IsEmptyRange(description.Data));
+    }
 }
