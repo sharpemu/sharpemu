@@ -802,7 +802,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
 
         if (state.Rendering.ColorSamples != 0)
         {
-            if (Interlocked.Increment(ref _mixedSampleDrawsLogged) <= 16)
+            if (Interlocked.Increment(ref _mixedSampleDrawsLogged) <= 64)
             {
                 Console.Error.WriteLine(
                     $"[GPU][INFO] mixed-sample draw: color={state.Rendering.ColorSamples} raster={state.Rendering.Samples} " +
@@ -814,7 +814,14 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                         ? $"ps.sampleShading={pixelInput.SampleShading} ps.kill={pixelInput.KillEnable} ps.depthExport={pixelInput.DepthExportEnable} " +
                           $"ps.sampleMaskExport={pixelInput.SampleMaskExportEnable} ps.stencilExport={pixelInput.StencilRefExportEnable} " +
                           $"ps.earlyDepth={pixelInput.EarlyDepth} ps.inputs={pixelInput.InputCount} ps.scratch={pixelInput.ScratchDwords}"
-                        : "ps=inactive"));
+                        : "ps=inactive") +
+                    $" eqaa.psIterSamplesLog2={context.EnhancedQualityAntialiasing.PixelShaderIterationSamples}" +
+                    $" eqaa.maxAnchorLog2={context.EnhancedQualityAntialiasing.MaxAnchorSamples}" +
+                    $" eqaa.staticAnchor={context.EnhancedQualityAntialiasing.StaticAnchorAssociations}" +
+                    $" aa.samplesLog2={context.AntialiasingConfig.SampleCountLog2} aa.exposedLog2={context.AntialiasingConfig.ExposedSamplesLog2}" +
+                    $" aa.maxDistance={context.AntialiasingConfig.MaxSampleDistance}" +
+                    $" sampleLocs={string.Join(",", context.SampleLocations.Locations.Select(word => word.ToString("X8")))}" +
+                    $" centroid=0x{context.SampleLocations.CentroidPriority:X16}");
             }
 
             // Diagnostic: isolates GPU hangs to the mixed-sample path.
