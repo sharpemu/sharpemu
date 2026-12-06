@@ -429,6 +429,9 @@ public sealed unsafe partial class CachedImage : IDisposable
     // The target of the other kind kept apart over the same memory (GuestImageCache.KeepsTargetAliasApart).
     internal CachedImage? KeptAlias;
 
+    // The image of the other kind that holds the same bits in the same layout, kept beside this one (GuestImageCache.HoldsSameDepthBits).
+    internal CachedImage? DepthBitsAlias;
+
     // For a stencil proxy: the owner depth's write sequence when its aspect was last downloaded into guest-side memory.
     public long StencilPublishedSequence;
 

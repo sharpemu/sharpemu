@@ -95,7 +95,7 @@ public sealed partial class GuestImageCache
         using var held = _lock.Hold();
         if (_slots.TryGet(imageIdentifier) is not { Registered: true, Parked: false } image || image.DepthOwner.IsValid ||
             image.Binding.NeedsRebind || image.IsCpuDirty || image.IsBufferModified || image.Backing.Handle.Handle != backing ||
-            HasNewerImageContents(imageIdentifier, image))
+            HasNewerImageContents(imageIdentifier, image) || HasNewerDepthBitsAlias(image))
         {
             return false;
         }

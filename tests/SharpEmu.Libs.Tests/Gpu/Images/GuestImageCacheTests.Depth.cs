@@ -1132,6 +1132,135 @@ public sealed unsafe partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    // Ghost of Yotei writes its Hi-Z pyramid as an R32 storage image and samples it with a depth comparison, which needs a depth
+    // image. The comparison texture is a depth alias of the storage image: the storage image stays registered (the bindless heap
+    // elements that name it keep their views), each write and comparison read finds its own image again, and the depth image
+    // takes the storage image's newer values before each read. A read of the memory takes the bytes of the newest writer.
+    [Theory]
+    [InlineData(Format.R32Sfloat, Format.D32Sfloat, GuestPixelFormat.Bits32Float, 4u)]
+    [InlineData(Format.R16Unorm, Format.D16Unorm, GuestPixelFormat.Bits16UNorm, 2u)]
+    public void ComparisonReadsOfAStorageImage_KeepTheStorageImage(Format colorFormat, Format depthFormat, GuestPixelFormat guestFormat, uint bytesPerTexel)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var size = 64UL * bytesPerTexel;
+        var color = LinearRequest(address, size, colorFormat, guestFormat, GuestImageType.Color2D, new Extent3D(64, 1, 1), 1, bytesPerTexel, 1);
+        var storage = AsStorage(color);
+        var compare = color;
+        compare.Description.PixelFormat = depthFormat;
+        compare.View = compare.View with { Format = depthFormat, Aspect = ImageAspectFlags.DepthBit };
+        ResourceSlotIdentifier Write(float value)
+        {
+            var local = storage;
+            var imageIdentifier = harness.Acquire(ref local);
+            harness.Worker.Run(() =>
+            {
+                var image = harness.Image(imageIdentifier);
+                var command = new CommandBuffer(harness.Scheduler.Current.Handle);
+                image.Transition(AccessFlags.TransferWriteBit, null, command);
+                var clear = new ClearColorValue(value, 0f, 0f, 1f);
+                var range = new ImageSubresourceRange(ImageAspectFlags.ColorBit, 0, 1, 0, 1);
+                harness.Vulkan.Vk.CmdClearColorImage(command, image.Backing.Handle, ImageLayout.General, &clear, 1, &range);
+            });
+            return imageIdentifier;
+        }
+
+        ResourceSlotIdentifier Compare()
+        {
+            var local = compare;
+            return harness.Acquire(ref local);
+        }
+
+        var storageId = Write(0.25f);
+        // The bindless heap hears of an image's unregistration through HeapChanged and resolves its elements again.
+        var unregistrations = 0;
+        harness.Image(storageId).HeapChanged = image => unregistrations += image.Registered ? 0 : 1;
+        var depthId = Compare();
+        Assert.NotEqual(storageId, depthId);
+        Assert.True(harness.Image(storageId).Registered, "the storage image stays after the comparison read");
+        Assert.True(harness.Image(depthId).Description.IsDepth, "the comparison read gets a depth image");
+        Assert.Same(harness.Image(depthId), harness.Image(storageId).DepthBitsAlias);
+        var written = harness.ReadImageBytes(harness.Image(storageId));
+        Assert.Equal(written, harness.ReadImageBytes(harness.Image(depthId), ImageAspectFlags.DepthBit));
+        var images = harness.Images.ImageCount;
+        for (var frame = 0; frame < 3; frame++)
+        {
+            harness.Worker.Run(() => harness.Images.RunGarbageCollector());
+            Assert.Equal(storageId, Write(0.5f + frame * 0.125f));
+            // A remembered acquisition of the depth image (a draw's memoized bindings) must not skip the copy of the newer values.
+            var depthBacking = harness.Image(depthId).Backing.Handle.Handle;
+            Assert.False(harness.Worker.Run(() => harness.Images.TryReuseAcquired(depthId, depthBacking)), "stale depth alias reused");
+            Assert.Equal(depthId, Compare());
+            Assert.True(harness.Worker.Run(() => harness.Images.TryReuseAcquired(depthId, depthBacking)));
+            var next = harness.ReadImageBytes(harness.Image(storageId));
+            Assert.NotEqual(written, next);
+            Assert.Equal(next, harness.ReadImageBytes(harness.Image(depthId), ImageAspectFlags.DepthBit));
+            written = next;
+        }
+
+        Assert.Equal(images, harness.Images.ImageCount);
+        Assert.Equal(0, unregistrations);
+        Write(1f);
+        var newest = harness.ReadImageBytes(harness.Image(storageId));
+        var (buffer, offset) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, size, isWritten: false, isTexelBuffer: true));
+        Assert.Equal(newest, harness.ReadBufferBytes(buffer, offset, size));
+        harness.Shutdown();
+    }
+
+    // The copy into the depth image of a depth/colour pair must follow the writes before its use in stream order. A render worker's
+    // segment applies its uses before its own commands, so every worker lookup or acquisition of either image goes to the serial
+    // path; a bindless heap element of the depth image hears of each write of the colour image. A colour image the bindless heap
+    // does not name is still replaced by the comparison texture (one image, as before).
+    [Fact]
+    public void DepthColorPairs_GoToTheSerialPathAndOnlyForHeapImages()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        ResourceSlotIdentifier Acquire(ImageRequest request)
+        {
+            var local = request;
+            return harness.Acquire(ref local);
+        }
+
+        var color = LinearRequest(address, 256, Format.R32Sfloat, GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new Extent3D(64, 1, 1), 1, 4, 1);
+        var storage = AsStorage(color);
+        var compare = color;
+        compare.Description.PixelFormat = Format.D32Sfloat;
+        compare.View = compare.View with { Format = Format.D32Sfloat, Aspect = ImageAspectFlags.DepthBit };
+
+        var storageId = Acquire(storage);
+        harness.Image(storageId).HeapChanged = _ => { };
+        var depthId = Acquire(compare);
+        Assert.True(harness.Image(storageId).Registered);
+        var depthChanges = 0;
+        harness.Image(depthId).HeapChanged = _ => depthChanges++;
+        Assert.Equal(storageId, Acquire(storage));
+        Assert.True(depthChanges > 0, "the depth image hears of the colour write");
+        foreach (var (request, identifier) in new[] { (storage, storageId), (compare, depthId) })
+        {
+            var local = request;
+            Assert.False(harness.Images.TryFindImageForSlice(ref local, false, out _));
+            var backing = harness.Image(identifier).Backing.Handle.Handle;
+            Assert.False(harness.Images.CanReuseAcquiredForSlice(identifier, backing));
+            Assert.False(harness.Images.TryPrepareTextureViewForSlice(identifier, request, out _));
+        }
+
+        var plainAddress = address + 0x10000;
+        var plain = LinearRequest(plainAddress, 256, Format.R32Sfloat, GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new Extent3D(64, 1, 1), 1, 4, 1);
+        var plainCompare = plain;
+        plainCompare.Description.PixelFormat = Format.D32Sfloat;
+        plainCompare.View = plainCompare.View with { Format = Format.D32Sfloat, Aspect = ImageAspectFlags.DepthBit };
+        var plainId = Acquire(AsStorage(plain));
+        var plainImage = harness.Image(plainId);
+        var plainDepthId = Acquire(plainCompare);
+        Assert.NotEqual(plainId, plainDepthId);
+        Assert.False(plainImage.Registered);
+        Assert.Null(harness.Image(plainDepthId).DepthBitsAlias);
+        harness.Shutdown();
+    }
+
     // A 64x1 A2B10G10R10 colour target and a D32S8 depth target over the same 256 bytes, kept apart; each draw clears its image.
     // One row of 64 texels: a buffer copy of a linear image places each row at its aligned pitch.
     private sealed class KeptTargetPair

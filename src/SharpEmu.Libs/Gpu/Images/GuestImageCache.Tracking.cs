@@ -95,6 +95,12 @@ public sealed partial class GuestImageCache
             image.DimensionTwin = null;
         }
 
+        if (image.DepthBitsAlias is { } depthBits)
+        {
+            depthBits.DepthBitsAlias = null;
+            image.DepthBitsAlias = null;
+        }
+
         if (!image.DepthOwner.IsValid)
         {
             var associations = new List<ResourceSlotIdentifier>();

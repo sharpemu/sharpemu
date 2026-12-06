@@ -246,11 +246,12 @@ public sealed partial class GuestImageCache
     // Two formats of one surface with the same layout are separate images over the same guest
     // bytes, which the GPU writes through either of them. Before one is used, it copies the
     // newest GPU contents among them, as unified guest memory would show them (the alias
-    // synchronization of other unified-memory emulators). Depth keeps its reinterpretation path.
+    // synchronization of other unified-memory emulators). Depth keeps its reinterpretation path, except for a depth image
+    // that holds the same bits as a colour alias (HoldsSameDepthBits).
     private void SynchronizeAliases(ResourceSlotIdentifier imageIdentifier)
     {
         var image = _slots[imageIdentifier];
-        if (image.Description.IsDepth || ImageDescription.IsEmptyRange(image.Description.Data))
+        if (ImageDescription.IsEmptyRange(image.Description.Data))
         {
             return;
         }
@@ -312,9 +313,23 @@ public sealed partial class GuestImageCache
         depth.Backing.Exists && depth.Description.Samples == 1 && depth.Backing.Samples == 1;
 
     private static bool IsSameLayoutAlias(in ImageDescription image, in ImageDescription alias) =>
-        !alias.IsDepth && alias.Data == image.Data && SameExtent(alias.Extent, image.Extent) && alias.Type == image.Type &&
+        (alias.IsDepth == image.IsDepth ? !alias.IsDepth : HoldsSameDepthBits(image, alias)) &&
+        alias.Data == image.Data && SameExtent(alias.Extent, image.Extent) && alias.Type == image.Type &&
         alias.Samples == image.Samples && alias.BytesPerBlock == image.BytesPerBlock && alias.TileMode == image.TileMode &&
         alias.Resources == image.Resources && SameMipLayout(alias, image);
+
+    // A single-sample depth image without stencil or HTile and a colour image of the format that holds its values (R32 float,
+    // R16 unorm) store the same bits in the same layout. Ghost of Yotei writes its Hi-Z pyramid as an R32 storage image and
+    // samples it with a depth comparison, which needs a depth image: replacing the one image with the other at each switch made
+    // a new image and a whole copy each time, and every bindless heap element that named the colour image resolved again
+    // (~7,000 resolutions a frame in the village). Both images stay, as two colour formats of one surface do (SynchronizeAliases).
+    private static bool HoldsSameDepthBits(in ImageDescription left, in ImageDescription right)
+    {
+        var (depth, color) = left.IsDepth ? (left.PixelFormat, right.PixelFormat) : (right.PixelFormat, left.PixelFormat);
+        return left.IsDepth != right.IsDepth && left.Samples == 1 && right.Samples == 1 &&
+               !left.HasStencil && !right.HasStencil && !left.HasMetadata && !right.HasMetadata &&
+               (depth, color) is (Format.D32Sfloat, Format.R32Sfloat) or (Format.D16Unorm, Format.R16Unorm);
+    }
 
     // Two sizes of one surface, as a dynamic-resolution title alternates between them. A deeper volume at the same address
     // replaces the shallower one instead (its slices share the layout).
@@ -547,6 +562,14 @@ public sealed partial class GuestImageCache
             return ResourceSlotIdentifier.Invalid;
         }
 
+        // The comparison texture of a colour image the bindless heap names becomes a same-layout alias of it (inserted and
+        // linked by the lookup). Other colour images are still replaced, so they keep one image and its memory.
+        if (role == ImageRole.Texture && requested.IsDepth && cached.HeapChanged is not null && IsSameLayoutAlias(requested, cachedInfo))
+        {
+            _depthBitsColor = cached;
+            return ResourceSlotIdentifier.Invalid;
+        }
+
         if (!DepthOverlapRecreates(requested, role, cached, exactFormat))
         {
             return cachedImageIdentifier;
@@ -700,6 +723,14 @@ public sealed partial class GuestImageCache
 
     // The target the serial lookup kept apart from the requested one, linked to the image the lookup ends with.
     private CachedImage? _keptApartTarget;
+
+    // The colour image the serial lookup keeps beside the depth image it ends with (DepthBitsAlias).
+    private CachedImage? _depthBitsColor;
+
+    // Whether the other image of a depth/colour pair holds newer contents, which a use of this one must first copy
+    // (SynchronizeAliases in AcquireTextureCore). A remembered acquisition or a bindless heap element cannot skip that copy.
+    internal static bool HasNewerDepthBitsAlias(CachedImage image) =>
+        image.DepthBitsAlias is { Registered: true } alias && alias.ContentSequence > image.ContentSequence;
 
     // The kept-apart target of the other kind that the GPU wrote after this image, for a read that is neither target.
     private static CachedImage? NewerKeptAlias(ImageRole role, CachedImage image) =>

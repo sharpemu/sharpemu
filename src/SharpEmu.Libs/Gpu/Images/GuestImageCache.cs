@@ -443,6 +443,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         }
 
         _keptApartTarget = null;
+        _depthBitsColor = null;
         var sameBacking = result.IsValid;
         var viewMip = -1;
         var viewLayer = -1;
@@ -608,6 +609,13 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         }
 
         _keptApartTarget = null;
+        if (_depthBitsColor is { } color && !ReferenceEquals(color, image) && image.Description.IsDepth)
+        {
+            color.DepthBitsAlias = image;
+            image.DepthBitsAlias = color;
+        }
+
+        _depthBitsColor = null;
         if (viewMip >= 0)
         {
             request.View = request.View with { BaseLevel = (uint)viewMip };
@@ -1198,6 +1206,12 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         if (!advanceOrder)
         {
             return;
+        }
+
+        // The bindless heap elements of the other image of a depth/colour pair take the new contents at their next use.
+        if (image.DepthBitsAlias is { Registered: true } depthBits)
+        {
+            depthBits.HeapChanged?.Invoke(depthBits);
         }
 
         _readbackLandings.NoteGpuWrite(image.Description.Data, image.GpuWriteSequence);

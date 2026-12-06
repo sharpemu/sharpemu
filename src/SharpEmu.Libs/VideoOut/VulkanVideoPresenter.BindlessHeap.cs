@@ -1945,7 +1945,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     continue;
                 }
 
-                if (image.IsCpuDirty)
+                if (image.IsCpuDirty || GuestImageCache.HasNewerDepthBitsAlias(image))
                 {
                     _ = _imageCache.AcquireTextureView(first.ImageIdentifier, first.Request);
                 }
