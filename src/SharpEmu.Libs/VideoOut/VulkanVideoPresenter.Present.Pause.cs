@@ -282,8 +282,13 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 if (layer.Order >= OverlayLayer.SystemOrder)
                 {
-                    hash.Add(layer.IsVisible);
+                    var visible = layer.IsVisible;
+                    hash.Add(visible);
                     hash.Add(layer.Revision);
+                    if (visible)
+                    {
+                        hash.Add(layer.HorizontalOffset);
+                    }
                 }
             }
 

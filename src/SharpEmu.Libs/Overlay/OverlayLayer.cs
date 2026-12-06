@@ -15,6 +15,8 @@ public abstract class OverlayLayer
 
     public virtual int Order => 0;
 
+    internal virtual int HorizontalOffset => 0;
+
     public abstract bool IsVisible { get; }
 
     public abstract SKRectI Bounds(int surfaceWidth, int surfaceHeight);
