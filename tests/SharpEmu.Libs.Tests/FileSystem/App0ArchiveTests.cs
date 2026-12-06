@@ -187,6 +187,7 @@ public sealed class App0ArchiveTests : IDisposable
         Assert.Equal(cacheRoot, ZArchiveCache.Prepare(archivePath, cacheParent));
         Assert.False(File.Exists(stale));
 
+        Directory.CreateDirectory(Path.Combine(cacheRoot, "sce_sys"));
         File.WriteAllBytes(stale, [1, 2, 3]);
         ZArchiveCache.Prepare(archivePath, cacheParent);
         Assert.True(File.Exists(stale));
