@@ -135,8 +135,8 @@ public sealed unsafe partial class GuestBufferCache
         {
             var identifier = _registry.GetRegisteredIdentifier(index);
             var buffer = _registry.GetBuffer(identifier);
-            addresses[index] = buffer.CpuAddress;
-            ends[index] = buffer.CpuAddress + buffer.Size;
+            addresses[index] = buffer.RangeBegin;
+            ends[index] = buffer.RangeEnd;
             buffers[index] = buffer;
             identifiers[index] = identifier;
         }

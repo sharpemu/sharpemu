@@ -59,6 +59,12 @@ public unsafe class GpuBuffer : IDisposable
 
     private readonly Backing? _backing;
 
+    // Set for a buffer that lives in a sparse guest arena: it names the arena's handle (CpuAddress = the arena base, Size =
+    // the arena size) and owns only [_rangeBegin, _rangeBegin + _rangeSize) of it.
+    private readonly SparseGuestArena? _arena;
+    private readonly ulong _rangeBegin;
+    private readonly ulong _rangeSize;
+
     // allowSlab: the caller records on the scheduler's current command buffer, which clears a recycled slab block.
     public GpuBuffer(GpuDeviceInfo device, SubmissionScheduler scheduler, GpuBufferUsage usage, ulong cpuAddress, BufferUsageFlags flags, ulong size,
         bool allowSlab = false)
@@ -215,6 +221,29 @@ public unsafe class GpuBuffer : IDisposable
         Usage = GpuBufferUsage.DeviceLocal;
     }
 
+    // A guest range inside a sparse arena (the cache has covered it). The arena's handle is shared by every such buffer, so
+    // disposing one only drops its reference. Never host-mapped.
+    internal GpuBuffer(SparseGuestArena arena, ulong rangeBegin, ulong rangeSize)
+    {
+        _device = arena.Device;
+        _scheduler = arena.Scheduler;
+        _arena = arena;
+        arena.Retain();
+        _handle = arena.Handle;
+        Usage = GpuBufferUsage.DeviceLocal;
+        CpuAddress = arena.Base;
+        Size = arena.Size;
+        _rangeBegin = rangeBegin;
+        _rangeSize = rangeSize;
+        _flags = AddressedFlags;
+        _deviceAddress = arena.DeviceAddress;
+        MemoryTypeIndex = arena.MemoryType;
+        if (DeviceFaultReport.Requested)
+            DeviceFaultReport.Track(TrackedAddress, rangeSize, Usage.ToString(), rangeBegin);
+    }
+
+    private ulong TrackedAddress => _arena is null ? _deviceAddress : _deviceAddress + (_rangeBegin - CpuAddress);
+
     private GpuBuffer(GpuBuffer parent, VkBuffer handle, ulong offset, ulong size, ulong deviceAddress)
     {
         _device = parent._device;
@@ -334,7 +363,20 @@ public unsafe class GpuBuffer : IDisposable
 
     public void ForgetReadbacks() => Readbacks = 0;
 
+    // The base of the Vulkan buffer in guest addresses: Offset(address) is the position of a byte in Handle.
     public ulong CpuAddress { get; }
+
+    // The guest range this owner covers. It is the whole buffer except in a sparse arena, where the buffer is the arena.
+    public ulong RangeBegin => _arena is null ? CpuAddress : _rangeBegin;
+    public ulong RangeSize => _arena is null ? Size : _rangeSize;
+    public ulong RangeEnd => RangeBegin + RangeSize;
+    // The end of the owned range as an offset into Handle.
+    internal ulong RangeEndOffset => RangeEnd - CpuAddress;
+    public bool IsArenaBacked => _arena is not null;
+    internal SparseGuestArena? Arena => _arena;
+
+    // The device address of a guest address inside this buffer (the page table maps a range of an arena, not its base).
+    internal ulong DeviceAddressOf(ulong address) => DeviceAddress + (address - CpuAddress);
 
     internal ResourceSlotIdentifier CacheIdentifier { get; set; }
 
@@ -352,7 +394,39 @@ public unsafe class GpuBuffer : IDisposable
     public ulong Offset(ulong address) => address - CpuAddress;
 
     public bool IsInBounds(ulong address, ulong size) =>
-        address >= CpuAddress && size <= Size && address - CpuAddress <= Size - size;
+        address >= RangeBegin && size <= RangeSize && address - RangeBegin <= RangeSize - size;
+
+    // A memory barrier over the guest range [address, address + size) of this buffer, from every earlier write to every
+    // later access. Stands in for the barriers of a copy when a merge moves nothing.
+    internal void BarrierRange(RecordingBuffer command, ulong address, ulong size)
+    {
+        command.EndRendering();
+        var barrier = CreateBarrier(Offset(address), size, MemoryAccess, MemoryAccess);
+        VulkanSynchronization.PipelineBarrier(_device.Vk, new CommandBuffer(command.TransferHandle), PipelineStageFlags.AllCommandsBit,
+            PipelineStageFlags.AllCommandsBit, DependencyFlags.ByRegionBit, 0, null, 1, &barrier, 0, null, BarrierSource.Copy);
+    }
+
+    // A buffer that takes over another's bytes in place inherits the ticks of the GPU writes still in flight.
+    internal void InheritGpuWrites(GpuBuffer from)
+    {
+        TouchResidency();
+        if (from.LastGpuWriteTick > LastGpuWriteTick)
+        {
+            LastGpuWriteTick = from.LastGpuWriteTick;
+        }
+
+        const ulong step = 4UL << 20;
+        var begin = from.RangeBegin;
+        for (var position = 0UL; position < from.RangeSize; position += step)
+        {
+            var length = Math.Min(step, from.RangeSize - position);
+            var tick = from.LastGpuWriteTickIn(from.Offset(begin + position), length);
+            if (tick > from._writeTicks.Floor)
+            {
+                _writeTicks.Assign(Offset(begin + position), length, tick);
+            }
+        }
+    }
 
     public void AddStreamScore(int score) => StreamScore += score;
 
@@ -364,7 +438,7 @@ public unsafe class GpuBuffer : IDisposable
     private int _writeTickPruneCount = 64;
 
     // Called by every path that records a GPU write into this buffer.
-    public void NoteGpuWrite() => NoteGpuWrite(0, Size);
+    public void NoteGpuWrite() => NoteGpuWrite(Offset(RangeBegin), RangeSize);
 
     public long GpuWrites { get; private set; }
 
@@ -711,8 +785,16 @@ public unsafe class GpuBuffer : IDisposable
             }
         }
 
-        DeviceFaultReport.Untrack(_deviceAddress);
+        DeviceFaultReport.Untrack(TrackedAddress);
         _device.InvalidateDescriptorResources();
+        if (_arena is { } arena)
+        {
+            // The handle belongs to the arena: this buffer only gives up its reference.
+            _handle = default;
+            arena.Release();
+            return;
+        }
+
         _device.Vk.DestroyBuffer(_device.Device, _handle, null);
         // A trimmed view shares the memory of the buffer it was cut from: the last of them frees it.
         if (_backing is null || Interlocked.Decrement(ref _backing.References) == 0)

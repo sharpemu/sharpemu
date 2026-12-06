@@ -1446,7 +1446,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     _sliceUseHits.Increment();
                     NoteSliceWrite(cached, isWritten);
                     Requests.AddBuffer(new BufferSliceUse(address, size, isWritten, isTexelBuffer, invalidateImages, cached));
-                    return (cached, cached.Offset(address), cached.Size - cached.Offset(address));
+                    return (cached, cached.Offset(address), cached.RangeEndOffset - cached.Offset(address));
                 }
 
                 _sliceUseStale.Increment();
@@ -1492,7 +1492,7 @@ internal static unsafe partial class VulkanVideoPresenter
             entry = new SliceUseEntry(address, size, isWritten, isTexelBuffer, invalidateImages, _buffers, buffer);
             NoteSliceWrite(buffer, isWritten);
             requests.AddBuffer(new BufferSliceUse(address, size, isWritten, isTexelBuffer, invalidateImages, buffer));
-            return (buffer, buffer.Offset(address), buffer.Size - buffer.Offset(address));
+            return (buffer, buffer.Offset(address), buffer.RangeEndOffset - buffer.Offset(address));
         }
 
         private void CompleteOverlappingPublications(ulong address, ulong size, bool includeLabels = true)

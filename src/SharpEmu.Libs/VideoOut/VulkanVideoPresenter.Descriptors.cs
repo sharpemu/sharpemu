@@ -1999,7 +1999,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var obtained = _worker
                 ? ObtainBufferRangeForSlice(address, size, resource.Written, resource.Formatted, invalidateImages: resource.Formatted && resource.Written)
                 : (_bufferCache.ObtainBuffer(address, size, resource.Written, isTexelBuffer: resource.Formatted, bufferIdentifier, programHash) is var found
-                    ? (found.Buffer, found.Offset, found.Buffer.Size - found.Offset) : default);
+                    ? (found.Buffer, found.Offset, found.Buffer.RangeEndOffset - found.Offset) : default);
             // The images a raw write covers in part, and all images under a formatted write, were published
             // when the stage was prepared (FindBuffers).
             if (!_worker && resource.Written && resource.Formatted)

@@ -10,7 +10,8 @@ using static SharpEmu.Libs.Tests.Gpu.Images.ImageCacheTestSupport;
 
 namespace SharpEmu.Libs.Tests.Gpu.Buffers;
 
-// A request that runs into the end (or the start) of a large buffer takes over the overlapped pages and leaves the
+// The fallback of a device without sparse binding (the arena is switched off here): a request that runs into the end
+// (or the start) of a large buffer takes over the overlapped pages and leaves the
 // rest of the large buffer where it is, instead of merging everything into one ever larger buffer.
 [Collection(SchedulingStateCollection.Name)]
 public sealed class GuestBufferTrimTests : IClassFixture<HeadlessVulkanFixture>
@@ -35,6 +36,7 @@ public sealed class GuestBufferTrimTests : IClassFixture<HeadlessVulkanFixture>
         using var harness = new CacheHarness(_vulkan);
         var cache = harness.Cache;
         cache.LargeBufferSize = Large;
+        cache.SparseArenasEnabled = false;
         var address = harness.MapBacked(Region, ReadWrite);
         var pattern = Pattern(Region);
         harness.Write(address, pattern);
@@ -73,6 +75,7 @@ public sealed class GuestBufferTrimTests : IClassFixture<HeadlessVulkanFixture>
         using var harness = new CacheHarness(_vulkan);
         var cache = harness.Cache;
         cache.LargeBufferSize = Large;
+        cache.SparseArenasEnabled = false;
         var address = harness.MapBacked(Region, ReadWrite);
         var pattern = Pattern(Region);
         harness.Write(address, pattern);
@@ -107,6 +110,7 @@ public sealed class GuestBufferTrimTests : IClassFixture<HeadlessVulkanFixture>
         using var harness = new CacheHarness(_vulkan);
         var cache = harness.Cache;
         cache.LargeBufferSize = Large;
+        cache.SparseArenasEnabled = false;
         var address = harness.MapBacked(Region, ReadWrite);
         var pattern = Pattern(Region);
         harness.Write(address, pattern);

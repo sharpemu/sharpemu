@@ -381,7 +381,7 @@ public sealed unsafe partial class GuestImageCache
         var info = StencilPlaneDescription(association, destination);
         var fullSliceSize = info.Data.Size / info.Resources.Layers;
         var copies = DepthCopies(info, fullSliceSize, ImageAspectFlags.StencilBit);
-        var linear = new TilerBufferSpan(source.Handle, sourceOffset, source.Size - sourceOffset);
+        var linear = new TilerBufferSpan(source.Handle, sourceOffset, source.RangeEndOffset - sourceOffset);
         if (info.IsTiled)
         {
             var tiles = DepthTileTransfers(info, DepthBlock(info), fullSliceSize);
@@ -486,7 +486,7 @@ public sealed unsafe partial class GuestImageCache
         var layers = info.Resources.Layers;
         var fullSliceSize = info.Data.Size / layers;
         var copies = DepthCopies(info, fullSliceSize);
-        var depthLinear = new TilerBufferSpan(source.Handle, sourceOffset, source.Size - sourceOffset);
+        var depthLinear = new TilerBufferSpan(source.Handle, sourceOffset, source.RangeEndOffset - sourceOffset);
         if (info.TileMode != GuestTileMode.Linear)
         {
             var tiles = DepthTileTransfers(info, block, fullSliceSize);
@@ -717,7 +717,7 @@ public sealed unsafe partial class GuestImageCache
         var hostLinear = _tiler.GetScratchBuffer(transferSize);
         image.DownloadToBuffer(copies, hostLinear.Buffer, 0, hostLinear.Size);
         var tiled = info.IsTiled;
-        var guestLinear = tiled ? _tiler.GetScratchBuffer(info.Data.Size) : new TilerBufferSpan(destination.Handle, destinationOffset, destination.Size - destinationOffset);
+        var guestLinear = tiled ? _tiler.GetScratchBuffer(info.Data.Size) : new TilerBufferSpan(destination.Handle, destinationOffset, destination.RangeEndOffset - destinationOffset);
         _tiler.ConvertDepth16(hostLinear, guestLinear, DepthConversionDirection.Narrow, DepthFormatRule.AspectTransferFormat(info.PixelFormat) == Format.D32Sfloat, new DepthConversionLayout
         {
             Width = info.Extent.Width,
@@ -853,7 +853,7 @@ public sealed unsafe partial class GuestImageCache
         }
 
         var bufferOffset = buffer.Offset(info.Data.Address);
-        var available = buffer.Size - bufferOffset;
+        var available = buffer.RangeEndOffset - bufferOffset;
         uint levels = 0;
         ulong copySize = 0;
         if (info.IsVolume)
