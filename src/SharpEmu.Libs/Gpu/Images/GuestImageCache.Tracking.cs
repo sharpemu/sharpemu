@@ -299,8 +299,8 @@ public sealed partial class GuestImageCache
             return;
         }
 
-        var imageBegin = image.Description.Data.Address;
-        var imageEnd = image.Description.Data.End;
+        var imageBegin = image.WatchedRange.Address;
+        var imageEnd = image.WatchedRange.End;
         if (imageBegin == image.WatchBegin && imageEnd == image.WatchEnd)
         {
             return;
@@ -310,7 +310,7 @@ public sealed partial class GuestImageCache
         {
             image.WatchBegin = imageBegin;
             image.WatchEnd = imageEnd;
-            _pages.AddWatch(imageBegin, image.Description.Data.Size, blockReads: false);
+            _pages.AddWatch(imageBegin, image.WatchedRange.Size, blockReads: false);
             return;
         }
 
@@ -333,7 +333,7 @@ public sealed partial class GuestImageCache
             return;
         }
 
-        var imageBegin = image.Description.Data.Address;
+        var imageBegin = image.WatchedRange.Address;
         if (imageBegin == image.WatchBegin)
         {
             return;
@@ -357,7 +357,7 @@ public sealed partial class GuestImageCache
             return;
         }
 
-        var imageEnd = image.Description.Data.End;
+        var imageEnd = image.WatchedRange.End;
         if (imageEnd == image.WatchEnd)
         {
             return;
@@ -396,7 +396,7 @@ public sealed partial class GuestImageCache
     private void UnwatchImageHead(ResourceSlotIdentifier imageIdentifier)
     {
         var image = _slots[imageIdentifier];
-        var begin = image.Description.Data.Address;
+        var begin = image.WatchedRange.Address;
         if (!image.IsWatched || begin < image.WatchBegin)
         {
             return;
@@ -419,7 +419,7 @@ public sealed partial class GuestImageCache
     private void UnwatchImageTail(ResourceSlotIdentifier imageIdentifier)
     {
         var image = _slots[imageIdentifier];
-        var end = image.Description.Data.End;
+        var end = image.WatchedRange.End;
         if (!image.IsWatched || image.WatchEnd < end)
         {
             return;
@@ -601,16 +601,22 @@ public sealed partial class GuestImageCache
                 continue;
             }
 
+            // The image shares a page with the write through its whole chain; only the levels it holds matter.
+            if (!owner.WatchedOverlaps(address, size, pages: true))
+            {
+                continue;
+            }
+
             covered = true;
-            if (owner.Overlaps(address, size))
+            if (owner.WatchedOverlaps(address, size))
             {
                 owner.InvalidateCpuWrite(address, size);
                 UnwatchImage(imageIdentifier);
                 continue;
             }
 
-            var imageBegin = owner.Description.Data.Address;
-            var imageEnd = owner.Description.Data.End;
+            var imageBegin = owner.WatchedRange.Address;
+            var imageEnd = owner.WatchedRange.End;
             if (pageEnd < imageEnd)
             {
                 UnwatchImageHead(imageIdentifier);
