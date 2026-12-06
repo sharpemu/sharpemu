@@ -179,6 +179,17 @@ internal static unsafe partial class VulkanVideoPresenter
         }
     }
 
+    // The game waits for the prewarm at most this long. The prewarm compiles its records in the order sessions first used
+    // them, so what is left after the hold is what the game asks for latest or never asked for (a new build's driver
+    // compiles of programs the scene does not run held the game 224 s, 7710); it goes on compiling on its below-normal
+    // threads, and a dispatch that asks for a program still compiling there waits for that compile instead of starting
+    // its own (JoinPrewarmedComputePipeline).
+    internal static readonly TimeSpan ShaderPrewarmHoldBudget = TimeSpan.FromSeconds(45);
+
+    // Whether the game's hold at a prewarm ends: the prewarm was decided and is not running, or the hold used its budget.
+    internal static bool ShaderPrewarmHoldEnds(bool decided, bool running, TimeSpan held, TimeSpan budget) =>
+        (decided && !running) || held >= budget;
+
     internal static void WaitForShaderPrewarm(string holder)
     {
         if (_shaderPrewarmWaitDisabled || Volatile.Read(ref _shaderPrewarmReleased))
@@ -191,7 +202,9 @@ internal static unsafe partial class VulkanVideoPresenter
         var reporter = false;
         lock (_gate)
         {
-            while (_thread is not null && (!_shaderPrewarmDecided || _shaderPrewarmRunning) &&
+            while (_thread is not null &&
+                   !ShaderPrewarmHoldEnds(_shaderPrewarmDecided, _shaderPrewarmRunning,
+                       System.Diagnostics.Stopwatch.GetElapsedTime(started), ShaderPrewarmHoldBudget) &&
                    !_closed && _presenterStartupFailure is null &&
                    !HostSessionControl.IsShutdownRequested && !Volatile.Read(ref _presenterCloseRequested))
             {
@@ -215,11 +228,22 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
+        bool stillRunning;
+        lock (_gate)
+        {
+            // A hold that used its budget releases every later holder as well; the prewarm finishes in the background.
+            stillRunning = _shaderPrewarmRunning;
+            if (stillRunning) Volatile.Write(ref _shaderPrewarmReleased, true);
+        }
+
         if (reporter)
         {
+            var background = stillRunning
+                ? $" The prewarm goes on in the background: {Volatile.Read(ref _shaderPrewarmProgress)}/{Volatile.Read(ref _shaderPrewarmTotal)}."
+                : "";
             Console.Error.WriteLine(string.Create(
                 System.Globalization.CultureInfo.InvariantCulture,
-                $"[LOADER][INFO] Shader prewarm: game released after {System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds:F1}s."));
+                $"[LOADER][INFO] Shader prewarm: game released after {System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds:F1}s.{background}"));
         }
     }
 
