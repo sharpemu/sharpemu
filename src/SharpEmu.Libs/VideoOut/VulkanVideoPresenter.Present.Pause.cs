@@ -7,7 +7,7 @@ using SharpEmu.Libs.Gpu.Vulkan;
 using SharpEmu.Libs.Overlay;
 using Silk.NET.Vulkan;
 
-internal sealed record CapturedFrame(byte[] Pixels, int Width, int Height, bool IsHdr);
+internal sealed record CapturedFrame(byte[] Pixels, int Width, int Height, bool IsHdr, float SdrWhiteLevel = 1f);
 
 internal sealed record PausedFrame(byte[] Pixels, int Width, int Height, bool IsHdr);
 
@@ -160,7 +160,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 pixels[offset + 3] = 0xFF;
             }
 
-            callbacks(new CapturedFrame(pixels, width, height, isHdr));
+            callbacks(new CapturedFrame(pixels, width, height, isHdr && _hdrOutputActive, _hdrSdrWhiteLevel));
         }
 
         private static bool IsCapturableFormat(Format format) =>
