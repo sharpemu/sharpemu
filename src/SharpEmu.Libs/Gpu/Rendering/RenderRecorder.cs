@@ -814,6 +814,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 $"ps.sampleInputs={(state.PixelActive && pixelInput is not null && pixelInput.SampleShading)} " +
                 $"eqaa.psIterLog2={eqaa.PixelShaderIterationSamples} eqaa.maxAnchorLog2={eqaa.MaxAnchorSamples} eqaa.maskExportLog2={eqaa.MaskExportSamples} " +
                 $"aa.samplesLog2={aa.SampleCountLog2} aa.exposedLog2={aa.ExposedSamplesLog2} " +
+                $"scModeCntl1=0x{context.ScanModeControl1:X8} psIterSample={(context.ScanModeControl1 >> 16) & 1} " +
+                $"spiPsInputEna=0x{context.ShaderInterface.PixelInputEnable:X8} spiBarycCntl=0x{context.ShaderInterface.BarycentricControl:X8} " +
                 $"sampleLocs={string.Join(",", context.SampleLocations.Locations.Select(word => word.ToString("X8")))}";
             lock (_multisampleDrawsLogged)
             {

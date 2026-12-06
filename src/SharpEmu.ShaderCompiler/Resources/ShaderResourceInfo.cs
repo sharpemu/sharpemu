@@ -81,6 +81,8 @@ public sealed class ImageResource
     public bool Atomic64 { get; set; }
     // A float min, max or compare-swap atomic, which compares the texel as a float.
     public bool FloatAtomic { get; set; }
+    // Read by an IMAGE_GATHER4 instruction (diagnostic: the hardware gathers 2D, cube and 2D-array images only).
+    public bool Gather { get; set; }
     public bool DepthCompare { get; set; }
     // A PCK load reads the image: its descriptor's 9-bit format (RawFormat) is part of the specialization, so the
     // emitter can turn the converted texel back into the raw component bits.

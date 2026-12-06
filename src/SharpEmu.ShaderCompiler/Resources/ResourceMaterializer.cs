@@ -1280,6 +1280,23 @@ public static partial class ResourceMaterializer
         return value.ToString();
     }
 
+    private const int GatherOn3DLimit = 16;
+    private static int _gatherOn3DReports;
+
+    // The hardware gathers 2D, cube and 2D-array images only, so a gather whose T# is 3D is a guest descriptor the instruction
+    // does not describe; the translator emulates it. At most GatherOn3DLimit lines for the whole process.
+    private static void ReportGatherOn3D(ShaderResourcePlan plan, int index, ImageResource instruction, ReadOnlySpan<uint> descriptor)
+    {
+        if (Interlocked.Increment(ref _gatherOn3DReports) > GatherOn3DLimit)
+        {
+            return;
+        }
+
+        Console.Error.WriteLine(
+            $"[GPU][INFO] Gather on a 3D T#: hash=0x{plan.Hash:X16} stage={plan.Stage} image={index} instruction_dimension={instruction.Dimension} " +
+            $"t_type={GuestImageFormat.ImageTypeOf(descriptor)} t_words={string.Join(" ", descriptor[..Math.Min(8, descriptor.Length)].ToArray().Select(word => $"{word:X8}"))}");
+    }
+
     private static readonly HashSet<uint> NulledSampledFormats = new();
 
     private static void ReportNulledSampledFormat(uint format)
@@ -2203,6 +2220,10 @@ public static partial class ResourceMaterializer
             else if (baseImage.DepthCompare && numericClass != ImageNumericClass.Float)
             {
                 return Fail($"sampled image descriptor {index} uses unsupported format {format}");
+            }
+            if (baseImage.Gather && baseImage.Dimension != ImageDimension.Dim3D && dimension == ImageDimension.Dim3D)
+            {
+                ReportGatherOn3D(plan, index, baseImage, descriptor);
             }
 
             images[index] = image with
