@@ -811,6 +811,8 @@ internal static unsafe partial class VulkanVideoPresenter
             (image.ColorCompareView >= 0 && RuntimeDepthCompare.UsesColor(words)) ||
             (image.NativeCompareView >= 0 && !RuntimeDepthCompare.UsesColor(words)) ? NullImageWords : words;
 
+        private static int _unmappedTextureWarnings;
+
         private TextureResource ResolveImageBinding(ImageResource image, uint[] words, ShaderProgramInfo program, int index)
         {
             if (words.Length < 4)
@@ -884,6 +886,18 @@ internal static unsafe partial class VulkanVideoPresenter
                     ? memo.Found : ResourceSlotIdentifier.Invalid;
                 GuestImageCache.CountBindingMemo(hit: false);
                 resolution = originalResolution;
+                // A T# whose data the guest has not mapped describes no texture; a shader that sampled it would fault on
+                // the console. Games leave such words in slots their shaders skip (Horizon Zero Dawn's base address of a
+                // float), so it binds as null rather than stopping on the image upload.
+                var data = resolution.Request.Description.Data;
+                if (!ImageDescription.IsEmptyRange(data) && !_bufferCache.IsGuestBacked(data.Address, 1))
+                {
+                    if (Interlocked.Increment(ref _unmappedTextureWarnings) <= 16)
+                        Console.Error.WriteLine($"[GPU][WARN] Texture descriptor over unmapped guest memory binds as null: hash=0x{program.Hash:X16} " +
+                            $"image={index} address=0x{data.Address:X} size=0x{data.Size:X} words={string.Join(",", words.Select(word => word.ToString("X8")))}");
+                    resolution = ImageRequestBuilders.Texture(new uint[8], shape, program.Hash, index);
+                }
+
                 var request = resolution.Request;
                 var metadataBaseLayer = request.View.BaseLayer;
                 imageIdentifier = LookUpImage(ref request, resolution.ExactFormat, nativeClearFollows: true);
