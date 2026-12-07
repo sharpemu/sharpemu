@@ -546,10 +546,18 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     // The image cache publishes an image's GPU-only contents into the buffer over the same bytes before a
     // partial write drops them; the buffer then owns them, as after any GPU write. Null without backing.
+    [ThreadStatic]
+    internal static string? LastWriteBackRefusal;
+
     public GpuBuffer? ObtainBufferForImageWriteBack(ulong guestAddress, ulong size)
     {
         if (!IsValidRange(guestAddress, size) || !_backing.IsBackedRange(guestAddress, size))
         {
+            if (SharpEmu.HLE.BranchPathCounters.Enabled)
+            {
+                LastWriteBackRefusal = !IsValidRange(guestAddress, size) ? "range not valid" : "range not backed by guest memory";
+            }
+
             return null;
         }
 

@@ -1559,7 +1559,8 @@ internal static unsafe partial class VulkanVideoPresenter
             var wholeImages = formatted && written;
             if (_worker)
             {
-                if (_imageCache.WouldPublishImagesUnderWrite(address, size, wholeImages, exactImages: true))
+                if (_imageCache.WouldPublishImagesUnderWrite(address, size, wholeImages, exactImages: true,
+                    caller: wholeImages ? "FormattedWrite" : written ? "RawWrite" : "RawRead"))
                 {
                     if (SharpEmu.HLE.BranchPathCounters.Enabled)
                         SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.WorkerSerialImagePublication);

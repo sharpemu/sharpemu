@@ -691,7 +691,7 @@ public sealed partial class GuestImageCache
         cached.Range.Address == requested.Range.Address && cached.Kind == requested.Kind && cached.Compression == requested.Compression;
 
     // Whether PublishPartlyWrittenImages would publish an image for this binding, without publishing it.
-    public bool WouldPublishImagesUnderWrite(ulong address, ulong size, bool wholeImages, bool exactImages = false)
+    public bool WouldPublishImagesUnderWrite(ulong address, ulong size, bool wholeImages, bool exactImages = false, string caller = "")
     {
         if (!IsValidRange(address, size))
         {
@@ -699,6 +699,7 @@ public sealed partial class GuestImageCache
         }
 
         using var held = _lock.Read();
+        List<ResourceSlotIdentifier>? predicted = null;
         foreach (var imageIdentifier in CollectImagesInRange(address, size))
         {
             var image = _slots[imageIdentifier];
@@ -709,11 +710,23 @@ public sealed partial class GuestImageCache
                 image.SafeToDownload && !image.RawWriteAfterGpuWrite &&
                 (!exactImages || !HasNewerHandedOverImage(imageIdentifier, image)))
             {
-                return true;
+                if (!SharpEmu.HLE.BranchPathCounters.Enabled)
+                {
+                    return true;
+                }
+
+                // Diagnostics keep scanning so every image that made the predicate true is named.
+                (predicted ??= []).Add(imageIdentifier);
             }
         }
 
-        return false;
+        if (predicted is null)
+        {
+            return false;
+        }
+
+        TracePredicted(caller, address, size, predicted.ToArray(), predicted.Select(id => _slots.TryGet(id)).ToArray());
+        return true;
     }
 
     public bool WouldClearImageFromBuffer(ulong address, ulong size, uint packedClear)

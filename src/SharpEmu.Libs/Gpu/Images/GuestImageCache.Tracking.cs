@@ -700,7 +700,8 @@ public sealed partial class GuestImageCache
     [ThreadStatic]
     private static long _lastPublishedBytes;
 
-    private bool PublishPartlyWrittenImages(ulong address, ulong size, bool wholeImages = false, bool exactImages = false)
+    private bool PublishPartlyWrittenImages(ulong address, ulong size, bool wholeImages = false, bool exactImages = false,
+        [System.Runtime.CompilerServices.CallerMemberName] string caller = "")
     {
         var published = false;
         var publishedBytes = 0L;
@@ -723,6 +724,8 @@ public sealed partial class GuestImageCache
             // Images over the same bytes publish in the order the GPU wrote them, so the buffer ends with
             // the newest contents whichever image the owner table lists first.
             partlyWritten?.Sort((left, right) => _slots[left].GpuWriteSequence.CompareTo(_slots[right].GpuWriteSequence));
+            if (SharpEmu.HLE.BranchPathCounters.Enabled)
+                TraceSelection(caller, address, size, wholeImages, exactImages, partlyWritten);
         }
 
         foreach (var imageIdentifier in partlyWritten ?? [])
@@ -732,19 +735,32 @@ public sealed partial class GuestImageCache
             {
                 if (_slots.TryGet(imageIdentifier) is not { IsGpuModified: true } image)
                 {
+                    if (SharpEmu.HLE.BranchPathCounters.Enabled)
+                        TracePublishRefused(caller, address, size, imageIdentifier, _slots.TryGet(imageIdentifier), "vanished or no longer GpuModified at the second lock");
                     continue;
                 }
 
                 range = image.Description.Data;
             }
 
+            if (SharpEmu.HLE.BranchPathCounters.Enabled)
+                GuestBufferCache.LastWriteBackRefusal = null;
             if (_bufferCache.ObtainBufferForImageWriteBack(range.Address, range.Size) is not { } buffer)
             {
+                if (SharpEmu.HLE.BranchPathCounters.Enabled)
+                {
+                    using var traced = _lock.Hold();
+                    TracePublishRefused(caller, address, size, imageIdentifier, _slots.TryGet(imageIdentifier),
+                        "ObtainBufferForImageWriteBack returned null: " + (GuestBufferCache.LastWriteBackRefusal ?? "unknown"));
+                }
+
                 continue;
             }
 
             using (var held = _lock.Hold())
             {
+                if (SharpEmu.HLE.BranchPathCounters.Enabled)
+                    _downloadRefusal = null;
                 // The buffer was obtained outside the lock, which can land held writes and run completed work:
                 // the image must still be safe to download and the newest owner of its bytes.
                 if (_slots.TryGet(imageIdentifier) is { IsGpuModified: true, SafeToDownload: true, RawWriteAfterGpuWrite: false } image &&
@@ -754,6 +770,12 @@ public sealed partial class GuestImageCache
                     MarkOlderOverlappingImagesOverwritten(imageIdentifier, image);
                     published = true;
                     publishedBytes += (long)range.Size;
+                }
+                else if (SharpEmu.HLE.BranchPathCounters.Enabled)
+                {
+                    var current = _slots.TryGet(imageIdentifier);
+                    TracePublishRefused(caller, address, size, imageIdentifier, current,
+                        RecheckRefusal(current, current != null && HasNewerHandedOverImage(imageIdentifier, current)));
                 }
             }
         }

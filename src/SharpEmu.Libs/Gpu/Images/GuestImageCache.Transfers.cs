@@ -398,7 +398,7 @@ public sealed unsafe partial class GuestImageCache
         if (depth == null || !depth.Backing.Exists || depth.Description.Metadata.StencilCompressed ||
             depth.Description.Samples != 1 || depth.Backing.Samples != 1 ||
             !buffer.IsInBounds(association.Description.Data.Address, association.Description.Data.Size))
-            return false;
+            return StencilDownloadRefused(depth, association, buffer);
 
         var info = StencilPlaneDescription(association, depth);
         var fullSliceSize = info.Data.Size / info.Resources.Layers;
@@ -853,7 +853,7 @@ public sealed unsafe partial class GuestImageCache
         ref readonly var info = ref image.Description;
         if (!buffer.IsInBounds(info.Data.Address, 1))
         {
-            return false;
+            return DownloadRefused("image start outside the buffer");
         }
 
         var bufferOffset = buffer.Offset(info.Data.Address);
@@ -865,7 +865,7 @@ public sealed unsafe partial class GuestImageCache
             // Volume mips hold strided block slices; only a whole image proves every slice fits.
             if (!buffer.IsInBounds(info.Data.Address, info.Data.Size))
             {
-                return false;
+                return DownloadRefused("volume does not fit the buffer");
             }
 
             levels = info.Resources.Levels;
@@ -887,13 +887,13 @@ public sealed unsafe partial class GuestImageCache
 
         if (copySize == 0)
         {
-            return false;
+            return DownloadRefused("no mip level fits the buffer");
         }
 
         var plan = PlanDownload(image);
         if (!plan.Valid || (plan.Depth && copySize != info.Data.Size))
         {
-            return false;
+            return DownloadRefused(!plan.Valid ? "download plan invalid" : "depth image does not fit whole");
         }
 
         if (!plan.Depth && levels < info.Resources.Levels)
@@ -903,14 +903,14 @@ public sealed unsafe partial class GuestImageCache
             color.Regions.RemoveAll(region => region.ImageSubresource.MipLevel >= limit);
             if (color.Regions.Count == 0)
             {
-                return false;
+                return DownloadRefused("no copy region left after trimming levels");
             }
 
             if (color.Tiled)
             {
                 if (!color.Layout.TryBuildTileTransfers(copySize, color.Regions, levels, out var tiles))
                 {
-                    return false;
+                    return DownloadRefused("tile transfers cannot be built for the trimmed levels");
                 }
 
                 color.Tiles = tiles;
@@ -927,7 +927,7 @@ public sealed unsafe partial class GuestImageCache
             {
                 if (linearEnd > available)
                 {
-                    return false;
+                    return DownloadRefused("linear copy footprint past the buffer");
                 }
 
                 copySize = linearEnd;
@@ -944,7 +944,7 @@ public sealed unsafe partial class GuestImageCache
             {
                 if (tiledEnd > available)
                 {
-                    return false;
+                    return DownloadRefused("tiled plan end past the buffer");
                 }
 
                 copySize = tiledEnd;
