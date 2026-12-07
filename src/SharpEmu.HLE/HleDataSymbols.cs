@@ -128,6 +128,39 @@ public static class HleDataSymbols
         return true;
     }
 
+    /// <summary>
+    /// Current process image name as the C runtime exposes it through
+    /// <c>__progname</c>, or the shared default buffer when the guest has not
+    /// replaced it yet.
+    /// </summary>
+    public static ulong ProcessNameAddress
+    {
+        get
+        {
+            var pointer = _progNamePointerAddress != 0
+                ? Marshal.ReadIntPtr(_progNamePointerAddress)
+                : _progNameBufferAddress;
+            return unchecked((ulong)pointer);
+        }
+    }
+
+    /// <summary>
+    /// BSD <c>setprogname</c> stores the caller's pointer instead of copying
+    /// the string, so the runtime alias has to follow it.
+    /// </summary>
+    public static void SetProcessNameAddress(ulong address)
+    {
+        if (address == 0 || _progNamePointerAddress == 0)
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            WritePointer(_progNamePointerAddress, (nint)address);
+        }
+    }
+
     private static nint Allocate(int size)
     {
         try

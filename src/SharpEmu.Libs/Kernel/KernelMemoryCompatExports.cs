@@ -689,6 +689,172 @@ public static partial class KernelMemoryCompatExports
     }
 
     [SysAbiExport(
+        Nid = "6eU9xX9oEdQ",
+        ExportName = "mbtowc",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libc")]
+    public static int Mbtowc(CpuContext ctx)
+    {
+        var destination = ctx[CpuRegister.Rdi];
+        var source = ctx[CpuRegister.Rsi];
+        var available = ctx[CpuRegister.Rdx];
+
+        if (source == 0)
+        {
+            // UTF-8 has no shift state.
+            ctx[CpuRegister.Rax] = 0;
+            return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+        }
+
+        if (available == 0)
+        {
+            ctx[CpuRegister.Rax] = unchecked((ulong)-1);
+            return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+        }
+
+        Span<byte> encoded = stackalloc byte[4];
+        Span<byte> next = stackalloc byte[1];
+        var limit = (int)Math.Min(available, 4UL);
+        var read = 0;
+        while (read < limit)
+        {
+            if (!TryReadCompat(ctx, source + (ulong)read, next))
+            {
+                break;
+            }
+
+            encoded[read++] = next[0];
+        }
+
+        if (read == 0)
+        {
+            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+        }
+
+        if (Rune.DecodeFromUtf8(encoded[..read], out var rune, out var consumed) != OperationStatus.Done ||
+            rune.Value > char.MaxValue)
+        {
+            ctx[CpuRegister.Rax] = unchecked((ulong)-1);
+            return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+        }
+
+        if (destination != 0)
+        {
+            Span<byte> wide = stackalloc byte[2];
+            BinaryPrimitives.WriteUInt16LittleEndian(wide, (ushort)rune.Value);
+            if (!TryWriteCompat(ctx, destination, wide))
+            {
+                return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+            }
+        }
+
+        // A NUL character reports zero consumed bytes by definition.
+        ctx[CpuRegister.Rax] = rune.Value == 0 ? 0UL : unchecked((ulong)consumed);
+        return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
+    [SysAbiExport(
+        Nid = "7Psx1DlAyE4",
+        ExportName = "getprogname",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libc")]
+    public static int Getprogname(CpuContext ctx)
+    {
+        ctx[CpuRegister.Rax] = HleDataSymbols.ProcessNameAddress;
+        return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
+    [SysAbiExport(
+        Nid = "thsdReD7DNc",
+        ExportName = "setprogname",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libc")]
+    public static int Setprogname(CpuContext ctx)
+    {
+        HleDataSymbols.SetProcessNameAddress(ctx[CpuRegister.Rdi]);
+        ctx[CpuRegister.Rax] = 0;
+        return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
+    [SysAbiExport(
+        Nid = "mkawd0NA9ts",
+        ExportName = "sysconf",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libc")]
+    public static int Sysconf(CpuContext ctx)
+    {
+        var name = (int)ctx[CpuRegister.Rdi];
+        var pageSize = Environment.SystemPageSize;
+        long result = name switch
+        {
+            3 => 100,                                  // _SC_CLK_TCK
+            5 => 1024,                                 // _SC_OPEN_MAX
+            47 => pageSize,                            // _SC_PAGESIZE
+            57 or 58 => Environment.ProcessorCount,    // _SC_NPROCESSORS_CONF/ONLN
+            121 => 16L * 1024 * 1024 * 1024 / pageSize, // _SC_PHYS_PAGES
+            _ => -1,
+        };
+        ctx[CpuRegister.Rax] = unchecked((ulong)result);
+        return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
+    [SysAbiExport(
+        Nid = "kg4x8Prhfxw",
+        ExportName = "getuid",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libc")]
+    public static int Getuid(CpuContext ctx)
+    {
+        ctx[CpuRegister.Rax] = 1;
+        return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
+    [SysAbiExport(
+        Nid = "tvpHe5kBO4E",
+        ExportName = "geteuid",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libc")]
+    public static int Geteuid(CpuContext ctx)
+    {
+        ctx[CpuRegister.Rax] = 1;
+        return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
+    [SysAbiExport(
+        Nid = "hHlZQUnlxSM",
+        ExportName = "getrusage",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libc")]
+    public static int Getrusage(CpuContext ctx)
+    {
+        var usage = ctx[CpuRegister.Rsi];
+        if (usage != 0)
+        {
+            // FreeBSD struct rusage: two timevals followed by fourteen longs.
+            Span<byte> empty = stackalloc byte[144];
+            empty.Clear();
+            if (!TryWriteCompat(ctx, usage, empty))
+            {
+                return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+            }
+        }
+
+        ctx[CpuRegister.Rax] = 0;
+        return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
+    [SysAbiExport(
+        Nid = "oxMp8uPqa+U",
+        ExportName = "pthread_set_name_np",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libc")]
+    public static int PthreadSetNameNp(CpuContext ctx)
+    {
+        ctx[CpuRegister.Rax] = 0;
+        return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
+    [SysAbiExport(
         Nid = "LHMrG7e8G78",
         ExportName = "wcsmisc",
         Target = Generation.Gen4 | Generation.Gen5,
