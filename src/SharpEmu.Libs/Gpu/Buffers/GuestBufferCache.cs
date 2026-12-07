@@ -1599,6 +1599,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     public static long BdaSweeps;
     public static long BdaSweepsSkipped;
     public static long BdaBoundedPreparations;
+    public static long BdaTouches;
 
     // With the command stream on its own thread, guest CPU writes reach the GPU at the stream's
     // order points (a submission, a label, a write or copy the stream performs); a device-address
@@ -1625,10 +1626,13 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // A sweep that stages more bytes stages each buffer on its own; tests lower it.
     internal ulong SweepStagingLimit { get; set; } = ulong.MaxValue;
 
+    private static readonly ulong BdaTouchInterval =
+        ulong.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_BDA_TOUCH_INTERVAL"), out var interval) ? Math.Clamp(interval, 1UL, 64UL) : 16UL;
+
     private void TouchDeviceAddressBuffers(IReadOnlyList<GuestSpan> spans, BdaSweepState state)
     {
         var tick = _retirementPolicy.CurrentTick;
-        if (state.TouchTick == tick) return;
+        if (state.TouchTick != ulong.MaxValue && tick >= state.TouchTick && tick - state.TouchTick < BdaTouchInterval) return;
         var snapshot = Snapshot;
         if (snapshot.Serial == RegistrationSerial && snapshot.TryGetTouches(spans, out var owners))
         {
@@ -1640,6 +1644,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 TouchBuffersInRange(spans[index].Address, spans[index].Size);
         }
         state.TouchTick = tick;
+        Interlocked.Increment(ref BdaTouches);
     }
 
     private void TouchBuffersInRange(ulong guestAddress, ulong size)
