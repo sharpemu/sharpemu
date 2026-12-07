@@ -106,6 +106,7 @@ public static partial class KernelMemoryCompatExports
     private static readonly object _fdGate = new();
     private static readonly Dictionary<int, Stream> _openFiles = new();
     private static readonly Dictionary<int, int> _fileLocks = new();
+    private static readonly Dictionary<int, (GuestPipeBuffer Buffer, bool Readable)> _guestPipes = new();
     private static readonly HashSet<int> _randomDeviceDescriptors = new();
     private static readonly Dictionary<int, HostMovieBridge.BinkGuestCompletionShim>
         _binkGuestCompletionShims = new();
@@ -233,6 +234,185 @@ public static partial class KernelMemoryCompatExports
         public required string Path { get; init; }
         public required string[] Entries { get; init; }
         public int NextIndex { get; set; }
+    }
+
+    // An anonymous in-process pipe. The read end waits for bytes until the write
+    // end closes; poll() exposes the queued byte count so a guest selector only
+    // issues a read when data is there.
+    private sealed class GuestPipeBuffer
+    {
+        private readonly object _gate = new();
+        private readonly Queue<byte> _bytes = new();
+        private bool _writerClosed;
+        private bool _readerClosed;
+
+        public int Available
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _bytes.Count;
+                }
+            }
+        }
+
+        public bool WriterClosed
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _writerClosed;
+                }
+            }
+        }
+
+        public bool ReaderClosed
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _readerClosed;
+                }
+            }
+        }
+
+        public int Read(Span<byte> destination)
+        {
+            if (destination.IsEmpty)
+            {
+                return 0;
+            }
+
+            lock (_gate)
+            {
+                while (_bytes.Count == 0 && !_writerClosed)
+                {
+                    Monitor.Wait(_gate);
+                }
+
+                if (_bytes.Count == 0)
+                {
+                    return 0;
+                }
+
+                var count = Math.Min(destination.Length, _bytes.Count);
+                for (var i = 0; i < count; i++)
+                {
+                    destination[i] = _bytes.Dequeue();
+                }
+
+                return count;
+            }
+        }
+
+        public void Write(ReadOnlySpan<byte> source)
+        {
+            lock (_gate)
+            {
+                if (_readerClosed)
+                {
+                    return;
+                }
+
+                foreach (var value in source)
+                {
+                    _bytes.Enqueue(value);
+                }
+
+                Monitor.PulseAll(_gate);
+            }
+        }
+
+        public void CloseWriter()
+        {
+            lock (_gate)
+            {
+                _writerClosed = true;
+                Monitor.PulseAll(_gate);
+            }
+        }
+
+        public void CloseReader()
+        {
+            lock (_gate)
+            {
+                _readerClosed = true;
+                Monitor.PulseAll(_gate);
+            }
+        }
+    }
+
+    private sealed class GuestPipeStream : Stream
+    {
+        private readonly GuestPipeBuffer _buffer;
+        private readonly bool _readable;
+
+        public GuestPipeStream(GuestPipeBuffer buffer, bool readable)
+        {
+            _buffer = buffer;
+            _readable = readable;
+        }
+
+        public override bool CanRead => _readable;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => !_readable;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override int Read(Span<byte> buffer) =>
+            _readable ? _buffer.Read(buffer) : throw new NotSupportedException();
+
+        public override int Read(byte[] buffer, int offset, int count) =>
+            Read(buffer.AsSpan(offset, count));
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            if (_readable)
+            {
+                throw new NotSupportedException();
+            }
+
+            _buffer.Write(buffer);
+        }
+
+        public override void Write(byte[] buffer, int offset, int count) =>
+            Write(buffer.AsSpan(offset, count));
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                if (_readable)
+                {
+                    _buffer.CloseReader();
+                }
+                else
+                {
+                    _buffer.CloseWriter();
+                }
+            }
+
+            base.Dispose(disposing);
+        }
     }
 
     private enum LibcHeapKind : byte { HostHGlobal, GuestSmall, GuestLarge }
@@ -2950,6 +3130,7 @@ public static partial class KernelMemoryCompatExports
         lock (_fdGate)
         {
             _fileLocks.Remove(fd);
+            _guestPipes.Remove(fd);
             if (_randomDeviceDescriptors.Remove(fd))
             {
                 ctx[CpuRegister.Rax] = 0;
@@ -3210,6 +3391,90 @@ public static partial class KernelMemoryCompatExports
             ctx[CpuRegister.Rsi],
             unchecked((int)Math.Min(ctx[CpuRegister.Rdx], int.MaxValue)),
             0);
+    }
+
+    // libScePosix getdents(2): the PS5 libc's readdir parses the same
+    // SceKernelDirent records as sceKernelGetdents, so both entries share the
+    // writer and only the error convention differs.
+    [SysAbiExport(
+        Nid = "2G6i6hMIUUY",
+        ExportName = "getdents",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libScePosix")]
+    public static int PosixGetdents(CpuContext ctx)
+    {
+        var result = KernelGetdirentriesCore(
+            ctx,
+            unchecked((int)ctx[CpuRegister.Rdi]),
+            ctx[CpuRegister.Rsi],
+            unchecked((int)Math.Min(ctx[CpuRegister.Rdx], int.MaxValue)),
+            0);
+        return result == (int)OrbisGen2Result.ORBIS_GEN2_OK ? 0 : PosixFailure(ctx, result);
+    }
+
+    [SysAbiExport(
+        Nid = "-Jp7F+pXxNg",
+        ExportName = "pipe",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libScePosix")]
+    public static int PosixPipe(CpuContext ctx)
+    {
+        var fdsAddress = ctx[CpuRegister.Rdi];
+        if (fdsAddress == 0)
+        {
+            return SetPosixFailure(ctx, Efault);
+        }
+
+        var buffer = new GuestPipeBuffer();
+        var reader = new GuestPipeStream(buffer, readable: true);
+        var writer = new GuestPipeStream(buffer, readable: false);
+        var readFd = (int)Interlocked.Increment(ref _nextFileDescriptor);
+        var writeFd = (int)Interlocked.Increment(ref _nextFileDescriptor);
+        lock (_fdGate)
+        {
+            _openFiles[readFd] = reader;
+            _openFiles[writeFd] = writer;
+            _guestPipes[readFd] = (buffer, true);
+            _guestPipes[writeFd] = (buffer, false);
+        }
+
+        Span<byte> fds = stackalloc byte[sizeof(int) * 2];
+        BinaryPrimitives.WriteInt32LittleEndian(fds, readFd);
+        BinaryPrimitives.WriteInt32LittleEndian(fds[sizeof(int)..], writeFd);
+        if (!TryWriteCompat(ctx, fdsAddress, fds))
+        {
+            lock (_fdGate)
+            {
+                _openFiles.Remove(readFd);
+                _openFiles.Remove(writeFd);
+                _guestPipes.Remove(readFd);
+                _guestPipes.Remove(writeFd);
+            }
+
+            reader.Dispose();
+            writer.Dispose();
+            return SetPosixFailure(ctx, Efault);
+        }
+
+        ctx[CpuRegister.Rax] = 0;
+        return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
+    private static bool TryGetGuestPipe(int fd, out GuestPipeBuffer buffer, out bool readable)
+    {
+        lock (_fdGate)
+        {
+            if (_guestPipes.TryGetValue(fd, out var entry))
+            {
+                buffer = entry.Buffer;
+                readable = entry.Readable;
+                return true;
+            }
+        }
+
+        buffer = null!;
+        readable = false;
+        return false;
     }
 
     private static OrbisGen2Result KernelLseekCore(int fd, long offset, int whence, out long position)

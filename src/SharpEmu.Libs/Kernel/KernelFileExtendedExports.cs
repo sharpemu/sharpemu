@@ -653,8 +653,29 @@ public static partial class KernelMemoryCompatExports
                 break;
             }
 
+            var fd = BinaryPrimitives.ReadInt32LittleEndian(buffer);
             var events = BinaryPrimitives.ReadInt16LittleEndian(buffer[4..]);
-            var revents = (short)(events & (POLLIN | POLLOUT));
+            short revents;
+            if (TryGetGuestPipe(fd, out var pipeBuffer, out var pipeReadable))
+            {
+                if (pipeReadable)
+                {
+                    revents = pipeBuffer.Available > 0 ? (short)(events & POLLIN) : (short)0;
+                    if (pipeBuffer.WriterClosed)
+                    {
+                        revents |= 0x10; // POLLHUP
+                    }
+                }
+                else
+                {
+                    revents = pipeBuffer.ReaderClosed ? (short)0x08 : (short)(events & POLLOUT); // POLLERR
+                }
+            }
+            else
+            {
+                revents = (short)(events & (POLLIN | POLLOUT));
+            }
+
             BinaryPrimitives.WriteInt16LittleEndian(buffer[6..], revents);
             if (revents != 0)
             {
