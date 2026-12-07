@@ -3669,10 +3669,17 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 		// Retain supported operand-size prefixes without searching instruction operands.
 		while (prefixLength < instruction.Length && source[prefixLength] == 0x66)
 			prefixLength++;
-		if (instruction.Code == Code.Mov_r64_rm64 && instruction.MemoryDisplacement64 == 0 &&
-			instruction.Length - prefixLength == 9 &&
-			TryPatchTlsLoadInstruction((nint)(source + prefixLength), source + prefixLength, 9))
-			return new TlsPatchCounts(1, 0, 0);
+		if (instruction.Code == Code.Mov_r64_rm64 && instruction.Length - prefixLength == 9)
+		{
+			// fs:[0] reads the thread pointer itself; any other displacement reads
+			// a field of the block it points at.
+			if (instruction.MemoryDisplacement64 == 0 &&
+				TryPatchTlsLoadInstruction((nint)(source + prefixLength), source + prefixLength, 9))
+				return new TlsPatchCounts(1, 0, 0);
+			if (instruction.MemoryDisplacement64 != 0 &&
+				TryPatchTlsFieldLoadInstruction((nint)(source + prefixLength), source + prefixLength, 9, instruction.MemoryDisplacement64))
+				return new TlsPatchCounts(1, 0, 0);
+		}
 
 		if (instruction.Code == Code.Mov_rm32_imm32 && instruction.Length == 12 &&
 			TryPatchTlsImmediateStoreInstruction((nint)source, source))
@@ -3760,6 +3767,126 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
         if (destinationRegister == 4)
             return false;
         return PatchTlsLoadInstruction(address, 9, destinationRegister);
+    }
+
+    private unsafe bool TryPatchTlsFieldLoadInstruction(nint address, byte* source, int availableLength, ulong displacement)
+    {
+        // A field of the thread block (fs:[disp], disp != 0) is read from the
+        // guest thread pointer plus that displacement. The host's FS base is not
+        // the guest's, so the stub reads the pointer from its host slot and the
+        // field from there, touching only the destination register.
+        if (availableLength < MinTlsPatchInstructionBytes || source[0] != 0x64 ||
+            (source[1] & 0xFB) != 0x48 || source[2] != 0x8B ||
+            (source[3] & 0xC7) != 0x04 || source[4] != 0x25 || *(int*)(source + 5) == 0)
+            return false;
+
+        var destinationRegister = ((source[3] >> 3) & 7) | ((source[1] & 4) != 0 ? 8 : 0);
+        if (destinationRegister == 4)
+            return false;
+
+        if (OperatingSystem.IsWindows() && _guestTlsBaseTlsIndex < 64)
+        {
+            const int directStubSize = 32;
+            nint directStub = AllocateTlsLoadStub(address, directStubSize);
+            if (directStub == 0)
+                return false;
+
+            Span<byte> direct = new((void*)directStub, directStubSize);
+            direct.Clear();
+            var at = 0;
+            // mov dest, gs:[teb + 8 * index] -> the guest thread pointer
+            direct[at++] = 0x65;
+            direct[at++] = (byte)(0x48 | (destinationRegister >= 8 ? 0x04 : 0));
+            direct[at++] = 0x8B;
+            direct[at++] = (byte)(((destinationRegister & 7) << 3) | 0x04);
+            direct[at++] = 0x25;
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(direct[at..], 0x1480 + 8 * _guestTlsBaseTlsIndex);
+            at += 4;
+            // mov dest, [dest + disp32] -> the field itself
+            direct[at++] = (byte)(0x48 | (destinationRegister >= 8 ? 0x05 : 0));
+            direct[at++] = 0x8B;
+            direct[at++] = (byte)(0x80 | ((destinationRegister & 7) << 3) | (destinationRegister & 7));
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(direct[at..], unchecked((int)(long)displacement));
+            at += 4;
+            // jmp back to the instruction after the guest MOV
+            var jmpAt = directStub + at;
+            direct[at++] = 0xE9;
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(
+                direct[at..],
+                checked((int)(address + MinTlsPatchInstructionBytes - (jmpAt + 5))));
+            at += 4;
+
+            FlushInstructionCache(GetCurrentProcess(), (void*)directStub, (nuint)at);
+            return PatchTlsFieldLoadSite(address, directStub);
+        }
+
+        // Hosts without an inline slot: the handler (or its per-register form)
+        // leaves the guest thread pointer in the destination register.
+        var helper = destinationRegister == 0
+            ? _tlsHandlerAddress
+            : CreateTlsRegisterLoadHelper(destinationRegister);
+        if (helper == 0)
+            return false;
+
+        const int pointerOffset = 31;
+        const int portableStubSize = 48;
+        nint stub = AllocateTlsLoadStub(address, portableStubSize);
+        if (stub == 0)
+            return false;
+
+        Span<byte> code = new((void*)stub, portableStubSize);
+        code.Clear();
+        var cursor = 0;
+        // lea rsp,[rsp-128]: a guest leaf may keep locals below RSP
+        code[cursor++] = 0x48;
+        code[cursor++] = 0x8D;
+        code[cursor++] = 0x64;
+        code[cursor++] = 0x24;
+        code[cursor++] = 0x80;
+        // call [rip+rel32] -> helper
+        var callAt = stub + cursor;
+        code[cursor++] = 0xFF;
+        code[cursor++] = 0x15;
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(
+            code[cursor..],
+            checked((int)(stub + pointerOffset - (callAt + 6))));
+        cursor += 4;
+        // lea rsp,[rsp+128]
+        code[cursor++] = 0x48;
+        code[cursor++] = 0x8D;
+        code[cursor++] = 0xA4;
+        code[cursor++] = 0x24;
+        code[cursor++] = 0x80;
+        code[cursor++] = 0x00;
+        code[cursor++] = 0x00;
+        code[cursor++] = 0x00;
+        // mov dest, [dest + disp32]
+        code[cursor++] = (byte)(0x48 | (destinationRegister >= 8 ? 0x05 : 0));
+        code[cursor++] = 0x8B;
+        code[cursor++] = (byte)(0x80 | ((destinationRegister & 7) << 3) | (destinationRegister & 7));
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(code[cursor..], unchecked((int)(long)displacement));
+        cursor += 4;
+        // jmp back to the instruction after the guest MOV
+        var jumpAt = stub + cursor;
+        code[cursor++] = 0xE9;
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(
+            code[cursor..],
+            checked((int)(address + MinTlsPatchInstructionBytes - (jumpAt + 5))));
+        cursor += 4;
+        System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(code[cursor..], (long)helper);
+
+        FlushInstructionCache(GetCurrentProcess(), (void*)stub, (nuint)portableStubSize);
+        return PatchTlsFieldLoadSite(address, stub);
+    }
+
+    private unsafe bool PatchTlsFieldLoadSite(nint address, nint stub)
+    {
+        Span<byte> patch = stackalloc byte[MinTlsPatchInstructionBytes];
+        patch.Fill(0x90);
+        patch[0] = 0x48;
+        patch[1] = 0xE9;
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(patch[2..], checked((int)(stub - (address + 6))));
+        return WriteTlsInstruction(address, patch);
     }
 
     private unsafe bool PatchTlsLoadInstruction(nint address, int instructionLength, int destinationRegister)

@@ -27,6 +27,16 @@ public sealed class TlsLoadPatchBoundaryTests
     }
 
     [Fact]
+    public void ScanPatchesThreadBlockFieldLoad()
+    {
+        if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64) return;
+        using var fixture = new PatchFixture();
+        fixture.Write([0x64, 0x48, 0x8B, 0x04, 0x25, 0x10, 0, 0, 0]);
+        fixture.Scan(0, 0x2000);
+        Assert.Equal(new byte[] { 0x48, 0xE9 }, fixture.Read(2));
+    }
+
+    [Fact]
     public void ScanPreservesOperandsAcrossExecutableProtectionBoundary()
     {
         if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64) return;
