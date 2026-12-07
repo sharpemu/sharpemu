@@ -4,7 +4,9 @@
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Buffers;
+using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.Libs.Tests.Gpu.Buffers;
+using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using Silk.NET.Vulkan;
 using Xunit;
 using static SharpEmu.Libs.Tests.Gpu.Images.ImageCacheTestSupport;
@@ -869,6 +871,65 @@ public sealed partial class GuestImageCacheTests
         ClearStencilPlane(harness, cinematicId, 0x33);
         Assert.Equal(cinematicId, Owner(slice: true));
         Assert.Equal(cinematicId, Owner(slice: false));
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
+    // A render worker looks a stencil texture up while the render thread goes on: Ghost of Yotei's village failed fast on a
+    // worker (run 8373) when the plane record it found was released before it resolved the record's depth. The released
+    // record has no depth and no format of its own; the worker leaves the item to the render thread instead.
+    [Fact]
+    public void StencilPlaneTexture_WorkerLeavesARecordReleasedAfterItsLookupToTheRenderThread()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var fatal = new FatalScope();
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var depthAddress = address + 0xc000;
+        var aAddress = address + 0xd000;
+        var bAddress = address + 0xe000;
+        harness.Write(depthAddress, Bytes(0.75f, 0.5f, 0.25f, 1f));
+        harness.Write(aAddress, [0x01, 0x02, 0x03, 0x04]);
+        harness.Write(bAddress, [0x05, 0x06, 0x07, 0x08]);
+        var depth = PlaneDepth(depthAddress, aAddress);
+        var depthId = harness.Acquire(ref depth);
+        ClearStencilPlane(harness, depthId, 0x11);
+
+        var texture = LinearRequest(aAddress, 4, Format.R8Uint, GuestPixelFormat.Bits8UInt,
+            GuestImageType.Color2D, new Extent3D(4, 1, 1), 1, 1, 1);
+        Assert.True(harness.Images.TryFindImageForSlice(ref texture, false, out var record));
+        var resolution = new TextureRequestResolution(texture, false, Format.R8Uint, 0);
+        Exception? OwnerOnWorker()
+        {
+            Exception? failure = null;
+            var worker = new Thread(() =>
+            {
+                SubmissionScheduler.MarkReadOnlyThread(operation => new OperationCanceledException(operation));
+                try
+                {
+                    Assert.Equal(depthId, ImageRequestBuilders.ValidateTextureOwner(harness.Images, record, resolution));
+                }
+                catch (Exception exception)
+                {
+                    failure = exception;
+                }
+            });
+            worker.Start();
+            worker.Join();
+            return failure;
+        }
+
+        Assert.Null(OwnerOnWorker());
+
+        // The render thread moves the depth to plane B after the worker's lookup: plane A's record is released.
+        depth.Description.Stencil = new GuestSpan(bAddress, 4);
+        Assert.Equal(depthId, harness.Acquire(ref depth));
+        Assert.False(harness.ProxyAt(aAddress, 4).IsValid);
+
+        Assert.IsType<OperationCanceledException>(OwnerOnWorker());
+        Assert.Empty(fatal.Messages);
+        // The render thread's own lookup reads the plane the release saved.
+        Assert.Equal(Filled(0x11), ReadPlane(harness, aAddress));
         harness.Shutdown();
         _vulkan.AssertNoValidationMessages();
     }
