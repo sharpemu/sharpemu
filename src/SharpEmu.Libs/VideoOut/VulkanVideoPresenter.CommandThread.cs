@@ -77,6 +77,7 @@ internal static partial class VulkanVideoPresenter
             public long OrderPoint;
             public bool Sync;
             public bool CarryableCall;
+            public string? Label;
             public volatile bool Done;
             public Exception? Failure;
         }
@@ -114,6 +115,7 @@ internal static partial class VulkanVideoPresenter
         private readonly ICpuMemory _memory;
         private readonly List<Unit> _units = new();
         private int _unitHead;
+        private string? _lastCutLabel;
         private int _recentHeadMisses, _partnerSize;
         private long _headJoinCost;
         private RenderSlice? _cutting;
@@ -292,20 +294,20 @@ internal static partial class VulkanVideoPresenter
         public void Post(Action action, [CallerMemberName] string caller = "")
         {
             Presenter.NotePost(caller);
-            Enqueue(new Item { Kind = Kind.Call, Action = action });
+            Enqueue(new Item { Kind = Kind.Call, Action = action, Label = caller });
         }
 
         // An asynchronous call eligible for storage beside the preceding slice. It still cuts recording.
         public void PostBetweenSegments(Action action, [CallerMemberName] string caller = "")
         {
             Presenter.NotePost(caller);
-            Enqueue(new Item { Kind = Kind.Call, Action = action, CarryableCall = true });
+            Enqueue(new Item { Kind = Kind.Call, Action = action, CarryableCall = true, Label = caller });
         }
 
         public void Run(Action action, [CallerMemberName] string caller = "")
         {
             var started = Stopwatch.GetTimestamp();
-            var item = new Item { Kind = Kind.Call, Action = action, Sync = true };
+            var item = new Item { Kind = Kind.Call, Action = action, Sync = true, Label = caller };
             Enqueue(item);
             var previous = _producerState;
             _producerState = ProducerRunWait;
@@ -356,6 +358,7 @@ internal static partial class VulkanVideoPresenter
             {
                 Kind = Kind.Write, Address = address, Data = data, Length = length, Kernel = kernel, Pooled = pooled, WordCopy = wordCopy,
                 Large = PendingStorePages.IsLarge(address, (ulong)length),
+                Label = wordCopy ? "WordCopy" : kernel ? "KernelStore" : "Store",
             };
             lock (_writeLock)
             {
@@ -371,7 +374,11 @@ internal static partial class VulkanVideoPresenter
         public long PostRange(Action action, ulong address, ulong size, RangeKind kind)
         {
             EnsureProducerThread();
-            var item = new Item { Kind = Kind.Call, Action = action, Address = address, RangeSize = size, Range = kind };
+            var item = new Item
+            {
+                Kind = Kind.Call, Action = action, Address = address, RangeSize = size, Range = kind,
+                Label = kind switch { RangeKind.Fill => "RangeFill", RangeKind.Copy => "RangeCopy", RangeKind.Lod => "RangeLod", _ => "Range" },
+            };
             if (size != 0)
             {
                 lock (_writeLock)
@@ -963,7 +970,8 @@ internal static partial class VulkanVideoPresenter
                 }
 
                 _partnerSize = 0;
-                if (_cutting is not null && FlushCutting(slicesAhead, workers))
+                var label = item.Label ?? (item.Kind == Kind.Write ? "Write" : "Call");
+                if (_cutting is not null && FlushCutting(slicesAhead, workers, label))
                 {
                     slicesAhead++;
                     // Decide admission from the pure deferred prefix, exactly as for an ordinary
@@ -971,11 +979,13 @@ internal static partial class VulkanVideoPresenter
                     if (item.Kind == Kind.Write || item.CarryableCall)
                     {
                         _units[^1].Item = item;
+                        _lastCutLabel = label;
                         continue;
                     }
                 }
 
                 _units.Add(new Unit { Item = item });
+                _lastCutLabel = label;
             }
 
             // The producer has temporarily run dry. Give an already substantial tail to
@@ -998,7 +1008,7 @@ internal static partial class VulkanVideoPresenter
             return _draining.Count != 0;
         }
 
-        private bool FlushCutting(int slicesAhead = 0, int workers = 0)
+        private bool FlushCutting(int slicesAhead = 0, int workers = 0, string endLabel = "Tail")
         {
             var slice = _cutting!;
             if (slice.Items.Count >= MinimumSliceItems)
@@ -1022,6 +1032,11 @@ internal static partial class VulkanVideoPresenter
             }
 
             _serialItems.Add(slice.Items.Count);
+            if (RenderPhaseProfile.Enabled)
+            {
+                Presenter.NoteInlineGroup(_lastCutLabel ?? "Start", endLabel, slice.Items);
+            }
+
             return false;
         }
 
