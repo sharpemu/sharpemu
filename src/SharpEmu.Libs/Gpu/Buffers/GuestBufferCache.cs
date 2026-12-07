@@ -1050,6 +1050,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             return;
         }
 
+        if (srcMemory && dstMemory && images is GuestImageCache traced) traced.TraceDmaSource(srcVaddr, dstVaddr, size, srcRegion.GpuImageBytes);
         if (srcMemory && srcRegion.GpuImageBytes)
         {
             images.PublishImagesUnderRead(srcVaddr, size);

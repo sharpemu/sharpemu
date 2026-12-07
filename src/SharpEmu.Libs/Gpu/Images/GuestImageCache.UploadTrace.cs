@@ -13,13 +13,13 @@ public sealed partial class GuestImageCache
     internal static readonly bool GuestUploadTraceEnabled = string.Equals(
         Environment.GetEnvironmentVariable("SHARPEMU_TRACE_GUEST_UPLOADS"), "1", StringComparison.Ordinal);
 
-    private const int GuestUploadLineLimit = 400;
-    private const int GuestUploadOverlapLimit = 8;
+    private const int GuestUploadLineLimit = int.MaxValue;
+    private const int GuestUploadOverlapLimit = int.MaxValue;
     private const uint GuestUploadMinWidth = 256;
 
     private static readonly GuestUploadLogLimiter UploadLines = new(GuestUploadLineLimit, 3);
     private static readonly GuestUploadLogLimiter UploadSkipLines = new(GuestUploadLineLimit, 2);
-    private static readonly GuestUploadLogLimiter DetilePaths = new(64, 1);
+    private static readonly GuestUploadLogLimiter DetilePaths = new(int.MaxValue, 1);
 
     private static bool TracesGuestUpload(CachedImage image, ImageRole role) =>
         GuestUploadTraceEnabled && role is ImageRole.Texture or ImageRole.StorageImage &&
@@ -70,6 +70,30 @@ public sealed partial class GuestImageCache
             AppendOverlaps(imageIdentifier, image, held);
             if (UploadLines.Exhausted) Console.Error.WriteLine($"[GPU][INFO] Guest upload: limit={GuestUploadLineLimit}. Further uploads are omitted.");
         }
+    }
+
+    // A command copy of at least 64 KiB: the images over its source, and whether each can publish its contents first.
+    internal void TraceDmaSource(ulong source, ulong destination, ulong size, bool gpuImageBytes)
+    {
+        if (!GuestUploadTraceEnabled || size < 0x10000) return;
+        using var held = _lock.Hold();
+        var text = new StringBuilder();
+        text.Append("[GPU][INFO] Command copy: src=0x").Append(source.ToString("X")).Append(" dst=0x").Append(destination.ToString("X"))
+            .Append(" size=0x").Append(size.ToString("X")).Append(" srcGpuImageBytes=").Append(gpuImageBytes)
+            .Append(" srcGpuDirtyBytes=").Append(_bufferCache.HasGpuDirtyBytes(source, size)).Append(" tick=").Append(_scheduler.CurrentTick).AppendLine();
+        _slots.ForEach((identifier, image) =>
+        {
+            if (!image.Registered || ImageDescription.IsEmptyRange(image.Description.Data) || !image.Overlaps(source, size)) return;
+            ref readonly var o = ref image.Description;
+            text.Append("[GPU][INFO]   source image slot=").Append(identifier).Append(" data=0x").Append(o.Data.Address.ToString("X")).Append("+0x").Append(o.Data.Size.ToString("X"))
+                .Append(" extent=").Append(o.Extent.Width).Append('x').Append(o.Extent.Height).Append(" guest=").Append(o.GuestFormat).Append(" tile=").Append(o.TileMode)
+                .Append(" uses=").Append(UsesText(image)).Append(" gpuModified=").Append(image.IsGpuModified).Append(" safeToDownload=").Append(image.SafeToDownload)
+                .Append(" bufferModified=").Append(image.IsBufferModified).Append(" cpuDirty=").Append(image.IsCpuDirty)
+                .Append(" rawWriteAfterGpuWrite=").Append(image.RawWriteAfterGpuWrite)
+                .Append(" newerHandedOver=").Append(image.IsGpuModified && HasNewerHandedOverImage(identifier, image))
+                .Append(" depthOwner=").Append(image.DepthOwner.IsValid).Append(" gpuSeq=").Append(image.GpuWriteSequence).AppendLine();
+        });
+        Console.Error.Write(text.ToString());
     }
 
     private void AppendOverlaps(ResourceSlotIdentifier imageIdentifier, CachedImage image, GuestSpan held)
