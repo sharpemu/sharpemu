@@ -4006,8 +4006,8 @@ public static partial class KernelMemoryCompatExports
                     align,
                     memoryType,
                     outAddress,
-                    result: OrbisGen2Result.ORBIS_GEN2_ERROR_TRY_AGAIN);
-                return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_TRY_AGAIN;
+                    result: (OrbisGen2Result)MemoryNoSpace);
+                return MemoryNoSpace;
             }
         }
 
@@ -7500,8 +7500,6 @@ public static partial class KernelMemoryCompatExports
         Environment.GetEnvironmentVariable("SHARPEMU_LOG_DIRECT_MEMORY"), "1", StringComparison.Ordinal);
 
     private static bool ShouldTraceDirectMemory() => _traceDirectMemory;
-
-
 
     private static bool IsAligned(ulong value, ulong alignment) =>
         alignment != 0 && value % alignment == 0;
