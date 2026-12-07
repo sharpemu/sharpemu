@@ -13,6 +13,7 @@ public static partial class AgcExports
     // This partial initializes AGC through versioned register-default structures.
 
     private const uint RegisterDefaultsVersion7 = 7;
+    private const uint AgcInitVersion = 8;
     private const uint RegisterDefaultsVersion8 = 8;
     private const uint RegisterDefaultsVersion9 = 9;
     private const uint RegisterDefaultsVersion10 = 10;
@@ -102,6 +103,28 @@ public static partial class AgcExports
         return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_OK);
     }
     #pragma warning restore SHEM004
+
+    // The console's sceAgcInit takes only the AGC interface version; ps5platform's
+    // agc.h documents version 8 as the one its RADV port initialises with and
+    // notes the process-wide "already initialised" result. Kept separate from the
+    // state/version export above, whose shipped-title NID is a different function.
+    [SysAbiExport(
+        Nid = "kW3GLb7QfPg",
+        ExportName = "sceAgcInit",
+        Target = Generation.Gen5,
+        LibraryName = "libSceAgc")]
+    public static int InitInterface(CpuContext ctx)
+    {
+        var version = (uint)ctx[CpuRegister.Rdi];
+        if (version != AgcInitVersion)
+        {
+            TraceAgc($"agc.init unsupported version={version}");
+            return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+        }
+
+        TraceAgc("agc.init version=8");
+        return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_OK);
+    }
 
     [SysAbiExport(
         Nid = "2JtWUUiYBXs",
