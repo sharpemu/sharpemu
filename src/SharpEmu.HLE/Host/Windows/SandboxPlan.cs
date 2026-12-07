@@ -70,6 +70,7 @@ public sealed record SandboxPlan(
         ("SHARPEMU_SAVEDATA_DIR", "save data"),
         ("SHARPEMU_TEMP0_DIR", "/temp0"),
         ("SHARPEMU_DOWNLOAD0_DIR", "/download0"),
+        ("SHARPEMU_GUEST_DATA_DIR", "/data"),
         ("SHARPEMU_HOSTAPP_DIR", "/hostapp"),
         ("SHARPEMU_HOST_DIR", "/host"),
         ("SHARPEMU_DEVLOG_APP_DIR", "/devlog/app"),

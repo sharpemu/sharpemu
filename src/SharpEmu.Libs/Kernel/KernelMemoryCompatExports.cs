@@ -178,6 +178,7 @@ public static partial class KernelMemoryCompatExports
     private static int _nullStrcasecmpRecoveryCount;
     private static string? _cachedApp0Root;
     private static string? _cachedDownload0Root;
+    private static string? _cachedGuestDataRoot;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct MemoryBasicInformation
@@ -5335,6 +5336,24 @@ public static partial class KernelMemoryCompatExports
             return ResolveTemp0Root();
         }
 
+        if (guestPath.StartsWith("/data/", StringComparison.OrdinalIgnoreCase))
+        {
+            var relative = NormalizeMountRelativePath(guestPath["/data/".Length..]);
+            return CombineWithinMount(ResolveGuestDataRoot(), relative);
+        }
+
+        if (guestPath.StartsWith("data/", StringComparison.OrdinalIgnoreCase))
+        {
+            var relative = NormalizeMountRelativePath(guestPath["data/".Length..]);
+            return CombineWithinMount(ResolveGuestDataRoot(), relative);
+        }
+
+        if (string.Equals(guestPath, "/data", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(guestPath, "data", StringComparison.OrdinalIgnoreCase))
+        {
+            return ResolveGuestDataRoot();
+        }
+
         if (guestPath.StartsWith("/download0/", StringComparison.OrdinalIgnoreCase))
         {
             var relative = NormalizeMountRelativePath(guestPath["/download0/".Length..]);
@@ -5778,6 +5797,34 @@ public static partial class KernelMemoryCompatExports
         var root = Path.Combine(Path.GetTempPath(), "SharpEmu", "temp0", appName, Path.GetRandomFileName());
         Environment.SetEnvironmentVariable(temp0VariableName, root);
         return root;
+    }
+
+    // The console's writable data partition. Titles keep settings, caches and
+    // logs under /data, and some refuse to start when it is missing.
+    private static string ResolveGuestDataRoot()
+    {
+        var cached = Volatile.Read(ref _cachedGuestDataRoot);
+        if (!string.IsNullOrWhiteSpace(cached))
+        {
+            return cached;
+        }
+
+        const string dataVariableName = "SHARPEMU_GUEST_DATA_DIR";
+        var configuredRoot = Environment.GetEnvironmentVariable(dataVariableName);
+        string root;
+        if (!string.IsNullOrWhiteSpace(configuredRoot))
+        {
+            root = Path.GetFullPath(configuredRoot);
+        }
+        else
+        {
+            root = Path.Combine(GetPerAppWritableRoot(), "data");
+            Environment.SetEnvironmentVariable(dataVariableName, root);
+        }
+
+        Directory.CreateDirectory(root);
+        Interlocked.CompareExchange(ref _cachedGuestDataRoot, root, null);
+        return _cachedGuestDataRoot;
     }
 
     private static string ResolveDownload0Root()
