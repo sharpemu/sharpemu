@@ -123,6 +123,7 @@ public sealed unsafe partial class CachedImage : IDisposable
     public ulong WatchEnd;
     public ResourceSlotIdentifier DepthOwner;
     public ulong LastAccessTick;
+    internal int GuestUploadCount;
     public int RecencyEntryIndex;
     // The frame of the use before the last one (collection ticks), or ulong.MaxValue for none. An image used in each of the
     // two frames before the current one is a recurring alias, which an overlapping request keeps registered.

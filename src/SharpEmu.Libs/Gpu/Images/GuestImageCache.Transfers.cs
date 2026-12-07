@@ -462,6 +462,7 @@ public sealed unsafe partial class GuestImageCache
             var linear = new TilerBufferSpan(source.Handle, sourceOffset, readSize);
             if (plan.Tiled)
             {
+                TraceDetilePath(image, true, plan.Tiles.Count, plan.LinearSize);
                 linear = _tiler.Detile(source.Handle, sourceOffset, readSize, plan.LinearSize, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(plan.Tiles), immediateUpload: true);
             }
 
@@ -567,6 +568,7 @@ public sealed unsafe partial class GuestImageCache
             var reason = image.IsBufferModified
                 ? (image.IsCpuDirty ? "buffer-and-cpu-dirty" : "buffer-dirty")
                 : (image.IsMaybeCpuDirty ? "maybe-cpu-dirty" : "cpu-dirty");
+            if (TracesGuestUpload(image, request.Role)) TraceGuestUpload(imageIdentifier, image, request, reason, uploadPath);
             var sourceStarted = measureUpload ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             dataImported = true;
             long sourceFinished;

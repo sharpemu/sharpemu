@@ -589,6 +589,7 @@ public sealed partial class GuestImageCache
                 ReleaseImage(cachedImageIdentifier);
             }
 
+            TraceOverlapNoCopy(requested, role, cached, "streamed chain: resident levels are recreated from guest memory");
             return new OverlapResolution(mergedImageIdentifier);
         }
         var requestedBlock = requested.BytesPerBlock * requested.Samples;
@@ -619,6 +620,7 @@ public sealed partial class GuestImageCache
                     ParkOrReleaseImage(cachedImageIdentifier);
                 }
 
+                TraceOverlapNoCopy(requested, role, cached, requested.TileMode != cachedInfo.TileMode ? "block class differs and different tile mode" : "block class differs and mip layout differs");
                 return new OverlapResolution(mergedImageIdentifier);
             }
 
@@ -640,6 +642,7 @@ public sealed partial class GuestImageCache
                     ParkOrReleaseImage(cachedImageIdentifier);
                 }
 
+                TraceOverlapNoCopy(requested, role, cached, requested.TileMode != cachedInfo.TileMode ? "different tile mode" : "mip layout mismatch");
                 return new OverlapResolution(mergedImageIdentifier);
             }
 
@@ -654,7 +657,10 @@ public sealed partial class GuestImageCache
             {
                 var resultImageIdentifier = mergedImageIdentifier.IsValid ? mergedImageIdentifier : cachedImageIdentifier;
                 var result = _slots.TryGet(resultImageIdentifier);
-                return new OverlapResolution(result != null && ViewFormatRules.AreCompatible(result.Description.PixelFormat, requested.PixelFormat) ? resultImageIdentifier : ResourceSlotIdentifier.Invalid);
+                var compatible = result != null && ViewFormatRules.AreCompatible(result.Description.PixelFormat, requested.PixelFormat);
+                if (!compatible) TraceOverlapNoCopy(requested, role, cached, "format incompatible");
+                else if (!ReferenceEquals(result, cached)) TraceOverlapNoCopy(requested, role, cached, "merged image already chosen; cached image not copied");
+                return new OverlapResolution(compatible ? resultImageIdentifier : ResourceSlotIdentifier.Invalid);
             }
 
             if (requested.Type == cachedInfo.Type && requested.Resources > cachedInfo.Resources)
@@ -669,6 +675,7 @@ public sealed partial class GuestImageCache
                     ReleaseImage(cachedImageIdentifier);
                 }
 
+                TraceOverlapNoCopy(requested, role, cached, "volume versus non-volume");
                 return new OverlapResolution(mergedImageIdentifier);
             }
 
@@ -712,6 +719,16 @@ public sealed partial class GuestImageCache
         if (requested.Data.Address >= cachedInfo.Data.Address && safeToDelete)
         {
             ParkOrReleaseImage(cachedImageIdentifier);
+        }
+
+        if (GuestUploadTraceEnabled)
+        {
+            var why = requested.Data.Address != cachedInfo.Data.Address
+                ? "address differs and no mip level matches (size mismatch)"
+                : requestedBlockExtent.Width != cachedBlockExtent.Width || requestedBlockExtent.Height != cachedBlockExtent.Height
+                    ? "block extent mismatch"
+                    : "bytes per block mismatch";
+            TraceOverlapNoCopy(requested, role, cached, why + (cached.IsGpuModified ? "" : "; cached not gpu modified"));
         }
 
         return new OverlapResolution(mergedImageIdentifier);
