@@ -147,6 +147,23 @@ public sealed class UpdaterCatalogTests
     }
 
     [Fact]
+    public void NewestNightlies_OrdersByCommitDateAndKeepsTheNewest()
+    {
+        var listed = Enumerable.Range(0, 40).Select(day => new Updater.UpdateEntry(
+            BuildChannel.Nightly,
+            $"build{day}",
+            NightlySha,
+            Now.AddDays(day),
+            new Updater.UpdateInfo(NightlySha, "a.zip", "https://example.invalid/a.zip", 1, WinDigest, "tag")));
+
+        var newest = Updater.NewestNightlies(listed);
+
+        Assert.Equal(30, newest.Count);
+        Assert.Equal("build39", newest[0].Title);
+        Assert.Equal("build10", newest[^1].Title);
+    }
+
+    [Fact]
     public void ParseComparison_ReadsAheadCommits()
     {
         var json = """

@@ -384,6 +384,12 @@ jobs:
 
           committed="$(GH_TOKEN="${SOURCE_TOKEN}" gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}" --jq '.commit.committer.date')"
 
+          # GitHub lists releases by the day of the commit their tag points at, so each nightly needs its own commit.
+          read -r parent tree < <(GH_TOKEN="${NIGHTLY_TOKEN}" gh api "repos/${NIGHTLY_REPO}/commits/HEAD" \
+            --jq '.sha + " " + .commit.tree.sha')
+          nightly_commit="$(GH_TOKEN="${NIGHTLY_TOKEN}" gh api "repos/${NIGHTLY_REPO}/git/commits" \
+            -f message="Nightly ${SHORT_SHA}" -f tree="${tree}" -f "parents[]=${parent}" --jq '.sha')"
+
           publish() {
             local stream="$1"
             local archive="$2"
@@ -404,7 +410,7 @@ jobs:
 
             local previous changes
             previous="$(STREAM="${stream}" TAG="${tag}" GH_TOKEN="${SOURCE_TOKEN}" gh api "repos/${NIGHTLY_REPO}/releases?per_page=100" \
-              --jq '[.[] | select(.tag_name | test("^" + env.STREAM + "-[0-9a-f]{7,40}$")) | select(.tag_name != env.TAG) | (.body // "") | capture("Commit: (?<sha>[0-9a-f]{40})").sha] | first // empty')"
+              --jq '[.[] | select(.tag_name | test("^" + env.STREAM + "-[0-9a-f]{7,40}$")) | select(.tag_name != env.TAG)] | sort_by(.published_at) | last | (.body // "") | capture("Commit: (?<sha>[0-9a-f]{40})").sha')"
             changes="$(GH_TOKEN="${SOURCE_TOKEN}" bash .github/scripts/release-changes.sh "${GITHUB_REPOSITORY}" "${previous}" "${GITHUB_SHA}" 100)"
 
             {
@@ -419,8 +425,14 @@ jobs:
               fi
             } > "notes-${stream}.md"
 
+            if ! GH_TOKEN="${NIGHTLY_TOKEN}" gh api "repos/${NIGHTLY_REPO}/git/ref/tags/${tag}" >/dev/null 2>&1; then
+              GH_TOKEN="${NIGHTLY_TOKEN}" gh api "repos/${NIGHTLY_REPO}/git/refs" \
+                -f ref="refs/tags/${tag}" -f sha="${nightly_commit}" >/dev/null
+            fi
+
             GH_TOKEN="${NIGHTLY_TOKEN}" gh release create "${tag}" "${archive}" \
               -R "${NIGHTLY_REPO}" \
+              --verify-tag \
               --prerelease \
               --latest=false \
               --title "SharpEmu nightly ${stream} ${SHORT_SHA}" \
