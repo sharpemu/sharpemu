@@ -1171,16 +1171,21 @@ internal static partial class VulkanVideoPresenter
                     if (segment.SerialReason is not null)
                     {
                         // The worker published its final segment and will never touch the suffix.
-                        // Queue it before the serial item runs; its commands still join after that item.
                         var suffix = end + 1;
-                        if (segment.StopsRecording && _presenter.SlicesEnabled &&
-                            slice.Items.Count - suffix >= MinimumSliceItems)
+                        var queueSuffix = segment.StopsRecording && _presenter.SlicesEnabled &&
+                            slice.Items.Count - suffix >= MinimumSliceItems;
+                        if (queueSuffix && !RestAfterStoppingItem)
                         {
                             QueueRestChunks(slice, suffix);
                             suffixQueued = true;
                         }
                         RunInline(slice.Items[end], betweenItems);
                         ran++;
+                        if (queueSuffix && !suffixQueued)
+                        {
+                            QueueRestChunks(slice, suffix);
+                            suffixQueued = true;
+                        }
                     }
 
                     _presenter.ReturnSliceRequests(segment.Requests);
@@ -1214,6 +1219,8 @@ internal static partial class VulkanVideoPresenter
         }
 
         private static readonly bool SplitStolenSlices = Environment.GetEnvironmentVariable("SHARPEMU_SPLIT_STOLEN_SLICES") != "0";
+
+        private static readonly bool RestAfterStoppingItem = Environment.GetEnvironmentVariable("SHARPEMU_REST_AFTER_STOP") != "0";
 
         // Two ready heads age out a miss, restoring the normal wave size.
         private void NoteHeadWait(bool missed) =>
