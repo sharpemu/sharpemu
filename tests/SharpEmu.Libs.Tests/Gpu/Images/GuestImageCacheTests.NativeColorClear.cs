@@ -208,6 +208,7 @@ public sealed partial class GuestImageCacheTests
 
         var hostType = PresenterUnderTest.RecordingHostType;
         var host = RuntimeHelpers.GetUninitializedObject(hostType);
+        PresenterUnderTest.AttachIdleCommandStream(host);
         var segmentType = typeof(VulkanVideoPresenter).GetNestedType("SliceSegment", BindingFlags.NonPublic)!;
         var segment = Activator.CreateInstance(segmentType)!;
         void Set(string name, object value) => hostType.GetField(name, PresenterUnderTest.InstanceMembers)!.SetValue(host, value);
