@@ -738,7 +738,7 @@ public sealed partial class GpuCommandInterpreter
         {
             return PacketHeader.CustomCode(header) switch
             {
-                PacketCustomCode.Zero => payload.IsEmpty || (payload[0] & 0xFFFF_0000u) != MarkerMagic,
+                PacketCustomCode.Zero => payload.IsEmpty || (payload[0] & 0xFFFF_0000u) != MarkerMagic || !MarkerHasSideEffect(payload[0] & 0xFFFu),
                 PacketCustomCode.PushMarker or PacketCustomCode.PopMarker or PacketCustomCode.IndexCount or PacketCustomCode.DrawIndexAuto or
                     PacketCustomCode.ShaderRegisterTable or PacketCustomCode.ContextRegisterTable or PacketCustomCode.UserConfigRegisterTable => true,
                 _ => false,

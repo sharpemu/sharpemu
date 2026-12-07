@@ -1276,7 +1276,7 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         // True when the entry's words changed and it was resolved again.
-        private bool RevalidateHeapEntry(HeapEntry entry, ReadOnlySpan<uint> words)
+        private bool RevalidateHeapEntry(HeapEntry entry, scoped ReadOnlySpan<uint> words)
         {
             if (_heapRevalidationTouches && entry.Image is { } image && _imageCache.TryGetImage(entry.ImageIdentifier, out var found) &&
                 ReferenceEquals(found, image))

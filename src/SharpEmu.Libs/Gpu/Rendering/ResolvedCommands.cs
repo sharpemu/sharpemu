@@ -108,6 +108,7 @@ internal sealed class ResolvedDraw
     public uint TargetVersion;
     public DynamicDrawState Dynamic;
     public bool WritesMemory;
+    public bool WritesGuestMemory;
     public PipelineStageFlags WriteStages;
     public bool SetBindDebug;
     public bool SetAutoDebug;
@@ -155,6 +156,7 @@ internal sealed class ResolvedDraw
         TargetVersion = source.TargetVersion;
         Dynamic = source.Dynamic;
         WritesMemory = source.WritesMemory;
+        WritesGuestMemory = source.WritesGuestMemory;
         WriteStages = source.WriteStages;
         SetBindDebug = source.SetBindDebug;
         SetAutoDebug = source.SetAutoDebug;
@@ -203,6 +205,7 @@ internal sealed class ResolvedDraw
         TargetVersion = 0;
         Dynamic = default;
         WritesMemory = false;
+        WritesGuestMemory = false;
         WriteStages = default;
         SetBindDebug = false;
         SetAutoDebug = false;

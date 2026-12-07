@@ -102,7 +102,7 @@ public sealed class SpirvOptimizationTests
         Assert.Collection(stores,
             words => Assert.Equal(new uint[] { ((uint)SpirvOp.Store) | (3u << 16), register, first }, words),
             words => Assert.Equal(new uint[] { ((uint)SpirvOp.Store) | (3u << 16), register, second }, words));
-        var load = Assert.Single(instructions.Where(words => (SpirvOp)(words[0] & 0xffff) == SpirvOp.Load && words[2] == loaded));
+        var load = Assert.Single(instructions, words => (SpirvOp)(words[0] & 0xffff) == SpirvOp.Load && words[2] == loaded);
         Assert.Equal(new uint[] { ((uint)SpirvOp.Load) | (5u << 16), integer, loaded, register, 0 }, load);
         Assert.True(Array.IndexOf(instructions, stores[0]) < Array.IndexOf(instructions, load));
         Assert.True(Array.IndexOf(instructions, load) < Array.IndexOf(instructions, stores[1]));
@@ -135,11 +135,11 @@ public sealed class SpirvOptimizationTests
         module.EndFunction();
 
         var instructions = Instructions(module.Build());
-        var explicitStore = Assert.Single(instructions.Where(words =>
-            (SpirvOp)(words[0] & 0xffff) == SpirvOp.Store && words.Length == 4 && words[1] == pointer));
+        var explicitStore = Assert.Single(instructions, words =>
+            (SpirvOp)(words[0] & 0xffff) == SpirvOp.Store && words.Length == 4 && words[1] == pointer);
         Assert.Equal(new uint[] { ((uint)SpirvOp.Store) | (4u << 16), pointer, second, 0 }, explicitStore);
-        var load = Assert.Single(instructions.Where(words =>
-            (SpirvOp)(words[0] & 0xffff) == SpirvOp.Load && words[2] == loaded));
+        var load = Assert.Single(instructions, words =>
+            (SpirvOp)(words[0] & 0xffff) == SpirvOp.Load && words[2] == loaded);
         Assert.Equal(new uint[] { ((uint)SpirvOp.Load) | (4u << 16), integer, loaded, pointer }, load);
         Assert.True(Array.IndexOf(instructions, explicitStore) < Array.IndexOf(instructions, load));
         Assert.Contains(instructions, words => (SpirvOp)(words[0] & 0xffff) == SpirvOp.Store && words[1] == output && words[2] == loaded);
@@ -179,13 +179,13 @@ public sealed class SpirvOptimizationTests
         Assert.Collection(stores,
             words => Assert.Equal(new uint[] { ((uint)SpirvOp.Store) | (3u << 16), register, first }, words),
             words => Assert.Equal(new uint[] { ((uint)SpirvOp.Store) | (3u << 16), register, second }, words));
-        var volatileLoad = Assert.Single(instructions.Where(words =>
-            (SpirvOp)(words[0] & 0xffff) == SpirvOp.Load && words[2] == loaded));
+        var volatileLoad = Assert.Single(instructions, words =>
+            (SpirvOp)(words[0] & 0xffff) == SpirvOp.Load && words[2] == loaded);
         Assert.Equal(new uint[] { ((uint)SpirvOp.Load) | (5u << 16), integer, loaded, register, 1 }, volatileLoad);
         Assert.DoesNotContain(instructions, words =>
             (SpirvOp)(words[0] & 0xffff) == SpirvOp.Load && words.Length == 4 && words[3] == register);
-        var untrackedLoad = Assert.Single(instructions.Where(words =>
-            (SpirvOp)(words[0] & 0xffff) == SpirvOp.Load && words[2] == inputValue));
+        var untrackedLoad = Assert.Single(instructions, words =>
+            (SpirvOp)(words[0] & 0xffff) == SpirvOp.Load && words[2] == inputValue);
         Assert.Equal(new uint[] { ((uint)SpirvOp.Load) | (5u << 16), integer, inputValue, input, 0 }, untrackedLoad);
         Assert.True(Array.IndexOf(instructions, stores[0]) < Array.IndexOf(instructions, volatileLoad));
         Assert.True(Array.IndexOf(instructions, volatileLoad) < Array.IndexOf(instructions, stores[1]));
@@ -295,8 +295,8 @@ public sealed class SpirvOptimizationTests
         Assert.Collection(stores,
             words => Assert.Equal(new uint[] { ((uint)SpirvOp.Store) | (3u << 16), register, first }, words),
             words => Assert.Equal(new uint[] { ((uint)SpirvOp.Store) | (3u << 16), register, second }, words));
-        var load = Assert.Single(instructions.Where(words =>
-            (SpirvOp)(words[0] & 0xffff) == SpirvOp.Load && words[2] == loaded));
+        var load = Assert.Single(instructions, words =>
+            (SpirvOp)(words[0] & 0xffff) == SpirvOp.Load && words[2] == loaded);
         Assert.Equal(new uint[] { ((uint)SpirvOp.Load) | (4u << 16), integer, loaded, pointer }, load);
         Assert.True(Array.IndexOf(instructions, stores[0]) < Array.IndexOf(instructions, load));
         Assert.True(Array.IndexOf(instructions, load) < Array.IndexOf(instructions, stores[1]));

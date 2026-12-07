@@ -62,7 +62,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private DynamicState[]? _baseDynamicStates;
 
         // Tests: told the set layouts 0, 1 and 2 of each layout CreateLibraryPipelineLayout makes.
-        internal Action<DescriptorSetLayout, DescriptorSetLayout, DescriptorSetLayout>? LibraryLayoutCreatedForTest;
+        internal Action<DescriptorSetLayout, DescriptorSetLayout, DescriptorSetLayout>? LibraryLayoutCreatedForTest = null;
 
         private DynamicState[] BaseDynamicStates => _baseDynamicStates ??= BuildBaseDynamicStates();
 

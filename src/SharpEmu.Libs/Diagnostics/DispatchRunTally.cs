@@ -16,6 +16,33 @@ public static class DispatchRunTally
         Count,
     }
 
+    public enum Deferral
+    {
+        Issued,
+        Rewind,
+        Suppressed,
+        Empty,
+        NoKept,
+        GpuThreadCounts,
+        ShaderCalls,
+        Kernel,
+        NotFast,
+        Chain,
+        Capacity,
+        Claim,
+        Count,
+    }
+
+    private static readonly string[] DeferralNames =
+        ["issued", "rewind", "suppressed", "empty", "no_kept", "gpu_threads", "shader_calls", "kernel", "not_fast", "chain", "capacity", "claim"];
+    private static readonly long[] _deferrals = new long[(int)Deferral.Count];
+
+    public static void NoteDeferral(Deferral outcome) => Interlocked.Increment(ref _deferrals[(int)outcome]);
+
+    private static string TakeDeferralReport() =>
+        " deferral=" + string.Join(",", Enumerable.Range(0, DeferralNames.Length).Select(index =>
+            FormattableString.Invariant($"{DeferralNames[index]}:{Interlocked.Exchange(ref _deferrals[index], 0)}")));
+
     private static readonly string[] EndNames = ["sync", "wait", "draw", "program", "shape", "queue"];
     private static readonly int[] Bounds = [1, 7, 31, 255];
     private static readonly long[] _lengths = new long[Bounds.Length + 1];
@@ -290,7 +317,7 @@ public static class DispatchRunTally
             FormattableString.Invariant($"program_varies={Interlocked.Exchange(ref _longRunsWithVaryingProgram, 0)} images_vary={Interlocked.Exchange(ref _longRunsWithVaryingImages, 0)} no_table={Interlocked.Exchange(ref _longRunsWithoutTableBlock, 0)} gds={Interlocked.Exchange(ref _longRunsWithGlobalDataShare, 0)} ") +
             FormattableString.Invariant($"consume={Interlocked.Exchange(ref _longRunsWithConsumeCandidates, 0)} known_write={Interlocked.Exchange(ref _longRunsWithKnownWrites, 0)} indirect={Interlocked.Exchange(ref _longRunsWithIndirect, 0)} skipped={Interlocked.Exchange(ref _longRunsWithSkippedMembers, 0)} ") +
             FormattableString.Invariant($"mergeable={Interlocked.Exchange(ref _longRunsMergeable, 0)}/{Interlocked.Exchange(ref _mergeableDispatches, 0)}") +
-            TakeConsumeReport();
+            TakeConsumeReport() + TakeDeferralReport();
     }
 
     private static string Label(int index) => index switch

@@ -32,6 +32,7 @@ public sealed partial class ShortSliceTests
                 if (work is AgcExports.GlobalBarrierWork) host.EmitGlobalBarrier();
                 else translation.RunDeferred(work);
             });
+            cutter.BindToPresenter();
             var pool = presenter.GetField<object?>("_workers");
             if (pool is null) return;
             var workers = (int)pool.GetType().GetProperty("Count")!.GetValue(pool)!;

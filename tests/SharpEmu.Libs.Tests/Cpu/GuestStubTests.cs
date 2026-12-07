@@ -142,7 +142,7 @@ public sealed unsafe class GuestStubTests
                     2 => 0x8000_0000_0000UL,
                     _ => (ulong?)null,
                 };
-                var countArgument = (ulong)count | (random.Next(4) == 0 ? (ulong)(uint)random.Next(1, int.MaxValue) << 32 : 0UL);
+                var countArgument = (uint)count | (random.Next(4) == 0 ? (ulong)(uint)random.Next(1, int.MaxValue) << 32 : 0UL);
                 // Now and then the table sits in the packet area, where the export reads it before it writes.
                 var pairsOffset = random.Next(8) == 0 ? RegisterPacketOffset + 4 * random.Next(0, 64) : RegisterPairsOffset;
 

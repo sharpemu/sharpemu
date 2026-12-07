@@ -109,7 +109,7 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         // Test hook: runs between MustHoldForCrossQueueOrder's window check and its wake arm.
-        internal Action? CrossQueueHoldCheckedForTest;
+        internal Action? CrossQueueHoldCheckedForTest = null;
 
         public bool MustHoldForCrossQueueOrder(int queueId)
         {

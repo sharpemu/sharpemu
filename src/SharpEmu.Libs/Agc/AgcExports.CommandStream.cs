@@ -52,6 +52,8 @@ public static partial class AgcExports
         void WaitPending(long sequence);
 
         void NoteKnownWrite(KnownGpuWrite known, long sequence);
+
+        void NoteMetadataWrite(long sequence, ulong address, ulong size);
     }
 
     // The snapshots the submit-time prepass captured for one submission.
@@ -317,7 +319,45 @@ public static partial class AgcExports
                 }
 
                 owner._executor!.StartComputePipeline(record);
-                sink.EnqueueDeferred(new ResolvedDispatchWork(record), isDraw: false);
+                var sequence = sink.EnqueueDeferred(new ResolvedDispatchWork(record), isDraw: false);
+                if (!record.Skipped)
+                {
+                    NoteMetadataWrites(sink, record, sequence);
+                }
+            }
+
+            private static void NoteMetadataWrites(IDeferredWorkSink sink, ResolvedDispatch record, long sequence)
+            {
+                if (record.ImageClear is { } clear)
+                {
+                    sink.NoteMetadataWrite(sequence, clear.Descriptor.Address, clear.Size);
+                }
+
+                if (record.ConstantFill is { } fill)
+                {
+                    sink.NoteMetadataWrite(sequence, fill.Address, fill.Size);
+                }
+
+                if (record.BoundedFill is { } bounded)
+                {
+                    sink.NoteMetadataWrite(sequence, bounded.Address, bounded.Size);
+                }
+
+                if (record.BoundedCopy is { } copy)
+                {
+                    sink.NoteMetadataWrite(sequence, copy.Destination, copy.Words * sizeof(uint));
+                }
+
+                if (record.MetadataClear is { } probes)
+                {
+                    foreach (var probe in probes)
+                    {
+                        if (probe.Written)
+                        {
+                            sink.NoteMetadataWrite(sequence, probe.Address, probe.Size);
+                        }
+                    }
+                }
             }
         }
 

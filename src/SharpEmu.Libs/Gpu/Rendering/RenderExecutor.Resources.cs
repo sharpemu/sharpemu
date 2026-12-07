@@ -17,6 +17,9 @@ public sealed partial class RenderExecutor
     private static bool UsesNonBufferMemory(ShaderProgramInfo program) =>
         program.UsesDeviceAddresses || WritesStorageImage(program);
 
+    private static bool StoresToNonBufferMemory(ShaderProgramInfo program) =>
+        program.WritesDeviceAddresses || program.CallRecordCallees.Count != 0 || WritesStorageImage(program);
+
     private bool HasBufferWrites(ShaderStageResources stage)
     {
         var program = stage.Program ?? throw _host.Fatal("A shader stage has no program.");

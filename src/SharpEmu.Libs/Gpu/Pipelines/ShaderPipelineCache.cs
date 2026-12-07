@@ -1356,6 +1356,45 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             : null;
     }
 
+    internal Diagnostics.DispatchRunTally.Deferral DeferralBlocker(ComputeStageRegisters compute, uint dispatchInitiator)
+    {
+        if (_registry.HasFrontend || _keptComputes is not { } all || !all.TryGetValue(compute.Address, out var keptList))
+        {
+            return Diagnostics.DispatchRunTally.Deferral.NoKept;
+        }
+
+        var registrations = ShaderHeaderRegistry.Registrations;
+        KeptComputeProgram? kept = null;
+        var gpuThreadCounts = false;
+        foreach (var candidate in keptList)
+        {
+            if (candidate.Registrations != registrations || candidate.DispatchInitiator != dispatchInitiator ||
+                !SameComputeShape(candidate.Registers, compute))
+            {
+                continue;
+            }
+
+            if (candidate.GpuThreadCounts)
+            {
+                gpuThreadCounts = true;
+                continue;
+            }
+
+            kept = candidate;
+            break;
+        }
+
+        if (kept is not { Entry: { } entry, Source: not null })
+        {
+            return gpuThreadCounts ? Diagnostics.DispatchRunTally.Deferral.GpuThreadCounts : Diagnostics.DispatchRunTally.Deferral.NoKept;
+        }
+
+        return entry.HasShaderCalls ? Diagnostics.DispatchRunTally.Deferral.ShaderCalls
+            : kept.Kernel is not null ? Diagnostics.DispatchRunTally.Deferral.Kernel
+            : !SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.CanMaterializeFast(entry.Plan) ? Diagnostics.DispatchRunTally.Deferral.NotFast
+            : Diagnostics.DispatchRunTally.Deferral.NoKept;
+    }
+
     // On the command thread: takes a direct dispatch for a deferred dispatch worker. The kept state is left as the rebind
     // path leaves it, but for the program, which the worker resolves: the program's next dispatch on the command thread
     // rebinds. An identity recheck turn moves to that dispatch, unless a recheck already waits for one.

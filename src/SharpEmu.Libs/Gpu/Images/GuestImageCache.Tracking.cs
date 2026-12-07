@@ -641,7 +641,7 @@ public sealed partial class GuestImageCache
             throw SubmissionScheduler.ReadOnlyViolation("image invalidate");
         }
 
-        if (!IsValidRange(address, size))
+        if (!IsValidRange(address, size) || (!ImageClearTrace.Enabled && !_pageOwners.MayHaveOwners(address, size)))
         {
             return;
         }
@@ -818,7 +818,7 @@ public sealed partial class GuestImageCache
     // A GPU-modified image owns its bytes; a raw binding can overlap it without writing there.
     public void InvalidateMemoryCopiesFromGpu(ulong address, ulong size)
     {
-        if (!IsValidRange(address, size))
+        if (!IsValidRange(address, size) || (!ImageClearTrace.Enabled && !_pageOwners.MayHaveOwners(address, size)))
         {
             return;
         }

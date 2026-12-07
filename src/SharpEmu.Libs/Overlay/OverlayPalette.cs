@@ -20,9 +20,6 @@ public sealed record OverlayPalette(
 {
     public const string EnvironmentVariable = "SHARPEMU_UI_PALETTE";
 
-    private static readonly Lazy<OverlayPalette> Configured =
-        new(() => Parse(Environment.GetEnvironmentVariable(EnvironmentVariable)) ?? Graphite);
-
     public static OverlayPalette Graphite { get; } = new(
         new SKColor(0x11, 0x11, 0x11),
         new SKColor(0x19, 0x19, 0x19),
@@ -35,6 +32,9 @@ public sealed record OverlayPalette(
         new SKColor(0x60, 0x60, 0x60),
         new SKColor(0xF2, 0xF2, 0xF2),
         new SKColor(0x11, 0x11, 0x11));
+
+    private static readonly Lazy<OverlayPalette> Configured =
+        new(() => Parse(Environment.GetEnvironmentVariable(EnvironmentVariable)) ?? Graphite);
 
     public static OverlayPalette Current => Configured.Value;
 

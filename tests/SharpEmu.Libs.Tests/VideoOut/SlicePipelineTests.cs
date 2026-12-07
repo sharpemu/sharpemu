@@ -74,7 +74,9 @@ public sealed class SlicePipelineTests(HeadlessVulkanFixture fixture) : IClassFi
                 var initialUnits = units.Count;
                 Action between = () =>
                 {
-                    if (terminal && observed.Count == 1) Assert.True(units.Count > initialUnits);
+                    if (!terminal) return;
+                    if (observed.Count == 1) Assert.Equal(initialUnits, units.Count);
+                    else if (observed.Count == 2) Assert.True(units.Count > initialUnits);
                 };
                 var ran = type.GetMethod("RunBatch")!.Invoke(thread, [long.MaxValue, int.MaxValue, between]);
                 Assert.Equal(count + 1, ran);
