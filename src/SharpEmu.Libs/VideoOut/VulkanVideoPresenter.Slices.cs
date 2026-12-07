@@ -112,6 +112,7 @@ internal static unsafe partial class VulkanVideoPresenter
     private static readonly ThreadCounter[] _invalidByOrigin = NewThreadCounters(3);
     private static readonly ThreadCounter _invalidItems = new();
     private static readonly ThreadCounter _restsPromoted = new();
+    private static readonly ThreadCounter _nativeClearsFollowed = new();
     private static readonly ThreadCounter[] _waitByOrigin = NewThreadCounters(3);
     private static readonly ThreadCounter[] _stolenByAge = NewThreadCounters(3);
     private static readonly ThreadCounter[] _tailByProducer = NewThreadCounters(5);
@@ -142,7 +143,7 @@ internal static unsafe partial class VulkanVideoPresenter
         SharpEmu.Libs.Gpu.Rendering.RenderRecorder.TakeInPlaceReport() + FormattableString.Invariant($" textures_kept={RecordingHost.TakeTexturesKept()} ") + RecordingHost.TakeTableReport() + TakeHeapReport() +
         FormattableString.Invariant($"bda_sweeps={Interlocked.Exchange(ref GuestBufferCache.BdaSweeps, 0)}/skipped:{Interlocked.Exchange(ref GuestBufferCache.BdaSweepsSkipped, 0)}/bounded:{Interlocked.Exchange(ref GuestBufferCache.BdaBoundedPreparations, 0)}/touches:{Interlocked.Exchange(ref GuestBufferCache.BdaTouches, 0)} gpu_memory_owners={Interlocked.Exchange(ref GuestBufferCache.CoverageOwners, 0)} bda_faults=guest:{Interlocked.Exchange(ref BdaFaultProcessor.FaultsOnGuestMemory, 0)},unmapped:{Interlocked.Exchange(ref BdaFaultProcessor.FaultsOffGuestMemory, 0)} bda_writes=pages:{Interlocked.Exchange(ref BdaFaultProcessor.DeviceAddressWritePages, 0)},ranges:{Interlocked.Exchange(ref GuestBufferCache.DeviceAddressWriteRanges, 0)},deferred:{Interlocked.Exchange(ref GuestBufferCache.RetirementsDeferredForWriteScan, 0)} heap_table_replans={Interlocked.Exchange(ref SharpEmu.Libs.Gpu.Pipelines.ShaderProgramCache.HeapRecordTableReplans, 0)} retired_buffers={Interlocked.Exchange(ref GuestBufferCache.RetiredBuffers, 0)} {GuestFramePacer.TakeReport()} ") + GuestBufferCache.TakeHeldSliceUseReport() + " " +
         FormattableString.Invariant($"serial_cuts={_slicesSerial.Take()} invalid={_slicesInvalid.Take()} invalid_reasons={TakeSegmentRefusals()} ") +
-        FormattableString.Invariant($"invalid_origin=ahead:{_invalidByOrigin[0].Take()},tail:{_invalidByOrigin[1].Take()},rest:{_invalidByOrigin[2].Take()} invalid_items={_invalidItems.Take()} rests_promoted={_restsPromoted.Take()} ") +
+        FormattableString.Invariant($"invalid_origin=ahead:{_invalidByOrigin[0].Take()},tail:{_invalidByOrigin[1].Take()},rest:{_invalidByOrigin[2].Take()} invalid_items={_invalidItems.Take()} rests_promoted={_restsPromoted.Take()} native_clears_followed={_nativeClearsFollowed.Take()} ") +
         FormattableString.Invariant($"kept_across_maps={_segmentsKeptAcrossMaps.Take()} frontend_textures_stale={_frontendTexturesStale.Take()} ") +
         FormattableString.Invariant($"slice_items={_sliceItems.Take()} serial_items={_serialItems.Take()} join_wait_ms={_sliceWaitTicks.Take() * 1000.0 / System.Diagnostics.Stopwatch.Frequency:F1} ") +
         FormattableString.Invariant($"image_barriers={ImageAccessState.Barriers.Take()}/elided:{ImageAccessState.BarriersElided.Take()} ") +
@@ -419,6 +420,65 @@ internal static unsafe partial class VulkanVideoPresenter
         public uint Layers;
     }
 
+    private readonly record struct NativeClearKey(ResourceSlotIdentifier Image, ulong Metadata, uint MetadataLayer, uint BaseLayer, uint Layers);
+
+    private sealed class PendingNativeClears
+    {
+        private const int Capacity = 64;
+        private readonly List<(NativeClearKey Key, long Sequence)> _entries = new(Capacity);
+        private readonly object _gate = new();
+
+        public static NativeClearKey KeyOf(ResourceSlotIdentifier image, in ImageRequest request)
+        {
+            var description = request.Description;
+            var view = request.View;
+            var layers = description.IsVolume && view.Type == ImageViewType.Type3D ? description.Extent.Depth : view.LayerCount;
+            return new NativeClearKey(image, description.Metadata.Range.Address, description.Metadata.ColorMetadataBaseLayer, view.BaseLayer, layers);
+        }
+
+        public bool Precedes(in NativeClearKey key, long sequence, long executed)
+        {
+            lock (_gate)
+            {
+                foreach (var (entryKey, entrySequence) in _entries)
+                {
+                    if (entrySequence > executed && entrySequence < sequence && entryKey == key)
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+        }
+
+        public void Note(in NativeClearKey key, long sequence, long executed)
+        {
+            lock (_gate)
+            {
+                if (_entries.Count == Capacity)
+                {
+                    var kept = 0;
+                    for (var index = 0; index < _entries.Count; index++)
+                    {
+                        if (_entries[index].Sequence > executed)
+                        {
+                            _entries[kept++] = _entries[index];
+                        }
+                    }
+
+                    _entries.RemoveRange(kept, _entries.Count - kept);
+                    if (_entries.Count == Capacity)
+                    {
+                        _entries.RemoveAt(0);
+                    }
+                }
+
+                _entries.Add((key, sequence));
+            }
+        }
+    }
+
     // Items recorded into one command buffer; the item after them, if any, needs the render thread.
     private sealed class SliceSegment
     {
@@ -567,6 +627,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 : Math.Clamp(Environment.ProcessorCount / 4, 1, 6);
 
         private RenderWorkerPool? _workers;
+        internal readonly PendingNativeClears _pendingNativeClears = new();
         internal SliceArenaPool? _arenaPool;
         internal DescriptorPoolStock? _descriptorPoolStock;
         private ConcurrentQueue<SliceRequests>? _spareSliceRequests;
@@ -1601,10 +1662,24 @@ internal static unsafe partial class VulkanVideoPresenter
                 case NativeColorClearPrediction.RegistrationOnly:
                     Requests.NativeColorEntries.Add((imageIdentifier, request));
                     break;
+                case NativeColorClearPrediction.ClearCode when FollowNativeClears:
+                    var key = PendingNativeClears.KeyOf(imageIdentifier, in request);
+                    var executed = _presenter._commandThread!.Executed;
+                    if (_presenter._pendingNativeClears.Precedes(key, _itemSequence, executed))
+                    {
+                        _nativeClearsFollowed.Increment();
+                        Requests.NativeColorUses.Add((imageIdentifier, request));
+                        break;
+                    }
+
+                    _presenter._pendingNativeClears.Note(key, _itemSequence, executed);
+                    throw Serial("native color clear", resumable: true);
                 default:
                     throw Serial("native color clear", resumable: true);
             }
         }
+
+        private static readonly bool FollowNativeClears = Environment.GetEnvironmentVariable("SHARPEMU_FOLLOW_NATIVE_CLEARS") != "0";
 
         private static readonly bool StopBeforeMetadataWrites = Environment.GetEnvironmentVariable("SHARPEMU_STOP_BEFORE_METADATA_WRITES") != "0";
 
