@@ -194,8 +194,11 @@ internal sealed unsafe partial class WindowsHostViews : IHostViewMemory
                 return false;
             }
 
-            // A view cannot map as no-access. Map writable, then apply the protection.
-            var mapProtection = protection == HostPageProtection.NoAccess ? PAGE_READWRITE : GetNativeProtection(protection);
+            // A view cannot be mapped as no-access, and Windows refuses to add
+            // execute to a view that was mapped without it (VirtualProtect
+            // answers 87), so map it read-write-execute and apply the guest's
+            // protection next.
+            const uint mapProtection = PAGE_EXECUTE_READWRITE;
             var process = GetCurrentProcess();
             void* ptr;
             using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.HostViewNativeMap))
@@ -221,17 +224,14 @@ internal sealed unsafe partial class WindowsHostViews : IHostViewMemory
                 return false;
             }
 
-            if (protection == HostPageProtection.NoAccess)
+            bool protectedView;
+            using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.HostViewProtection))
+                protectedView = !FailProtectForTests && VirtualProtect(ptr, (nuint)size, GetNativeProtection(protection), out _);
+            if (!protectedView)
             {
-                bool protectedView;
-                using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.HostViewProtection))
-                    protectedView = !FailProtectForTests && VirtualProtect(ptr, (nuint)size, PAGE_NOACCESS, out _);
-                if (!protectedView)
-                {
-                    UnmapViewOfFile2(process, ptr, MEM_PRESERVE_PLACEHOLDER);
-                    failure = HostViewFailure.ProtectFailed;
-                    return false;
-                }
+                UnmapViewOfFile2(process, ptr, MEM_PRESERVE_PLACEHOLDER);
+                failure = HostViewFailure.ProtectFailed;
+                return false;
             }
 
             failure = HostViewFailure.None;
