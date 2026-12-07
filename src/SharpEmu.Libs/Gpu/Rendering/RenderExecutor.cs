@@ -754,6 +754,8 @@ public sealed partial class RenderExecutor
         // The buffer descriptors of both active stages were validated above for WriteStages.
         record.WritesMemory = writeStages != PipelineStageFlags.None ||
             UsesNonBufferMemory(vertexInput.Stage.Program!) || (pixelProgram is not null && UsesNonBufferMemory(pixelProgram));
+        record.WritesGuestMemory = writeStages != PipelineStageFlags.None ||
+            StoresToNonBufferMemory(vertexInput.Stage.Program!) || (pixelProgram is not null && StoresToNonBufferMemory(pixelProgram));
         record.WriteStages = writeStages;
         record.SetBindDebug = setBindDebug;
         record.SetAutoDebug = setAutoDebug;

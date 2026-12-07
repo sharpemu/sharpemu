@@ -164,6 +164,8 @@ public static partial class ResourceMaterializer
         public required uint[][] KeyImages;
         public required uint[][] KeySamplers;
         public required uint[] KeyBuffers;
+        public required uint[][] Buffers;
+        public required uint[] FlattenedTable;
         public required uint[][] Images;
         public required uint[][] Samplers;
         public required ResourceSpecialization Specialization;
@@ -203,9 +205,11 @@ public static partial class ResourceMaterializer
     private static readonly ThreadCounter _fastMaterializations = new();
     private static readonly ThreadCounter _fastSpecializationHits = new();
     private static readonly ThreadCounter _fastStatisticsHits = new();
+    private static readonly ThreadCounter _fastBufferDescriptorsReused = new();
+    private static readonly ThreadCounter _fastTableWordsReused = new();
 
     public static string TakeFastReport() => FormattableString.Invariant(
-        $"fast_materializations={_fastMaterializations.Take()} fast_specialization_hits={_fastSpecializationHits.Take()} fast_statistics_hits={_fastStatisticsHits.Take()}");
+        $"fast_materializations={_fastMaterializations.Take()} fast_specialization_hits={_fastSpecializationHits.Take()} fast_statistics_hits={_fastStatisticsHits.Take()} fast_buffer_descriptors_reused={_fastBufferDescriptorsReused.Take()} fast_table_words_reused={_fastTableWordsReused.Take()}");
 
     private sealed record FastOrigin(ShaderResourcePlan Plan, ResourceRuntimeInputs Inputs);
 
@@ -523,14 +527,43 @@ public static partial class ResourceMaterializer
             }
         }
 
-        var buffers = bufferCount == 0 ? Array.Empty<uint[]>() : new uint[bufferCount][];
+        var buffers = memo?.Buffers ?? (bufferCount == 0 ? Array.Empty<uint[]>() : new uint[bufferCount][]);
+        var reusedDescriptors = 0;
         for (var index = 0; index < bufferCount; index++)
         {
             var words = output.Source(index);
-            buffers[index] = memo is not null && (words[3] >> 30) != 0 ? new uint[words.Length] : words.ToArray();
+            if (memo is not null)
+            {
+                // The specialization key includes word three. An invalid descriptor was cleared
+                // when the memo was built. Valid descriptors must also match the address and size.
+                if ((words[3] >> 30) != 0 || words.SequenceEqual(memo.Buffers[index]))
+                {
+                    reusedDescriptors++;
+                    continue;
+                }
+
+                if (ReferenceEquals(buffers, memo.Buffers))
+                {
+                    buffers = (uint[][])buffers.Clone();
+                }
+            }
+
+            buffers[index] = words.ToArray();
         }
 
-        var table = output.TableWords.ToArray();
+        if (reusedDescriptors != 0) _fastBufferDescriptorsReused.Add(reusedDescriptors);
+
+        uint[] table;
+        var tableWords = output.TableWords;
+        if (memo is not null && tableWords.Length != 0 && tableWords.SequenceEqual(memo.FlattenedTable))
+        {
+            table = memo.FlattenedTable;
+            _fastTableWordsReused.Add(table.Length);
+        }
+        else
+        {
+            table = tableWords.ToArray();
+        }
         var ranges = output.RangeValues.ToArray();
         var userData = inputs.UserData is uint[] array ? array : inputs.UserData.ToArray();
         if (memo is not null)
@@ -775,6 +808,8 @@ public static partial class ResourceMaterializer
                 KeySamplers = keySamplers,
                 KeyBuffers = keyBuffers,
                 RecordsPixelMipStatistics = recordPixelMipStatistics,
+                Buffers = nextSnapshot.Buffers,
+                FlattenedTable = nextSnapshot.FlattenedTable,
                 Images = nextSnapshot.Images,
                 Samplers = nextSnapshot.Samplers,
                 Specialization = nextSpecialization,

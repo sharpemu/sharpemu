@@ -112,6 +112,7 @@ public sealed class StagePreparationRetirementTests
         static object NewNested(Type parent, string name) =>
             Activator.CreateInstance(parent.GetNestedType(name, BindingFlags.NonPublic)!, nonPublic: true)!;
         var worker = RuntimeHelpers.GetUninitializedObject(host);
+        PresenterUnderTest.AttachIdleCommandStream(worker);
         var render = RuntimeHelpers.GetUninitializedObject(host);
         var cache = (GuestImageCache)RuntimeHelpers.GetUninitializedObject(typeof(GuestImageCache));
         var slots = new SlotTable<CachedImage>();
