@@ -693,7 +693,7 @@ public sealed partial class GuestImageCache
     // Whether PublishPartlyWrittenImages would publish an image for this binding, without publishing it.
     public bool WouldPublishImagesUnderWrite(ulong address, ulong size, bool wholeImages, bool exactImages = false, string caller = "")
     {
-        if (!IsValidRange(address, size))
+        if (!IsValidRange(address, size) || !_pageOwners.MayHaveGpuWrites(address, size))
         {
             return false;
         }

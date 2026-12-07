@@ -1058,6 +1058,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         // A write that makes this image the newer of a kept target pair changes what reads of the memory resolve to, in the
         // lookups and in the bindless heap elements of either image (VulkanVideoPresenter.RefreshChangedHeapImages).
         var newest = advanceOrder && image.KeptAlias is { Registered: true } alias && alias.GpuWriteSequence > image.GpuWriteSequence;
+        _pageOwners.NoteGpuWrite(image.Description.Data.Address, image.Description.Data.Size);
         image.MarkGpuModified(packedAttachment, firstLayer, layerCount, advanceOrder);
         if (!advanceOrder)
         {

@@ -703,6 +703,11 @@ public sealed partial class GuestImageCache
     private bool PublishPartlyWrittenImages(ulong address, ulong size, bool wholeImages = false, bool exactImages = false,
         [System.Runtime.CompilerServices.CallerMemberName] string caller = "")
     {
+        if (!_pageOwners.MayHaveGpuWrites(address, size))
+        {
+            return false;
+        }
+
         var published = false;
         var publishedBytes = 0L;
         List<ResourceSlotIdentifier>? partlyWritten = null;

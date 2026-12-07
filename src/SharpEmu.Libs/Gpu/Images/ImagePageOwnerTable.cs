@@ -108,6 +108,7 @@ public sealed class ImagePageOwnerTable
 
     private readonly PageOwnerList?[]?[] _firstLevel = new PageOwnerList?[]?[1 << FirstLevelBits];
     private readonly long[] _everOwnedPages = new long[PageCount / 64];
+    private readonly long[] _gpuWrittenPages = new long[PageCount / 64];
 
     public int AllocatedBucketCount { get; private set; }
 
@@ -136,7 +137,29 @@ public sealed class ImagePageOwnerTable
     }
 
     // Bits are never cleared: a false result can safely bypass the image-cache lock.
-    public bool MayHaveOwners(ulong address, ulong size)
+    public bool MayHaveOwners(ulong address, ulong size) => AnyPageSet(_everOwnedPages, address, size);
+
+    public void NoteGpuWrite(ulong address, ulong size)
+    {
+        if (!TryGetPageRange(address, size, out var first, out var lastExclusive))
+        {
+            return;
+        }
+
+        for (var page = first; page < lastExclusive; page++)
+        {
+            ref var word = ref _gpuWrittenPages[page / 64];
+            var bit = 1L << (int)(page % 64);
+            if ((Volatile.Read(ref word) & bit) == 0)
+            {
+                Interlocked.Or(ref word, bit);
+            }
+        }
+    }
+
+    public bool MayHaveGpuWrites(ulong address, ulong size) => AnyPageSet(_gpuWrittenPages, address, size);
+
+    private static bool AnyPageSet(long[] pages, ulong address, ulong size)
     {
         if (!TryGetPageRange(address, size, out var first, out var lastExclusive))
         {
@@ -145,7 +168,7 @@ public sealed class ImagePageOwnerTable
 
         for (var page = first; page < lastExclusive; page++)
         {
-            if ((Volatile.Read(ref _everOwnedPages[page / 64]) & (1L << (int)(page % 64))) != 0)
+            if ((Volatile.Read(ref pages[page / 64]) & (1L << (int)(page % 64))) != 0)
             {
                 return true;
             }
