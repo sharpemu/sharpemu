@@ -74,6 +74,7 @@ public static partial class KernelMemoryCompatExports
     private const uint HostPageGuard = 0x100;
     private const int Enoent = 2;
     private const int Ebadf = 9;
+    private const int Eagain = 11;
     private const int Enomem = 12;
     private const int Eacces = 13;
     private const int Efault = 14;
@@ -104,6 +105,7 @@ public static partial class KernelMemoryCompatExports
 
     private static readonly object _fdGate = new();
     private static readonly Dictionary<int, Stream> _openFiles = new();
+    private static readonly Dictionary<int, int> _fileLocks = new();
     private static readonly HashSet<int> _randomDeviceDescriptors = new();
     private static readonly Dictionary<int, HostMovieBridge.BinkGuestCompletionShim>
         _binkGuestCompletionShims = new();
@@ -1214,6 +1216,7 @@ public static partial class KernelMemoryCompatExports
     // the pointer, and some ask again every frame.
     private static readonly ConcurrentDictionary<string, ulong> GuestEnvironmentPointers = new(StringComparer.Ordinal);
     private static readonly ConcurrentDictionary<string, byte> GuestEnvironmentMisses = new(StringComparer.Ordinal);
+    private static readonly object GuestEnvironmentLock = new();
 
     internal static Dictionary<string, string> ParseGuestEnvironment(string? listed)
     {
@@ -1264,7 +1267,13 @@ public static partial class KernelMemoryCompatExports
             return cached;
         }
 
-        if (!GuestEnvironment.Value.TryGetValue(name, out var value))
+        string? value;
+        lock (GuestEnvironmentLock)
+        {
+            GuestEnvironment.Value.TryGetValue(name, out value);
+        }
+
+        if (value is null)
         {
             if (GuestEnvironmentMisses.TryAdd(name, 0))
             {
@@ -1290,6 +1299,174 @@ public static partial class KernelMemoryCompatExports
 
         GuestEnvironmentPointers[name] = address;
         return address;
+    }
+
+    // POSIX setenv(3): titles seed their environment before the first getenv
+    // (Qt reads QT_* names), so the HLE store getenv serves is also writable.
+    [SysAbiExport(
+        Nid = "M4YYbSFfJ8g",
+        ExportName = "setenv",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "LibcInternal")]
+    public static int Setenv(CpuContext ctx)
+    {
+        if (!TryReadNullTerminatedUtf8(ctx, ctx[CpuRegister.Rdi], MaxGuestStringLength, out var name) ||
+            !TryReadNullTerminatedUtf8(ctx, ctx[CpuRegister.Rsi], MaxGuestStringLength, out var value))
+        {
+            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+        }
+
+        if (!IsValidEnvironmentName(name))
+        {
+            return SetEnvironmentError(ctx, Einval);
+        }
+
+        var overwrite = ctx[CpuRegister.Rdx] != 0;
+        var updated = false;
+        lock (GuestEnvironmentLock)
+        {
+            var environment = GuestEnvironment.Value;
+            if (overwrite || !environment.ContainsKey(name))
+            {
+                environment[name] = value;
+                updated = true;
+            }
+        }
+
+        if (updated)
+        {
+            InvalidateGuestEnvironmentCache(name);
+        }
+
+        ctx[CpuRegister.Rax] = 0;
+        return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
+    [SysAbiExport(
+        Nid = "CRJcH8CnPSI",
+        ExportName = "unsetenv",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "LibcInternal")]
+    public static int Unsetenv(CpuContext ctx)
+    {
+        if (!TryReadNullTerminatedUtf8(ctx, ctx[CpuRegister.Rdi], MaxGuestStringLength, out var name))
+        {
+            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+        }
+
+        if (!IsValidEnvironmentName(name))
+        {
+            return SetEnvironmentError(ctx, Einval);
+        }
+
+        lock (GuestEnvironmentLock)
+        {
+            GuestEnvironment.Value.Remove(name);
+        }
+
+        InvalidateGuestEnvironmentCache(name);
+        ctx[CpuRegister.Rax] = 0;
+        return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
+    // putenv("NAME=VALUE") replaces the value; the byte-for-byte variant without
+    // '=' removes the name, as POSIX specifies.
+    [SysAbiExport(
+        Nid = "t1ytXodWUH0",
+        ExportName = "putenv",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "LibcInternal")]
+    public static int Putenv(CpuContext ctx)
+    {
+        if (!TryReadNullTerminatedUtf8(ctx, ctx[CpuRegister.Rdi], MaxGuestStringLength, out var entry))
+        {
+            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+        }
+
+        var separator = entry.IndexOf('=');
+        if (separator == 0 || entry.Length == 0)
+        {
+            return SetEnvironmentError(ctx, Einval);
+        }
+
+        var name = separator < 0 ? entry : entry[..separator];
+        lock (GuestEnvironmentLock)
+        {
+            if (separator < 0)
+            {
+                GuestEnvironment.Value.Remove(name);
+            }
+            else
+            {
+                GuestEnvironment.Value[name] = entry[(separator + 1)..];
+            }
+        }
+
+        InvalidateGuestEnvironmentCache(name);
+        ctx[CpuRegister.Rax] = 0;
+        return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
+    private static bool IsValidEnvironmentName(string name) =>
+        name.Length != 0 && name.IndexOf('=') < 0;
+
+    private static int SetEnvironmentError(CpuContext ctx, int errno)
+    {
+        KernelRuntimeCompatExports.TrySetErrno(ctx, errno);
+        ctx[CpuRegister.Rax] = ulong.MaxValue;
+        return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
+    private static void InvalidateGuestEnvironmentCache(string name)
+    {
+        GuestEnvironmentPointers.TryRemove(name, out _);
+        GuestEnvironmentMisses.TryRemove(name, out _);
+    }
+
+    // POSIX strdup(3)/strndup(3): copy a guest C string into the libc heap so a
+    // later free() releases it. An unreadable string or a full heap is NULL,
+    // which is the contract callers branch on (RADV's config parser aborts when
+    // a duplication fails).
+    [SysAbiExport(
+        Nid = "g7zzzLDYGw0",
+        ExportName = "strdup",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libc")]
+    public static int Strdup(CpuContext ctx)
+    {
+        ctx[CpuRegister.Rax] = TryReadCString(ctx, ctx[CpuRegister.Rdi], 1_048_576, out var bytes)
+            ? AllocateGuestStringCopy(ctx, bytes)
+            : 0;
+        return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
+    [SysAbiExport(
+        Nid = "XGnuIBmEmyk",
+        ExportName = "strndup",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libc")]
+    public static int Strndup(CpuContext ctx)
+    {
+        var limit = Math.Min(ctx[CpuRegister.Rsi], 1_048_576UL);
+        ctx[CpuRegister.Rax] = TryReadCString(ctx, ctx[CpuRegister.Rdi], limit, out var bytes)
+            ? AllocateGuestStringCopy(ctx, bytes)
+            : 0;
+        return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
+    private static ulong AllocateGuestStringCopy(CpuContext ctx, byte[] bytes)
+    {
+        var payload = new byte[bytes.Length + 1];
+        bytes.CopyTo(payload, 0);
+        return TryAllocateLibcHeap(
+                   ctx,
+                   (ulong)payload.Length,
+                   DefaultLibcHeapAlignment,
+                   zeroFill: false,
+                   out var address) &&
+               TryWriteCompat(ctx, address, payload)
+            ? address
+            : 0;
     }
 
     [SysAbiExport(
@@ -2439,6 +2616,154 @@ public static partial class KernelMemoryCompatExports
         }
     }
 
+    // POSIX mkdir(2): the raw kernel entry returns ORBIS status codes while
+    // libScePosix callers expect -1/errno, so route the result through the
+    // same translator used by the other POSIX path exports.
+    [SysAbiExport(
+        Nid = "JGMio+21L4c",
+        ExportName = "mkdir",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libScePosix")]
+    public static int PosixMkdir(CpuContext ctx) => PosixPathResult(ctx, KernelMkdir(ctx));
+
+    // POSIX flock(2): advisory locks are guest-visible state, so conflicts are
+    // tracked per descriptor and reported with EWOULDBLOCK instead of being
+    // silently granted. Host processes are excluded by the emulator's own
+    // single-instance guard, which is the only contention a guest can meet.
+    [SysAbiExport(
+        Nid = "9eMlfusH4sU",
+        ExportName = "flock",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libScePosix")]
+    public static int Flock(CpuContext ctx)
+    {
+        var fd = unchecked((int)ctx[CpuRegister.Rdi]);
+        var operation = unchecked((int)ctx[CpuRegister.Rsi]);
+        var lockType = operation & 0x3; // LOCK_SH=1, LOCK_EX=2
+        var unlock = (operation & 0x8) != 0; // LOCK_UN
+
+        lock (_fdGate)
+        {
+            if (!_openFiles.ContainsKey(fd) && !_openDirectories.ContainsKey(fd))
+            {
+                return SetPosixFailure(ctx, Ebadf);
+            }
+
+            if (unlock)
+            {
+                _fileLocks.Remove(fd);
+            }
+            else if (lockType != 0)
+            {
+                foreach (var (otherFd, otherType) in _fileLocks)
+                {
+                    if (otherFd != fd && (lockType == 2 || otherType == 2))
+                    {
+                        return SetPosixFailure(ctx, Eagain);
+                    }
+                }
+
+                _fileLocks[fd] = lockType;
+            }
+        }
+
+        ctx[CpuRegister.Rax] = 0;
+        return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
+    private static int SetPosixFailure(CpuContext ctx, int errno)
+    {
+        KernelRuntimeCompatExports.TrySetErrno(ctx, errno);
+        ctx[CpuRegister.Rax] = ulong.MaxValue;
+        return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
+    // POSIX realpath(3) returns a pointer, so a failure is NULL plus errno.
+    // The caller compares the result against zero to detect a missing target.
+    [SysAbiExport(
+        Nid = "vhtcIgZG-Lk",
+        ExportName = "realpath",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libScePosix")]
+    public static int Realpath(CpuContext ctx)
+    {
+        var pathAddress = ctx[CpuRegister.Rdi];
+        if (pathAddress == 0)
+        {
+            return SetRealpathFailure(ctx, Einval);
+        }
+
+        if (!TryReadNullTerminatedUtf8(ctx, pathAddress, MaxGuestStringLength, out var guestPath))
+        {
+            return SetRealpathFailure(ctx, Efault);
+        }
+
+        var hostPath = ResolveGuestPath(guestPath, out _);
+        if (string.IsNullOrEmpty(hostPath) || (!HostFileExists(hostPath) && !HostDirectoryExists(hostPath)))
+        {
+            return SetRealpathFailure(ctx, Enoent);
+        }
+
+        var canonicalPath = NormalizeAbsoluteGuestPath(guestPath);
+        var bytes = Encoding.UTF8.GetBytes(canonicalPath);
+        var outputAddress = ctx[CpuRegister.Rsi];
+        if (outputAddress == 0)
+        {
+            if (!TryAllocateLibcHeap(
+                    ctx,
+                    (ulong)bytes.Length + 1,
+                    DefaultLibcHeapAlignment,
+                    zeroFill: false,
+                    out outputAddress))
+            {
+                return SetRealpathFailure(ctx, Enomem);
+            }
+        }
+
+        var payload = new byte[bytes.Length + 1];
+        bytes.CopyTo(payload, 0);
+        if (!TryWriteCompat(ctx, outputAddress, payload))
+        {
+            return SetRealpathFailure(ctx, Efault);
+        }
+
+        ctx[CpuRegister.Rax] = outputAddress;
+        return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
+    private static int SetRealpathFailure(CpuContext ctx, int errno)
+    {
+        KernelRuntimeCompatExports.TrySetErrno(ctx, errno);
+        ctx[CpuRegister.Rax] = 0;
+        return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
+    private static string NormalizeAbsoluteGuestPath(string path)
+    {
+        var segments = new List<string>();
+        foreach (var segment in path.Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (string.Equals(segment, ".", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (string.Equals(segment, "..", StringComparison.Ordinal))
+            {
+                if (segments.Count != 0)
+                {
+                    segments.RemoveAt(segments.Count - 1);
+                }
+
+                continue;
+            }
+
+            segments.Add(segment);
+        }
+
+        return "/" + string.Join('/', segments);
+    }
+
     // sceKernelUtimes(path, const SceKernelTimeval times[2]): access time, then
     // modification time, each { int64 sec; int64 usec }. A null array means "now".
     [SysAbiExport(
@@ -2624,6 +2949,7 @@ public static partial class KernelMemoryCompatExports
         string? observedBinkPath = null;
         lock (_fdGate)
         {
+            _fileLocks.Remove(fd);
             if (_randomDeviceDescriptors.Remove(fd))
             {
                 ctx[CpuRegister.Rax] = 0;

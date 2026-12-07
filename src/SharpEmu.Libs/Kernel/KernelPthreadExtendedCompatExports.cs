@@ -1101,6 +1101,16 @@ public static class KernelPthreadExtendedCompatExports
     }
 
     [SysAbiExport(
+        Nid = "-SrbXpGR1f0",
+        ExportName = "pthread_attr_setstack",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libScePosix")]
+    public static int PosixPthreadAttrSetstack(CpuContext ctx)
+    {
+        return PthreadAttrSetstack(ctx);
+    }
+
+    [SysAbiExport(
         Nid = "6ULAa0fq4jA",
         ExportName = "scePthreadRwlockInit",
         Target = Generation.Gen4 | Generation.Gen5,
