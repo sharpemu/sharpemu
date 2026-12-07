@@ -368,13 +368,16 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         using var held = _lock.Hold();
         if (ReadsStencilPlane(request))
         {
+            var record = ResourceSlotIdentifier.Invalid;
             foreach (var candidate in FindImagesInRange(request.Description.Data.Address, 1, pageOverlap: false))
             {
-                if (IsStencilPlaneRecordFor(candidate, request))
-                {
-                    TouchImage(_slots[candidate]);
-                    return candidate;
-                }
+                KeepNewestStencilPlaneRecord(candidate, request, ref record);
+            }
+
+            if (record.IsValid)
+            {
+                TouchImage(_slots[record]);
+                return record;
             }
         }
 
@@ -720,6 +723,18 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             depth.Backing.ImageType == ImageType.Type2D && depth.Backing.Samples == 1 && depth.Backing.MipLevels == 1 &&
             wanted.Samples <= 1 && wanted.Resources.Levels == 1 && wanted.Resources.Layers == depth.Backing.Layers &&
             wanted.Extent.Width <= depth.Backing.Extent.Width && wanted.Extent.Height <= depth.Backing.Extent.Height;
+    }
+
+    // Depths of two sizes of one surface (dynamic resolution) can each hold a record of the plane. A view that fits both
+    // reads the stencil of the depth that wrote last, as TryFindStencilOwner picks it, not the record the page lists first:
+    // Ghost of Yotei's 1080p gameplay otherwise read its opening cinematic's last stencil for the rest of the session.
+    private void KeepNewestStencilPlaneRecord(ResourceSlotIdentifier candidate, in ImageRequest request, ref ResourceSlotIdentifier newest)
+    {
+        if (IsStencilPlaneRecordFor(candidate, request) && (!newest.IsValid ||
+            _slots[_slots[candidate].DepthOwner].GpuWriteSequence > _slots[_slots[newest].DepthOwner].GpuWriteSequence))
+        {
+            newest = candidate;
+        }
     }
 
     // The registered depth image whose stencil aspect holds the plane starting at this span, with the

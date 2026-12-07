@@ -820,6 +820,59 @@ public sealed partial class GuestImageCacheTests
         _vulkan.AssertNoValidationMessages();
     }
 
+    // Ghost of Yotei renders its opening cinematic at a dynamic resolution and gameplay at 1080p: the cinematic's larger
+    // depth image and the gameplay depth both hold a record of the one stencil plane. A stencil texture that fits both read
+    // the record the page listed first, the cinematic's, so the characters of its last frame stayed in the stencil the
+    // lighting passes read for the rest of the session (the ghost layer). It reads the depth that wrote the stencil last.
+    [Fact]
+    public void StencilPlaneTexture_ReadsTheDepthThatWroteThePlaneLast()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var cinematicAddress = address + 0xa000;
+        var gameplayAddress = address + 0xb000;
+        var plane = address + 0xd000;
+        harness.Write(cinematicAddress, Bytes(0.75f, 0.5f, 0.25f, 1f));
+        harness.Write(gameplayAddress, Bytes(0.75f, 0.5f, 0.25f, 1f));
+        harness.Write(plane, [0x01, 0x02, 0x03, 0x04]);
+        var cinematic = PlaneDepth(cinematicAddress, plane, new Extent3D(4, 2, 1));
+        var cinematicId = harness.Acquire(ref cinematic);
+        ClearStencilPlane(harness, cinematicId, 0x11);
+        var gameplay = PlaneDepth(gameplayAddress, plane);
+        var gameplayId = harness.Acquire(ref gameplay);
+        ClearStencilPlane(harness, gameplayId, 0x22);
+        Assert.Equal(2, harness.ImagesInRange(plane, 4).Count(id => harness.Image(id).DepthOwner.IsValid));
+
+        ResourceSlotIdentifier Owner(bool slice)
+        {
+            var texture = LinearRequest(plane, 4, Format.R8Uint, GuestPixelFormat.Bits8UInt,
+                GuestImageType.Color2D, new Extent3D(4, 1, 1), 1, 1, 1);
+            ResourceSlotIdentifier found;
+            if (slice)
+            {
+                Assert.True(harness.Images.TryFindImageForSlice(ref texture, false, out found));
+            }
+            else
+            {
+                found = harness.Find(ref texture);
+            }
+
+            return ImageRequestBuilders.ValidateTextureOwner(harness.Images, found,
+                new TextureRequestResolution(texture, false, Format.R8Uint, 0));
+        }
+
+        Assert.Equal(gameplayId, Owner(slice: true));
+        Assert.Equal(gameplayId, Owner(slice: false));
+
+        // The larger depth writes the plane again: it holds the newest stencil now.
+        ClearStencilPlane(harness, cinematicId, 0x33);
+        Assert.Equal(cinematicId, Owner(slice: true));
+        Assert.Equal(cinematicId, Owner(slice: false));
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

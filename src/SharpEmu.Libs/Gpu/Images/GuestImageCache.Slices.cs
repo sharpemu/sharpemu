@@ -121,11 +121,12 @@ public sealed partial class GuestImageCache
         {
             foreach (var candidate in CollectImagesInRange(request.Description.Data.Address, 1))
             {
-                if (IsStencilPlaneRecordFor(candidate, request))
-                {
-                    result = candidate;
-                    return true;
-                }
+                KeepNewestStencilPlaneRecord(candidate, request, ref result);
+            }
+
+            if (result.IsValid)
+            {
+                return true;
             }
         }
 
