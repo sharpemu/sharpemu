@@ -1202,6 +1202,61 @@ public static partial class KernelMemoryCompatExports
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
 
+    // Values the console puts in a title's environment. A name the layer does
+    // not set is reported as unset, as a console without it would.
+    private static readonly Dictionary<string, string> GuestEnvironment = new(StringComparer.Ordinal);
+
+    // Guest copies of the values getenv handed out, one per name: a title keeps
+    // the pointer, and some ask again every frame.
+    private static readonly ConcurrentDictionary<string, ulong> GuestEnvironmentPointers = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, byte> GuestEnvironmentMisses = new(StringComparer.Ordinal);
+
+    [SysAbiExport(
+        Nid = "smbQukfxYJM",
+        ExportName = "getenv",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libc")]
+    public static int Getenv(CpuContext ctx)
+    {
+        if (!TryReadNullTerminatedUtf8(ctx, ctx[CpuRegister.Rdi], MaxGuestStringLength, out var name))
+        {
+            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+        }
+
+        ctx[CpuRegister.Rax] = name.Length == 0 ? 0 : ResolveGuestEnvironment(ctx, name);
+        return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
+    private static ulong ResolveGuestEnvironment(CpuContext ctx, string name)
+    {
+        if (GuestEnvironmentPointers.TryGetValue(name, out var cached))
+        {
+            return cached;
+        }
+
+        if (!GuestEnvironment.TryGetValue(name, out var value))
+        {
+            if (GuestEnvironmentMisses.TryAdd(name, 0))
+            {
+                Console.Error.WriteLine($"[LOADER][INFO] getenv: no value for '{name}'");
+            }
+
+            return 0;
+        }
+
+        var bytes = Encoding.UTF8.GetBytes(value);
+        var payload = new byte[bytes.Length + 1];
+        bytes.CopyTo(payload, 0);
+        if (!TryAllocateLibcHeap(ctx, (ulong)payload.Length, DefaultLibcHeapAlignment, zeroFill: false, out var address) ||
+            !TryWriteCompat(ctx, address, payload))
+        {
+            return 0;
+        }
+
+        GuestEnvironmentPointers[name] = address;
+        return address;
+    }
+
     [SysAbiExport(
         Nid = "2X5agFjKxMc",
         ExportName = "calloc",
