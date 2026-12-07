@@ -27,8 +27,8 @@ public sealed class SpirvExtInstUseTests
         Assert.DoesNotContain(words, value => (SpirvOp)(value[0] & 0xffff) == SpirvOp.Variable && value[2] == variable);
         Assert.DoesNotContain(words, value => (SpirvOp)(value[0] & 0xffff) == SpirvOp.Store && value[1] == variable);
         Assert.DoesNotContain(words, value => (SpirvOp)(value[0] & 0xffff) == SpirvOp.Name && value[1] == variable);
-        Assert.DoesNotContain(variable, Assert.Single(words.Where(value =>
-            (SpirvOp)(value[0] & 0xffff) == SpirvOp.EntryPoint)));
+        Assert.DoesNotContain(variable, Assert.Single(words, value =>
+            (SpirvOp)(value[0] & 0xffff) == SpirvOp.EntryPoint));
         Assert.Contains(words, value => (SpirvOp)(value[0] & 0xffff) == SpirvOp.ExtInst && value[2] == minimum);
     }
 
@@ -86,8 +86,8 @@ public sealed class SpirvExtInstUseTests
         Assert.Contains(words, value => (SpirvOp)(value[0] & 0xffff) == SpirvOp.Variable && value[2] == variable);
         Assert.Contains(words, value => (SpirvOp)(value[0] & 0xffff) == SpirvOp.ExtInst &&
             value[4] == operation && value[6] == variable);
-        Assert.Contains(variable, Assert.Single(words.Where(value =>
-            (SpirvOp)(value[0] & 0xffff) == SpirvOp.EntryPoint)));
+        Assert.Contains(variable, Assert.Single(words, value =>
+            (SpirvOp)(value[0] & 0xffff) == SpirvOp.EntryPoint));
     }
 
     private static (SpirvModuleBuilder Module, uint Integer, uint Glsl, uint Input, uint Output, uint Function)

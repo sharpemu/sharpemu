@@ -88,7 +88,7 @@ public sealed class AmprCommandQueueTests
     }
 
     [Fact]
-    public void WaitingForASubmissionReturnsItsResultOnceTheBufferFinishes()
+    public async Task WaitingForASubmissionReturnsItsResultOnceTheBufferFinishes()
     {
         const ulong resultAddress = MemoryBase + 0x900;
         const ulong submissionIdAddress = MemoryBase + 0x910;
@@ -112,7 +112,7 @@ public sealed class AmprCommandQueueTests
         var waiter = new CpuContext(context.Memory, Generation.Gen5);
         waiter[CpuRegister.Rdi] = submissionId;
         Assert.Equal(0, KernelAprCompatExports.KernelAprWaitCommandBuffer(waiter));
-        release.Wait(Timeout);
+        await release.WaitAsync(Timeout);
 
         Assert.Equal(5UL, Read(context, Output));
         Assert.Equal(0UL, Read(context, resultAddress));

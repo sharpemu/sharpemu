@@ -38,7 +38,7 @@ public sealed class SpirvEmitterContractTests
         End(m);
 
         var instructions = Instructions(m.Build()).ToArray();
-        var call = Assert.Single(instructions.Where(i => i.Function == main && i.Op == SpirvOp.FunctionCall));
+        var call = Assert.Single(instructions, i => i.Function == main && i.Op == SpirvOp.FunctionCall);
         Assert.Contains(instructions, i => i.Function == main && i.Op == SpirvOp.Store &&
             i.Words[0] == register && i.Words[1] == a && i.Offset < call.Offset);
         Assert.Contains(instructions, i => i.Function == helper && i.Op == SpirvOp.Load &&
@@ -73,7 +73,7 @@ public sealed class SpirvEmitterContractTests
         End(m);
 
         var instructions = Instructions(m.Build()).ToArray();
-        var addition = Assert.Single(instructions.Where(i => i.Op == SpirvOp.IAdd && i.Words[1] == sum));
+        var addition = Assert.Single(instructions, i => i.Op == SpirvOp.IAdd && i.Words[1] == sum);
         Assert.Equal(main, addition.Function);
         Assert.Equal(run, addition.Block);
         Assert.NotEqual(entry, addition.Block);
@@ -160,7 +160,7 @@ public sealed class SpirvEmitterContractTests
         Assert.True(m.InheritedBlocksHeld);
 
         var instructions = Instructions(m.Build()).ToArray();
-        var phi = Assert.Single(instructions.Where(i => i.Op == SpirvOp.Phi && i.Words[1] == loaded));
+        var phi = Assert.Single(instructions, i => i.Op == SpirvOp.Phi && i.Words[1] == loaded);
         Assert.Equal(merge, phi.Block);
         var incoming = Enumerable.Range(0, (phi.Words.Length - 2) / 2)
             .Select(i => (Value: phi.Words[2 + i * 2], Block: phi.Words[3 + i * 2])).ToArray();

@@ -337,6 +337,7 @@ public sealed class GuestGpuMemoryTests
         memory.Dispose();
 
         Assert.Throws<ObjectDisposedException>(() => memory.Covers(0x10000, 8));
+        Assert.Throws<ObjectDisposedException>(() => memory.OverlapsRegistered(0x10000, 8));
     }
 
     // An unmap publishes its spans before the host views go. A reader that took the version during the change must see a

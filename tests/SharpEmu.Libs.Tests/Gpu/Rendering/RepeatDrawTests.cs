@@ -342,7 +342,7 @@ public sealed class RepeatDrawTests : IDisposable
         if (a.WritesMemory != b.WritesMemory) return "writes_memory";
         if (a.WriteStages != b.WriteStages) return "write_stages";
         if (a.SetBindDebug != b.SetBindDebug || a.SetAutoDebug != b.SetAutoDebug) return "debug_flags";
-        if (!ReferenceEquals(a.IndexedTrace, b.IndexedTrace)) return "indexed_trace";
+        if (a.IndexedTrace != b.IndexedTrace) return "indexed_trace";
         if (a.PacketAddress != b.PacketAddress) return "packet";
         if (a.RepeatableArguments != b.RepeatableArguments || a.RepeatsCpuArguments != b.RepeatsCpuArguments) return "repeatable";
         ref var stateA = ref a.State;

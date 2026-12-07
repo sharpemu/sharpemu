@@ -78,9 +78,9 @@ public sealed class ShaderPrewarmPresenterTests(HeadlessVulkanFixture fixture) :
         Assert.True(prewarmed.ContainsKey(SharpEmu.Libs.VideoOut.VulkanPipelineCacheStorage.CompiledShaderIdentity(runtime)));
         // The pipeline waits for the session's request; teardown destroys it when none came.
         var handover = presenter.GetField<ICollection>("_prewarmedComputePipelines");
-        Assert.Equal(1, handover.Count);
+        Assert.Single(handover);
         presenter.InvokeMethod("DestroyPrewarmedComputePipelines");
-        Assert.Equal(0, handover.Count);
+        Assert.Empty(handover);
         vulkan.AssertNoValidationMessages();
     }
 
@@ -114,7 +114,7 @@ public sealed class ShaderPrewarmPresenterTests(HeadlessVulkanFixture fixture) :
         presenter.SetField("_prewarmedShaderIdentities", new ConcurrentDictionary<string, byte>(StringComparer.Ordinal));
         presenter.InvokeMethod("PrewarmComputePipeline", record, code, new FakeShaderCompiler(Compile), false, true);
         var handover = presenter.GetField<ICollection>("_prewarmedComputePipelines");
-        Assert.Equal(1, handover.Count);
+        Assert.Single(handover);
 
         var registered = presenter.Run(() =>
         {
@@ -129,7 +129,7 @@ public sealed class ShaderPrewarmPresenterTests(HeadlessVulkanFixture fixture) :
 
         // A compile would leave the request pending (false) until the next call.
         Assert.True(registered);
-        Assert.Equal(0, handover.Count);
+        Assert.Empty(handover);
         Assert.Equal(1, presenter.GetField<int>("_prewarmedComputeTaken"));
         vulkan.AssertNoValidationMessages();
     }
@@ -137,7 +137,7 @@ public sealed class ShaderPrewarmPresenterTests(HeadlessVulkanFixture fixture) :
     // A prewarm thread does not wait for the linked admission: while a large linked compile runs, another large one
     // is refused at once.
     [Fact]
-    public void ThePrewarmsLinkedAdmissionDoesNotWait()
+    public async Task ThePrewarmsLinkedAdmissionDoesNotWait()
     {
         var presenter = RuntimeHelpers.GetUninitializedObject(PresenterUnderTest.PresenterType);
         var wait = PresenterUnderTest.PresenterType.GetMethod("WaitForLinkedAdmission", PresenterUnderTest.InstanceMembers)!;
@@ -148,8 +148,7 @@ public sealed class ShaderPrewarmPresenterTests(HeadlessVulkanFixture fixture) :
         try
         {
             var answer = Task.Run(() => (bool)wait.Invoke(presenter, [1UL, large, LinkedCompileAdmission.Source.BootPrewarm])!);
-            Assert.True(answer.Wait(TimeSpan.FromSeconds(10)));
-            Assert.False(answer.Result);
+            Assert.False(await answer.WaitAsync(TimeSpan.FromSeconds(10)));
         }
         finally
         {

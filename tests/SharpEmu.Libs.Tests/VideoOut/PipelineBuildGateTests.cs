@@ -10,7 +10,7 @@ namespace SharpEmu.Libs.Tests.VideoOut;
 public sealed class PipelineBuildGateTests
 {
     [Fact]
-    public void ASecondCreationOfAKeyWaitsForTheFirstBuild()
+    public async Task ASecondCreationOfAKeyWaitsForTheFirstBuild()
     {
         var gate = new PipelineBuildGate();
         var first = gate.Begin("key");
@@ -18,30 +18,29 @@ public sealed class PipelineBuildGateTests
         try
         {
             second = Task.Factory.StartNew(() => gate.Begin("key"), TaskCreationOptions.LongRunning);
-            Assert.False(second.Wait(200));
+            var delay = Task.Delay(200);
+            Assert.Same(delay, await Task.WhenAny(second, delay));
         }
         finally
         {
             gate.Finish(first);
         }
 
-        Assert.True(second.Wait(5000));
-        gate.Finish(second.Result);
+        gate.Finish(await second.WaitAsync(TimeSpan.FromSeconds(5)));
     }
 
     [Fact]
-    public void OtherKeysBuildSideBySide()
+    public async Task OtherKeysBuildSideBySide()
     {
         var gate = new PipelineBuildGate();
         var first = gate.Begin("first");
         var second = Task.Factory.StartNew(() => gate.Begin("second"), TaskCreationOptions.LongRunning);
-        Assert.True(second.Wait(5000));
-        gate.Finish(second.Result);
+        gate.Finish(await second.WaitAsync(TimeSpan.FromSeconds(5)));
         gate.Finish(first);
     }
 
     [Fact]
-    public void AWaiterLendsALowerPriorityBuilderItsPriorityUntilTheBuildEnds()
+    public async Task AWaiterLendsALowerPriorityBuilderItsPriorityUntilTheBuildEnds()
     {
         var gate = new PipelineBuildGate();
         using var registered = new ManualResetEventSlim();
@@ -67,8 +66,7 @@ public sealed class PipelineBuildGateTests
             release.Set();
             builder.Join();
             Assert.Equal(ThreadPriority.BelowNormal, after);
-            Assert.True(waiter.Wait(5000));
-            gate.Finish(waiter.Result);
+            gate.Finish(await waiter.WaitAsync(TimeSpan.FromSeconds(5)));
         }
         finally
         {

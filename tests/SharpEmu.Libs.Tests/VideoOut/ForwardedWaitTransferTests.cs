@@ -59,7 +59,7 @@ public sealed class ForwardedWaitTransferTests
         Assert.Equal(5u, graphics.Host.ReadDword(flag));
         Assert.Equal(SubmissionProgress.Complete, reader.Run());
         Assert.Equal(immediate ? 9u : 7u, graphics.Host.ReadDword(destination));
-        Assert.Single(graphics.Host.Calls.Where(IsTransfer));
+        Assert.Single(graphics.Host.Calls, IsTransfer);
         Assert.Equal(0, harness.Pending.Count);
     }
 
