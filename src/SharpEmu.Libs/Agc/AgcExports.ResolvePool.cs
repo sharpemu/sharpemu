@@ -80,6 +80,8 @@ public static partial class AgcExports
     private static long _deferredSerialTicks;
     private static long _workerShadowReads;
     private static long _deferredHeld;
+    private static long _deferredHeldWriters;
+    private static long _deferredDeviceAddressReaders;
     private static long _deferredSpilled;
     private static long _recordWaits;
     private static long _recordWaitTicks;
@@ -102,7 +104,7 @@ public static partial class AgcExports
             _deferredSerialReasons.TryRemove(reason.Key, out _);
         }
 
-        return FormattableString.Invariant($"[PERF][RESOLVE_POOL] deferred={Interlocked.Exchange(ref _deferredDraws, 0)} held={Interlocked.Exchange(ref _deferredHeld, 0)} valid={Interlocked.Exchange(ref _deferredValid, 0)} invalid={Interlocked.Exchange(ref _deferredInvalid, 0)} ") +
+        return FormattableString.Invariant($"[PERF][RESOLVE_POOL] deferred={Interlocked.Exchange(ref _deferredDraws, 0)} held={Interlocked.Exchange(ref _deferredHeld, 0)} held_writers={Interlocked.Exchange(ref _deferredHeldWriters, 0)} deferred_bda_readers={Interlocked.Exchange(ref _deferredDeviceAddressReaders, 0)} valid={Interlocked.Exchange(ref _deferredValid, 0)} invalid={Interlocked.Exchange(ref _deferredInvalid, 0)} ") +
             FormattableString.Invariant($"join_wait_ms={Interlocked.Exchange(ref _deferredJoinWaitTicks, 0) * 1000.0 / Stopwatch.Frequency:F1} serial_ms={Interlocked.Exchange(ref _deferredSerialTicks, 0) * 1000.0 / Stopwatch.Frequency:F1} ") +
             FormattableString.Invariant($"shadow_reads={Interlocked.Exchange(ref _workerShadowReads, 0)} spilled={Interlocked.Exchange(ref _deferredSpilled, 0)} ") +
             FormattableString.Invariant($"shadow_sources=dispatch:{Interlocked.Exchange(ref _workerShadowSources[0], 0)},fill:{Interlocked.Exchange(ref _workerShadowSources[1], 0)},copy:{Interlocked.Exchange(ref _workerShadowSources[2], 0)} ") +
@@ -121,17 +123,29 @@ public static partial class AgcExports
         // Only the producer admits retired shells to the reusable snapshot set.
         private int _ownedSnapshotSlots;
 
-        private readonly Dictionary<(ulong Vertex, ulong Pixel), (bool Writes, long Registrations, bool Group)> _drawWrites = new();
+        private readonly Dictionary<(ulong Vertex, ulong Pixel), (bool Writes, long Registrations, bool Group, bool DeviceAddressReader)> _drawWrites = new();
         private (ulong Vertex, ulong Pixel) _learningKey;
+
+        private static readonly bool DeferDeviceAddressReaders = Environment.GetEnvironmentVariable("SHARPEMU_DEFER_DEVICE_ADDRESS_READERS") != "0";
 
         // Only a draw whose shaders are known not to write memory resolves ahead of the stream: its
         // pending-write marks are then render targets only, which the stream never reads back.
         private bool DrawKnownNotToWrite(RegisterBanks banks)
         {
             if (_drawWrites.TryGetValue((banks.Shader.Vertex.ExportAddress, banks.Shader.Pixel.Address), out var known) &&
-                known.Registrations == ShaderHeaderRegistry.Registrations && !known.Writes)
+                known.Registrations == ShaderHeaderRegistry.Registrations)
             {
-                return true;
+                if (!known.Writes)
+                {
+                    if (known.DeviceAddressReader)
+                    {
+                        Interlocked.Increment(ref _deferredDeviceAddressReaders);
+                    }
+
+                    return true;
+                }
+
+                Interlocked.Increment(ref _deferredHeldWriters);
             }
 
             Interlocked.Increment(ref _deferredHeld);
@@ -142,9 +156,11 @@ public static partial class AgcExports
         {
             if (record.Kind == ResolvedDrawKind.Draw && _learningKey != default)
             {
-                _drawWrites[_learningKey] = (record.WritesMemory, ShaderHeaderRegistry.Registrations,
+                var writes = DeferDeviceAddressReaders ? record.WritesGuestMemory : record.WritesMemory;
+                _drawWrites[_learningKey] = (writes, ShaderHeaderRegistry.Registrations,
                     !record.WritesMemory && RenderExecutor.SafeForRun(record.State.Programs.VertexInput.Stage.Program) &&
-                    (!record.State.PixelActive || RenderExecutor.SafeForRun(record.State.Programs.PixelInput.Stage.Program)));
+                    (!record.State.PixelActive || RenderExecutor.SafeForRun(record.State.Programs.PixelInput.Stage.Program)),
+                    !writes && record.WritesMemory);
             }
         }
 
