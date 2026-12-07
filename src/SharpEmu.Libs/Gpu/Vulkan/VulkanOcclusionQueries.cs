@@ -251,6 +251,8 @@ internal sealed unsafe partial class VulkanOcclusionQueries(Vk vulkan, Device de
         {
             var status = vulkan.GetQueryPoolResults(device, block.Pool, 0, block.Count,
                 (nuint)(results.Length * sizeof(ulong)), data, sizeof(ulong), QueryResultFlags.Result64Bit);
+            if (status == Result.NotReady)
+                GpuHangReport.DumpIfDeviceLost("occlusion query NotReady after its tick completed");
             if (status != Result.Success)
                 throw SubmissionScheduler.Fatal($"Cannot read a completed occlusion query: {status}. {DescribeUnavailable(block)} " +
                     DescribeTimeline(scheduler.CompletedTick, scheduler.CurrentTick));

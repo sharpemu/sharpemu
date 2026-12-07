@@ -1945,6 +1945,32 @@ internal static unsafe partial class VulkanVideoPresenter
                         DepthAttachmentFormat = rendering.DepthFormat,
                         StencilAttachmentFormat = rendering.StencilFormat,
                     };
+                    // Color attachments with fewer samples than the depth attachment (mixed samples extensions);
+                    // the library parts take the chain with renderingInfo, so the info follows it.
+                    var colorSamples = stackalloc SampleCountFlags[Math.Max(colorCount, 1)];
+                    var mixedSamples = parameters.ColorSamples != 0 && colorCount != 0;
+                    var sampleCountInfo = default(AttachmentSampleCountInfoAMD);
+                    if (mixedSamples)
+                    {
+                        for (var index = 0; index < colorCount; index++)
+                        {
+                            colorSamples[index] = ImageDescription.VulkanSampleCount(parameters.ColorSamples);
+                        }
+
+                        sampleCountInfo = new AttachmentSampleCountInfoAMD
+                        {
+                            SType = StructureType.AttachmentSampleCountInfoAmd,
+                            ColorAttachmentCount = (uint)colorCount,
+                            PColorAttachmentSamples = colorSamples,
+                            // The depth attachment is bound even when this draw does not test depth.
+                            DepthStencilAttachmentSamples =
+                                rendering.DepthFormat != Format.Undefined || rendering.StencilFormat != Format.Undefined
+                                    ? ImageDescription.VulkanSampleCount(parameters.Samples)
+                                    : 0,
+                        };
+                        renderingInfo.PNext = &sampleCountInfo;
+                    }
+
                     var pipelineInfo = new GraphicsPipelineCreateInfo
                     {
                         SType = StructureType.GraphicsPipelineCreateInfo,

@@ -974,7 +974,7 @@ public static partial class Gen5SpirvTranslator
                     var image = info.Images[(int)entry.Resource];
                     text.Append(",img=").Append(info.GetCanonicalImageBinding(entry.Resource)).Append(',').Append(image.ResourceClass)
                         .Append(',').Append(image.NumericClass).Append(',').Append(image.Dimension).Append(',').Append(image.MipMode)
-                        .Append(',').Append(image.MipCount).Append(',').Append(image.ConversionFormat).Append(',').Append(image.ShaderSwizzle)
+                        .Append(',').Append(image.MipCount).Append(',').Append(image.ConversionFormat).Append(',').Append(image.RawFormat).Append(',').Append(image.ShaderSwizzle)
                         .Append(',').Append(image.Read).Append(',').Append(image.Written).Append(',').Append(image.Atomic)
                         .Append(',').Append(image.Atomic64).Append(',').Append(image.DepthCompare).Append(',')
                         .Append(image.EmulatedCompareFunction).Append(',').Append(image.Cube).Append(',').Append(image.R128)

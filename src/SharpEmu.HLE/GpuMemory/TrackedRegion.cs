@@ -449,6 +449,14 @@ public sealed class TrackedRegion
         _pages.AddWatchMask(BaseAddress, block, blockReads: true);
     }
 
+    // Diagnostic: the tracker's own watches on a page. Read without the region lock; it runs while the process is dying.
+    internal string DescribePage(ulong address)
+    {
+        var page = (int)((address - BaseAddress) / PageBytes);
+        return $"region 0x{BaseAddress:X16}: cpu_write_watch={!_writable.Get(page)} gpu_read_watch={!_readable.Get(page)} " +
+            $"cpu_dirty={_cpuDirty.Get(page)} gpu_dirty={_gpuDirty.Get(page)}";
+    }
+
     private (int Start, int End) GetPageRange(ulong address, ulong size)
     {
         if (size == 0 || address < BaseAddress || address >= BaseAddress + BlockBytes || size > BaseAddress + BlockBytes - address)

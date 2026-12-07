@@ -47,6 +47,23 @@ public unsafe class GpuBuffer : IDisposable
     private readonly ulong _memoryOffset;
     private readonly GpuMemorySlabs.Block? _slab;
     private readonly bool _inSystemMemory;
+    private readonly BufferUsageFlags _flags;
+
+    // The memory behind a buffer and its views. The last one to be disposed gives it back.
+    private sealed class Backing(ulong size, bool inSystemMemory)
+    {
+        public int References = 1;
+        public readonly ulong Size = size;
+        public readonly bool InSystemMemory = inSystemMemory;
+    }
+
+    private readonly Backing? _backing;
+
+    // Set for a buffer that lives in a sparse guest arena: it names the arena's handle (CpuAddress = the arena base, Size =
+    // the arena size) and owns only [_rangeBegin, _rangeBegin + _rangeSize) of it.
+    private readonly SparseGuestArena? _arena;
+    private readonly ulong _rangeBegin;
+    private readonly ulong _rangeSize;
 
     // allowSlab: the caller records on the scheduler's current command buffer, which clears a recycled slab block.
     public GpuBuffer(GpuDeviceInfo device, SubmissionScheduler scheduler, GpuBufferUsage usage, ulong cpuAddress, BufferUsageFlags flags, ulong size,
@@ -62,6 +79,7 @@ public unsafe class GpuBuffer : IDisposable
         Usage = usage;
         CpuAddress = cpuAddress;
         Size = size;
+        _flags = flags;
 
         var vk = device.Vk;
         var sharedFamilies = device.SharedQueueFamilies;
@@ -166,6 +184,7 @@ public unsafe class GpuBuffer : IDisposable
             NoteFallback(device, usage, size, requirements.MemoryTypeBits, candidates[0], allocateInfo.MemoryTypeIndex, _slab is not null,
                 slabFailed && firstFailure == Result.Success ? "the slab chunk allocation failed" : firstFailure.ToString());
         }
+        _backing = new Backing(_allocationSize, _inSystemMemory);
         if (_slab is null && (properties & MemoryPropertyFlags.HostVisibleBit) != 0)
         {
             void* pointer;
@@ -202,6 +221,117 @@ public unsafe class GpuBuffer : IDisposable
         Usage = GpuBufferUsage.DeviceLocal;
     }
 
+    // A guest range inside a sparse arena (the cache has covered it). The arena's handle is shared by every such buffer, so
+    // disposing one only drops its reference. Never host-mapped.
+    internal GpuBuffer(SparseGuestArena arena, ulong rangeBegin, ulong rangeSize)
+    {
+        _device = arena.Device;
+        _scheduler = arena.Scheduler;
+        _arena = arena;
+        arena.Retain();
+        _handle = arena.Handle;
+        Usage = GpuBufferUsage.DeviceLocal;
+        CpuAddress = arena.Base;
+        Size = arena.Size;
+        _rangeBegin = rangeBegin;
+        _rangeSize = rangeSize;
+        _flags = AddressedFlags;
+        _deviceAddress = arena.DeviceAddress;
+        MemoryTypeIndex = arena.MemoryType;
+        if (DeviceFaultReport.Requested)
+            DeviceFaultReport.Track(TrackedAddress, rangeSize, Usage.ToString(), rangeBegin);
+    }
+
+    private ulong TrackedAddress => _arena is null ? _deviceAddress : _deviceAddress + (_rangeBegin - CpuAddress);
+
+    private GpuBuffer(GpuBuffer parent, VkBuffer handle, ulong offset, ulong size, ulong deviceAddress)
+    {
+        _device = parent._device;
+        _scheduler = parent._scheduler;
+        _handle = handle;
+        Usage = parent.Usage;
+        CpuAddress = parent.CpuAddress + offset;
+        Size = size;
+        _flags = parent._flags;
+        _backing = parent._backing;
+        _memory = parent._memory;
+        _slab = parent._slab;
+        _memoryOffset = parent._memoryOffset + offset;
+        _allocationSize = parent._allocationSize - offset;
+        _deviceAddress = deviceAddress;
+        MemoryTypeIndex = parent.MemoryTypeIndex;
+        IsCoherent = parent.IsCoherent;
+        Residency = parent.Residency;
+        AddStreamScore(parent.StreamScore);
+        LastGpuWriteTick = parent.LastGpuWriteTick;
+        // Writes still in flight keep their ticks, so a readback of the view waits for them.
+        const ulong step = 4UL << 20;
+        for (var position = 0UL; position < size; position += step)
+        {
+            var length = Math.Min(step, size - position);
+            var tick = parent.LastGpuWriteTickIn(offset + position, length);
+            if (tick > parent._writeTicks.Floor)
+            {
+                _writeTicks.Assign(position, length, tick);
+            }
+        }
+
+        if (DeviceFaultReport.Requested)
+            DeviceFaultReport.Track(_deviceAddress, Size, Usage.ToString(), CpuAddress);
+    }
+
+    // A second Vulkan buffer over [offset, offset + size) of this buffer's memory, for a buffer whose tail or head
+    // another owner takes over: the contents stay in place and nothing is reallocated or copied. Null when the
+    // memory cannot be aliased there (mapped, no device address, or an offset the driver cannot bind at).
+    internal GpuBuffer? TryCreateView(ulong offset, ulong size)
+    {
+        if (_mapped != null || _backing is null || _deviceAddress == 0 || _handle.Handle == 0 ||
+            size == 0 || offset > Size || size > Size - offset || (_flags & BufferUsageFlags.ShaderDeviceAddressBit) == 0)
+        {
+            return null;
+        }
+
+        var vk = _device.Vk;
+        var sharedFamilies = _device.SharedQueueFamilies;
+        VkBuffer handle;
+        fixed (uint* families = sharedFamilies)
+        {
+            var bufferInfo = new BufferCreateInfo
+            {
+                SType = StructureType.BufferCreateInfo,
+                Size = size,
+                Usage = _flags,
+                SharingMode = sharedFamilies is { Length: > 1 } ? SharingMode.Concurrent : SharingMode.Exclusive,
+                QueueFamilyIndexCount = sharedFamilies is { Length: > 1 } ? (uint)sharedFamilies.Length : 0,
+                PQueueFamilyIndices = sharedFamilies is { Length: > 1 } ? families : null,
+            };
+            if (vk.CreateBuffer(_device.Device, &bufferInfo, null, out handle) != Result.Success)
+            {
+                return null;
+            }
+        }
+
+        vk.GetBufferMemoryRequirements(_device.Device, handle, out var requirements);
+        if ((_memoryOffset + offset) % requirements.Alignment != 0 || (requirements.MemoryTypeBits & (1u << (int)MemoryTypeIndex)) == 0 ||
+            offset + requirements.Size > _allocationSize ||
+            vk.BindBufferMemory(_device.Device, handle, _memory, _memoryOffset + offset) != Result.Success)
+        {
+            vk.DestroyBuffer(_device.Device, handle, null);
+            return null;
+        }
+
+        var addressInfo = new BufferDeviceAddressInfo { SType = StructureType.BufferDeviceAddressInfo, Buffer = handle };
+        var address = vk.GetBufferDeviceAddress(_device.Device, &addressInfo);
+        if (address == 0)
+        {
+            vk.DestroyBuffer(_device.Device, handle, null);
+            return null;
+        }
+
+        Interlocked.Increment(ref _backing.References);
+        return new GpuBuffer(this, handle, offset, size, address);
+    }
+
     public VkBuffer Handle => _handle;
 
     public ulong Size { get; }
@@ -233,7 +363,20 @@ public unsafe class GpuBuffer : IDisposable
 
     public void ForgetReadbacks() => Readbacks = 0;
 
+    // The base of the Vulkan buffer in guest addresses: Offset(address) is the position of a byte in Handle.
     public ulong CpuAddress { get; }
+
+    // The guest range this owner covers. It is the whole buffer except in a sparse arena, where the buffer is the arena.
+    public ulong RangeBegin => _arena is null ? CpuAddress : _rangeBegin;
+    public ulong RangeSize => _arena is null ? Size : _rangeSize;
+    public ulong RangeEnd => RangeBegin + RangeSize;
+    // The end of the owned range as an offset into Handle.
+    internal ulong RangeEndOffset => RangeEnd - CpuAddress;
+    public bool IsArenaBacked => _arena is not null;
+    internal SparseGuestArena? Arena => _arena;
+
+    // The device address of a guest address inside this buffer (the page table maps a range of an arena, not its base).
+    internal ulong DeviceAddressOf(ulong address) => DeviceAddress + (address - CpuAddress);
 
     internal ResourceSlotIdentifier CacheIdentifier { get; set; }
 
@@ -251,7 +394,39 @@ public unsafe class GpuBuffer : IDisposable
     public ulong Offset(ulong address) => address - CpuAddress;
 
     public bool IsInBounds(ulong address, ulong size) =>
-        address >= CpuAddress && size <= Size && address - CpuAddress <= Size - size;
+        address >= RangeBegin && size <= RangeSize && address - RangeBegin <= RangeSize - size;
+
+    // A memory barrier over the guest range [address, address + size) of this buffer, from every earlier write to every
+    // later access. Stands in for the barriers of a copy when a merge moves nothing.
+    internal void BarrierRange(RecordingBuffer command, ulong address, ulong size)
+    {
+        command.EndRendering();
+        var barrier = CreateBarrier(Offset(address), size, MemoryAccess, MemoryAccess);
+        VulkanSynchronization.PipelineBarrier(_device.Vk, new CommandBuffer(command.TransferHandle), PipelineStageFlags.AllCommandsBit,
+            PipelineStageFlags.AllCommandsBit, DependencyFlags.ByRegionBit, 0, null, 1, &barrier, 0, null, BarrierSource.Copy);
+    }
+
+    // A buffer that takes over another's bytes in place inherits the ticks of the GPU writes still in flight.
+    internal void InheritGpuWrites(GpuBuffer from)
+    {
+        TouchResidency();
+        if (from.LastGpuWriteTick > LastGpuWriteTick)
+        {
+            LastGpuWriteTick = from.LastGpuWriteTick;
+        }
+
+        const ulong step = 4UL << 20;
+        var begin = from.RangeBegin;
+        for (var position = 0UL; position < from.RangeSize; position += step)
+        {
+            var length = Math.Min(step, from.RangeSize - position);
+            var tick = from.LastGpuWriteTickIn(from.Offset(begin + position), length);
+            if (tick > from._writeTicks.Floor)
+            {
+                _writeTicks.Assign(Offset(begin + position), length, tick);
+            }
+        }
+    }
 
     public void AddStreamScore(int score) => StreamScore += score;
 
@@ -263,7 +438,7 @@ public unsafe class GpuBuffer : IDisposable
     private int _writeTickPruneCount = 64;
 
     // Called by every path that records a GPU write into this buffer.
-    public void NoteGpuWrite() => NoteGpuWrite(0, Size);
+    public void NoteGpuWrite() => NoteGpuWrite(Offset(RangeBegin), RangeSize);
 
     public long GpuWrites { get; private set; }
 
@@ -610,21 +785,33 @@ public unsafe class GpuBuffer : IDisposable
             }
         }
 
-        DeviceFaultReport.Untrack(_deviceAddress);
+        DeviceFaultReport.Untrack(TrackedAddress);
         _device.InvalidateDescriptorResources();
-        if (_inSystemMemory)
+        if (_arena is { } arena)
         {
-            _device.NoteSystemMemoryBuffer(_allocationSize, added: false);
+            // The handle belongs to the arena: this buffer only gives up its reference.
+            _handle = default;
+            arena.Release();
+            return;
         }
 
         _device.Vk.DestroyBuffer(_device.Device, _handle, null);
-        if (_slab is { } slab)
+        // A trimmed view shares the memory of the buffer it was cut from: the last of them frees it.
+        if (_backing is null || Interlocked.Decrement(ref _backing.References) == 0)
         {
-            _device.Slabs.Release(slab);
-        }
-        else if (_memory.Handle != 0)
-        {
-            _device.FreeMemory(_memory);
+            if (_backing?.InSystemMemory ?? _inSystemMemory)
+            {
+                _device.NoteSystemMemoryBuffer(_backing?.Size ?? _allocationSize, added: false);
+            }
+
+            if (_slab is { } slab)
+            {
+                _device.Slabs.Release(slab);
+            }
+            else if (_memory.Handle != 0)
+            {
+                _device.FreeMemory(_memory);
+            }
         }
 
         _handle = default;

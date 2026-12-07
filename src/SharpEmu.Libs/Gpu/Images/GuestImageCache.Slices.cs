@@ -690,28 +690,43 @@ public sealed partial class GuestImageCache
     private static bool SameMetadataPlacement(in MetadataDescription cached, in MetadataDescription requested) =>
         cached.Range.Address == requested.Range.Address && cached.Kind == requested.Kind && cached.Compression == requested.Compression;
 
-    // Whether TryClearImageFromBuffer would select an image for the fill without recording anything.
-    public bool WouldPublishImagesUnderWrite(ulong address, ulong size, bool wholeImages)
+    // Whether PublishPartlyWrittenImages would publish an image for this binding, without publishing it.
+    public bool WouldPublishImagesUnderWrite(ulong address, ulong size, bool wholeImages, bool exactImages = false, string caller = "")
     {
-        if (!IsValidRange(address, size))
+        if (!IsValidRange(address, size) || !_pageOwners.MayHaveGpuWrites(address, size))
         {
             return false;
         }
 
         using var held = _lock.Read();
+        List<ResourceSlotIdentifier>? predicted = null;
         foreach (var imageIdentifier in CollectImagesInRange(address, size))
         {
             var image = _slots[imageIdentifier];
             var range = image.Description.Data;
             if (image.IsGpuModified && !image.DepthOwner.IsValid && image.Overlaps(address, size) &&
-                (wholeImages || address > range.Address || address + size < range.Address + range.Size) &&
-                image.SafeToDownload && !image.RawWriteAfterGpuWrite)
+                (wholeImages || (exactImages && address == range.Address && size == range.Size) ||
+                    address > range.Address || address + size < range.Address + range.Size) &&
+                image.SafeToDownload && !image.RawWriteAfterGpuWrite &&
+                (!exactImages || !HasNewerHandedOverImage(imageIdentifier, image)))
             {
-                return true;
+                if (!SharpEmu.HLE.BranchPathCounters.Enabled)
+                {
+                    return true;
+                }
+
+                // Diagnostics keep scanning so every image that made the predicate true is named.
+                (predicted ??= []).Add(imageIdentifier);
             }
         }
 
-        return false;
+        if (predicted is null)
+        {
+            return false;
+        }
+
+        TracePredicted(caller, address, size, predicted.ToArray(), predicted.Select(id => _slots.TryGet(id)).ToArray());
+        return true;
     }
 
     public bool WouldClearImageFromBuffer(ulong address, ulong size, uint packedClear)

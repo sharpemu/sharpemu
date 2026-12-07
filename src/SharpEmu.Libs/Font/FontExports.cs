@@ -496,13 +496,156 @@ public static partial class FontExports
             return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
         }
 
+        var font = ctx[CpuRegister.Rdi];
+        var code = (uint)ctx[CpuRegister.Rsi];
+        var paramsAddress = ctx[CpuRegister.Rdx];
+        ushort formOptions = 0;
+        byte glyphForm = 0, metricsForm = 0;
+        if (paramsAddress != 0)
+        {
+            Span<byte> parameters = stackalloc byte[8];
+            if (ctx.Memory.TryRead(paramsAddress, parameters))
+            {
+                formOptions = BinaryPrimitives.ReadUInt16LittleEndian(parameters[4..]);
+                glyphForm = parameters[6];
+                metricsForm = parameters[7];
+            }
+        }
+
+        var scale = GetFontScale(font);
         if (!TryRentGlyph(ctx, out var glyph) ||
+            !TryWriteGlyphHeader(ctx, glyph, font, formOptions, glyphForm, metricsForm, scale) ||
             !ctx.TryWriteUInt64(outputAddress, glyph))
         {
             return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
         }
 
+        var face = FontFaces.TryGetValue(font, out var found) ? found : DefaultFont.Value;
+        Glyphs[glyph] = new GlyphRecord(face, code, scale.Width, scale.Height);
+        if (LogFont && Interlocked.Increment(ref _generateLogCount) <= MaxLogLines)
+        {
+            Console.Error.WriteLine(
+                $"[Font] GenerateCharGlyph font=0x{font:X} code=U+{code:X} glyph=0x{glyph:X} form={glyphForm} metrics={metricsForm} options=0x{formOptions:X} scale={scale.Width}x{scale.Height}");
+        }
+
         return SetSuccess(ctx);
+    }
+
+    private static readonly bool LogFont = Environment.GetEnvironmentVariable("SHARPEMU_LOG_FONT") == "1";
+    private const int MaxLogLines = 64;
+    private static int _generateLogCount;
+    private static int _outlineLogCount;
+
+    private sealed class GlyphRecord(FontFace face, uint code, float width, float height)
+    {
+        public FontFace Face { get; } = face;
+        public uint Code { get; } = code;
+        public float Width { get; } = width;
+        public float Height { get; } = height;
+        public ulong Outline { get; set; }
+        public int OutlineCapacity { get; set; }
+    }
+
+    private static readonly ConcurrentDictionary<ulong, GlyphRecord> Glyphs = new();
+    private static readonly List<(ulong Address, int Capacity)> FreeOutlines = [];
+
+    // Glyph object: magic, form options, forms, em size, baseline, height, origin, scales, memory pointer (shadPS4 layout).
+    private static bool TryWriteGlyphHeader(CpuContext ctx, ulong glyph, ulong font, ushort formOptions,
+        byte glyphForm, byte metricsForm, (float Width, float Height) scale)
+    {
+        Span<byte> header = stackalloc byte[0x20];
+        header.Clear();
+        var height = (ushort)Math.Clamp((int)MathF.Round(scale.Height), 0, ushort.MaxValue);
+        BinaryPrimitives.WriteUInt16LittleEndian(header, GlyphMagic);
+        BinaryPrimitives.WriteUInt16LittleEndian(header[2..], formOptions);
+        header[4] = glyphForm;
+        header[5] = metricsForm;
+        BinaryPrimitives.WriteUInt16LittleEndian(header[6..], height);
+        var face = FontFaces.TryGetValue(font, out var found) ? found : DefaultFont.Value;
+        var ascent = (int)MathF.Round(-face.GetMetrics(scale.Width, scale.Height).Ascent);
+        BinaryPrimitives.WriteUInt16LittleEndian(header[8..], (ushort)Math.Clamp(ascent, 0, ushort.MaxValue));
+        BinaryPrimitives.WriteUInt16LittleEndian(header[0xA..], height);
+        BinaryPrimitives.WriteSingleLittleEndian(header[0x10..], scale.Width);
+        BinaryPrimitives.WriteSingleLittleEndian(header[0x14..], scale.Height);
+        return ctx.Memory.TryWrite(glyph, header);
+    }
+
+    // Builds (once per glyph) and returns the guest-side outline: s16 contours @0, s16 points @2, u32 flags @4, points
+    // @8 (float x,y), tags @0x10, contour end indices @0x18, followed by the arrays in the same block. Pixels, y up,
+    // origin on the baseline pen position. A character without contours (space) gets a valid empty outline rather
+    // than null, so callers that follow the pointer unconditionally keep working.
+    private static ulong GetOutline(CpuContext ctx, ulong glyph, out bool cached, out int contours, out int pointCount)
+    {
+        cached = false;
+        contours = pointCount = 0;
+        if (glyph == 0 || !Glyphs.TryGetValue(glyph, out var record) ||
+            !TryReadUInt16(ctx, glyph, out var magic) || magic != GlyphMagic)
+        {
+            return 0;
+        }
+
+        lock (AllocationGate)
+        {
+            if (record.Outline != 0)
+            {
+                cached = true;
+                TryReadUInt16(ctx, record.Outline, out var c);
+                TryReadUInt16(ctx, record.Outline + 2, out var n);
+                contours = c;
+                pointCount = n;
+                return record.Outline;
+            }
+
+            var outline = record.Face.BuildOutline(record.Code, record.Width, record.Height);
+            var count = outline.Tags.Length;
+            var ends = outline.ContourEnds.Length;
+            var pointsOffset = 0x20;
+            var tagsOffset = pointsOffset + count * 8;
+            var endsOffset = (tagsOffset + count + 1) & ~1;
+            var size = endsOffset + ends * 2;
+
+            ulong block = 0;
+            var capacity = size;
+            for (var i = 0; i < FreeOutlines.Count; i++)
+            {
+                if (FreeOutlines[i].Capacity >= size)
+                {
+                    (block, capacity) = FreeOutlines[i];
+                    FreeOutlines.RemoveAt(i);
+                    break;
+                }
+            }
+            if (block == 0 && !TryAllocateOpaque(ctx, size, out block))
+            {
+                return 0;
+            }
+
+            var bytes = new byte[size];
+            BinaryPrimitives.WriteInt16LittleEndian(bytes, (short)ends);
+            BinaryPrimitives.WriteInt16LittleEndian(bytes.AsSpan(2), (short)count);
+            BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(8), block + (ulong)pointsOffset);
+            BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(0x10), block + (ulong)tagsOffset);
+            BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(0x18), block + (ulong)endsOffset);
+            for (var i = 0; i < outline.Points.Length; i++)
+            {
+                BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(pointsOffset + i * 4), outline.Points[i]);
+            }
+            outline.Tags.CopyTo(bytes, tagsOffset);
+            for (var i = 0; i < ends; i++)
+            {
+                BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(endsOffset + i * 2), outline.ContourEnds[i]);
+            }
+            if (!ctx.Memory.TryWrite(block, bytes))
+            {
+                return 0;
+            }
+
+            record.Outline = block;
+            record.OutlineCapacity = capacity;
+            contours = ends;
+            pointCount = count;
+            return block;
+        }
     }
 
     [SysAbiExport(
@@ -511,6 +654,27 @@ public static partial class FontExports
         Target = Generation.Gen5,
         LibraryName = "libSceFont")]
     public static int GlyphDefineAttribute(CpuContext ctx) => SetSuccess(ctx);
+
+    // Returns a pointer to the glyph's outline, or null (never an error code, which would be taken for a pointer)
+    // for a null/unknown glyph.
+    [SysAbiExport(
+        Nid = "R1T4i+DOhNY",
+        ExportName = "sceFontGlyphRefersOutline",
+        Target = Generation.Gen5,
+        LibraryName = "libSceFont")]
+    public static int GlyphRefersOutline(CpuContext ctx)
+    {
+        var glyph = ctx[CpuRegister.Rdi];
+        var outline = GetOutline(ctx, glyph, out var cached, out var contours, out var points);
+        if (LogFont && Interlocked.Increment(ref _outlineLogCount) <= MaxLogLines)
+        {
+            var code = Glyphs.TryGetValue(glyph, out var record) ? record.Code : 0;
+            Console.Error.WriteLine(
+                $"[Font] GlyphRefersOutline glyph=0x{glyph:X} code=U+{code:X} outline=0x{outline:X} contours={contours} points={points} {(cached ? "cached" : "first")}");
+        }
+        ctx[CpuRegister.Rax] = outline;
+        return 0;
+    }
 
     [SysAbiExport(
         Nid = "LHDoRWVFGqk",
@@ -534,6 +698,10 @@ public static partial class FontExports
         {
             lock (AllocationGate)
             {
+                if (Glyphs.TryRemove(glyph, out var record) && record.Outline != 0)
+                {
+                    FreeOutlines.Add((record.Outline, record.OutlineCapacity));
+                }
                 FreeGlyphs.Push(glyph);
             }
         }
@@ -814,6 +982,15 @@ public static partial class FontExports
         Span<byte> bytes = stackalloc byte[size];
         bytes.Clear();
         return ctx.Memory.TryWrite(address, bytes);
+    }
+
+    private static bool TryReadUInt16(CpuContext ctx, ulong address, out ushort value)
+    {
+        Span<byte> bytes = stackalloc byte[sizeof(ushort)];
+        value = 0;
+        if (!ctx.Memory.TryRead(address, bytes)) return false;
+        value = BinaryPrimitives.ReadUInt16LittleEndian(bytes);
+        return true;
     }
 
     private static bool TryWriteUInt16(CpuContext ctx, ulong address, ushort value)

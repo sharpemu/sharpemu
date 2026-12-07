@@ -123,6 +123,7 @@ public sealed unsafe partial class CachedImage : IDisposable
     public ulong WatchEnd;
     public ResourceSlotIdentifier DepthOwner;
     public ulong LastAccessTick;
+    internal int GuestUploadCount;
     public int RecencyEntryIndex;
     // The frame of the use before the last one (collection ticks), or ulong.MaxValue for none. An image used in each of the
     // two frames before the current one is a recurring alias, which an overlapping request keeps registered.
@@ -452,7 +453,12 @@ public sealed unsafe partial class CachedImage : IDisposable
         }
         else if (GuestRangeOverlap.Pages(held.Address, held.Size, address, size))
         {
-            _maybeCpuDirty = true;
+            // A definitely dirty image is uploaded again whatever its hash says; a maybe-dirty mark on top of it
+            // would send the next refresh down the hash path and skip that upload.
+            if (!_cpuDirty)
+            {
+                _maybeCpuDirty = true;
+            }
         }
         else
         {
@@ -641,6 +647,18 @@ public sealed unsafe partial class CachedImage : IDisposable
         ? GuestRangeOverlap.Pages(Description.Data.Address, Description.Data.Size, address, size)
         : GuestRangeOverlap.Bytes(Description.Data.Address, Description.Data.Size, address, size);
 
+    // The guest range whose CPU writes change this image: the levels it holds. A streamed texture's whole
+    // chain (Description.Data) is its identity, but the rest of it lies in memory its neighbours own.
+    public GuestSpan WatchedRange => Description.HeldGuestRange;
+
+    public bool WatchedOverlaps(ulong address, ulong size, bool pages = false)
+    {
+        var range = WatchedRange;
+        return pages
+            ? GuestRangeOverlap.Pages(range.Address, range.Size, address, size)
+            : GuestRangeOverlap.Bytes(range.Address, range.Size, address, size);
+    }
+
     public bool GpuOverlaps(ulong address, ulong size) => IsGpuModified && Overlaps(address, size);
 
     public bool SafeToDownload => IsGpuModified && !IsBufferModified && !IsCpuDirty;
@@ -664,8 +682,8 @@ public sealed unsafe partial class CachedImage : IDisposable
     public ulong HashGuestEdges()
     {
         const ulong pageMask = TrackerLayout.PageBytes - 1;
-        var range = Description.Data;
-        var end = range.Address + GuestReadSize;
+        var range = WatchedRange;
+        var end = Math.Min(range.End, Description.Data.Address + GuestReadSize);
         var headEnd = Math.Min(end, (range.Address + pageMask) & ~pageMask);
         var tailBegin = Math.Max(range.Address, end & ~pageMask);
         var headSize = headEnd - range.Address;

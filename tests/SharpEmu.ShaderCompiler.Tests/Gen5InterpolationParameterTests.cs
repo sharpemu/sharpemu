@@ -320,9 +320,45 @@ public sealed class Gen5InterpolationParameterTests
         ValidateWhenAvailable(shader.Spirv);
     }
 
+    [Theory]
+    [InlineData(0x3u, false)]
+    [InlineData(0x3u, true)]
+    [InlineData(0x12u, false)]
+    [InlineData(0x12u, true)]
+    public void SampleRateBarycentrics_ReadTheSampleIdUnlessTheDrawShadesOncePerPixel(uint inputs, bool perPixel)
+    {
+        const uint interpolateAtSample = 77, interpolateAtOffset = 78;
+        var request = Request(0, custom: true, inputs: inputs, perPixelSamples: perPixel);
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var instructions = Instructions(shader.Spirv);
+        var sampleIds = instructions.Count(instruction => instruction.Opcode == SpirvOp.Decorate &&
+            instruction.Operands[1] == (uint)SpirvDecoration.BuiltIn && instruction.Operands[2] == (uint)SpirvBuiltIn.SampleId);
+        var sampleRate = instructions.Count(instruction => instruction.Opcode == SpirvOp.Capability &&
+            instruction.Operands[0] == (uint)SpirvCapability.SampleRateShading);
+        var atSample = instructions.Count(instruction => instruction.Opcode == SpirvOp.ExtInst && instruction.Operands[3] == interpolateAtSample);
+        var atOffset = instructions.Count(instruction => instruction.Opcode == SpirvOp.ExtInst && instruction.Operands[3] == interpolateAtOffset);
+        if (perPixel)
+        {
+            Assert.Equal(0, sampleIds);
+            Assert.Equal(0, sampleRate);
+            Assert.Equal(0, atSample);
+            // PERSP_SAMPLE (bit 0) and PERSP_CENTER (bit 1) each read at the pixel center.
+            Assert.True(atOffset >= 1);
+        }
+        else
+        {
+            Assert.Equal(1, sampleIds);
+            Assert.Equal(1, sampleRate);
+            Assert.True(atSample >= 1);
+        }
+
+        ValidateWhenAvailable(shader.Spirv);
+    }
+
     private static ShaderCompileRequest Request(
         uint selector, bool custom, uint inputs = 2, string opcode = "VInterpMovF32",
-        uint inputCntl = 0x401, bool supportsPerVertex = true, uint? enabledInputs = null, bool frontFaceAllBits = false)
+        uint inputCntl = 0x401, bool supportsPerVertex = true, uint? enabledInputs = null, bool frontFaceAllBits = false,
+        bool perPixelSamples = false)
     {
         var interpolation = new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Vintrp, opcode,
             [selector], [Gen5Operand.Vector(selector)], [Gen5Operand.Vector(4)], new Gen5InterpolationControl(1, 2));
@@ -336,6 +372,7 @@ public sealed class Gen5InterpolationParameterTests
             PixelCustomInterpolationMask = custom ? 2u : 0u,
             SupportsPerVertexPixelInputs = supportsPerVertex,
             PixelFrontFaceAllBits = frontFaceAllBits,
+            PixelPerPixelSampleInputs = perPixelSamples,
         };
     }
 

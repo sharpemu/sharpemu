@@ -114,7 +114,8 @@ public sealed partial class ResourceTracker
             return false;
 
         var key = scaled.Operands[0];
-        var bound = BoundBySamplerLoads(DenseKeyBound(key), heapHandle, tableOffset, out var samplerHeapHandle);
+        var loadBlock = _graph.ControlFlow.BlockOf(_plan.Memory[reads[0].MemoryIndex].Pc);
+        var bound = BoundBySamplerLoads(DenseKeyBound(key, loadBlock), heapHandle, tableOffset, out var samplerHeapHandle);
         var waveIndexed = TryCreateWaveIndexedImageSelector(key, reads);
         if (bound == 0 && waveIndexed is null)
         {
@@ -222,10 +223,10 @@ public sealed partial class ResourceTracker
         return bound;
     }
 
-    private uint DenseKeyBound(ScalarValue key)
+    private uint DenseKeyBound(ScalarValue key, int loadBlock)
     {
         if (key.Kind == ScalarValueKind.Operation && key.Operation == ScalarOperation.FindLowestBit32 &&
-            _graph.HasNonZeroBitScanInput(key))
+            _graph.ExcludesNoBitScanResult(key, loadBlock))
             return 32;
 
         if (!_uses.TryGetValue(key, out var uses))

@@ -6,6 +6,16 @@ namespace SharpEmu.Libs.Gpu.Buffers;
 // Tracks allocation bounds without moving buffers or changing their owners.
 internal struct BufferMergeRange(ulong begin, ulong end, ulong limitBegin, ulong limitEnd)
 {
+    // A buffer this large is never grown, and one that a request only partly overlaps is trimmed instead of merged.
+    public const ulong LargeBufferSize = 1UL << 30;
+
+    // Growth stops here: a range that reaches the limit by merging alone is not grown further.
+    public ulong SizeLimit { get; init; } = ulong.MaxValue;
+
+    // Growth and stream expansion never cross these addresses (a large neighbour, or the point a buffer is trimmed at).
+    public ulong NeighborFloor { get; init; }
+    public ulong NeighborCeiling { get; init; } = ulong.MaxValue;
+
     private int _streamScore;
     private bool _grewBuffer;
 
@@ -41,10 +51,12 @@ internal struct BufferMergeRange(ulong begin, ulong end, ulong limitBegin, ulong
         {
             _grewBuffer = true;
             // Whole caching pages: the registry refuses an unaligned range.
+            // Growth never passes SizeLimit: a buffer past the large-buffer size is trimmed, not grown.
             var growth = (bufferEnd - bufferBegin) & ~pageMask;
+            growth = Math.Min(growth, Room() & ~pageMask);
             if (appendsToBuffer)
             {
-                var ceiling = Math.Min(limitEnd & ~pageMask, PageOwnerTable.AddressSpaceSize);
+                var ceiling = Math.Min(Math.Min(limitEnd & ~pageMask, PageOwnerTable.AddressSpaceSize), NeighborCeiling & ~pageMask);
                 if (End < ceiling)
                 {
                     End += Math.Min(growth, ceiling - End);
@@ -52,7 +64,7 @@ internal struct BufferMergeRange(ulong begin, ulong end, ulong limitBegin, ulong
             }
             else
             {
-                var floor = Math.Max((limitBegin + pageMask) & ~pageMask, minimumBegin);
+                var floor = Math.Max(Math.Max((limitBegin + pageMask) & ~pageMask, minimumBegin), (NeighborFloor + pageMask) & ~pageMask);
                 if (Begin > floor)
                 {
                     Begin -= Math.Min(growth, Begin - floor);
@@ -68,9 +80,9 @@ internal struct BufferMergeRange(ulong begin, ulong end, ulong limitBegin, ulong
 
         HasStreamExpansion = true;
         const ulong expansionSize = GuestBufferCache.CachingPageSize * 128;
-        if (expandsRight)
+        if (expandsRight && End < NeighborCeiling)
         {
-            End += Math.Min(expansionSize, PageOwnerTable.AddressSpaceSize - End);
+            End += Math.Min(Math.Min(expansionSize, Room()), Math.Min(PageOwnerTable.AddressSpaceSize - End, NeighborCeiling - End));
         }
 
         if (!expandsLeft)
@@ -78,13 +90,16 @@ internal struct BufferMergeRange(ulong begin, ulong end, ulong limitBegin, ulong
             return grewLeft;
         }
 
-        if (Begin > minimumBegin)
+        var expansionFloor = Math.Max(minimumBegin, (NeighborFloor + pageMask) & ~pageMask);
+        if (Begin > expansionFloor)
         {
-            Begin -= Math.Min(expansionSize, Begin - minimumBegin);
+            Begin -= Math.Min(Math.Min(expansionSize, Room()), Begin - expansionFloor);
         }
 
         return true;
     }
 
     public void IncludeEarlierBuffer(ulong bufferBegin) => Begin = Math.Min(Begin, bufferBegin);
+
+    private readonly ulong Room() => SizeLimit > End - Begin ? SizeLimit - (End - Begin) : 0;
 }

@@ -39,7 +39,7 @@ public static partial class ImageRequestBuilders
         public void Dispose() => _rejectInvalidDescriptors--;
     }
 
-    private static Exception InvalidDescriptor(string message) =>
+    internal static Exception InvalidDescriptor(string message) =>
         _rejectInvalidDescriptors > 0 ? new TextureDescriptorRejectedException(message) : SubmissionScheduler.Fatal(message);
     internal static ShaderImageShape ShapeOf(ImageResource image) => new(
         Volume: image.Dimension == ImageDimension.Dim3D,
@@ -190,7 +190,7 @@ public static partial class ImageRequestBuilders
         ulong shaderHash, int imageIndex, uint firstLevel)
     {
         // The image's levels count from its first resident guest level.
-        var baseLevel = descriptor.BaseLevel - firstLevel;
+        var baseLevel = Math.Max(descriptor.BaseLevel, firstLevel) - firstLevel;
         var mapping = shape.Storage || shaderConversion ? default :
             ViewFormatRules.ComponentMapping(DestinationSwizzle(descriptor), GuestPixelFormats.HostComponentOrder(descriptor.Format));
         var usage = shape.Storage ? ImageUsageFlags.StorageBit : ImageUsageFlags.SampledBit;
@@ -274,6 +274,15 @@ public static partial class ImageRequestBuilders
     private readonly record struct TextureKey(uint W0, uint W1, uint W2, uint W3, uint W4, uint W5, uint W6, uint W7, ShaderImageShape Shape);
 
     private const int TextureCacheLimit = 8192;
+    // Null-binding warnings: one line per distinct shader, image slot and descriptor, with no total cap. TryAdd on a
+    // concurrent dictionary keeps the repeat check cheap.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(ulong Hash, int Image, int Case, TextureKey Words), byte> _nullTextureWarnings = new();
+
+    private static bool FirstNullTextureWarning(ulong shaderHash, int imageIndex, int warningCase, ReadOnlySpan<uint> words)
+    {
+        var key = new TextureKey(words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7], default);
+        return _nullTextureWarnings.TryAdd((shaderHash, imageIndex, warningCase, key), 0);
+    }
 
     // Every texture binding of every draw resolves its T# here, and the tiled layout math
     // allocates several arrays each time; the result depends only on the words and shape
@@ -324,10 +333,14 @@ public static partial class ImageRequestBuilders
         var baseLevel = descriptor.BaseLevel;
         var lastLevel = descriptor.LastLevel;
         var type = TextureType(descriptor.Type);
+        // A 1D T# has no height: the hardware ignores the field, and games leave stale bits in it (Horizon Zero Dawn
+        // binds a 1D array T# reading 2352 rows for a texture its shader never samples).
+        if (type is GuestImageType.Color1D or GuestImageType.Color1DArray)
+            height = 1;
         // The hardware addresses a texture by its T#'s type whatever dimension the instruction names: a 2D instruction
         // reads a 1D texture's single row, and a 1D instruction reads a 2D texture one texel high. A Vulkan view needs an
         // image of its own dimension, so a linear one-row texture is made in the dimension the shader reads it by.
-        if (descriptor.Height == 0 && descriptor.TileMode == GuestTileMode.Linear &&
+        if (height == 1 && descriptor.TileMode == GuestTileMode.Linear &&
             !shape.Storage && !shape.Volume && !shape.Cube && !shape.Multisampled)
         {
             type = (type, shape.OneDimensional) switch
@@ -368,6 +381,15 @@ public static partial class ImageRequestBuilders
         var viewLevels = multisampled ? 1 : viewLastLevel - baseLevel + 1;
         var depth = descriptor.Depth + 1;
         var format = descriptor.Format;
+        // An FMASK with one fragment maps every sample to fragment 0, which is what a null texture reads: the host keeps
+        // multisampled color uncompressed and has no FMASK surface to bind.
+        if (format is GuestPixelFormat.Fmask8S2F1 or GuestPixelFormat.Fmask8S4F1 or GuestPixelFormat.Fmask8S8F1 or
+            GuestPixelFormat.Fmask16S16F1)
+        {
+            if (SharpEmu.HLE.BranchPathCounters.Enabled)
+                SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.NullFmaskOneFragment);
+            return NullTextureResolution(shape);
+        }
         var surfaceFormat = TextureTransferLayout.SurfaceFormat(format);
         var shaderConversion = surfaceFormat.ConversionFormat != GuestPixelFormat.Invalid;
         var volume = type == GuestImageType.Color3D;
@@ -398,6 +420,24 @@ public static partial class ImageRequestBuilders
         }
         else
         {
+            // The hardware has no swizzle for this format (a depth swizzle of a block-compressed format): the T# describes
+            // no texture, and a shader that sampled it would fault on the console too. Games leave such words in slots
+            // their shaders skip (Horizon Zero Dawn 0x1A6BA386452A2E45), so it binds as null.
+            if (!volume && tile != GuestTileMode.Linear && !TileGeometry.TryGetTextureBlockLayout(format, tile, false, out _))
+            {
+                if (FirstNullTextureWarning(shaderHash, imageIndex, 0, padded))
+                {
+                    Console.Error.WriteLine(
+                        $"[GPU][WARN] Texture descriptor with no hardware layout binds as null: hash=0x{shaderHash:X16} image={imageIndex} " +
+                        $"address=0x{address:X} type={type} format={format} extent={width}x{height} tile={tile} " +
+                        $"words={string.Join(",", padded.ToArray().Select(word => word.ToString("X8")))}");
+                }
+
+                if (SharpEmu.HLE.BranchPathCounters.Enabled)
+                    SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.NullNoHardwareLayout);
+                return NullTextureResolution(shape);
+            }
+
             pitch = TileGeometry.TexturePitch(format, width, tile);
             size = TileGeometry.TextureTotalSize(format, width, height, volume ? depth : imageLayers, levels, tile, volume);
         }
@@ -463,10 +503,20 @@ public static partial class ImageRequestBuilders
         // streamed texture has not even mapped them: the request holds only the levels from there.
         // The image cache returns it to the whole chain when that memory is mapped, so a texture view
         // of a lower mip of a rendered or fully loaded chain stays the same image (WithWholeMipChain).
-        var firstLevel = !storage && !volume && samples == 1 && baseLevel > 0 && baseLevel < levels &&
-                         description.Metadata.Kind == MetadataKind.None && !description.IsDepth
-            ? baseLevel
-            : 0u;
+        // A streamed texture also keeps BASE_LEVEL at 0 and raises MIN_LOD: the hardware never samples below
+        // floor(MIN_LOD), and the levels under it are not mapped (Horizon Zero Dawn). The view keeps one level at least.
+        var firstLevel = 0u;
+        if (!storage && !volume && samples == 1 && description.Metadata.Kind == MetadataKind.None && !description.IsDepth)
+        {
+            firstLevel = Math.Max(baseLevel, descriptor.MinLod / 256);
+            firstLevel = Math.Min(firstLevel, Math.Min(viewLastLevel, levels - 1));
+            if (firstLevel > baseLevel)
+            {
+                if (SharpEmu.HLE.BranchPathCounters.Enabled)
+                    SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.MinLodFirstLevel);
+                viewLevels = viewLastLevel - firstLevel + 1;
+            }
+        }
         if (firstLevel != 0)
         {
             description.FirstLevel = firstLevel;
@@ -493,6 +543,26 @@ public static partial class ImageRequestBuilders
                 description.Metadata.ColorMetadataBaseLayer = volume ? 0 : view.BaseLayer;
             }
         }
+        // A T# whose texels lie outside guest GPU memory cannot name a texture the game wrote: it is a table entry the
+        // shader loads but does not sample on this draw (stale or never initialized). It binds as null, as a T# with a
+        // zero address does, instead of stopping on the image store's range check.
+        if (!description.Data.IsValid ||
+            (description.HasStencil && !description.Stencil.IsValid) ||
+            (description.Metadata.Kind != MetadataKind.None && !description.Metadata.Range.IsValid))
+        {
+            if (SharpEmu.HLE.BranchPathCounters.Enabled)
+                SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.NullOutsideGpuMemory);
+            if (FirstNullTextureWarning(shaderHash, imageIndex, 1, padded))
+            {
+                Console.Error.WriteLine(
+                    $"[GPU][WARN] Texture descriptor outside guest GPU memory binds as null: hash=0x{shaderHash:X16} image={imageIndex} " +
+                    $"address=0x{description.Data.Address:X} size=0x{description.Data.Size:X} type={type} format={description.GuestFormat} " +
+                    $"extent={width}x{height} tile={tile} words={string.Join(",", padded.ToArray().Select(word => word.ToString("X8")))}");
+            }
+
+            return NullTextureResolution(shape);
+        }
+
         var request = new ImageRequest(description, view, storage ? ImageRole.StorageImage : ImageRole.Texture);
         if (ImageClearTrace.Enabled && volume)
         {

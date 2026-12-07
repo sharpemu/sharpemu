@@ -208,6 +208,30 @@ public sealed class Gen5ImageTests
     }
 
     [Theory]
+    [InlineData("ImageGather4")]
+    [InlineData("ImageGather4Lz")]
+    [InlineData("ImageGather4O")]
+    public void ImageGatherOnAVolumeSamplesTheFootprintThroughTheSampler(string opcode)
+    {
+        var module = CompileImageOperation(opcode, dimension: 2, descriptorType: 10, unifiedFormat: 22u);
+        Gen5MipStatisticsTests.ValidateWhenAvailable(module);
+        var instructions = ReadSpirvInstructions(module);
+
+        var imageType = Assert.Single(instructions, item => item.Opcode == SpirvOp.TypeImage);
+        Assert.Equal((uint)SpirvImageDim.Dim3D, imageType.Operands[2]);
+        Assert.DoesNotContain(instructions, item => item.Opcode == SpirvOp.ImageGather);
+        Assert.DoesNotContain(instructions, item => item.Opcode == SpirvOp.ImageDrefGather);
+        // Each texel centre goes through the sampler, which applies its own wrap or border mode: no texel fetch, no clamp.
+        Assert.DoesNotContain(instructions, item => item.Opcode == SpirvOp.ImageFetch);
+        var samples = instructions.Where(item => item.Opcode == SpirvOp.ImageSampleExplicitLod).ToArray();
+        Assert.Equal(4, samples.Length);
+        // Result type, result id, sampled image, coordinates, the Lod operand mask and level 0.
+        Assert.All(samples, sample => Assert.Equal(2u, sample.Operands[4]));
+        const uint glslSClamp = 45;
+        Assert.DoesNotContain(instructions, item => item.Opcode == SpirvOp.ExtInst && item.Operands[3] == glslSClamp);
+    }
+
+    [Theory]
     [InlineData(0xFACu, 0xFu, 4, 5, 6, 7)]
     [InlineData(0x9F5u, 0xFu, 7, 4, 5, 6)]
     [InlineData(0xF2Eu, 0xFu, 6, 5, 4, 7)]

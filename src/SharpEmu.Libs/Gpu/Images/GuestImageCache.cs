@@ -30,6 +30,8 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     private readonly GpuTiler _tiler;
     private PackedColorConverter? _packedColors;
     internal PackedColorConverter PackedColors => _packedColors ??= new(_device, _scheduler);
+    private MixedSampleColorResolver? _mixedSamples;
+    internal MixedSampleColorResolver MixedSamples => _mixedSamples ??= new(_device, _scheduler, _backing);
     private readonly GuestBufferCache _bufferCache;
     private readonly IGuestBackedSpace _backing;
     private readonly SlotTable<CachedImage> _slots = new();
@@ -57,6 +59,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         _reportAllocationFailure = () => ReportImageMemory("allocation-failure", true);
         _scheduler = scheduler;
         _pages = pages;
+        pages.RegisterWatchDescriber(DescribeImageWatches);
         _bufferCache = bufferCache;
         _backing = backing;
         _readbackLinearImages = readbackLinearImages;
@@ -64,6 +67,63 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         _tiler = new GpuTiler(device, scheduler, size => bufferCache.GetTransferRing(GpuBufferUsage.Stream, size));
         _backingPool = ImageBackingPool.Enabled ? new ImageBackingPool(device) : null;
         device.ReleaseIdleMemory = ReleaseIdleMemoryOnAllocationFailure;
+    }
+
+    // Diagnostic for a page whose watch count overflowed. It runs on the failing thread, which may hold the cache lock,
+    // so it reads the slots without locking and prints whatever it can.
+    internal string DescribeImageWatches(ulong address)
+    {
+        const int MaxLines = 200;
+        var text = new System.Text.StringBuilder();
+        try
+        {
+            var page = address & ~(TrackerLayout.PageBytes - 1);
+            var pageEnd = page + TrackerLayout.PageBytes;
+            var total = 0;
+            var groups = new Dictionary<(ulong Address, ulong Size, Format Format), int>();
+            var lines = new List<string>();
+            _slots.ForEach((identifier, image) =>
+            {
+                if (!image.IsWatched || image.WatchBegin >= pageEnd || image.WatchEnd <= page)
+                {
+                    return;
+                }
+
+                total++;
+                var description = image.Description;
+                groups[(description.Data.Address, description.Data.Size, description.PixelFormat)] =
+                    groups.GetValueOrDefault((description.Data.Address, description.Data.Size, description.PixelFormat)) + 1;
+                if (lines.Count >= MaxLines)
+                {
+                    return;
+                }
+
+                var held = description.HeldGuestRange;
+                var uses = image.Uses;
+                lines.Add($"  slot={identifier.Index}/{identifier.Generation} data=0x{description.Data.Address:X}+0x{description.Data.Size:X} " +
+                    $"held=0x{held.Address:X}+0x{held.Size:X} watch=0x{image.WatchBegin:X}..0x{image.WatchEnd:X} first_level={description.FirstLevel} " +
+                    $"levels={description.Resources.Levels} layers={description.Resources.Layers} extent={description.Extent.Width}x{description.Extent.Height}x{description.Extent.Depth} " +
+                    $"type={description.Type} format={description.PixelFormat} tile={description.TileMode} samples={description.Samples} " +
+                    $"uses=[texture={uses.Texture} storage={uses.Storage} render_target={uses.RenderTarget} depth={uses.DepthTarget}] " +
+                    $"gpu_modified={image.IsGpuModified} last_access_tick={image.LastAccessTick}");
+            });
+            text.AppendLine($"GuestImageCache: {total} registered image(s) watch the page at 0x{page:X16} ({lines.Count} listed)");
+            foreach (var line in lines)
+            {
+                text.AppendLine(line);
+            }
+
+            foreach (var ((groupAddress, groupSize, format), count) in groups.OrderByDescending(group => group.Value))
+            {
+                text.AppendLine($"  group data=0x{groupAddress:X}+0x{groupSize:X} format={format} count={count}");
+            }
+        }
+        catch (Exception exception)
+        {
+            text.AppendLine($"GuestImageCache describer failed: {exception.GetType().Name}: {exception.Message}");
+        }
+
+        return text.ToString().TrimEnd();
     }
 
     public ulong TotalUsedMemory => _totalUsedMemory;
@@ -114,6 +174,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         _slots.ForEach((_, image) => image.Dispose());
         _backingPool?.Dispose();
         _packedColors?.Dispose();
+        _mixedSamples?.Dispose();
         _tiler.Dispose();
         _blit.Dispose();
     }
@@ -340,6 +401,14 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
                 ReleaseImage(result);
                 result = ResourceSlotIdentifier.Invalid;
             }
+            else if (IsUnmappedSupersetOfStreamedChain(request, resolved))
+            {
+                // The image holds finer levels of the chain than the request needs, and the game streamed them out: a refresh
+                // of it would read unmapped memory. The request's own image holds only the levels still mapped.
+                resolved.Binding.NeedsRebind |= resolved.Binding.IsBound || resolved.Binding.IsTarget;
+                ReleaseImage(result);
+                result = ResourceSlotIdentifier.Invalid;
+            }
             else if (!resolved.SupportsViewType(request.View) &&
                      resolved.Description.Extent.Height == 1 && resolved.Description.Extent.Depth == 1 &&
                      ((resolved.Backing.ImageType == ImageType.Type1D &&
@@ -501,6 +570,23 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         }
 
         return false;
+    }
+
+    // A read-only copy of a streamed chain that starts at a finer level than the request serves it through a rebased view
+    // only while the memory of its levels stays mapped. The levels the copy holds are those of its held range.
+    private bool IsUnmappedSupersetOfStreamedChain(in ImageRequest request, CachedImage cached)
+    {
+        if (request.Role != ImageRole.Texture || request.Description.FirstLevel == 0 || cached.Description.FirstLevel >= request.Description.FirstLevel ||
+            cached.IsGpuModified || cached.IsBufferModified || cached.Uses.RenderTarget || cached.Uses.Storage)
+        {
+            return false;
+        }
+
+        var held = cached.Description.HeldGuestRange;
+        var unmapped = !_backing.IsBackedRange(held.Address, held.Size);
+        if (unmapped && SharpEmu.HLE.BranchPathCounters.Enabled)
+            SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.StreamedChainReleases);
+        return unmapped;
     }
 
     // Uploads guest changes of an image that was found earlier.
@@ -972,6 +1058,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         // A write that makes this image the newer of a kept target pair changes what reads of the memory resolve to, in the
         // lookups and in the bindless heap elements of either image (VulkanVideoPresenter.RefreshChangedHeapImages).
         var newest = advanceOrder && image.KeptAlias is { Registered: true } alias && alias.GpuWriteSequence > image.GpuWriteSequence;
+        _pageOwners.NoteGpuWrite(image.Description.Data.Address, image.Description.Data.Size);
         image.MarkGpuModified(packedAttachment, firstLayer, layerCount, advanceOrder);
         if (!advanceOrder)
         {

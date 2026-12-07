@@ -24,6 +24,22 @@ public sealed class ImagePageOwnerTableTests
         Assert.False(table.MayHaveOwners(address - 4, 4));
     }
 
+    [Fact]
+    public void GpuWriteSummaryRejectsOnlyPagesNoImageWroteOnTheGpu()
+    {
+        var table = new ImagePageOwnerTable();
+        var page = ImagePageOwnerTable.BucketEntries;
+        var address = (ulong)page << ImagePageOwnerTable.PageBits;
+        table.GetOrCreate((ulong)page).Add(Owner(1));
+        Assert.False(table.MayHaveGpuWrites(address, 4));
+        table.NoteGpuWrite(address + 16, 4);
+        Assert.True(table.MayHaveGpuWrites(address, 4));
+        Assert.True(table.MayHaveGpuWrites(address - 4, 8));
+        Assert.False(table.MayHaveGpuWrites(address - 4, 4));
+        Assert.False(table.MayHaveGpuWrites(address + (1UL << ImagePageOwnerTable.PageBits), 4));
+        Assert.False(table.MayHaveGpuWrites(address, 0));
+    }
+
     private static ResourceSlotIdentifier Owner(uint index) => new(index, 1);
 
     [Fact]

@@ -45,7 +45,7 @@ public sealed class PageGuard : IDisposable
             return GuestPageProtection.Read | GuestPageProtection.Write;
         }
 
-        public int ChangeWatchCount(int delta, bool isRead, ulong address)
+        public int ChangeWatchCount(int delta, bool isRead, ulong address, PageGuard owner)
         {
             if (isRead)
             {
@@ -53,7 +53,7 @@ public sealed class PageGuard : IDisposable
                 {
                     if (ReadWatchCount != 0)
                     {
-                        OnFatal($"Cannot add a read watch. The count is at its limit at 0x{address:X16}.");
+                        owner.ReportLimit($"Cannot add a read watch. The count is at its limit at 0x{address:X16}.", address);
                     }
 
                     _value |= 0x80;
@@ -75,7 +75,7 @@ public sealed class PageGuard : IDisposable
             {
                 if (WriteWatchCount == 0x7f)
                 {
-                    OnFatal($"Cannot add a write watch. The count is at its limit at 0x{address:X16}.");
+                    owner.ReportLimit($"Cannot add a write watch. The count is at its limit at 0x{address:X16}.", address);
                 }
 
                 _value++;
@@ -135,6 +135,50 @@ public sealed class PageGuard : IDisposable
         }
 
         _addressSpace = addressSpace;
+    }
+
+    private Func<ulong, string>[] _watchDescribers = [];
+
+    // Diagnostic only: each describer names the watchers it owns on a page. They run on the failure path, on the
+    // thread that overflowed the count and inside the page block's lock, so they must not call back into this guard.
+    public void RegisterWatchDescriber(Func<ulong, string> describer)
+    {
+        lock (_blockGate)
+        {
+            _watchDescribers = [.. _watchDescribers, describer];
+        }
+    }
+
+    internal string DescribeWatchHolders(ulong address)
+    {
+        var text = new System.Text.StringBuilder();
+        foreach (var describer in Volatile.Read(ref _watchDescribers))
+        {
+            try
+            {
+                text.AppendLine(describer(address));
+            }
+            catch (Exception exception)
+            {
+                text.AppendLine($"watch describer failed: {exception.GetType().Name}: {exception.Message}");
+            }
+        }
+
+        return text.ToString();
+    }
+
+    private void ReportLimit(string message, ulong address)
+    {
+        var holders = DescribeWatchHolders(address);
+        if (holders.Length != 0)
+        {
+            message = $"{message}{Environment.NewLine}{holders}";
+        }
+
+        // OnFatal ends the process, so the text has to be out before it runs.
+        Console.Error.WriteLine(message);
+        Console.Error.Flush();
+        OnFatal(message);
     }
 
     public GuestPermissionLedger Permissions { get; } = new();
@@ -439,7 +483,7 @@ public sealed class PageGuard : IDisposable
             var address = update.BlockBase + (ulong)pageIndex * PageBytes;
             var guest = update.Guest.At(Permissions, address);
             var oldAllowedAccess = Derive(guest, pages[pageIndex].GetAllowedAccess());
-            pages[pageIndex].ChangeWatchCount(update.Track ? 1 : -1, update.IsRead, address);
+            pages[pageIndex].ChangeWatchCount(update.Track ? 1 : -1, update.IsRead, address, this);
             var newAllowedAccess = Derive(guest, pages[pageIndex].GetAllowedAccess());
             if (block.WriteRestorations is { } restorations)
             {

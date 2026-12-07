@@ -299,8 +299,8 @@ public sealed partial class GuestImageCache
             return;
         }
 
-        var imageBegin = image.Description.Data.Address;
-        var imageEnd = image.Description.Data.End;
+        var imageBegin = image.WatchedRange.Address;
+        var imageEnd = image.WatchedRange.End;
         if (imageBegin == image.WatchBegin && imageEnd == image.WatchEnd)
         {
             return;
@@ -310,7 +310,7 @@ public sealed partial class GuestImageCache
         {
             image.WatchBegin = imageBegin;
             image.WatchEnd = imageEnd;
-            _pages.AddWatch(imageBegin, image.Description.Data.Size, blockReads: false);
+            _pages.AddWatch(imageBegin, image.WatchedRange.Size, blockReads: false);
             return;
         }
 
@@ -333,7 +333,7 @@ public sealed partial class GuestImageCache
             return;
         }
 
-        var imageBegin = image.Description.Data.Address;
+        var imageBegin = image.WatchedRange.Address;
         if (imageBegin == image.WatchBegin)
         {
             return;
@@ -357,7 +357,7 @@ public sealed partial class GuestImageCache
             return;
         }
 
-        var imageEnd = image.Description.Data.End;
+        var imageEnd = image.WatchedRange.End;
         if (imageEnd == image.WatchEnd)
         {
             return;
@@ -396,7 +396,7 @@ public sealed partial class GuestImageCache
     private void UnwatchImageHead(ResourceSlotIdentifier imageIdentifier)
     {
         var image = _slots[imageIdentifier];
-        var begin = image.Description.Data.Address;
+        var begin = image.WatchedRange.Address;
         if (!image.IsWatched || begin < image.WatchBegin)
         {
             return;
@@ -419,7 +419,7 @@ public sealed partial class GuestImageCache
     private void UnwatchImageTail(ResourceSlotIdentifier imageIdentifier)
     {
         var image = _slots[imageIdentifier];
-        var end = image.Description.Data.End;
+        var end = image.WatchedRange.End;
         if (!image.IsWatched || image.WatchEnd < end)
         {
             return;
@@ -601,16 +601,22 @@ public sealed partial class GuestImageCache
                 continue;
             }
 
+            // The image shares a page with the write through its whole chain; only the levels it holds matter.
+            if (!owner.WatchedOverlaps(address, size, pages: true))
+            {
+                continue;
+            }
+
             covered = true;
-            if (owner.Overlaps(address, size))
+            if (owner.WatchedOverlaps(address, size))
             {
                 owner.InvalidateCpuWrite(address, size);
                 UnwatchImage(imageIdentifier);
                 continue;
             }
 
-            var imageBegin = owner.Description.Data.Address;
-            var imageEnd = owner.Description.Data.End;
+            var imageBegin = owner.WatchedRange.Address;
+            var imageEnd = owner.WatchedRange.End;
             if (pageEnd < imageEnd)
             {
                 UnwatchImageHead(imageIdentifier);
@@ -691,9 +697,19 @@ public sealed partial class GuestImageCache
     // so such an image is not published, unless a raw binding about to be written is exactly the image's
     // range. A formatted write takes the ownership of the whole images under it too, which then publish as
     // well. The buffer is obtained outside the lock; contents that cannot be copied are lost as before.
-    private bool PublishPartlyWrittenImages(ulong address, ulong size, bool wholeImages = false, bool exactImages = false)
+    [ThreadStatic]
+    private static long _lastPublishedBytes;
+
+    private bool PublishPartlyWrittenImages(ulong address, ulong size, bool wholeImages = false, bool exactImages = false,
+        [System.Runtime.CompilerServices.CallerMemberName] string caller = "")
     {
+        if (!_pageOwners.MayHaveGpuWrites(address, size))
+        {
+            return false;
+        }
+
         var published = false;
+        var publishedBytes = 0L;
         List<ResourceSlotIdentifier>? partlyWritten = null;
         using (var held = _lock.Hold())
         {
@@ -713,6 +729,8 @@ public sealed partial class GuestImageCache
             // Images over the same bytes publish in the order the GPU wrote them, so the buffer ends with
             // the newest contents whichever image the owner table lists first.
             partlyWritten?.Sort((left, right) => _slots[left].GpuWriteSequence.CompareTo(_slots[right].GpuWriteSequence));
+            if (SharpEmu.HLE.BranchPathCounters.Enabled)
+                TraceSelection(caller, address, size, wholeImages, exactImages, partlyWritten);
         }
 
         foreach (var imageIdentifier in partlyWritten ?? [])
@@ -722,19 +740,32 @@ public sealed partial class GuestImageCache
             {
                 if (_slots.TryGet(imageIdentifier) is not { IsGpuModified: true } image)
                 {
+                    if (SharpEmu.HLE.BranchPathCounters.Enabled)
+                        TracePublishRefused(caller, address, size, imageIdentifier, _slots.TryGet(imageIdentifier), "vanished or no longer GpuModified at the second lock");
                     continue;
                 }
 
                 range = image.Description.Data;
             }
 
+            if (SharpEmu.HLE.BranchPathCounters.Enabled)
+                GuestBufferCache.LastWriteBackRefusal = null;
             if (_bufferCache.ObtainBufferForImageWriteBack(range.Address, range.Size) is not { } buffer)
             {
+                if (SharpEmu.HLE.BranchPathCounters.Enabled)
+                {
+                    using var traced = _lock.Hold();
+                    TracePublishRefused(caller, address, size, imageIdentifier, _slots.TryGet(imageIdentifier),
+                        "ObtainBufferForImageWriteBack returned null: " + (GuestBufferCache.LastWriteBackRefusal ?? "unknown"));
+                }
+
                 continue;
             }
 
             using (var held = _lock.Hold())
             {
+                if (SharpEmu.HLE.BranchPathCounters.Enabled)
+                    _downloadRefusal = null;
                 // The buffer was obtained outside the lock, which can land held writes and run completed work:
                 // the image must still be safe to download and the newest owner of its bytes.
                 if (_slots.TryGet(imageIdentifier) is { IsGpuModified: true, SafeToDownload: true, RawWriteAfterGpuWrite: false } image &&
@@ -743,10 +774,18 @@ public sealed partial class GuestImageCache
                     image.ClearGpuModified();
                     MarkOlderOverlappingImagesOverwritten(imageIdentifier, image);
                     published = true;
+                    publishedBytes += (long)range.Size;
+                }
+                else if (SharpEmu.HLE.BranchPathCounters.Enabled)
+                {
+                    var current = _slots.TryGet(imageIdentifier);
+                    TracePublishRefused(caller, address, size, imageIdentifier, current,
+                        RecheckRefusal(current, current != null && HasNewerHandedOverImage(imageIdentifier, current)));
                 }
             }
         }
 
+        _lastPublishedBytes = publishedBytes;
         return published;
     }
 
@@ -792,7 +831,26 @@ public sealed partial class GuestImageCache
     {
         if (IsValidRange(address, size))
         {
-            PublishPartlyWrittenImages(address, size, exactImages: true);
+            if (PublishPartlyWrittenImages(address, size, exactImages: true) && SharpEmu.HLE.BranchPathCounters.Enabled)
+            {
+                SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.RawWritePublishes);
+            }
+        }
+    }
+
+    // A raw binding the shader only reads has the same need: the shader reads the image's bytes from the
+    // buffer, so a binding over part of a GPU-modified image, or exactly its range, takes its GPU contents
+    // first. A window covering the image whole and more (a heap binding) does not prove it reads the image,
+    // and publishing it would download the image every frame.
+    public void PublishImagesUnderRawRead(ulong address, ulong size)
+    {
+        if (IsValidRange(address, size))
+        {
+            if (PublishPartlyWrittenImages(address, size, exactImages: true) && SharpEmu.HLE.BranchPathCounters.Enabled)
+            {
+                SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.RawReadPublishes);
+                SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.RawReadPublishBytes, _lastPublishedBytes);
+            }
         }
     }
 

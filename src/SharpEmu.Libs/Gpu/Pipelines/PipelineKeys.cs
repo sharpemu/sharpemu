@@ -101,7 +101,10 @@ public sealed class PipelineStaticParameters : IEquatable<PipelineStaticParamete
     public bool DepthClipEnable { get => GetBool(DepthClipEnableOffset); set => SetBool(DepthClipEnableOffset, value); }
     public PrimitiveTopology Topology { get => (PrimitiveTopology)GetUInt(TopologyOffset); set => SetUInt(TopologyOffset, (uint)value); }
     public bool PrimitiveRestartEnable { get => GetBool(PrimitiveRestartOffset); set => SetBool(PrimitiveRestartOffset, value); }
-    public uint Samples { get => GetUInt(SamplesOffset); set => SetUInt(SamplesOffset, value); }
+    // The sample count sits in the low byte of its word; the color attachments' count, when mixed with a larger depth
+    // count, sits in the next byte (0 otherwise), so the layout and the recorded prewarm lists stay as they were.
+    public uint Samples { get => GetUInt(SamplesOffset) & 0xFF; set => SetUInt(SamplesOffset, (GetUInt(SamplesOffset) & ~0xFFu) | (value & 0xFF)); }
+    internal uint ColorSamples { get => (GetUInt(SamplesOffset) >> 8) & 0xFF; set => SetUInt(SamplesOffset, (GetUInt(SamplesOffset) & ~0xFF00u) | ((value & 0xFF) << 8)); }
     public bool SampleShadingEnable { get => GetBool(SampleShadingOffset); set => SetBool(SampleShadingOffset, value); }
     public bool AlphaToCoverageEnable { get => GetBool(AlphaToCoverageOffset); set => SetBool(AlphaToCoverageOffset, value); }
     public bool WithDepth { get => GetBool(WithDepthOffset); set => SetBool(WithDepthOffset, value); }

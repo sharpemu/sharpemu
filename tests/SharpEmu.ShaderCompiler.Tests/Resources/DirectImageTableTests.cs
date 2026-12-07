@@ -605,4 +605,88 @@ public sealed class DirectImageTableTests
         Assert.Same(original, snapshot);
         Assert.Same(originalSpecialization, specialization);
     }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PostScanLoopGuardExcludesTheMinusOneOffset(bool execMaskGuard)
+    {
+        var minusOne = new Gen5Operand(Gen5OperandKind.LiteralConstant, uint.MaxValue);
+        var instructions = new List<Gen5ShaderInstruction>
+        {
+            Vop2(0, "VAddU32", 12, Operand(1), Gen5Operand.Vector(0)),
+            ReadFirstLane(4, 18, 12),
+            // Loop header (pc = 8): s_ff1_i32_b32 runs before checking for -1.
+            Sop1(8, "SFF1I32B32", 19, Gen5Operand.Scalar(18)),
+        };
+        if (execMaskGuard)
+        {
+            // Horizon Zero Dawn Remastered (compute 0xDC366447C39CD54A): selects a lane mask when bit != -1, else 0,
+            // then exits the loop on s_cbranch_execz before loading the T# at (bit << 5).
+            instructions.AddRange([
+                new(12, Gen5ShaderEncoding.Vop3, "VCmpEqU32", [0u, 0u],
+                    [Gen5Operand.Scalar(19), Gen5Operand.Vector(0)], [Gen5Operand.Scalar(14)], new Gen5Vop3Control(0, 0, 0, false, 0, 14)),
+                Sopc(20, "SCmpLgI32", minusOne, Gen5Operand.Scalar(19)),
+                new(24, Gen5ShaderEncoding.Sop2, "SCselectB64", [0u],
+                    [Gen5Operand.Scalar(14), Operand(0)], [Gen5Operand.Scalar(14)], null),
+                Sop1(28, "SAndSaveexecB64", 28, Gen5Operand.Scalar(14)),
+                Branch(32, "SCbranchExecz", 12),
+            ]);
+        }
+        else
+        {
+            instructions.AddRange([
+                MoveScalar(12, 14, 0),
+                MoveScalar(20, 15, 0),
+                MoveScalar(24, 28, 0),
+                Sopc(28, "SCmpEqI32", Gen5Operand.Scalar(19), minusOne),
+                Branch(32, "SCbranchScc1", 12),
+            ]);
+        }
+
+        instructions.AddRange([
+            Sop2(36, "SLshlB32", 106, Gen5Operand.Scalar(19), Operand(5)),
+            ScalarLoad(40, 0, 4, 8, immediateOffset: 0, dynamicOffsetRegister: 106),
+            MoveVector(48, 1, 0),
+            MoveVector(52, 2, 0),
+            Image(56, "ImageLoad", 4, dmask: 1, vectorAddress: 1),
+            Sop2(64, "SLshlB32", 20, Operand(1), Gen5Operand.Scalar(19)),
+            Sop2(68, "SAndn2B32", 18, Gen5Operand.Scalar(18), Gen5Operand.Scalar(20)),
+            execMaskGuard ? Sop1(72, "SMovB64", 126, Gen5Operand.Scalar(28)) : Nop(72),
+            // Next instruction pc = 80; target pc = 8 -> wordOffset = (8 - 80) / 4 = -18.
+            Branch(76, "SBranch", -18),
+            // Exit target from Branch(32, ..., 12): 36 + 12 * 4 = 84 -> adjust exit pc to 84.
+            Nop(80),
+            MoveScalar(84, 20, 0),
+            MoveScalar(88, 21, 0),
+            MoveScalar(92, 22, 64),
+            MoveScalar(96, 23, 0),
+            BufferAccess(100, "BufferStoreDword", 20, vectorData: 4),
+            EndProgram(108),
+        ]);
+
+        var program = Program([.. instructions]);
+        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, Hash, 0, 2);
+        var selector = plan.DescriptorSources[(int)plan.Info.Images[0].Source].IndirectImage!;
+        Assert.True(selector.Dense);
+        Assert.Equal(32u, selector.KeyBound);
+        Assert.Equal(0u, selector.TableOffset);
+
+        bool ReadZeroBasedTable(ulong address, out uint word)
+        {
+            // With TableOffset == 0, an unexcluded -1 bit-scan result would read 0x1000 + 0xFFFFFFE0.
+            Assert.InRange(address, 0x1000ul, 0x1000ul + 32 * 32 - 4);
+            return ReadDescriptor(address + 344, out word);
+        }
+
+        var snapshot = new ResourceSnapshot();
+        var specialization = new ResourceSpecialization();
+        Assert.True(ResourceMaterializer.Materialize(plan, Inputs([0x1000, 0], readCleanMemory: ReadZeroBasedTable),
+            ref snapshot, ref specialization));
+        var resources = ResourceMaterializer.ApplyTo(plan, specialization);
+        var layout = BindingLayout.Allocate(resources.Info, BindingLayout.CollectUserDataRegisters(program, 0, 2),
+            false, ShaderCompileRequest.RequiresFlattenedTable(plan, resources), false);
+        var request = new ShaderCompileRequest(plan, resources, layout) { LocalSizeX = 64, ThreadCountX = 64 };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out _, out var spirvError), spirvError);
+    }
 }

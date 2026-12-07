@@ -91,4 +91,57 @@ public sealed partial class GuestImageCacheTests
         Assert.All(MaskTexelsOf(harness, maskId, maskAddress), texel => Assert.Equal(0x44444444u, texel));
         harness.Shutdown();
     }
+
+    // A read-only raw binding of exactly a GPU-written image's range reads the image's bytes: they reach memory first, and the worker
+    // check asks for the serial publication that does it.
+    [Fact]
+    public void RawReadOfExactlyAGpuImage_PublishesIt()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var maskAddress = address + 0x2000;
+        var maskId = GpuWrittenMask(harness, maskAddress, 0x11111111);
+
+        Assert.True(harness.Images.WouldPublishImagesUnderWrite(maskAddress, MaskBytes, wholeImages: false, exactImages: true));
+        harness.Worker.Run(() => harness.Images.PublishImagesUnderRawRead(maskAddress, MaskBytes));
+
+        Assert.False(harness.Image(maskId).IsGpuModified);
+        Assert.True(harness.Image(maskId).BufferHoldsGpuContents);
+        harness.Shutdown();
+    }
+
+    // A read over part of a GPU-written image publishes it as a write over part of it does.
+    [Fact]
+    public void RawReadOfPartOfAGpuImage_PublishesIt()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var maskAddress = address + 0x2000;
+        var maskId = GpuWrittenMask(harness, maskAddress, 0x11111111);
+
+        Assert.True(harness.Images.WouldPublishImagesUnderWrite(maskAddress + 0x100, 0x400, wholeImages: false, exactImages: true));
+        harness.Worker.Run(() => harness.Images.PublishImagesUnderRawRead(maskAddress + 0x100, 0x400));
+
+        Assert.False(harness.Image(maskId).IsGpuModified);
+        harness.Shutdown();
+    }
+
+    // A read window covering the image whole and more (a heap binding) does not prove it reads the image: it keeps its GPU contents.
+    [Fact]
+    public void RawReadWindowCoveringAGpuImageWhole_DoesNotPublishIt()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var maskAddress = address + 0x2000;
+        var maskId = GpuWrittenMask(harness, maskAddress, 0x11111111);
+
+        Assert.False(harness.Images.WouldPublishImagesUnderWrite(address, 0x10000, wholeImages: false, exactImages: true));
+        harness.Worker.Run(() => harness.Images.PublishImagesUnderRawRead(address, 0x10000));
+
+        Assert.True(harness.Image(maskId).IsGpuModified);
+        harness.Shutdown();
+    }
 }

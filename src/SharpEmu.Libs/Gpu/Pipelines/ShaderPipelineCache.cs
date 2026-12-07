@@ -214,6 +214,17 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         int baseVertexUserData = -1) =>
         GetGraphicsProgramsCore(banks, targetExportMapping, pixelActive, depthBound, startInstanceUserData, baseVertexUserData);
 
+    // sampleShading: how the draw's pixel program reads its sample inputs (DrawSampleShading).
+    public GraphicsPrograms GetGraphicsPrograms(
+        RegisterBanks banks,
+        ReadOnlySpan<ColorComponentMap> targetExportMapping,
+        bool pixelActive,
+        bool depthBound,
+        int startInstanceUserData,
+        int baseVertexUserData,
+        DrawSampleShading sampleShading) =>
+        GetGraphicsProgramsCore(banks, targetExportMapping, pixelActive, depthBound, startInstanceUserData, baseVertexUserData, sampleShading);
+
     public GraphicsPrograms GetMeshGraphicsPrograms(
         RegisterBanks banks,
         UserConfigRegisters userConfig,
@@ -315,14 +326,14 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 
     private bool TryKeepGraphicsPrograms(RegisterBanks banks, KeptGraphicsPrograms kept, ulong programsStamp, ulong vertexUserDataStamp, ulong pixelUserDataStamp, ulong interfaceStamp,
         ReadOnlySpan<ColorComponentMap> targetExportMapping, bool pixelActive, bool depthBound, int startInstanceUserData, int baseVertexUserData,
-        out GraphicsPrograms programs)
+        DrawSampleShading sampleShading, out GraphicsPrograms programs)
     {
         programs = null!;
         if (_registry.HasFrontend)
             return false;
         if (kept.Programs is not { } previous || kept.ProgramsStamp != programsStamp || kept.VertexUserDataStamp != vertexUserDataStamp ||
             kept.PixelUserDataStamp != pixelUserDataStamp || kept.InterfaceStamp != interfaceStamp || kept.PixelActive != pixelActive ||
-            kept.DepthBound != depthBound || kept.StartInstanceUserData != startInstanceUserData || kept.BaseVertexUserData != baseVertexUserData ||
+            kept.DepthBound != depthBound || kept.SampleShading != sampleShading || kept.StartInstanceUserData != startInstanceUserData || kept.BaseVertexUserData != baseVertexUserData ||
             kept.Registrations != ShaderHeaderRegistry.Registrations || kept.ExportMappingCount != targetExportMapping.Length ||
             !targetExportMapping.SequenceEqual(kept.ExportMapping.AsSpan(0, kept.ExportMappingCount)))
         {
@@ -383,7 +394,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         bool pixelActive,
         bool depthBound,
         int startInstanceUserData,
-        int baseVertexUserData)
+        int baseVertexUserData,
+        DrawSampleShading sampleShading = default)
     {
         var programsStamp = banks.Stamp(RegisterStamp.ShaderPrograms);
         var vertexUserDataStamp = banks.Stamp(RegisterStamp.VertexUserData);
@@ -391,14 +403,14 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         var interfaceStamp = banks.Stamp(RegisterStamp.ColorTargets, RegisterStamp.ShaderInterface);
         var keptGraphics = _keptGraphics ??= new KeptGraphicsPrograms();
         if (TryKeepGraphicsPrograms(banks, keptGraphics, programsStamp, vertexUserDataStamp, pixelUserDataStamp, interfaceStamp, targetExportMapping, pixelActive, depthBound, startInstanceUserData,
-            baseVertexUserData, out var keptPrograms))
+            baseVertexUserData, sampleShading, out var keptPrograms))
         {
             _graphicsKept.Increment();
             return keptPrograms;
         }
 
         return ResolveGraphicsPrograms(banks, targetExportMapping, pixelActive, depthBound, startInstanceUserData, baseVertexUserData,
-            programsStamp, vertexUserDataStamp, pixelUserDataStamp, interfaceStamp, keptGraphics, null);
+            programsStamp, vertexUserDataStamp, pixelUserDataStamp, interfaceStamp, keptGraphics, null, sampleShading);
     }
 
     private GraphicsPrograms ResolveGraphicsPrograms(
@@ -413,7 +425,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         ulong pixelUserDataStamp,
         ulong interfaceStamp,
         KeptGraphicsPrograms? keptGraphics,
-        MeshDrawConfiguration? mesh)
+        MeshDrawConfiguration? mesh,
+        DrawSampleShading sampleShading = default)
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramPreparation);
         var vertex = banks.Shader.Vertex;
@@ -476,7 +489,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         var pushDataCursor = 0u;
         if (pixelSource is not null)
         {
-            var pixelOptions = pair.PixelInput.OptionsFor(pixelInfo!, pixelOutputs, shaderInterface, borrowedPixel);
+            var pixelOptions = pair.PixelInput.OptionsFor(pixelInfo!, pixelOutputs, shaderInterface, borrowedPixel, sampleShading);
             if (!TryPreparePairProgram(pixelSource, pixelOptions, pair.Pixel, pair.PixelInput.Info, 0, ref pushDataCursor, out pixelProgramHandle, out pixelStage))
                 return new GraphicsPrograms { Available = false };
         }
@@ -567,6 +580,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             KeepGraphicsPrograms(keptGraphics, programs, programsStamp, vertexUserDataStamp, pixelUserDataStamp, interfaceStamp,
                 blendDependent ? banks.Stamp(RegisterStamp.PipelineState) : 0, pixelActive ? PixelOutputBlend(context) : 0, targetExportMapping, pixelActive,
                 depthBound, startInstanceUserData, baseVertexUserData, ShaderHeaderRegistry.Registrations);
+            keptGraphics.SampleShading = sampleShading;
         }
 
         return programs;
@@ -634,7 +648,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         if (kept.Entry is { } entry && staticInputs is not null && ReferenceEquals(kept.StaticInputs, staticInputs) && kept.Hash == source.Hash &&
             kept.UserDataCount == source.UserData.Length && kept.RequiredOutputs == requiredOutputs && kept.StartInstance == startInstance && kept.BaseVertex == baseVertex &&
             kept.IeeeMode == ieeeMode && kept.PackedParameterMask == options.PackedParameterMask &&
-            kept.Registrations == ShaderHeaderRegistry.Registrations)
+            kept.PerPixelSamples == options.PixelPerPixelSampleInputs && kept.SampleZeroState == options.PixelSampleZeroState && kept.Registrations == ShaderHeaderRegistry.Registrations)
         {
             _pairEntryHits.Increment();
             if (_programs.TryGetProgramForEntryForOperation(entry, source, options, _strictShaders, ref pushDataCursor, out program, out stage, out var rejection))
@@ -662,6 +676,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         kept.StartInstance = startInstance;
         kept.BaseVertex = baseVertex;
         kept.IeeeMode = ieeeMode;
+        kept.PerPixelSamples = options.PixelPerPixelSampleInputs;
+        kept.SampleZeroState = options.PixelSampleZeroState;
         kept.Registrations = ShaderHeaderRegistry.Registrations;
         return true;
     }
@@ -1941,7 +1957,9 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         parameters.Topology = topology;
         parameters.PrimitiveRestartEnable = primitiveRestartEnabled;
         parameters.Samples = samples;
-        parameters.SampleShadingEnable = pixelActive && samples > 1 && pixelInput!.SampleShading;
+        // Mixed attachments: the pixel program runs per pixel into the smaller color attachments.
+        parameters.ColorSamples = rendering.ColorSamples;
+        parameters.SampleShadingEnable = pixelActive && samples > 1 && rendering.ColorSamples == 0 && rendering.SubstitutedColorSamples == 0 && pixelInput!.SampleShading;
         parameters.AlphaToCoverageEnable = pixelActive && context.ShaderInterface.AlphaToMask;
         parameters.WithDepth = withDepth;
         parameters.DepthBoundsTestEnable = depthState.DepthBoundsTestEnabled;
@@ -2130,6 +2148,7 @@ internal sealed class KeptGraphicsPrograms
     public long Registrations;
     public bool PixelActive;
     public bool DepthBound;
+    public DrawSampleShading SampleShading;
     public int StartInstanceUserData;
     public int BaseVertexUserData;
     public int ExportMappingCount;
@@ -2167,6 +2186,8 @@ internal sealed class GraphicsPairStage
     public int StartInstance;
     public int BaseVertex;
     public bool IeeeMode;
+    public bool PerPixelSamples;
+    public ulong SampleZeroState;
     public long Registrations;
 }
 
@@ -2227,17 +2248,19 @@ internal sealed class KeptPixelInput
     public uint PackedParameterMask;
     internal StageCompileOptions? CompileOptions;
 
-    internal StageCompileOptions OptionsFor(PixelInputInfo draw, Gen5PixelOutputBinding[] outputs, ShaderInterfaceRegisters registers, bool borrowed = false)
+    internal StageCompileOptions OptionsFor(PixelInputInfo draw, Gen5PixelOutputBinding[] outputs, ShaderInterfaceRegisters registers, bool borrowed = false, DrawSampleShading sampleShading = default)
     {
         var reuse = Info is not null && borrowed;
         if (reuse && CompileOptions is { PixelInfo: { } previous } options && previous.IeeeMode == draw.IeeeMode &&
             ReferenceEquals(options.PixelOutputs, outputs) && options.PixelInputEnable == registers.PixelInputEnable &&
-            options.PixelInputAddress == registers.PixelInputAddress)
+            options.PixelInputAddress == registers.PixelInputAddress && options.PixelPerPixelSampleInputs == sampleShading.Mixed &&
+            options.PixelSampleZeroState == sampleShading.SampleZero)
             return options;
         var result = new StageCompileOptions
         {
             PixelInfo = reuse ? draw.WithoutStage() : draw, PixelOutputs = outputs,
             PixelInputEnable = registers.PixelInputEnable, PixelInputAddress = registers.PixelInputAddress,
+            PixelPerPixelSampleInputs = sampleShading.Mixed, PixelSampleZeroState = sampleShading.SampleZero,
         };
         if (reuse) CompileOptions = result;
         return result;

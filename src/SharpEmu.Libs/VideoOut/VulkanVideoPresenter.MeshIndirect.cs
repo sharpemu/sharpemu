@@ -149,6 +149,7 @@ internal static unsafe partial class VulkanVideoPresenter
                         SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.PushWordCount * 4u, words);
                 }
 
+                owner.MarkGraphicsCheckpoint(command, GpuHangReport.RecordKind.MeshDraw);
                 owner._presenter._cmdDrawMeshTasks(command, 1, 1, 1);
                 _drawn = true;
                 // The arguments' buffer stays retained until the GPU has read them.
@@ -248,6 +249,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     throw SubmissionScheduler.Fatal("The indirect mesh draw lost its recording lifetime.");
                 var command = owner.BeginBatchedGuestCommands();
                 owner._gpuCommandProfile?.WriteMarker(command, VulkanCommandProfile.IntervalKind.Preparation);
+                owner.MarkGraphicsCheckpoint(command, GpuHangReport.RecordKind.MeshDraw);
                 owner._presenter._cmdDrawMeshTasksIndirect(command, resources.CommandBuffer, 0, 1, 12);
                 owner._presenter._occlusionQueries?.TraceDraw();
                 if (MeshDrawTrace.Active) MeshDrawTrace.RecordedCommand((ulong)command.Handle);

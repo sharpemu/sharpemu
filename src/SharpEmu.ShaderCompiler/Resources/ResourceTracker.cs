@@ -1124,6 +1124,8 @@ public sealed partial class ResourceTracker
         image.Read |= !write || atomic;
         image.Written |= write;
         image.Atomic |= atomic;
+        image.RawLoad |= memory.ImageRawLoad;
+        image.Gather |= memory.Opcode.StartsWith("ImageGather", StringComparison.Ordinal);
         image.Atomic64 |= atomic && IsWideImageAtomic(memory);
         image.FloatAtomic |= atomic && memory.Opcode is "ImageAtomicFmin" or "ImageAtomicFmax" or "ImageAtomicFcmpswap";
     }

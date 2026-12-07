@@ -116,6 +116,13 @@ internal static unsafe partial class VulkanVideoPresenter
                         return false;
                     }
 
+                    if (TracePrewarmItems)
+                    {
+                        Console.Error.WriteLine(
+                            $"[LOADER][INFO] graphics prewarm begin: {item.GetType().Name} identity=0x{item.Identity:X16} " +
+                            $"thread='{Thread.CurrentThread.Name}'");
+                    }
+
                     if (Prewarm(item, compiler))
                     {
                         _graphicsPrewarmCompleted.Enqueue(item.Identity);

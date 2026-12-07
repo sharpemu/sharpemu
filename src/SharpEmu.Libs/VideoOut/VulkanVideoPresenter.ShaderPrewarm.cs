@@ -18,6 +18,9 @@ internal static unsafe partial class VulkanVideoPresenter
     private sealed partial class Presenter
     {
         private const int MaxLoggedPrewarmFailures = 8;
+
+        // SHARPEMU_TRACE_PREWARM=1 logs each prewarm item before its compile, so a driver crash names the item it compiled.
+        private static readonly bool TracePrewarmItems = Environment.GetEnvironmentVariable("SHARPEMU_TRACE_PREWARM") == "1";
         private const int PrewarmProgressBatch = 256;
 
         private sealed record ShaderPrewarmCompletion(string StampPath, string CoverageStamp);
@@ -210,6 +213,13 @@ internal static unsafe partial class VulkanVideoPresenter
                         var began = Stopwatch.GetTimestamp();
                         try
                         {
+                            if (TracePrewarmItems)
+                            {
+                                Console.Error.WriteLine(
+                                    $"[LOADER][INFO] compute prewarm begin: hash=0x{item.Record.Hash:X16} shader=0x{item.Record.Address:X16} " +
+                                    $"thread='{Thread.CurrentThread.Name}'");
+                            }
+
                             compiled = PrewarmComputePipeline(item.Record, item.Code, compiler, sharedInt64Atomics, execGuardElision);
                         }
                         finally
