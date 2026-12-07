@@ -3952,8 +3952,7 @@ public static partial class KernelMemoryCompatExports
             return MemoryFault;
         alignment = alignment == 0 ? OrbisPageSize : alignment;
         if ((flags & OrbisKernelMapFixed) != 0 &&
-            (requested == 0 || !IsAligned(requested, OrbisPageSize) ||
-             !IsAligned(requested, alignment) || requested > ulong.MaxValue - length))
+            (requested == 0 || !IsAligned(requested, OrbisPageSize) || requested > ulong.MaxValue - length))
             return MemoryInvalidArgument;
 
         lock (_memoryGate)
