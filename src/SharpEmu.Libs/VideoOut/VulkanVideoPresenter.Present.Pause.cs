@@ -247,6 +247,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 PImageIndices = &imageIndex,
             };
             Result presentResult;
+            // The presentation's submission signals renderFinished; a staged one must reach the queue first.
+            Gpu.Vulkan.StagedRecording.WaitIdle();
             lock (_queueGate)
             {
                 presentResult = QueuePresentThroughHooks(&presentInfo);
