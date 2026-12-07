@@ -802,6 +802,18 @@ public sealed partial class GuestImageCache
         }
     }
 
+    // A raw binding the shader only reads has the same need: the shader reads the image's bytes from the
+    // buffer, so a binding over part of a GPU-modified image, or exactly its range, takes its GPU contents
+    // first. A window covering the image whole and more (a heap binding) does not prove it reads the image,
+    // and publishing it would download the image every frame.
+    public void PublishImagesUnderRawRead(ulong address, ulong size)
+    {
+        if (IsValidRange(address, size))
+        {
+            PublishPartlyWrittenImages(address, size, exactImages: true);
+        }
+    }
+
     // A formatted binding takes the ownership of every image under it once its buffer is obtained, while its
     // shader may write only part of the window. The images it covers whole move their contents into the
     // buffer first as well, so the bytes the shader leaves keep them.

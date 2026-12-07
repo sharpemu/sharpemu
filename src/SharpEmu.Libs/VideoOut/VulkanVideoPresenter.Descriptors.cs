@@ -655,7 +655,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     if (memo.Sources[index].MappedSize != 0)
                     {
-                        PublishImagesUnderWrite(buffers[index], memo.Sources[index].Descriptor.Address, memo.Sources[index].MappedSize);
+                        PublishImagesUnderAccess(buffers[index], memo.Sources[index].Descriptor.Address, memo.Sources[index].MappedSize);
                     }
                 }
             }
@@ -1410,7 +1410,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 var size = ClampMappedSize(range.Base, range.Size);
                 if (range.Written)
                 {
-                    PublishImagesUnderWrite(formatted: false, range.Base, size);
+                    PublishImagesUnderAccess(formatted: false, written: true, range.Base, size);
                 }
 
                 if (!found)
@@ -1545,30 +1545,32 @@ internal static unsafe partial class VulkanVideoPresenter
 
         // Publishing a partly written image can grow a buffer past this range:
         // every stage prepares here before any stage takes a buffer handle.
-        private void PublishImagesUnderWrite(BufferResource resource, ulong address, ulong size)
-        {
-            if (resource.Written)
-            {
-                PublishImagesUnderWrite(resource.Formatted, address, size);
-            }
-        }
+        // A read-only binding takes the same images as a raw write: the shader reads their bytes from memory.
+        private void PublishImagesUnderAccess(BufferResource resource, ulong address, ulong size) =>
+            PublishImagesUnderAccess(resource.Formatted, resource.Written, address, size);
 
-        private void PublishImagesUnderWrite(bool formatted, ulong address, ulong size)
+        private void PublishImagesUnderAccess(bool formatted, bool written, ulong address, ulong size)
         {
+            // Only a formatted write takes whole images; every other access publishes partly covered or exactly named ones.
+            var wholeImages = formatted && written;
             if (_worker)
             {
-                if (_imageCache.WouldPublishImagesUnderWrite(address, size, wholeImages: formatted))
+                if (_imageCache.WouldPublishImagesUnderWrite(address, size, wholeImages, exactImages: true))
                 {
                     throw Serial("image publication", resumable: true);
                 }
             }
-            else if (formatted)
+            else if (wholeImages)
             {
                 _imageCache.PublishImagesUnderFormattedWrite(address, size);
             }
-            else
+            else if (written)
             {
                 _imageCache.PublishImagesUnderRawWrite(address, size);
+            }
+            else
+            {
+                _imageCache.PublishImagesUnderRawRead(address, size);
             }
         }
 
@@ -1618,7 +1620,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 ref var memo = ref memos[index];
                 var remembered = memo.Address == descriptor.Address && memo.Requested == requested && memo.Spans == spans;
                 var size = remembered ? memo.Size : ClampMappedSize(descriptor.Address, requested, prepared, index);
-                PublishImagesUnderWrite(prepared.Resources.Info.Buffers[index], descriptor.Address, size);
+                PublishImagesUnderAccess(prepared.Resources.Info.Buffers[index], descriptor.Address, size);
                 if (remembered && memo.RegionStamp == _bufferCache.RegionStamp(descriptor.Address, requested))
                 {
                     sources[index] = (descriptor, memo.Buffer, memo.Size);

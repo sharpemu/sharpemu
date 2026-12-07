@@ -690,8 +690,8 @@ public sealed partial class GuestImageCache
     private static bool SameMetadataPlacement(in MetadataDescription cached, in MetadataDescription requested) =>
         cached.Range.Address == requested.Range.Address && cached.Kind == requested.Kind && cached.Compression == requested.Compression;
 
-    // Whether TryClearImageFromBuffer would select an image for the fill without recording anything.
-    public bool WouldPublishImagesUnderWrite(ulong address, ulong size, bool wholeImages)
+    // Whether PublishPartlyWrittenImages would publish an image for this binding, without publishing it.
+    public bool WouldPublishImagesUnderWrite(ulong address, ulong size, bool wholeImages, bool exactImages = false)
     {
         if (!IsValidRange(address, size))
         {
@@ -704,8 +704,10 @@ public sealed partial class GuestImageCache
             var image = _slots[imageIdentifier];
             var range = image.Description.Data;
             if (image.IsGpuModified && !image.DepthOwner.IsValid && image.Overlaps(address, size) &&
-                (wholeImages || address > range.Address || address + size < range.Address + range.Size) &&
-                image.SafeToDownload && !image.RawWriteAfterGpuWrite)
+                (wholeImages || (exactImages && address == range.Address && size == range.Size) ||
+                    address > range.Address || address + size < range.Address + range.Size) &&
+                image.SafeToDownload && !image.RawWriteAfterGpuWrite &&
+                (!exactImages || !HasNewerHandedOverImage(imageIdentifier, image)))
             {
                 return true;
             }
