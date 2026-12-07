@@ -274,7 +274,15 @@ public static partial class ImageRequestBuilders
     private readonly record struct TextureKey(uint W0, uint W1, uint W2, uint W3, uint W4, uint W5, uint W6, uint W7, ShaderImageShape Shape);
 
     private const int TextureCacheLimit = 8192;
-    private static int _outOfMemoryTextures;
+    // Null-binding warnings: one line per distinct shader, image slot and descriptor, with no total cap. TryAdd on a
+    // concurrent dictionary keeps the repeat check cheap.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(ulong Hash, int Image, int Case, TextureKey Words), byte> _nullTextureWarnings = new();
+
+    private static bool FirstNullTextureWarning(ulong shaderHash, int imageIndex, int warningCase, ReadOnlySpan<uint> words)
+    {
+        var key = new TextureKey(words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7], default);
+        return _nullTextureWarnings.TryAdd((shaderHash, imageIndex, warningCase, key), 0);
+    }
 
     // Every texture binding of every draw resolves its T# here, and the tiled layout math
     // allocates several arrays each time; the result depends only on the words and shape
@@ -378,6 +386,8 @@ public static partial class ImageRequestBuilders
         if (format is GuestPixelFormat.Fmask8S2F1 or GuestPixelFormat.Fmask8S4F1 or GuestPixelFormat.Fmask8S8F1 or
             GuestPixelFormat.Fmask16S16F1)
         {
+            if (SharpEmu.HLE.BranchPathCounters.Enabled)
+                SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.NullFmaskOneFragment);
             return NullTextureResolution(shape);
         }
         var surfaceFormat = TextureTransferLayout.SurfaceFormat(format);
@@ -415,7 +425,7 @@ public static partial class ImageRequestBuilders
             // their shaders skip (Horizon Zero Dawn 0x1A6BA386452A2E45), so it binds as null.
             if (!volume && tile != GuestTileMode.Linear && !TileGeometry.TryGetTextureBlockLayout(format, tile, false, out _))
             {
-                if (Interlocked.Increment(ref _outOfMemoryTextures) <= 16)
+                if (FirstNullTextureWarning(shaderHash, imageIndex, 0, padded))
                 {
                     Console.Error.WriteLine(
                         $"[GPU][WARN] Texture descriptor with no hardware layout binds as null: hash=0x{shaderHash:X16} image={imageIndex} " +
@@ -423,6 +433,8 @@ public static partial class ImageRequestBuilders
                         $"words={string.Join(",", padded.ToArray().Select(word => word.ToString("X8")))}");
                 }
 
+                if (SharpEmu.HLE.BranchPathCounters.Enabled)
+                    SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.NullNoHardwareLayout);
                 return NullTextureResolution(shape);
             }
 
@@ -500,6 +512,8 @@ public static partial class ImageRequestBuilders
             firstLevel = Math.Min(firstLevel, Math.Min(viewLastLevel, levels - 1));
             if (firstLevel > baseLevel)
             {
+                if (SharpEmu.HLE.BranchPathCounters.Enabled)
+                    SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.MinLodFirstLevel);
                 viewLevels = viewLastLevel - firstLevel + 1;
             }
         }
@@ -536,7 +550,9 @@ public static partial class ImageRequestBuilders
             (description.HasStencil && !description.Stencil.IsValid) ||
             (description.Metadata.Kind != MetadataKind.None && !description.Metadata.Range.IsValid))
         {
-            if (Interlocked.Increment(ref _outOfMemoryTextures) <= 16)
+            if (SharpEmu.HLE.BranchPathCounters.Enabled)
+                SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.NullOutsideGpuMemory);
+            if (FirstNullTextureWarning(shaderHash, imageIndex, 1, padded))
             {
                 Console.Error.WriteLine(
                     $"[GPU][WARN] Texture descriptor outside guest GPU memory binds as null: hash=0x{shaderHash:X16} image={imageIndex} " +

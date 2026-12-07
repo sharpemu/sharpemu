@@ -53,7 +53,8 @@ public sealed unsafe partial class GuestImageCache
     // only the levels from FirstLevel, and a tiled chain lays those at the start of the range with
     // level 0 last, so the mapped prefix is all the upload needs: it neither reads nor invents the
     // rest. Every other image reads its whole range.
-    private static int _unbackedReadsReported;
+    // One warning per distinct unbacked read (address, size, format, extent), with no total cap.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(ulong Address, ulong ReadSize, GuestPixelFormat Format, uint Width, uint Height, uint Depth), byte> _unbackedReadsReported = new();
 
     private static ulong GuestReadSize(in ImageDescription info, ColorTransferPlan plan)
     {
@@ -588,7 +589,8 @@ public sealed unsafe partial class GuestImageCache
                 image.GuestReadSize = readSize;
                 _tiler.RelieveScratchPressure();
                 if (!_backing.IsBackedRange(image.Description.Data.Address, readSize) &&
-                    Interlocked.Increment(ref _unbackedReadsReported) <= 32)
+                    _unbackedReadsReported.TryAdd((image.Description.Data.Address, readSize, image.Description.GuestFormat,
+                        image.Description.Extent.Width, image.Description.Extent.Height, image.Description.Extent.Depth), 0))
                 {
                     var warnDescription = image.Description;
                     Console.Error.WriteLine(

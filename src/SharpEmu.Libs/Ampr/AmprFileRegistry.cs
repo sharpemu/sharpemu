@@ -107,6 +107,8 @@ internal static class AmprFileRegistry
                 fileId = (fileId + 1) & AprIdMask;
             }
 
+            if (fileId != hashId && SharpEmu.HLE.BranchPathCounters.Enabled)
+                SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.AprIdProbes);
             _aprResolvedPathsById[fileId] = hostPath;
             _aprIdsByHostPath.Add(hostKey, fileId);
             // Demon's Souls resolves ~223k files, so ~1.5k of them share 24 bits: log a sample.

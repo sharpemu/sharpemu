@@ -811,7 +811,8 @@ internal static unsafe partial class VulkanVideoPresenter
             (image.ColorCompareView >= 0 && RuntimeDepthCompare.UsesColor(words)) ||
             (image.NativeCompareView >= 0 && !RuntimeDepthCompare.UsesColor(words)) ? NullImageWords : words;
 
-        private static int _skippedTextureWarnings;
+        // One warning per distinct shader, image slot and descriptor, with no total cap.
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<(ulong Hash, int Image, string Words), byte> _skippedTextureWarnings = new();
 
         // A direct binding is held to the rule the bindless heap applies (RejectInvalidDescriptors): the console reads a
         // T# only when an image instruction runs, and games leave words that describe no texture in slots their shaders
@@ -831,6 +832,8 @@ internal static unsafe partial class VulkanVideoPresenter
             }
             catch (TextureDescriptorRejectedException rejection)
             {
+                if (SharpEmu.HLE.BranchPathCounters.Enabled)
+                    SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.NullDirectTextureSkips);
                 ReportSkippedTexture(program, index, words, rejection.Message);
                 return ImageRequestBuilders.Texture(new uint[8], shape, program.Hash, index);
             }
@@ -838,9 +841,10 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private static void ReportSkippedTexture(ShaderProgramInfo program, int index, uint[] words, string reason)
         {
-            if (Interlocked.Increment(ref _skippedTextureWarnings) <= 32)
+            var text = string.Join(",", words.Select(word => word.ToString("X8")));
+            if (_skippedTextureWarnings.TryAdd((program.Hash, index, text), 0))
                 Console.Error.WriteLine($"[GPU][WARN] Texture descriptor that describes no texture binds as null: hash=0x{program.Hash:X16} " +
-                    $"image={index} words={string.Join(",", words.Select(word => word.ToString("X8")))} reason={reason}");
+                    $"image={index} words={text} reason={reason}");
         }
 
         private TextureResource ResolveImageBinding(ImageResource image, uint[] words, ShaderProgramInfo program, int index)
@@ -1557,6 +1561,8 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 if (_imageCache.WouldPublishImagesUnderWrite(address, size, wholeImages, exactImages: true))
                 {
+                    if (SharpEmu.HLE.BranchPathCounters.Enabled)
+                        SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.WorkerSerialImagePublication);
                     throw Serial("image publication", resumable: true);
                 }
             }

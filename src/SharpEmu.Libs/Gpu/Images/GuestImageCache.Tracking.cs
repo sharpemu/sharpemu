@@ -697,9 +697,13 @@ public sealed partial class GuestImageCache
     // so such an image is not published, unless a raw binding about to be written is exactly the image's
     // range. A formatted write takes the ownership of the whole images under it too, which then publish as
     // well. The buffer is obtained outside the lock; contents that cannot be copied are lost as before.
+    [ThreadStatic]
+    private static long _lastPublishedBytes;
+
     private bool PublishPartlyWrittenImages(ulong address, ulong size, bool wholeImages = false, bool exactImages = false)
     {
         var published = false;
+        var publishedBytes = 0L;
         List<ResourceSlotIdentifier>? partlyWritten = null;
         using (var held = _lock.Hold())
         {
@@ -749,10 +753,12 @@ public sealed partial class GuestImageCache
                     image.ClearGpuModified();
                     MarkOlderOverlappingImagesOverwritten(imageIdentifier, image);
                     published = true;
+                    publishedBytes += (long)range.Size;
                 }
             }
         }
 
+        _lastPublishedBytes = publishedBytes;
         return published;
     }
 
@@ -798,7 +804,10 @@ public sealed partial class GuestImageCache
     {
         if (IsValidRange(address, size))
         {
-            PublishPartlyWrittenImages(address, size, exactImages: true);
+            if (PublishPartlyWrittenImages(address, size, exactImages: true) && SharpEmu.HLE.BranchPathCounters.Enabled)
+            {
+                SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.RawWritePublishes);
+            }
         }
     }
 
@@ -810,7 +819,11 @@ public sealed partial class GuestImageCache
     {
         if (IsValidRange(address, size))
         {
-            PublishPartlyWrittenImages(address, size, exactImages: true);
+            if (PublishPartlyWrittenImages(address, size, exactImages: true) && SharpEmu.HLE.BranchPathCounters.Enabled)
+            {
+                SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.RawReadPublishes);
+                SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.RawReadPublishBytes, _lastPublishedBytes);
+            }
         }
     }
 

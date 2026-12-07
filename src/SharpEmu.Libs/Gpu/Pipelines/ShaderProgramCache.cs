@@ -2287,6 +2287,8 @@ internal sealed partial class ShaderProgramCache
         }
 
         ShaderCacheCounters.CountCompile();
+        if (SharpEmu.HLE.BranchPathCounters.Enabled && request.PixelSampleZeroState != 0)
+            SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.SampleZeroPrograms);
         if (RenderPhaseProfile.Enabled && request.Mesh is not null && compiled.PayloadFileExtension == "spv")
         {
             var payload = compiled.Payload;

@@ -1280,21 +1280,24 @@ public static partial class ResourceMaterializer
         return value.ToString();
     }
 
-    private const int GatherOn3DLimit = 16;
-    private static int _gatherOn3DReports;
+    private static readonly HashSet<(ulong Hash, int Image, string Words)> _gatherOn3DReports = new();
 
     // The hardware gathers 2D, cube and 2D-array images only, so a gather whose T# is 3D is a guest descriptor the instruction
-    // does not describe; the translator emulates it. At most GatherOn3DLimit lines for the whole process.
+    // does not describe; the translator emulates it. One line per distinct shader, image slot and T#.
     private static void ReportGatherOn3D(ShaderResourcePlan plan, int index, ImageResource instruction, ReadOnlySpan<uint> descriptor)
     {
-        if (Interlocked.Increment(ref _gatherOn3DReports) > GatherOn3DLimit)
+        var words = string.Join(" ", descriptor[..Math.Min(8, descriptor.Length)].ToArray().Select(word => $"{word:X8}"));
+        lock (_gatherOn3DReports)
         {
-            return;
+            if (!_gatherOn3DReports.Add((plan.Hash, index, words)))
+            {
+                return;
+            }
         }
 
         Console.Error.WriteLine(
             $"[GPU][INFO] Gather on a 3D T#: hash=0x{plan.Hash:X16} stage={plan.Stage} image={index} instruction_dimension={instruction.Dimension} " +
-            $"t_type={GuestImageFormat.ImageTypeOf(descriptor)} t_words={string.Join(" ", descriptor[..Math.Min(8, descriptor.Length)].ToArray().Select(word => $"{word:X8}"))}");
+            $"t_type={GuestImageFormat.ImageTypeOf(descriptor)} t_words={words}");
     }
 
     private static readonly HashSet<uint> NulledSampledFormats = new();

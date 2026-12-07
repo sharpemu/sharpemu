@@ -600,9 +600,9 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         }
     }
 
-    private static readonly bool SkipMixedSampleDraws =
-        Environment.GetEnvironmentVariable("SHARPEMU_SKIP_MIXED_SAMPLE_DRAWS") == "1";
-    private static int _mixedSampleDrawsLogged;
+    // Per-draw multisample diagnostics build strings on every draw: opt-in only.
+    private static readonly bool TraceMultisampleDraws =
+        Environment.GetEnvironmentVariable("SHARPEMU_TRACE_MULTISAMPLE_DRAWS") == "1";
     private static int _mixedSampleFallbackLogged;
 
     private static void NoteMixedSampleFallback(uint colorSamples, uint depthSamples)
@@ -815,7 +815,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
 
         // Diagnostic: every distinct multisampled draw setup, with the registers that decide per-sample shading and
         // where the samples lie (DB_EQAA.PS_ITER_SAMPLES, PA_SC_AA_CONFIG, PA_SC_AA_SAMPLE_LOCS).
-        if (state.Rendering.Samples > 1 || context.AntialiasingConfig.SampleCountLog2 != 0)
+        if (TraceMultisampleDraws && (state.Rendering.Samples > 1 || context.AntialiasingConfig.SampleCountLog2 != 0))
         {
             var eqaa = context.EnhancedQualityAntialiasing;
             var aa = context.AntialiasingConfig;
@@ -831,39 +831,43 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 $"sampleLocs={string.Join(",", context.SampleLocations.Locations.Select(word => word.ToString("X8")))}";
             lock (_multisampleDrawsLogged)
             {
-                if (_multisampleDrawsLogged.Count < 128 && _multisampleDrawsLogged.Add(setup))
+                if (_multisampleDrawsLogged.Add(setup))
                     Console.Error.WriteLine($"[GPU][INFO] multisample draw setup: {setup}");
             }
         }
 
-        if (state.Rendering.ColorSamples != 0 || state.Rendering.SubstitutedColorSamples != 0)
+        if (SharpEmu.HLE.BranchPathCounters.Enabled)
         {
-            if (Interlocked.Increment(ref _mixedSampleDrawsLogged) <= 64)
-            {
-                Console.Error.WriteLine(
-                    $"[GPU][INFO] mixed-sample draw: color={Math.Max(state.Rendering.ColorSamples, state.Rendering.SubstitutedColorSamples)} raster={state.Rendering.Samples} " +
-                    $"vs=0x{vertexInput.Stage.Program?.Hash ?? 0:X16} ps=0x{(state.PixelActive ? pixelInput.Stage.Program?.Hash ?? 0 : 0):X16} " +
-                    $"colors={state.ColorCount} extent={state.Rendering.Width}x{state.Rendering.Height} skip={SkipMixedSampleDraws} " +
-                    $"topology={record.Topology} count={draw.Count} indirect=0x{emission.IndirectArgumentsAddress:X} indexed={emission.Indexed} " +
-                    $"depthTest={state.Depth.HasTarget} " +
-                    (state.PixelActive && pixelInput is not null
-                        ? $"ps.sampleShading={pixelInput.SampleShading} ps.kill={pixelInput.KillEnable} ps.depthExport={pixelInput.DepthExportEnable} " +
-                          $"ps.sampleMaskExport={pixelInput.SampleMaskExportEnable} ps.stencilExport={pixelInput.StencilRefExportEnable} " +
-                          $"ps.earlyDepth={pixelInput.EarlyDepth} ps.inputs={pixelInput.InputCount} ps.scratch={pixelInput.ScratchDwords}"
-                        : "ps=inactive") +
-                    $" eqaa.psIterSamplesLog2={context.EnhancedQualityAntialiasing.PixelShaderIterationSamples}" +
-                    $" eqaa.maxAnchorLog2={context.EnhancedQualityAntialiasing.MaxAnchorSamples}" +
-                    $" eqaa.staticAnchor={context.EnhancedQualityAntialiasing.StaticAnchorAssociations}" +
-                    $" aa.samplesLog2={context.AntialiasingConfig.SampleCountLog2} aa.exposedLog2={context.AntialiasingConfig.ExposedSamplesLog2}" +
-                    $" aa.maxDistance={context.AntialiasingConfig.MaxSampleDistance}" +
-                    $" sampleLocs={string.Join(",", context.SampleLocations.Locations.Select(word => word.ToString("X8")))}" +
-                    $" centroid=0x{context.SampleLocations.CentroidPriority:X16}");
-            }
+            if (state.Rendering.ColorSamples != 0)
+                SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.MixedSampleDraws);
+            if (state.Rendering.SubstitutedColorSamples != 0)
+                SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.MixedSampleFallbackDraws);
+        }
 
-            // Diagnostic: isolates GPU hangs to the mixed-sample path.
-            if (SkipMixedSampleDraws)
+        if (TraceMultisampleDraws && (state.Rendering.ColorSamples != 0 || state.Rendering.SubstitutedColorSamples != 0))
+        {
+            var mixedDraw =
+                $"mixed-sample draw: color={Math.Max(state.Rendering.ColorSamples, state.Rendering.SubstitutedColorSamples)} raster={state.Rendering.Samples} " +
+                $"vs=0x{vertexInput.Stage.Program?.Hash ?? 0:X16} ps=0x{(state.PixelActive ? pixelInput.Stage.Program?.Hash ?? 0 : 0):X16} " +
+                $"colors={state.ColorCount} extent={state.Rendering.Width}x{state.Rendering.Height} " +
+                $"topology={record.Topology} indexed={emission.Indexed} " +
+                $"depthTest={state.Depth.HasTarget} " +
+                (state.PixelActive && pixelInput is not null
+                    ? $"ps.sampleShading={pixelInput.SampleShading} ps.kill={pixelInput.KillEnable} ps.depthExport={pixelInput.DepthExportEnable} " +
+                      $"ps.sampleMaskExport={pixelInput.SampleMaskExportEnable} ps.stencilExport={pixelInput.StencilRefExportEnable} " +
+                      $"ps.earlyDepth={pixelInput.EarlyDepth} ps.inputs={pixelInput.InputCount} ps.scratch={pixelInput.ScratchDwords}"
+                    : "ps=inactive") +
+                $" eqaa.psIterSamplesLog2={context.EnhancedQualityAntialiasing.PixelShaderIterationSamples}" +
+                $" eqaa.maxAnchorLog2={context.EnhancedQualityAntialiasing.MaxAnchorSamples}" +
+                $" eqaa.staticAnchor={context.EnhancedQualityAntialiasing.StaticAnchorAssociations}" +
+                $" aa.samplesLog2={context.AntialiasingConfig.SampleCountLog2} aa.exposedLog2={context.AntialiasingConfig.ExposedSamplesLog2}" +
+                $" aa.maxDistance={context.AntialiasingConfig.MaxSampleDistance}" +
+                $" sampleLocs={string.Join(",", context.SampleLocations.Locations.Select(word => word.ToString("X8")))}" +
+                $" centroid=0x{context.SampleLocations.CentroidPriority:X16}";
+            lock (_multisampleDrawsLogged)
             {
-                return;
+                if (_multisampleDrawsLogged.Add(mixedDraw))
+                    Console.Error.WriteLine($"[GPU][INFO] {mixedDraw}");
             }
         }
 

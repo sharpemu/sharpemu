@@ -3835,7 +3835,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     }
 
     private const ulong LargeBufferTraceSize = 1UL << 30;
-    private static int _largeBufferTraces;
+    // One trace per distinct merged range, with no total cap.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(ulong Begin, ulong Size), byte> _largeBufferTraces = new();
 
     private ResourceSlotIdentifier CreateBuffer(ulong guestAddress, ulong size)
     {
@@ -3882,7 +3883,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
 
         var mergedSize = overlap.End - overlap.Begin;
-        if (mergedSize >= LargeBufferTraceSize && Interlocked.Increment(ref _largeBufferTraces) <= 32)
+        if (mergedSize >= LargeBufferTraceSize && _largeBufferTraces.TryAdd((overlap.Begin, mergedSize), 0))
         {
             Console.Error.WriteLine(
                 $"[GPU][INFO] Large guest buffer: request=0x{guestAddress:X}+0x{size:X} merged=0x{overlap.Begin:X}+0x{mergedSize:X} " +
@@ -3932,6 +3933,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 var takenEnd = trim.Tail ? oldEnd : trim.Point;
                 newBuffer.CopyFrom(_scheduler.Current, old, old.Offset(takenBegin), newBuffer.Offset(takenBegin), takenEnd - takenBegin);
                 LargeBufferTrims.Increment();
+                if (SharpEmu.HLE.BranchPathCounters.Enabled)
+                    SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.LargeBufferTrims);
             }
         }
 

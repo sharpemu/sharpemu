@@ -123,6 +123,8 @@ internal sealed unsafe class SparseGuestArena
             try
             {
                 arena = new SparseGuestArena(device, scheduler, handle, begin, size, type, granule, address);
+                if (SharpEmu.HLE.BranchPathCounters.Enabled)
+                    SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.SparseArenas);
                 arena.BindZeroBlock();
                 arena._creating = false;
                 return arena;
@@ -192,6 +194,8 @@ internal sealed unsafe class SparseGuestArena
                 for (var block = 0; block < count; block++) _resident[firstBlock + block] = true;
                 BoundSize += bind.Size;
                 Interlocked.Add(ref _boundBytes, (long)bind.Size);
+                if (SharpEmu.HLE.BranchPathCounters.Enabled)
+                    SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.SparseBoundBytes, (long)bind.Size);
             }
 
             _memories.AddRange(allocated);

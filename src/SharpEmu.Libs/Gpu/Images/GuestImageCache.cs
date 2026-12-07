@@ -583,7 +583,10 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         }
 
         var held = cached.Description.HeldGuestRange;
-        return !_backing.IsBackedRange(held.Address, held.Size);
+        var unmapped = !_backing.IsBackedRange(held.Address, held.Size);
+        if (unmapped && SharpEmu.HLE.BranchPathCounters.Enabled)
+            SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.StreamedChainReleases);
+        return unmapped;
     }
 
     // Uploads guest changes of an image that was found earlier.

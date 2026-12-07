@@ -1163,8 +1163,11 @@ public sealed partial class RenderExecutor
         var aaSamples = 1u << Math.Min((int)context.AntialiasingConfig.SampleCountLog2, 4);
         var readsSampleZero = PixelSampleZero.ReadsSampleZero(aaSamples, rasterSamples, mixed, ((context.ScanModeControl1 >> 16) & 1) != 0);
         var shaderInterface = context.ShaderInterface;
-        return new DrawSampleShading(mixed, PixelSampleZero.Create(readsSampleZero, context.SampleLocations.Locations,
-            shaderInterface.PixelInputAddress, shaderInterface.PixelInputEnable, shaderInterface.BarycentricControl));
+        var sampleZero = PixelSampleZero.Create(readsSampleZero, context.SampleLocations.Locations,
+            shaderInterface.PixelInputAddress, shaderInterface.PixelInputEnable, shaderInterface.BarycentricControl);
+        if (sampleZero != 0 && SharpEmu.HLE.BranchPathCounters.Enabled)
+            SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.SampleZeroDraws);
+        return new DrawSampleShading(mixed, sampleZero);
     }
 
     private static bool HasMixedSamples(ref DrawState state)
