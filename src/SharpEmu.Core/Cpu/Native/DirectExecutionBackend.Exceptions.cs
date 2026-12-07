@@ -144,6 +144,10 @@ public sealed partial class DirectExecutionBackend
 			{
 				return -1;
 			}
+			if (exceptionCode == 3221225477u && TryRepairMalformedR12TlsStub(rip))
+			{
+				return -1;
+			}
 			// Only a fault none of the handlers above resolves aborts a TBB worker: a write
 			// to a lazily committed or GPU-tracked page is routine, and aborting the worker
 			// there strands the guest allocator lock it may hold.
@@ -660,6 +664,58 @@ public sealed partial class DirectExecutionBackend
 				$"[LOADER][WARN] Ignored guest int 0x41 trap #{count} at 0x{rip:X16} (default-on; set SHARPEMU_IGNORE_INT41=0 to disable)");
 			Console.Error.Flush();
 		}
+		return true;
+	}
+
+	// A JIT stub that loads the guest TLS base into r12 can lose its SIB byte
+	// (the emitter encodes `mov r12, [r12+disp]` without the mandatory SIB).
+	// The truncated instruction consumes the following jmp opcode and faults on
+	// a wild address. Rebuild the two instructions in place; the original rel32
+	// still follows the truncated mov.
+	private unsafe bool TryRepairMalformedR12TlsStub(ulong rip)
+	{
+		if (rip < 9)
+		{
+			return false;
+		}
+
+		var window = new byte[21];
+		if (!TryReadExecutableBytes(rip - 9, window))
+		{
+			return false;
+		}
+
+		ReadOnlySpan<byte> expected = [
+			0x65, 0x4C, 0x8B, 0x24, 0x25, 0x10, 0x15, 0x00, 0x00, // mov r12, gs:[0x1510]
+			0x4D, 0x8B, 0xA4, 0x10, 0x00, 0x00, 0x00, 0xE9,       // mov r12, [r12+0x10] without SIB
+		];
+		for (var i = 0; i < expected.Length; i++)
+		{
+			if (window[i] != expected[i])
+			{
+				return false;
+			}
+		}
+
+		var relative = new byte[4];
+		Array.Copy(window, 17, relative, 0, 4);
+
+		var address = (void*)(rip - 9);
+		uint oldProtect;
+		if (!VirtualProtect(address, 32, PAGE_EXECUTE_READWRITE, &oldProtect))
+		{
+			return false;
+		}
+
+		var code = (byte*)address;
+		code[9] = 0x4D; code[10] = 0x8B; code[11] = 0xA4; code[12] = 0x24;
+		code[13] = 0x10; code[14] = 0x00; code[15] = 0x00; code[16] = 0x00;
+		code[17] = 0xE9;
+		relative.CopyTo(new Span<byte>(code + 18, 4));
+		_ = VirtualProtect(address, 32, oldProtect, &oldProtect);
+		FlushInstructionCache(GetCurrentProcess(), address, 32);
+		Console.Error.WriteLine($"[LOADER][INFO] Repaired malformed r12 TLS stub at 0x{rip:X16}");
+		Console.Error.Flush();
 		return true;
 	}
 
