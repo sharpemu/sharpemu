@@ -674,46 +674,38 @@ public sealed partial class DirectExecutionBackend
 	// still follows the truncated mov.
 	private unsafe bool TryRepairMalformedR12TlsStub(ulong rip)
 	{
-		if (rip < 9)
+		var window = new byte[13];
+		if (!TryReadExecutableBytes(rip, window))
 		{
 			return false;
 		}
 
-		var window = new byte[21];
-		if (!TryReadExecutableBytes(rip - 9, window))
+		// The emitter encodes `mov r12, [r12+disp]` without the mandatory SIB
+		// byte: `4D 8B A4 <disp> 00 00 00 E9`. The jmp opcode is swallowed as
+		// the last displacement byte and the rel32 follows the truncated mov.
+		if (window[0] != 0x4D || window[1] != 0x8B || window[2] != 0xA4 ||
+			window[4] != 0x00 || window[5] != 0x00 || window[6] != 0x00 || window[7] != 0xE9)
 		{
 			return false;
 		}
 
-		ReadOnlySpan<byte> expected = [
-			0x65, 0x4C, 0x8B, 0x24, 0x25, 0x10, 0x15, 0x00, 0x00, // mov r12, gs:[0x1510]
-			0x4D, 0x8B, 0xA4, 0x10, 0x00, 0x00, 0x00, 0xE9,       // mov r12, [r12+0x10] without SIB
-		];
-		for (var i = 0; i < expected.Length; i++)
-		{
-			if (window[i] != expected[i])
-			{
-				return false;
-			}
-		}
-
+		var displacement = window[3];
 		var relative = new byte[4];
-		Array.Copy(window, 17, relative, 0, 4);
+		Array.Copy(window, 8, relative, 0, 4);
 
-		var address = (void*)(rip - 9);
 		uint oldProtect;
-		if (!VirtualProtect(address, 32, PAGE_EXECUTE_READWRITE, &oldProtect))
+		if (!VirtualProtect((void*)rip, 32, PAGE_EXECUTE_READWRITE, &oldProtect))
 		{
 			return false;
 		}
 
-		var code = (byte*)address;
-		code[9] = 0x4D; code[10] = 0x8B; code[11] = 0xA4; code[12] = 0x24;
-		code[13] = 0x10; code[14] = 0x00; code[15] = 0x00; code[16] = 0x00;
-		code[17] = 0xE9;
-		relative.CopyTo(new Span<byte>(code + 18, 4));
-		_ = VirtualProtect(address, 32, oldProtect, &oldProtect);
-		FlushInstructionCache(GetCurrentProcess(), address, 32);
+		var code = (byte*)rip;
+		code[0] = 0x4D; code[1] = 0x8B; code[2] = 0xA4; code[3] = 0x24;
+		code[4] = displacement; code[5] = 0x00; code[6] = 0x00; code[7] = 0x00;
+		code[8] = 0xE9;
+		relative.CopyTo(new Span<byte>(code + 9, 4));
+		_ = VirtualProtect((void*)rip, 32, oldProtect, &oldProtect);
+		FlushInstructionCache(GetCurrentProcess(), (void*)rip, 32);
 		Console.Error.WriteLine($"[LOADER][INFO] Repaired malformed r12 TLS stub at 0x{rip:X16}");
 		Console.Error.Flush();
 		return true;
