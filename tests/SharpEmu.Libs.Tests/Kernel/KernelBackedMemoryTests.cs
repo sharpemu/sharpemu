@@ -799,6 +799,23 @@ public sealed class KernelBackedMemoryTests
     }
 
     [Fact]
+    public void MprotectOnASparseReservationOnlyUpdatesTheGuestTable()
+    {
+        using var test = new BackedKernelMemory();
+        // A reservation this large is kept in the guest table alone: it has no
+        // host pages, so a protection change must not reach the host.
+        var address = test.Reserve(0x10_0000_0000UL);
+        Assert.Equal(0x40_0000_0000UL, address);
+
+        test.Context[CpuRegister.Rdi] = address;
+        test.Context[CpuRegister.Rsi] = 0x40_0000;
+        test.Context[CpuRegister.Rdx] = 7;
+
+        Assert.Equal(0, KernelMemoryCompatExports.KernelMprotect(test.Context));
+        Assert.DoesNotContain(FailingHostViews.Op.ChangeAccess, test.Host.Log);
+    }
+
+    [Fact]
     public void ClearResetsPhysicalStateBeforeTheSameMemoryMapsAgain()
     {
         using var test = new BackedKernelMemory();

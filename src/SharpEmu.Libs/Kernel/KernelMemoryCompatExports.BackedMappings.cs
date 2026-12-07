@@ -686,8 +686,14 @@ public static partial class KernelMemoryCompatExports
                     (!GuestGpuMemoryHook.NoteProtected(start, size, mode) && !space.TryProtect(start, size, mode)))
                     return MemoryAccessDenied;
             }
-            else if (!GuestGpuMemoryHook.NoteProtected(start, size, mode) && !TryProtectHostRange(start, size, protection))
-                return unchecked((int)0x80020002);
+            // A sparse reservation is only a mapping-table entry: it has no host
+            // pages to protect until a subrange is committed or mapped, so its
+            // guest access is kept in the table below and applied then.
+            else if (regions.Length == 0 || !regions.All(region => region.IsReserved))
+            {
+                if (!GuestGpuMemoryHook.NoteProtected(start, size, mode) && !TryProtectHostRange(start, size, protection))
+                    return unchecked((int)0x80020002);
+            }
             _ = TryApplyMappedRegionProtectionLocked(start, size, protection, memoryType);
             return 0;
         }
