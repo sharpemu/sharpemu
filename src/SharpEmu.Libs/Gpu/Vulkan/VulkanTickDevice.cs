@@ -251,6 +251,15 @@ internal sealed unsafe class VulkanTickDevice : IGpuTickDevice
             return StageSubmit(buffers, bundle, out failure);
         }
 
+        if (Staged)
+        {
+            // The scheduler hands staged submissions off without the gate (HandsOffSubmissions): the queue call takes it.
+            lock (QueueGate)
+            {
+                return SubmitNow(buffers, bundle, out failure);
+            }
+        }
+
         return SubmitNow(buffers, bundle, out failure);
     }
 

@@ -137,6 +137,50 @@ public sealed class SubmissionSchedulerTests
         scheduler.Wait(10UL);
     }
 
+    // Staged recording: the record thread holds the queue gate while it is in vkQueueSubmit2 for an earlier hand-off.
+    // The thread that records must not wait for it: every kind of flush hands its buffers off and returns, in tick order.
+    [Fact]
+    public void FlushesToADeviceThatHandsOffSubmissionsDoNotWaitForTheQueueGate()
+    {
+        _device.CompleteOnSubmit = true;
+        _device.HandsOffSubmissions = true;
+        using var scheduler = NewActiveScheduler(_device, _rendering);
+        using var held = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        var holder = new Thread(() =>
+        {
+            lock (_device.QueueGate)
+            {
+                held.Set();
+                release.Wait();
+            }
+        });
+        holder.Start();
+        held.Wait();
+        try
+        {
+            var flushes = Task.Run(() =>
+            {
+                scheduler.FlushDeferred([]);
+                scheduler.Flush();
+                scheduler.Submit();
+                scheduler.BeginCommand();
+                var bundle = new SubmitBundle();
+                bundle.AddWait(0x77, 1);
+                scheduler.Flush(bundle);
+            });
+            Assert.True(flushes.Wait(TimeSpan.FromSeconds(5)), "A flush waited for the queue gate the record thread holds.");
+            Assert.Equal(new ulong[] { 1, 2, 3, 4 }, _device.Submits.Select(submit => submit.Tick));
+        }
+        finally
+        {
+            release.Set();
+            holder.Join();
+        }
+
+        scheduler.Wait(4UL);
+    }
+
     [Fact]
     public void AnUnendedTrailingBufferIsFatal()
     {
