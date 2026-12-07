@@ -1815,7 +1815,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 				}
 				return false;
 			}
-			if (TryResolveRuntimeSymbolAddress(nid, out var value2) && IsDirectImportTargetUsable(value2))
+			if (TryResolveRuntimeSymbolAddress(nid, out var value2) && IsUsableLleTarget(value2, preferLleForLibc))
 			{
 				targetAddress = value2;
 				resolvedSymbol = nid;
@@ -1823,7 +1823,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 			}
 			foreach (string item in EnumerateRuntimeSymbolCandidates(export.Name))
 			{
-				if (TryResolveRuntimeSymbolAddress(item, out value2) && IsDirectImportTargetUsable(value2))
+				if (TryResolveRuntimeSymbolAddress(item, out value2) && IsUsableLleTarget(value2, preferLleForLibc))
 				{
 					targetAddress = value2;
 					resolvedSymbol = item;
@@ -2122,6 +2122,35 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 
 		return false;
 	}
+
+	// Compatibility PRX exports can resolve to a linker stub that only returns
+	// zero (`xor eax, eax; ret` or the vector-return variant). Redirecting an
+	// import there discards the call, so an HLE export is the usable provider.
+	private bool IsTrivialReturnStub(ulong address)
+	{
+		if (_cpuContext is null || !TryGetVirtualMemory(_cpuContext, out var virtualMemory))
+		{
+			return false;
+		}
+
+		Span<byte> code = stackalloc byte[8];
+		if (!virtualMemory.TryRead(address, code))
+		{
+			return false;
+		}
+
+		if (code[0] == 0x31 && code[1] == 0xC0 && code[2] == 0xC3)
+		{
+			return true;
+		}
+
+		return code[0] == 0x66 && code[1] == 0x0F && code[2] == 0xEF && code[3] == 0xC0 &&
+			   code[4] == 0x31 && code[5] == 0xC0 && code[6] == 0xC3;
+	}
+
+	private bool IsUsableLleTarget(ulong address, bool preferLleForLibc) =>
+		IsDirectImportTargetUsable(address) &&
+		!(preferLleForLibc && IsTrivialReturnStub(address));
 
 	private unsafe void BindTlsBase(CpuContext context)
 	{
