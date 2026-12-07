@@ -21,9 +21,11 @@ using VkBuffer = Silk.NET.Vulkan.Buffer;
 
 // Thrown by a recording thread when an item needs a cache mutation only the render thread may make in
 // stream order; the slice ends before the item and the render thread records it itself.
-internal sealed class SerialRequiredException(string reason, bool resumable = false) : Exception(reason)
+internal sealed class SerialRequiredException(string reason, bool resumable = false, long restAfter = 0) : Exception(reason)
 {
     public bool Resumable => resumable;
+
+    public long RestAfter => restAfter;
 }
 
 internal static unsafe partial class VulkanVideoPresenter
@@ -109,6 +111,7 @@ internal static unsafe partial class VulkanVideoPresenter
     private static readonly ThreadCounter[] _stolenByOrigin = NewThreadCounters(3);
     private static readonly ThreadCounter[] _invalidByOrigin = NewThreadCounters(3);
     private static readonly ThreadCounter _invalidItems = new();
+    private static readonly ThreadCounter _restsPromoted = new();
     private static readonly ThreadCounter[] _waitByOrigin = NewThreadCounters(3);
     private static readonly ThreadCounter[] _stolenByAge = NewThreadCounters(3);
     private static readonly ThreadCounter[] _tailByProducer = NewThreadCounters(5);
@@ -139,7 +142,7 @@ internal static unsafe partial class VulkanVideoPresenter
         SharpEmu.Libs.Gpu.Rendering.RenderRecorder.TakeInPlaceReport() + FormattableString.Invariant($" textures_kept={RecordingHost.TakeTexturesKept()} ") + RecordingHost.TakeTableReport() + TakeHeapReport() +
         FormattableString.Invariant($"bda_sweeps={Interlocked.Exchange(ref GuestBufferCache.BdaSweeps, 0)}/skipped:{Interlocked.Exchange(ref GuestBufferCache.BdaSweepsSkipped, 0)}/bounded:{Interlocked.Exchange(ref GuestBufferCache.BdaBoundedPreparations, 0)}/touches:{Interlocked.Exchange(ref GuestBufferCache.BdaTouches, 0)} gpu_memory_owners={Interlocked.Exchange(ref GuestBufferCache.CoverageOwners, 0)} bda_faults=guest:{Interlocked.Exchange(ref BdaFaultProcessor.FaultsOnGuestMemory, 0)},unmapped:{Interlocked.Exchange(ref BdaFaultProcessor.FaultsOffGuestMemory, 0)} bda_writes=pages:{Interlocked.Exchange(ref BdaFaultProcessor.DeviceAddressWritePages, 0)},ranges:{Interlocked.Exchange(ref GuestBufferCache.DeviceAddressWriteRanges, 0)},deferred:{Interlocked.Exchange(ref GuestBufferCache.RetirementsDeferredForWriteScan, 0)} heap_table_replans={Interlocked.Exchange(ref SharpEmu.Libs.Gpu.Pipelines.ShaderProgramCache.HeapRecordTableReplans, 0)} retired_buffers={Interlocked.Exchange(ref GuestBufferCache.RetiredBuffers, 0)} {GuestFramePacer.TakeReport()} ") + GuestBufferCache.TakeHeldSliceUseReport() + " " +
         FormattableString.Invariant($"serial_cuts={_slicesSerial.Take()} invalid={_slicesInvalid.Take()} invalid_reasons={TakeSegmentRefusals()} ") +
-        FormattableString.Invariant($"invalid_origin=ahead:{_invalidByOrigin[0].Take()},tail:{_invalidByOrigin[1].Take()},rest:{_invalidByOrigin[2].Take()} invalid_items={_invalidItems.Take()} ") +
+        FormattableString.Invariant($"invalid_origin=ahead:{_invalidByOrigin[0].Take()},tail:{_invalidByOrigin[1].Take()},rest:{_invalidByOrigin[2].Take()} invalid_items={_invalidItems.Take()} rests_promoted={_restsPromoted.Take()} ") +
         FormattableString.Invariant($"kept_across_maps={_segmentsKeptAcrossMaps.Take()} frontend_textures_stale={_frontendTexturesStale.Take()} ") +
         FormattableString.Invariant($"slice_items={_sliceItems.Take()} serial_items={_serialItems.Take()} join_wait_ms={_sliceWaitTicks.Take() * 1000.0 / System.Diagnostics.Stopwatch.Frequency:F1} ") +
         FormattableString.Invariant($"image_barriers={ImageAccessState.Barriers.Take()}/elided:{ImageAccessState.BarriersElided.Take()} ") +
@@ -455,6 +458,7 @@ internal static unsafe partial class VulkanVideoPresenter
         public bool Dispatched;
         public long DispatchedAt;
         public int Origin;
+        public bool RestQueued;
         public Exception? Failure;
         private int _claimed;
 
@@ -1281,6 +1285,11 @@ internal static unsafe partial class VulkanVideoPresenter
                         if (!serial.Resumable || index + 1 == slice.Items.Count)
                         {
                             slice.Resume = index + 1;
+                            if (!serial.Resumable && serial.RestAfter != 0)
+                            {
+                                _presenter._commandThread!.NoteRestAfter(slice, serial.RestAfter);
+                            }
+
                             break;
                         }
                     }
@@ -1369,6 +1378,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private SliceSegment BeginSegment(int first)
         {
+            _segmentStartExecuted = _presenter._commandThread!.Executed;
             var segment = new SliceSegment(_presenter.RentSliceRequests()) { First = first };
             segment.Requests.BufferSerial = _buffers.Serial;
             segment.Requests.CleanBufferEpoch = _bufferCache.CpuDirtyEpoch;
@@ -1560,9 +1570,12 @@ internal static unsafe partial class VulkanVideoPresenter
             if (!_worker)
             {
                 _imageCache.SynchronizeColorMetadata(request);
+                return;
             }
-            else if (_bufferCache.HasGpuDirtyBytes(request.Description.Metadata.Range.Address, request.Description.Metadata.Range.Size) ||
-                     Requests.WritesRange(request.Description.Metadata.Range))
+
+            StopBeforePendingMetadataWrite(request, image: null);
+            if (_bufferCache.HasGpuDirtyBytes(request.Description.Metadata.Range.Address, request.Description.Metadata.Range.Size) ||
+                Requests.WritesRange(request.Description.Metadata.Range))
             {
                 throw Serial("native color metadata", resumable: true);
             }
@@ -1591,6 +1604,40 @@ internal static unsafe partial class VulkanVideoPresenter
                 default:
                     throw Serial("native color clear", resumable: true);
             }
+        }
+
+        private static readonly bool StopBeforeMetadataWrites = Environment.GetEnvironmentVariable("SHARPEMU_STOP_BEFORE_METADATA_WRITES") != "0";
+
+        private long _segmentStartExecuted;
+
+        private void StopBeforePendingMetadataWrite(in ImageRequest request, CachedImage? image)
+        {
+            if (!_worker || !StopBeforeMetadataWrites)
+            {
+                return;
+            }
+
+            var thread = _presenter._commandThread!;
+            var writer = Math.Max(LatestPendingMetadataWrite(thread, request.Description),
+                image is null ? 0 : LatestPendingMetadataWrite(thread, image.Description));
+            if (writer != 0)
+            {
+                throw new SerialRequiredException("pending metadata write", resumable: false, restAfter: writer);
+            }
+        }
+
+        private long LatestPendingMetadataWrite(CommandThread thread, in ImageDescription description)
+        {
+            var metadata = description.Metadata;
+            if (metadata.Kind == MetadataKind.None || metadata.Range.Address == 0)
+            {
+                return 0;
+            }
+
+            var size = metadata.Range.Size != 0 || metadata.Kind != MetadataKind.Dcc
+                ? metadata.Range.Size
+                : description.DccSliceSize * description.TransferLayers;
+            return thread.LatestPendingMetadataWrite(metadata.Range.Address, size, _segmentStartExecuted, _itemSequence);
         }
 
         private void NoteSliceWrite(GpuBuffer buffer, bool isWritten)
@@ -1689,6 +1736,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     $"The color target backing does not match its request: address=0x{target.Address:X16} backingSamples={image.Backing.Samples} samples={target.Resolution.Samples}.");
             }
 
+            StopBeforePendingMetadataWrite(target.Request, image);
             target.View = view;
             target.Image = image;
             Requests.AddImage(new ImageSliceUse(target.ImageIdentifier, image, target.Request));
@@ -1882,7 +1930,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 throw Serial("texture acquire", resumable: true);
             }
 
-            Requests.AddImageUse(imageIdentifier, Image(imageIdentifier), request);
+            var image = Image(imageIdentifier);
+            StopBeforePendingMetadataWrite(request, image);
+            Requests.AddImageUse(imageIdentifier, image, request);
             return view;
         }
     }
