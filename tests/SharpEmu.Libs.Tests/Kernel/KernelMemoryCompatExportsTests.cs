@@ -632,6 +632,18 @@ public sealed class KernelMemoryCompatExportsTests
     }
 
     [Fact]
+    public void ParseGuestEnvironmentReadsSemicolonSeparatedAssignments()
+    {
+        var values = KernelMemoryCompatExports.ParseGuestEnvironment(
+            "RPCS3_PS5_APP_ROOT=/app0; RPCS3_PS5_DATA_ROOT=/data;broken;=x;EMPTY=");
+
+        Assert.Equal("/app0", values["RPCS3_PS5_APP_ROOT"]);
+        Assert.Equal("/data", values["RPCS3_PS5_DATA_ROOT"]);
+        Assert.Equal(string.Empty, values["EMPTY"]);
+        Assert.Equal(3, values.Count);
+    }
+
+    [Fact]
     public void Mprotect_ZeroAddressReturnsInvalidArgument()
     {
         var memory = new FakeCpuMemory(0x1_0000_0000, 0x1000);

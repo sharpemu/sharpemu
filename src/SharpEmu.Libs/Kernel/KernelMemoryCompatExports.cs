@@ -1203,13 +1203,42 @@ public static partial class KernelMemoryCompatExports
     }
 
     // Values the console puts in a title's environment. A name the layer does
-    // not set is reported as unset, as a console without it would.
-    private static readonly Dictionary<string, string> GuestEnvironment = new(StringComparer.Ordinal);
+    // not set is reported as unset, as a console without it would. The user adds
+    // values with SHARPEMU_GUEST_ENV ("NAME=VALUE;NAME2=VALUE2").
+    private static readonly Lazy<Dictionary<string, string>> GuestEnvironment = new(
+        () => ParseGuestEnvironment(Environment.GetEnvironmentVariable("SHARPEMU_GUEST_ENV")),
+        LazyThreadSafetyMode.ExecutionAndPublication);
 
     // Guest copies of the values getenv handed out, one per name: a title keeps
     // the pointer, and some ask again every frame.
     private static readonly ConcurrentDictionary<string, ulong> GuestEnvironmentPointers = new(StringComparer.Ordinal);
     private static readonly ConcurrentDictionary<string, byte> GuestEnvironmentMisses = new(StringComparer.Ordinal);
+
+    internal static Dictionary<string, string> ParseGuestEnvironment(string? listed)
+    {
+        var values = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (string.IsNullOrWhiteSpace(listed))
+        {
+            return values;
+        }
+
+        foreach (var entry in listed.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var separator = entry.IndexOf('=');
+            if (separator <= 0)
+            {
+                continue;
+            }
+
+            var name = entry[..separator].Trim();
+            if (name.Length != 0)
+            {
+                values[name] = entry[(separator + 1)..];
+            }
+        }
+
+        return values;
+    }
 
     [SysAbiExport(
         Nid = "smbQukfxYJM",
@@ -1234,7 +1263,7 @@ public static partial class KernelMemoryCompatExports
             return cached;
         }
 
-        if (!GuestEnvironment.TryGetValue(name, out var value))
+        if (!GuestEnvironment.Value.TryGetValue(name, out var value))
         {
             if (GuestEnvironmentMisses.TryAdd(name, 0))
             {
@@ -1242,6 +1271,11 @@ public static partial class KernelMemoryCompatExports
             }
 
             return 0;
+        }
+
+        if (GuestEnvironmentMisses.TryAdd(name, 0))
+        {
+            Console.Error.WriteLine($"[LOADER][INFO] getenv: '{name}' is set");
         }
 
         var bytes = Encoding.UTF8.GetBytes(value);
