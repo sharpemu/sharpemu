@@ -205,7 +205,7 @@ public static partial class AgcExports
     // Every PM4 opcode with no handler, logged once with its first two
     // payload dwords as a possible target address.
     // Read by the render thread for every draw; written by guest threads creating shaders.
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, ulong> _shaderHeadersByCode = new();
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, Gpu.Pipelines.ShaderDescriptorSnapshot> _shaderHeadersByCode = new();
     private static readonly bool _traceAgc = string.Equals(
         Environment.GetEnvironmentVariable("SHARPEMU_LOG_AGC"),
         "1",

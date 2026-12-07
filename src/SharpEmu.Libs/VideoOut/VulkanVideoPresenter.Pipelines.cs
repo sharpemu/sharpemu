@@ -839,7 +839,9 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             page = address & ~(CleanReadPageBytes - 1);
             slot = (int)((page / CleanReadPageBytes) & (CleanReadPageSlots - 1));
-            return size != 0 && address + size > address && ((address + size - 1) & ~(CleanReadPageBytes - 1)) == page;
+            // Clean reads are kept per tracked page: memory outside the tracked GPU space has no page to keep.
+            return size != 0 && address + size > address && ((address + size - 1) & ~(CleanReadPageBytes - 1)) == page &&
+                new SharpEmu.HLE.GpuMemory.GuestSpan(page, CleanReadPageBytes).IsValid;
         }
 
         private bool IsCleanReadPage(ulong address, ulong size)

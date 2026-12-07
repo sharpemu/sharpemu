@@ -60,17 +60,13 @@ internal sealed partial class ShaderPipelineCache
         var count = vertex.HullResource2.UserScalarCount;
         // A merged front may consume more user data than the back's RSRC2.
         // Reading its own declared count preserves the guest's AGC header.
-        if (!Gen5ShaderTranslator.TryGetFusedProgramParts(_context, address, out var frontHeader, out _, out _) ||
-            !_context.TryReadUInt64(frontHeader + 0x20, out var shRegisters) ||
-            !_context.TryReadUInt32(frontHeader + 0x5C, out var shCount))
+        if (!Gen5ShaderTranslator.TryGetFusedProgramDescriptor(_context, address, out var fused) ||
+            fused.EntryShRegisters is not { } shRegisters)
             throw SubmissionScheduler.Fatal("The merged hull front has an unreadable register header.");
-        for (uint index = 0; index < (shCount & 0xFF); index++)
+        for (var index = 0; index + 1 < shRegisters.Length; index += 2)
         {
-            if (!_context.TryReadUInt32(shRegisters + index * 8, out var offset) ||
-                !_context.TryReadUInt32(shRegisters + index * 8 + 4, out var value))
-                throw SubmissionScheduler.Fatal("The merged hull front has an unreadable register entry.");
-            if (offset == ShaderRegisterOffset.SpiShaderPgmRsrc2Hs)
-                count = Math.Max(count, HullResource2.Decode(value).UserScalarCount);
+            if (shRegisters[index] == ShaderRegisterOffset.SpiShaderPgmRsrc2Hs)
+                count = Math.Max(count, HullResource2.Decode(shRegisters[index + 1]).UserScalarCount);
         }
         var source = PrepareSource(address, ShaderStage.Compute, "merged-hull",
             UserData(vertex.HullUserScalars, count, false, address, "merged-hull").ToArray(), VertexUserDataBase, out _);

@@ -70,6 +70,11 @@ public sealed class Ps5PackageSource : IApp0Source
 
         public LinkedListNode<CacheEntry>? LruNode { get; set; }
 
+        // Set by the thread that decodes the block: a read-ahead worker, or a reader that got there first.
+        private int _claimed;
+
+        public bool TryClaim() => Interlocked.Exchange(ref _claimed, 1) == 0;
+
         public TaskCompletionSource<byte[]> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
@@ -364,6 +369,12 @@ public sealed class Ps5PackageSource : IApp0Source
             {
                 try
                 {
+                    // A reader that needed the block first decodes it itself.
+                    if (!entry.TryClaim())
+                    {
+                        return;
+                    }
+
                     if (!_disposed)
                     {
                         Decode(entry);
@@ -392,13 +403,16 @@ public sealed class Ps5PackageSource : IApp0Source
     // decoded here.
     private byte[] GetBlock(int index)
     {
-        var entry = Acquire(index, out var owner, out var ready, countStats: true);
+        var entry = Acquire(index, out _, out var ready, countStats: true);
         if (ready is not null)
         {
             return ready;
         }
 
-        return owner ? Decode(entry) : entry.Completion.Task.GetAwaiter().GetResult();
+        // Whoever claims the block decodes it, the reader that created the entry included. A queued read-ahead decode
+        // has no deadline on the thread pool (long shader translations run there too), so a reader that finds the
+        // block not started yet decodes it itself instead of blocking on queued work.
+        return entry.TryClaim() ? Decode(entry) : entry.Completion.Task.GetAwaiter().GetResult();
     }
 
     // Finds or creates the cache entry of a block. The caller that creates it owns the decode.

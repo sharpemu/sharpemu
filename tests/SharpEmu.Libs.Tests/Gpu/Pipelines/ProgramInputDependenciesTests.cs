@@ -30,7 +30,7 @@ public sealed class ProgramInputDependenciesTests : IDisposable
     public ProgramInputDependenciesTests() => _context = new CpuContext(_memory, Generation.Gen5);
     public void Dispose() => _fatal.Dispose();
 
-    private static RegisteredShader Shader() => new(Code, MemoryBase, 16, 0, UserBlock, Semantics, 1, 0, 0);
+    private static RegisteredShader Shader() => new(Code, MemoryBase, 16, 0, 1, 0, 0) { InputSemantics = [0] };
 
     private PixelInputInfo ResolvePixel(RegisterBanks banks, RegisteredShader shader)
     {
@@ -268,10 +268,11 @@ public sealed class ProgramInputDependenciesTests : IDisposable
         var shader = Shader();
         var identity = CodeIdentity(shader);
         var before = ResolvePixel(banks, shader);
-        Write32(Semantics, 1u << 24); // Custom full-precision interpolation.
-        var after = ResolvePixel(banks, shader);
+        // A shader registered again with the same code but other semantics: custom full-precision interpolation.
+        var changed = shader with { InputSemantics = [1u << 24] };
+        var after = ResolvePixel(banks, changed);
 
-        Assert.Equal(identity, CodeIdentity(shader));
+        Assert.Equal(identity, CodeIdentity(changed));
         Assert.Equal(0u, before.CustomInterpolationMask);
         Assert.Equal(1u, after.CustomInterpolationMask);
         Assert.False(StaticKey(before).SequenceEqual(StaticKey(after)));
@@ -280,21 +281,21 @@ public sealed class ProgramInputDependenciesTests : IDisposable
     [Fact]
     public void SameShaderAndCodeIdentityDoNotProveEqualVertexTableRegisters()
     {
-        var shader = Shader();
-        Write32(UserBlock, unchecked((uint)DirectOffsets));
-        Write32(UserBlock + 4, (uint)(DirectOffsets >> 32));
-        Write16(UserBlock + 0x2C, 11);
-        for (uint type = 0; type < 11; type++) Write16(DirectOffsets + type * 2, 0xFFFF);
-        Write16(DirectOffsets + 8 * 2, 10);
-        Write16(DirectOffsets + 10 * 2, 8);
-        Write32(Semantics, 1u << 16);
+        ushort[] Offsets(ushort bufferRegister)
+        {
+            var offsets = Enumerable.Repeat((ushort)0xFFFF, 11).ToArray();
+            offsets[8] = bufferRegister;
+            offsets[10] = 8;
+            return offsets;
+        }
+
+        var shader = Shader() with { HasUserData = true, DirectResourceCount = 11, DirectResourceOffsets = Offsets(10), InputSemantics = [1u << 16] };
+        var changed = shader with { DirectResourceOffsets = Offsets(12) };
         var identity = CodeIdentity(shader);
         Assert.True(VertexInputResolver.TryReadTables(_context, shader, 32, out var before, out var firstError), firstError);
+        Assert.True(VertexInputResolver.TryReadTables(_context, changed, 32, out var after, out var secondError), secondError);
 
-        Write16(DirectOffsets + 8 * 2, 12);
-        Assert.True(VertexInputResolver.TryReadTables(_context, shader, 32, out var after, out var secondError), secondError);
-
-        Assert.Equal(identity, CodeIdentity(shader));
+        Assert.Equal(identity, CodeIdentity(changed));
         Assert.Equal(10, before.VertexBufferRegister);
         Assert.Equal(12, after.VertexBufferRegister);
         Assert.Equal(before.InputSemantics, after.InputSemantics);

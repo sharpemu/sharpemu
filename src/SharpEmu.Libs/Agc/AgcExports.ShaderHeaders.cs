@@ -34,14 +34,18 @@ public static partial class AgcExports
     // This partial exposes the shader headers the create export registered.
 
     internal static ulong GetShaderHeaderAddress(ulong codeAddress) =>
-        _shaderHeadersByCode.TryGetValue(codeAddress, out var header) ? header : 0;
+        _shaderHeadersByCode.TryGetValue(codeAddress, out var snapshot) ? snapshot.HeaderAddress : 0;
+
+    internal static ShaderDescriptorSnapshot? GetShaderSnapshot(ulong codeAddress) =>
+        _shaderHeadersByCode.TryGetValue(codeAddress, out var snapshot) ? snapshot : null;
 
     internal static ShaderHeaderRegistry CreateShaderHeaderRegistry(CpuContext context) =>
         new(
             context,
-            GetShaderHeaderAddress,
-            codeAddress => ShaderCompiler.Gen5ShaderTranslator.TryGetFusedProgramParts(context, codeAddress, out var continuation, out var continuationHeader)
-                ? new FusedProgramParts(continuation, continuationHeader)
+            GetShaderSnapshot,
+            codeAddress => ShaderCompiler.Gen5ShaderTranslator.TryGetFusedProgramDescriptor(context, codeAddress, out var descriptor) &&
+                ShaderCompiler.Gen5ShaderTranslator.TryGetFusedProgramParts(context, codeAddress, out var continuation, out _)
+                ? new FusedProgramParts(continuation, descriptor.ContinuationSizeBytes, descriptor.ContinuationScratchDwords)
                 : null,
             ShaderFrontendOf(context.Memory));
 }

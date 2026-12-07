@@ -56,7 +56,13 @@ public static partial class AgcExports
             entryCode = address;
             entryHeader = address + headerOffset;
             entries.Entries[key] = new(entryCode, entryHeader, code, header);
-            _shaderHeadersByCode[entryCode] = entryHeader;
+            if (!Gpu.Pipelines.ShaderDescriptorSnapshot.TryCapture(memory, entryHeader, out var snapshot))
+            {
+                allocator.TryFreeGuestMemory(address);
+                entries.Entries.Remove(key);
+                return false;
+            }
+            _shaderHeadersByCode[entryCode] = snapshot;
             return true;
         }
     }

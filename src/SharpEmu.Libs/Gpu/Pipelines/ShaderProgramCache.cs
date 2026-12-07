@@ -501,6 +501,11 @@ internal sealed partial class ShaderProgramCache
                 Fused = external is null && Gen5ShaderTranslator.TryGetFusedProgramParts(
                     _context, source.Address, out var entryHeader, out var continuation, out var continuationHeader)
                     ? new FusedCodeParts(entryHeader, continuation, continuationHeader)
+                    {
+                        Descriptor = Gen5ShaderTranslator.TryGetFusedProgramDescriptor(_context, source.Address, out var descriptor)
+                            ? descriptor
+                            : null,
+                    }
                     : null,
                 Ranges = recording.TakeRanges(),
                 FrontendDomain = external?.CacheDomain ?? 0,
@@ -2717,7 +2722,7 @@ internal sealed partial class ShaderProgramCache
                     return false;
                 }
 
-                var shader = new RegisteredShader(code.Address, 0, code.CodeSize, 0, 0, 0, 0, 0, 0)
+                var shader = new RegisteredShader(code.Address, 0, code.CodeSize, 0, 0, 0, 0)
                 {
                     Frontend = frontend,
                     FrontendUserData = code.FrontendUserData,
@@ -2836,7 +2841,7 @@ internal sealed partial class ShaderProgramCache
             }
         }
 
-        var shader = new RegisteredShader(code.Address, 0, entrySize, 0, 0, 0, 0, continuation, checked(code.CodeSize - entrySize))
+        var shader = new RegisteredShader(code.Address, 0, entrySize, 0, 0, continuation, checked(code.CodeSize - entrySize))
         {
             Frontend = frontend,
             FrontendUserData = code.FrontendUserData,

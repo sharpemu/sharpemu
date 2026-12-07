@@ -66,7 +66,7 @@ public sealed class DepthBeforeShaderTests : IDisposable
         banks.ShaderInterfaceForWrite.DepthShaderControl = DepthShaderControlRegisters.Decode(shaderControl);
         var mappings = new ColorComponentMap[PixelInputInfo.TargetCount];
         Array.Fill(mappings, ColorComponentMap.Identity);
-        var info = PixelStageInputResolver.Resolve(_context, new RegisteredShader(MemoryBase + 0x100, MemoryBase, 16, 0, 0, 0, 0, 0, 0),
+        var info = PixelStageInputResolver.Resolve(_context, new RegisteredShader(MemoryBase + 0x100, MemoryBase, 16, 0, 0, 0, 0),
             banks.Context.ShaderInterface, new byte[PixelInputInfo.TargetCount], mappings, 1);
 
         Assert.Equal(earlyDepth, info.EarlyDepth);

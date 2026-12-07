@@ -186,4 +186,74 @@ public sealed class NetExportsTests
         NetExports.NetHtons(_ctx);
         Assert.NotEqual(0UL, _ctx[CpuRegister.Rax]);
     }
+
+    private const ulong OptionValueAddress = 0x1_0000_0800;
+
+    private int SetOption(ulong socket, ulong level, ulong option, int value)
+    {
+        Assert.True(_ctx.Memory.TryWrite(OptionValueAddress, BitConverter.GetBytes(value)));
+        _ctx[CpuRegister.Rdi] = socket;
+        _ctx[CpuRegister.Rsi] = level;
+        _ctx[CpuRegister.Rdx] = option;
+        _ctx[CpuRegister.Rcx] = OptionValueAddress;
+        _ctx[CpuRegister.R8] = 4;
+        return NetExports.NetSetsockopt(_ctx);
+    }
+
+    private ulong OpenSocket(ulong type, ulong protocol)
+    {
+        _ctx[CpuRegister.Rsi] = 2;
+        _ctx[CpuRegister.Rdx] = type;
+        _ctx[CpuRegister.Rcx] = protocol;
+        Assert.Equal(0, NetExports.NetSocket(_ctx));
+        return _ctx[CpuRegister.Rax];
+    }
+
+    private void CloseSocket(ulong socket)
+    {
+        _ctx[CpuRegister.Rdi] = socket;
+        NetExports.NetSocketClose(_ctx);
+    }
+
+    [Fact]
+    public void SocketOptionsAreAppliedToTheHostSocket()
+    {
+        var fd = OpenSocket(1, 6);
+        try
+        {
+            Assert.True(NetExports.TryGetHostSocket((int)fd, out var host));
+            Assert.Equal(0, SetOption(fd, 0xFFFF, 0x1006, 1500)); // SO_RCVTIMEO, microseconds
+            Assert.Equal(2, host!.ReceiveTimeout);
+            Assert.Equal(0, SetOption(fd, 0xFFFF, 0x1005, 2_000_000)); // SO_SNDTIMEO
+            Assert.Equal(2000, host.SendTimeout);
+            Assert.Equal(0, SetOption(fd, 0xFFFF, 0x1006, 0));
+            Assert.Equal(0, host.ReceiveTimeout);
+            Assert.Equal(0, SetOption(fd, 0xFFFF, 0x1002, 65536)); // SO_RCVBUF
+            Assert.True(host.ReceiveBufferSize >= 65536);
+            Assert.Equal(0, SetOption(fd, 0xFFFF, 0x0008, 1)); // SO_KEEPALIVE
+            Assert.Equal(1, (int)host.GetSocketOption(System.Net.Sockets.SocketOptionLevel.Socket, System.Net.Sockets.SocketOptionName.KeepAlive)!);
+            Assert.Equal(0, SetOption(fd, 6, 1, 1)); // TCP_NODELAY
+            Assert.True(host.NoDelay);
+            Assert.Equal(0, SetOption(fd, 0xFFFF, 0x0800, 1)); // SO_NOSIGPIPE
+            Assert.Equal(unchecked((int)0x80410116), SetOption(fd, 0xFFFF, 0x1006, -1));
+        }
+        finally
+        {
+            CloseSocket(fd);
+        }
+    }
+
+    [Fact]
+    public void TcpNoDelayOnADatagramSocketReportsNoProtocolOption()
+    {
+        var fd = OpenSocket(2, 17);
+        try
+        {
+            Assert.Equal(unchecked((int)0x8041012A), SetOption(fd, 6, 1, 1));
+        }
+        finally
+        {
+            CloseSocket(fd);
+        }
+    }
 }

@@ -100,7 +100,12 @@ internal sealed class ReplayCpuMemory(IReadOnlyList<CodeRange> ranges) : ICpuMem
 
 internal readonly record struct CodeRange(ulong Address, byte[] Bytes);
 
-internal readonly record struct FusedCodeParts(ulong EntryHeaderAddress, ulong ContinuationAddress, ulong ContinuationHeaderAddress);
+internal readonly record struct FusedCodeParts(ulong EntryHeaderAddress, ulong ContinuationAddress, ulong ContinuationHeaderAddress)
+{
+    // The values captured from the two descriptors when the program was registered; when absent (a hand-built
+    // capture) the replay reads them from the replayed header memory while registering.
+    public FusedProgramDescriptor? Descriptor { get; init; }
+}
 
 internal sealed class ShaderCodeCapture
 {
@@ -123,8 +128,16 @@ internal sealed class ShaderCodeCapture
         var context = new CpuContext(new ReplayCpuMemory(Ranges), Generation);
         if (Fused is { } fused)
         {
-            Gen5ShaderTranslator.RegisterFusedProgram(
-                context, Address, fused.EntryHeaderAddress, fused.ContinuationAddress, fused.ContinuationHeaderAddress);
+            if (fused.Descriptor is { } descriptor)
+            {
+                Gen5ShaderTranslator.RegisterFusedProgram(
+                    context, Address, fused.EntryHeaderAddress, fused.ContinuationAddress, fused.ContinuationHeaderAddress, descriptor);
+            }
+            else
+            {
+                Gen5ShaderTranslator.RegisterFusedProgram(
+                    context, Address, fused.EntryHeaderAddress, fused.ContinuationAddress, fused.ContinuationHeaderAddress);
+            }
         }
 
         return context;
@@ -1206,13 +1219,64 @@ internal sealed partial class ShaderPrewarmList : IDisposable
                     continue;
                 }
 
+                // A graphics record writes only the shader's code ranges and scratch sizes; the tables captured from the
+                // descriptor at registration are not recorded, so the schema keeps the two table addresses they replaced.
+                if (type == typeof(RegisteredShader))
+                {
+                    if (property.Name is nameof(RegisteredShader.InputSemantics) or nameof(RegisteredShader.HasUserData)
+                        or nameof(RegisteredShader.DirectResourceCount) or nameof(RegisteredShader.DirectResourceOffsets)
+                        or nameof(RegisteredShader.UserDataReadable))
+                    {
+                        continue;
+                    }
+
+                    if (property.Name == nameof(RegisteredShader.InputSemanticsCount))
+                        builder.Append("System.UInt64 InputSemanticsAddress;");
+                }
+
                 builder.Append(property.PropertyType.ToString()).Append(' ').Append(property.Name).Append(';');
+                if (type == typeof(RegisteredShader) && property.Name == nameof(RegisteredShader.TotalCodeSizeBytes))
+                    builder.Append("System.UInt64 UserDataAddress;");
             }
 
             builder.Append('}');
         }
 
         return builder.ToString();
+    }
+
+    private static void WriteFusedDescriptor(BinaryWriter writer, FusedProgramDescriptor descriptor)
+    {
+        writer.Write(descriptor.EntrySizeBytes);
+        writer.Write(descriptor.ContinuationSizeBytes);
+        writer.Write(descriptor.ContinuationScratchDwords.HasValue);
+        writer.Write(descriptor.ContinuationScratchDwords.GetValueOrDefault());
+        writer.Write(descriptor.OriginalEntryAddress);
+        writer.Write(descriptor.EntryShRegisters is not null);
+        writer.Write(descriptor.EntryShRegisters?.Length ?? 0);
+        foreach (var word in descriptor.EntryShRegisters ?? [])
+        {
+            writer.Write(word);
+        }
+    }
+
+    private static FusedProgramDescriptor ReadFusedDescriptor(BinaryReader reader)
+    {
+        var entrySize = reader.ReadUInt32();
+        var continuationSize = reader.ReadUInt32();
+        var hasScratch = reader.ReadBoolean();
+        var scratch = reader.ReadUInt32();
+        var original = reader.ReadUInt64();
+        var hasRegisters = reader.ReadBoolean();
+        var count = CheckedCount(reader.ReadInt32(), (int)Math.Min(int.MaxValue, reader.BaseStream.Length - reader.BaseStream.Position));
+        var registers = new uint[count];
+        for (var index = 0; index < registers.Length; index++)
+        {
+            registers[index] = reader.ReadUInt32();
+        }
+
+        return new FusedProgramDescriptor(
+            entrySize, continuationSize, hasScratch ? scratch : null, original, hasRegisters ? registers : null);
     }
 
     private static byte[] SerializeCode(ShaderCodeCapture code)
@@ -1239,7 +1303,11 @@ internal sealed partial class ShaderPrewarmList : IDisposable
             writer.Write(range.Bytes);
         }
 
-        if (code.FrontendDomain != 0)
+        // A fused program's descriptor is the last optional field, so the frontend fields before it are written even when
+        // empty (a domain of 0 loads as none). A record without it, written before it existed, replays by reading the
+        // descriptors from its captured header bytes.
+        var descriptor = code.Fused?.Descriptor;
+        if (code.FrontendDomain != 0 || descriptor is not null)
         {
             writer.Write(code.FrontendDomain);
             writer.Write(code.FrontendUserData.Length);
@@ -1249,9 +1317,14 @@ internal sealed partial class ShaderPrewarmList : IDisposable
             }
 
             writer.Write(code.FrontendContinuationOffset);
-            if (code.FrontendEntryCodeSize != 0)
+            if (code.FrontendEntryCodeSize != 0 || descriptor is not null)
             {
                 writer.Write(code.FrontendEntryCodeSize);
+            }
+
+            if (descriptor is not null)
+            {
+                WriteFusedDescriptor(writer, descriptor);
             }
         }
 
@@ -1294,6 +1367,11 @@ internal sealed partial class ShaderPrewarmList : IDisposable
             if (reader.BaseStream.Position < reader.BaseStream.Length)
             {
                 frontendEntryCodeSize = reader.ReadUInt32();
+            }
+
+            if (fused is { } parts && reader.BaseStream.Position < reader.BaseStream.Length)
+            {
+                fused = parts with { Descriptor = ReadFusedDescriptor(reader) };
             }
         }
 
@@ -1818,7 +1896,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
             additionalRanges[index] = (reader.ReadUInt64(), reader.ReadUInt32());
         }
 
-        var registered = new RegisteredShader(codeAddress, 0, codeSizeBytes, scratchDwords, 0, 0, 0, continuationAddress, continuationSizeBytes)
+        var registered = new RegisteredShader(codeAddress, 0, codeSizeBytes, scratchDwords, 0, continuationAddress, continuationSizeBytes)
         {
             ContinuationScratchDwords = continuationScratchDwords,
             AdditionalRanges = additionalRanges,
