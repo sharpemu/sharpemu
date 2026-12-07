@@ -8310,9 +8310,11 @@ public static partial class Gen5SpirvTranslator
                 values[0]);
         }
 
-        // GATHER4 on a 3D image: the 2x2 footprint at the nearest slice, fetched from level 0 in gather order
-        // (x0,y1), (x1,y1), (x1,y0), (x0,y0). Texel coordinates are clamped to the image, so the sampler's
-        // wrap modes are not honored.
+        // GATHER4 on a 3D image: the 2x2 footprint at the nearest slice, in gather order (x0,y1), (x1,y1), (x1,y0),
+        // (x0,y0). Each texel is sampled at its centre from level 0 through the sampled image, with the coordinates
+        // left unclamped: a centre returns its own texel under nearest and linear filtering, and the sampler applies its
+        // own wrap, clamp or border mode to a footprint that crosses an edge. (Only gathers without a level operand
+        // reach here, so level 0 is the instruction's level.)
         private uint EmitVolumeGather(
             Gen5ImageControl image,
             SpirvImageResource resource,
@@ -8322,6 +8324,8 @@ public static partial class Gen5SpirvTranslator
             uint reference,
             int emulatedCompare)
         {
+            if (SharpEmu.HLE.BranchPathCounters.Enabled)
+                SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.VolumeGathers);
             var imageValue = ExtractImage(resource, sampledImage);
             var vec3Int = _module.TypeVector(_intType, 3);
             var vec3Float = _module.TypeVector(_floatType, 3);
@@ -8353,17 +8357,8 @@ public static partial class Gen5SpirvTranslator
             var one = _module.Constant(_intType, 1);
             var x1 = _module.AddInstruction(SpirvOp.IAdd, _intType, x0, one);
             var y1 = _module.AddInstruction(SpirvOp.IAdd, _intType, y0, one);
-            uint Clamp(uint value, uint axis) => Ext(
-                45,
-                _intType,
-                value,
-                _module.Constant(_intType, 0),
-                _module.AddInstruction(SpirvOp.ISub, _intType, Scalar(size, axis), one));
-            x0 = Clamp(x0, 0);
-            x1 = Clamp(x1, 0);
-            y0 = Clamp(y0, 1);
-            y1 = Clamp(y1, 1);
-            z = Clamp(z, 2);
+            var centreOffset = _module.AddInstruction(
+                SpirvOp.CompositeConstruct, vec3Float, Float(0.5f), Float(0.5f), Float(0.5f));
 
             uint component = 0;
             if (resource.ConversionFormat == GuestImageFormat.Invalid)
@@ -8381,13 +8376,22 @@ public static partial class Gen5SpirvTranslator
             {
                 var position = _module.AddInstruction(
                     SpirvOp.CompositeConstruct, vec3Int, taps[index].X, taps[index].Y, z);
+                var centre = _module.AddInstruction(
+                    SpirvOp.FDiv,
+                    vec3Float,
+                    _module.AddInstruction(
+                        SpirvOp.FAdd,
+                        vec3Float,
+                        _module.AddInstruction(SpirvOp.ConvertSToF, vec3Float, position),
+                        centreOffset),
+                    sizeFloat);
                 var texel = _module.AddInstruction(
-                    SpirvOp.ImageFetch,
+                    SpirvOp.ImageSampleExplicitLod,
                     resource.VectorType,
-                    imageValue,
-                    position,
+                    sampledImage,
+                    centre,
                     2u,
-                    _module.Constant(_intType, 0));
+                    Float(0f));
                 values[index] = _module.AddInstruction(
                     SpirvOp.CompositeExtract,
                     resource.ComponentType,
