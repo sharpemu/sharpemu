@@ -75,8 +75,12 @@ public static class Updater
             }
         }
 
-        return entries.Take(NightlyLimit).ToList();
+        return NewestNightlies(entries);
     }
+
+    // GitHub orders the releases of one day by tag name, which says nothing about their age.
+    internal static IReadOnlyList<UpdateEntry> NewestNightlies(IEnumerable<UpdateEntry> entries) =>
+        entries.OrderByDescending(entry => entry.Date).Take(NightlyLimit).ToList();
 
     public static async Task<DateTimeOffset> GetCommitDateAsync(string sha, CancellationToken cancellationToken = default)
     {
