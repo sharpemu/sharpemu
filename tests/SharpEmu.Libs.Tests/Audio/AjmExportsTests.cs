@@ -617,19 +617,30 @@ public sealed class AjmExportsTests : IDisposable
     }
 
     [Fact]
-    public void BatchJobControl_ResetAndInitializeAcceptsSyncedConfigAtOffsetZero()
+    public void BatchJobControl_ResetAndInitializeAcceptsBareConfig()
     {
         var id = CreateAtrac9InstanceForControl();
-        var status = RunBatchJobControl(id, 0x6000, [0xFE, 0x70, 0x17, 0xE0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        var status = RunBatchJobControl(id, 0x6000, [0xFE, 0x70, 0x17, 0xE0]);
         Assert.Equal(0u, status);
     }
 
     [Fact]
-    public void BatchJobControl_AcceptsSyncedConfigAtOffsetEight()
+    public void BatchJobControl_AcceptsConfigAfterChunkHeader()
     {
         var id = CreateAtrac9InstanceForControl();
-        var status = RunBatchJobControl(id, 0x6000, [0, 0, 0, 0, 0, 0, 0, 0, 0xFE, 0x70, 0x17, 0xE0, 0, 0, 0, 0]);
+        // Ghost of Yotei 2.002: eight-byte chunk header, then the config.
+        var status = RunBatchJobControl(id, 0x6000, [0x80, 0xA9, 0x03, 0x00, 0x00, 0x01, 0x00, 0x00, 0xFE, 0x74, 0x0F, 0xF0, 0, 0, 0, 0]);
         Assert.Equal(0u, status);
+    }
+
+    [Fact]
+    public void BatchJobControl_IgnoresSyncByteInChunkHeader()
+    {
+        var id = CreateAtrac9InstanceForControl();
+        // The header's size word can start with 0xFE; the config still sits
+        // at offset 8, and here it is invalid.
+        var status = RunBatchJobControl(id, 0x6000, [0xFE, 0x58, 0x03, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0, 0, 0, 0]);
+        Assert.Equal(unchecked((uint)Atrac9DecodeState.ResultInvalidParameter), status);
     }
 
     [Fact]

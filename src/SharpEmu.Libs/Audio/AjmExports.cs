@@ -666,12 +666,13 @@ public static class AjmExports
                     }
                     else if (instance.Atrac9 is not null && sideband is not null)
                     {
-                        var configOffset = sideband.Length >= 4 && sideband[0] == 0xFE
-                            ? 0
-                            : sideband.Length >= 12 && sideband[8] == 0xFE
-                                ? 8
-                                : -1;
-                        if (configOffset >= 0 && instance.Atrac9.TryInitialize(sideband.AsSpan(configOffset, 4)))
+                        // A sideband of 12 bytes or more opens with an eight-byte
+                        // chunk header and the config follows it. The header's
+                        // first word is a size that can start with 0xFE, so the
+                        // offset must not be guessed from the sync byte.
+                        var configOffset = sideband.Length >= 12 ? 8 : 0;
+                        if (sideband.Length >= configOffset + 4 &&
+                            instance.Atrac9.TryInitialize(sideband.AsSpan(configOffset, 4)))
                             status = 0;
                     }
                 }
