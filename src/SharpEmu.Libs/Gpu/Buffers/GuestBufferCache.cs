@@ -57,6 +57,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     private readonly GpuBuffer _bdaPageTable;
     private GpuBuffer? _bdaFallback;
     private GpuBuffer? _bdaFallbackAddress;
+    private GpuBuffer? _localDataShareSpill;
     private readonly GuestBufferRegistry<GpuBuffer> _registry = new(CachingPageSize, PageOwnerTable.AddressSpaceSize);
     private readonly AvlSpanSet _gpuModifiedRanges = new();
     private readonly ReaderWriterLockSlim _gpuModifiedGate = new(LockRecursionPolicy.NoRecursion);
@@ -186,6 +187,26 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             }
 
             return _bdaFallbackAddress;
+        }
+    }
+
+    // The slots of compute LDS that does not fit the device's shared memory (DescriptorBindingKind.LocalDataShareSpill). Made at
+    // its first use, on the render thread: clearing the slot flags records a fill.
+    public bool HasLocalDataShareSpill => Volatile.Read(ref _localDataShareSpill) is not null;
+
+    public GpuBuffer LocalDataShareSpillBuffer
+    {
+        get
+        {
+            if (_localDataShareSpill is null)
+            {
+                var buffer = new GpuBuffer(_device, _scheduler, GpuBufferUsage.DeviceLocal, 0, GpuBuffer.AllFlags,
+                    ShaderCompiler.LocalDataShareSpill.BufferBytes);
+                buffer.Fill(ShaderCompiler.LocalDataShareSpill.FlagDword * sizeof(uint), ShaderCompiler.LocalDataShareSpill.SlotCount * sizeof(uint), 0);
+                Volatile.Write(ref _localDataShareSpill, buffer);
+            }
+
+            return _localDataShareSpill;
         }
     }
 
@@ -2086,6 +2107,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         else _sparseTable.Dispose();
         _bdaFallback?.Dispose();
         _bdaFallbackAddress?.Dispose();
+        _localDataShareSpill?.Dispose();
         if (_imageAtomicLocks.IsValueCreated) _imageAtomicLocks.Value.Dispose();
         _gds.Dispose();
         _faults.Dispose();
