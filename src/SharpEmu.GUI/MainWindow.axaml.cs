@@ -2325,8 +2325,8 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// Finds the key art shipped with the game (sce_sys/pic0.png, falling
-    /// back to pic1.png), used as the window backdrop when selected.
+    /// Finds the key art shipped with the game (sce_sys/pic1.png, falling
+    /// back to pic0.png), used as the window backdrop when selected.
     /// </summary>
     private static string? FindBackgroundFor(string ebootPath)
     {
@@ -2337,7 +2337,7 @@ public partial class MainWindow : Window
         }
 
         var sceSys = Path.Combine(directory, "sce_sys");
-        foreach (var candidate in new[] { "pic0.png", "pic1.png" })
+        foreach (var candidate in new[] { "pic1.png", "pic0.png" })
         {
             var backgroundPath = Path.Combine(sceSys, candidate);
             if (File.Exists(backgroundPath))
