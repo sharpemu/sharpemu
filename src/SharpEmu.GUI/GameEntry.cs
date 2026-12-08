@@ -42,7 +42,6 @@ public sealed class GameEntry : LibraryTile, INotifyPropertyChanged
     private string? _version;
     private int _versionCount = 1;
     private bool _compatibilityMode;
-    private bool _needsInstall;
     private string? _coverPath;
     private string? _backgroundPath;
     private string _initials;
@@ -51,10 +50,9 @@ public sealed class GameEntry : LibraryTile, INotifyPropertyChanged
 
     public GameEntry(
         string name, string? titleId, string? version, string path, long sizeBytes,
-        string? coverPath, string? backgroundPath, bool compatibilityMode = false, bool needsInstall = false,
+        string? coverPath, string? backgroundPath, bool compatibilityMode = false,
         bool supportsPs5Pro = false)
     {
-        _needsInstall = needsInstall;
         _name = name;
         _titleId = titleId;
         _version = version;
@@ -96,13 +94,8 @@ public sealed class GameEntry : LibraryTile, INotifyPropertyChanged
         Path.EndsWith(".exfat", StringComparison.OrdinalIgnoreCase) ? "EXFAT" :
         "ZAR";
 
-    /// <summary>A package that cannot run in place (PS4): listed dimmed, launching it offers to install it.</summary>
-    public bool NeedsInstall => _needsInstall;
-
     /// <summary>A package or disk image the emulator runs straight from the file: shows a badge with its kind.</summary>
-    public bool RunsFromPackage => (IsPackage || IsDiskImage) && !_needsInstall;
-
-    public double TileOpacity => _needsInstall ? 0.5 : 1;
+    public bool RunsFromPackage => IsPackage || IsDiskImage;
 
     /// <summary>
     /// Total size of the game. Initially the eboot's own size from the scan;
@@ -236,15 +229,6 @@ public sealed class GameEntry : LibraryTile, INotifyPropertyChanged
             RaisePropertyChanged(nameof(Version));
             RaisePropertyChanged(nameof(VersionText));
             RaisePropertyChanged(nameof(HasVersion));
-            changes |= GameEntryChanges.Metadata;
-        }
-
-        if (_needsInstall != scanned._needsInstall)
-        {
-            _needsInstall = scanned._needsInstall;
-            RaisePropertyChanged(nameof(NeedsInstall));
-            RaisePropertyChanged(nameof(RunsFromPackage));
-            RaisePropertyChanged(nameof(TileOpacity));
             changes |= GameEntryChanges.Metadata;
         }
 
