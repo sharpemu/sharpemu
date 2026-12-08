@@ -852,12 +852,20 @@ public static partial class Gen5SpirvTranslator
             DeclarePairedScratch(arrayPointer, arrayType);
         }
 
+        // An allocation above 32 KB keeps as much as the device's shared memory holds: cut to 32 KB, the addresses above
+        // it wrapped onto the bottom of LDS (a flat store there was dropped and a read returned other data).
         private uint ComputeLdsGuestDwordCount()
         {
             var declared = _request.LocalDataShareDwords;
-            return declared == 0 || declared > LdsDwordCount
-                ? LdsDwordCount
-                : System.Numerics.BitOperations.RoundUpToPowerOf2(declared);
+            if (declared == 0)
+            {
+                return LdsDwordCount;
+            }
+
+            var rounded = System.Numerics.BitOperations.RoundUpToPowerOf2(declared);
+            return rounded <= LdsDwordCount
+                ? rounded
+                : Math.Max(LdsDwordCount, Math.Min(rounded, _request.MaxComputeSharedMemoryBytes / sizeof(uint)));
         }
 
         private void DeclareLds()
