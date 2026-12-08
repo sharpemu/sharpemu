@@ -27,6 +27,7 @@ internal static unsafe partial class VulkanVideoPresenter
     private const string ColorWriteEnableExtensionName = "VK_EXT_color_write_enable";
     private const string DepthClipControlExtensionName = "VK_EXT_depth_clip_control";
     private const string DepthClipEnableExtensionName = "VK_EXT_depth_clip_enable";
+    private const string DepthRangeUnrestrictedExtensionName = "VK_EXT_depth_range_unrestricted";
     private const int DrawsPerBatch = 64;
     // A full batch does not split an open render pass: ending it there flushed and
     // restarted Demon's Souls' 1440p G-buffer pass (five targets + depth) every 64 draws.
@@ -47,6 +48,7 @@ internal static unsafe partial class VulkanVideoPresenter
         internal ExtColorWriteEnable? _colorWriteEnableApi;
         internal bool _supportsDepthClipControl;
         internal bool _supportsDepthClipEnable;
+        internal bool _supportsDepthRangeUnrestricted;
         internal bool _supportsDepthBounds;
         internal bool _supportsShaderDrawParameters;
         internal bool _supportsFillRectangle;
@@ -78,6 +80,7 @@ internal static unsafe partial class VulkanVideoPresenter
             Console.Error.WriteLine(
                 $"[LOADER][INFO] Vulkan rendering extensions color_write_enable={(supportsColorWriteEnable ? 1 : 0)} " +
                 $"depth_clip_control={(_supportsDepthClipControl ? 1 : 0)} depth_clip_enable={(_supportsDepthClipEnable ? 1 : 0)} " +
+                $"depth_range_unrestricted={(_supportsDepthRangeUnrestricted ? 1 : 0)} " +
                 $"depth_bounds={(_supportsDepthBounds ? 1 : 0)} fill_rectangle={(_supportsFillRectangle ? 1 : 0)} fill_mode_non_solid={(_supportsFillModeNonSolid ? 1 : 0)}");
         }
 

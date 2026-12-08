@@ -1437,6 +1437,9 @@ internal static unsafe partial class VulkanVideoPresenter
             var colorWriteEnableExtension = (byte*)SilkMarshal.StringToPtr(ColorWriteEnableExtensionName);
             var depthClipControlExtension = (byte*)SilkMarshal.StringToPtr(DepthClipControlExtensionName);
             var depthClipEnableExtension = (byte*)SilkMarshal.StringToPtr(DepthClipEnableExtensionName);
+            // The guest viewport may map depth outside [0, 1], and a float depth buffer keeps those values.
+            _supportsDepthRangeUnrestricted = IsDeviceExtensionAvailable(DepthRangeUnrestrictedExtensionName);
+            var depthRangeUnrestrictedExtension = (byte*)SilkMarshal.StringToPtr(DepthRangeUnrestrictedExtensionName);
             var barycentricExtension = (byte*)SilkMarshal.StringToPtr(FragmentShaderBarycentricExtensionName);
             var stencilExportExtension = (byte*)SilkMarshal.StringToPtr("VK_EXT_shader_stencil_export");
             var viewportIndexLayerExtension = (byte*)SilkMarshal.StringToPtr("VK_EXT_shader_viewport_index_layer");
@@ -1459,7 +1462,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var dynamicExtensionPointers = new List<nint>();
             try
             {
-                var extensions = stackalloc byte*[32 + FsrDeviceFeatures.ExtensionCount + streamlineDeviceExtensions.Count + (_xess?.DeviceExtensions.Count ?? 0)];
+                var extensions = stackalloc byte*[33 + FsrDeviceFeatures.ExtensionCount + streamlineDeviceExtensions.Count + (_xess?.DeviceExtensions.Count ?? 0)];
                 var extensionCount = 0u;
                 extensions[extensionCount++] = swapchainExtension;
                 if (enableCheckpoints)
@@ -1501,6 +1504,11 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (_supportsDepthClipEnable)
                 {
                     extensions[extensionCount++] = depthClipEnableExtension;
+                }
+
+                if (_supportsDepthRangeUnrestricted)
+                {
+                    extensions[extensionCount++] = depthRangeUnrestrictedExtension;
                 }
 
                 if (supportsMaintenance8)
@@ -1901,6 +1909,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 SilkMarshal.Free((nint)colorWriteEnableExtension);
                 SilkMarshal.Free((nint)depthClipControlExtension);
                 SilkMarshal.Free((nint)depthClipEnableExtension);
+                SilkMarshal.Free((nint)depthRangeUnrestrictedExtension);
                 SilkMarshal.Free((nint)pushDescriptorExtension);
                 SilkMarshal.Free((nint)barycentricExtension);
                 SilkMarshal.Free((nint)stencilExportExtension);
