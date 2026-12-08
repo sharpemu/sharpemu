@@ -7214,9 +7214,9 @@ public static partial class Gen5SpirvTranslator
                     return TryEmitHeapLoad(instruction, image, heapLoad, out error);
                 }
 
-                if (IsHeapVolumeRead(instruction, out var heapVolume, out var volumeType))
+                if (IsHeapVolumeRead(instruction, out var heapVolume))
                 {
-                    return TryEmitHeapVolumeRead(instruction, image, heapVolume, volumeType, out error);
+                    return TryEmitHeapVolumeRead(instruction, image, heapVolume, out error);
                 }
 
                 if (!TryResolveLayoutImage(instruction, image, out resource, out imageObject, out dstSelect, out error))
@@ -7267,9 +7267,9 @@ public static partial class Gen5SpirvTranslator
 
                 EmitConditional(_module.AddInstruction(SpirvOp.IEqual, _boolType, elementClass, UInt(BindlessHeap.ClassCode(numericClass))), () =>
                 {
-                    if (numericClass == ImageNumericClass.Float && IsHeapVolumeRead(instruction, out var heapVolume, out var volumeType))
+                    if (numericClass == ImageNumericClass.Float && IsHeapVolumeRead(instruction, out var heapVolume))
                     {
-                        emitted = TryEmitHeapVolumeRead(instruction, image, heapVolume, volumeType, out branchError);
+                        emitted = TryEmitHeapVolumeRead(instruction, image, heapVolume, out branchError);
                         return;
                     }
 
@@ -7287,10 +7287,9 @@ public static partial class Gen5SpirvTranslator
         // A heap record a 3D read picks can hold a 2D texture, whose 3D element stays null; the hardware then takes the
         // third coordinate as the array layer. Reads that place their operands alike in both shapes (no gradients) try
         // the 3D element and, when it is null, the record's 2D-array element.
-        private bool IsHeapVolumeRead(Gen5ShaderInstruction instruction, out HeapRecordUse heapImage, out uint volumeType)
+        private bool IsHeapVolumeRead(Gen5ShaderInstruction instruction, out HeapRecordUse heapImage)
         {
             heapImage = default;
-            volumeType = 0;
             var opcode = instruction.Opcode;
             var sameOperands = Gen5ShaderTranslator.IsImageLoadOperation(opcode) || opcode.StartsWith("ImageGather4", StringComparison.Ordinal) ||
                 (opcode.StartsWith("ImageSample", StringComparison.Ordinal) && !opcode.Contains("SampleD", StringComparison.Ordinal) &&
@@ -7306,25 +7305,23 @@ public static partial class Gen5SpirvTranslator
             var info = _request.Resources.Info;
             if (entry.Resource >= (uint)info.Images.Count ||
                 ImageDescriptorBinding.ForImage(info.Images[(int)entry.Resource]) is not { } kind ||
-                BindlessHeap.ImageSlot(kind) != BindlessHeap.VolumeSlot || !_imageClasses.TryGetValue(kind, out var volumeClass))
+                BindlessHeap.ImageSlot(kind) != BindlessHeap.VolumeSlot || !_imageClasses.ContainsKey(kind))
             {
                 return false;
             }
 
-            volumeType = volumeClass.ImageType;
             return true;
         }
 
         private bool TryEmitHeapVolumeRead(Gen5ShaderInstruction instruction, Gen5ImageControl image, HeapRecordUse heapImage,
-            uint volumeType, out string error)
+            out string error)
         {
-            // A null descriptor reports no levels. Each branch builds its sampled image in the block that samples it, so the
-            // query loads the 3D element on its own.
-            _module.AddCapability(SpirvCapability.ImageQuery);
-            var (_, volumeImage) = LoadHeapElement(BindlessHeap.VolumeSlot, volumeType, HeapImageIndex(heapImage, BindlessHeap.VolumeSlot));
-            var levels = _module.AddInstruction(SpirvOp.ImageQueryLevels, _uintType, volumeImage);
-            _module.AddDecoration(levels, SpirvDecoration.NonUniform);
-            var isVolume = _module.AddInstruction(SpirvOp.INotEqual, _boolType, levels, UInt(0));
+            // A null element has descriptor index zero in its row. The index answers without an image query, which crashes
+            // NVIDIA's compiler on some 3D images. The mark asks the host for the 3D element, which a branch not taken never would.
+            var index = HeapImageIndex(heapImage, BindlessHeap.VolumeSlot);
+            var descriptor = HeapDescriptorIndex(BindlessHeap.VolumeSlot, index);
+            MarkHeapRecord(BindlessHeap.VolumeSlot, index);
+            var isVolume = _module.AddInstruction(SpirvOp.INotEqual, _boolType, descriptor, UInt(0));
             var emitted = true;
             var branchError = string.Empty;
             EmitConditional(isVolume, () =>

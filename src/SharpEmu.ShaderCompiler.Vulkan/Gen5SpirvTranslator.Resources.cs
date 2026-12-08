@@ -2939,13 +2939,16 @@ public static partial class Gen5SpirvTranslator
             return variable;
         }
 
+        // The native descriptor of a set-1 element: zero while the element is null.
+        private uint HeapDescriptorIndex(int slot, uint index) =>
+            Load(_uintType, BlockWordPointer(HeapFeedback(), IAdd(UInt(BindlessHeap.DescriptorRow(slot)), index)));
+
         // Loads one element of a set-1 array; a heap record is marked in the feedback bitset, so the host gives it a view.
         private (uint Pointer, uint Value) LoadHeapElement(int slot, uint elementType, uint index, bool mark = true,
             ImageNumericClass numericClass = ImageNumericClass.Float)
         {
             var array = HeapArray(slot, elementType, numericClass);
-            var word = IAdd(UInt(BindlessHeap.DescriptorRow(slot)), index);
-            var descriptor = Load(_uintType, BlockWordPointer(HeapFeedback(), word));
+            var descriptor = HeapDescriptorIndex(slot, index);
             _module.AddDecoration(descriptor, SpirvDecoration.NonUniform);
             var pointer = _module.AddInstruction(
                 SpirvOp.AccessChain, _module.TypePointer(SpirvStorageClass.UniformConstant, elementType), array, descriptor);

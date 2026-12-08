@@ -324,8 +324,8 @@ public sealed class BindlessHeapTests
         Assert.Equal([0u, 0u, BindlessHeap.FeedbackBinding], module.SetOneBindings);
         Assert.Contains(BindlessHeap.DescriptorRow(BindlessHeap.VolumeSlot), module.Constants);
         Assert.Contains(BindlessHeap.DescriptorRow(BindlessHeap.VolumeLayerSlot), module.Constants);
-        Assert.Contains(SpirvOp.ImageQueryLevels, module.Opcodes);
-        Assert.Contains((uint)SpirvCapability.ImageQuery, module.Capabilities);
+        // The choice reads the 3D element's descriptor index: NVIDIA's compiler crashes on a level query of some 3D images.
+        Assert.DoesNotContain(SpirvOp.ImageQueryLevels, module.Opcodes);
     }
 
     // A size query reports the T#'s own size whatever dimension the instruction names, and compilers commonly encode it 1D.
