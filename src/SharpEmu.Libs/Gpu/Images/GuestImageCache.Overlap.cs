@@ -69,7 +69,8 @@ public sealed partial class GuestImageCache
 
     private bool CanReadBack(CachedImage image)
     {
-        if (!image.SafeToDownload)
+        // After a raw write over it, the image's contents are not known to be newer than the buffer's or guest memory's.
+        if (!image.SafeToDownload || image.RawWriteAfterGpuWrite)
         {
             return false;
         }
@@ -237,10 +238,20 @@ public sealed partial class GuestImageCache
 
         if (source.IsGpuModified)
         {
-            MarkImageGpuWrite(destination);
+            InheritGpuWrite(destination, source);
         }
 
         destination.ClearBufferModified();
+    }
+
+    // The destination now holds the source's contents: after a raw write over them they are no newer than the buffer's.
+    private void InheritGpuWrite(CachedImage destination, CachedImage source)
+    {
+        MarkImageGpuWrite(destination);
+        if (source.RawWriteAfterGpuWrite)
+        {
+            destination.MarkRawWriteAfterGpuWrite();
+        }
     }
 
     private void CopyIntoMip(ResourceSlotIdentifier destinationImageIdentifier, ResourceSlotIdentifier sourceImageIdentifier, uint mip, uint layer)
@@ -264,7 +275,7 @@ public sealed partial class GuestImageCache
         destination.CopyMipFrom(source, mip, layer);
         if (source.IsGpuModified)
         {
-            MarkImageGpuWrite(destination);
+            InheritGpuWrite(destination, source);
         }
     }
 
@@ -473,6 +484,10 @@ public sealed partial class GuestImageCache
             PrepareCopyTarget(replacement);
             _blit.Reinterpret(cached, replacement);
             TakeGpuOwnership(replacement);
+            if (cached.RawWriteAfterGpuWrite)
+            {
+                replacement.MarkRawWriteAfterGpuWrite();
+            }
         }
         else
         {

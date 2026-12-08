@@ -86,19 +86,21 @@ public sealed partial class GuestImageCache
                 }
 
                 var safe = CanReadBack(owner);
+                // After a raw write the contents are not written back, but pressure frees the image as it frees a readable one.
+                var superseded = owner.SafeToDownload && owner.RawWriteAfterGpuWrite;
                 // A dirty buffer overlap does not prove that it replaces the image contents.
-                if (!safe && owner.SafeToDownload)
+                if (!safe && !superseded && owner.SafeToDownload)
                 {
                     if (profile) _collectionBufferOverlapRetentions++;
                     continue;
                 }
-                if (safe && owner.Description.IsTiled)
+                if ((safe || superseded) && owner.Description.IsTiled)
                 {
                     if (profile) _collectionTiledRetentions++;
                     continue;
                 }
 
-                if (safe && !pressured)
+                if ((safe || superseded) && !pressured)
                 {
                     if (profile) _collectionUnpressuredRetentions++;
                     continue;

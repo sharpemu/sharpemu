@@ -558,7 +558,32 @@ public sealed unsafe partial class CachedImage : IDisposable
     // The image keeps its contents, but they are no longer known to be newer than the buffer's.
     public bool RawWriteAfterGpuWrite { get; private set; }
 
-    public void MarkRawWriteAfterGpuWrite() => RawWriteAfterGpuWrite = true;
+    // The GPU write sequence at the last such write: only later writes replace what it may have changed.
+    private long _rawWriteSequence;
+
+    public void MarkRawWriteAfterGpuWrite()
+    {
+        RawWriteAfterGpuWrite = true;
+        _rawWriteSequence = Interlocked.Read(ref _gpuWriteCounter);
+    }
+
+    private bool EveryLayerWrittenSinceRawWrite()
+    {
+        if (_layerWriteSequences is not { } written)
+        {
+            return GpuWriteSequence > _rawWriteSequence;
+        }
+
+        foreach (var sequence in written)
+        {
+            if (sequence <= _rawWriteSequence)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
 
     public void MarkGpuModified() => MarkGpuModified(packedAttachment: false);
 
@@ -567,7 +592,6 @@ public sealed unsafe partial class CachedImage : IDisposable
     internal void MarkGpuModified(bool packedAttachment, uint firstLayer = 0, uint layerCount = uint.MaxValue, bool advanceOrder = true)
     {
         if (!packedAttachment) SyncedColor = null;
-        RawWriteAfterGpuWrite = false;
         _gpuModified = true;
         TouchResidency();
         if (DimensionTwin is { } twin)
@@ -581,6 +605,10 @@ public sealed unsafe partial class CachedImage : IDisposable
             var before = GpuWriteSequence;
             GpuWriteSequence = Interlocked.Increment(ref _gpuWriteCounter);
             NoteLayerWrite(before, firstLayer, layerCount);
+            if (RawWriteAfterGpuWrite && EveryLayerWrittenSinceRawWrite())
+            {
+                RawWriteAfterGpuWrite = false;
+            }
         }
 
         _readbackOwnership = null;
