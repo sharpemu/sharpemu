@@ -38,7 +38,6 @@ internal static class GameLibraryCache
         public string? CoverPath { get; set; }
         public string? BackgroundPath { get; set; }
         public bool CompatibilityMode { get; set; }
-        public bool NeedsInstall { get; set; }
         public bool SupportsPs5Pro { get; set; }
     }
 
@@ -93,7 +92,6 @@ internal static class GameLibraryCache
                     Existing(cached.CoverPath),
                     Existing(cached.BackgroundPath),
                     cached.CompatibilityMode,
-                    cached.NeedsInstall,
                     cached.SupportsPs5Pro));
             }
         }
@@ -162,7 +160,6 @@ internal static class GameLibraryCache
                     CoverPath = game.CoverPath,
                     BackgroundPath = game.BackgroundPath,
                     CompatibilityMode = game.CompatibilityMode,
-                    NeedsInstall = game.NeedsInstall,
                     SupportsPs5Pro = game.SupportsPs5Pro,
                 });
             }

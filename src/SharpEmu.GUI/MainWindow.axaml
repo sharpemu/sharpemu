@@ -346,7 +346,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
             </ListBox.ContextMenu>
             <ListBox.DataTemplates>
               <DataTemplate x:DataType="local:GameEntry" x:CompileBindings="True">
-                <StackPanel Spacing="7" Opacity="{Binding TileOpacity}">
+                <StackPanel Spacing="7">
                   <Border Classes="coverShadow libraryGameCard"
                           ToolTip.Tip="{Binding Name}"
                           AutomationProperties.Name="{Binding Name}">
@@ -389,13 +389,6 @@ SPDX-License-Identifier: GPL-2.0-or-later
                         <Border Classes="pkgBadge"
                                 IsVisible="{Binding RunsFromPackage}">
                           <TextBlock Classes="pkgBadgeText" Text="{Binding ImageBadge}" />
-                        </Border>
-                        <Border Classes="pkgBadge"
-                                IsVisible="{Binding NeedsInstall}">
-                          <TextBlock Classes="pkgBadgeText"
-                                     Text="{Binding [Library.Pkg.NeedsInstall],
-                                                    Source={x:Static local:Localization.Instance},
-                                                    x:CompileBindings=False}" />
                         </Border>
                       </Panel>
                     </Border>

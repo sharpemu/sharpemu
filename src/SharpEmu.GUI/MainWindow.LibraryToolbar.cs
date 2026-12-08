@@ -118,47 +118,6 @@ public partial class MainWindow
         await InstallPkgFileAsync(pkgPath);
     }
 
-    // Launching a package that cannot run in place (a PS4 .pkg) offers to install that one package:
-    // name, needed disk space and format choice first, then the folder picker and install sheet.
-    private async Task OfferInstallPackageAsync(GameEntry game)
-    {
-        if (_isRunning || _isClosing || Sheets.Top is not null)
-        {
-            return;
-        }
-
-        if (PkgZarConverter.FindPendingDestination(game.Path) is { } pending)
-        {
-            await ResumePendingConversionAsync(game.Path, pending);
-            return;
-        }
-
-        var neededBytes = await Task.Run(() =>
-        {
-            try
-            {
-                using var package = GamePackage.Open(game.Path);
-                return package.GetInstalledSize();
-            }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException)
-            {
-                return game.SizeBytes;
-            }
-        });
-
-        var confirm = new PkgConfirmDialog(
-            Localization.Instance.Format(
-                "Library.Pkg.PromptMessage",
-                game.Name,
-                (neededBytes / (1024.0 * 1024 * 1024)).ToString("0.0", System.Globalization.CultureInfo.CurrentCulture)),
-            offerFormat: true,
-            canConsume: !_isRunning);
-        if (await Sheets.ShowAsync(confirm) is true)
-        {
-            await InstallConfirmedPkgFileAsync(game.Path, confirm.AsZar, confirm.ConsumeSource);
-        }
-    }
-
     // Installs a package listed in the library: "Install PKG" from its context menu.
     private async Task InstallSelectedPkgAsync()
     {

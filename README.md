@@ -95,6 +95,10 @@ For macOS, see
 Download the release archive for your operating system, extract it, and launch
 SharpEmu with the path to a legally obtained game's `eboot.bin`.
 
+SharpEmu can also launch a game from a single file, without extracting it:
+PS4 and PS5 fake packages (fPKG, `.pkg`), exFAT images (`.exfat`) and `.zar`
+archives.
+
 Or command line;
 
 Windows PowerShell:

@@ -3132,12 +3132,6 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (!proMode && selected.NeedsInstall)
-        {
-            await OfferInstallPackageAsync(selected);
-            return;
-        }
-
         var selection = proMode
             ? SelectGameVersionAsync(GameVersions.ProEnhancedForGame(_allGames, selected))
             : SelectGameVersionAsync(selected);
