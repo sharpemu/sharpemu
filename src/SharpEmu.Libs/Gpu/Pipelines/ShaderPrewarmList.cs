@@ -428,6 +428,8 @@ internal sealed partial class ShaderPrewarmList : IDisposable
     private readonly HashSet<ulong> _graphics = [];
     private readonly Dictionary<(ulong Hash, uint CodeSize, ulong Address, ulong ContinuationAddressOffset), ShaderCodeCapture> _loadedGraphicsCodes = new();
     private readonly Dictionary<ulong, StagePrewarmRecord> _loadedStages = new();
+    // The stage records' identities in file order: the order sessions first created those programs (LoadedStageSequence).
+    private readonly List<ulong> _loadedStageOrder = [];
     private readonly List<(ulong Identity, GraphicsPrewarmRecord Record)> _loadedGraphics = [];
     private readonly ConcurrentDictionary<ulong, ulong> _stageByModule = new();
     private bool _failed;
@@ -570,6 +572,22 @@ internal sealed partial class ShaderPrewarmList : IDisposable
             if (Stage(record.VertexStage) is { } vertex && (record.PixelStage == 0 || pixel is not null))
             {
                 result.Add(new PipelinePrewarmItem(record, vertex, pixel, identity));
+            }
+        }
+
+        return result;
+    }
+
+    // The recorded stage programs whose code loaded, in the order sessions first created them: the programs a scene brings
+    // follow each other here as they did in the session that met the scene first (ShaderProgramCache prefetch).
+    public IReadOnlyList<PrewarmStage> LoadedStageSequence()
+    {
+        var result = new List<PrewarmStage>(_loadedStageOrder.Count);
+        foreach (var identity in _loadedStageOrder)
+        {
+            if (_loadedStages.TryGetValue(identity, out var record) && _loadedGraphicsCodes.TryGetValue(record.CodeKey, out var code))
+            {
+                result.Add(new PrewarmStage(identity, record, code));
             }
         }
 
@@ -1124,6 +1142,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
                     {
                         var stage = DeserializeStage(payload);
                         _loadedStages[identity] = stage;
+                        _loadedStageOrder.Add(identity);
                         NoteHeapRecords(stage.PreferHeapRecords, stage.CodeKey.Hash, stage.CodeKey.CodeSize, stage.CodeKey.ContinuationAddressOffset);
                     }
 

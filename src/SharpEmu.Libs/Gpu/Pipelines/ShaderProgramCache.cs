@@ -187,6 +187,10 @@ internal sealed class ProgramSourceEntry
     public bool StoresUniformValues { get; init; }
     public EmbeddedVertexFetchPlan? EmbeddedFetch { get; init; }
     public ShaderVertexInput[] VertexInputs { get; init; } = [];
+
+    // The prewarm list position of a stage record the program prefetch planned this entry from, until a lookup first takes
+    // it; -1 for an entry the stream created or one already taken (ShaderProgramCache.Prefetch.cs).
+    public int PrefetchPosition = -1;
     private ProgramPermutation[] _permutations = [];
 
     public IReadOnlyList<ProgramPermutation> Permutations => Volatile.Read(ref _permutations);
@@ -765,6 +769,17 @@ internal sealed partial class ShaderProgramCache
             }
         }
 
+        // A program the prefetch is planning now is taken from it rather than planned a second time.
+        if (entry is null && WaitForPrefetch(source, options))
+        {
+            entry = FindEntry(source, options, out key);
+        }
+
+        if (entry is not null)
+        {
+            NotePrefetchedUse(entry);
+        }
+
         var sourceWasCached = entry is not null;
         if (RenderTrace.Enabled && RenderTrace.Pipeline())
         {
@@ -773,6 +788,7 @@ internal sealed partial class ShaderProgramCache
 
         if (entry is null)
         {
+            var created = false;
             // The stream waits while its program is planned: the guest clock stands still, and the draw waits as it waits
             // for a pipeline compile.
             using var clockHold = _speculative ? default : GuestClockHold.Scope.Begin();
@@ -797,7 +813,13 @@ internal sealed partial class ShaderProgramCache
                     key = BuildProgramKey(source);
                     _programs.TryAdd(key, entry);
                     ShaderCacheCounters.CountProgram();
+                    created = true;
                 }
+            }
+
+            if (created)
+            {
+                NoteCreatedProgram(source);
             }
         }
 
@@ -1282,7 +1304,8 @@ internal sealed partial class ShaderProgramCache
             {
                 // The draw waits while its permutation is translated, as it waits for a pipeline compile.
                 using var stall = HostCompileStall.Shared.Begin();
-                permutation = CompilePermutation(source, options, entry, specialization, pushDataCursor, programKey, sourceWasCached, snapshot);
+                permutation = CompilePermutation(source, options, entry, specialization, pushDataCursor, programKey, sourceWasCached, snapshot,
+                    TakePrefetchedTranslation(entry, materializedPlan, specialization, pushDataCursor));
             }
 
             entry.AddPermutation(permutation);
@@ -2178,6 +2201,25 @@ internal sealed partial class ShaderProgramCache
         throw new ShaderProgramPendingException();
     }
 
+    // The binding layout of a new permutation (CompilePermutation); the program prefetch allocates its layouts here too.
+    private BindingLayout AllocatePermutationLayout(ShaderSource source, StageCompileOptions options, Gen5ShaderProgram program,
+        ShaderResourcePlan plan, SpecializedResourceInfo resources, uint pushDataCursor) =>
+        AllocateLayout(program, plan, resources, source.UserDataBase, (uint)source.UserData.Length, pushDataCursor,
+            source.Stage == ShaderStage.Compute && options.ComputeInfo!.DispatchThreadDimensions,
+            usesMeshDrawParameters: source.Stage == ShaderStage.Mesh, pushDataAtTop: PushDataAtTop(source.Stage),
+            tableBlocks: UsesTableBlocks(source.Stage),
+            usesBufferLengths: source.Registered.Frontend?.RequiresExplicitBufferLengths ?? false,
+            usesTessellationData: options.Tessellation is not null || options.TessellationHull is not null,
+            usesObjectId: source.Stage == ShaderStage.Pixel && options.PixelOutputs.Any(static output => output.ObjectId != Gen5PixelObjectId.None),
+            usesLocalDataShareSpill: source.Stage == ShaderStage.Compute &&
+                SpillsLocalDataShare(options.ComputeInfo!, options.TessellationHull, _host.MaxComputeSharedMemoryBytes));
+
+    // The translation of a new permutation's request through the translation cache (CompilePermutation, program prefetch).
+    private bool TranslatePermutation(ShaderSource source, ProgramKey key, ResourceSpecialization specialization, BindingLayout layout,
+        ShaderCompileRequest request, out IGuestCompiledShader? compiled, out string error) =>
+        TranslationDiskCache.TryTranslate(_compiler, request,
+            TranslationDiskCache.Key(key, source.UserDataBase, specialization, layout.AllocationCursor, request), out compiled, out error);
+
     // Table blocks are for graphics stages: compute programs that read their buffers through them gave wrong results
     // or stalled, so compute programs keep descriptor buffer bindings.
     private bool UsesTableBlocks(ShaderStage stage) => UsesTableBlocks(_host, stage);
@@ -2210,15 +2252,7 @@ internal sealed partial class ShaderProgramCache
             {
                 using var layoutScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramLayoutRequest);
                 resources = ResourceMaterializer.ApplyTo(plan, specialization);
-                layout = AllocateLayout(program, plan, resources, source.UserDataBase, (uint)source.UserData.Length, pushDataCursor,
-                    source.Stage == ShaderStage.Compute && options.ComputeInfo!.DispatchThreadDimensions,
-                    usesMeshDrawParameters: source.Stage == ShaderStage.Mesh, pushDataAtTop: PushDataAtTop(source.Stage),
-                    tableBlocks: UsesTableBlocks(source.Stage),
-                    usesBufferLengths: source.Registered.Frontend?.RequiresExplicitBufferLengths ?? false,
-                    usesTessellationData: options.Tessellation is not null || options.TessellationHull is not null,
-                    usesObjectId: source.Stage == ShaderStage.Pixel && options.PixelOutputs.Any(static output => output.ObjectId != Gen5PixelObjectId.None),
-                    usesLocalDataShareSpill: source.Stage == ShaderStage.Compute &&
-                        SpillsLocalDataShare(options.ComputeInfo!, options.TessellationHull, _host.MaxComputeSharedMemoryBytes));
+                layout = AllocatePermutationLayout(source, options, program, plan, resources, pushDataCursor);
             }
             catch (ResourcePlanException exception)
             {
@@ -2293,8 +2327,7 @@ internal sealed partial class ShaderProgramCache
         {
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramTranslation))
             {
-                translated = TranslationDiskCache.TryTranslate(_compiler, request,
-                    TranslationDiskCache.Key(key, source.UserDataBase, specialization, layout.AllocationCursor, request), out compiled, out error);
+                translated = TranslatePermutation(source, key, specialization, layout, request, out compiled, out error);
             }
         }
 
