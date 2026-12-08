@@ -205,6 +205,7 @@ public struct DepthRenderOverrideRegisters
     public bool ForceZDirty;
     public bool ForceStencilValid;
     public bool ForceStencilDirty;
+    public bool DisableViewportClamp;
 
     public static DepthRenderOverrideRegisters Decode(uint value) => new()
     {
@@ -212,6 +213,7 @@ public struct DepthRenderOverrideRegisters
         ForceZDirty = (value & 0x0800_0000u) != 0,
         ForceStencilValid = (value & 0x4000_0000u) != 0,
         ForceStencilDirty = (value & 0x1000_0000u) != 0,
+        DisableViewportClamp = (value & 0x0001_0000u) != 0,
     };
 }
 
@@ -318,7 +320,8 @@ public sealed class ScreenViewportRegisters
     public const int ViewportCount = 16;
     public const int ClipRectangleCount = 4;
 
-    public ViewportRegisters Primary;
+    // The depth bounds of a cleared context are 0 and 1.
+    public ViewportRegisters Primary = new() { MaxDepth = 1f };
     public ViewportRegisters[] Secondary = new ViewportRegisters[ViewportCount - 1];
     public uint TransformControl = 1087;
     public int ScreenScissorLeft;

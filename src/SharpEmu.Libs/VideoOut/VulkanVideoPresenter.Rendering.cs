@@ -25,8 +25,11 @@ using VkBuffer = Silk.NET.Vulkan.Buffer;
 internal static unsafe partial class VulkanVideoPresenter
 {
     private const string ColorWriteEnableExtensionName = "VK_EXT_color_write_enable";
+    private const string DepthClampControlExtensionName = "VK_EXT_depth_clamp_control";
     private const string DepthClipControlExtensionName = "VK_EXT_depth_clip_control";
     private const string DepthClipEnableExtensionName = "VK_EXT_depth_clip_enable";
+    private const string ShaderObjectExtensionName = "VK_EXT_shader_object";
+    private const string DepthRangeUnrestrictedExtensionName = "VK_EXT_depth_range_unrestricted";
     private const int DrawsPerBatch = 64;
     // A full batch does not split an open render pass: ending it there flushed and
     // restarted Demon's Souls' 1440p G-buffer pass (five targets + depth) every 64 draws.
@@ -47,6 +50,9 @@ internal static unsafe partial class VulkanVideoPresenter
         internal ExtColorWriteEnable? _colorWriteEnableApi;
         internal bool _supportsDepthClipControl;
         internal bool _supportsDepthClipEnable;
+        internal bool _supportsDepthRangeUnrestricted;
+        internal bool _supportsGuestDepthClamp;
+        internal ExtDepthClampControl? _depthClampControlApi;
         internal bool _supportsDepthBounds;
         internal bool _supportsShaderDrawParameters;
         internal bool _supportsFillRectangle;
@@ -75,9 +81,18 @@ internal static unsafe partial class VulkanVideoPresenter
                 _colorWriteEnableApi = colorWriteEnable;
             }
 
+            // A driver may enable the extension and still not give its command.
+            _supportsGuestDepthClamp = _supportsGuestDepthClamp && _vk.GetDeviceProcAddr(_device, "vkCmdSetDepthClampRangeEXT").Handle != null;
+            if (_supportsGuestDepthClamp && !_vk.TryGetDeviceExtension(_instance, _device, out _depthClampControlApi))
+            {
+                throw SubmissionScheduler.Fatal($"The device extension commands are unavailable: device={deviceName} extension={DepthClampControlExtensionName}.");
+            }
+
             Console.Error.WriteLine(
                 $"[LOADER][INFO] Vulkan rendering extensions color_write_enable={(supportsColorWriteEnable ? 1 : 0)} " +
                 $"depth_clip_control={(_supportsDepthClipControl ? 1 : 0)} depth_clip_enable={(_supportsDepthClipEnable ? 1 : 0)} " +
+                $"depth_range_unrestricted={(_supportsDepthRangeUnrestricted ? 1 : 0)} " +
+                $"guest_depth_clamp={(_supportsGuestDepthClamp ? 1 : 0)} " +
                 $"depth_bounds={(_supportsDepthBounds ? 1 : 0)} fill_rectangle={(_supportsFillRectangle ? 1 : 0)} fill_mode_non_solid={(_supportsFillModeNonSolid ? 1 : 0)}");
         }
 
@@ -1127,6 +1142,15 @@ internal static unsafe partial class VulkanVideoPresenter
                 using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
                 {
                     _vk.CmdSetViewport(command, 0, 1, &viewport);
+                }
+            }
+
+            if (_presenter._supportsGuestDepthClamp && (!known || state.DepthClampMin != last.DepthClampMin || state.DepthClampMax != last.DepthClampMax))
+            {
+                var range = new DepthClampRangeEXT(state.DepthClampMin, state.DepthClampMax);
+                using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
+                {
+                    _presenter._depthClampControlApi!.CmdSetDepthClampRange(command, DepthClampModeEXT.UserDefinedRangeExt, &range);
                 }
             }
 

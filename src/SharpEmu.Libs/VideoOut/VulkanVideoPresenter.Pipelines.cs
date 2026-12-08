@@ -1885,6 +1885,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     {
                         SType = StructureType.PipelineRasterizationStateCreateInfo,
                         PNext = _supportsDepthClipEnable ? &depthClip : null,
+                        DepthClampEnable = _supportsGuestDepthClamp,
                         PolygonMode = polygonMode,
                         CullMode = cullMode,
                         FrontFace = parameters.FrontFaceClockwise ? FrontFace.Clockwise : FrontFace.CounterClockwise,
