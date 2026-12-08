@@ -25,8 +25,11 @@ using VkBuffer = Silk.NET.Vulkan.Buffer;
 internal static unsafe partial class VulkanVideoPresenter
 {
     private const string ColorWriteEnableExtensionName = "VK_EXT_color_write_enable";
+    private const string DepthClampControlExtensionName = "VK_EXT_depth_clamp_control";
     private const string DepthClipControlExtensionName = "VK_EXT_depth_clip_control";
     private const string DepthClipEnableExtensionName = "VK_EXT_depth_clip_enable";
+    private const string ShaderObjectExtensionName = "VK_EXT_shader_object";
+    private const string DepthRangeUnrestrictedExtensionName = "VK_EXT_depth_range_unrestricted";
     private const int DrawsPerBatch = 64;
     // A full batch does not split an open render pass: ending it there flushed and
     // restarted Demon's Souls' 1440p G-buffer pass (five targets + depth) every 64 draws.
@@ -47,9 +50,13 @@ internal static unsafe partial class VulkanVideoPresenter
         internal ExtColorWriteEnable? _colorWriteEnableApi;
         internal bool _supportsDepthClipControl;
         internal bool _supportsDepthClipEnable;
+        internal bool _supportsDepthRangeUnrestricted;
+        internal bool _supportsGuestDepthClamp;
+        internal ExtDepthClampControl? _depthClampControlApi;
         internal bool _supportsDepthBounds;
         internal bool _supportsShaderDrawParameters;
         internal bool _supportsFillRectangle;
+        internal bool _supportsFillModeNonSolid;
         internal bool _supportsRectangleGeometry;
         internal RenderHostLimits _renderHostLimits;
         internal IGuestBackedSpace _guestBacking = null!;
@@ -74,10 +81,19 @@ internal static unsafe partial class VulkanVideoPresenter
                 _colorWriteEnableApi = colorWriteEnable;
             }
 
+            // A driver may enable the extension and still not give its command.
+            _supportsGuestDepthClamp = _supportsGuestDepthClamp && _vk.GetDeviceProcAddr(_device, "vkCmdSetDepthClampRangeEXT").Handle != null;
+            if (_supportsGuestDepthClamp && !_vk.TryGetDeviceExtension(_instance, _device, out _depthClampControlApi))
+            {
+                throw SubmissionScheduler.Fatal($"The device extension commands are unavailable: device={deviceName} extension={DepthClampControlExtensionName}.");
+            }
+
             Console.Error.WriteLine(
                 $"[LOADER][INFO] Vulkan rendering extensions color_write_enable={(supportsColorWriteEnable ? 1 : 0)} " +
                 $"depth_clip_control={(_supportsDepthClipControl ? 1 : 0)} depth_clip_enable={(_supportsDepthClipEnable ? 1 : 0)} " +
-                $"depth_bounds={(_supportsDepthBounds ? 1 : 0)} fill_rectangle={(_supportsFillRectangle ? 1 : 0)}");
+                $"depth_range_unrestricted={(_supportsDepthRangeUnrestricted ? 1 : 0)} " +
+                $"guest_depth_clamp={(_supportsGuestDepthClamp ? 1 : 0)} " +
+                $"depth_bounds={(_supportsDepthBounds ? 1 : 0)} fill_rectangle={(_supportsFillRectangle ? 1 : 0)} fill_mode_non_solid={(_supportsFillModeNonSolid ? 1 : 0)}");
         }
 
         public IImageFormatSupport ColorTargetFormatSupport => _deviceInfo;
@@ -236,6 +252,21 @@ internal static unsafe partial class VulkanVideoPresenter
         private RenderPreparation? _sparePreparation;
         private RenderPipelineEntry? _boundGraphicsPipeline;
         private ulong _profileComputePipeline;
+        internal ulong _profileComputeHash;
+
+        // SHARPEMU_GPU_CHECKPOINTS=1 only; disabled, each call is one static readonly bool test.
+        internal void MarkGraphicsCheckpoint(CommandBuffer command, GpuHangReport.RecordKind kind)
+        {
+            if (!GpuHangReport.Enabled) return;
+            var entry = _boundGraphicsPipeline;
+            GpuHangReport.Mark(command, kind, entry?.ProfileVertexHash ?? 0, entry?.ProfilePixelHash ?? 0, entry?.Id ?? 0);
+        }
+
+        internal void MarkComputeCheckpoint(CommandBuffer command, GpuHangReport.RecordKind kind)
+        {
+            if (!GpuHangReport.Enabled) return;
+            GpuHangReport.Mark(command, kind, _profileComputeHash, 0, _profileComputePipeline);
+        }
 
         internal bool _renderingActive;
         private RenderingState _renderingState;
@@ -262,6 +293,7 @@ internal static unsafe partial class VulkanVideoPresenter
         bool IRenderHost.SupportsNativeRectangles => _presenter._supportsFillRectangle || _presenter._supportsRectangleGeometry;
         bool IRenderHost.SupportsTessellation => _presenter._supportsTessellation;
         bool IRenderHost.SupportsShaderStencilExport => _presenter._supportsShaderStencilExport;
+        bool IRenderHost.SupportsMixedAttachmentSamples => _presenter._supportsMixedAttachmentSamples;
 
         bool IRenderHost.TryCopyImage(in ImageRequest source, in ImageRequest destination)
         {
@@ -475,7 +507,23 @@ internal static unsafe partial class VulkanVideoPresenter
                 attachment.View,
                 attachment.Image.Backing.Samples,
                 attachment.Clear,
-                attachment.ClearValue) { Packed = attachment.Packed };
+                attachment.ClearValue) { Packed = attachment.Packed, Backing = attachment.Image };
+        }
+
+        void IRenderHost.PrepareMixedSampleFallback()
+        {
+            if (_worker)
+            {
+                throw Serial("mixed sample fallback");
+            }
+
+            if (!_deviceInfo.StorageImageMultisampleSupported)
+            {
+                throw SubmissionScheduler.Fatal(
+                    "Mixed color and depth sample counts are not supported: the device offers neither VK_NV_framebuffer_mixed_samples " +
+                    "nor VK_AMD_mixed_attachment_samples, and cannot store to multisample images (shaderStorageImageMultisample) " +
+                    "for the temporary-multisample fallback.");
+            }
         }
 
         DepthAttachmentAcquisition IRenderHost.AcquireDepthAttachment(in DepthAttachmentState depth)
@@ -796,7 +844,7 @@ internal static unsafe partial class VulkanVideoPresenter
         // skip the descriptor commit that would end the scope, so they ask too.
         private bool ReadsPackedAttachment(TextureResource[]? bindings)
         {
-            if (!_packAfterDraw || bindings is null)
+            if ((!_packAfterDraw && _mixedScope is null) || bindings is null)
             {
                 return false;
             }
@@ -804,7 +852,8 @@ internal static unsafe partial class VulkanVideoPresenter
             foreach (var binding in bindings)
             {
                 if (!binding.IsHostMovie && binding.CachedImage is { } image &&
-                    OverlapsPackedAttachment(image.Description.Data.Address, image.Description.Data.Size))
+                    (OverlapsPackedAttachment(image.Description.Data.Address, image.Description.Data.Size) ||
+                     (_mixedScope is { } mixed && MixedSampleColorResolver.Overlaps(mixed, image.Description.Data.Address, image.Description.Data.Size))))
                 {
                     return true;
                 }
@@ -1096,6 +1145,15 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
             }
 
+            if (_presenter._supportsGuestDepthClamp && (!known || state.DepthClampMin != last.DepthClampMin || state.DepthClampMax != last.DepthClampMax))
+            {
+                var range = new DepthClampRangeEXT(state.DepthClampMin, state.DepthClampMax);
+                using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
+                {
+                    _presenter._depthClampControlApi!.CmdSetDepthClampRange(command, DepthClampModeEXT.UserDefinedRangeExt, &range);
+                }
+            }
+
             if (!known || state.Scissor != last.Scissor)
             {
                 var scissor = new Rect2D(
@@ -1333,6 +1391,31 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private bool _packAfterDraw;
 
+        // The open rendering scope's temporaries while it draws mixed color and depth sample counts through them.
+        private MixedSampleColorResolver.Scope? _mixedScope;
+
+        // Replaces the real attachments of a mixed-sample scope by multisample temporaries holding their content, recorded
+        // before the scope's occlusion query begins so the copies count no samples.
+        private MixedSampleColorResolver.Scope BeginMixedSamples(CommandBuffer command, in RenderingState state)
+        {
+            var targets = new MixedSampleTarget[state.ColorAttachmentCount];
+            for (var index = 0; index < targets.Length; index++)
+            {
+                var attachment = state.ColorAttachments[index];
+                if (attachment.Backing is not { } real || attachment.Packed is not null)
+                {
+                    throw SubmissionScheduler.Fatal(
+                        $"A mixed-sample scope has no plain color image to substitute: attachment={index} packed={attachment.Packed is not null}.");
+                }
+
+                targets[index] = new MixedSampleTarget(real, attachment.Format, attachment.BackingRange, attachment.IsClear,
+                    new ClearColorValue { Uint32_0 = attachment.ClearWord0, Uint32_1 = attachment.ClearWord1,
+                        Uint32_2 = attachment.ClearWord2, Uint32_3 = attachment.ClearWord3 });
+            }
+
+            return _imageCache.MixedSamples.Begin(command, targets, state.Width, state.Height, state.Layers, state.Samples);
+        }
+
         public void BeginRendering(in RenderingState state)
         {
             using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawRenderingSetup);
@@ -1367,6 +1450,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _renderingWritesMemory = _nextDrawWritesMemory;
             _nextDrawWritesMemory = false;
             var colors = stackalloc RenderingAttachmentInfo[RenderingState.ColorAttachmentCapacity];
+            var mixed = state.SubstitutedColorSamples != 0 ? BeginMixedSamples(command, in state) : null;
             for (var index = 0; index < state.ColorAttachmentCount; index++)
             {
                 var attachment = state.ColorAttachments[index];
@@ -1379,9 +1463,10 @@ internal static unsafe partial class VulkanVideoPresenter
                 colors[index] = new RenderingAttachmentInfo
                 {
                     SType = StructureType.RenderingAttachmentInfo,
-                    ImageView = attachment.View,
+                    ImageView = mixed is null ? attachment.View : mixed.Items[index].Attachment,
                     ImageLayout = ImageLayout.General,
-                    LoadOp = attachment.IsClear ? AttachmentLoadOp.Clear : AttachmentLoadOp.Load,
+                    // A substituted attachment was cleared in its real image and broadcast into the temporary.
+                    LoadOp = attachment.IsClear && mixed is null ? AttachmentLoadOp.Clear : AttachmentLoadOp.Load,
                     StoreOp = AttachmentStoreOp.Store,
                     ClearValue = new ClearValue
                     {
@@ -1452,6 +1537,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             _renderingActive = true;
             _renderingState = state;
+            _mixedScope = mixed;
             KeepCommittedTextureSets();
         }
 
@@ -1486,6 +1572,14 @@ internal static unsafe partial class VulkanVideoPresenter
             else
             {
                 _presenter._occlusionQueries?.End(command);
+            }
+
+            // A mixed-sample scope rendered into multisample temporaries: the pixels its draws covered reach the real images here,
+            // before anything else reads or writes them (every reader ends the scope first, as for a packed target below).
+            if (_mixedScope is { } mixedScope)
+            {
+                _mixedScope = null;
+                _imageCache.MixedSamples.End(command, mixedScope);
             }
 
             // A packed color target renders into its proxy for the whole scope, and the scope's draws reach the title image
@@ -1587,6 +1681,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             BindPipelineShadowed(command, bindPoint, entry.Pipeline);
             _profileComputePipeline = entry.Id;
+            _profileComputeHash = entry.ProfileComputeHash;
         }
 
         private void CountDraw()
@@ -1690,6 +1785,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _gpuCommandProfile?.WriteMarker(command, VulkanCommandProfile.IntervalKind.Preparation);
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
             {
+                MarkGraphicsCheckpoint(command, GpuHangReport.RecordKind.Draw);
                 _vk.CmdDraw(command, count, instanceCount, firstVertex, firstInstance);
             }
             TraceOcclusionDraw();
@@ -1723,6 +1819,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _gpuCommandProfile?.WriteMarker(command, VulkanCommandProfile.IntervalKind.Preparation);
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
             {
+                MarkGraphicsCheckpoint(command, GpuHangReport.RecordKind.DrawIndexed);
                 _vk.CmdDrawIndexed(command, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
             }
             TraceOcclusionDraw(indexCount);
@@ -1768,6 +1865,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _gpuCommandProfile?.WriteMarker(command, VulkanCommandProfile.IntervalKind.Preparation);
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
             {
+                MarkGraphicsCheckpoint(command, GpuHangReport.RecordKind.DrawIndexedIndirect);
                 _vk.CmdDrawIndexedIndirect(command, new VkBuffer(arguments.Handle), arguments.Offset, 1, 20);
             }
             TraceOcclusionDraw();
@@ -1795,6 +1893,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _gpuCommandProfile?.WriteMarker(command, VulkanCommandProfile.IntervalKind.Preparation);
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
             {
+                MarkGraphicsCheckpoint(command, GpuHangReport.RecordKind.DrawIndirect);
                 _vk.CmdDrawIndirect(command, new VkBuffer(arguments.Handle), arguments.Offset, 1, 16);
             }
             TraceOcclusionDraw();
@@ -1813,6 +1912,7 @@ internal static unsafe partial class VulkanVideoPresenter
             using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawRecording);
             var command = BeginBatchedGuestCommands();
             _gpuCommandProfile?.WriteMarker(command, VulkanCommandProfile.IntervalKind.Preparation);
+            MarkGraphicsCheckpoint(command, GpuHangReport.RecordKind.MeshDraw);
             _presenter._cmdDrawMeshTasks(command, groupCountX, groupCountY, groupCountZ);
             TraceOcclusionDraw();
             if (MeshDrawTrace.Active) MeshDrawTrace.RecordedCommand((ulong)command.Handle);
@@ -1829,6 +1929,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _gpuCommandProfile?.WriteMarker(command, VulkanCommandProfile.IntervalKind.Preparation);
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
             {
+                MarkComputeCheckpoint(command, GpuHangReport.RecordKind.Dispatch);
                 _vk.CmdDispatch(command, groupsX, groupsY, groupsZ);
             }
             _gpuCommandProfile?.WriteMarker(command, VulkanCommandProfile.IntervalKind.Dispatch,
@@ -1911,6 +2012,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
             {
+                MarkComputeCheckpoint(command, GpuHangReport.RecordKind.DispatchIndirect);
                 _vk.CmdDispatchIndirect(command, buffer, offset);
             }
             _gpuCommandProfile?.WriteMarker(command, VulkanCommandProfile.IntervalKind.DispatchIndirect, _profileComputePipeline);

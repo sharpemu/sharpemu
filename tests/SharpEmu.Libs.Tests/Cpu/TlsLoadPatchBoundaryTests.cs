@@ -237,7 +237,7 @@ public sealed class TlsLoadPatchBoundaryTests
             {
                 slot = TlsAlloc();
                 Assert.NotEqual(uint.MaxValue, slot);
-                Assert.True(TlsSetValue(slot, (nint)PatchFixture.ThreadPointer));
+                Assert.True(TlsSetValue(slot, unchecked((nint)PatchFixture.ThreadPointer)));
                 fixture.SetSlot(slot);
             }
             // Save a local at RSP-8, load the thread pointer into R9 and verify both values together.

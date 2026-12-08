@@ -456,7 +456,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var frameCaptured = RecordFrameCapture(imageIndex);
-            RecordOverlayLayers(imageIndex, frameSlot);
+            RecordOverlayLayers(imageIndex, frameSlot, presentation.IsHdr);
 
             if (PerfOverlay.DrawOnScreen)
             {

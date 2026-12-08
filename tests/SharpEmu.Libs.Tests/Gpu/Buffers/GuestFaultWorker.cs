@@ -133,7 +133,7 @@ internal static class GuestFaultWorker
         image[6] = 1;
         image[7] = 9;
         image[8] = 2;
-        BinaryPrimitives.WriteUInt16LittleEndian(image.AsSpan(0x10), 3);
+        BinaryPrimitives.WriteUInt16LittleEndian(image.AsSpan(0x10), 0xFE10);
         BinaryPrimitives.WriteUInt16LittleEndian(image.AsSpan(0x12), 0x3E);
         BinaryPrimitives.WriteUInt32LittleEndian(image.AsSpan(0x14), 1);
         BinaryPrimitives.WriteUInt64LittleEndian(image.AsSpan(0x18), entryPoint);

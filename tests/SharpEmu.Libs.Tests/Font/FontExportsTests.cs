@@ -52,8 +52,77 @@ public sealed class FontExportsTests
         Assert.All(bytes[0x60..], value => Assert.Equal((byte)0xcc, value));
     }
 
-    // SceFontHorizontalLayout is three floats; the sentinel directly after
-    // them must survive the call.
+    [Fact]
+    public void GlyphRefersOutline_ReturnsNullForANullGlyph()
+    {
+        _ctx[CpuRegister.Rax] = 0xDEADBEEF;
+        _ctx[CpuRegister.Rdi] = 0;
+
+        Assert.Equal(0, FontExports.GlyphRefersOutline(_ctx));
+        Assert.Equal(0UL, _ctx[CpuRegister.Rax]);
+    }
+
+    [Theory]
+    [InlineData('O', 2)]
+    [InlineData('A', 2)]
+    public void GlyphRefersOutline_ReturnsContoursOfAGeneratedGlyph(char letter, int minContours)
+    {
+        var memory = new FakeCpuMemory(Base, 0x10000);
+        var ctx = new CpuContext(memory, Generation.Gen5);
+        ctx[CpuRegister.R8] = Base + 0x80;
+        Assert.Equal(0, FontExports.OpenFontSet(ctx));
+        Assert.True(ctx.TryReadUInt64(Base + 0x80, out var font));
+        ctx.SetXmmRegister(0, BitConverter.SingleToUInt32Bits(32), 0);
+        ctx.SetXmmRegister(1, BitConverter.SingleToUInt32Bits(32), 0);
+
+        ctx[CpuRegister.Rdi] = font;
+        ctx[CpuRegister.Rsi] = letter;
+        ctx[CpuRegister.Rdx] = 0;
+        ctx[CpuRegister.Rcx] = Base + 0x90;
+        Assert.Equal(0, FontExports.GenerateCharGlyph(ctx));
+        Assert.True(ctx.TryReadUInt64(Base + 0x90, out var glyph));
+        Assert.NotEqual(0UL, glyph);
+
+        ctx[CpuRegister.Rdi] = glyph;
+        Assert.Equal(0, FontExports.GlyphRefersOutline(ctx));
+        var outline = ctx[CpuRegister.Rax];
+        Assert.NotEqual(0UL, outline);
+
+        var header = new byte[0x20];
+        Assert.True(memory.TryRead(outline, header));
+        var contours = BinaryPrimitives.ReadInt16LittleEndian(header);
+        var points = BinaryPrimitives.ReadInt16LittleEndian(header.AsSpan(2));
+        Assert.True(contours >= 1);
+        Assert.True(points > 0);
+        if (letter == 'O') Assert.True(contours >= minContours);
+        var pointsAddress = BinaryPrimitives.ReadUInt64LittleEndian(header.AsSpan(8));
+        var tagsAddress = BinaryPrimitives.ReadUInt64LittleEndian(header.AsSpan(0x10));
+        var endsAddress = BinaryPrimitives.ReadUInt64LittleEndian(header.AsSpan(0x18));
+        var tags = new byte[points];
+        var ends = new byte[contours * 2];
+        var coordinates = new byte[points * 8];
+        Assert.True(memory.TryRead(tagsAddress, tags));
+        Assert.True(memory.TryRead(endsAddress, ends));
+        Assert.True(memory.TryRead(pointsAddress, coordinates));
+
+        var start = 0;
+        var previous = -1;
+        for (var i = 0; i < contours; i++)
+        {
+            var end = BinaryPrimitives.ReadUInt16LittleEndian(ends.AsSpan(i * 2));
+            Assert.True(end > previous);
+            Assert.True((tags[start] & 1) != 0);
+            previous = end;
+            start = end + 1;
+        }
+        Assert.Equal(points - 1, previous);
+        Assert.Contains(Enumerable.Range(0, points * 2), i => BinaryPrimitives.ReadSingleLittleEndian(coordinates.AsSpan(i * 4)) > 1f);
+
+        ctx[CpuRegister.Rdi] = glyph;
+        Assert.Equal(0, FontExports.GlyphRefersOutline(ctx));
+        Assert.Equal(outline, ctx[CpuRegister.Rax]);
+    }
+
     [Fact]
     public void GetHorizontalLayout_WritesExactlyThreeFloats()
     {

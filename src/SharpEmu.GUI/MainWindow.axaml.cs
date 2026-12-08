@@ -170,8 +170,8 @@ public partial class MainWindow : Window
     private int _autoScrollTicks;
     private int _activePageIndex;
     private int _optionsSectionIndex;
-    private Updater.UpdateInfo? _availableUpdate;
-    private string _updateStatusKey = "Updater.Status.Ready";
+    private Updater.UpdateEntry? _pendingUpdate;
+    private string _updateStatusKey = Updater.IsSupported ? "Updater.Status.Ready" : "Updater.Status.Unofficial";
     private object?[] _updateStatusArgs = [BuildInfo.CommitSha ?? "dev"];
 
     // Discord Rich Presence state.
@@ -428,7 +428,10 @@ public partial class MainWindow : Window
                 PortableDataToggle.IsChecked = !enabled;
             }
         };
-        UpdateButton.Click += async (_, _) => await OnUpdateButtonAsync();
+        UpdateButton.Click += async (_, _) => await OpenUpdateDialogAsync(
+            BuildInfo.Channel == BuildChannel.Nightly ? BuildChannel.Nightly : BuildChannel.Release);
+        UpdateNoticeButton.Click += async (_, _) => await OpenUpdateDialogAsync(
+            _pendingUpdate?.Channel ?? BuildChannel.Release);
         SelectLogFilePathButton.Click += async (_, _) => await SelectLogFilePathAsync();
         OpenLogsFolderButton.Click += (_, _) => OpenLogsFolder();
         DefaultProfileBox.TextChanged += (_, _) =>
@@ -462,6 +465,7 @@ public partial class MainWindow : Window
             await CopyToClipboardAsync((GameList.SelectedItem as GameEntry)?.TitleId);
         CtxGameSettings.Click += (_, _) => OpenSelectedGameSettings();
         CtxPatches.Click += async (_, _) => await OpenSelectedGamePatchesAsync();
+        CtxAddons.Click += async (_, _) => await OpenSelectedGameAddonsAsync();
         CtxMods.Click += async (_, _) => await OpenSelectedGameModsAsync();
         CtxTrophies.Click += (_, _) => OpenSelectedGameTrophies();
         InitializeTrophies();
@@ -1619,63 +1623,53 @@ public partial class MainWindow : Window
         return index < 0 ? 0 : index;
     }
 
-    private async Task OnUpdateButtonAsync()
+    private async Task OpenUpdateDialogAsync(BuildChannel tab)
     {
-        if (_availableUpdate is null)
+        var notifyNightly = _settings.NotifyNightlyUpdates;
+        var result = await Sheets.ShowAsync(new UpdateDialog(_settings, ScheduleSettingsSave, tab));
+        if (result is true)
         {
-            await CheckForUpdatesAsync();
+            SetUpdateStatus("Updater.Status.Installing");
+            Close();
             return;
         }
 
-        UpdateButton.IsEnabled = false;
-        try
+        if (notifyNightly != _settings.NotifyNightlyUpdates && _settings.CheckForUpdatesOnStartup)
         {
-            var progress = new Progress<int>(value =>
-                SetUpdateStatus("Updater.Status.Downloading", value));
-            await Updater.DownloadAndRestartAsync(_availableUpdate, progress);
-            SetUpdateStatus("Updater.Status.Installing");
-            Close();
-        }
-        catch (InvalidDataException)
-        {
-            SetUpdateStatus("Updater.Status.ChecksumFailed");
-            UpdateButton.IsEnabled = true;
-        }
-        catch
-        {
-            SetUpdateStatus("Updater.Status.Failed");
-            UpdateButton.IsEnabled = true;
+            await CheckForUpdatesAsync();
         }
     }
 
     private async Task CheckForUpdatesAsync()
     {
-        _availableUpdate = null;
-        UpdateButton.IsEnabled = false;
+        _pendingUpdate = null;
+        UpdateNoticeButton.IsVisible = false;
+        if (!Updater.IsSupported || BuildInfo.CommitSha is not { } currentSha)
+        {
+            SetUpdateStatus("Updater.Status.Unofficial");
+            return;
+        }
+
         SetUpdateStatus("Updater.Status.Checking");
         try
         {
-            _availableUpdate = await Updater.CheckAsync(BuildInfo.CommitSha);
+            _pendingUpdate = await Updater.FindNewestUpdateAsync(currentSha, _settings.NotifyNightlyUpdates);
+            UpdateNoticeButton.IsVisible = _pendingUpdate is not null;
             SetUpdateStatus(
-                _availableUpdate is null ? "Updater.Status.Current" : "Updater.Status.Available",
-                _availableUpdate?.Sha ?? BuildInfo.CommitSha ?? "dev");
+                _pendingUpdate is null ? "Updater.Status.Current" : "Updater.Status.Available",
+                _pendingUpdate?.Title ?? currentSha);
         }
         catch (OperationCanceledException)
         {
             SetUpdateStatus("Updater.Status.Timeout");
         }
-        catch (PlatformNotSupportedException)
+        catch (Updater.RateLimitedException)
         {
-            SetUpdateStatus("Updater.Status.Unsupported");
+            SetUpdateStatus("Updater.Status.RateLimited");
         }
         catch
         {
             SetUpdateStatus("Updater.Status.Failed");
-        }
-        finally
-        {
-            UpdateButton.IsEnabled = true;
-            RefreshUpdateText();
         }
     }
 
@@ -1689,8 +1683,7 @@ public partial class MainWindow : Window
     private void RefreshUpdateText()
     {
         UpdateStatusText.Text = Localization.Instance.Format(_updateStatusKey, _updateStatusArgs);
-        UpdateButton.Content = Localization.Instance.Get(
-            _availableUpdate is null ? "Updater.Check" : "Updater.DownloadRestart");
+        UpdateButton.Content = Localization.Instance.Get("Updater.Check");
     }
 
     private void UpdateLogFilePathText()
@@ -2050,7 +2043,7 @@ public partial class MainWindow : Window
     /// </summary>
     private static long ComputeInstallSize(string ebootPath)
     {
-        // An archive or package is the whole game; the folder it sits in may hold other games.
+        // An archive, package or disk image is the whole game; the folder it sits in may hold other games.
         if (ZArchiveCache.IsMountablePath(ebootPath) || ebootPath.EndsWith(".pkg", StringComparison.OrdinalIgnoreCase))
         {
             try
@@ -2111,15 +2104,15 @@ public partial class MainWindow : Window
 
             try
             {
-                // A game is a folder with eboot.bin, a .zar archive of one, or a PS5 .pkg run in place.
+                // A game is a folder with eboot.bin, or a .zar archive, .pkg package or .exfat volume of one,
+                // run in place.
                 foreach (var file in Directory.EnumerateFiles(folder, "eboot.bin", enumeration)
                     .Concat(Directory.EnumerateFiles(folder, "*.zar", enumeration))
-                    .Concat(Directory.EnumerateFiles(folder, "*.pkg", enumeration)))
+                    .Concat(Directory.EnumerateFiles(folder, "*.pkg", enumeration))
+                    .Concat(Directory.EnumerateFiles(folder, "*.exfat", enumeration)))
                 {
                     var fullPath = Path.GetFullPath(file);
-                    var needsInstall = file.EndsWith(".pkg", StringComparison.OrdinalIgnoreCase)
-                        && !Ps5PackageSource.IsPackagePath(fullPath);
-                    if (needsInstall && !GamePackage.IsPackagePath(fullPath))
+                    if (file.EndsWith(".pkg", StringComparison.OrdinalIgnoreCase) && !GamePackage.IsPackagePath(fullPath))
                     {
                         continue;
                     }
@@ -2129,12 +2122,13 @@ public partial class MainWindow : Window
                         continue;
                     }
 
-                    // A PS4 package is listed dimmed, to install; patches, DLC and unreadable files stay hidden.
-                    var entry = needsInstall ? CreateInstallablePackageEntry(fullPath) : CreateGameEntry(fullPath);
-                    if (entry is not null)
+                    // A package that is a patch or DLC, or unreadable, stays hidden.
+                    if (file.EndsWith(".pkg", StringComparison.OrdinalIgnoreCase) && !IsBasePackage(fullPath))
                     {
-                        games.Add(entry);
+                        continue;
                     }
+
+                    games.Add(CreateGameEntry(fullPath));
                 }
             }
             catch (Exception exception)
@@ -2151,6 +2145,7 @@ public partial class MainWindow : Window
 
     private static void AddBundledDemo(List<GameEntry> games, IReadOnlySet<string> excludedPaths)
     {
+        BundledDemo.RemoveLegacyPackage(AppContext.BaseDirectory);
         var demo = BundledDemo.FindPackage(AppContext.BaseDirectory);
         if (demo is null || excludedPaths.Contains(demo))
         {
@@ -2161,43 +2156,21 @@ public partial class MainWindow : Window
         games.Insert(0, CreateGameEntry(demo));
     }
 
-    // A PS4 .pkg cannot run in place. Its name and title id come from the package header; with
-    // none, the file name stands in. Returns null for a patch, DLC or unreadable package.
-    private static GameEntry? CreateInstallablePackageEntry(string fullPath)
+    // True for a package of a base game; patches, DLC and unreadable PS4 packages are not listed. A PS5
+    // package that cannot be read stays listed, so launching it reports why.
+    private static bool IsBasePackage(string fullPath)
     {
-        string? title;
-        string? titleId;
         try
         {
-            using var package = GamePackage.Open(fullPath);
-            if (!package.IsGameApplication)
-            {
-                return null;
-            }
-
-            title = package.Title;
-            titleId = package.TitleId;
+            using var package = GamePackage.OpenInfo(fullPath);
+            return package.IsGameApplication;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException)
         {
             Console.Error.WriteLine(
                 $"[GUI][WARN] Could not read package '{fullPath}': {exception.Message}");
-            return null;
+            return Ps5PackageSource.IsPackagePath(fullPath);
         }
-
-        long size = 0;
-        try
-        {
-            size = new FileInfo(fullPath).Length;
-        }
-        catch (IOException)
-        {
-        }
-
-        return new GameEntry(
-            string.IsNullOrWhiteSpace(title) ? Path.GetFileNameWithoutExtension(fullPath) : title,
-            string.IsNullOrWhiteSpace(titleId) ? null : titleId,
-            null, fullPath, size, null, null, needsInstall: true);
     }
 
     private static GameEntry CreateGameEntry(string fullPath)
@@ -2352,8 +2325,8 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// Finds the key art shipped with the game (sce_sys/pic0.png, falling
-    /// back to pic1.png), used as the window backdrop when selected.
+    /// Finds the key art shipped with the game (sce_sys/pic1.png, falling
+    /// back to pic0.png), used as the window backdrop when selected.
     /// </summary>
     private static string? FindBackgroundFor(string ebootPath)
     {
@@ -2364,7 +2337,7 @@ public partial class MainWindow : Window
         }
 
         var sceSys = Path.Combine(directory, "sce_sys");
-        foreach (var candidate in new[] { "pic0.png", "pic1.png" })
+        foreach (var candidate in new[] { "pic1.png", "pic0.png" })
         {
             var backgroundPath = Path.Combine(sceSys, candidate);
             if (File.Exists(backgroundPath))
@@ -3134,7 +3107,7 @@ public partial class MainWindow : Window
             FileTypeFilter = new[]
             {
                 new FilePickerFileType(Localization.Instance.Get("Dialog.PsExecutables"))
-                    { Patterns = new[] { "eboot.bin", "*.bin", "*.self", "*.elf", "*.zar", "*.pkg" } },
+                    { Patterns = new[] { "eboot.bin", "*.bin", "*.self", "*.elf", "*.zar", "*.pkg", "*.exfat" } },
                 FilePickerFileTypes.All,
             },
         });
@@ -3156,12 +3129,6 @@ public partial class MainWindow : Window
 
         if (_isRunning || GameList.SelectedItem is not GameEntry selected)
         {
-            return;
-        }
-
-        if (!proMode && selected.NeedsInstall)
-        {
-            await OfferInstallPackageAsync(selected);
             return;
         }
 

@@ -256,7 +256,7 @@ public sealed class GuestPermissionLedgerTests
     }
 
     [Fact]
-    public void Lookup_ConcurrentWithSetSeesEitherTheOldOrTheNewProtection()
+    public async Task Lookup_ConcurrentWithSetSeesEitherTheOldOrTheNewProtection()
     {
         var ledger = new GuestPermissionLedger();
         ledger.Set(0x10000, 0x10000, GuestPageProtection.Read);
@@ -288,7 +288,7 @@ public sealed class GuestPermissionLedgerTests
         }
 
         stop.Cancel();
-        writer.Wait();
+        await writer;
         Assert.Equal(0, unexpected);
     }
 }

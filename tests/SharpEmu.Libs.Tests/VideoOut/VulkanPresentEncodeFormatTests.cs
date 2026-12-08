@@ -60,6 +60,21 @@ public sealed class VulkanPresentEncodeFormatTests
     }
 
     [Theory]
+    // A compute pass last wrote the display buffer through an integer view.
+    [InlineData(Format.R8G8B8A8Srgb, Format.R8G8B8A8Uint, Format.R8G8B8A8Unorm)]
+    [InlineData(Format.B8G8R8A8Srgb, Format.R8G8B8A8Uint, Format.B8G8R8A8Unorm)]
+    [InlineData(Format.A2B10G10R10UnormPack32, Format.R32Uint, Format.A2B10G10R10UnormPack32)]
+    [InlineData(Format.R16G16B16A16Sfloat, Format.R16G16B16A16Uint, Format.R16G16B16A16Sfloat)]
+    // The cached image already matches the registered format.
+    [InlineData(Format.R8G8B8A8Srgb, Format.R8G8B8A8Srgb, Format.R8G8B8A8Unorm)]
+    // Texel sizes differ, so the bytes cannot be reinterpreted by a copy.
+    [InlineData(Format.R8G8B8A8Srgb, Format.R16G16B16A16Sfloat, Format.R16G16B16A16Sfloat)]
+    public void FlipSnapshotUsesTheRegisteredDisplayFormat(Format declaredFormat, Format backingFormat, Format expected)
+    {
+        Assert.Equal(expected, VulkanVideoPresenter.GetFlipSnapshotFormat(declaredFormat, backingFormat));
+    }
+
+    [Theory]
     [InlineData(false, false, PipelineStageFlags.TransferBit)]
     [InlineData(false, true, PipelineStageFlags.TransferBit)]
     [InlineData(true, false, PipelineStageFlags.TopOfPipeBit)]

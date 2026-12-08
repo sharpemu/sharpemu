@@ -22,7 +22,7 @@ internal sealed class PackageSource : IDisposable
     private long _frontier;
 
     public PackageSource(string path)
-        : this(File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, FileOptions.RandomAccess), null)
+        : this(InheritedFiles.OpenReadHandle(path), null)
     {
     }
 
@@ -52,7 +52,7 @@ internal sealed class PackageSource : IDisposable
     // file serves the rest below `frontier`, and Length stays `originalLength`.
     public static PackageSource OpenTruncated(string path, long originalLength, IReadOnlyList<(long Offset, byte[] Bytes)> snapshot, long frontier)
     {
-        var handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, FileOptions.RandomAccess);
+        var handle = InheritedFiles.OpenReadHandle(path);
         var source = new PackageSource(handle, originalLength);
         source.SetSnapshot(snapshot);
         source.Frontier = Math.Min(frontier, RandomAccess.GetLength(handle));

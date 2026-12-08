@@ -339,7 +339,7 @@ public sealed partial class GamePatchTests : IDisposable
         bytes[6] = 1;
         bytes[7] = 9;
         bytes[8] = 2;
-        BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(16), 2);
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(16), 0xFE10);
         BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(18), 62);
         BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(20), 1);
         BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(24), 0x40);

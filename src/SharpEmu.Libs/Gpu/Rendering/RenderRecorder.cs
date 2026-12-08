@@ -600,6 +600,23 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         }
     }
 
+    // Per-draw multisample diagnostics build strings on every draw: opt-in only.
+    private static readonly bool TraceMultisampleDraws =
+        Environment.GetEnvironmentVariable("SHARPEMU_TRACE_MULTISAMPLE_DRAWS") == "1";
+    private static int _mixedSampleFallbackLogged;
+
+    private static void NoteMixedSampleFallback(uint colorSamples, uint depthSamples)
+    {
+        if (Interlocked.Exchange(ref _mixedSampleFallbackLogged, 1) == 0)
+        {
+            Console.Error.WriteLine(
+                "[GPU][INFO] Mixed color and depth sample counts without VK_NV_framebuffer_mixed_samples or VK_AMD_mixed_attachment_samples: " +
+                $"such draws use the temporary-multisample fallback (color={colorSamples} depth={depthSamples}): the color attachments are " +
+                "drawn through host temporaries of the depth sample count and resolved back when the rendering scope ends.");
+        }
+    }
+    private static readonly HashSet<string> _multisampleDrawsLogged = new();
+
     private void RecordDrawCommands(ResolvedDraw record, ref DrawState state, bool inPlace, out bool issuedRun)
     {
         issuedRun = false;
@@ -801,6 +818,64 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                     indirectArguments = _host.ObtainBuffer(emission.IndirectArgumentsAddress,
                         indirectBytes, isWritten: false);
                 }
+            }
+        }
+
+        // Diagnostic: every distinct multisampled draw setup, with the registers that decide per-sample shading and
+        // where the samples lie (DB_EQAA.PS_ITER_SAMPLES, PA_SC_AA_CONFIG, PA_SC_AA_SAMPLE_LOCS).
+        if (TraceMultisampleDraws && (state.Rendering.Samples > 1 || context.AntialiasingConfig.SampleCountLog2 != 0))
+        {
+            var eqaa = context.EnhancedQualityAntialiasing;
+            var aa = context.AntialiasingConfig;
+            var setup =
+                $"raster={state.Rendering.Samples} color={(state.Rendering.ColorSamples != 0 ? state.Rendering.ColorSamples : state.Rendering.SubstitutedColorSamples != 0 ? state.Rendering.SubstitutedColorSamples : state.Rendering.Samples)} " +
+                $"colors={state.ColorCount} depth={state.Depth.HasTarget} extent={state.Rendering.Width}x{state.Rendering.Height} " +
+                $"ps=0x{(state.PixelActive ? pixelInput.Stage.Program?.Hash ?? 0 : 0):X16} " +
+                $"ps.sampleInputs={(state.PixelActive && pixelInput is not null && pixelInput.SampleShading)} " +
+                $"eqaa.psIterLog2={eqaa.PixelShaderIterationSamples} eqaa.maxAnchorLog2={eqaa.MaxAnchorSamples} eqaa.maskExportLog2={eqaa.MaskExportSamples} " +
+                $"aa.samplesLog2={aa.SampleCountLog2} aa.exposedLog2={aa.ExposedSamplesLog2} " +
+                $"scModeCntl1=0x{context.ScanModeControl1:X8} psIterSample={(context.ScanModeControl1 >> 16) & 1} " +
+                $"spiPsInputEna=0x{context.ShaderInterface.PixelInputEnable:X8} spiBarycCntl=0x{context.ShaderInterface.BarycentricControl:X8} " +
+                $"sampleLocs={string.Join(",", context.SampleLocations.Locations.Select(word => word.ToString("X8")))}";
+            lock (_multisampleDrawsLogged)
+            {
+                if (_multisampleDrawsLogged.Add(setup))
+                    Console.Error.WriteLine($"[GPU][INFO] multisample draw setup: {setup}");
+            }
+        }
+
+        if (SharpEmu.HLE.BranchPathCounters.Enabled)
+        {
+            if (state.Rendering.ColorSamples != 0)
+                SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.MixedSampleDraws);
+            if (state.Rendering.SubstitutedColorSamples != 0)
+                SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.MixedSampleFallbackDraws);
+        }
+
+        if (TraceMultisampleDraws && (state.Rendering.ColorSamples != 0 || state.Rendering.SubstitutedColorSamples != 0))
+        {
+            var mixedDraw =
+                $"mixed-sample draw: color={Math.Max(state.Rendering.ColorSamples, state.Rendering.SubstitutedColorSamples)} raster={state.Rendering.Samples} " +
+                $"vs=0x{vertexInput.Stage.Program?.Hash ?? 0:X16} ps=0x{(state.PixelActive ? pixelInput.Stage.Program?.Hash ?? 0 : 0):X16} " +
+                $"colors={state.ColorCount} extent={state.Rendering.Width}x{state.Rendering.Height} " +
+                $"topology={record.Topology} indexed={emission.Indexed} " +
+                $"depthTest={state.Depth.HasTarget} " +
+                (state.PixelActive && pixelInput is not null
+                    ? $"ps.sampleShading={pixelInput.SampleShading} ps.kill={pixelInput.KillEnable} ps.depthExport={pixelInput.DepthExportEnable} " +
+                      $"ps.sampleMaskExport={pixelInput.SampleMaskExportEnable} ps.stencilExport={pixelInput.StencilRefExportEnable} " +
+                      $"ps.earlyDepth={pixelInput.EarlyDepth} ps.inputs={pixelInput.InputCount} ps.scratch={pixelInput.ScratchDwords}"
+                    : "ps=inactive") +
+                $" eqaa.psIterSamplesLog2={context.EnhancedQualityAntialiasing.PixelShaderIterationSamples}" +
+                $" eqaa.maxAnchorLog2={context.EnhancedQualityAntialiasing.MaxAnchorSamples}" +
+                $" eqaa.staticAnchor={context.EnhancedQualityAntialiasing.StaticAnchorAssociations}" +
+                $" aa.samplesLog2={context.AntialiasingConfig.SampleCountLog2} aa.exposedLog2={context.AntialiasingConfig.ExposedSamplesLog2}" +
+                $" aa.maxDistance={context.AntialiasingConfig.MaxSampleDistance}" +
+                $" sampleLocs={string.Join(",", context.SampleLocations.Locations.Select(word => word.ToString("X8")))}" +
+                $" centroid=0x{context.SampleLocations.CentroidPriority:X16}";
+            lock (_multisampleDrawsLogged)
+            {
+                if (_multisampleDrawsLogged.Add(mixedDraw))
+                    Console.Error.WriteLine($"[GPU][INFO] {mixedDraw}");
             }
         }
 
@@ -1437,6 +1512,15 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             ColorAttachmentCount = state.ColorCount,
         };
         var attachmentSamples = 0u;
+        var substitute = state.ColorCount != 0 && state.Depth.HasTarget &&
+            MixedSampleColorResolver.NeedsSubstitution(_host.SupportsMixedAttachmentSamples, state.Colors[0].Resolution.Samples,
+                state.Depth.Target.Target.Samples);
+        if (substitute)
+        {
+            _host.PrepareMixedSampleFallback();
+            NoteMixedSampleFallback(state.Colors[0].Resolution.Samples, state.Depth.Target.Target.Samples);
+        }
+
         for (var i = 0; i < state.ColorCount; i++)
         {
             ref var target = ref state.Colors[i];
@@ -1463,6 +1547,12 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 throw _host.Fatal($"Mixed color attachment sample counts are not supported: first={attachmentSamples} next={samples}.");
             }
 
+            if (substitute && acquired.Packed is not null)
+            {
+                throw _host.Fatal($"A packed color target cannot be drawn through a multisample temporary: slot={target.Slot} " +
+                    $"address=0x{target.Resolution.BaseAddress:X16} colorSamples={samples} depthSamples={state.Depth.Target.Target.Samples}.");
+            }
+
             var view = target.Resolution.Request.View;
             rendering.Width = Math.Min(rendering.Width, target.Resolution.Extent.Width);
             rendering.Height = Math.Min(rendering.Height, target.Resolution.Extent.Height);
@@ -1480,7 +1570,11 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 HasDepth: false,
                 DepthClear: false,
                 HasStencil: false,
-                StencilClear: false) { Packed = acquired.Packed };
+                StencilClear: false) {
+                    Packed = acquired.Packed,
+                    Backing = substitute ? acquired.Backing : null,
+                    BackingRange = new SubresourceRange(view.BaseLevel, 1, view.BaseLayer, view.LayerCount),
+                };
         }
 
         if (state.Depth.HasTarget)
@@ -1501,7 +1595,23 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             }
             else if (attachmentSamples != target.Samples)
             {
-                throw _host.Fatal($"Mixed color and depth sample counts are not supported: color={attachmentSamples} depth={target.Samples}.");
+                // Rasterization runs at the depth sample count. The color attachments keep theirs with the mixed-samples
+                // extensions; without them the host draws through temporaries of the depth sample count and resolves back.
+                if (attachmentSamples > target.Samples)
+                {
+                    throw _host.Fatal($"Mixed color and depth sample counts are not supported: color={attachmentSamples} depth={target.Samples}.");
+                }
+
+                if (_host.SupportsMixedAttachmentSamples)
+                {
+                    rendering.ColorSamples = attachmentSamples;
+                }
+                else
+                {
+                    rendering.SubstitutedColorSamples = attachmentSamples;
+                }
+
+                attachmentSamples = target.Samples;
             }
 
             var loadState = depth.LoadState;

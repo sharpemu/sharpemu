@@ -13,11 +13,14 @@ public interface IGamePackage : IDisposable
     // The game's name, or null when the package does not carry one.
     string? Title { get; }
 
-    // Package category when the format exposes one (PS4: param.sfo CATEGORY), else null.
+    // Package category when the format exposes one (PS4: param.sfo CATEGORY, PS5: derived from param.json), else null.
     string? Category { get; }
 
     // Base games are installable; patches and DLC are not. A package without a category counts as a game.
     bool IsGameApplication { get; }
+
+    // The entitlement label of an add-on package: the last 16 characters of its content id.
+    string? EntitlementLabel => GamePackage.EntitlementLabelOf(ContentId);
 
     // Folder name for an install: the title made safe for a file name, else the title id, else `fallback`.
     string GetFolderName(string fallback);

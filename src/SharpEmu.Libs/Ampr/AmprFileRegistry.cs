@@ -41,6 +41,8 @@ internal static class AmprFileRegistry
     private static readonly ConcurrentDictionary<uint, string> _resolvedPathsById = new();
     // Ids already handed to the guest; alias publishes must not re-poison them.
     private static readonly ConcurrentDictionary<uint, string> _aprResolvedPathsById = new();
+    private static readonly Dictionary<string, uint> _aprIdsByHostPath = new(HostFsPath.Comparer);
+    private const uint AprIdMask = 0x00FFFFFFu;
     private static readonly ConcurrentDictionary<uint, byte> _loggedAprCollisionIds = new();
     // Resolved handles use a separate range from the 31-bit compatibility hashes.
     // Never reuse a handle while queued reads can still refer to it.
@@ -71,41 +73,53 @@ internal static class AmprFileRegistry
 
     public static uint RegisterAprResolvedPath(string guestPath, string hostPath)
     {
-        // APR file ids are part of the guest ABI: ResolveFilepathsToIds returns
-        // the 31-bit FNV-1a hash of the guest path. Keep the collision-safe
-        // process-local handles used by Register() separate from this path so a
-        // title can compare resolved ids with ids baked into its asset tables.
-        // A hash shared by two files (13 /app0/ pairs in Demon's Souls) falls back to a handle.
-        var fileId = ComputeFileId(guestPath);
+        // ResolveFilepathsToIds hands out ids that fit in 24 bits: Horizon Zero Dawn
+        // Remastered keeps only the low 24 bits of an id in its stream reads (its
+        // .core.stream requests carry id & 0xFFFFFF). Start from the guest path hash
+        // so ids stay stable across runs, and probe to the next free id when another
+        // file already owns it (13 /app0/ pairs collide even on 31 bits in Demon's
+        // Souls). Cooked 31-bit ids keep working through the app0 alias index.
+        if (TryGetApp0Relative(guestPath, out var relative) && relative.Length != 0)
+        {
+            RegisterApp0Relative(relative, hostPath);
+        }
+
+        var hostKey = Path.GetFullPath(hostPath);
         lock (_resolvedFileGate)
         {
-            if (_aprResolvedPathsById.TryGetValue(fileId, out var claimedPath))
+            if (_aprIdsByHostPath.TryGetValue(hostKey, out var existingId))
+                return existingId;
+
+            var hashId = ComputeFileId(guestPath) & AprIdMask;
+            var fileId = hashId;
+            for (uint probes = 0; ; probes++)
             {
-                if (IsSameHostFile(claimedPath, hostPath))
-                    return fileId;
-            }
-            else if (!_hostPathsById.TryGetValue(fileId, out var indexed) ||
-                     (!indexed.Ambiguous && IsSameHostFile(indexed.HostPath, hostPath)))
-            {
-                if (TryGetApp0Relative(guestPath, out var relative) && relative.Length != 0)
+                if (probes > AprIdMask)
+                    throw new InvalidOperationException("APR file identifiers are exhausted.");
+                if (fileId != 0 &&
+                    !_aprResolvedPathsById.ContainsKey(fileId) &&
+                    (!_hostPathsById.TryGetValue(fileId, out var indexed) ||
+                     (!indexed.Ambiguous && IsSameHostFile(indexed.HostPath, hostKey))))
                 {
-                    RegisterApp0Relative(relative, hostPath);
+                    break;
                 }
 
-                PublishCompatibilityPath(fileId, hostPath, AliasRank.Resolved);
-                _aprResolvedPathsById[fileId] = hostPath;
-                return fileId;
+                fileId = (fileId + 1) & AprIdMask;
             }
-        }
 
-        var handle = Register(guestPath, hostPath);
-        if (_loggedAprCollisionIds.TryAdd(fileId, 0))
-        {
-            Console.Error.WriteLine(
-                $"[LOADER][WARN] ampr.apr_id_collision id=0x{fileId:X8} path='{guestPath}' handle=0x{handle:X8}");
-        }
+            if (fileId != hashId && SharpEmu.HLE.BranchPathCounters.Enabled)
+                SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.AprIdProbes);
+            _aprResolvedPathsById[fileId] = hostPath;
+            _aprIdsByHostPath.Add(hostKey, fileId);
+            // Demon's Souls resolves ~223k files, so ~1.5k of them share 24 bits: log a sample.
+            if (fileId != hashId && _loggedAprCollisionIds.Count < 16 && _loggedAprCollisionIds.TryAdd(hashId, 0))
+            {
+                Console.Error.WriteLine(
+                    $"[LOADER][WARN] ampr.apr_id_collision id=0x{hashId:X6} path='{guestPath}' moved_to=0x{fileId:X6}");
+            }
 
-        return handle;
+            return fileId;
+        }
     }
 
     private static bool IsSameHostFile(string left, string right) =>
@@ -137,6 +151,7 @@ internal static class AmprFileRegistry
             lock (_resolvedFileGate)
             {
                 _aprResolvedPathsById.Clear();
+                _aprIdsByHostPath.Clear();
                 _resolvedIdsByPath.Clear();
                 _resolvedPathsById.Clear();
                 _nextResolvedId = 0x80000000;

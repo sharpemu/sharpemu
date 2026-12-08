@@ -186,7 +186,7 @@ internal static class BufferUploadProfile
         TakeGuestReadbackReport();
 
     private static string TakeDirectReadReport() =>
-        FormattableString.Invariant($"promoted={Gpu.Buffers.GuestBufferCache.Promotions.Take()}/{Gpu.Buffers.GuestBufferCache.PromotedBufferBytes.Take()},mapped_at_create:{Gpu.Buffers.GuestBufferCache.MappedCreations.Take()},budget_full:{Gpu.Buffers.GuestBufferCache.PromotionsBudgetFull.Take()},live_bytes:{Interlocked.Read(ref Gpu.Buffers.GuestBufferCache.PromotedLiveBytes)}");
+        FormattableString.Invariant($"promoted={Gpu.Buffers.GuestBufferCache.Promotions.Take()}/{Gpu.Buffers.GuestBufferCache.PromotedBufferBytes.Take()},mapped_at_create:{Gpu.Buffers.GuestBufferCache.MappedCreations.Take()},budget_full:{Gpu.Buffers.GuestBufferCache.PromotionsBudgetFull.Take()},live_bytes:{Interlocked.Read(ref Gpu.Buffers.GuestBufferCache.PromotedLiveBytes)},arena_bound:{Gpu.Buffers.SparseGuestArena.BoundBytes}");
 
     private static readonly SharpEmu.HLE.Diagnostics.ThreadCounter[] _guestFrameLead = [new(), new(), new(), new(), new()];
 

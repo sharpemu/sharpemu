@@ -75,6 +75,7 @@ public sealed class GnmTrophyPackageReader : ITrophyPackageReader
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or CryptographicException or XmlException
             or ArgumentException or InvalidOperationException or OverflowException)
         {
+            Console.Error.WriteLine($"[GNMMODE][WARN] Could not read the trophies of '{gameDirectory}': {ex.Message}");
             return TrophySet.Empty;
         }
     }

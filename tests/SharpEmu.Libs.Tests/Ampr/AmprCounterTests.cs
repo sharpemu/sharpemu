@@ -142,20 +142,20 @@ public sealed class AmprCounterTests
     }
 
     [Fact]
-    public void WaitOnCounterStaysBlockedUntilAnotherBufferWritesTheCounter()
+    public async Task WaitOnCounterStaysBlockedUntilAnotherBufferWritesTheCounter()
     {
         var f = new Fixture();
         Assert.Equal(0, f.Wait(12, 1, 3, compare: 0, maskOperation: 0, mask: 0));
         var waiting = Task.Run(f.Complete);
 
-        Assert.False(waiting.Wait(150), "the wait completed before the counter was written");
+        Assert.False(await Task.WhenAny(waiting, Task.Delay(150)) == waiting,
+            "the wait completed before the counter was written");
 
         // A second buffer on its own context writes the counter.
         var writer = new Fixture(MemoryBase + 0x500);
         Assert.Equal(0, writer.Write(12, 1, 3, Op.Store));
         Assert.Equal(0, writer.Complete());
-        Assert.True(waiting.Wait(TimeSpan.FromSeconds(10)), "the wait did not complete after the counter was written");
-        Assert.Equal(0, waiting.Result);
+        Assert.Equal(0, await waiting.WaitAsync(TimeSpan.FromSeconds(10)));
     }
 
     [Fact]

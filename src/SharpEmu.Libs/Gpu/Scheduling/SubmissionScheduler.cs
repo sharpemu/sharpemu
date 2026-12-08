@@ -195,6 +195,7 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
         Console.Error.WriteLine($"[GPU][FATAL] {message}");
         if (message.Contains("DeviceLost", StringComparison.Ordinal))
         {
+            SharpEmu.Libs.Gpu.Vulkan.GpuHangReport.Dump(message);
             SharpEmu.Libs.Gpu.Vulkan.DeviceFaultReport.Write();
         }
         OnFatal(message);

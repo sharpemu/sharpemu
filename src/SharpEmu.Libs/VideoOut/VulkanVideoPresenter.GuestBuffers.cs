@@ -95,6 +95,10 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 _imageCache.PublishImagesUnderRawWrite(guestBuffer.BaseAddress, guestBuffer.Size);
             }
+            else
+            {
+                _imageCache.PublishImagesUnderRawRead(guestBuffer.BaseAddress, guestBuffer.Size);
+            }
 
             var (buffer, offset) = _bufferCache.ObtainBuffer(start, size, guestBuffer.Writable, isTexelBuffer: formatted);
             if (formatted && guestBuffer.Writable)

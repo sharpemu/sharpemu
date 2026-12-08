@@ -6,7 +6,7 @@ using SharpEmu.ShaderCompiler.Resources;
 namespace SharpEmu.Libs.VideoOut;
 
 // The runs of set-1 elements the heap views of the draws hold (see BindlessHeap, HeapView): one run per heap V# and
-// descriptor offset (BindlessHeapDescriptor.ViewKey()), at least as long as its records. A view that is read again keeps its run, so the elements the
+// descriptor offset (BindlessHeapDescriptor.ViewKey), at least as long as its records. A view that is read again keeps its run, so the elements the
 // shaders marked stay resolved. A new view takes over a run long enough for it of a view of its shape that no pending command reads any more: a
 // table the guest allocates for each frame is the same records at another address, and most of its elements stay as they are, even when the
 // frame's table has a few records more or less (a terrain's tile list grows and shrinks while the camera moves). A view longer than every run of
@@ -36,6 +36,8 @@ internal sealed class BindlessHeapViewTable(uint capacity)
         // Set by Acquire: a command not yet completed read the run before this use, so its elements must not change
         // (Fork gives the view another run instead).
         public bool ReadByPending;
+        // The program view (BindlessHeapDescriptor.Demand) that last read through the run, whose requests it reports.
+        public ulong Demand { get; set; }
         public ulong LastUsedTick;
         public long LastUsedFrame;
         // Largest valid raw V# count watched for stream writes at this region's current base.
@@ -53,7 +55,23 @@ internal sealed class BindlessHeapViewTable(uint capacity)
     private readonly List<Region> _regions = [];
     private readonly Dictionary<BindlessHeapDescriptor, Region> _byHeap = [];
 
+    // The most records each program view (BindlessHeapDescriptor.Demand) has read, which its views hold beyond what the draws
+    // name. They are the program's, not the heap's: a table the guest writes at another address each frame is read the same
+    // way, and its view at a new address holds them from its first draw.
+    private readonly Dictionary<ulong, uint> _requested = [];
+
     public IReadOnlyList<Region> Regions => _regions;
+
+    // Records that the shader of a program view (BindlessHeapDescriptor.Demand) read at a record its view had no element
+    // for: its next views hold at least that many, as far as the table and the guest heap records (below
+    // BindlessHeap.CallRecordFirstIndex) allow.
+    public void Request(ulong demand, uint records)
+    {
+        if (demand != 0 && records != 0 && (!_requested.TryGetValue(demand, out var known) || records > known))
+        {
+            _requested[demand] = records;
+        }
+    }
 
     // The run of the heap view. A view without one takes over a run long enough for it of a view of its shape last used at or
     // before completedTick (moved: the run holds this heap's records from now on, and its elements are to be compared with them),
@@ -66,8 +84,19 @@ internal sealed class BindlessHeapViewTable(uint capacity)
     // grownFrom is the run a packed heap outgrew: the view's new run holds the same records from the same first record on,
     // so the caller can give it that run's elements at once.
     public Region? Acquire(in BindlessHeapDescriptor descriptor, ulong tick, ulong completedTick, Action<Region> released, out bool moved,
-        out Region? grownFrom, long frame = 0) =>
-        AcquireKey(descriptor.ViewKey(), Math.Min(descriptor.ViewRecords, capacity), tick, completedTick, released, out moved, out grownFrom, frame);
+        out Region? grownFrom, long frame = 0)
+    {
+        // A shader that read past the view's records asked for the ones it needs (Request); the view holds them from this draw on.
+        var wanted = _requested.TryGetValue(descriptor.Demand, out var requested) ? Math.Min(requested, BindlessHeap.CallRecordFirstIndex) : 0;
+        var records = Math.Min(Math.Max(descriptor.ViewRecords, wanted), capacity);
+        var region = AcquireKey(descriptor.ViewKey, records, tick, completedTick, released, out moved, out grownFrom, frame);
+        if (region is not null && descriptor.Demand != 0)
+        {
+            region.Demand = descriptor.Demand;
+        }
+
+        return region;
+    }
 
     // A view whose records changed while commands not yet completed still read its run: the view gets another run (a free
     // one, or that of an idle view of its shape, moved), and the old run keeps its elements for those commands until it is
@@ -91,6 +120,7 @@ internal sealed class BindlessHeapViewTable(uint capacity)
             return null;
         }
 
+        fork.Demand = region.Demand;
         return fork;
     }
 

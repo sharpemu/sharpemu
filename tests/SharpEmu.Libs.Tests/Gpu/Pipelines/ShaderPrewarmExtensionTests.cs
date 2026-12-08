@@ -91,6 +91,30 @@ public sealed class ShaderPrewarmExtensionTests : IDisposable
         Assert.Equal(code.Ranges[0].Bytes, Assert.Single(loadedCode.Ranges).Bytes);
     }
 
+    [Fact]
+    public void PixelRecordKeepsItsSampleZeroState_AndTheStateIsPartOfItsIdentity()
+    {
+        var (code, record) = Pixel();
+        var state = PixelSampleZero.Create(true, [0x0Cu, 0, 0, 0, 0x0Cu, 0, 0, 0, 0x04u, 0, 0, 0, 0x04u, 0, 0, 0], 0x1, 0x1, 0x01020000u);
+        Assert.NotEqual(0ul, state);
+        var sampleZero = new PixelPrewarmRecord
+        {
+            Hash = record.Hash, CodeSize = record.CodeSize, Address = record.Address, UserDataBase = record.UserDataBase,
+            UserDataCount = record.UserDataCount, PushDataCursor = record.PushDataCursor, Info = record.Info, Outputs = record.Outputs,
+            InputEnable = record.InputEnable, InputAddress = record.InputAddress, Specialization = record.Specialization,
+            SampleZeroState = state,
+        };
+        Assert.NotEqual(ShaderPrewarmList.Identity(record), ShaderPrewarmList.Identity(sampleZero));
+        using (var list = Open())
+        {
+            list.RecordPixel(code, sampleZero);
+        }
+
+        using var reloaded = Open();
+        var (loaded, _, _) = Assert.IsType<PixelPrewarmItem>(Assert.Single(reloaded.LoadedGraphicsPrewarm()));
+        Assert.Equal(state, loaded.SampleZeroState);
+    }
+
     // A side file of another version is not loaded: version 2 changed the image binding policy graphics records
     // translate under, and version 3 ends pixel and pre-rasterization records with their first use.
     [Fact]

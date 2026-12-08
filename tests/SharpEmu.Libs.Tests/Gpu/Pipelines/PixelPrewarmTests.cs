@@ -145,7 +145,7 @@ public sealed class PixelPrewarmTests : IDisposable
         Assert.Equal(ieeeMode, record.Info.IeeeMode);
         Assert.NotEmpty(record.Specialization.Buffers);
         var compiler = new FakeShaderCompiler(Compile);
-        Assert.True(ShaderProgramCache.TryCompilePixelPrewarm(record, code, compiler, host, out var compiled, out var layout, out var error), error);
+        Assert.True(ShaderProgramCache.TryCompilePixelPrewarm(record, code, compiler, host, out var compiled, out var layout, out var error, out _), error);
         Assert.NotNull(layout);
         Assert.Equal(runtime, Assert.IsType<FakeCompiledShader>(compiled).Spirv);
     }

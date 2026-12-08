@@ -215,6 +215,7 @@ internal static partial class RegisterWriters
         indirect[CbShaderMask] = static (banks, _, value) => banks.ShaderInterfaceForWrite.ColorShaderMask = value;
         indirect[PaScShaderControl] = static (banks, _, value) => banks.ShaderInterfaceForWrite.ScanShaderControl = value;
         indirect[CbTargetMask] = static (banks, _, value) => banks.Context.RenderTargetMask = value;
+        indirect[PaScModeCntl1] = static (banks, _, value) => banks.Context.ScanModeControl1 = value;
         indirect[PaScScreenScissorTl] = ScreenScissorTopLeftEntry;
         indirect[PaScScreenScissorBr] = ScreenScissorBottomRightEntry;
         indirect[PaScGenericScissorTl] = GenericScissorTopLeftEntry;

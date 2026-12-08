@@ -72,11 +72,27 @@ public static class BindlessHeap
 
     public static uint MarkWords => (uint)ArrayCount * FeedbackWordsPerArray;
 
+    // Set by a shader that reported a request (below), right after the marks, so the host reads it back with them and copies
+    // the request words only when there is one.
+    public static uint RequestFlagWord => MarkWords;
+
+    // The element classes (ClassCode), after the request flag.
+    public static uint ClassWordBase => RequestFlagWord + 1;
+
     // Each logical array has a row of physical descriptor indices after the class words.
     // Physical element zero in both descriptor arrays stays null.
-    public static uint DescriptorRow(int slot) => MarkWords + ClassWords + (uint)slot * LogicalElements;
+    public static uint DescriptorRow(int slot) => ClassWordBase + ClassWords + (uint)slot * LogicalElements;
 
-    public static uint FeedbackWords => DescriptorRow(ArrayCount);
+    // After the descriptor rows the shader reports, for each heap view, how many records it needs: an atomic maximum of the
+    // record past the view's end it read, in the word of the view's first element (the image views' words, then the sampler
+    // views').
+    public const uint RequestWords = 2 * Capacity;
+
+    public static uint ImageRequestWordBase => DescriptorRow(ArrayCount);
+
+    public static uint SamplerRequestWordBase => ImageRequestWordBase + Capacity;
+
+    public static uint FeedbackWords => ImageRequestWordBase + RequestWords;
 
     public static uint DescriptorBinding(int slot) => slot < SamplerSlot ? 0u : (uint)SamplerSlot;
 
@@ -177,9 +193,18 @@ public sealed record CallRecordCallee(CallRecordField[] Fields, CallRecordBuffer
 public sealed record HeapRecordSource(uint Source, bool Sampler, uint Immediate = 0, bool R128 = false);
 
 // One heap view of a draw: the heap V#'s base address, record count and stride, the immediate offset of the view's reads,
-// and whether its descriptors are 16-byte T#s.
-public readonly record struct BindlessHeapDescriptor(bool Sampler, ulong Base, uint Records, uint Stride, uint Immediate = 0, bool R128 = false)
+// and whether its descriptors are 16-byte T#s. Demand names the program's view (its program and view number, never 0 for a
+// planned view): the records its shader reads past the view are its own, whatever address the guest puts the heap at.
+public readonly record struct BindlessHeapDescriptor(bool Sampler, ulong Base, uint Records, uint Stride, uint Immediate = 0, bool R128 = false,
+    ulong Demand = 0)
 {
+    // The stored fields only: the printed computed properties (ViewKey is another descriptor) would recurse without end.
+    private bool PrintMembers(System.Text.StringBuilder builder)
+    {
+        builder.Append($"Sampler = {Sampler}, Base = 0x{Base:X}, Records = {Records}, Stride = {Stride}, Immediate = {Immediate}, R128 = {R128}, Demand = 0x{Demand:X}");
+        return true;
+    }
+
     // The size of the view's descriptor in a record.
     public uint DescriptorBytes =>
         Sampler ? BindlessHeap.SamplerRecordBytes : R128 ? BindlessHeap.R128RecordBytes : BindlessHeap.ImageRecordBytes;
@@ -192,10 +217,9 @@ public readonly record struct BindlessHeapDescriptor(bool Sampler, ulong Base, u
     // read's whole offset picks the descriptor, and at whatever count: a texture heap the guest streams more textures into
     // grows from frame to frame and stays one view (ViewRecords is the count a draw names). A record view is keyed by the
     // descriptor's offset in a record.
-    // A method, not a property: the record's printed members would print the key, whose own key, and so on.
-    public BindlessHeapDescriptor ViewKey() => Stride > DescriptorBytes
-        ? this with { Immediate = Immediate % Stride }
-        : this with { Records = 0, Immediate = 0 };
+    public BindlessHeapDescriptor ViewKey => Stride > DescriptorBytes
+        ? this with { Immediate = Immediate % Stride, Demand = 0 }
+        : this with { Records = 0, Immediate = 0, Demand = 0 };
 
     // How many records the view of this heap needs elements for: packed descriptors count the V#'s bytes over the
     // descriptor size (a raw V#, stride 0, counts bytes, a strided one records of its stride).

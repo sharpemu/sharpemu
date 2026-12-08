@@ -278,4 +278,40 @@ public sealed class HeapRecordReplanTests : IDisposable
         var request = Assert.Single(_guest.Compiler.Requests);
         Assert.False(request.Resources.Info.UsesBindlessHeap);
     }
+
+    [Fact]
+    public void ATableWithUnreadableCandidateEntriesIsReadFromTheHeapWhenTheHostHasOne()
+    {
+        uint[] bitScanAddressTableShader =
+        [
+            0x7E040500, // v_readfirstlane_b32 s2, v0
+            0xBF070280, // s_cmp_lg_u32 0, s2
+            0xBF840006, // s_cbranch_scc0 6
+            0xBE821302, // s_ff1_i32_b32 s2, s2
+            0x8F028502, // s_lshl_b32 s2, s2, 5
+            0xF40C0100, 0x04000000, // s_load_dwordx8 s[4:11], s[0:1], s2
+            0xF0000100, 0x00010000, // image_load v0, v0, s[4:11] dmask:0x1 dim:1D
+            0xBF810000, // s_endpgm
+        ];
+
+        _guest.Host.SupportsBindlessHeap = true;
+        for (uint key = 0; key < 4; key++)
+        {
+            _guest.WriteWords(Heap + key * 32, 0x2000 + key, Format32Float << 20, 0, 0xFAC | (8u << 28), 0, 0, 0, 0);
+        }
+
+        // Only four entries are readable on the host; probing all 32 bit-scan slots fails host enumeration.
+        _guest.Host.RefuseCleanRead = address => address >= Heap + 4 * 32;
+        _guest.RegisterProgram(Code, Header, bitScanAddressTableShader);
+        var source = _guest.Source(Code, ShaderStage.Compute, [Low(Heap), High(Heap)]);
+        var cursor = 0u;
+
+        Assert.True(_guest.Programs.TryGetProgram(source, PipelineTestGuest.ComputeOptions(32), strictShaders: true,
+            ref cursor, out _, out var stage, out var rejection), rejection);
+
+        var request = Assert.Single(_guest.Compiler.Requests);
+        Assert.True(request.Resources.Info.UsesBindlessHeap);
+        Assert.NotEmpty(request.HeapImageByMemoryIndex);
+        Assert.Equal(1u, stage.Program!.Bindings!.HeapViewCount);
+    }
 }

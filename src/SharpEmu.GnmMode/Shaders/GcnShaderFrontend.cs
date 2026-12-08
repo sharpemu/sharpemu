@@ -90,7 +90,7 @@ public sealed partial class GcnShaderFrontend : IShaderFrontend
         // One VS can use different vertex layouts in successive deferred draws.
         // Its fetch target belongs to this draw's SGPR snapshot, not the code address.
         var (continuation, continuationSize) = label == "vertex" ? FetchShader(context.Memory, codeAddress, userData) : default;
-        return new RegisteredShader(codeAddress, binary.InfoAddress, binary.CodeSize, 0, 0, 0, 0, 0, 0)
+        return new RegisteredShader(codeAddress, binary.InfoAddress, binary.CodeSize, 0, 0, 0, 0)
         {
             Frontend = this,
             FrontendUserData = userData.ToArray(),
@@ -105,7 +105,7 @@ public sealed partial class GcnShaderFrontend : IShaderFrontend
         var hullUserData = userData.Length > GcnTessellationProgram.StageUserScalars
             ? userData[GcnTessellationProgram.StageUserScalars..] : [];
         var fetch = FetchShader(context.Memory, localAddress, localUserData);
-        return new RegisteredShader(localAddress, local.InfoAddress, local.CodeSize, 0, 0, 0, 0, hullAddress, hull.CodeSize)
+        return new RegisteredShader(localAddress, local.InfoAddress, local.CodeSize, 0, 0, hullAddress, hull.CodeSize)
         {
             Frontend = this,
             FrontendUserData = userData.ToArray(),

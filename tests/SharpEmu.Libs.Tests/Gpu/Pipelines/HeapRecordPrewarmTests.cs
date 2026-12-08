@@ -154,7 +154,7 @@ public sealed class HeapRecordPrewarmTests : IDisposable
         using var reloaded = Open();
         var (record, code, _) = Assert.IsType<PixelPrewarmItem>(Assert.Single(reloaded.LoadedGraphicsPrewarm()));
         var compiler = new FakeShaderCompiler(Compile);
-        Assert.True(ShaderProgramCache.TryCompilePixelPrewarm(record, code, compiler, host, out var compiled, out var layout, out var error), error);
+        Assert.True(ShaderProgramCache.TryCompilePixelPrewarm(record, code, compiler, host, out var compiled, out var layout, out var error, out _), error);
         Assert.NotNull(layout);
         Assert.True(Assert.Single(compiler.Requests).Resources.Info.UsesBindlessHeap);
         Assert.Equal(runtime, Assert.IsType<FakeCompiledShader>(compiled).Spirv);
@@ -290,7 +290,7 @@ public sealed class HeapRecordPrewarmTests : IDisposable
         {
             Stage = ShaderStage.Pixel,
             CodeKey = code.Key,
-            Registered = new RegisteredShader(code.Address, 0, code.CodeSize, 0, 0, 0, 0, 0, 0),
+            Registered = new RegisteredShader(code.Address, 0, code.CodeSize, 0, 0, 0, 0),
             Hash = code.Hash,
             UserDataBase = 0,
             UserDataCount = 4,

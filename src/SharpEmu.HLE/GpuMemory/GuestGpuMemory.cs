@@ -414,7 +414,8 @@ public sealed class GuestGpuMemory : IDisposable
             return false;
         }
 
-        return Volatile.Read(ref _spanSnapshot).Overlaps(address, size);
+        var snapshot = Volatile.Read(ref _spanSnapshot) ?? throw new ObjectDisposedException(nameof(GuestGpuMemory));
+        return snapshot.Overlaps(address, size);
     }
 
     // The host mapping takes the guest protection here; the views themselves are mapped read-write.

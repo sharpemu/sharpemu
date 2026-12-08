@@ -180,6 +180,10 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
 
     public OrbisGen2Result Run(string ebootPath)
     {
+        // A patch package starts the base game it belongs to, with the patch applied.
+        ebootPath = GamePatches.ResolveLaunchPath(ebootPath);
+        // The image or folder a game runs from is also where its DLC packages are looked for.
+        var gameImagePath = Path.GetFullPath(ebootPath);
         using var archiveMount = MountArchive(ref ebootPath);
         var applicationEbootPath = Path.GetFullPath(ebootPath);
         using var app0Binding = BindApp0Root(applicationEbootPath);
@@ -218,6 +222,7 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         KernelMemoryCompatExports.ConfigureApplicationInfo(image.TitleId);
         KernelMemoryCompatExports.ConfigureTitleMemory(_virtualMemory as IGuestBackedSpace, image.MemoryBudget);
         AddcontEntitlements.ConfigureConceptId(image.ConceptId);
+        AddcontEntitlements.ConfigureGameImage(gameImagePath);
         SaveDataExports.ConfigureApplicationInfo(image.TitleId);
         SystemServiceExports.ConfigureApplicationInfo(image.TitleId, _systemLanguage);
         VideoOutExports.StartPresenter();
@@ -455,26 +460,33 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         return result;
     }
 
-    // A .zar, or a PS5 .pkg read in place, holds the whole application folder. Mount it at a cache folder that gets the files host
+    // A .zar, a .pkg, or an .exfat image read in place holds the whole application folder, as does a game folder
+    // with a patch laid over it. Mount it at a cache folder that gets the files host
     // code reads by path (the executable, its modules and sce_sys); everything else is read from the
     // archive when the guest asks for it. The path becomes the cached executable.
     private static ArchiveMountScope? MountArchive(ref string ebootPath)
     {
-        IApp0Source archive;
         var archivePath = Path.GetFullPath(ebootPath);
-        if (ZArchive.IsArchivePath(ebootPath))
+        IApp0Source archive;
+        AppliedPatch? patch;
+        if (App0SourceFactory.IsMountableImage(ebootPath))
         {
-            archive = ZArchive.Open(archivePath) ??
-                throw new InvalidDataException($"'{archivePath}' is not a valid .zar archive.");
+            // Refuses patches and DLC packages, and files that are not what their extension says, with a message.
+            archive = App0SourceFactory.OpenPatched(archivePath, out patch);
         }
-        else if (ZArchiveCache.IsPackageFile(ebootPath))
+        else if (App0SourceFactory.OpenPatchedFolder(archivePath, out patch) is { } patchedFolder)
         {
-            // Refuses PS4 packages, patches and DLC with a message to install them.
-            archive = Ps5PackageSource.Open(archivePath);
+            // A game folder is mounted only to lay its patch over it; without one it runs from the folder itself.
+            archive = patchedFolder;
         }
         else
         {
             return null;
+        }
+
+        if (patch is not null)
+        {
+            Console.Error.WriteLine($"[PATCH] applying {patch.Path} (v{patch.Version} over v{patch.BaseVersion})");
         }
 
         if (!archive.IsFile(archive.LookUp("eboot.bin")))
@@ -483,7 +495,7 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
             throw new FileNotFoundException("The archive has no eboot.bin at its root.", archivePath);
         }
 
-        var cacheRoot = ZArchiveCache.Prepare(archivePath);
+        var cacheRoot = ZArchiveCache.Prepare(archivePath, patch);
         App0Archive.Mount(archive, cacheRoot);
         try
         {

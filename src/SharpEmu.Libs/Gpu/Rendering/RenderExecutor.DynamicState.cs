@@ -157,6 +157,10 @@ public sealed partial class RenderExecutor
         }
 
         var blend = ResolveBlendConstants(context.BlendColor, constantSources, submitId, packetAddress);
+        // The depth block holds every fragment depth inside the viewport's own bounds, unless the guest turns that off.
+        var unclamped = context.DepthRenderOverride.DisableViewportClamp;
+        var depthClampMin = unclamped ? -float.MaxValue : MathF.Min(viewport.MinDepth, viewport.MaxDepth);
+        var depthClampMax = unclamped ? float.MaxValue : MathF.Max(viewport.MinDepth, viewport.MaxDepth);
         var dynamicState = new DynamicDrawState(
             viewportX,
             viewportY,
@@ -187,7 +191,9 @@ public sealed partial class RenderExecutor
             depthState.BackOperations,
             depthState.DepthBoundsTestEnabled,
             depthState.DepthMinBounds,
-            depthState.DepthMaxBounds);
+            depthState.DepthMaxBounds,
+            depthClampMin,
+            depthClampMax);
         if (ScissorTrace.Instance is { Active: true } trace)
             trace.Draw(banks, submitId, packetAddress, framebufferWidth, framebufferHeight,
                 state.ColorCount > 0 ? state.Colors[0].Resolution.BaseAddress : 0,

@@ -110,7 +110,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
   </PropertyGroup>
 
   <PropertyGroup>
-    <FfmpegRuntimeTag>e95fc79</FfmpegRuntimeTag>
+    <FfmpegRuntimeTag>d1f39dc</FfmpegRuntimeTag>
     <FfmpegRuntimeDir>
       $(BaseIntermediateOutputPath)ffmpeg-runtime/$(FfmpegRuntimeTag)/$(RuntimeIdentifier)</FfmpegRuntimeDir>
     <FfmpegRuntimePackage Condition="'$(RuntimeIdentifier)' == 'win-x64'">ffmpeg-windows-x64.zip</FfmpegRuntimePackage>
@@ -171,9 +171,9 @@ SPDX-License-Identifier: GPL-2.0-or-later
   </Target>
 
   <PropertyGroup>
-    <SharpEmuDemoTag>026c903</SharpEmuDemoTag>
+    <SharpEmuDemoTag>9923af0</SharpEmuDemoTag>
     <SharpEmuDemoFolderName>demo</SharpEmuDemoFolderName>
-    <SharpEmuDemoPackageName>sharpemu-demo.pkg</SharpEmuDemoPackageName>
+    <SharpEmuDemoPackageName>IV0000-SEMU00001_00-SHARPEMUDEMO0000.pkg</SharpEmuDemoPackageName>
     <SharpEmuDemoCacheDir>$(BaseIntermediateOutputPath)sharpemu-demo/$(SharpEmuDemoTag)</SharpEmuDemoCacheDir>
     <SharpEmuDemoPackage>$(SharpEmuDemoCacheDir)/$(SharpEmuDemoPackageName)</SharpEmuDemoPackage>
   </PropertyGroup>
@@ -196,6 +196,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
       ContinueOnError="WarnAndContinue" />
     <Delete Files="$(OutDir)$(SharpEmuDemoFolderName)/eboot.bin" />
     <RemoveDir Directories="$(OutDir)$(SharpEmuDemoFolderName)/sce_sys" ContinueOnError="WarnAndContinue" />
+    <Delete Files="$(OutDir)$(SharpEmuDemoFolderName)/sharpemu-demo.pkg" />
     <Copy
       SourceFiles="$(SharpEmuDemoPackage)"
       DestinationFolder="$(OutDir)$(SharpEmuDemoFolderName)"
@@ -210,6 +211,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
       ContinueOnError="WarnAndContinue" />
     <Delete Files="$(PublishDir)$(SharpEmuDemoFolderName)/eboot.bin" />
     <RemoveDir Directories="$(PublishDir)$(SharpEmuDemoFolderName)/sce_sys" ContinueOnError="WarnAndContinue" />
+    <Delete Files="$(PublishDir)$(SharpEmuDemoFolderName)/sharpemu-demo.pkg" />
     <Copy
       SourceFiles="$(SharpEmuDemoPackage)"
       DestinationFolder="$(PublishDir)$(SharpEmuDemoFolderName)"

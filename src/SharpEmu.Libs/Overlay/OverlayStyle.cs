@@ -43,8 +43,22 @@ public static class OverlayStyle
     public const float ListRowHeight = 112;
     public const float PromptSpacing = 26;
     public const float PromptGlyphRadius = 15;
+    public const float BannerUnit = 0.9f;
+    public const float BannerHeight = 46;
+    public const float BannerMargin = 14;
+    public const float BannerPadding = 18;
+    public const float BannerRightMargin = 28;
+    public const float PanelRadius = BannerHeight / 2;
 
     public static readonly SKColor Notice = new(0xF5, 0xC4, 0x6E);
+
+    private static float _hostDisplayScale = 1f;
+
+    public static float HostDisplayScale
+    {
+        get => Volatile.Read(ref _hostDisplayScale);
+        set => Volatile.Write(ref _hostDisplayScale, float.IsFinite(value) && value > 0 ? value : 1f);
+    }
 
     public static float UnitFor(float surfaceHeight) =>
         Math.Clamp(surfaceHeight / ReferenceHeight * Density, 0.7f, 3f);

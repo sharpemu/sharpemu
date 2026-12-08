@@ -62,7 +62,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private DynamicState[]? _baseDynamicStates;
 
         // Tests: told the set layouts 0, 1 and 2 of each layout CreateLibraryPipelineLayout makes.
-        internal Action<DescriptorSetLayout, DescriptorSetLayout, DescriptorSetLayout>? LibraryLayoutCreatedForTest;
+        internal Action<DescriptorSetLayout, DescriptorSetLayout, DescriptorSetLayout>? LibraryLayoutCreatedForTest = null;
 
         private DynamicState[] BaseDynamicStates => _baseDynamicStates ??= BuildBaseDynamicStates();
 
@@ -85,6 +85,11 @@ internal static unsafe partial class VulkanVideoPresenter
                 DynamicState.StencilTestEnableExt,
                 DynamicState.StencilOpExt,
             };
+            if (_supportsGuestDepthClamp)
+            {
+                states.Add(DynamicState.DepthClampRangeExt);
+            }
+
             if (_supportsDepthBounds)
             {
                 states.Add(DynamicState.DepthBoundsTestEnableExt);
@@ -889,6 +894,17 @@ internal static unsafe partial class VulkanVideoPresenter
 
             builder.Append(";z").Append((int)rendering->DepthAttachmentFormat).Append(',').Append((int)rendering->StencilAttachmentFormat)
                 .Append(';').Append(MultisampleKey(info->PMultisampleState)).Append(";d").Append(DynamicKey(info->PDynamicState));
+            // Mixed attachment samples chain behind the rendering info.
+            if (rendering->PNext is not null && ((BaseInStructure*)rendering->PNext)->SType == StructureType.AttachmentSampleCountInfoAmd)
+            {
+                var samples = (AttachmentSampleCountInfoAMD*)rendering->PNext;
+                builder.Append(";m").Append((int)samples->DepthStencilAttachmentSamples);
+                for (var index = 0; index < samples->ColorAttachmentCount; index++)
+                {
+                    builder.Append(',').Append((int)samples->PColorAttachmentSamples[index]);
+                }
+            }
+
             return builder.ToString();
         }
 

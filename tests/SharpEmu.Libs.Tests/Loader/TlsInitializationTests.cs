@@ -97,7 +97,7 @@ public sealed class TlsInitializationTests
     {
         var image = new byte[0x1000];
         new byte[] { 0x7F, (byte)'E', (byte)'L', (byte)'F', 2, 1, 1, 9, 2 }.CopyTo(image, 0);
-        BinaryPrimitives.WriteUInt16LittleEndian(image.AsSpan(0x10), 3);
+        BinaryPrimitives.WriteUInt16LittleEndian(image.AsSpan(0x10), 0xFE10);
         BinaryPrimitives.WriteUInt16LittleEndian(image.AsSpan(0x12), 62);
         BinaryPrimitives.WriteUInt32LittleEndian(image.AsSpan(0x14), 1);
         BinaryPrimitives.WriteUInt64LittleEndian(image.AsSpan(0x20), 0x40);
@@ -105,11 +105,16 @@ public sealed class TlsInitializationTests
         BinaryPrimitives.WriteUInt16LittleEndian(image.AsSpan(0x36), 0x38);
         BinaryPrimitives.WriteUInt16LittleEndian(image.AsSpan(0x38), 3);
         WriteProgramHeader(image.AsSpan(0x40), 1, 0, 0x1000, 0x1000);
-        WriteProgramHeader(image.AsSpan(0x78), 2, 0x200, 0x40, 0x40);
+        WriteProgramHeader(image.AsSpan(0x78), 2, 0x200, 0x90, 0x90);
         WriteProgramHeader(image.AsSpan(0xB0), 7, 0x500, 0x10, 0x20);
         WriteDynamicEntry(image.AsSpan(0x200), 7, 0x300);
         WriteDynamicEntry(image.AsSpan(0x210), 8, 0x30);
         WriteDynamicEntry(image.AsSpan(0x220), 9, 0x18);
+        WriteDynamicEntry(image.AsSpan(0x230), 6, 0x340);
+        WriteDynamicEntry(image.AsSpan(0x240), 11, 0x18);
+        WriteDynamicEntry(image.AsSpan(0x250), 0x17, 0x360);
+        WriteDynamicEntry(image.AsSpan(0x260), 2, 0);
+        WriteDynamicEntry(image.AsSpan(0x270), 0x14, 7);
         WriteRelocation(image.AsSpan(0x300), 0x500, 8, 0x600);
         WriteRelocation(image.AsSpan(0x318), 0x508, 16, 0);
         return image;

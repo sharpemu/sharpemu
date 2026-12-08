@@ -13,12 +13,18 @@ public sealed record RegisteredShader(
     ulong HeaderAddress,
     uint CodeSizeBytes,
     uint ScratchDwords,
-    ulong UserDataAddress,
-    ulong InputSemanticsAddress,
     uint InputSemanticsCount,
     ulong ContinuationAddress,
     uint ContinuationSizeBytes)
 {
+    // The input semantic words captured when the shader was created (fewer than InputSemanticsCount when the
+    // table is absent or longer than any stage reads).
+    public uint[] InputSemantics { get; init; } = [];
+    public bool HasUserData { get; init; }
+    public bool UserDataReadable { get; init; } = true;
+    public uint DirectResourceCount { get; init; }
+    // Null when the user data names no direct-resource offsets table.
+    public ushort[]? DirectResourceOffsets { get; init; }
     public uint ContinuationScratchDwords { get; init; }
     public IShaderFrontend? Frontend { get; init; }
     public ReadOnlyMemory<uint> FrontendUserData { get; init; }
@@ -35,7 +41,7 @@ public sealed record RegisteredShader(
 }
 
 // The two code objects the guest joined into one program; the entry ends in a jump to the continuation.
-public readonly record struct FusedProgramParts(ulong ContinuationAddress, ulong ContinuationHeaderAddress);
+public readonly record struct FusedProgramParts(ulong ContinuationAddress, uint ContinuationSizeBytes, uint? ContinuationScratchDwords);
 
 internal sealed class ShaderHeaderEntry
 {
@@ -68,14 +74,8 @@ internal sealed class ShaderHeaderEntry
 // Resolves the header the guest registered for a code address; a missing header stops the draw.
 public sealed class ShaderHeaderRegistry
 {
-    private const ulong UserDataOffset = 0x08;
-    private const ulong InputSemanticsOffset = 0x30;
-    private const ulong ShaderSizeOffset = 0x44;
-    private const ulong InputSemanticsCountOffset = 0x50;
-    private const ulong ScratchDwordsPerThreadOffset = 0x54;
-
     private readonly CpuContext _context;
-    private readonly Func<ulong, ulong> _headerOf;
+    private readonly Func<ulong, ShaderDescriptorSnapshot?> _snapshotOf;
     private readonly Func<ulong, FusedProgramParts?> _fusedPartsOf;
     private readonly IShaderFrontend? _frontend;
     private readonly Dictionary<ulong, ShaderHeaderEntry> _entries = new();
@@ -86,18 +86,18 @@ public sealed class ShaderHeaderRegistry
     internal bool SupportsParallelResolution => _frontend?.SupportsParallelResolution ?? true;
     internal long? FrontendImageVersion => _frontend is null ? 0L : _frontend.ImageNormalizationVersion?.Invoke();
 
-    public ShaderHeaderRegistry(CpuContext context, Func<ulong, ulong> headerOf, Func<ulong, FusedProgramParts?> fusedPartsOf,
+    public ShaderHeaderRegistry(CpuContext context, Func<ulong, ShaderDescriptorSnapshot?> snapshotOf, Func<ulong, FusedProgramParts?> fusedPartsOf,
         IShaderFrontend? frontend = null)
     {
         _context = context;
-        _headerOf = headerOf;
+        _snapshotOf = snapshotOf;
         _fusedPartsOf = fusedPartsOf;
         _frontend = frontend;
     }
 
     internal (ulong Address, byte[] Code)[] ReadDiagnosticCode(ulong codeAddress)
     {
-        if (_frontend is not null && _headerOf(codeAddress) == 0)
+        if (_frontend is not null && _snapshotOf(codeAddress) is null)
         {
             var shader = _frontend.ReadShader(_context, codeAddress, "diagnostic");
             var bytes = new byte[shader.CodeSizeBytes];
@@ -106,12 +106,8 @@ public sealed class ShaderHeaderRegistry
             return [(codeAddress, bytes)];
         }
         var ranges = new List<(ulong Address, byte[] Code)>();
-        void ReadRange(ulong address, ulong header)
+        void ReadRange(ulong address, uint size)
         {
-            Span<byte> sizeBytes = stackalloc byte[4];
-            if (header == 0 || !_context.Memory.TryRead(checked(header + ShaderSizeOffset), sizeBytes))
-                throw new InvalidDataException("The shader header is not readable.");
-            var size = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(sizeBytes);
             if (size == 0 || size > 16 * 1024 * 1024)
                 throw new InvalidDataException("The diagnostic shader size is outside the supported range.");
             var code = new byte[size];
@@ -119,9 +115,11 @@ public sealed class ShaderHeaderRegistry
                 throw new InvalidDataException("The shader code is not readable.");
             ranges.Add((address, code));
         }
-        ReadRange(codeAddress, _headerOf(codeAddress));
+        if (_snapshotOf(codeAddress) is not { } snapshot)
+            throw new InvalidDataException("The shader header is not readable.");
+        ReadRange(codeAddress, snapshot.CodeSizeBytes);
         if (_fusedPartsOf(codeAddress) is { } parts)
-            ReadRange(parts.ContinuationAddress, parts.ContinuationHeaderAddress);
+            ReadRange(parts.ContinuationAddress, parts.ContinuationSizeBytes);
         return ranges.ToArray();
     }
 
@@ -134,7 +132,7 @@ public sealed class ShaderHeaderRegistry
     internal ShaderHeaderEntry RequireEntry(ulong codeAddress, string label, ReadOnlySpan<uint> userData = default)
     {
         var registrations = Registrations;
-        if (_frontend is not null && _headerOf(codeAddress) == 0)
+        if (_frontend is not null && _snapshotOf(codeAddress) is null)
             return new ShaderHeaderEntry(Read(codeAddress, label, userData), registrations);
 
         var slot = (int)(((codeAddress >> 8) ^ (codeAddress >> 16)) & 31);
@@ -161,8 +159,8 @@ public sealed class ShaderHeaderRegistry
 
     private RegisteredShader Read(ulong codeAddress, string label, ReadOnlySpan<uint> userData = default)
     {
-        var headerAddress = _headerOf(codeAddress);
-        if (_frontend is not null && headerAddress == 0)
+        var snapshot = _snapshotOf(codeAddress);
+        if (_frontend is not null && snapshot is null)
         {
             try
             {
@@ -173,52 +171,51 @@ public sealed class ShaderHeaderRegistry
                 throw SubmissionScheduler.Fatal($"The shader binary is invalid: label={label} shader=0x{codeAddress:X16} error={exception.Message}");
             }
         }
-        if (headerAddress == 0)
+        if (snapshot is null)
         {
             throw SubmissionScheduler.Fatal($"The shader has no registered header: label={label} shader=0x{codeAddress:X16}.");
         }
 
-        var codeSize = RequireCodeSize(headerAddress, codeAddress, label);
-        if (!_context.TryReadUInt16(headerAddress + ScratchDwordsPerThreadOffset, out var scratchDwords) ||
-            !_context.TryReadUInt64(headerAddress + UserDataOffset, out var userDataAddress) ||
-            !_context.TryReadUInt64(headerAddress + InputSemanticsOffset, out var inputSemanticsAddress) ||
-            !_context.TryReadUInt32(headerAddress + InputSemanticsCountOffset, out var inputSemanticsCount))
-        {
-            throw SubmissionScheduler.Fatal($"The shader header is unreadable: label={label} shader=0x{codeAddress:X16} header=0x{headerAddress:X16}.");
-        }
-
+        var codeSize = RequireCodeSize(snapshot, codeAddress, label);
         var continuationAddress = 0ul;
         var continuationSize = 0u;
-        ushort continuationScratchDwords = 0;
+        uint continuationScratchDwords = 0;
         if (_fusedPartsOf(codeAddress) is { } parts)
         {
             continuationAddress = parts.ContinuationAddress;
-            continuationSize = RequireCodeSize(parts.ContinuationHeaderAddress, parts.ContinuationAddress, label);
-            if (!_context.TryReadUInt16(parts.ContinuationHeaderAddress + ScratchDwordsPerThreadOffset,
-                    out continuationScratchDwords))
+            continuationSize = parts.ContinuationSizeBytes;
+            if (continuationSize == 0 || continuationSize % sizeof(uint) != 0)
+            {
+                throw SubmissionScheduler.Fatal($"The shader header carries an invalid code size: label={label} shader=0x{parts.ContinuationAddress:X16} size=0x{continuationSize:X8}.");
+            }
+            if (parts.ContinuationScratchDwords is not { } scratch)
             {
                 throw SubmissionScheduler.Fatal($"The continuation shader scratch size is unreadable: label={label} shader=0x{parts.ContinuationAddress:X16}.");
             }
+            continuationScratchDwords = scratch;
         }
 
         return new RegisteredShader(
             codeAddress,
-            headerAddress,
+            snapshot.HeaderAddress,
             codeSize,
-            scratchDwords,
-            userDataAddress,
-            inputSemanticsAddress,
-            inputSemanticsCount,
+            snapshot.ScratchDwords,
+            snapshot.InputSemanticsCount,
             continuationAddress,
             continuationSize)
         {
             ContinuationScratchDwords = continuationScratchDwords,
+            InputSemantics = snapshot.InputSemantics,
+            HasUserData = snapshot.HasUserData,
+            UserDataReadable = snapshot.UserDataReadable,
+            DirectResourceCount = snapshot.DirectResourceCount,
+            DirectResourceOffsets = snapshot.DirectResourceOffsets,
         };
     }
 
     public RegisteredShader? RequireMergedHull(ulong localAddress, ulong hullAddress, ReadOnlySpan<uint> userData)
     {
-        if (_frontend is null || _headerOf(localAddress) != 0)
+        if (_frontend is null || _snapshotOf(localAddress) is not null)
             return null;
         try
         {
@@ -232,16 +229,13 @@ public sealed class ShaderHeaderRegistry
         }
     }
 
-    private uint RequireCodeSize(ulong headerAddress, ulong codeAddress, string label)
+    private static uint RequireCodeSize(ShaderDescriptorSnapshot snapshot, ulong codeAddress, string label)
     {
-        if (!_context.TryReadUInt32(headerAddress + ShaderSizeOffset, out var codeSize))
-        {
-            throw SubmissionScheduler.Fatal($"The shader header is unreadable: label={label} shader=0x{codeAddress:X16} header=0x{headerAddress:X16}.");
-        }
-
+        var codeSize = snapshot.CodeSizeBytes;
         if (codeSize == 0 || codeSize % sizeof(uint) != 0)
         {
-            throw SubmissionScheduler.Fatal($"The shader header carries an invalid code size: label={label} shader=0x{codeAddress:X16} size=0x{codeSize:X8}.");
+            var dump = Convert.ToHexString(snapshot.HeaderBytes);
+            throw SubmissionScheduler.Fatal($"The shader header carries an invalid code size: label={label} shader=0x{codeAddress:X16} size=0x{codeSize:X8} header=0x{snapshot.HeaderAddress:X16} bytes={dump}.");
         }
 
         return codeSize;

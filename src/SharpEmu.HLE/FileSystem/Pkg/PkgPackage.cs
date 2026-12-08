@@ -17,6 +17,7 @@ public sealed class PkgPackage : IGamePackage, IPackageContent
     private readonly Stream _file;
     private readonly byte[] _entryTable;
     private (byte[]? Data, byte[]? Tweak)? _pfsKeys;
+    private byte[]? _dk3;
     // The image the content listing walked; SourceEnd maps file blocks through it.
     private PkgPfsStream? _contentImage;
     private PfscImage? _contentPfsc;
@@ -164,6 +165,36 @@ public sealed class PkgPackage : IGamePackage, IPackageContent
         return data;
     }
 
+    public byte[] ReadDecryptedEntry(PkgEntry entry)
+    {
+        if (!entry.IsEncrypted)
+        {
+            return ReadEntry(entry);
+        }
+
+        if (entry.KeyIndex != 3)
+        {
+            throw new InvalidDataException(
+                $"PKG entry 0x{entry.Id:X4} is encrypted with entry key {entry.KeyIndex}; only entry key 3 can be derived from a fake package.");
+        }
+
+        if (FindEntry(entry.Id, out var row) != entry)
+        {
+            throw new ArgumentException("The entry is not in this package's entry table.", nameof(entry));
+        }
+
+        var storedSize = ((ulong)entry.Size + 15) & ~15UL;
+        if (entry.Offset + storedSize > Header.PkgSize)
+        {
+            throw new InvalidDataException("PKG entry lies outside the package.");
+        }
+
+        var data = new byte[storedSize];
+        _file.Position = entry.Offset;
+        _file.ReadExactly(data);
+        return PkgCrypto.DecryptEntry(row, Dk3(), data)[..(int)entry.Size];
+    }
+
     public byte[]? ReadParamSfo()
     {
         foreach (var entry in Entries)
@@ -256,7 +287,7 @@ public sealed class PkgPackage : IGamePackage, IPackageContent
             {
                 var path = ResolveSafe(Path.Combine(destination, "sce_sys"), name.Split('/'));
                 Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-                File.WriteAllBytes(path, ReadEntry(entry));
+                File.WriteAllBytes(path, ReadDecryptedEntry(entry));
             }
         }
 
@@ -288,6 +319,14 @@ public sealed class PkgPackage : IGamePackage, IPackageContent
 
     private PkgPfsStream OpenPfsImageStream() => OpenPfsImageStream(_file);
 
+    // For mounting in place (Ps4PackageSource): the decrypted PFS image over a stream of its own, so a
+    // thread can read it without moving anyone else's position.
+    internal PkgPfsStream OpenIndependentPfsImageStream() => OpenPfsImageStream(new PackageSourceStream(_source));
+
+    // The PFS image through the package's own stream, for walking the tree once. The caller disposes it
+    // before the package.
+    internal PkgPfsStream OpenSharedPfsImageStream() => OpenPfsImageStream();
+
     // The decrypted PFS image over `file` (the package itself, or a per-thread view of it).
     private PkgPfsStream OpenPfsImageStream(Stream file)
     {
@@ -305,14 +344,7 @@ public sealed class PkgPackage : IGamePackage, IPackageContent
             return (null, null);
         }
 
-        var keys = ReadEntry(keysEntry.Value);
-        var key3Offset = EntryKeysTableOffset + 3 * EntryKeySize;
-        if (keys.Length < key3Offset + EntryKeySize)
-        {
-            throw new InvalidDataException("PKG entry keys entry is truncated.");
-        }
-
-        var dk3 = PkgCrypto.DeriveDk3(keys.AsSpan(key3Offset, EntryKeySize));
+        var dk3 = Dk3();
         var imageKey = ReadEntry(imageKeyEntry.Value);
         if (imageKey.Length < EntryKeySize)
         {
@@ -327,6 +359,25 @@ public sealed class PkgPackage : IGamePackage, IPackageContent
         return PkgCrypto.DerivePfsKeys(ekpfs, seed);
     }
 
+    private byte[] Dk3()
+    {
+        if (_dk3 is not null)
+        {
+            return _dk3;
+        }
+
+        var keysEntry = FindEntry(PkgEntry.EntryKeysId, out _) ??
+            throw new InvalidDataException("PKG has no entry keys to decrypt its entries with.");
+        var keys = ReadEntry(keysEntry);
+        var key3Offset = EntryKeysTableOffset + 3 * EntryKeySize;
+        if (keys.Length < key3Offset + EntryKeySize)
+        {
+            throw new InvalidDataException("PKG entry keys entry is truncated.");
+        }
+
+        return _dk3 = PkgCrypto.DeriveDk3(keys.AsSpan(key3Offset, EntryKeySize));
+    }
+
     PackageSource IPackageContent.Source => _source;
 
     IReadOnlyList<PackageContentFile> IPackageContent.ListContentFiles()
@@ -337,7 +388,7 @@ public sealed class PkgPackage : IGamePackage, IPackageContent
             if (entry.Name is { } name)
             {
                 ResolveSafe(string.Empty, ["sce_sys", .. name.Split('/')]);
-                var bytes = ReadEntry(entry);
+                var bytes = ReadDecryptedEntry(entry);
                 content.Add(new PackageContentFile("sce_sys/" + name, bytes.Length, bytes, null));
             }
         }

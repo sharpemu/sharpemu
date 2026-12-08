@@ -270,7 +270,7 @@ public static class KernelPthreadCompatExports
         public int SavedRecursionCount { get; set; } = 1;
         public LinkedListNode<PthreadCondWaiter>? Node { get; set; }
         public PthreadMutexWaiter? MutexWaiter { get; set; }
-        public Timer? TimeoutTimer { get; set; }
+        public GuestTimer? TimeoutTimer { get; set; }
         // The low two bits are the guest result. Parked and queued waits are still pending.
         private const int Parked = 4, RearmQueued = 8;
         private int _waitState;
@@ -307,7 +307,7 @@ public static class KernelPthreadCompatExports
         private void OnClockResumed()
         {
             if (Interlocked.CompareExchange(ref _waitState, RearmQueued, Parked) == Parked)
-                ThreadPool.UnsafeQueueUserWorkItem(static waiter => waiter.RearmTimeout(), this, preferLocal: false);
+                GuestTimerThread.Shared.Post(RearmTimeout);
         }
 
         private void RearmTimeout()
@@ -329,7 +329,7 @@ public static class KernelPthreadCompatExports
                 return;
 
             UnparkTimeoutLocked();
-            timer.Change((remaining + 999L) / 1000, Timeout.Infinite);
+            timer.Change(remaining * 1000L);
         }
     }
 
@@ -658,7 +658,7 @@ public static class KernelPthreadCompatExports
         ExportName = "pthread_mutexattr_settype",
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libKernel")]
-    public static int PosixPthreadMutexattrSettype(CpuContext ctx) => PthreadMutexattrSettypeCore(ctx, ctx[CpuRegister.Rdi], unchecked((int)ctx[CpuRegister.Rsi]));
+    public static int PosixPthreadMutexattrSettype(CpuContext ctx) => PthreadMutexattrSettypeCore(ctx, ctx[CpuRegister.Rdi], unchecked((int)ctx[CpuRegister.Rsi]), posixErrors: true);
 
     [SysAbiExport(
         Nid = "5txKfcMUAok",
@@ -1434,11 +1434,29 @@ public static class KernelPthreadCompatExports
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
 
-    private static int PthreadMutexattrSettypeCore(CpuContext ctx, ulong attrAddress, int type)
+    private static int PthreadMutexattrSettypeCore(CpuContext ctx, ulong attrAddress, int type, bool posixErrors = false)
     {
+        // The POSIX export reports errno values, the sce export the kernel's error codes.
+        var invalidArgument = posixErrors ? PosixInvalidArgument : (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
         if (attrAddress == 0)
         {
-            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
+            return invalidArgument;
+        }
+
+        // FreeBSD libthr (and therefore Orbis) rejects types outside
+        // [ERRORCHECK, ADAPTIVE_NP] with EINVAL and leaves the attribute untouched.
+        // EA's mutex wrapper calls settype(RECURSIVE) then settype(0); normalising
+        // 0 to ERRORCHECK silently turned its recursive mutexes into error-checking
+        // ones, which then spun on trylock and returned DEADLOCK on re-entry.
+        if (type is < MutexTypeErrorCheck or > MutexTypeAdaptiveNp)
+        {
+            if (_tracePthreads)
+            {
+                Console.Error.WriteLine(
+                    $"[LOADER][TRACE] pthread_mutexattr_settype: attr=0x{attrAddress:X16} requested={type} rejected=EINVAL");
+            }
+
+            return invalidArgument;
         }
 
         var resolvedAddress = ResolveMutexAttrHandle(ctx, attrAddress);
@@ -1456,6 +1474,12 @@ public static class KernelPthreadCompatExports
             {
                 _mutexAttrStates[attrAddress] = updatedState;
             }
+        }
+
+        if (_tracePthreads)
+        {
+            Console.Error.WriteLine(
+                $"[LOADER][TRACE] pthread_mutexattr_settype: attr=0x{attrAddress:X16} requested={type} normalized={updatedState.Type}");
         }
 
         return WriteMutexAttrObject(ctx, resolvedAddress, updatedState)
@@ -2197,11 +2221,9 @@ public static class KernelPthreadCompatExports
 
             if (cooperative && timed)
             {
-                waiter.TimeoutTimer = new Timer(
-                    static callbackState => ((PthreadCondWaiter)callbackState!).OnTimeout(),
-                    waiter,
-                    GetCondWaitTimeout(timeoutUsec),
-                    Timeout.InfiniteTimeSpan);
+                waiter.TimeoutTimer = GuestTimerThread.Shared.Schedule(
+                    (long)timeoutUsec * 1000L,
+                    waiter.OnTimeout);
             }
         }
 
@@ -2665,7 +2687,7 @@ public static class KernelPthreadCompatExports
         RemoveCondWaiterLocked(state, waiter);
         waiter.CompletionState = timedOut ? 2 : 1;
         // Keep the disarmed timer until resume or abandonment so teardown can drain an in-flight callback.
-        waiter.TimeoutTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+        waiter.TimeoutTimer?.Change(-1);
 
         lock (waiter.MutexState.SyncRoot)
         {
@@ -2695,7 +2717,7 @@ public static class KernelPthreadCompatExports
                 if ((generation & 1) != 0)
                     waiter.ParkTimeoutLocked(generation);
                 else
-                    waiter.TimeoutTimer.Change((remaining + 999L) / 1000, Timeout.Infinite);
+                    waiter.TimeoutTimer.Change(remaining * 1000L);
                 return;
             }
             CompleteCondWaiterLocked(state, waiter, timedOut: true);
@@ -2705,7 +2727,7 @@ public static class KernelPthreadCompatExports
 
     private static void AbandonCondWaiter(PthreadCondState state, PthreadCondWaiter waiter)
     {
-        Timer? timer;
+        GuestTimer? timer;
         PthreadMutexWaiter? acquisition;
         var mutex = waiter.MutexState;
         lock (state.SyncRoot)
@@ -2739,7 +2761,7 @@ public static class KernelPthreadCompatExports
             }
         }
 
-        timer?.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        timer?.CancelAndWait();
         if (acquisition is not null)
             WakeFirstMutexWaiter(mutex);
     }
@@ -2775,7 +2797,7 @@ public static class KernelPthreadCompatExports
         PthreadCondState state,
         PthreadCondWaiter waiter)
     {
-        waiter.TimeoutTimer?.Dispose();
+        waiter.TimeoutTimer?.Cancel();
         waiter.TimeoutTimer = null;
         var result = waiter.MutexWaiter is not null &&
             Volatile.Read(ref waiter.MutexWaiter.Granted) == 1

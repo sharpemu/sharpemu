@@ -234,7 +234,7 @@ public sealed class GuestWriteReservationsTests
             // Also unwind a broken global-gate implementation: neither task may retain
             // its claim forever while waiting for the other task's unrelated claim.
             foreach (var claim in claims)
-                if (claim.Task.IsCompletedSuccessfully) claim.Task.Result.Dispose();
+                if (claim.Task.IsCompletedSuccessfully) (await claim.Task).Dispose();
             await Task.WhenAll(workers).WaitAsync(Deadline);
         }
     }

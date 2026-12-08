@@ -173,6 +173,18 @@ SPDX-License-Identifier: GPL-2.0-or-later
              icon, and the menu holds the view, the title music and adding games. -->
         <StackPanel Grid.Column="2" x:Name="LibraryToolbar" Orientation="Horizontal" Spacing="12"
                     VerticalAlignment="Center">
+          <Button x:Name="UpdateNoticeButton"
+                  Classes="accent"
+                  CornerRadius="22"
+                  Padding="16,0"
+                  VerticalAlignment="Center"
+                  IsVisible="False"
+                  AutomationProperties.Name="{Binding [Updater.Notice], Source={x:Static local:Localization.Instance}}">
+            <StackPanel Orientation="Horizontal" Spacing="8">
+              <TextBlock Classes="materialSymbol compact" Text="system_update" VerticalAlignment="Center" />
+              <TextBlock Text="{Binding [Updater.Notice], Source={x:Static local:Localization.Instance}}" VerticalAlignment="Center" />
+            </StackPanel>
+          </Button>
           <TextBox x:Name="SearchBox"
                    Classes="glass librarySearch"
                    CornerRadius="22"
@@ -316,6 +328,12 @@ SPDX-License-Identifier: GPL-2.0-or-later
                     <TextBlock Classes="materialSymbol compact" Text="extension" />
                   </MenuItem.Icon>
                 </MenuItem>
+                <MenuItem x:Name="CtxAddons"
+                          Header="{Binding [Library.Context.Addons], Source={x:Static local:Localization.Instance}}">
+                  <MenuItem.Icon>
+                    <TextBlock Classes="materialSymbol compact" Text="add_box" />
+                  </MenuItem.Icon>
+                </MenuItem>
                 <Separator />
                 <MenuItem x:Name="CtxRemove"
                           Header="{Binding [Library.Context.Remove], Source={x:Static local:Localization.Instance}}"
@@ -328,7 +346,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
             </ListBox.ContextMenu>
             <ListBox.DataTemplates>
               <DataTemplate x:DataType="local:GameEntry" x:CompileBindings="True">
-                <StackPanel Spacing="7" Opacity="{Binding TileOpacity}">
+                <StackPanel Spacing="7">
                   <Border Classes="coverShadow libraryGameCard"
                           ToolTip.Tip="{Binding Name}"
                           AutomationProperties.Name="{Binding Name}">
@@ -370,14 +388,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
                         </Border>
                         <Border Classes="pkgBadge"
                                 IsVisible="{Binding RunsFromPackage}">
-                          <TextBlock Classes="pkgBadgeText" Text="PKG" />
-                        </Border>
-                        <Border Classes="pkgBadge"
-                                IsVisible="{Binding NeedsInstall}">
-                          <TextBlock Classes="pkgBadgeText"
-                                     Text="{Binding [Library.Pkg.NeedsInstall],
-                                                    Source={x:Static local:Localization.Instance},
-                                                    x:CompileBindings=False}" />
+                          <TextBlock Classes="pkgBadgeText" Text="{Binding ImageBadge}" />
                         </Border>
                       </Panel>
                     </Border>
@@ -1583,7 +1594,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
                                Text="{Binding [Options.Page.Pssr.Desc], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}" />
                   </StackPanel>
 
-                  <Border x:Name="PssrProOnlyNotice" Classes="optionsGroup" IsVisible="False">
+                  <Border Classes="optionsGroup">
                     <Grid ColumnDefinitions="Auto,*" ColumnSpacing="12" Margin="18,14">
                       <TextBlock Grid.Column="0"
                                  Classes="materialSymbol"
@@ -1599,7 +1610,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
                   </Border>
 
                   <TextBlock Classes="optionsGroupHeader" Text="{Binding [Options.Pssr.Group.General], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}" />
-                  <Border x:Name="PssrGeneralGroup" Classes="optionsGroup">
+                  <Border Classes="optionsGroup">
                     <StackPanel>
                       <local:SettingRow x:Name="PssrUpscalerRow"
                                         Classes="optionRow"
@@ -1619,7 +1630,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
                   </Border>
 
                   <TextBlock Classes="optionsGroupHeader" Text="{Binding [Options.Pssr.Group.Dlss], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}" />
-                  <Border x:Name="PssrDlssGroup" Classes="optionsGroup">
+                  <Border Classes="optionsGroup">
                     <StackPanel>
                       <local:SettingRow x:Name="DlssFilesRow"
                                         Classes="optionRow"
@@ -1674,7 +1685,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
                   </Border>
 
                   <TextBlock Classes="optionsGroupHeader" Text="{Binding [Options.Pssr.Group.Fsr], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}" />
-                  <Border x:Name="PssrFsrGroup" Classes="optionsGroup">
+                  <Border Classes="optionsGroup">
                     <StackPanel>
                       <local:SettingRow Classes="optionRow"
                                         Label="{Binding [Options.Pssr.Fsr.Label], Source={x:Static local:Localization.Instance}}"
@@ -1706,7 +1717,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
                   </Border>
 
                   <TextBlock Classes="optionsGroupHeader" Text="{Binding [Options.Pssr.Group.Xess], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}" />
-                  <Border x:Name="PssrXessGroup" Classes="optionsGroup">
+                  <Border Classes="optionsGroup">
                     <StackPanel>
                       <local:SettingRow Classes="optionRow"
                                         Label="{Binding [Options.Pssr.Xess.Label], Source={x:Static local:Localization.Instance}}"

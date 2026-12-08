@@ -256,6 +256,7 @@ jobs:
       - name: Build release notes
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
           MAX_COMMITS: 200
           RELEASE_TAG: ${{ needs.init.outputs.release-tag }}
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}
@@ -265,15 +266,7 @@ jobs:
           set -euo pipefail
 
           previous_tag="$(git describe --tags --abbrev=0 --match 'v*' "${RELEASE_TAG}^" 2>/dev/null || true)"
-
-          if [ -n "${previous_tag}" ]; then
-            range="${previous_tag}..${RELEASE_TAG}"
-          else
-            range="${RELEASE_TAG}"
-          fi
-
-          git log --no-merges --reverse --pretty=tformat:"%H%x1f%h%x1f%s" "${range}" > commits.txt
-          total="$(wc -l < commits.txt)"
+          changes="$(bash .github/scripts/release-changes.sh "${GITHUB_REPOSITORY}" "${previous_tag}" "${RELEASE_TAG}" "${MAX_COMMITS}")"
 
           {
             printf 'Automated SharpEmu v%s build for commit [`%s`](%s/commit/%s).\n\n' \
@@ -285,16 +278,10 @@ jobs:
               printf '## Changes\n\n'
             fi
 
-            if [ "${total}" -eq 0 ]; then
+            if [ -z "${changes}" ]; then
               printf '_No commits since %s._\n' "${previous_tag}"
             else
-              head -n "${MAX_COMMITS}" commits.txt | while IFS=$'\x1f' read -r sha short subject; do
-                printf -- '- %s ([`%s`](%s/commit/%s))\n' "${subject}" "${short}" "${REPO_URL}" "${sha}"
-              done
-
-              if [ "${total}" -gt "${MAX_COMMITS}" ]; then
-                printf '\n_…and %s more commits._\n' "$((total - MAX_COMMITS))"
-              fi
+              printf '%s\n' "${changes}"
             fi
 
             printf '\n'
@@ -331,3 +318,126 @@ jobs:
             --verify-tag \
             --title "${RELEASE_NAME}" \
             --notes-file release-notes.md
+
+  nightly:
+    name: Publish nightly builds
+    needs:
+      - init
+      - build
+      - build-posix
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'sharpemu/sharpemu'
+    runs-on: ubuntu-26.04
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: sharpemu-*-${{ needs.init.outputs.short-sha }}
+          path: nightly
+
+      - name: Package nightly assets
+        shell: bash
+        env:
+          SHORT_SHA: ${{ needs.init.outputs.short-sha }}
+        run: |
+          set -euo pipefail
+
+          win_dir="nightly/sharpemu-win-x64-${SHORT_SHA}"
+          linux_dir="nightly/sharpemu-linux-x64-${SHORT_SHA}"
+          for package_dir in "${win_dir}" "${linux_dir}"; do
+            test -d "${package_dir}"
+          done
+
+          mkdir -p nightly-assets
+          (cd "${win_dir}" && zip -q -r "../../nightly-assets/sharpemu-win-x64-${SHORT_SHA}.zip" .)
+
+          chmod +x "${linux_dir}/SharpEmu"
+          tar -czf "nightly-assets/sharpemu-linux-x64-${SHORT_SHA}.tar.gz" -C "${linux_dir}" .
+
+      - name: Create nightly publisher token
+        id: nightly-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.NIGHTLY_APP_ID }}
+          private-key: ${{ secrets.NIGHTLY_APP_PRIVATE_KEY }}
+          owner: sharpemu
+          repositories: sharpemu-nightly
+
+      - name: Publish nightly releases
+        shell: bash
+        env:
+          NIGHTLY_REPO: sharpemu/sharpemu-nightly
+          NIGHTLY_TOKEN: ${{ steps.nightly-token.outputs.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SHORT_SHA: ${{ needs.init.outputs.short-sha }}
+          SOURCE_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.init.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          committed="$(GH_TOKEN="${SOURCE_TOKEN}" gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}" --jq '.commit.committer.date')"
+
+          # GitHub lists releases by the day of the commit their tag points at, so each nightly needs its own commit.
+          read -r parent tree < <(GH_TOKEN="${NIGHTLY_TOKEN}" gh api "repos/${NIGHTLY_REPO}/commits/HEAD" \
+            --jq '.sha + " " + .commit.tree.sha')
+          nightly_commit="$(GH_TOKEN="${NIGHTLY_TOKEN}" gh api "repos/${NIGHTLY_REPO}/git/commits" \
+            -f message="Nightly ${SHORT_SHA}" -f tree="${tree}" -f "parents[]=${parent}" --jq '.sha')"
+
+          publish() {
+            local stream="$1"
+            local archive="$2"
+            local tag="${stream}-${SHORT_SHA}"
+
+            if GH_TOKEN="${NIGHTLY_TOKEN}" gh release view "${tag}" -R "${NIGHTLY_REPO}" >/dev/null 2>&1; then
+              echo "${tag} already exists in ${NIGHTLY_REPO}; skipping."
+              return
+            fi
+
+            local expires
+            expires="$(GH_TOKEN="${SOURCE_TOKEN}" gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?name=sharpemu-${stream}-${SHORT_SHA}&per_page=10" \
+              --jq '[.artifacts[] | select(.expired | not)][0].expires_at // empty')"
+            if [ -z "${expires}" ]; then
+              echo "::error::No live artifact sharpemu-${stream}-${SHORT_SHA} to mirror."
+              exit 1
+            fi
+
+            local previous changes
+            previous="$(STREAM="${stream}" TAG="${tag}" GH_TOKEN="${SOURCE_TOKEN}" gh api "repos/${NIGHTLY_REPO}/releases?per_page=100" \
+              --jq '[.[] | select(.tag_name | test("^" + env.STREAM + "-[0-9a-f]{7,40}$")) | select(.tag_name != env.TAG)] | sort_by(.published_at) | last | (.body // "") | capture("Commit: (?<sha>[0-9a-f]{40})").sha')"
+            changes="$(GH_TOKEN="${SOURCE_TOKEN}" bash .github/scripts/release-changes.sh "${GITHUB_REPOSITORY}" "${previous}" "${GITHUB_SHA}" 100)"
+
+            {
+              printf 'Source: %s\n' "${GITHUB_REPOSITORY}"
+              printf 'Commit: %s\n' "${GITHUB_SHA}"
+              printf 'Committed: %s\n' "${committed}"
+              printf 'Expires: %s\n' "${expires}"
+              printf 'Version: %s\n' "${VERSION}"
+              printf 'Run: %s\n' "${RUN_URL}"
+              if [ -n "${changes}" ]; then
+                printf '\n## Changes\n\n%s\n' "${changes}"
+              fi
+            } > "notes-${stream}.md"
+
+            if ! GH_TOKEN="${NIGHTLY_TOKEN}" gh api "repos/${NIGHTLY_REPO}/git/ref/tags/${tag}" >/dev/null 2>&1; then
+              GH_TOKEN="${NIGHTLY_TOKEN}" gh api "repos/${NIGHTLY_REPO}/git/refs" \
+                -f ref="refs/tags/${tag}" -f sha="${nightly_commit}" >/dev/null
+            fi
+
+            GH_TOKEN="${NIGHTLY_TOKEN}" gh release create "${tag}" "${archive}" \
+              -R "${NIGHTLY_REPO}" \
+              --verify-tag \
+              --prerelease \
+              --latest=false \
+              --title "SharpEmu nightly ${stream} ${SHORT_SHA}" \
+              --notes-file "notes-${stream}.md"
+          }
+
+          publish win-x64 "nightly-assets/sharpemu-win-x64-${SHORT_SHA}.zip"
+          publish linux-x64 "nightly-assets/sharpemu-linux-x64-${SHORT_SHA}.tar.gz"

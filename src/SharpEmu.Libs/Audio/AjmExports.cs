@@ -544,6 +544,132 @@ public static class AjmExports
         }
     }
 
+    private static readonly int[] Mp3BitratesV1L3 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+    private static readonly int[] Mp3BitratesV1L2 = [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384];
+    private static readonly int[] Mp3BitratesV1L1 = [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448];
+    private static readonly int[] Mp3BitratesV2L1 = [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256];
+    private static readonly int[] Mp3BitratesV2L23 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+    private static readonly int[] Mp3SampleRatesV1 = [44100, 48000, 32000];
+
+    // sceAjmDecMp3ParseFrame(const u8* frame, u32 size, int parseOfl, SceAjmDecMp3ParseFrame* out)
+    // out (40 bytes, Horizon Zero Dawn Remastered puts its stack canary right after it):
+    //   u64 frameSize, u32 channels, u32 samplesPerChannel, u32 bitrate, u32 sampleRate,
+    //   u32 encoderDelay, u32 frameCount, u32 totalSamples, u32 oflType.
+    [SysAbiExport(
+        Nid = "eDFeTyi+G3Y",
+        ExportName = "sceAjmDecMp3ParseFrame",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libSceAjm")]
+    public static int AjmDecMp3ParseFrame(CpuContext ctx)
+    {
+        var frameAddress = ctx[CpuRegister.Rdi];
+        var streamSize = (uint)ctx[CpuRegister.Rsi];
+        var parseOfl = (int)ctx[CpuRegister.Rdx] != 0;
+        var outputAddress = ctx[CpuRegister.Rcx];
+        if (frameAddress == 0 || outputAddress == 0 || streamSize < 4)
+        {
+            return ctx.SetReturn(OrbisAjmErrorInvalidParameter);
+        }
+
+        var readSize = (int)Math.Min(streamSize, 256u);
+        Span<byte> data = stackalloc byte[256];
+        data = data[..readSize];
+        if (!ctx.Memory.TryRead(frameAddress, data) ||
+            !TryParseMp3Frame(data, parseOfl, out var info))
+        {
+            return ctx.SetReturn(OrbisAjmErrorInvalidParameter);
+        }
+
+        Span<byte> output = stackalloc byte[40];
+        output.Clear();
+        BinaryPrimitives.WriteUInt64LittleEndian(output[0..], info.FrameSize);
+        BinaryPrimitives.WriteUInt32LittleEndian(output[8..], info.Channels);
+        BinaryPrimitives.WriteUInt32LittleEndian(output[12..], info.SamplesPerChannel);
+        BinaryPrimitives.WriteUInt32LittleEndian(output[16..], info.Bitrate);
+        BinaryPrimitives.WriteUInt32LittleEndian(output[20..], info.SampleRate);
+        BinaryPrimitives.WriteUInt32LittleEndian(output[24..], info.EncoderDelay);
+        BinaryPrimitives.WriteUInt32LittleEndian(output[28..], info.FrameCount);
+        BinaryPrimitives.WriteUInt32LittleEndian(output[32..], info.TotalSamples);
+        BinaryPrimitives.WriteUInt32LittleEndian(output[36..], info.OflType);
+        return ctx.SetReturn(ctx.Memory.TryWrite(outputAddress, output) ? 0 : OrbisAjmErrorInvalidParameter);
+    }
+
+    internal readonly record struct Mp3FrameInfo(
+        uint FrameSize, uint Channels, uint SamplesPerChannel, uint Bitrate, uint SampleRate,
+        uint EncoderDelay, uint FrameCount, uint TotalSamples, uint OflType);
+
+    internal static bool TryParseMp3Frame(ReadOnlySpan<byte> data, bool parseOfl, out Mp3FrameInfo info)
+    {
+        info = default;
+        if (data.Length < 4)
+            return false;
+        var header = BinaryPrimitives.ReadUInt32BigEndian(data);
+        if ((header & 0xFFE00000u) != 0xFFE00000u)
+            return false;
+        var version = (int)((header >> 19) & 3); // 3 = MPEG1, 2 = MPEG2, 0 = MPEG2.5
+        var layer = (int)((header >> 17) & 3);   // 3 = I, 2 = II, 1 = III
+        var bitrateIndex = (int)((header >> 12) & 0xF);
+        var rateIndex = (int)((header >> 10) & 3);
+        var padding = (int)((header >> 9) & 1);
+        var mono = ((header >> 6) & 3) == 3;
+        if (version == 1 || layer == 0 || bitrateIndex is 0 or 15 || rateIndex == 3)
+            return false;
+
+        var mpeg1 = version == 3;
+        var sampleRate = Mp3SampleRatesV1[rateIndex] >> (mpeg1 ? 0 : version == 2 ? 1 : 2);
+        var bitrateTable = layer switch
+        {
+            3 => mpeg1 ? Mp3BitratesV1L1 : Mp3BitratesV2L1,
+            2 => mpeg1 ? Mp3BitratesV1L2 : Mp3BitratesV2L23,
+            _ => mpeg1 ? Mp3BitratesV1L3 : Mp3BitratesV2L23,
+        };
+        var bitrate = bitrateTable[bitrateIndex] * 1000;
+        var samples = layer == 3 ? 384 : layer == 2 || mpeg1 ? 1152 : 576;
+        var frameSize = layer == 3
+            ? (12 * bitrate / sampleRate + padding) * 4
+            : samples / 8 * bitrate / sampleRate + padding;
+
+        uint encoderDelay = 0, encoderPadding = 0, frameCount = 0, oflType = 0;
+        if (parseOfl && layer == 1)
+        {
+            var sideInfo = mpeg1 ? (mono ? 17 : 32) : (mono ? 9 : 17);
+            var xing = 4 + sideInfo;
+            if (data.Length >= xing + 8 &&
+                (data.Slice(xing, 4).SequenceEqual("Xing"u8) || data.Slice(xing, 4).SequenceEqual("Info"u8)))
+            {
+                oflType = 1;
+                var flags = BinaryPrimitives.ReadUInt32BigEndian(data[(xing + 4)..]);
+                var cursor = xing + 8;
+                if ((flags & 1) != 0 && data.Length >= cursor + 4)
+                {
+                    frameCount = BinaryPrimitives.ReadUInt32BigEndian(data[cursor..]);
+                    cursor += 4;
+                }
+                if ((flags & 2) != 0) cursor += 4;
+                if ((flags & 4) != 0) cursor += 100;
+                if ((flags & 8) != 0) cursor += 4;
+                // LAME extension: 9-byte encoder string, then delay/padding 12+12 bits at +21.
+                if (data.Length >= cursor + 24 && data.Slice(cursor, 4).SequenceEqual("LAME"u8))
+                {
+                    encoderDelay = (uint)((data[cursor + 21] << 4) | (data[cursor + 22] >> 4));
+                    encoderPadding = (uint)(((data[cursor + 22] & 0xF) << 8) | data[cursor + 23]);
+                }
+            }
+            else if (data.Length >= 4 + 32 + 18 && data.Slice(4 + 32, 4).SequenceEqual("VBRI"u8))
+            {
+                oflType = 2;
+                encoderDelay = BinaryPrimitives.ReadUInt16BigEndian(data[(4 + 32 + 6)..]);
+                frameCount = BinaryPrimitives.ReadUInt32BigEndian(data[(4 + 32 + 14)..]);
+            }
+        }
+
+        var totalSamples = (ulong)frameCount * (uint)samples;
+        totalSamples = totalSamples > encoderDelay + encoderPadding ? totalSamples - encoderDelay - encoderPadding : 0;
+        info = new Mp3FrameInfo((uint)frameSize, mono ? 1u : 2u, (uint)samples, (uint)bitrate,
+            (uint)sampleRate, encoderDelay, frameCount, (uint)Math.Min(totalSamples, uint.MaxValue), oflType);
+        return true;
+    }
+
     [SysAbiExport(
         Nid = "ezM2OhNxzck",
         ExportName = "sceAjmBatchJobInitialize",

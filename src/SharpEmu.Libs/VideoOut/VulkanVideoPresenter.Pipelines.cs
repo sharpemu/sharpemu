@@ -74,6 +74,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private static int _shaderModuleDumpSequence;
         private static int _vertexSwizzleLines;
         private static int _vertexOutOfBoundsLines;
+        private static int _warnedFillModeNonSolid;
 
         // Graphics and compute resolvers can publish modules concurrently; pipeline workers read their metadata too.
         private readonly ConcurrentDictionary<ulong, ShaderModule> _shaderModules = new();
@@ -838,7 +839,9 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             page = address & ~(CleanReadPageBytes - 1);
             slot = (int)((page / CleanReadPageBytes) & (CleanReadPageSlots - 1));
-            return size != 0 && address + size > address && ((address + size - 1) & ~(CleanReadPageBytes - 1)) == page;
+            // Clean reads are kept per tracked page: memory outside the tracked GPU space has no page to keep.
+            return size != 0 && address + size > address && ((address + size - 1) & ~(CleanReadPageBytes - 1)) == page &&
+                new SharpEmu.HLE.GpuMemory.GuestSpan(page, CleanReadPageBytes).IsValid;
         }
 
         private bool IsCleanReadPage(ulong address, ulong size)
@@ -1813,6 +1816,22 @@ internal static unsafe partial class VulkanVideoPresenter
                     };
                 }
 
+                // A caller asking for plain fill takes the guest's polygon mode; rectangle fill stays as asked.
+                if (polygonMode == PolygonMode.Fill)
+                {
+                    polygonMode = parameters.PolygonMode;
+                    if (polygonMode != PolygonMode.Fill && !_supportsFillModeNonSolid)
+                    {
+                        if (Interlocked.Exchange(ref _warnedFillModeNonSolid, 1) == 0)
+                        {
+                            Console.Error.WriteLine(
+                                $"[GPU][WARN] The device lacks fillModeNonSolid; draws with the {polygonMode} polygon mode rasterize filled.");
+                        }
+
+                        polygonMode = PolygonMode.Fill;
+                    }
+                }
+
                 var colorFormats = new Format[colorCount];
                 Array.Copy(rendering.ColorFormats, colorFormats, colorCount);
                 var cullMode = CullModeFlags.None;
@@ -1866,6 +1885,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     {
                         SType = StructureType.PipelineRasterizationStateCreateInfo,
                         PNext = _supportsDepthClipEnable ? &depthClip : null,
+                        DepthClampEnable = _supportsGuestDepthClamp,
                         PolygonMode = polygonMode,
                         CullMode = cullMode,
                         FrontFace = parameters.FrontFaceClockwise ? FrontFace.Clockwise : FrontFace.CounterClockwise,
@@ -1926,6 +1946,32 @@ internal static unsafe partial class VulkanVideoPresenter
                         DepthAttachmentFormat = rendering.DepthFormat,
                         StencilAttachmentFormat = rendering.StencilFormat,
                     };
+                    // Color attachments with fewer samples than the depth attachment (mixed samples extensions);
+                    // the library parts take the chain with renderingInfo, so the info follows it.
+                    var colorSamples = stackalloc SampleCountFlags[Math.Max(colorCount, 1)];
+                    var mixedSamples = parameters.ColorSamples != 0 && colorCount != 0;
+                    var sampleCountInfo = default(AttachmentSampleCountInfoAMD);
+                    if (mixedSamples)
+                    {
+                        for (var index = 0; index < colorCount; index++)
+                        {
+                            colorSamples[index] = ImageDescription.VulkanSampleCount(parameters.ColorSamples);
+                        }
+
+                        sampleCountInfo = new AttachmentSampleCountInfoAMD
+                        {
+                            SType = StructureType.AttachmentSampleCountInfoAmd,
+                            ColorAttachmentCount = (uint)colorCount,
+                            PColorAttachmentSamples = colorSamples,
+                            // The depth attachment is bound even when this draw does not test depth.
+                            DepthStencilAttachmentSamples =
+                                rendering.DepthFormat != Format.Undefined || rendering.StencilFormat != Format.Undefined
+                                    ? ImageDescription.VulkanSampleCount(parameters.Samples)
+                                    : 0,
+                        };
+                        renderingInfo.PNext = &sampleCountInfo;
+                    }
+
                     var pipelineInfo = new GraphicsPipelineCreateInfo
                     {
                         SType = StructureType.GraphicsPipelineCreateInfo,

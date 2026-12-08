@@ -44,6 +44,18 @@ internal sealed class PresenterUnderTest : IDisposable
     public static readonly Type PresenterType = typeof(VulkanVideoPresenter).GetNestedType("Presenter", BindingFlags.NonPublic)!;
     public static readonly Type RecordingHostType = typeof(VulkanVideoPresenter).GetNestedType("RecordingHost", BindingFlags.NonPublic)!;
 
+    // Isolated recording hosts still read ordering state from the command stream.
+    internal static void AttachIdleCommandStream(object recordingHost)
+    {
+        var presenter = RuntimeHelpers.GetUninitializedObject(PresenterType);
+        var commandField = PresenterType.GetField("_commandThread", InstanceMembers)!;
+        var command = Activator.CreateInstance(commandField.FieldType, [presenter, null, null, null, null])!;
+        commandField.SetValue(presenter, command);
+        var clears = PresenterType.GetField("_pendingNativeClears", InstanceMembers)!;
+        clears.SetValue(presenter, Activator.CreateInstance(clears.FieldType, nonPublic: true));
+        RecordingHostType.GetField("_presenter", InstanceMembers)!.SetValue(recordingHost, presenter);
+    }
+
     // These synchronous fixtures drive an unstarted parser's producer and consumer separately.
     internal static void AsCommandProducer(object command, Action emit)
     {
@@ -104,7 +116,7 @@ internal sealed class PresenterUnderTest : IDisposable
             "_pipelineEntries", "_shaderModules", "_shaderModuleSpirvBytes", "_rectangleStageCode",
             "_sharedPipelineBinaries", "_pipelineBuilds", "_pendingGraphicsPipelines", "_graphicsLibraries", "_graphicsLibraryLock",
             "_graphicsLibraryCompiles", "_earlyPixelLibraryTasks", "_pendingComputePipelines", "_prewarmedComputePipelines", "_computePrewarmBuilds",
-            "_releasedComputePrograms",
+            "_releasedComputePrograms", "_pendingNativeClears",
         })
         {
             var field = PresenterType.GetField(name, InstanceMembers)!;

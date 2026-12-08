@@ -1,23 +1,18 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-using System.Diagnostics;
 using SharpEmu.Libs.Overlay;
 using SkiaSharp;
 
 namespace SharpEmu.Libs.SystemUi;
 
-internal sealed class ScreenshotNotificationLayer : OverlayLayer
+internal sealed class ScreenshotNotificationLayer : OverlayBannerLayer
 {
     internal static readonly ScreenshotNotificationLayer Instance =
         OverlayLayers.Register(new ScreenshotNotificationLayer());
 
-    private const float Width = 470;
-    private const float Height = 112;
-    private const float Margin = 28;
-    private const float Pad = 16;
-
-    private static readonly long VisibleTicks = Stopwatch.Frequency * 4;
+    private const float GlyphScale = 0.75f;
+    private const float Gap = 12;
 
     private static readonly Dictionary<string, string> English = new(StringComparer.Ordinal)
     {
@@ -33,12 +28,9 @@ internal sealed class ScreenshotNotificationLayer : OverlayLayer
     {
     }
 
-    private sealed record Notice(ScreenshotResult Result, OverlayInputScheme Scheme, long ExpiresAt);
+    private sealed record Notice(ScreenshotResult Result, OverlayInputScheme Scheme);
 
-    public override int Order => SystemOrder + 10;
-
-    public override bool IsVisible =>
-        Volatile.Read(ref _notice) is { } notice && Stopwatch.GetTimestamp() < notice.ExpiresAt;
+    protected override float Height => OverlayStyle.BannerHeight + 32;
 
     internal static string Text(string key) =>
         OverlayText.Get(OverlayText.KeyPrefix + "Screenshot." + key, English.TryGetValue(key, out var value) ? value : key);
@@ -46,41 +38,46 @@ internal sealed class ScreenshotNotificationLayer : OverlayLayer
     internal void Show(ScreenshotResult result, OverlayInputScheme scheme)
     {
         var previous = Volatile.Read(ref _notice);
-        Volatile.Write(ref _notice, new Notice(result, scheme, Stopwatch.GetTimestamp() + VisibleTicks));
-        Invalidate();
+        Volatile.Write(ref _notice, new Notice(result, scheme));
+        Begin();
         if (previous?.Result.Thumbnail is { } thumbnail && !ReferenceEquals(thumbnail, result.Thumbnail))
         {
             thumbnail.Dispose();
         }
     }
 
-    public override SKRectI Bounds(int surfaceWidth, int surfaceHeight)
-    {
-        var unit = OverlayStyle.UnitFor(surfaceHeight);
-        var margin = (int)(Margin * unit);
-        var width = Math.Min(surfaceWidth - margin * 2, (int)(Width * unit));
-        var height = (int)(Height * unit);
-        if (width < 160 || height + margin * 2 > surfaceHeight)
-        {
-            return SKRectI.Empty;
-        }
+    private static OverlayPrompt Prompt(Notice notice) => new(OverlayButton.Share,
+        Text(notice.Scheme == OverlayInputScheme.Keyboard ? "Shortcut" : "HoldShortcut"), "F5");
 
-        return SKRectI.Create(surfaceWidth - margin - width, margin, width, height);
-    }
+    private float ThumbHeight(OverlayPainter p) => p.U(Height - 22);
 
-    public override int Render(SKCanvas canvas, int width, int height, float unit)
+    private static string Title(Notice notice) => Text(notice.Result.Saved ? "Saved" : "Failed");
+
+    protected override float MeasureContent(OverlayPainter p)
     {
-        using var p = new OverlayPainter(canvas, OverlayPalette.Current, unit);
-        p.Surface(width, height);
         if (Volatile.Read(ref _notice) is not { } notice)
         {
-            return height;
+            return 0;
+        }
+
+        var prompt = Prompt(notice);
+        var labelOffset = p.PromptGlyphWidth(prompt, notice.Scheme, GlyphScale) + p.U(8);
+        var textWidth = Math.Max(p.Measure(Title(notice), OverlayStyle.Label),
+            p.Measure(notice.Result.FileName ?? string.Empty, OverlayStyle.Caption));
+        textWidth = Math.Max(textWidth, labelOffset + p.Measure(prompt.Label, OverlayStyle.Caption));
+        return ThumbHeight(p) * 16 / 9 + p.U(Gap) + textWidth;
+    }
+
+    protected override void DrawContent(OverlayPainter p, SKRect content)
+    {
+        if (Volatile.Read(ref _notice) is not { } notice)
+        {
+            return;
         }
 
         var palette = p.Palette;
-        var pad = p.U(Pad);
-        var thumbHeight = height - pad * 2;
-        var thumb = SKRect.Create(pad, pad, thumbHeight * 16 / 9, thumbHeight);
+        var thumbHeight = ThumbHeight(p);
+        var thumb = SKRect.Create(content.Left, content.MidY - thumbHeight / 2, thumbHeight * 16 / 9, thumbHeight);
         if (notice.Result.Thumbnail is { } image)
         {
             p.Image(image, thumb, p.U(OverlayStyle.ImageRadius));
@@ -93,19 +90,18 @@ internal sealed class ScreenshotNotificationLayer : OverlayLayer
                 SKRect.Create(thumb.MidX - iconSize / 2, thumb.MidY - iconSize / 2, iconSize, iconSize), palette.Muted);
         }
 
-        var textLeft = thumb.Right + p.U(16);
-        var textWidth = width - pad - textLeft;
-        var title = Text(notice.Result.Saved ? "Saved" : "Failed");
-        p.Text(title, textLeft, pad + p.U(19), OverlayStyle.Title, palette.Text, textWidth);
-        p.Text(notice.Result.FileName, textLeft, pad + p.U(42), OverlayStyle.Detail, palette.Muted, textWidth);
+        var fileName = notice.Result.FileName ?? string.Empty;
+        var prompt = Prompt(notice);
+        var labelOffset = p.PromptGlyphWidth(prompt, notice.Scheme, GlyphScale) + p.U(8);
+        var textLeft = thumb.Right + p.U(Gap);
+        var textWidth = content.Right - textLeft;
+        p.Text(Title(notice), textLeft, content.Top + p.U(fileName.Length == 0 ? 28 : 21), OverlayStyle.Label,
+            palette.Text, textWidth);
+        p.Text(fileName, textLeft, content.Top + p.U(41), OverlayStyle.Caption, palette.Secondary, textWidth);
 
-        var prompt = new OverlayPrompt(OverlayButton.Share,
-            Text(notice.Scheme == OverlayInputScheme.Keyboard ? "Shortcut" : "HoldShortcut"), "F5");
-        var middle = height - pad - p.U(11);
-        var glyphWidth = p.PromptGlyph(prompt, notice.Scheme, textLeft, middle, 0.9f);
-        var labelLeft = textLeft + glyphWidth + p.U(8);
-        p.Text(prompt.Label, labelLeft, middle + p.U(5), OverlayStyle.Caption, palette.Secondary,
-            textLeft + textWidth - labelLeft);
-        return height;
+        var shortcutMiddle = content.Top + p.U(fileName.Length == 0 ? 52 : 58);
+        p.PromptGlyph(prompt, notice.Scheme, textLeft, shortcutMiddle, GlyphScale);
+        p.Text(prompt.Label, textLeft + labelOffset, shortcutMiddle + p.U(5), OverlayStyle.Caption, palette.Secondary,
+            textWidth - labelOffset);
     }
 }

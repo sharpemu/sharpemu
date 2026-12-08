@@ -30,6 +30,8 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     private readonly GpuTiler _tiler;
     private PackedColorConverter? _packedColors;
     internal PackedColorConverter PackedColors => _packedColors ??= new(_device, _scheduler);
+    private MixedSampleColorResolver? _mixedSamples;
+    internal MixedSampleColorResolver MixedSamples => _mixedSamples ??= new(_device, _scheduler, _backing);
     private readonly GuestBufferCache _bufferCache;
     private readonly IGuestBackedSpace _backing;
     private readonly SlotTable<CachedImage> _slots = new();
@@ -57,6 +59,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         _reportAllocationFailure = () => ReportImageMemory("allocation-failure", true);
         _scheduler = scheduler;
         _pages = pages;
+        pages.RegisterWatchDescriber(DescribeImageWatches);
         _bufferCache = bufferCache;
         _backing = backing;
         _readbackLinearImages = readbackLinearImages;
@@ -64,6 +67,63 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         _tiler = new GpuTiler(device, scheduler, size => bufferCache.GetTransferRing(GpuBufferUsage.Stream, size));
         _backingPool = ImageBackingPool.Enabled ? new ImageBackingPool(device) : null;
         device.ReleaseIdleMemory = ReleaseIdleMemoryOnAllocationFailure;
+    }
+
+    // Diagnostic for a page whose watch count overflowed. It runs on the failing thread, which may hold the cache lock,
+    // so it reads the slots without locking and prints whatever it can.
+    internal string DescribeImageWatches(ulong address)
+    {
+        const int MaxLines = 200;
+        var text = new System.Text.StringBuilder();
+        try
+        {
+            var page = address & ~(TrackerLayout.PageBytes - 1);
+            var pageEnd = page + TrackerLayout.PageBytes;
+            var total = 0;
+            var groups = new Dictionary<(ulong Address, ulong Size, Format Format), int>();
+            var lines = new List<string>();
+            _slots.ForEach((identifier, image) =>
+            {
+                if (!image.IsWatched || image.WatchBegin >= pageEnd || image.WatchEnd <= page)
+                {
+                    return;
+                }
+
+                total++;
+                var description = image.Description;
+                groups[(description.Data.Address, description.Data.Size, description.PixelFormat)] =
+                    groups.GetValueOrDefault((description.Data.Address, description.Data.Size, description.PixelFormat)) + 1;
+                if (lines.Count >= MaxLines)
+                {
+                    return;
+                }
+
+                var held = description.HeldGuestRange;
+                var uses = image.Uses;
+                lines.Add($"  slot={identifier.Index}/{identifier.Generation} data=0x{description.Data.Address:X}+0x{description.Data.Size:X} " +
+                    $"held=0x{held.Address:X}+0x{held.Size:X} watch=0x{image.WatchBegin:X}..0x{image.WatchEnd:X} first_level={description.FirstLevel} " +
+                    $"levels={description.Resources.Levels} layers={description.Resources.Layers} extent={description.Extent.Width}x{description.Extent.Height}x{description.Extent.Depth} " +
+                    $"type={description.Type} format={description.PixelFormat} tile={description.TileMode} samples={description.Samples} " +
+                    $"uses=[texture={uses.Texture} storage={uses.Storage} render_target={uses.RenderTarget} depth={uses.DepthTarget}] " +
+                    $"gpu_modified={image.IsGpuModified} last_access_tick={image.LastAccessTick}");
+            });
+            text.AppendLine($"GuestImageCache: {total} registered image(s) watch the page at 0x{page:X16} ({lines.Count} listed)");
+            foreach (var line in lines)
+            {
+                text.AppendLine(line);
+            }
+
+            foreach (var ((groupAddress, groupSize, format), count) in groups.OrderByDescending(group => group.Value))
+            {
+                text.AppendLine($"  group data=0x{groupAddress:X}+0x{groupSize:X} format={format} count={count}");
+            }
+        }
+        catch (Exception exception)
+        {
+            text.AppendLine($"GuestImageCache describer failed: {exception.GetType().Name}: {exception.Message}");
+        }
+
+        return text.ToString().TrimEnd();
     }
 
     public ulong TotalUsedMemory => _totalUsedMemory;
@@ -114,6 +174,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         _slots.ForEach((_, image) => image.Dispose());
         _backingPool?.Dispose();
         _packedColors?.Dispose();
+        _mixedSamples?.Dispose();
         _tiler.Dispose();
         _blit.Dispose();
     }
@@ -415,6 +476,14 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
                 ReleaseImage(result);
                 result = ResourceSlotIdentifier.Invalid;
             }
+            else if (IsUnmappedSupersetOfStreamedChain(request, resolved))
+            {
+                // The image holds finer levels of the chain than the request needs, and the game streamed them out: a refresh
+                // of it would read unmapped memory. The request's own image holds only the levels still mapped.
+                resolved.Binding.NeedsRebind |= resolved.Binding.IsBound || resolved.Binding.IsTarget;
+                ReleaseImage(result);
+                result = ResourceSlotIdentifier.Invalid;
+            }
             else if (!resolved.SupportsViewType(request.View) &&
                      resolved.Description.Extent.Height == 1 && resolved.Description.Extent.Depth == 1 &&
                      ((resolved.Backing.ImageType == ImageType.Type1D &&
@@ -582,6 +651,23 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         }
 
         return false;
+    }
+
+    // A read-only copy of a streamed chain that starts at a finer level than the request serves it through a rebased view
+    // only while the memory of its levels stays mapped. The levels the copy holds are those of its held range.
+    private bool IsUnmappedSupersetOfStreamedChain(in ImageRequest request, CachedImage cached)
+    {
+        if (request.Role != ImageRole.Texture || request.Description.FirstLevel == 0 || cached.Description.FirstLevel >= request.Description.FirstLevel ||
+            cached.IsGpuModified || cached.IsBufferModified || cached.Uses.RenderTarget || cached.Uses.Storage)
+        {
+            return false;
+        }
+
+        var held = cached.Description.HeldGuestRange;
+        var unmapped = !_backing.IsBackedRange(held.Address, held.Size);
+        if (unmapped && SharpEmu.HLE.BranchPathCounters.Enabled)
+            SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.StreamedChainReleases);
+        return unmapped;
     }
 
     // Uploads guest changes of an image that was found earlier.
@@ -942,64 +1028,82 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     // GFX10 packs the mips smaller than half a swizzle block into one block at the start of the chain.
     // A title can write that block through a single-level view the size of the block (Unity's
     // screen-space reflection blur writes mips 3 and up that way), which the cache keeps as its own
-    // image; copy each tail mip out of it before the chain is read.
+    // image; copy each tail mip out of it before the chain is read. Every array slice holds a whole
+    // mip chain, so each slice has its own tail block at the start of that slice: Unity's reflection
+    // probes write the tail of one cube face at a time this way.
     private void MergeMipTailBlock(CachedImage chain)
     {
         ref var description = ref chain.Description;
+        var layers = description.Resources.Layers;
         if (description.Resources.Levels <= 1 || description.IsBlock || description.IsDepth || description.Samples > 1 ||
-            description.Resources.Layers != 1 || description.IsVolume ||
+            layers == 0 || description.IsVolume ||
             !Agc.GnmTiling.TryGetBlockElementDimensions((uint)description.TileMode, (int)description.BytesPerBlock, out var blockWidth, out var blockHeight))
         {
             return;
         }
 
-        foreach (var candidateIdentifier in FindImagesInRange(description.Data.Address, 1, pageOverlap: false))
+        var layerStride = description.Data.Size / layers;
+        Agc.TiledMipPlacement[]? placements = null;
+        var mergedSequence = chain.MergedTailSequence;
+        for (var layer = 0u; layer < layers && layer < chain.Backing.Layers; layer++)
         {
-            var block = _slots[candidateIdentifier];
-            ref var blockDescription = ref block.Description;
-            if (ReferenceEquals(block, chain) || blockDescription.Data.Address != description.Data.Address ||
-                blockDescription.Resources.Levels != 1 || blockDescription.Resources.Layers != 1 ||
-                blockDescription.Extent.Width != (uint)blockWidth || blockDescription.Extent.Height != (uint)blockHeight ||
-                blockDescription.BytesPerBlock != description.BytesPerBlock || blockDescription.TileMode != description.TileMode ||
-                !block.IsGpuModified || !block.Backing.Exists || block.GpuWriteSequence <= chain.MergedTailSequence)
+            var tailAddress = description.Data.Address + layer * layerStride;
+            foreach (var candidateIdentifier in FindImagesInRange(tailAddress, 1, pageOverlap: false))
             {
-                continue;
-            }
-
-            if (!Agc.GnmTiling.TryGetMipChainPlacement(
-                    (uint)description.TileMode,
-                    (int)description.Extent.Width,
-                    (int)description.Extent.Height,
-                    (int)description.BytesPerBlock,
-                    description.Resources.Levels,
-                    out var placements,
-                    out _))
-            {
-                return;
-            }
-
-            for (var mip = 0; mip < placements.Length && mip < chain.Backing.MipLevels; mip++)
-            {
-                var placement = placements[mip];
-                if (!placement.InMipTail ||
-                    placement.TailElementX + placement.ElementsWide > blockWidth ||
-                    placement.TailElementY + placement.ElementsHigh > blockHeight)
+                var block = _slots[candidateIdentifier];
+                ref var blockDescription = ref block.Description;
+                if (ReferenceEquals(block, chain) || blockDescription.Data.Address != tailAddress ||
+                    blockDescription.Resources.Levels != 1 || blockDescription.Resources.Layers != 1 ||
+                    blockDescription.Extent.Width != (uint)blockWidth || blockDescription.Extent.Height != (uint)blockHeight ||
+                    blockDescription.BytesPerBlock != description.BytesPerBlock || blockDescription.TileMode != description.TileMode ||
+                    !block.IsGpuModified || !block.Backing.Exists || block.GpuWriteSequence <= chain.MergedTailSequence)
                 {
                     continue;
                 }
 
-                chain.CopyRegionFrom(
-                    block,
-                    (uint)placement.TailElementX,
-                    (uint)placement.TailElementY,
-                    (uint)mip,
-                    (uint)placement.ElementsWide,
-                    (uint)placement.ElementsHigh);
-            }
+                if (placements is null)
+                {
+                    if (!Agc.GnmTiling.TryGetMipChainPlacement(
+                            (uint)description.TileMode,
+                            (int)description.Extent.Width,
+                            (int)description.Extent.Height,
+                            (int)description.BytesPerBlock,
+                            description.Resources.Levels,
+                            out var chainPlacements,
+                            out _))
+                    {
+                        return;
+                    }
 
-            chain.MergedTailSequence = block.GpuWriteSequence;
-            return;
+                    placements = chainPlacements;
+                }
+
+                for (var mip = 0; mip < placements.Length && mip < chain.Backing.MipLevels; mip++)
+                {
+                    var placement = placements[mip];
+                    if (!placement.InMipTail ||
+                        placement.TailElementX + placement.ElementsWide > blockWidth ||
+                        placement.TailElementY + placement.ElementsHigh > blockHeight)
+                    {
+                        continue;
+                    }
+
+                    chain.CopyRegionFrom(
+                        block,
+                        (uint)placement.TailElementX,
+                        (uint)placement.TailElementY,
+                        (uint)mip,
+                        layer,
+                        (uint)placement.ElementsWide,
+                        (uint)placement.ElementsHigh);
+                }
+
+                mergedSequence = Math.Max(mergedSequence, block.GpuWriteSequence);
+                break;
+            }
         }
+
+        chain.MergedTailSequence = mergedSequence;
     }
 
     // A view of the first slices of a layered target names the stencil plane of those layers only. The image keeps
@@ -1073,6 +1177,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         // A write that makes this image the newer of a kept target pair changes what reads of the memory resolve to, in the
         // lookups and in the bindless heap elements of either image (VulkanVideoPresenter.RefreshChangedHeapImages).
         var newest = advanceOrder && image.KeptAlias is { Registered: true } alias && alias.GpuWriteSequence > image.GpuWriteSequence;
+        _pageOwners.NoteGpuWrite(image.Description.Data.Address, image.Description.Data.Size);
         image.MarkGpuModified(packedAttachment, firstLayer, layerCount, advanceOrder);
         if (!advanceOrder)
         {

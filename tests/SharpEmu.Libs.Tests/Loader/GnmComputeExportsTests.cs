@@ -654,7 +654,7 @@ public sealed class GnmComputeExportsTests
         uint[] code = [0xBEEB03FF, 9, 0x936AC008, 0xD2BA0000, 0x0401006A, 0xE0002000, 0x80000100,
             0xD1A80000, 0x00020006, 0xBF8C0F70, 0xE0102000, 0x80010100, 0xBF810000];
         Write(context, codeAddress, code);
-        var shader = new RegisteredShader(codeAddress, 0, (uint)code.Length * 4, 0, 0, 0, 0, 0, 0);
+        var shader = new RegisteredShader(codeAddress, 0, (uint)code.Length * 4, 0, 0, 0, 0);
         var allocations = 0;
         ulong? allocation = null;
         var frontend = new GcnShaderFrontend(context.Memory, size =>
@@ -1070,7 +1070,7 @@ public sealed class GnmComputeExportsTests
             : [0xBEEB03FF, 7, 0x8F00860C, 0x4A000000, 0xE0002000, 0x80010100,
                 0x7D88000A, 0xBE80246A, 0xBF8C0F70, 0xE0102000, 0x80020100, 0xBF810000];
         Write(context, codeAddress, code);
-        var shader = new RegisteredShader(codeAddress, 0, (uint)code.Length * 4, 0, 0, 0, 0, 0, 0);
+        var shader = new RegisteredShader(codeAddress, 0, (uint)code.Length * 4, 0, 0, 0, 0);
         var frontend = new GcnShaderFrontend();
         var sourceRegister = eightUserScalars ? 0 : 4;
         var user = new uint[sourceRegister + 8];

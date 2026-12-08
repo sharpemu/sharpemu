@@ -53,6 +53,9 @@ public sealed unsafe partial class GuestImageCache
     // only the levels from FirstLevel, and a tiled chain lays those at the start of the range with
     // level 0 last, so the mapped prefix is all the upload needs: it neither reads nor invents the
     // rest. Every other image reads its whole range.
+    // One warning per distinct unbacked read (address, size, format, extent), with no total cap.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(ulong Address, ulong ReadSize, GuestPixelFormat Format, uint Width, uint Height, uint Depth), byte> _unbackedReadsReported = new();
+
     private static ulong GuestReadSize(in ImageDescription info, ColorTransferPlan plan)
     {
         if (info.FirstLevel == 0 || !plan.Valid || !plan.Tiled || plan.Tiles.Count == 0)
@@ -379,7 +382,7 @@ public sealed unsafe partial class GuestImageCache
         var info = StencilPlaneDescription(association, destination);
         var fullSliceSize = info.Data.Size / info.Resources.Layers;
         var copies = DepthCopies(info, fullSliceSize, ImageAspectFlags.StencilBit);
-        var linear = new TilerBufferSpan(source.Handle, sourceOffset, source.Size - sourceOffset);
+        var linear = new TilerBufferSpan(source.Handle, sourceOffset, source.RangeEndOffset - sourceOffset);
         if (info.IsTiled)
         {
             var tiles = DepthTileTransfers(info, DepthBlock(info), fullSliceSize);
@@ -395,7 +398,7 @@ public sealed unsafe partial class GuestImageCache
         if (depth == null || !depth.Backing.Exists || depth.Description.Metadata.StencilCompressed ||
             depth.Description.Samples != 1 || depth.Backing.Samples != 1 ||
             !buffer.IsInBounds(association.Description.Data.Address, association.Description.Data.Size))
-            return false;
+            return StencilDownloadRefused(depth, association, buffer);
 
         var info = StencilPlaneDescription(association, depth);
         var fullSliceSize = info.Data.Size / info.Resources.Layers;
@@ -461,6 +464,7 @@ public sealed unsafe partial class GuestImageCache
             var linear = new TilerBufferSpan(source.Handle, sourceOffset, readSize);
             if (plan.Tiled)
             {
+                TraceDetilePath(image, true, plan.Tiles.Count, plan.LinearSize);
                 linear = _tiler.Detile(source.Handle, sourceOffset, readSize, plan.LinearSize, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(plan.Tiles), immediateUpload: true);
             }
 
@@ -485,7 +489,7 @@ public sealed unsafe partial class GuestImageCache
         var layers = info.Resources.Layers;
         var fullSliceSize = info.Data.Size / layers;
         var copies = DepthCopies(info, fullSliceSize);
-        var depthLinear = new TilerBufferSpan(source.Handle, sourceOffset, source.Size - sourceOffset);
+        var depthLinear = new TilerBufferSpan(source.Handle, sourceOffset, source.RangeEndOffset - sourceOffset);
         if (info.TileMode != GuestTileMode.Linear)
         {
             var tiles = DepthTileTransfers(info, block, fullSliceSize);
@@ -566,6 +570,7 @@ public sealed unsafe partial class GuestImageCache
             var reason = image.IsBufferModified
                 ? (image.IsCpuDirty ? "buffer-and-cpu-dirty" : "buffer-dirty")
                 : (image.IsMaybeCpuDirty ? "maybe-cpu-dirty" : "cpu-dirty");
+            if (TracesGuestUpload(image, request.Role)) TraceGuestUpload(imageIdentifier, image, request, reason, uploadPath);
             var sourceStarted = measureUpload ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             dataImported = true;
             long sourceFinished;
@@ -584,6 +589,17 @@ public sealed unsafe partial class GuestImageCache
                 var readSize = GuestReadSize(image, request);
                 image.GuestReadSize = readSize;
                 _tiler.RelieveScratchPressure();
+                if (!_backing.IsBackedRange(image.Description.Data.Address, readSize) &&
+                    _unbackedReadsReported.TryAdd((image.Description.Data.Address, readSize, image.Description.GuestFormat,
+                        image.Description.Extent.Width, image.Description.Extent.Height, image.Description.Extent.Depth), 0))
+                {
+                    var warnDescription = image.Description;
+                    Console.Error.WriteLine(
+                        $"[GPU][WARN] Image read range is not backed: address=0x{warnDescription.Data.Address:X} readSize=0x{readSize:X} dataSize=0x{warnDescription.Data.Size:X} " +
+                        $"format={warnDescription.PixelFormat} extent={warnDescription.Extent.Width}x{warnDescription.Extent.Height}x{warnDescription.Extent.Depth} " +
+                        $"levels={warnDescription.Resources.Levels} firstLevel={warnDescription.FirstLevel} viewBase={request.View.BaseLevel} " +
+                        $"viewLevels={request.View.LevelCount} minLod={request.View.MinLod} role={request.Role}");
+                }
                 var (source, sourceOffset) = _bufferCache.ObtainBufferForImage(image.Description.Data.Address, readSize);
                 sourceFinished = measureUpload ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                 UploadFromBuffer(image, request, source, sourceOffset, backingBytes, firstLayer);
@@ -706,7 +722,7 @@ public sealed unsafe partial class GuestImageCache
         var hostLinear = _tiler.GetScratchBuffer(transferSize);
         image.DownloadToBuffer(copies, hostLinear.Buffer, 0, hostLinear.Size);
         var tiled = info.IsTiled;
-        var guestLinear = tiled ? _tiler.GetScratchBuffer(info.Data.Size) : new TilerBufferSpan(destination.Handle, destinationOffset, destination.Size - destinationOffset);
+        var guestLinear = tiled ? _tiler.GetScratchBuffer(info.Data.Size) : new TilerBufferSpan(destination.Handle, destinationOffset, destination.RangeEndOffset - destinationOffset);
         _tiler.ConvertDepth16(hostLinear, guestLinear, DepthConversionDirection.Narrow, DepthFormatRule.AspectTransferFormat(info.PixelFormat) == Format.D32Sfloat, new DepthConversionLayout
         {
             Width = info.Extent.Width,
@@ -838,11 +854,11 @@ public sealed unsafe partial class GuestImageCache
         ref readonly var info = ref image.Description;
         if (!buffer.IsInBounds(info.Data.Address, 1))
         {
-            return false;
+            return DownloadRefused("image start outside the buffer");
         }
 
         var bufferOffset = buffer.Offset(info.Data.Address);
-        var available = buffer.Size - bufferOffset;
+        var available = buffer.RangeEndOffset - bufferOffset;
         uint levels = 0;
         ulong copySize = 0;
         if (info.IsVolume)
@@ -850,7 +866,7 @@ public sealed unsafe partial class GuestImageCache
             // Volume mips hold strided block slices; only a whole image proves every slice fits.
             if (!buffer.IsInBounds(info.Data.Address, info.Data.Size))
             {
-                return false;
+                return DownloadRefused("volume does not fit the buffer");
             }
 
             levels = info.Resources.Levels;
@@ -872,13 +888,13 @@ public sealed unsafe partial class GuestImageCache
 
         if (copySize == 0)
         {
-            return false;
+            return DownloadRefused("no mip level fits the buffer");
         }
 
         var plan = PlanDownload(image);
         if (!plan.Valid || (plan.Depth && copySize != info.Data.Size))
         {
-            return false;
+            return DownloadRefused(!plan.Valid ? "download plan invalid" : "depth image does not fit whole");
         }
 
         if (!plan.Depth && levels < info.Resources.Levels)
@@ -888,14 +904,14 @@ public sealed unsafe partial class GuestImageCache
             color.Regions.RemoveAll(region => region.ImageSubresource.MipLevel >= limit);
             if (color.Regions.Count == 0)
             {
-                return false;
+                return DownloadRefused("no copy region left after trimming levels");
             }
 
             if (color.Tiled)
             {
                 if (!color.Layout.TryBuildTileTransfers(copySize, color.Regions, levels, out var tiles))
                 {
-                    return false;
+                    return DownloadRefused("tile transfers cannot be built for the trimmed levels");
                 }
 
                 color.Tiles = tiles;
@@ -912,7 +928,7 @@ public sealed unsafe partial class GuestImageCache
             {
                 if (linearEnd > available)
                 {
-                    return false;
+                    return DownloadRefused("linear copy footprint past the buffer");
                 }
 
                 copySize = linearEnd;
@@ -929,7 +945,7 @@ public sealed unsafe partial class GuestImageCache
             {
                 if (tiledEnd > available)
                 {
-                    return false;
+                    return DownloadRefused("tiled plan end past the buffer");
                 }
 
                 copySize = tiledEnd;

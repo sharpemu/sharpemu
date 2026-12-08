@@ -48,6 +48,7 @@ public sealed partial class OverlayPainter : IDisposable
             }
 
             using var canvas = new SKCanvas(bitmap);
+            canvas.Clear(SKColors.Transparent);
             var used = render(canvas);
             canvas.Flush();
             return Math.Clamp(used, 1, height);
@@ -56,8 +57,17 @@ public sealed partial class OverlayPainter : IDisposable
 
     public void Surface(float width, float height)
     {
-        Canvas.Clear(Palette.Background);
-        Outline(new SKRect(0, 0, width, height), 0, Palette.Raised);
+        var bounds = new SKRect(0, 0, width, height);
+        var radius = U(OverlayStyle.PanelRadius);
+        RoundRect(bounds, radius, Palette.Background);
+        Outline(bounds, radius, Palette.Raised);
+        Canvas.ClipRoundRect(new SKRoundRect(bounds, radius, radius), antialias: true);
+    }
+
+    public void Banner(SKRect bounds, float radius)
+    {
+        RoundRect(bounds, radius, Palette.Background);
+        Outline(bounds, radius, Palette.Raised);
     }
 
     public void Band(SKRect rect, bool lineAbove)

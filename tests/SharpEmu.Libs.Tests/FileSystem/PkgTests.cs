@@ -143,7 +143,7 @@ public sealed class PkgTests
         }
     }
 
-    private static byte[] BuildSfo(params (string Key, string Value)[] values)
+    internal static byte[] BuildSfo(params (string Key, string Value)[] values)
     {
         var keys = new MemoryStream();
         var data = new MemoryStream();
@@ -504,6 +504,90 @@ public sealed class PkgTests
     }
 
     [Fact]
+    public void EncryptedEntriesAreDecryptedWithTheDerivedKey3()
+    {
+        var npbind = new byte[20];
+        BinaryPrimitives.WriteUInt32BigEndian(npbind, 0xD294A018);
+        Encoding.ASCII.GetBytes("NPWR99999_00").CopyTo(npbind, 4);
+        var sfo = BuildSfo(("CATEGORY", "gd"));
+        var pkg = BuildPkgWithEncryptedEntry(BuildSyntheticImage([1]), 0x403, 0x3000, npbind, (0x1000, sfo));
+        WithSyntheticPackage(pkg, (package, destination) =>
+        {
+            var entry = package.Entries.Single(e => e.Id == 0x403);
+            Assert.True(entry.IsEncrypted);
+            Assert.Equal(3, entry.KeyIndex);
+            Assert.NotEqual(npbind, package.ReadEntry(entry));
+            Assert.Equal(npbind, package.ReadDecryptedEntry(entry));
+
+            package.Extract(destination);
+            Assert.Equal(npbind, File.ReadAllBytes(Path.Combine(destination, "sce_sys", "npbind.dat")));
+            Assert.Equal(sfo, File.ReadAllBytes(Path.Combine(destination, "sce_sys", "param.sfo")));
+        });
+
+        var packagePath = Path.Combine(Path.GetTempPath(), $"sharpemu-pkg-{Guid.NewGuid():N}.pkg");
+        try
+        {
+            File.WriteAllBytes(packagePath, pkg);
+            using var source = Ps4PackageSource.Open(packagePath);
+            var node = source.LookUp("sce_sys/npbind.dat");
+            var served = new byte[source.GetFileSize(node)];
+            Assert.Equal(served.Length, source.Read(node, 0, served));
+            Assert.Equal(npbind, served);
+        }
+        finally
+        {
+            File.Delete(packagePath);
+        }
+    }
+
+    [Fact]
+    public void EntriesEncryptedWithAnUnknownKeyAreRefused()
+    {
+        var pkg = BuildPkgWithEncryptedEntry(BuildSyntheticImage([1]), 0x403, 0x2000, new byte[20]);
+        WithSyntheticPackage(pkg, (package, destination) =>
+        {
+            var exception = Assert.Throws<InvalidDataException>(() => package.Extract(destination));
+            Assert.Contains("entry key 2", exception.Message);
+        });
+    }
+
+    private static readonly byte[] SyntheticDk3 = [.. Enumerable.Range(1, 32).Select(i => (byte)i)];
+
+    private static byte[] EntryKeysFor(byte[] dk3)
+    {
+        var keys = new byte[32 + 7 * 32 + 7 * 256];
+        var block = new byte[256];
+        block[1] = 2;
+        block.AsSpan(2, block.Length - 3 - dk3.Length).Fill(0xA5);
+        dk3.CopyTo(block, block.Length - dk3.Length);
+        var modulus = new System.Numerics.BigInteger(Convert.FromHexString(PkgKeys.DerivedKey3Modulus), isUnsigned: true, isBigEndian: true);
+        var cipher = System.Numerics.BigInteger.ModPow(new System.Numerics.BigInteger(block, isUnsigned: true, isBigEndian: true), 65537, modulus)
+            .ToByteArray(isUnsigned: true, isBigEndian: true);
+        cipher.CopyTo(keys, 32 + 7 * 32 + 4 * 256 - cipher.Length);
+        return keys;
+    }
+
+    private static byte[] BuildPkgWithEncryptedEntry(byte[] image, uint id, uint flags2, byte[] plain, params (uint Id, byte[] Data)[] others)
+    {
+        var stored = new byte[(plain.Length + 15) & ~15];
+        (uint Id, byte[] Data)[] entries = [.. others, (PkgEntry.EntryKeysId, EntryKeysFor(SyntheticDk3)), (id, stored)];
+        var pkg = BuildSyntheticPkg(image, entries);
+        var row = pkg.AsSpan(PkgHeader.Size + (entries.Length - 1) * PkgEntry.Size_, PkgEntry.Size_);
+        BinaryPrimitives.WriteUInt32BigEndian(row[8..], 0x80000000);
+        BinaryPrimitives.WriteUInt32BigEndian(row[12..], flags2);
+        BinaryPrimitives.WriteUInt32BigEndian(row[20..], (uint)plain.Length);
+        var ivKeyInput = new byte[64];
+        row.CopyTo(ivKeyInput);
+        SyntheticDk3.CopyTo(ivKeyInput, 32);
+        var ivKey = SHA256.HashData(ivKeyInput);
+        plain.CopyTo(stored, 0);
+        using var aes = Aes.Create();
+        aes.Key = ivKey[16..32];
+        aes.EncryptCbc(stored, ivKey.AsSpan(0, 16), PaddingMode.None).CopyTo(pkg, (int)BinaryPrimitives.ReadUInt32BigEndian(row[16..]));
+        return pkg;
+    }
+
+    [Fact]
     public void ExtractRefusesAnEntryLargerThanThePackage()
     {
         var pkg = BuildSyntheticPkg(
@@ -626,7 +710,7 @@ public sealed class PkgTests
 
     // Logical blocks: 0 header, 1 inodes, 2 super root dir, 3 uroot dir, 4.. file data.
     // Inodes: 0 super root, 1 uroot, 2 eboot.bin. Block 4 is stored compressed, the rest raw.
-    private static byte[] BuildSyntheticImage(byte[] content)
+    internal static byte[] BuildSyntheticImage(byte[] content)
     {
         var fileBlocks = (content.Length + PfscImage.BlockSize - 1) / PfscImage.BlockSize;
         var logical = new List<byte[]>();

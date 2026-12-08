@@ -338,6 +338,18 @@ internal static unsafe partial class VulkanVideoPresenter
     internal static bool IsLinearFloatPresentSource(Format format) =>
         format is Format.R16G16B16A16Sfloat or Format.R32G32B32A32Sfloat;
 
+    // The flip presents the display buffer as the format the guest registered for it.
+    // The cached image at that address may have been created by another writer, such
+    // as a compute pass storing through an R8G8B8A8_UINT view, which holds the same
+    // display bytes but cannot be blitted to the swapchain.  The snapshot copy
+    // reinterprets the bytes when both formats have the same texel size.
+    internal static Format GetFlipSnapshotFormat(Format declaredFormat, Format backingFormat)
+    {
+        var declaredBytes = Gpu.Images.ViewFormatRules.BlockBytes(declaredFormat);
+        var sameTexelSize = declaredBytes != 0 && declaredBytes == Gpu.Images.ViewFormatRules.BlockBytes(backingFormat);
+        return GetPresentationSnapshotFormat(sameTexelSize ? declaredFormat : backingFormat);
+    }
+
     // Keep encoded display bytes in UNORM snapshots so scaling does not decode them.
     internal static Format GetPresentationSnapshotFormat(Format sourceFormat) => sourceFormat switch
     {

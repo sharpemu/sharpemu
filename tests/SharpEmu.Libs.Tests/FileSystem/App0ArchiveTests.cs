@@ -173,6 +173,27 @@ public sealed class App0ArchiveTests : IDisposable
     }
 
     [Fact]
+    public void ACacheWrittenByAnOlderFormatStartsOver()
+    {
+        var cacheParent = Path.Combine(_directory, "caches");
+        var archivePath = Path.Combine(_directory, "game.zar");
+        var cacheRoot = ZArchiveCache.GetCacheRoot(archivePath, cacheParent);
+        Directory.CreateDirectory(Path.Combine(cacheRoot, "sce_sys"));
+        var stale = Path.Combine(cacheRoot, "sce_sys", "npbind.dat");
+        File.WriteAllBytes(stale, [1, 2, 3]);
+        var archive = new FileInfo(archivePath);
+        File.WriteAllText(Path.Combine(cacheRoot, ".sharpemu-archive"), $"{archive.FullName}|{archive.Length}|{archive.LastWriteTimeUtc.Ticks}");
+
+        Assert.Equal(cacheRoot, ZArchiveCache.Prepare(archivePath, cacheParent));
+        Assert.False(File.Exists(stale));
+
+        Directory.CreateDirectory(Path.Combine(cacheRoot, "sce_sys"));
+        File.WriteAllBytes(stale, [1, 2, 3]);
+        ZArchiveCache.Prepare(archivePath, cacheParent);
+        Assert.True(File.Exists(stale));
+    }
+
+    [Fact]
     public void APackageMountedAsApp0ServesTheSameFilesAsItsInstall()
     {
         var (bytes, files) = Ps5PkgTests.BuildSamplePackage();

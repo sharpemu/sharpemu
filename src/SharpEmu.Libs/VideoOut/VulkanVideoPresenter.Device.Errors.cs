@@ -39,6 +39,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             _deviceLost = true;
+            SharpEmu.Libs.Gpu.Vulkan.GpuHangReport.Dump(exception.Message);
             if (!_deviceLostLogged)
             {
                 _deviceLostLogged = true;

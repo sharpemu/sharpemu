@@ -99,6 +99,12 @@ internal sealed class RecordingRenderHost : IRenderHost
 
     public bool SupportsNativeRectangles { get; set; }
 
+    public bool SupportsMixedAttachmentSamples { get; set; }
+
+    public int MixedSampleFallbackPreparations { get; private set; }
+
+    void IRenderHost.PrepareMixedSampleFallback() => MixedSampleFallbackPreparations++;
+
     public bool SupportsIndirectMeshDraw { get; set; }
 
     public IndirectMeshDrawRequest? IndirectMeshRequest { get; private set; }

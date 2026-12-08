@@ -1,8 +1,6 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-using SharpEmu.HLE.FileSystem.Pkg;
-
 namespace SharpEmu.HLE.FileSystem;
 
 // Each .zar gets one host folder under user/zar-cache, named after the archive. /app0 is mounted
@@ -13,6 +11,7 @@ public static class ZArchiveCache
 {
     private const string StampName = ".sharpemu-archive";
     private const string MetadataMarkerName = ".sharpemu-metadata";
+    private const int CacheFormat = 2;
 
     // The files the library shows for a game: its parameters, icon and key art.
     private static readonly string[] MetadataFiles =
@@ -32,31 +31,46 @@ public static class ZArchiveCache
     // explicitly (SharpEmu.HLE cannot see SharpEmu.Libs).
     private static string DefaultCacheParent => Path.Combine(AppContext.BaseDirectory, "user", "zar-cache");
 
-    // The cache folder an archive or package uses, without creating or checking it. A package gets
-    // a suffix so it never shares a folder with an archive of the same name.
+    // The cache folder an archive, package or disk image uses, without creating or checking it. All but
+    // an archive get a suffix so they never share a folder with an archive of the same name.
     public static string GetCacheRoot(string archivePath, string? cacheParent = null) =>
-        Path.Combine(
-            cacheParent ?? DefaultCacheParent,
-            Path.GetFileNameWithoutExtension(archivePath) + (IsPackagePath(archivePath) ? "-pkg" : string.Empty));
+        Path.Combine(cacheParent ?? DefaultCacheParent, CacheName(archivePath) + CacheSuffix(archivePath));
 
-    // A .zar archive or a PS5 .pkg: both run mounted, without being extracted.
-    public static bool IsMountablePath(string? path) => ZArchive.IsArchivePath(path) || Ps5PackageSource.IsPackagePath(path);
+    // An image is named after its file; a folder game, given as its eboot.bin, after its folder.
+    private static string CacheName(string path) =>
+        !App0SourceFactory.HasImageExtension(path) &&
+        Path.GetFileName(Path.GetDirectoryName(Path.GetFullPath(path))) is { Length: > 0 } folder
+            ? folder
+            : Path.GetFileNameWithoutExtension(path);
 
-    // Any existing .pkg file, PS4 or PS5; the runtime uses it to say a PS4 package must be installed.
-    public static bool IsPackageFile(string? path) => IsPackagePath(path) && File.Exists(path);
+    private static string CacheSuffix(string path) =>
+        path.EndsWith(".pkg", StringComparison.OrdinalIgnoreCase) ? "-pkg" :
+        path.EndsWith(".exfat", StringComparison.OrdinalIgnoreCase) ? "-exfat" :
+        string.Empty;
 
-    private static bool IsPackagePath(string? path) =>
-        path is not null && path.EndsWith(".pkg", StringComparison.OrdinalIgnoreCase);
+    // A .zar archive, a .pkg (PS4 or PS5) or an .exfat image: all run mounted, without being
+    // extracted.
+    public static bool IsMountablePath(string? path) => App0SourceFactory.IsMountableImage(path);
 
     public static string Prepare(string archivePath) => Prepare(archivePath, DefaultCacheParent);
 
-    public static string Prepare(string archivePath, string cacheParent)
+    // The cache folder of a game run with a patch laid over it: a different patch (or none) starts it over.
+    public static string Prepare(string archivePath, AppliedPatch? patch) =>
+        Prepare(archivePath, DefaultCacheParent, patch?.Stamp);
+
+    // The cache folder of a DLC package mounted as add-on content; it never shares a folder with a game.
+    public static string PrepareAddon(string packagePath) =>
+        Prepare(packagePath, Path.Combine(DefaultCacheParent, "addons"));
+
+    public static string Prepare(string archivePath, string cacheParent) => Prepare(archivePath, cacheParent, null);
+
+    internal static string Prepare(string archivePath, string cacheParent, string? patchStamp)
     {
         archivePath = Path.GetFullPath(archivePath);
         var (length, lastWriteTimeUtc) = InheritedFiles.GetStamp(archivePath);
         var cacheRoot = GetCacheRoot(archivePath, cacheParent);
         var stampPath = Path.Combine(cacheRoot, StampName);
-        var stamp = $"{archivePath}|{length}|{lastWriteTimeUtc.Ticks}";
+        var stamp = $"{archivePath}|{length}|{lastWriteTimeUtc.Ticks}|format|{CacheFormat}" + (patchStamp is null ? string.Empty : "|patch|" + patchStamp);
         if (!File.Exists(stampPath) || File.ReadAllText(stampPath) != stamp)
         {
             if (Directory.Exists(cacheRoot))
@@ -75,9 +89,9 @@ public static class ZArchiveCache
     // when the file is not a readable archive. The folder stands in for the game folder.
     public static string? ExtractMetadata(string archivePath, string? cacheParent = null)
     {
-        if (IsPackagePath(archivePath))
+        if (!ZArchive.IsArchivePath(archivePath))
         {
-            return ExtractPackageMetadata(archivePath, cacheParent);
+            return ExtractImageMetadata(archivePath, cacheParent);
         }
 
         using var archive = ZArchive.Open(archivePath);
@@ -103,11 +117,11 @@ public static class ZArchiveCache
         return cacheRoot;
     }
 
-    // The same files for a package. Opening one decodes its inner metadata, so a marker in the
-    // folder (cleared with it when the package changes) skips the open on later library scans.
-    private static string? ExtractPackageMetadata(string packagePath, string? cacheParent)
+    // The same files for a package or disk image. Opening one decodes its metadata, so a marker in the
+    // folder (cleared with it when the file changes) skips the open on later library scans.
+    private static string? ExtractImageMetadata(string packagePath, string? cacheParent)
     {
-        if (!Ps5PackageSource.IsPackagePath(packagePath))
+        if (!App0SourceFactory.IsMountableImage(packagePath))
         {
             return null;
         }
@@ -119,7 +133,7 @@ public static class ZArchiveCache
             return cacheRoot;
         }
 
-        using var source = Ps5PackageSource.Open(packagePath);
+        using var source = App0SourceFactory.Open(packagePath);
         foreach (var relative in MetadataFiles)
         {
             var node = source.LookUp(relative);

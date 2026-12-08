@@ -755,6 +755,8 @@ public sealed partial class RenderExecutor
         // The buffer descriptors of both active stages were validated above for WriteStages.
         record.WritesMemory = writeStages != PipelineStageFlags.None ||
             UsesNonBufferMemory(vertexInput.Stage.Program!) || (pixelProgram is not null && UsesNonBufferMemory(pixelProgram));
+        record.WritesGuestMemory = writeStages != PipelineStageFlags.None ||
+            StoresToNonBufferMemory(vertexInput.Stage.Program!) || (pixelProgram is not null && StoresToNonBufferMemory(pixelProgram));
         record.WriteStages = writeStages;
         record.SetBindDebug = setBindDebug;
         record.SetAutoDebug = setAutoDebug;
@@ -1149,7 +1151,38 @@ public sealed partial class RenderExecutor
         }
 
         state.Programs = _pipelines.GetGraphicsPrograms(banks, targetExportMapping, state.PixelActive, state.Depth.HasTarget, state.StartInstanceUserData,
-            state.BaseVertexUserData);
+            state.BaseVertexUserData, SampleShadingOf(banks, ref state));
+    }
+
+    // The color attachments hold fewer samples than the depth attachment (RenderRecorder.AcquireAttachments sets ColorSamples
+    // for the same case): the draw shades once per pixel, so its pixel program must not read the sample id.
+    private static DrawSampleShading SampleShadingOf(RegisterBanks banks, ref DrawState state)
+    {
+        var mixed = HasMixedSamples(ref state);
+        var context = banks.Context;
+        var rasterSamples = 1u;
+        if (state.ColorCount != 0) rasterSamples = Math.Max(rasterSamples, state.Colors[0].Resolution.Samples);
+        if (state.Depth.HasTarget) rasterSamples = Math.Max(rasterSamples, state.Depth.Target.Target.Samples);
+        // PA_SC_MODE_CNTL_1.PS_ITER_SAMPLE is bit 16; PA_SC_AA_CONFIG.MSAA_NUM_SAMPLES is a log2.
+        var aaSamples = 1u << Math.Min((int)context.AntialiasingConfig.SampleCountLog2, 4);
+        var readsSampleZero = PixelSampleZero.ReadsSampleZero(aaSamples, rasterSamples, mixed, ((context.ScanModeControl1 >> 16) & 1) != 0);
+        var shaderInterface = context.ShaderInterface;
+        var sampleZero = PixelSampleZero.Create(readsSampleZero, context.SampleLocations.Locations,
+            shaderInterface.PixelInputAddress, shaderInterface.PixelInputEnable, shaderInterface.BarycentricControl);
+        if (sampleZero != 0 && SharpEmu.HLE.BranchPathCounters.Enabled)
+            SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.SampleZeroDraws);
+        return new DrawSampleShading(mixed, sampleZero);
+    }
+
+    private static bool HasMixedSamples(ref DrawState state)
+    {
+        if (state.ColorCount == 0 || !state.Depth.HasTarget)
+        {
+            return false;
+        }
+
+        var colorSamples = state.Colors[0].Resolution.Samples;
+        return colorSamples != 0 && colorSamples < state.Depth.Target.Target.Samples;
     }
 
     [System.Runtime.CompilerServices.InlineArray(RenderingState.ColorAttachmentCapacity)]

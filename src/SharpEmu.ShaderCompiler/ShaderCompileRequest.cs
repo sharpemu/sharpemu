@@ -417,6 +417,12 @@ public sealed class ShaderCompileRequest
     public bool PixelDepthExportEnable { get; init; }
     public bool PixelEarlyDepth { get; init; }
     public uint PixelInputEnable { get; init; }
+    // The draw's color attachments hold fewer samples than it rasterizes (mixed attachment samples), so the program shades once
+    // per pixel: no sample id is read, and the sample-rate barycentrics (PERSP_SAMPLE, LINEAR_SAMPLE) read at the pixel center unless
+    // PixelSampleZeroState moves them to sample 0's programmed location.
+    public bool PixelPerPixelSampleInputs { get; init; }
+    // The program reads its sample inputs at sample 0's programmed location (PixelSampleZero); zero is the pixel center.
+    public ulong PixelSampleZeroState { get; init; }
     // SPI_BARYC_CNTL.FRONT_FACE_ALL_BITS: FRONT_FACE reads as all bits for a front face and zero for a back face, else as
     // +1.0 and -1.0.
     public bool PixelFrontFaceAllBits { get; init; }

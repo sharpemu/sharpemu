@@ -77,7 +77,7 @@ public sealed class VertexInputResolverTests : IDisposable
     }
 
     // A user data block whose direct resources name the buffer table at s[10:11] and the attribute table at s[8:9].
-    private RegisteredShader RegisterTables(uint directCount = DirectResourceCount, ushort bufferRegister = 10, ushort attributeRegister = 8, uint semanticCount = 1, ulong semanticsAddress = Semantics)
+    private RegisteredShader RegisterTables(uint directCount = DirectResourceCount, ushort bufferRegister = 10, ushort attributeRegister = 8, uint semanticCount = 1, ulong semanticsAddress = Semantics, uint[]? semantics = null)
     {
         WriteQword(UserDataBlock, DirectOffsets);
         WriteHalf(UserDataBlock + 0x2C, (ushort)directCount);
@@ -88,15 +88,22 @@ public sealed class VertexInputResolverTests : IDisposable
 
         WriteHalf(DirectOffsets + VertexBufferTableType * 2, bufferRegister);
         WriteHalf(DirectOffsets + VertexAttributeTableType * 2, attributeRegister);
-        return new RegisteredShader(ShaderAddress, MemoryBase, 16, 0, UserDataBlock, semanticsAddress, semanticCount, 0, 0);
+        var offsets = Enumerable.Repeat((ushort)0xFFFF, (int)DirectResourceCount).ToArray();
+        offsets[VertexBufferTableType] = bufferRegister;
+        offsets[VertexAttributeTableType] = attributeRegister;
+        return new RegisteredShader(ShaderAddress, MemoryBase, 16, 0, semanticCount, 0, 0)
+        {
+            InputSemantics = semanticsAddress == 0 ? [] : semantics ?? new uint[semanticCount],
+            HasUserData = true,
+            DirectResourceCount = directCount,
+            DirectResourceOffsets = directCount > DirectResourceCount ? null : offsets[..(int)directCount],
+        };
     }
 
     [Fact]
     public void TryReadTables_ReadsTheRegistersAndSemanticsFromTheHeader()
     {
-        var shader = RegisterTables(semanticCount: 2);
-        WriteWord(Semantics, SemanticWord(1, 4, 2));
-        WriteWord(Semantics + 4, SemanticWord(0, 6, 4));
+        var shader = RegisterTables(semanticCount: 2, semantics: [SemanticWord(1, 4, 2), SemanticWord(0, 6, 4)]);
 
         Assert.True(VertexInputResolver.TryReadTables(_context, shader, 32, out var metadata, out var error), error);
 
@@ -108,9 +115,7 @@ public sealed class VertexInputResolverTests : IDisposable
     [Fact]
     public void ResolveUsesStageRelativePointersAndMergedBufferLayout()
     {
-        var shader = RegisterTables(semanticCount: 2);
-        WriteWord(Semantics, SemanticWord(1, 4, 2));
-        WriteWord(Semantics + 4, SemanticWord(0, 0, 2));
+        var shader = RegisterTables(semanticCount: 2, semantics: [SemanticWord(1, 4, 2), SemanticWord(0, 0, 2)]);
         WriteWord(AttributeTable, AttributeWord(0, AttributeFormat32x2Float, 0));
         WriteWord(AttributeTable + 4, AttributeWord(0, AttributeFormat32x2Float, 8));
         WriteBuffer(0, StreamBase, 16, 3);
@@ -145,8 +150,7 @@ public sealed class VertexInputResolverTests : IDisposable
     [Fact]
     public void TryReadTables_IllegalOffsetSkipsTheTable()
     {
-        var shader = RegisterTables(attributeRegister: 0xFFFF);
-        WriteWord(Semantics, SemanticWord(0, 0, 4));
+        var shader = RegisterTables(attributeRegister: 0xFFFF, semantics: [SemanticWord(0, 0, 4)]);
 
         Assert.True(VertexInputResolver.TryReadTables(_context, shader, 32, out var metadata, out _));
 
@@ -168,8 +172,7 @@ public sealed class VertexInputResolverTests : IDisposable
     [InlineData(10, 31)]
     public void TryReadTables_PointerOutsideTheUserRegisters_Fails(ushort bufferRegister, ushort attributeRegister)
     {
-        var shader = RegisterTables(bufferRegister: bufferRegister, attributeRegister: attributeRegister);
-        WriteWord(Semantics, SemanticWord(0, 0, 4));
+        var shader = RegisterTables(bufferRegister: bufferRegister, attributeRegister: attributeRegister, semantics: [SemanticWord(0, 0, 4)]);
 
         Assert.False(VertexInputResolver.TryReadTables(_context, shader, 32, out _, out var error));
         Assert.Contains("outside the user register domain", error);

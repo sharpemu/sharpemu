@@ -90,7 +90,7 @@ public class AmprFileRegistryTests
     }
 
     [Fact]
-    public void AprResolve_UniquePath_ReturnsGuestPathHash()
+    public void AprResolve_UniquePath_ReturnsLow24BitsOfGuestPathHash()
     {
         AmprFileRegistry.ClearForTests();
         const string guestPath = "/app0/levels/m08_tutorial/a.cmsh";
@@ -98,10 +98,64 @@ public class AmprFileRegistryTests
 
         var id = AmprFileRegistry.RegisterAprResolvedPath(guestPath, host);
 
-        Assert.Equal(AmprFileRegistry.ComputeFileId(guestPath), id);
+        Assert.Equal(AmprFileRegistry.ComputeFileId(guestPath) & 0x00FFFFFFu, id);
         Assert.Equal(id, AmprFileRegistry.RegisterAprResolvedPath(guestPath, host));
         Assert.True(AmprFileRegistry.TryGetHostPath(id, out var result));
         Assert.Equal(host, result);
+        // The cooked 31-bit spelling still reaches the file through the alias index.
+        Assert.True(AmprFileRegistry.TryGetHostPath(AmprFileRegistry.ComputeFileId(guestPath), out result));
+        Assert.Equal(host, result);
+    }
+
+    [Fact]
+    public void AprResolve_HorizonStreamPath_FitsTheGame24BitField()
+    {
+        // Horizon Zero Dawn Remastered reads .core.stream files with id & 0xFFFFFF;
+        // this path hashes to 0x5D990A3F on 31 bits.
+        AmprFileRegistry.ClearForTests();
+        const string guestPath = "/app0/localcacheps5/package/package.32.00.core.stream";
+        Assert.Equal(0x5D990A3Fu, AmprFileRegistry.ComputeFileId(guestPath));
+        var host = Path.Combine(Path.GetTempPath(), "apr-horizon.stream");
+
+        var id = AmprFileRegistry.RegisterAprResolvedPath(guestPath, host);
+
+        Assert.Equal(0x00990A3Fu, id);
+        Assert.True(AmprFileRegistry.TryGetHostPath(id & 0x00FFFFFFu, out var result));
+        Assert.Equal(host, result);
+    }
+
+    [Fact]
+    public void AprResolve_PathsSharingLow24Bits_GetDistinctIds()
+    {
+        AmprFileRegistry.ClearForTests();
+        var (firstPath, secondPath) = FindLow24Collision();
+        var firstHost = Path.Combine(Path.GetTempPath(), "apr-low24-first.bin");
+        var secondHost = Path.Combine(Path.GetTempPath(), "apr-low24-second.bin");
+
+        var firstId = AmprFileRegistry.RegisterAprResolvedPath(firstPath, firstHost);
+        var secondId = AmprFileRegistry.RegisterAprResolvedPath(secondPath, secondHost);
+
+        Assert.NotEqual(firstId, secondId);
+        Assert.True(firstId <= 0x00FFFFFFu);
+        Assert.True(secondId <= 0x00FFFFFFu);
+        Assert.True(AmprFileRegistry.TryGetHostPath(firstId, out var firstResult));
+        Assert.True(AmprFileRegistry.TryGetHostPath(secondId, out var secondResult));
+        Assert.Equal(firstHost, firstResult);
+        Assert.Equal(secondHost, secondResult);
+        Assert.Equal(secondId, AmprFileRegistry.RegisterAprResolvedPath(secondPath, secondHost));
+    }
+
+    private static (string First, string Second) FindLow24Collision()
+    {
+        var seen = new Dictionary<uint, string>();
+        for (var i = 0; ; i++)
+        {
+            var path = $"/app0/collide/{i:x8}.bin";
+            var low = AmprFileRegistry.ComputeFileId(path) & 0x00FFFFFFu;
+            if (seen.TryGetValue(low, out var other))
+                return (other, path);
+            seen.Add(low, path);
+        }
     }
 
     [Theory]

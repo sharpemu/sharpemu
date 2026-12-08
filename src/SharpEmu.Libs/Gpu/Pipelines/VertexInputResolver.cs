@@ -114,7 +114,7 @@ public static class VertexInputResolver
     private const ushort IllegalDirectOffset = 0xFFFF;
     private const uint DirectResourceVertexBufferTable = 8;
     private const uint DirectResourceVertexAttributeTable = 10;
-    private const uint DirectResourceCount = DirectResourceVertexAttributeTable + 1;
+    internal const uint DirectResourceCount = DirectResourceVertexAttributeTable + 1;
     private const ulong DirectResourceOffsetField = 0x00;
     private const ulong DirectResourceCountField = 0x2C;
     private static uint DestinationSelectForChannels(uint channels) =>
@@ -127,19 +127,19 @@ public static class VertexInputResolver
     public static bool TryReadTables(CpuContext context, RegisteredShader shader, uint maxUserScalarRegisters, out VertexTableMetadata metadata, out string error)
     {
         metadata = new VertexTableMetadata();
-        if (shader.UserDataAddress == 0)
+        if (!shader.HasUserData)
         {
             error = "the header has no user data block";
             return false;
         }
 
-        if (!context.TryReadUInt64(shader.UserDataAddress + DirectResourceOffsetField, out var directResourceOffsets) ||
-            !context.TryReadUInt16(shader.UserDataAddress + DirectResourceCountField, out var directResourceCount))
+        if (!shader.UserDataReadable)
         {
             error = "the user data block is unreadable";
             return false;
         }
 
+        var directResourceCount = shader.DirectResourceCount;
         if (directResourceCount > DirectResourceCount)
         {
             error = "the direct resource count is outside the known resource domain";
@@ -150,7 +150,7 @@ public static class VertexInputResolver
         var attributeRegister = VertexTableMetadata.NoRegister;
         if (directResourceCount != 0)
         {
-            if (directResourceOffsets == 0)
+            if (shader.DirectResourceOffsets is not { } directResourceOffsets)
             {
                 error = "the direct resource offsets are missing";
                 return false;
@@ -158,11 +158,13 @@ public static class VertexInputResolver
 
             for (uint type = 0; type < directResourceCount; type++)
             {
-                if (!context.TryReadUInt16(directResourceOffsets + type * sizeof(ushort), out var register))
+                if (type >= directResourceOffsets.Length)
                 {
                     error = "the direct resource offsets are unreadable";
                     return false;
                 }
+
+                var register = directResourceOffsets[type];
 
                 if (register == IllegalDirectOffset)
                 {
@@ -218,21 +220,19 @@ public static class VertexInputResolver
             return false;
         }
 
-        if (shader.InputSemanticsAddress == 0)
+        if (shader.InputSemantics.Length == 0)
         {
             error = "the vertex input semantics are missing";
             return false;
         }
 
-        var semantics = new uint[shader.InputSemanticsCount];
-        for (var index = 0; index < semantics.Length; index++)
+        if (shader.InputSemantics.Length < shader.InputSemanticsCount)
         {
-            if (!context.TryReadUInt32(shader.InputSemanticsAddress + (ulong)index * sizeof(uint), out semantics[index]))
-            {
-                error = "the vertex input semantics are unreadable";
-                return false;
-            }
+            error = "the vertex input semantics are unreadable";
+            return false;
         }
+
+        var semantics = shader.InputSemantics.AsSpan(0, (int)shader.InputSemanticsCount).ToArray();
 
         metadata = new VertexTableMetadata
         {

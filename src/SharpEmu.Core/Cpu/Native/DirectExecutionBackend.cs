@@ -7551,7 +7551,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 
 		// A guest wake can hold the gate while waiting for the render worker.
 		if (Interlocked.Exchange(ref _clockPulsePending, 1) == 0)
-			ThreadPool.UnsafeQueueUserWorkItem(static backend => backend.PulseReleasedDeadlines(), this, preferLocal: false);
+			SharpEmu.Libs.Kernel.GuestTimerThread.Shared.Post(PulseReleasedDeadlines);
 	}
 
 	private void PulseReleasedDeadlines()

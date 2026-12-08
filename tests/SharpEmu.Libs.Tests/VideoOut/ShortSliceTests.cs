@@ -180,6 +180,7 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
                 if (work is AgcExports.GlobalBarrierWork) host.EmitGlobalBarrier();
                 else translation.RunDeferred(work);
             });
+            cutter.BindToPresenter();
             var enabled = presenter.GetField<object?>("_workers") is not null;
             var type = typeof(AgcExports.CommandStreamTranslation).GetNestedType("ResolvedDrawWork", BindingFlags.NonPublic)!;
             cutter.Write(label, 1);
