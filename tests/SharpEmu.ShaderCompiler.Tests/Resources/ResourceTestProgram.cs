@@ -187,7 +187,7 @@ internal static class ResourceTestProgram
         Gen5ShaderProgram program, ShaderStage stage = ShaderStage.Compute, uint userDataBase = 0, uint userDataCount = 64, uint pushDataStartDword = 0,
         bool usesDispatchThreadLimits = false, bool bindlessNullDescriptors = false, bool bindlessHeap = false,
         bool callRecords = false, bool callMarks = false, bool scalarDataOnDevice = false, bool tableBlock = false,
-        bool usesBufferLengths = false, StableImageDescriptorLimits stableImageLimits = default)
+        bool usesBufferLengths = false, StableImageDescriptorLimits stableImageLimits = default, bool usesLocalDataShareSpill = false)
     {
         var plan = ShaderResourcePlan.Extract(program, stage, Hash, userDataBase, userDataCount,
             bindlessNullDescriptors: bindlessNullDescriptors, bindlessHeap: bindlessHeap, callRecords: callRecords, callMarks: callMarks,
@@ -204,7 +204,7 @@ internal static class ResourceTestProgram
             usesMeshDrawParameters: stage == ShaderStage.Mesh,
             callArgumentCount: BindingLayout.CountCallArguments(program),
             callTargetCount: BindingLayout.CountCallTargets(program),
-            tableBlock: tableBlock, usesBufferLengths: usesBufferLengths);
+            tableBlock: tableBlock, usesBufferLengths: usesBufferLengths, usesLocalDataShareSpill: usesLocalDataShareSpill);
         return (plan, resources, layout);
     }
 

@@ -29,6 +29,10 @@ public enum DescriptorBindingKind : uint
     // access they do not make.
     DeviceAddressFallback,
     ImageAtomicLocks,
+
+    // Only compute programs whose LDS does not fit the device's shared memory bind this: the slots that hold it
+    // (LocalDataShareSpill).
+    LocalDataShareSpill,
 }
 
 // Thirty-two dwords of push data shared by the stages of one pipeline.
@@ -704,7 +708,8 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
         bool tableBlock = false,
         bool usesBufferLengths = false,
         bool usesTessellationData = false,
-        bool usesObjectId = false)
+        bool usesObjectId = false,
+        bool usesLocalDataShareSpill = false)
     {
         var flattened = usesFlattenedTable || info.Images.Any(image => image.IndirectSearchIterations != 0);
         var usesTableBlock = tableBlock && (info.Buffers.Count != 0 || flattened);
@@ -825,6 +830,11 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
             descriptors.Add(new DescriptorBinding(DescriptorBindingKind.CallMarks, []));
         }
 
+        if (usesLocalDataShareSpill)
+        {
+            descriptors.Add(new DescriptorBinding(DescriptorBindingKind.LocalDataShareSpill, []));
+        }
+
         return new BindingLayout
         {
             PushDataStartDword = pushStart,
@@ -924,7 +934,8 @@ public static class BindingLayoutValidator
             usesFlattenedTable, usesShaderBase, layout.AllocationCursor,
             layout.UsesDispatchThreadLimits, layout.UsesMeshDrawParameters, layout.CallArgumentCount, layout.CallTargetCount,
             layout.PushDataAtTop, tableBlock: layout.UsesTableBlock, usesBufferLengths: layout.UsesBufferLengths,
-            usesTessellationData: layout.UsesTessellationData, usesObjectId: layout.UsesObjectId);
+            usesTessellationData: layout.UsesTessellationData, usesObjectId: layout.UsesObjectId,
+            usesLocalDataShareSpill: layout.Find(DescriptorBindingKind.LocalDataShareSpill) is not null);
         if (!expected.Equals(layout))
         {
             throw new ResourcePlanException(
