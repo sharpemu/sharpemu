@@ -142,6 +142,31 @@ public sealed class RenderExecutorStateTests : IDisposable
         Assert.Equal(depthOffset, hostOffset);
     }
 
+    [Theory]
+    [InlineData(-10000f, 10000f, 0u, -10000f, 10000f)]
+    [InlineData(1f, 0.25f, 0u, 0.25f, 1f)]
+    [InlineData(0f, 1f, 0x0001_0000u, -float.MaxValue, float.MaxValue)]
+    public void DynamicState_ClampsDepthToTheGuestViewportBounds(
+        float zMin, float zMax, uint renderOverride, float expectedMinimum, float expectedMaximum)
+    {
+        var banks = Banks();
+        banks.Context.ScreenViewport.Primary.MinDepth = zMin;
+        banks.Context.ScreenViewport.Primary.MaxDepth = zMax;
+        banks.Context.DepthRenderOverride = DepthRenderOverrideRegisters.Decode(renderOverride);
+
+        var state = DrawAndTakeState(banks);
+
+        Assert.Equal((expectedMinimum, expectedMaximum), (state.DepthClampMin, state.DepthClampMax));
+    }
+
+    [Fact]
+    public void ClearedContext_HasDepthBoundsZeroToOne()
+    {
+        var viewport = new ScreenViewportRegisters().Primary;
+
+        Assert.Equal((0f, 1f), (viewport.MinDepth, viewport.MaxDepth));
+    }
+
     [Fact]
     public void DynamicState_ClipDisableUsesTheDeviceViewportLimit()
     {

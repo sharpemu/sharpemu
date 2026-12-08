@@ -88,7 +88,9 @@ public readonly record struct DynamicDrawState(
     StencilOperations BackStencilOperations = default,
     bool DepthBoundsTestEnabled = false,
     float DepthMinBounds = 0f,
-    float DepthMaxBounds = 1f);
+    float DepthMaxBounds = 1f,
+    float DepthClampMin = 0f,
+    float DepthClampMax = 1f);
 
 // The host-side descriptors of one shader stage, prepared before the draw or dispatch records.
 public interface IPreparedBindings

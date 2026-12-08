@@ -85,6 +85,11 @@ internal static unsafe partial class VulkanVideoPresenter
                 DynamicState.StencilTestEnableExt,
                 DynamicState.StencilOpExt,
             };
+            if (_supportsGuestDepthClamp)
+            {
+                states.Add(DynamicState.DepthClampRangeExt);
+            }
+
             if (_supportsDepthBounds)
             {
                 states.Add(DynamicState.DepthBoundsTestEnableExt);

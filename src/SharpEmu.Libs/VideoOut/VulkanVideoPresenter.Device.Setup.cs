@@ -1070,6 +1070,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 TextureCompressionBC = supportedFeatures.TextureCompressionBC,
                 RobustBufferAccess = supportedFeatures.RobustBufferAccess,
                 DepthBiasClamp = supportedFeatures.DepthBiasClamp,
+                DepthClamp = supportedFeatures.DepthClamp,
                 SampleRateShading = supportedFeatures.SampleRateShading,
                 SamplerAnisotropy = supportedFeatures.SamplerAnisotropy,
                 DrawIndirectFirstInstance = supportedFeatures.DrawIndirectFirstInstance,
@@ -1295,10 +1296,20 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 SType = StructureType.PhysicalDeviceDepthClipEnableFeaturesExt,
             };
+            var shaderObjectFeatures = new PhysicalDeviceShaderObjectFeaturesEXT
+            {
+                SType = StructureType.PhysicalDeviceShaderObjectFeaturesExt,
+                PNext = &depthClipEnableFeatures,
+            };
+            var depthClampControlFeatures = new PhysicalDeviceDepthClampControlFeaturesEXT
+            {
+                SType = StructureType.PhysicalDeviceDepthClampControlFeaturesExt,
+                PNext = &shaderObjectFeatures,
+            };
             var depthClipControlFeatures = new PhysicalDeviceDepthClipControlFeaturesEXT
             {
                 SType = StructureType.PhysicalDeviceDepthClipControlFeaturesExt,
-                PNext = &depthClipEnableFeatures,
+                PNext = &depthClampControlFeatures,
             };
             var colorWriteEnableFeatures = new PhysicalDeviceColorWriteEnableFeaturesEXT
             {
@@ -1440,6 +1451,13 @@ internal static unsafe partial class VulkanVideoPresenter
             // The guest viewport may map depth outside [0, 1], and a float depth buffer keeps those values.
             _supportsDepthRangeUnrestricted = IsDeviceExtensionAvailable(DepthRangeUnrestrictedExtensionName);
             var depthRangeUnrestrictedExtension = (byte*)SilkMarshal.StringToPtr(DepthRangeUnrestrictedExtensionName);
+            // Clamping to the guest's bounds needs clipping to stay a separate state, and bounds outside [0, 1].
+            _supportsGuestDepthClamp = depthClampControlFeatures.DepthClampControl && supportedFeatures.DepthClamp &&
+                _supportsDepthClipEnable && _supportsDepthRangeUnrestricted && IsDeviceExtensionAvailable(DepthClampControlExtensionName);
+            var depthClampControlExtension = (byte*)SilkMarshal.StringToPtr(DepthClampControlExtensionName);
+            // NVIDIA gives vkCmdSetDepthClampRangeEXT only when shader objects are enabled too.
+            var enableShaderObject = _supportsGuestDepthClamp && shaderObjectFeatures.ShaderObject && IsDeviceExtensionAvailable(ShaderObjectExtensionName);
+            var shaderObjectExtension = (byte*)SilkMarshal.StringToPtr(ShaderObjectExtensionName);
             var barycentricExtension = (byte*)SilkMarshal.StringToPtr(FragmentShaderBarycentricExtensionName);
             var stencilExportExtension = (byte*)SilkMarshal.StringToPtr("VK_EXT_shader_stencil_export");
             var viewportIndexLayerExtension = (byte*)SilkMarshal.StringToPtr("VK_EXT_shader_viewport_index_layer");
@@ -1462,7 +1480,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var dynamicExtensionPointers = new List<nint>();
             try
             {
-                var extensions = stackalloc byte*[33 + FsrDeviceFeatures.ExtensionCount + streamlineDeviceExtensions.Count + (_xess?.DeviceExtensions.Count ?? 0)];
+                var extensions = stackalloc byte*[35 + FsrDeviceFeatures.ExtensionCount + streamlineDeviceExtensions.Count + (_xess?.DeviceExtensions.Count ?? 0)];
                 var extensionCount = 0u;
                 extensions[extensionCount++] = swapchainExtension;
                 if (enableCheckpoints)
@@ -1509,6 +1527,16 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (_supportsDepthRangeUnrestricted)
                 {
                     extensions[extensionCount++] = depthRangeUnrestrictedExtension;
+                }
+
+                if (_supportsGuestDepthClamp)
+                {
+                    extensions[extensionCount++] = depthClampControlExtension;
+                }
+
+                if (enableShaderObject)
+                {
+                    extensions[extensionCount++] = shaderObjectExtension;
                 }
 
                 if (supportsMaintenance8)
@@ -1712,6 +1740,28 @@ internal static unsafe partial class VulkanVideoPresenter
                     renderingChain = &depthClipEnableFeatures;
                 }
 
+                if (_supportsGuestDepthClamp)
+                {
+                    depthClampControlFeatures = new PhysicalDeviceDepthClampControlFeaturesEXT
+                    {
+                        SType = StructureType.PhysicalDeviceDepthClampControlFeaturesExt,
+                        DepthClampControl = true,
+                        PNext = renderingChain,
+                    };
+                    renderingChain = &depthClampControlFeatures;
+                }
+
+                if (enableShaderObject)
+                {
+                    shaderObjectFeatures = new PhysicalDeviceShaderObjectFeaturesEXT
+                    {
+                        SType = StructureType.PhysicalDeviceShaderObjectFeaturesExt,
+                        ShaderObject = true,
+                        PNext = renderingChain,
+                    };
+                    renderingChain = &shaderObjectFeatures;
+                }
+
                 if (_supportsDepthClipControl)
                 {
                     depthClipControlFeatures = new PhysicalDeviceDepthClipControlFeaturesEXT
@@ -1910,6 +1960,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 SilkMarshal.Free((nint)depthClipControlExtension);
                 SilkMarshal.Free((nint)depthClipEnableExtension);
                 SilkMarshal.Free((nint)depthRangeUnrestrictedExtension);
+                SilkMarshal.Free((nint)depthClampControlExtension);
+                SilkMarshal.Free((nint)shaderObjectExtension);
                 SilkMarshal.Free((nint)pushDescriptorExtension);
                 SilkMarshal.Free((nint)barycentricExtension);
                 SilkMarshal.Free((nint)stencilExportExtension);
