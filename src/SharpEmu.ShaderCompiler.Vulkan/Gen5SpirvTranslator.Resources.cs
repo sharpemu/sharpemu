@@ -250,9 +250,15 @@ public static partial class Gen5SpirvTranslator
             _usesPixelValidMask =
                 _stage == Gen5SpirvStage.Pixel &&
                 request.Program.Instructions.Any(static instruction => instruction.Control is Gen5ExportControl { ValidMask: true });
+            // A pixel wave starts with only its covered lanes in EXEC. A helper invocation's memory atomic has no effect and
+            // returns an undefined value, so a helper kept in the entry EXEC can spin forever in a lock its atomic never takes.
             _pixelExecExcludesHelpers =
                 _stage == Gen5SpirvStage.Pixel && PixelLiveExec &&
-                request.Program.Instructions.Any(static instruction => instruction.Opcode is "DsAppend" or "DsConsume");
+                request.Program.Instructions.Any(static instruction => instruction.Opcode is "DsAppend" or "DsConsume" ||
+                    instruction.Opcode.StartsWith("ImageAtomic", StringComparison.Ordinal) ||
+                    instruction.Opcode.StartsWith("BufferAtomic", StringComparison.Ordinal) ||
+                    instruction.Opcode.StartsWith("GlobalAtomic", StringComparison.Ordinal) ||
+                    instruction.Opcode.StartsWith("FlatAtomic", StringComparison.Ordinal));
             _enableGraphicsSubgroupOperations = _stage is Gen5SpirvStage.Compute or Gen5SpirvStage.Mesh || request.EnableGraphicsSubgroupOperations;
             _graphicsPartialSubgroupLanes = request.GraphicsPartialSubgroupLanes;
             _waveLaneCount = request.WaveSize == 64 ? 64u : 32u;
