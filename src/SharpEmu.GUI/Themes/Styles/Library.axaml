@@ -6,7 +6,7 @@ Cover-art library item states and motion.
 Tile states:
   idle      - slightly dimmed, flat
   hover     - full brightness only (the mouse never moves selection or focus)
-  selected  - lifted, with a thin white ring: the current game
+  selected  - lifted, with a thin white ring and 1.04 scale: the current game
   focused   - keyboard/D-pad navigation (Window.padNav) with the list focused: full white ring + glow, 1.04 scale
 -->
 
@@ -91,7 +91,8 @@ Tile states:
   <Style Selector="ListBox.tileGrid ListBoxItem:selected">
     <Setter Property="Opacity" Value="1" />
   </Style>
-  <Style Selector="Window.padNav ListBox.tileGrid:focus-within ListBoxItem:selected">
+  <Style Selector="Window:not(.padNav) ListBox.tileGrid ListBoxItem:selected,
+                   Window.padNav ListBox.tileGrid:focus-within ListBoxItem:selected">
     <Setter Property="RenderTransform" Value="scale(1.04)" />
     <Setter Property="ZIndex" Value="3" />
   </Style>
