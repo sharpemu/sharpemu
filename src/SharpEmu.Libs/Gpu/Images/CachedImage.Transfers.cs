@@ -348,6 +348,10 @@ public sealed unsafe partial class CachedImage
         VulkanSynchronization.PipelineBarrier(_device.Vk,command, PipelineStageFlags.TransferBit, PipelineStageFlags.AllCommandsBit, DependencyFlags.ByRegionBit, 0, null, 1, &bufferBarrier, 0, null);
     }
 
+    // The texels on a side of one block: 4 for the BC formats, 1 for the others.
+    private static uint CompressedBlockSide(Format format) =>
+        format is >= Format.BC1RgbUnormBlock and <= Format.BC7SrgbBlock ? 4u : 1u;
+
     private static (uint SourceLayers, uint DestinationLayers) SanitizeCopyLayers(CachedImage source, CachedImage destination, uint depth)
     {
         var sourceType = source.Backing.ImageType;
@@ -392,12 +396,17 @@ public sealed unsafe partial class CachedImage
         var sourceAspect = ViewFormatRules.FullAspects(source.Backing.Format) & ~ImageAspectFlags.StencilBit;
         var destinationAspect = ViewFormatRules.FullAspects(Backing.Format) & ~ImageAspectFlags.StencilBit;
         var copies = new ImageCopy[levels];
+        var sourceBlock = CompressedBlockSide(source.Backing.Format);
+        var destinationBlock = CompressedBlockSide(Backing.Format);
         for (uint level = 0; level < levels; level++)
         {
             // The region is the part both images have: a copy past the smaller one writes outside its memory (Little
-            // Nightmares II recreates a 251x141x64 volume at 136x77x64 and lost the device here).
-            var width = Math.Max(Math.Min(source.Backing.Extent.Width, Backing.Extent.Width) >> (int)level, 1);
-            var height = Math.Max(Math.Min(source.Backing.Extent.Height, Backing.Extent.Height) >> (int)level, 1);
+            // Nightmares II recreates a 251x141x64 volume at 136x77x64 and lost the device here). The extent counts
+            // source texels, so the destination's is scaled when one format is block-compressed and the other is not.
+            var width = Math.Min(Math.Max(source.Backing.Extent.Width >> (int)level, 1),
+                Math.Max(Backing.Extent.Width >> (int)level, 1) * sourceBlock / destinationBlock);
+            var height = Math.Min(Math.Max(source.Backing.Extent.Height >> (int)level, 1),
+                Math.Max(Backing.Extent.Height >> (int)level, 1) * sourceBlock / destinationBlock);
             var depth = Math.Max(baseDepth >> (int)level, 1);
             var (sourceLayers, destinationLayers) = SanitizeCopyLayers(source, this, depth);
             var copy = new ImageCopy
