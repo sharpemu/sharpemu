@@ -11317,7 +11317,9 @@ public static partial class Gen5SpirvTranslator
             var pointer = RelativeVectorPointer(registerIndex, out var active);
             if (!_execKnownFull) active = LogicalAnd(active, Load(_boolType, _exec));
             if (_executingWave != 0) active = LogicalAnd(active, _executingWave);
-            Store(pointer, _module.AddInstruction(SpirvOp.Select, _uintType, active, value, Load(_uintType, pointer)));
+            // A branch, not a select between the value and the element's old value: NVIDIA's compiler (610.88) loses other
+            // constant-index elements of the array after that read-modify-write through a selected index.
+            EmitConditional(active, () => Store(pointer, value));
         }
 
         private uint PackedHalfPointer(uint register) =>
