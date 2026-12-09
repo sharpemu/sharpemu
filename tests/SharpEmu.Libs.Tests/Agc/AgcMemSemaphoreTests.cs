@@ -54,9 +54,9 @@ public sealed class AgcMemSemaphoreTests
         InitializeCommandBuffer(memory);
         ctx[CpuRegister.Rdi] = CommandBufferAddress;
         ctx[CpuRegister.Rsi] = SemaphoreAddress;
-        ctx[CpuRegister.Rdx] = 6;
+        ctx[CpuRegister.Rdx] = 1;
         ctx[CpuRegister.Rcx] = 1;
-        ctx[CpuRegister.R8] = 1;
+        ctx[CpuRegister.R8] = 6;
 
         Assert.Equal(
             0,
@@ -84,9 +84,9 @@ public sealed class AgcMemSemaphoreTests
         InitializeCommandBuffer(memory);
         ctx[CpuRegister.Rdi] = CommandBufferAddress;
         ctx[CpuRegister.Rsi] = SemaphoreAddress;
-        ctx[CpuRegister.Rdx] = 7;
+        ctx[CpuRegister.Rdx] = 0;
         ctx[CpuRegister.Rcx] = 0;
-        ctx[CpuRegister.R8] = 0;
+        ctx[CpuRegister.R8] = 7;
 
         Assert.Equal(0, AgcExports.DcbMemSemaphore(ctx));
 
@@ -113,9 +113,9 @@ public sealed class AgcMemSemaphoreTests
         InitializeCommandBuffer(memory);
         ctx[CpuRegister.Rdi] = commandBufferAddress;
         ctx[CpuRegister.Rsi] = semaphoreAddress;
-        ctx[CpuRegister.Rdx] = operation;
+        ctx[CpuRegister.Rdx] = mailbox;
         ctx[CpuRegister.Rcx] = signalType;
-        ctx[CpuRegister.R8] = mailbox;
+        ctx[CpuRegister.R8] = operation;
 
         Assert.Equal(0, AgcExports.DcbMemSemaphore(ctx));
         Assert.Equal(0UL, ctx[CpuRegister.Rax]);

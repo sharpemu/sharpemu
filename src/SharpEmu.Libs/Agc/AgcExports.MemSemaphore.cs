@@ -31,9 +31,10 @@ public static partial class AgcExports
     {
         var commandBufferAddress = ctx[CpuRegister.Rdi];
         var semaphoreAddress = ctx[CpuRegister.Rsi];
-        var operation = unchecked((uint)ctx[CpuRegister.Rdx]);
+        // memSemaphore(label, MemSemaphoreWaitForMailbox, MemSemaphoreSignalType, MemSemaphoreOp).
+        var mailbox = unchecked((uint)ctx[CpuRegister.Rdx]);
         var signalType = unchecked((uint)ctx[CpuRegister.Rcx]);
-        var mailbox = unchecked((uint)ctx[CpuRegister.R8]);
+        var operation = unchecked((uint)ctx[CpuRegister.R8]);
         if (commandBufferAddress == 0 ||
             semaphoreAddress == 0 ||
             (semaphoreAddress & (sizeof(ulong) - 1)) != 0 ||
