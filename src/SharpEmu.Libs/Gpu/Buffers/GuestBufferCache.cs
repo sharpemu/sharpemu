@@ -3821,18 +3821,20 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     {
         // Only a large range goes to the arena. A small one that overlaps an arena buffer already merged to its size; one that
         // does not stays a standalone buffer, which can be host-mapped and whose memory is freed on eviction.
-        if (_arenas.TryGetValue(mappingBegin, out var existing))
+        // The arena may be the mapping's or the one over a partly mapped span that holds the mapping (see SparseSpans).
+        if (FindArena(begin, end) is { } existing)
         {
-            return end - begin >= LargeBufferSize && existing.Contains(begin, end) ? existing : null;
+            return end - begin >= LargeBufferSize ? existing : null;
         }
 
-        if (end - begin < LargeBufferSize || _arenasRefused.Contains(mappingBegin))
+        if (end - begin < LargeBufferSize || _arenasRefused.Contains(mappingBegin) || _arenas.ContainsKey(mappingBegin) ||
+            OverlapsArena(mappingBegin, mappingEnd))
         {
             return null;
         }
 
         var created = SparseGuestArena.TryCreate(_device, _scheduler, mappingBegin, mappingEnd);
-        if (created is null || !created.Contains(begin, end))
+        if (created is null || !created.Contains(begin, end) || OverlapsArena(created.Base, created.Base + created.Size))
         {
             created?.Release();
             _arenasRefused.Add(mappingBegin);
@@ -3851,7 +3853,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // One trace per distinct merged range, with no total cap.
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<(ulong Begin, ulong Size), byte> _largeBufferTraces = new();
 
-    private ResourceSlotIdentifier CreateBuffer(ulong guestAddress, ulong size)
+    // With required, the merged range must live in that arena whatever its size; Invalid when the arena cannot hold it.
+    private ResourceSlotIdentifier CreateBuffer(ulong guestAddress, ulong size, SparseGuestArena? required = null)
     {
         if (_scheduler.Current.IsInvalid)
         {
@@ -3864,9 +3867,17 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         // With sparse binding a range this large lives in one arena per mapping and nothing is trimmed. Without it, or when
         // the arena cannot take the range, a large buffer is trimmed instead of merged: the fallback.
         var mappingKnown = _backing.TryGetMappingBounds(guestAddress, out var mappingBegin, out var mappingEnd);
-        var arenaPossible = mappingKnown && SparseArenasEnabled && SparseGuestArena.IsSupported(_device) && !_arenasRefused.Contains(mappingBegin);
+        var arenaPossible = required is not null ||
+            (mappingKnown && SparseArenasEnabled && SparseGuestArena.IsSupported(_device) && !_arenasRefused.Contains(mappingBegin));
         var overlap = ResolveOverlaps(guestAddress, size, allowTrim: !arenaPossible);
-        var arena = arenaPossible ? ObtainArena(overlap.Begin, overlap.End, mappingBegin, mappingEnd) : null;
+        var arena = required is not null
+            ? required.Contains(overlap.Begin, overlap.End) ? required : null
+            : arenaPossible ? ObtainArena(overlap.Begin, overlap.End, mappingBegin, mappingEnd) : null;
+        if (required is not null && arena is null)
+        {
+            return ResourceSlotIdentifier.Invalid;
+        }
+
         if (arenaPossible && arena is null && overlap.End - overlap.Begin >= LargeBufferSize)
         {
             overlap = ResolveOverlaps(guestAddress, size);

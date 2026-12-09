@@ -412,7 +412,8 @@ internal static unsafe partial class VulkanVideoPresenter
                         continue;
                     }
 
-                    var (buffer, offset, _) = ObtainStorageBuffer(held.Address, held.Size, held.Resource, default, _dispatchProgramHash);
+                    var heldSize = held.Size;
+                    var (buffer, offset, _) = ObtainStorageBuffer(held.Address, ref heldSize, held.Resource, default, _dispatchProgramHash);
                     if (!ReferenceEquals(buffer, held.Buffer) || offset != held.Offset)
                     {
                         return DispatchHostMiss(held.Resource.Written ? 9 : 11);

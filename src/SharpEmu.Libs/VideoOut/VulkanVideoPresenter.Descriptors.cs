@@ -1626,7 +1626,9 @@ internal static unsafe partial class VulkanVideoPresenter
 
                 ref var memo = ref memos[index];
                 var remembered = memo.Address == descriptor.Address && memo.Requested == requested && memo.Spans == spans;
-                var size = remembered ? memo.Size : ClampMappedSize(descriptor.Address, requested, prepared, index);
+                // A remembered sparse range keeps its marker: its size runs over unmapped pages.
+                var sparse = remembered && memo.Buffer == GuestBufferCache.SparseBindingId;
+                var size = remembered ? memo.Size : ClampMappedSize(descriptor.Address, requested, prepared, index, out sparse);
                 PublishImagesUnderAccess(prepared.Resources.Info.Buffers[index], descriptor.Address, size);
                 if (remembered && memo.RegionStamp == _bufferCache.RegionStamp(descriptor.Address, requested))
                 {
@@ -1634,7 +1636,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     continue;
                 }
 
-                var buffer = FindBuffer(descriptor.Address, size);
+                // A sparse range has no single cache buffer until it is bound (ObtainStorageBuffer).
+                var buffer = sparse ? GuestBufferCache.SparseBindingId : FindBuffer(descriptor.Address, size);
                 sources[index] = (descriptor, buffer, size);
                 memo = new BufferSourceMemo(descriptor.Address, requested, _bufferCache.RegionStamp(descriptor.Address, requested), spans, buffer, size);
             }
@@ -1985,7 +1988,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 throw SubmissionScheduler.Fatal($"A storage buffer range or the device alignment is unsupported: buffer={slot} size=0x{size:X} alignment={alignment} hash=0x{program.Hash:X16}.");
             }
 
-            var (buffer, offset, available) = ObtainStorageBuffer(address, size, resource, bufferIdentifier, program.Hash);
+            var (buffer, offset, available) = ObtainStorageBuffer(address, ref size, resource, bufferIdentifier, program.Hash);
             var bufferHandle = buffer.Handle;
             _presenter.TraceBufferParameter(program.Hash, slot, address, size, bufferHandle.Handle, offset, resource.Written);
             var alignedOffset = offset - offset % alignment;
@@ -2002,9 +2005,31 @@ internal static unsafe partial class VulkanVideoPresenter
                 StorageBufferViewRange(size + adjustment, available + adjustment, maxRange));
         }
 
-        private (GpuBuffer Buffer, ulong Offset, ulong Available) ObtainStorageBuffer(ulong address, ulong size, BufferResource resource,
+        // size shrinks to the mapped prefix when a sparse range finds no arena.
+        private (GpuBuffer Buffer, ulong Offset, ulong Available) ObtainStorageBuffer(ulong address, ref ulong size, BufferResource resource,
             ResourceSlotIdentifier bufferIdentifier, ulong programHash)
         {
+            if (bufferIdentifier == GuestBufferCache.SparseBindingId)
+            {
+                if (_worker)
+                {
+                    throw Serial("sparse buffer", resumable: true);
+                }
+
+                if (_bufferCache.ObtainSparseBinding(address, size) is { } sparse)
+                {
+                    if (_holdingStorage)
+                    {
+                        _stageStorage.Add(new HeldStorage(address, size, resource, sparse.Buffer, sparse.Offset));
+                    }
+
+                    return sparse;
+                }
+
+                size = MappedPrefix(address, size);
+                bufferIdentifier = default;
+            }
+
             var obtained = _worker
                 ? ObtainBufferRangeForSlice(address, size, resource.Written, resource.Formatted, invalidateImages: resource.Formatted && resource.Written)
                 : (_bufferCache.ObtainBuffer(address, size, resource.Written, isTexelBuffer: resource.Formatted, bufferIdentifier, programHash) is var found
@@ -2071,7 +2096,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 var bias = 0u;
                 if (descriptor.Address != 0 && size != 0)
                 {
-                    var (buffer, offset, available) = ObtainStorageBuffer(descriptor.Address, size, info.Buffers[index], bufferIdentifier, program.Hash);
+                    var (buffer, offset, available) = ObtainStorageBuffer(descriptor.Address, ref size, info.Buffers[index], bufferIdentifier, program.Hash);
                     _presenter.TraceBufferParameter(program.Hash, index, descriptor.Address, size, buffer.Handle.Handle, offset, info.Buffers[index].Written);
                     var exact = buffer.DeviceAddress + offset;
                     bias = (uint)(exact % sizeof(uint));
