@@ -86,22 +86,12 @@ public sealed class KernelClockOverlapTests
     {
         var ctx = new CpuContext(new FakeCpuMemory(Base, 4096), Generation.Gen5);
         var handle = KernelWaitParityTests.CreateQueue(ctx);
-        ThreadPool.GetMinThreads(out var minimum, out _);
-        using var release = new ManualResetEventSlim();
-        using var started = new CountdownEvent(minimum);
-        for (var i = 0; i < minimum + 8; i++)
-        {
-            ThreadPool.UnsafeQueueUserWorkItem(_ =>
-            {
-                if (!started.IsSet) started.Signal();
-                release.Wait();
-            }, (object?)null, preferLocal: false);
-        }
+        using var pool = new ThreadPoolSaturation();
 
         GuestClockHold.Pause();
         try
         {
-            Assert.True(started.Wait(TimeSpan.FromSeconds(5)));
+            Assert.True(pool.WaitUntilSaturated(TimeSpan.FromSeconds(5)));
             KernelWaitParityTests.ArmTimer(ctx, handle, 11, 500_000);
             Thread.Sleep(80);
             GuestClockHold.Resume();
@@ -111,7 +101,7 @@ public sealed class KernelClockOverlapTests
         }
         finally
         {
-            release.Set();
+            pool.Dispose();
             if (GuestClockHold.Paused) GuestClockHold.Resume();
             ctx[CpuRegister.Rdi] = handle;
             Equeue.KernelDeleteEqueue(ctx);
@@ -123,21 +113,11 @@ public sealed class KernelClockOverlapTests
     {
         var ctx = new CpuContext(new FakeCpuMemory(Base, 4096), Generation.Gen5);
         var handle = KernelWaitParityTests.CreateQueue(ctx);
-        ThreadPool.GetMinThreads(out var minimum, out _);
-        using var release = new ManualResetEventSlim();
-        using var started = new CountdownEvent(minimum);
-        for (var i = 0; i < minimum + 8; i++)
-        {
-            ThreadPool.UnsafeQueueUserWorkItem(_ =>
-            {
-                if (!started.IsSet) started.Signal();
-                release.Wait();
-            }, (object?)null, preferLocal: false);
-        }
+        using var pool = new ThreadPoolSaturation();
 
         try
         {
-            Assert.True(started.Wait(TimeSpan.FromSeconds(5)));
+            Assert.True(pool.WaitUntilSaturated(TimeSpan.FromSeconds(5)));
             var start = Stopwatch.GetTimestamp();
             KernelWaitParityTests.ArmTimer(ctx, handle, 13, 20_000_000);
             KernelWaitParityTests.SetWait(ctx, handle, Base + 128, Base + 256, 0);
@@ -149,7 +129,7 @@ public sealed class KernelClockOverlapTests
         }
         finally
         {
-            release.Set();
+            pool.Dispose();
             ctx[CpuRegister.Rdi] = handle;
             Equeue.KernelDeleteEqueue(ctx);
         }
@@ -299,6 +279,50 @@ public sealed class KernelClockOverlapTests
             worker.Join(1500);
             ctx[CpuRegister.Rdi] = handle;
             Equeue.KernelDeleteEqueue(ctx);
+        }
+    }
+
+    // Occupies every thread-pool worker until disposed. Disposal waits for all queued items to
+    // leave: disposing the events while a late item still waits on them crashes the test host.
+    private sealed class ThreadPoolSaturation : IDisposable
+    {
+        private readonly ManualResetEventSlim _release = new();
+        private readonly CountdownEvent _started;
+        private readonly CountdownEvent _finished;
+        private bool _disposed;
+
+        public ThreadPoolSaturation()
+        {
+            ThreadPool.GetMinThreads(out var minimum, out _);
+            var count = minimum + 8;
+            _started = new CountdownEvent(minimum);
+            _finished = new CountdownEvent(count);
+            for (var i = 0; i < count; i++)
+            {
+                ThreadPool.UnsafeQueueUserWorkItem(_ =>
+                {
+                    try
+                    {
+                        // Two items can both see a count of one; only the first may take it.
+                        try { _started.Signal(); } catch (InvalidOperationException) { }
+                        _release.Wait();
+                    }
+                    finally { _finished.Signal(); }
+                }, (object?)null, preferLocal: false);
+            }
+        }
+
+        public bool WaitUntilSaturated(TimeSpan timeout) => _started.Wait(timeout);
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _release.Set();
+            _finished.Wait();
+            _release.Dispose();
+            _started.Dispose();
+            _finished.Dispose();
         }
     }
 }
