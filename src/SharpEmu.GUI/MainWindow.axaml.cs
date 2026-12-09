@@ -2122,6 +2122,11 @@ public partial class MainWindow : Window
                         continue;
                     }
 
+                    if (IsLooseExecutable(fullPath) && !HasGameParameters(fullPath))
+                    {
+                        continue;
+                    }
+
                     // A package that is a patch or DLC, or unreadable, stays hidden.
                     if (file.EndsWith(".pkg", StringComparison.OrdinalIgnoreCase) && !IsBasePackage(fullPath))
                     {
@@ -2141,6 +2146,15 @@ public partial class MainWindow : Window
         games.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase));
         AddBundledDemo(games, excludedPaths);
         return games;
+    }
+
+    private static bool IsLooseExecutable(string path) =>
+        Path.GetFileName(path).Equals("eboot.bin", StringComparison.OrdinalIgnoreCase);
+
+    private static bool HasGameParameters(string executablePath)
+    {
+        var sceSys = Path.Combine(Path.GetDirectoryName(executablePath) ?? string.Empty, "sce_sys");
+        return File.Exists(Path.Combine(sceSys, "param.json")) || File.Exists(Path.Combine(sceSys, "param.sfo"));
     }
 
     private static void AddBundledDemo(List<GameEntry> games, IReadOnlySet<string> excludedPaths)
