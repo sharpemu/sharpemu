@@ -182,6 +182,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             Volatile.Write(ref _shaderPrewarmTotal, pending.Count + graphics.Count);
+            SetShaderPrewarmDue(pending.Count(static item => item.StartBy <= ShaderPrewarmHoldHorizonSeconds));
             Volatile.Write(ref _shaderPrewarmProgress, 0);
             Volatile.Write(ref _shaderPrewarmComputeTotal, pending.Count);
             Interlocked.Add(ref _shaderPrewarmGraphicsTotal, graphics.Count);
@@ -204,9 +205,17 @@ internal static unsafe partial class VulkanVideoPresenter
                     },
                     mayWait =>
                     {
-                        if (!work.TryTake(() => _shaderPrewarmStopping, out var item, out var gate, mayWait))
+                        (ComputePrewarmRecord Record, ShaderCodeCapture Code, float StartBy) item;
+                        SemaphoreSlim? gate;
+                        // The hold's deferral (ShaderPrewarmDefersNow) looks at the record the worker takes: between a look
+                        // at the next record and the take, another worker can take it and leave a later one first.
+                        lock (work)
                         {
-                            return false;
+                            if ((work.TryPeek(out var next) && ShaderPrewarmDefersNow(next.StartBy)) ||
+                                !work.TryTake(() => _shaderPrewarmStopping, out item, out gate, mayWait))
+                            {
+                                return false;
+                            }
                         }
 
                         bool compiled;
@@ -225,6 +234,10 @@ internal static unsafe partial class VulkanVideoPresenter
                         finally
                         {
                             work.Release(gate);
+                            if (item.StartBy <= ShaderPrewarmHoldHorizonSeconds)
+                            {
+                                NoteShaderPrewarmDueDone();
+                            }
                         }
 
                         if (compiled)
@@ -248,8 +261,32 @@ internal static unsafe partial class VulkanVideoPresenter
             return true;
         }
 
-        // The compute and graphics prewarms share one pool of below-normal threads.
-        private PrewarmPool PrewarmWorkers => _prewarmPool ??= new PrewarmPool(() => _shaderPrewarmStopping);
+        // The compute and graphics prewarms share one pool of below-normal threads. It stops at teardown, or once it has run
+        // beside the game for its budget (ShaderPrewarmBackgroundBudget); teardown finishes the lanes either way.
+        private PrewarmPool PrewarmWorkers => _prewarmPool ??= new PrewarmPool(
+            () => _shaderPrewarmStopping || BackgroundPrewarmSpent(), static () => ShaderPrewarmInBackground,
+            static start => ShaderPrewarmDefersNow(start));
+
+        private int _shaderPrewarmBackgroundEnded;
+
+        private bool BackgroundPrewarmSpent()
+        {
+            if (!ShaderPrewarmBackgroundSpent)
+            {
+                return false;
+            }
+
+            if (Interlocked.Exchange(ref _shaderPrewarmBackgroundEnded, 1) == 0)
+            {
+                Console.Error.WriteLine(
+                    $"[LOADER][INFO] Shader prewarm: background budget of {ShaderPrewarmBackgroundBudget.TotalSeconds:F0}s spent, " +
+                    $"stopping: compute {Volatile.Read(ref _shaderPrewarmComputeDone)}/{Volatile.Read(ref _shaderPrewarmComputeTotal)} " +
+                    $"graphics {Volatile.Read(ref _shaderPrewarmGraphicsDone)}/{Volatile.Read(ref _shaderPrewarmGraphicsTotal)}, " +
+                    $"{_prewarmPool?.Running ?? 0} still compiling. The rest compile at first use.");
+            }
+
+            return true;
+        }
 
         // The whole pipelines sessions created (RecordGraphics), built again with their stage programs. Each one goes to the
         // device pipeline cache, where the session's creation of the same pipeline finds the driver's compile; the stage
@@ -450,7 +487,6 @@ internal static unsafe partial class VulkanVideoPresenter
                 Environment.GetEnvironmentVariable("SHARPEMU_WAVE64_HALF_MASKS"),
                 Environment.GetEnvironmentVariable("SHARPEMU_WAVE64_LANE_LOCAL"),
                 Environment.GetEnvironmentVariable("SHARPEMU_WAVE64_PAIRED"),
-                Environment.GetEnvironmentVariable("SHARPEMU_GRAPHICS_PARTIAL_LANES"),
                 Environment.GetEnvironmentVariable("SHARPEMU_SHADER_MAX_STEPS"),
                 Environment.GetEnvironmentVariable("SHARPEMU_STRUCTURED_CF"),
                 Environment.GetEnvironmentVariable("SHARPEMU_STRUCTURED_FORWARD_BLOCKS"),
@@ -637,6 +673,36 @@ internal static unsafe partial class VulkanVideoPresenter
             return true;
         }
 
+        // The prewarm's pipeline for this module and layout once its compile, if the prewarm is running one, ends; null when
+        // the prewarm builds none. The pipeline keeps to the requester's layouts: the handover key holds the set signature,
+        // heap use and subgroup size, so they are defined the same, and the prewarm's own layouts go.
+        private Pipeline? JoinPrewarmedComputePipeline(ulong module, List<DescriptorSetLayoutBinding> bindings, bool usesPushDescriptors,
+            bool bindlessHeap, uint requiredSubgroupSize)
+        {
+            if (!_shaderModuleCacheIdentities.TryGetValue(module, out var identity) ||
+                !_computePrewarmBuilds.TryGetValue(
+                    ComputeHandoverKey(identity, SetSignature(bindings, usesPushDescriptors), bindlessHeap, requiredSubgroupSize),
+                    out var build))
+            {
+                return null;
+            }
+
+            // On the request's compile thread, off the command stream, as its own compile would run.
+            build.Task.Wait();
+
+            if (!TakePrewarmedComputePipeline(module, bindings, usesPushDescriptors, bindlessHeap, requiredSubgroupSize, out var prewarmed))
+            {
+                return null;
+            }
+
+            Interlocked.Increment(ref _prewarmedComputeJoined);
+            _vk.DestroyPipelineLayout(_device, prewarmed.Layout, null);
+            _vk.DestroyDescriptorSetLayout(_device, prewarmed.SetLayout, null);
+            return prewarmed.Pipeline;
+        }
+
+        private int _prewarmedComputeJoined;
+
         private void DestroyPrewarmedComputePipeline(PrewarmedComputePipeline prewarmed)
         {
             _vk.DestroyPipeline(_device, prewarmed.Pipeline, null);
@@ -660,7 +726,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var taken = Volatile.Read(ref _prewarmedComputeTaken);
             if (taken + unclaimed != 0)
             {
-                Console.Error.WriteLine($"[LOADER][INFO] Prewarmed compute pipelines: taken={taken} unclaimed={unclaimed}");
+                Console.Error.WriteLine($"[LOADER][INFO] Prewarmed compute pipelines: taken={taken} joined={Volatile.Read(ref _prewarmedComputeJoined)} unclaimed={unclaimed}");
             }
         }
 

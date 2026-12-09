@@ -5,10 +5,14 @@ namespace SharpEmu.ShaderCompiler.Vulkan;
 
 public static partial class Gen5SpirvTranslator
 {
-    // SHARPEMU_SHARED_DEVICE_LOADS (on by default; =0 turns it off): a compact program reads each device dword through
-    // one DontInline function (page lookup, fault report, fallback load) instead of emitting that sequence at every
-    // load. Inline, the sequences can make the driver's compiler take a minute or more for one large outlined call
-    // body, which compiles in seconds this way, and they lengthen the program's GPU submissions. Tests may set it.
+    // SHARPEMU_SHARED_DEVICE_LOADS (on by default; =0 turns it off): a linked program (shader calls) reads each device
+    // dword through one DontInline function (page lookup, fault report, fallback load) instead of emitting that sequence
+    // at every load. Inline, the sequences can make the driver's compiler take a minute or more for one large outlined
+    // call body, which compiles in seconds this way, and they lengthen the program's GPU submissions. Other compact
+    // programs read inline: a call returns its dword, so each load waits for the one before it, and a program that
+    // walks dependent loads in one wave pays every page lookup and load latency in turn (Ghost of Yotei 02.002 on an
+    // RTX 3080: a one-workgroup triangle search, 6 serialized calls per triangle where the guest keeps 2 rounds of loads
+    // in flight, ran 5.0 ms per dispatch through the calls, 2.3 ms inline). Tests may set it.
     public static bool SharedDeviceLoads { get; set; } =
         !string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_SHARED_DEVICE_LOADS"), "0", StringComparison.Ordinal);
 
@@ -24,10 +28,14 @@ public static partial class Gen5SpirvTranslator
     {
         private uint _deviceDwordFunction;
 
-        // Whether this program's compact device dword loads go through the shared function.
-        private bool UsesSharedDeviceLoads =>
+        // Whether this compact program's device-address write marks go through the shared function (a store waits for
+        // nothing, so the call costs no load latency).
+        private bool UsesSharedDeviceWriteMarks =>
             SharedDeviceLoads && _compactMemoryAccess && _pageTable != 0 && _deviceAddressFaultPage != 0 &&
             !_request.TraceDeviceAddressFaults;
+
+        // Whether this program's compact device dword loads go through the shared function: a linked program's only.
+        private bool UsesSharedDeviceLoads => UsesSharedDeviceWriteMarks && _linkedProgram;
 
         // One dword through the page table, in the shared function: allowed gates the load (a refused dword reads zero),
         // report gates the report of a missing page, as ResolveCompactDeviceAddress's reportFault does.

@@ -577,10 +577,25 @@ public static partial class ImageRequestBuilders
     // After the lookup: a stencil association redirects to its depth owner; the view rules run on the owner.
     public static ResourceSlotIdentifier ValidateTextureOwner(GuestImageCache cache, ResourceSlotIdentifier imageIdentifier, in TextureRequestResolution resolution)
     {
-        var image = cache.PeekImage(imageIdentifier) ?? throw SubmissionScheduler.Fatal($"The texture owner was released: image={imageIdentifier.Index}.");
-        if (image.DepthOwner.IsValid)
+        var image = cache.PeekImage(imageIdentifier);
+        var depthOwner = image?.DepthOwner ?? ResourceSlotIdentifier.Invalid;
+        if (depthOwner.IsValid)
         {
-            return image.DepthOwner;
+            return depthOwner;
+        }
+
+        // A render worker resolves the owner after its lookup, while the render thread goes on changing the cache: the
+        // stencil plane record it found can be released in between (its depth names another plane or is deleted). The
+        // record then has no depth, and no format of its own to be viewed by. The worker leaves the item to the render
+        // thread, whose lookup sees the cache as it is.
+        if (SubmissionScheduler.ReadOnlyThread && (image is null || image.Description.PixelFormat == Format.Undefined))
+        {
+            throw SubmissionScheduler.ReadOnlyViolation("texture released after its lookup");
+        }
+
+        if (image is null)
+        {
+            throw SubmissionScheduler.Fatal($"The texture owner was released: image={imageIdentifier.Index}.");
         }
 
         var storage = resolution.Request.Role == ImageRole.StorageImage;

@@ -204,7 +204,7 @@ public sealed partial class ShaderResourcePlan
     public HeapRecordSource HeapRecordSourceOf(HeapRecordAccess record)
     {
         var heap = DescriptorSources[(int)record.Source].Heap!;
-        return new HeapRecordSource(heap.HeapSource, record.Sampler, heap.Immediate, heap.R128);
+        return new HeapRecordSource(heap.HeapSource, record.Sampler, heap.Immediate, heap.R128, heap.PointeeOffset);
     }
 
     // That view's number among HeapRecordSources.
@@ -243,6 +243,11 @@ public sealed partial class ShaderResourcePlan
     // selector's always does, instead of failing the materialization. Set once by the program cache when such a table
     // cannot be read from the bindless heap; tables of one kind materialize the same either way.
     public bool NullIncompatibleImageCandidates { get; set; }
+
+    // A lane-chosen indirect image table too large to enumerate fails the materialization (OversizedImageTable) instead of
+    // reading as null, so the program cache can plan it again with heap records, which read the descriptor at run time.
+    // Set by the cache for a host with a bindless heap; NullIncompatibleImageCandidates then restores the null read.
+    public bool ReplanOversizedImageTables { get; set; }
 
     public static ShaderResourcePlan Extract(Gen5ShaderProgram program, ShaderStage stage, ulong hash, uint userDataBase, uint userDataCount,
         IReadOnlySet<uint>? fixedFunctionVertexLoads = null, Action<ShaderResourcePlan>? beforeResourceTracking = null, uint waveSize = 64,
@@ -327,6 +332,15 @@ public sealed partial class ShaderResourcePlan
             plan.Info.UsesCallMarks = true;
         // Storage image selects as shader data (RuntimeImageSwizzle, SHARPEMU_RUNTIME_IMAGE_SWIZZLE unless the caller says).
         plan.Info.UsesRuntimeImageSwizzles = runtimeImageSwizzles ?? RuntimeImageSwizzle.Enabled;
+        // A compute program's formatted loads read their V#'s word 3 from shader data (BindingLayout.BufferFormatsDword), so
+        // one module serves every format a dispatch binds; the specialization keeps the invalid format for these buffers.
+        // Formatted stores and the graphics stages, whose vertex and mesh loads take specialized paths, keep it baked.
+        if (stage == ShaderStage.Compute)
+        {
+            var formatSlot = 0;
+            foreach (var buffer in plan.Info.Buffers)
+                if (buffer.Formatted && !buffer.Written) buffer.FormatSlot = formatSlot++;
+        }
         plan.IndirectImages = tracked.IndirectImages;
         plan.BufferCandidateTables = tracked.BufferCandidateTables;
         plan.DynamicReads = plan.DynamicReads.Where(read => !tracked.IndirectReads.Contains(read)).ToList();

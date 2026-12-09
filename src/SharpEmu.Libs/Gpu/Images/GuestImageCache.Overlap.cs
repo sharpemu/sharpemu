@@ -243,6 +243,168 @@ public sealed partial class GuestImageCache
         destination.ClearBufferModified();
     }
 
+    // Two formats of one surface with the same layout are separate images over the same guest
+    // bytes, which the GPU writes through either of them. Before one is used, it copies the
+    // newest GPU contents among them, as unified guest memory would show them (the alias
+    // synchronization of other unified-memory emulators). Depth keeps its reinterpretation path, except for a depth image
+    // that holds the same bits as a colour alias (HoldsSameDepthBits).
+    private void SynchronizeAliases(ResourceSlotIdentifier imageIdentifier)
+    {
+        var image = _slots[imageIdentifier];
+        if (ImageDescription.IsEmptyRange(image.Description.Data))
+        {
+            return;
+        }
+
+        var newest = ResourceSlotIdentifier.Invalid;
+        var newestContents = image.ContentSequence;
+        var newestStencil = ResourceSlotIdentifier.Invalid;
+        var newestStencilContents = newestContents;
+        foreach (var aliasIdentifier in FindImagesInRange(image.Description.Data.Address, image.Description.Data.Size, pageOverlap: false))
+        {
+            // A depth image's stencil plane of exactly this span, which the GPU wrote after this
+            // image last changed, is newer than the image (the guest memory under both is stale).
+            if (aliasIdentifier != imageIdentifier && _slots.TryGet(aliasIdentifier) is { DepthOwner.IsValid: true, IsGpuModified: true } plane &&
+                plane.Description.Data == image.Description.Data && plane.ContentSequence > newestStencilContents)
+            {
+                newestStencil = aliasIdentifier;
+                newestStencilContents = plane.ContentSequence;
+            }
+
+            if (aliasIdentifier == imageIdentifier || _slots.TryGet(aliasIdentifier) is not { } alias || !alias.Registered ||
+                alias.DepthOwner.IsValid || !alias.SafeToDownload || alias.ContentSequence <= newestContents ||
+                !IsSameLayoutAlias(image.Description, alias.Description))
+            {
+                continue;
+            }
+
+            newest = aliasIdentifier;
+            newestContents = alias.ContentSequence;
+        }
+
+        if (newestStencil.IsValid && newestStencilContents > newestContents)
+        {
+            // Only an 8-bit single-level image can show the plane; its values come from the owner.
+            var owner = _slots[_slots[newestStencil].DepthOwner];
+            if (image.Backing.Exists && image.Backing.Format == Format.R8Uint && CanWriteBackStencilPlane(owner) &&
+                image.Backing.MipLevels == 1 && image.Backing.Layers == owner.Backing.Layers &&
+                image.Backing.Extent.Width <= owner.Backing.Extent.Width && image.Backing.Extent.Height <= owner.Backing.Extent.Height)
+            {
+                owner.CopyStencilStorage(image, _bufferCache.GetUtilityBuffer(GpuBufferUsage.DeviceLocal), writeBack: false);
+                // The copy is newer than guest memory, which a refresh must not paint over it.
+                TakeGpuOwnership(image);
+                image.ContentSequence = newestStencilContents;
+                return;
+            }
+        }
+
+        if (!newest.IsValid)
+        {
+            return;
+        }
+
+        CopyWholeImage(imageIdentifier, newest);
+        image.ContentSequence = newestContents;
+    }
+
+    // Whether the depth image's stencil aspect can be copied now: a single-sample native image while commands are recorded.
+    private bool CanWriteBackStencilPlane(CachedImage depth) =>
+        _scheduler.Active && !depth.DepthOwner.IsValid && depth.Description.IsDepth && depth.Description.HasStencil &&
+        depth.Backing.Exists && depth.Description.Samples == 1 && depth.Backing.Samples == 1;
+
+    private static bool IsSameLayoutAlias(in ImageDescription image, in ImageDescription alias) =>
+        (alias.IsDepth == image.IsDepth ? !alias.IsDepth : HoldsSameDepthBits(image, alias)) &&
+        alias.Data == image.Data && SameExtent(alias.Extent, image.Extent) && alias.Type == image.Type &&
+        alias.Samples == image.Samples && alias.BytesPerBlock == image.BytesPerBlock && alias.TileMode == image.TileMode &&
+        alias.Resources == image.Resources && SameMipLayout(alias, image);
+
+    // A single-sample depth image without stencil or HTile and a colour image of the format that holds its values (R32 float,
+    // R16 unorm) store the same bits in the same layout. Ghost of Yotei writes its Hi-Z pyramid as an R32 storage image and
+    // samples it with a depth comparison, which needs a depth image: replacing the one image with the other at each switch made
+    // a new image and a whole copy each time, and every bindless heap element that named the colour image resolved again
+    // (~7,000 resolutions a frame in the village). Both images stay, as two colour formats of one surface do (SynchronizeAliases).
+    private static bool HoldsSameDepthBits(in ImageDescription left, in ImageDescription right)
+    {
+        var (depth, color) = left.IsDepth ? (left.PixelFormat, right.PixelFormat) : (right.PixelFormat, left.PixelFormat);
+        return left.IsDepth != right.IsDepth && left.Samples == 1 && right.Samples == 1 &&
+               !left.HasStencil && !right.HasStencil && !left.HasMetadata && !right.HasMetadata &&
+               (depth, color) is (Format.D32Sfloat, Format.R32Sfloat) or (Format.D16Unorm, Format.R16Unorm);
+    }
+
+    // Two sizes of one surface, as a dynamic-resolution title alternates between them. A deeper volume at the same address
+    // replaces the shallower one instead (its slices share the layout).
+    private static bool IsResizeSibling(in ImageDescription image, in ImageDescription candidate) =>
+        !candidate.IsDepth && !image.IsVolume && candidate.Data.Address == image.Data.Address && candidate.Data.Size != image.Data.Size &&
+        !SameExtent(candidate.Extent, image.Extent) && candidate.Type == image.Type &&
+        candidate.Samples == image.Samples && candidate.BytesPerBlock == image.BytesPerBlock &&
+        candidate.TileMode == image.TileMode && candidate.Resources == image.Resources &&
+        candidate.PixelFormat == image.PixelFormat;
+
+    // A freshly created size of a surface copies the shared rectangle of the newest
+    // GPU-written sibling, so switching the render resolution keeps the previous
+    // frame's content instead of starting from stale guest bytes.
+    private bool SyncResizedSibling(ResourceSlotIdentifier imageIdentifier)
+    {
+        var newest = FindNewerResizedSibling(imageIdentifier);
+        if (!newest.IsValid)
+        {
+            return false;
+        }
+
+        var image = _slots[imageIdentifier];
+        var source = _slots[newest];
+        var width = Math.Min(source.Description.Extent.Width, image.Description.Extent.Width);
+        var height = Math.Min(source.Description.Extent.Height, image.Description.Extent.Height);
+        WatchImage(imageIdentifier);
+        image.CopyRegionFrom(source, 0, 0, 0, 0, width, height);
+        image.MarkGpuModified();
+        return true;
+    }
+
+    // The newest GPU-written other size of this surface that the GPU wrote after the image, when its shared rectangle can
+    // be copied. Sizes share their start address, so only the images over the first byte are candidates.
+    private ResourceSlotIdentifier FindNewerResizedSibling(ResourceSlotIdentifier imageIdentifier)
+    {
+        var image = _slots[imageIdentifier];
+        if (image.Description.IsDepth || ImageDescription.IsEmptyRange(image.Description.Data) ||
+            image.Description.Resources.Layers != 1 || image.Backing.Samples != 1)
+        {
+            return ResourceSlotIdentifier.Invalid;
+        }
+
+        var newest = ResourceSlotIdentifier.Invalid;
+        var newestWrite = image.GpuWriteSequence;
+        foreach (var candidateIdentifier in FindImagesInRange(image.Description.Data.Address, 1, pageOverlap: false))
+        {
+            if (candidateIdentifier == imageIdentifier || _slots.TryGet(candidateIdentifier) is not { } candidate || !candidate.Registered ||
+                candidate.DepthOwner.IsValid || candidate.GpuWriteSequence <= newestWrite || !candidate.IsGpuModified ||
+                !IsResizeSibling(image.Description, candidate.Description))
+            {
+                continue;
+            }
+
+            newest = candidateIdentifier;
+            newestWrite = candidate.GpuWriteSequence;
+        }
+
+        if (!newest.IsValid)
+        {
+            return ResourceSlotIdentifier.Invalid;
+        }
+
+        var source = _slots[newest];
+        // Newer guest bytes reach the image through its own refresh; copying the sibling
+        // would paint stale GPU contents over them.
+        if (source.Backing.Format != image.Backing.Format || source.IsBufferModified || source.IsCpuDirty || image.IsBufferModified ||
+            Math.Min(source.Description.Extent.Width, image.Description.Extent.Width) == 0 ||
+            Math.Min(source.Description.Extent.Height, image.Description.Extent.Height) == 0)
+        {
+            return ResourceSlotIdentifier.Invalid;
+        }
+
+        return newest;
+    }
+
     private void CopyIntoMip(ResourceSlotIdentifier destinationImageIdentifier, ResourceSlotIdentifier sourceImageIdentifier, uint mip, uint layer)
     {
         RefreshCopySource(sourceImageIdentifier);
@@ -400,6 +562,14 @@ public sealed partial class GuestImageCache
             return ResourceSlotIdentifier.Invalid;
         }
 
+        // The comparison texture of a colour image the bindless heap names becomes a same-layout alias of it (inserted and
+        // linked by the lookup). Other colour images are still replaced, so they keep one image and its memory.
+        if (role == ImageRole.Texture && requested.IsDepth && cached.HeapChanged is not null && IsSameLayoutAlias(requested, cachedInfo))
+        {
+            _depthBitsColor = cached;
+            return ResourceSlotIdentifier.Invalid;
+        }
+
         if (!DepthOverlapRecreates(requested, role, cached, exactFormat))
         {
             return cachedImageIdentifier;
@@ -495,6 +665,8 @@ public sealed partial class GuestImageCache
             var plane = _slots[id];
             if (plane.DepthOwner != depthId || plane.Description.Data != range || !plane.IsGpuModified ||
                 plane.IsDefinitelyCpuDirty || plane.IsBufferModified || plane.RawWriteAfterGpuWrite) continue;
+            // The release of the depth copies the plane into this proxy's own image (KeepStencilPlanesInProxies).
+            if (ProxyHoldsStencilNatively(plane, depth)) continue;
 
             var info = StencilPlaneDescription(plane, depth);
             info.PixelFormat = Format.R8Uint;
@@ -551,6 +723,14 @@ public sealed partial class GuestImageCache
 
     // The target the serial lookup kept apart from the requested one, linked to the image the lookup ends with.
     private CachedImage? _keptApartTarget;
+
+    // The colour image the serial lookup keeps beside the depth image it ends with (DepthBitsAlias).
+    private CachedImage? _depthBitsColor;
+
+    // Whether the other image of a depth/colour pair holds newer contents, which a use of this one must first copy
+    // (SynchronizeAliases in AcquireTextureCore). A remembered acquisition or a bindless heap element cannot skip that copy.
+    internal static bool HasNewerDepthBitsAlias(CachedImage image) =>
+        image.DepthBitsAlias is { Registered: true } alias && alias.ContentSequence > image.ContentSequence;
 
     // The kept-apart target of the other kind that the GPU wrote after this image, for a read that is neither target.
     private static CachedImage? NewerKeptAlias(ImageRole role, CachedImage image) =>
@@ -651,6 +831,20 @@ public sealed partial class GuestImageCache
                 requested.Extent.Depth >= cachedInfo.Extent.Depth && ViewFormatRules.AreCompatible(cachedInfo.PixelFormat, requested.PixelFormat))
             {
                 return new OverlapResolution(GrowImage(requested, cachedImageIdentifier));
+            }
+
+            // Dynamic resolution: the same surface at another size. Both sizes stay alive,
+            // and the lookup syncs the requested one from the most recently written sibling,
+            // so a size switch neither drops the other image nor reuses it with the wrong
+            // extent (which would paint the target at a mismatched resolution). An equal
+            // allocation re-described with another extent is the growth case above, not a
+            // resolution switch, and so is a deeper volume, whose slices share the layout.
+            if (!requested.IsVolume && requested.Data.Size != cachedInfo.Data.Size && requested.PixelFormat == cachedInfo.PixelFormat &&
+                requested.Type == cachedInfo.Type && requested.Samples == cachedInfo.Samples &&
+                requested.TileMode == cachedInfo.TileMode && requested.Resources == cachedInfo.Resources &&
+                !SameExtent(requested.Extent, cachedInfo.Extent))
+            {
+                return new OverlapResolution(ResourceSlotIdentifier.Invalid);
             }
 
             if (requested.PixelFormat != cachedInfo.PixelFormat || requested.Data.Size <= cachedInfo.Data.Size)
@@ -881,26 +1075,7 @@ public sealed partial class GuestImageCache
             throw SubmissionScheduler.Fatal($"A stencil association needs a depth/stencil image: address=0x{depth.Description.Data.Address:X16} format={(int)depth.Description.PixelFormat}.");
         }
 
-        // The depth image keeps its own plane record. Another image over the same memory, made after that record, holds
-        // older bytes of the plane (its own, or the guest's that a new record uploads): adopting it would put them over the
-        // stencil the GPU wrote.
-        var association = ResourceSlotIdentifier.Invalid;
-        foreach (var imageIdentifier in FindImagesInRange(stencil.Address, stencil.Size, pageOverlap: false))
-        {
-            var owner = _slots.TryGet(imageIdentifier);
-            if (owner != null && owner.Description.Data == stencil &&
-                (owner.Description.Extent.Equals(depth.Description.Extent) || owner.HoldsSplitStencil &&
-                    owner.Description.Extent.Width == depth.Description.Extent.Width && owner.Description.Extent.Height <= depth.Description.Extent.Height &&
-                    owner.Description.Resources.Layers == depth.Description.Resources.Layers))
-            {
-                association = imageIdentifier;
-                if (owner.DepthOwner == depthImageIdentifier)
-                {
-                    break;
-                }
-            }
-        }
-
+        var association = FindStencilAssociation(depthImageIdentifier, depth, stencil);
         if (!association.IsValid)
         {
             var description = ImageDescription.Create();
@@ -932,6 +1107,12 @@ public sealed partial class GuestImageCache
         {
             UnwatchImage(association);
         }
+        if (record.DepthOwner.IsValid && record.DepthOwner != depthImageIdentifier)
+        {
+            // Another depth's aspect holds the plane: its bytes go to guest memory, and this depth loads them from there.
+            ReleaseStencilProxy(association, StencilProxyFate.Keep);
+        }
+
         record.HoldsSplitStencil = false;
         record.AssociateDepth(depthImageIdentifier);
         return association;

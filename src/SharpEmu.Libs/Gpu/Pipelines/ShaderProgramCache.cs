@@ -187,6 +187,10 @@ internal sealed class ProgramSourceEntry
     public bool StoresUniformValues { get; init; }
     public EmbeddedVertexFetchPlan? EmbeddedFetch { get; init; }
     public ShaderVertexInput[] VertexInputs { get; init; } = [];
+
+    // The prewarm list position of a stage record the program prefetch planned this entry from, until a lookup first takes
+    // it; -1 for an entry the stream created or one already taken (ShaderProgramCache.Prefetch.cs).
+    public int PrefetchPosition = -1;
     private ProgramPermutation[] _permutations = [];
 
     public IReadOnlyList<ProgramPermutation> Permutations => Volatile.Read(ref _permutations);
@@ -740,8 +744,9 @@ internal sealed partial class ShaderProgramCache
         using (GuestClockHold.Scope.Begin())
         using (HostCompileStall.Shared.Begin())
         {
-            // A failed link or translation is reported by the next resolve, as it is without the wait.
-            _ = Task.WaitAny(work);
+            // A failed link or translation is reported by the next resolve, as it is without the wait. On the window's
+            // thread the window keeps reading its messages meanwhile.
+            HostWindowPump.Wait(work);
         }
 
         var waited = System.Diagnostics.Stopwatch.GetTimestamp() - started;
@@ -764,6 +769,17 @@ internal sealed partial class ShaderProgramCache
             }
         }
 
+        // A program the prefetch is planning now is taken from it rather than planned a second time.
+        if (entry is null && WaitForPrefetch(source, options))
+        {
+            entry = FindEntry(source, options, out key);
+        }
+
+        if (entry is not null)
+        {
+            NotePrefetchedUse(entry);
+        }
+
         var sourceWasCached = entry is not null;
         if (RenderTrace.Enabled && RenderTrace.Pipeline())
         {
@@ -772,6 +788,7 @@ internal sealed partial class ShaderProgramCache
 
         if (entry is null)
         {
+            var created = false;
             // The stream waits while its program is planned: the guest clock stands still, and the draw waits as it waits
             // for a pipeline compile.
             using var clockHold = _speculative ? default : GuestClockHold.Scope.Begin();
@@ -796,7 +813,13 @@ internal sealed partial class ShaderProgramCache
                     key = BuildProgramKey(source);
                     _programs.TryAdd(key, entry);
                     ShaderCacheCounters.CountProgram();
+                    created = true;
                 }
+            }
+
+            if (created)
+            {
+                NoteCreatedProgram(source);
             }
         }
 
@@ -907,10 +930,11 @@ internal sealed partial class ShaderProgramCache
                 }
 
                 if (!materialized &&
-                    (materializationFailure is ResourceMaterializationFailure.IncompatibleImageCandidates or ResourceMaterializationFailure.ImageCapacityExceeded ||
+                    (materializationFailure is ResourceMaterializationFailure.IncompatibleImageCandidates or ResourceMaterializationFailure.ImageCapacityExceeded
+                        or ResourceMaterializationFailure.OversizedImageTable ||
                      materializedPlan.IndirectImages.Count != 0) &&
                     preparation is null && PreferHeapRecords(source, options, entry,
-                        materializationFailure is ResourceMaterializationFailure.IncompatibleImageCandidates or ResourceMaterializationFailure.ImageCapacityExceeded
+                        materializationFailure is ResourceMaterializationFailure.IncompatibleImageCandidates or ResourceMaterializationFailure.ImageCapacityExceeded or ResourceMaterializationFailure.OversizedImageTable
                             ? "its image table selects more images than a draw can bind"
                             : "its image table cannot be enumerated on the host"))
                 {
@@ -922,7 +946,7 @@ internal sealed partial class ShaderProgramCache
                         out materializationFailure, captureIndirectImageFailure);
                 }
 
-                if (!materialized && materializationFailure == ResourceMaterializationFailure.IncompatibleImageCandidates &&
+                if (!materialized && materializationFailure is ResourceMaterializationFailure.IncompatibleImageCandidates or ResourceMaterializationFailure.OversizedImageTable &&
                     !entry.Plan.NullIncompatibleImageCandidates)
                 {
                     // No heap record serves the table, and an image of another kind cannot share its binding. That image
@@ -969,7 +993,8 @@ internal sealed partial class ShaderProgramCache
                     }
 
                     var message = $"The shader resources could not be materialized: stage={source.Label} hash=0x{source.Hash:X16} shader=0x{source.Address:X16} reason={materializationFailure} trail={ResourceMaterializer.FailureTrail()}.";
-                    if (materializationFailure is ResourceMaterializationFailure.IncompatibleImageCandidates or ResourceMaterializationFailure.ImageCapacityExceeded)
+                    if (materializationFailure is ResourceMaterializationFailure.IncompatibleImageCandidates or ResourceMaterializationFailure.ImageCapacityExceeded
+                        or ResourceMaterializationFailure.OversizedImageTable)
                         throw new ShaderProgramRejectedException(message);
                     throw SubmissionScheduler.Fatal(message);
                 }
@@ -1279,7 +1304,8 @@ internal sealed partial class ShaderProgramCache
             {
                 // The draw waits while its permutation is translated, as it waits for a pipeline compile.
                 using var stall = HostCompileStall.Shared.Begin();
-                permutation = CompilePermutation(source, options, entry, specialization, pushDataCursor, programKey, sourceWasCached, snapshot);
+                permutation = CompilePermutation(source, options, entry, specialization, pushDataCursor, programKey, sourceWasCached, snapshot,
+                    TakePrefetchedTranslation(entry, materializedPlan, specialization, pushDataCursor));
             }
 
             entry.AddPermutation(permutation);
@@ -1779,6 +1805,7 @@ internal sealed partial class ShaderProgramCache
                     state.Add(output.ExportTarget);
                     state.Add(output.Index);
                     state.Add(output.DualSourceAlpha ? 1u : 0u);
+                    state.Add((uint)output.ObjectId);
                 }
                 if (options.PixelPerPixelSampleInputs) state.Add(PerPixelSampleInputsIdentity);
                 if (options.PixelSampleZeroState != 0)
@@ -1819,8 +1846,9 @@ internal sealed partial class ShaderProgramCache
     }
 
     private ShaderResourcePlan ExtractPlan(ShaderSource source, StageCompileOptions options, Gen5ShaderProgram program,
-        EmbeddedVertexFetchPlan? fetch, bool preferHeapRecords, bool dumpPlanning) =>
-        ShaderResourcePlan.Extract(program, source.Stage, source.Hash, source.UserDataBase, (uint)source.UserData.Length,
+        EmbeddedVertexFetchPlan? fetch, bool preferHeapRecords, bool dumpPlanning)
+    {
+        var plan = ShaderResourcePlan.Extract(program, source.Stage, source.Hash, source.UserDataBase, (uint)source.UserData.Length,
             fetch?.Loads.Select(load => load.Pc).ToHashSet(),
             beforeResourceTracking: dumpPlanning ? resourcePlan => ShaderPlanningDump.WriteGraph(source, resourcePlan) : null,
             // Resource planning must use the guest wave size of shader compilation.
@@ -1837,6 +1865,10 @@ internal sealed partial class ShaderProgramCache
             normalizeImageDescriptor: ImageNormalizer(source.Registered.Frontend),
             imageNormalizationVersion: source.Registered.Frontend?.ImageNormalizationVersion,
             preferHeapRecords: preferHeapRecords);
+        // An image table too large to enumerate is replanned with heap records (see PreferHeapRecords) before it reads as null.
+        plan.ReplanOversizedImageTables = _host.SupportsBindlessHeap;
+        return plan;
+    }
 
     // Whether this draw's indexed image layout differs from the first one the program used; the first draw records its own.
     private static bool IndexedLayoutChanged(ProgramSourceEntry entry, ResourceSpecialization specialization)
@@ -2155,7 +2187,8 @@ internal sealed partial class ShaderProgramCache
         {
             var resources = ResourceMaterializer.ApplyTo(plan, specialization);
             var layout = AllocateLayout(program, plan, resources, userDataBase, userDataCount, pushDataCursor, info.DispatchThreadDimensions,
-                usesBufferLengths: usesBufferLengths, usesTessellationData: usesTessellationData);
+                usesBufferLengths: usesBufferLengths, usesTessellationData: usesTessellationData,
+                usesLocalDataShareSpill: SpillsLocalDataShare(info, tessellationHull, _host.MaxComputeSharedMemoryBytes));
             var request = BuildComputeRequest(plan, resources, layout, info, systemRegisters, sharedInt64Atomics, execGuardElision,
                 signedZeroInfNanPreserve, wave64Native, subgroup32, imageInt64Atomics, bufferInt64Atomics: bufferInt64Atomics,
                 robustBufferAccess2: robustBufferAccess2, nativeFloat16Conversions: nativeFloat16, tessellationHull: tessellationHull,
@@ -2167,6 +2200,25 @@ internal sealed partial class ShaderProgramCache
         }));
         throw new ShaderProgramPendingException();
     }
+
+    // The binding layout of a new permutation (CompilePermutation); the program prefetch allocates its layouts here too.
+    private BindingLayout AllocatePermutationLayout(ShaderSource source, StageCompileOptions options, Gen5ShaderProgram program,
+        ShaderResourcePlan plan, SpecializedResourceInfo resources, uint pushDataCursor) =>
+        AllocateLayout(program, plan, resources, source.UserDataBase, (uint)source.UserData.Length, pushDataCursor,
+            source.Stage == ShaderStage.Compute && options.ComputeInfo!.DispatchThreadDimensions,
+            usesMeshDrawParameters: source.Stage == ShaderStage.Mesh, pushDataAtTop: PushDataAtTop(source.Stage),
+            tableBlocks: UsesTableBlocks(source.Stage),
+            usesBufferLengths: source.Registered.Frontend?.RequiresExplicitBufferLengths ?? false,
+            usesTessellationData: options.Tessellation is not null || options.TessellationHull is not null,
+            usesObjectId: source.Stage == ShaderStage.Pixel && options.PixelOutputs.Any(static output => output.ObjectId != Gen5PixelObjectId.None),
+            usesLocalDataShareSpill: source.Stage == ShaderStage.Compute &&
+                SpillsLocalDataShare(options.ComputeInfo!, options.TessellationHull, _host.MaxComputeSharedMemoryBytes));
+
+    // The translation of a new permutation's request through the translation cache (CompilePermutation, program prefetch).
+    private bool TranslatePermutation(ShaderSource source, ProgramKey key, ResourceSpecialization specialization, BindingLayout layout,
+        ShaderCompileRequest request, out IGuestCompiledShader? compiled, out string error) =>
+        TranslationDiskCache.TryTranslate(_compiler, request,
+            TranslationDiskCache.Key(key, source.UserDataBase, specialization, layout.AllocationCursor, request), out compiled, out error);
 
     // Table blocks are for graphics stages: compute programs that read their buffers through them gave wrong results
     // or stalled, so compute programs keep descriptor buffer bindings.
@@ -2200,12 +2252,7 @@ internal sealed partial class ShaderProgramCache
             {
                 using var layoutScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramLayoutRequest);
                 resources = ResourceMaterializer.ApplyTo(plan, specialization);
-                layout = AllocateLayout(program, plan, resources, source.UserDataBase, (uint)source.UserData.Length, pushDataCursor,
-                    source.Stage == ShaderStage.Compute && options.ComputeInfo!.DispatchThreadDimensions,
-                    usesMeshDrawParameters: source.Stage == ShaderStage.Mesh, pushDataAtTop: PushDataAtTop(source.Stage),
-                    tableBlocks: UsesTableBlocks(source.Stage),
-                    usesBufferLengths: source.Registered.Frontend?.RequiresExplicitBufferLengths ?? false,
-                    usesTessellationData: options.Tessellation is not null || options.TessellationHull is not null);
+                layout = AllocatePermutationLayout(source, options, program, plan, resources, pushDataCursor);
             }
             catch (ResourcePlanException exception)
             {
@@ -2280,8 +2327,7 @@ internal sealed partial class ShaderProgramCache
         {
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramTranslation))
             {
-                translated = TranslationDiskCache.TryTranslate(_compiler, request,
-                    TranslationDiskCache.Key(key, source.UserDataBase, specialization, layout.AllocationCursor, request), out compiled, out error);
+                translated = TranslatePermutation(source, key, specialization, layout, request, out compiled, out error);
             }
         }
 
@@ -2673,7 +2719,8 @@ internal sealed partial class ShaderProgramCache
 
     private static BindingLayout AllocateLayout(Gen5ShaderProgram program, ShaderResourcePlan plan, SpecializedResourceInfo resources,
         uint userDataBase, uint userDataCount, uint pushDataCursor, bool usesDispatchThreadLimits, bool usesMeshDrawParameters = false,
-        bool pushDataAtTop = false, bool usesBufferLengths = false, bool usesTessellationData = false, bool tableBlocks = false) =>
+        bool pushDataAtTop = false, bool usesBufferLengths = false, bool usesTessellationData = false, bool tableBlocks = false,
+        bool usesObjectId = false, bool usesLocalDataShareSpill = false) =>
         BindingLayout.Allocate(
             resources.Info,
             BindingLayout.CollectUserDataRegisters(program, userDataBase, userDataCount, plan.Graph.ExcludedUserDataRegisters),
@@ -2687,7 +2734,14 @@ internal sealed partial class ShaderProgramCache
             callTargetCount: BindingLayout.CountCallTargets(program),
             pushDataAtTop: pushDataAtTop,
             usesBufferLengths: usesBufferLengths,
-            usesTessellationData: usesTessellationData, tableBlock: tableBlocks);
+            usesTessellationData: usesTessellationData, tableBlock: tableBlocks, usesObjectId: usesObjectId,
+            usesLocalDataShareSpill: usesLocalDataShareSpill);
+
+    // A compute program whose LDS does not fit the device's shared memory keeps it in device memory (LocalDataShareSpill). A
+    // merged hull program keeps its LDS ring path.
+    private static bool SpillsLocalDataShare(ComputeInputInfo info, Gen5TessellationHullInfo? tessellationHull,
+        uint maxComputeSharedMemoryBytes) =>
+        tessellationHull is null && LocalDataShareSpill.Required(info.LocalDataShareDwords, maxComputeSharedMemoryBytes);
 
     private static ShaderCompileRequest BuildComputeRequest(ShaderResourcePlan plan, SpecializedResourceInfo resources, BindingLayout layout,
         ComputeInputInfo info, Gen5ComputeSystemRegisters? systemRegisters, bool sharedInt64Atomics, bool execGuardElision,
@@ -2788,7 +2842,7 @@ internal sealed partial class ShaderProgramCache
             var resources = ResourceMaterializer.ApplyTo(plan, specialization);
             layout = AllocateLayout(program, plan, resources, record.UserDataBase, record.UserDataCount, record.PushDataCursor,
                 record.Info.DispatchThreadDimensions, usesBufferLengths: frontend?.RequiresExplicitBufferLengths ?? false,
-                tableBlocks: tableBlocks);
+                tableBlocks: tableBlocks, usesLocalDataShareSpill: SpillsLocalDataShare(record.Info, null, maxComputeSharedMemoryBytes));
             var request = BuildComputeRequest(plan, resources, layout, record.Info, record.SystemRegisters,
                 sharedInt64Atomics, execGuardElision, signedZeroInfNanPreserve, hostWave64Supported, hostComputeSubgroup32,
                 imageInt64Atomics, shaderDeviceClock, bufferInt64Atomics, robustBufferAccess2, nativeFloat16Conversions,
@@ -2927,7 +2981,8 @@ internal sealed partial class ShaderProgramCache
 
             layout = AllocateLayout(program, plan, resources, record.UserDataBase, record.UserDataCount, record.PushDataCursor, false,
                 usesBufferLengths: frontend?.RequiresExplicitBufferLengths ?? false,
-                tableBlocks: UsesTableBlocks(host, ShaderStage.Pixel));
+                tableBlocks: UsesTableBlocks(host, ShaderStage.Pixel),
+                usesObjectId: record.Outputs.Any(static output => output.ObjectId != Gen5PixelObjectId.None));
             var options = new StageCompileOptions
             {
                 PixelInfo = record.Info,

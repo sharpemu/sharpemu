@@ -105,6 +105,82 @@ public sealed class SubmissionSchedulerTests
         Assert.Equal(4UL, _device.Submits[1].Tick);
     }
 
+    // Staged recording: the device only hands buffers to the record thread, which submits them in call order. A
+    // deferred flush reaches it at once, each buffer under its own tick, so the GPU starts the work when it is recorded.
+    [Fact]
+    public void DeferredFlushesReachADeviceThatHandsOffSubmissionsAtOnceInOrder()
+    {
+        _device.CompleteOnSubmit = true;
+        _device.HandsOffSubmissions = true;
+        using var scheduler = NewActiveScheduler(_device, _rendering);
+        var worker = scheduler.CreateRecordingBuffer(new RecordingRenderingState());
+        scheduler.BeginRecording(worker);
+        scheduler.EndRecording(worker);
+
+        Assert.Equal(1UL, scheduler.FlushDeferred([worker]));
+        var first = Assert.Single(_device.Submits);
+        Assert.Equal(new[] { "b0", "b4" }, first.Buffers.Select(_device.Name));
+        Assert.Equal(1UL, first.Tick);
+
+        for (var flush = 2UL; flush <= 9; flush++)
+        {
+            Assert.Equal(flush, scheduler.FlushDeferred([]));
+            Assert.Equal((int)flush, _device.Submits.Count);
+            Assert.Equal(flush, _device.Submits[^1].Tick);
+            Assert.Single(_device.Submits[^1].Buffers);
+        }
+
+        Assert.Equal(10UL, scheduler.Flush());
+        Assert.Equal(10, _device.Submits.Count);
+        Assert.Single(_device.Submits[^1].Buffers);
+        Assert.Equal(Enumerable.Range(1, 10).Select(tick => (ulong)tick), _device.Submits.Select(submit => submit.Tick));
+        scheduler.Wait(10UL);
+    }
+
+    // Staged recording: the record thread holds the queue gate while it is in vkQueueSubmit2 for an earlier hand-off.
+    // The thread that records must not wait for it: every kind of flush hands its buffers off and returns, in tick order.
+    [Fact]
+    public void FlushesToADeviceThatHandsOffSubmissionsDoNotWaitForTheQueueGate()
+    {
+        _device.CompleteOnSubmit = true;
+        _device.HandsOffSubmissions = true;
+        using var scheduler = NewActiveScheduler(_device, _rendering);
+        using var held = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        var holder = new Thread(() =>
+        {
+            lock (_device.QueueGate)
+            {
+                held.Set();
+                release.Wait();
+            }
+        });
+        holder.Start();
+        held.Wait();
+        try
+        {
+            var flushes = Task.Run(() =>
+            {
+                scheduler.FlushDeferred([]);
+                scheduler.Flush();
+                scheduler.Submit();
+                scheduler.BeginCommand();
+                var bundle = new SubmitBundle();
+                bundle.AddWait(0x77, 1);
+                scheduler.Flush(bundle);
+            });
+            Assert.True(flushes.Wait(TimeSpan.FromSeconds(5)), "A flush waited for the queue gate the record thread holds.");
+            Assert.Equal(new ulong[] { 1, 2, 3, 4 }, _device.Submits.Select(submit => submit.Tick));
+        }
+        finally
+        {
+            release.Set();
+            holder.Join();
+        }
+
+        scheduler.Wait(4UL);
+    }
+
     [Fact]
     public void AnUnendedTrailingBufferIsFatal()
     {

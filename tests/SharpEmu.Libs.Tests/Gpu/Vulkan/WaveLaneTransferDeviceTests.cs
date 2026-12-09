@@ -47,8 +47,8 @@ public sealed class WaveLaneTransferDeviceTests(HeadlessVulkanFixture fixture) :
             if ((word & 0xffff) == 224) barriers++;
             offset += checked((int)(word >> 16) * 4);
         }
-        // The half-mask plan exchanges the observed mask pair once.
-        Assert.Equal(readMask ? 1 : 0, barriers);
+        // The local comparison exchanges nothing; every other mask is exchanged whole (no half-mask plan by default).
+        Assert.Equal(readMask ? 2 : 1, barriers);
         using var harness = new ImageTestHarness(vulkan);
         using var runner = new LayoutComputeRunner(harness, request, shader.Spirv);
         var output = runner.CreateBuffer(512);
@@ -117,8 +117,8 @@ public sealed class WaveLaneTransferDeviceTests(HeadlessVulkanFixture fixture) :
             if ((word & 0xffff) == 224) barriers++;
             offset += checked((int)(word >> 16) * 4);
         }
-        // A partial mask write needs a second exact-mask exchange.
-        Assert.Equal(partialWrite ? 2 : 1, barriers);
+        // Every mask is exchanged whole (no half-mask plan by default); a partial mask write needs one more exchange.
+        Assert.Equal(partialWrite ? 4 : 3, barriers);
         using var harness = new ImageTestHarness(vulkan);
         using var runner = new LayoutComputeRunner(harness, request, shader.Spirv);
         var output = runner.CreateBuffer(768);

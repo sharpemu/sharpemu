@@ -1483,6 +1483,7 @@ public static partial class ResourceMaterializer
             heaps[index] = BindlessHeapDescriptor.FromWords(view.Sampler, words[index].Dwords, view.Immediate, view.R128) with
             {
                 Demand = HeapViewDemand(plan.Hash, index),
+                PointeeOffset = view.PointeeOffset,
             };
         }
 
@@ -1635,6 +1636,12 @@ public static partial class ResourceMaterializer
         {
             failure = ResourceMaterializationFailure.ImageCapacityExceeded;
             return Fail();
+        }
+        else if (plan.ReplanOversizedImageTables && !plan.NullIncompatibleImageCandidates)
+        {
+            // The heap can read the descriptor of the record each lane picks, which no binding enumeration can.
+            failure = ResourceMaterializationFailure.OversizedImageTable;
+            return false;
         }
         else
         {
@@ -2094,7 +2101,8 @@ public static partial class ResourceMaterializer
                 Array.Clear(words);
             }
 
-            var formatted = info.Buffers[index].Formatted;
+            // A buffer whose format the shader reads at run time keeps the invalid format, whatever the dispatch binds.
+            var formatted = info.Buffers[index].Formatted && !HasRuntimeFormat(info.Buffers[index], (words[3] >> 12) & 0x7F);
             buffers.Add(new BufferSpecialization(
                 formatted ? (words[3] >> 12) & 0x7F : DescriptorConstants.InvalidFormat,
                 formatted ? words[3] & 0xFFF : DescriptorConstants.IdentityDestinationSelect));
@@ -2536,6 +2544,15 @@ public static partial class ResourceMaterializer
     {
         var canonical = RuntimeImageSwizzle.Canonical(plan, specialization);
         canonical = RuntimeDepthCompare.Canonical(plan, canonical);
+        // A record written with a run-time format baked in translates the module the session now uses.
+        for (var index = 0; index < Math.Min(plan.Info.Buffers.Count, canonical.Buffers.Count); index++)
+        {
+            var unformatted = new BufferSpecialization(DescriptorConstants.InvalidFormat, DescriptorConstants.IdentityDestinationSelect);
+            if (canonical.Buffers[index] == unformatted || !HasRuntimeFormat(plan.Info.Buffers[index], canonical.Buffers[index].DescriptorFormat))
+                continue;
+            if (ReferenceEquals(canonical, specialization)) canonical = canonical.Clone();
+            canonical.Buffers[index] = unformatted;
+        }
         if (CanUseIndependentBindings(plan, canonical))
         {
             canonical = canonical.Clone();

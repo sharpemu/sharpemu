@@ -10,12 +10,21 @@ using SharpEmu.Libs.Gpu.Scheduling;
 // to be ready at its first use. At boot the compute records need far more threads than the graphics parts, and a few
 // long compute compiles can hold every compute thread while short records due in the first seconds wait, so the threads
 // follow the deadlines instead of half going to each lane.
-internal sealed class PrewarmPool(Func<bool> stopping)
+// Once the game runs beside the prewarm (background: the hold ran out, ShaderPrewarmHoldBudget), one item runs at a time:
+// a large module's driver compile takes gigabytes, and four of them beside the game in the world ran a 32 GB host out of
+// memory (India 7757/7758).
+// defers: an item whose start it holds for waits without a worker (the hold waits for the records due before the world,
+// and an item due later would still be compiling beside the game after the release).
+internal sealed class PrewarmPool(Func<bool> stopping, Func<bool>? background = null, Func<float, bool>? defers = null)
 {
     private readonly object _gate = new();
+    private int _running;
     private readonly List<Thread> _threads = [];
     private Lane[] _lanes = [];
     private bool _started;
+
+    // The items running now; each finishes even after the pool stops.
+    internal int Running => Volatile.Read(ref _running);
 
     // Adds a lane and threads; every thread serves every lane. Threads added before Start begin there, so their first
     // turns already see every lane; threads added after it begin at once. A lane without items is finished at once.
@@ -103,13 +112,62 @@ internal sealed class PrewarmPool(Func<bool> stopping)
                 return;
             }
 
-            if (next.Run(mayWait: false) || lanes.Any(lane => lane != next && lane.TryPeek(out _) && lane.Run(mayWait: false)))
+            if (defers?.Invoke(nextStart) == true)
             {
+                lock (_gate)
+                {
+                    Monitor.Wait(_gate, 100);
+                }
+
                 continue;
             }
 
-            // Each item left waits on a busy linked caller and no other lane has one: wait for a caller.
-            next.Run(mayWait: true);
+            if (!EnterTurn())
+            {
+                return;
+            }
+
+            try
+            {
+                if (next.Run(mayWait: false) || lanes.Any(lane => lane != next && lane.TryPeek(out _) && lane.Run(mayWait: false)))
+                {
+                    continue;
+                }
+
+                // Each item left waits on a busy linked caller and no other lane has one: wait for a caller.
+                next.Run(mayWait: true);
+            }
+            finally
+            {
+                ExitTurn();
+            }
+        }
+    }
+
+    // In the background a worker waits until no other runs an item; false when the pool stops meanwhile or has stopped.
+    private bool EnterTurn()
+    {
+        lock (_gate)
+        {
+            while (background?.Invoke() == true && _running > 0)
+            {
+                if (stopping()) return false;
+                Monitor.Wait(_gate, 100);
+            }
+
+            // The item that just ended can have spent the background budget.
+            if (stopping()) return false;
+            _running++;
+            return true;
+        }
+    }
+
+    private void ExitTurn()
+    {
+        lock (_gate)
+        {
+            _running--;
+            Monitor.PulseAll(_gate);
         }
     }
 

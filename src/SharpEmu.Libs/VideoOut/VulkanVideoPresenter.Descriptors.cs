@@ -597,6 +597,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             stage.WriteDispatchThreadLimits(shaderData);
             stage.WriteMeshDrawParameters(shaderData);
+            stage.WriteObjectId(shaderData);
             stage.WriteTessellationData(shaderData);
             stage.WriteCallData(shaderData);
             return shaderData;
@@ -1048,8 +1049,12 @@ internal static unsafe partial class VulkanVideoPresenter
             _presenter.PooledTextures.Enqueue(texture);
         }
 
-        // A float view overrides integer views. Unpaired and movie-only samplers stay unclassified.
-        private static void ClassifySamplerViews(ShaderResourceInfo info, TextureResource[] images, byte[] classes)
+        // A float view overrides integer views (bit 1 integer, bit 2 float); bit 4 marks a paired view whose format cannot be
+        // min/max filtered. Unpaired and movie-only samplers stay unclassified.
+        internal const byte UnfilterableMinmaxView = 4;
+
+        private static void ClassifySamplerViews(ShaderResourceInfo info, TextureResource[] images, byte[] classes,
+            Func<Format, bool> minmaxFilterable)
         {
             Array.Clear(classes);
             if (classes.Length == 0) return;
@@ -1060,13 +1065,17 @@ internal static unsafe partial class VulkanVideoPresenter
                     continue;
                 }
 
-                classes[pair.Sampler] |= ViewFormatRules.IsIntegerFormat(images[pair.Image].Request.View.Format)
-                    ? (byte)1 : (byte)2;
+                var format = images[pair.Image].Request.View.Format;
+                classes[pair.Sampler] |= ViewFormatRules.IsIntegerFormat(format) ? (byte)1 : (byte)2;
+                if (!minmaxFilterable(format))
+                {
+                    classes[pair.Sampler] |= UnfilterableMinmaxView;
+                }
             }
         }
 
         private Sampler ResolveSampler(SamplerResource sampler, uint[] words, ShaderProgramInfo program, int index, ShaderStageResources stage,
-            bool integerView)
+            bool integerView, bool minmaxFilterable)
         {
             if (words.Length < 4)
             {
@@ -1102,7 +1111,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     $"user_data=[{string.Join(",", stage.Resources.UserData.Select(word => $"{word:X8}"))}]");
             }
 
-            return _samplerStore.GetSampler(descriptor, integerView, sampler.DepthCompare);
+            return _samplerStore.GetSampler(descriptor, integerView, sampler.DepthCompare, minmaxFilterable);
         }
 
         // The guest textures the movie path matches; built only while a decoded frame is active.
@@ -1210,6 +1219,17 @@ internal static unsafe partial class VulkanVideoPresenter
                 _ = _bufferCache.DeviceAddressFallbackBuffer;
             }
 
+            // Making the LDS slots records the clear of their flags into the render thread's command buffer, before this dispatch.
+            if (layout.Find(DescriptorBindingKind.LocalDataShareSpill) is not null && !_bufferCache.HasLocalDataShareSpill)
+            {
+                if (_worker)
+                {
+                    throw Serial("LDS slots", resumable: true);
+                }
+
+                _ = _bufferCache.LocalDataShareSpillBuffer;
+            }
+
             using var stallProfile = DescriptorStallProfile.Measure(DescriptorStallProfile.Operation.Prepare, program.Hash, info.Buffers.Count, info.Images.Count, info.Samplers.Count);
             if (snapshot.Images.Length != info.Images.Count || snapshot.Samplers.Length != info.Samplers.Count || snapshot.Buffers.Length != info.Buffers.Count)
             {
@@ -1272,11 +1292,12 @@ internal static unsafe partial class VulkanVideoPresenter
             try
             {
                 using var samplerProfile = DescriptorStallProfile.Measure(DescriptorStallProfile.Operation.ResolveSamplers, program.Hash, info.Buffers.Count, info.Images.Count, info.Samplers.Count);
-                ClassifySamplerViews(info, descriptors.Images, samplerClasses);
+                ClassifySamplerViews(info, descriptors.Images, samplerClasses, _presenter._deviceInfo.SupportsMinmaxFiltering);
                 for (var index = 0; index < info.Samplers.Count; index++)
                 {
+                    var classes = samplerClasses[index];
                     descriptors.Samplers[index] = ResolveSampler(info.Samplers[index], snapshot.Samplers[index], program, index, stage,
-                        samplerClasses[index] == 1);
+                        (classes & 3) == 1, (classes & UnfilterableMinmaxView) == 0);
                 }
             }
             finally
@@ -2823,6 +2844,12 @@ internal static unsafe partial class VulkanVideoPresenter
                                         ? throw Serial("device address fallback", resumable: true)
                                         : _bufferCache.DeviceAddressFallbackBuffer;
                                     bufferInfos[bufferIndex++] = new DescriptorBufferInfo { Buffer = fallback.Handle, Offset = 0, Range = fallback.Size };
+                                    break;
+                                }
+                                case DescriptorBindingKind.LocalDataShareSpill:
+                                {
+                                    var slots = _bufferCache.LocalDataShareSpillBuffer;
+                                    bufferInfos[bufferIndex++] = new DescriptorBufferInfo { Buffer = slots.Handle, Offset = 0, Range = slots.Size };
                                     break;
                                 }
                                 case DescriptorBindingKind.DeviceAddressPageTable:

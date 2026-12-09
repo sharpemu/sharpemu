@@ -148,6 +148,8 @@ internal sealed unsafe class SparseAddressTable
                 PWaitDstStageMask = &all, CommandBufferCount = 1, PCommandBuffers = &clear };
             // Sparse bindings have no implicit ordering with command buffers on this queue. Bracket the
             // bind with semaphores so earlier shaders finish first and later work sees initialized entries.
+            // Staged submissions are earlier work too: they reach the queue first.
+            SharpEmu.Libs.Gpu.Vulkan.StagedRecording.WaitIdle();
             lock (_scheduler.QueueGate)
             {
                 Check(_device.Vk.QueueSubmit(_device.SparseQueue, 1, &before, default));

@@ -356,6 +356,33 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
         return tick;
     }
 
+    // The queue gate a submission is reserved and made under. A device that hands submissions off takes it on its own
+    // thread for each queue call; here _operationLock alone keeps reservations and hand-offs in tick order. Taking it
+    // here as well would wait for that thread's vkQueueSubmit2 of the previous hand-off.
+    private GateScope EnterSubmitGate() => new(_device.HandsOffSubmissions ? null : _device.QueueGate);
+
+    private readonly ref struct GateScope
+    {
+        private readonly object? _gate;
+
+        public GateScope(object? gate)
+        {
+            _gate = gate;
+            if (gate is not null)
+            {
+                Monitor.Enter(gate);
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_gate is not null)
+            {
+                Monitor.Exit(_gate);
+            }
+        }
+    }
+
     public ulong FlushDeferred(ReadOnlySpan<RecordingBuffer> trailing)
     {
         if (_command.IsInvalid)
@@ -382,7 +409,7 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
         ulong tick;
         lock (_operationLock)
         {
-            lock (_device.QueueGate)
+            using (EnterSubmitGate())
             {
                 tick = _timeline.ReserveTick();
             }
@@ -411,7 +438,13 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
 
         _submitted?.Invoke(tick);
         Interlocked.Increment(ref _deferredSubmissions);
-        if (_deferredTicks.Count >= MaxDeferredSubmissions)
+        if (_device.HandsOffSubmissions)
+        {
+            // The record thread submits it once it has recorded it: the GPU starts this work without waiting for
+            // seven more buffers, a readback or the end of the batch loop, and this thread makes no driver call.
+            SubmitDeferred();
+        }
+        else if (_deferredTicks.Count >= MaxDeferredSubmissions)
         {
             _submitsAtLimit.Increment();
             SubmitDeferred();
@@ -436,7 +469,7 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
         string failure;
         lock (_operationLock)
         {
-            lock (_device.QueueGate)
+            using (EnterSubmitGate())
             {
                 submit.AddSignal(_timeline.Handle, last);
                 submitted = _device.TrySubmit(buffers, submit, out failure);
@@ -839,7 +872,7 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
         // Keep completion notifications before callbacks for the next recording tick.
         lock (_operationLock)
         {
-            lock (_device.QueueGate)
+            using (EnterSubmitGate())
             {
                 tick = _timeline.ReserveTick();
                 submit.AddSignal(_timeline.Handle, tick);

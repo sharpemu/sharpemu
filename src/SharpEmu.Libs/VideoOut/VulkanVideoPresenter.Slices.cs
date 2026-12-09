@@ -3,6 +3,7 @@
 
 namespace SharpEmu.Libs.VideoOut;
 
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -244,9 +245,13 @@ internal static unsafe partial class VulkanVideoPresenter
         return string.Join(",", reasons.OrderByDescending(reason => reason.Count).Select(reason => reason.Key.Replace(' ', '_') + ":" + reason.Count.ToString(System.Globalization.CultureInfo.InvariantCulture)));
     }
 
+    private readonly record struct SliceArenaRead(ulong Address, long Sequence, long GpuVersion, long PublicationOrdinal,
+        bool Texel, SliceArenaReservation Reservation);
+
     private sealed class SliceRequests
     {
         public readonly List<BufferSliceUse> Buffers = new();
+        public List<SliceArenaRead>? ArenaReads;
         public readonly List<(ulong Address, ulong Size)> SyncRanges = new();
         public readonly List<ImageSliceUse> Images = new();
         private HashSet<BufferSliceUse>? _bufferSet;
@@ -371,6 +376,7 @@ internal static unsafe partial class VulkanVideoPresenter
         public void Reset()
         {
             Buffers.Clear();
+            ArenaReads?.Clear();
             SyncRanges.Clear();
             Images.Clear();
             _bufferSet?.Clear();
@@ -684,6 +690,8 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         internal bool SlicesEnabled => _workers is not null && !_deviceLost;
+
+        internal long GuestPublicationOrdinal => _guestPublications.Ordinal;
 
         internal int WorkerCount => _workers?.Count ?? 0;
 
@@ -1000,6 +1008,12 @@ internal static unsafe partial class VulkanVideoPresenter
                 valid = _bufferCache.ValidateSliceBuffers(requests.Buffers);
             }
 
+            // Arena reads depend on the source bytes even when the buffer registry has not changed.
+            if (valid && requests.ArenaReads is { } arenaReads)
+            {
+                valid = ValidateSliceArenaReads(arenaReads);
+            }
+
             var buffersDone = System.Diagnostics.Stopwatch.GetTimestamp();
             _validateBufferTicks.Add(buffersDone - imagesDone);
             if (!valid)
@@ -1052,6 +1066,53 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             _segmentRefusals[reason].Increment();
             return false;
+        }
+
+        private bool ValidateSliceArenaReads(List<SliceArenaRead> reads)
+        {
+            var gpuVersion = _bufferCache.GpuModifiedVersion;
+            var publicationOrdinal = GuestPublicationOrdinal;
+            Span<byte> scratch = stackalloc byte[256];
+            foreach (var read in reads)
+            {
+                var address = read.Address;
+                var size = read.Reservation.Size;
+                var publicationsChanged = read.PublicationOrdinal != publicationOrdinal;
+                if (_bufferCache.HasGpuDirtyBytes(address, size) ||
+                    (read.Texel && _bufferCache.MayHaveImageBytes(address, size)) ||
+                    (publicationsChanged && HasOverlappingPublications(address, size, includeLabels: true)))
+                {
+                    return false;
+                }
+
+                if (!publicationsChanged && (read.GpuVersion == gpuVersion || !_bufferCache.EverGpuWritten(address, size)))
+                {
+                    continue;
+                }
+
+                // A write may already have landed in guest backing. Compare the bytes at the draw's
+                // stream position, using the arena reservation that the command buffer actually binds.
+                var bytes = read.Reservation.Destination;
+                var rented = bytes.Length > scratch.Length ? ArrayPool<byte>.Shared.Rent(bytes.Length) : null;
+                try
+                {
+                    var current = rented is null ? scratch[..bytes.Length] : rented.AsSpan(0, bytes.Length);
+                    if (!_commandThread!.ReadOverlayBefore(address, current, read.Sequence) || !current.SequenceEqual(bytes))
+                    {
+                        return false;
+                    }
+                }
+                catch (SerialResolveRequiredException)
+                {
+                    return false;
+                }
+                finally
+                {
+                    if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
+                }
+            }
+
+            return true;
         }
 
         // The native color clears the segment's worker passed with only their registration out of date. The segment is
@@ -1548,6 +1609,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 throw Serial("buffer range", resumable: true);
             }
 
+            var publicationOrdinal = _presenter.GuestPublicationOrdinal;
             if (_presenter.HasOverlappingPublications(address, size, includeLabels: true))
             {
                 throw Serial("pending publication", resumable: true);
@@ -1574,8 +1636,11 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var imageBytes = isTexelBuffer && _bufferCache.MayHaveImageBytes(address, size);
-            if (!isWritten && !imageBytes && _bufferCache.PrefersStreamCopy(address, size, isTexelBuffer) &&
-                _presenter._translation.PendingWrites is { } pending && !pending.MayHavePending(address, size))
+            var gpuVersion = _bufferCache.GpuModifiedVersion;
+            // The render thread publishes GPU ownership before releasing its pending mark.
+            // Observe the mark first so a release cannot hide the write from both checks.
+            if (!isWritten && !imageBytes && _presenter._translation.PendingWrites is { } pending &&
+                !pending.MayHavePending(address, size) && _bufferCache.PrefersStreamCopy(address, size, isTexelBuffer))
             {
                 var thread = _presenter._commandThread!;
                 if (thread.HasPendingRange(address, size))
@@ -1587,6 +1652,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     if (thread.ReadOverlayBefore(address, reservation.Destination, _itemSequence))
                     {
                         _arena.Commit(in reservation);
+                        (Requests.ArenaReads ??= []).Add(new SliceArenaRead(address, _itemSequence, gpuVersion,
+                            publicationOrdinal, isTexelBuffer, reservation));
                         _streamCopies.Increment();
                         _preparationStreamCopied = true;
                         return (reservation.Chunk.Buffer, reservation.Offset, (size + 3) & ~3UL);

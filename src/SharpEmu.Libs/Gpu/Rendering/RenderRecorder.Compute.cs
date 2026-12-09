@@ -115,6 +115,8 @@ internal sealed partial class RenderRecorder
                         using var stall = HostCompileStall.Shared.Begin();
                         if (_pipelines.GetComputePipelineCompletion(computeProgram.Program) is { } completion)
                         {
+                            // On the window's thread the window keeps reading its messages meanwhile.
+                            VideoOut.HostWindowPump.Wait(completion);
                             completion.GetAwaiter().GetResult();
                         }
                         else
@@ -146,6 +148,15 @@ internal sealed partial class RenderRecorder
         _dispatchReplayValid = false;
         _host.TraceComputeInputs(input.Stage, record.IndirectArgumentsAddress, record.GroupsX, record.GroupsY, record.GroupsZ);
         {
+            // Decided before the preparation, so the hazard barrier joins a guest barrier the preparation would
+            // otherwise record on its own. The native commands the preparation records order themselves.
+            var chain = _dispatchChain ??= new DispatchChain();
+            var stage = input.Stage;
+            if (chain.NeedsHazardBarrier(record, in stage, _host.DeferredBarrierPromotions))
+            {
+                _host.ShaderWriteHazardBarrier();
+            }
+
             // The indirect arguments are registered before the resources bind, so acquiring them merges no owner the
             // dispatch already bound.
             using var arguments = record.FetchedArguments is { } fetched ? _host.PrepareFetchedDispatchArguments(fetched)
@@ -179,20 +190,20 @@ internal sealed partial class RenderRecorder
                 ? _host.PrepareThreadDispatch(arguments ?? throw _host.Fatal("GPU thread counts have no prepared arguments."),
                     bindings, [input.ThreadsX, input.ThreadsY, input.ThreadsZ], GroupAxisOrder(input))
                 : null;
+            var guardedDispatch = threadDispatch is null && record.IndirectArgumentsAddress != 0 && _host.GuardsIndirectArguments
+                ? _host.GuardIndirectDispatch(arguments, record.IndirectArgumentsAddress, GroupAxisOrder(input))
+                : default;
             Span<IPreparedBindings> stages = [bindings];
             _host.CommitBindings(PipelineBindPoint.Compute, in pipeline, stages);
-            var chain = _dispatchChain ??= new DispatchChain();
-            var stage = input.Stage;
-            if (chain.NeedsHazardBarrier(record, in stage, _host.DeferredBarrierPromotions))
-            {
-                _host.ShaderWriteHazardBarrier();
-            }
-
             _host.BeginCheckedDispatch();
             _host.BindPipeline(PipelineBindPoint.Compute, in pipeline);
             if (threadDispatch is not null)
             {
                 threadDispatch.Dispatch();
+            }
+            else if (guardedDispatch.Handle != 0)
+            {
+                _host.DispatchIndirect(guardedDispatch);
             }
             else if (record.IndirectArgumentsAddress == 0 || !TryDispatchIndirect(record, arguments, input))
             {
@@ -348,10 +359,14 @@ internal sealed partial class RenderRecorder
 
     private bool TryConsume(ResolvedDispatch record, ShaderProgramInfo program)
     {
-        if (record.MetadataClear is { } probes &&
-            TryClearMetadata(probes, record.MetadataClearHasExclusiveOr, program.Frontend is not null && program.StoresUniformValues))
+        if (record.MetadataClear is { } probes)
         {
-            return true;
+            if (TryClearMetadata(probes, record.MetadataClearHasExclusiveOr, program.Frontend is not null && program.StoresUniformValues))
+            {
+                return true;
+            }
+
+            RecordHtileRewrite(probes, record.MetadataClearHasExclusiveOr, program);
         }
 
         if (record.ConstantFill is { } fill)
@@ -462,6 +477,20 @@ internal sealed partial class RenderRecorder
         }
 
         return false;
+    }
+
+    // AGC clears a depth surface's HTile with a kernel that reads it and stores it back masked with constants (Ghost of
+    // Yotei's water shadow maps, cs 0xB25B01FF1361E795). Such a kernel touches one buffer and nothing else; it still runs,
+    // and the host records the clear for the next bind of the depth target when the buffer covers a registered HTile.
+    private void RecordHtileRewrite(MetadataBufferProbe[] probes, bool hasExclusiveOr, ShaderProgramInfo program)
+    {
+        if (hasExclusiveOr || probes is not [{ Written: true, Read: true } probe] || program.Images.Length != 0 ||
+            program.SamplerCount != 0 || program.UsesDeviceAddresses || !_host.IsMetadata(probe.Address))
+        {
+            return;
+        }
+
+        _ = _host.ClearRewrittenHtile(probe.Address, probe.Size);
     }
 
     private bool TryDispatchIndirect(ResolvedDispatch record, IIndirectDispatchArguments? arguments, ComputeInputInfo input) =>

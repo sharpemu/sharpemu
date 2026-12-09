@@ -324,8 +324,8 @@ public sealed class BindlessHeapTests
         Assert.Equal([0u, 0u, BindlessHeap.FeedbackBinding], module.SetOneBindings);
         Assert.Contains(BindlessHeap.DescriptorRow(BindlessHeap.VolumeSlot), module.Constants);
         Assert.Contains(BindlessHeap.DescriptorRow(BindlessHeap.VolumeLayerSlot), module.Constants);
-        Assert.Contains(SpirvOp.ImageQueryLevels, module.Opcodes);
-        Assert.Contains((uint)SpirvCapability.ImageQuery, module.Capabilities);
+        // The choice reads the 3D element's descriptor index: NVIDIA's compiler crashes on a level query of some 3D images.
+        Assert.DoesNotContain(SpirvOp.ImageQueryLevels, module.Opcodes);
     }
 
     // A size query reports the T#'s own size whatever dimension the instruction names, and compilers commonly encode it 1D.
@@ -396,6 +396,30 @@ public sealed class BindlessHeapTests
 
             Assert.Equal(BindlessHeap.CallRecordNullIndex, Element(HeapView.None, 0));
             Assert.Equal(BindlessHeap.CallRecordNullIndex, Element(HeapView.None, 5 * descriptorBytes));
+        }
+    }
+
+    // The element a heap read takes never reaches past set 1's arrays, whatever the words of its view hold: a descriptor index
+    // past an array lost the device. A view the host built stays inside; one that does not reads the null element.
+    [Fact]
+    public void AHeapReadNeverTakesAnElementPastTheArrays()
+    {
+        var program = ResourceTrackerTests.LaneIndexedImageProgram();
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(Request(program, ShaderStage.Pixel, bindlessHeap: true), out var shader, out var error), error);
+        var module = new Expressions(shader.Spirv);
+        var inside = new HeapView(First: BindlessHeap.Capacity - 100, Stride: 32, FieldOffset: 0, Records: 100);
+        var past = new HeapView(First: BindlessHeap.Capacity - 50, Stride: 32, FieldOffset: 0, Records: 100);
+        foreach (var index in module.ElementIndexes(Assert.Single(module.Arrays(0)).Array))
+        {
+            var (offset, word0, word1) = module.HeapViewInputs(index);
+            var values = new Dictionary<uint, uint> { [module.HeapClassInput(index)] = 0 };
+            uint Element(HeapView view, uint record) =>
+                module.Evaluate(index, new Dictionary<uint, uint>(values) { [offset] = record * 32, [word0] = view.Word0, [word1] = view.Word1 });
+
+            Assert.Equal(BindlessHeap.Capacity - 1, Element(inside, 99));
+            Assert.Equal(BindlessHeap.Capacity - 50, Element(past, 0));
+            Assert.Equal(BindlessHeap.CallRecordNullIndex, Element(past, 50));
+            Assert.Equal(BindlessHeap.CallRecordNullIndex, Element(past, 99));
         }
     }
 
@@ -478,6 +502,68 @@ public sealed class BindlessHeapTests
             (last.Word0 & HeapView.ElementMask, last.Word0 >> HeapView.ElementBits, last.Word1 & HeapView.ElementMask, last.Word1 >> HeapView.ElementBits));
     }
 
+    // A T# read through a pointer that a heap record holds (Ghost of Yotei's grass occlusion cull samples its depth
+    // pyramid through a per-object record's pointer, inside a per-object waterfall) is a heap record of that table: the
+    // pointer field is the key, and the descriptor lies at the load's immediate past the pointer's target. It used to read
+    // as a null image, so the cull dropped nearly every grass instance.
+    [Fact]
+    public void AnImageReadThroughAPointerAHeapRecordHoldsIsAHeapRecord()
+    {
+        var program = Program(
+            MoveScalarRegister(0, 16, 0),
+            MoveScalarRegister(4, 17, 1),
+            MoveScalarRegister(8, 18, 2),
+            MoveScalarRegister(12, 19, 3),
+            MoveScalarRegister(16, 24, 4),
+            MoveScalarRegister(20, 25, 5),
+            MoveScalarRegister(24, 26, 6),
+            MoveScalarRegister(28, 27, 7),
+            ReadFirstLane(32, 106, 7),
+            Sop2(36, "SMulI32", 106, Gen5Operand.Scalar(106), Operand(0x278)),
+            // s[20:21] = the pointer at +8 of the record the first lane picks; the T# lies 0x558 bytes past its target.
+            ScalarBufferLoad(40, 16, destination: 20, count: 2, immediateOffset: 8, dynamicOffsetRegister: 106),
+            ScalarLoad(48, 20, destination: 0, count: 8, immediateOffset: 0x558),
+            Image(56, "ImageSample", 0, 24),
+            EndProgram(64));
+
+        var plan = Extract(program, stage: ShaderStage.Compute, bindlessNullDescriptors: true, bindlessHeap: true);
+
+        Assert.Empty(plan.NullBindlessDescriptorPcs);
+        var record = Assert.Single(plan.HeapRecords);
+        var heap = plan.DescriptorSources[(int)record.Source].Heap!;
+        Assert.Equal((8u, BindlessHeap.ImageRecordBytes, (uint?)0x558), (heap.Immediate, heap.RecordBytes, heap.PointeeOffset));
+        Assert.Equal(40u, plan.Memory[heap.KeyMemoryIndex].Pc);
+        Assert.Equal(new HeapRecordSource(heap.HeapSource, false, 8, PointeeOffset: 0x558), Assert.Single(plan.HeapRecordSources));
+        for (var component = 0u; component < 8; component++)
+        {
+            Assert.True(plan.Memory.TryGetIndex(48, component, out var index));
+            Assert.True(plan.Memory[index].PlanningOnly);
+        }
+
+        var request = Request(program, bindlessHeap: true);
+        Assert.Contains(heap.KeyMemoryIndex, request.IndirectOffsetKeyMemoryIndices);
+        Assert.Equal([0u, BindlessHeap.FeedbackBinding], Compile(request).SetOneBindings);
+    }
+
+    // The records of a pointer view hold 8-byte pointers: a table of 0x278-byte records is one element per record, a packed
+    // array one per pointer, and the descriptor is the offset past the pointer's 48-bit target (none for a null pointer).
+    [Fact]
+    public void APointerViewsRecordsHoldPointers()
+    {
+        var table = new BindlessHeapDescriptor(false, 0x0001_0000, 12, 0x278, 0, PointeeOffset: 0x558);
+        Assert.Equal(new HeapView(100, 0x278, 0, 12), HeapView.Of(table, first: 100, records: 12));
+        Assert.Equal(12u, table.ViewRecords);
+        Assert.Equal(0x0001_0000ul + 3 * 0x278, HeapView.Of(table, 100, 12).DescriptorAddress(table, 3));
+        Assert.Equal(0x0020_1322_C570ul + 0x558, table.PointeeAddress([0x1322_C570, 0xABCD_0020]));
+        Assert.Equal(0ul, table.PointeeAddress([0, 0]));
+
+        var packed = new BindlessHeapDescriptor(false, 0x0002_0000, 64, 8, 0, PointeeOffset: 16);
+        Assert.Equal(new HeapView(0, 8, 0, 64), HeapView.Of(packed, first: 0, records: 64));
+        Assert.Equal(new HeapView(0, 8, 0, 128), HeapView.Of(packed with { Stride = 0 }, first: 0, records: 128));
+        Assert.Equal(128u, (packed with { Stride = 0, Records = 1024 }).ViewRecords);
+        Assert.NotEqual(table.ViewKey, (table with { PointeeOffset = 0x580 }).ViewKey);
+    }
+
     // A T# with RESOURCE_LEVEL set (word 2 bit 31, a GFX10 field) is a texture like any other: terrain
     // tile records hold their R16 height textures that way, and the heap gave them no view, so the terrain cull sampled no
     // height. A freed record (0xFEFEFEFE words) still has reserved bits set.
@@ -555,6 +641,42 @@ public sealed class BindlessHeapTests
         uint[] extended = [0xB3396E00, 0xCB500000, 0x003FC03F, 0x90580FAC, 0, 0, 0, 0];
         Assert.Equal(ImageNumericClass.Unsupported, ResourceMaterializer.HeapImageNumericClass(overlapped));
         Assert.Equal(ImageNumericClass.Float, ResourceMaterializer.HeapImageNumericClass(extended, r128: true));
+    }
+
+    // A shader that loads only the four words of an R128 T# leaves other values in the registers after it (Yotei's decal
+    // pass keeps its constant samplers there). The T# is still a heap record, with no null image in its place, and its
+    // four loads stay on the host.
+    [Fact]
+    public void AnR128ImageWhoseFourWordsAreLoadedIsAHeapRecord()
+    {
+        var program = ResourceTrackerTests.LaneIndexedImageProgram(r128: true, loadedWords: 4);
+
+        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, 0, 0, 64, bindlessNullDescriptors: true, bindlessHeap: true);
+
+        Assert.Empty(plan.NullBindlessDescriptorPcs);
+        var record = Assert.Single(plan.HeapRecords);
+        Assert.False(record.Sampler);
+        Assert.Equal(40u, plan.Memory[plan.DescriptorSources[(int)record.Source].Heap!.KeyMemoryIndex].Pc);
+        Assert.True(Assert.Single(plan.HeapRecordSources).R128);
+        for (var component = 0u; component < 4; component++)
+        {
+            Assert.True(plan.Memory.TryGetIndex(40, component, out var index));
+            Assert.True(plan.Memory[index].PlanningOnly);
+        }
+
+        var module = Compile(Request(program, bindlessHeap: true));
+        Assert.Equal([0u, BindlessHeap.FeedbackBinding], module.SetOneBindings);
+    }
+
+    // A whole T# needs its eight words: a table of which only four are loaded is no heap record.
+    [Fact]
+    public void AWholeImageWhoseFourWordsAreLoadedIsNotAHeapRecord()
+    {
+        var plan = ShaderResourcePlan.Extract(ResourceTrackerTests.LaneIndexedImageProgram(loadedWords: 4), ShaderStage.Compute, 0, 0, 64,
+            bindlessNullDescriptors: true, bindlessHeap: true);
+
+        Assert.Empty(plan.HeapRecords);
+        Assert.Equal([48u], plan.NullBindlessDescriptorPcs);
     }
 
     // A load of a heap record reads the texel's bits whatever the texture's format, so it has a float, an unsigned and a

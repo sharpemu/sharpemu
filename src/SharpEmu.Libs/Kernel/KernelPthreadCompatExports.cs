@@ -244,6 +244,10 @@ public static class KernelPthreadCompatExports
         public long DeadlineTimestamp { get; set; }
         public bool TimedOut { get; set; }
         public int Granted;
+        // Recursion count to install when ownership is granted. A condition
+        // waiter that released a recursive mutex held N times re-acquires it
+        // with N (FreeBSD libthr _mutex_cv_lock); plain lockers use 1.
+        public int RestoreRecursion { get; set; } = 1;
     }
 
     private sealed class PthreadCondState
@@ -263,6 +267,7 @@ public static class KernelPthreadCompatExports
         public required string WakeKey { get; init; }
         public required bool Cooperative { get; init; }
         public bool PosixErrors { get; init; }
+        public int SavedRecursionCount { get; set; } = 1;
         public LinkedListNode<PthreadCondWaiter>? Node { get; set; }
         public PthreadMutexWaiter? MutexWaiter { get; set; }
         public GuestTimer? TimeoutTimer { get; set; }
@@ -2136,6 +2141,7 @@ public static class KernelPthreadCompatExports
         }
 
         var currentThreadId = KernelPthreadState.GetCurrentThreadHandle();
+        var savedRecursionCount = 1;
         lock (mutexState.SyncRoot)
         {
             if (mutexState.OwnerThreadId == 0 && mutexState.RecursionCount == 0)
@@ -2152,12 +2158,14 @@ public static class KernelPthreadCompatExports
                 _ = mutexState.TryAcquireOwner(currentThreadId);
             }
 
-            if (mutexState.OwnerThreadId != currentThreadId || mutexState.RecursionCount != 1)
+            if (mutexState.OwnerThreadId != currentThreadId || mutexState.RecursionCount < 1)
             {
-                return mutexState.OwnerThreadId == currentThreadId
-                    ? (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT
-                    : (int)OrbisGen2Result.ORBIS_GEN2_ERROR_PERMISSION_DENIED;
+                return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_PERMISSION_DENIED;
             }
+
+            // FreeBSD libthr _mutex_cv_unlock: a recursive mutex held N times is
+            // fully released for the wait and re-acquired with N on wake.
+            savedRecursionCount = mutexState.RecursionCount;
         }
 
         var cooperative = GuestThreadExecution.IsGuestThread &&
@@ -2169,6 +2177,7 @@ public static class KernelPthreadCompatExports
             Cooperative = cooperative,
             PosixErrors = posixErrors,
             Deadline = absoluteDeadline ?? (timed ? KernelWaitDeadline.AfterMicroseconds(timeoutUsec, out _) : default),
+            SavedRecursionCount = savedRecursionCount,
             WakeKey = cooperative
                 ? $"pthread_cond_waiter:{Interlocked.Increment(ref _nextSynchronizationWaiterId)}"
                 : string.Empty,
@@ -2180,9 +2189,31 @@ public static class KernelPthreadCompatExports
             state.Waiters++;
             TracePthreadCond("wait-enter", condAddress, mutexAddress, state, timed, (int)OrbisGen2Result.ORBIS_GEN2_OK);
 
+            if (savedRecursionCount > 1)
+            {
+                lock (mutexState.SyncRoot)
+                {
+                    if (mutexState.OwnerThreadId == currentThreadId)
+                    {
+                        mutexState.RecursionCount = 1;
+                    }
+                }
+            }
+
             var unlockResult = PthreadMutexUnlockCore(ctx, mutexAddress, requireOwner: true);
             if (unlockResult != (int)OrbisGen2Result.ORBIS_GEN2_OK)
             {
+                if (savedRecursionCount > 1)
+                {
+                    lock (mutexState.SyncRoot)
+                    {
+                        if (mutexState.OwnerThreadId == currentThreadId)
+                        {
+                            mutexState.RecursionCount = savedRecursionCount;
+                        }
+                    }
+                }
+
                 RemoveCondWaiterLocked(state, waiter);
                 TracePthreadCond("wait-unlock-fail", condAddress, mutexAddress, state, timed, unlockResult);
                 return unlockResult;
@@ -2490,6 +2521,11 @@ public static class KernelPthreadCompatExports
             return false;
         }
 
+        if (waiter.RestoreRecursion > 1)
+        {
+            state.RecursionCount = waiter.RestoreRecursion;
+        }
+
         state.Waiters.Remove(waiter.Node);
         state.WaiterRemovedLocked();
         waiter.Node = null;
@@ -2660,6 +2696,7 @@ public static class KernelPthreadCompatExports
                 waiter.ThreadId,
                 waiter.Cooperative,
                 waiter.WakeKey);
+            waiter.MutexWaiter.RestoreRecursion = waiter.SavedRecursionCount;
         }
 
         Monitor.PulseAll(state.SyncRoot);

@@ -50,6 +50,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     private GuestBufferUploader _uploader;
     private readonly IGuestBackedSpace _backing;
     private readonly ICpuMemory _guest;
+    private readonly StoreDiffUploads _storeDiff;
     private readonly BdaFaultProcessor _faults;
     private readonly GpuBuffer _gds;
     private readonly Lazy<GpuBuffer> _imageAtomicLocks;
@@ -57,6 +58,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     private readonly GpuBuffer _bdaPageTable;
     private GpuBuffer? _bdaFallback;
     private GpuBuffer? _bdaFallbackAddress;
+    private GpuBuffer? _localDataShareSpill;
     private readonly GuestBufferRegistry<GpuBuffer> _registry = new(CachingPageSize, PageOwnerTable.AddressSpaceSize);
     private readonly AvlSpanSet _gpuModifiedRanges = new();
     private readonly ReaderWriterLockSlim _gpuModifiedGate = new(LockRecursionPolicy.NoRecursion);
@@ -106,6 +108,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         _relay = relay;
         _backing = backing;
         _guest = guest;
+        _storeDiff = new StoreDiffUploads(guest);
         _faults = new BdaFaultProcessor(device, scheduler, this, CachingPageBits, CachingPageCount);
         _gds = new GpuBuffer(device, scheduler, GpuBufferUsage.Stream, 0, GpuBuffer.AllFlags, GdsBufferSize);
         _imageAtomicLocks = new(() =>
@@ -186,6 +189,26 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             }
 
             return _bdaFallbackAddress;
+        }
+    }
+
+    // The slots of compute LDS that does not fit the device's shared memory (DescriptorBindingKind.LocalDataShareSpill). Made at
+    // its first use, on the render thread: clearing the slot flags records a fill.
+    public bool HasLocalDataShareSpill => Volatile.Read(ref _localDataShareSpill) is not null;
+
+    public GpuBuffer LocalDataShareSpillBuffer
+    {
+        get
+        {
+            if (_localDataShareSpill is null)
+            {
+                var buffer = new GpuBuffer(_device, _scheduler, GpuBufferUsage.DeviceLocal, 0, GpuBuffer.AllFlags,
+                    ShaderCompiler.LocalDataShareSpill.BufferBytes);
+                buffer.Fill(ShaderCompiler.LocalDataShareSpill.FlagDword * sizeof(uint), ShaderCompiler.LocalDataShareSpill.SlotCount * sizeof(uint), 0);
+                Volatile.Write(ref _localDataShareSpill, buffer);
+            }
+
+            return _localDataShareSpill;
         }
     }
 
@@ -509,6 +532,11 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             if (start >= finish) continue;
 
             TouchBuffer(id);
+            // Later uploads of the reported pages send only the bytes the CPU changed (see StoreDiffUploads), so a page
+            // both the CPU and a shader wrote keeps the shader's bytes. That includes the pages the tracker leaves to the
+            // CPU below: they are the ones that upload exists for.
+            if (_backing.IsBackedRange(start, finish - start))
+                _storeDiff.Track(start, finish - start);
             using var claim = _managedWrites.BeginGpuClaim(start, finish - start);
             var first = accepted.Count;
             _tracker.MarkGpuDirtyUnlessCpuDirty(start, finish - start, accepted);
@@ -1142,6 +1170,14 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         buffer.GpuWrites != mark.Writes && buffer.LastGpuWriteTickIn(buffer.Offset(guestAddress), size) >= mark.Tick;
 
     public void ProcessFaultBuffer() => _faults.ProcessFaultBuffer();
+
+    // Differential uploads of reported pages (see StoreDiffUploads).
+    public long DiffPages => _storeDiff.DiffPages;
+    public long DiffBytes => _storeDiff.DiffBytes;
+    public long DiffEmpty => _storeDiff.DiffEmpty;
+    public long ShadowPages => _storeDiff.ShadowPages;
+    public long ShadowCapped => _storeDiff.ShadowCapped;
+    public long TrackedPages => _storeDiff.TrackedPages;
 
     // The registered guest memory; a device-address fault inside it brings in the window around the page.
     internal GuestGpuMemory? GpuMemory { get; set; }
@@ -2086,6 +2122,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         else _sparseTable.Dispose();
         _bdaFallback?.Dispose();
         _bdaFallbackAddress?.Dispose();
+        _localDataShareSpill?.Dispose();
         if (_imageAtomicLocks.IsValueCreated) _imageAtomicLocks.Value.Dispose();
         _gds.Dispose();
         _faults.Dispose();
@@ -2866,6 +2903,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 {
                     throw SubmissionScheduler.Fatal($"Could not write the required direct backing: addr=0x{copies[index].Address:X16} size=0x{(ulong)bytes.Length:X16}");
                 }
+
+                _storeDiff.NoteDownloaded(copies[index].Address, bytes);
             });
             for (var index = 0; index < copies.Count; index++)
             {
@@ -3596,6 +3635,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 throw SubmissionScheduler.Fatal($"Could not write the required direct backing: addr=0x{address:X16} size=0x{size:X16}");
             }
 
+            _storeDiff.NoteDownloaded(address, bytes);
             using (WriteGpuModified())
                 _gpuModifiedRanges.Remove(address, size);
             BumpGpuModifiedVersion();
@@ -4064,6 +4104,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             // A sweep takes the copies to stage with its other buffers; Source then stays null.
             Upload = () =>
             {
+                // The tracker cleared the pages' dirty state already; this only narrows the bytes of reported pages.
+                _cache._storeDiff.Apply(_buffer.CpuAddress, Copies, ref TotalSize);
+                _cache.StoreDiffAppliedForTest?.Invoke();
                 if (_defer)
                     _cache.DeferSweepUpload(_buffer, _guestAddress, _size, Copies, TotalSize);
                 else
@@ -4099,6 +4142,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     }
 
     [ThreadStatic] private static UploadCollector? _uploadCollector;
+
+    // Tests: runs after the store diff chose an upload's bytes and before they are staged from guest memory.
+    internal Action? StoreDiffAppliedForTest;
 
     // An upload larger than the staging ring goes through the ring in pieces of half its size instead of through a new
     // buffer of the whole size, whose first writes fault in every page. Each piece is recorded before the next one is
@@ -4218,6 +4264,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // and before later reads of it.
     private void RecordUpload(GpuBuffer buffer, GpuBuffer source, Span<BufferCopy> regions, ulong guestAddress, ulong size, ulong totalSize)
     {
+        // The buffer must receive what the store-diff shadows say it holds (StoreDiffUploads.StageFromShadows).
+        _storeDiff.StageFromShadows(buffer.CpuAddress, source, regions);
         foreach (var copy in regions)
         {
             buffer.NoteGpuWrite(copy.DstOffset, copy.Size);

@@ -1701,18 +1701,18 @@ public sealed partial class ResourceTracker
 
             if (access.Handle is { } image && !_indirectImages.Any(plan => ReferenceEquals(plan.Handle, image)))
             {
-                TryPlanHeapRecord(image, sampler: false, memory.Pc);
+                TryPlanHeapRecord(image, sampler: false, memory.Pc, memory.ImageR128);
             }
 
             if (memory.NeedsSampler && access.SamplerHandle is { } samplerHandle)
             {
-                TryPlanHeapRecord(samplerHandle, sampler: true, memory.Pc,
+                TryPlanHeapRecord(samplerHandle, sampler: true, memory.Pc, r128: false,
                     sampleAdjust: (memory.ImageSampleFlags & ImageSampleFlags.Adjust) != 0);
             }
         }
     }
 
-    private void TryPlanHeapRecord(ScalarValue handle, bool sampler, uint pc, bool sampleAdjust = false)
+    private void TryPlanHeapRecord(ScalarValue handle, bool sampler, uint pc, bool r128, bool sampleAdjust = false)
     {
         var width = sampler ? 4 : 8;
         var expected = sampler ? ScalarValueKind.SamplerHandle : ScalarValueKind.ImageHandle;
@@ -1730,35 +1730,58 @@ public sealed partial class ResourceTracker
         {
             reads[3] = Invariant(CanonicalizeSampleAdjustDword3(reads[3]));
         }
-        var first = ScalarReadMemory(reads[0], out _);
+
+        // A descriptor read through a pointer that a heap record holds: the record's pointer field is the key, and the
+        // descriptor lies at the reads' immediate offset past what it points at.
+        var key = reads[0];
+        uint? pointee = null;
+        if (PointerFieldOf(reads[0]) is { } field)
+        {
+            key = field;
+            pointee = _plan.Memory[reads[0].MemoryIndex].Offset;
+        }
+
+        var first = ScalarReadMemory(key, out var keyMemoryIndex);
         if (first is null)
         {
             if (!sampler)
             {
-                TryPlanAddressHeapRecord(handle, reads, pc);
+                TryPlanAddressHeapRecord(handle, reads, pc, r128);
             }
 
             return;
         }
 
-        var heapHandle = reads[0].Operands[0];
-        var offset = reads[0].Operands[1];
+        var heapHandle = key.Operands[0];
+        var offset = key.Operands[1];
         if (heapHandle.Kind != ScalarValueKind.BufferHandle || _plan.ValidateRuntimeValue(offset))
         {
             return;
         }
 
+        // An R128 descriptor is four words: the registers after it can hold anything (a shader packs samplers or another
+        // descriptor there), so they need not be the next words of the record.
+        var required = r128 ? 4 : width;
         // A sampler's words still load: the image instructions read them as a sampler, which the consumer check does not allow.
         var memoryIndices = new int[width];
         var suppress = !sampler;
         for (var dword = 0; dword < width; dword++)
         {
             var read = reads[dword];
-            var memory = ScalarReadMemory(read, out var memoryIndex);
-            if (memory is null || memory.Offset != first.Offset + (uint)dword * sizeof(uint) ||
-                !_graph.Equivalent(read.Operands[0], heapHandle) || !_graph.Equivalent(read.Operands[1], offset))
+            var memory = pointee is null ? ScalarReadMemory(read, out var memoryIndex) : PointeeReadMemory(read, out memoryIndex);
+            if (memory is null ||
+                (pointee is null
+                    ? memory.Offset != first.Offset + (uint)dword * sizeof(uint) ||
+                      !_graph.Equivalent(read.Operands[0], heapHandle) || !_graph.Equivalent(read.Operands[1], offset)
+                    : memory.Offset != pointee.Value + (uint)dword * sizeof(uint) || !_graph.Equivalent(read.Operands[0], reads[0].Operands[0])))
             {
-                return;
+                if (dword < required)
+                {
+                    return;
+                }
+
+                memoryIndices = memoryIndices[..dword];
+                break;
             }
 
             memoryIndices[dword] = memoryIndex;
@@ -1772,13 +1795,13 @@ public sealed partial class ResourceTracker
             return;
         }
 
-        AddHeapRecord(handle, sampler, pc, heapSource, first.Offset, width, memoryIndices, reads, suppress);
+        AddHeapRecord(handle, sampler, pc, heapSource, keyMemoryIndex, first.Offset, width, memoryIndices, reads, suppress, r128, pointee);
     }
 
     // A T# table read through a 64-bit address (s_load from user data) rather than a V#: the address and the table's
     // length make a raw V# over it, whose packed 32-byte records the shader picks by the dynamic offset of its load.
     // The table's length is unknown: the view starts at the immediate's record and grows with the records the shader reads.
-    private void TryPlanAddressHeapRecord(ScalarValue handle, ScalarValue[] reads, uint pc)
+    private void TryPlanAddressHeapRecord(ScalarValue handle, ScalarValue[] reads, uint pc, bool r128)
     {
         const int width = 8;
         var head = reads[0];
@@ -1838,20 +1861,22 @@ public sealed partial class ResourceTracker
             return;
         }
 
-        AddHeapRecord(handle, sampler: false, pc, InternSource(heapView), first.Offset, width, memoryIndices, reads, suppress);
+        AddHeapRecord(handle, sampler: false, pc, InternSource(heapView), memoryIndices[0], first.Offset, width, memoryIndices, reads, suppress,
+            r128, pointee: null);
     }
 
-    private void AddHeapRecord(ScalarValue handle, bool sampler, uint pc, uint heapSource, uint immediate, int width,
-        int[] memoryIndices, ScalarValue[] reads, bool suppress)
+    private void AddHeapRecord(ScalarValue handle, bool sampler, uint pc, uint heapSource, int keyMemoryIndex, uint immediate, int width,
+        int[] memoryIndices, ScalarValue[] reads, bool suppress, bool r128, uint? pointee)
     {
         var instruction = _graph.Program.Instructions.FirstOrDefault(candidate => candidate.Pc == pc);
         var source = InternSource(new DescriptorSource
         {
             Dwords = Enumerable.Repeat(_graph.Constant(0u), width).ToArray(),
-            Heap = new HeapRecordSelector(heapSource, memoryIndices[0], immediate, (uint)width * sizeof(uint))
+            Heap = new HeapRecordSelector(heapSource, keyMemoryIndex, immediate, (uint)width * sizeof(uint))
             {
+                PointeeOffset = pointee,
                 Cube = !sampler && instruction?.Control is Gen5ImageControl { Dimension: 3 },
-                R128 = !sampler && instruction is { Control: Gen5ImageControl, Words.Count: > 0 } && ((instruction.Words[0] >> 15) & 1) != 0,
+                R128 = r128,
             },
         });
         _heapRecords.Add(new HeapRecordPlan
@@ -1861,9 +1886,42 @@ public sealed partial class ResourceTracker
             Sampler = sampler,
             SuppressMemoryReads = suppress,
             Memory = memoryIndices,
-            Reads = reads,
+            Reads = reads[..memoryIndices.Length],
         });
         _info.UsesBindlessHeap = true;
+    }
+
+    // A scalar address read at an immediate offset from an address pair that is one 64-bit pointer field, both halves read
+    // from one heap V# at the same offset: the low half's read, or null.
+    private ScalarValue? PointerFieldOf(ScalarValue read)
+    {
+        if (PointeeReadMemory(read, out _) is null || read.Operands[0] is not { Kind: ScalarValueKind.AddressHandle, Operands.Length: 2 } address)
+        {
+            return null;
+        }
+
+        var low = Invariant(address.Operands[0]);
+        var high = Invariant(address.Operands[1]);
+        var lowMemory = ScalarReadMemory(low, out _);
+        var highMemory = ScalarReadMemory(high, out _);
+        return lowMemory is not null && highMemory is not null && highMemory.Offset == lowMemory.Offset + sizeof(uint) &&
+            _graph.Equivalent(low.Operands[0], high.Operands[0]) && _graph.Equivalent(low.Operands[1], high.Operands[1])
+            ? low
+            : null;
+    }
+
+    // One dword a scalar load reads at an immediate offset from an address pair.
+    private MemoryAccessInfo? PointeeReadMemory(ScalarValue read, out int index)
+    {
+        index = read.MemoryIndex;
+        if (read.Kind != ScalarValueKind.ScalarAddressWord || index < 0 || index >= _plan.Memory.Count ||
+            read.Operands[1] is not { IsConstant: true, ConstantU32: 0 })
+        {
+            return null;
+        }
+
+        var memory = _plan.Memory[index];
+        return memory.Kind == MemoryResourceKind.ScalarAddress && memory.DataBits == 32 && memory.DataDwords == 1 ? memory : null;
     }
 
     // ---- indirect images ----

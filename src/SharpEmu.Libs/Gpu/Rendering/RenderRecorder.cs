@@ -722,6 +722,14 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             vertexInput.Stage = meshStage;
         }
 
+        // The kept programs serve other draws: this draw's object id goes on a copy of the stage.
+        if (state.PixelActive && pixelInput.Stage.Program?.Bindings is { UsesObjectId: true })
+        {
+            var objectStage = pixelInput.Stage with { ObjectId = record.ObjectId };
+            pixelInput = pixelInput.WithoutStage();
+            pixelInput.Stage = objectStage;
+        }
+
         IPreparedBindings vertexBindings;
         IPreparedBindings? pixelBindings;
         try
@@ -872,6 +880,29 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         }
 
         var pipeline = ResolvePipeline(record, ref state, vertexInput, state.PixelActive ? pixelInput : null);
+        // Guard GPU-read indirect draw arguments before binding Graphics state or opening dynamic rendering,
+        // because the clamp pass executes a compute dispatch with its own push constants outside rendering.
+        var guardedRun = false;
+        var drawIndirectArguments = indirectArguments;
+        if (meshInput is null && emission.IndirectArgumentsAddress != 0 && _host.GuardsIndirectArguments)
+        {
+            if (emission.Indexed)
+            {
+                var targets = DrawState.BoundColors(ref state);
+                guardedRun = record.IndirectOffsets is not null &&
+                    _host.CanShareIndexedBindings(vertexBindings, targets, in state.Depth) &&
+                    (pixelBindings is null || _host.CanShareIndexedBindings(pixelBindings, targets, in state.Depth));
+                drawIndirectArguments = _host.GuardIndirectIndexedDraw(
+                    indirectArguments,
+                    draw.Count,
+                    guardedRun ? record.IndirectOffsets : ReadOnlySpan<uint>.Empty);
+            }
+            else
+            {
+                drawIndirectArguments = _host.GuardIndirectDraw(indirectArguments);
+            }
+        }
+
         if (record.SetBindDebug)
         {
             SetDrawDebugPhase(submitId, in draw, 0x100);
@@ -941,17 +972,30 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 (pixelBindings is null || _host.CanShareIndexedBindings(pixelBindings, targets, in state.Depth));
             if (issuedRun)
             {
-                foreach (var offset in record.IndirectOffsets!)
-                    _host.DrawIndexedIndirect(indirectArguments with { Offset = indirectArguments.Offset + offset });
+                if (guardedRun)
+                {
+                    for (var index = 0; index < record.IndirectOffsets!.Length; index++)
+                    {
+                        _host.DrawIndexedIndirect(drawIndirectArguments with
+                        {
+                            Offset = drawIndirectArguments.Offset + (ulong)index * IndirectArgumentGuard.SlotBytes,
+                        });
+                    }
+                }
+                else
+                {
+                    foreach (var offset in record.IndirectOffsets!)
+                        _host.DrawIndexedIndirect(indirectArguments with { Offset = indirectArguments.Offset + offset });
+                }
             }
             else
             {
-                _host.DrawIndexedIndirect(indirectArguments);
+                _host.DrawIndexedIndirect(drawIndirectArguments);
             }
         }
         else if (emission.IndirectArgumentsAddress != 0)
         {
-            _host.DrawIndirect(indirectArguments);
+            _host.DrawIndirect(drawIndirectArguments);
         }
         else if (record.Kind == ResolvedDrawKind.Tessellation)
         {
@@ -1048,6 +1092,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             : program.UsesDeviceAddresses ? "device_addresses"
             : program.CallRecordCallees.Count != 0 || layout.CallTargetCount != 0 || layout.CallArgumentCount != 0 ? "calls"
             : layout.UsesTessellationData ? "tessellation"
+            : layout.UsesObjectId ? "object_id"
             : program.Frontend is { RequiresOrderedImagePreparation: true } ? "frontend"
             : layout.Find(ShaderCompiler.Resources.DescriptorBindingKind.ShaderData) is not null ? "shader_data"
             : !ignoreFlattenedTable && layout.Find(ShaderCompiler.Resources.DescriptorBindingKind.FlattenedResourceTable) is not null ? "flattened_table"
@@ -1110,7 +1155,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             return 0;
         }
 
-        if ((compareThreadLimits && current.ThreadLimits != kept.ThreadLimits) || current.MeshDraw != kept.MeshDraw || current.TessellationData is { Length: > 0 } ||
+        if ((compareThreadLimits && current.ThreadLimits != kept.ThreadLimits) || current.MeshDraw != kept.MeshDraw || current.ObjectId != kept.ObjectId || current.TessellationData is { Length: > 0 } ||
             kept.TessellationData is { Length: > 0 } ||
             !(current.CallArguments ?? []).AsSpan().SequenceEqual(kept.CallArguments ?? []))
         {
@@ -1207,7 +1252,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     private bool TryReplayDraw(ResolvedDraw record, ref DrawState state, bool inPlace, VertexInputInfo vertexInput, PixelInputInfo pixelInput,
         in IndexSource indexSource, in DrawEmission emission, in DrawCall draw)
     {
-        if (record.IndirectOffsets is not null || !DrawReplayEnabled || !_replayValid || !inPlace || record.Kind != ResolvedDrawKind.Draw || record.WritesMemory ||
+        if (record.IndirectOffsets is not null || (emission.IndirectArgumentsAddress != 0 && _host.GuardsIndirectArguments) ||
+            !DrawReplayEnabled || !_replayValid || !inPlace || record.Kind != ResolvedDrawKind.Draw || record.WritesMemory ||
             record.WriteStages != PipelineStageFlags.None || record.IndexedTrace is not null || MeshDrawTrace.Active)
         {
             return false;

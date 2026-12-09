@@ -96,7 +96,8 @@ public static partial class Gen5SpirvTranslator
                 {
                     var oldValue = LoadV(destination);
                     var sourceValue = GetRawSource(instruction, 0);
-                    var selectedLane = BitwiseAnd(GetRawSource(instruction, 1), UInt(LaneSelectMask));
+                    // A write names the guest lane: a lane past the host wave is not folded onto a running one.
+                    var selectedLane = BitwiseAnd(GetRawSource(instruction, 1), UInt(SpillLaneMask));
                     if (TryGetConstantLane(instruction, out var constantLane))
                     {
                         if (_laneSpillSlots.TryGetValue((destination, constantLane), out var slot))
@@ -379,6 +380,15 @@ public static partial class Gen5SpirvTranslator
                         "VFloorF64" => 8u,
                         _ => 10u,
                     }, DoubleType(), source);
+                    if (instruction.Opcode == "VFractF64")
+                    {
+                        // V_FRACT returns min(x - floor(x), largest value below 1): GLSL Fract can round a tiny negative
+                        // input up to exactly 1. The ordered compare keeps NaN (and the NaN that infinity produces).
+                        var belowOne = Double(Math.BitDecrement(1.0));
+                        rounded = _module.AddInstruction(SpirvOp.Select, DoubleType(),
+                            _module.AddInstruction(SpirvOp.FOrdGreaterThan, _boolType, rounded, belowOne), belowOne, rounded);
+                    }
+
                     if (!TryStoreDoubleResult(
                             instruction,
                             destination,
@@ -835,6 +845,13 @@ public static partial class Gen5SpirvTranslator
                 case "VFmaMkF16":
                 case "VFmaAkF16":
                 {
+                    // The f16 Fma rounds once, as TryEmitNativePackedF16's V_PK_FMA_F16.
+                    if (TryGetNativeHalfSources(instruction, 3, selects: false, out var fmaHalves))
+                    {
+                        result = EmitNativeHalfResult(instruction, destination, Ext(50, _halfType, fmaHalves[0], fmaHalves[1], fmaHalves[2]));
+                        break;
+                    }
+
                     var fusedBits = EmitPackedF16FusedMultiplyAdd(
                         GetFloat16Source(instruction, 0),
                         GetFloat16Source(instruction, 1),
@@ -2304,6 +2321,16 @@ public static partial class Gen5SpirvTranslator
             uint destination)
         {
             var accumulator = LoadV(destination);
+            if (instruction.Control is null && _request.NativeFloat16Conversions && _request.ShaderSignedZeroInfNanPreserveFloat32Supported)
+            {
+                // Its sources are plain pairs, the low half feeding the low lane: TryEmitNativePackedF16's V_PK_FMA_F16.
+                var pairs = new Gen5Vop3pControl(0, 3, 0, 0, false);
+                if (TryGetNativeHalfPair(instruction, pairs, 0, out var left) && TryGetNativeHalfPair(instruction, pairs, 1, out var right))
+                {
+                    return NativeHalfPairResult(Ext(50, _half2Type, left, right, Bitcast(_half2Type, accumulator)), clamp: false);
+                }
+            }
+
             var low = EmitPackedF16FmacLane(instruction, accumulator, highLane: false);
             var high = EmitPackedF16FmacLane(instruction, accumulator, highLane: true);
             return BitwiseOr(low, ShiftLeftLogical(high, UInt(16)));
@@ -2796,7 +2823,8 @@ public static partial class Gen5SpirvTranslator
 
         // With NativeFloat16Conversions the f16 add, subtract, multiply, maximum and median are f16 ops where they give the
         // bits of the f32 forms: one f16 rounding equals the f32 rounding followed by the narrowing (24 >= 2 * 11 + 2
-        // significand bits), and the maximum and median select one of their inputs in either width. The f32 forms must keep
+        // significand bits), the multiply-add rounds once as the round-to-odd form does, and the maximum and median select one
+        // of their inputs in either width. The f32 forms must keep
         // signed zero and NaN (SignedZeroInfNanPreserve for 32 bits), and the abs and neg modifiers are bit operations: an
         // NVIDIA driver's f16 negation of a NaN can lose its sign, and its compiler folds x + -x of f16 pairs to -0. A maximum or
         // median with a negated operand keeps the f32 forms, whose NaN result takes the sign of the negation or not as the
@@ -2892,16 +2920,19 @@ public static partial class Gen5SpirvTranslator
                 bits));
         }
 
-        // TryEmitPackedF16 on f16 pairs under the rules of TryGetNativeHalfSources; V_PK_FMA_F16 keeps its f32 form. A NaN
-        // lane becomes 0x7E00 with its sign, as the narrowing of the lane makes it.
+        // TryEmitPackedF16 on f16 pairs under the rules of TryGetNativeHalfSources. V_PK_FMA_F16 is the f16 Fma of the pairs:
+        // the f16 multiply-add of the hosts (NVIDIA HFMA2, AMD v_pk_fma_f16) rounds once, as the round-to-odd sequence of
+        // EmitPackedF16FusedMultiplyAdd does (NativeFloat16ConversionDeviceTests compare the two, cancellations included).
+        // A NaN lane becomes 0x7E00 with its sign, as the narrowing of the lane makes it.
         private bool TryEmitNativePackedF16(Gen5ShaderInstruction instruction, Gen5Vop3pControl control, out uint result)
         {
             result = 0;
+            var addend = 0u;
             if (!_request.NativeFloat16Conversions || !_request.ShaderSignedZeroInfNanPreserveFloat32Supported ||
-                instruction.Opcode == "VPkFmaF16" ||
                 (instruction.Opcode is "VPkMaxF16" or "VPkMinF16" && ((control.NegLoMask | control.NegHiMask) & 3) != 0) ||
                 !TryGetNativeHalfPair(instruction, control, 0, out var left) ||
-                !TryGetNativeHalfPair(instruction, control, 1, out var right))
+                !TryGetNativeHalfPair(instruction, control, 1, out var right) ||
+                (instruction.Opcode == "VPkFmaF16" && !TryGetNativeHalfPair(instruction, control, 2, out addend)))
             {
                 return false;
             }
@@ -2911,13 +2942,22 @@ public static partial class Gen5SpirvTranslator
             {
                 "VPkAddF16" => _module.AddInstruction(SpirvOp.FAdd, _half2Type, left, right),
                 "VPkMulF16" => _module.AddInstruction(SpirvOp.FMul, _half2Type, left, right),
+                "VPkFmaF16" => Ext(50, _half2Type, left, right, addend),
                 _ => EmitPackedF16MinMax(left, right, instruction.Opcode == "VPkMaxF16", _half2Type, bool2),
             };
-            if (control.Clamp)
+            result = NativeHalfPairResult(value, control.Clamp);
+            return true;
+        }
+
+        // The bits of a native f16 pair result: clamped as EmitClampToUnitInterval does, or with each NaN lane made 0x7E00 with
+        // its sign.
+        private uint NativeHalfPairResult(uint value, bool clamp)
+        {
+            var bool2 = _module.TypeVector(_boolType, 2);
+            if (clamp)
             {
-                result = Bitcast(_uintType, ClampHalvesToUnitInterval(value, _half2Type, bool2,
+                return Bitcast(_uintType, ClampHalvesToUnitInterval(value, _half2Type, bool2,
                     Bitcast(_half2Type, UInt(0)), Bitcast(_half2Type, UInt(0x3C00_3C00))));
-                return true;
             }
 
             var bits = Bitcast(_uintType, value);
@@ -2926,8 +2966,7 @@ public static partial class Gen5SpirvTranslator
                 SelectU(_module.AddInstruction(SpirvOp.CompositeExtract, _boolType, nan, 0u), UInt(0x0000_FFFF), UInt(0)),
                 SelectU(_module.AddInstruction(SpirvOp.CompositeExtract, _boolType, nan, 1u), UInt(0xFFFF_0000), UInt(0)));
             var quiet = BitwiseOr(BitwiseAnd(bits, UInt(0x8000_8000)), UInt(0x7E00_7E00));
-            result = BitwiseXor(bits, BitwiseAnd(BitwiseXor(bits, quiet), lanes));
-            return true;
+            return BitwiseXor(bits, BitwiseAnd(BitwiseXor(bits, quiet), lanes));
         }
 
         // A packed source as an f16 pair: op_sel and op_sel_hi pick the half of each lane and neg_lo and neg_hi flip its sign,
@@ -3008,8 +3047,10 @@ public static partial class Gen5SpirvTranslator
             }
             else if (opcode is "VCmpClassF32" or "VCmpxClassF32")
             {
+                // The class is tested on the value after its abs/neg input modifiers, so the sign
+                // comes from the modified float and not from the register bits.
                 var source = GetFloatSource(instruction, 0);
-                var raw = GetRawSource(instruction, 0);
+                var raw = Bitcast(_uintType, source);
                 var mask = GetRawSource(instruction, 1);
                 var negative = IsNotZero(BitwiseAnd(raw, UInt(0x8000_0000)));
                 var positive = _module.AddInstruction(
@@ -6153,6 +6194,14 @@ public static partial class Gen5SpirvTranslator
                 var read = ReadGraphicsLane(sourceValue, selectedLane, out _);
                 StoreS(destination, ReadLaneSpillSlot(instruction, selectedLane, read));
             }
+            else if (_subgroupInvocationIdInput != 0 &&
+                _stage is not (Gen5SpirvStage.Compute or Gen5SpirvStage.Mesh) &&
+                _waveLowering is NativeWave32Lowering or NativeWave64Lowering)
+            {
+                // The host subgroup holds the whole guest wave: every lane gets the selected lane's value.
+                var broadcast = ShuffleLane(sourceValue, PresentLaneAtOrBelow(selectedLane));
+                StoreS(destination, ReadLaneSpillSlot(instruction, selectedLane, broadcast));
+            }
             else
             {
                 // Fallback: no subgroup ops, read current lane's value, or the
@@ -6187,6 +6236,59 @@ public static partial class Gen5SpirvTranslator
                 SpirvOp.VectorExtractDynamic, _uintType, running, ShiftRightLogical(selectedLane, UInt(5)));
             var runs = IsNotZero(BitwiseAnd(ShiftRightLogical(word, BitwiseAnd(selectedLane, UInt(31))), UInt(1)));
             return _module.AddInstruction(SpirvOp.Select, _uintType, runs, broadcast, spilled);
+        }
+
+        // A partial fragment subgroup (quads never launched) has no invocation for some lanes, and
+        // shuffling from an absent one is undefined. Picks the highest present lane at or below
+        // the selected one, else the lowest present lane. Uniform when selectedLane is.
+        private uint PresentLaneAtOrBelow(uint selectedLane)
+        {
+            var wave64 = _waveLowering is NativeWave64Lowering;
+            var ballot = _module.AddInstruction(
+                SpirvOp.GroupNonUniformBallot, _uvec4Type, UInt(3), _module.ConstantBool(true));
+            var low = _module.AddInstruction(SpirvOp.CompositeExtract, _uintType, ballot, 0);
+            var allOnes = UInt(0xFFFF_FFFFu);
+            var zero = UInt(0);
+
+            if (!wave64)
+            {
+                var candidates = BitwiseAnd(low, ShiftRightLogical(allOnes, _module.AddInstruction(
+                    SpirvOp.ISub, _uintType, UInt(31), selectedLane)));
+                return _module.AddInstruction(
+                    SpirvOp.Select,
+                    _uintType,
+                    IsNotZero(candidates),
+                    Ext(75, _uintType, candidates),
+                    Ext(73, _uintType, low));
+            }
+
+            var high = _module.AddInstruction(SpirvOp.CompositeExtract, _uintType, ballot, 1);
+            var inHigh = _module.AddInstruction(SpirvOp.UGreaterThanEqual, _boolType, selectedLane, UInt(32));
+            var lowShift = _module.AddInstruction(
+                SpirvOp.Select, _uintType, inHigh, zero,
+                _module.AddInstruction(SpirvOp.ISub, _uintType, UInt(31), BitwiseAnd(selectedLane, UInt(31))));
+            var highShift = _module.AddInstruction(
+                SpirvOp.ISub, _uintType, UInt(31), BitwiseAnd(selectedLane, UInt(31)));
+            var lowMask = _module.AddInstruction(
+                SpirvOp.Select, _uintType, inHigh, allOnes, ShiftRightLogical(allOnes, lowShift));
+            var highMask = _module.AddInstruction(
+                SpirvOp.Select, _uintType, inHigh, ShiftRightLogical(allOnes, highShift), zero);
+            var lowCandidates = BitwiseAnd(low, lowMask);
+            var highCandidates = BitwiseAnd(high, highMask);
+            var lowest = _module.AddInstruction(
+                SpirvOp.Select,
+                _uintType,
+                IsNotZero(low),
+                Ext(73, _uintType, low),
+                IAdd(Ext(73, _uintType, high), UInt(32)));
+            var belowInLow = _module.AddInstruction(
+                SpirvOp.Select, _uintType, IsNotZero(lowCandidates), Ext(75, _uintType, lowCandidates), lowest);
+            return _module.AddInstruction(
+                SpirvOp.Select,
+                _uintType,
+                IsNotZero(highCandidates),
+                IAdd(Ext(75, _uintType, highCandidates), UInt(32)),
+                belowInLow);
         }
 
         private bool TryGetFixedLane(Gen5Operand operand, out uint lane)
@@ -6278,26 +6380,49 @@ public static partial class Gen5SpirvTranslator
                     InactiveSource());
             }
 
-            var shuffled = ShuffleLane(value, targetLane);
-            if (fetchInactive)
+            if (_subgroupInvocationIdInput == 0)
             {
-                return shuffled;
+                var plain = ShuffleLane(value, targetLane);
+                return fetchInactive
+                    ? plain
+                    : _module.AddInstruction(
+                        SpirvOp.Select, _uintType, IsNotZero(ShuffleLane(_module.AddInstruction(SpirvOp.Select, _uintType, Load(_boolType, _exec), UInt(1), UInt(0)), targetLane)), plain, InactiveSource());
             }
 
+            // A target lane absent from a partial fragment subgroup holds the reduction identity on
+            // hardware, which the nearest present lane below it in the row carries after a prefix scan.
+            var present = _module.AddInstruction(
+                SpirvOp.GroupNonUniformBallot, _uvec4Type, UInt(3), _module.ConstantBool(true));
+            uint PresentWord(uint laneIndex) => _waveLowering is NativeWave64Lowering
+                ? _module.AddInstruction(
+                    SpirvOp.VectorExtractDynamic, _uintType, present, ShiftRightLogical(laneIndex, UInt(5)))
+                : _module.AddInstruction(SpirvOp.CompositeExtract, _uintType, present, 0);
+            var targetInRow = BitwiseAnd(targetLane, UInt(15));
+            var targetRowBase = BitwiseAnd(targetLane, UInt(0xFFFF_FFF0));
+            var rowBits = BitwiseAnd(
+                ShiftRightLogical(PresentWord(targetLane), BitwiseAnd(targetRowBase, UInt(31))), UInt(0xFFFF));
+            var targetPresent = IsNotZero(BitwiseAnd(ShiftRightLogical(rowBits, targetInRow), UInt(1)));
+            var candidates = BitwiseAnd(
+                rowBits,
+                ShiftRightLogical(UInt(0xFFFF), _module.AddInstruction(SpirvOp.ISub, _uintType, UInt(15), targetInRow)));
+            var hasCandidate = IsNotZero(candidates);
+            var redirected = IAdd(targetRowBase, Ext(75, _uintType, candidates));
+            var sourceLane = BitwiseAnd(
+                _module.AddInstruction(SpirvOp.Select, _uintType, targetPresent, targetLane, redirected),
+                UInt(NativeLaneMask));
+            var hasSource = _module.AddInstruction(SpirvOp.LogicalOr, _boolType, targetPresent, hasCandidate);
+            var shuffled = ShuffleLane(value, sourceLane);
             var activeWord = _module.AddInstruction(
                 SpirvOp.Select,
                 _uintType,
                 Load(_boolType, _exec),
                 UInt(1),
                 UInt(0));
-            var sourceActive = IsNotZero(
-                ShuffleLane(activeWord, targetLane));
-            return _module.AddInstruction(
-                SpirvOp.Select,
-                _uintType,
-                sourceActive,
-                shuffled,
-                InactiveSource());
+            var fetched = fetchInactive
+                ? shuffled
+                : _module.AddInstruction(
+                    SpirvOp.Select, _uintType, IsNotZero(ShuffleLane(activeWord, sourceLane)), shuffled, InactiveSource());
+            return _module.AddInstruction(SpirvOp.Select, _uintType, hasSource, fetched, value);
         }
 
         private uint GetInt16Source(Gen5ShaderInstruction instruction, int sourceIndex, bool signed)

@@ -27,12 +27,13 @@ public static class Gfx10UnifiedFormat
         out uint dataFormat,
         out uint numberFormat)
     {
-        // RDNA2 ISA table 47 is intentionally sparse. In particular, the
-        // integer/normalized spellings that some assemblers expose for
-        // 10_11_11 and 11_11_10 are reserved by the hardware data-format
-        // table; so are 10_10_10_2 USCALED/SSCALED. Keep this an exact table
-        // instead of deriving ranges that accidentally make reserved encodings
-        // look valid.
+        // RDNA2 ISA table 47 is intentionally sparse: 10_10_10_2 USCALED/SSCALED
+        // are reserved. Keep this an exact table instead of deriving ranges that
+        // accidentally make reserved encodings look valid. The normalized, scaled
+        // and integer spellings of 10_11_11 and 11_11_10 (30-35, 37-42, as in
+        // LLVM's GFX10 table) are valid on the PS5: Ghost of Yotei packs its
+        // birds' bone rotations as 10_11_11_SNORM (31), and reading that format
+        // as reserved returned zero and froze every bird in its rest pose.
         (dataFormat, numberFormat) = unifiedFormat switch
         {
             0 => (0u, 0u),
@@ -65,7 +66,19 @@ public static class Gfx10UnifiedFormat
             27 => (5u, 4u),
             28 => (5u, 5u),
             29 => (5u, 7u),
+            30 => (6u, 0u),
+            31 => (6u, 1u),
+            32 => (6u, 2u),
+            33 => (6u, 3u),
+            34 => (6u, 4u),
+            35 => (6u, 5u),
             36 => (6u, 7u),
+            37 => (7u, 0u),
+            38 => (7u, 1u),
+            39 => (7u, 2u),
+            40 => (7u, 3u),
+            41 => (7u, 4u),
+            42 => (7u, 5u),
             43 => (7u, 7u),
             44 => (8u, 0u),
             45 => (8u, 1u),

@@ -179,6 +179,62 @@ internal static unsafe partial class VulkanVideoPresenter
         }
     }
 
+    // The game waits for the prewarm at most this long. The prewarm compiles its records in the order sessions first used
+    // them, so what is left after the hold is what the game asks for latest or never asked for (a new build's driver
+    // compiles of programs the scene does not run held the game 224 s, 7710); it goes on compiling on its below-normal
+    // threads, and a dispatch that asks for a program still compiling there waits for that compile instead of starting
+    // its own (JoinPrewarmedComputePipeline).
+    internal static readonly TimeSpan ShaderPrewarmHoldBudget = TimeSpan.FromSeconds(45);
+
+    // Whether the game's hold at a prewarm ends: the prewarm was decided and is not running, or the hold used its budget.
+    // The game runs while the prewarm goes on: its pool runs one item at a time (PrewarmPool).
+    private static bool _shaderPrewarmInBackground;
+    private static long _shaderPrewarmBackgroundSince;
+    internal static bool ShaderPrewarmInBackground => Volatile.Read(ref _shaderPrewarmInBackground);
+
+    // The prewarm compiles beside the game at most this long after the release, then stops: the records it takes are the
+    // ones sessions used soonest, so it covers the load to world entry, where the game itself uses little memory. In the
+    // world a background driver compile of a large module holds ~3 GB (a cold first boot sat 2.5-3 GB above the held run
+    // for 10+ min while ~700 records due up to 30 min into earlier sessions compiled one by one, India 7763-7765; a 16 GB
+    // laptop has no such room). What it leaves compiles at its first use, and the next boot's prewarm, not certified
+    // complete, takes it from the driver cache or compiles it again.
+    internal static readonly TimeSpan ShaderPrewarmBackgroundBudget = TimeSpan.FromSeconds(90);
+
+    internal static bool ShaderPrewarmBackgroundEnds(bool background, TimeSpan inBackground, TimeSpan budget) =>
+        background && inBackground >= budget;
+
+    internal static bool ShaderPrewarmBackgroundSpent => ShaderPrewarmBackgroundEnds(ShaderPrewarmInBackground,
+        System.Diagnostics.Stopwatch.GetElapsedTime(Volatile.Read(ref _shaderPrewarmBackgroundSince)), ShaderPrewarmBackgroundBudget);
+
+    // The budget does not end the hold while a compute record that earlier sessions first used within this many seconds is
+    // still uncompiled: those are what the game asks for on its way into the world (Yotei's world entry is ~100-150 s into a
+    // warm session). On a slow host the prewarm had compiled none of them at the budget (a laptop cold first boot, 2403),
+    // and the first world frame then compiled them while the window stood still for 156 s; held here, the splash shows
+    // their progress and the prewarm's workers compile them side by side. On India they are mostly done at the budget.
+    internal static readonly float ShaderPrewarmHoldHorizonSeconds = 120f;
+
+    // The held-for records (StartBy within the horizon) not compiled yet; the prewarm counts them down.
+    private static int _shaderPrewarmDueLeft;
+
+    internal static void SetShaderPrewarmDue(int count) => Volatile.Write(ref _shaderPrewarmDueLeft, count);
+
+    internal static void NoteShaderPrewarmDueDone() => Interlocked.Decrement(ref _shaderPrewarmDueLeft);
+
+    internal static bool ShaderPrewarmHoldEnds(bool decided, bool running, TimeSpan held, TimeSpan budget, int dueLeft = 0) =>
+        (decided && !running) || (held >= budget && dueLeft <= 0);
+
+    // While records due before the world are left and the game is not released, the prewarm starts no item due later. The
+    // hold ends when the last due record is done, and the items other workers had started meanwhile went on beside the game:
+    // a driver compile cannot be stopped, and the one-at-a-time background (PrewarmPool) only gates new starts. On India the
+    // hold ended with large-module compiles of records due later still running; they held up to ~8 GB more beside the world
+    // entry until ~3 min after the release, and the memory guard ended a cold boot (7771-7773: game private 24.6 GB, 16.4 GB
+    // once they ended; 7767-7769 without the due hold: 17.7 GB at most).
+    internal static bool ShaderPrewarmDefers(bool released, int dueLeft, float start) =>
+        !released && dueLeft > 0 && start > ShaderPrewarmHoldHorizonSeconds;
+
+    internal static bool ShaderPrewarmDefersNow(float start) =>
+        ShaderPrewarmDefers(Volatile.Read(ref _shaderPrewarmReleased), Volatile.Read(ref _shaderPrewarmDueLeft), start);
+
     internal static void WaitForShaderPrewarm(string holder)
     {
         if (_shaderPrewarmWaitDisabled || Volatile.Read(ref _shaderPrewarmReleased))
@@ -191,7 +247,10 @@ internal static unsafe partial class VulkanVideoPresenter
         var reporter = false;
         lock (_gate)
         {
-            while (_thread is not null && (!_shaderPrewarmDecided || _shaderPrewarmRunning) &&
+            while (_thread is not null &&
+                   !ShaderPrewarmHoldEnds(_shaderPrewarmDecided, _shaderPrewarmRunning,
+                       System.Diagnostics.Stopwatch.GetElapsedTime(started), ShaderPrewarmHoldBudget,
+                       Volatile.Read(ref _shaderPrewarmDueLeft)) &&
                    !_closed && _presenterStartupFailure is null &&
                    !HostSessionControl.IsShutdownRequested && !Volatile.Read(ref _presenterCloseRequested))
             {
@@ -210,16 +269,33 @@ internal static unsafe partial class VulkanVideoPresenter
                     var total = Volatile.Read(ref _shaderPrewarmTotal);
                     var done = Volatile.Read(ref _shaderPrewarmProgress);
                     Console.Error.WriteLine(
-                        $"[LOADER][INFO] Shader prewarm: {done}/{total} ({(total == 0 ? 0 : done * 100 / total)}%)");
+                        $"[LOADER][INFO] Shader prewarm: {done}/{total} ({(total == 0 ? 0 : done * 100 / total)}%) " +
+                        $"due_left={Volatile.Read(ref _shaderPrewarmDueLeft)}");
                 }
+            }
+        }
+
+        bool stillRunning;
+        lock (_gate)
+        {
+            // A hold that used its budget releases every later holder as well; the prewarm finishes in the background.
+            stillRunning = _shaderPrewarmRunning;
+            if (stillRunning)
+            {
+                Volatile.Write(ref _shaderPrewarmReleased, true);
+                Volatile.Write(ref _shaderPrewarmBackgroundSince, System.Diagnostics.Stopwatch.GetTimestamp());
+                Volatile.Write(ref _shaderPrewarmInBackground, true);
             }
         }
 
         if (reporter)
         {
+            var background = stillRunning
+                ? $" The prewarm goes on in the background: {Volatile.Read(ref _shaderPrewarmProgress)}/{Volatile.Read(ref _shaderPrewarmTotal)}."
+                : "";
             Console.Error.WriteLine(string.Create(
                 System.Globalization.CultureInfo.InvariantCulture,
-                $"[LOADER][INFO] Shader prewarm: game released after {System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds:F1}s."));
+                $"[LOADER][INFO] Shader prewarm: game released after {System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds:F1}s.{background}"));
         }
     }
 

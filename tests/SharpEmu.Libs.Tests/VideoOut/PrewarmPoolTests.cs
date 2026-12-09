@@ -173,4 +173,102 @@ public sealed class PrewarmPoolTests
         Assert.Equal(1, finishes);
         Assert.True(lane.Done);
     }
+
+    // After the game is released (ShaderPrewarmHoldBudget) the prewarm goes on beside the running game, and one big driver
+    // compile can take gigabytes: four at once beside the game ran India out of memory (7757/7758). Then one item at a time.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void InTheBackgroundOneItemRunsAtATime(bool background)
+    {
+        var running = 0;
+        var max = 0;
+        var left = 12;
+        var gate = new object();
+        var lane = new PrewarmPool.Lane(12,
+            (out float start) => { start = 0; return Volatile.Read(ref left) > 0; },
+            _ =>
+            {
+                if (Interlocked.Decrement(ref left) < 0) return false;
+                var now = Interlocked.Increment(ref running);
+                lock (gate) max = Math.Max(max, now);
+                Thread.Sleep(30);
+                Interlocked.Decrement(ref running);
+                return true;
+            },
+            static () => { });
+        var pool = new PrewarmPool(static () => false, () => background);
+        pool.Add(lane, 4, "test background");
+        pool.Start();
+        pool.Stop();
+        if (background) Assert.Equal(1, max);
+        else Assert.True(max > 1, $"max {max}");
+    }
+
+    // The pool stops once its stop condition holds (teardown, or the background budget spent): the item running ends, no
+    // other starts, and Stop finishes the lane.
+    [Fact]
+    public void AStoppedPoolStartsNoFurtherItem()
+    {
+        var ran = 0;
+        var stop = false;
+        var finished = 0;
+        var lane = new PrewarmPool.Lane(12,
+            (out float start) => { start = 0; return true; },
+            _ =>
+            {
+                if (Interlocked.Increment(ref ran) == 3) Volatile.Write(ref stop, true);
+                return true;
+            },
+            () => Interlocked.Increment(ref finished));
+        var pool = new PrewarmPool(() => Volatile.Read(ref stop), static () => true);
+        pool.Add(lane, 4, "test stop");
+        pool.Start();
+        pool.Stop();
+        Assert.Equal(3, ran);
+        Assert.Equal(1, finished);
+        Assert.False(lane.Done);
+    }
+
+    // While the hold waits for the records due before the world, an item due later waits without a worker: one started then
+    // would still be compiling beside the game after the release (India 7771-7773). The lane checks the item it takes (as
+    // the prewarm's lanes do), the pool keeps a worker whose next item is deferred from spinning.
+    [Fact]
+    public void ADeferredItemStartsOnlyOnceTheDeferralEnds()
+    {
+        var log = new ConcurrentQueue<string>();
+        var items = new ConcurrentQueue<float>([0, 5, 200, 300]);
+        var defer = true;
+        bool Defers(float start) => Volatile.Read(ref defer) && start > 120;
+        var finishes = 0;
+        var lane = new PrewarmPool.Lane(4,
+            (out float start) => items.TryPeek(out start),
+            _ =>
+            {
+                float start;
+                lock (items)
+                {
+                    if (!items.TryPeek(out start) || Defers(start) || !items.TryDequeue(out start))
+                    {
+                        return false;
+                    }
+                }
+
+                Thread.Sleep(20);
+                log.Enqueue($"c{start}");
+                return true;
+            },
+            () => Interlocked.Increment(ref finishes));
+        var pool = new PrewarmPool(static () => false, null, Defers);
+        pool.Add(lane, 3, "test defer");
+        pool.Start();
+        Assert.True(SpinWait.SpinUntil(() => log.Count >= 2, 5000));
+        Thread.Sleep(300);
+        Assert.Equal(new[] { "c0", "c5" }, log.Order());
+        Assert.Equal(0, Volatile.Read(ref finishes));
+        Volatile.Write(ref defer, false);
+        pool.Stop();
+        Assert.Equal(new[] { "c0", "c200", "c300", "c5" }, log.Order());
+        Assert.Equal(1, finishes);
+    }
 }

@@ -12,10 +12,8 @@ public static partial class Gen5SpirvTranslator
     {
         private readonly HashSet<uint> _perVertexAttributes = [];
         private readonly HashSet<uint> _flatParameterAttributes = [];
-        // Slots that share a per-vertex input with a V_INTERP_MOV slot; true for a flat slot.
-        private readonly Dictionary<uint, bool> _perVertexSourcedAttributes = [];
+        private readonly HashSet<uint> _perVertexFlatAttributes = [];
         private uint _packedPixelLocations;
-        private uint _perspectiveBarycentric;
         private readonly Dictionary<int, uint> _barycentricInputs = [];
         private uint _interpolationSampleId;
         private uint _frontFacingInput;
@@ -52,6 +50,10 @@ public static partial class Gen5SpirvTranslator
             _packedPixelLocations = Gen5PixelInputMapping.PackedLocations(_request.Program, _pixelInputCntl);
             // V_INTERP_MOV reads one vertex. The f16 forms read one half of each vertex's packed
             // parameter dword, which an interpolated f32 input cannot give, so they read per vertex too.
+            // Smooth slots are interpolated in the shader (P0 + I*(P1-P0) + J*(P2-P0)) so equal vertex values
+            // stay exact, as on the guest. Pull-model I/J are not supported, so those shaders keep host interpolation.
+            var softwareSmooth = _request.SupportsPerVertexPixelInputs &&
+                (_pixelInputAddress & _pixelInputEnable & (1u << 3)) == 0;
             for (var index = 0; index < _request.Program.Instructions.Count; index++)
             {
                 var instruction = _request.Program.Instructions[index];
@@ -68,7 +70,8 @@ public static partial class Gen5SpirvTranslator
                 if (liveFirst && !_request.SupportsPerVertexPixelInputs)
                     throw new NotSupportedException($"A live interpolation first phase requires per-vertex inputs for attribute {interpolation.Attribute}.");
                 if (instruction.Opcode == "VInterpMovF32" || liveFirst || IsPackedPixelAttribute(interpolation.Attribute) ||
-                    (half && _request.SupportsPerVertexPixelInputs))
+                    (half && _request.SupportsPerVertexPixelInputs) ||
+                    (softwareSmooth && !IsFlatPixelInput(interpolation.Attribute)))
                 {
                     _perVertexAttributes.Add(interpolation.Attribute);
                 }
@@ -265,53 +268,6 @@ public static partial class Gen5SpirvTranslator
             vgpr++;
         }
 
-        // The perspective barycentrics a smooth slot sharing a per-vertex input is rebuilt with.
-        private void DeclarePerspectiveBarycentric()
-        {
-            foreach (var bit in new[] { 0, 1, 2 })
-            {
-                if (_barycentricInputs.TryGetValue(bit, out var existing))
-                {
-                    _perspectiveBarycentric = existing;
-                    return;
-                }
-            }
-
-            _perspectiveBarycentric = _module.AddGlobalVariable(
-                _module.TypePointer(SpirvStorageClass.Input, _vec3Type), SpirvStorageClass.Input);
-            _module.AddDecoration(_perspectiveBarycentric, SpirvDecoration.BuiltIn, (uint)SpirvBuiltIn.BaryCoordKhr);
-            _interfaces.Add(_perspectiveBarycentric);
-        }
-
-        // A smooth or flat slot read from a per-vertex input: the vertices weighted by the
-        // perspective barycentrics, or vertex 0 (the provoking vertex) for a flat slot.
-        private void EmitPerVertexSourcedInterpolation(Gen5InterpolationControl interpolation, uint input, uint destination, bool flat)
-        {
-            uint LoadVertex(uint vertex)
-            {
-                var pointer = _module.AddInstruction(SpirvOp.AccessChain,
-                    _module.TypePointer(SpirvStorageClass.Input, _floatType),
-                    input, UInt(vertex), UInt(interpolation.Channel));
-                return Load(_floatType, pointer);
-            }
-
-            var value = LoadVertex(0);
-            if (!flat)
-            {
-                var barycentric = Load(_vec3Type, _perspectiveBarycentric);
-                value = _module.AddInstruction(SpirvOp.FMul, _floatType, value,
-                    _module.AddInstruction(SpirvOp.CompositeExtract, _floatType, barycentric, 0));
-                for (uint vertex = 1; vertex < 3; vertex++)
-                {
-                    var weight = _module.AddInstruction(SpirvOp.CompositeExtract, _floatType, barycentric, vertex);
-                    value = _module.AddInstruction(SpirvOp.FAdd, _floatType, value,
-                        _module.AddInstruction(SpirvOp.FMul, _floatType, LoadVertex(vertex), weight));
-                }
-            }
-
-            StoreV(destination, Bitcast(_uintType, value));
-        }
-
         // The offset of sample 0 from the pixel center, in pixels, at the 2x2 quad position of the fragment: the four programmed
         // locations are constants of the program (PixelSampleZero) and the fragment's window coordinates pick one. Whole window
         // coordinates start at the target's origin, which is the guest's too when its window offset is even.
@@ -353,7 +309,7 @@ public static partial class Gen5SpirvTranslator
                 variable, _module.ConstantNull(_vec2Type)),
         };
 
-        private bool TryEmitInterpolationParameter(
+        private bool TryEmitPerVertexSourcedInterpolation(
             Gen5ShaderInstruction instruction,
             Gen5InterpolationControl interpolation,
             uint input,
@@ -361,8 +317,6 @@ public static partial class Gen5SpirvTranslator
             out string error)
         {
             error = string.Empty;
-            var custom = interpolation.Attribute < 32 &&
-                (_request.PixelCustomInterpolationMask & (1u << (int)interpolation.Attribute)) != 0;
             // Whether the location is packed decides the input's type, which every slot at the location shares.
             var packed = IsPackedPixelAttribute(interpolation.Attribute);
             // The f16 forms read one half of each vertex's dword, also from a slot without FP16_INTERP_MODE.
@@ -370,10 +324,26 @@ public static partial class Gen5SpirvTranslator
             // This slot's own FP16_INTERP_MODE (SPI_PS_INPUT_CNTL bit 19) decides its delta arithmetic: an unflagged slot
             // keeps f32 deltas also at a location another, flagged slot packs.
             var fp16Deltas = half && (PixelInterpolatorControl(interpolation.Attribute) & (1u << 19)) != 0;
-            var flat = (packed || half) && IsFlatPixelInput(interpolation.Attribute);
+            var flatSlot = IsFlatPixelInput(interpolation.Attribute);
+            // A packed or f16 flat slot has zero vertex deltas.
+            var flat = (packed || half) && flatSlot;
             // Without per-vertex inputs only a flat f16 slot gets here; its flat input holds the dword, a uvec4 at a
             // packed location as the vertex program exports it.
             var flatInput = flat && !_request.SupportsPerVertexPixelInputs;
+            var move = instruction.Opcode == "VInterpMovF32";
+            var custom = (flatSlot || move) && interpolation.Attribute < 32 &&
+                (_request.PixelCustomInterpolationMask & (1u << (int)interpolation.Attribute)) != 0;
+            var precise = !flatSlot && !move;
+
+            uint EmitArithmetic(SpirvOp op, uint left, uint right)
+            {
+                var value = _module.AddInstruction(op, _floatType, left, right);
+                if (precise)
+                {
+                    _module.AddDecoration(value, SpirvDecoration.NoContraction);
+                }
+                return value;
+            }
 
             uint LoadVertex(uint vertex)
             {
@@ -394,7 +364,7 @@ public static partial class Gen5SpirvTranslator
                 if (flat && mode < 2) return Float(0f);
                 var value = LoadVertex((mode + 1) % 3);
                 if (custom || mode >= 2) return value;
-                var delta = _module.AddInstruction(SpirvOp.FSub, _floatType, value, LoadVertex(0));
+                var delta = EmitArithmetic(SpirvOp.FSub, value, LoadVertex(0));
                 // FP16_INTERP_MODE parameters are f16 deltas. The halves of an unflagged dword keep their f32 delta.
                 return fp16Deltas
                     ? Bitcast(_floatType, EmitHalfToFloat(EmitFloatToHalf(Bitcast(_uintType, delta))))
@@ -402,7 +372,11 @@ public static partial class Gen5SpirvTranslator
             }
 
             uint result;
-            if (instruction.Opcode == "VInterpMovF32")
+            if (_perVertexFlatAttributes.Contains(interpolation.Attribute))
+            {
+                result = LoadVertex(0);
+            }
+            else if (move)
             {
                 var mode = instruction.Words[0] & 0xFFu;
                 if (mode >= 3)
@@ -414,12 +388,14 @@ public static partial class Gen5SpirvTranslator
             }
             else if (instruction.Opcode is "VInterpP1F32" or "VInterpP2F32")
             {
+                // P1 = P0 + I*(P1-P0), P2 = the P1 result + J*(P2-P0).
+                // Equal finite vertices give zero deltas even if the host weights do not sum exactly to 1.
+                // Read each guest operand to preserve its choice of perspective/linear and evaluation point.
                 var firstPhase = instruction.Opcode == "VInterpP1F32";
                 var source = Bitcast(_floatType, GetRawSource(instruction, 0));
-                var product = _module.AddInstruction(SpirvOp.FMul, _floatType,
-                    LoadParameter(firstPhase ? 0u : 1u), source);
-                result = _module.AddInstruction(SpirvOp.FAdd, _floatType, product,
-                    firstPhase ? LoadParameter(2) : Bitcast(_floatType, LoadV(destination)));
+                var product = EmitArithmetic(SpirvOp.FMul, LoadParameter(firstPhase ? 0u : 1u), source);
+                var addend = firstPhase ? LoadParameter(2) : Bitcast(_floatType, LoadV(destination));
+                result = EmitArithmetic(SpirvOp.FAdd, addend, product);
             }
             else if (instruction.Opcode is "VInterpP1llF16" or "VInterpP1lvF16" or "VInterpP2F16")
             {
@@ -448,9 +424,9 @@ public static partial class Gen5SpirvTranslator
                 else
                 {
                     var source = Bitcast(_floatType, GetRawSource(instruction, 0));
-                    var product = _module.AddInstruction(SpirvOp.FMul, _floatType,
+                    var product = EmitArithmetic(SpirvOp.FMul,
                         LoadParameter(instruction.Opcode == "VInterpP2F16" ? 1u : 0u), source);
-                    result = _module.AddInstruction(SpirvOp.FAdd, _floatType, product, addend);
+                    result = EmitArithmetic(SpirvOp.FAdd, product, addend);
                 }
             }
             else

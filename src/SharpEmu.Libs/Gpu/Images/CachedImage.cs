@@ -429,7 +429,27 @@ public sealed unsafe partial class CachedImage : IDisposable
     // The target of the other kind kept apart over the same memory (GuestImageCache.KeepsTargetAliasApart).
     internal CachedImage? KeptAlias;
 
-    public void AssociateDepth(ResourceSlotIdentifier depthImage) => DepthOwner = depthImage;
+    // The image of the other kind that holds the same bits in the same layout, kept beside this one (GuestImageCache.HoldsSameDepthBits).
+    internal CachedImage? DepthBitsAlias;
+
+    // For a stencil proxy: the owner depth's write sequence when its aspect was last downloaded into guest-side memory.
+    public long StencilPublishedSequence;
+
+    public void AssociateDepth(ResourceSlotIdentifier depthImage)
+    {
+        if (DepthOwner != depthImage)
+        {
+            StencilPublishedSequence = 0;
+        }
+
+        DepthOwner = depthImage;
+    }
+
+    public void DetachDepth()
+    {
+        DepthOwner = ResourceSlotIdentifier.Invalid;
+        StencilPublishedSequence = 0;
+    }
 
     internal ulong LastCpuWriteAddress { get; private set; }
     internal ulong LastCpuWriteSize { get; private set; }
@@ -580,6 +600,7 @@ public sealed unsafe partial class CachedImage : IDisposable
         {
             var before = GpuWriteSequence;
             GpuWriteSequence = Interlocked.Increment(ref _gpuWriteCounter);
+            ContentSequence = GpuWriteSequence;
             NoteLayerWrite(before, firstLayer, layerCount);
         }
 
@@ -615,6 +636,10 @@ public sealed unsafe partial class CachedImage : IDisposable
 
         written.AsSpan((int)first, (int)Math.Min(count, layers - first)).Fill(GpuWriteSequence);
     }
+
+    // The GPU write the image contents reflect. A copy from a same-layout alias takes the
+    // source's sequence, so the alias is not copied back while neither image is written again.
+    public long ContentSequence { get; set; }
 
     public void ClearGpuModified() => _gpuModified = false;
 

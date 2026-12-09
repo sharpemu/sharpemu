@@ -339,11 +339,25 @@ internal static unsafe partial class VulkanVideoPresenter
             recording.SetDebugInfo((uint)operation, submitId, argument0, argument1, argument2, argument3, argument4);
         }
 
-        // The part of the range that is mapped from its start; unmapped starts are fatal as the executor cannot bind them.
         public ulong ClampMappedSize(ulong address, ulong size)
             => ClampMappedSize(address, size, null, -1);
 
-        private ulong ClampMappedSize(ulong address, ulong size, PreparedStageBindings? prepared, int bufferIndex)
+        ulong IRenderHost.ClampMappedIndexSize(ulong address, ulong size)
+        {
+            var mapped = ClampMappedSize(address, size, null, -1, allowUnmappedStart: true);
+            // CanRead can stop at a region boundary even when the next region is mapped.
+            // Extend through adjacent regions until the first actual gap.
+            while (mapped != 0 && mapped < size)
+            {
+                var next = ClampMappedSize(address + mapped, size - mapped, null, -1, allowUnmappedStart: true);
+                if (next == 0) break;
+                mapped += next;
+            }
+            return mapped;
+        }
+
+        private ulong ClampMappedSize(ulong address, ulong size, PreparedStageBindings? prepared, int bufferIndex,
+            bool allowUnmappedStart = false)
         {
             using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.BufferMappedRangeValidation);
             // A whole readable range is the common case and answers for its start too.
@@ -355,6 +369,11 @@ internal static unsafe partial class VulkanVideoPresenter
 
             if (!valid || !_guestMemory.CanRead(address, 1))
             {
+                if (allowUnmappedStart)
+                {
+                    return 0;
+                }
+
                 // The render thread can unmap a PRT page after a worker's earlier read found it mapped. The render thread
                 // then records the item again, in order; a range that is really invalid stays fatal there.
                 if (valid && _worker)
@@ -1036,8 +1055,12 @@ internal static unsafe partial class VulkanVideoPresenter
                 for (var layer = view.BaseLayer; layer < view.BaseLayer + view.LayerCount; layer++)
                 {
                     if (ImageClearTrace.Enabled) _imageCache.TraceVolumeClear("before-sampled-decision", binding.Request, image, $"layer={layer}");
-                    var tracked = _imageCache.IsMetadataCleared(metadataAddress, layer, out var metadataValue) && (byte)metadataValue == DccClearToZero;
+                    // Every fixed clear code carries its own colour; only the register code (0x20) needs
+                    // the CB clear word, which is known when the surface binds as a target. A target
+                    // fast-cleared to (0,0,0,1) and only sampled must still read that clear, not stale zeros.
                     var clearValue = default(ClearColorValue);
+                    var tracked = _imageCache.IsMetadataCleared(metadataAddress, layer, out var metadataValue) &&
+                        TryDecodeDccClear((byte)metadataValue, false, (byte)metadataValue == DccClearToZero || fixedClearSupported, default, out clearValue);
                     ulong guestSlice = 0;
                     if (!tracked &&
                         (sliceSize == 0 || !_imageCache.TryReadGuestDccClear(metadataAddress, sliceSize, layer, out guestSlice, out var code) ||
@@ -1433,19 +1456,8 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             EndRendering();
-            if (DeferGlobalBarriers && BatchBarriers)
-            {
-                // A guest cache flush inside this scope may be deferred to its end; this keeps
-                // everything recorded before the scope ordered before its draws either way.
-                RequestGuestMemoryBarrier(GlobalMemoryBarrier);
-            }
-
             var command = BeginBatchedGuestCommands();
             _commandBuffer = command;
-            if (DeferGlobalBarriers && !BatchBarriers)
-            {
-                _presenter.RecordGlobalBarrier(command);
-            }
 
             _renderingWritesMemory = _nextDrawWritesMemory;
             _nextDrawWritesMemory = false;
@@ -2227,6 +2239,17 @@ internal static unsafe partial class VulkanVideoPresenter
 
             EnsureBatchedGuestCommands();
             return _imageCache.ClearMetadata(address);
+        }
+
+        public bool ClearRewrittenHtile(ulong address, ulong size)
+        {
+            if (_worker)
+            {
+                return _imageCache.PeekSurfaceMetadataKind(address) == SurfaceMetadataKind.HTile ? throw Serial("htile rewrite clear") : false;
+            }
+
+            EnsureBatchedGuestCommands();
+            return _imageCache.ClearRewrittenHtile(address, size);
         }
 
         public bool TryClearImageFromBuffer(ulong address, ulong size, uint packedClear)

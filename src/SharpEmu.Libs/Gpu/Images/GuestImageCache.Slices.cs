@@ -121,11 +121,12 @@ public sealed partial class GuestImageCache
         {
             foreach (var candidate in CollectImagesInRange(request.Description.Data.Address, 1))
             {
-                if (IsStencilPlaneRecordFor(candidate, request))
-                {
-                    result = candidate;
-                    return true;
-                }
+                KeepNewestStencilPlaneRecord(candidate, request, ref result);
+            }
+
+            if (result.IsValid)
+            {
+                return true;
             }
         }
 
@@ -201,7 +202,9 @@ public sealed partial class GuestImageCache
 
         // Which target of a kept pair a use of the memory names depends on the writes before it in stream order, and a
         // segment's own writes are applied only at its join: the serial path takes every use of a pair's memory.
-        if (image.KeptAlias is { Registered: true })
+        // A depth/colour pair copies the newer image into the one used at the use itself (SynchronizeAliases), which must
+        // follow the writes before it in stream order: a segment applies its uses before its own writes.
+        if (image.KeptAlias is { Registered: true } || image.DepthBitsAlias is { Registered: true })
         {
             result = ResourceSlotIdentifier.Invalid;
             return SliceLookupFailed(SliceLookupFailure.TargetAlias, request.Role);
@@ -510,7 +513,7 @@ public sealed partial class GuestImageCache
     public bool CanReuseAcquiredForSlice(ResourceSlotIdentifier imageIdentifier, ulong backing)
     {
         using var held = _lock.Read();
-        return _slots.TryGet(imageIdentifier) is { Registered: true, Parked: false } image && !image.DepthOwner.IsValid &&
+        return _slots.TryGet(imageIdentifier) is { Registered: true, Parked: false, DepthBitsAlias: null } image && !image.DepthOwner.IsValid &&
                !image.Binding.NeedsRebind && !image.IsCpuDirty && !image.IsBufferModified && image.Backing.Handle.Handle == backing;
     }
 
@@ -570,7 +573,7 @@ public sealed partial class GuestImageCache
         }
 
         var hasData = !ImageDescription.IsEmptyRange(image.Description.Data);
-        if (hasData && (!image.Registered || image.DepthOwner.IsValid || image.Binding.NeedsRebind))
+        if (hasData && (!image.Registered || image.DepthOwner.IsValid || image.Binding.NeedsRebind || image.DepthBitsAlias is { Registered: true }))
         {
             return false;
         }
@@ -868,6 +871,24 @@ public sealed partial class GuestImageCache
     public void ApplySliceUse(ResourceSlotIdentifier imageIdentifier, in ImageRequest request)
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageAcquire);
+        _preparedStencilBuffers = request.Role == ImageRole.DepthTarget ? PrepareStencilBuffers(imageIdentifier, in request) : null;
+        if (request.Role == ImageRole.Texture)
+        {
+            HandOverNewerImagesToTexture(imageIdentifier);
+        }
+
+        try
+        {
+            ApplySliceUseLocked(imageIdentifier, in request);
+        }
+        finally
+        {
+            _preparedStencilBuffers = null;
+        }
+    }
+
+    private void ApplySliceUseLocked(ResourceSlotIdentifier imageIdentifier, in ImageRequest request)
+    {
         using var held = _lock.Hold();
         var image = _slots.TryGet(imageIdentifier);
         if (image is null)

@@ -273,6 +273,8 @@ internal static unsafe partial class VulkanVideoPresenter
         private DescriptorSetLayout _heapSetLayout;
         private DescriptorPool _heapPool;
         private DescriptorSet _heapSet;
+        // The tick of the last command that bound set 1: an image the heap releases may still be sampled until it completes.
+        private ulong _heapLastBoundTick;
         private GpuBuffer? _heapFeedback;
         // Copies of the marks in flight, taken in the order they were started: a record a draw marks is resolved after the
         // next copy that starts behind it completes. With one copy at a time a record marked in a frame waited for the
@@ -649,6 +651,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _heapFeedbackCopyCompleted = null;
             _heapFeedbackStates = null;
             _heapFeedbackOrder = null;
+            _heapLastBoundTick = 0;
             if (_heapPool.Handle != 0)
             {
                 _vk.DestroyDescriptorPool(_device, _heapPool, null);
@@ -709,18 +712,9 @@ internal static unsafe partial class VulkanVideoPresenter
             for (var index = 0; index < heaps.Length; index++)
             {
                 ref readonly var heap = ref heaps[index];
-                var region = (heap.Sampler ? _heapSamplerViews : _heapImageViews).Acquire(heap, tick, completed, _heapRegionReleased!, out var moved,
-                    out var grownFrom, frame);
-                if (region is not null && (moved || heap.Records > region.StreamWriteRecords))
-                {
-                    if (moved)
-                    {
-                        InvalidateHeapSpans();
-                        region.StreamWriteRecords = 0;
-                    }
-                    region.StreamWriteRecords = Math.Max(region.StreamWriteRecords, NoteHeapSpan(heap));
-                }
-
+                var table = heap.Sampler ? _heapSamplerViews : _heapImageViews;
+                var region = table.Acquire(heap, tick, completed, _heapRegionReleased!, out var moved, out var grownFrom, frame);
+                // A packed heap that outgrew its run gets the elements of the old one at once.
                 if (region is not null && grownFrom is not null)
                 {
                     CopyHeapEntries(grownFrom, region);
@@ -729,6 +723,37 @@ internal static unsafe partial class VulkanVideoPresenter
                     {
                         scans[region] = grownScan;
                     }
+                }
+
+                HeapRegionEntries? entries = null;
+                // Set 1 is updated after bind, but an element a command not yet completed reads must not change under it.
+                // A small view the guest rewrote while such commands still read its run gets another run for this command
+                // (Fork); the old run keeps its textures for them.
+                if (region is { ReadByPending: true } && !moved && region.View.Records <= EagerHeapRecords &&
+                    _heapRegionEntries.TryGetValue(region, out entries) && entries.ValidatedTick != tick)
+                {
+                    if (!HeapRegionChanged(entries))
+                    {
+                        entries.ValidatedTick = tick;
+                    }
+                    else if (table.Fork(region, tick, completed, _heapRegionReleased!, out _, frame) is { } fork)
+                    {
+                        // A new run is resolved whole below; one taken over from an idle view is compared as moved.
+                        region = fork;
+                        moved = true;
+                        entries = null;
+                    }
+                }
+
+                // The records the run reaches, for the stream writes that change them (after a fork: the new run's).
+                if (region is not null && (moved || heap.Records > region.StreamWriteRecords))
+                {
+                    if (moved)
+                    {
+                        InvalidateHeapSpans();
+                        region.StreamWriteRecords = 0;
+                    }
+                    region.StreamWriteRecords = Math.Max(region.StreamWriteRecords, NoteHeapSpan(heap));
                 }
 
                 var view = region?.View ?? HeapView.None;
@@ -742,14 +767,29 @@ internal static unsafe partial class VulkanVideoPresenter
                             $"[GPU][WARN] Bindless heap view has no elements left: heap=0x{heap.Base:X16} records={heap.Records} stride={heap.Stride}; its records read as null.");
                     }
                 }
-                // Only a view some draw reads is compared with the guest's records: an idle view's memory may hold
-                // anything, and is read again when a draw comes back to it. A run that moved to this heap is compared
-                // now: the records that are the same textures at the new address keep their elements.
-                // A sampler view has no frame scan: its held records are compared at each new epoch instead.
-                else if (_heapRegionEntries.TryGetValue(region, out var entries) && (moved || tick - entries.ValidatedTick >= HeapRevalidationTicks ||
-                             (heap.Sampler && entries.ValidatedEpoch != _heapMemoryEpoch)))
+                else
                 {
-                    RevalidateHeapRegion(region, entries);
+                    // A small view (a table of tile or material records the guest writes for each frame) is resolved whole
+                    // before the command reads it, and compared with the guest's records at every submission tick: a record
+                    // the shader reads for the first time would otherwise read null until its mark comes back, and one the
+                    // guest rewrote would keep its old texture until the next revalidation. A culling pass that reads a null
+                    // or stale depth pyramid culls what it should draw.
+                    var small = region.View.Records <= EagerHeapRecords;
+                    if (small)
+                    {
+                        ResolveWholeHeapRegion(region);
+                    }
+
+                    // Only a view some draw reads is compared with the guest's records: an idle view's memory may hold
+                    // anything, and is read again when a draw comes back to it. A run that moved to this heap is compared
+                    // now: the records that are the same textures at the new address keep their elements.
+                    // A sampler view has no frame scan: its held records are compared at each new epoch instead.
+                    if ((entries is not null || _heapRegionEntries.TryGetValue(region, out entries)) &&
+                        (moved || tick - entries.ValidatedTick >= (small ? 1 : HeapRevalidationTicks) ||
+                         (heap.Sampler && entries.ValidatedEpoch != _heapMemoryEpoch)))
+                    {
+                        RevalidateHeapRegion(region, entries);
+                    }
                 }
 
                 if (region is not null && !heap.Sampler)
@@ -977,6 +1017,56 @@ internal static unsafe partial class VulkanVideoPresenter
             SettleHeapImage(previous);
         }
 
+        // True when a record of the view's entries no longer holds the words the entry was resolved from.
+        private bool HeapRegionChanged(HeapRegionEntries entries)
+        {
+            Span<uint> words = stackalloc uint[8];
+            foreach (var entry in entries.Snapshot ?? [.. entries.Order])
+            {
+                if (!words[..ReadHeapRecord(entry, words)].SequenceEqual(entry.Words))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        // Views of at most this many records are resolved whole (ResolveWholeHeapRegion); larger ones, a title's texture heap
+        // of tens of thousands of records, only resolve the records the shaders mark.
+        private const uint EagerHeapRecords = 1024;
+
+        // Gives every record of a small view an entry in each array the shaders have read the view's records through, as
+        // the marks of those reads would. A view no shader has read yet waits for its first marks, which name the arrays.
+        private void ResolveWholeHeapRegion(BindlessHeapViewTable.Region region)
+        {
+            var records = region.View.Records;
+            var slots = region.Slots;
+            if (slots == 0 || (records <= region.ResolvedRecords && (slots & ~region.ResolvedSlots) == 0))
+            {
+                return;
+            }
+
+            for (var remaining = slots; remaining != 0; remaining &= remaining - 1)
+            {
+                var slot = BitOperations.TrailingZeroCount(remaining);
+                for (var record = 0u; record < records; record++)
+                {
+                    var index = region.View.First + record;
+                    if (_heapEntries.ContainsKey((slot, index)))
+                    {
+                        continue;
+                    }
+
+                    _heapMarked[slot * (int)BindlessHeap.FeedbackWordsPerArray + (int)(index >> 5)] |= 1u << (int)(index & 31);
+                    AddHeapEntry(slot, index, region);
+                }
+            }
+
+            region.ResolvedRecords = Math.Max(region.ResolvedRecords, records);
+            region.ResolvedSlots |= slots;
+        }
+
         // A heap that grew past its run takes a larger one: the records its shaders read through the old run get their
         // elements in the new run now, so a draw reads them at once instead of null until the next marks come back.
         private void CopyHeapEntries(BindlessHeapViewTable.Region from, BindlessHeapViewTable.Region to)
@@ -1003,6 +1093,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             HeapMarked.Increment();
             var entry = new HeapEntry { Slot = slot, Index = index, Region = region, Written = written };
+            region.Slots |= 1u << slot;
             _heapEntries[(slot, index)] = entry;
             if (!_heapRegionEntries.TryGetValue(region, out var entries))
             {
@@ -1056,7 +1147,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var firstSlot = sampler ? BindlessHeap.SamplerSlot : 0;
             var endSlot = sampler ? BindlessHeap.ArrayCount : BindlessHeap.ImageKinds.Length;
             var firstWord = region.View.First >> 5;
-            var endWord = (region.View.First + region.Extent + 31) >> 5;
+            var endWord = (region.View.First + region.Length + 31) >> 5;
             _ = BeginBatchedGuestCommands();
             for (var slot = firstSlot; slot < endSlot; slot++)
             {
@@ -1079,6 +1170,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             _vk.CmdBindDescriptorSets(command, bindPoint, layout, BindlessHeap.DescriptorSet, 1, &set, 0, null);
+            _heapLastBoundTick = _scheduler.CurrentTick;
         }
 
         // Takes the marks of the completed copies in the order they started, then starts another copy when a slot is free
@@ -1340,7 +1432,8 @@ internal static unsafe partial class VulkanVideoPresenter
             _heapRevalidationTouches = touches;
             try
             {
-                if (HeapBulkReadsActive)
+                // The records of a pointer view hold where each descriptor is, so each is read on its own.
+                if (HeapBulkReadsActive && region.Heap.PointeeOffset is null)
                 {
                     var visitor = new HeapRunVisitor(this, order, region);
                     VisitHeapRuns(ref visitor, records, 0, order.Length, region.Heap.Sampler, (_heapRunBytes ??= new byte[HeapRunMaxBytes]).AsSpan(), scratch);
@@ -1375,6 +1468,16 @@ internal static unsafe partial class VulkanVideoPresenter
 
             var count = checked((int)(region.Heap.DescriptorBytes / sizeof(uint)));
             var address = region.View.DescriptorAddress(region.Heap, entry.Index - region.View.First);
+            if (region.Heap.PointeeOffset is not null)
+            {
+                // The record holds a pointer; the descriptor lies past its target.
+                Span<uint> pointer = stackalloc uint[2];
+                if (!_guestMemory.TryRead(address, MemoryMarshal.AsBytes(pointer)) || (address = region.Heap.PointeeAddress(pointer)) == 0)
+                {
+                    return 0;
+                }
+            }
+
             if (!_guestMemory.TryRead(address, MemoryMarshal.AsBytes(words[..count])))
             {
                 return 0;
@@ -1586,7 +1689,19 @@ internal static unsafe partial class VulkanVideoPresenter
                 released += retired;
             }
 
-            released?.Invoke();
+            // No recorded user of set 1 may still sample the image when it is freed: the guest can rewrite a record
+            // (revalidation) while earlier work reading it is pending.
+            if (released is not null)
+            {
+                if (_scheduler.IsTickComplete(_heapLastBoundTick))
+                {
+                    released();
+                }
+                else
+                {
+                    _scheduler.QueueCompletionAction(released);
+                }
+            }
         }
 
         // The image cache asks before it exchanges the backing of an image set 1 holds (GuestImageCache.MigrateSystemMemory-
@@ -1830,7 +1945,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     continue;
                 }
 
-                if (image.IsCpuDirty)
+                if (image.IsCpuDirty || GuestImageCache.HasNewerDepthBitsAlias(image))
                 {
                     _ = _imageCache.AcquireTextureView(first.ImageIdentifier, first.Request);
                 }

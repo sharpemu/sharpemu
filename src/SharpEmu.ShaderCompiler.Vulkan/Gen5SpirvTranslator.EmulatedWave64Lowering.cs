@@ -14,9 +14,13 @@ public static partial class Gen5SpirvTranslator
             private const uint ExchangeSlotCount = 4;
             private const uint ExchangeDwordCount = ExchangeSlotCount * 2;
             private const uint GuestWaveLaneCount = 64;
-            private static readonly bool HalfWaveMasks = !string.Equals(
+            // SHARPEMU_WAVE64_HALF_MASKS=1 lets a half keep only its own bits of a mask its lanes alone read
+            // (Gen5Wave64HalfMaskAnalysis), leaving out that exchange. With it, a tiled light loop (one-wave compute,
+            // a wave-uniform light mask visited bit by bit) ran into the dispatcher step guard instead of ending:
+            // 0.4 ms paired, 21-36 ms per dispatch emulated, and 0.35 ms emulated with every mask exchanged.
+            private static readonly bool HalfWaveMasks = string.Equals(
                 Environment.GetEnvironmentVariable("SHARPEMU_WAVE64_HALF_MASKS"),
-                "0",
+                "1",
                 StringComparison.Ordinal);
 
             private readonly CompilationContext _context;
@@ -41,6 +45,10 @@ public static partial class Gen5SpirvTranslator
             private SharedMemoryPhase _sharedMemoryPhase;
             private uint? _emittingPc;
             private readonly bool _canBePartial;
+            // Only compute and mesh invocations share a workgroup. A vertex or pixel wave64 is one host subgroup of up
+            // to 32 lanes (GuestWaveLane, GraphicsHostLane) with no workgroup memory or barrier to exchange through, so
+            // its masks and broadcasts come from that subgroup alone.
+            private readonly bool _halfAlone;
 
             private enum SharedMemoryPhase { None, Read, Write }
 
@@ -55,6 +63,7 @@ public static partial class Gen5SpirvTranslator
                 _canBePartial = context._stage == Gen5SpirvStage.Compute && GroupCanBePartial(context, threads);
                 NeedsBarrierParticipants = _canBePartial && _waveCount == 1 && !_cooperative &&
                     (context.UsesLds() || context._request.Program.Instructions.Any(static i => i.Opcode == "SBarrier"));
+                _halfAlone = context._stage is not (Gen5SpirvStage.Compute or Gen5SpirvStage.Mesh);
             }
 
             // A partial group can still have guest or LDS barriers without any explicit wave operations.
@@ -80,7 +89,7 @@ public static partial class Gen5SpirvTranslator
 
             public bool RequiresCrossSubgroupSynchronization => true;
 
-            private bool UsesExchange => _context.UsesSubgroupOperations();
+            private bool UsesExchange => !_halfAlone && _context.UsesSubgroupOperations();
 
             public uint ReserveLdsDwords(uint guestDwordCount) =>
                 UsesExchange && !_cooperative
@@ -340,6 +349,11 @@ public static partial class Gen5SpirvTranslator
                     return context.BooleanToLaneMask(condition);
                 }
 
+                if (_halfAlone)
+                {
+                    return BooleanToHalfWaveMask(condition);
+                }
+
                 var lane = context.GuestWaveLane();
                 var owned = OwnHalfBallot(condition);
                 var exchange = BeginExchange();
@@ -378,6 +392,11 @@ public static partial class Gen5SpirvTranslator
                     context.UInt(3),
                     value,
                     context.IAdd(halfBase, firstInHalf));
+                if (_halfAlone)
+                {
+                    return halfValue;
+                }
+
                 var exchange = BeginExchange();
                 context.EmitConditional(IsHalfWaveLeader(lane), () =>
                 {
@@ -586,7 +605,7 @@ public static partial class Gen5SpirvTranslator
                         context._uintType,
                         counter,
                         context.UInt(2),
-                        context.UInt(0x108),
+                        context.UInt(0x8 | context.LdsMemorySemantics),
                         context.UInt(1)));
                 var epoch = context.IAdd(context.Load(context._uintType, _rendezvousEpoch), context.UInt(1));
                 context.Store(_rendezvousEpoch, epoch);
@@ -606,7 +625,7 @@ public static partial class Gen5SpirvTranslator
                     context._uintType,
                     counter,
                     context.UInt(2),
-                    context.UInt(0x102));
+                    context.UInt(0x2 | context.LdsMemorySemantics));
                 var done = context._module.AddInstruction(
                     SpirvOp.UGreaterThanEqual,
                     context._boolType,
@@ -629,6 +648,23 @@ public static partial class Gen5SpirvTranslator
             private uint ExchangeValue(uint writer, uint value)
             {
                 var context = _context;
+                if (_halfAlone)
+                {
+                    // The first writer of the subgroup; without one there is no lane to read, and the reader keeps its
+                    // own value.
+                    var writers = OwnHalfBallot(writer);
+                    var source = context.IAdd(
+                        context.BitwiseAnd(context.Load(context._uintType, context._subgroupInvocationIdInput), context.UInt(~31u)),
+                        context.Ext(73, context._uintType, writers));
+                    return context._module.AddInstruction(
+                        SpirvOp.Select,
+                        context._uintType,
+                        context.IsNotZero(writers),
+                        context._module.AddInstruction(
+                            SpirvOp.GroupNonUniformBroadcast, context._uintType, context.UInt(3), value, source),
+                        value);
+                }
+
                 var exchange = BeginExchange();
                 context.EmitConditional(writer, () => context.Store(ExchangePointer(exchange, context.UInt(0)), value));
                 Barrier();
@@ -700,6 +736,11 @@ public static partial class Gen5SpirvTranslator
 
             private void Barrier()
             {
+                if (_halfAlone)
+                {
+                    return;
+                }
+
                 if (_multiWave)
                 {
                     // The rendezvous needs the exchange area, declared only with subgroup operations.
@@ -721,7 +762,7 @@ public static partial class Gen5SpirvTranslator
                     SpirvOp.ControlBarrier,
                     workgroup,
                     workgroup,
-                    _context.UInt(0x108));
+                    _context.UInt(0x8 | _context.LdsMemorySemantics));
             }
         }
     }

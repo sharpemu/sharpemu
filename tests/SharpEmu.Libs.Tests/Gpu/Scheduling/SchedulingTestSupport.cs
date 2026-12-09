@@ -75,6 +75,8 @@ internal sealed class FakeTickDevice : IGpuTickDevice
 
     public bool CompleteOnSubmit { get; set; }
 
+    public bool HandsOffSubmissions { get; set; }
+
     public bool FailSubmit { get; set; }
 
     public bool FailWait { get; set; }

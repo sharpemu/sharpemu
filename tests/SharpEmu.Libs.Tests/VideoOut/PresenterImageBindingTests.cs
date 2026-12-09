@@ -267,14 +267,19 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
         }
         var classes = new byte[5];
         var method = RecordingHostType.GetMethod("ClassifySamplerViews", BindingFlags.Static | BindingFlags.NonPublic)!;
-        method.Invoke(null, [info, images, classes]);
+        Func<Format, bool> allFilterable = _ => true;
+        method.Invoke(null, [info, images, classes, allFilterable]);
         Assert.Equal(new byte[] { 1, 3, 0, 0, 0 }, classes);
+        // A paired view whose format cannot be min/max filtered marks its sampler (bit 4).
+        Func<Format, bool> floatOnly = format => format == Format.R32Sfloat;
+        method.Invoke(null, [info, images, classes, floatOnly]);
+        Assert.Equal(new byte[] { 1 | 4, 3 | 4, 0, 0, 0 }, classes);
         TextureResourceType.GetField("Request")!.SetValue(images.GetValue(0),
             new ImageRequest { View = default(ImageViewDescription) with { Format = Format.R32Sfloat } });
-        method.Invoke(null, [info, images, classes]);
+        method.Invoke(null, [info, images, classes, floatOnly]);
         Assert.Equal(new byte[] { 2, 2, 0, 0, 0 }, classes);
         info.SampledPairs.Clear();
-        method.Invoke(null, [info, images, classes]);
+        method.Invoke(null, [info, images, classes, allFilterable]);
         Assert.All(classes, value => Assert.Equal(0, value));
     }
 
@@ -708,6 +713,31 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
         Assert.True(attachment.IsGpuModified);
         Assert.True(harness.ProxyAt(stencilAddress, attachment.Description.Stencil.Size).IsValid);
         harness.Shutdown();
+    }
+
+    [Theory]
+    [InlineData((byte)0x00, true, 0f, 0f, 0f, 0f)]
+    [InlineData((byte)0x40, true, 0f, 0f, 0f, 1f)]
+    [InlineData((byte)0x80, true, 1f, 1f, 1f, 0f)]
+    [InlineData((byte)0xc0, true, 1f, 1f, 1f, 1f)]
+    [InlineData((byte)0x40, false, 0f, 0f, 0f, 0f)]
+    [InlineData((byte)0x20, true, 0f, 0f, 0f, 0f)]
+    public void SampledDccClear_FixedCodesCarryTheirOwnColour(byte code, bool fixedSupported, float r, float g, float b, float a)
+    {
+        // A surface fast-cleared and only sampled has no CB clear word: the register code (0x20)
+        // never decodes there, every fixed code decodes to its own colour.
+        // On main the decoder lives in a nested recording type of the presenter.
+        var decode = PresenterUnderTest.PresenterType.GetMethod("TryDecodeDccClear", BindingFlags.NonPublic | BindingFlags.Static) ??
+            PresenterUnderTest.PresenterType.DeclaringType!.GetNestedTypes(BindingFlags.NonPublic)
+                .Select(type => type.GetMethod("TryDecodeDccClear", BindingFlags.NonPublic | BindingFlags.Static))
+                .First(method => method is not null)!;
+        var arguments = new object?[] { code, false, fixedSupported, default(ClearColorValue), default(ClearColorValue) };
+        var decoded = (bool)decode.Invoke(null, arguments)!;
+        var value = (ClearColorValue)arguments[4]!;
+        var expected = code != 0x20 && (code == 0x00 || fixedSupported);
+        Assert.Equal(expected, decoded);
+        if (expected)
+            Assert.Equal((r, g, b, a), (value.Float32_0, value.Float32_1, value.Float32_2, value.Float32_3));
     }
 
     private static byte[] CreateStencilIncrementShader(uint imageBinding)
