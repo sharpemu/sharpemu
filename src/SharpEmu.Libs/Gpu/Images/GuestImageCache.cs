@@ -907,7 +907,9 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
 
         if (request.Description.HasStencil)
         {
-            image.Description.Stencil = StencilPlaneOfImage(image.Description, request.Description);
+            var plane = StencilPlaneOfImage(image.Description, request.Description);
+            DetachMovedStencilPlane(imageIdentifier, image, plane);
+            image.Description.Stencil = plane;
             RefreshStencilPlane(imageIdentifier, image, request.Description.Metadata.StencilCompressed);
             TakeStencilOwnership(imageIdentifier, image);
         }
