@@ -2100,6 +2100,7 @@ public static partial class Gen5ShaderTranslator
             0x0A => "SBufferLoadDwordx4",
             0x0B => "SBufferLoadDwordx8",
             0x0C => "SBufferLoadDwordx16",
+            0x20 => "SDcacheInv",
             0x24 => "SMemtime",
             0x25 => "SMemrealtime",
             _ => string.Empty,
@@ -2660,6 +2661,9 @@ public static partial class Gen5ShaderTranslator
                 destinations = [Gen5Operand.Scalar(clockDestination), Gen5Operand.Scalar(clockDestination + 1)];
                 break;
             }
+            case Gen5ShaderEncoding.Smem when opcode is "SDcacheInv":
+                // A scalar data cache invalidate has no operands.
+                break;
             case Gen5ShaderEncoding.Smem:
             {
                 var extra = words[1];

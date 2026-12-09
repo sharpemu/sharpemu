@@ -3109,6 +3109,12 @@ public static partial class Gen5SpirvTranslator
                 return TryEmitScalarAlu(instruction, out error);
             }
 
+            if (instruction.Opcode == "SDcacheInv")
+            {
+                // The host has no scalar data cache: a scalar read that follows already observes memory.
+                return true;
+            }
+
             if (instruction.Opcode is "SMemtime" or "SMemrealtime")
             {
                 var clock = ReadShaderClock();
