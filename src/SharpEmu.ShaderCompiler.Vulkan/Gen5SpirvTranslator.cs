@@ -4113,6 +4113,25 @@ public static partial class Gen5SpirvTranslator
             return true;
         }
 
+        // A store to a 32_32 UINT texel bound through an R64 view: the enabled data dwords are its low and high halves,
+        // and a half without one is written as zero.
+        private void EmitWideImageStore(Gen5ImageControl image, SpirvImageResource resource, uint imageObject, uint coordinates)
+        {
+            var halves = new uint[2];
+            var next = 0u;
+            for (var component = 0; component < halves.Length; component++)
+            {
+                halves[component] = (image.Dmask & (1u << component)) != 0
+                    ? LoadV(image.VectorData + next++)
+                    : UInt(0);
+            }
+
+            var value = BitwiseOr64(Widen(halves[0]), ShiftLeftLogical64(Widen(halves[1]), ULong(32)));
+            var zero = ULong(0);
+            var texel = _module.AddInstruction(SpirvOp.CompositeConstruct, resource.VectorType, value, zero, zero, zero);
+            EmitExecConditional(() => _module.AddStatement(SpirvOp.ImageWrite, imageObject, coordinates, texel));
+        }
+
         // The LDS of a vertex or pixel stage is a per-invocation Private array (see DeclareLds). SPIR-V atomics are invalid on
         // Private memory and the driver's pipeline compiler can crash on them. Nothing else can reach that array, so there the
         // operation is a plain read-modify-write that returns the original value. Compute and mesh lanes share theirs.
@@ -7436,11 +7455,22 @@ public static partial class Gen5SpirvTranslator
             out string error)
         {
             error = string.Empty;
+            // A 32_32 texel that a 64-bit atomic uses is bound through an R64 view; a store to the same image writes its
+            // two dwords, the low one first.
             if (resource.ComponentKind == ImageComponentKind.Uint64 &&
                 !instruction.Opcode.StartsWith("ImageAtomic", StringComparison.Ordinal))
             {
-                error = $"{instruction.Opcode} addresses an image that only 64-bit atomics use";
-                return false;
+                if (!resource.IsStorage || image.D16 || instruction.Opcode is not ("ImageStore" or "ImageStoreMip"))
+                {
+                    error = $"{instruction.Opcode} addresses an image that only 64-bit atomics use";
+                    return false;
+                }
+
+                if (!_request.SupportsImageInt64Atomics)
+                {
+                    error = "64-bit images need the device feature shaderImageInt64Atomics";
+                    return false;
+                }
             }
 
             if (instruction.Opcode == "ImageGetResinfo")
@@ -7544,6 +7574,12 @@ public static partial class Gen5SpirvTranslator
                     image,
                     0,
                     coordinateComponentCount);
+                if (resource.ComponentKind == ImageComponentKind.Uint64)
+                {
+                    EmitWideImageStore(image, resource, imageObject, coordinates);
+                    return true;
+                }
+
                 if (resource.SwizzleSlot >= 0)
                 {
                     var mapped = PackImageTexel(resource, RuntimeSwizzleStoreTexel(image, resource));
