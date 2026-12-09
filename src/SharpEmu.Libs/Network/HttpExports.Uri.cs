@@ -64,10 +64,7 @@ public static partial class HttpExports
         var requiredSize = 0;
         foreach (var component in components)
         {
-            if (component is not null)
-            {
-                requiredSize += component.Length + 1;
-            }
+            requiredSize += component.Length + 1;
         }
 
         if (requiredSizeAddress != 0)
@@ -100,11 +97,6 @@ public static partial class HttpExports
             for (var componentIndex = 0; componentIndex < components.Length; componentIndex++)
             {
                 var component = components[componentIndex];
-                if (component is null)
-                {
-                    continue;
-                }
-
                 componentAddresses[componentIndex] = poolAddress + (ulong)poolOffset;
                 Encoding.Latin1.GetBytes(component, poolBytes.AsSpan(poolOffset));
                 poolOffset += component.Length + 1;
@@ -200,8 +192,27 @@ public static partial class HttpExports
 
         var (scheme, userName, password, hostName, path, query, fragment) =
             (components[0], components[1], components[2], components[3], components[4], components[5], components[6]);
+        ushort defaultPort = 0;
+        if ((options & HttpUriBuildOption.Port) != 0 && element.Port != 0)
+        {
+            if (scheme is not null)
+            {
+                defaultPort = GetDefaultPort(scheme);
+            }
+            else if (element.SchemeAddress != 0)
+            {
+                var readResult = ReadUriSource(context.Memory, element.SchemeAddress, out var elementScheme);
+                if (readResult != 0)
+                {
+                    return context.SetReturn(readResult);
+                }
+
+                defaultPort = GetDefaultPort(elementScheme);
+            }
+        }
+
         var uri = new StringBuilder();
-        if (scheme is not null)
+        if (!string.IsNullOrEmpty(scheme))
         {
             uri.Append(scheme).Append(':');
             if (element.IsOpaque == 0)
@@ -212,25 +223,38 @@ public static partial class HttpExports
 
         if (element.IsOpaque == 0)
         {
-            if (userName is not null)
+            var hasUser = !string.IsNullOrEmpty(userName);
+            var hasPassword = !string.IsNullOrEmpty(password);
+            if (hasUser)
             {
                 uri.Append(userName);
-                if (password is not null)
-                {
-                    uri.Append(':').Append(password);
-                }
+            }
 
+            if (hasPassword)
+            {
+                uri.Append(':').Append(password);
+            }
+
+            if (hasUser || hasPassword)
+            {
                 uri.Append('@');
             }
 
-            uri.Append(hostName);
-            if ((options & HttpUriBuildOption.Port) != 0 && element.Port != 0)
+            if (!string.IsNullOrEmpty(hostName))
+            {
+                uri.Append(hostName);
+            }
+
+            if ((options & HttpUriBuildOption.Port) != 0 && element.Port != 0 && element.Port != defaultPort)
             {
                 uri.Append(':').Append(element.Port);
             }
         }
 
-        uri.Append(path);
+        if (!string.IsNullOrEmpty(path))
+        {
+            uri.Append(path);
+        }
         // sceHttpUriParse keeps the '?' and '#' delimiters in these components.
         if (!string.IsNullOrEmpty(query))
         {
@@ -296,14 +320,29 @@ public static partial class HttpExports
         return HttpErrorInvalidUrl;
     }
 
-    private static bool TrySplitUri(string source, out string?[] components, out bool isOpaque, out ushort port)
+    private static ushort GetDefaultPort(string? scheme) =>
+        string.Equals(scheme, "http", StringComparison.OrdinalIgnoreCase)
+            ? (ushort)80
+            : string.Equals(scheme, "https", StringComparison.OrdinalIgnoreCase)
+                ? (ushort)443
+                : (ushort)0;
+
+    private static bool TrySplitUri(string source, out string[] components, out bool isOpaque, out ushort port)
     {
-        components = new string?[7];
+        components =
+        [
+            string.Empty,
+            string.Empty,
+            string.Empty,
+            string.Empty,
+            string.Empty,
+            string.Empty,
+            string.Empty,
+        ];
         isOpaque = true;
         port = 0;
         if (source.Length == 0)
         {
-            components[0] = components[3] = components[4] = string.Empty;
             return true;
         }
 
@@ -341,7 +380,7 @@ public static partial class HttpExports
                 var credentials = authority[..credentialsEnd];
                 var passwordStart = credentials.IndexOf(':');
                 components[1] = passwordStart < 0 ? credentials : credentials[..passwordStart];
-                components[2] = passwordStart < 0 ? null : credentials[(passwordStart + 1)..];
+                components[2] = passwordStart < 0 ? string.Empty : credentials[(passwordStart + 1)..];
                 authority = authority[(credentialsEnd + 1)..];
             }
 
@@ -404,6 +443,10 @@ public static partial class HttpExports
                 }
 
                 port = (ushort)portValue;
+            }
+            else
+            {
+                port = GetDefaultPort(components[0]);
             }
 
             position = authorityEnd;
