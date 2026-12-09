@@ -179,6 +179,9 @@ internal sealed partial class RenderRecorder
                 ? _host.PrepareThreadDispatch(arguments ?? throw _host.Fatal("GPU thread counts have no prepared arguments."),
                     bindings, [input.ThreadsX, input.ThreadsY, input.ThreadsZ], GroupAxisOrder(input))
                 : null;
+            var guardedDispatch = threadDispatch is null && record.IndirectArgumentsAddress != 0 && _host.GuardsIndirectArguments
+                ? _host.GuardIndirectDispatch(arguments, record.IndirectArgumentsAddress, GroupAxisOrder(input))
+                : default;
             Span<IPreparedBindings> stages = [bindings];
             _host.CommitBindings(PipelineBindPoint.Compute, in pipeline, stages);
             var chain = _dispatchChain ??= new DispatchChain();
@@ -193,6 +196,10 @@ internal sealed partial class RenderRecorder
             if (threadDispatch is not null)
             {
                 threadDispatch.Dispatch();
+            }
+            else if (guardedDispatch.Handle != 0)
+            {
+                _host.DispatchIndirect(guardedDispatch);
             }
             else if (record.IndirectArgumentsAddress == 0 || !TryDispatchIndirect(record, arguments, input))
             {

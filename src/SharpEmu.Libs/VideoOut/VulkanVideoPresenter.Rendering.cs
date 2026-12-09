@@ -339,11 +339,25 @@ internal static unsafe partial class VulkanVideoPresenter
             recording.SetDebugInfo((uint)operation, submitId, argument0, argument1, argument2, argument3, argument4);
         }
 
-        // The part of the range that is mapped from its start; unmapped starts are fatal as the executor cannot bind them.
         public ulong ClampMappedSize(ulong address, ulong size)
             => ClampMappedSize(address, size, null, -1);
 
-        private ulong ClampMappedSize(ulong address, ulong size, PreparedStageBindings? prepared, int bufferIndex)
+        ulong IRenderHost.ClampMappedIndexSize(ulong address, ulong size)
+        {
+            var mapped = ClampMappedSize(address, size, null, -1, allowUnmappedStart: true);
+            // CanRead can stop at a region boundary even when the next region is mapped.
+            // Extend through adjacent regions until the first actual gap.
+            while (mapped != 0 && mapped < size)
+            {
+                var next = ClampMappedSize(address + mapped, size - mapped, null, -1, allowUnmappedStart: true);
+                if (next == 0) break;
+                mapped += next;
+            }
+            return mapped;
+        }
+
+        private ulong ClampMappedSize(ulong address, ulong size, PreparedStageBindings? prepared, int bufferIndex,
+            bool allowUnmappedStart = false)
         {
             using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.BufferMappedRangeValidation);
             // A whole readable range is the common case and answers for its start too.
@@ -355,6 +369,11 @@ internal static unsafe partial class VulkanVideoPresenter
 
             if (!valid || !_guestMemory.CanRead(address, 1))
             {
+                if (allowUnmappedStart)
+                {
+                    return 0;
+                }
+
                 // The render thread can unmap a PRT page after a worker's earlier read found it mapped. The render thread
                 // then records the item again, in order; a range that is really invalid stays fatal there.
                 if (valid && _worker)

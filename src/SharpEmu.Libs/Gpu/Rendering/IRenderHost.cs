@@ -160,8 +160,11 @@ public interface IRenderHost
 
     bool TryReadGuest(ulong address, Span<byte> destination);
 
-    // The part of the range that is mapped from its start; zero when the start is unmapped.
+    // The part of the range that is mapped from its start.
     ulong ClampMappedSize(ulong address, ulong size);
+
+    // Index fetches may be skipped when there is no mapping at the start.
+    internal ulong ClampMappedIndexSize(ulong address, ulong size) => ClampMappedSize(address, size);
 
     ResourceSlotIdentifier FindImage(ref ImageRequest request, bool exactFormat);
     ResourceSlotIdentifier FindAttachment(ref ImageRequest request, ref Extent2D extent, bool exactFormat);
@@ -264,6 +267,15 @@ public interface IRenderHost
     // One indexed draw whose counts the GPU reads from the buffer (VkDrawIndexedIndirectCommand layout).
     bool CanShareIndexedBindings(IPreparedBindings stage, ReadOnlySpan<ColorTargetState> colors, in DepthAttachmentState depth) => false;
 
+    // True when the host guards GPU-read indirect draw/dispatch arguments via a compute clamp pass.
+    bool GuardsIndirectArguments => false;
+
+    // Clamps and copies one or more GPU-read indexed indirect draw argument structs into scratch slots before Graphics bindings commit.
+    BufferBinding GuardIndirectIndexedDraw(BufferBinding arguments, uint boundIndexRange, ReadOnlySpan<uint> offsets) => arguments;
+
+    // Clamps and copies one GPU-read non-indexed indirect draw argument struct into a scratch slot before Graphics bindings commit.
+    BufferBinding GuardIndirectDraw(BufferBinding arguments) => arguments;
+
     void DrawIndexedIndirect(BufferBinding arguments) =>
         throw new NotSupportedException("The render host does not draw from indirect arguments.");
 
@@ -277,6 +289,14 @@ public interface IRenderHost
         throw new NotSupportedException("The render host does not support mesh shaders.");
 
     void Dispatch(uint groupsX, uint groupsY, uint groupsZ);
+
+    // Clamps and copies GPU-read indirect dispatch arguments into a scratch slot before Compute bindings commit.
+    BufferBinding GuardIndirectDispatch(IIndirectDispatchArguments? arguments, ulong argumentsAddress,
+        ReadOnlySpan<int> physicalAxisOfLogical) => default;
+
+    // Executes vkCmdDispatchIndirect from pre-guarded scratch arguments.
+    void DispatchIndirect(BufferBinding arguments) =>
+        throw new NotSupportedException("The render host does not dispatch from indirect arguments.");
 
     // Executes a dispatch from three uint32 group counts in guest memory when the backend can
     // consume the guest buffer directly. Backends without native indirect dispatch return false.
