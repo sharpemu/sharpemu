@@ -418,6 +418,7 @@ public sealed unsafe partial class GuestImageCache
 
         buffer.NoteGpuWrite(offset, info.Data.Size);
         association.MarkBufferHoldsGpuContents();
+        association.StencilPublishedSequence = depth.GpuWriteSequence;
         return true;
     }
 

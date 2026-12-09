@@ -41,9 +41,25 @@ public sealed class Atrac9ConfigTests
         Assert.Equal(384, config.IndependentBlockSuperframeBytes);
     }
 
+    // Ghost of Yōtei 2.002 streams DualSense haptics with channel config 7
+    // (FE 7E 03 F0); configs 6 and 7 use the mono and dual-mono blocks.
+    [Theory]
+    [InlineData(new byte[] { 0xFE, 0x7C, 0x03, 0xF0 }, 1)]
+    [InlineData(new byte[] { 0xFE, 0x7E, 0x03, 0xF0 }, 2)]
+    public void VibrationConfigIsParsed(byte[] configData, int channels)
+    {
+        var config = new Atrac9Config(configData);
+
+        Assert.Equal(channels, config.ChannelCount);
+        Assert.All(config.ChannelConfig.BlockTypes, type => Assert.Equal(BlockType.Mono, type));
+        Assert.Equal(48000, config.SampleRate);
+        Assert.Equal(32, config.FrameBytes);
+        Assert.Equal(128, config.SuperframeBytes);
+        Assert.Equal(1024, config.SuperframeSamples);
+    }
+
     [Theory]
     [InlineData(new byte[] { 0x31, 0x73, 0xC1, 0x7E })]
-    [InlineData(new byte[] { 0xFE, 0x7C, 0x0B, 0xF0 })]
     [InlineData(new byte[] { 0xFE, 0x75, 0x0B, 0xF0 })]
     public void InvalidConfigIsRejected(byte[] configData)
     {

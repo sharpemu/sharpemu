@@ -324,8 +324,8 @@ public sealed class BindlessHeapTests
         Assert.Equal([0u, 0u, BindlessHeap.FeedbackBinding], module.SetOneBindings);
         Assert.Contains(BindlessHeap.DescriptorRow(BindlessHeap.VolumeSlot), module.Constants);
         Assert.Contains(BindlessHeap.DescriptorRow(BindlessHeap.VolumeLayerSlot), module.Constants);
-        Assert.Contains(SpirvOp.ImageQueryLevels, module.Opcodes);
-        Assert.Contains((uint)SpirvCapability.ImageQuery, module.Capabilities);
+        // The choice reads the 3D element's descriptor index: NVIDIA's compiler crashes on a level query of some 3D images.
+        Assert.DoesNotContain(SpirvOp.ImageQueryLevels, module.Opcodes);
     }
 
     // A size query reports the T#'s own size whatever dimension the instruction names, and compilers commonly encode it 1D.
@@ -396,6 +396,30 @@ public sealed class BindlessHeapTests
 
             Assert.Equal(BindlessHeap.CallRecordNullIndex, Element(HeapView.None, 0));
             Assert.Equal(BindlessHeap.CallRecordNullIndex, Element(HeapView.None, 5 * descriptorBytes));
+        }
+    }
+
+    // The element a heap read takes never reaches past set 1's arrays, whatever the words of its view hold: a descriptor index
+    // past an array lost the device. A view the host built stays inside; one that does not reads the null element.
+    [Fact]
+    public void AHeapReadNeverTakesAnElementPastTheArrays()
+    {
+        var program = ResourceTrackerTests.LaneIndexedImageProgram();
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(Request(program, ShaderStage.Pixel, bindlessHeap: true), out var shader, out var error), error);
+        var module = new Expressions(shader.Spirv);
+        var inside = new HeapView(First: BindlessHeap.Capacity - 100, Stride: 32, FieldOffset: 0, Records: 100);
+        var past = new HeapView(First: BindlessHeap.Capacity - 50, Stride: 32, FieldOffset: 0, Records: 100);
+        foreach (var index in module.ElementIndexes(Assert.Single(module.Arrays(0)).Array))
+        {
+            var (offset, word0, word1) = module.HeapViewInputs(index);
+            var values = new Dictionary<uint, uint> { [module.HeapClassInput(index)] = 0 };
+            uint Element(HeapView view, uint record) =>
+                module.Evaluate(index, new Dictionary<uint, uint>(values) { [offset] = record * 32, [word0] = view.Word0, [word1] = view.Word1 });
+
+            Assert.Equal(BindlessHeap.Capacity - 1, Element(inside, 99));
+            Assert.Equal(BindlessHeap.Capacity - 50, Element(past, 0));
+            Assert.Equal(BindlessHeap.CallRecordNullIndex, Element(past, 50));
+            Assert.Equal(BindlessHeap.CallRecordNullIndex, Element(past, 99));
         }
     }
 

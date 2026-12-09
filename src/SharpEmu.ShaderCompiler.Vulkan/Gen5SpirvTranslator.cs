@@ -218,6 +218,9 @@ public static partial class Gen5SpirvTranslator
         private uint _reachedPixelExport;
         private uint _pixelDepthOutput;
         private uint _pixelStencilReference;
+        // The ObjPrimID output and the fragment primitive index it adds (0 when unused).
+        private SpirvPixelOutput? _objectIdOutput;
+        private uint _objectIdPrimitiveInput;
         private uint _pixelValidMaskActive;
         private uint _programCounter;
         private uint _programActive;
@@ -1293,6 +1296,20 @@ public static partial class Gen5SpirvTranslator
                             alphaVariable,
                             binding.ExportFormat));
                     _interfaces.Add(variable);
+                    if (binding.ObjectId != Gen5PixelObjectId.None)
+                    {
+                        _objectIdOutput = _pixelOutputs[binding.ExportTarget];
+                        if (binding.ObjectId == Gen5PixelObjectId.ObjectIdAndPrimitiveId)
+                        {
+                            // A fragment PrimitiveId needs the Geometry or Tessellation capability; the device enables tessellation.
+                            _module.AddCapability(SpirvCapability.Tessellation);
+                            _objectIdPrimitiveInput = _module.AddGlobalVariable(
+                                _module.TypePointer(SpirvStorageClass.Input, _intType), SpirvStorageClass.Input);
+                            _module.AddDecoration(_objectIdPrimitiveInput, SpirvDecoration.BuiltIn, (uint)SpirvBuiltIn.PrimitiveId);
+                            _module.AddDecoration(_objectIdPrimitiveInput, SpirvDecoration.Flat);
+                            _interfaces.Add(_objectIdPrimitiveInput);
+                        }
+                    }
                 }
             }
             else
@@ -1503,6 +1520,7 @@ public static partial class Gen5SpirvTranslator
                 {
                     Store(output.Variable, _module.ConstantNull(output.Type));
                 }
+                EmitObjectIdOutput();
             }
             else if (_pairedLanes)
             {
@@ -7196,9 +7214,9 @@ public static partial class Gen5SpirvTranslator
                     return TryEmitHeapLoad(instruction, image, heapLoad, out error);
                 }
 
-                if (IsHeapVolumeRead(instruction, out var heapVolume, out var volumeType))
+                if (IsHeapVolumeRead(instruction, out var heapVolume))
                 {
-                    return TryEmitHeapVolumeRead(instruction, image, heapVolume, volumeType, out error);
+                    return TryEmitHeapVolumeRead(instruction, image, heapVolume, out error);
                 }
 
                 if (!TryResolveLayoutImage(instruction, image, out resource, out imageObject, out dstSelect, out error))
@@ -7249,9 +7267,9 @@ public static partial class Gen5SpirvTranslator
 
                 EmitConditional(_module.AddInstruction(SpirvOp.IEqual, _boolType, elementClass, UInt(BindlessHeap.ClassCode(numericClass))), () =>
                 {
-                    if (numericClass == ImageNumericClass.Float && IsHeapVolumeRead(instruction, out var heapVolume, out var volumeType))
+                    if (numericClass == ImageNumericClass.Float && IsHeapVolumeRead(instruction, out var heapVolume))
                     {
-                        emitted = TryEmitHeapVolumeRead(instruction, image, heapVolume, volumeType, out branchError);
+                        emitted = TryEmitHeapVolumeRead(instruction, image, heapVolume, out branchError);
                         return;
                     }
 
@@ -7269,10 +7287,9 @@ public static partial class Gen5SpirvTranslator
         // A heap record a 3D read picks can hold a 2D texture, whose 3D element stays null; the hardware then takes the
         // third coordinate as the array layer. Reads that place their operands alike in both shapes (no gradients) try
         // the 3D element and, when it is null, the record's 2D-array element.
-        private bool IsHeapVolumeRead(Gen5ShaderInstruction instruction, out HeapRecordUse heapImage, out uint volumeType)
+        private bool IsHeapVolumeRead(Gen5ShaderInstruction instruction, out HeapRecordUse heapImage)
         {
             heapImage = default;
-            volumeType = 0;
             var opcode = instruction.Opcode;
             var sameOperands = Gen5ShaderTranslator.IsImageLoadOperation(opcode) || opcode.StartsWith("ImageGather4", StringComparison.Ordinal) ||
                 (opcode.StartsWith("ImageSample", StringComparison.Ordinal) && !opcode.Contains("SampleD", StringComparison.Ordinal) &&
@@ -7288,25 +7305,23 @@ public static partial class Gen5SpirvTranslator
             var info = _request.Resources.Info;
             if (entry.Resource >= (uint)info.Images.Count ||
                 ImageDescriptorBinding.ForImage(info.Images[(int)entry.Resource]) is not { } kind ||
-                BindlessHeap.ImageSlot(kind) != BindlessHeap.VolumeSlot || !_imageClasses.TryGetValue(kind, out var volumeClass))
+                BindlessHeap.ImageSlot(kind) != BindlessHeap.VolumeSlot || !_imageClasses.ContainsKey(kind))
             {
                 return false;
             }
 
-            volumeType = volumeClass.ImageType;
             return true;
         }
 
         private bool TryEmitHeapVolumeRead(Gen5ShaderInstruction instruction, Gen5ImageControl image, HeapRecordUse heapImage,
-            uint volumeType, out string error)
+            out string error)
         {
-            // A null descriptor reports no levels. Each branch builds its sampled image in the block that samples it, so the
-            // query loads the 3D element on its own.
-            _module.AddCapability(SpirvCapability.ImageQuery);
-            var (_, volumeImage) = LoadHeapElement(BindlessHeap.VolumeSlot, volumeType, HeapImageIndex(heapImage, BindlessHeap.VolumeSlot));
-            var levels = _module.AddInstruction(SpirvOp.ImageQueryLevels, _uintType, volumeImage);
-            _module.AddDecoration(levels, SpirvDecoration.NonUniform);
-            var isVolume = _module.AddInstruction(SpirvOp.INotEqual, _boolType, levels, UInt(0));
+            // A null element has descriptor index zero in its row. The index answers without an image query, which crashes
+            // NVIDIA's compiler on some 3D images. The mark asks the host for the 3D element, which a branch not taken never would.
+            var index = HeapImageIndex(heapImage, BindlessHeap.VolumeSlot);
+            var descriptor = HeapDescriptorIndex(BindlessHeap.VolumeSlot, index);
+            MarkHeapRecord(BindlessHeap.VolumeSlot, index);
+            var isVolume = _module.AddInstruction(SpirvOp.INotEqual, _boolType, descriptor, UInt(0));
             var emitted = true;
             var branchError = string.Empty;
             EmitConditional(isVolume, () =>
@@ -10606,6 +10621,32 @@ public static partial class Gen5SpirvTranslator
                    _request.Program.Address == address;
         }
 
+        // The ObjPrimID write: VGT_OBJECT_ID (shader data) plus the primitive index when asked. It is stored at entry,
+        // so a fragment the program discards writes nothing, like any color output.
+        private void EmitObjectIdOutput()
+        {
+            if (_objectIdOutput is not { } output)
+            {
+                return;
+            }
+
+            var value = LoadShaderDataDword(UInt(_request.Bindings.ObjectIdDword));
+            if (_objectIdPrimitiveInput != 0)
+            {
+                value = IAdd(value, Bitcast(_uintType, Load(_intType, _objectIdPrimitiveInput)));
+            }
+
+            var vector = output.Kind switch
+            {
+                Gen5PixelOutputKind.Float => _module.AddInstruction(SpirvOp.CompositeConstruct, output.Type,
+                    Bitcast(_floatType, value), Float(0f), Float(0f), Float(0f)),
+                Gen5PixelOutputKind.Sint => _module.AddInstruction(SpirvOp.CompositeConstruct, output.Type,
+                    Bitcast(_intType, value), Bitcast(_intType, UInt(0)), Bitcast(_intType, UInt(0)), Bitcast(_intType, UInt(0))),
+                _ => _module.AddInstruction(SpirvOp.CompositeConstruct, output.Type, value, UInt(0), UInt(0), UInt(0)),
+            };
+            Store(output.Variable, vector);
+        }
+
         private uint GetPixelOutputType(Gen5PixelOutputKind kind) =>
             kind switch
             {
@@ -11001,11 +11042,17 @@ public static partial class Gen5SpirvTranslator
                 return false;
             }
 
-            lane = value & LaneSelectMask;
+            lane = value & SpillLaneMask;
             return true;
         }
 
-        private uint LaneSelectMask => _stage is Gen5SpirvStage.Compute or Gen5SpirvStage.Mesh ? _waveLaneCount - 1 : 63u;
+        // RDNA wave32 decodes only lane bits [4:0], so lane 63 names lane 31 there.
+        private uint LaneSelectMask => _waveLaneCount - 1;
+
+        // A spill slot is named by the guest lane. A graphics request is built as wave32 even for a wave64 program, whose
+        // compiler spills to lanes past 31: folding them would put lane 52 in lane 20's slot (Ghost of Yotei's eye shader
+        // spills its WQM EXEC to lane 20 and a compare mask to lane 52, and the reload of the first read the second).
+        private uint SpillLaneMask => _stage is Gen5SpirvStage.Compute or Gen5SpirvStage.Mesh ? LaneSelectMask : 63u;
 
         private uint ReadLaneSpillSlot(Gen5ShaderInstruction instruction, uint selectedLane, uint value)
         {
@@ -11020,7 +11067,11 @@ public static partial class Gen5SpirvTranslator
                 return _laneSpillSlots.TryGetValue((register, lane), out var slot) ? Load(_uintType, slot) : value;
             }
 
-            return SelectLaneSpillSlot(register, selectedLane, value);
+            // A graphics read folds its lane to the host wave; the slot keeps the guest lane.
+            var guestLane = SpillLaneMask == LaneSelectMask
+                ? selectedLane
+                : BitwiseAnd(GetRawSource(instruction, 1), UInt(SpillLaneMask));
+            return SelectLaneSpillSlot(register, guestLane, value);
         }
 
         // Folds the spill slots of register into value: selected lane == slot lane reads the slot.

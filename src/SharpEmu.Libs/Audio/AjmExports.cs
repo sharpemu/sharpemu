@@ -729,6 +729,96 @@ public static class AjmExports
         return ctx.SetReturn(0);
     }
 
+    /// <summary>
+    /// Enqueues a control job on an instance. Flag bits 13-15 select Reset (bit 13)
+    /// and Initialize (bit 14); the sideband input carries the codec configuration
+    /// and the sideband output starts with the basic result the guest polls.
+    /// </summary>
+    [SysAbiExport(
+        Nid = "7FZsbyVRM4U",
+        ExportName = "sceAjmBatchJobControl",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libSceAjm")]
+    public static int AjmBatchJobControl(CpuContext ctx)
+    {
+        var infoAddress = ctx[CpuRegister.Rdi];
+        var instanceId = unchecked((uint)ctx[CpuRegister.Rsi]);
+        var flags = ctx[CpuRegister.Rdx];
+        var inputAddress = ctx[CpuRegister.Rcx];
+        var inputSize = ctx[CpuRegister.R8];
+        var outputAddress = ctx[CpuRegister.R9];
+        var outputSize = ReadStackArg64(ctx, 0);
+
+        if (!TryAppendBatchJob(ctx, infoAddress, AjmJobControlSize))
+        {
+            return ctx.SetReturn(OrbisAjmErrorJobCreation);
+        }
+
+        byte[]? sideband = null;
+        if (inputAddress != 0 && inputSize != 0)
+        {
+            var read = new byte[(int)Math.Min(inputSize, 16UL)];
+            if (ctx.Memory.TryRead(inputAddress, read))
+            {
+                sideband = read;
+            }
+        }
+
+        var reset = (flags & (1UL << 13)) != 0;
+        var initialize = (flags & (1UL << 14)) != 0;
+
+        RunOrDefer(ctx, infoAddress, c =>
+        {
+            var status = Atrac9DecodeState.ResultInvalidParameter;
+            if (TryGetInstance(instanceId, out var instance))
+            {
+                status = 0;
+                if (reset)
+                {
+                    instance.Atrac9?.Reset();
+                    instance.Opus?.Reset();
+                }
+
+                if (initialize)
+                {
+                    status = Atrac9DecodeState.ResultInvalidParameter;
+                    if (instance.Opus is not null)
+                    {
+                        status = instance.Opus.Initialize(sideband);
+                    }
+                    else if (instance.Codec != Atrac9CodecType)
+                    {
+                        status = 0;
+                    }
+                    else if (instance.Atrac9 is not null && sideband is not null)
+                    {
+                        // A sideband of 12 bytes or more opens with an eight-byte
+                        // chunk header and the config follows it. The header's
+                        // first word is a size that can start with 0xFE, so the
+                        // offset must not be guessed from the sync byte.
+                        var configOffset = sideband.Length >= 12 ? 8 : 0;
+                        if (sideband.Length >= configOffset + 4 &&
+                            instance.Atrac9.TryInitialize(sideband.AsSpan(configOffset, 4)))
+                            status = 0;
+                    }
+                }
+            }
+
+            if (outputSize >= 8)
+            {
+                WriteBasicResult(c, outputAddress, status);
+            }
+
+            if (TraceEnabled)
+            {
+                Trace(
+                    $"batch_job_control instance=0x{instanceId:X8} flags=0x{flags:X16} " +
+                    $"in=0x{inputAddress:X16}+0x{inputSize:X} out=0x{outputAddress:X16}+0x{outputSize:X} status=0x{status:X8}");
+            }
+        });
+        return ctx.SetReturn(0);
+    }
+
     [SysAbiExport(
         Nid = "uJ3m8INuikg",
         ExportName = "sceAjmBatchJobClearContext",

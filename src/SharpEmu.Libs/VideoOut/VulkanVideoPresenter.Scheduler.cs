@@ -157,6 +157,11 @@ internal static unsafe partial class VulkanVideoPresenter
                     $"outcome={outcome} fatal=0");
                 SharpEmu.Libs.Gpu.Pipelines.ImageDescriptorTrace.WriteHistory();
                 Console.Error.WriteLine($"[LOADER][PERF] {ShaderCacheCounters.Summary()}");
+                Console.Error.WriteLine(
+                    $"[LOADER][PERF] bda_store write_ranges={GuestBufferCache.DeviceAddressWriteRanges} write_pages={BdaFaultProcessor.DeviceAddressWritePages} " +
+                    $"diff_pages={_bufferCache.DiffPages} " +
+                    $"diff_bytes={_bufferCache.DiffBytes} diff_empty={_bufferCache.DiffEmpty} shadow_pages={_bufferCache.ShadowPages} " +
+                    $"shadow_capped={_bufferCache.ShadowCapped} tracked_pages={_bufferCache.TrackedPages}");
                 _relay.StopAcceptingWork();
                 _relay.RunPendingCommands();
                 try

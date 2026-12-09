@@ -599,7 +599,8 @@ public sealed unsafe class BindlessHeapDeviceTests
                     .CreateDelegate<HeapViewWriter>(presenter.Instance);
                 var feedback = PresenterUnderTest.PresenterType.GetMethod("ResolveMarkedRecords", PresenterUnderTest.InstanceMembers)!
                     .CreateDelegate<HeapFeedbackReader>(presenter.Instance);
-                var heap = new BindlessHeapDescriptor(false, table, 3, 32);
+                // Past the records of a small view, which is resolved whole.
+                var heap = new BindlessHeapDescriptor(false, table, 1025, 32);
                 Span<uint> view = stackalloc uint[2];
                 write([heap], view);
                 var entries = presenter.GetField<System.Collections.IDictionary>("_heapEntries");
