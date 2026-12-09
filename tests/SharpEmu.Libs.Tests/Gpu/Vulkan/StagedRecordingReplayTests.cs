@@ -163,6 +163,13 @@ public sealed unsafe class StagedRecordingReplayTests : IDisposable
         Expect("vkCmdSetStencilOp", (ulong)StencilFaceFlags.FaceBackBit, (ulong)StencilOp.Replace, (ulong)StencilOp.IncrementAndWrap,
             (ulong)StencilOp.Invert, (ulong)CompareOp.GreaterOrEqual);
 
+        var clampRange = new DepthClampRangeEXT(0.25f, 0.75f);
+        var setDepthClampRange = (delegate* unmanaged<CommandBuffer, DepthClampModeEXT, DepthClampRangeEXT*, void>)Thunk("vkCmdSetDepthClampRangeEXT");
+        setDepthClampRange(command, DepthClampModeEXT.UserDefinedRangeExt, &clampRange);
+        Expect("vkCmdSetDepthClampRangeEXT", (ulong)DepthClampModeEXT.UserDefinedRangeExt, Bits(0.25f), Bits(0.75f));
+        setDepthClampRange(command, DepthClampModeEXT.ViewportRangeExt, null);
+        Expect("vkCmdSetDepthClampRangeEXT", (ulong)DepthClampModeEXT.ViewportRangeExt);
+
         var enables = stackalloc Bool32[] { true, false, true };
         ((delegate* unmanaged<CommandBuffer, uint, Bool32*, void>)Thunk("vkCmdSetColorWriteEnableEXT"))(command, 3, enables);
         Expect("vkCmdSetColorWriteEnableEXT", 3, 1, 0, 1);
@@ -190,6 +197,7 @@ public sealed unsafe class StagedRecordingReplayTests : IDisposable
         // What the calls pointed to changes before the record thread may have made them.
         viewports[0].X = 99;
         blend[0] = 99;
+        clampRange.MinDepthClamp = 99;
         sets[0] = new DescriptorSet(0x99);
         update[0] = 0x99;
         name[0] = (byte)'x';
@@ -286,6 +294,7 @@ public sealed unsafe class StagedRecordingReplayTests : IDisposable
             "vkCmdSetDepthBoundsTestEnable" => (nint)(delegate* unmanaged<CommandBuffer, Bool32, void>)&SetDepthBoundsTestEnable,
             "vkCmdSetStencilTestEnable" => (nint)(delegate* unmanaged<CommandBuffer, Bool32, void>)&SetStencilTestEnable,
             "vkCmdSetStencilOp" => (nint)(delegate* unmanaged<CommandBuffer, StencilFaceFlags, StencilOp, StencilOp, StencilOp, CompareOp, void>)&SetStencilOp,
+            "vkCmdSetDepthClampRangeEXT" => (nint)(delegate* unmanaged<CommandBuffer, DepthClampModeEXT, DepthClampRangeEXT*, void>)&SetDepthClampRange,
             "vkCmdSetColorWriteEnableEXT" => (nint)(delegate* unmanaged<CommandBuffer, uint, Bool32*, void>)&SetColorWriteEnable,
             "vkCmdDrawMeshTasksEXT" => (nint)(delegate* unmanaged<CommandBuffer, uint, uint, uint, void>)&DrawMeshTasks,
             "vkCmdDrawMeshTasksIndirectEXT" => (nint)(delegate* unmanaged<CommandBuffer, VkBuffer, ulong, uint, uint, void>)&DrawMeshTasksIndirect,
@@ -508,6 +517,12 @@ public sealed unsafe class StagedRecordingReplayTests : IDisposable
         [UnmanagedCallersOnly]
         private static void SetStencilOp(CommandBuffer command, StencilFaceFlags faces, StencilOp fail, StencilOp pass, StencilOp depthFail, CompareOp compare) =>
             Note("vkCmdSetStencilOp", command, (ulong)faces, (ulong)fail, (ulong)pass, (ulong)depthFail, (ulong)compare);
+
+        [UnmanagedCallersOnly]
+        private static void SetDepthClampRange(CommandBuffer command, DepthClampModeEXT mode, DepthClampRangeEXT* range) =>
+            Note("vkCmdSetDepthClampRangeEXT", command, range == null
+                ? [(ulong)mode]
+                : [(ulong)mode, Bits(range->MinDepthClamp), Bits(range->MaxDepthClamp)]);
 
         [UnmanagedCallersOnly]
         private static void SetColorWriteEnable(CommandBuffer command, uint count, Bool32* enables)

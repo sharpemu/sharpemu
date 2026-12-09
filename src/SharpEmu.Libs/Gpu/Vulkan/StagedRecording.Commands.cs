@@ -79,6 +79,7 @@ internal static unsafe partial class StagedRecording
         SetDepthBoundsTestEnable,
         SetStencilTestEnable,
         SetStencilOp,
+        SetDepthClampRange,
         Count,
     }
 
@@ -146,6 +147,7 @@ internal static unsafe partial class StagedRecording
         (Op.SetDepthBoundsTestEnable, "vkCmdSetDepthBoundsTestEnable", (nint)(delegate* unmanaged<CommandBuffer, Bool32, void>)&CmdSetDepthBoundsTestEnable),
         (Op.SetStencilTestEnable, "vkCmdSetStencilTestEnable", (nint)(delegate* unmanaged<CommandBuffer, Bool32, void>)&CmdSetStencilTestEnable),
         (Op.SetStencilOp, "vkCmdSetStencilOp", (nint)(delegate* unmanaged<CommandBuffer, StencilFaceFlags, StencilOp, StencilOp, StencilOp, CompareOp, void>)&CmdSetStencilOp),
+        (Op.SetDepthClampRange, "vkCmdSetDepthClampRangeEXT", (nint)(delegate* unmanaged<CommandBuffer, DepthClampModeEXT, DepthClampRangeEXT*, void>)&CmdSetDepthClampRange),
     ];
 
     private static readonly Dictionary<string, Op> OpsByName = Entries.ToDictionary(entry => entry.Name, entry => entry.Op);
@@ -1076,6 +1078,23 @@ internal static unsafe partial class StagedRecording
     private static void CmdSetStencilTestEnable(CommandBuffer command, Bool32 enable) => Value32(Op.SetStencilTestEnable, command, enable);
 
     [UnmanagedCallersOnly]
+    private static void CmdSetDepthClampRange(CommandBuffer command, DepthClampModeEXT mode, DepthClampRangeEXT* range)
+    {
+        if (!Staged(command))
+        {
+            ((delegate* unmanaged<CommandBuffer, DepthClampModeEXT, DepthClampRangeEXT*, void>)s_real[(int)Op.SetDepthClampRange])(command, mode, range);
+            return;
+        }
+
+        // The range is optional: a null pointer stays null.
+        var args = Args(Op.SetDepthClampRange, command, 2, range == null ? 0 : Bytes<DepthClampRangeEXT>(1));
+        var arrays = new Arrays(args, 2);
+        args[0] = (ulong)mode;
+        args[1] = (ulong)arrays.Copy(range, 1);
+        Publish();
+    }
+
+    [UnmanagedCallersOnly]
     private static void CmdSetStencilOp(CommandBuffer command, StencilFaceFlags faces, StencilOp fail, StencilOp pass, StencilOp depthFail, CompareOp compare)
     {
         if (!Staged(command))
@@ -1388,6 +1407,10 @@ internal static unsafe partial class StagedRecording
             case Op.SetStencilOp:
                 ((delegate* unmanaged<CommandBuffer, StencilFaceFlags, StencilOp, StencilOp, StencilOp, CompareOp, void>)real)(
                     command, (StencilFaceFlags)a[0], (StencilOp)a[1], (StencilOp)a[2], (StencilOp)a[3], (CompareOp)a[4]);
+                break;
+            case Op.SetDepthClampRange:
+                ((delegate* unmanaged<CommandBuffer, DepthClampModeEXT, DepthClampRangeEXT*, void>)real)(
+                    command, (DepthClampModeEXT)a[0], (DepthClampRangeEXT*)a[1]);
                 break;
             case Op.PushDescriptorSet:
                 ((delegate* unmanaged<CommandBuffer, PipelineBindPoint, PipelineLayout, uint, uint, WriteDescriptorSet*, void>)real)(
