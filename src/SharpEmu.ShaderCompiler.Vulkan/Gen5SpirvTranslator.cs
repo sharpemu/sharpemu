@@ -7411,13 +7411,15 @@ public static partial class Gen5SpirvTranslator
         private bool TryEmitHeapVolumeRead(Gen5ShaderInstruction instruction, Gen5ImageControl image, HeapRecordUse heapImage,
             uint volumeType, out string error)
         {
-            // A null descriptor reports no levels. Each branch builds its sampled image in the block that samples it, so the
-            // query loads the 3D element on its own.
+            // A null descriptor reports a zero size. Each branch builds its sampled image in the block that samples it, so the
+            // query loads the 3D element on its own. The size of level 0 is queried instead of the level count: NVIDIA's
+            // compiler crashes in vkCreateComputePipelines on a level query of a 3D image read from the heap.
             _module.AddCapability(SpirvCapability.ImageQuery);
             var (_, volumeImage) = LoadHeapElement(BindlessHeap.VolumeSlot, volumeType, HeapImageIndex(heapImage, BindlessHeap.VolumeSlot));
-            var levels = _module.AddInstruction(SpirvOp.ImageQueryLevels, _uintType, volumeImage);
-            _module.AddDecoration(levels, SpirvDecoration.NonUniform);
-            var isVolume = _module.AddInstruction(SpirvOp.INotEqual, _boolType, levels, UInt(0));
+            var size = _module.AddInstruction(SpirvOp.ImageQuerySizeLod, ImageIntegerCoordinateType(3), volumeImage, UInt(0));
+            _module.AddDecoration(size, SpirvDecoration.NonUniform);
+            var width = _module.AddInstruction(SpirvOp.CompositeExtract, _intType, size, 0);
+            var isVolume = _module.AddInstruction(SpirvOp.INotEqual, _boolType, Bitcast(_uintType, width), UInt(0));
             var emitted = true;
             var branchError = string.Empty;
             EmitConditional(isVolume, () =>
