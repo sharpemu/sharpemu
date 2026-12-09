@@ -14,7 +14,7 @@ internal sealed unsafe class VulkanCommandPool : IGpuCommandBufferSource, IDispo
     private readonly Device _device;
     private readonly CommandPool _pool;
     private readonly VulkanCommandProfile? _profile;
-    // SHARPEMU_STAGED_RECORD: the scheduler's own pool; StagedRecording records, begins and ends its buffers.
+    // Staged recording: the scheduler's own pool; StagedRecording records, begins and ends its buffers.
     private readonly bool _staged;
 
     public VulkanCommandPool(Vk vk, Device device, uint queueFamilyIndex, VulkanCommandProfile? profile, bool staged = false)
@@ -159,7 +159,7 @@ internal sealed unsafe class VulkanTickDevice : IGpuTickDevice
         _pool = new VulkanCommandPool(vk, device, queueFamilyIndex, CommandProfile, Staged);
     }
 
-    // SHARPEMU_STAGED_RECORD: the scheduler's pool is recorded by StagedRecording's thread, which also makes every
+    // Staged recording: the scheduler's pool is recorded by StagedRecording's thread, which also makes every
     // submission, in stream order. Its Vk must come from StagedRecording.Wrap.
     internal bool Staged { get; }
 

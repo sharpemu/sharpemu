@@ -10,7 +10,7 @@ namespace SharpEmu.Libs.Gpu.Vulkan;
 
 // The staged Vulkan commands. Each thunk has the driver's signature: on the staged command buffer it copies its
 // arguments and everything they point to into a record, otherwise it calls the driver. Replay makes the same call from
-// the record. A command that is not listed here cannot be staged: resolving it while the switch is on fails (a test keeps
+// the record. A command that is not listed here cannot be staged: resolving it fails (a test keeps
 // this table in step with the vkCmd* calls in the source). A structure with a pNext chain the thunk cannot copy is made
 // on the calling thread once the stream has drained.
 internal static unsafe partial class StagedRecording
@@ -183,7 +183,7 @@ internal static unsafe partial class StagedRecording
 
         if (s_real[(int)Op.Begin] == 0 || s_real[(int)Op.End] == 0)
         {
-            throw new InvalidOperationException("SHARPEMU_STAGED_RECORD: the driver has no vkBeginCommandBuffer/vkEndCommandBuffer.");
+            throw new InvalidOperationException("Staged recording: the driver has no vkBeginCommandBuffer/vkEndCommandBuffer.");
         }
 
         s_realGetDeviceProcAddr = realGetDeviceProcAddr;
@@ -222,7 +222,7 @@ internal static unsafe partial class StagedRecording
     }
 
     private static string UnsupportedMessage(string name) =>
-        $"SHARPEMU_STAGED_RECORD cannot stage {name}: add it to StagedRecording.Commands.cs or turn the switch off.";
+        $"Staged recording cannot stage {name}: add it to StagedRecording.Commands.cs.";
 
     private static bool TryResolve(string name, out nint address) => Resolve(name, out address) switch
     {
@@ -291,7 +291,6 @@ internal static unsafe partial class StagedRecording
     // A call the stream cannot hold: it is made here once the record thread has made every earlier one.
     private static void Drain()
     {
-        Interlocked.Increment(ref _reportFallbacks);
         s_recorder!.WaitIdle();
     }
 

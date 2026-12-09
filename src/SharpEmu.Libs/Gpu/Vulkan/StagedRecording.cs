@@ -11,12 +11,12 @@ using Silk.NET.Vulkan;
 
 namespace SharpEmu.Libs.Gpu.Vulkan;
 
-// Staged recording (on by default; SHARPEMU_STAGED_RECORD=0 turns it off for A/B on dev builds): the render thread
+// Staged recording: the render thread
 // no longer makes the driver calls that record the scheduler's command buffers. It stays the only thread that decides
 // what is recorded (guest order, caches, hazards and barriers), but every vkCmd* call on such a buffer is copied into an
 // ordered stream at the call, pointed-to arrays included, and the record thread makes the driver calls, begins and ends
 // the buffers and submits them, in the order the render thread made them. Nothing is merged, re-checked or reordered,
-// so a buffer holds the same commands as without the switch.
+// so a buffer holds the same commands as a direct recording would.
 //
 // The calls are taken over where every caller makes them: the presenter's Vk resolves the vkCmd* entry points (and the
 // ones handed out by vkGetDeviceProcAddr) to the thunks in StagedRecording.Commands.cs. A thunk records into the stream
@@ -32,14 +32,8 @@ namespace SharpEmu.Libs.Gpu.Vulkan;
 //   finishes only after the record thread recorded and submitted it.
 internal static unsafe partial class StagedRecording
 {
-    // Tests set it; everything else reads it.
-    internal static int Mode { get; set; } = ParseMode(Environment.GetEnvironmentVariable("SHARPEMU_STAGED_RECORD"));
-
-    internal static int ParseMode(string? text) => text switch
-    {
-        "0" or "off" => 0,
-        _ => 1,
-    };
+    // Staged recording is the one path; tests set 0 to record on the calling thread.
+    internal static int Mode { get; set; } = 1;
 
     internal static bool Requested => Mode != 0;
 
@@ -66,7 +60,7 @@ internal static unsafe partial class StagedRecording
     internal static bool OnRecordThread => s_recordThreadId != 0 && Environment.CurrentManagedThreadId == s_recordThreadId;
 
     // Returns a Vk whose vkCmd* entry points record into the stream (a passthrough for buffers that are not staged),
-    // or the given one when the switch is off. Call once the device exists and before anything records with it.
+    // or the given one when Mode is 0 (tests). Call once the device exists and before anything records with it.
     internal static Vk Wrap(Vk real, Device device)
     {
         if (!Requested)
@@ -195,7 +189,6 @@ internal static unsafe partial class StagedRecording
 
         WaitIdle();
         s_staged = 0;
-        Interlocked.Increment(ref _reportFallbacks);
         return new DirectRecording(staged);
     }
 
@@ -243,28 +236,6 @@ internal static unsafe partial class StagedRecording
         {
             return s_recorder ??= new Recorder();
         }
-    }
-
-    private static long _reportRecords;
-    private static long _reportBytes;
-    private static long _reportBusyTicks;
-    private static long _reportWaits;
-    private static long _reportWaitTicks;
-    private static long _reportFallbacks;
-    private static long _reportWakes;
-
-    // Appended to the videoout fps line: records and bytes staged, ms the record thread spent in the driver, how often
-    // and how long the render thread waited for it, calls it made itself because a record could not hold them.
-    internal static string TakeReport()
-    {
-        if (!Requested)
-        {
-            return "";
-        }
-
-        static double Ms(long ticks) => ticks * 1000.0 / Stopwatch.Frequency;
-        return FormattableString.Invariant(
-            $" staged=records:{Interlocked.Exchange(ref _reportRecords, 0)},kb:{Interlocked.Exchange(ref _reportBytes, 0) / 1024},record_ms:{Ms(Interlocked.Exchange(ref _reportBusyTicks, 0)):F1},waits:{Interlocked.Exchange(ref _reportWaits, 0)},wait_ms:{Ms(Interlocked.Exchange(ref _reportWaitTicks, 0)):F1},direct:{Interlocked.Exchange(ref _reportFallbacks, 0)},wakes:{Interlocked.Exchange(ref _reportWakes, 0)}");
     }
 
     // Records: a header, then the command's arguments as ulongs, then the arrays the arguments point to. Pointers in a
@@ -331,7 +302,7 @@ internal static unsafe partial class StagedRecording
         {
             NativeMemory.Clear(_lines, 3 * LineLongs * sizeof(long));
             _tail = _head = new Chunk(ChunkBytes);
-            _thread = new Thread(Run) { IsBackground = true, Name = "SharpEmu GPU record" };
+            _thread = new Thread(Run) { IsBackground = true, Name = "SharpEmu GPU record", Priority = ThreadPriority.AboveNormal };
             _thread.Start();
         }
 
@@ -394,7 +365,6 @@ internal static unsafe partial class StagedRecording
             Interlocked.MemoryBarrier();
             if (Volatile.Read(ref _lines[Sleeping]) != 0 && Interlocked.Exchange(ref _lines[Sleeping], 0) != 0)
             {
-                Interlocked.Increment(ref _reportWakes);
                 _wake.Release();
             }
         }
@@ -424,8 +394,6 @@ internal static unsafe partial class StagedRecording
                 return;
             }
 
-            var started = Stopwatch.GetTimestamp();
-            Interlocked.Increment(ref _reportWaits);
             Flush();
             var spin = new SpinWait();
             while (Volatile.Read(ref _lines[Processed]) < target && !spin.NextSpinWillYield)
@@ -452,7 +420,6 @@ internal static unsafe partial class StagedRecording
                 }
             }
 
-            Interlocked.Add(ref _reportWaitTicks, Stopwatch.GetTimestamp() - started);
         }
 
         public void Stop()
@@ -505,7 +472,6 @@ internal static unsafe partial class StagedRecording
             var lastWork = Stopwatch.GetTimestamp();
             while (true)
             {
-                var busyStart = Stopwatch.GetTimestamp();
                 int ran;
                 using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
                 {
@@ -515,7 +481,6 @@ internal static unsafe partial class StagedRecording
                 if (ran != 0)
                 {
                     lastWork = Stopwatch.GetTimestamp();
-                    Interlocked.Add(ref _reportBusyTicks, lastWork - busyStart);
                     continue;
                 }
 
@@ -564,14 +529,12 @@ internal static unsafe partial class StagedRecording
             while (true)
             {
                 var count = 0;
-                var bytes = 0L;
                 var published = Volatile.Read(ref _head.Published);
                 while (read < published)
                 {
                     var header = (Header*)(_head.Data + read);
                     Execute(header);
                     read += header->Size;
-                    bytes += header->Size;
                     count++;
                 }
 
@@ -579,8 +542,6 @@ internal static unsafe partial class StagedRecording
                 if (count != 0)
                 {
                     Volatile.Write(ref _lines[Processed], _lines[Processed] + count);
-                    Interlocked.Add(ref _reportRecords, count);
-                    Interlocked.Add(ref _reportBytes, bytes);
                     made += count;
                 }
 

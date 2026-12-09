@@ -252,6 +252,8 @@ internal sealed unsafe class SparseGuestArena
             var all = PipelineStageFlags.AllCommandsBit;
             var after = new SubmitInfo { SType = StructureType.SubmitInfo, WaitSemaphoreCount = 1, PWaitSemaphores = &bound,
                 PWaitDstStageMask = &all, CommandBufferCount = 1, PCommandBuffers = &clear };
+            // Staged submissions are earlier work too: they reach the queue first.
+            SharpEmu.Libs.Gpu.Vulkan.StagedRecording.WaitIdle();
             lock (_scheduler.QueueGate)
             {
                 Check(_device.Vk.QueueSubmit(_device.SparseQueue, 1, &before, default), "queue submit before the bind");

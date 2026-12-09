@@ -16,7 +16,7 @@ using VkBuffer = Silk.NET.Vulkan.Buffer;
 
 namespace SharpEmu.Libs.Tests.Gpu.Vulkan;
 
-// SHARPEMU_STAGED_RECORD: the render thread's vkCmd* calls on the scheduler's command buffer are made by the record
+// Staged recording: the render thread's vkCmd* calls on the scheduler's command buffer are made by the record
 // thread, in the order they were made, with the arguments as they were at the call.
 [Collection(SchedulingStateCollection.Name)]
 public sealed unsafe class StagedRecordingTests(HeadlessVulkanFixture fixture) : IClassFixture<HeadlessVulkanFixture>, IDisposable
@@ -299,7 +299,7 @@ public sealed unsafe class StagedRecordingTests(HeadlessVulkanFixture fixture) :
         Assert.Empty(missing);
     }
 
-    // SHARPEMU_STAGED_RECORD on a real device: the scheduler's pool is recorded, ended and submitted by the record thread
+    // Staged recording on a real device: the scheduler's pool is recorded, ended and submitted by the record thread
     // while the caller keeps recording; every submission reaches the queue in order and the GPU runs what was recorded.
     [Fact]
     public void StagedBuffersRunOnTheDeviceInSubmissionOrder()
