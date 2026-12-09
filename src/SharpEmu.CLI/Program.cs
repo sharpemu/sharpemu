@@ -1415,7 +1415,7 @@ internal static partial class Program
 
     private static void PrintUsage()
     {
-        Log.Info("Usage: SharpEmu.CLI [--strict[=on|off]] [--trace-imports[=N]] [--cpu-engine=<native>] [--console=<ps5|ps5pro>] [--console-language=<language>] [--log-level=<level>] [--log-file[=<path>]] [--no-log-file] [--window-mode=<windowed|borderless|exclusive>] [--resolution=<WIDTHxHEIGHT>] [--display=<N>] [--refresh-rate=<HZ>] [--scaling=<fit|cover|stretch|integer>] [--vsync=<on|off>] [--hdr=<auto|on|off>] [--overlay=<on|off>] [--overlay-mode=<full|minimal|titlebar>] [--overlay-corner=<topleft|topright|bottomright|bottomleft>] [--debug-server[=host:port]] <path-to-eboot.bin|path-to-game.zar|path-to-game.pkg|path-to-game.exfat>");
+        Log.Info("Usage: SharpEmu.CLI [--strict[=on|off]] [--trace-imports[=N]] [--cpu-engine=<native>] [--console=<ps5|ps5pro>] [--console-language=<language>] [--log-level=<level>] [--log-file[=<path>]] [--no-log-file] [--window-mode=<windowed|borderless|exclusive>] [--resolution=<WIDTHxHEIGHT>] [--display=<N>] [--refresh-rate=<HZ>] [--fps-limit=<FPS|off>] [--scaling=<fit|cover|stretch|integer>] [--vsync=<on|off>] [--hdr=<auto|on|off>] [--overlay=<on|off>] [--overlay-mode=<full|minimal|titlebar>] [--overlay-corner=<topleft|topright|bottomright|bottomleft>] [--debug-server[=host:port]] <path-to-eboot.bin|path-to-game.zar|path-to-game.pkg|path-to-game.exfat>");
         Log.Info("Install a fake PS4 or PS5 package: SharpEmu.CLI --install-pkg <path-to-game.pkg> [destination-folder]");
         Log.Info("Convert a fake PS4 or PS5 package to .zar: SharpEmu.CLI --pkg-to-zar <path-to-game.pkg> [destination.zar] [--consume-source]");
         Log.Info(@"Example: SharpEmu.CLI --cpu-engine=native --trace-imports=64 --log-level=debug --log-file ""E:\Games\...\eboot.bin""");
@@ -1500,6 +1500,7 @@ internal static partial class Program
         int? windowHeightOverride = null;
         int? displayIndexOverride = null;
         int? refreshRateOverride = null;
+        int? fpsLimitOverride = null;
         bool? vsyncOverride = null;
         HostHdrMode? hdrModeOverride = null;
         bool? overlayEnabledOverride = null;
@@ -1580,6 +1581,22 @@ internal static partial class Program
                     return false;
                 }
                 refreshRateOverride = refreshRate;
+                continue;
+            }
+            if (TrySplitOption(argument, "--fps-limit", out var fpsLimitText))
+            {
+                if (string.Equals(fpsLimitText, "off", StringComparison.OrdinalIgnoreCase))
+                {
+                    fpsLimitOverride = 0;
+                    continue;
+                }
+                if (!int.TryParse(fpsLimitText, out var fpsLimit) || fpsLimit < 0)
+                {
+                    ebootPath = string.Empty;
+                    runtimeOptions = default;
+                    return false;
+                }
+                fpsLimitOverride = fpsLimit;
                 continue;
             }
             if (TrySplitOption(argument, "--scaling", out var scalingText))
@@ -1871,6 +1888,7 @@ internal static partial class Program
             Height = windowHeightOverride ?? configuredVideoOptions.Height,
             DisplayIndex = displayIndexOverride ?? configuredVideoOptions.DisplayIndex,
             RefreshRate = refreshRateOverride ?? configuredVideoOptions.RefreshRate,
+            FpsLimit = fpsLimitOverride ?? configuredVideoOptions.FpsLimit,
             VSync = vsyncOverride ?? configuredVideoOptions.VSync,
             HdrMode = hdrModeOverride ?? configuredVideoOptions.HdrMode,
             OverlayEnabled = overlayEnabledOverride ?? configuredVideoOptions.OverlayEnabled,
@@ -1911,6 +1929,7 @@ internal static partial class Program
                 Height = hasResolution ? configuredHeight : defaults.Height,
                 DisplayIndex = effective.DisplayIndex,
                 RefreshRate = effective.RefreshRate,
+                FpsLimit = effective.FpsLimit,
                 VSync = effective.VSync,
                 HdrMode = hdrMode,
                 OverlayEnabled = effective.OverlayEnabled,

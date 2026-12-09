@@ -41,6 +41,10 @@ public static partial class VideoOutExports
         public ulong SubmitProcessTimeCounter;
         public bool GpuQueued;
         public long? ReadyTimestamp;
+        // When a queued flip could first be presented, once the presenter has taken it; -1 before.
+        public long DueTimestamp = -1;
+        // When the presenter first found this queued flip rendered and first in line; -1 before.
+        public long RenderedAt = -1;
         public ulong EventHint;
         public FlipEventRegistration[]? FlipEvents;
         public int FlipEventCount;
@@ -237,12 +241,40 @@ public static partial class VideoOutExports
                 return false;
             }
             if (_flipPacingDisabled || !request.GpuQueued) return true;
-            if (request.FlipMode == VideoOutDisplayClock.FlipModeVsyncMultiple && request.ReadyTimestamp is null)
-                return false;
-            return VideoOutDisplayClock.NextFlipTimestamp(port.OpenTimestamp, port.LastPresentationTimestamp,
-                    timestamp, port.RefreshRate, port.FlipRate, request.FlipMode, port.OutputHeight,
-                    port.WindowTop, port.WindowBottom, request.ReadyTimestamp ?? timestamp) <= timestamp;
+            // The presenter asks only once the frame is rendered and first in line.
+            if (request.RenderedAt < 0) request.RenderedAt = timestamp;
+            if (FlipDueLocked(request, port, timestamp) is not { } due || due > timestamp) return false;
+            // The next limited interval counts from when this flip could first be presented, not from when
+            // the presenter noticed: the render loop wakes a little late, and in an ASAP mode the due time
+            // is the moment of asking, so counting from it would add that delay to every frame.
+            request.DueTimestamp = FlipDueLocked(request, port, request.RenderedAt) ?? due;
+            return true;
         }
+    }
+
+    // When a queued flip that may not be presented yet becomes presentable; null when it is no longer
+    // pending or waits for its readiness rather than for a time. The presenter sleeps until then.
+    internal static long? FlipPresentableAt(ulong requestId, long timestamp)
+    {
+        lock (_stateGate)
+        {
+            if (requestId == 0 || !_flipRequests.TryGetValue(requestId, out var request) ||
+                request.Outcome != FlipOutcome.Pending || !_ports.TryGetValue(request.Handle, out var port))
+            {
+                return null;
+            }
+            return _flipPacingDisabled || !request.GpuQueued ? timestamp : FlipDueLocked(request, port, timestamp);
+        }
+    }
+
+    private static long? FlipDueLocked(FlipRequest request, VideoOutPortState port, long timestamp)
+    {
+        if (request.FlipMode == VideoOutDisplayClock.FlipModeVsyncMultiple && request.ReadyTimestamp is null)
+            return null;
+        return VideoOutDisplayClock.NextFlipTimestamp(port.OpenTimestamp, port.LastPresentationTimestamp,
+            timestamp, port.RefreshRate, port.FlipRate, request.FlipMode, port.OutputHeight,
+            port.WindowTop, port.WindowBottom, request.ReadyTimestamp ?? timestamp,
+            VideoOutDisplayClock.FpsLimitInterval(HostVideoHost.EffectiveFpsLimit(port.RefreshRate)));
     }
 
     internal static bool IsRefreshAvailable(long openedAt, long lastPresentedAt, long timestamp, uint refreshRate, int flipRate)
@@ -340,7 +372,9 @@ public static partial class VideoOutExports
             if (outcome == FlipOutcome.Presented && request.BufferIndex >= 0 &&
                 _ports.TryGetValue(request.Handle, out var port))
             {
-                port.LastPresentationTimestamp = Stopwatch.GetTimestamp();
+                port.LastPresentationTimestamp = VideoOutDisplayClock.FlipAnchor(Stopwatch.GetTimestamp(),
+                    request.DueTimestamp >= 0 ? request.DueTimestamp : null,
+                    VideoOutDisplayClock.FpsLimitInterval(HostVideoHost.EffectiveFpsLimit(port.RefreshRate)));
             }
             RemoveIfFinishedLocked(request);
             Monitor.PulseAll(_stateGate);

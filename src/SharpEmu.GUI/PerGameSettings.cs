@@ -39,6 +39,8 @@ public sealed class PerGameSettings
 
     public int? RefreshRate { get; set; }
 
+    public int? FpsLimit { get; set; }
+
     public string? ScalingMode { get; set; }
 
     public bool? VSync { get; set; }
@@ -74,6 +76,7 @@ public sealed class PerGameSettings
         Resolution is null &&
         DisplayIndex is null &&
         RefreshRate is null &&
+        FpsLimit is null &&
         ScalingMode is null &&
         VSync is null &&
         HdrMode is null &&
@@ -197,6 +200,7 @@ public sealed class PerGameSettings
         Resolution = UnlessEqual(Resolution, defaults.Resolution);
         DisplayIndex = UnlessEqual(DisplayIndex, defaults.DisplayIndex);
         RefreshRate = UnlessEqual(RefreshRate, defaults.RefreshRate);
+        FpsLimit = UnlessEqual(FpsLimit, defaults.FpsLimit);
         ScalingMode = UnlessEqual(ScalingMode, defaults.ScalingMode);
         VSync = UnlessEqual(VSync, defaults.VSync);
         HdrMode = UnlessEqual(HdrMode, defaults.HdrMode);
@@ -327,6 +331,7 @@ public sealed record EffectiveLaunchSettings(
     string Resolution,
     int DisplayIndex,
     int RefreshRate,
+    int FpsLimit,
     string ScalingMode,
     bool VSync,
     string HdrMode,
@@ -350,6 +355,7 @@ public sealed record EffectiveLaunchSettings(
         Resolution: "1920x1080",
         DisplayIndex: 0,
         RefreshRate: 0,
+        FpsLimit: 0,
         ScalingMode: "Fit",
         VSync: true,
         HdrMode: "Auto",
@@ -383,6 +389,7 @@ public sealed record EffectiveLaunchSettings(
             perGame?.Resolution ?? defaults.Resolution,
             Math.Max(0, perGame?.DisplayIndex ?? defaults.DisplayIndex),
             Math.Clamp(perGame?.RefreshRate ?? defaults.RefreshRate, 0, 1000),
+            Math.Clamp(perGame?.FpsLimit ?? defaults.FpsLimit, 0, 1000),
             perGame?.ScalingMode ?? defaults.ScalingMode,
             perGame?.VSync ?? defaults.VSync,
             perGame?.HdrMode ?? defaults.HdrMode,

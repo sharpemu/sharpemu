@@ -86,6 +86,71 @@ public sealed class VideoOutDisplayClockTests
         Assert.Equal(openedAt + 1, GetNextFlipTimestamp(openedAt, openedAt, openedAt + 1, 60, 2, 2));
     }
 
+    [Fact]
+    public void FpsLimitHoldsAsapFlipsToTheLimitedInterval()
+    {
+        var openedAt = Stopwatch.Frequency;
+        var interval = VideoOutDisplayClock.FpsLimitInterval(30);
+        Assert.Equal(Stopwatch.Frequency / 30, interval);
+        Assert.Equal(openedAt + interval, NextLimitedFlip(openedAt, openedAt, openedAt + 1, 2, interval));
+        var late = openedAt + 3 * interval;
+        Assert.Equal(late, NextLimitedFlip(openedAt, openedAt, late, 2, interval));
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    public void FpsLimitAppliesToEveryFlipMode(int flipMode)
+    {
+        var openedAt = Stopwatch.Frequency;
+        var interval = VideoOutDisplayClock.FpsLimitInterval(20);
+        var presentedAt = openedAt + 5;
+        var next = NextLimitedFlip(openedAt, presentedAt, presentedAt + 1, flipMode, interval);
+        Assert.True(next >= presentedAt + interval);
+    }
+
+    [Fact]
+    public void NoFpsLimitLeavesFlipTimingUnchanged()
+    {
+        var openedAt = Stopwatch.Frequency;
+        Assert.Equal(0, VideoOutDisplayClock.FpsLimitInterval(0));
+        Assert.Equal(openedAt + 1, NextLimitedFlip(openedAt, openedAt, openedAt + 1, 2, 0));
+    }
+
+    [Fact]
+    public void FpsLimitCountsFromTheScheduledTimeNotTheWakeUp()
+    {
+        var interval = VideoOutDisplayClock.FpsLimitInterval(60);
+        var scheduled = Stopwatch.Frequency;
+        var woke = scheduled + interval / 20;
+        Assert.Equal(scheduled, VideoOutDisplayClock.FlipAnchor(woke, scheduled, interval));
+        Assert.Equal(woke, VideoOutDisplayClock.FlipAnchor(woke, null, interval));
+        Assert.Equal(woke, VideoOutDisplayClock.FlipAnchor(woke, scheduled, 0));
+        var late = scheduled + 3 * interval;
+        Assert.Equal(late, VideoOutDisplayClock.FlipAnchor(late, scheduled, interval));
+    }
+
+    [Theory]
+    [InlineData(0, true, 144, 60u, 144)]
+    [InlineData(0, true, 0, 60u, 0)]
+    [InlineData(0, false, 144, 60u, 0)]
+    [InlineData(60, true, 144, 60u, 60)]
+    [InlineData(60, false, 144, 60u, 60)]
+    [InlineData(300, true, 144, 60u, 300)]
+    [InlineData(30, true, 0, 60u, 30)]
+    [InlineData(30, true, 60, 120u, 30)]
+    [InlineData(0, true, 60, 120u, 120)]
+    public void EffectiveFpsLimitUsesAChosenLimitAndOtherwiseFollowsVSync(
+        int limit, bool vsync, int display, uint guest, int expected) =>
+        Assert.Equal(expected, new HostVideoOptions { FpsLimit = limit, VSync = vsync }.EffectiveFpsLimit(display, guest));
+
+    [Fact]
+    public void FirstFlipIsNeverHeldByFpsLimit()
+    {
+        var openedAt = Stopwatch.Frequency;
+        Assert.Equal(openedAt + 1, NextLimitedFlip(openedAt, -1, openedAt + 1, 2, VideoOutDisplayClock.FpsLimitInterval(10)));
+    }
+
     [Theory]
     [InlineData(60u, 0)]
     [InlineData(60u, 1)]
@@ -149,6 +214,9 @@ public sealed class VideoOutDisplayClockTests
         Assert.Equal(1UL, first.Count);
         Assert.Equal(0UL, second.Count);
     }
+
+    private static long NextLimitedFlip(long openedAt, long lastPresentedAt, long timestamp, int flipMode, long minInterval) =>
+        VideoOutDisplayClock.NextFlipTimestamp(openedAt, lastPresentedAt, timestamp, 60, 0, flipMode, 1000, 100, 900, timestamp, minInterval);
 
     private static long GetNextFlipTimestamp(long openedAt, long lastPresentedAt, long timestamp, uint refreshRate, int flipRate, int flipMode) =>
         VideoOutDisplayClock.NextFlipTimestamp(openedAt, lastPresentedAt, timestamp, refreshRate, flipRate, flipMode, 1000, 100, 900, timestamp);

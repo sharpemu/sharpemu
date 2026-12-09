@@ -1777,9 +1777,12 @@ internal static unsafe partial class VulkanVideoPresenter
 
         // Keep GPU completion separate from refresh eligibility.
         private bool IsPresentationReadyLocked(in Presentation presentation) =>
-            (presentation.Publication is null || presentation.Publication.Completed) &&
-            (presentation.RequiredTick == 0 || (_scheduler is not null && _scheduler.Timeline.CompletedTick >= presentation.RequiredTick)) &&
+            IsPresentationRenderedLocked(in presentation) &&
             VideoOutExports.CanPresentFlip(presentation.FlipRequestId, System.Diagnostics.Stopwatch.GetTimestamp());
+
+        private bool IsPresentationRenderedLocked(in Presentation presentation) =>
+            (presentation.Publication is null || presentation.Publication.Completed) &&
+            (presentation.RequiredTick == 0 || (_scheduler is not null && _scheduler.Timeline.CompletedTick >= presentation.RequiredTick));
 
         private bool TryTakePresentation(out Presentation presentation)
         {
