@@ -394,8 +394,10 @@ public sealed unsafe partial class CachedImage
         var copies = new ImageCopy[levels];
         for (uint level = 0; level < levels; level++)
         {
-            var width = Math.Max(source.Backing.Extent.Width >> (int)level, 1);
-            var height = Math.Max(source.Backing.Extent.Height >> (int)level, 1);
+            // The region is the part both images have: a copy past the smaller one writes outside its memory (Little
+            // Nightmares II recreates a 251x141x64 volume at 136x77x64 and lost the device here).
+            var width = Math.Max(Math.Min(source.Backing.Extent.Width, Backing.Extent.Width) >> (int)level, 1);
+            var height = Math.Max(Math.Min(source.Backing.Extent.Height, Backing.Extent.Height) >> (int)level, 1);
             var depth = Math.Max(baseDepth >> (int)level, 1);
             var (sourceLayers, destinationLayers) = SanitizeCopyLayers(source, this, depth);
             var copy = new ImageCopy
