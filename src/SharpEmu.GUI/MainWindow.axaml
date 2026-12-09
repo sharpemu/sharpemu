@@ -1132,6 +1132,19 @@ SPDX-License-Identifier: GPL-2.0-or-later
                                     VerticalAlignment="Center" />
                         </local:SettingRow>
 
+                        <local:SettingRow x:Name="GameFpsLimitRow"
+                                          Classes="optionRow"
+                                          Label="{Binding [Options.FpsLimit.Label],
+                                                          Source={x:Static local:Localization.Instance},
+                                                          x:CompileBindings=False}"
+                                          Description="{Binding [Options.FpsLimit.Desc],
+                                                                Source={x:Static local:Localization.Instance},
+                                                                x:CompileBindings=False}">
+                          <ComboBox x:Name="GameFpsLimitBox"
+                                    Classes="optionValue"
+                                    VerticalAlignment="Center" />
+                        </local:SettingRow>
+
                         <local:SettingRow x:Name="GameScalingModeRow"
                                           Classes="optionRow"
                                           Label="{Binding [Options.Scaling.Label],

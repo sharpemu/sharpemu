@@ -2047,6 +2047,7 @@ public static partial class VideoOutExports
     private static bool PaceFlip(int handle, int flipMode)
     {
         long? readyAt = null;
+        long? scheduled = null;
         while (true)
         {
             long target;
@@ -2055,14 +2056,17 @@ public static partial class VideoOutExports
                 if (!_ports.TryGetValue(handle, out var port)) return false;
                 var now = Stopwatch.GetTimestamp();
                 readyAt ??= now;
+                var fpsInterval = VideoOutDisplayClock.FpsLimitInterval(HostVideoHost.EffectiveFpsLimit(port.RefreshRate));
                 target = VideoOutDisplayClock.NextFlipTimestamp(port.OpenTimestamp, port.LastCpuFlipTimestamp,
-                    now, port.RefreshRate, port.FlipRate, flipMode, port.OutputHeight, port.WindowTop, port.WindowBottom, readyAt.Value);
+                    now, port.RefreshRate, port.FlipRate, flipMode, port.OutputHeight, port.WindowTop, port.WindowBottom, readyAt.Value,
+                    fpsInterval);
                 if (_flipPacingDisabled || target <= now)
                 {
-                    port.LastCpuFlipTimestamp = now;
+                    port.LastCpuFlipTimestamp = VideoOutDisplayClock.FlipAnchor(now, scheduled, fpsInterval);
                     return true;
                 }
             }
+            scheduled = target;
             HostTiming.SleepUntil(target);
         }
     }

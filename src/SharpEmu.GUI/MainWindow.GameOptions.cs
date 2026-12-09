@@ -97,6 +97,7 @@ public partial class MainWindow
         GameDisplayBox.SelectionChanged += (_, _) => OnGameHostDisplayChanged();
         GameResolutionBox.SelectionChanged += (_, _) => OnGameHostResolutionChanged();
         GameRefreshRateBox.SelectionChanged += (_, _) => PersistOpenGameSettings();
+        GameFpsLimitBox.SelectionChanged += (_, _) => PersistOpenGameSettings();
         GameScalingModeBox.SelectionChanged += (_, _) => PersistOpenGameSettings();
         GameVSyncToggle.IsCheckedChanged += (_, _) => PersistOpenGameSettings();
         GameHdrModeBox.SelectionChanged += (_, _) => PersistOpenGameSettings();
@@ -244,6 +245,7 @@ public partial class MainWindow
                 effective.ScalingMode,
                 "Fit");
             GameVSyncToggle.IsChecked = effective.VSync;
+            PopulateGameFpsLimits(effective.FpsLimit);
             GameOverlayEnabledToggle.IsChecked = effective.OverlayEnabled;
             GameOverlayModeBox.SelectedItem = FindChoice(_overlayModeChoices, effective.OverlayMode, "TitleBar");
             UpdateGameOverlayRows();
@@ -381,6 +383,7 @@ public partial class MainWindow
             Resolution = Pick(current.Resolution, baseline.Resolution, stored.Resolution),
             DisplayIndex = Pick(current.DisplayIndex, baseline.DisplayIndex, stored.DisplayIndex),
             RefreshRate = Pick(current.RefreshRate, baseline.RefreshRate, stored.RefreshRate),
+            FpsLimit = Pick(current.FpsLimit, baseline.FpsLimit, stored.FpsLimit),
             ScalingMode = Pick(current.ScalingMode, baseline.ScalingMode, stored.ScalingMode),
             VSync = Pick(current.VSync, baseline.VSync, stored.VSync),
             HdrMode = Pick(current.HdrMode, baseline.HdrMode, stored.HdrMode),
@@ -442,6 +445,7 @@ public partial class MainWindow
                 ? display.Index
                 : 0,
             RefreshRate = SelectedGameRefreshRate(),
+            FpsLimit = SelectedGameFpsLimit(),
             ScalingMode = SelectedComboText(GameScalingModeBox, "Fit"),
             VSync = GameVSyncToggle.IsChecked == true,
             HdrMode = SelectedComboText(GameHdrModeBox, "Auto"),
@@ -533,6 +537,18 @@ public partial class MainWindow
         GameRefreshRateBox.SelectedItem = refreshRates.FirstOrDefault(
             refreshRate => refreshRate.Value == selectedRefreshRate) ?? refreshRates[0];
     }
+
+    private void PopulateGameFpsLimits(int selectedLimit)
+    {
+        var limits = HostDisplayOptions.BuildFpsLimits(
+            selectedLimit,
+            Localization.Instance.Get("Options.FpsLimit.Off"));
+        GameFpsLimitBox.ItemsSource = limits;
+        GameFpsLimitBox.SelectedItem = limits.FirstOrDefault(limit => limit.Value == selectedLimit) ?? limits[0];
+    }
+
+    private int SelectedGameFpsLimit() =>
+        GameFpsLimitBox.SelectedItem is HostRefreshRateOption limit ? limit.Value : 0;
 
     private int SelectedGameRefreshRate() =>
         GameRefreshRateBox.SelectedItem is HostRefreshRateOption refreshRate
