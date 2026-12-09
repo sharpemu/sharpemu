@@ -28,6 +28,39 @@ public sealed class Gen5BufferAtomic64Tests
         Gen5MipStatisticsTests.ValidateWhenAvailable(spirv);
     }
 
+    // A carry or a comparison crosses the halves of ADD/SUB/MIN/MAX_X2, so each is one 64-bit atomic.
+    [Theory]
+    [InlineData("BufferAtomicAddX2", SpirvOp.AtomicIAdd, false)]
+    [InlineData("BufferAtomicSubX2", SpirvOp.AtomicISub, false)]
+    [InlineData("BufferAtomicSminX2", SpirvOp.AtomicSMin, false)]
+    [InlineData("BufferAtomicUminX2", SpirvOp.AtomicUMin, false)]
+    [InlineData("BufferAtomicSmaxX2", SpirvOp.AtomicSMax, false)]
+    [InlineData("BufferAtomicUmaxX2", SpirvOp.AtomicUMax, false)]
+    [InlineData("BufferAtomicXorX2", SpirvOp.AtomicXor, false)]
+    [InlineData("BufferAtomicUminX2", SpirvOp.AtomicUMin, true)]
+    [InlineData("BufferAtomicAddX2", SpirvOp.AtomicIAdd, true)]
+    public void AnArithmeticX2AtomicIsOne64BitAtomic(string opcode, SpirvOp atomic, bool runtimeDescriptor)
+    {
+        var spirv = Compile(X2Program(opcode, runtimeDescriptor), bufferInt64Atomics: true);
+
+        Assert.Contains((uint)SpirvCapability.Int64Atomics, new SpirvModuleInspector(spirv).Capabilities);
+        Assert.Equal(1, CountAtomics(spirv, atomic, width: 64));
+        Gen5MipStatisticsTests.ValidateWhenAvailable(spirv);
+    }
+
+    // Two dword atomics would compute another value, so without the device feature the program is refused.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WithoutTheDeviceFeatureAnArithmeticX2AtomicIsRefused(bool runtimeDescriptor)
+    {
+        var (plan, resources, layout) = Prepare(X2Program("BufferAtomicUminX2", runtimeDescriptor));
+        var request = new ShaderCompileRequest(plan, resources, layout) { SupportsBufferInt64Atomics = false };
+
+        Assert.False(Gen5SpirvTranslator.TryCompileProgram(request, out _, out var error));
+        Assert.Contains("shaderBufferInt64Atomics", error);
+    }
+
     // A device without shaderBufferInt64Atomics takes no 64-bit buffer atomic, so the pair stays two dword atomics.
     [Theory]
     [InlineData("BufferAtomicSwapX2", false)]

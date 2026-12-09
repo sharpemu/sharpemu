@@ -3978,6 +3978,23 @@ public static partial class Gen5SpirvTranslator
             }
         }
 
+        // The X2 atomics whose 64-bit result is not two independent dword results: a carry or a comparison crosses the
+        // halves, so they need one 64-bit atomic.
+        private static bool TryGetQwordOnlyAtomicOp(string name, out SpirvOp op)
+        {
+            op = name switch
+            {
+                "AddX2" => SpirvOp.AtomicIAdd,
+                "SubX2" => SpirvOp.AtomicISub,
+                "SminX2" => SpirvOp.AtomicSMin,
+                "UminX2" => SpirvOp.AtomicUMin,
+                "SmaxX2" => SpirvOp.AtomicSMax,
+                "UmaxX2" => SpirvOp.AtomicUMax,
+                _ => default,
+            };
+            return op != default;
+        }
+
         // Maps the AMD atomic-op name suffix shared by buffer/image atomics to a SPIR-V opcode.
         // Inc/Dec approximate the AMD wrap-clamp semantics (MEM = tmp >= DATA ? 0 : tmp + 1),
         // which is exact for the common 0xFFFFFFFF clamp operand.
@@ -4384,12 +4401,48 @@ public static partial class Gen5SpirvTranslator
             byteAddress = ApplyGuestBufferByteBias(bindingIndex, byteAddress);
             var dwordAddress = ShiftRightLogical(byteAddress, UInt(2));
 
-            if (instruction.Opcode is "BufferAtomicSwapX2" or "BufferAtomicAndX2" or "BufferAtomicOrX2")
+            if (instruction.Opcode.StartsWith("BufferAtomic", StringComparison.Ordinal) &&
+                TryGetQwordOnlyAtomicOp(instruction.Opcode["BufferAtomic".Length..], out var qwordOp))
+            {
+                if (!_usesBufferQwordAtomics)
+                {
+                    error = $"{instruction.Opcode} needs the device feature shaderBufferInt64Atomics";
+                    return false;
+                }
+
+                EmitExecConditional(() =>
+                {
+                    var inRange = LogicalAnd(
+                        IsBufferWordInRange(bindingIndex, dwordAddress),
+                        IsBufferWordInRange(bindingIndex, IAdd(dwordAddress, UInt(1))));
+                    EmitBufferAtomicInRange(inRange, control.Glc, control.VectorData, 2, () =>
+                    {
+                        // The atomic addresses the naturally aligned qword that holds the pair.
+                        var pointer = _request.Bindings.UsesTableBlock
+                            ? _module.AddInstruction(
+                                SpirvOp.ConvertUToPtr,
+                                _module.TypePointer(SpirvStorageClass.PhysicalStorageBuffer, _ulongType),
+                                And64(TableBufferByteAddress(bindingIndex, dwordAddress), ULong(~7ul)))
+                            : _module.AddInstruction(
+                                SpirvOp.AccessChain,
+                                _storageUlongPointer,
+                                _globalBufferQwords,
+                                UInt((uint)bindingIndex),
+                                UInt(0),
+                                ShiftRightLogical(dwordAddress, UInt(1)));
+                        EmitQwordAtomic(qwordOp, pointer, control);
+                    });
+                });
+                return true;
+            }
+
+            if (instruction.Opcode is "BufferAtomicSwapX2" or "BufferAtomicAndX2" or "BufferAtomicOrX2" or "BufferAtomicXorX2")
             {
                 var atomicOp = instruction.Opcode switch
                 {
                     "BufferAtomicSwapX2" => SpirvOp.AtomicExchange,
                     "BufferAtomicAndX2" => SpirvOp.AtomicAnd,
+                    "BufferAtomicXorX2" => SpirvOp.AtomicXor,
                     _ => SpirvOp.AtomicOr,
                 };
                 EmitExecConditional(() =>
@@ -5015,12 +5068,45 @@ public static partial class Gen5SpirvTranslator
         {
             error = string.Empty;
             var atomicSuffix = instruction.Opcode["BufferAtomic".Length..];
-            if (atomicSuffix is "SwapX2" or "AndX2" or "OrX2")
+            if (TryGetQwordOnlyAtomicOp(atomicSuffix, out var qwordOp))
+            {
+                if (!_request.SupportsBufferInt64Atomics)
+                {
+                    error = $"{instruction.Opcode} needs the device feature shaderBufferInt64Atomics";
+                    return false;
+                }
+
+                EmitExecConditional(() =>
+                {
+                    var valid = IsDeviceBufferByteRangeInRange(size, byteAddress, 2 * sizeof(uint));
+                    // The atomic addresses the naturally aligned qword that holds the pair.
+                    var address = And64(IAdd64(baseAddress, Widen(byteAddress)), ULong(DeviceAddressMask & ~7ul));
+                    EmitBufferAtomicInRange(valid, control.Glc, control.VectorData, 2, () =>
+                    {
+                        var (pointer, mapped) = ResolveDeviceAddress(address);
+                        EmitBufferAtomicInRange(mapped, control.Glc, control.VectorData, 2, () =>
+                        {
+                            EmitQwordAtomic(
+                                qwordOp,
+                                _module.AddInstruction(
+                                    SpirvOp.ConvertUToPtr,
+                                    _module.TypePointer(SpirvStorageClass.PhysicalStorageBuffer, _ulongType),
+                                    pointer),
+                                control);
+                            MarkDeviceAddressWrite(address);
+                        });
+                    });
+                });
+                return true;
+            }
+
+            if (atomicSuffix is "SwapX2" or "AndX2" or "OrX2" or "XorX2")
             {
                 var atomicOp = atomicSuffix switch
                 {
                     "SwapX2" => SpirvOp.AtomicExchange,
                     "AndX2" => SpirvOp.AtomicAnd,
+                    "XorX2" => SpirvOp.AtomicXor,
                     _ => SpirvOp.AtomicOr,
                 };
                 EmitExecConditional(() =>

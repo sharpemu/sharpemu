@@ -236,7 +236,8 @@ public static partial class Gen5SpirvTranslator
                 instruction.Opcode is "BufferLoadDwordx2" or "BufferStoreDwordx2" &&
                 instruction.Control is Gen5BufferMemoryControl { Glc: true });
             _usesBufferQwordAtomics = request.SupportsBufferInt64Atomics && request.Program.Instructions.Any(static instruction =>
-                instruction.Opcode is "BufferAtomicSwapX2" or "BufferAtomicAndX2" or "BufferAtomicOrX2");
+                instruction.Opcode.StartsWith("BufferAtomic", StringComparison.Ordinal) &&
+                instruction.Opcode.EndsWith("X2", StringComparison.Ordinal));
             _stage = request.Stage switch
             {
                 ShaderStage.Vertex => Gen5SpirvStage.Vertex,
