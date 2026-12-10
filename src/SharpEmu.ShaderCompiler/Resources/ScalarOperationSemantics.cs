@@ -26,15 +26,13 @@ public static class ScalarOperationSemantics
             case ScalarOperation.ConvertF32U32:
                 result = BitConverter.SingleToUInt32Bits((float)first32);
                 return true;
+            // v_cvt_u32_f32 and v_cvt_i32_f32 saturate and convert NaN to zero.
             case ScalarOperation.ConvertU32F32:
             {
                 var value = Float(first);
-                if (!float.IsFinite(value) || value < 0f || (double)value > uint.MaxValue)
-                {
-                    return false;
-                }
-
-                result = (uint)value;
+                result = float.IsNaN(value) || value <= 0f ? 0u
+                    : (double)value >= uint.MaxValue ? uint.MaxValue
+                    : (uint)value;
                 return true;
             }
             case ScalarOperation.ConvertF32S32:
@@ -43,12 +41,11 @@ public static class ScalarOperationSemantics
             case ScalarOperation.ConvertS32F32:
             {
                 var value = Float(first);
-                if (!float.IsFinite(value) || (double)value < int.MinValue || (double)value > int.MaxValue)
-                {
-                    return false;
-                }
-
-                result = unchecked((uint)(int)value);
+                var converted = float.IsNaN(value) ? 0
+                    : (double)value <= int.MinValue ? int.MinValue
+                    : (double)value >= int.MaxValue ? int.MaxValue
+                    : (int)value;
+                result = unchecked((uint)converted);
                 return true;
             }
             case ScalarOperation.Construct64:

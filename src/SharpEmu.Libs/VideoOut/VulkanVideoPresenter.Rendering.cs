@@ -341,10 +341,12 @@ internal static unsafe partial class VulkanVideoPresenter
 
         // The part of the range that is mapped from its start; unmapped starts are fatal as the executor cannot bind them.
         public ulong ClampMappedSize(ulong address, ulong size)
-            => ClampMappedSize(address, size, null, -1);
+            => ClampMappedSize(address, size, null, -1, out _);
 
-        private ulong ClampMappedSize(ulong address, ulong size, PreparedStageBindings? prepared, int bufferIndex)
+        // sparse: the range was kept whole over unmapped pages and binds through a sparse arena (see GuestBufferCache.SparseSpans).
+        private ulong ClampMappedSize(ulong address, ulong size, PreparedStageBindings? prepared, int bufferIndex, out bool sparse)
         {
+            sparse = false;
             using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.BufferMappedRangeValidation);
             // A whole readable range is the common case and answers for its start too.
             var valid = address != 0 && size != 0 && size <= ulong.MaxValue - address;
@@ -375,7 +377,33 @@ internal static unsafe partial class VulkanVideoPresenter
                 throw SubmissionScheduler.Fatal($"The buffer range starts in unmapped memory: address=0x{address:X16} size=0x{size:X16}.{context}");
             }
 
-            // Keep the readable prefix only; a later mapping must not hide a gap.
+            // A raw read binding over a range mapped in pieces keeps its whole size: it binds one sparse arena where the
+            // mapped pages read their data and the pages between them read zeros (see GuestBufferCache.SparseSpans).
+            // The span comes from the kernel's mapping table, whose lock the render thread takes already; a recording worker
+            // leaves the range to it.
+            var candidate = prepared is not null && IsSparseCandidate(prepared.Resources.Info.Buffers[bufferIndex]);
+            if (candidate && _worker)
+            {
+                throw Serial("partly mapped buffer range", resumable: true);
+            }
+
+            if (candidate && _bufferCache.SparseBindingSize(address, size) is var kept and not 0)
+            {
+                if (RenderTrace.Enabled)
+                {
+                    RenderTrace.Write($"Kept a buffer range over unmapped pages in a sparse arena: address=0x{address:X16} size=0x{size:X16}");
+                }
+
+                sparse = true;
+                return kept;
+            }
+
+            return MappedPrefix(address, size);
+        }
+
+        // The mapped part of a range from its start, whose first byte is mapped; a later mapping must not hide a gap.
+        private ulong MappedPrefix(ulong address, ulong size)
+        {
             var clamped = 1UL;
             var rejectedSize = size;
             while (rejectedSize - clamped > 1)
@@ -398,6 +426,10 @@ internal static unsafe partial class VulkanVideoPresenter
 
             return clamped;
         }
+
+        // Only a storage buffer the shader reads raw: a written range would need its writes tracked across the unmapped pages, and
+        // a formatted one binds a texel view sized by element count.
+        private static bool IsSparseCandidate(SharpEmu.ShaderCompiler.Resources.BufferResource resource) => !resource.Written && !resource.Formatted;
 
         public ResourceSlotIdentifier FindAttachment(ref ImageRequest request, ref Extent2D extent, bool exactFormat)
         {

@@ -1981,8 +1981,15 @@ public static partial class Gen5ShaderTranslator
             0x4B => "BufferAtomicXor",
             0x4C => "BufferAtomicInc",
             0x50 => "BufferAtomicSwapX2",
+            0x52 => "BufferAtomicAddX2",
+            0x53 => "BufferAtomicSubX2",
+            0x55 => "BufferAtomicSminX2",
+            0x56 => "BufferAtomicUminX2",
+            0x57 => "BufferAtomicSmaxX2",
+            0x58 => "BufferAtomicUmaxX2",
             0x59 => "BufferAtomicAndX2",
             0x5A => "BufferAtomicOrX2",
+            0x5B => "BufferAtomicXorX2",
             0x71 => "BufferGl0Inv",
             0x72 => "BufferGl1Inv",
             0x80 => "BufferLoadFormatD16X",
@@ -2100,6 +2107,7 @@ public static partial class Gen5ShaderTranslator
             0x0A => "SBufferLoadDwordx4",
             0x0B => "SBufferLoadDwordx8",
             0x0C => "SBufferLoadDwordx16",
+            0x20 => "SDcacheInv",
             0x24 => "SMemtime",
             0x25 => "SMemrealtime",
             _ => string.Empty,
@@ -2660,6 +2668,9 @@ public static partial class Gen5ShaderTranslator
                 destinations = [Gen5Operand.Scalar(clockDestination), Gen5Operand.Scalar(clockDestination + 1)];
                 break;
             }
+            case Gen5ShaderEncoding.Smem when opcode is "SDcacheInv":
+                // A scalar data cache invalidate has no operands.
+                break;
             case Gen5ShaderEncoding.Smem:
             {
                 var extra = words[1];
@@ -3194,7 +3205,8 @@ public static partial class Gen5ShaderTranslator
                     "BufferStoreDwordx2" => 2u,
                     "BufferStoreDwordx3" => 3u,
                     "BufferStoreDwordx4" => 4u,
-                    "BufferAtomicCmpswap" or "BufferAtomicSwapX2" or "BufferAtomicAndX2" or "BufferAtomicOrX2" => 2u,
+                    "BufferAtomicCmpswap" => 2u,
+                    _ when opcode.StartsWith("BufferAtomic", StringComparison.Ordinal) && opcode.EndsWith("X2", StringComparison.Ordinal) => 2u,
                     _ when opcode.StartsWith("BufferAtomic", StringComparison.Ordinal) => 1u,
                     _ => 0u,
                 };

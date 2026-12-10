@@ -117,7 +117,10 @@ internal sealed unsafe class Videodec2Decoder : IDisposable
     }
 
     /// <summary>Opens a new H.264 session, or null if FFmpeg is unavailable or the decoder couldn't open.</summary>
-    public static Videodec2Decoder? TryCreate()
+    public static Videodec2Decoder? TryCreate() => TryCreate(AVCodecID.AV_CODEC_ID_H264);
+
+    // A session for one elementary-stream codec; an H.264 session still switches to VP9 on a VP9 key frame.
+    public static Videodec2Decoder? TryCreate(AVCodecID codecId)
     {
         EnsureRootPathInitialized();
 
@@ -126,10 +129,10 @@ internal sealed unsafe class Videodec2Decoder : IDisposable
         AVPacket* packet = null;
         try
         {
-            var codec = ffmpeg.avcodec_find_decoder(AVCodecID.AV_CODEC_ID_H264);
+            var codec = ffmpeg.avcodec_find_decoder(codecId);
             if (codec == null)
             {
-                Trace("create failed: H.264 decoder not found");
+                Trace($"create failed: {codecId} decoder not found");
                 return null;
             }
 
@@ -144,7 +147,7 @@ internal sealed unsafe class Videodec2Decoder : IDisposable
             if (ffmpeg.avcodec_open2(codecContext, codec, null) < 0)
             {
                 ffmpeg.avcodec_free_context(&codecContext);
-                Trace("create failed: avcodec_open2 rejected H.264 decoder");
+                Trace($"create failed: avcodec_open2 rejected the {codecId} decoder");
                 return null;
             }
 
@@ -168,7 +171,7 @@ internal sealed unsafe class Videodec2Decoder : IDisposable
             }
 
             var decoder = new Videodec2Decoder(codecContext, frame, packet);
-            Trace("create succeeded: FFmpeg H.264 worker and scheduler started");
+            Trace($"create succeeded: FFmpeg {codecId} worker and scheduler started");
             return decoder;
         }
         catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or TypeInitializationException)
@@ -395,6 +398,27 @@ internal sealed unsafe class Videodec2Decoder : IDisposable
             {
                 ffmpeg.av_frame_unref(_frame);
             }
+        }
+    }
+
+    // Enters draining mode: FlushOutput then returns the pictures the decoder still holds for reordering. Reset leaves it.
+    public bool SendEndOfStream()
+    {
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return false;
+            }
+
+            var result = ffmpeg.avcodec_send_packet(_codecContext, null);
+            if (result < 0 && result != ffmpeg.AVERROR_EOF)
+            {
+                Trace($"drain failed: avcodec_send_packet={result}");
+                return false;
+            }
+
+            return true;
         }
     }
 

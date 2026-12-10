@@ -13,20 +13,33 @@ public sealed class PipelineBuildGateTests
     public async Task ASecondCreationOfAKeyWaitsForTheFirstBuild()
     {
         var gate = new PipelineBuildGate();
-        var first = gate.Begin("key");
+        using var registered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        // The first build runs on a thread that lives until it finishes, as a pipeline creation does: the async test's own
+        // thread can end while it awaits, and a waiter reads the builder's priority.
+        var builder = new Thread(() =>
+        {
+            var build = gate.Begin("key");
+            registered.Set();
+            release.Wait();
+            gate.Finish(build);
+        });
+        builder.Start();
         Task<PipelineBuildGate.Build> second;
         try
         {
+            Assert.True(registered.Wait(TimeSpan.FromSeconds(5)));
             second = Task.Factory.StartNew(() => gate.Begin("key"), TaskCreationOptions.LongRunning);
             var delay = Task.Delay(200);
             Assert.Same(delay, await Task.WhenAny(second, delay));
         }
         finally
         {
-            gate.Finish(first);
+            release.Set();
         }
 
         gate.Finish(await second.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True(builder.Join(TimeSpan.FromSeconds(5)));
     }
 
     [Fact]

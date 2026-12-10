@@ -59,6 +59,20 @@ public sealed class Gen5ShaderAtomicDecodeTests
     }
 
     [Fact]
+    public void BufferAtomicUminX2_UsesTwoDataRegisters()
+    {
+        // BUFFER_ATOMIC_UMIN_X2 v[1:2], off, s[0:3], 128 glc
+        var instruction = DecodeSingle(0xE1584000, 0x80000100);
+
+        Assert.Equal("BufferAtomicUminX2", instruction.Opcode);
+        var control = Assert.IsType<Gen5BufferMemoryControl>(instruction.Control);
+        Assert.Equal(2u, control.DwordCount);
+        Assert.Equal(
+            new[] { Gen5Operand.Vector(1), Gen5Operand.Vector(2) },
+            instruction.Destinations);
+    }
+
+    [Fact]
     public void BufferAtomicOrX2_UsesTwoDataRegisters()
     {
         // BUFFER_ATOMIC_OR_X2 v[1:2], off, s[0:3], 128 glc

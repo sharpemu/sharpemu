@@ -315,7 +315,8 @@ public sealed class BindlessHeapTests
     }
 
     // A 3D read of a heap record also has the record's 2D-array element: a record that holds a 2D texture has a null 3D
-    // element, and the hardware takes the third coordinate as the layer.
+    // element, and the hardware takes the third coordinate as the layer. The null test queries the 3D element's size, not
+    // its level count: NVIDIA's compiler crashes in vkCreateComputePipelines on a level query of a 3D heap image.
     [Fact]
     public void AHeapVolumeReadFallsBackToTheRecordsLayers()
     {
@@ -324,7 +325,8 @@ public sealed class BindlessHeapTests
         Assert.Equal([0u, 0u, BindlessHeap.FeedbackBinding], module.SetOneBindings);
         Assert.Contains(BindlessHeap.DescriptorRow(BindlessHeap.VolumeSlot), module.Constants);
         Assert.Contains(BindlessHeap.DescriptorRow(BindlessHeap.VolumeLayerSlot), module.Constants);
-        Assert.Contains(SpirvOp.ImageQueryLevels, module.Opcodes);
+        Assert.Contains(SpirvOp.ImageQuerySizeLod, module.Opcodes);
+        Assert.DoesNotContain(SpirvOp.ImageQueryLevels, module.Opcodes);
         Assert.Contains((uint)SpirvCapability.ImageQuery, module.Capabilities);
     }
 

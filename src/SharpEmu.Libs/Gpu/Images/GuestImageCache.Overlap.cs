@@ -526,6 +526,29 @@ public sealed partial class GuestImageCache
         }
     }
 
+    // A depth image bound again with another stencil plane keeps the stencil the GPU wrote to its former plane as an image of
+    // its own, as a depth split does, and lets go of the former plane's association: a view of that plane then finds the kept
+    // image instead of leading to the depth image, whose stencil aspect now holds the other plane.
+    private void DetachMovedStencilPlane(ResourceSlotIdentifier depthId, CachedImage depth, GuestSpan plane)
+    {
+        var former = depth.Description.Stencil;
+        if (!depth.Description.HasStencil || !ImageDescription.IsValidRange(former) || former == plane)
+        {
+            return;
+        }
+
+        PreserveStencilBeforeDepthSplit(depthId, depth);
+        foreach (var id in FindImagesInRange(former.Address, former.Size, pageOverlap: false))
+        {
+            var record = _slots[id];
+            if (record.DepthOwner == depthId && record.Description.Data == former)
+            {
+                ReleaseImage(id);
+                break;
+            }
+        }
+    }
+
     // Whether an overlapping cached image counts as used this frame, so it is not safe to park or delete. A recurring alias
     // counts too, one used in each of the two frames before this one: two aliases of the same memory that a title uses every
     // frame both stay registered instead of swapping at each one's first use. An image the frame before used but the one
