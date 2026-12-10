@@ -481,6 +481,10 @@ public sealed partial class DirectExecutionBackend
 				return 0;
 			}
 		}
+		if (_logImportHistogram)
+		{
+			RecordImportHistogram(importStubEntry.Nid, num7, value, value2, num3, num4);
+		}
 		if (_activeGuestThreadState is { } activeGuestThreadState)
 		{
 			Interlocked.Increment(ref activeGuestThreadState.ImportCount);
@@ -901,6 +905,10 @@ public sealed partial class DirectExecutionBackend
 					$"nid={importStubEntry.Nid} original=0x{num7:X16} " +
 					$"final=0x{finalReturnSlot:X16} rsp=0x{(ulong)argPackPtr + 96:X16} " +
 					$"yield={ActiveGuestThreadYieldRequested}");
+			}
+			if (_logImportHistogram)
+			{
+				CompleteImportHistogram(guestReturnValue);
 			}
 			if (_activeGuestThreadState is { } completedGuestThreadState)
 			{
@@ -1580,6 +1588,11 @@ public sealed partial class DirectExecutionBackend
 			ReadImportStackArgument(argPackPtr, 4),
 			ReadImportStackArgument(argPackPtr, 5));
 
+		if (_logImportHistogram)
+		{
+			RecordImportHistogram(importStubEntry.Nid, returnRip, arg0, *(ulong*)(argPackPtr + 8), *(ulong*)(argPackPtr + 16), *(ulong*)(argPackPtr + 24));
+		}
+
 		if (_activeGuestThreadState is { } activeGuestThreadState)
 		{
 			Interlocked.Increment(ref activeGuestThreadState.ImportCount);
@@ -1684,6 +1697,10 @@ public sealed partial class DirectExecutionBackend
 		}
 
 		result = cpuContext[CpuRegister.Rax];
+		if (_logImportHistogram)
+		{
+			CompleteImportHistogram(result);
+		}
 		if (_activeGuestThreadState is { } completedGuestThreadState)
 		{
 			Volatile.Write(ref completedGuestThreadState.LastImportRax, result);
@@ -1740,10 +1757,24 @@ public sealed partial class DirectExecutionBackend
 		cpuContext[CpuRegister.R8] = *(ulong*)(argPackPtr + 32);
 		cpuContext[CpuRegister.R9] = *(ulong*)(argPackPtr + 40);
 		cpuContext.ClearRaxWriteFlag();
+		if (_logImportHistogram)
+		{
+			RecordImportHistogram(
+				importStubEntry.Nid,
+				*(ulong*)(argPackPtr + 96),
+				cpuContext[CpuRegister.Rdi],
+				cpuContext[CpuRegister.Rsi],
+				cpuContext[CpuRegister.Rdx],
+				cpuContext[CpuRegister.Rcx]);
+		}
 		var returnValue = importStubEntry.Export!.Function(cpuContext);
 		if (!cpuContext.WasRaxWritten)
 		{
 			cpuContext[CpuRegister.Rax] = unchecked((ulong)returnValue);
+		}
+		if (_logImportHistogram)
+		{
+			CompleteImportHistogram(cpuContext[CpuRegister.Rax]);
 		}
 
         if (returnValue != (int)OrbisGen2Result.ORBIS_GEN2_OK &&

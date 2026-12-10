@@ -65,7 +65,7 @@ public static partial class Ngs2Exports
                 if (size < 8 || size > 4096) return InvalidControlSize;
                 var length = Math.Min(size, data.Length);
                 if (address > ulong.MaxValue - size || !ctx.Memory.TryRead(address, data[..length])) return InvalidControlAddress;
-                var result = ApplyControl(ctx, voice, id, data[..length]);
+                var result = ApplyControl(ctx, handle, voice, id, data[..length]);
                 if (result != 0) return result;
                 if (next == 0) return 0;
                 if (next > 0 ? address > ulong.MaxValue - (ulong)next : address < (ulong)-next) return InvalidControlAddress;
@@ -75,7 +75,7 @@ public static partial class Ngs2Exports
         return InvalidControlSize;
     }
 
-    private static int ApplyControl(CpuContext ctx, VoiceState voice, uint id, ReadOnlySpan<byte> data)
+    private static int ApplyControl(CpuContext ctx, ulong handle, VoiceState voice, uint id, ReadOnlySpan<byte> data)
     {
         // Sampler and custom-sampler share their waveform controls, but have different rack IDs.
         if ((id >> 16) is 0x1000 or 0x4001)
@@ -86,7 +86,7 @@ public static partial class Ngs2Exports
                 case 1:
                     if (data.Length < 32) return InvalidControlSize;
                     voice.SourceAddr = BinaryPrimitives.ReadUInt64LittleEndian(data[8..]);
-                    return AddBlocks(ctx, voice, BinaryPrimitives.ReadUInt64LittleEndian(data[24..]), U32(data, 20), U32(data, 16));
+                    return AddBlocks(ctx, handle, voice, BinaryPrimitives.ReadUInt64LittleEndian(data[24..]), U32(data, 20), U32(data, 16));
                 case 4:
                     foreach (var block in voice.Blocks) block.Repeats = 0;
                     return 0;
@@ -185,14 +185,23 @@ public static partial class Ngs2Exports
         return 0;
     }
 
-    private static int AddBlocks(CpuContext ctx, VoiceState voice, ulong address, uint count, uint flags)
+    private static int AddBlocksRejected(
+        ulong handle, VoiceState voice, string reason, ulong length, ulong offset, uint skip, uint samples, uint flags, uint count, ulong available)
+    {
+        Trace($"add-blocks rejected: voice=0x{handle:X} reason={reason} type=0x{voice.WaveformType:X} length=0x{length:X} offset=0x{offset:X} " +
+            $"skip={skip} samples={samples} flags=0x{flags:X} count={count} superframe={voice.Atrac9?.Config?.SuperframeBytes ?? 0} available={available}");
+        return InvalidWaveformFormat;
+    }
+
+    private static int AddBlocks(CpuContext ctx, ulong handle, VoiceState voice, ulong address, uint count, uint flags)
     {
         if (count > 256 || count != 0 && address == 0 || (flags & 12) == 0 && voice.Blocks.Count + count > 1024) return InvalidControlSize;
         Span<byte> data = stackalloc byte[Ngs2WaveformParser.BlockSize];
         var blocks = new List<WaveBlock>((int)count);
         var frameBytes = voice.Channels * PcmSampleBytes(voice.WaveformType);
         var atrac9 = voice.Atrac9?.Config;
-        if (frameBytes == 0 && voice.WaveformType != 0x1c && atrac9 is null) return InvalidWaveformFormat;
+        if (frameBytes == 0 && voice.WaveformType != 0x1c && atrac9 is null)
+            return AddBlocksRejected(handle, voice, "unsupported-voice-format", 0, 0, 0, 0, flags, count, 0);
         for (uint index = 0; index < count; index++)
         {
             if (address > ulong.MaxValue - (ulong)data.Length || !ctx.Memory.TryRead(address, data)) return InvalidControlAddress;
@@ -204,18 +213,23 @@ public static partial class Ngs2Exports
             if (voice.WaveformType == 0x1c)
             {
                 if (voice.SourceAddr > ulong.MaxValue - offset ||
-                    !TryDecodeVagBlock(ctx, voice, voice.SourceAddr + offset, length, out decoded)) return InvalidWaveformFormat;
+                    !TryDecodeVagBlock(ctx, voice, voice.SourceAddr + offset, length, out decoded))
+                    return AddBlocksRejected(handle, voice, "vag-decode", length, offset, skip, samples, flags, count, 0);
             }
             ulong available;
             if (atrac9 is not null)
             {
                 // shortcut: split data-only ATRAC9 packets need assembly; explicit sample blocks contain whole superframes.
-                if (length > 8 * 1024 * 1024 || length % (uint)atrac9.SuperframeBytes != 0) return InvalidWaveformFormat;
+                if (length > 8 * 1024 * 1024)
+                    return AddBlocksRejected(handle, voice, "too-large", length, offset, skip, samples, flags, count, 0);
+                if (length % (uint)atrac9.SuperframeBytes != 0)
+                    return AddBlocksRejected(handle, voice, "modulo", length, offset, skip, samples, flags, count, 0);
                 available = length / (uint)atrac9.SuperframeBytes * (uint)atrac9.SuperframeSamples;
             }
             else available = decoded is null ? length / (uint)frameBytes : (ulong)(decoded.Length / voice.Channels);
             if (voice.SourceAddr > ulong.MaxValue - offset || voice.SourceAddr + offset > ulong.MaxValue - length ||
-                available < skip || atrac9 is null && samples > available - skip || available - skip > uint.MaxValue) return InvalidWaveformFormat;
+                available < skip || atrac9 is null && samples > available - skip || available - skip > uint.MaxValue)
+                return AddBlocksRejected(handle, voice, "range", length, offset, skip, samples, flags, count, available);
             // Compressed streams can supply an open-ended duration; data exhaustion still ends the block.
             var frames = samples == 0 ? (uint)(available - skip) : (uint)Math.Min(samples, available - skip);
             var block = new WaveBlock
@@ -336,7 +350,7 @@ public static partial class Ngs2Exports
                             if (!ctx.Memory.TryRead(value, valueData[..24])) return InvalidControlAddress;
                             result = SetFormat(voice, valueData[..24]);
                             break;
-                        case 1: result = AddBlocks(ctx, voice, value, numValues, data[4]); break;
+                        case 1: result = AddBlocks(ctx, handle, voice, value, numValues, data[4]); break;
                         case 2: voice.SourceAddr = value; break;
                         case 3:
                             var pitch = BitConverter.UInt32BitsToSingle((uint)value);

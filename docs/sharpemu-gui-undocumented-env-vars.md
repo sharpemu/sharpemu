@@ -424,6 +424,7 @@ Each variable adds one group of messages to the log. The default is off.
 | `SHARPEMU_LOG_WIDE_PRINTF` | `1` | Writes a trace line for each wide-character printf call. The line shows the first 160 characters of the format and of the result. | `KernelMemoryCompatExports.cs` |
 | `SHARPEMU_LOG_WIDE` | `1` | Shows the first 32 bytes at the string address for each `wcslen` call. The default is off. | `KernelMemoryCompatExports.cs` |
 | `SHARPEMU_PERIODIC_SNAPSHOT_SECONDS` | number (seconds) | Set a number of seconds to write the stall watchdog snapshot at that interval. The default is 0, which writes no periodic snapshot. The stall watchdog must be on. | `DirectExecutionBackend.cs` |
+| `SHARPEMU_LOG_IMPORT_HISTOGRAM` | `1` | Set to `1` to log a per-thread histogram of dispatched imports (top 24 NID and guest return address pairs, each with the last rdi/rsi/rdx/rcx and the last returned rax) every 5 seconds, including the main thread. The first time a return address appears among a thread's top 8 entries, `import_hist_code` lines dump the guest code bytes from ret-192 to ret+64. A thread with no imports in the window prints a `total=0` header. The default is off. The stall watchdog must be on, because the dump runs on its thread. | `DirectExecutionBackend.ImportHistogram.cs` |
 
 ## Traces
 

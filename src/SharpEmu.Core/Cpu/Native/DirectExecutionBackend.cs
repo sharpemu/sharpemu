@@ -7362,6 +7362,8 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 				: 0;
 		long periodicSnapshotTicks = (long)((double)periodicSnapshotSeconds * Stopwatch.Frequency);
 		long lastPeriodicSnapshot = Stopwatch.GetTimestamp();
+		long importHistogramTicks = ImportHistogramWindowSeconds * Stopwatch.Frequency;
+		long lastImportHistogramDump = Stopwatch.GetTimestamp();
 		_stallWatchdogThread = new Thread(new ThreadStart(delegate
 		{
 			while (!_stallWatchdogStop)
@@ -7370,6 +7372,13 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 				if (_stallWatchdogStop)
 				{
 					break;
+				}
+				if (_logImportHistogram &&
+					Stopwatch.GetTimestamp() - lastImportHistogramDump >= importHistogramTicks)
+				{
+					lastImportHistogramDump = Stopwatch.GetTimestamp();
+					DumpImportHistogramWindow();
+					Console.Error.Flush();
 				}
 				if (GuestExecutionPause.IsEngaged)
 				{
