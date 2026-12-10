@@ -11,8 +11,6 @@ public static class AcmExports
 {
     private const int AcmBatchErrorBytes = 32;
     private static readonly ConcurrentDictionary<uint, byte> Contexts = new();
-    // Batches handed out by a start and not collected by a wait yet.
-    private static readonly ConcurrentDictionary<uint, byte> PendingBatches = new();
     private static int _nextContextHandle;
     private static int _nextBatchHandle;
 
@@ -154,10 +152,12 @@ public static class AcmExports
     {
         // Only a started batch completes a wait. A title may wait on a batch it never started (FMOD's convolution
         // reverb waits on its "no batch" value before its first one) and reads the batch's outputs only when the
-        // wait succeeds, so a success here would hand it output memory no job has written.
+        // wait succeeds, so a success here would hand it output memory no job has written. Batches run when they
+        // start and handles count up from 1, so every handle given out so far names a completed batch, and it stays
+        // completed for a later wait or poll on it.
         var context = unchecked((uint)ctx[CpuRegister.Rdi]);
         var batch = unchecked((uint)ctx[CpuRegister.Rsi]);
-        if (!Contexts.ContainsKey(context) || !PendingBatches.TryRemove(batch, out _))
+        if (!Contexts.ContainsKey(context) || batch == 0 || batch > unchecked((uint)Volatile.Read(ref _nextBatchHandle)))
         {
             Trace($"batch_wait context={context} batch={batch} not-started");
             return ctx.SetReturn(OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
@@ -479,7 +479,6 @@ public static class AcmExports
     internal static void ResetForTests()
     {
         Contexts.Clear();
-        PendingBatches.Clear();
         Interlocked.Exchange(ref _nextContextHandle, 0);
         Interlocked.Exchange(ref _nextBatchHandle, 0);
     }
@@ -509,7 +508,6 @@ public static class AcmExports
             return ctx.SetReturn(OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
         }
 
-        PendingBatches[batch] = 0;
         Trace($"batch_start context={context} count={infoCount} batch={batch}");
         return ctx.SetReturn(OrbisGen2Result.ORBIS_GEN2_OK);
     }

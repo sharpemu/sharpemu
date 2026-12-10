@@ -66,7 +66,7 @@ public sealed class AcmExportsTests : IDisposable
     }
 
     [Fact]
-    public void BatchWait_CompletesOnlyAStartedBatchOnce()
+    public void BatchWait_CompletesOnlyAStartedBatch()
     {
         _ctx[CpuRegister.Rdi] = ContextAddress;
         Assert.Equal(0, AcmExports.AcmContextCreate(_ctx));
@@ -92,8 +92,13 @@ public sealed class AcmExportsTests : IDisposable
         _ctx[CpuRegister.Rdx] = 0xFFFFFFFF;
         Assert.Equal(0, AcmExports.AcmBatchWait(_ctx));
 
+        // A started batch stays completed: a poll followed by a wait on it both succeed.
         _ctx[CpuRegister.Rdi] = context;
         _ctx[CpuRegister.Rsi] = batch;
+        Assert.Equal(0, AcmExports.AcmBatchWait(_ctx));
+
+        _ctx[CpuRegister.Rdi] = context;
+        _ctx[CpuRegister.Rsi] = batch + 1;
         Assert.NotEqual(0, AcmExports.AcmBatchWait(_ctx));
     }
 
