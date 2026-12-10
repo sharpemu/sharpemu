@@ -630,7 +630,7 @@ public sealed class AjmExportsTests : IDisposable
     /// the batch that holds this one.
     /// </summary>
     [NativeOpusFact]
-    public void AnAsyncDecodeJobKeepsTheInputItWasGiven()
+    public void AnAsyncDecodeJobReadsItsInputWhenTheBatchStarts()
     {
         const ulong parameters = MemoryBase + 0x700;
         const ulong result = MemoryBase + 0xA00;
@@ -654,7 +654,7 @@ public sealed class AjmExportsTests : IDisposable
         AjmExports.AsyncBatches = true;
         InitializeBatch(BatchBufferAddress, 0x200, BatchInfoAddress);
         var packet = AjmOpusDecoderTests.TonePacket();
-        Assert.True(_memory.TryWrite(input, packet));
+        Assert.True(_memory.TryWrite(input, new byte[packet.Length]));
         _ctx[CpuRegister.Rdi] = BatchInfoAddress;
         _ctx[CpuRegister.Rsi] = id;
         _ctx[CpuRegister.Rdx] = input;
@@ -666,8 +666,8 @@ public sealed class AjmExportsTests : IDisposable
         WriteUInt64(stack + 8, result);
         Assert.Equal(0, AjmExports.AjmBatchJobDecodeSingle(_ctx));
 
-        // The title moves on to its next job in the same buffer before the batch runs.
-        Assert.True(_memory.TryWrite(input, new byte[packet.Length]));
+        // Adding a job only records it in the batch: the input may be filled in before the batch starts.
+        Assert.True(_memory.TryWrite(input, packet));
 
         _ctx[CpuRegister.Rdi] = contextId;
         _ctx[CpuRegister.Rsi] = BatchInfoAddress;
@@ -675,6 +675,9 @@ public sealed class AjmExportsTests : IDisposable
         _ctx[CpuRegister.Rcx] = errorAddress;
         _ctx[CpuRegister.R8] = batchOut;
         Assert.Equal(0, AjmExports.AjmBatchStart(_ctx));
+
+        // Once the batch is started, the title moves on to its next job in the same buffer before it waits.
+        Assert.True(_memory.TryWrite(input, new byte[packet.Length]));
         _ctx[CpuRegister.Rdi] = contextId;
         _ctx[CpuRegister.Rsi] = ReadUInt32(batchOut);
         _ctx[CpuRegister.Rdx] = uint.MaxValue;
