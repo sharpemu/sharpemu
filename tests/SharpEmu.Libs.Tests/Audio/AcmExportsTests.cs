@@ -66,6 +66,38 @@ public sealed class AcmExportsTests : IDisposable
     }
 
     [Fact]
+    public void BatchWait_CompletesOnlyAStartedBatchOnce()
+    {
+        _ctx[CpuRegister.Rdi] = ContextAddress;
+        Assert.Equal(0, AcmExports.AcmContextCreate(_ctx));
+        var context = ReadUInt32(ContextAddress);
+
+        // A batch that was never started, such as FMOD's "no batch" value, has no output to collect.
+        _ctx[CpuRegister.Rdi] = context;
+        _ctx[CpuRegister.Rsi] = 0xFFFFFFFF;
+        _ctx[CpuRegister.Rdx] = 0xFFFFFFFF;
+        Assert.NotEqual(0, AcmExports.AcmBatchWait(_ctx));
+
+        WriteUInt64(InfoArrayAddress, MemoryBase + 0x500);
+        _ctx[CpuRegister.Rdi] = context;
+        _ctx[CpuRegister.Rsi] = 1;
+        _ctx[CpuRegister.Rdx] = InfoArrayAddress;
+        _ctx[CpuRegister.Rcx] = 0;
+        _ctx[CpuRegister.R8] = BatchAddress;
+        Assert.Equal(0, AcmExports.AcmBatchStartBuffers(_ctx));
+        var batch = ReadUInt32(BatchAddress);
+
+        _ctx[CpuRegister.Rdi] = context;
+        _ctx[CpuRegister.Rsi] = batch;
+        _ctx[CpuRegister.Rdx] = 0xFFFFFFFF;
+        Assert.Equal(0, AcmExports.AcmBatchWait(_ctx));
+
+        _ctx[CpuRegister.Rdi] = context;
+        _ctx[CpuRegister.Rsi] = batch;
+        Assert.NotEqual(0, AcmExports.AcmBatchWait(_ctx));
+    }
+
+    [Fact]
     public void BatchStartBuffers_RejectsUnknownContextAndMissingOutputs()
     {
         _ctx[CpuRegister.Rdi] = 99;
