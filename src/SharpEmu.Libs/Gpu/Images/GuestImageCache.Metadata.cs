@@ -20,6 +20,36 @@ public sealed partial class GuestImageCache
     public static string TakeDccReport() => FormattableString.Invariant(
         $"[PERF][DCC_SYNC] gpu_syncs={Interlocked.Exchange(ref _dccSyncs, 0)} cleared={Interlocked.Exchange(ref _dccSlicesCleared, 0)} mixed={Interlocked.Exchange(ref _dccSlicesMixed, 0)} undecodable={Interlocked.Exchange(ref _dccSlicesUndecodable, 0)} key_writes={TakeMetadataByteWrites()} key_write_joins={Interlocked.Exchange(ref _metadataByteWriteMatches, 0)} late_skipped={Interlocked.Exchange(ref _dccLateClearsSkipped, 0)}");
 
+    // DCC keys of a sampled one-level image come in whole 4 KiB blocks per slice.
+    private static bool HasDccSliceLayout(GuestSpan range, uint layers)
+    {
+        const ulong metadataBlockSize = 0x1000;
+        return ImageDescription.IsValidRange(range) && range.Address % metadataBlockSize == 0 && layers != 0 &&
+               range.Size % layers == 0 && (range.Size / layers) % metadataBlockSize == 0;
+    }
+
+    // Whether the cache can make an image of a T# without failing: its texels and the compression metadata it enables are
+    // mapped, and DCC keys a sample reads (MaterializeDccClear) have their slice layout. The GPU reads a T# only when a
+    // shader samples it, so words that fail this are no texture to anything that has not seen a shader read them.
+    public bool CanMakeImageOf(in ImageRequest request)
+    {
+        var description = request.Description;
+        if (!IsBackedImageRange(description.Data))
+        {
+            return false;
+        }
+
+        var metadata = description.Metadata;
+        if (metadata.Kind == MetadataKind.None || metadata.Range.Size == 0)
+        {
+            return true;
+        }
+
+        return IsBackedImageRange(metadata.Range) &&
+               (metadata.Kind != MetadataKind.Dcc || metadata.NativeColorClear || description.Resources.Levels != 1 ||
+                HasDccSliceLayout(metadata.Range, description.TransferLayers));
+    }
+
     private unsafe void MaterializeDccClear(
         ResourceSlotIdentifier imageIdentifier,
         in ImageRequest request,
@@ -53,12 +83,7 @@ public sealed partial class GuestImageCache
         }
 
         var layers = description.TransferLayers;
-        const ulong metadataBlockSize = 0x1000;
-        if (!ImageDescription.IsValidRange(range) ||
-            range.Address % metadataBlockSize != 0 ||
-            layers == 0 ||
-            range.Size % layers != 0 ||
-            (range.Size / layers) % metadataBlockSize != 0)
+        if (!HasDccSliceLayout(range, layers))
         {
             throw SubmissionScheduler.Fatal(
                 $"DCC slices must contain aligned 4 KiB blocks: address=0x{range.Address:X16} size=0x{range.Size:X} layers={layers}.");

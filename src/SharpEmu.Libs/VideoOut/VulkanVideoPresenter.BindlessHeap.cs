@@ -908,8 +908,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
-            // Only a T# the image cache can make an image of now: an unfilled record, or a texture whose memory is not
-            // mapped yet, waits for a shader to mark it as before.
+            // Only a T# the image cache can make an image of now: an unfilled record, a texture whose memory is not mapped
+            // yet, or words that are not a T# a sample could read (CanMakeImageOf) wait for a shader to mark it as before.
             TextureRequestResolution resolution;
             try
             {
@@ -923,7 +923,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
-            if (!_imageCache.IsBackedImageRange(resolution.Request.Description.Data))
+            if (!_imageCache.CanMakeImageOf(resolution.Request))
             {
                 return;
             }
@@ -1492,6 +1492,14 @@ internal static unsafe partial class VulkanVideoPresenter
                 entry.Request = request;
                 var valid = ImageDescription.IsValidRange(request.Description.Data);
                 (valid ? HeapUnbacked : HeapInvalid).Increment();
+                return default;
+            }
+
+            // A record the scan resolved can change to words that are no T# a sample could read; until a shader marks it, the
+            // element drops them as the scan does (RevalidateHeapEntry removes it). A marked record's T# is looked up as is.
+            if (IsScanOnly(entry) && !_imageCache.CanMakeImageOf(request))
+            {
+                HeapInvalid.Increment();
                 return default;
             }
 
