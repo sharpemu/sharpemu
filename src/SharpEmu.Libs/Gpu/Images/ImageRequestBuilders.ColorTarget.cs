@@ -219,14 +219,16 @@ public static partial class ImageRequestBuilders
             normalizedDepth = depth;
         }
         var tileMode = words.TileMode;
+        var standard256 = tileMode == GuestTileMode.Standard256B;
         var standard4 = tileMode == GuestTileMode.Standard4KB;
         var standard64 = tileMode == GuestTileMode.Standard64KB;
         var depthTile = tileMode == GuestTileMode.Depth;
-        var textureTile = standard4 || standard64 || depthTile;
+        var textureTile = standard256 || standard4 || standard64 || depthTile;
         bool tiled;
         switch (tileMode)
         {
             case GuestTileMode.Linear:
+            case GuestTileMode.Standard256B:
             case GuestTileMode.Standard4KB:
             case GuestTileMode.Standard64KB:
             case GuestTileMode.Depth:
