@@ -125,7 +125,8 @@ public sealed class GpuCommandInterpreterDrawTests
         var auto = runner.Host.AutoDraws[0];
         Assert.Equal((9u, 3u, 1u, 2u, DrawOffsetSource.IndirectArguments), (auto.VertexCount, auto.InstanceCount, auto.FirstVertex, auto.FirstInstance, auto.OffsetSource));
         var indexed = Assert.Single(runner.Host.IndexedDraws);
-        Assert.Equal(40u, indexed.IndexCount);
+        // 50 indices from index 4 of a 40-index buffer: the argument guard stops at its end.
+        Assert.Equal(36u, indexed.IndexCount);
         Assert.Equal(Indices + 8, indexed.IndexAddress);
         Assert.Equal(7, indexed.BaseVertex);
         Assert.Equal(2u, indexed.InstanceCount);
@@ -263,7 +264,7 @@ public sealed class GpuCommandInterpreterDrawTests
             StreamRunner.Packet(PacketOpcode.IndexType, 2),
             StreamRunner.Packet(PacketOpcode.DrawIndexIndirect, 16, 0, 0, 0x22));
         Assert.Equal(0ul, runner.Host.IndexedDraws[1].IndirectArgumentsAddress);
-        Assert.Equal(40u, runner.Host.IndexedDraws[1].IndexCount);
+        Assert.Equal(36u, runner.Host.IndexedDraws[1].IndexCount);
     }
 
     // A non-indexed indirect draw that names no register leaves its arguments on the GPU too.
@@ -325,6 +326,35 @@ public sealed class GpuCommandInterpreterDrawTests
 
         Assert.Empty(runner.Host.AutoDraws);
         Assert.Empty(runner.Host.IndexedDraws);
+    }
+
+    // A record read on the CPU gets the clamps the GPU argument guard gives one the GPU reads. Ghost of Yotei (ufree2
+    // 7121): a record still holding the 0x81818181 fill drew 50815752 indices x 2172748161 instances and hung the GPU.
+    [Fact]
+    public void IndirectDraws_ReadOnTheCpuGetTheGuardClamps()
+    {
+        var runner = new StreamRunner();
+        runner.Host.WriteWords(Arguments + 16, new uint[] { 0x81818181, 0x81818181, 0, 0, 0 });
+        runner.Host.WriteWords(Arguments + 48, new uint[] { 6, 2, 50815800, 0, 0 });
+        runner.Host.WriteWords(Arguments + 80, new uint[] { 50, 2, 4, 7, 1 });
+
+        runner.Run(
+            StreamRunner.Packet(PacketOpcode.NumInstances, 4),
+            SetBase(Arguments, dispatch: false),
+            StreamRunner.Packet(PacketOpcode.IndexBase, StreamRunner.Low(Indices), StreamRunner.High(Indices)),
+            StreamRunner.Packet(PacketOpcode.IndexType, 0),
+            StreamRunner.Packet(PacketOpcode.IndexBufferSize, 50815752),
+            StreamRunner.Packet(PacketOpcode.DrawIndexIndirect, 16, 0, 0, 0x22),
+            StreamRunner.Packet(PacketOpcode.DrawIndexAuto, 5, 0),
+            StreamRunner.Packet(PacketOpcode.DrawIndexIndirect, 48, 0, 0, 0x22),
+            StreamRunner.Packet(PacketOpcode.IndexBufferSize, 40),
+            StreamRunner.Packet(PacketOpcode.DrawIndexIndirect, 80, 0, 0, 0x22));
+
+        // Over the instance cap: no draw, and the count does not reach NUM_INSTANCES for the direct draw after it.
+        // A first index past the bound draws no indices; a count past the bound stops at it.
+        Assert.Equal(4u, runner.Host.AutoDraws.Single().InstanceCount);
+        Assert.Equal(new uint[] { 0, 36 }, runner.Host.IndexedDraws.Select(draw => draw.IndexCount));
+        Assert.Equal(new uint[] { 2, 2 }, runner.Host.IndexedDraws.Select(draw => draw.InstanceCount));
     }
 
     [Fact]
