@@ -28,6 +28,18 @@ public enum ColorChannelSwap
     SwapBgra16,
 }
 
+// What one HTile generation dispatch reads and compares against (TilerShaders.CreateHtileGeneration).
+public struct HtileGenerationLayout
+{
+    public uint Width;
+    public uint Height;
+    public uint Slice;
+    public uint StencilOffset;
+    public uint ClearDepthStored;
+    public uint ClearStencil;
+    public uint ClearQuantized;
+}
+
 public struct DepthConversionLayout
 {
     public uint Width;
@@ -91,6 +103,7 @@ public sealed unsafe class GpuTiler : IDisposable
     private Pipeline _d24ToD16;
     private Pipeline _d32ToD16;
     private Pipeline _swapBgra16;
+    private readonly Pipeline[] _htilePipelines = new Pipeline[6];
 
     public GpuTiler(GpuDeviceInfo device, SubmissionScheduler scheduler, GpuRingBuffer stream)
         : this(device, scheduler, _ => stream) { }
@@ -149,6 +162,11 @@ public sealed unsafe class GpuTiler : IDisposable
         DestroyPipeline(_d24ToD16);
         DestroyPipeline(_d32ToD16);
         DestroyPipeline(_swapBgra16);
+        foreach (var pipeline in _htilePipelines)
+        {
+            DestroyPipeline(pipeline);
+        }
+
         _pools.Dispose();
         lock (_scratchGate)
         {
@@ -995,6 +1013,71 @@ public sealed unsafe class GpuTiler : IDisposable
         barriers[1].SrcAccessMask = AccessFlags2.ShaderWriteBit;
         barriers[1].DstAccessMask = AccessFlags2.TransferReadBit | AccessFlags2.MemoryReadBit;
         VulkanSynchronization.PipelineBarrier(vk,command, PipelineStageFlags.ComputeShaderBit, PipelineStageFlags.AllCommandsBit, 0, 0, null, 1, barriers + 1, 0, null, BarrierSource.Tiler);
+    }
+
+    // Writes the HTile words of the tiles of one depth slice (the dword per 8x8 pixels) from a linear copy of its depth, and of
+    // its stencil at layout.StencilOffset when the HTile holds stencil. Only the tiles of the extent are written.
+    public void GenerateHtile(TilerBufferSpan source, TilerBufferSpan htile, HtileDepthEncoding encoding, bool stencil, in HtileGenerationLayout layout)
+    {
+        var pipelineIndex = (int)encoding * 2 + (stencil ? 1 : 0);
+        ref var pipeline = ref _htilePipelines[pipelineIndex];
+        if (pipeline.Handle == 0)
+        {
+            pipeline = CreateComputePipeline(TilerShaders.CreateHtileGeneration(encoding, stencil), $"htile {encoding} stencil={stencil}");
+        }
+
+        var tilesX = (layout.Width + 7) / 8;
+        var tilesY = (layout.Height + 7) / 8;
+        var groupLimit = _device.MaxComputeWorkGroupCount;
+        var groupsX = (tilesX + 7) / 8;
+        var groupsY = (tilesY + 7) / 8;
+        if (tilesX == 0 || tilesY == 0 || groupsX > groupLimit.X || groupsY > groupLimit.Y)
+        {
+            throw SubmissionScheduler.Fatal($"The HTile generation extent is invalid: width={layout.Width} height={layout.Height}.");
+        }
+
+        var sourceBinding = BindStorage(source, source.Size);
+        var htileBinding = BindStorage(htile, htile.Size);
+        Span<DescriptorBufferInfo> infos = stackalloc DescriptorBufferInfo[2];
+        infos[0] = sourceBinding.Info;
+        infos[1] = htileBinding.Info;
+        var vk = _device.Vk;
+        _scheduler.EndRendering();
+        var command = new CommandBuffer(_scheduler.Current.Handle);
+        var barriers = stackalloc BufferMemoryBarrier2[2];
+        barriers[0] = Barrier(infos[0].Buffer, infos[0].Offset, infos[0].Range,
+            AccessFlags.MemoryWriteBit | AccessFlags.HostWriteBit | AccessFlags.TransferWriteBit | AccessFlags.ShaderWriteBit, AccessFlags.ShaderReadBit);
+        barriers[1] = Barrier(infos[1].Buffer, infos[1].Offset, infos[1].Range,
+            AccessFlags.MemoryReadBit | AccessFlags.MemoryWriteBit | AccessFlags.HostWriteBit | AccessFlags.TransferWriteBit | AccessFlags.ShaderWriteBit,
+            AccessFlags.ShaderReadBit | AccessFlags.ShaderWriteBit);
+        VulkanSynchronization.PipelineBarrier(vk, command, PipelineStageFlags.AllCommandsBit | PipelineStageFlags.HostBit, PipelineStageFlags.ComputeShaderBit, 0, 0, null, 2, barriers, 0, null, BarrierSource.Tiler);
+        using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
+        {
+            vk.CmdBindPipeline(command, PipelineBindPoint.Compute, pipeline);
+        }
+
+        Vulkan.NativeBindingEpoch.Advance();
+        BindDescriptorSet(command, WriteDescriptorSet(infos, -1));
+        PushArguments(command, new TileTransferArguments
+        {
+            SourceBase = sourceBinding.Base,
+            DestinationBase = htileBinding.Base,
+            Width = layout.Width,
+            Height = layout.Height,
+            Depth = layout.Slice,
+            SurfaceZ = sourceBinding.Base + layout.StencilOffset,
+            PitchBytes = layout.ClearDepthStored,
+            SliceBytes = layout.ClearStencil,
+            BlocksPerRow = layout.ClearQuantized,
+        });
+        using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
+        {
+            vk.CmdDispatch(command, groupsX, groupsY, 1);
+        }
+
+        barriers[1].SrcAccessMask = AccessFlags2.ShaderWriteBit;
+        barriers[1].DstAccessMask = AccessFlags2.TransferReadBit | AccessFlags2.MemoryReadBit | AccessFlags2.MemoryWriteBit;
+        VulkanSynchronization.PipelineBarrier(vk, command, PipelineStageFlags.ComputeShaderBit, PipelineStageFlags.AllCommandsBit, 0, 0, null, 1, barriers + 1, 0, null, BarrierSource.Tiler);
     }
 
     private void SwapBgra16(TilerBufferSpan input, TilerBufferSpan output, uint pixels)

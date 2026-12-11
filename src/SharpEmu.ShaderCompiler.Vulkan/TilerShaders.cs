@@ -19,6 +19,15 @@ public enum TilerBlockShape
     GcnThin1D,
 }
 
+// How a host depth image stores its depth aspect in the linear copy the HTile generation reads: 16-bit unorm, 24-bit unorm in the
+// low bits of a dword (X8_D24, D24_S8) or a 32-bit float.
+public enum HtileDepthEncoding
+{
+    Unorm16,
+    Unorm24,
+    Float32,
+}
+
 // Assembles the tiler compute shaders: block copies per shape and element size,
 // the 16-bit depth conversions and the BGRA16 channel swap.
 public static class TilerShaders
@@ -540,6 +549,150 @@ public static class TilerShaders
         builder.AddStatement(SpirvOp.Return);
         builder.EndFunction();
         return shaderModule.Finish(main, 64, 1);
+    }
+
+    // Writes the HTile dword of each 8x8-pixel tile of one slice from a linear copy of the depth (and stencil) aspect, as the DB
+    // would have left it: min and max Z, a ZMask that tells whether the tile still holds only the clear value, and with stencil
+    // in the HTile the stencil state. Binding 0 holds the depth at argument 0 and the stencil bytes at argument 5; binding 1 the
+    // slice's HTile at argument 1. Arguments: 2 width, 3 height, 4 slice, 6 the clear depth as the host stores it, 7 the clear
+    // stencil, 8 the clear depth as a 14-bit HTile value. HtileAddressing is the C# mirror of the dword address.
+    public static byte[] CreateHtileGeneration(HtileDepthEncoding encoding, bool stencil)
+    {
+        var (shaderModule, main, tileX, tileY) = BeginConversion();
+        var builder = shaderModule.Builder;
+        var glsl = shaderModule.GlslInstructionSet;
+        var uintType = shaderModule.UintType;
+        var floatType = shaderModule.FloatType;
+        uint U(uint value) => shaderModule.GetUnsignedConstant(value);
+        uint Min(uint left, uint right) => builder.AddInstruction(SpirvOp.ExtInst, uintType, glsl, 38, left, right);
+        uint Max(uint left, uint right) => builder.AddInstruction(SpirvOp.ExtInst, uintType, glsl, 41, left, right);
+        uint Select(uint condition, uint whenTrue, uint whenFalse) => builder.AddInstruction(SpirvOp.Select, uintType, condition, whenTrue, whenFalse);
+
+        var width = shaderModule.LoadArgument(2);
+        var height = shaderModule.LoadArgument(3);
+        var slice = shaderModule.LoadArgument(4);
+        var left = shaderModule.ShiftLeft(tileX, 3);
+        var top = shaderModule.ShiftLeft(tileY, 3);
+        var outsideX = builder.AddInstruction(SpirvOp.UGreaterThanEqual, shaderModule.BooleanType, left, width);
+        var outsideY = builder.AddInstruction(SpirvOp.UGreaterThanEqual, shaderModule.BooleanType, top, height);
+        shaderModule.ReturnWhen(builder.AddInstruction(SpirvOp.LogicalOr, shaderModule.BooleanType, outsideX, outsideY));
+
+        var depthBase = shaderModule.LoadArgument(0);
+        var stencilBase = shaderModule.LoadArgument(5);
+        var clearDepth = shaderModule.LoadArgument(6);
+        var clearStencil = shaderModule.LoadArgument(7);
+        var clearQuantized = shaderModule.LoadArgument(8);
+        var lastX = builder.AddInstruction(SpirvOp.ISub, uintType, width, U(1));
+        var lastY = builder.AddInstruction(SpirvOp.ISub, uintType, height, U(1));
+        var minimum = U(0xFFFFFFFF);
+        var maximum = U(0);
+        var depthDifference = U(0);
+        var stencilDifference = U(0);
+
+        // A pixel past the extent reads the last one inside it, which leaves the minimum, the maximum and the comparisons as they are.
+        for (uint index = 0; index < 64; index++)
+        {
+            var pixelX = Min(shaderModule.Add(left, U(index & 7)), lastX);
+            var pixelY = Min(shaderModule.Add(top, U(index >> 3)), lastY);
+            var texel = shaderModule.Add(shaderModule.Multiply(pixelY, width), pixelX);
+            uint key;
+            uint stored;
+            if (encoding == HtileDepthEncoding.Unorm16)
+            {
+                var address = shaderModule.Add(depthBase, shaderModule.Multiply(texel, U(2)));
+                var word = shaderModule.LoadWord(shaderModule.InputBufferVariable, shaderModule.ShiftRight(address, 2));
+                var shift = shaderModule.Multiply(shaderModule.And(address, U(2)), U(8));
+                key = shaderModule.And(builder.AddInstruction(SpirvOp.ShiftRightLogical, uintType, word, shift), U(0xFFFF));
+                stored = key;
+            }
+            else
+            {
+                var address = shaderModule.Add(depthBase, shaderModule.Multiply(texel, U(4)));
+                var word = shaderModule.LoadWord(shaderModule.InputBufferVariable, shaderModule.ShiftRight(address, 2));
+                if (encoding == HtileDepthEncoding.Unorm24)
+                {
+                    key = shaderModule.And(word, U(0xFFFFFF));
+                    stored = key;
+                }
+                else
+                {
+                    // Non-negative floats order as their bits; the range clamps to [0, 1].
+                    var negative = builder.AddInstruction(SpirvOp.UGreaterThan, shaderModule.BooleanType, word, U(0x7FFFFFFF));
+                    key = Select(negative, U(0), Min(word, U(0x3F800000)));
+                    stored = word;
+                }
+            }
+
+            minimum = Min(minimum, key);
+            maximum = Max(maximum, key);
+            depthDifference = shaderModule.Or(depthDifference, shaderModule.Xor(stored, clearDepth));
+            if (stencil)
+            {
+                var address = shaderModule.Add(stencilBase, texel);
+                var word = shaderModule.LoadWord(shaderModule.InputBufferVariable, shaderModule.ShiftRight(address, 2));
+                var shift = shaderModule.Multiply(shaderModule.And(address, U(3)), U(8));
+                var value = shaderModule.And(builder.AddInstruction(SpirvOp.ShiftRightLogical, uintType, word, shift), U(0xFF));
+                stencilDifference = shaderModule.Or(stencilDifference, shaderModule.Xor(value, clearStencil));
+            }
+        }
+
+        uint Normalize(uint key) => encoding switch
+        {
+            HtileDepthEncoding.Unorm16 => builder.AddInstruction(SpirvOp.FDiv, floatType, builder.AddInstruction(SpirvOp.ConvertUToF, floatType, key), builder.ConstantFloat(floatType, 65535f)),
+            HtileDepthEncoding.Unorm24 => builder.AddInstruction(SpirvOp.FDiv, floatType, builder.AddInstruction(SpirvOp.ConvertUToF, floatType, key), builder.ConstantFloat(floatType, 16777215f)),
+            _ => builder.AddInstruction(SpirvOp.Bitcast, floatType, key),
+        };
+
+        uint Quantize(uint key, uint rounding)
+        {
+            var scaled = builder.AddInstruction(SpirvOp.FMul, floatType, Normalize(key), builder.ConstantFloat(floatType, 16383f));
+            var rounded = builder.AddInstruction(SpirvOp.ExtInst, floatType, glsl, rounding, scaled);
+            return Min(builder.AddInstruction(SpirvOp.ConvertFToU, uintType, rounded), U(16383));
+        }
+
+        var allClear = builder.AddInstruction(SpirvOp.IEqual, shaderModule.BooleanType, depthDifference, U(0));
+        var zMask = Select(allClear, U(0), U(0xF));
+        var minimumQuantized = Select(allClear, clearQuantized, Quantize(minimum, 8));
+        var maximumQuantized = Select(allClear, clearQuantized, Quantize(maximum, 9));
+        uint htile;
+        if (stencil)
+        {
+            // SR0 and SR1 unknown, the stencil memory state by whether any stencil moved off the clear, the Z range as radv's
+            // initial value (all of it) once a pixel left the clear.
+            var stencilClear = builder.AddInstruction(SpirvOp.IEqual, shaderModule.BooleanType, stencilDifference, U(0));
+            var stencilMemory = Select(stencilClear, U(0), U(3));
+            var range = Select(allClear, shaderModule.ShiftLeft(clearQuantized, 6), U(0xFFFFF));
+            htile = shaderModule.Or(shaderModule.Or(shaderModule.Or(zMask, U(0xF0)), shaderModule.ShiftLeft(stencilMemory, 8)), shaderModule.ShiftLeft(range, 12));
+        }
+        else
+        {
+            htile = shaderModule.Or(shaderModule.Or(shaderModule.ShiftLeft(maximumQuantized, 18), shaderModule.ShiftLeft(minimumQuantized, 4)), zMask);
+        }
+
+        uint SliceBit(uint bit) => shaderModule.And(shaderModule.ShiftRight(slice, bit), U(1));
+        uint TileBit(uint value, uint bit) => shaderModule.And(shaderModule.ShiftRight(value, bit), U(1));
+        uint Place(uint bit, uint destination) => shaderModule.ShiftLeft(bit, destination);
+        var xor0 = shaderModule.Xor(TileBit(tileX, 0), TileBit(tileY, 0));
+        var inBlock = Place(TileBit(tileX, 0), 2);
+        inBlock = shaderModule.Or(inBlock, Place(TileBit(tileY, 1), 3));
+        inBlock = shaderModule.Or(inBlock, Place(TileBit(tileX, 3), 4));
+        inBlock = shaderModule.Or(inBlock, Place(TileBit(tileY, 3), 5));
+        inBlock = shaderModule.Or(inBlock, Place(TileBit(tileX, 4), 6));
+        inBlock = shaderModule.Or(inBlock, Place(TileBit(tileY, 4), 7));
+        inBlock = shaderModule.Or(inBlock, Place(shaderModule.Xor(xor0, SliceBit(3)), 8));
+        inBlock = shaderModule.Or(inBlock, Place(shaderModule.Xor(shaderModule.Xor(TileBit(tileX, 1), TileBit(tileY, 1)), SliceBit(2)), 9));
+        inBlock = shaderModule.Or(inBlock, Place(shaderModule.Xor(shaderModule.Xor(TileBit(tileX, 3), TileBit(tileY, 2)), SliceBit(1)), 10));
+        inBlock = shaderModule.Or(inBlock, Place(shaderModule.Xor(shaderModule.Xor(TileBit(tileX, 2), TileBit(tileY, 3)), SliceBit(0)), 11));
+        inBlock = shaderModule.Or(inBlock, Place(TileBit(tileX, 5), 12));
+        inBlock = shaderModule.Or(inBlock, Place(TileBit(tileY, 5), 13));
+        inBlock = shaderModule.Or(inBlock, Place(TileBit(tileX, 6), 14));
+        var pitchBlocks = shaderModule.ShiftRight(shaderModule.Add(width, U(1023)), 10);
+        var block = shaderModule.Add(shaderModule.Multiply(shaderModule.ShiftRight(tileY, 6), pitchBlocks), shaderModule.ShiftRight(tileX, 7));
+        var offset = shaderModule.Add(shaderModule.Add(shaderModule.LoadArgument(1), shaderModule.Multiply(block, U(32768))), inBlock);
+        builder.AddStatement(SpirvOp.Store, shaderModule.GetWordPointer(shaderModule.OutputBufferVariable, shaderModule.ShiftRight(offset, 2)), htile);
+        builder.AddStatement(SpirvOp.Return);
+        builder.EndFunction();
+        return shaderModule.Finish(main, 8, 8);
     }
 
     // Swaps the 16-bit blue and red channels of BGRA16 pixels; the width argument counts pixels.

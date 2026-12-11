@@ -88,6 +88,7 @@ public sealed partial class GuestImageCache
 
             _surfaceMetadata.Remove(range.Address);
             NoteMetadataChange(range.Address);
+            RefreshHtileRanges(range.Address);
         }
 
         var layers = description.TransferLayers;
@@ -376,6 +377,7 @@ public sealed partial class GuestImageCache
         previous.Invalidated = true;
         _surfaceMetadata[address] = replacement;
         NoteMetadataChange(address);
+        RefreshHtileRanges(address);
         return replacement;
     }
 
@@ -397,6 +399,7 @@ public sealed partial class GuestImageCache
                 metadata.FillSize = 0;
                 metadata.Invalidated = true;
                 NoteMetadataChange(metadataAddress);
+                RefreshHtileRanges(metadataAddress);
             }
         }
     }

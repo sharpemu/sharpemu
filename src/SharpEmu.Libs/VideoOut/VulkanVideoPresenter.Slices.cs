@@ -324,6 +324,8 @@ internal static unsafe partial class VulkanVideoPresenter
         // One clear entry per depth view with HTILE first acquired in the segment, and their keys for the join's image check.
         public readonly List<SliceDepthClear> DepthClears = new();
         public readonly List<(ResourceSlotIdentifier Image, ImageViewDescription View)> DepthClearKeys = new();
+        // The depth binds that write a maintained HTile, applied at the join in stream order (GuestImageCache.MarkHtileStale).
+        public readonly List<SliceHtileMark> HtileMarks = new();
 
         public bool WritesRange(GuestSpan range)
         {
@@ -392,6 +394,7 @@ internal static unsafe partial class VulkanVideoPresenter
             NativeColorEntries.Clear();
             DepthClears.Clear();
             DepthClearKeys.Clear();
+            HtileMarks.Clear();
             FrontendTextures.Clear();
             LookupGeneration = 0;
             MetadataGeneration = 0;
@@ -405,6 +408,9 @@ internal static unsafe partial class VulkanVideoPresenter
     // A depth view with HTILE that a render worker acquired in a segment, and what the render thread's first acquisition of
     // it would clear when its base layer's HTILE slice is clear at the join: the area of the segment's first rendering with
     // the view, with the draw's clear value.
+    internal readonly record struct SliceHtileMark(ulong Htile, uint FirstLayer, uint LayerCount, ResourceSlotIdentifier Image,
+        ulong SliceSize, ulong RangeSize, float DepthClear, byte StencilClear);
+
     private sealed class SliceDepthClear
     {
         public ResourceSlotIdentifier Image;
@@ -1233,6 +1239,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 _imageCache.ApplySliceUse(use.Image, in request);
             }
 
+            // The segment's depth binds mark their HTile here, in stream order: a read the render thread records later publishes them.
+            Recording.ApplySliceHtileMarks(requests.HtileMarks);
+
             // After the image uses, so a refresh from guest memory comes before the clear, as before a load-op clear.
             if (requests.DepthClears.Count != 0)
             {
@@ -1292,6 +1301,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     var started = RenderPhaseProfile.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                     var depthClearMark = -1;
+                    var htileMarkCount = 0;
                     try
                     {
                         if (!_presenter._translation.CanRecordDeferred(slice.Items[index].Work!))
@@ -1315,6 +1325,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
                         segment ??= BeginSegment(index);
                         depthClearMark = segment.Requests.DepthClears.Count;
+                        htileMarkCount = segment.Requests.HtileMarks.Count;
                         _itemSequence = slice.Items[index].Sequence;
                         if (slice.Items[index].Work is SharpEmu.Libs.Agc.AgcExports.GlobalBarrierWork)
                         {
@@ -1336,6 +1347,11 @@ internal static unsafe partial class VulkanVideoPresenter
                             var dropped = segment.Requests.DepthClears.Count - depthClearMark;
                             segment.Requests.DepthClears.RemoveRange(depthClearMark, dropped);
                             segment.Requests.DepthClearKeys.RemoveRange(depthClearMark, dropped);
+                        }
+
+                        if (depthClearMark >= 0 && segment!.Requests.HtileMarks.Count > htileMarkCount)
+                        {
+                            segment.Requests.HtileMarks.RemoveRange(htileMarkCount, segment.Requests.HtileMarks.Count - htileMarkCount);
                         }
 
                         segment!.SerialReason = serial.Message;
@@ -1864,6 +1880,17 @@ internal static unsafe partial class VulkanVideoPresenter
                 pending = true;
             }
 
+            // Marking the HTile stale changes image cache state, so the join does it in stream order. Whether the slices look stale
+            // now says nothing: a read the render thread has yet to record may clear them before this segment's bind.
+            if (HtileMarkOf(in depth, depth.Target.State.AttachmentWriteAspects(resolution.Format) != ImageAspectFlags.None, out var mark))
+            {
+                var marks = Requests.HtileMarks;
+                if (marks.Count == 0 || marks[^1] != mark)
+                {
+                    marks.Add(mark);
+                }
+            }
+
             if (TryKeptAttachment(depth.Image, resolution.Request, out var keptView, out var keptImage))
             {
                 if (pending && !HasDepthClear(depth.Image, resolution.Request.View))
@@ -1949,6 +1976,15 @@ internal static unsafe partial class VulkanVideoPresenter
         // The render thread records a segment's pending depth clears ahead of it, as the first acquisition of each view would:
         // it consumes the base layer's HTILE clear state and clears the area of the view's first rendering with the draw's
         // value. Stencil is not touched.
+        internal void ApplySliceHtileMarks(List<SliceHtileMark> marks)
+        {
+            foreach (var mark in marks)
+            {
+                _imageCache.MarkHtileStale(mark.Htile, mark.FirstLayer, mark.LayerCount, mark.Image, mark.SliceSize, mark.RangeSize,
+                    mark.DepthClear, mark.StencilClear);
+            }
+        }
+
         internal void ApplySliceDepthClears(List<SliceDepthClear> clears)
         {
             foreach (var entry in clears)
