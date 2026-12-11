@@ -1600,6 +1600,9 @@ public static partial class Gen5SpirvTranslator
             }
 
             uint? deviceAddress = null;
+            // The load reads its base and descriptor SGPRs before it writes any destination: s_load_dwordx2 s[8:9], s[8:9]
+            // takes both address dwords from the old pair. The destinations are written once every dword is read.
+            var loaded = new List<(uint Register, uint Value)>(instruction.Destinations.Count);
             for (var component = 0; component < instruction.Destinations.Count; component++)
             {
                 var destination = instruction.Destinations[component];
@@ -1711,7 +1714,12 @@ public static partial class Gen5SpirvTranslator
                     Store(keyScratch, value);
                 }
 
-                StoreS(destination.Value, value);
+                loaded.Add((destination.Value, value));
+            }
+
+            foreach (var (loadedRegister, loadedValue) in loaded)
+            {
+                StoreS(loadedRegister, loadedValue);
             }
 
             return true;
