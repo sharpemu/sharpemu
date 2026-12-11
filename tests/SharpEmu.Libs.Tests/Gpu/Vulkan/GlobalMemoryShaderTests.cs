@@ -490,6 +490,45 @@ public class GlobalMemoryShaderTests(HeadlessVulkanFixture fixture, ITestOutputH
 
     private sealed record ShaderFixture(ShaderResourcePlan Plan, uint[] UserData, uint LocalSizeX);
 
+    // s_load_dwordx2 s[8:9], s[8:9] reads both dwords from the address the old pair holds: the first destination is written
+    // only once the second dword's address is formed (Rayman Legends Retold's per-tile compute loads its extent this way).
+    [Fact]
+    public void ScalarLoadOverItsBase_ReadsBothDwordsFromTheOldAddress()
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
+
+        const uint loadOffset = 0x30;
+        var words = new List<uint>
+        {
+            // s_load_dwordx2 s[8:9], s[8:9], loadOffset
+            0xF400_0000u | (1u << 18) | (8u << 6) | (8u >> 1), 0xFA00_0000u | loadOffset,
+            0xBF8CC07F,
+            // s_cmp_eq_u32 s8, 0 ; s_cbranch_scc1 +4: the branch reads s8 on the host, s9 stays a device read
+            0xBF06_8008,
+            0xBF85_0004,
+            // v_mov_b32 v12, s8 ; v_mov_b32 v13, s9
+            0x7E00_0200u | (12u << 17) | 8u,
+            0x7E00_0200u | (13u << 17) | 9u,
+            // buffer_store_dwordx2 v[12:13], off, s[0:3], 0 offset:MemoryOffset
+            0xE000_0000u | (29u << 18) | MemoryOffset, (0x80u << 24) | (12u << 8),
+            0xBF81_0000,
+        };
+        var program = DecodeProgram(words);
+        var load = Assert.Single(program.Instructions, instruction => instruction.Opcode == "SLoadDwordx2");
+        Assert.Equal([8u, 9u], load.Destinations.Select(destination => destination.Value));
+        var scalars = BaseScalars();
+        scalars[8] = scalars[0];
+        scalars[9] = scalars[1];
+        var shader = CompileProgram(program, scalars);
+
+        var initial = CreateInput();
+        var expected = (byte[])initial.Clone();
+        WriteWord(expected, MemoryOffset, ReadWord(initial, (int)loadOffset));
+        WriteWord(expected, MemoryOffset + 4, ReadWord(initial, (int)loadOffset + 4));
+        Assert.Equal(expected, RunOnce(vulkan, shader, initial));
+    }
+
     private byte[] RunOnce(HeadlessVulkan vulkan, ShaderFixture fixture, byte[] initial, uint threadCount = 1, bool traceMissingPage = false, bool expectFault = true)
     {
         bool ReadWordFromFixture(ulong address, out uint value)
