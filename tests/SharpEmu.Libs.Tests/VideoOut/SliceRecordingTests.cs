@@ -621,11 +621,119 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
     }
 
     [Fact]
+    public void WorkerArenaCopyChecksThePendingWriteBeforeReadingGpuOwnership()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var harness = presenter.Harness;
+        var mapped = harness.MapBacked(TrackerLayout.BlockBytes + 0x10000, ImageCacheTestSupport.ReadWrite);
+        var boundary = mapped - mapped % TrackerLayout.BlockBytes + TrackerLayout.BlockBytes;
+        var address = boundary - TrackerLayout.PageBytes;
+        var size = GuestBufferCache.CachingPageSize + TrackerLayout.PageBytes;
+        using var pool = new SliceArenaPool(harness.Vulkan.DeviceInfo, harness.Scheduler);
+        var arena = new SliceArena(pool, harness.Vulkan.DeviceInfo.NonCoherentAtomSize);
+        var pending = SetUpArenaCommandThread(presenter);
+        presenter.Run(() =>
+        {
+            var cache = harness.Cache;
+            var owner = cache.ObtainBuffer(address, size, false, allowStream: false).Buffer;
+            for (var upload = 0; upload < 2; upload++)
+            {
+                Assert.True(harness.Store.MarkCpuWrite(address, size));
+                _ = cache.ObtainBuffer(address, size, false, allowStream: false);
+            }
+            Assert.True(harness.Store.MarkCpuWrite(address, size));
+            Assert.True(cache.PrefersStreamCopy(address, size, false));
+
+            var snapshot = cache.RefreshSnapshot();
+            var (_, segment) = NewSegment(presenter, snapshot.Serial);
+            var host = NewArenaRecordingHost(presenter, segment, snapshot, arena);
+            var tracker = (GuestPageTracker)typeof(GuestBufferCache).GetField("_tracker", PresenterUnderTest.InstanceMembers)!.GetValue(cache)!;
+            var regions = (TrackedRegion?[])typeof(GuestPageTracker).GetField("_regions", PresenterUnderTest.InstanceMembers)!.GetValue(tracker)!;
+            var gate = typeof(GuestPageTracker).GetField("_regionGate", PresenterUnderTest.InstanceMembers)!.GetValue(tracker)!;
+            var secondBlock = (int)(boundary / TrackerLayout.BlockBytes);
+            var copy = new TaskCompletionSource<GpuBuffer>();
+            var worker = new Thread(() =>
+            {
+                try { copy.SetResult(ObtainArenaRead(host, address, size)); }
+                catch (Exception error) { copy.SetException(error); }
+            }) { IsBackground = true };
+
+            pending.Mark(address, 4, 1);
+            lock (gate)
+            {
+                // A hot-range check creates a missing second region only after the old GPU ownership check.
+                // Pause there so the producer can publish ownership of the first page and release its mark.
+                var region = Interlocked.Exchange(ref regions[secondBlock], null);
+                try
+                {
+                    worker.Start();
+                    Assert.True(SpinWait.SpinUntil(() => copy.Task.IsCompleted ||
+                        (worker.ThreadState & ThreadState.WaitSleepJoin) != 0, TimeSpan.FromSeconds(5)));
+                    _ = cache.ObtainBuffer(address, 4, true);
+                    pending.Release(1);
+                }
+                finally
+                {
+                    Volatile.Write(ref regions[secondBlock], region);
+                }
+            }
+
+            Assert.True(worker.Join(TimeSpan.FromSeconds(5)));
+            Assert.Same(owner, copy.Task.GetAwaiter().GetResult());
+        });
+        harness.Shutdown();
+    }
+
+    [Theory]
+    [InlineData(0UL, false)]
+    [InlineData(0UL, true)]
+    [InlineData(16UL, false)]
+    public void JoinValidatesArenaBytesAfterAnEarlierWriterPublishesGpuOwnership(ulong writeOffset, bool landed)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var harness = presenter.Harness;
+        var address = harness.MapBacked(0x10000, ImageCacheTestSupport.ReadWrite);
+        using var pool = new SliceArenaPool(harness.Vulkan.DeviceInfo, harness.Scheduler);
+        var arena = new SliceArena(pool, harness.Vulkan.DeviceInfo.NonCoherentAtomSize);
+        var pending = SetUpArenaCommandThread(presenter);
+        presenter.Run(() =>
+        {
+            var cache = harness.Cache;
+            var owner = cache.ObtainBuffer(address, 4, false, allowStream: false).Buffer;
+            Assert.True(harness.Store.MarkCpuWrite(address, 4));
+            harness.Write(address, [1, 2, 3, 4]);
+            var snapshot = cache.RefreshSnapshot();
+            var (slice, segment) = NewSegment(presenter, snapshot.Serial);
+            var host = NewArenaRecordingHost(presenter, segment, snapshot, arena);
+            Assert.NotSame(owner, ObtainArenaRead(host, address, 4));
+            Assert.True(ValidateSegment(presenter, slice, segment));
+
+            var writeAddress = address + writeOffset;
+            pending.Mark(writeAddress, 4, 1);
+            Assert.Same(owner, cache.ObtainBuffer(writeAddress, 4, true).Buffer);
+            pending.Release(1);
+            if (landed)
+            {
+                // The prediction reaches guest memory once its writer completes.
+                cache.NoteKnownGpuContents(writeAddress, [0xAABBCCDD]);
+                harness.Scheduler.Finish();
+                Assert.False(cache.HasGpuDirtyBytes(writeAddress, 4));
+            }
+            Assert.Equal(snapshot.Serial, cache.RegistrationSerial);
+            Assert.Equal(writeOffset != 0, ValidateSegment(presenter, slice, segment));
+        });
+        harness.Shutdown();
+    }
+
+    [Fact]
     public void DirtyPersistentWorkerReadIsUploadedEvenWhenTheEpochStaysStillUntilJoin()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var presenter = new PresenterUnderTest(_vulkan!);
         var harness = presenter.Harness;
+        presenter.SetField("_translation", AgcExports.CreateCommandStreamTranslation(harness.Memory, (ICommandStreamHost)presenter.Instance));
         var cache = harness.Cache;
         cache.ObtainMemoUse = GuestBufferCache.ObtainMemoMode.On;
         var address = harness.MapBacked(0x10000, ImageCacheTestSupport.ReadWrite);
@@ -946,7 +1054,37 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
     private static ThreadCounter SliceCounter(string name) =>
         (ThreadCounter)typeof(VulkanVideoPresenter).GetField(name, BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
 
-    private static (object Slice, object Segment) NewSegment(PresenterUnderTest presenter, long bufferSerial, BufferSliceUse use)
+    private static PendingGpuWrites SetUpArenaCommandThread(PresenterUnderTest presenter)
+    {
+        var streamHost = (ICommandStreamHost)presenter.Instance;
+        var memory = presenter.Harness.Memory;
+        var translation = AgcExports.CreateCommandStreamTranslation(memory, streamHost);
+        presenter.SetField("_translation", translation);
+        var threadType = typeof(VulkanVideoPresenter).GetNestedType("CommandThread", BindingFlags.NonPublic)!;
+        var thread = Activator.CreateInstance(threadType, presenter.Instance, presenter.GetField<CommandStreamQueue>("_commandStream"),
+            memory, (Action<AgcExports.DeferredWork>)(_ => { }), (Func<SliceResult>)(() => SliceResult.NoWork))!;
+        presenter.SetField("_commandThread", thread);
+        return translation.PendingWrites!;
+    }
+
+    private static object NewArenaRecordingHost(PresenterUnderTest presenter, object segment, BufferSnapshot snapshot, SliceArena arena)
+    {
+        var host = RuntimeHelpers.GetUninitializedObject(PresenterUnderTest.RecordingHostType);
+        SetHostField(host, "_worker", true);
+        SetHostField(host, "_presenter", presenter.Instance);
+        SetHostField(host, "_bufferCache", presenter.Harness.Cache);
+        SetHostField(host, "_buffers", snapshot);
+        SetHostField(host, "_segment", segment);
+        SetHostField(host, "_arena", arena);
+        SetHostField(host, "_itemSequence", 2L);
+        return host;
+    }
+
+    private static GpuBuffer ObtainArenaRead(object host, ulong address, ulong size) =>
+        ((ValueTuple<GpuBuffer, ulong>)PresenterUnderTest.RecordingHostType.GetMethod("ObtainBufferForSlice", PresenterUnderTest.InstanceMembers)!
+            .Invoke(host, [address, size, false, false, false])!).Item1;
+
+    private static (object Slice, object Segment) NewSegment(PresenterUnderTest presenter, long bufferSerial, BufferSliceUse? use = null)
     {
         var slice = Activator.CreateInstance(SliceType, nonPublic: true)!;
         var segment = Activator.CreateInstance(SegmentType, nonPublic: true)!;
@@ -955,7 +1093,10 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         requestsType.GetField("BufferSerial")!.SetValue(requests, bufferSerial);
         requestsType.GetField("LookupGeneration")!.SetValue(requests, presenter.Harness.Images.LookupGeneration);
         requestsType.GetField("MetadataGeneration")!.SetValue(requests, presenter.Harness.Images.MetadataGeneration);
-        ((List<BufferSliceUse>)requestsType.GetField("Buffers")!.GetValue(requests)!).Add(use);
+        if (use is { } bufferUse)
+        {
+            ((List<BufferSliceUse>)requestsType.GetField("Buffers")!.GetValue(requests)!).Add(bufferUse);
+        }
         return (slice, segment);
     }
 
