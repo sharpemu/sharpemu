@@ -625,6 +625,71 @@ public sealed class AjmExportsTests : IDisposable
         Assert.Contains(ReadBytes(output, 0x400), value => value != 0);
     }
 
+    /// <summary>
+    /// A decode job reads its input when it is added: FMOD refills the same buffer for its next job before it waits on
+    /// the batch that holds this one.
+    /// </summary>
+    [NativeOpusFact]
+    public void AnAsyncDecodeJobReadsItsInputWhenTheBatchStarts()
+    {
+        const ulong parameters = MemoryBase + 0x700;
+        const ulong result = MemoryBase + 0xA00;
+        const ulong input = MemoryBase + 0xB00;
+        const ulong output = MemoryBase + 0xC00;
+        const ulong errorAddress = MemoryBase + 0x940;
+        const ulong batchOut = MemoryBase + 0x960;
+        var contextId = Initialize();
+        Assert.Equal(0, RegisterCodec(contextId, 24));
+        Assert.Equal(0, CreateInstance(contextId, 24, 0x1402, InstanceAddress));
+        var id = ReadUInt32(InstanceAddress);
+        Assert.True(_memory.TryWrite(parameters, AjmOpusDecoderTests.Parameters()));
+        InitializeBatch(BatchBufferAddress, 0x200, BatchInfoAddress);
+        _ctx[CpuRegister.Rdi] = BatchInfoAddress;
+        _ctx[CpuRegister.Rsi] = id;
+        _ctx[CpuRegister.Rdx] = parameters;
+        _ctx[CpuRegister.Rcx] = 12;
+        _ctx[CpuRegister.R8] = result;
+        Assert.Equal(0, AjmExports.AjmBatchJobInitialize(_ctx));
+
+        AjmExports.AsyncBatches = true;
+        InitializeBatch(BatchBufferAddress, 0x200, BatchInfoAddress);
+        var packet = AjmOpusDecoderTests.TonePacket();
+        Assert.True(_memory.TryWrite(input, new byte[packet.Length]));
+        _ctx[CpuRegister.Rdi] = BatchInfoAddress;
+        _ctx[CpuRegister.Rsi] = id;
+        _ctx[CpuRegister.Rdx] = input;
+        _ctx[CpuRegister.Rcx] = (ulong)packet.Length;
+        _ctx[CpuRegister.R8] = output;
+        _ctx[CpuRegister.R9] = 0x400;
+        const ulong stack = MemoryBase + 0x980;
+        _ctx[CpuRegister.Rsp] = stack;
+        WriteUInt64(stack + 8, result);
+        Assert.Equal(0, AjmExports.AjmBatchJobDecodeSingle(_ctx));
+
+        // Adding a job only records it in the batch: the input may be filled in before the batch starts.
+        Assert.True(_memory.TryWrite(input, packet));
+
+        _ctx[CpuRegister.Rdi] = contextId;
+        _ctx[CpuRegister.Rsi] = BatchInfoAddress;
+        _ctx[CpuRegister.Rdx] = 0;
+        _ctx[CpuRegister.Rcx] = errorAddress;
+        _ctx[CpuRegister.R8] = batchOut;
+        Assert.Equal(0, AjmExports.AjmBatchStart(_ctx));
+
+        // Once the batch is started, the title moves on to its next job in the same buffer before it waits.
+        Assert.True(_memory.TryWrite(input, new byte[packet.Length]));
+        _ctx[CpuRegister.Rdi] = contextId;
+        _ctx[CpuRegister.Rsi] = ReadUInt32(batchOut);
+        _ctx[CpuRegister.Rdx] = uint.MaxValue;
+        _ctx[CpuRegister.Rcx] = errorAddress;
+        Assert.Equal(0, AjmExports.AjmBatchWait(_ctx));
+
+        Assert.Equal(0u, ReadUInt32(result));
+        Assert.Equal((uint)packet.Length, ReadUInt32(result + 8));
+        Assert.Equal(0x400u, ReadUInt32(result + 12));
+        Assert.Contains(ReadBytes(output, 0x400), value => value != 0);
+    }
+
     [Fact]
     public void GetResampleInfoReportsTheRequestedRatioAndOnlyWritesItsResult()
     {

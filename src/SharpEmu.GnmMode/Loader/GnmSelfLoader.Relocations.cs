@@ -103,11 +103,15 @@ public sealed partial class GnmSelfLoader
             }
             else if (type is 17 or 18)
             {
-                if (!GuestTlsTemplate.TryGetStaticOffset(tlsId, out var staticOffset))
+                if (!GuestTlsTemplate.IsRegistered(tlsId))
                     throw new InvalidDataException("PS4 TLS offset relocation has no registered module.");
                 value = Add(symbol.Value, addend);
                 if (type == 18)
+                {
+                    if (!GuestTlsTemplate.TryGetStaticOffset(tlsId, out var staticOffset))
+                        throw new InvalidDataException("PS4 TPOFF64 relocation references a module without static TLS.");
                     value = unchecked(value - staticOffset);
+                }
             }
             else
             {
