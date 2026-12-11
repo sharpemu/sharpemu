@@ -319,6 +319,19 @@ public sealed class Gen5ShaderAtomicDecodeTests
         Assert.Equal(new[] { Gen5Operand.Vector(1) }, instruction.Destinations);
     }
 
+    [Theory]
+    [InlineData(0x7E027F02u, "VFrexpExpI32F32")]
+    [InlineData(0x7E028102u, "VFrexpMantF32")]
+    public void VFrexpF32_DecodesVop1Opcodes3FAnd40(uint word, string opcode)
+    {
+        // V_FREXP_EXP_I32_F32 / V_FREXP_MANT_F32 v1, v2 (Rayman Legends compute program 0x5F6FD6866BCFE315).
+        var instruction = DecodeSingle(word);
+
+        Assert.Equal(opcode, instruction.Opcode);
+        Assert.Equal(new[] { Gen5Operand.Vector(2) }, instruction.Sources);
+        Assert.Equal(new[] { Gen5Operand.Vector(1) }, instruction.Destinations);
+    }
+
     [Fact]
     public void VFfbhI32_DecodesVop1Opcode3B()
     {
