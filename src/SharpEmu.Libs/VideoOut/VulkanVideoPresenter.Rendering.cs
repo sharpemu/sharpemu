@@ -1962,6 +1962,49 @@ internal static unsafe partial class VulkanVideoPresenter
             NoteShaderMayWriteMappedMemory();
         }
 
+        // Growing the buffer happens on the render thread; a worker records with a buffer that already holds the slots. One
+        // binding holds at most maxStorageBufferRange bytes (LocalDataShareSpill.Capacity).
+        public uint LocalDataShareSpillCapacity => ShaderCompiler.LocalDataShareSpill.Capacity(_deviceInfo.MaxStorageBufferRange);
+
+        public uint ReserveLocalDataShareSpill(ulong groups)
+        {
+            var slots = ShaderCompiler.LocalDataShareSpill.Slots(groups, LocalDataShareSpillCapacity);
+            if (_bufferCache.HasLocalDataShareSpill(slots))
+            {
+                return slots;
+            }
+
+            if (_worker)
+            {
+                throw Serial("LDS slots", resumable: true);
+            }
+
+            _bufferCache.ReserveLocalDataShareSpill(slots);
+            return slots;
+        }
+
+        public (uint X, uint Y, uint Z) MaxComputeWorkGroupCount => _deviceInfo.MaxComputeWorkGroupCount;
+
+        public void DispatchLocalDataShareSpillChunk(in ShaderCompiler.LocalDataShareSpill.Chunk chunk, bool afterPrevious)
+        {
+            using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawRecording);
+            if (afterPrevious)
+            {
+                RecordMemoryBarrier(PipelineStageFlags.ComputeShaderBit, PipelineStageFlags.ComputeShaderBit,
+                    AccessFlags.ShaderReadBit | AccessFlags.ShaderWriteBit, AccessFlags.ShaderReadBit | AccessFlags.ShaderWriteBit);
+            }
+
+            var command = BeginBatchedGuestCommands();
+            using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
+            {
+                MarkComputeCheckpoint(command, GpuHangReport.RecordKind.Dispatch);
+                _vk.CmdDispatchBase(command, chunk.BaseX, chunk.BaseY, chunk.BaseZ, chunk.GroupsX, chunk.GroupsY, chunk.GroupsZ);
+            }
+
+            CountDraw();
+            NoteShaderMayWriteMappedMemory();
+        }
+
         public bool TryDispatchIndirect(ulong argumentsAddress, ReadOnlySpan<int> physicalAxisOfLogical)
         {
             using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawRecording);

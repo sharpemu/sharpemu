@@ -243,6 +243,10 @@ public static partial class Gen5SpirvTranslator
         private uint _storageUvec2Pointer;
         private uint _lds;
         private uint _ldsRingBase;
+        // A compute LDS larger than the device's shared memory: the slot buffer (LocalDataShareSpill) and the first dword of
+        // the workgroup's slot.
+        private uint _ldsSpill;
+        private uint _ldsSpillBase;
         private readonly HashSet<uint> _alignedPointers = new();
         private bool _ldsPrivate;
         private uint _ldsElementPointer;
@@ -427,6 +431,7 @@ public static partial class Gen5SpirvTranslator
                 InitializeStorageBlockLengths();
                 InitializeDeviceAddressFallback();
                 EmitInitialState();
+                EmitLdsSpillBase();
                 profile.Switch(ShaderTranslationProfile.Part.Emission);
                 if (_request.CooperativeWave64Workgroup)
                 {
@@ -855,13 +860,31 @@ public static partial class Gen5SpirvTranslator
             DeclarePairedScratch(arrayPointer, arrayType);
         }
 
+        // An allocation above 32 KB keeps its declared size, up to what the device's shared memory holds: cut to 32 KB, the
+        // addresses above it wrapped onto the bottom of LDS (a flat store there was dropped and a read returned other data).
+        // It is not rounded up to a power of two, so it takes the same shared memory on every device that holds it.
         private uint ComputeLdsGuestDwordCount()
         {
             var declared = _request.LocalDataShareDwords;
-            return declared == 0 || declared > LdsDwordCount
-                ? LdsDwordCount
-                : System.Numerics.BitOperations.RoundUpToPowerOf2(declared);
+            if (declared == 0)
+            {
+                return LdsDwordCount;
+            }
+
+            if (UsesLdsSpill)
+            {
+                return Math.Min(System.Numerics.BitOperations.RoundUpToPowerOf2(declared), LocalDataShareSpill.SlotDwords);
+            }
+
+            return ComputeLdsSharedDwords(declared, _request.MaxComputeSharedMemoryBytes);
         }
+
+        // The host binds the slot buffer when the declared LDS does not fit the device (LocalDataShareSpill.Required).
+        private bool UsesLdsSpill =>
+            _stage == Gen5SpirvStage.Compute && _request.Bindings.Find(DescriptorBindingKind.LocalDataShareSpill) is not null;
+
+        // The storage classes an LDS barrier or atomic orders: workgroup memory, and uniform memory for an LDS in the slot buffer.
+        private uint LdsMemorySemantics => _ldsSpillBase != 0 ? 0x140u : 0x100u;
 
         private void DeclareLds()
         {
@@ -879,6 +902,17 @@ public static partial class Gen5SpirvTranslator
                 _interfaces.Add(_ldsRingBase);
                 _ldsElementPointer = _physicalUintPointer;
                 _ldsPrivate = true;
+                return;
+            }
+
+            if (UsesLdsSpill)
+            {
+                _ldsDwordCount = ComputeLdsGuestDwordCount();
+                _ldsDwordMask = _ldsDwordCount - 1;
+                _ldsElementPointer = _storageUintPointer;
+                _ldsSpillBase = _module.AddGlobalVariable(_privateUintPointer, SpirvStorageClass.Private, UInt(0));
+                _module.AddName(_ldsSpillBase, "ldsSpillBase");
+                _interfaces.Add(_ldsSpillBase);
                 return;
             }
 
@@ -3170,7 +3204,7 @@ public static partial class Gen5SpirvTranslator
                     return TryEmitDataShareBpermute(instruction, control, out error);
             }
 
-            if ((_lds == 0 && _ldsRingBase == 0 || _ldsElementPointer == 0) && _laneLdsSlotByPc?.ContainsKey(instruction.Pc) != true)
+            if ((_lds == 0 && _ldsRingBase == 0 && _ldsSpillBase == 0 || _ldsElementPointer == 0) && _laneLdsSlotByPc?.ContainsKey(instruction.Pc) != true)
             {
                 error = "invalid LDS instruction";
                 return false;
@@ -3592,7 +3626,7 @@ public static partial class Gen5SpirvTranslator
                     _uintType,
                     pointer,
                     scope: 2,
-                    semantics: 0x108,
+                    semantics: 0x8 | LdsMemorySemantics,
                     value: () => count,
                     comparator: () => UInt(0)));
                 return true;
@@ -3647,7 +3681,7 @@ public static partial class Gen5SpirvTranslator
                         _uintType,
                         pointer,
                         scope: 2,
-                        semantics: 0x108,
+                        semantics: 0x8 | LdsMemorySemantics,
                         value: () => activeCount,
                         comparator: () => UInt(0));
                 }
@@ -3698,6 +3732,11 @@ public static partial class Gen5SpirvTranslator
             if (_ldsRingBase != 0) return LocalDataRingPointer(addressWithOffset);
             // Bound the dword index. Mesh LDS need not have a power-of-two size.
             var dwordIndex = ShiftRightLogical(addressWithOffset, UInt(2));
+            if (_ldsSpillBase != 0)
+            {
+                return BlockWordPointer(_ldsSpill, IAdd(Load(_uintType, _ldsSpillBase), BitwiseAnd(dwordIndex, UInt(_ldsDwordMask))));
+            }
+
             var index = (_ldsDwordCount & _ldsDwordMask) == 0
                 ? BitwiseAnd(dwordIndex, UInt(_ldsDwordMask))
                 : _module.AddInstruction(SpirvOp.UMod, _uintType, dwordIndex, UInt(_ldsDwordCount));
@@ -3765,7 +3804,7 @@ public static partial class Gen5SpirvTranslator
                         GetRawSource(instruction, 1),
                         instruction.Opcode == "DsMaxF32",
                         scope: 2,
-                        semantics: 0x108,
+                        semantics: 0x8 | LdsMemorySemantics,
                         privateMemory: _ldsPrivate));
                 return true;
             }
@@ -4119,7 +4158,7 @@ public static partial class Gen5SpirvTranslator
         {
             if (!_ldsPrivate)
             {
-                return EmitAtomic(op, _uintType, pointer, scope: 2, semantics: 0x108, value, comparator);
+                return EmitAtomic(op, _uintType, pointer, scope: 2, semantics: 0x8 | LdsMemorySemantics, value, comparator);
             }
 
             var original = Load(_uintType, pointer);
@@ -12005,7 +12044,7 @@ public static partial class Gen5SpirvTranslator
         }
 
         private void EmitWave64Barrier() =>
-            _module.AddStatement(SpirvOp.ControlBarrier, UInt(2), UInt(2), UInt(0x108));
+            _module.AddStatement(SpirvOp.ControlBarrier, UInt(2), UInt(2), UInt(0x8 | LdsMemorySemantics));
 
         private void EmitExecConditional(Action emit)
         {

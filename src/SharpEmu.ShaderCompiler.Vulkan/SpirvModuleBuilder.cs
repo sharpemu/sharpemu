@@ -345,6 +345,7 @@ public enum SpirvBuiltIn : uint
     BaryCoordNoPerspKhr = 5287,
     FrontFacing = 17,
     HelperInvocation = 23,
+    NumWorkgroups = 24,
     WorkgroupId = 26,
     LocalInvocationId = 27,
     GlobalInvocationId = 28,

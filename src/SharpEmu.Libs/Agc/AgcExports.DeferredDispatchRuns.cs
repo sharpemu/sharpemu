@@ -204,10 +204,12 @@ public static partial class AgcExports
             private bool _suppressed;
             private KeptComputeProgram? _lastKept;
             private int _sameCount;
+            private readonly (uint X, uint Y, uint Z) _maxComputeWorkGroupCount;
 
             public DeferredDispatchRuns(CommandStreamTranslation owner, IRenderHost host, int workers)
             {
                 _owner = owner;
+                _maxComputeWorkGroupCount = host.MaxComputeWorkGroupCount;
                 _threads = new Thread[workers];
                 for (var index = 0; index < workers; index++)
                 {
@@ -251,7 +253,9 @@ public static partial class AgcExports
 
                 var state = _owner.RequireCurrent();
                 var compute = _owner.RequireTypedRegisters(state).Shader.Compute;
-                if (compute.Address == 0 || RenderExecutor.IsEmptyDirectDispatch(compute, initiator, groupsX, groupsY, groupsZ))
+                // Group counts past the device's run nothing; Dispatch rejects them before the program is resolved.
+                if (compute.Address == 0 || RenderExecutor.IsEmptyDirectDispatch(compute, initiator, groupsX, groupsY, groupsZ) ||
+                    RenderExecutor.ExceedsDeviceGroups(compute, initiator, groupsX, groupsY, groupsZ, _maxComputeWorkGroupCount))
                 {
                     BreakChain();
                     if (tally) Diagnostics.DispatchRunTally.NoteDeferral(Diagnostics.DispatchRunTally.Deferral.Empty);

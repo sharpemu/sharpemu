@@ -78,6 +78,13 @@ public static partial class Gen5SpirvTranslator
 
             private uint ExchangeTotalDwords => _waveCount * _waveStride;
 
+            // ExchangeTotalDwords of a workgroup that is not cooperative, for the host's shared-memory decision.
+            public static uint ExchangeDwordsFor(ulong threads)
+            {
+                var waves = (uint)Math.Max((threads + GuestWaveLaneCount - 1) / GuestWaveLaneCount, 1);
+                return waves * (waves > 1 ? ExchangeDwordCount + 1 : ExchangeDwordCount);
+            }
+
             public bool RequiresCrossSubgroupSynchronization => true;
 
             private bool UsesExchange => _context.UsesSubgroupOperations();
@@ -586,7 +593,7 @@ public static partial class Gen5SpirvTranslator
                         context._uintType,
                         counter,
                         context.UInt(2),
-                        context.UInt(0x108),
+                        context.UInt(0x8 | context.LdsMemorySemantics),
                         context.UInt(1)));
                 var epoch = context.IAdd(context.Load(context._uintType, _rendezvousEpoch), context.UInt(1));
                 context.Store(_rendezvousEpoch, epoch);
@@ -606,7 +613,7 @@ public static partial class Gen5SpirvTranslator
                     context._uintType,
                     counter,
                     context.UInt(2),
-                    context.UInt(0x102));
+                    context.UInt(0x2 | context.LdsMemorySemantics));
                 var done = context._module.AddInstruction(
                     SpirvOp.UGreaterThanEqual,
                     context._boolType,
@@ -721,7 +728,7 @@ public static partial class Gen5SpirvTranslator
                     SpirvOp.ControlBarrier,
                     workgroup,
                     workgroup,
-                    _context.UInt(0x108));
+                    _context.UInt(0x8 | _context.LdsMemorySemantics));
             }
         }
     }

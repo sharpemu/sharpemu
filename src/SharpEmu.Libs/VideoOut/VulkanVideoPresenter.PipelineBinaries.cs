@@ -174,11 +174,14 @@ internal static unsafe partial class VulkanVideoPresenter
                 ReportPipelineBinaryRefusal("create", key, result);
             }
 
+            // The flags structure replaces the create info's flags (VkPipelineCreateFlags2CreateInfoKHR), so it carries them
+            // too: a compute program whose LDS is in device memory keeps its dispatch base flag. Graphics and compute create
+            // infos both start with sType, pNext and flags.
             var capture = new PipelineCreateFlags2CreateInfoKHR
             {
                 SType = StructureType.PipelineCreateFlags2CreateInfoKhr,
                 PNext = original,
-                Flags = PipelineCreateFlags2.Vk2CaptureDataBitKhr | extraFlags,
+                Flags = PipelineCreateFlags2.Vk2CaptureDataBitKhr | extraFlags | (PipelineCreateFlags2)((ComputePipelineCreateInfo*)createInfo)->Flags,
             };
             if (key is not null)
             {

@@ -59,6 +59,8 @@ internal class FakePipelineHost(ICpuMemory memory) : IShaderPipelineHost
 
     public bool ComputeWave64Supported => true;
 
+    public uint MaxComputeSharedMemoryBytes { get; set; } = ShaderCompileRequest.OfflineComputeSharedMemoryBytes;
+
     public bool GraphicsSubgroupOperationsEnabled => true;
 
     public bool SharedInt64AtomicsEnabled => false;

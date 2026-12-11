@@ -462,6 +462,22 @@ internal sealed class RecordingRenderHost : IRenderHost
 
     public void Dispatch(uint groupsX, uint groupsY, uint groupsZ) => Calls.Add($"dispatch {groupsX} {groupsY} {groupsZ}");
 
+    // The slots one binding holds (LocalDataShareSpill.Capacity of the device's maxStorageBufferRange).
+    public uint LocalDataShareSpillCapacity { get; set; } = SharpEmu.ShaderCompiler.LocalDataShareSpill.MaxSlots;
+
+    // Vulkan's minimum maxComputeWorkGroupCount.
+    public (uint X, uint Y, uint Z) MaxComputeWorkGroupCount { get; set; } = (65535, 65535, 65535);
+
+    public uint ReserveLocalDataShareSpill(ulong groups)
+    {
+        var slots = SharpEmu.ShaderCompiler.LocalDataShareSpill.Slots(groups, LocalDataShareSpillCapacity);
+        Calls.Add($"lds spill {groups} slots {slots}");
+        return slots;
+    }
+
+    public void DispatchLocalDataShareSpillChunk(in SharpEmu.ShaderCompiler.LocalDataShareSpill.Chunk chunk, bool afterPrevious) =>
+        Calls.Add($"dispatch_base {chunk.BaseX} {chunk.BaseY} {chunk.BaseZ} {chunk.GroupsX} {chunk.GroupsY} {chunk.GroupsZ}{(afterPrevious ? " after" : "")}");
+
     public bool TryDispatchIndirect(ulong argumentsAddress, ReadOnlySpan<int> physicalAxisOfLogical) => false;
 
     public void ShaderWriteBarrier(PipelineStageFlags sourceStages) => Calls.Add($"write_barrier {sourceStages}");

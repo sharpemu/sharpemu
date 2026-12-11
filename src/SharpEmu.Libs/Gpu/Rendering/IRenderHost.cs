@@ -302,6 +302,21 @@ public interface IRenderHost
     void DispatchIndirect(BufferBinding arguments) =>
         throw new NotSupportedException("The render host does not dispatch from indirect arguments.");
 
+    // Before the bindings of a dispatch of a program whose LDS is in device memory (ShaderCompiler.LocalDataShareSpill): the
+    // slots it binds, for its groups up to what one binding holds; the dispatch runs in chunks of at most that many groups.
+    uint ReserveLocalDataShareSpill(ulong groups);
+
+    // The slots one binding of the device holds (LocalDataShareSpill.Capacity of maxStorageBufferRange): a dispatch of a
+    // given group count reserves LocalDataShareSpill.Slots(groups, this), so its chunks are known before it reserves.
+    uint LocalDataShareSpillCapacity { get; }
+
+    // One chunk of such a dispatch, at its group base (vkCmdDispatchBase). A chunk after another of the same dispatch uses
+    // the same slots, so it first waits for the one before.
+    void DispatchLocalDataShareSpillChunk(in ShaderCompiler.LocalDataShareSpill.Chunk chunk, bool afterPrevious);
+
+    // The device's maxComputeWorkGroupCount per physical axis: a chunk's base plus its groups stays within it.
+    (uint X, uint Y, uint Z) MaxComputeWorkGroupCount { get; }
+
     // Executes a dispatch from three uint32 group counts in guest memory when the backend can
     // consume the guest buffer directly. Backends without native indirect dispatch return false.
     bool TryDispatchIndirect(ulong argumentsAddress, ReadOnlySpan<int> physicalAxisOfLogical);

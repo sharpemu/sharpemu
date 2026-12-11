@@ -2085,6 +2085,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 var pipelineInfo = new ComputePipelineCreateInfo
                 {
                     SType = StructureType.ComputePipelineCreateInfo,
+                    Flags = ComputePipelineFlags(description.Stage.Bindings),
                     Stage = stageInfo,
                     Layout = layout,
                 };
@@ -2387,7 +2388,7 @@ internal static unsafe partial class VulkanVideoPresenter
                         try { cache = ResolveGuestPipelineCache(cacheSource); }
                         finally { ComputeCompileProfile.Record(ComputeCompileProfile.Part.CacheLoad, cacheStart); }
                         var driverStart = ComputeCompileProfile.Start();
-                        try { return CompileComputePipeline(vk, device, cache, computeModule, layout, requiredSubgroupSize); }
+                        try { return CompileComputePipeline(vk, device, cache, computeModule, layout, description.Stage.Bindings, requiredSubgroupSize); }
                         finally { ComputeCompileProfile.Record(ComputeCompileProfile.Part.DriverCompile, driverStart); }
                     }
                     finally
@@ -2445,6 +2446,11 @@ internal static unsafe partial class VulkanVideoPresenter
         private Pipeline PipelineOf(PipelineHandle handle) =>
             _pipelineEntries.TryGetValue(handle.Pipeline, out var entry) ? entry.Pipeline : default;
 
+        // A program whose LDS is in device memory may run in chunks at a group base (DispatchLocalDataShareSpillChunk), so
+        // every pipeline of it, however created, takes the dispatch base flag.
+        private static PipelineCreateFlags ComputePipelineFlags(ShaderCompiler.Resources.BindingLayout? bindings) =>
+            bindings?.Find(DescriptorBindingKind.LocalDataShareSpill) is not null ? PipelineCreateFlags.CreateDispatchBaseBit : 0;
+
         // vkCreateComputePipelines is the only call here; Vulkan synchronises host
         // access to the pipeline cache internally, so several may run at once.
         private Pipeline CompileComputePipeline(
@@ -2453,6 +2459,7 @@ internal static unsafe partial class VulkanVideoPresenter
             PipelineCache cache,
             ShaderModule module,
             PipelineLayout layout,
+            ShaderCompiler.Resources.BindingLayout? bindings,
             uint requiredSubgroupSize,
             bool prewarm = false)
         {
@@ -2475,6 +2482,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 var pipelineInfo = new ComputePipelineCreateInfo
                 {
                     SType = StructureType.ComputePipelineCreateInfo,
+                    Flags = ComputePipelineFlags(bindings),
                     Stage = stageInfo,
                     Layout = layout,
                 };

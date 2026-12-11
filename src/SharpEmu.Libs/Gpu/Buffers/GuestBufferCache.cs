@@ -58,6 +58,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     private readonly GpuBuffer _bdaPageTable;
     private GpuBuffer? _bdaFallback;
     private GpuBuffer? _bdaFallbackAddress;
+    private GpuBuffer? _localDataShareSpill;
     private readonly GuestBufferRegistry<GpuBuffer> _registry = new(CachingPageSize, PageOwnerTable.AddressSpaceSize);
     private readonly AvlSpanSet _gpuModifiedRanges = new();
     private readonly ReaderWriterLockSlim _gpuModifiedGate = new(LockRecursionPolicy.NoRecursion);
@@ -189,6 +190,33 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
             return _bdaFallbackAddress;
         }
+    }
+
+    // The LDS of compute programs whose LDS does not fit the device's shared memory (DescriptorBindingKind.LocalDataShareSpill):
+    // a power of two of slots, at most what one storage-buffer binding holds (LocalDataShareSpill.Capacity). It grows on the
+    // render thread to the most slots a dispatch has needed; a replaced buffer is released once the work recorded so far,
+    // and the slices cut so far, have completed (a slice recorded on a worker may still bind it).
+    public bool HasLocalDataShareSpill(uint slots) =>
+        Volatile.Read(ref _localDataShareSpill) is { } buffer && buffer.Size >= slots * ShaderCompiler.LocalDataShareSpill.SlotBytes;
+
+    public GpuBuffer? LocalDataShareSpill => Volatile.Read(ref _localDataShareSpill);
+
+    public GpuBuffer ReserveLocalDataShareSpill(uint slots)
+    {
+        if (!HasLocalDataShareSpill(slots))
+        {
+            var buffer = new GpuBuffer(_device, _scheduler, GpuBufferUsage.DeviceLocal, 0, GpuBuffer.AllFlags,
+                slots * ShaderCompiler.LocalDataShareSpill.SlotBytes);
+            var replaced = _localDataShareSpill;
+            Volatile.Write(ref _localDataShareSpill, buffer);
+            _device.InvalidateDescriptorResources();
+            if (replaced is not null)
+            {
+                _scheduler.QueueCompletionAction(replaced.Dispose);
+            }
+        }
+
+        return _localDataShareSpill!;
     }
 
     public GpuBuffer FaultBuffer => _faults.FaultBuffer;
@@ -2101,6 +2129,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         else _sparseTable.Dispose();
         _bdaFallback?.Dispose();
         _bdaFallbackAddress?.Dispose();
+        _localDataShareSpill?.Dispose();
         if (_imageAtomicLocks.IsValueCreated) _imageAtomicLocks.Value.Dispose();
         _gds.Dispose();
         _faults.Dispose();

@@ -2843,6 +2843,14 @@ internal static unsafe partial class VulkanVideoPresenter
                                     bufferInfos[bufferIndex++] = new DescriptorBufferInfo { Buffer = fallback.Handle, Offset = 0, Range = fallback.Size };
                                     break;
                                 }
+                                case DescriptorBindingKind.LocalDataShareSpill:
+                                {
+                                    // Reserved for this dispatch before its bindings (ReserveLocalDataShareSpill).
+                                    var slots = _bufferCache.LocalDataShareSpill ??
+                                        throw SubmissionScheduler.Fatal($"The LDS slots were not reserved: hash=0x{program.Hash:X16}.");
+                                    bufferInfos[bufferIndex++] = new DescriptorBufferInfo { Buffer = slots.Handle, Offset = 0, Range = slots.Size };
+                                    break;
+                                }
                                 case DescriptorBindingKind.DeviceAddressPageTable:
                                 case DescriptorBindingKind.FaultBuffer:
                                 {

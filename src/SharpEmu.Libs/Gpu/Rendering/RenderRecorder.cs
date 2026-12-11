@@ -1084,6 +1084,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             : layout.Find(ShaderCompiler.Resources.DescriptorBindingKind.CallRecords) is not null ||
               layout.Find(ShaderCompiler.Resources.DescriptorBindingKind.CallMarks) is not null ? "call_records"
             : layout.Find(ShaderCompiler.Resources.DescriptorBindingKind.GlobalDataShare) is not null ? "gds"
+            : layout.Find(ShaderCompiler.Resources.DescriptorBindingKind.LocalDataShareSpill) is not null ? "lds_spill"
             : layout.Find(ShaderCompiler.Resources.DescriptorBindingKind.DeviceAddressFallback) is not null ? "device_address_fallback"
             : null;
     }
