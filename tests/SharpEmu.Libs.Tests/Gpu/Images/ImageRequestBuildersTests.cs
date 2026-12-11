@@ -252,6 +252,24 @@ public sealed class ImageRequestBuildersTests : IClassFixture<HeadlessVulkanFixt
     }
 
     [Fact]
+    public void ColorTarget_Standard256BMatchesTheTextureOfItsMemory()
+    {
+        // The Last of Us Part I renders to 256-byte swizzled targets and samples them back as textures.
+        var resolution = ImageRequestBuilders.ColorTarget(RegisterWords.Color(Base, 60, 60, GuestTileMode.Standard256B), 0xF, 0, false);
+        var texture = ImageRequestBuilders.Texture(
+            RegisterWords.Texture(Base, GuestPixelFormat.Bits8_8_8_8UNorm, 60, 60, GuestImageType.Color2D, GuestTileMode.Standard256B),
+            Sampled2D).Request.Description;
+
+        Assert.NotNull(resolution);
+        var target = resolution.Value.Request.Description;
+        Assert.Equal(GuestTileMode.Standard256B, target.TileMode);
+        Assert.Equal(new Extent3D(60, 60, 1), target.Extent);
+        Assert.Equal(64UL * 64 * 4, target.Data.Size);
+        Assert.Equal(texture.Data.Size, target.Data.Size);
+        Assert.Equal(texture.Pitch, target.Pitch);
+    }
+
+    [Fact]
     public void ColorTarget_LayeredViewCoversEveryLayer()
     {
         var resolution = ImageRequestBuilders.ColorTarget(RegisterWords.Color(Base, 64, 64, sliceMax: 3), 0xF, 0, false);

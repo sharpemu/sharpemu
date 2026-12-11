@@ -1114,16 +1114,25 @@ public sealed class SelfLoader : ISelfLoader
                 // (st_value + addend); TPOFF64 is that offset expressed relative
                 // to the thread pointer, i.e. minus the aligned block size.
                 var tlsSymbolOffset = AddSigned(symbol.Value, relocation.Addend);
-                if (!GuestTlsTemplate.TryGetStaticOffset(tlsModuleId, out var moduleStaticOffset))
+                if (!GuestTlsTemplate.IsRegistered(tlsModuleId))
                 {
                     Console.Error.WriteLine(
                         $"[LOADER][TLS] Missing PT_TLS registration for module {tlsModuleId}; " +
                         $"cannot apply relocation {relocation.Type} at 0x{targetAddress:X16}.");
                     continue;
                 }
-                var tlsValue = relocation.Type == RelocationTypeTlsTpOff64
-                    ? unchecked(tlsSymbolOffset - moduleStaticOffset)
-                    : tlsSymbolOffset;
+                var tlsValue = tlsSymbolOffset;
+                if (relocation.Type == RelocationTypeTlsTpOff64)
+                {
+                    // Only a module with static TLS has a TP-relative offset (rtld: no space for static TLS).
+                    if (!GuestTlsTemplate.TryGetStaticOffset(tlsModuleId, out var moduleStaticOffset))
+                    {
+                        throw new InvalidOperationException(
+                            $"Module {tlsModuleId} has no static TLS for the TPOFF64 relocation at 0x{targetAddress:X16}: " +
+                            $"its block does not fit the 0x{GuestTlsTemplate.StartupStaticTlsReservation:X} bytes below the thread pointer.");
+                    }
+                    tlsValue = unchecked(tlsSymbolOffset - moduleStaticOffset);
+                }
                 descriptors.Add(new RelocationDescriptor(
                     targetAddress,
                     0,

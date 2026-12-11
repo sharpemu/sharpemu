@@ -213,6 +213,42 @@ public sealed unsafe class BindlessHeapDeviceTests
         });
     }
 
+    // A record no shader has marked whose words enable DCC with metadata in unmapped memory is no T# a sample could read:
+    // the scan gives it no element, as it gives none to a record whose texels are unmapped, and makes no image there.
+    [Fact]
+    public void FrameScanSkipsARecordWhoseCompressionMetadataIsUnmapped()
+    {
+        using var device = HeadlessVulkan.TryCreate(bindlessHeap: true);
+        if (!GatePrerequisites.Ready(device)) return;
+        using var presenter = new PresenterUnderTest(device);
+        var harness = presenter.Harness;
+        const GuestPageProtection access = GuestPageProtection.Read | GuestPageProtection.Write;
+        var tableAddress = harness.MapBacked(0x10000, access);
+        var texture = harness.MapBacked(0x10000, access);
+        presenter.Run(() =>
+        {
+            if (!CreateHeap(presenter)) return;
+            try
+            {
+                var table = presenter.GetField<BindlessHeapViewTable>("_heapImageViews");
+                var region = table.Acquire(new(false, tableAddress, 1, 32), harness.Scheduler.CurrentTick,
+                    harness.Scheduler.CompletedTick, _ => { }, out _)!;
+                var words = RegisterWords.Texture(texture, GuestPixelFormat.Bits8_8_8_8UNorm, 64, 64, tile: GuestTileMode.RenderTarget);
+                // Write and metadata compression, with metadata at 0x1A00.
+                words[6] = 0x1A000000u | (1u << 21) | (1u << 20);
+                harness.Write(tableAddress, MemoryMarshal.AsBytes(words.AsSpan()).ToArray());
+                presenter.InvokeMethod("ScanWrittenRecords", region, 1L);
+                Assert.Empty(presenter.GetField<System.Collections.IDictionary>("_heapEntries"));
+                Assert.Empty(presenter.GetField<System.Collections.IDictionary>("_heapEntriesByImage"));
+            }
+            finally
+            {
+                harness.Scheduler.Finish();
+                presenter.InvokeMethod("DestroyBindlessHeap");
+            }
+        });
+    }
+
     // A texture only the heap holds moves to a new backing (the budget moving an image placed in system memory to device
     // memory). No draw rebinds it, so the next heap preparation writes the element again with a view of the new backing,
     // and the retired backing, whose view the old descriptor names, is freed only after that.
