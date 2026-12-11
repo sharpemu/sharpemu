@@ -422,7 +422,8 @@ public sealed unsafe partial class GuestImageCache
         return true;
     }
 
-    private void UploadFromBuffer(CachedImage image, in ImageRequest request, GpuBuffer source, ulong sourceOffset, byte[]? backingBytes = null, uint firstLayer = 0)
+    private void UploadFromBuffer(CachedImage image, in ImageRequest request, GpuBuffer source, ulong sourceOffset, byte[]? backingBytes = null, uint firstLayer = 0,
+        IReadOnlyList<SharpEmu.HLE.GpuMemory.GuestSpan>? notResident = null)
     {
         if (image.DepthOwner.IsValid)
         {
@@ -458,6 +459,13 @@ public sealed unsafe partial class GuestImageCache
                 // Keep the original offsets and slice indices for the tiling equations.
                 plan.Regions.RemoveRange(0, checked((int)firstLayer));
                 if (plan.Tiled) plan.Tiles.RemoveRange(0, checked((int)firstLayer));
+            }
+
+            // A level the guest unmapped is not read from the source (a buffer over the range still holds its old
+            // bytes); the detile scratch starts cleared, so the level uploads as zero.
+            if (notResident != null)
+            {
+                plan.Tiles.RemoveAll(tile => notResident.Contains(new SharpEmu.HLE.GpuMemory.GuestSpan(tile.TiledOffset, tile.TiledSize)));
             }
 
             var readSize = GuestReadSize(info, plan);
@@ -587,22 +595,50 @@ public sealed unsafe partial class GuestImageCache
                 var pieceHashes = piecePlan != null ? HashGuestPieces(image.Description.Data, piecePlan.Tiles) : null;
                 var backingBytes = SnapshotVolumeBacking(image);
                 var readSize = GuestReadSize(image, request);
-                image.GuestReadSize = readSize;
                 _tiler.RelieveScratchPressure();
-                if (!_backing.IsBackedRange(image.Description.Data.Address, readSize) &&
-                    _unbackedReadsReported.TryAdd((image.Description.Data.Address, readSize, image.Description.GuestFormat,
-                        image.Description.Extent.Width, image.Description.Extent.Height, image.Description.Extent.Depth), 0))
+                var unmappedLevels = SortUnmappedLevels(image, request, readSize, firstLayer, out var heldEnd);
+                // Every change leaves out fewer of these transfers, so they bound the passes.
+                var leftOutTransfers = unmappedLevels?.Count ?? 0;
+                GpuBuffer source;
+                ulong sourceOffset;
+                for (var attempt = 1; ; attempt++)
                 {
-                    var warnDescription = image.Description;
-                    Console.Error.WriteLine(
-                        $"[GPU][WARN] Image read range is not backed: address=0x{warnDescription.Data.Address:X} readSize=0x{readSize:X} dataSize=0x{warnDescription.Data.Size:X} " +
-                        $"format={warnDescription.PixelFormat} extent={warnDescription.Extent.Width}x{warnDescription.Extent.Height}x{warnDescription.Extent.Depth} " +
-                        $"levels={warnDescription.Resources.Levels} firstLevel={warnDescription.FirstLevel} viewBase={request.View.BaseLevel} " +
-                        $"viewLevels={request.View.LevelCount} minLod={request.View.MinLod} role={request.Role}");
+                    // Hashes and changed-piece uploads read only the held levels' bytes.
+                    image.GuestReadSize = unmappedLevels != null ? heldEnd : readSize;
+                    if (unmappedLevels != null)
+                    {
+                        pieceHashes = null;
+                    }
+
+                    WarnUnbackedRead(image, request, readSize, unmappedLevels);
+                    MarkRemappedPagesWritten(image.Description.Data.Address, readSize);
+                    (source, sourceOffset) = _bufferCache.ObtainBufferForImage(image.Description.Data.Address, readSize, unmappedLevels);
+                    if (unmappedLevels == null)
+                    {
+                        break;
+                    }
+
+                    // A fixed map on a guest thread can back a left-out level between the sorting and the staging (its
+                    // invalidation is still queued): staging is kept only when the levels sort the same afterwards.
+                    // Unmaps run on this queue, so backing only grows here: each change backs at least one left-out
+                    // transfer, and the loop ends within one pass per transfer left out at the start.
+                    var current = SortUnmappedLevels(image, request, readSize, firstLayer, out heldEnd);
+                    if (current != null && current.SequenceEqual(unmappedLevels))
+                    {
+                        break;
+                    }
+
+                    if (attempt > leftOutTransfers)
+                    {
+                        throw SubmissionScheduler.Fatal(
+                            $"The image's unmapped levels kept changing during the upload: address=0x{image.Description.Data.Address:X16} size=0x{readSize:X}.");
+                    }
+
+                    unmappedLevels = current;
                 }
-                var (source, sourceOffset) = _bufferCache.ObtainBufferForImage(image.Description.Data.Address, readSize);
+
                 sourceFinished = measureUpload ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-                UploadFromBuffer(image, request, source, sourceOffset, backingBytes, firstLayer);
+                UploadFromBuffer(image, request, source, sourceOffset, backingBytes, firstLayer, unmappedLevels);
                 image.SetGuestPieceHashes(pieceHashes);
             }
 
@@ -623,6 +659,21 @@ public sealed unsafe partial class GuestImageCache
         if (image.IsCpuDirty)
         {
             image.RefreshComplete();
+        }
+    }
+
+    private void WarnUnbackedRead(CachedImage image, in ImageRequest request, ulong readSize, List<SharpEmu.HLE.GpuMemory.GuestSpan>? unmappedLevels)
+    {
+        if (unmappedLevels == null && !_backing.IsBackedRange(image.Description.Data.Address, readSize) &&
+            _unbackedReadsReported.TryAdd((image.Description.Data.Address, readSize, image.Description.GuestFormat,
+                image.Description.Extent.Width, image.Description.Extent.Height, image.Description.Extent.Depth), 0))
+        {
+            var warnDescription = image.Description;
+            Console.Error.WriteLine(
+                $"[GPU][WARN] Image read range is not backed: address=0x{warnDescription.Data.Address:X} readSize=0x{readSize:X} dataSize=0x{warnDescription.Data.Size:X} " +
+                $"format={warnDescription.PixelFormat} extent={warnDescription.Extent.Width}x{warnDescription.Extent.Height}x{warnDescription.Extent.Depth} " +
+                $"levels={warnDescription.Resources.Levels} firstLevel={warnDescription.FirstLevel} viewBase={request.View.BaseLevel} " +
+                $"viewLevels={request.View.LevelCount} minLod={request.View.MinLod} role={request.Role}");
         }
     }
 

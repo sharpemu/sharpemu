@@ -418,6 +418,24 @@ public sealed class GuestGpuMemory : IDisposable
         return snapshot.Overlaps(address, size);
     }
 
+    private List<GuestSpan> RegisteredParts(ulong address, ulong size)
+    {
+        if (size == 0 || !new GuestSpan(address, size).IsValid)
+        {
+            return [];
+        }
+
+        _spansLock.EnterReadLock();
+        try
+        {
+            return _spans.GetOverlappingRanges(address, size);
+        }
+        finally
+        {
+            _spansLock.ExitReadLock();
+        }
+    }
+
     // The host mapping takes the guest protection here; the views themselves are mapped read-write.
     public void Register(ulong address, ulong size, GuestPageProtection protection)
     {
@@ -469,6 +487,7 @@ public sealed class GuestGpuMemory : IDisposable
     private void MarkMappedContent(ulong address, ulong size)
     {
         Interlocked.Increment(ref _mappedContentInvalidations);
+        Images?.NoteMapped(address, size);
         var buffers = Buffers?.MarkCpuWrite(address, size) ?? false;
         var images = Images?.MarkCpuWrite(address, size) ?? false;
         if (buffers || images)
@@ -649,7 +668,18 @@ public sealed class GuestGpuMemory : IDisposable
             using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.UnregisterBuffers))
                 _ = Buffers?.MarkCpuWrite(address, size);
             using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.UnregisterImages))
-                Images?.Unregister(address, size);
+            {
+                if (Images is { } images)
+                {
+                    // Only the mapped parts lose backing: releasing a bare reservation unmaps nothing.
+                    foreach (var mapped in RegisteredParts(address, size))
+                    {
+                        images.NoteBackingUnmapped(mapped.Address, mapped.Size);
+                    }
+
+                    images.Unregister(address, size);
+                }
+            }
             using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.UnregisterSpans))
             {
                 _spansLock.EnterWriteLock();

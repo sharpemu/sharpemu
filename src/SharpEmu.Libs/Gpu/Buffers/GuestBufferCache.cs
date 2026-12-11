@@ -261,6 +261,28 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         return tracked && completed;
     }
 
+    // Pages the guest mapped again whose queued mapping invalidation has not run (GuestImageCache.MarkRemappedPagesWritten):
+    // the guest's bytes there are the new mapping's. A buffer's GPU ownership of them was taken after the unmap (an unmap
+    // drains earlier owners) by work ordered before the invalidation, over bytes that predate the mapping, so it is
+    // dropped instead of downloaded over the new bytes, and the pages turn CPU-written as the invalidation will mark them.
+    internal bool MarkRemappedWithoutDownload(ulong address, ulong size)
+    {
+        IndirectArgumentWrites.Invalidate(address, size);
+        if (_tracker.MayHaveGpuDirtyPages(address, size) && _tracker.HasGpuDirtyPages(address, size))
+        {
+            using (WriteGpuModified())
+            {
+                _gpuModifiedRanges.Remove(address, size);
+            }
+
+            BumpGpuModifiedVersion();
+            ClearGpuDirtyPagesOfRemovedRange(address, size);
+        }
+
+        // No page of the range is GPU-dirty now, so nothing waits for a download.
+        return _tracker.InvalidateRegion(address, size, out _);
+    }
+
     // A managed write has landed: pages an upload cleaned between MarkCpuWrite and the write turn
     // CPU-dirty again. GPU-dirty pages stay as they are, since a download now would replace the new bytes.
     void IGuestBufferStore.MarkCpuWriteLanded(ulong address, ulong size)
@@ -628,7 +650,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         return true;
     }
 
-    public (GpuBuffer Buffer, ulong Offset) ObtainBufferForImage(ulong guestAddress, ulong size)
+    // notResident: ranges (offsets from guestAddress) of image levels the guest unmapped; they are not read and stage as zero.
+    public (GpuBuffer Buffer, ulong Offset) ObtainBufferForImage(ulong guestAddress, ulong size, IReadOnlyList<GuestSpan>? notResident = null)
     {
         CompleteGuestPublications?.Invoke(guestAddress, size, PublicationAccess.Read);
         if (!IsValidRange(guestAddress, size))
@@ -652,7 +675,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             owner = _registry.GetBuffer(FindBuffer(guestAddress, size));
         }
 
-        if (owner != null && !cpuModified && (!gpuModified || hasDirtyBufferSource))
+        // A buffer zero-fills pages that have no backing: its bytes stand for the image only where every held byte is
+        // backed. Otherwise the strict read below reports the hole.
+        if (owner != null && !cpuModified && (!gpuModified || hasDirtyBufferSource) && HeldRangesBacked(guestAddress, size, notResident))
         {
             TouchBuffer(owner);
             return (owner, owner.Offset(guestAddress));
@@ -669,7 +694,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             throw SubmissionScheduler.Fatal(
                 $"Cannot reserve image staging space: address=0x{guestAddress:X16} size=0x{size:X16} capacity=0x{staging.Size:X16} tick={_scheduler.CurrentTick}.");
         }
-        if (!ResidentImageBacking.TryRead(_backing, guestAddress, staging.Mapped.Slice((int)stageOffset, (int)size)))
+        if (!ReadImageSource(guestAddress, staging.Mapped.Slice((int)stageOffset, (int)size), notResident))
         {
             throw SubmissionScheduler.Fatal(
                 $"Could not read the mapped guest image backing: address=0x{guestAddress:X16} size=0x{size:X16} range_backed={_backing.IsBackedRange(guestAddress, size)} first_byte_backed={_backing.IsBackedRange(guestAddress, 1)} last_byte_backed={_backing.IsBackedRange(guestAddress + size - 1, 1)} tick={_scheduler.CurrentTick}.");
@@ -692,8 +717,79 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         // Tracking reports whole dirty pages, which can extend beyond the image's
         // staging slice. Upload those pages through the normal buffer uploader so
         // every byte marked clean is copied from its actual guest backing.
-        _ = SynchronizeBuffer(owner, guestAddress, size, false, false);
+        // The not-resident ranges have no backing to read; the upload never reads them from the buffer.
+        foreach (var (begin, end) in HeldRanges(size, notResident))
+        {
+            _ = SynchronizeBuffer(owner, guestAddress + begin, end - begin, false, false);
+        }
+
         return (owner, owner.Offset(guestAddress));
+    }
+
+    private bool HeldRangesBacked(ulong guestAddress, ulong size, IReadOnlyList<GuestSpan>? notResident)
+    {
+        if (notResident == null)
+        {
+            return _backing.IsBackedRange(guestAddress, size);
+        }
+
+        foreach (var (begin, end) in HeldRanges(size, notResident))
+        {
+            if (!_backing.IsBackedRange(guestAddress + begin, end - begin))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    // The ranges (offsets in [0, size)) outside the not-resident ones.
+    private static List<(ulong Begin, ulong End)> HeldRanges(ulong size, IReadOnlyList<GuestSpan>? notResident)
+    {
+        var held = new List<(ulong Begin, ulong End)>();
+        ulong offset = 0;
+        foreach (var range in notResident?.OrderBy(static range => range.Address) ?? Enumerable.Empty<GuestSpan>())
+        {
+            var begin = Math.Min(Math.Max(range.Address, offset), size);
+            if (begin > offset)
+            {
+                held.Add((offset, begin));
+            }
+
+            offset = Math.Max(offset, Math.Min(range.Address + range.Size, size));
+        }
+
+        if (offset < size)
+        {
+            held.Add((offset, size));
+        }
+
+        return held;
+    }
+
+    // Reads the image bytes except the not-resident ranges, which are cleared.
+    private bool ReadImageSource(ulong guestAddress, Span<byte> destination, IReadOnlyList<GuestSpan>? notResident)
+    {
+        if (notResident == null)
+        {
+            return ResidentImageBacking.TryRead(_backing, guestAddress, destination);
+        }
+
+        var read = 0;
+        foreach (var (begin, end) in HeldRanges((ulong)destination.Length, notResident))
+        {
+            destination[read..(int)begin].Clear();
+            if (!ResidentImageBacking.TryRead(_backing, guestAddress + begin, destination[(int)begin..(int)end]))
+            {
+                return false;
+            }
+
+            read = (int)end;
+        }
+
+        destination[read..].Clear();
+        return true;
     }
 
     // A GPU-side write into guest memory waits out overlapping reserved managed CPU writes (GuestWriteReservations); entered

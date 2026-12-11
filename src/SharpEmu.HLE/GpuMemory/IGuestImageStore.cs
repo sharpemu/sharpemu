@@ -12,4 +12,10 @@ public interface IGuestImageStore
     bool IsRangeUncached(ulong address, ulong size) => false;
 
     void Unregister(ulong address, ulong size);
+
+    // The guest mapped the range (again), before its contents are marked written.
+    void NoteMapped(ulong address, ulong size) { }
+
+    // Part of an unmap that was registered (mapped), before Unregister and before its views go away.
+    void NoteBackingUnmapped(ulong address, ulong size) { }
 }
