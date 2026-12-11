@@ -36,6 +36,33 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    // A kernel that reads and rewrites a whole depth HTile in place clears it (Ghost of Yotei's water shadow maps,
+    // cs 0xB25B01FF1361E795); a rewrite of part of it, or of memory that is not HTile, is not taken.
+    [Fact]
+    public void RewrittenHtile_IsClearedOnlyWhenTheWriteCoversIt()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var metadataAddress = address + 0x10000;
+        var depth = LinearRequest(address + 0x4000, 4, Format.D32Sfloat,
+            GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 4, 1);
+        depth = AsDepthTarget(depth, Format.D32Sfloat);
+        depth.Description.Metadata.Kind = MetadataKind.Htile;
+        depth.Description.Metadata.Range = new GuestSpan(metadataAddress, 0x100);
+        depth.Description.HtileClearMask = 0;
+        var depthIdentifier = harness.Acquire(ref depth);
+        harness.Worker.Run(() => harness.Images.AcquireDepthTargetView(depthIdentifier, depth));
+        Assert.False(harness.Images.IsMetadataCleared(metadataAddress, 0));
+
+        Assert.False(harness.Images.ClearRewrittenHtile(metadataAddress, 0x80));
+        Assert.False(harness.Images.IsMetadataCleared(metadataAddress, 0));
+        Assert.False(harness.Images.ClearRewrittenHtile(address + 0x8000, 0x100));
+        Assert.True(harness.Images.ClearRewrittenHtile(metadataAddress, 0x100));
+        Assert.True(harness.Images.IsMetadataCleared(metadataAddress, 0));
+        harness.Shutdown();
+    }
+
     [Theory]
     [InlineData(0x10000ul)]
     [InlineData(0x200000ul)]

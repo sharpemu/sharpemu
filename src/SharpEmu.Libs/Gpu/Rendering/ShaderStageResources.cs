@@ -73,6 +73,7 @@ public class ShaderProgramInfo
     public Pipelines.ConstantFill? ConstantFill { get; init; }
     public Pipelines.BoundedFill? BoundedFill { get; init; }
     public Pipelines.BoundedCopy? BoundedCopy { get; init; }
+    public Pipelines.HtileMaskedFill? HtileMaskedFill { get; init; }
     public bool StoresUniformValues { get; init; }
     public BufferResourceInfo[] Buffers { get; init; } = [];
     public ImageResourceInfo[] Images { get; init; } = [];

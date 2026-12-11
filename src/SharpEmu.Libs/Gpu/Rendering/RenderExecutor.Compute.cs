@@ -165,6 +165,7 @@ public sealed partial class RenderExecutor
             record.BoundedFill = DecodeBoundedFill(input, groupsX, groupsY, groupsZ, dispatchInitiator);
             record.BoundedCopy = DecodeBoundedCopy(input, groupsX, groupsY, groupsZ, dispatchInitiator);
             record.ImageClear = TryDecodeImageClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
+            record.HtileDepthClear = DecodeHtileDepthClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
             if (record.BoundedCopy is { } wordCopy && PostedWordCopyEnabled &&
                 _host.TryPostWordCopy(wordCopy.Destination, wordCopy.Source, wordCopy.Modulus, wordCopy.Words))
             {
@@ -173,6 +174,7 @@ public sealed partial class RenderExecutor
                 record.BoundedFill = null;
                 record.BoundedCopy = null;
                 record.ImageClear = null;
+                record.HtileDepthClear = null;
                 Record(record);
                 return;
             }
@@ -404,6 +406,7 @@ public sealed partial class RenderExecutor
         record.BoundedFill = DecodeBoundedFill(input, groupsX, groupsY, groupsZ, dispatchInitiator);
         record.BoundedCopy = DecodeBoundedCopy(input, groupsX, groupsY, groupsZ, dispatchInitiator);
         record.ImageClear = TryDecodeImageClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
+        record.HtileDepthClear = DecodeHtileDepthClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
         if (!serialOnly && (record.ConstantFill is not null || record.BoundedFill is not null || record.BoundedCopy is not null || record.ImageClear is not null))
         {
             _pool.Return(record);
@@ -656,6 +659,47 @@ public sealed partial class RenderExecutor
         }
 
         return probes;
+    }
+
+    // AGC's masked fill (HtileMaskedFill) is a depth clear when it zeroes the ZMask (bits 3:0) of every HTile dword it
+    // stores, so every tile reads the clear value (DB_DEPTH_CLEAR), and it stores every record of its buffer: keep and
+    // set have no ZMask bit, the buffer's records are four raw dwords (32_32_32_32_UINT, identity selects, no swizzle),
+    // and the threads that run reach the last record (groups of 64 threads, or the thread count of a dispatch that counts
+    // threads). The host takes it only over a whole registered HTile. Any other fill (one that keeps the ZMask, keeps the
+    // depth, or reaches part of the buffer) is not a clear. Only a direct dispatch is decoded: the same kernel dispatched
+    // with GPU-read counts runs unrecognized, and its HTile stays as the kernel wrote it.
+    private (ulong Address, ulong Size)? DecodeHtileDepthClear(ComputeInputInfo input, uint groupsX, uint groupsY, uint groupsZ, uint dispatchInitiator)
+    {
+        const uint ZMask = 0xF;
+        const uint IdentitySelects = 4 | (5 << 3) | (6 << 6) | (7 << 9);
+        var program = input.Stage.Program!;
+        var userData = input.Stage.Resources.UserData;
+        if (program.HtileMaskedFill is not { } fill || program.UserDataBase != 0 ||
+            fill.GroupScalarRegister != (uint)input.WorkgroupRegister || !input.GroupIdX || input.GroupIdY || input.GroupIdZ ||
+            input.ThreadsX != ImageClearWaveSize || input.ThreadsY != 1 || input.ThreadsZ != 1 || groupsY != 1 || groupsZ != 1 ||
+            Math.Max(fill.ResourceScalarRegister, Math.Max(fill.KeepScalarRegister, fill.SetScalarRegister)) + 4 > userData.Length)
+        {
+            return null;
+        }
+
+        var descriptor = BufferDescriptorWords.From(userData.AsSpan((int)fill.ResourceScalarRegister, 4));
+        if (descriptor.Stride != 4 * sizeof(uint) || descriptor.Format != BufferDescriptorWords.Format32x4UInt ||
+            descriptor.DestinationSelectXYZW != IdentitySelects || descriptor.SwizzleEnabled || descriptor.AddThreadId ||
+            descriptor.RecordCount == 0 || (ulong)groupsX * ((dispatchInitiator & DispatchInitiatorUseThreadDimensions) != 0 ? 1 : ImageClearWaveSize) <
+                descriptor.RecordCount)
+        {
+            return null;
+        }
+
+        for (var word = 0; word < 4; word++)
+        {
+            if ((userData[(int)fill.KeepScalarRegister + word] & ZMask) != 0 || (userData[(int)fill.SetScalarRegister + word] & ZMask) != 0)
+            {
+                return null;
+            }
+        }
+
+        return (descriptor.Address, (ulong)descriptor.RecordCount * descriptor.Stride);
     }
 
     // Recognizes a dispatch that fills one formatted buffer with a single value over every record.

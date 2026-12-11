@@ -184,6 +184,7 @@ internal sealed class ProgramSourceEntry
     public ConstantFill? ConstantFill { get; init; }
     public BoundedFill? BoundedFill { get; init; }
     public BoundedCopy? BoundedCopy { get; init; }
+    public HtileMaskedFill? HtileMaskedFill { get; init; }
     public bool StoresUniformValues { get; init; }
     public EmbeddedVertexFetchPlan? EmbeddedFetch { get; init; }
     public ShaderVertexInput[] VertexInputs { get; init; } = [];
@@ -1977,6 +1978,7 @@ internal sealed partial class ShaderProgramCache
             ConstantFill = source.Stage == ShaderStage.Compute ? ConstantFillDetector.Detect(program) : null,
             BoundedFill = source.Stage == ShaderStage.Compute ? BoundedFillDetector.Detect(program) : null,
             BoundedCopy = source.Stage == ShaderStage.Compute ? BoundedFillDetector.DetectCopy(program, source.Hash) : null,
+            HtileMaskedFill = source.Stage == ShaderStage.Compute ? HtileMaskedFillDetector.Detect(program) : null,
             StoresUniformValues = source.Stage == ShaderStage.Compute && GuardedStoreDetector.StoresOnlyUniformValues(program),
             EmbeddedFetch = fetch,
             VertexInputs = vertexInputs,
@@ -3207,6 +3209,7 @@ internal sealed partial class ShaderProgramCache
             ConstantFill = entry.ConstantFill,
             BoundedFill = entry.BoundedFill,
             BoundedCopy = entry.BoundedCopy,
+            HtileMaskedFill = entry.HtileMaskedFill,
             StoresUniformValues = entry.StoresUniformValues,
             Buffers = buffers,
             Images = images,

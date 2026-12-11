@@ -386,6 +386,14 @@ internal sealed partial class RenderRecorder
             return true;
         }
 
+        // AGC clears a depth surface's HTile with a masked fill that zeroes every tile's ZMask in place (Ghost of Yotei's
+        // shadow maps, cs 0xB25B01FF1361E795; RenderExecutor.DecodeHtileDepthClear). The kernel still runs, and the host
+        // records the clear for the next bind of the depth target when the buffer covers a registered HTile.
+        if (record.HtileDepthClear is { } htile)
+        {
+            _ = _host.ClearRewrittenHtile(htile.Address, htile.Size);
+        }
+
         if (record.ConstantFill is { } fill)
         {
             var consumed = _host.TryClearImageFromBuffer(fill.Address, fill.Size, fill.Value) ||

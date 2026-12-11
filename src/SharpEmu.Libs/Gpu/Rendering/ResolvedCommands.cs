@@ -264,6 +264,8 @@ internal sealed class ResolvedDispatch
     public ConstantFillCandidate? BoundedFill;
     public BoundedCopyCandidate? BoundedCopy;
     public ComputeImageClear? ImageClear;
+    // The HTile range a masked fill clears the depth of (RenderExecutor.DecodeHtileDepthClear).
+    public (ulong Address, ulong Size)? HtileDepthClear;
     public bool HasStorageWrites;
 
     public void Reset()
@@ -287,6 +289,7 @@ internal sealed class ResolvedDispatch
         BoundedFill = null;
         BoundedCopy = null;
         ImageClear = null;
+        HtileDepthClear = null;
         HasStorageWrites = false;
     }
 }
