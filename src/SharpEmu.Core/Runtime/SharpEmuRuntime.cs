@@ -919,7 +919,6 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
 
                 mergedImportCount += MergeImportStubs(importStubs, moduleImage.ImportStubs, modulePath);
                 mergedSymbolCount += MergeRuntimeSymbols(runtimeSymbols, moduleImage.RuntimeSymbols);
-                InstallNativePluginCompatibilityHooks(importStubs, moduleImage, modulePath);
                 var moduleHandle = RegisterLoadedModule(modulePath, moduleImage, isMain: false, isSystemModule: false);
                 var moduleName = Path.GetFileName(modulePath);
                 var startAtBoot = moduleEntry.StartAtBoot ||
@@ -994,7 +993,6 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
                 var candidateRuntimeSymbols = new Dictionary<string, ulong>(activeRuntimeSymbols, StringComparer.Ordinal);
                 _ = MergeImportStubs(candidateImportStubs, moduleImage.ImportStubs, modulePath);
                 _ = MergeRuntimeSymbols(candidateRuntimeSymbols, moduleImage.RuntimeSymbols);
-                InstallNativePluginCompatibilityHooks(candidateImportStubs, moduleImage, modulePath);
 
                 string? installError = null;
                 if (_cpuDispatcher is not CpuDispatcher dispatcher ||
@@ -1114,28 +1112,6 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         }
 
         return false;
-    }
-
-    private static void InstallNativePluginCompatibilityHooks(
-        IDictionary<ulong, string> importStubs,
-        SelfImage moduleImage,
-        string modulePath)
-    {
-        if (!string.Equals(Path.GetFileName(modulePath), "libfmod.prx", StringComparison.OrdinalIgnoreCase))
-        {
-            return;
-        }
-
-        ReadOnlySpan<string> compatibilityNids = ["uPLTdl3psGk"];
-        foreach (var nid in compatibilityNids)
-        {
-            if (moduleImage.RuntimeSymbols.TryGetValue(nid, out var address) && address >= 0x10000)
-            {
-                importStubs[address] = nid;
-                Console.Error.WriteLine(
-                    $"[RUNTIME] Installed FMOD compatibility hook: {nid} -> 0x{address:X16}");
-            }
-        }
     }
 
     private void RebindImportedDataSymbols(
