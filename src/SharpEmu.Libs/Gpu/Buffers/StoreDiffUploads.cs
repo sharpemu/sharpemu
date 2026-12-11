@@ -216,6 +216,48 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
             ArrayPool<byte>.Shared.Return(shadow);
     }
 
+    // A shadow must say what the cache buffer holds, since the next diff sends only the bytes that differ from it. The
+    // shadow is the snapshot Apply took, but the uploader stages the chosen bytes from guest memory again, later. A
+    // guest store in between that is undone before the next diff (an allocation fill, then the same record again)
+    // would leave staged bytes the shadow does not know, and that diff, finding guest memory equal to the shadow, would
+    // never send the record. So the staged bytes of every shadowed page are taken from its shadow before the copy is
+    // recorded; a store after the snapshot has dirtied the page again and goes with the next diff. Only the bytes Apply
+    // chose can be on a shadowed page: a page it uploaded in part has no shadow.
+    public void StageFromShadows(ulong bufferAddress, GpuBuffer source, ReadOnlySpan<BufferCopy> regions)
+    {
+        if (!Enabled || Volatile.Read(ref _trackedCount) == 0 || !source.IsMapped)
+            return;
+
+        lock (_lock)
+        {
+            if (_shadows.Count == 0)
+                return;
+
+            foreach (var copy in regions)
+            {
+                var address = bufferAddress + copy.DstOffset;
+                var end = address + copy.Size;
+                if (end <= _trackedMin || address > _trackedMax + PageBytes)
+                    continue;
+
+                for (var cursor = address; cursor < end;)
+                {
+                    var page = cursor & ~PageMask;
+                    var pieceEnd = Math.Min(end, page + PageBytes);
+                    if (_shadows.TryGetValue(page, out var shadow))
+                    {
+                        var length = (int)(pieceEnd - cursor);
+                        var staged = copy.SrcOffset + (cursor - address);
+                        shadow.AsSpan((int)(cursor - page), length).CopyTo(source.MappedRange(staged, length));
+                        source.Flush(staged, (ulong)length);
+                    }
+
+                    cursor = pieceEnd;
+                }
+            }
+        }
+    }
+
     // Guest memory just received downloaded bytes: they are what the CPU sees now, not a CPU change to upload.
     public void NoteDownloaded(ulong address, ReadOnlySpan<byte> bytes)
     {
