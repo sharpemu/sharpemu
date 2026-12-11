@@ -160,8 +160,15 @@ public interface IRenderHost
 
     bool TryReadGuest(ulong address, Span<byte> destination);
 
-    // The part of the range that is mapped from its start; zero when the start is unmapped.
+    // The part of the range that is mapped from its start.
     ulong ClampMappedSize(ulong address, ulong size);
+
+    // Index fetches may be skipped when there is no mapping at the start.
+    internal ulong ClampMappedIndexSize(ulong address, ulong size) => ClampMappedSize(address, size);
+
+    // Whether GPU work may have written the range (or may still write it before the reader runs): false only when its
+    // guest bytes are the ones the GPU would read, so the CPU can read them now without waiting for the GPU.
+    bool MayHoldGpuWrites(ulong address, ulong size) => true;
 
     ResourceSlotIdentifier FindImage(ref ImageRequest request, bool exactFormat);
     ResourceSlotIdentifier FindAttachment(ref ImageRequest request, ref Extent2D extent, bool exactFormat);
@@ -264,6 +271,15 @@ public interface IRenderHost
     // One indexed draw whose counts the GPU reads from the buffer (VkDrawIndexedIndirectCommand layout).
     bool CanShareIndexedBindings(IPreparedBindings stage, ReadOnlySpan<ColorTargetState> colors, in DepthAttachmentState depth) => false;
 
+    // True when the host guards GPU-read indirect draw/dispatch arguments via a compute clamp pass.
+    bool GuardsIndirectArguments => false;
+
+    // Clamps and copies one or more GPU-read indexed indirect draw argument structs into scratch slots before Graphics bindings commit.
+    BufferBinding GuardIndirectIndexedDraw(BufferBinding arguments, uint boundIndexRange, ReadOnlySpan<uint> offsets) => arguments;
+
+    // Clamps and copies one GPU-read non-indexed indirect draw argument struct into a scratch slot before Graphics bindings commit.
+    BufferBinding GuardIndirectDraw(BufferBinding arguments) => arguments;
+
     void DrawIndexedIndirect(BufferBinding arguments) =>
         throw new NotSupportedException("The render host does not draw from indirect arguments.");
 
@@ -278,12 +294,22 @@ public interface IRenderHost
 
     void Dispatch(uint groupsX, uint groupsY, uint groupsZ);
 
+    // Clamps and copies GPU-read indirect dispatch arguments into a scratch slot before Compute bindings commit.
+    BufferBinding GuardIndirectDispatch(IIndirectDispatchArguments? arguments, ulong argumentsAddress,
+        ReadOnlySpan<int> physicalAxisOfLogical) => default;
+
+    // Executes vkCmdDispatchIndirect from pre-guarded scratch arguments.
+    void DispatchIndirect(BufferBinding arguments) =>
+        throw new NotSupportedException("The render host does not dispatch from indirect arguments.");
+
     // Executes a dispatch from three uint32 group counts in guest memory when the backend can
     // consume the guest buffer directly. Backends without native indirect dispatch return false.
     bool TryDispatchIndirect(ulong argumentsAddress, ReadOnlySpan<int> physicalAxisOfLogical);
 
     // Registers three uint32 argument words before binding; call Rebind after resource preparation. A backend that
-    // returns null takes the dispatch through TryDispatchIndirect(ulong, ...) or the direct dispatch fallback.
+    // returns null takes the dispatch through TryDispatchIndirect(ulong, ...) or the direct dispatch fallback. Only the GPU
+    // knows these counts (fetched ones go through PrepareFetchedDispatchArguments), so the dispatch may run no group: the
+    // resource preparation that follows does not fail on a range that starts in unmapped memory.
     IIndirectDispatchArguments? PrepareIndirectDispatchArguments(ulong argumentsAddress) => null;
 
     internal IIndirectDispatchArguments PrepareFetchedDispatchArguments(byte[] words) =>

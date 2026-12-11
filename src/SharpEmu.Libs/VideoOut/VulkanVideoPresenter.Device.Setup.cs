@@ -59,6 +59,8 @@ internal static unsafe partial class VulkanVideoPresenter
         private bool _supportsPipelineBinaries;
         private uint _maxColorAttachments;
         private bool _storageImageMultisample;
+        // drawIndirectFirstInstance is enabled: the indirect argument guard keeps a nonzero firstInstance.
+        private bool _drawIndirectFirstInstance;
         internal Device _device;
         private PipelineCache _pipelineCache;
         private string? _pipelineCachePath;
@@ -1073,7 +1075,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 DepthClamp = supportedFeatures.DepthClamp,
                 SampleRateShading = supportedFeatures.SampleRateShading,
                 SamplerAnisotropy = supportedFeatures.SamplerAnisotropy,
-                DrawIndirectFirstInstance = supportedFeatures.DrawIndirectFirstInstance,
+                DrawIndirectFirstInstance = _drawIndirectFirstInstance = supportedFeatures.DrawIndirectFirstInstance,
             };
 
             if (!supportedFeatures.SampleRateShading)

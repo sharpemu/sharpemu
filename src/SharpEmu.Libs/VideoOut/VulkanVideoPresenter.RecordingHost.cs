@@ -74,6 +74,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public bool TryReadGuest(ulong address, Span<byte> destination) => ((ICommandStreamHost)_presenter).TryReadGuest(address, destination);
 
+        public bool MayHoldGpuWrites(ulong address, ulong size) => ((ICommandStreamHost)_presenter).HasGpuWrittenCommandData(address, size);
+
         public Exception Fatal(string message) => ((ICommandStreamHost)_presenter).Fatal(message);
 
         public void TraceDrawTarget(string disposition, ulong address, ulong pixelShaderAddress, ulong vertexShaderAddress) =>

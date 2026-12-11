@@ -880,6 +880,21 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         }
 
         var pipeline = ResolvePipeline(record, ref state, vertexInput, state.PixelActive ? pixelInput : null);
+        // Guard GPU-read indirect draw arguments before binding Graphics state or opening dynamic rendering,
+        // because the clamp pass executes a compute dispatch with its own push constants outside rendering.
+        // The guard covers every record of a run (IndirectOffsets, one slot each). Whether the run is drawn whole is
+        // decided once, where it is drawn: the guard ends the rendering scope, which publishes a packed or mixed-sample
+        // attachment, so CanShareIndexedBindings can answer differently here than there.
+        var guarded = false;
+        var drawIndirectArguments = indirectArguments;
+        if (meshInput is null && emission.IndirectArgumentsAddress != 0 && _host.GuardsIndirectArguments)
+        {
+            guarded = true;
+            drawIndirectArguments = emission.Indexed
+                ? _host.GuardIndirectIndexedDraw(indirectArguments, draw.Count, record.IndirectOffsets)
+                : _host.GuardIndirectDraw(indirectArguments);
+        }
+
         if (record.SetBindDebug)
         {
             SetDrawDebugPhase(submitId, in draw, 0x100);
@@ -949,17 +964,23 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 (pixelBindings is null || _host.CanShareIndexedBindings(pixelBindings, targets, in state.Depth));
             if (issuedRun)
             {
-                foreach (var offset in record.IndirectOffsets!)
-                    _host.DrawIndexedIndirect(indirectArguments with { Offset = indirectArguments.Offset + offset });
+                // A guarded run draws the guard's slots; only a host without the guard draws the guest's records.
+                for (var index = 0; index < record.IndirectOffsets!.Length; index++)
+                {
+                    _host.DrawIndexedIndirect(guarded
+                        ? drawIndirectArguments with { Offset = drawIndirectArguments.Offset + (ulong)index * IndirectArgumentGuard.SlotBytes }
+                        : indirectArguments with { Offset = indirectArguments.Offset + record.IndirectOffsets[index] });
+                }
             }
             else
             {
-                _host.DrawIndexedIndirect(indirectArguments);
+                // The first record (offset 0), from its guarded slot; RecordDraw records the others one at a time.
+                _host.DrawIndexedIndirect(drawIndirectArguments);
             }
         }
         else if (emission.IndirectArgumentsAddress != 0)
         {
-            _host.DrawIndirect(indirectArguments);
+            _host.DrawIndirect(drawIndirectArguments);
         }
         else if (record.Kind == ResolvedDrawKind.Tessellation)
         {
@@ -1216,7 +1237,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     private bool TryReplayDraw(ResolvedDraw record, ref DrawState state, bool inPlace, VertexInputInfo vertexInput, PixelInputInfo pixelInput,
         in IndexSource indexSource, in DrawEmission emission, in DrawCall draw)
     {
-        if (record.IndirectOffsets is not null || !DrawReplayEnabled || !_replayValid || !inPlace || record.Kind != ResolvedDrawKind.Draw || record.WritesMemory ||
+        if (record.IndirectOffsets is not null || (emission.IndirectArgumentsAddress != 0 && _host.GuardsIndirectArguments) ||
+            !DrawReplayEnabled || !_replayValid || !inPlace || record.Kind != ResolvedDrawKind.Draw || record.WritesMemory ||
             record.WriteStages != PipelineStageFlags.None || record.IndexedTrace is not null || MeshDrawTrace.Active)
         {
             return false;

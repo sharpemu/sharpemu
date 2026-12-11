@@ -1416,7 +1416,7 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 if ((found && !range.Written) || !range.Planned || range.Size == 0 ||
                     range.Base >= PageOwnerTable.AddressSpaceSize || range.Size > PageOwnerTable.AddressSpaceSize - range.Base ||
-                    (!range.Written && !CanReadDeviceAddressRange(range.Base)))
+                    ((!range.Written || _preparation is { GpuCountedDispatch: true }) && !CanReadDeviceAddressRange(range.Base)))
                 {
                     continue;
                 }
@@ -2295,6 +2295,14 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
 
                 if (range.Size == 0)
+                {
+                    continue;
+                }
+
+                // A dispatch of counts only the GPU knows may run no group (the indirect guard zeroes counts past the device's),
+                // so a range that starts unmapped binds nothing, written or not, instead of failing the dispatch before the GPU
+                // decides whether it runs. The page table drops the loads and stores a running shader makes there.
+                if (_preparation is { GpuCountedDispatch: true } && !CanReadDeviceAddressRange(range.Base))
                 {
                     continue;
                 }

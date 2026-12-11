@@ -22,9 +22,10 @@ internal static unsafe partial class VulkanVideoPresenter
 
         // On the render thread the arguments register before the stage's resources, so no later acquisition can merge an
         // owner the dispatch binds. A render worker never merges an owner: its arguments are acquired with the dispatch.
+        // Only the GPU knows these counts, and the preparation binds the stage's resources knowing that (GpuCountedDispatch).
         public IIndirectDispatchArguments PrepareIndirectDispatchArguments(ulong argumentsAddress)
         {
-            _ = RequirePreparation();
+            RequirePreparation().GpuCountedDispatch = true;
             return _worker ? new SliceDispatchArguments(argumentsAddress) : new PreparedDispatchArguments(this, argumentsAddress);
         }
 

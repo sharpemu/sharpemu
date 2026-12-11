@@ -397,6 +397,60 @@ internal sealed class RecordingRenderHost : IRenderHost
     public void DrawIndexed(uint indexCount, uint instanceCount, uint firstIndex, int vertexOffset, uint firstInstance) =>
         Calls.Add($"draw_indexed {indexCount} {instanceCount} {firstIndex} {vertexOffset} {firstInstance}");
 
+    public bool GuardsIndirectArguments { get; set; }
+
+    // Whether GPU work may have written a range the executor asks about (IRenderHost.MayHoldGpuWrites).
+    public bool GpuWrittenRanges { get; set; } = true;
+
+    public bool MayHoldGpuWrites(ulong address, ulong size) => GpuWrittenRanges;
+
+    public bool ShareIndexedBindings { get; set; }
+
+    // The answer CanShareIndexedBindings gives once an indexed guard pass ran: the presenter's guard ends the rendering
+    // scope, which publishes a packed or mixed-sample attachment the draw reads.
+    public bool? ShareIndexedBindingsAfterGuard { get; set; }
+
+    public ulong GuardScratchHandle { get; set; } = 0x7700_0000;
+
+    private ulong _guardScratchOffset;
+
+    public bool CanShareIndexedBindings(IPreparedBindings stage, ReadOnlySpan<ColorTargetState> colors, in DepthAttachmentState depth) =>
+        ShareIndexedBindings;
+
+    public BufferBinding GuardIndirectIndexedDraw(BufferBinding arguments, uint boundIndexRange, ReadOnlySpan<uint> offsets)
+    {
+        var count = offsets.IsEmpty ? 1 : offsets.Length;
+        var offset = _guardScratchOffset;
+        _guardScratchOffset += (ulong)count * IndirectArgumentGuard.SlotBytes;
+        Calls.Add($"guard_indexed bound={boundIndexRange} count={count} src={arguments.Handle:X}:{arguments.Offset:X} -> {GuardScratchHandle:X}:{offset:X}");
+        if (ShareIndexedBindingsAfterGuard is { } after)
+        {
+            ShareIndexedBindings = after;
+        }
+
+        return new BufferBinding(GuardScratchHandle, offset);
+    }
+
+    public BufferBinding GuardIndirectDraw(BufferBinding arguments)
+    {
+        var offset = _guardScratchOffset;
+        _guardScratchOffset += IndirectArgumentGuard.SlotBytes;
+        Calls.Add($"guard_draw src={arguments.Handle:X}:{arguments.Offset:X} -> {GuardScratchHandle:X}:{offset:X}");
+        return new BufferBinding(GuardScratchHandle, offset);
+    }
+
+    public BufferBinding GuardIndirectDispatch(IIndirectDispatchArguments? arguments, ulong argumentsAddress,
+        ReadOnlySpan<int> physicalAxisOfLogical)
+    {
+        var offset = _guardScratchOffset;
+        _guardScratchOffset += IndirectArgumentGuard.SlotBytes;
+        Calls.Add($"guard_dispatch addr={argumentsAddress:X} axes={physicalAxisOfLogical[0]},{physicalAxisOfLogical[1]},{physicalAxisOfLogical[2]} -> {GuardScratchHandle:X}:{offset:X}");
+        return new BufferBinding(GuardScratchHandle, offset);
+    }
+
+    public void DispatchIndirect(BufferBinding arguments) =>
+        Calls.Add($"dispatch_indirect {arguments.Handle:X}:{arguments.Offset:X}");
+
     public void DrawIndexedIndirect(BufferBinding arguments) =>
         Calls.Add($"draw_indexed_indirect {arguments.Handle:X}:{arguments.Offset:X}");
 
