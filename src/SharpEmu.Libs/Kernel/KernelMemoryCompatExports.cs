@@ -6325,6 +6325,7 @@ public static partial class KernelMemoryCompatExports
         var processedOutAddress = ctx[CpuRegister.Rdx];
         var processedCount = 0;
         var result = (int)OrbisGen2Result.ORBIS_GEN2_OK;
+        CarveBatchMapRuns(ctx, flags, entriesAddress, entryCount);
 
         for (var index = 0; index < entryCount; index++)
         {
@@ -6391,6 +6392,55 @@ public static partial class KernelMemoryCompatExports
         }
 
         return result;
+    }
+
+    // A host view can only be unmapped whole, so a fixed map over part of a larger mapping unmaps all of it and maps the
+    // rest again. A batch that maps pages one by one over a large mapping (a streaming pool) would pay that for every
+    // entry, each time for the whole rest of the mapping. Each run of adjacent entries is cut out once here, and the
+    // entries then map into reserved space. Only when every entry is a fixed direct map that will pass its checks, so a
+    // failing batch leaves the mappings after the failed entry as they were.
+    private static void CarveBatchMapRuns(CpuContext ctx, int flags, ulong entriesAddress, int entryCount)
+    {
+        if ((flags & OrbisKernelMapFixed) == 0 || (flags & 0x80) != 0 || entryCount < 2 || entryCount > 4096)
+            return;
+        var entries = new BatchMapEntry[entryCount];
+        for (var index = 0; index < entryCount; index++)
+        {
+            if (!TryReadBatchMapEntry(ctx, entriesAddress + (ulong)(index * OrbisKernelBatchMapEntrySize), out var entry) ||
+                entry.Operation != OrbisKernelMapOpMapDirect || !IsValidMapRange(entry.Length, 0) ||
+                entry.Start == 0 || !IsAligned(entry.Start, OrbisPageSize) || entry.Start > ulong.MaxValue - entry.Length ||
+                (long)entry.Offset < 0 || !IsAligned(entry.Offset, OrbisPageSize) ||
+                (entry.Protection & OrbisProtCpuExec) != 0 || !TryDecodeMappedProtection(entry.Protection, out _))
+                return;
+            entries[index] = entry;
+        }
+
+        Array.Sort(entries, static (left, right) => left.Start.CompareTo(right.Start));
+        lock (_memoryGate)
+        {
+            var space = ResolveBackingSpace(ctx);
+            if (space is null)
+                return;
+            foreach (var entry in entries)
+                if (!HasPhysicalSpan(entry.Offset, entry.Length))
+                    return;
+            for (var index = 0; index < entries.Length;)
+            {
+                var start = entries[index].Start;
+                var end = start + entries[index].Length;
+                var longest = entries[index].Length;
+                while (++index < entries.Length && entries[index].Start <= end)
+                {
+                    end = Math.Max(end, entries[index].Start + entries[index].Length);
+                    longest = Math.Max(longest, entries[index].Length);
+                }
+
+                // Mappings no longer than an entry are replaced whole by the entries, which costs nothing extra.
+                if (GetMappingSlices(start, end - start, clip: false).Any(region => !region.IsReserved && region.Length > longest) &&
+                    !TryReplaceWithHole(space, start, end - start, noOverwrite: false))
+                    return;
+            }
+        }
     }
 
     internal static int InvokeKernelMemoryOperation(

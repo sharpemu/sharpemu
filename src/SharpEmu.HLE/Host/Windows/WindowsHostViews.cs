@@ -82,9 +82,27 @@ internal sealed unsafe partial class WindowsHostViews : IHostViewMemory
         return true;
     }
 
-    public bool CommitBacking(HostBackingObject backing, ulong offset, ulong size) =>
-        !backing.DemandCommitted || (offset < backing.Size && size <= backing.Size - offset &&
-            (size == 0 || VirtualAlloc((void*)(backing.AliasBase + offset), (nuint)size, MEM_COMMIT, PAGE_READWRITE) != null));
+    // Nothing decommits a backing's pages, so a range committed once stays committed. Committing it again costs time
+    // that grows with its size, and a partial unmap maps the rest of a large view again, so the range is committed once.
+    public bool CommitBacking(HostBackingObject backing, ulong offset, ulong size)
+    {
+        if (!backing.DemandCommitted)
+            return true;
+        if (offset >= backing.Size || size > backing.Size - offset)
+            return false;
+        if (size == 0)
+            return true;
+        lock (backing.Committed)
+        {
+            if (backing.Committed.Contains(offset, size))
+                return true;
+            backing.NativeCommits++;
+            if (VirtualAlloc((void*)(backing.AliasBase + offset), (nuint)size, MEM_COMMIT, PAGE_READWRITE) == null)
+                return false;
+            backing.Committed.Add(offset, size);
+            return true;
+        }
+    }
 
     public ulong ReserveHole(ulong address, ulong size)
     {
