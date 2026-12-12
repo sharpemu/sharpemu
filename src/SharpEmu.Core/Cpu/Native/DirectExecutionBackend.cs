@@ -3686,6 +3686,11 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 		if (instruction.Code is Code.Mov_r32_rm32 or Code.Mov_r64_rm64 or Code.Xor_r32_rm32 or Code.Xor_r64_rm64 &&
 			TryPatchStackCanaryInstruction((nint)source, source, instruction.Length))
 			return new TlsPatchCounts(0, 0, 1);
+
+		if (instruction.Code == Code.Mov_r64_rm64 && instruction.MemoryDisplacement64 != 0 &&
+			instruction.Length - prefixLength == 9 &&
+			TryPatchTlsLoadInstruction((nint)(source + prefixLength), source + prefixLength, 9))
+			return new TlsPatchCounts(1, 0, 0);
 		return default;
 	}
 
@@ -3758,17 +3763,19 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
         // Leave preceding bytes intact. They can be prefixes or another instruction's operands.
         if (availableLength < MinTlsPatchInstructionBytes || source[0] != 0x64 ||
             (source[1] & 0xFB) != 0x48 || source[2] != 0x8B ||
-            (source[3] & 0xC7) != 0x04 || source[4] != 0x25 || *(int*)(source + 5) != 0)
+            (source[3] & 0xC7) != 0x04 || source[4] != 0x25)
             return false;
 
         var destinationRegister = ((source[3] >> 3) & 7) | ((source[1] & 4) != 0 ? 8 : 0);
         if (destinationRegister == 4)
             return false;
-        return PatchTlsLoadInstruction(address, 9, destinationRegister);
+        return PatchTlsLoadInstruction(address, 9, destinationRegister, *(int*)(source + 5));
     }
 
-    private unsafe bool PatchTlsLoadInstruction(nint address, int instructionLength, int destinationRegister)
+    private unsafe bool PatchTlsLoadInstruction(nint address, int instructionLength, int destinationRegister, int displacement)
     {
+        Span<byte> fieldLoad = stackalloc byte[8];
+        var fieldLoadLength = EncodeTlsFieldLoad(fieldLoad, destinationRegister, displacement);
         // The first 64 Win64 TLS slots live directly in the TEB. Preserve the MOV, its
         // destination, flags and stack, including the 128 bytes below a guest leaf's RSP.
         if (OperatingSystem.IsWindows() && _guestTlsBaseTlsIndex < 64)
@@ -3777,7 +3784,21 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
             new ReadOnlySpan<byte>((void*)address, instructionLength).CopyTo(load);
             load[0] = 0x65;
             System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(load[5..], 0x1480 + 8 * _guestTlsBaseTlsIndex);
-            return WriteTlsInstruction(address, load);
+            if (fieldLoadLength == 0)
+                return WriteTlsInstruction(address, load);
+
+            var inlineJumpOffset = instructionLength + fieldLoadLength;
+            var inlineStubSize = inlineJumpOffset + 5;
+            nint inlineStub = AllocateTlsLoadStub(address, inlineStubSize);
+            if (inlineStub == 0) return false;
+            Span<byte> inlineCode = new((void*)inlineStub, inlineStubSize);
+            load.CopyTo(inlineCode);
+            fieldLoad[..fieldLoadLength].CopyTo(inlineCode[instructionLength..]);
+            inlineCode[inlineJumpOffset] = 0xe9;
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(
+                inlineCode[(inlineJumpOffset + 1)..],
+                checked((int)(address + instructionLength - (inlineStub + inlineStubSize))));
+            return FinishTlsLoadStub(address, instructionLength, inlineStub, inlineStubSize);
         }
 
         var handler = _tlsHandlerAddress;
@@ -3789,7 +3810,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
         }
         // On hosts without an inline slot, jump to a per-site stub before touching the
         // stack. Even the return address from an in-place CALL would overwrite a leaf local.
-        const int stubSize = 32;
+        var stubSize = (32 + fieldLoadLength + 7) & ~7;
         nint stub = AllocateTlsLoadStub(address, stubSize);
         if (stub == 0) return false;
         Span<byte> code = new((void*)stub, stubSize);
@@ -3800,11 +3821,38 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
             0xe9, 0, 0, 0, 0                                      // jmp after guest MOV
         ];
         template.CopyTo(code);
-        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(code[20..], checked((int)(address + instructionLength - (stub + 24))));
-        System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(code[24..], (long)handler);
+        var jumpOffset = template.Length - 5;
+        fieldLoad[..fieldLoadLength].CopyTo(code[jumpOffset..]);
+        jumpOffset += fieldLoadLength;
+        code[jumpOffset] = 0xe9;
+        var handlerOffset = jumpOffset + 5;
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(code[7..], handlerOffset - 11);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(code[(jumpOffset + 1)..], checked((int)(address + instructionLength - (stub + handlerOffset))));
+        System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(code[handlerOffset..], (long)handler);
+        return FinishTlsLoadStub(address, instructionLength, stub, stubSize);
+    }
+
+    private static int EncodeTlsFieldLoad(Span<byte> code, int register, int displacement)
+    {
+        if (displacement == 0)
+            return 0;
+
+        var low = register & 7;
+        var length = 0;
+        code[length++] = (byte)(0x48 | (register >= 8 ? 0x05 : 0));
+        code[length++] = 0x8b;
+        code[length++] = (byte)(0x80 | (low << 3) | low);
+        if (low == 4)
+            code[length++] = 0x24;
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(code[length..], displacement);
+        return length + sizeof(int);
+    }
+
+    private unsafe bool FinishTlsLoadStub(nint address, int instructionLength, nint stub, int stubSize)
+    {
         uint old = 0;
-        if (!VirtualProtect((void*)stub, stubSize, 32u, &old)) return false;
-        FlushInstructionCache(GetCurrentProcess(), (void*)stub, stubSize);
+        if (!VirtualProtect((void*)stub, (nuint)stubSize, 32u, &old)) return false;
+        FlushInstructionCache(GetCurrentProcess(), (void*)stub, (nuint)stubSize);
 
         Span<byte> patch = stackalloc byte[instructionLength];
         patch.Fill(0x90);
