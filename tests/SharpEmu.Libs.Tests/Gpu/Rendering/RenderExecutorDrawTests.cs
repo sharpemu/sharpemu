@@ -664,6 +664,25 @@ public sealed class RenderExecutorDrawTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NggPassthroughWithAnExportStageAndPrimitiveGroupsUsesVertexDraws(bool indexed)
+    {
+        _pipelines.MeshShadersSupported = true;
+        var banks = Banks();
+        banks.Context.ShaderStages = 0x02012010;
+        banks.Context.ShaderInterface.PrimitiveShaderSubgroupControl = 1;
+        banks.Context.ShaderInterface.MaxOutputPerSubgroup = 128;
+        banks.Context.ShaderInterface.GeometryOutputPrimitiveType = 3;
+
+        if (indexed) _executor.DrawIndexed(1, banks, Indexed(6));
+        else _executor.DrawAuto(1, banks, Auto(6));
+
+        Assert.Contains("get_graphics_programs pixelActive=True", _pipelines.Calls);
+        Assert.Contains(_host.Calls, call => call.StartsWith(indexed ? "draw_indexed " : "draw ", StringComparison.Ordinal));
+    }
+
+    [Theory]
     [InlineData(0x2000u, false)]
     [InlineData(0x2000u, true)]
     [InlineData(0x2030u, false)]

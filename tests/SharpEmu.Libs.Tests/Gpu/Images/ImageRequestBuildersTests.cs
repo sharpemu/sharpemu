@@ -285,6 +285,25 @@ public sealed class ImageRequestBuildersTests : IClassFixture<HeadlessVulkanFixt
     }
 
     [Fact]
+    public void ColorTarget_TwoDimensionalViewDoesNotIncludeTrailingSurfaceLayers()
+    {
+        var words = RegisterWords.Color(Base, 1920, 1080, GuestTileMode.RenderTarget, depth: 1);
+        var one = ImageRequestBuilders.ColorTarget(words, 0xF, 0, false)!.Value;
+        var two = ImageRequestBuilders.ColorTarget(words with { View = 1u << 13 }, 0xF, 0, false)!.Value;
+        var later = ImageRequestBuilders.ColorTarget(words with { View = (1u << 13) | 1u }, 0xF, 0, false)!.Value;
+
+        Assert.Equal(new SubresourceCount(1, 1), one.Request.Description.Resources);
+        Assert.Equal(1u, one.Request.View.LayerCount);
+        Assert.Equal(0x870000UL, one.BackingSize);
+        Assert.Equal(new SubresourceCount(1, 2), two.Request.Description.Resources);
+        Assert.Equal(2u, two.Request.View.LayerCount);
+        Assert.Equal(0x10E0000UL, two.BackingSize);
+        Assert.Equal(1u, later.BaseArrayLayer);
+        Assert.Equal(1u, later.Request.View.LayerCount);
+        Assert.Equal(0x10E0000UL, later.BackingSize);
+    }
+
+    [Fact]
     public void ColorTarget_VolumeAcceptsExclusiveSliceMax()
     {
         var words = RegisterWords.Color(

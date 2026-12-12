@@ -115,6 +115,29 @@ public sealed partial class GuestImageCacheTests
         Assert.True(harness.Image(aliasId).Description.IsBlock);
     }
 
+    [Fact]
+    public void SliceColorTargetLookup_LeavesCompressedBackingReplacementToTheRenderThread()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var compressed = CompressedTexture(address);
+        var compressedId = harness.Acquire(ref compressed);
+        harness.MarkGpuWritten(compressedId);
+        var target = AsColorTarget(BlockAliasStorage(address));
+
+        Assert.False(harness.Images.TryFindImageForSlice(ref target, false, out _));
+        Assert.False(harness.Images.TryPrepareColorTargetViewForSlice(compressedId, target, out _));
+
+        var targetId = harness.Acquire(ref target);
+        Assert.NotEqual(compressedId, targetId);
+        Assert.False(harness.Image(targetId).Description.IsBlock);
+        Assert.True(harness.Images.TryFindImageForSlice(ref target, false, out var workerId));
+        Assert.Equal(targetId, workerId);
+        Assert.True(harness.Images.TryPrepareColorTargetViewForSlice(workerId, target, out _));
+        harness.Shutdown();
+    }
+
     // A render target whose pixels are as large as the blocks of a compressed texture the guest later puts in the
     // same memory (8 bytes: R16G16B16A16 pixels, BC1 blocks). The texture grows out of the target and takes its uses,
     // but its guest bytes have the texture layout: planning them as a colour target stopped the game.

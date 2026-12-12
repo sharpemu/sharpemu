@@ -121,6 +121,23 @@ public sealed class Gen5InterpolationParameterTests
     }
 
     [Fact]
+    public void LastProvokingVertex_FlatP10UsesTheNativeFlatInput()
+    {
+        var request = Request(0, false, lastProvokingVertex: true);
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var instructions = Instructions(shader.Spirv);
+        Assert.DoesNotContain(instructions, instruction => instruction.Opcode == SpirvOp.Capability &&
+            instruction.Operands[0] == (uint)SpirvCapability.FragmentBarycentricKhr);
+        var input = Assert.Single(instructions, instruction => instruction.Opcode == SpirvOp.Decorate &&
+            instruction.Operands[1] == (uint)SpirvDecoration.Location).Operands[0];
+        Assert.Contains(instructions, instruction => instruction.Opcode == SpirvOp.Decorate &&
+            instruction.Operands[0] == input && instruction.Operands[1] == (uint)SpirvDecoration.Flat);
+        Assert.Contains(instructions, instruction => instruction.Opcode == SpirvOp.Load && instruction.Operands[2] == input);
+        Assert.DoesNotContain(instructions, instruction => instruction.Opcode == SpirvOp.FSub);
+        ValidateWhenAvailable(shader.Spirv);
+    }
+
+    [Fact]
     public void ProvokingVertexMove_UsesAFlatInputWithoutPerVertexSupport()
     {
         var request = Request(2, false, inputCntl: 0x1, supportsPerVertex: false);
@@ -358,7 +375,7 @@ public sealed class Gen5InterpolationParameterTests
     private static ShaderCompileRequest Request(
         uint selector, bool custom, uint inputs = 2, string opcode = "VInterpMovF32",
         uint inputCntl = 0x401, bool supportsPerVertex = true, uint? enabledInputs = null, bool frontFaceAllBits = false,
-        bool perPixelSamples = false)
+        bool perPixelSamples = false, bool lastProvokingVertex = false)
     {
         var interpolation = new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Vintrp, opcode,
             [selector], [Gen5Operand.Vector(selector)], [Gen5Operand.Vector(4)], new Gen5InterpolationControl(1, 2));
@@ -373,6 +390,7 @@ public sealed class Gen5InterpolationParameterTests
             SupportsPerVertexPixelInputs = supportsPerVertex,
             PixelFrontFaceAllBits = frontFaceAllBits,
             PixelPerPixelSampleInputs = perPixelSamples,
+            PixelProvokingVertexLast = lastProvokingVertex,
         };
     }
 

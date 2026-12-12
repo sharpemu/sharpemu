@@ -127,6 +127,36 @@ public sealed class ProgramInputDependenciesTests : IDisposable
             PixelStageInputResolver.Resolve(_context, Shader(), registers, [], [], PixelInputInfo.InterpolatorCount + 1, [0]));
     }
 
+    [Theory]
+    [InlineData(0x1f02u, 0x9f02u, 2u, 0u)]
+    [InlineData(0x0002u, 0x0003u, 4u, 2u)]
+    [InlineData(0x0000u, 0x0002u, 2u, PixelInputInfo.NoPerspectiveCenterRegister)]
+    public void ResolvingPixelInputsPreservesSlotsReservedByTheAddressMask(uint enable, uint address, uint systemBase, uint center)
+    {
+        var banks = Banks();
+        banks.Context.ShaderInterface.PixelInputEnable = enable;
+        banks.Context.ShaderInterface.PixelInputAddress = address;
+
+        var info = ResolvePixel(banks, Shader());
+
+        Assert.Equal(systemBase, info.SystemInputBase);
+        Assert.Equal(center, info.PerspectiveCenterRegister);
+        Assert.False(info.SampleShading);
+    }
+
+    [Theory]
+    [InlineData(0x0001u, 0x0000u)]
+    [InlineData(0x0000u, 0x10000u)]
+    [InlineData(0x10000u, 0x10000u)]
+    public void ResolvingPixelInputsRejectsInvalidMasks(uint enable, uint address)
+    {
+        var banks = Banks();
+        banks.Context.ShaderInterface.PixelInputEnable = enable;
+        banks.Context.ShaderInterface.PixelInputAddress = address;
+
+        Assert.Throws<SchedulerFatalException>(() => ResolvePixel(banks, Shader()));
+    }
+
     private static uint[] StaticKey(PixelInputInfo info)
     {
         var key = new List<uint>();
