@@ -1912,6 +1912,10 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 			   libraryName.IndexOf("Kernel", StringComparison.OrdinalIgnoreCase) >= 0;
 	}
 
+	private static volatile bool _payloadLibcModuleLoaded;
+
+	internal static void ConfigurePayloadLibcModule(bool loaded) => _payloadLibcModuleLoaded = loaded;
+
 	private bool PreferLleForLibcExport(string exportName)
 	{
 		if (string.IsNullOrWhiteSpace(exportName))
@@ -1929,7 +1933,8 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 		{
 			return false;
 		}
-		if (string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_LLE_LIBC_ALL"), "1", StringComparison.Ordinal))
+		if (_payloadLibcModuleLoaded ||
+			string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_LLE_LIBC_ALL"), "1", StringComparison.Ordinal))
 		{
 			return true;
 		}

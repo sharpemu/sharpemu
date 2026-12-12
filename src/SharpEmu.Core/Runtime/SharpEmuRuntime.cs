@@ -4,6 +4,7 @@
 using SharpEmu.Core;
 using SharpEmu.Core.Cpu;
 using SharpEmu.Core.Cpu.Disasm;
+using SharpEmu.Core.Cpu.Native;
 using SharpEmu.Core.Loader;
 using SharpEmu.Core.Mods;
 using SharpEmu.Core.Memory;
@@ -30,6 +31,8 @@ namespace SharpEmu.Core.Runtime;
 public sealed class SharpEmuRuntime : ISharpEmuRuntime
 {
     private readonly record struct LoadedModuleImage(string Path, SelfImage Image, int Handle, bool StartAtBoot);
+
+    private const string PayloadLibcModuleName = "libSceLibcInternal";
 
     private static readonly HashSet<string> PreloadSkipModules = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -242,6 +245,7 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         MergeKnownHleDataSymbols(activeRuntimeSymbols);
         var loadedModuleImages = LoadAdjacentSceModules(_executableRelativePath is null ? ebootPath : Path.Combine(app0Root, "eboot.bin"),
             image, activeImportStubs, activeRuntimeSymbols);
+        ConfigurePayloadLibcModule(image, loadedModuleImages);
         RebindImportedDataSymbols(image, loadedModuleImages, activeRuntimeSymbols);
         KernelModuleRegistry.ConfigureModuleLoader(modulePath => LoadRequestedAppModule(
             modulePath,
@@ -1110,6 +1114,24 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         foreach (var entry in source)
         {
             destination.Add(entry);
+        }
+    }
+
+    private static void ConfigurePayloadLibcModule(SelfImage mainImage, IReadOnlyList<LoadedModuleImage> loadedModuleImages)
+    {
+        var needsLibc = mainImage.ImportedModuleNames.Any(name => string.Equals(name, "libc", StringComparison.OrdinalIgnoreCase));
+        var needsLibcInternal = mainImage.ImportedModuleNames.Any(name =>
+            string.Equals(name, PayloadLibcModuleName, StringComparison.OrdinalIgnoreCase));
+        var moduleLoaded = loadedModuleImages.Any(module => string.Equals(
+            Path.GetFileNameWithoutExtension(module.Path),
+            PayloadLibcModuleName,
+            StringComparison.OrdinalIgnoreCase));
+        var enabled = !needsLibc && needsLibcInternal && moduleLoaded;
+        DirectExecutionBackend.ConfigurePayloadLibcModule(enabled);
+        if (enabled)
+        {
+            Console.Error.WriteLine(
+                $"[RUNTIME] {PayloadLibcModuleName}.prx serves the libc imports: the main image needs {PayloadLibcModuleName} and not libc, as payload SDK homebrew does.");
         }
     }
 

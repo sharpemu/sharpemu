@@ -107,7 +107,7 @@ result filters, mutex warning sampling, and diagnostic selection.
 | Audio and video | 6 |
 | Input | 5 |
 | Memory and CPU | 26 |
-| Loader | 11 |
+| Loader | 12 |
 | Debugger | 1 |
 | Log channels | 76 |
 | Traces | 34 |
@@ -329,8 +329,9 @@ These variables apply to the program loader and the module system.
 | `SHARPEMU_DISABLE_RED_ZONE_PATCH` | `1` | Stops the load-time patch that protects the guest stack red zone on Windows. The default applies the patch. On Linux, the loader does not apply this patch. | `GuestRedZonePatcher.cs` |
 | `SHARPEMU_DOWNLOAD0_DIR` | path (directory) | Sets the host directory for the guest `/download0` mount. The default is a `download0` folder in the per-application writable directory. The emulator sets the variable to the default when it is not set. | `KernelMemoryCompatExports.cs` |
 | `SHARPEMU_GUEST_ARGS` | text | Adds arguments to the guest process entry frame after the image name. White space divides the arguments. The emulator uses only the first two. | `CpuDispatcher.cs` |
+| `SHARPEMU_GUEST_ENV_<NAME>` | text | Adds `<NAME>=<value>` to the guest `environ` array, which `getenv` reads in a guest libc module. Each host variable with this prefix adds one entry, sorted by name. Without such variables, `environ` is an empty list. | `HleDataSymbols.cs` |
 | `SHARPEMU_HOSTAPP_DIR` | path | Sets the host directory for the guest `/hostapp` mount. The default is `user/game_logs/<title id>/hostapp` below the emulator directory. The emulator makes the directory if it is absent. | `KernelMemoryCompatExports.cs`, `KernelGameLogPathTests.cs` |
-| `SHARPEMU_LLE_LIBC_ALL` | `1` | Sends all libc imports to the guest libc module and not to the HLE handlers. `SHARPEMU_DISABLE_LLE_LIBC=1` and `SHARPEMU_LLE_LIBC_SAFE_ONLY=off` have priority. Default is off. | `DirectExecutionBackend.cs` |
+| `SHARPEMU_LLE_LIBC_ALL` | `1` | Sends all libc imports to the guest libc module and not to the HLE handlers. `SHARPEMU_DISABLE_LLE_LIBC=1` and `SHARPEMU_LLE_LIBC_SAFE_ONLY=off` have priority. Default is off. The emulator does the same without this variable when the main image needs `libSceLibcInternal` but not `libc` and the application ships `libSceLibcInternal.prx` (a homebrew built with the payload SDK); the log then has a `libSceLibcInternal.prx serves the libc imports` line. | `DirectExecutionBackend.cs`, `SharpEmuRuntime.cs` |
 | `SHARPEMU_LLE_LIBC_SAFE_ONLY` | `1`, `0`, `off`, `false` or `none` | Controls which libc imports use the guest libc module. Unset or `1` uses guest code only for exports on the safe list. `0` uses guest code for all libc exports, and `off`, `false` or `none` uses HLE for all of them. | `DirectExecutionBackend.cs` |
 | `SHARPEMU_PRELOAD_ALL_SCE_MODULES` | `1` | Set to `1` to preload all system modules. When unset, the runtime does not preload the modules in its internal skip list. | `SharpEmuRuntime.cs` |
 
