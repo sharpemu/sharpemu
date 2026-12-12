@@ -207,6 +207,12 @@ public sealed partial class GuestImageCache
             return SliceLookupFailed(SliceLookupFailure.TargetAlias, request.Role);
         }
 
+        if (request.Role == ImageRole.ColorTarget && ColorTargetNeedsNewBacking(image, request))
+        {
+            result = ResourceSlotIdentifier.Invalid;
+            return SliceLookupFailed(SliceLookupFailure.Grow, request.Role);
+        }
+
         if (request.Role is ImageRole.Texture or ImageRole.StorageImage)
         {
             if (request.Description.Metadata.Kind == MetadataKind.Dcc && request.Description.Metadata.Range.Size == 0 &&
@@ -601,7 +607,7 @@ public sealed partial class GuestImageCache
 
         using var held = _lock.Read();
         var image = _slots.TryGet(imageIdentifier);
-        if (image is null || !image.Registered || image.DepthOwner.IsValid || image.Binding.NeedsRebind)
+        if (image is null || !image.Registered || image.DepthOwner.IsValid || image.Binding.NeedsRebind || ColorTargetNeedsNewBacking(image, request))
         {
             return false;
         }

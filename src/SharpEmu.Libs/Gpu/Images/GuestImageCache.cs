@@ -446,21 +446,24 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             }
         }
 
-        if (result.IsValid && request.Role == ImageRole.ColorTarget)
+        if (result.IsValid && request.Role == ImageRole.ColorTarget && ColorTargetNeedsNewBacking(_slots[result], request))
         {
             var cached = _slots[result];
-            if (cached.Backing.Format != request.View.Format && ViewFormatRules.AreCompatible(cached.Backing.Format, request.View.Format))
+            if (cached.Description.IsBlock && !request.Description.IsBlock)
             {
-                var usage = _device.SupportsColorAttachment(request.View.Format) ? ImageUsageFlags.ColorAttachmentBit : ImageUsageFlags.StorageBit;
-                if ((cached.Backing.Usage & usage) == 0)
-                {
-                    // A renderable alias of a sampled-only title (or its inverse) needs usage that its original
-                    // allocation lacks. Recreate the entire backing so untouched layers and mips keep their bytes.
-                    var replacement = cached.Description;
-                    replacement.PixelFormat = request.View.Format;
-                    replacement.GuestFormat = request.Description.GuestFormat;
-                    result = GrowImage(replacement, result);
-                }
+                result = cached.Description.Data == request.Description.Data && cached.Description.Resources == request.Description.Resources
+                    ? ReplaceCompressedForStorage(request.Description, result)
+                    : ResourceSlotIdentifier.Invalid;
+                viewMip = -1;
+                viewLayer = -1;
+            }
+            else
+            {
+                // Keep all layers and mips when a renderable alias needs usage the original allocation lacks.
+                var replacement = cached.Description;
+                replacement.PixelFormat = request.View.Format;
+                replacement.GuestFormat = request.Description.GuestFormat;
+                result = GrowImage(replacement, result);
             }
         }
 
@@ -549,6 +552,23 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
 
         TraceVolumeState("lookup", image, request);
         return result;
+    }
+
+    private bool ColorTargetNeedsNewBacking(CachedImage image, in ImageRequest request)
+    {
+        if (image.Description.IsBlock && !request.Description.IsBlock)
+        {
+            return true;
+        }
+
+        var format = request.View.Format;
+        if (image.Backing.Format == format || !ViewFormatRules.AreCompatible(image.Backing.Format, format))
+        {
+            return false;
+        }
+
+        var usage = _device.SupportsColorAttachment(format) ? ImageUsageFlags.ColorAttachmentBit : ImageUsageFlags.StorageBit;
+        return (image.Backing.Usage & usage) == 0;
     }
 
     // Mapped space beyond a sampled BC mip tail can hold other textures. Allocate the higher-resolution
