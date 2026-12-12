@@ -3428,7 +3428,30 @@ public static partial class KernelMemoryCompatExports
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libKernel")]
     public static int KernelReleaseDirectMemory(CpuContext ctx)
-        => RunMappingTransaction(() => ReleaseDirectMemoryCore(ctx));
+        => RunDirectReleaseTransaction(ctx, () => ReleaseDirectMemoryCore(ctx));
+
+    // A release whose pages no mapping inside GPU memory shows changes nothing the GPU worker reads.
+    private static int RunDirectReleaseTransaction(CpuContext ctx, Func<int> release)
+    {
+        var start = ctx[CpuRegister.Rdi];
+        var length = ctx[CpuRegister.Rsi];
+        return TryRunNewMappings(() => IsReleaseOutsideGpuMemory(start, length), release, out var direct)
+            ? direct
+            : RunMappingTransaction(release);
+    }
+
+    private static bool IsReleaseOutsideGpuMemory(ulong start, ulong length)
+    {
+        if (length == 0 || start > ulong.MaxValue - length)
+            return false;
+        foreach (var region in _mappedRegions.FindDirectOverlaps(start, length))
+        {
+            if (!IsUnmapOutsideGpuMemory(region.Address, region.Length))
+                return false;
+        }
+
+        return true;
+    }
 
     private static int ReleaseDirectMemoryCore(CpuContext ctx)
     {
@@ -3452,7 +3475,7 @@ public static partial class KernelMemoryCompatExports
     Target = Generation.Gen4 | Generation.Gen5,
     LibraryName = "libKernel")]
     public static int KernelCheckedReleaseDirectMemory(CpuContext ctx)
-        => RunMappingTransaction(() => CheckedReleaseDirectMemoryCore(ctx));
+        => RunDirectReleaseTransaction(ctx, () => CheckedReleaseDirectMemoryCore(ctx));
 
     private static int CheckedReleaseDirectMemoryCore(CpuContext ctx)
     {
@@ -3718,7 +3741,18 @@ public static partial class KernelMemoryCompatExports
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libKernel")]
     public static int KernelMunmap(CpuContext ctx)
-        => RunMappingTransaction(() => UnmapMemoryCore(ctx));
+    {
+        var address = ctx[CpuRegister.Rdi];
+        var length = ctx[CpuRegister.Rsi];
+        // A range that no GPU-registered span or lazy aperture reaches holds nothing the GPU worker must drop first.
+        return TryRunNewMappings(() => IsUnmapOutsideGpuMemory(address, length), () => UnmapMemoryCore(ctx), out var direct)
+            ? direct
+            : RunMappingTransaction(() => UnmapMemoryCore(ctx), onlyUncachedUnmaps: memory => memory.IsRangeUncached(address, length));
+    }
+
+    private static bool IsUnmapOutsideGpuMemory(ulong address, ulong length) =>
+        length != 0 && address <= ulong.MaxValue - length && !GuestGpuMemoryHook.OverlapsRegistered(address, length) &&
+        !GuestGpuMemoryHook.OverlapsLazyRange(address, length);
 
     private static int UnmapMemoryCore(CpuContext ctx)
     {
@@ -3743,6 +3777,10 @@ public static partial class KernelMemoryCompatExports
                 {
                     if (!TryUnmapViews(space!, [region]))
                         return MemoryAccessDenied;
+                }
+                else if (_directMappingTransaction)
+                {
+                    UnregisterFreeRange(region.Address, region.Length);
                 }
                 else
                 {

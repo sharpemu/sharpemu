@@ -326,7 +326,7 @@ public static partial class KernelMemoryCompatExports
         {
             foreach (var region in regions)
             {
-                if (region.IsReserved && _directMappingTransaction) UnregisterFreeRange(region.Address, region.Length);
+                if (_directMappingTransaction) UnregisterFreeRange(region.Address, region.Length);
                 else GuestGpuMemoryHook.NoteUnmapped(region.Address, region.Length);
             }
         }
