@@ -1,0 +1,330 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using System.Buffers.Binary;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using SharpEmu.HLE.GpuMemory;
+using SharpEmu.HLE.Host;
+using SharpEmu.Libs.Gpu;
+using SharpEmu.Libs.Gpu.Buffers;
+using SharpEmu.Libs.Gpu.Images;
+using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.Libs.Gpu.Scheduling;
+using SharpEmu.Libs.Tests.Gpu.Images;
+using SharpEmu.Libs.Tests.Gpu.Scheduling;
+using SharpEmu.Libs.Tests.Gpu.Vulkan;
+using SharpEmu.Libs.VideoOut;
+using Silk.NET.Vulkan;
+using Xunit;
+using static SharpEmu.Libs.Tests.Gpu.Images.ImageCacheTestSupport;
+
+namespace SharpEmu.Libs.Tests.VideoOut;
+
+// The host keeps depth uncompressed and writes no HTile: a bind that writes depth marks its HTile stale, and a read of the words
+// has them generated from the depth image (GuestImageCache.PublishStaleHtiles), as the DB leaves them.
+[Collection(SchedulingStateCollection.Name)]
+public sealed class PresenterHtilePublicationTests : IClassFixture<HeadlessVulkanFixture>
+{
+    private const uint Width = 64;
+    private const uint Height = 16;
+    private const ulong HtileBytes = 0x8000;
+    private const uint Stale = 0xC0C0C0C0;
+
+    private readonly HeadlessVulkan? _vulkan;
+
+    public PresenterHtilePublicationTests(HeadlessVulkanFixture fixture) => _vulkan = fixture.Vulkan;
+
+    private static uint ExpectedWord(float minimum, float maximum, bool clear, float clearValue)
+    {
+        if (clear)
+        {
+            var clearQuantized = (uint)Math.Round(clearValue * 16383.0);
+            return (clearQuantized << 18) | (clearQuantized << 4);
+        }
+
+        return ((uint)Math.Ceiling(maximum * 16383.0) << 18) | ((uint)Math.Floor(minimum * 16383.0) << 4) | 0xF;
+    }
+
+    // The depth surface at the start of the mapping holds the clear value everywhere but in two tiles: the tile at (3, 0) holds
+    // 0.25 and 0.5, the tile at (1, 1) holds 0.75 only. The HTile sits 0x10000 into the mapping.
+    private (ulong Depth, ulong Htile) Prepare(PresenterUnderTest presenter, out ImageRequest request)
+    {
+        var harness = presenter.Harness;
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var htile = address + 0x10000;
+        var stale = new byte[HtileBytes];
+        for (var offset = 0; offset < stale.Length; offset += 4)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(stale.AsSpan(offset), Stale);
+        }
+
+        Assert.True(harness.Memory.TryWrite(htile, stale));
+        var depthBytes = new byte[Width * Height * 4];
+        for (uint y = 0; y < Height; y++)
+        {
+            for (uint x = 0; x < Width; x++)
+            {
+                var value = 1f;
+                if (x / 8 == 3 && y / 8 == 0)
+                {
+                    value = x == 24 && y == 0 ? 0.5f : 0.25f;
+                }
+                else if (x / 8 == 1 && y / 8 == 1)
+                {
+                    value = 0.75f;
+                }
+
+                BinaryPrimitives.WriteSingleLittleEndian(depthBytes.AsSpan((int)(y * Width + x) * 4), value);
+            }
+        }
+
+        Assert.True(harness.Memory.TryWrite(address, depthBytes));
+        request = AsDepthTarget(LinearRequest(address, (ulong)depthBytes.Length, Format.D32Sfloat,
+            GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new Extent3D(Width, Height, 1), 1, 4, 1), Format.D32Sfloat);
+        request.Description.Metadata.Kind = MetadataKind.Htile;
+        request.Description.Metadata.Range = new GuestSpan(htile, HtileBytes);
+        request.Description.HtileClearMask = 0;
+        return (address, htile);
+    }
+
+    private static DepthAttachmentState Bind(PresenterUnderTest presenter, ImageRequest depth, ulong address, ulong htile, bool writes)
+    {
+        var request = depth;
+        var identifier = presenter.Harness.Images.FindImage(ref request);
+        var resolution = new DepthTargetResolution(request, Format.D32Sfloat, Width, Height, 1, HasStencil: false, HasHtile: true,
+            address, Width * Height * 4, 0, 0, htile, HtileBytes, DepthClearEnabled: false, StencilClearEnabled: false,
+            DepthWriteDisabled: !writes, StencilWriteDisabled: true);
+        var state = new DepthStencilState(false, 1f, true, writes, CompareOp.LessOrEqual, false, 0f, 1f, false, 0, false,
+            StencilOperations.Default, default, StencilOperations.Default, default);
+        return new DepthAttachmentState(new DepthTargetState(resolution, state), identifier);
+    }
+
+    private static uint Word(byte[] words, uint tileX, uint tileY) =>
+        BinaryPrimitives.ReadUInt32LittleEndian(words.AsSpan((int)HtileAddressing.TileOffset(tileX, tileY, 0, Width, Height)));
+
+    private byte[] ReadHtile(PresenterUnderTest presenter, ulong htile)
+    {
+        presenter.Harness.Finish();
+        Assert.True(presenter.Harness.Cache.TrySynchronizeCpuRead(htile, HtileBytes));
+        var words = new byte[HtileBytes];
+        Assert.True(presenter.Harness.Memory.TryReadBacking(htile, words));
+        return words;
+    }
+
+    // A read of the words publishes them: tiles still at the clear value say so (ZMask 0, the clear range), the tiles the draw
+    // changed are expanded with the range of their depth. Tiles outside the extent keep the guest's bytes.
+    [Fact]
+    public void ARead_OfTheHtileOfAWrittenDepthTarget_PublishesWordsFromTheDepth()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var (address, htile) = Prepare(presenter, out var depth);
+        presenter.Run(() =>
+        {
+            var attachment = Bind(presenter, depth, address, htile, writes: true);
+            Assert.False(presenter.RenderHost.AcquireDepthAttachment(in attachment).MetadataClear);
+            presenter.Harness.Images.PublishImagesUnderRawRead(htile, HtileBytes);
+        });
+
+        var words = ReadHtile(presenter, htile);
+        Assert.Equal(ExpectedWord(0, 0, clear: true, 1f), Word(words, 0, 0));
+        Assert.Equal(0xFFFFFFF0u, Word(words, 0, 0));
+        Assert.Equal(ExpectedWord(0, 0, clear: true, 1f), Word(words, 7, 1));
+        Assert.Equal(ExpectedWord(0.25f, 0.5f, clear: false, 1f), Word(words, 3, 0));
+        Assert.Equal(ExpectedWord(0.75f, 0.75f, clear: false, 1f), Word(words, 1, 1));
+        Assert.Equal(Stale, Word(words, 8, 0));
+        presenter.Harness.Shutdown();
+    }
+
+    // A bind that writes nothing leaves the words to the guest: no read generates any.
+    [Fact]
+    public void ARead_OfTheHtileOfADepthTargetBoundWithoutWrites_LeavesTheGuestsWords()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var (address, htile) = Prepare(presenter, out var depth);
+        presenter.Run(() =>
+        {
+            var attachment = Bind(presenter, depth, address, htile, writes: false);
+            _ = presenter.RenderHost.AcquireDepthAttachment(in attachment);
+            presenter.Harness.Images.PublishImagesUnderRawRead(htile, HtileBytes);
+            Assert.False(presenter.Harness.Images.HasStaleHtile(htile, HtileBytes));
+        });
+
+        var words = ReadHtile(presenter, htile);
+        Assert.Equal(Stale, Word(words, 3, 0));
+        presenter.Harness.Shutdown();
+    }
+
+    // The staleness is the host's alone: a guest fill of the HTile after the writing bind (a metadata clear) is what a read
+    // finds, and nothing is generated over it.
+    [Fact]
+    public void AGuestFill_OfTheHtileAfterAWritingBind_EndsItsStaleness()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var (address, htile) = Prepare(presenter, out var depth);
+        presenter.Run(() =>
+        {
+            var attachment = Bind(presenter, depth, address, htile, writes: true);
+            _ = presenter.RenderHost.AcquireDepthAttachment(in attachment);
+            Assert.True(presenter.Harness.Images.HasStaleHtile(htile, HtileBytes));
+            presenter.Harness.Cache.FillBuffer(htile, HtileBytes, 0xFFFFFFF0u, isGds: false);
+            Assert.False(presenter.Harness.Images.HasStaleHtile(htile, HtileBytes));
+            presenter.Harness.Images.PublishImagesUnderRawRead(htile, HtileBytes);
+        });
+
+        var words = ReadHtile(presenter, htile);
+        Assert.Equal(0xFFFFFFF0u, Word(words, 3, 0));
+        Assert.Equal(0xFFFFFFF0u, Word(words, 1, 1));
+        presenter.Harness.Shutdown();
+    }
+
+    // A worker never decides on the live stale state, which a read the render thread has yet to record may still clear: a read of
+    // a registered HTile goes serial whether its words are stale or not.
+    [Fact]
+    public void AWorker_ReadingARegisteredHtile_GoesSerialStaleOrNot()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var (address, htile) = Prepare(presenter, out var depth);
+        presenter.Run(() =>
+        {
+            var images = presenter.Harness.Images;
+            Assert.False(images.WouldPublishImagesUnderWrite(htile, HtileBytes, wholeImages: false, exactImages: true));
+            var attachment = Bind(presenter, depth, address, htile, writes: true);
+            _ = presenter.RenderHost.AcquireDepthAttachment(in attachment);
+            Assert.True(images.HasStaleHtile(htile, HtileBytes));
+            Assert.True(images.WouldPublishImagesUnderWrite(htile, HtileBytes, wholeImages: false, exactImages: true));
+            images.PublishImagesUnderRawRead(htile, HtileBytes);
+            Assert.False(images.HasStaleHtile(htile, HtileBytes));
+            Assert.True(images.OverlapsRegisteredHtile(htile + HtileBytes - 4, 4));
+            Assert.True(images.WouldPublishImagesUnderWrite(htile, HtileBytes, wholeImages: false, exactImages: true));
+            Assert.False(images.OverlapsRegisteredHtile(address, 0x1000));
+            Assert.False(images.OverlapsRegisteredHtile(htile + HtileBytes, 0x100));
+        });
+        presenter.Harness.Finish();
+        presenter.Harness.Shutdown();
+    }
+
+    // A read on a worker thread that no guard covers goes serial on a registered HTile as well, instead of passing when nothing
+    // looks stale.
+    [Fact]
+    public void AnUnguardedWorkerRead_OfARegisteredHtile_GoesSerial()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var (address, htile) = Prepare(presenter, out var depth);
+        presenter.Run(() =>
+        {
+            var attachment = Bind(presenter, depth, address, htile, writes: false);
+            _ = presenter.RenderHost.AcquireDepthAttachment(in attachment);
+            Assert.False(presenter.Harness.Images.HasStaleHtile(htile, HtileBytes));
+            Exception? thrown = null;
+            var thread = new Thread(() =>
+            {
+                SubmissionScheduler.MarkReadOnlyThread(operation => new SerialRequiredException(operation));
+                thrown = Record.Exception(() => presenter.Harness.Images.PublishImagesUnderRawRead(htile, HtileBytes));
+            });
+            thread.Start();
+            thread.Join();
+            Assert.Equal("htile read", Assert.IsType<SerialRequiredException>(thrown).Message);
+        });
+        presenter.Harness.Finish();
+        presenter.Harness.Shutdown();
+    }
+
+    private static object WorkerHost(PresenterUnderTest presenter, out object requests)
+    {
+        var hostType = PresenterUnderTest.RecordingHostType;
+        var host = RuntimeHelpers.GetUninitializedObject(hostType);
+        var segmentType = typeof(VulkanVideoPresenter).GetNestedType("SliceSegment", BindingFlags.NonPublic)!;
+        var segment = Activator.CreateInstance(segmentType)!;
+        void Set(string name, object value) => hostType.GetField(name, PresenterUnderTest.InstanceMembers)!.SetValue(host, value);
+        Set("_worker", true);
+        Set("_imageCache", presenter.Harness.Images);
+        Set("_bufferCache", presenter.Harness.Cache);
+        Set("_segment", segment);
+        var attachments = hostType.GetField("_attachments", PresenterUnderTest.InstanceMembers)!;
+        Set("_attachments", Activator.CreateInstance(attachments.FieldType)!);
+        requests = segmentType.GetField("Requests")!.GetValue(segment)!;
+        return host;
+    }
+
+    private static List<VulkanVideoPresenter.SliceHtileMark> MarksOf(object requests) =>
+        (List<VulkanVideoPresenter.SliceHtileMark>)requests.GetType().GetField("HtileMarks")!.GetValue(requests)!;
+
+    private static void WorkerBind(object host, in DepthAttachmentState attachment)
+    {
+        // The acquisition may still send a view the worker cannot prepare to the render thread; the mark is made before that.
+        try { _ = ((IRenderHost)host).AcquireDepthAttachment(in attachment); }
+        catch (SerialRequiredException serial) { Assert.Equal("depth target acquire", serial.Message); }
+    }
+
+    // A worker's writing bind marks nothing at once, even when the slices already look stale: it records the mark, and the join
+    // applies it in stream order. The slice is stale after the join and not before.
+    [Fact]
+    public void AWorkersWritingBind_RecordsAMark_TheJoinApplies()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var (address, htile) = Prepare(presenter, out var depth);
+        presenter.Run(() =>
+        {
+            var images = presenter.Harness.Images;
+            var registration = Bind(presenter, depth, address, htile, writes: false);
+            _ = presenter.RenderHost.AcquireDepthAttachment(in registration);
+            Assert.False(images.HasStaleHtile(htile, HtileBytes));
+
+            var host = WorkerHost(presenter, out var requests);
+            var attachment = Bind(presenter, depth, address, htile, writes: true);
+            WorkerBind(host, in attachment);
+            var marks = MarksOf(requests);
+            var mark = Assert.Single(marks);
+            Assert.Equal(htile, mark.Htile);
+            Assert.Equal(0u, mark.FirstLayer);
+            Assert.Equal(1u, mark.LayerCount);
+            Assert.Equal(HtileBytes, mark.RangeSize);
+            Assert.False(images.HasStaleHtile(htile, HtileBytes));
+
+            presenter.Recording.GetType().GetMethod("ApplySliceHtileMarks", PresenterUnderTest.InstanceMembers)!.Invoke(presenter.Recording, [marks]);
+            Assert.True(images.HasStaleHtile(htile, HtileBytes));
+        });
+        presenter.Harness.Finish();
+        presenter.Harness.Shutdown();
+    }
+
+    // The bug: the slice looked stale to the worker because a read before it in the stream had not been recorded yet, so the
+    // worker marked nothing, the read cleared the slice, and the joined geometry left it clear. The worker records its mark
+    // whatever the live state says, and a bind that writes nothing records none.
+    [Fact]
+    public void AWorkersWritingBind_OfASliceThatLooksStale_StillRecordsItsMark()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var (address, htile) = Prepare(presenter, out var depth);
+        presenter.Run(() =>
+        {
+            var images = presenter.Harness.Images;
+            var first = Bind(presenter, depth, address, htile, writes: true);
+            _ = presenter.RenderHost.AcquireDepthAttachment(in first);
+            Assert.True(images.HasStaleHtile(htile, HtileBytes));
+
+            var host = WorkerHost(presenter, out var requests);
+            WorkerBind(host, Bind(presenter, depth, address, htile, writes: false));
+            Assert.Empty(MarksOf(requests));
+            WorkerBind(host, Bind(presenter, depth, address, htile, writes: true));
+            Assert.Single(MarksOf(requests));
+
+            // The read before it in the stream clears the slice; the join's mark makes it stale again.
+            images.PublishImagesUnderRawRead(htile, HtileBytes);
+            Assert.False(images.HasStaleHtile(htile, HtileBytes));
+            presenter.Recording.GetType().GetMethod("ApplySliceHtileMarks", PresenterUnderTest.InstanceMembers)!
+                .Invoke(presenter.Recording, [MarksOf(requests)]);
+            Assert.True(images.HasStaleHtile(htile, HtileBytes));
+        });
+        presenter.Harness.Finish();
+        presenter.Harness.Shutdown();
+    }
+}

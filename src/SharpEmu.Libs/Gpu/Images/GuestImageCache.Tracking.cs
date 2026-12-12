@@ -132,6 +132,7 @@ public sealed partial class GuestImageCache
                 image.Description.Metadata.Range.Size);
             _surfaceMetadata.Remove(image.Description.Metadata.Range.Address);
             NoteMetadataChange(image.Description.Metadata.Range.Address);
+            RefreshHtileRanges(image.Description.Metadata.Range.Address);
         }
 
         // A replaced heap view can outlive its registration for many submissions. Under pressure return its
@@ -829,6 +830,7 @@ public sealed partial class GuestImageCache
     // image and publishes it as well.
     public void PublishImagesUnderRawWrite(ulong address, ulong size)
     {
+        PublishStaleHtiles(address, size);
         if (IsValidRange(address, size))
         {
             if (PublishPartlyWrittenImages(address, size, exactImages: true) && SharpEmu.HLE.BranchPathCounters.Enabled)
@@ -844,6 +846,7 @@ public sealed partial class GuestImageCache
     // and publishing it would download the image every frame.
     public void PublishImagesUnderRawRead(ulong address, ulong size)
     {
+        PublishStaleHtiles(address, size);
         if (IsValidRange(address, size))
         {
             if (PublishPartlyWrittenImages(address, size, exactImages: true) && SharpEmu.HLE.BranchPathCounters.Enabled)
@@ -859,6 +862,7 @@ public sealed partial class GuestImageCache
     // buffer first as well, so the bytes the shader leaves keep them.
     public void PublishImagesUnderFormattedWrite(ulong address, ulong size)
     {
+        PublishStaleHtiles(address, size);
         if (IsValidRange(address, size))
         {
             PublishPartlyWrittenImages(address, size, wholeImages: true);
@@ -867,6 +871,7 @@ public sealed partial class GuestImageCache
 
     public void PublishImagesUnderRead(ulong address, ulong size)
     {
+        PublishStaleHtiles(address, size);
         if (IsValidRange(address, size))
         {
             PublishPartlyWrittenImages(address, size, wholeImages: true);
@@ -1075,6 +1080,11 @@ public sealed partial class GuestImageCache
         {
             _surfaceMetadata.Remove(metadataAddress);
             NoteMetadataChange(metadataAddress);
+        }
+
+        if (stale.Count != 0)
+        {
+            RebuildHtileRanges();
         }
 
         _dccKeyFills.Forget(address, size);

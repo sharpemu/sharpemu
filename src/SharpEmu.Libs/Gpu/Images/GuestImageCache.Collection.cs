@@ -332,6 +332,7 @@ public sealed partial class GuestImageCache
 
         metadata.Kind = SurfaceMetadataKind.HTile;
         metadata.ClearMask = 0;
+        RebuildHtileRanges();
     }
 
     internal void RegisterDccMetadataForTest(ulong address, ulong size)

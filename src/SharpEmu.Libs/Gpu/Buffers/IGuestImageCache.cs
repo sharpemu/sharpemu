@@ -31,6 +31,9 @@ public interface IGuestImageCache
 
     void PublishImagesUnderRead(ulong address, ulong size) { }
 
+    // HTile words of depth the host rendered to are written when something reads them.
+    void PublishStaleHtiles(ulong address, ulong size) { }
+
     // A raw binding a shader only reads: images it covers in part, or exactly, hand their GPU contents to memory first.
     void PublishImagesUnderRawRead(ulong address, ulong size) { }
 

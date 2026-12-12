@@ -1559,6 +1559,12 @@ internal static unsafe partial class VulkanVideoPresenter
             var wholeImages = formatted && written;
             if (_worker)
             {
+                // Whether its words are stale is the render thread's to decide in stream order, as are the binds before this one.
+                if (_imageCache.OverlapsRegisteredHtile(address, size))
+                {
+                    throw Serial("htile read", resumable: true);
+                }
+
                 if (_imageCache.WouldPublishImagesUnderWrite(address, size, wholeImages, exactImages: true,
                     caller: wholeImages ? "FormattedWrite" : written ? "RawWrite" : "RawRead"))
                 {

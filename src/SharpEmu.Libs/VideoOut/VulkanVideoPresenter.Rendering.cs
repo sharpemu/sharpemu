@@ -598,8 +598,41 @@ internal static unsafe partial class VulkanVideoPresenter
                 _imageCache.NoteDepthClearValue(resolution.HtileAddress, depth.Target.State.DepthClearValue);
             }
 
+            if (HtileMarkOf(in depth, writes, out var mark))
+            {
+                _imageCache.MarkHtileStale(mark.Htile, mark.FirstLayer, mark.LayerCount, mark.Image, mark.SliceSize, mark.RangeSize,
+                    mark.DepthClear, mark.StencilClear);
+            }
+
             var image = _imageCache.GetImage(depth.Image);
             return new DepthAttachmentAcquisition(view, image.Backing.Samples, metadataClear);
+        }
+
+        // The host keeps depth uncompressed and writes no HTile; the words of a depth target it renders to are generated from the
+        // image when the guest reads them (GuestImageCache.PublishStaleHtiles). Multisampled targets and mips above 0 are not
+        // maintained and keep whatever the guest left in them.
+        private static bool HtileIsMaintained(in DepthTargetResolution resolution) =>
+            GuestImageCache.HtileIsMaintained(resolution.Samples, resolution.Request.View.BaseLevel) && resolution.HtileSize != 0;
+
+        private static ulong HtileSliceSize(in DepthTargetResolution resolution) =>
+            resolution.HtileSize / Math.Max(1u, resolution.Request.Description.Resources.Layers);
+
+        // What a bind that writes depth leaves stale. The render thread marks it as it records the bind, a worker records the
+        // mark for its segment's join (SliceRequests.HtileMarks): which slices are stale at the worker's time says nothing about
+        // the stream order, so a worker never consults the live state.
+        internal static bool HtileMarkOf(in DepthAttachmentState depth, bool writes, out SliceHtileMark mark)
+        {
+            var resolution = depth.Target.Target;
+            if (!resolution.HasHtile || !writes || !HtileIsMaintained(in resolution))
+            {
+                mark = default;
+                return false;
+            }
+
+            var view = resolution.Request.View;
+            mark = new SliceHtileMark(resolution.HtileAddress, view.BaseLayer, view.LayerCount, depth.Image, HtileSliceSize(in resolution),
+                resolution.HtileSize, depth.Target.State.DepthClearValue, depth.Target.State.StencilClearValue);
+            return true;
         }
 
         // The image transition ends the scope only when it records a barrier.

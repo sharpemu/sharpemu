@@ -1484,9 +1484,10 @@ internal static unsafe partial class VulkanVideoPresenter
 
             var request = resolution.Request;
             // The record of a table may hold no T# the guest uses (a record it has not filled, one whose memory it uses
-            // for other data by now, or the T# of a texture it has unloaded): words that name no mapped guest memory are
-            // no image for now.
-            if (!_imageCache.IsBackedImageRange(request.Description.Data))
+            // for other data by now, or the T# of a texture it has unloaded): words whose texels are not all mapped
+            // (HoldsMappedTexels) are no image for now. The GPU reads a T# only when a shader samples it, and a game
+            // samples no texture it has unloaded.
+            if (!_imageCache.HoldsMappedTexels(request.Description))
             {
                 // A call record can name the texture before the guest maps its backing.
                 entry.Request = request;

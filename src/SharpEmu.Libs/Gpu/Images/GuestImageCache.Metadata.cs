@@ -34,7 +34,7 @@ public sealed partial class GuestImageCache
     public bool CanMakeImageOf(in ImageRequest request)
     {
         var description = request.Description;
-        if (!IsBackedImageRange(description.Data))
+        if (!HoldsMappedTexels(description))
         {
             return false;
         }
@@ -49,6 +49,14 @@ public sealed partial class GuestImageCache
                (metadata.Kind != MetadataKind.Dcc || metadata.NativeColorClear || description.Resources.Levels != 1 ||
                 HasDccSliceLayout(metadata.Range, description.TransferLayers));
     }
+
+    // Whether the texels an image of this description reads are mapped. The upload reads the whole range of an image from
+    // level 0 (GuestReadSize); a streamed texture (FirstLevel above 0) reads the mapped prefix its resident levels lie in.
+    // A descriptor the guest left in a table names memory it may have unmapped since, whole or in part (Rayman Legends
+    // Retold unmaps a texture's 64 KiB pages one by one and keeps its T# in the bindless heap).
+    public bool HoldsMappedTexels(in ImageDescription description) =>
+        IsBackedImageRange(description.Data) &&
+        (description.FirstLevel != 0 || _backing.IsBackedRange(description.Data.Address, description.Data.Size));
 
     private unsafe void MaterializeDccClear(
         ResourceSlotIdentifier imageIdentifier,
@@ -80,6 +88,7 @@ public sealed partial class GuestImageCache
 
             _surfaceMetadata.Remove(range.Address);
             NoteMetadataChange(range.Address);
+            RefreshHtileRanges(range.Address);
         }
 
         var layers = description.TransferLayers;
@@ -368,6 +377,7 @@ public sealed partial class GuestImageCache
         previous.Invalidated = true;
         _surfaceMetadata[address] = replacement;
         NoteMetadataChange(address);
+        RefreshHtileRanges(address);
         return replacement;
     }
 
@@ -389,6 +399,7 @@ public sealed partial class GuestImageCache
                 metadata.FillSize = 0;
                 metadata.Invalidated = true;
                 NoteMetadataChange(metadataAddress);
+                RefreshHtileRanges(metadataAddress);
             }
         }
     }

@@ -1,6 +1,8 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.Libs.Gpu.Buffers;
+
 namespace SharpEmu.Libs.Gpu.Images;
 
 // PendingDcc holds a metadata fill seen before its color target was bound; it stays invisible
@@ -19,6 +21,9 @@ public sealed class SurfaceMetadata
     public SurfaceMetadataKind Kind;
     private uint _clearMask;
     private bool _upperSlicesClear;
+    // HTile: the slices (below 32) the host rendered to since the guest last wrote the words; the depth image holds what the DB
+    // would have put in them (GuestImageCache.PublishStaleHtiles). Any guest rewrite of the words ends the staleness.
+    private uint _staleMask;
     private readonly HashSet<uint> _upperSliceExceptions = new();
     internal uint SliceCount = 32;
 
@@ -28,6 +33,7 @@ public sealed class SurfaceMetadata
         set
         {
             _clearMask = value;
+            _staleMask = 0;
             _upperSlicesClear = value == uint.MaxValue;
             _upperSliceExceptions.Clear();
         }
@@ -41,6 +47,7 @@ public sealed class SurfaceMetadata
     {
         if (slice < 32)
         {
+            if (clear) _staleMask &= ~(1u << (int)slice);
             if (clear) _clearMask |= 1u << (int)slice;
             else _clearMask &= ~(1u << (int)slice);
         }
@@ -53,6 +60,16 @@ public sealed class SurfaceMetadata
             _upperSliceExceptions.Add(slice);
         }
     }
+
+    internal uint StaleMask => _staleMask;
+
+    internal void MarkSliceStale(uint slice)
+    {
+        if (slice < 32) _staleMask |= 1u << (int)slice;
+    }
+
+    internal void ClearStale(uint mask) => _staleMask &= ~mask;
+
     public uint FillValue = 0xffffffff;
     public ulong FillSize;
     public ulong Size;
@@ -62,4 +79,10 @@ public sealed class SurfaceMetadata
     // HTile: the depth clear value (DB_DEPTH_CLEAR) of the surface's last depth-target bind.
     public float DepthClearValue;
     public bool HasDepthClearValue;
+    // HTile: what generating the words of the stale slices needs, as of the last bind that rendered to them.
+    public ResourceSlotIdentifier StaleImage;
+    public ulong StaleSliceSize;
+    public ulong StaleRangeSize;
+    public float StaleDepthClear;
+    public byte StaleStencilClear;
 }

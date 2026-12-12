@@ -832,6 +832,28 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
     }
 
+    // Surface state the GPU writes as it renders (the HTile words of a depth target): a GPU write of the range, not a guest
+    // fill. Unlike FillBuffer it is no metadata clear, and the images over the range lose their bytes there as under a
+    // shader store (InvalidateMemoryFromGpu) instead of as under a CPU store, which would also drop the registration of the
+    // metadata it writes. Earlier GPU writes over the range publish first, so none lands over it later.
+    public (GpuBuffer Buffer, ulong Offset) ObtainBufferForGpuSurfaceState(ulong guestAddress, ulong size)
+    {
+        if (SubmissionScheduler.ReadOnlyThread)
+        {
+            throw SubmissionScheduler.ReadOnlyViolation("surface state write");
+        }
+
+        if (guestAddress == 0 || ((guestAddress | size) & 3) != 0 || size == 0 || size > ulong.MaxValue - guestAddress)
+        {
+            throw SubmissionScheduler.Fatal($"The surface state range is invalid: address=0x{guestAddress:X16} size=0x{size:X}.");
+        }
+
+        CompleteGuestPublications?.Invoke(guestAddress, size, PublicationAccess.Write);
+        using var managedWriteClaim = ReserveGpuWrite(guestAddress, size);
+        RequireImageCache().InvalidateMemoryFromGpu(guestAddress, size);
+        return ObtainBuffer(guestAddress, size, true, true, FindBuffer(guestAddress, size));
+    }
+
     public void FillDccMetadata(ulong guestAddress, ulong size, uint value)
     {
         if (SubmissionScheduler.ReadOnlyThread)
@@ -1022,6 +1044,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 $"The buffer copy range is invalid: src=0x{srcVaddr:X16} dst=0x{dstVaddr:X16} size=0x{size:X16} src_gds={(srcGds ? 1 : 0)} dst_gds={(dstGds ? 1 : 0)}");
         }
 
+        // HTile words the host has not written yet (GuestImageCache.PublishStaleHtiles) are what a copy out of them reads.
+        if (srcMemory) RequireImageCache().PublishStaleHtiles(srcVaddr, size);
         using var managedWriteClaim = dstMemory ? ReserveGpuWrite(dstVaddr, size) : default;
         var images = RequireImageCache();
         if (ImageClearTrace.Enabled && dstMemory) images.TraceGuestWrite("command-copy", dstVaddr, size, srcGds ? 0 : srcVaddr);

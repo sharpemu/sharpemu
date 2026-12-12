@@ -903,6 +903,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             metadata.SliceCount = image.Description.Resources.Layers;
             metadata.RangeSize = Math.Max(metadata.RangeSize, request.Description.Metadata.Range.Size);
             image.MetadataRegistration = metadata;
+            NoteHtileRegistered(address, metadata);
         }
 
         if (request.Description.HasStencil)

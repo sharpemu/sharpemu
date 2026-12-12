@@ -1072,6 +1072,14 @@ public static partial class Gen5SpirvTranslator
                             _intType,
                             Bitcast(_intType, GetRawSource(instruction, 0))));
                     break;
+                case "VFrexpExpI32F32":
+                    result = EmitFrexpExponent(Bitcast(_uintType, GetFloatSource(instruction, 0)));
+                    break;
+                case "VFrexpMantF32":
+                    result = EmitFloatResult(
+                        instruction,
+                        Bitcast(_floatType, EmitFrexpMantissa(Bitcast(_uintType, GetFloatSource(instruction, 0)))));
+                    break;
                 case "VAddI32":
                 case "VAddU32":
                     result = EmitIntegerBinary(instruction, SpirvOp.IAdd);
@@ -6354,6 +6362,47 @@ public static partial class Gen5SpirvTranslator
                     BitwiseAnd(current, UInt(0xFFFF_0000)),
                     half);
         }
+
+        // V_FREXP_EXP_I32_F32: the exponent e with x = m * 2^e and |m| in [0.5, 1), from the bits so that
+        // a denormal keeps its own exponent; 0 for zero, infinity and NaN.
+        private uint EmitFrexpExponent(uint bits)
+        {
+            var biased = BitwiseAnd(ShiftRightLogical(bits, UInt(23)), UInt(0xFF));
+            var fraction = BitwiseAnd(bits, UInt(0x7FFFFF));
+            var top = Bitcast(_uintType, Ext(75, _intType, fraction));
+            var denormal = _module.AddInstruction(SpirvOp.ISub, _uintType, top, UInt(148));
+            var normal = _module.AddInstruction(SpirvOp.ISub, _uintType, biased, UInt(126));
+            var exponent = _module.AddInstruction(
+                SpirvOp.Select, _uintType,
+                _module.AddInstruction(SpirvOp.IEqual, _boolType, biased, UInt(0)),
+                denormal,
+                normal);
+            return _module.AddInstruction(SpirvOp.Select, _uintType, FrexpPassesThrough(bits, biased), UInt(0), exponent);
+        }
+
+        // V_FREXP_MANT_F32: the signed mantissa in [0.5, 1); zero, infinity and NaN come back unchanged.
+        private uint EmitFrexpMantissa(uint bits)
+        {
+            var biased = BitwiseAnd(ShiftRightLogical(bits, UInt(23)), UInt(0xFF));
+            var fraction = BitwiseAnd(bits, UInt(0x7FFFFF));
+            var signHalf = BitwiseOr(BitwiseAnd(bits, UInt(0x80000000)), UInt(0x3F000000));
+            var normal = BitwiseOr(BitwiseAnd(bits, UInt(0x807FFFFF)), UInt(0x3F000000));
+            var top = Bitcast(_uintType, Ext(75, _intType, fraction));
+            var shift = _module.AddInstruction(SpirvOp.ISub, _uintType, UInt(23), top);
+            var denormal = BitwiseOr(signHalf, BitwiseAnd(ShiftLeftLogical(fraction, shift), UInt(0x7FFFFF)));
+            var mantissa = _module.AddInstruction(
+                SpirvOp.Select, _uintType,
+                _module.AddInstruction(SpirvOp.IEqual, _boolType, biased, UInt(0)),
+                denormal,
+                normal);
+            return _module.AddInstruction(SpirvOp.Select, _uintType, FrexpPassesThrough(bits, biased), bits, mantissa);
+        }
+
+        private uint FrexpPassesThrough(uint bits, uint biased) =>
+            _module.AddInstruction(
+                SpirvOp.LogicalOr, _boolType,
+                _module.AddInstruction(SpirvOp.IEqual, _boolType, biased, UInt(0xFF)),
+                _module.AddInstruction(SpirvOp.IEqual, _boolType, BitwiseAnd(bits, UInt(0x7FFFFFFF)), UInt(0)));
 
         private uint EmitFloatResult(
             Gen5ShaderInstruction instruction,
