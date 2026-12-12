@@ -1459,16 +1459,7 @@ public static partial class KernelMemoryCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
         }
 
-        if (stream == 0)
-        {
-            Console.Error.Write(text);
-            Console.Error.Flush();
-        }
-        else
-        {
-            Console.Out.Write(text);
-            Console.Out.Flush();
-        }
+        GuestConsoleOutput.Write(text, isError: stream == 0);
 
         ctx[CpuRegister.Rax] = unchecked((ulong)text.Length);
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
@@ -2875,20 +2866,15 @@ public static partial class KernelMemoryCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
         }
 
+        return WriteDescriptor(ctx, fd, payload);
+    }
+
+    private static int WriteDescriptor(CpuContext ctx, int fd, byte[] payload)
+    {
+        var requested = payload.Length;
         if (fd == 1 || fd == 2)
         {
-            var text = Encoding.UTF8.GetString(payload);
-            if (fd == 1)
-            {
-                Console.Out.Write(text);
-                Console.Out.Flush();
-            }
-            else
-            {
-                Console.Error.Write(text);
-                Console.Error.Flush();
-            }
-
+            GuestConsoleOutput.Write(Encoding.UTF8.GetString(payload), isError: fd == 2);
             ctx[CpuRegister.Rax] = unchecked((ulong)requested);
             return (int)OrbisGen2Result.ORBIS_GEN2_OK;
         }
