@@ -22,12 +22,14 @@ public static unsafe class RenderDocCapture
     private const int StateIdle = 0;
     private const int StateRequested = 1;
     private const int StateCapturing = 2;
+    private const int MaxCopyOnlyFlips = 8;
 
     private static IntPtr* _api;
     private static int _state = StateIdle;
     private static bool _initialized;
     private static long _captureStartedTick;
     private static long _captureStartGuestFlipVersion;
+    private static bool _captureHasRendering;
     private static readonly long _captureTimeoutMilliseconds =
         long.TryParse(
             Environment.GetEnvironmentVariable("SHARPEMU_RENDERDOC_CAPTURE_TIMEOUT_SECONDS"),
@@ -47,7 +49,6 @@ public static unsafe class RenderDocCapture
             return false;
         }
 
-        Environment.SetEnvironmentVariable("VK_LOADER_DEBUG", "error,warn,layer");
         Environment.SetEnvironmentVariable("VK_LOADER_LAYERS_DISABLE", "~implicit~");
         Environment.SetEnvironmentVariable("VK_LOADER_LAYERS_ALLOW", "*RENDERDOC*");
         return true;
@@ -163,10 +164,9 @@ public static unsafe class RenderDocCapture
     }
 
     /// <summary>
-    /// Marks a successfully submitted guest-flip boundary. A requested
-    /// capture starts after the first boundary and ends after the next one,
-    /// so asynchronous guest work remains inside one capture even when it is
-    /// drained across several host-presenter ticks.
+    /// Starts capture at a guest-flip boundary and keeps recording through
+    /// the next flip that follows guest rendering work. Some asynchronous
+    /// frames only present a display buffer rendered before capture began.
     /// </summary>
     public static void OnGuestFlipBoundary(long version)
     {
@@ -178,7 +178,8 @@ public static unsafe class RenderDocCapture
         var state = Volatile.Read(ref _state);
         if (state == StateCapturing)
         {
-            EndGuestFrame(version);
+            if (ShouldEndCapture(_captureStartGuestFlipVersion, version, _captureHasRendering))
+                EndGuestFrame(version);
             return;
         }
 
@@ -202,12 +203,22 @@ public static unsafe class RenderDocCapture
             return;
         }
 
-        Volatile.Write(ref _state, StateCapturing);
+        _captureHasRendering = false;
         Volatile.Write(ref _captureStartedTick, Environment.TickCount64);
         Volatile.Write(ref _captureStartGuestFlipVersion, version);
+        Volatile.Write(ref _state, StateCapturing);
         Console.Error.WriteLine(
             $"[LOADER][INFO] renderdoc: guest-frame capture started after flip v{version}.");
     }
+
+    internal static void NoteGuestRenderingSubmission()
+    {
+        if (Volatile.Read(ref _state) == StateCapturing)
+            _captureHasRendering = true;
+    }
+
+    internal static bool ShouldEndCapture(long start, long version, bool hasRendering) =>
+        version > start && (hasRendering || version - start >= MaxCopyOnlyFlips);
 
     public static void DiscardTimedOutFrame()
     {
@@ -227,7 +238,7 @@ public static unsafe class RenderDocCapture
         _ = ((delegate* unmanaged[Cdecl]<IntPtr, IntPtr, uint>)
             _api[IndexDiscardFrameCapture])(IntPtr.Zero, IntPtr.Zero);
         Console.Error.WriteLine(
-            $"[LOADER][WARN] renderdoc: discarded a guest-frame capture after {elapsed} ms without the next guest flip.");
+            $"[LOADER][WARN] renderdoc: discarded an unfinished guest-frame capture after {elapsed} ms.");
     }
 
     private static void EndGuestFrame(long version)
@@ -242,9 +253,10 @@ public static unsafe class RenderDocCapture
         if (EndFrameCapture() != 0)
         {
             var startVersion = Volatile.Read(ref _captureStartGuestFlipVersion);
+            var contents = _captureHasRendering ? string.Empty : ", no guest rendering submitted";
             Console.Error.WriteLine(
                 $"[LOADER][INFO] renderdoc: guest-frame capture ended at flip v{version} " +
-                $"(v{startVersion}->v{version}).");
+                $"(v{startVersion}->v{version}{contents}).");
             LogNewestCapture();
         }
         else
