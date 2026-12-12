@@ -84,28 +84,39 @@ internal static partial class RegisterWriters
     }
 
     private static uint PrimitiveTypePacket(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values) =>
-        SingleValue(banks, in packet, offset, values, PrimitiveTypeEntry);
+        SingleUserConfigValue(banks, in packet, offset, values, PrimitiveTypeEntry);
 
     private static uint IndexTypePacket(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values) =>
-        SingleValue(banks, in packet, offset, values, IndexTypeEntry);
+        SingleUserConfigValue(banks, in packet, offset, values, IndexTypeEntry);
 
     private static uint ObjectIdPacket(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values) =>
-        SingleValue(banks, in packet, offset, values, RegisterWriteTable.UserConfigIndirect[VgtObjectId]!);
+        SingleUserConfigValue(banks, in packet, offset, values, RegisterWriteTable.UserConfigIndirect[VgtObjectId]!);
 
     private static uint TextureGradientPacket(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values) =>
         RequireUserConfigRange(banks, in packet, offset, values, TextureGradientFactors, TextureGradientControl);
 
     private static uint PrimitiveResetControlPacket(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values) =>
-        SingleValue(banks, in packet, offset, values, RegisterWriteTable.UserConfigIndirect[GeMultiPrimIbResetEn]!);
+        SingleUserConfigValue(banks, in packet, offset, values, RegisterWriteTable.UserConfigIndirect[GeMultiPrimIbResetEn]!);
 
     private static uint BorderColorTablePacket(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values) =>
         RequireUserConfigRange(banks, in packet, offset, values, TaCsBcBaseAddr, TaCsBcBaseAddrHi);
 
     private static uint IndexOffsetPacket(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values) =>
-        SingleValue(banks, in packet, offset, values, RegisterWriteTable.UserConfigIndirect[GeIndexOffset]!);
+        SingleUserConfigValue(banks, in packet, offset, values, RegisterWriteTable.UserConfigIndirect[GeIndexOffset]!);
 
     private static uint OrderedAppendPacket(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values) =>
         EachValue(banks, in packet, offset, values, OrderedAppendEntry);
+
+    private static uint SingleUserConfigValue(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values, RegisterWriter entry)
+    {
+        if (values.Length != 1)
+        {
+            throw PacketError(banks, "The user-config register packet must carry one value", in packet, offset, values.Length);
+        }
+
+        entry(banks, offset, values[0]);
+        return 1;
+    }
 
     // The values in the range are ignored; a packet outside the range is fatal.
     private static uint RequireUserConfigRange(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values, uint first, uint last)

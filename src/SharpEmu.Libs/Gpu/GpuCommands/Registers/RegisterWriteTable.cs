@@ -71,7 +71,8 @@ public static class RegisterWriteTable
             return 1;
         }
         banks.PrepareUserConfigWrite();
-        var consumed = WritePacket(banks, in packet, offset, values, UserConfig, UserConfigIndirect, "user-config", emptyIsHandled: true);
+        var consumed = WritePacket(banks, in packet, offset, values, UserConfig, UserConfigIndirect, "user-config",
+            emptyIsHandled: true, allowMixed: false);
         banks.MarkWritten(RegisterStamps.UserConfigBits);
         return consumed;
     }
@@ -191,22 +192,17 @@ public static class RegisterWriteTable
         RegisterPacketWriter?[] direct,
         RegisterWriter?[] indirect,
         string bank,
-        bool emptyIsHandled)
+        bool emptyIsHandled,
+        bool allowMixed = true)
     {
+        var firstWriter = offset < direct.Length ? direct[offset] : null;
+        if (firstWriter is not null && (!allowMixed || values.Length <= 1))
+        {
+            return WriteDirect(banks, in packet, offset, values, firstWriter, bank);
+        }
+
         if (values.Length == 0)
         {
-            var emptyWriter = offset < direct.Length ? direct[offset] : null;
-            if (emptyWriter is not null)
-            {
-                var consumed = emptyWriter(banks, in packet, offset, values);
-                if (consumed == 0)
-                {
-                    throw banks.Fatal($"The {bank} register writer consumed no values: offset=0x{offset:X4} header=0x{packet.Header:X8} address=0x{packet.PacketAddress:X16}.");
-                }
-
-                return consumed;
-            }
-
             if (!emptyIsHandled)
             {
                 throw NotSupported(banks, in packet, bank, offset, values.Length, offset);
@@ -215,24 +211,27 @@ public static class RegisterWriteTable
             return 0;
         }
 
+        for (var index = 0u; index < values.Length; index++)
+        {
+            var register = offset + index;
+            if (register >= indirect.Length || (indirect[register] is null && (!allowMixed || direct[register] is null)))
+            {
+                throw NotSupported(banks, in packet, bank, offset, values.Length, register);
+            }
+        }
+
         var position = 0u;
         while (position < values.Length)
         {
             var register = offset + position;
-            var writer = register < direct.Length ? direct[register] : null;
+            var writer = allowMixed ? direct[register] : null;
             if (writer is not null)
             {
                 position += WriteDirect(banks, in packet, register, values[(int)position..], writer, bank);
                 continue;
             }
 
-            var entry = register < indirect.Length ? indirect[register] : null;
-            if (entry is null)
-            {
-                throw NotSupported(banks, in packet, bank, offset, values.Length, register);
-            }
-
-            entry(banks, register, values[(int)position]);
+            indirect[register]!(banks, register, values[(int)position]);
             position++;
         }
 

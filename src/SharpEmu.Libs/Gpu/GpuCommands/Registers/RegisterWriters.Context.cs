@@ -27,7 +27,7 @@ internal static partial class RegisterWriters
                      PaScConservativeRasterizationCntl,
                  })
         {
-            direct[offset] = IgnoreValues;
+            direct[offset] = IgnoreContextValue;
         }
 
         direct[DbStencilClear] = StencilClearPacket;
@@ -347,6 +347,9 @@ internal static partial class RegisterWriters
     }
 
     private static uint IgnoreValues(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values) => (uint)values.Length;
+
+    private static uint IgnoreContextValue(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values) =>
+        values.IsEmpty ? 0u : 1u;
 
     private static int _coarseShadingRateReported;
 
