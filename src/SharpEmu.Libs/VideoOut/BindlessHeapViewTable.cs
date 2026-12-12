@@ -24,7 +24,7 @@ internal sealed class BindlessHeapViewTable(uint capacity)
         // The view the run serves now: its records are the run's first elements.
         public required HeapView View { get; set; }
         // The elements the run holds, its view's records and the ones it keeps for a longer view of its shape.
-        public required uint Length { get; init; }
+        public required uint Length { get; set; }
         // The set-1 arrays (BindlessHeap slots, one bit each) the shaders have read the run's records through. A new run
         // starts with those of the latest run of its shape: the caller resolves a small view's records in these arrays
         // before its first read instead of waiting for the shader's marks.
@@ -138,7 +138,7 @@ internal sealed class BindlessHeapViewTable(uint capacity)
         var heap = key.PointeeOffset is null ? key : key with { Records = descriptor.Records };
         if (_byHeap.TryGetValue(key, out var region))
         {
-            if (region.Length >= records)
+            if (region.Length >= records || (heap.PointeeOffset is not null && TryExtendPointerRun(region, records)))
             {
                 if (heap.Records > region.Heap.Records)
                 {
@@ -224,6 +224,21 @@ internal sealed class BindlessHeapViewTable(uint capacity)
         _regions.Insert(position, region);
         _byHeap.Add(key, region);
         return region;
+    }
+
+    private bool TryExtendPointerRun(Region region, uint records)
+    {
+        var next = _regions.IndexOf(region) + 1;
+        var end = next < _regions.Count ? _regions[next].View.First : capacity;
+        if (records > end - region.View.First)
+        {
+            return false;
+        }
+
+        // A compatible pointer view only adds records. The published prefix stays at the same indices, so pending
+        // commands can keep reading it. Requiring space for a second run can clip the longer view even with a free tail.
+        region.Length = records;
+        return true;
     }
 
     // The neighboring runs no pending command reads that make room for this many elements when they are released, the

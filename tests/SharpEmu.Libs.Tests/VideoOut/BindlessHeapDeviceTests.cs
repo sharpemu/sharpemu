@@ -603,6 +603,60 @@ public sealed unsafe class BindlessHeapDeviceTests
     }
 
     [Fact]
+    public void AShortPointerViewResolvesItsPrefixBeforeFeedbackWhileTheSharedTailStaysLive()
+    {
+        using var device = HeadlessVulkan.TryCreate(bindlessHeap: true);
+        if (!GatePrerequisites.Ready(device)) return;
+        using var presenter = new PresenterUnderTest(device);
+        var harness = presenter.Harness;
+        const GuestPageProtection access = GuestPageProtection.Read | GuestPageProtection.Write;
+        var tableAddress = harness.MapBacked(0x10000, access);
+        var descriptors = harness.MapBacked(0x10000, access);
+        var prefixTexture = harness.MapBacked(0x10000, access);
+        var tailTexture = harness.MapBacked(0x10000, access);
+        var longer = new BindlessHeapDescriptor(false, tableAddress, 2600, 8, PointeeOffset: 0);
+        var shorter = longer with { Records = 2 };
+        presenter.Run(() =>
+        {
+            if (!CreateHeap(presenter)) return;
+            try
+            {
+                void PointTo(uint record, ulong destination, ulong texture)
+                {
+                    var descriptor = RegisterWords.Texture(texture, GuestPixelFormat.Bits8_8_8_8UNorm, 4, 4);
+                    harness.Write(destination, MemoryMarshal.AsBytes(descriptor.AsSpan()).ToArray());
+                    harness.Write(tableAddress + record * 8, BitConverter.GetBytes(destination));
+                }
+
+                PointTo(1, descriptors, prefixTexture);
+                PointTo(2400, descriptors + 32, tailTexture);
+                var write = PresenterUnderTest.PresenterType.GetMethod("WriteHeapViews", PresenterUnderTest.InstanceMembers)!
+                    .CreateDelegate<HeapViewWriter>(presenter.Instance);
+                Span<uint> view = stackalloc uint[(int)HeapView.DwordCount];
+                write([longer], view);
+                var first = view[0] & HeapView.ElementMask;
+                var table = presenter.GetField<BindlessHeapViewTable>("_heapImageViews");
+                var region = table.Find(first)!;
+                var slot = VulkanVideoPresenter.WrittenRecordSlot(RegisterWords.Texture(tailTexture, GuestPixelFormat.Bits8_8_8_8UNorm, 4, 4));
+                presenter.InvokeMethod("AddHeapEntry", slot, first + 2400, region, false);
+                var held = presenter.GetField<System.Collections.IDictionary>("_heapEntriesByImage");
+                Assert.Equal(tailTexture, Assert.Single(held.Keys.Cast<CachedImage>()).Description.Data.Address);
+
+                write([shorter], view);
+                Assert.Equal(first, view[0] & HeapView.ElementMask);
+                Assert.Equal(2u, view[1] & HeapView.ElementMask);
+                Assert.Equal(2600u, region.View.Records);
+                Assert.Equal(new[] { prefixTexture, tailTexture }.Order(), held.Keys.Cast<CachedImage>().Select(image => image.Description.Data.Address).Order());
+            }
+            finally
+            {
+                harness.Scheduler.Finish();
+                presenter.InvokeMethod("DestroyBindlessHeap");
+            }
+        });
+    }
+
+    [Fact]
     public void PointerScanCountsGuestReadsForPointeeOnlyAndTableWrites()
     {
         using var device = HeadlessVulkan.TryCreate(bindlessHeap: true);

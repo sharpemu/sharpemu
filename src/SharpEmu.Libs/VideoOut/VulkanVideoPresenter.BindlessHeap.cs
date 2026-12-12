@@ -883,21 +883,18 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
                 else
                 {
-                    // A small view (a table of tile or material records the guest writes for each frame) is resolved whole
-                    // before the command reads it, and compared with the guest's records at every submission tick: a record
-                    // the shader reads for the first time would otherwise read null until its mark comes back, and one the
-                    // guest rewrote would keep its old texture until the next revalidation. A culling pass that reads a null
-                    // or stale depth pyramid culls what it should draw.
-                    var small = region.View.Records <= EagerHeapRecords;
-                    if (small)
+                    // A small access needs its descriptors before its first read, even when a longer V# shares the run.
+                    // Resolve just the records this access can name and leave the shared tail to its own users.
+                    if (view.Records is > 0 and <= EagerHeapRecords)
                     {
-                        ResolveWholeHeapRegion(region);
+                        ResolveEagerHeapRecords(region, view.Records);
                     }
 
                     // Only a view some draw reads is compared with the guest's records: an idle view's memory may hold
                     // anything, and is read again when a draw comes back to it. A run that moved to this heap is compared
                     // now: the records that are the same textures at the new address keep their elements.
                     // A sampler view has no frame scan: its held records are compared at each new epoch instead.
+                    var small = region.View.Records <= EagerHeapRecords;
                     if ((entries is not null || _heapRegionEntries.TryGetValue(region, out entries)) &&
                         (moved || tick - entries.ValidatedTick >= (small ? 1 : HeapRevalidationTicks) ||
                          (heap.Sampler && entries.ValidatedEpoch != _heapMemoryEpoch)))
@@ -1178,17 +1175,17 @@ internal static unsafe partial class VulkanVideoPresenter
             return false;
         }
 
-        // Views of at most this many records are resolved whole (ResolveWholeHeapRegion); larger ones, a title's texture heap
+        // Views of at most this many records are resolved eagerly; larger ones, a title's texture heap
         // of tens of thousands of records, only resolve the records the shaders mark.
         private const uint EagerHeapRecords = 1024;
 
-        // Gives every record of a small view an entry in each array the shaders have read the view's records through, as
-        // the marks of those reads would. A view no shader has read yet waits for its first marks, which name the arrays.
-        private void ResolveWholeHeapRegion(BindlessHeapViewTable.Region region)
+        // Gives the accessible prefix an entry in each array the shaders have read the run through. A run no shader has
+        // read yet waits for its first marks, which name the arrays.
+        private void ResolveEagerHeapRecords(BindlessHeapViewTable.Region region, uint records)
         {
-            var records = region.View.Records;
             var slots = region.Slots;
-            if (slots == 0 || (records <= region.ResolvedRecords && (slots & ~region.ResolvedSlots) == 0))
+            var newSlots = (slots & ~region.ResolvedSlots) != 0;
+            if (slots == 0 || (!newSlots && records <= region.ResolvedRecords))
             {
                 return;
             }
@@ -1209,8 +1206,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
             }
 
-            region.ResolvedRecords = Math.Max(region.ResolvedRecords, records);
-            region.ResolvedSlots |= slots;
+            // The cached prefix must be complete in every resolved slot, including any added by this access.
+            region.ResolvedRecords = newSlots ? records : Math.Max(region.ResolvedRecords, records);
+            region.ResolvedSlots = slots;
         }
 
         // A heap that grew past its run takes a larger one: the records its shaders read through the old run get their

@@ -421,6 +421,33 @@ public sealed class BindlessHeapRunTests
     }
 
     [Fact]
+    public void ALivePointerRunGrowsIntoItsFreeTailWithoutClippingEitherView()
+    {
+        var memory = new FakeCpuMemory(MemoryBase, 0x10000);
+        var table = new BindlessHeapViewTable(7);
+        var shorter = new BindlessHeapDescriptor(false, MemoryBase, 3, 8, PointeeOffset: 0);
+        var longer = shorter with { Records = 5 };
+        var following = new BindlessHeapDescriptor(false, MemoryBase + 0x4000, 2, 32);
+        var target = MemoryBase + 0x8100;
+        Assert.True(memory.TryWrite(MemoryBase + 4 * 8, BitConverter.GetBytes(target)));
+        Assert.True(memory.TryWrite(target, MemoryMarshal.AsBytes(PointeeDescriptor(4).AsSpan())));
+
+        var region = table.Acquire(shorter, 1, 0, static _ => { }, out _)!;
+        var shortView = region.View.ForAccess(shorter);
+        var grown = table.Acquire(longer, 1, 0, static _ => { }, out var moved, out var grownFrom)!;
+
+        Assert.Same(region, grown);
+        Assert.False(moved);
+        Assert.Null(grownFrom);
+        Assert.Equal(shortView, grown.View.ForAccess(shorter));
+        Assert.Equal(5u, grown.View.ForAccess(longer).Records);
+        Span<uint> words = stackalloc uint[8];
+        Assert.Equal(8, VulkanVideoPresenter.ReadHeapDescriptor(memory, grown, 4, words));
+        Assert.Equal(PointeeDescriptor(4), words.ToArray());
+        Assert.Equal(shortView.First + 5, table.Acquire(following, 1, 0, static _ => { }, out _)!.View.First);
+    }
+
+    [Fact]
     public void PackedViewsWithAnIncompatiblePartialPointerCannotTakeEachOthersLiveRun()
     {
         var table = new BindlessHeapViewTable(2);
