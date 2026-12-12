@@ -2042,6 +2042,156 @@ public static class KernelPthreadExtendedCompatExports
     public static int PthreadAttrGetstackPOSIX(CpuContext ctx) => PthreadAttrGetstack(ctx);
 
     [SysAbiExport(
+        Nid = "-SrbXpGR1f0",
+        ExportName = "pthread_attr_setstack",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libKernel")]
+    public static int PthreadAttrSetstackPOSIX(CpuContext ctx)
+    {
+        const int Einval = 22;
+        if (PthreadAttrSetstack(ctx) == (int)OrbisGen2Result.ORBIS_GEN2_OK)
+        {
+            return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+        }
+
+        ctx[CpuRegister.Rax] = Einval;
+        return Einval;
+    }
+
+    private const int PosixEinval = 22;
+    private const int PosixEfault = 14;
+    private const int ThreadScopeProcess = 0;
+    private const int ThreadScopeSystem = 2;
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, int> _attrScopes = new();
+
+    private static int PosixAttrResult(CpuContext ctx, int errno)
+    {
+        ctx[CpuRegister.Rax] = unchecked((ulong)errno);
+        return errno;
+    }
+
+    private static int WriteAttrInt32(CpuContext ctx, ulong address, int value) =>
+        address != 0 && ctx.TryWriteUInt32(address, unchecked((uint)value))
+            ? PosixAttrResult(ctx, 0)
+            : PosixAttrResult(ctx, PosixEfault);
+
+    private static PthreadAttrState? ReadAttrState(ulong attrAddress)
+    {
+        if (attrAddress == 0)
+        {
+            return null;
+        }
+
+        lock (_stateGate)
+        {
+            return GetOrCreateAttrStateLocked(attrAddress);
+        }
+    }
+
+    [SysAbiExport(
+        Nid = "oLjPqUKhzes",
+        ExportName = "pthread_attr_getinheritsched",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libKernel")]
+    public static int PthreadAttrGetinheritschedPOSIX(CpuContext ctx) =>
+        ReadAttrState(ctx[CpuRegister.Rdi]) is { } state
+            ? WriteAttrInt32(ctx, ctx[CpuRegister.Rsi], state.InheritSched)
+            : PosixAttrResult(ctx, PosixEinval);
+
+    [SysAbiExport(
+        Nid = "RtLRV-pBTTY",
+        ExportName = "pthread_attr_getschedpolicy",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libKernel")]
+    public static int PthreadAttrGetschedpolicyPOSIX(CpuContext ctx) =>
+        ReadAttrState(ctx[CpuRegister.Rdi]) is { } state
+            ? WriteAttrInt32(ctx, ctx[CpuRegister.Rsi], state.SchedPolicy)
+            : PosixAttrResult(ctx, PosixEinval);
+
+    [SysAbiExport(
+        Nid = "e2G+cdEkOmU",
+        ExportName = "pthread_attr_getscope",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libKernel")]
+    public static int PthreadAttrGetscopePOSIX(CpuContext ctx)
+    {
+        var attrAddress = ctx[CpuRegister.Rdi];
+        return attrAddress == 0
+            ? PosixAttrResult(ctx, PosixEinval)
+            : WriteAttrInt32(ctx, ctx[CpuRegister.Rsi], _attrScopes.GetValueOrDefault(attrAddress, ThreadScopeSystem));
+    }
+
+    [SysAbiExport(
+        Nid = "xesmlSI-KCI",
+        ExportName = "pthread_attr_setscope",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libKernel")]
+    public static int PthreadAttrSetscopePOSIX(CpuContext ctx)
+    {
+        var attrAddress = ctx[CpuRegister.Rdi];
+        var scope = unchecked((int)ctx[CpuRegister.Rsi]);
+        if (attrAddress == 0 || scope is not (ThreadScopeProcess or ThreadScopeSystem))
+        {
+            return PosixAttrResult(ctx, PosixEinval);
+        }
+
+        _attrScopes[attrAddress] = scope;
+        return PosixAttrResult(ctx, 0);
+    }
+
+    [SysAbiExport(
+        Nid = "DxmIMUQ-wXY",
+        ExportName = "pthread_attr_getstackaddr",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libKernel")]
+    public static int PthreadAttrGetstackaddrPOSIX(CpuContext ctx)
+    {
+        if (ReadAttrState(ctx[CpuRegister.Rdi]) is not { } state)
+        {
+            return PosixAttrResult(ctx, PosixEinval);
+        }
+
+        var output = ctx[CpuRegister.Rsi];
+        return output != 0 && ctx.TryWriteUInt64(output, state.StackAddress)
+            ? PosixAttrResult(ctx, 0)
+            : PosixAttrResult(ctx, PosixEfault);
+    }
+
+    [SysAbiExport(
+        Nid = "5KWrg7-ZqvE",
+        ExportName = "pthread_setaffinity_np",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libKernel")]
+    public static int PthreadSetaffinityNpPOSIX(CpuContext ctx)
+    {
+        var thread = ctx[CpuRegister.Rdi];
+        var setSize = ctx[CpuRegister.Rsi];
+        var setAddress = ctx[CpuRegister.Rdx];
+        if (setAddress == 0 || setSize == 0)
+        {
+            return PosixAttrResult(ctx, PosixEinval);
+        }
+
+        Span<byte> bytes = stackalloc byte[sizeof(ulong)];
+        var length = (int)Math.Min(setSize, (ulong)bytes.Length);
+        if (!ctx.Memory.TryRead(setAddress, bytes[..length]))
+        {
+            return PosixAttrResult(ctx, PosixEfault);
+        }
+
+        var mask = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(bytes);
+        if (mask == 0)
+        {
+            return PosixAttrResult(ctx, PosixEinval);
+        }
+
+        ctx[CpuRegister.Rdi] = thread;
+        ctx[CpuRegister.Rsi] = mask;
+        var result = PthreadSetaffinity(ctx);
+        return PosixAttrResult(ctx, result == (int)OrbisGen2Result.ORBIS_GEN2_OK ? 0 : result & 0xFFFF);
+    }
+
+    [SysAbiExport(
         Nid = "Ucsu-OK+els",
         ExportName = "pthread_attr_get_np",
         Target = Generation.Gen4 | Generation.Gen5,

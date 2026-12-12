@@ -314,6 +314,7 @@ public static class KernelExports
     {
         var value = ctx[CpuRegister.Rdi];
         // Run cleanup on the still-executable thread before unwinding it.
+        KernelPosixCompatExports.RunCleanupHandlers(ctx);
         LibcInternal.LibcInternalExports.RunThreadAtexitDestructors(ctx);
         KernelPthreadExtendedCompatExports.RunThreadLocalDestructors(ctx);
         KernelMemoryCompatExports.RunThreadDtors(ctx);
@@ -330,6 +331,7 @@ public static class KernelExports
     public static int PosixPthreadExit(CpuContext ctx)
     {
         var value = ctx[CpuRegister.Rdi];
+        KernelPosixCompatExports.RunCleanupHandlers(ctx);
         LibcInternal.LibcInternalExports.RunThreadAtexitDestructors(ctx);
         KernelPthreadExtendedCompatExports.RunThreadLocalDestructors(ctx);
         KernelMemoryCompatExports.RunThreadDtors(ctx);
