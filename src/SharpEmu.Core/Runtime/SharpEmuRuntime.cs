@@ -826,19 +826,19 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
 
         var moduleDirectories = new[]
         {
-            (Path: Path.Combine(ebootDirectory, "sce_module"), StartAtBoot: true, LinkedOnly: false, SearchOption: SearchOption.TopDirectoryOnly),
-            (Path: Path.Combine(ebootDirectory, "sce_modules"), StartAtBoot: true, LinkedOnly: false, SearchOption: SearchOption.TopDirectoryOnly),
-            (Path: Path.Combine(ebootDirectory, "Media", "Modules"), StartAtBoot: true, LinkedOnly: false, SearchOption: SearchOption.TopDirectoryOnly),
+            (Path: Path.Combine(ebootDirectory, "sce_module"), StartAtBoot: true, LinkedOnly: false, NeededOnly: true, SearchOption: SearchOption.TopDirectoryOnly),
+            (Path: Path.Combine(ebootDirectory, "sce_modules"), StartAtBoot: true, LinkedOnly: false, NeededOnly: true, SearchOption: SearchOption.TopDirectoryOnly),
+            (Path: Path.Combine(ebootDirectory, "Media", "Modules"), StartAtBoot: true, LinkedOnly: false, NeededOnly: false, SearchOption: SearchOption.TopDirectoryOnly),
             // A linked PRX can be beside eboot.bin. Load only the app-root modules
             // named by the main image at boot, after the normal module directories
             // they may depend on. Map the other app-root modules so
             // sceKernelLoadStartModule can start them later.
-            (Path: ebootDirectory, StartAtBoot: true, LinkedOnly: true, SearchOption: SearchOption.TopDirectoryOnly),
-            (Path: ebootDirectory, StartAtBoot: false, LinkedOnly: false, SearchOption: SearchOption.TopDirectoryOnly),
+            (Path: ebootDirectory, StartAtBoot: true, LinkedOnly: true, NeededOnly: false, SearchOption: SearchOption.TopDirectoryOnly),
+            (Path: ebootDirectory, StartAtBoot: false, LinkedOnly: false, NeededOnly: false, SearchOption: SearchOption.TopDirectoryOnly),
             // Unity native plugins are loaded later through sceKernelLoadStartModule. Map
             // them up front so the HLE loader can return a real module handle and dlsym
             // can resolve their exports, but defer DT_INIT until the guest requests them.
-            (Path: Path.Combine(ebootDirectory, "Media", "Plugins"), StartAtBoot: false, LinkedOnly: false, SearchOption: SearchOption.TopDirectoryOnly),
+            (Path: Path.Combine(ebootDirectory, "Media", "Plugins"), StartAtBoot: false, LinkedOnly: false, NeededOnly: false, SearchOption: SearchOption.TopDirectoryOnly),
         }
         .Where(entry => Directory.Exists(entry.Path) || GameFileOverlay.IsDirectory(entry.Path))
         .ToArray();
@@ -855,7 +855,7 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
                 .Distinct(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)
                 .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
                 .Where(path => !directory.LinkedOnly || IsMainImageLinkedModule(path, mainImage.ImportedModuleNames))
-                .Select(path => (Path: path, directory.StartAtBoot)))
+                .Select(path => (Path: path, directory.StartAtBoot, directory.NeededOnly)))
             .Where(entry =>
             {
                 var extension = Path.GetExtension(entry.Path);
@@ -890,51 +890,72 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         var failedModules = 0;
         var mergedImportCount = 0;
         var mergedSymbolCount = 0;
-        foreach (var moduleEntry in modulePaths)
+        var neededModuleNames = new List<string>(mainImage.ImportedModuleNames);
+        var pendingModules = modulePaths.ToList();
+        for (var progressed = true; progressed && pendingModules.Count != 0;)
         {
-            var modulePath = moduleEntry.Path;
-            try
+            progressed = false;
+            foreach (var moduleEntry in pendingModules.ToArray())
             {
-                var sourcePath = GameFileOverlay.ResolveFile(modulePath);
-                var fileInfo = new FileInfo(sourcePath);
-                if (!fileInfo.Exists || fileInfo.Length <= 0 || fileInfo.Length > int.MaxValue)
+                if (moduleEntry.NeededOnly && !IsMainImageLinkedModule(moduleEntry.Path, neededModuleNames))
                 {
-                    failedModules++;
                     continue;
                 }
 
-                var moduleBytes = GC.AllocateUninitializedArray<byte>((int)fileInfo.Length);
-                using (var stream = File.OpenRead(sourcePath))
+                pendingModules.Remove(moduleEntry);
+                progressed = true;
+                var modulePath = moduleEntry.Path;
+                try
                 {
-                    stream.ReadExactly(moduleBytes);
+                    var sourcePath = GameFileOverlay.ResolveFile(modulePath);
+                    var fileInfo = new FileInfo(sourcePath);
+                    if (!fileInfo.Exists || fileInfo.Length <= 0 || fileInfo.Length > int.MaxValue)
+                    {
+                        failedModules++;
+                        continue;
+                    }
+
+                    var moduleBytes = GC.AllocateUninitializedArray<byte>((int)fileInfo.Length);
+                    using (var stream = File.OpenRead(sourcePath))
+                    {
+                        stream.ReadExactly(moduleBytes);
+                    }
+
+                    var moduleImage = _selfLoader.LoadAdditional(
+                        moduleBytes.AsSpan(),
+                        _virtualMemory,
+                        _moduleManager,
+                        _fileSystem,
+                        Path.GetDirectoryName(modulePath),
+                        Path.GetFileName(modulePath));
+
+                    mergedImportCount += MergeImportStubs(importStubs, moduleImage.ImportStubs, modulePath);
+                    mergedSymbolCount += MergeRuntimeSymbols(runtimeSymbols, moduleImage.RuntimeSymbols);
+                    var moduleHandle = RegisterLoadedModule(modulePath, moduleImage, isMain: false, isSystemModule: false);
+                    var moduleName = Path.GetFileName(modulePath);
+                    var startAtBoot = moduleEntry.StartAtBoot ||
+                        string.Equals(moduleName, "libfmod.prx", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(moduleName, "libfmodstudio.prx", StringComparison.OrdinalIgnoreCase);
+                    loadedImages.Add(new LoadedModuleImage(modulePath, moduleImage, moduleHandle, startAtBoot));
+                    loadedModules++;
+                    neededModuleNames.AddRange(moduleImage.ImportedModuleNames);
+
+                    Console.Error.WriteLine(
+                        $"[RUNTIME] Loaded module {Path.GetFileName(modulePath)}: entry=0x{moduleImage.EntryPoint:X16}, imports={moduleImage.ImportStubs.Count}, symbols={moduleImage.RuntimeSymbols.Count}");
                 }
-
-                var moduleImage = _selfLoader.LoadAdditional(
-                    moduleBytes.AsSpan(),
-                    _virtualMemory,
-                    _moduleManager,
-                    _fileSystem,
-                    Path.GetDirectoryName(modulePath),
-                    Path.GetFileName(modulePath));
-
-                mergedImportCount += MergeImportStubs(importStubs, moduleImage.ImportStubs, modulePath);
-                mergedSymbolCount += MergeRuntimeSymbols(runtimeSymbols, moduleImage.RuntimeSymbols);
-                var moduleHandle = RegisterLoadedModule(modulePath, moduleImage, isMain: false, isSystemModule: false);
-                var moduleName = Path.GetFileName(modulePath);
-                var startAtBoot = moduleEntry.StartAtBoot ||
-                    string.Equals(moduleName, "libfmod.prx", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(moduleName, "libfmodstudio.prx", StringComparison.OrdinalIgnoreCase);
-                loadedImages.Add(new LoadedModuleImage(modulePath, moduleImage, moduleHandle, startAtBoot));
-                loadedModules++;
-
-                Console.Error.WriteLine(
-                    $"[RUNTIME] Loaded module {Path.GetFileName(modulePath)}: entry=0x{moduleImage.EntryPoint:X16}, imports={moduleImage.ImportStubs.Count}, symbols={moduleImage.RuntimeSymbols.Count}");
+                catch (Exception ex)
+                {
+                    failedModules++;
+                    Console.Error.WriteLine($"[RUNTIME] Module load failed: {modulePath} ({ex.GetType().Name}: {ex.Message})");
+                }
             }
-            catch (Exception ex)
-            {
-                failedModules++;
-                Console.Error.WriteLine($"[RUNTIME] Module load failed: {modulePath} ({ex.GetType().Name}: {ex.Message})");
-            }
+        }
+
+        if (pendingModules.Count != 0)
+        {
+            Console.Error.WriteLine(
+                $"[RUNTIME] Not loading {pendingModules.Count} module(s) at boot because no loaded image names them as needed modules: " +
+                string.Join(", ", pendingModules.Select(entry => Path.GetFileName(entry.Path))));
         }
 
         Console.Error.WriteLine(
