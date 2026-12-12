@@ -502,7 +502,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         var pushDataCursor = 0u;
         if (pixelSource is not null)
         {
-            var pixelOptions = pair.PixelInput.OptionsFor(pixelInfo!, pixelOutputs, shaderInterface, borrowedPixel, sampleShading);
+            var provokingVertexLast = _context.TargetGeneration == Generation.Gen5 && context.RasterMode.ProvokingVertexLast;
+            var pixelOptions = pair.PixelInput.OptionsFor(pixelInfo!, pixelOutputs, shaderInterface, borrowedPixel, sampleShading, provokingVertexLast);
             if (!TryPreparePairProgram(pixelSource, pixelOptions, pair.Pixel, pair.PixelInput.Info, 0, ref pushDataCursor, out pixelProgramHandle, out pixelStage))
                 return new GraphicsPrograms { Available = false };
         }
@@ -665,7 +666,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         if (kept.Entry is { } entry && staticInputs is not null && ReferenceEquals(kept.StaticInputs, staticInputs) && kept.Hash == source.Hash &&
             kept.UserDataCount == source.UserData.Length && kept.RequiredOutputs == requiredOutputs && kept.StartInstance == startInstance && kept.BaseVertex == baseVertex &&
             kept.IeeeMode == ieeeMode && kept.PackedParameterMask == options.PackedParameterMask &&
-            kept.PerPixelSamples == options.PixelPerPixelSampleInputs && kept.SampleZeroState == options.PixelSampleZeroState && kept.Registrations == ShaderHeaderRegistry.Registrations)
+            kept.PerPixelSamples == options.PixelPerPixelSampleInputs && kept.SampleZeroState == options.PixelSampleZeroState &&
+            kept.ProvokingVertexLast == options.PixelProvokingVertexLast && kept.Registrations == ShaderHeaderRegistry.Registrations)
         {
             _pairEntryHits.Increment();
             if (_programs.TryGetProgramForEntryForOperation(entry, source, options, _strictShaders, ref pushDataCursor, out program, out stage, out var rejection))
@@ -695,6 +697,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         kept.IeeeMode = ieeeMode;
         kept.PerPixelSamples = options.PixelPerPixelSampleInputs;
         kept.SampleZeroState = options.PixelSampleZeroState;
+        kept.ProvokingVertexLast = options.PixelProvokingVertexLast;
         kept.Registrations = ShaderHeaderRegistry.Registrations;
         return true;
     }
@@ -1976,6 +1979,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         var mode = context.RasterMode;
         parameters.NegativeOneToOne = !context.Clip.DirectXClipSpace;
         parameters.DepthClipEnable = context.Clip.IsZClipEnabled;
+        parameters.ProvokingVertexLast = mode.ProvokingVertexLast;
         parameters.Topology = topology;
         parameters.PrimitiveRestartEnable = primitiveRestartEnabled;
         parameters.Samples = samples;
@@ -2210,6 +2214,7 @@ internal sealed class GraphicsPairStage
     public bool IeeeMode;
     public bool PerPixelSamples;
     public ulong SampleZeroState;
+    public bool ProvokingVertexLast;
     public long Registrations;
 }
 
@@ -2270,19 +2275,21 @@ internal sealed class KeptPixelInput
     public uint PackedParameterMask;
     internal StageCompileOptions? CompileOptions;
 
-    internal StageCompileOptions OptionsFor(PixelInputInfo draw, Gen5PixelOutputBinding[] outputs, ShaderInterfaceRegisters registers, bool borrowed = false, DrawSampleShading sampleShading = default)
+    internal StageCompileOptions OptionsFor(PixelInputInfo draw, Gen5PixelOutputBinding[] outputs, ShaderInterfaceRegisters registers,
+        bool borrowed = false, DrawSampleShading sampleShading = default, bool provokingVertexLast = false)
     {
         var reuse = Info is not null && borrowed;
         if (reuse && CompileOptions is { PixelInfo: { } previous } options && previous.IeeeMode == draw.IeeeMode &&
             ReferenceEquals(options.PixelOutputs, outputs) && options.PixelInputEnable == registers.PixelInputEnable &&
             options.PixelInputAddress == registers.PixelInputAddress && options.PixelPerPixelSampleInputs == sampleShading.Mixed &&
-            options.PixelSampleZeroState == sampleShading.SampleZero)
+            options.PixelSampleZeroState == sampleShading.SampleZero && options.PixelProvokingVertexLast == provokingVertexLast)
             return options;
         var result = new StageCompileOptions
         {
             PixelInfo = reuse ? draw.WithoutStage() : draw, PixelOutputs = outputs,
             PixelInputEnable = registers.PixelInputEnable, PixelInputAddress = registers.PixelInputAddress,
             PixelPerPixelSampleInputs = sampleShading.Mixed, PixelSampleZeroState = sampleShading.SampleZero,
+            PixelProvokingVertexLast = provokingVertexLast,
         };
         if (reuse) CompileOptions = result;
         return result;

@@ -137,6 +137,8 @@ public interface IRenderHost
 
     bool SupportsTessellation => false;
 
+    bool SupportsLastProvokingVertex => false;
+
     // The device writes the stencil reference from a pixel program (VK_EXT_shader_stencil_export).
     bool SupportsShaderStencilExport => false;
 

@@ -666,6 +666,11 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private bool PrewarmGraphicsPipeline(PipelinePrewarmItem item, IGuestGpuBackend compiler)
         {
+            if (item.Record.StaticParameters.ProvokingVertexLast && !_supportsLastProvokingVertex)
+            {
+                return true;
+            }
+
             var vertex = PrewarmStageProgram(item.Vertex, compiler);
             var pixel = item.Pixel is { } pixelSource ? PrewarmStageProgram(pixelSource, compiler) : null;
             if (vertex is null || (item.Pixel is not null && pixel is null))

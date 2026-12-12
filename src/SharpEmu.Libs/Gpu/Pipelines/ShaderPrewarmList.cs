@@ -192,6 +192,7 @@ internal sealed class PixelPrewarmRecord
     // The program interpolates its sample inputs at sample 0's programmed location (PixelSampleZero). Part of the schema, so a
     // list recorded without it is discarded.
     public ulong SampleZeroState { get; init; }
+    internal bool ProvokingVertexLast { get; init; }
 
     public (ulong Hash, uint CodeSize, ulong Address, ulong ContinuationAddressOffset) CodeKey =>
         (Hash, CodeSize, Address, ContinuationAddressOffset);
@@ -1698,7 +1699,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
         writer.Write(record.SampleZeroState);
         WriteSpecialization(writer, record.Specialization);
         writer.Write(record.DeviceRecordCounts);
-        var flags = (record.PreferHeapRecords ? 1 : 0) | (record.PerPixelSampleInputs ? 2 : 0);
+        var flags = (record.PreferHeapRecords ? 1 : 0) | (record.PerPixelSampleInputs ? 2 : 0) | (record.ProvokingVertexLast ? 4 : 0);
         if (flags != 0) writer.Write((byte)flags);
         writer.Flush();
         return stream.ToArray();
@@ -1785,16 +1786,18 @@ internal sealed partial class ShaderPrewarmList : IDisposable
             var deviceRecordCounts = reader.ReadBoolean();
             var preferHeapRecords = false;
             var perPixelSampleInputs = false;
+            var provokingVertexLast = false;
             if (reader.BaseStream.Position + 1 == reader.BaseStream.Length)
             {
                 var flags = reader.ReadByte();
-                if (flags is 0 or > 3)
+                if (flags is 0 or > 7)
                 {
                     return null;
                 }
 
                 preferHeapRecords = (flags & 1) != 0;
                 perPixelSampleInputs = (flags & 2) != 0;
+                provokingVertexLast = (flags & 4) != 0;
             }
 
             if (reader.BaseStream.Position != reader.BaseStream.Length)
@@ -1820,6 +1823,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
                 PreferHeapRecords = preferHeapRecords,
                 PerPixelSampleInputs = perPixelSampleInputs,
                 SampleZeroState = sampleZeroState,
+                ProvokingVertexLast = provokingVertexLast,
             };
         }
         catch (Exception exception) when (exception is EndOfStreamException or ArgumentException or IOException)
@@ -1891,7 +1895,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
         WriteSpecialization(writer, record.Specialization);
         if (options.PackedParameterMask != 0) writer.Write(options.PackedParameterMask);
         var extension = (record.PreferHeapRecords ? 1 : 0) | (options.PackedParameterMask != 0 ? 2 : 0) |
-            (options.PixelPerPixelSampleInputs ? 4 : 0);
+            (options.PixelPerPixelSampleInputs ? 4 : 0) | (options.PixelProvokingVertexLast ? 8 : 0);
         if (extension != 0) writer.Write((byte)extension);
         writer.Flush();
         return stream.ToArray();
@@ -1958,7 +1962,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
         var specialization = ReadSpecialization(reader, limit);
         var remaining = reader.BaseStream.Length - reader.BaseStream.Position;
         var extension = remaining == 0 ? 0 : payload[^1];
-        if (remaining != 0 && (extension is 0 or > 7 || remaining != ((extension & 2) != 0 ? 5 : 1)))
+        if (remaining != 0 && (extension is 0 or > 15 || remaining != ((extension & 2) != 0 ? 5 : 1)))
         {
             throw new ArgumentException("Unknown prewarm stage extension.");
         }
@@ -1973,6 +1977,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
             PixelInputAddress = pixelInputAddress,
             PixelPerPixelSampleInputs = (extension & 4) != 0,
             PixelSampleZeroState = pixelSampleZeroState,
+            PixelProvokingVertexLast = (extension & 8) != 0,
         };
         if (!deviceRecordCounts) options = options.WithoutDeviceRecordCounts();
 

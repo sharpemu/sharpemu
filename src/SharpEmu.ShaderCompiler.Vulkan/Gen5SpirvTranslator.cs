@@ -1135,7 +1135,11 @@ public static partial class Gen5SpirvTranslator
                                 shared.Add(attribute, perVertex);
                                 if (!_perVertexAttributes.Contains(attribute))
                                 {
-                                    _perVertexSourcedAttributes.Add(attribute, IsFlatSlot(attribute));
+                                    var flatSlot = IsFlatSlot(attribute);
+                                    if (_request.PixelProvokingVertexLast && flatSlot)
+                                        throw new NotSupportedException($"Flat attribute {attribute} shares a per-vertex input in last provoking vertex mode.");
+
+                                    _perVertexSourcedAttributes.Add(attribute, flatSlot);
                                 }
                             }
 

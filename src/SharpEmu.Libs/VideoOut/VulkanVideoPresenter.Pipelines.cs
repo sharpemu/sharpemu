@@ -1368,6 +1368,11 @@ internal static unsafe partial class VulkanVideoPresenter
                 throw SubmissionScheduler.Fatal($"The draw binds more color attachments than the device supports: count={description.Rendering.ColorCount} max={_maxColorAttachments}.");
             }
 
+            if (description.StaticParameters.ProvokingVertexLast)
+            {
+                ValidateLastProvokingVertex(description);
+            }
+
             // With libraries every pixel module reads its bindings from set 2 (CreateShaderModule), so every pipeline is laid
             // out for them, a tessellated one too (LinkOrBuildGraphicsPipeline).
             if (_graphicsPipelineLibraries)
@@ -1400,6 +1405,33 @@ internal static unsafe partial class VulkanVideoPresenter
                 ProfileVertexHash = description.VertexStage.Hash,
                 ProfilePixelHash = description.PixelStage?.Hash ?? 0,
             };
+        }
+
+        private void ValidateLastProvokingVertex(GraphicsPipelineDescription description)
+        {
+            if (!_supportsLastProvokingVertex)
+                throw SubmissionScheduler.Fatal("The last provoking vertex requires VK_EXT_provoking_vertex with provokingVertexLast and provokingVertexModePerPipeline.");
+
+            var topology = description.StaticParameters.Topology;
+            if (topology == PrimitiveTopology.PatchList)
+                throw SubmissionScheduler.Fatal("The last provoking vertex is unsupported with guest rectangle or tessellation patches.");
+
+            if (description.PixelInfo is not { } pixel)
+                return;
+
+            if (!_supportsPerVertexPixelInputs && pixel.CustomInterpolationMask != 0)
+                throw SubmissionScheduler.Fatal("The last provoking vertex with custom pixel interpolation requires per-vertex fragment inputs.");
+
+            // Vulkan can reorder raw inputs for strips and fans in last-vertex mode. For PS5 pixel programs
+            // compiled for this mode the translator has already checked explicit flat reads.
+            if (_rectangleStageCode.TryGetValue(description.PixelProgram.Module, out var code) &&
+                RequiresCapability(code, SpirvCapability.FragmentBarycentricKhr) &&
+                (topology is PrimitiveTopology.TriangleStrip or PrimitiveTopology.TriangleFan ||
+                 description.VertexStage.Stage == ShaderStageKind.Mesh ||
+                 (description.PixelStage?.PixelProvokingVertexLast != true && pixel.InterpolatorSettings.Any(value => (value & 0x400u) != 0))))
+            {
+                throw SubmissionScheduler.Fatal($"The last provoking vertex with explicit per-vertex pixel interpolation is unsupported for this draw: topology={topology}, shader=0x{description.PixelStage?.Hash ?? 0:X16}.");
+            }
         }
 
         // One graphics pipeline whose vkCreateGraphicsPipelines call runs on a worker thread. The command stream prepares
@@ -1876,15 +1908,21 @@ internal static unsafe partial class VulkanVideoPresenter
                         ViewportCount = 1,
                         ScissorCount = 1,
                     };
+                    var provokingVertex = new PipelineRasterizationProvokingVertexStateCreateInfoEXT
+                    {
+                        SType = StructureType.PipelineRasterizationProvokingVertexStateCreateInfoExt,
+                        ProvokingVertexMode = ProvokingVertexModeEXT.LastVertexExt,
+                    };
                     var depthClip = new PipelineRasterizationDepthClipStateCreateInfoEXT
                     {
                         SType = StructureType.PipelineRasterizationDepthClipStateCreateInfoExt,
+                        PNext = parameters.ProvokingVertexLast ? &provokingVertex : null,
                         DepthClipEnable = parameters.DepthClipEnable,
                     };
                     var rasterization = new PipelineRasterizationStateCreateInfo
                     {
                         SType = StructureType.PipelineRasterizationStateCreateInfo,
-                        PNext = _supportsDepthClipEnable ? &depthClip : null,
+                        PNext = _supportsDepthClipEnable ? &depthClip : depthClip.PNext,
                         DepthClampEnable = _supportsGuestDepthClamp,
                         PolygonMode = polygonMode,
                         CullMode = cullMode,

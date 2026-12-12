@@ -46,7 +46,8 @@ internal readonly record struct PreRasterizationState(
     bool DepthClampEnable,
     bool RasterizerDiscardEnable,
     bool DepthClipEnable,
-    bool NegativeOneToOne);
+    bool NegativeOneToOne,
+    bool ProvokingVertexLast = false);
 
 // One unit of the graphics prewarm; its identity keys the prewarm's progress, and its first use orders it.
 internal abstract record GraphicsPrewarmItem(ulong Identity)
@@ -466,11 +467,11 @@ internal sealed partial class ShaderPrewarmList
         payload[20] = state.DepthClampEnable ? (byte)1 : (byte)0;
         payload[21] = state.RasterizerDiscardEnable ? (byte)1 : (byte)0;
         payload[22] = state.DepthClipEnable ? (byte)1 : (byte)0;
-        payload[23] = state.NegativeOneToOne ? (byte)1 : (byte)0;
+        payload[23] = (byte)((state.NegativeOneToOne ? 1 : 0) | (state.ProvokingVertexLast ? 2 : 0));
         return payload;
     }
 
     private static PreRasterizationState DeserializePreRasterization(byte[] payload) => new(
         BitConverter.ToInt32(payload, 8), BitConverter.ToInt32(payload, 12), BitConverter.ToInt32(payload, 16),
-        payload[20] != 0, payload[21] != 0, payload[22] != 0, payload[23] != 0);
+        payload[20] != 0, payload[21] != 0, payload[22] != 0, (payload[23] & 1) != 0, (payload[23] & 2) != 0);
 }

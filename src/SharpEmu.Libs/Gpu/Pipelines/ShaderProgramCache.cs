@@ -49,6 +49,7 @@ public sealed class StageCompileOptions
     public bool PixelPerPixelSampleInputs { get; init; }
     // The sample-0 interpolation of the draw's sample inputs (PixelSampleZero); zero reads them at the pixel center.
     public ulong PixelSampleZeroState { get; init; }
+    internal bool PixelProvokingVertexLast { get; init; }
     public ComputeInputInfo? ComputeInfo { get; init; }
     public Gen5ComputeSystemRegisters? ComputeSystemRegisters { get; init; }
     public DispatchBufferFootprint.Dispatch? ComputeDispatch { get; init; }
@@ -1757,6 +1758,7 @@ internal sealed partial class ShaderProgramCache
     // Marks the static state of a pixel program translated to shade once per pixel (mixed attachment samples).
     private const uint PerPixelSampleInputsIdentity = 0x5050534Du;
     private const uint SampleZeroIdentity = 0x535A4C30u;
+    private const uint LastProvokingVertexIdentity = 0x50564C31u;
 
     private static void BuildStaticState(ShaderStage stage, StageCompileOptions options) => BuildStaticState(stage, options, StaticState);
 
@@ -1787,6 +1789,7 @@ internal sealed partial class ShaderProgramCache
                     state.Add((uint)options.PixelSampleZeroState);
                     state.Add((uint)(options.PixelSampleZeroState >> 32));
                 }
+                if (options.PixelProvokingVertexLast) state.Add(LastProvokingVertexIdentity);
                 break;
             case ShaderStage.Mesh:
                 StageStaticKey.Build(options.MeshInfo ?? throw new ArgumentException("The mesh lookup has no mesh input info."), options.RequiredVertexOutputCount, state);
@@ -2384,6 +2387,7 @@ internal sealed partial class ShaderProgramCache
                     InputAddress = options.PixelInputAddress,
                     PerPixelSampleInputs = options.PixelPerPixelSampleInputs,
                     SampleZeroState = options.PixelSampleZeroState,
+                    ProvokingVertexLast = options.PixelProvokingVertexLast,
                     Specialization = (snapshot?.CompactImageSpecialization ?? specialization).Clone(),
                     DeviceRecordCounts = plan.DeviceRecordCounts is not null,
                     PreferHeapRecords = plan.PreferredHeapRecords,
@@ -2621,6 +2625,7 @@ internal sealed partial class ShaderProgramCache
             PixelInputEnable = options.PixelInputEnable,
             PixelPerPixelSampleInputs = options.PixelPerPixelSampleInputs,
             PixelSampleZeroState = options.PixelSampleZeroState,
+            PixelProvokingVertexLast = options.PixelProvokingVertexLast,
             PixelFrontFaceAllBits = info.FrontFaceAllBits,
             PixelCustomInterpolationMask = info.CustomInterpolationMask,
             SupportsPerVertexPixelInputs = host.PerVertexPixelInputsSupported,
@@ -2936,6 +2941,7 @@ internal sealed partial class ShaderProgramCache
                 PixelInputAddress = record.InputAddress,
                 PixelPerPixelSampleInputs = record.PerPixelSampleInputs,
                 PixelSampleZeroState = record.SampleZeroState,
+                PixelProvokingVertexLast = record.ProvokingVertexLast,
             };
             var request = BuildPixelRequest(host, plan, resources, layout, options);
             var state = new List<uint>();
@@ -3169,6 +3175,7 @@ internal sealed partial class ShaderProgramCache
             UserDataCount = (uint)source.UserData.Length,
             ParameterExportMask = entry.Program.ParameterExportMask,
             InputLocationMask = inputLocationMask,
+            PixelProvokingVertexLast = request.PixelProvokingVertexLast,
             PixelColorExportMasks = entry.Program.PixelColorExportMasks,
             VertexOffsetScalarRegister = entry.EmbeddedFetch?.VertexOffsetScalarRegister ?? ShaderProgramInfo.NoScalarRegister,
             InstanceOffsetScalarRegister = entry.EmbeddedFetch?.InstanceOffsetScalarRegister ?? ShaderProgramInfo.NoScalarRegister,

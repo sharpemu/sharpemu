@@ -28,6 +28,7 @@ internal static unsafe partial class VulkanVideoPresenter
     private const string DepthClampControlExtensionName = "VK_EXT_depth_clamp_control";
     private const string DepthClipControlExtensionName = "VK_EXT_depth_clip_control";
     private const string DepthClipEnableExtensionName = "VK_EXT_depth_clip_enable";
+    private const string ProvokingVertexExtensionName = "VK_EXT_provoking_vertex";
     private const string ShaderObjectExtensionName = "VK_EXT_shader_object";
     private const string DepthRangeUnrestrictedExtensionName = "VK_EXT_depth_range_unrestricted";
     private const int DrawsPerBatch = 64;
@@ -50,6 +51,7 @@ internal static unsafe partial class VulkanVideoPresenter
         internal ExtColorWriteEnable? _colorWriteEnableApi;
         internal bool _supportsDepthClipControl;
         internal bool _supportsDepthClipEnable;
+        internal bool _supportsLastProvokingVertex;
         internal bool _supportsDepthRangeUnrestricted;
         internal bool _supportsGuestDepthClamp;
         internal ExtDepthClampControl? _depthClampControlApi;
@@ -292,6 +294,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         bool IRenderHost.SupportsNativeRectangles => _presenter._supportsFillRectangle || _presenter._supportsRectangleGeometry;
         bool IRenderHost.SupportsTessellation => _presenter._supportsTessellation;
+        bool IRenderHost.SupportsLastProvokingVertex => _presenter._supportsLastProvokingVertex;
         bool IRenderHost.SupportsShaderStencilExport => _presenter._supportsShaderStencilExport;
         bool IRenderHost.SupportsMixedAttachmentSamples => _presenter._supportsMixedAttachmentSamples;
 
