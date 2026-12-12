@@ -1934,6 +1934,9 @@ public sealed partial class ScalarValueGraph
                     _graph.MemoryAperture(operand.Value));
             }
 
+            if (operand.Kind == Gen5OperandKind.EncodedConstant && Gen5InlineConstants.TryDecodeFloat64(operand.Value, out var bits))
+                return (_graph.Constant((uint)bits), _graph.Constant((uint)(bits >> 32)));
+
             var low = Read(operand, state);
             var negative = operand.Kind == Gen5OperandKind.EncodedConstant && operand.Value is >= 193 and <= 208;
             return (low, _graph.Constant(negative ? uint.MaxValue : 0u));

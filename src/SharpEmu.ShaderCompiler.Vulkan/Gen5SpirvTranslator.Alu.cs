@@ -5398,6 +5398,12 @@ public static partial class Gen5SpirvTranslator
                 return _module.Constant64(_ulongType, Gen5InlineConstants.DecodeAperture64(operand.Value));
             }
 
+            if (operand.Kind == Gen5OperandKind.EncodedConstant &&
+                Gen5InlineConstants.TryDecodeFloat64(operand.Value, out var floatingBits))
+            {
+                return _module.Constant64(_ulongType, floatingBits);
+            }
+
             // Scalar inline negative constants are signed immediates. B64
             // consumers sign-extend them, so -1 denotes a full 64-bit mask.
             if (operand.Kind == Gen5OperandKind.EncodedConstant &&
@@ -5516,22 +5522,8 @@ public static partial class Gen5SpirvTranslator
                 return false;
             }
 
-            double? floating = operand.Value switch
+            if (Gen5InlineConstants.TryDecodeFloat64(operand.Value, out bits))
             {
-                240 => 0.5,
-                241 => -0.5,
-                242 => 1.0,
-                243 => -1.0,
-                244 => 2.0,
-                245 => -2.0,
-                246 => 4.0,
-                247 => -4.0,
-                248 => 0.15915494309189535,
-                _ => null,
-            };
-            if (floating is { } constant)
-            {
-                bits = unchecked((ulong)BitConverter.DoubleToInt64Bits(constant));
                 return true;
             }
 
