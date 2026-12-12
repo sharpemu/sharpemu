@@ -38,4 +38,6 @@ public interface IGuestAddressSpace : IGuestMemoryAllocator
     bool TryEnsureRangeCommitted(ulong address, ulong size);
 
     bool TryProtect(ulong address, ulong size, GuestPageProtection protection);
+
+    bool TryAllowExecute(ulong address, ulong size) => true;
 }

@@ -728,6 +728,7 @@ public static partial class KernelMemoryCompatExports
                 regions = GetMappingSlices(start, size);
                 if (!MappingsCoverRange(regions, start, size) || regions.Any(region => region.IsReserved) ||
                     !KernelVirtualRangeAllocator.TryResolveAddressSpace(ctx.Memory, out var space) ||
+                    ((mode & GuestPageProtection.Execute) != 0 && !space.TryAllowExecute(start, size)) ||
                     (!GuestGpuMemoryHook.NoteProtected(start, size, mode) && !space.TryProtect(start, size, mode)))
                     return MemoryAccessDenied;
             }
