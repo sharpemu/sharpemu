@@ -891,7 +891,8 @@ public sealed class KernelBackedMemoryTests
     }
 
     [Fact]
-    public void FailedMultiPieceUnmapKeepsTheRemainingPieceMapped()
+    // Adjacent pieces are unmapped in one host call, which puts back the first piece when the second fails.
+    public void FailedMultiPieceUnmapKeepsEveryPieceMapped()
     {
         using var test = new BackedKernelMemory();
         test.Allocate(0, 0x8000);
@@ -900,7 +901,8 @@ public sealed class KernelBackedMemoryTests
         test.Map(0x4000, 0x4000, address + 0x4000);
         test.Host.FailNext(FailingHostViews.Op.UnmapView, afterCalls: 1);
         Assert.Equal(unchecked((int)0x8002000D), test.Unmap(address, 0x8000));
-        Assert.False(test.Memory.IsBackedView(address));
+        Assert.True(test.Memory.IsBackedView(address));
+        Assert.Equal((address, address + 0x4000), test.Query(address));
         Assert.True(test.Memory.IsBackedView(address + 0x4000));
         Assert.Equal((address + 0x4000, address + 0x8000), test.Query(address + 0x4000));
         Assert.Equal(0, test.Release(0, 0x8000));

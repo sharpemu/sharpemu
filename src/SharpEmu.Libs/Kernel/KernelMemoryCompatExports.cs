@@ -3732,22 +3732,32 @@ public static partial class KernelMemoryCompatExports
             var space = ResolveBackingSpace(ctx);
             if (space is null && regions.Any(region => region.IsDirect || region.IsFlexible || region.IsReserved))
                 return MemoryAccessDenied;
-            foreach (var region in regions)
+            for (var index = 0; index < regions.Length;)
             {
-                if (region.IsDirect || region.IsFlexible || region.IsReserved)
+                // Backed mappings that follow each other are unmapped together, so a host view that holds several of
+                // them is unmapped once (TryUnmapViews).
+                var first = index;
+                if (IsBackedOrReserved(regions[index]))
                 {
-                    if (!TryUnmapViews(space!, [region]))
+                    while (++index < regions.Length && IsBackedOrReserved(regions[index])) { }
+                    if (!TryUnmapViews(space!, regions[first..index]))
                         return MemoryAccessDenied;
                 }
                 else
                 {
-                    GuestGpuMemoryHook.NoteUnmapped(region.Address, region.Length);
+                    GuestGpuMemoryHook.NoteUnmapped(regions[index].Address, regions[index].Length);
+                    index++;
                 }
-                if (region.IsFlexible)
-                    _flexibleBacking.Release(region.Address, region.Length);
-                RemoveMappingLocked(region.Address, region.Length);
+                for (var part = first; part < index; part++)
+                {
+                    if (regions[part].IsFlexible)
+                        _flexibleBacking.Release(regions[part].Address, regions[part].Length);
+                    RemoveMappingLocked(regions[part].Address, regions[part].Length);
+                }
             }
             return 0;
+
+            static bool IsBackedOrReserved(MappedRegion region) => region.IsDirect || region.IsFlexible || region.IsReserved;
         }
     }
 
@@ -6339,6 +6349,14 @@ public static partial class KernelMemoryCompatExports
                 break;
             }
 
+            if (entry.Operation == OrbisKernelMapOpMapDirect &&
+                TryMapDirectGroup(ctx, flags, entriesAddress, index, entryCount, out var grouped))
+            {
+                index += grouped - 1;
+                processedCount += grouped;
+                continue;
+            }
+
             result = entry.Operation switch
             {
                 OrbisKernelMapOpMapDirect => InvokeKernelMemoryOperation(
@@ -6392,6 +6410,71 @@ public static partial class KernelMemoryCompatExports
         }
 
         return result;
+    }
+
+    // Each host view costs one native map and, later, one native unmap, and with little free host memory each of those
+    // waits on paging for a millisecond or more. A streaming batch maps runs of pages that sit next to each other in both
+    // guest and direct memory, so consecutive fixed direct maps with the same protection that continue each other in both
+    // are mapped as one host view. Every entry still gets its own mapping record, GPU note and write watch, as if mapped
+    // alone; a later unmap of part of the run cuts the view like any partial unmap. Only when every entry of the run passes
+    // the checks the entry would make, and the run is left to the per-entry path if the run's own checks or its map fail
+    // before anything is recorded, so a failing entry still stops the batch at its own index.
+    private static bool TryMapDirectGroup(CpuContext ctx, int flags, ulong entriesAddress, int index, int entryCount,
+        out int count)
+    {
+        count = 0;
+        if ((flags & OrbisKernelMapFixed) == 0 || (flags & 0x80) != 0)
+            return false;
+        var group = new List<BatchMapEntry>();
+        for (var next = index; next < entryCount; next++)
+        {
+            var entryAddress = entriesAddress + (ulong)(next * OrbisKernelBatchMapEntrySize);
+            if (!TryReadBatchMapEntry(ctx, entryAddress, out var entry) ||
+                entry.Operation != OrbisKernelMapOpMapDirect || !IsValidMapRange(entry.Length, 0) ||
+                entry.Start == 0 || !IsAligned(entry.Start, OrbisPageSize) || entry.Start > ulong.MaxValue - entry.Length ||
+                (long)entry.Offset < 0 || !IsAligned(entry.Offset, OrbisPageSize) || entry.Offset > ulong.MaxValue - entry.Length ||
+                (entry.Protection & OrbisProtCpuExec) != 0 || !TryDecodeMappedProtection(entry.Protection, out _) ||
+                // The entry's address is written back as the entry alone would; a table that cannot take it stops the run.
+                !ctx.TryWriteUInt64(entryAddress + OrbisKernelBatchMapEntryStartOffset, entry.Start))
+                break;
+            if (group.Count != 0)
+            {
+                var last = group[^1];
+                if (entry.Start != last.Start + last.Length || entry.Offset != last.Offset + last.Length ||
+                    entry.Protection != last.Protection)
+                    break;
+            }
+            group.Add(entry);
+        }
+
+        if (group.Count < 2)
+            return false;
+        var first = group[0];
+        var length = group[^1].Start + group[^1].Length - first.Start;
+        _ = TryDecodeMappedProtection(first.Protection, out var mode);
+        using var mapProfile = GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.KernelDirectMap);
+        lock (_memoryGate)
+        {
+            if (!HasPhysicalSpan(first.Offset, length))
+                return false;
+            var space = ResolveBackingSpace(ctx);
+            // A failed selection keeps what was there; a failed map leaves the run reserved, where the entries map alone.
+            if (space is null || !TrySelectBackingAddress(space, first.Start, length, OrbisPageSize, (ulong)(uint)flags, out _) ||
+                !space.TryMapBacked(first.Start, length, first.Offset, mode, out _))
+                return false;
+            foreach (var entry in group)
+            {
+                ReplaceMappedRegionRangeLocked(new MappedRegion(entry.Start, entry.Length, entry.Protection,
+                    false, true, entry.Offset, entry.Offset));
+                GuestGpuMemoryHook.NoteMapped(entry.Start, entry.Length, mode);
+                if ((entry.Protection & OrbisProtGpuWrite) != 0 && !AmprExports.ContainsAmmRange(entry.Start, entry.Length))
+                    GuestGpuMemoryHook.Current?.EnsureGpuCoverage(entry.Start, entry.Length);
+                GuestWriteWatch.OnDirectMapping(entry.Start, entry.Length, entry.Protection);
+            }
+        }
+
+        count = group.Count;
+        return true;
     }
 
     // A host view can only be unmapped whole, so a fixed map over part of a larger mapping unmaps all of it and maps the

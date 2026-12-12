@@ -225,7 +225,7 @@ public sealed class KernelBatchMapCarveTests
     }
 
     // A GPU worker thread: posted work runs there in order, as the render thread runs relayed commands.
-    private sealed class WorkerRelay : IGpuQueueRelay, IDisposable
+    internal sealed class WorkerRelay : IGpuQueueRelay, IDisposable
     {
         private readonly BlockingCollection<Action> _work = new();
         private readonly Thread _thread;
