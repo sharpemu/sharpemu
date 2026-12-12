@@ -19,7 +19,7 @@ internal sealed class BindlessHeapViewTable(uint capacity)
 {
     internal sealed class Region
     {
-        // The heap whose records the run's elements hold now.
+        // The heap whose records the run's elements hold now, with the largest V# bound acquired for a pointer run.
         public required BindlessHeapDescriptor Heap { get; set; }
         // The view the run serves now: its records are the run's first elements.
         public required HeapView View { get; set; }
@@ -90,9 +90,10 @@ internal sealed class BindlessHeapViewTable(uint capacity)
         out Region? grownFrom, long frame = 0)
     {
         // A shader that read past the view's records asked for the ones it needs (Request); the view holds them from this draw on.
-        var wanted = _requested.TryGetValue(descriptor.Demand, out var requested) ? Math.Min(requested, BindlessHeap.CallRecordFirstIndex) : 0;
+        var wanted = descriptor.PointeeOffset is null && _requested.TryGetValue(descriptor.Demand, out var requested)
+            ? Math.Min(requested, BindlessHeap.CallRecordFirstIndex) : 0;
         var records = Math.Min(Math.Max(descriptor.ViewRecords, wanted), capacity);
-        var region = AcquireKey(descriptor.ViewKey, records, tick, completedTick, released, out moved, out grownFrom, frame);
+        var region = AcquireKey(descriptor, records, tick, completedTick, released, out moved, out grownFrom, frame);
         if (region is not null && descriptor.Demand != 0)
         {
             region.Demand = descriptor.Demand;
@@ -109,16 +110,17 @@ internal sealed class BindlessHeapViewTable(uint capacity)
     {
         moved = false;
         var heap = region.Heap;
-        if (!_byHeap.TryGetValue(heap, out var keyed) || !ReferenceEquals(keyed, region))
+        var key = heap.ViewKey;
+        if (!_byHeap.TryGetValue(key, out var keyed) || !ReferenceEquals(keyed, region))
         {
             return null;
         }
 
-        _byHeap.Remove(heap);
+        _byHeap.Remove(key);
         var fork = AcquireKey(heap, region.View.Records, tick, completedTick, released, out moved, out _, frame);
         if (fork is null || ReferenceEquals(fork, region))
         {
-            _byHeap[heap] = region;
+            _byHeap[key] = region;
             moved = false;
             return null;
         }
@@ -127,15 +129,22 @@ internal sealed class BindlessHeapViewTable(uint capacity)
         return fork;
     }
 
-    private Region? AcquireKey(in BindlessHeapDescriptor heap, uint records, ulong tick, ulong completedTick, Action<Region> released,
+    private Region? AcquireKey(in BindlessHeapDescriptor descriptor, uint records, ulong tick, ulong completedTick, Action<Region> released,
         out bool moved, out Region? grownFrom, long frame)
     {
         moved = false;
         grownFrom = null;
-        if (_byHeap.TryGetValue(heap, out var region))
+        var key = descriptor.ViewKey;
+        var heap = key.PointeeOffset is null ? key : key with { Records = descriptor.Records };
+        if (_byHeap.TryGetValue(key, out var region))
         {
             if (region.Length >= records)
             {
+                if (heap.Records > region.Heap.Records)
+                {
+                    region.Heap = heap;
+                }
+
                 // A heap that grew within its run's room: the shader reads its new records from now on.
                 if (records > region.View.Records)
                 {
@@ -151,7 +160,7 @@ internal sealed class BindlessHeapViewTable(uint capacity)
             // The guest grew a packed heap past the run (a texture heap it streams more textures into). The run stays for
             // the commands that read it until it is idle; the view takes a run with room to grow again.
             grownFrom = region;
-            _byHeap.Remove(heap);
+            _byHeap.Remove(key);
         }
 
         if (heap.Base == 0 || records == 0)
@@ -184,7 +193,7 @@ internal sealed class BindlessHeapViewTable(uint capacity)
                 if (grownFrom is not null)
                 {
                     // No room for a longer run: the view keeps the one it has.
-                    _byHeap.Add(heap, grownFrom);
+                    _byHeap.Add(key, grownFrom);
                     grownFrom.ReadByPending = grownFrom.LastUsedTick > completedTick;
                     grownFrom.LastUsedTick = tick;
                     grownFrom.LastUsedFrame = frame;
@@ -193,7 +202,7 @@ internal sealed class BindlessHeapViewTable(uint capacity)
                     return kept;
                 }
 
-                if (FindShape(heap, shape, ulong.MaxValue, ulong.MaxValue) is not { } shared)
+                if (FindShape(heap, shape, ulong.MaxValue, ulong.MaxValue, sharingPending: true) is not { } shared)
                 {
                     return null;
                 }
@@ -213,7 +222,7 @@ internal sealed class BindlessHeapViewTable(uint capacity)
 
         region = new Region { Heap = heap, View = HeapView.Of(heap, first, records), Length = length, Slots = slots, LastUsedTick = tick, LastUsedFrame = frame };
         _regions.Insert(position, region);
-        _byHeap.Add(heap, region);
+        _byHeap.Add(key, region);
         return region;
     }
 
@@ -283,13 +292,15 @@ internal sealed class BindlessHeapViewTable(uint capacity)
         region != kept && region.LastUsedTick <= completedTick && region.LastUsedTick < tick;
 
     // The least recently used run long enough for a view of this shape last used before tick and at or before completedTick.
-    private Region? FindShape(in BindlessHeapDescriptor heap, HeapView shape, ulong tick, ulong completedTick)
+    private Region? FindShape(in BindlessHeapDescriptor heap, HeapView shape, ulong tick, ulong completedTick, bool sharingPending = false)
     {
         Region? found = null;
         foreach (var candidate in _regions)
         {
             if (SameShape(candidate, heap, shape) && candidate.Length >= shape.Records && ComparableCounts(candidate.Length, shape.Records) &&
                 candidate.LastUsedTick <= completedTick && candidate.LastUsedTick < tick &&
+                // The same pointer table can have incompatible bounds at its partial tail. Keep both live runs intact.
+                (!sharingPending || heap.PointeeOffset is null || candidate.Heap.Base != heap.Base) &&
                 (found is null || candidate.LastUsedTick < found.LastUsedTick))
             {
                 found = candidate;
@@ -355,9 +366,10 @@ internal sealed class BindlessHeapViewTable(uint capacity)
     // A run forked away from its view, or one a grown heap left behind, is no longer the one its heap names.
     private void Unkey(Region region)
     {
-        if (_byHeap.TryGetValue(region.Heap, out var keyed) && ReferenceEquals(keyed, region))
+        var key = region.Heap.ViewKey;
+        if (_byHeap.TryGetValue(key, out var keyed) && ReferenceEquals(keyed, region))
         {
-            _byHeap.Remove(region.Heap);
+            _byHeap.Remove(key);
         }
     }
 
@@ -368,7 +380,7 @@ internal sealed class BindlessHeapViewTable(uint capacity)
         region.Heap = heap;
         region.LastUsedTick = tick;
         region.LastUsedFrame = frame;
-        _byHeap.Add(heap, region);
+        _byHeap.Add(heap.ViewKey, region);
         return region;
     }
 

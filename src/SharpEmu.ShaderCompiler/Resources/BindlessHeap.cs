@@ -234,10 +234,12 @@ public readonly record struct BindlessHeapDescriptor(bool Sampler, ulong Base, u
     // a dword past the V#'s range reads zero, as the translated s_buffer_load reads it (a raw V#, stride 0, counts bytes).
     public int PointerDwordsInRange(ulong offset)
     {
-        var end = (Stride == 0 ? Records : (ulong)Stride * Records) >> 2;
+        var end = BufferBytes >> 2;
         var first = offset >> 2;
         return first >= end ? 0 : (int)Math.Min(PointerBytes / sizeof(uint), end - first);
     }
+
+    private ulong BufferBytes => Stride == 0 ? Records : (ulong)Records * Stride;
 
     public static BindlessHeapDescriptor FromWords(bool sampler, ReadOnlySpan<uint> words, uint immediate = 0, bool r128 = false) =>
         new(sampler, words[0] | ((ulong)(words[1] & 0xFFFF) << 32), words[2], (words[1] >> 16) & 0x3FFF, immediate, r128);
@@ -246,11 +248,23 @@ public readonly record struct BindlessHeapDescriptor(bool Sampler, ulong Base, u
     // (a stride of the descriptor's size or less) are one view at whatever immediate the shader reads them, since the
     // read's whole offset picks the descriptor, and at whatever count: a texture heap the guest streams more textures into
     // grows from frame to frame and stays one view (ViewRecords is the count a draw names). A record view is keyed by the
-    // descriptor's offset in a record. A view of pointers keeps its V#'s count, as a record view does: the shader loads the
-    // pointers through the V#, whose range bounds them (PointerDwordsInRange).
-    public BindlessHeapDescriptor ViewKey => Stride > FieldBytes
-        ? this with { Immediate = Immediate % Stride, Demand = 0 }
-        : this with { Records = PointeeOffset is null ? 0 : Records, Immediate = 0, Demand = 0 };
+    // descriptor's offset in a record. Whole pointer fields can also share a run across V# bounds. A partial pointer needs
+    // its own run because its zero-filled high dword can name a different descriptor from the complete pointer.
+    public BindlessHeapDescriptor ViewKey
+    {
+        get
+        {
+            var view = HeapView.Of(this, 0, 0);
+            var records = Stride > FieldBytes ? Records : 0;
+            if (PointeeOffset is not null)
+            {
+                var count = ViewRecords;
+                records = count != 0 && PointerDwordsInRange((ulong)(count - 1) * view.Stride + view.FieldOffset) == 1 ? Records : 0;
+            }
+
+            return this with { Records = records, Immediate = view.FieldOffset, Demand = 0 };
+        }
+    }
 
     // How many records the view of this heap needs elements for: packed descriptors count the V#'s bytes over the
     // descriptor size (a raw V#, stride 0, counts bytes, a strided one records of its stride).
@@ -258,13 +272,20 @@ public readonly record struct BindlessHeapDescriptor(bool Sampler, ulong Base, u
     {
         get
         {
+            if (PointeeOffset is not null)
+            {
+                // The high dword can read zero while the low dword still names a descriptor.
+                var view = HeapView.Of(this, 0, 0);
+                var bytes = BufferBytes & ~3ul;
+                return bytes <= view.FieldOffset ? 0 : (uint)Math.Min((bytes - 1 - view.FieldOffset) / view.Stride + 1, uint.MaxValue);
+            }
+
             if (Stride > FieldBytes)
             {
                 return Records;
             }
 
-            var bytes = Stride == 0 ? Records : (ulong)Records * Stride;
-            return (uint)Math.Min(bytes / FieldBytes, uint.MaxValue);
+            return (uint)Math.Min(BufferBytes / FieldBytes, uint.MaxValue);
         }
     }
 }
@@ -303,6 +324,10 @@ public readonly record struct HeapView(uint First, uint Stride, uint FieldOffset
 
     // The guest address of the descriptor a record of the heap holds for this view.
     public ulong DescriptorAddress(in BindlessHeapDescriptor heap, uint record) => heap.Base + (ulong)record * Stride + FieldOffset;
+
+    // A run can hold more pointer records than this access's V# can read.
+    public HeapView ForAccess(in BindlessHeapDescriptor heap) =>
+        heap.PointeeOffset is null ? this : this with { Records = Math.Min(Records, heap.ViewRecords) };
 
     public uint Word0 => (First & ElementMask) | ((Stride & StrideMask) << ElementBits);
 

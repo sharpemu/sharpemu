@@ -782,7 +782,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     region.StreamWriteRecords = Math.Max(region.StreamWriteRecords, NoteHeapSpan(heap));
                 }
 
-                var view = region?.View ?? HeapView.None;
+                var view = region?.View.ForAccess(heap) ?? HeapView.None;
                 words[index * (int)HeapView.DwordCount] = view.Word0;
                 words[index * (int)HeapView.DwordCount + 1] = view.Word1;
                 if (region is null)
@@ -1284,7 +1284,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 foreach (var region in views.Regions)
                 {
                     var word = baseWord + (int)region.View.First;
-                    if (word >= requests.Length || requests[word] == 0)
+                    if (region.Heap.PointeeOffset is not null || word >= requests.Length || requests[word] == 0)
                     {
                         continue;
                     }

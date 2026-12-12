@@ -592,6 +592,11 @@ public sealed class BindlessHeapTests
         Assert.Equal(new HeapView(0, 8, 0, 64), HeapView.Of(packed, first: 0, records: 64));
         Assert.Equal(new HeapView(0, 8, 0, 128), HeapView.Of(packed with { Stride = 0 }, first: 0, records: 128));
         Assert.Equal(128u, (packed with { Stride = 0, Records = 1024 }).ViewRecords);
+        Assert.Equal(packed.ViewKey, (packed with { Records = 32 }).ViewKey);
+        var raw = packed with { Stride = 0, Records = 16 };
+        Assert.Equal(raw.ViewKey, (raw with { Records = 8 }).ViewKey);
+        Assert.NotEqual(raw.ViewKey, (raw with { Records = 12 }).ViewKey);
+        Assert.Equal(2u, (raw with { Records = 12 }).ViewRecords);
         Assert.NotEqual(table.ViewKey, (table with { PointeeOffset = 0x580 }).ViewKey);
     }
 
