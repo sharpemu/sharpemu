@@ -196,10 +196,10 @@ public static partial class Ngs2Exports
         for (uint index = 0; index < count; index++)
         {
             if (address > ulong.MaxValue - (ulong)data.Length || !ctx.Memory.TryRead(address, data)) return InvalidControlAddress;
-            var offset = BinaryPrimitives.ReadUInt64LittleEndian(data);
-            var length = BinaryPrimitives.ReadUInt64LittleEndian(data[8..]);
-            var skip = BinaryPrimitives.ReadUInt32LittleEndian(data[20..]);
-            var samples = BinaryPrimitives.ReadUInt32LittleEndian(data[24..]);
+            ulong offset = BinaryPrimitives.ReadUInt32LittleEndian(data[Ngs2WaveformParser.BlockDataOffsetOffset..]);
+            ulong length = BinaryPrimitives.ReadUInt32LittleEndian(data[Ngs2WaveformParser.BlockDataSizeOffset..]);
+            var skip = BinaryPrimitives.ReadUInt32LittleEndian(data[Ngs2WaveformParser.BlockNumSkipSamplesOffset..]);
+            var samples = BinaryPrimitives.ReadUInt32LittleEndian(data[Ngs2WaveformParser.BlockNumSamplesOffset..]);
             short[]? decoded = null;
             if (voice.WaveformType == 0x1c)
             {
@@ -224,10 +224,10 @@ public static partial class Ngs2Exports
                 ByteLength = length,
                 Skip = skip,
                 Frames = frames,
-                Repeats = BinaryPrimitives.ReadUInt32LittleEndian(data[16..]),
+                Repeats = BinaryPrimitives.ReadUInt32LittleEndian(data[Ngs2WaveformParser.BlockNumRepeatsOffset..]),
                 JoinPrevious = (flags & 1) != 0 && (flags & 16) == 0,
                 Continuous = (flags & 1) != 0,
-                UserData = BinaryPrimitives.ReadUInt64LittleEndian(data[32..]),
+                UserData = BinaryPrimitives.ReadUInt64LittleEndian(data[Ngs2WaveformParser.BlockUserDataOffset..]),
                 Decoded = decoded,
             };
             if (atrac9 is not null)

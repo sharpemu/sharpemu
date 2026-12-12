@@ -21,7 +21,7 @@ public sealed class Ngs2ParseWaveformExportsTests
     private const uint WaveformTypePcmI16L = 0x12;
     private const uint WaveformTypeVag = 0x1C;
     // sizeof(SceNgs2WaveformInfo).
-    private const int WaveformInfoSize = 0xE8;
+    private const int WaveformInfoSize = 0xC8;
 
     private const int InvalidOutAddress = unchecked((int)0x804A8010);
     private const int InvalidWaveformAddress = unchecked((int)0x804A8055);
@@ -118,14 +118,16 @@ public sealed class Ngs2ParseWaveformExportsTests
 
         Assert.Equal(0, Parse(ctx, memory, BuildPcm16Wave(frames: 32, channels: 1, sampleRate: 48000)));
 
-        // aBlock[0] starts at 0x48: dataOffset (uintptr), dataSize (size_t),
-        // numRepeats, numSkipSamples, numSamples.
-        Span<byte> block = stackalloc byte[0x28];
+        // aBlock[0] starts at 0x48: uint32 dataOffset, dataSize, numRepeats,
+        // numSkipSamples, numSamples, reserved, then uintptr userData.
+        Span<byte> block = stackalloc byte[0x20];
         Assert.True(memory.TryRead(InfoAddress + 0x48, block));
-        Assert.Equal(44UL, BinaryPrimitives.ReadUInt64LittleEndian(block));
-        Assert.Equal(64UL, BinaryPrimitives.ReadUInt64LittleEndian(block[8..]));
-        Assert.Equal(0u, BinaryPrimitives.ReadUInt32LittleEndian(block[0x10..]));
-        Assert.Equal(32u, BinaryPrimitives.ReadUInt32LittleEndian(block[0x18..]));
+        Assert.Equal(44u, BinaryPrimitives.ReadUInt32LittleEndian(block));
+        Assert.Equal(64u, BinaryPrimitives.ReadUInt32LittleEndian(block[4..]));
+        Assert.Equal(0u, BinaryPrimitives.ReadUInt32LittleEndian(block[8..]));
+        Assert.Equal(0u, BinaryPrimitives.ReadUInt32LittleEndian(block[0x0C..]));
+        Assert.Equal(32u, BinaryPrimitives.ReadUInt32LittleEndian(block[0x10..]));
+        Assert.Equal(0UL, BinaryPrimitives.ReadUInt64LittleEndian(block[0x18..]));
     }
 
     [Fact]
