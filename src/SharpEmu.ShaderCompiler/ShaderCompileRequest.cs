@@ -79,7 +79,8 @@ public readonly record struct MeshShaderConfiguration(
     // A culled primitive gets the degenerate indices (0, 0, 0), which cover no sample, instead of a
     // CullPrimitiveEXT output: chosen when that output's storage is all that keeps the program over the
     // device's output memory limit.
-    bool CullsByDegenerateIndices = false)
+    bool CullsByDegenerateIndices = false,
+    uint ExportRingItemSize = 4)
 {
     public static uint[] ParameterLocations(Gen5ShaderProgram program, int requiredOutputCount) =>
         program.Instructions.Select(instruction => instruction.Control).OfType<Gen5ExportControl>()

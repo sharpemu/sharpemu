@@ -563,9 +563,14 @@ public static partial class Gen5SpirvTranslator
                 first = _module.AddInstruction(SpirvOp.Select, _uintType, odd, second, first);
                 second = _module.AddInstruction(SpirvOp.Select, _uintType, odd, originalFirst, second);
             }
-            StoreV(0, BitwiseOr(ShiftLeftLogical(first, UInt(2)),
-                ShiftLeftLogical(second, UInt(18))), guardWithExec: false);
-            StoreV(1, ShiftLeftLogical(third, UInt(2)), guardWithExec: false);
+            // Packed GS input offsets are in units of the programmed ESGS ring item size.
+            var itemSize = UInt(mesh.ExportRingItemSize);
+            uint ScaleOffset(uint index) => _module.AddInstruction(SpirvOp.IMul, _uintType, index, itemSize);
+            var firstOffset = BitwiseAnd(ScaleOffset(first), UInt(0xFFFF));
+            var secondOffset = ScaleOffset(second);
+            var thirdOffset = BitwiseAnd(ScaleOffset(third), UInt(0xFFFF));
+            StoreV(0, BitwiseOr(firstOffset, ShiftLeftLogical(secondOffset, UInt(16))), guardWithExec: false);
+            StoreV(1, thirdOffset, guardWithExec: false);
             var vertexOrdinal = IAdd(vertexStart, lane);
             var vertexIndex = DeclarePrivateValue(_uintType);
             Store(vertexIndex, IAdd(firstVertex, vertexOrdinal));

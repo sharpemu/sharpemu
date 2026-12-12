@@ -1225,6 +1225,13 @@ internal sealed partial class ShaderPrewarmList : IDisposable
                     continue;
                 }
 
+                // The ring item size follows the mesh record as an optional field (SerializeVertex).
+                if (vertexRecord && type == typeof(GuestGeometryConfiguration) &&
+                    property.Name == nameof(GuestGeometryConfiguration.ExportRingItemSize))
+                {
+                    continue;
+                }
+
                 // Packed parameter masks are optional in both pre-rasterization record encodings.
                 if ((type == typeof(VertexPrewarmRecord) || type == typeof(StageCompileOptions)) &&
                     property.Name == nameof(StageCompileOptions.PackedParameterMask))

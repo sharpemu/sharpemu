@@ -296,6 +296,7 @@ public readonly record struct GuestGeometryConfiguration
     public bool IeeeMode { get; init; }
     public uint ScratchDwords { get; init; }
     public uint LocalDataShareDwords { get; init; }
+    public uint? ExportRingItemSize { get; init; }
     public uint PositionExportControl { get; init; }
     public ClipSpaceTransform ClipSpace { get; init; }
     // The program is launched by the task stage (MeshTaskLaunch): it reads its draw parameters from the task payload.

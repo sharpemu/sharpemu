@@ -2589,7 +2589,8 @@ internal sealed partial class ShaderProgramCache
                 info.Geometry.ProvokingVertex, info.Geometry.InputPrimitiveCountPerWorkgroup, info.Geometry.InputVertexCountPerWorkgroup,
                 info.Geometry.LocalDataShareDwords, info.Geometry.InputTriangleStrip, info.Execution.DeviceSubgroupLaneCount,
                 info.Geometry.InputPointList, info.Geometry.InputLineList, TaskLaunched: info.Geometry.TaskLaunched,
-                CullsByDegenerateIndices: degenerateCulledPrimitives),
+                CullsByDegenerateIndices: degenerateCulledPrimitives,
+                ExportRingItemSize: info.Geometry.ExportRingItemSize.GetValueOrDefault(4u)),
         };
     }
 

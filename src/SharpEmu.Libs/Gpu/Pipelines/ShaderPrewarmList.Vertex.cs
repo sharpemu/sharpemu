@@ -291,8 +291,11 @@ internal sealed partial class ShaderPrewarmList
         }
 
         if (record.PackedParameterMask != 0) writer.Write(record.PackedParameterMask);
+        var ringItemSize = record.MeshInfo?.Geometry.ExportRingItemSize;
+        if (ringItemSize is { } size) writer.Write(size);
         // The trailing byte identifies optional state after the draw registers.
-        var extension = (record.PreferHeapRecords ? 1 : 0) | (record.PackedParameterMask != 0 ? 2 : 0);
+        var extension = (record.PreferHeapRecords ? 1 : 0) | (record.PackedParameterMask != 0 ? 2 : 0) |
+            (ringItemSize.HasValue ? 4 : 0);
         if (extension != 0) writer.Write((byte)extension);
         writer.Flush();
         return stream.ToArray();
@@ -393,9 +396,11 @@ internal sealed partial class ShaderPrewarmList
             var trailing = reader.BaseStream.Length - reader.BaseStream.Position;
             var hasExtension = trailing % sizeof(int) == 1;
             var extension = hasExtension ? payload[^1] : 0;
-            if (hasExtension && extension is 0 or > 3) return null;
+            if (hasExtension && extension is 0 or > 7) return null;
             var hasPackedParameters = (extension & 2) != 0;
-            var drawParameters = trailing - (hasExtension ? 1 : 0) - (hasPackedParameters ? sizeof(uint) : 0);
+            var hasRingItemSize = (extension & 4) != 0;
+            var drawParameters = trailing - (hasExtension ? 1 : 0) - (hasPackedParameters ? sizeof(uint) : 0) -
+                (hasRingItemSize ? sizeof(uint) : 0);
             if (vertexInfo is not null && drawParameters is sizeof(int) or 2 * sizeof(int))
             {
                 vertexInfo.StartInstanceUserData = reader.ReadInt32();
@@ -406,6 +411,12 @@ internal sealed partial class ShaderPrewarmList
             }
 
             var packedParameterMask = hasPackedParameters ? reader.ReadUInt32() : 0u;
+            if (hasRingItemSize)
+            {
+                var size = reader.ReadUInt32();
+                if (meshInfo is null || size > 0x7FFFu) return null;
+                meshInfo = meshInfo with { Geometry = meshInfo.Geometry with { ExportRingItemSize = size } };
+            }
             if (hasExtension)
             {
                 reader.ReadByte();
