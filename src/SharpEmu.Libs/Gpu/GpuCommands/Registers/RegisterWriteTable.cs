@@ -29,7 +29,8 @@ public static class RegisterWriteTable
     public static uint WriteContextPacket(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values)
     {
         banks.PrepareContextWrite();
-        var consumed = WritePacket(banks, in packet, offset, values, Context, ContextIndirect, "context", emptyIsHandled: true);
+        var consumed = WritePacket(banks, in packet, offset, values, Context, ContextIndirect, "context",
+            emptyIsHandled: true, allowMixed: true);
         banks.MarkWritten(RegisterStamps.ContextBitsFor(offset, consumed));
         if (Rendering.RenderTrace.Enabled)
         {
@@ -52,7 +53,8 @@ public static class RegisterWriteTable
         }
 
         banks.PrepareShaderWrite(offset, (uint)values.Length);
-        var consumed = WritePacket(banks, in packet, offset, values, Shader, ShaderIndirect, "shader", emptyIsHandled: false);
+        var consumed = WritePacket(banks, in packet, offset, values, Shader, ShaderIndirect, "shader",
+            emptyIsHandled: false, allowMixed: false);
         banks.MarkWritten(RegisterStamps.ShaderBitsFor(offset, consumed));
         if (Rendering.RenderTrace.Enabled)
         {
@@ -193,7 +195,7 @@ public static class RegisterWriteTable
         RegisterWriter?[] indirect,
         string bank,
         bool emptyIsHandled,
-        bool allowMixed = true)
+        bool allowMixed)
     {
         var firstWriter = offset < direct.Length ? direct[offset] : null;
         if (firstWriter is not null && (!allowMixed || values.Length <= 1))
@@ -214,6 +216,12 @@ public static class RegisterWriteTable
         for (var index = 0u; index < values.Length; index++)
         {
             var register = offset + index;
+            // A context packet starting at DB_ALPHA_TO_MASK accepts unmodeled registers through the end of the bank.
+            if (allowMixed && register == ContextRegisterOffset.DbAlphaToMask && values.Length - index <= indirect.Length - register)
+            {
+                break;
+            }
+
             if (register >= indirect.Length || (indirect[register] is null && (!allowMixed || direct[register] is null)))
             {
                 throw NotSupported(banks, in packet, bank, offset, values.Length, register);
