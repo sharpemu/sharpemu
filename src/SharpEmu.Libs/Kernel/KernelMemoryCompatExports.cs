@@ -166,6 +166,10 @@ public static partial class KernelMemoryCompatExports
     // Start the address search outside the host memory regions.
     private static readonly ulong DefaultMapSearchBase =
         OperatingSystem.IsWindows() ? 0x1_0000_0000UL : 0x20_0000_0000UL;
+    private const ulong Gen5KernelPlacementBase = 0x2_0000_0000UL;
+
+    private static ulong GuestPlacementBase(CpuContext ctx) =>
+        ctx.TargetGeneration == Generation.Gen5 ? Gen5KernelPlacementBase : DefaultMapSearchBase;
     private static ulong _threadAtexitCountCallback;
     private static ulong _threadAtexitReportCallback;
     private static ulong _threadDtorsCallback;
@@ -3536,8 +3540,7 @@ public static partial class KernelMemoryCompatExports
             return MemoryFault;
         alignment = alignment == 0 ? OrbisPageSize : alignment;
         if ((flags & OrbisKernelMapFixed) != 0 &&
-            (requested == 0 || !IsAligned(requested, OrbisPageSize) ||
-             !IsAligned(requested, alignment) || requested > ulong.MaxValue - length))
+            (requested == 0 || !IsAligned(requested, OrbisPageSize) || requested > ulong.MaxValue - length))
             return MemoryInvalidArgument;
 
         lock (_memoryGate)
@@ -3551,7 +3554,8 @@ public static partial class KernelMemoryCompatExports
                 return MemoryNoSpace;
             }
             var space = ResolveBackingSpace(ctx);
-            if (space is null || !TrySelectBackingAddress(space, requested, length, alignment, flags, out var address))
+            if (space is null || !TrySelectBackingAddress(space, requested, length, alignment, flags, out var address,
+                    searchBase: GuestPlacementBase(ctx)))
             {
                 ReportMapFailure(space is null ? "no-backing" : "address-selection", requested, length, directMemoryStart, flags);
                 return MemoryNoSpace;
@@ -3628,7 +3632,8 @@ public static partial class KernelMemoryCompatExports
         if (length > _flexibleBacking.Available)
             return MemoryNoSpace;
         var space = ResolveBackingSpace(ctx);
-        if (space is null || !TrySelectBackingAddress(space, requested, length, alignment, flags, out address))
+        if (space is null || !TrySelectBackingAddress(space, requested, length, alignment, flags, out address,
+                searchBase: GuestPlacementBase(ctx)))
             return MemoryNoSpace;
         if (!_flexibleBacking.TryMap(space, address, length, mode, out var blocks))
             return MemoryNoSpace;

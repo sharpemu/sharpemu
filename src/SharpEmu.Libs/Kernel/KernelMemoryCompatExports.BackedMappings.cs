@@ -390,7 +390,7 @@ public static partial class KernelMemoryCompatExports
     }
 
     private static bool TrySelectBackingAddress(IGuestBackedSpace space, ulong requested, ulong length,
-        ulong alignment, ulong flags, out ulong address, bool reuseReservation = true)
+        ulong alignment, ulong flags, out ulong address, bool reuseReservation = true, ulong searchBase = 0)
     {
         using var selectionProfile = GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.MappingAddressSelection);
         address = 0;
@@ -408,7 +408,7 @@ public static partial class KernelMemoryCompatExports
             address = requested;
             return true;
         }
-        var desired = requested != 0 ? requested : DefaultMapSearchBase;
+        var desired = requested != 0 ? requested : searchBase != 0 ? searchBase : DefaultMapSearchBase;
         while (true)
         {
             var hintedRegions = reuseReservation && desired == requested && requested != 0
@@ -579,7 +579,7 @@ public static partial class KernelMemoryCompatExports
             if (!selected && space is not null)
             {
                 selected = TrySelectBackingAddress(space, requested, length, alignment, flags,
-                    out address, reuseReservation: false);
+                    out address, reuseReservation: false, searchBase: GuestPlacementBase(ctx));
             }
 
             // A sparse reservation is only a guest mapping-table entry and
