@@ -42,6 +42,7 @@
   "Page.GameCount.One": "ゲーム 1本",
   "Page.GameCount.Other": "ゲーム {0}本",
 
+  "Library.Badge.Homebrew": "Homebrew アプリケーション",
   "Library.SearchWatermark": "ライブラリを検索…",
   "Library.Versions.Title": "バージョンを選択",
   "Library.Versions.Description": "複数のバージョンがインストールされています。続行するバージョンを選択してください。",

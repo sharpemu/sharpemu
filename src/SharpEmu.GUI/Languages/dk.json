@@ -42,6 +42,7 @@
   "Page.GameCount.One": "1 spil",
   "Page.GameCount.Other": "{0} spil",
 
+  "Library.Badge.Homebrew": "Homebrew-program",
   "Library.SearchWatermark": "Søg i biblioteket…",
   "Library.Versions.Title": "Vælg en version",
   "Library.Versions.Description": "Flere versioner er installeret. Vælg en for at fortsætte.",

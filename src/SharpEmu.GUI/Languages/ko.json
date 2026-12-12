@@ -42,6 +42,7 @@
   "Page.GameCount.One": "게임 1개",
   "Page.GameCount.Other": "게임 {0}개",
 
+  "Library.Badge.Homebrew": "홈브루 애플리케이션",
   "Library.SearchWatermark": "라이브러리 검색…",
   "Library.Versions.Title": "버전 선택",
   "Library.Versions.Description": "여러 버전이 설치되어 있습니다. 계속하려면 버전을 선택하세요.",

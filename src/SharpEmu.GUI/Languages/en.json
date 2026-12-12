@@ -41,6 +41,7 @@
   "Page.GameCount.One": "1 game",
   "Page.GameCount.Other": "{0} games",
 
+  "Library.Badge.Homebrew": "Homebrew application",
   "Library.SearchWatermark": "Search library…",
   "Library.Versions.Title": "Choose a version",
   "Library.Versions.Description": "Multiple versions are installed. Choose one to continue.",

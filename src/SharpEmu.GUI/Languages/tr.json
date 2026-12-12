@@ -42,6 +42,7 @@
   "Page.GameCount.One": "1 oyun",
   "Page.GameCount.Other": "{0} oyun",
 
+  "Library.Badge.Homebrew": "Homebrew uygulaması",
   "Library.SearchWatermark": "Kütüphanede ara…",
   "Library.Versions.Title": "Sürüm seç",
   "Library.Versions.Description": "Birden fazla sürüm kurulu. Devam etmek için birini seç.",

@@ -218,7 +218,7 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         KernelModuleRegistry.Reset();
         var image = LoadImage(normalizedEbootPath, _executableRelativePath is null ? null : app0Root);
         VideoOutExports.ConfigureApplicationInfo(image.Title, image.TitleId, image.Version,
-            proMode: ConsoleHardware.IsPro && image.SupportsPs5Pro);
+            proMode: ConsoleHardware.IsPro && image.SupportsPs5Pro, homebrew: image.IsHomebrew);
         KernelMemoryCompatExports.ConfigureApplicationInfo(image.TitleId);
         KernelMemoryCompatExports.ConfigureTitleMemory(_virtualMemory as IGuestBackedSpace, image.MemoryBudget);
         AddcontEntitlements.ConfigureConceptId(image.ConceptId);

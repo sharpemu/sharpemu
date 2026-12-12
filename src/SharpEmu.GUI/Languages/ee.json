@@ -42,6 +42,7 @@
   "Page.GameCount.One": "1 mäng",
   "Page.GameCount.Other": "{0} mängu",
 
+  "Library.Badge.Homebrew": "Homebrew-rakendus",
   "Library.SearchWatermark": "Otsi teegist…",
   "Library.Versions.Title": "Vali versioon",
   "Library.Versions.Description": "Paigaldatud on mitu versiooni. Jätkamiseks vali üks.",

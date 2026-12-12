@@ -378,14 +378,27 @@ SPDX-License-Identifier: GPL-2.0-or-later
                                      FontSize="16"
                                      LineHeight="19.2" />
                         </Border>
-                        <Border Classes="pkgBadge"
-                                VerticalAlignment="Top"
-                                IsVisible="{Binding HasProVersion}"
-                                ToolTip.Tip="{Binding [Options.Console.Model.Ps5Pro],
-                                                      Source={x:Static local:Localization.Instance},
-                                                      x:CompileBindings=False}">
-                          <TextBlock Classes="pkgBadgeText" Text="Pro" />
-                        </Border>
+                        <StackPanel HorizontalAlignment="Left"
+                                    VerticalAlignment="Top"
+                                    Margin="6"
+                                    Spacing="4">
+                          <Border Classes="pkgBadge"
+                                  Margin="0"
+                                  IsVisible="{Binding HasProVersion}"
+                                  ToolTip.Tip="{Binding [Options.Console.Model.Ps5Pro],
+                                                        Source={x:Static local:Localization.Instance},
+                                                        x:CompileBindings=False}">
+                            <TextBlock Classes="pkgBadgeText" Text="Pro" />
+                          </Border>
+                          <Border Classes="pkgBadge"
+                                  Margin="0"
+                                  IsVisible="{Binding IsHomebrew}"
+                                  ToolTip.Tip="{Binding [Library.Badge.Homebrew],
+                                                        Source={x:Static local:Localization.Instance},
+                                                        x:CompileBindings=False}">
+                            <TextBlock Classes="pkgBadgeText" Text="Homebrew" />
+                          </Border>
+                        </StackPanel>
                         <Border Classes="pkgBadge"
                                 IsVisible="{Binding RunsFromPackage}">
                           <TextBlock Classes="pkgBadgeText" Text="{Binding ImageBadge}" />

@@ -41,6 +41,7 @@
   "Page.GameCount.One": "1 个游戏",
   "Page.GameCount.Other": "{0} 个游戏",
 
+  "Library.Badge.Homebrew": "自制应用程序 (Homebrew)",
   "Library.SearchWatermark": "搜索游戏库…",
   "Library.Versions.Title": "选择版本",
   "Library.Versions.Description": "已安装多个版本。请选择一个版本以继续。",

@@ -39,6 +39,7 @@ internal static class GameLibraryCache
         public string? BackgroundPath { get; set; }
         public bool CompatibilityMode { get; set; }
         public bool SupportsPs5Pro { get; set; }
+        public bool IsHomebrew { get; set; }
     }
 
     internal sealed class CacheDocument
@@ -92,7 +93,8 @@ internal static class GameLibraryCache
                     Existing(cached.CoverPath),
                     Existing(cached.BackgroundPath),
                     cached.CompatibilityMode,
-                    cached.SupportsPs5Pro));
+                    cached.SupportsPs5Pro,
+                    cached.IsHomebrew));
             }
         }
         catch (Exception exception)
@@ -161,6 +163,7 @@ internal static class GameLibraryCache
                     BackgroundPath = game.BackgroundPath,
                     CompatibilityMode = game.CompatibilityMode,
                     SupportsPs5Pro = game.SupportsPs5Pro,
+                    IsHomebrew = game.IsHomebrew,
                 });
             }
 

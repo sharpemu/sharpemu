@@ -150,7 +150,7 @@ public static partial class VideoOutExports
     public static void ConfigureApplicationInfo(string? title, string? titleId, string? version) =>
         ConfigureApplicationInfo(title, titleId, version, proMode: false);
 
-    public static void ConfigureApplicationInfo(string? title, string? titleId, string? version, bool proMode)
+    public static void ConfigureApplicationInfo(string? title, string? titleId, string? version, bool proMode, bool homebrew = false)
     {
         var parts = new List<string>();
         if (!string.IsNullOrWhiteSpace(title))
@@ -161,6 +161,11 @@ public static partial class VideoOutExports
         if (!string.IsNullOrWhiteSpace(titleId))
         {
             parts.Add($"[{titleId.Trim()}]");
+        }
+
+        if (homebrew)
+        {
+            parts.Add("[Homebrew]");
         }
 
         if (proMode)

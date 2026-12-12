@@ -2218,21 +2218,22 @@ public partial class MainWindow : Window
             }
         }
 
-        var (title, titleId, version, supportsPs5Pro) = TryReadParamJson(metadataPath);
+        var (title, titleId, version, supportsPs5Pro, isHomebrew) = TryReadParamJson(metadataPath);
         var compatibilityMode = title is null && titleId is null && GnmRuntime.UsesCompatibilityMode(fullPath);
         if (compatibilityMode)
             (title, titleId, version) = GnmRuntime.ReadApplicationInfo(fullPath);
         return new GameEntry(
             title ?? GameNameFor(metadataPath), titleId, version, fullPath, size,
             FindCoverFor(metadataPath), FindBackgroundFor(metadataPath), compatibilityMode,
-            supportsPs5Pro: !compatibilityMode && supportsPs5Pro);
+            supportsPs5Pro: !compatibilityMode && supportsPs5Pro,
+            isHomebrew: !compatibilityMode && isHomebrew);
     }
 
     /// <summary>
-    /// Reads the game title, title id, content version and PS5 Pro support from
+    /// Reads the game title, title id, content version, PS5 Pro support and whether it is homebrew from
     /// sce_sys/param.json next to the executable, when present.
     /// </summary>
-    private static (string? Title, string? TitleId, string? Version, bool SupportsPs5Pro) TryReadParamJson(string ebootPath)
+    private static (string? Title, string? TitleId, string? Version, bool SupportsPs5Pro, bool IsHomebrew) TryReadParamJson(string ebootPath)
     {
         try
         {
@@ -2305,7 +2306,8 @@ public partial class MainWindow : Window
                 string.IsNullOrWhiteSpace(title) ? null : title,
                 string.IsNullOrWhiteSpace(titleId) ? null : titleId,
                 string.IsNullOrWhiteSpace(version) ? null : version.Trim(),
-                Ps5ParamJsonReader.SupportsPs5Pro(root));
+                Ps5ParamJsonReader.SupportsPs5Pro(root),
+                Ps5ParamJsonReader.IsHomebrew(root));
         }
         catch (Exception)
         {

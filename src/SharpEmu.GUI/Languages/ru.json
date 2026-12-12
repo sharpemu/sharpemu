@@ -42,6 +42,7 @@
   "Page.GameCount.One": "1 игра",
   "Page.GameCount.Other": "Игр: {0}",
 
+  "Library.Badge.Homebrew": "Homebrew-приложение",
   "Library.SearchWatermark": "Поиск…",
   "Library.Versions.Title": "Выберите версию",
   "Library.Versions.Description": "Установлено несколько версий. Выберите одну, чтобы продолжить.",

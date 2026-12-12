@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Globalization;
 using System.Text.Json;
 using SharpEmu.Core;
 using SharpEmu.HLE;
@@ -40,9 +41,15 @@ public static class Ps5ParamJsonReader
         TryReadPs5Param(fs, paramJsonPath, out supportsPs5Pro, out _, readMemoryBudget: false);
 
     internal static (string? Title, string? TitleId, string? Version, string? ConceptId) TryReadPs5Param(
-        IFileSystem fs, string paramJsonPath, out bool supportsPs5Pro, out TitleMemoryBudget? budget, bool readMemoryBudget)
+        IFileSystem fs, string paramJsonPath, out bool supportsPs5Pro, out TitleMemoryBudget? budget, bool readMemoryBudget) =>
+        TryReadPs5Param(fs, paramJsonPath, out supportsPs5Pro, out _, out budget, readMemoryBudget);
+
+    internal static (string? Title, string? TitleId, string? Version, string? ConceptId) TryReadPs5Param(
+        IFileSystem fs, string paramJsonPath, out bool supportsPs5Pro, out bool homebrew, out TitleMemoryBudget? budget,
+        bool readMemoryBudget)
     {
         supportsPs5Pro = false;
+        homebrew = false;
         budget = null;
         if (!fs.Exists(paramJsonPath))
             return (null, null, null, null);
@@ -50,7 +57,7 @@ public static class Ps5ParamJsonReader
         if (!fs.TryReadAllBytes(paramJsonPath, out var data))
             return (null, null, null, null);
 
-        return TryReadPs5Param(data, out supportsPs5Pro, out budget, readMemoryBudget);
+        return TryReadPs5Param(data, out supportsPs5Pro, out homebrew, out budget, readMemoryBudget);
     }
 
     public static (string? Title, string? TitleId, string? Version, string? ConceptId) TryReadPs5Param(byte[] data) =>
@@ -61,9 +68,14 @@ public static class Ps5ParamJsonReader
         TryReadPs5Param(data, out supportsPs5Pro, out _, readMemoryBudget: false);
 
     internal static (string? Title, string? TitleId, string? Version, string? ConceptId) TryReadPs5Param(
-        byte[] data, out bool supportsPs5Pro, out TitleMemoryBudget? budget, bool readMemoryBudget = true)
+        byte[] data, out bool supportsPs5Pro, out TitleMemoryBudget? budget, bool readMemoryBudget = true) =>
+        TryReadPs5Param(data, out supportsPs5Pro, out _, out budget, readMemoryBudget);
+
+    internal static (string? Title, string? TitleId, string? Version, string? ConceptId) TryReadPs5Param(
+        byte[] data, out bool supportsPs5Pro, out bool homebrew, out TitleMemoryBudget? budget, bool readMemoryBudget)
     {
         supportsPs5Pro = false;
+        homebrew = false;
         budget = null;
         if (data == null || data.Length == 0)
             return (null, null, null, null);
@@ -79,6 +91,7 @@ public static class Ps5ParamJsonReader
             using var doc = JsonDocument.Parse(json);
             var root = doc.RootElement;
             supportsPs5Pro = SupportsPs5Pro(root);
+            homebrew = IsHomebrew(root);
             if (readMemoryBudget && root.ValueKind == JsonValueKind.Object)
                 budget = TitleMemoryBudget.ForPs5(
                     ReadSize(root, "kernel", "flexibleMemorySize"),
@@ -99,6 +112,29 @@ public static class Ps5ParamJsonReader
         root.TryGetProperty("attribute3", out var attribute) &&
         attribute.ValueKind == JsonValueKind.Number &&
         attribute.TryGetUInt32(out var value) && (value & Ps5ProEnhancedFlag) != 0;
+
+    public static bool IsHomebrew(JsonElement root) =>
+        root.ValueKind == JsonValueKind.Object &&
+        (HasHomebrewContentId(root) ||
+         (IsZeroVersion(root, "sdkVersion") && IsZeroVersion(root, "requiredSystemSoftwareVersion")));
+
+    private static bool HasHomebrewContentId(JsonElement root) =>
+        root.TryGetProperty("contentId", out var contentId) && contentId.ValueKind == JsonValueKind.String &&
+        contentId.GetString()?.StartsWith("IV", StringComparison.Ordinal) == true;
+
+    private static bool IsZeroVersion(JsonElement root, string name)
+    {
+        if (!root.TryGetProperty(name, out var value))
+            return false;
+        if (value.ValueKind == JsonValueKind.Number)
+            return value.TryGetUInt64(out var number) && number == 0;
+        if (value.ValueKind != JsonValueKind.String || value.GetString()?.Trim() is not { Length: > 0 } text)
+            return false;
+
+        var digits = text.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? text[2..] : text;
+        return digits.Length != 0 &&
+            ulong.TryParse(digits, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var parsed) && parsed == 0;
+    }
 
     private static ulong? ReadSize(JsonElement root, string section, string field)
     {

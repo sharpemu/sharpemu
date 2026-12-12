@@ -42,6 +42,7 @@
   "Page.GameCount.One": "1 játék",
   "Page.GameCount.Other": "{0} játékok",
 
+  "Library.Badge.Homebrew": "Homebrew-alkalmazás",
   "Library.SearchWatermark": "Keresés a könyvtárban",
   "Library.Versions.Title": "Verzió kiválasztása",
   "Library.Versions.Description": "Több verzió van telepítve. A folytatáshoz válassz egyet.",
