@@ -1088,6 +1088,7 @@ public sealed partial class GuestImageCache
         }
 
         _dccKeyFills.Forget(address, size);
+        ForgetMaskedHtileDepthClears(address, size);
         foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: false, includeParked: true))
         {
             var owner = _slots.TryGet(imageIdentifier);

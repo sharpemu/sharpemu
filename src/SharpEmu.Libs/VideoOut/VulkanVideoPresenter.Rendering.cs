@@ -2366,6 +2366,23 @@ internal static unsafe partial class VulkanVideoPresenter
                 _imageCache.NoteMetadataBytesWritten(destination, size);
         }
 
+        public void PrepareMaskedHtileDepthClear(ulong address, ulong size)
+        {
+            if (_worker)
+                throw Serial("masked HTile clear");
+
+            // The shader reads the old HTile words before replacing the depth bits.
+            _imageCache.PublishStaleHtiles(address, size);
+        }
+
+        public void NoteMaskedHtileDepthClear(ulong address, ulong size, float depth)
+        {
+            if (_worker)
+                throw Serial("masked HTile clear");
+
+            _imageCache.NoteMaskedHtileDepthClear(address, size, depth);
+        }
+
         public void NoteWholeWrite(ulong address, ulong size)
         {
             if (_worker)

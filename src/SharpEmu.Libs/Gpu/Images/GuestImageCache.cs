@@ -922,6 +922,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             }
             metadata.SliceCount = image.Description.Resources.Layers;
             metadata.RangeSize = Math.Max(metadata.RangeSize, request.Description.Metadata.Range.Size);
+            ApplyMaskedHtileDepthClear(address, metadata);
             image.MetadataRegistration = metadata;
             NoteHtileRegistered(address, metadata);
         }

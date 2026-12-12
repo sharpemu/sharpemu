@@ -73,6 +73,7 @@ public class ShaderProgramInfo
     public bool HasBitwiseExclusiveOr { get; init; }
     public Pipelines.ConstantFill? ConstantFill { get; init; }
     public Pipelines.BoundedFill? BoundedFill { get; init; }
+    internal Pipelines.HtileMaskShader? HtileMaskShader { get; init; }
     public Pipelines.BoundedCopy? BoundedCopy { get; init; }
     public bool StoresUniformValues { get; init; }
     public BufferResourceInfo[] Buffers { get; init; } = [];

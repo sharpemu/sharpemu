@@ -130,6 +130,7 @@ public sealed partial class RenderExecutor
             record.MetadataClearHasExclusiveOr = program.HasBitwiseExclusiveOr;
             record.ConstantFill = DecodeConstantFill(input, groupsX, groupsY, groupsZ);
             record.BoundedFill = DecodeBoundedFill(input, groupsX, groupsY, groupsZ, dispatchInitiator);
+            record.MaskedHtileClear = DecodeMaskedHtileClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
             record.BoundedCopy = DecodeBoundedCopy(input, groupsX, groupsY, groupsZ, dispatchInitiator);
             record.ImageClear = TryDecodeImageClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
             if (record.BoundedCopy is { } wordCopy && PostedWordCopyEnabled &&
@@ -256,9 +257,11 @@ public sealed partial class RenderExecutor
         record.MetadataClearHasExclusiveOr = program.HasBitwiseExclusiveOr;
         record.ConstantFill = DecodeConstantFill(input, groupsX, groupsY, groupsZ);
         record.BoundedFill = DecodeBoundedFill(input, groupsX, groupsY, groupsZ, dispatchInitiator);
+        record.MaskedHtileClear = DecodeMaskedHtileClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
         record.BoundedCopy = DecodeBoundedCopy(input, groupsX, groupsY, groupsZ, dispatchInitiator);
         record.ImageClear = TryDecodeImageClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
-        if (!serialOnly && (record.ConstantFill is not null || record.BoundedFill is not null || record.BoundedCopy is not null || record.ImageClear is not null))
+        if (!serialOnly && (record.ConstantFill is not null || record.BoundedFill is not null || record.BoundedCopy is not null ||
+                            record.ImageClear is not null || record.MaskedHtileClear is not null))
         {
             _pool.Return(record);
             return null;
@@ -693,6 +696,46 @@ public sealed partial class RenderExecutor
     private const uint Format32SInt = 21;
     private const uint Format32Float = 22;
     private const ulong DescriptorAddressMask = 0x0000_FFFF_FFFF_FFFFul;
+
+    internal static HtileDepthClear? DecodeMaskedHtileClear(ComputeInputInfo input, uint groupsX, uint groupsY, uint groupsZ, uint initiator)
+    {
+        if (input.Stage.Program is not { UserDataBase: 0, HtileMaskShader: { } shader } program ||
+            shader.GroupRegister != input.WorkgroupRegister || !input.GroupIdX || input.GroupIdY || input.GroupIdZ || input.ThreadIdCount < 1 ||
+            input.ThreadsX != 64 || input.ThreadsY != 1 || input.ThreadsZ != 1 || groupsY != 1 || groupsZ != 1)
+        {
+            return null;
+        }
+
+        var userData = input.Stage.Resources.UserData;
+        var userCount = Math.Min(program.UserDataCount, (uint)userData.Length);
+        if (shader.AddressRegister + 1 >= userCount || shader.KeepRegister >= userCount || shader.ValueRegister >= userCount)
+        {
+            return null;
+        }
+
+        var address = userData[(int)shader.AddressRegister] | ((ulong)userData[(int)shader.AddressRegister + 1] << 32);
+        var value = userData[(int)shader.ValueRegister];
+        var keep = userData[(int)shader.KeepRegister];
+        var threads = (initiator & DispatchInitiatorUseThreadDimensions) != 0 ? groupsX : (ulong)groupsX * input.ThreadsX;
+        var size = threads * (4 * sizeof(uint));
+        // HTILE packs the depth range above bits 4..11. A depth-only clear preserves all of those
+        // stencil/VRS bits; a combined fast clear writes the stencil clear code and preserves bits 10..11.
+        // Both encodings below have ZMASK = 0 and an endpoint Z range.
+        const ulong blockSize = 0x8000;
+        var depthWord = (keep, value) switch
+        {
+            (0x00000ff0, 0x00000000 or 0xfffc0000) => value,
+            (0x00000c00, 0x000000f0 or 0xfffc00f0) => value & ~0x000000f0u,
+            _ => uint.MaxValue,
+        };
+        if (depthWord == uint.MaxValue || address == 0 || size == 0 ||
+            size > 1UL << 32 || (address | size) % blockSize != 0 || address > DescriptorAddressMask || size - 1 > DescriptorAddressMask - address)
+        {
+            return null;
+        }
+
+        return new HtileDepthClear(address, size, depthWord == 0xfffc0000 ? 1f : 0f);
+    }
 
     private ConstantFillCandidate? DecodeBoundedFill(ComputeInputInfo input, uint groupsX, uint groupsY, uint groupsZ, uint dispatchInitiator)
     {

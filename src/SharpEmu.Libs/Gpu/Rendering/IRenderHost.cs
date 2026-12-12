@@ -366,6 +366,8 @@ public interface IRenderHost
     bool TryPostWordCopy(ulong destination, ulong source, ulong sourceWords, ulong words) => false;
 
     void NoteGpuWordCopy(ulong destination, ulong size) { }
+    void PrepareMaskedHtileDepthClear(ulong address, ulong size) { }
+    void NoteMaskedHtileDepthClear(ulong address, ulong size, float depth) { }
 
     // A dispatch proven to write every byte of the range (a compute fill or copy the host did not take) is about to run: the
     // images entirely inside the range take its bytes, those with GPU writes of their own too.
