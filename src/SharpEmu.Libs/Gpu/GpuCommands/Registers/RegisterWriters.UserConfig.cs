@@ -50,6 +50,37 @@ internal static partial class RegisterWriters
         indirect[GdsOaCounter] = OrderedAppendEntry;
         indirect[GdsOaAddress] = OrderedAppendEntry;
         indirect[GeStereoCntl] = IgnoreEntry;
+        indirect[CpCoherStartDelay] = IgnoreEntry;
+        indirect[PaSuLineStippleValue] = IgnoreEntry;
+        indirect[PaScLineStippleState] = IgnoreEntry;
+        indirect[GeMinVtxIndx] = static (banks, offset, value) =>
+        {
+            if (value != 0)
+            {
+                throw banks.Fatal($"Index clamping is not emulated: GE_MIN_VTX_INDX offset=0x{offset:X4} value=0x{value:X8}.");
+            }
+        };
+        indirect[GeVrsRate] = static (banks, offset, value) =>
+        {
+            if (value != 0)
+            {
+                throw banks.Fatal($"Variable-rate shading is not emulated: GE_VRS_RATE offset=0x{offset:X4} value=0x{value:X8}.");
+            }
+        };
+        indirect[VgtInstanceBaseId] = static (banks, offset, value) =>
+        {
+            if (value != 0)
+            {
+                throw banks.Fatal($"A non-zero instance base is not emulated: VGT_INSTANCE_BASE_ID offset=0x{offset:X4} value=0x{value:X8}.");
+            }
+        };
+        indirect[GeMaxVtxIndx] = static (banks, offset, value) =>
+        {
+            if (value != uint.MaxValue)
+            {
+                throw banks.Fatal($"Index clamping is not emulated: GE_MAX_VTX_INDX offset=0x{offset:X4} value=0x{value:X8}.");
+            }
+        };
     }
 
     private static uint PrimitiveTypePacket(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values) =>

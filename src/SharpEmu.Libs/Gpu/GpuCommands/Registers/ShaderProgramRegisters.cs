@@ -322,6 +322,7 @@ public sealed class ComputeStageRegisters
     public bool ThreadgroupConfiguration;
     public byte WaveSize = 64;
     public bool ScratchEnable;
+    public uint ScratchRingSize;
     public byte UserScalarCount;
     public bool ThreadGroupIdXEnable;
     public bool ThreadGroupIdYEnable;
@@ -361,6 +362,7 @@ public sealed class ComputeStageRegisters
         target.ThreadgroupConfiguration = ThreadgroupConfiguration;
         target.WaveSize = WaveSize;
         target.ScratchEnable = ScratchEnable;
+        target.ScratchRingSize = ScratchRingSize;
         target.UserScalarCount = UserScalarCount;
         target.ThreadGroupIdXEnable = ThreadGroupIdXEnable;
         target.ThreadGroupIdYEnable = ThreadGroupIdYEnable;
