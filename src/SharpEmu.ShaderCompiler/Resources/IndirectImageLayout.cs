@@ -14,7 +14,8 @@ internal static class IndirectImageLayout
             var root = images[first].IndirectRoot;
             var end = first + 1;
             while (end < images.Count && images[end].IndirectRoot == root) end++;
-            if (root < baseCount && images[(int)root].IndirectRoot == root && NeedsOrdering(images, first, end))
+            if (root < baseCount && images[(int)root].IndirectRoot == root &&
+                images[(int)root].IndirectSearchIterations != DescriptorConstants.DenseImageTable && NeedsOrdering(images, first, end))
             {
                 var order = Enumerable.Range(first, end - first).OrderBy(i => images[i].Dimension)
                     .ThenBy(i => images[i].EmulatedCompareFunction).ToArray();

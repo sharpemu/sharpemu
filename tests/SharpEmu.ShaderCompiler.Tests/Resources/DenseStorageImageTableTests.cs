@@ -31,15 +31,17 @@ public sealed class DenseStorageImageTableTests
         Branch(68, "SCbranchScc1", -7),
         EndProgram(72));
 
-    private static bool ReadTable(ulong address, out uint word)
+    private static bool ReadTable(ulong address, out uint word) => ReadTable(address, 32, out word);
+
+    private static bool ReadTable(ulong address, int populated, out uint word)
     {
         word = 0;
         const ulong start = 0x1000 + TableOffset;
         if (address < 0x1000 || address >= start + 32 * 32) return false;
-        if (address < start) return true;
+        if (address < start || (address - start) / 32 >= (ulong)populated) return true;
         word = ((address - start) % 32 / 4) switch
         {
-            0 => 0x2000u,
+            0 => 0x2000u + (uint)((address - start) / 32),
             1 => 20u << 20,
             3 => 0xFACu | (9u << 28),
             _ => 0,
@@ -70,5 +72,69 @@ public sealed class DenseStorageImageTableTests
             false, ShaderCompileRequest.RequiresFlattenedTable(plan, resources), false);
         var request = new ShaderCompileRequest(plan, resources, layout) { LocalSizeX = 64, ThreadCountX = 64 };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out _, out var error), error);
+    }
+
+    [Theory]
+    [InlineData(64, true, true, 1, false)]
+    [InlineData(128, true, true, 1, true)]
+    [InlineData(128, true, false, 32, false)]
+    [InlineData(64, false, false, 32, false)]
+    public void DenseStorageStoreUsesOneImageWriteWhenIndexingIsSupported(uint threads, bool dynamicIndexing,
+        bool nonUniformIndexing, int expectedWrites, bool expectedNonUniform)
+    {
+        var plan = CreateIndexedPlan(dynamicIndexing, nonUniformIndexing);
+        var (_, specialization) = Materialize(plan, 32);
+        var resources = ResourceMaterializer.ApplyTo(plan, specialization);
+        var layout = BindingLayout.Allocate(resources.Info, BindingLayout.CollectUserDataRegisters(plan.Graph.Program, 0, 2),
+            false, ShaderCompileRequest.RequiresFlattenedTable(plan, resources), false);
+        var request = new ShaderCompileRequest(plan, resources, layout) { WaveSize = 64, LocalSizeX = threads, ThreadCountX = threads };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var writes = 0;
+        var nonUniform = false;
+        var words = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(shader!.Spirv);
+        for (var i = 5; i < words.Length; i += (int)(words[i] >> 16))
+        {
+            var opcode = (SpirvOp)(words[i] & 0xFFFF);
+            if (opcode == SpirvOp.ImageWrite) writes++;
+            if (opcode == SpirvOp.Decorate && words[i + 2] == (uint)SpirvDecoration.NonUniform) nonUniform = true;
+        }
+        Assert.Equal(expectedWrites, writes);
+        Assert.Equal(expectedNonUniform, nonUniform);
+    }
+
+    [Fact]
+    public void DenseStorageTableKeepsItsSpecializationWhenSlotsBecomeNull()
+    {
+        var plan = CreateIndexedPlan();
+        var (full, recorded) = Materialize(plan, 32);
+        var (partial, next) = Materialize(plan, 5);
+        Assert.Equal(recorded, next);
+        Assert.Equal(32, partial.Images.Length);
+        Assert.Equal(full.Images[4], partial.Images[4]);
+        Assert.All(partial.Images[5..], words => Assert.All(words, word => Assert.Equal(0u, word)));
+        // The session's record warms the same layout: prewarm keeps it and the plan accepts it.
+        var replay = ResourceMaterializer.CanonicalPrewarm(CreateIndexedPlan(), recorded);
+        Assert.Equal(next, replay);
+        Assert.Equal(32, ResourceMaterializer.ApplyTo(plan, replay).Info.Images[0].IndirectResources.Count);
+    }
+
+    private static ShaderResourcePlan CreateIndexedPlan(bool dynamicIndexing = true, bool nonUniformIndexing = false) =>
+        ShaderResourcePlan.Extract(CreateProgram(), ShaderStage.Compute, Hash, 0, 2,
+            bindlessNullDescriptors: true, bindlessHeap: true, scalarDataOnDevice: false, runtimeImageSwizzles: true,
+            stableImageLimits: new(256, 128, 64, 64, 256)
+            {
+                FitsAlongsideBindlessHeap = true,
+                DynamicStorageImageIndexing = dynamicIndexing,
+                NonUniformStorageImageIndexing = nonUniformIndexing,
+            });
+
+    private static (ResourceSnapshot, ResourceSpecialization) Materialize(ShaderResourcePlan plan, int populated)
+    {
+        bool Read(ulong address, out uint word) => ReadTable(address, populated, out word);
+        var snapshot = new ResourceSnapshot();
+        var specialization = new ResourceSpecialization();
+        Assert.True(ResourceMaterializer.Materialize(plan, Inputs([0x1000, 0], Read, Read), ref snapshot, ref specialization,
+            out var failure), $"materialize {failure}");
+        return (snapshot, specialization);
     }
 }

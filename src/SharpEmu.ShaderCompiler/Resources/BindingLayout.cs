@@ -711,7 +711,7 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
         bool usesObjectId = false,
         bool usesLocalDataShareSpill = false)
     {
-        var flattened = usesFlattenedTable || info.Images.Any(image => image.IndirectSearchIterations != 0);
+        var flattened = usesFlattenedTable || info.Images.Any(image => image.IndirectSearchIterations is not (0 or DescriptorConstants.DenseImageTable));
         var usesTableBlock = tableBlock && (info.Buffers.Count != 0 || flattened);
         var shaderBaseDword = usesShaderBase ? (uint)userDataRegisters.Count : NoShaderBase;
         var memoryOffsetDword = (uint)userDataRegisters.Count + (usesShaderBase ? ShaderBaseDwordCount : 0);

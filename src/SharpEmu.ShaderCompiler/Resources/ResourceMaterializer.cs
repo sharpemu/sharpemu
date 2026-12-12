@@ -36,6 +36,7 @@ public static partial class ResourceMaterializer
         public uint SelectorStride;
         public uint SelectorOffset;
         public bool Shared;
+        public IndirectImageSelector? FixedDense;
         public int KeyCapacity;
         public IndirectSelectorDiagnostic? SelectorDiagnostic;
     }
@@ -1749,6 +1750,14 @@ public static partial class ResourceMaterializer
             probed.Add(candidate);
         }
 
+        if (plan.FixedDenseStorageTables && image.ResourceClass == ImageResourceClass.Storage)
+        {
+            result.FixedDense = indirect;
+            result.Descriptors = probed.Select(words => new DescriptorWords(words)).ToList();
+            result.Candidates.Add(0);
+            return true;
+        }
+
         return FinishIndirectImage(
             probed,
             Enumerable.Range(0, (int)indirect.KeyBound)
@@ -2035,7 +2044,8 @@ public static partial class ResourceMaterializer
             }
 
             imageCount = checked(imageCount + table.Descriptors.Count - 1);
-            mappingWordCount = checked(mappingWordCount + 1 + MappingCapacity(table) * 2);
+            if (table.FixedDense is null)
+                mappingWordCount = checked(mappingWordCount + 1 + MappingCapacity(table) * 2);
         }
 
         foreach (var table in snapshot.BufferCandidateTables)
@@ -2065,6 +2075,18 @@ public static partial class ResourceMaterializer
                 snapshot.Images[imageCursor++] = table.Descriptors[candidate].Dwords;
             }
 
+            snapshot.Images[(int)table.Resource] = table.Descriptors[0].Dwords;
+            if (table.FixedDense is { } dense)
+            {
+                images[(int)table.Resource] = rootImage with
+                {
+                    IndirectRoot = table.Resource,
+                    IndirectMappingOffset = dense.DynamicOffsetBase,
+                    IndirectSearchIterations = DescriptorConstants.DenseImageTable,
+                };
+                continue;
+            }
+
             var mappingOffset = (uint)mappingCursor;
             images[(int)table.Resource] = rootImage with
             {
@@ -2083,7 +2105,6 @@ public static partial class ResourceMaterializer
                 snapshot.FlattenedTable[offset + 1] = table.Candidates[source];
             }
 
-            snapshot.Images[(int)table.Resource] = table.Descriptors[0].Dwords;
         }
 
         var buffers = new List<BufferSpecialization>(info.Buffers.Count);
@@ -2295,8 +2316,9 @@ public static partial class ResourceMaterializer
             }
 
             var keyCount = root.IndirectMappingOffset < snapshot.FlattenedTable.Length ? snapshot.FlattenedTable[(int)root.IndirectMappingOffset] : 0;
-            if (root.IndirectSearchIterations == 0 || keyCount < 2 ||
-                (ulong)root.IndirectMappingOffset + 1 + (ulong)keyCount * 2 > (ulong)snapshot.FlattenedTable.Length)
+            var fixedDense = root.IndirectSearchIterations == DescriptorConstants.DenseImageTable;
+            if (!fixedDense && (root.IndirectSearchIterations == 0 || keyCount < 2 ||
+                (ulong)root.IndirectMappingOffset + 1 + (ulong)keyCount * 2 > (ulong)snapshot.FlattenedTable.Length))
             {
                 return Fail("indirect image specialization has an invalid key mapping");
             }
@@ -2317,12 +2339,12 @@ public static partial class ResourceMaterializer
                 }
             }
 
-            if (resourceCount < 2 || exemplar == DescriptorConstants.NoIndex)
+            if (resourceCount < 2 || (!fixedDense && exemplar == DescriptorConstants.NoIndex))
             {
                 return Fail("indirect image specialization has no typed candidate");
             }
 
-            var imageClass = images[(int)exemplar];
+            var imageClass = images[(int)(exemplar == DescriptorConstants.NoIndex ? (uint)rootIndex : exemplar)];
             var separateSampledDimensions = info.Images[rootIndex].ResourceClass == ImageResourceClass.Sampled;
             var nullIncompatible = plan.NullIncompatibleImageCandidates ||
                 plan.DescriptorSources[(int)info.Images[rootIndex].Source].IndirectImage is { SharedSelector: true };
@@ -2474,8 +2496,8 @@ public static partial class ResourceMaterializer
             Buffers = buffers,
             Images = images,
             BufferCandidateTables = candidateTables,
-            ImageDescriptorGroups = plan.StableImageBindings ? [] : DescriptorBindingAliases.Group(snapshot.Images, images, info.Images),
-            SamplerDescriptorGroups = DescriptorBindingAliases.Group(snapshot.Samplers.Take(info.Samplers.Count).ToArray()),
+            ImageDescriptorGroups = plan.StableImageBindings || plan.FixedDenseStorageTables ? [] : DescriptorBindingAliases.Group(snapshot.Images, images, info.Images),
+            SamplerDescriptorGroups = plan.FixedDenseStorageTables ? [] : DescriptorBindingAliases.Group(snapshot.Samplers.Take(info.Samplers.Count).ToArray()),
         };
         specialization = IndexSampledTables(plan, specialization, snapshot);
         if (CanUseIndependentBindings(plan, specialization))
@@ -2674,6 +2696,19 @@ public static partial class ResourceMaterializer
             throw new ResourcePlanException(
                 $"shader resource specialization does not match the plan: hash=0x{plan.Hash:X16} stage={plan.Stage} " +
                 $"buffers={source.Buffers.Count}/{specialization.BaseBufferCount} images={source.Images.Count}/{specialization.Images.Count}");
+        }
+
+        if (plan.FixedDenseStorageTables)
+        {
+            for (var index = 0; index < source.Images.Count; index++)
+            {
+                if (plan.DescriptorSources[(int)source.Images[index].Source].IndirectImage is not { } table) continue;
+                var root = specialization.Images[index];
+                if (root.IndirectRoot != index || root.IndirectMappingOffset != table.DynamicOffsetBase ||
+                    root.IndirectSearchIterations != DescriptorConstants.DenseImageTable ||
+                    specialization.Images.Count(candidate => candidate.IndirectRoot == index) != table.KeyBound)
+                    throw new ResourcePlanException($"shader resource specialization lacks the fixed storage image table at pc 0x{source.Images[index].FirstUsePc:X}");
+            }
         }
 
         var info = source.Clone();

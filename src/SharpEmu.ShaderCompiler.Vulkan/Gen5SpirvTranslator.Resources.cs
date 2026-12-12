@@ -2444,8 +2444,10 @@ public static partial class Gen5SpirvTranslator
 
         // An access over several descriptors takes one constant-element case per descriptor:
         // the mip operand selects a per-mip element, the indirect key a candidate.
-        private bool TryGetImageElementCases(Gen5ShaderInstruction instruction, Gen5ImageControl image, out uint selector, out IReadOnlyList<(uint Resource, uint Element)> elements, out string error)
+        private bool TryGetImageElementCases(Gen5ShaderInstruction instruction, Gen5ImageControl image, out uint selector,
+            out IReadOnlyList<(uint Resource, uint Element)> elements, out bool uniformStorageIndex, out string error)
         {
+            uniformStorageIndex = false;
             selector = 0;
             elements = [];
             error = string.Empty;
@@ -2489,7 +2491,7 @@ public static partial class Gen5SpirvTranslator
 
             if (request.IndirectRootByMemoryIndex.TryGetValue(memoryIndex, out var keyMemoryIndex) && imageInfo.IndirectSearchIterations != 0)
             {
-                if (!HasFlattenedTable)
+                if (imageInfo.IndirectSearchIterations != DescriptorConstants.DenseImageTable && !HasFlattenedTable)
                 {
                     error = "indirect image access without a flattened table binding";
                     return false;
@@ -2535,6 +2537,12 @@ public static partial class Gen5SpirvTranslator
                 else
                 {
                     key = _indirectKeyScratch.TryGetValue(keyMemoryIndex, out var scratch) ? Load(_uintType, scratch) : UInt(0);
+                    // A scalar address offset is shared by a guest wave. In a one-wave compute group
+                    // every invocation executing this access uses that offset.
+                    uniformStorageIndex = _stage == Gen5SpirvStage.Compute &&
+                        (ulong)_localSizeX * _localSizeY * _localSizeZ <= _waveLaneCount &&
+                        request.IndirectOffsetKeyMemoryIndices.Contains(keyMemoryIndex) &&
+                        request.Memory[keyMemoryIndex].Kind == MemoryResourceKind.ScalarAddress;
                 }
                 selector = SelectIndirectCandidate(imageInfo, key, (uint)candidateElements.Count);
                 elements = candidateElements;
@@ -2547,14 +2555,17 @@ public static partial class Gen5SpirvTranslator
         // The missing-key fallback occupies element zero and can have a different type from the
         // other candidates. Index each consecutive run with identical sampling semantics independently.
         // The plan (with the bindless heap) or the device (shaderSampledImageArrayNonUniformIndexing) allows the index.
-        private int SampledCandidateRun(IReadOnlyList<(uint Resource, uint Element)> elements, int start)
+        private int ImageCandidateRun(IReadOnlyList<(uint Resource, uint Element)> elements, int start, bool uniformStorageIndex)
         {
             var info = _request.Resources.Info;
             var first = info.Images[(int)elements[start].Resource];
             var kind = ImageDescriptorBinding.ForImage(first);
-            if (!(info.NonUniformImageIndexing || _request.SupportsNonUniformSampledImageIndexing) ||
-                (_mipStatistics != 0 && _stage == Gen5SpirvStage.Pixel) ||
-                kind is null || !_imageClasses.TryGetValue(kind.Value, out var imageClass) || imageClass.IsStorage)
+            if (kind is null || !_imageClasses.TryGetValue(kind.Value, out var imageClass)) return 1;
+            if (imageClass.IsStorage
+                ? first.Atomic || first.MipMode == ImageMipMode.DynamicStorage ||
+                  !(uniformStorageIndex ? _request.DynamicStorageImageIndexing : _request.NonUniformStorageImageIndexing)
+                : !(info.NonUniformImageIndexing || _request.SupportsNonUniformSampledImageIndexing) ||
+                  (_mipStatistics != 0 && _stage == Gen5SpirvStage.Pixel))
                 return 1;
 
             var end = start + 1;
@@ -2563,16 +2574,14 @@ public static partial class Gen5SpirvTranslator
                 var image = info.Images[(int)elements[end].Resource];
                 if (ImageDescriptorBinding.ForImage(image) != kind || image.ConversionFormat != first.ConversionFormat ||
                     image.ShaderSwizzle != first.ShaderSwizzle || image.EmulatedCompareFunction != first.EmulatedCompareFunction ||
-                    image.DepthCompare != first.DepthCompare)
+                    image.DepthCompare != first.DepthCompare || image.RawFormat != first.RawFormat)
                     break;
             }
             return end - start;
         }
 
-        private uint SampledCandidateElement(IReadOnlyList<(uint Resource, uint Element)> elements, int first, int count, uint offset)
+        private uint ImageCandidateElement(IReadOnlyList<(uint Resource, uint Element)> elements, int first, int count, uint offset)
         {
-            _module.AddCapability(SpirvCapability.ShaderNonUniform);
-            _module.AddCapability(SpirvCapability.SampledImageArrayNonUniformIndexing);
             for (var i = 1; i < count; i++)
             {
                 if (elements[first + i].Element == elements[first].Element + (uint)i) continue;
@@ -2603,7 +2612,8 @@ public static partial class Gen5SpirvTranslator
             bool heapVolumeLayers = false,
             ImageNumericClass heapNumericClass = ImageNumericClass.Float,
             int? compareView = null,
-            uint dynamicElement = 0)
+            uint dynamicElement = 0,
+            bool nonUniformElement = false)
         {
             error = string.Empty;
             resource = default;
@@ -2704,7 +2714,7 @@ public static partial class Gen5SpirvTranslator
                 var elementIndex = dynamicElement != 0 ? dynamicElement : UInt(fixedElement?.Element ?? (uint)element);
                 elementPointer = _module.AddInstruction(SpirvOp.AccessChain, imageClass.ElementPointer, imageClass.Variable, elementIndex);
                 imageValue = Load(imageClass.ImageType, elementPointer);
-                if (dynamicElement != 0)
+                if (nonUniformElement)
                 {
                     // The candidate key can differ per lane: the index, the pointer and the image are NonUniform.
                     _module.AddDecoration(dynamicElement, SpirvDecoration.NonUniform);
@@ -2770,7 +2780,7 @@ public static partial class Gen5SpirvTranslator
 
                 objectType = _module.TypeSampledImage(imageClass.ImageType);
                 imageObject = _module.AddInstruction(SpirvOp.SampledImage, objectType, imageValue, sampler);
-                if (fromHeap || dynamicElement != 0)
+                if (fromHeap || nonUniformElement)
                 {
                     _module.AddDecoration(imageObject, SpirvDecoration.NonUniform);
                 }
@@ -2799,7 +2809,7 @@ public static partial class Gen5SpirvTranslator
                 resourceIndex,
                 SwizzleSlot: fromHeap || request.Bindings.StorageImageSwizzleCount == 0 ? -1
                     : RuntimeImageSwizzle.Slot(info.Images, resourceIndex),
-                CompareSampler: entry.Sampler, SamplerValue: sampler, NonUniformImage: fromHeap || dynamicElement != 0);
+                CompareSampler: entry.Sampler, SamplerValue: sampler, NonUniformImage: fromHeap || nonUniformElement);
             dstSelect = imageInfo.ShaderSwizzle;
             return true;
         }
@@ -3273,6 +3283,14 @@ public static partial class Gen5SpirvTranslator
         // result is the candidate-local index, candidate 0 when the key is absent or out of range.
         private uint SelectIndirectCandidate(ImageResource imageInfo, uint key, uint candidateCount)
         {
+            if (imageInfo.IndirectSearchIterations == DescriptorConstants.DenseImageTable)
+            {
+                var relative = _module.AddInstruction(SpirvOp.ISub, _uintType, key, UInt(imageInfo.IndirectMappingOffset));
+                var index = ShiftRightLogical(relative, UInt(5));
+                var valid = LogicalAnd(UCmp(SpirvOp.ULessThan, index, UInt(candidateCount)),
+                    UCmp(SpirvOp.IEqual, BitwiseAnd(relative, UInt(31)), UInt(0)));
+                return SelectU(valid, index, UInt(0));
+            }
             if ((imageInfo.IndirectMappingOffset & DescriptorConstants.IndirectMapPointer) != 0)
             {
                 var pointer = imageInfo.IndirectMappingOffset & ~DescriptorConstants.IndirectMapPointer;

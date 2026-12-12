@@ -91,10 +91,19 @@ internal static unsafe partial class VulkanVideoPresenter
         uint IShaderPipelineHost.MaxPushDescriptors => _maxPushDescriptors;
 
         StableImageDescriptorLimits IShaderPipelineHost.ComputeImageDescriptorLimits =>
-            ShaderDescriptorLimits.ComputeImageLimits(_shaderDescriptorLimits) with { FitsAlongsideBindlessHeap = _computeBindingsFitAlongsideHeap };
+            ShaderDescriptorLimits.ComputeImageLimits(_shaderDescriptorLimits) with
+            {
+                FitsAlongsideBindlessHeap = _computeBindingsFitAlongsideHeap,
+                DynamicStorageImageIndexing = _dynamicStorageImageIndexing,
+                NonUniformStorageImageIndexing = _nonUniformStorageImageIndexing,
+            };
 
         StableImageDescriptorLimits IShaderPipelineHost.GraphicsImageDescriptorLimits =>
-            ShaderDescriptorLimits.GraphicsImageLimits(_shaderDescriptorLimits) with { FitsAlongsideBindlessHeap = _graphicsBindingsFitAlongsideHeap };
+            ShaderDescriptorLimits.GraphicsImageLimits(_shaderDescriptorLimits) with
+            {
+                FitsAlongsideBindlessHeap = _graphicsBindingsFitAlongsideHeap,
+                NonUniformStorageImageIndexing = _nonUniformStorageImageIndexing,
+            };
 
         bool IShaderPipelineHost.TryCopyImage(in ImageRequest source, in ImageRequest destination) =>
             _imageCache.TryCopyImage(source, destination);

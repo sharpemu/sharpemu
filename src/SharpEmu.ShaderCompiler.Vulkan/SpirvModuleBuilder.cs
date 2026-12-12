@@ -238,6 +238,7 @@ public enum SpirvCapability : uint
     DrawParameters = 4427,
     ShaderViewportIndexLayerExt = 5254,
     ShaderNonUniform = 5301,
+    StorageImageArrayNonUniformIndexing = 5309,
     RuntimeDescriptorArray = 5302,
     SampledImageArrayNonUniformIndexing = 5307,
     PhysicalStorageBufferAddresses = 5347,

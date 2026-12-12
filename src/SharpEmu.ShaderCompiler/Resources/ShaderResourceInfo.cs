@@ -39,6 +39,8 @@ public static class DescriptorConstants
     public const uint IdentityImageSwizzle = 0xFAC;
     public const uint InvalidFormat = 0;
     public const uint IndirectMapPointer = 1u << 31;
+    // A dense storage table uses IndirectMappingOffset as the first key in bytes.
+    public const uint DenseImageTable = uint.MaxValue;
     public const uint NoIndex = uint.MaxValue;
 }
 

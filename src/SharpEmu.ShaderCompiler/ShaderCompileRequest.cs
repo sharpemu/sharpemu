@@ -149,6 +149,8 @@ public sealed class ShaderCompileRequest
         UsesFlattenedTable = RequiresFlattenedTable(plan, resources);
         UsesGlobalDataShare = BindingLayout.UsesGlobalDataShare(Program);
         ReadsShaderBase = BindingLayout.ReadsShaderBase(Program);
+        DynamicStorageImageIndexing = plan.ImageLimits.DynamicStorageImageIndexing;
+        NonUniformStorageImageIndexing = plan.ImageLimits.NonUniformStorageImageIndexing;
 
         FlattenedSlotByMemoryIndex = new Dictionary<int, uint>(plan.FlattenedSlotByMemoryIndex);
         FlattenedTableReservedWords = (uint)plan.FlattenedTableReservedCount;
@@ -209,7 +211,10 @@ public sealed class ShaderCompileRequest
     public static bool RequiresFlattenedTable(ShaderResourcePlan plan, SpecializedResourceInfo resources) =>
         plan.TableReads.Count != 0 || plan.WrittenRangeCount != 0 ||
         plan.BufferCandidateTables.Count != 0 ||
-        resources.Info.Images.Any(image => image.IndirectSearchIterations != 0);
+        resources.Info.Images.Any(image => image.IndirectSearchIterations is not (0 or DescriptorConstants.DenseImageTable));
+
+    public bool DynamicStorageImageIndexing { get; }
+    public bool NonUniformStorageImageIndexing { get; }
 
     public Gen5ShaderProgram Program { get; private set; }
 

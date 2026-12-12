@@ -7256,22 +7256,33 @@ public static partial class Gen5SpirvTranslator
                     error = failure;
                     return success;
                 }
-                if (TryGetImageElementCases(instruction, image, out var selector, out var elements, out error))
+                if (TryGetImageElementCases(instruction, image, out var selector, out var elements, out var uniformStorageIndex, out error))
                 {
-                    // One case per run of candidates read alike (SampledCandidateRun): a run of several reads the selector's
-                    // element with one non-uniform index, a single candidate is a case on the selector.
+                    // A run of compatible candidates uses one indexed image operation.
                     var emitted = true;
                     var caseError = string.Empty;
                     for (var first = 0; first < elements.Count && emitted;)
                     {
-                        var count = SampledCandidateRun(elements, first);
+                        var count = ImageCandidateRun(elements, first, uniformStorageIndex);
                         var offset = count == 1 || first == 0 ? selector
                             : _module.AddInstruction(SpirvOp.ISub, _uintType, selector, UInt((uint)first));
                         void EmitCase()
                         {
-                            var element = count == 1 ? 0 : SampledCandidateElement(elements, first, count, offset);
+                            uint element = 0;
+                            var nonUniform = false;
+                            if (count > 1)
+                            {
+                                // A storage key the whole workgroup shares needs only dynamic indexing; any other key is NonUniform.
+                                var storage = _request.Resources.Info.Images[(int)elements[first].Resource].ResourceClass == ImageResourceClass.Storage;
+                                nonUniform = !storage || !uniformStorageIndex;
+                                if (nonUniform) _module.AddCapability(SpirvCapability.ShaderNonUniform);
+                                _module.AddCapability(storage
+                                    ? nonUniform ? SpirvCapability.StorageImageArrayNonUniformIndexing : SpirvCapability.StorageImageArrayDynamicIndexing
+                                    : SpirvCapability.SampledImageArrayNonUniformIndexing);
+                                element = ImageCandidateElement(elements, first, count, offset);
+                            }
                             if (!TryResolveLayoutImage(instruction, image, out var binding, out var sampled, out var swizzle,
-                                    out caseError, elements[first], dynamicElement: element))
+                                    out caseError, elements[first], dynamicElement: element, nonUniformElement: nonUniform))
                             {
                                 emitted = false;
                                 return;

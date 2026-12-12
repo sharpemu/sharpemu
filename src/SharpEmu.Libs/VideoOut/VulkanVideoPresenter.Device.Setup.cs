@@ -978,6 +978,8 @@ internal static unsafe partial class VulkanVideoPresenter
         // Minimum and maximum sampler reductions (the sampler descriptor's FILTER_MODE).
         private bool _supportsSamplerFilterMinmax;
         private string _deviceConfigurationSignature = "";
+        private bool _dynamicStorageImageIndexing;
+        private bool _nonUniformStorageImageIndexing;
 
         private static string DeviceConfigurationSignature(byte** extensions, uint count, StreamlineRuntime? streamline)
         {
@@ -1066,6 +1068,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 ShaderImageGatherExtended = supportedFeatures.ShaderImageGatherExtended,
                 ShaderResourceMinLod = supportedFeatures.ShaderResourceMinLod,
                 ShaderStorageImageMultisample = _storageImageMultisample = supportedFeatures.ShaderStorageImageMultisample,
+                ShaderStorageImageArrayDynamicIndexing = _dynamicStorageImageIndexing = supportedFeatures.ShaderStorageImageArrayDynamicIndexing,
                 ShaderSampledImageArrayDynamicIndexing = supportedFeatures.ShaderSampledImageArrayDynamicIndexing,
                 ShaderStorageImageExtendedFormats = supportedFeatures.ShaderStorageImageExtendedFormats,
                 ShaderStorageImageReadWithoutFormat = supportedFeatures.ShaderStorageImageReadWithoutFormat,
@@ -1390,6 +1393,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var supportsNullDescriptor = robustness2Features.NullDescriptor;
             _bindlessHeapSupported = BindlessHeapSupported(in vulkan12Features, supportsNullDescriptor);
             _nonUniformSampledImageIndexing = _bindlessHeapSupported;
+            _nonUniformStorageImageIndexing = vulkan12Features.ShaderStorageImageArrayNonUniformIndexing;
             var supportsRobustness2 = supportsRobustImageAccess2 || supportsNullDescriptor;
             _canRequireComputeSubgroup32 &= vulkan13Features.SubgroupSizeControl;
             _canRequireComputeSubgroup64 &= vulkan13Features.SubgroupSizeControl;
@@ -1634,6 +1638,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     DescriptorIndexing = _bindlessHeapSupported,
                     RuntimeDescriptorArray = _bindlessHeapSupported,
                     ShaderSampledImageArrayNonUniformIndexing = _bindlessHeapSupported,
+                    ShaderStorageImageArrayNonUniformIndexing = _nonUniformStorageImageIndexing,
                     DescriptorBindingSampledImageUpdateAfterBind = _bindlessHeapSupported,
                     DescriptorBindingPartiallyBound = _bindlessHeapSupported,
                     DescriptorBindingUpdateUnusedWhilePending = _bindlessHeapSupported,
