@@ -800,6 +800,32 @@ public static partial class AmprExports
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
 
+    // A no-op record is the zeroed record a marker also writes; the command processor skips it.
+    [SysAbiExport(
+        Nid = "tNn5WBkta60",
+        ExportName = "sceAmprCommandBufferNop",
+        Target = Generation.Gen5,
+        LibraryName = "libSceAmpr")]
+    public static int CommandBufferNop(CpuContext ctx)
+    {
+        var commandBuffer = ctx[CpuRegister.Rdi];
+        if (commandBuffer == 0)
+        {
+            return SetAmprResult(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+        }
+
+        Span<byte> record = stackalloc byte[(int)MarkerRecordSize];
+        record.Clear();
+        if (!AppendCommandBufferRecord(ctx, commandBuffer, record))
+        {
+            return SetAmprResult(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_BUSY);
+        }
+
+        TraceAmpr(ctx, "nop", commandBuffer, ctx[CpuRegister.Rsi], 0);
+        ctx[CpuRegister.Rax] = 0;
+        return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
     [SysAbiExport(
         Nid = "gzndltBEzWc",
         ExportName = "sceAmprCommandBufferGetNumCommands",
