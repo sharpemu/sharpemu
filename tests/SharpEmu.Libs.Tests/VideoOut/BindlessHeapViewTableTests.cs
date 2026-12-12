@@ -516,4 +516,126 @@ public sealed class BindlessHeapViewTableTests
 
         Assert.Same(tiles, table.Find(0));
     }
+
+    // Under heap pressure a view takes the neighboring idle runs that make its room: the window whose most recent use is
+    // oldest, then the one of fewest runs, then the first. On random tables, with and without a packed heap that outgrew its
+    // run (which it keeps), the runs released are those of a scan of every first run and each of its ends.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AViewWithoutRoomReleasesTheIdleWindowAScanOfEveryWindowPicks(bool grow)
+    {
+        const uint capacity = 600;
+        for (var seed = 0; seed < 400; seed++)
+        {
+            var random = new System.Random(seed);
+            var table = new BindlessHeapViewTable(capacity);
+            var address = 0x10000ul;
+            // Each table its own shape, so no view takes over or shares the run of another.
+            BindlessHeapDescriptor Next(uint records)
+            {
+                address += 0x10000;
+                return Table(address, records, immediate: (uint)(address >> 16) % 110 * 4);
+            }
+
+            for (var view = 0; view < 60; view++)
+            {
+                table.Acquire(Next((uint)random.Next(1, 41)), tick: (ulong)random.Next(1, 100), completedTick: 0, Unreleased, out _);
+            }
+
+            table.ReleaseIdle(idleBefore: (ulong)random.Next(5, 40), completedTick: 100, static _ => { });
+            for (var view = 0; view < 4; view++)
+            {
+                table.Acquire(Next((uint)random.Next(1, 21)), tick: (ulong)random.Next(1, 100), completedTick: 0, Unreleased, out _);
+            }
+
+            var packed = new BindlessHeapDescriptor(false, 0x9000_0000, (uint)random.Next(1, 6), 32, Demand: 77);
+            var kept = grow ? table.Acquire(packed, tick: (ulong)random.Next(1, 100), completedTick: 0, Unreleased, out _) : null;
+            var regions = table.Regions.ToList();
+            var free = 0u;
+            for (var index = 0; index <= regions.Count; index++)
+            {
+                var from = index == 0 ? 0 : regions[index - 1].View.First + regions[index - 1].Length;
+                free = Math.Max(free, (index < regions.Count ? regions[index].View.First : capacity) - from);
+            }
+
+            // More than any gap holds, and more than the packed heap's run.
+            var records = Math.Min(capacity, Math.Max(free, kept?.Length ?? 0) + 1 + (uint)random.Next(0, 120));
+            var completed = (ulong)random.Next(0, 101);
+            var expected = ScanEveryWindow(regions, capacity, records, tick: 101, completed, kept) ?? [];
+            var released = new List<BindlessHeapViewTable.Region>();
+            if (kept is not null)
+            {
+                table.Request(packed.Demand, records);
+                table.Acquire(packed, tick: 101, completedTick: completed, released.Add, out _);
+            }
+            else
+            {
+                table.Acquire(Next(records), tick: 101, completedTick: completed, released.Add, out _);
+            }
+
+            Assert.True(expected.SequenceEqual(released),
+                $"seed {seed}: released [{string.Join(",", released.Select(region => region.View.First))}], expected [{string.Join(",", expected.Select(region => region.View.First))}]");
+        }
+    }
+
+    // The search before it was linear: for each first run, its neighbors up to the first end that makes the room.
+    private static List<BindlessHeapViewTable.Region>? ScanEveryWindow(List<BindlessHeapViewTable.Region> regions, uint capacity, uint records,
+        ulong tick, ulong completedTick, BindlessHeapViewTable.Region? kept)
+    {
+        List<BindlessHeapViewTable.Region>? found = null;
+        var foundNewest = ulong.MaxValue;
+        for (var start = 0; start < regions.Count; start++)
+        {
+            var first = start == 0 ? 0 : regions[start - 1].View.First + regions[start - 1].Length;
+            var newest = 0ul;
+            for (var end = start; end < regions.Count; end++)
+            {
+                var candidate = regions[end];
+                newest = Math.Max(newest, candidate.LastUsedTick);
+                if (candidate == kept || candidate.LastUsedTick > completedTick || candidate.LastUsedTick >= tick || newest > foundNewest)
+                {
+                    break;
+                }
+
+                if ((end + 1 < regions.Count ? regions[end + 1].View.First : capacity) - first >= records &&
+                    (found is null || newest < foundNewest || end + 1 - start < found.Count))
+                {
+                    found = regions.GetRange(start, end + 1 - start);
+                    foundNewest = newest;
+                    break;
+                }
+            }
+        }
+
+        return found;
+    }
+
+    // A view no idle neighbors make room for, beside thousands of small idle runs, is turned down in one pass over the runs:
+    // 8192 idle runs of 8 elements before a pending run that fills the rest of the table took 33.6 million window checks
+    // for each such request, on the render thread.
+    [Fact]
+    public void AViewWithoutRoomBesideThousandsOfIdleRunsIsTurnedDownInLinearTime()
+    {
+        const uint idleRuns = 8192, runRecords = 8;
+        var table = new BindlessHeapViewTable(BindlessHeap.CallRecordFirstIndex);
+        for (var run = 0u; run < idleRuns; run++)
+        {
+            Assert.NotNull(table.Acquire(Table(0x10000 + run * 0x1000ul, runRecords), tick: 1 + run, completedTick: 0, Unreleased, out _));
+        }
+
+        Assert.NotNull(table.Acquire(Table(0x1_0000_0000, BindlessHeap.CallRecordFirstIndex - idleRuns * runRecords, stride: 96),
+            tick: 10000, completedTick: 0, Unreleased, out _));
+        var large = Table(0x2_0000_0000, idleRuns * runRecords + 1, stride: 136);
+
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        for (var request = 0; request < 100; request++)
+        {
+            Assert.Null(table.Acquire(large, tick: 10001, completedTick: 9999, Unreleased, out _));
+        }
+
+        watch.Stop();
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(2), $"100 requests took {watch.Elapsed}.");
+        Assert.Equal((int)idleRuns + 1, table.Regions.Count);
+    }
 }

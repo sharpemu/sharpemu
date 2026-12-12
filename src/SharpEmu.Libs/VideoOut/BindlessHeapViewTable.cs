@@ -60,6 +60,9 @@ internal sealed class BindlessHeapViewTable(uint capacity)
     // way, and its view at a new address holds them from its first draw.
     private readonly Dictionary<ulong, uint> _requested = [];
 
+    // The run positions FindReleasable queues, kept from one search to the next.
+    private int[] _releasableQueue = [];
+
     public IReadOnlyList<Region> Regions => _regions;
 
     // Records that the shader of a program view (BindlessHeapDescriptor.Demand) read at a record its view had no element
@@ -215,36 +218,69 @@ internal sealed class BindlessHeapViewTable(uint capacity)
     }
 
     // The neighboring runs no pending command reads that make room for this many elements when they are released, the
-    // least recently used ones; null when no such runs do (no view gives its elements up for nothing).
+    // least recently used ones; null when no such runs do (no view gives its elements up for nothing). Of the windows of
+    // such runs that make the room, the one whose most recent use is oldest wins, then the one of fewest runs, then the
+    // first. Only the shortest window from each first run can win, and it ends no earlier than the one from the run before,
+    // so one pass finds it: the window's most recent use heads a queue of its runs whose uses get older toward the tail.
     private Region[]? FindReleasable(uint records, ulong tick, ulong completedTick, Region? kept)
     {
-        Region[]? found = null;
-        var foundNewest = ulong.MaxValue;
-        for (var start = 0; start < _regions.Count; start++)
+        var count = _regions.Count;
+        if (_releasableQueue.Length < count)
         {
-            var first = start == 0 ? 0 : _regions[start - 1].View.First + _regions[start - 1].Length;
-            var newest = 0ul;
-            for (var end = start; end < _regions.Count; end++)
+            _releasableQueue = new int[count];
+        }
+
+        var queue = _releasableQueue;
+        int head = 0, tail = 0, end = 0, foundStart = -1, foundLength = 0;
+        var foundNewest = ulong.MaxValue;
+        for (var start = 0; start < count; start++)
+        {
+            if (!Releasable(_regions[start], tick, completedTick, kept))
             {
-                var candidate = _regions[end];
-                newest = Math.Max(newest, candidate.LastUsedTick);
-                if (candidate == kept || candidate.LastUsedTick > completedTick || candidate.LastUsedTick >= tick || newest > foundNewest)
+                // No window holds this run: the next one starts after it.
+                head = tail = 0;
+                end = start + 1;
+                continue;
+            }
+
+            while (head < tail && queue[head] < start)
+            {
+                head++;
+            }
+
+            var first = start == 0 ? 0 : _regions[start - 1].View.First + _regions[start - 1].Length;
+            while ((end == start || RunEnd(end) - first < records) && end < count && Releasable(_regions[end], tick, completedTick, kept))
+            {
+                while (head < tail && _regions[queue[tail - 1]].LastUsedTick <= _regions[end].LastUsedTick)
                 {
-                    break;
+                    tail--;
                 }
 
-                if ((end + 1 < _regions.Count ? _regions[end + 1].View.First : capacity) - first >= records &&
-                    (found is null || newest < foundNewest || end + 1 - start < found.Length))
-                {
-                    found = [.. _regions[start..(end + 1)]];
-                    foundNewest = newest;
-                    break;
-                }
+                queue[tail++] = end++;
+            }
+
+            if (RunEnd(end) - first < records)
+            {
+                continue;
+            }
+
+            var newest = _regions[queue[head]].LastUsedTick;
+            if (foundStart < 0 || newest < foundNewest || (newest == foundNewest && end - start < foundLength))
+            {
+                foundStart = start;
+                foundLength = end - start;
+                foundNewest = newest;
             }
         }
 
-        return found;
+        return foundStart < 0 ? null : [.. _regions[foundStart..(foundStart + foundLength)]];
     }
+
+    // Where the room before the run at this position ends: at the run's first element, or at the end of the table.
+    private uint RunEnd(int position) => position < _regions.Count ? _regions[position].View.First : capacity;
+
+    private static bool Releasable(Region region, ulong tick, ulong completedTick, Region? kept) =>
+        region != kept && region.LastUsedTick <= completedTick && region.LastUsedTick < tick;
 
     // The least recently used run long enough for a view of this shape last used before tick and at or before completedTick.
     private Region? FindShape(in BindlessHeapDescriptor heap, HeapView shape, ulong tick, ulong completedTick)
