@@ -74,26 +74,26 @@ internal static unsafe partial class VulkanVideoPresenter
     internal static int ReadHeapDescriptor(SharpEmu.HLE.ICpuMemory memory, BindlessHeapViewTable.Region region, uint record, Span<uint> words)
     {
         var heap = region.Heap;
-        var count = checked((int)(heap.DescriptorBytes / sizeof(uint)));
-        var address = region.View.DescriptorAddress(heap, record);
-        if (heap.PointeeOffset is not null)
-        {
-            // The shader loads the pointer through the table's V#: past its range (a view grown on a shader's request past
-            // the table's records) the pointer reads zero, as on the console, not the bytes after the table.
-            Span<uint> pointer = stackalloc uint[2];
-            pointer.Clear();
-            var offset = (ulong)record * region.View.Stride + region.View.FieldOffset;
-            var dwords = heap.PointerDwordsInRange(offset);
-            // Scalar V# loads ignore the low bits of the byte offset and read a dword-aligned device address.
-            address = (heap.Base + (offset & ~3ul)) & DeviceAddressPaging.AddressMask & ~3ul;
-            if (dwords == 0 || !memory.TryRead(address, MemoryMarshal.AsBytes(pointer[..dwords])) ||
-                (address = heap.PointeeAddress(pointer)) == 0)
-            {
-                return 0;
-            }
-        }
+        var address = heap.PointeeOffset is null ? region.View.DescriptorAddress(heap, record) : ReadHeapPointee(memory, heap, region.View, record);
+        return ReadHeapDescriptorAt(memory, address, heap.DescriptorBytes, words);
+    }
 
-        return memory.TryRead(address, MemoryMarshal.AsBytes(words[..count])) ? count : 0;
+    private static ulong ReadHeapPointee(SharpEmu.HLE.ICpuMemory memory, BindlessHeapDescriptor heap, HeapView view, uint record)
+    {
+        // The shader loads the pointer through the table's V#: each dword past its range reads zero.
+        Span<uint> pointer = stackalloc uint[2];
+        pointer.Clear();
+        var offset = (ulong)record * view.Stride + view.FieldOffset;
+        var dwords = heap.PointerDwordsInRange(offset);
+        // Scalar V# loads ignore the low bits of the byte offset and read a dword-aligned device address.
+        var address = (heap.Base + (offset & ~3ul)) & DeviceAddressPaging.AddressMask & ~3ul;
+        return dwords != 0 && memory.TryRead(address, MemoryMarshal.AsBytes(pointer[..dwords])) ? heap.PointeeAddress(pointer) : 0;
+    }
+
+    private static int ReadHeapDescriptorAt(SharpEmu.HLE.ICpuMemory memory, ulong address, uint bytes, Span<uint> words)
+    {
+        var count = checked((int)(bytes / sizeof(uint)));
+        return address != 0 && memory.TryRead(address, MemoryMarshal.AsBytes(words[..count])) ? count : 0;
     }
 
     // The end (exclusive) of the run of sorted record indexes that starts at start: every index in it is below records,
@@ -336,6 +336,9 @@ internal static unsafe partial class VulkanVideoPresenter
         // bases can move every frame) views have named. A command write elsewhere changes no record.
         private SharpEmu.HLE.GpuMemory.SpanSet? _heapSpans;
         private bool _heapSpansDirty;
+        private SharpEmu.HLE.GpuMemory.SpanSet? _heapPointeeSpans;
+        private List<(ulong Address, uint Size)>? _heapPointeeRanges;
+        private bool _heapPointeeSpansDirty;
 
         // Rescans inside a frame, the records they found rewritten, and scans of a view with bytes on the GPU.
         internal static readonly SharpEmu.HLE.Diagnostics.ThreadCounter HeapRevalidationScans = new(), ChangedHeapRecords = new(), HeapGpuDirtyScans = new();
@@ -353,11 +356,46 @@ internal static unsafe partial class VulkanVideoPresenter
                 AddLiveHeapSpans(_heapSamplerViews);
             }
 
+            if (_heapPointeeSpansDirty)
+            {
+                RebuildHeapPointeeSpans();
+            }
+
             // A span test takes a size that does not wrap.
             size = Math.Min(size, ulong.MaxValue - address);
-            if (_heapSpans is { IsEmpty: false } spans && size != 0 && spans.Overlaps(address, size))
+            if (size != 0 && (_heapSpans?.Overlaps(address, size) == true || _heapPointeeSpans?.Overlaps(address, size) == true))
             {
                 _heapMemoryEpoch++;
+            }
+        }
+
+        private void RebuildHeapPointeeSpans()
+        {
+            _heapPointeeSpansDirty = false;
+            var spans = _heapPointeeSpans ??= new SharpEmu.HLE.GpuMemory.SpanSet();
+            spans.Clear();
+
+            var ranges = _heapPointeeRanges ??= [];
+            ranges.Clear();
+            foreach (var scan in _heapRecordScans!.Values)
+            {
+                foreach (var address in scan.Pointees)
+                {
+                    if (address != 0)
+                    {
+                        ranges.Add((address, scan.Heap.DescriptorBytes));
+                    }
+                }
+            }
+
+            // Inserting in address order keeps fragmented tables from shifting the span set for every new target.
+            ranges.Sort(static (left, right) => left.Address.CompareTo(right.Address));
+            foreach (var (address, size) in ranges)
+            {
+                if (!spans.Contains(address, size))
+                {
+                    spans.Add(address, size);
+                }
             }
         }
 
@@ -376,8 +414,23 @@ internal static unsafe partial class VulkanVideoPresenter
         // Return the raw V# count covered by this span. A packed heap's view key drops that count.
         private uint NoteHeapSpan(BindlessHeapDescriptor heap)
         {
+            var start = heap.Base;
             var bytes = (ulong)heap.Records * Math.Max(heap.Stride, heap.DescriptorBytes);
-            if (heap.Base == 0 || bytes == 0 || bytes > ulong.MaxValue - heap.Base)
+            var wrapped = 0ul;
+            if (heap.PointeeOffset is not null)
+            {
+                // Pointer reads use the dword-aligned V# address and read only complete dwords inside its byte bound.
+                start &= DeviceAddressPaging.AddressMask & ~3ul;
+                bytes = (heap.Stride == 0 ? heap.Records : (ulong)heap.Records * heap.Stride) & ~3ul;
+                var beforeWrap = DeviceAddressPaging.AddressMask + 1 - start;
+                if (bytes > beforeWrap)
+                {
+                    wrapped = Math.Min(bytes - beforeWrap, start);
+                    bytes = beforeWrap;
+                }
+            }
+
+            if (heap.Base == 0 || bytes == 0 || bytes > ulong.MaxValue - start)
             {
                 return 0;
             }
@@ -385,9 +438,13 @@ internal static unsafe partial class VulkanVideoPresenter
             // While the union awaits a rebuild, only the live region needs the count.
             if (_heapSpansDirty) return heap.Records;
             var spans = _heapSpans ??= new SharpEmu.HLE.GpuMemory.SpanSet();
-            if (!spans.Contains(heap.Base, bytes))
+            if (!spans.Contains(start, bytes))
             {
-                spans.Add(heap.Base, bytes);
+                spans.Add(start, bytes);
+            }
+            if (wrapped != 0 && !spans.Contains(0, wrapped))
+            {
+                spans.Add(0, wrapped);
             }
             return heap.Records;
         }
@@ -399,6 +456,7 @@ internal static unsafe partial class VulkanVideoPresenter
             public HeapView View;
             public byte[] Words = [];
             public byte[] Scratch = [];
+            public ulong[] Pointees = [];
         }
 
         private Dictionary<BindlessHeapViewTable.Region, HeapRecordScan>? _heapRecordScans;
@@ -662,6 +720,9 @@ internal static unsafe partial class VulkanVideoPresenter
             _heapRecordScans?.Clear();
             _heapSpans?.Clear();
             _heapSpansDirty = false;
+            _heapPointeeSpans?.Clear();
+            _heapPointeeRanges?.Clear();
+            _heapPointeeSpansDirty = false;
             _heapImageViews.ReleaseIdle(ulong.MaxValue, ulong.MaxValue, static _ => { });
             _heapSamplerViews.ReleaseIdle(ulong.MaxValue, ulong.MaxValue, static _ => { });
             _callRecordEntries.Clear();
@@ -864,7 +925,32 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var next = scan.Scratch.AsSpan();
-            if (heap.PointeeOffset is null && view.Stride == (uint)size)
+            if (heap.PointeeOffset is not null)
+            {
+                if (scan.Pointees.Length != records)
+                {
+                    Array.Resize(ref scan.Pointees, records);
+                    _heapPointeeSpansDirty = true;
+                }
+
+                for (var record = 0; record < records; record++)
+                {
+                    var address = ReadHeapPointee(_guestMemory, heap, view, (uint)record);
+                    if (scan.Pointees[record] != address)
+                    {
+                        scan.Pointees[record] = address;
+                        _heapPointeeSpansDirty = true;
+                    }
+
+                    // Watch the address even when its T# is currently unreadable or invalid.
+                    var words = next.Slice(record * size, size);
+                    if (ReadHeapDescriptorAt(_guestMemory, address, heap.DescriptorBytes, MemoryMarshal.Cast<byte, uint>(words)) == 0)
+                    {
+                        words.Clear();
+                    }
+                }
+            }
+            else if (view.Stride == (uint)size)
             {
                 if (!_guestMemory.TryRead(view.DescriptorAddress(heap, 0), next))
                 {
@@ -873,7 +959,6 @@ internal static unsafe partial class VulkanVideoPresenter
             }
             else
             {
-                // Each record's descriptor as revalidation reads it: a pointer record's is past the pointer's target.
                 for (var record = 0; record < records; record++)
                 {
                     var words = next.Slice(record * size, size);
@@ -1149,7 +1234,10 @@ internal static unsafe partial class VulkanVideoPresenter
         // A view gives its elements up: they read null again, and a later view that takes them starts unmarked.
         private void ReleaseHeapRegion(BindlessHeapViewTable.Region region)
         {
-            _heapRecordScans?.Remove(region);
+            if (_heapRecordScans?.Remove(region, out var scan) == true && scan.Pointees.Length != 0)
+            {
+                _heapPointeeSpansDirty = true;
+            }
             var sampler = region.Heap.Sampler;
             if (_heapRegionEntries.Remove(region, out var entries))
             {

@@ -531,6 +531,77 @@ public sealed unsafe class BindlessHeapDeviceTests
         });
     }
 
+    [Fact]
+    public void PointeeOnlyStreamWriteRefreshesALargeViewInTheSameFrame()
+    {
+        using var device = HeadlessVulkan.TryCreate(bindlessHeap: true);
+        if (!GatePrerequisites.Ready(device)) return;
+        using var presenter = new PresenterUnderTest(device);
+        var harness = presenter.Harness;
+        const GuestPageProtection access = GuestPageProtection.Read | GuestPageProtection.Write;
+        var table = harness.MapBacked(0x20000, access);
+        var pointee = harness.MapBacked(0x10000, access);
+        var first = harness.MapBacked(0x10000, access);
+        var second = harness.MapBacked(0x10000, access);
+        var heap = new BindlessHeapDescriptor(false, table, 2600, 8, PointeeOffset: 0);
+        presenter.Run(() =>
+        {
+            if (!CreateHeap(presenter)) return;
+            try
+            {
+                var write = PresenterUnderTest.PresenterType.GetMethod("WriteHeapViews", PresenterUnderTest.InstanceMembers)!
+                    .CreateDelegate<HeapViewWriter>(presenter.Instance);
+                var held = presenter.GetField<System.Collections.IDictionary>("_heapEntriesByImage");
+                void Draw()
+                {
+                    Span<uint> view = stackalloc uint[2];
+                    write([heap], view);
+                }
+
+                void WritePointee(ulong descriptorAddress, ulong texture)
+                {
+                    harness.Write(descriptorAddress, MemoryMarshal.AsBytes(
+                        RegisterWords.Texture(texture, GuestPixelFormat.Bits8_8_8_8UNorm, 4, 4).AsSpan()).ToArray());
+                    presenter.InvokeMethod("NoteStreamWrite", descriptorAddress, 32UL);
+                }
+
+                var record = table + 2400 * 8;
+                void PointTo(ulong address)
+                {
+                    harness.Write(record, BitConverter.GetBytes(address));
+                    presenter.InvokeMethod("NoteStreamWrite", record, 8UL);
+                }
+
+                Draw();
+                WritePointee(pointee, first);
+                PointTo(pointee);
+                Draw();
+                Assert.Equal(first, Assert.Single(held.Keys.Cast<CachedImage>()).Description.Data.Address);
+
+                WritePointee(pointee, second);
+                Draw();
+                Assert.Equal(second, Assert.Single(held.Keys.Cast<CachedImage>()).Description.Data.Address);
+
+                var newPointee = pointee + 0x100;
+                WritePointee(newPointee, first);
+                PointTo(newPointee);
+                Draw();
+                Assert.Equal(first, Assert.Single(held.Keys.Cast<CachedImage>()).Description.Data.Address);
+                var epoch = presenter.GetField<long>("_heapMemoryEpoch");
+                WritePointee(pointee, first);
+                Assert.Equal(epoch, presenter.GetField<long>("_heapMemoryEpoch"));
+                WritePointee(newPointee, second);
+                Draw();
+                Assert.Equal(second, Assert.Single(held.Keys.Cast<CachedImage>()).Description.Data.Address);
+            }
+            finally
+            {
+                harness.Scheduler.Finish();
+                presenter.InvokeMethod("DestroyBindlessHeap");
+            }
+        });
+    }
+
     [Theory]
     [InlineData("release images")]
     [InlineData("release samplers")]
