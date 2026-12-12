@@ -12,6 +12,13 @@ public static class KernelSyncOnAddressCompatExports
 {
     private const int UmtxOperationWait = 2;
     private const int UmtxOperationWake = 3;
+    private const int UmtxOperationWaitUint = 11;
+    private const int UmtxOperationWaitUintPrivate = 15;
+    private const int UmtxOperationWakePrivate = 16;
+    private const int UmtxOperationNwakePrivate = 21;
+    private const ulong UmtxTimespecSize = 16;
+    private const uint UmtxAbsoluteTime = 1;
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, byte> _reportedUmtxOperations = new();
     private const int PosixEperm = 1;
     private const int PosixEacces = 13;
     private const int PosixEfault = 14;
@@ -216,48 +223,38 @@ public static class KernelSyncOnAddressCompatExports
         var address = ctx[CpuRegister.Rdi];
         var operation = unchecked((int)ctx[CpuRegister.Rsi]);
         var value = ctx[CpuRegister.Rdx];
-        var secondaryAddress = ctx[CpuRegister.Rcx];
+        var timeoutSize = ctx[CpuRegister.Rcx];
         var timeoutAddress = ctx[CpuRegister.R8];
-
-        if (secondaryAddress != 0)
-        {
-            return SetPosixReturn(
-                ctx,
-                (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
-        }
 
         switch (operation)
         {
             case UmtxOperationWait:
+            case UmtxOperationWaitUint:
+            case UmtxOperationWaitUintPrivate:
             {
+                var is64Bit = operation == UmtxOperationWait;
                 TimeSpan? timeout = null;
                 long deadline = 0;
                 if (timeoutAddress != 0)
                 {
-                    if (!ctx.TryReadUInt64(timeoutAddress, out var secondsBits) ||
-                        !ctx.TryReadUInt64(timeoutAddress + sizeof(long), out var nanosecondsBits))
+                    var timeoutError = ReadUmtxTimeout(ctx, timeoutAddress, timeoutSize, out var duration);
+                    if (timeoutError != (int)OrbisGen2Result.ORBIS_GEN2_OK)
                     {
-                        return SetPosixReturn(
-                            ctx,
-                            (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+                        return SetPosixReturn(ctx, timeoutError);
                     }
 
-                    var seconds = unchecked((long)secondsBits);
-                    var nanoseconds = unchecked((long)nanosecondsBits);
-                    if (seconds < 0 || nanoseconds < 0 || nanoseconds >= 1_000_000_000L)
-                    {
-                        return SetPosixReturn(
-                            ctx,
-                            (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
-                    }
+                    timeout = duration;
+                    deadline = GuestThreadExecution.ComputeDeadlineTimestamp(duration);
+                }
 
-                    timeout = CreateTimespecDuration(seconds, nanoseconds);
-                    deadline = GuestThreadExecution.ComputeDeadlineTimestamp(timeout.Value);
+                if (!is64Bit && value > uint.MaxValue)
+                {
+                    return SetPosixReturn(ctx, (int)OrbisGen2Result.ORBIS_GEN2_OK);
                 }
 
                 return WaitCore(
                     ctx,
-                    is64Bit: true,
+                    is64Bit,
                     address,
                     value,
                     timeout,
@@ -267,17 +264,86 @@ public static class KernelSyncOnAddressCompatExports
             }
 
             case UmtxOperationWake:
+            case UmtxOperationWakePrivate:
                 return Wake(
                     ctx,
                     address,
                     unchecked((int)value),
                     usePosixResult: true);
 
+            case UmtxOperationNwakePrivate:
+            {
+                var count = unchecked((int)value);
+                for (var index = 0; index < count; index++)
+                {
+                    if (!ctx.TryReadUInt64(address + (ulong)index * sizeof(ulong), out var target))
+                    {
+                        return SetPosixReturn(ctx, (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+                    }
+
+                    if (target != 0 && (target & 3) == 0)
+                    {
+                        Wake(ctx, target, int.MaxValue, usePosixResult: true);
+                    }
+                }
+
+                return SetPosixReturn(ctx, (int)OrbisGen2Result.ORBIS_GEN2_OK);
+            }
+
             default:
+                if (_reportedUmtxOperations.TryAdd(operation, 0))
+                {
+                    Console.Error.WriteLine(
+                        $"[LOADER][WARN] _umtx_op: operation {operation} is not supported; returning EINVAL.");
+                }
+
                 return SetPosixReturn(
                     ctx,
                     (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
         }
+    }
+
+    private static int ReadUmtxTimeout(CpuContext ctx, ulong timeoutAddress, ulong timeoutSize, out TimeSpan duration)
+    {
+        duration = TimeSpan.Zero;
+        if (!ctx.TryReadUInt64(timeoutAddress, out var secondsBits) ||
+            !ctx.TryReadUInt64(timeoutAddress + sizeof(long), out var nanosecondsBits))
+        {
+            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+        }
+
+        var flags = 0u;
+        var clockId = 0u;
+        if (timeoutSize > UmtxTimespecSize &&
+            (!ctx.TryReadUInt32(timeoutAddress + UmtxTimespecSize, out flags) ||
+             !ctx.TryReadUInt32(timeoutAddress + UmtxTimespecSize + sizeof(uint), out clockId)))
+        {
+            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+        }
+
+        var seconds = unchecked((long)secondsBits);
+        var nanoseconds = unchecked((long)nanosecondsBits);
+        if (seconds < 0 || nanoseconds < 0 || nanoseconds >= 1_000_000_000L)
+        {
+            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
+        }
+
+        if ((flags & UmtxAbsoluteTime) != 0)
+        {
+            KernelRuntimeCompatExports.GetClockTime(unchecked((int)clockId), out var nowSeconds, out var nowNanoseconds);
+            var remaining = (seconds - nowSeconds) * 1_000_000_000L + (nanoseconds - nowNanoseconds);
+            if (remaining <= 0)
+            {
+                duration = TimeSpan.Zero;
+                return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+            }
+
+            seconds = remaining / 1_000_000_000L;
+            nanoseconds = remaining % 1_000_000_000L;
+        }
+
+        duration = CreateTimespecDuration(seconds, nanoseconds);
+        return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
 
     [SysAbiExport(
