@@ -829,6 +829,55 @@ internal static class KernelSocketCompatExports
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
 
+    private const int SocketTypeMask = 0x0FFFFFFF;
+    private const int SocketTypeStream = 1;
+    private static int _listenUnsupportedReported;
+
+    internal static bool IsSocketDescriptor(int fd) => TryGetEmulatedSocketState(fd, out var state) && state is not null;
+
+    private static int SocketDescriptorFailure(CpuContext ctx, int fd) =>
+        PosixSocketFailure(ctx,
+            KernelMemoryCompatExports.DescribeDescriptor(fd, out _) == KernelMemoryCompatExports.GuestDescriptorKind.None ? 9 : 38);
+
+    [SysAbiExport(
+        Nid = "pxnCmagrtao",
+        ExportName = "listen",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libKernel")]
+    public static int Listen(CpuContext ctx)
+    {
+        var fd = unchecked((int)ctx[CpuRegister.Rdi]);
+        if (!TryGetEmulatedSocketState(fd, out var state) || state is null)
+        {
+            return SocketDescriptorFailure(ctx, fd);
+        }
+
+        if ((state.Type & SocketTypeMask) == SocketTypeStream &&
+            Interlocked.Exchange(ref _listenUnsupportedReported, 1) == 0)
+        {
+            Console.Error.WriteLine(
+                $"[LOADER][WARN] listen: fd={fd} family={state.Family} asks for incoming connections, which SharpEmu does not emulate; returning EOPNOTSUPP.");
+        }
+
+        return PosixSocketFailure(ctx, 45);
+    }
+
+    [SysAbiExport(
+        Nid = "3e+4Iv7IJ8U",
+        ExportName = "accept",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libKernel")]
+    public static int Accept(CpuContext ctx)
+    {
+        var fd = unchecked((int)ctx[CpuRegister.Rdi]);
+        if (!TryGetEmulatedSocketState(fd, out var state) || state is null)
+        {
+            return SocketDescriptorFailure(ctx, fd);
+        }
+
+        return PosixSocketFailure(ctx, 22);
+    }
+
     [SysAbiExport(
         Nid = "RenI1lL1WFk",
         ExportName = "getsockname",
