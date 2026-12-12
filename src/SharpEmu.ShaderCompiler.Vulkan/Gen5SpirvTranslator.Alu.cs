@@ -1423,6 +1423,22 @@ public static partial class Gen5SpirvTranslator
                             GetRawSource(instruction, 1)),
                         GetRawSource(instruction, 2));
                     break;
+                case "VMsadU8":
+                {
+                    var source = GetRawSource(instruction, 0);
+                    var reference = GetRawSource(instruction, 1);
+                    result = GetRawSource(instruction, 2);
+                    for (uint bit = 0; bit < 32; bit += 8)
+                    {
+                        var value = _module.AddInstruction(SpirvOp.BitFieldUExtract, _uintType, source, UInt(bit), UInt(8));
+                        var referenceByte = _module.AddInstruction(SpirvOp.BitFieldUExtract, _uintType, reference, UInt(bit), UInt(8));
+                        var minimum = Ext(38, _uintType, value, referenceByte);
+                        var maximum = Ext(41, _uintType, value, referenceByte);
+                        var difference = ISubU(maximum, minimum);
+                        result = IAdd(result, SelectU(Equal(referenceByte, 0), UInt(0), difference));
+                    }
+                    break;
+                }
                 case "VSadU32":
                 {
                     var source0 = GetRawSource(instruction, 0);

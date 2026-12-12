@@ -1506,6 +1506,7 @@ public static partial class Gen5ShaderTranslator
             0x15B => "VSadHiU8",
             0x15C => "VSadU16",
             0x15D => "VSadU32",
+            0x171 => "VMsadU8",
             0x15E => "VCvtPkU8F32",
             0x148 => "VBfeU32",
             0x149 => "VBfeI32",
