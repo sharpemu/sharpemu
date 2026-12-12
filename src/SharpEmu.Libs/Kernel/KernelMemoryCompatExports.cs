@@ -3732,7 +3732,7 @@ public static partial class KernelMemoryCompatExports
             MappedRegion[] regions;
             using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.KernelUnmapRangeLookup))
                 regions = GetMappingSlices(address, length);
-            if (!MappingsCoverRange(regions, address, length))
+            if (regions.Length == 0)
                 return MemoryAccessDenied;
             var space = ResolveBackingSpace(ctx);
             if (space is null && regions.Any(region => region.IsDirect || region.IsFlexible || region.IsReserved))
