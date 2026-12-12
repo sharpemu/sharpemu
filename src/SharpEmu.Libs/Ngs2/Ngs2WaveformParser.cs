@@ -25,9 +25,15 @@ internal static class Ngs2WaveformParser
 
     // sizeof(SceNgs2WaveformFormat): 6 x uint32.
     internal const int FormatSize = 0x18;
-    // sizeof(SceNgs2WaveformBlock): uintptr dataOffset, size_t dataSize,
-    // 4 x uint32, uintptr userData.
-    internal const int BlockSize = 0x28;
+    // sizeof(SceNgs2WaveformBlock): uint32 dataOffset, dataSize, numRepeats,
+    // numSkipSamples, numSamples, reserved, then uintptr userData.
+    internal const int BlockSize = 0x20;
+    internal const int BlockDataOffsetOffset = 0x00;
+    internal const int BlockDataSizeOffset = 0x04;
+    internal const int BlockNumRepeatsOffset = 0x08;
+    internal const int BlockNumSkipSamplesOffset = 0x0C;
+    internal const int BlockNumSamplesOffset = 0x10;
+    internal const int BlockUserDataOffset = 0x18;
     // SCE_NGS2_WAVEFORM_INFO_MAX_BLOCKS.
     internal const int MaxBlocks = 4;
     internal const int BlockArrayOffset = 0x48;
@@ -122,11 +128,9 @@ internal static class Ngs2WaveformParser
         // aBlock[0]: dataOffset/dataSize plus the sample span, so a title can feed
         // the block straight back into sceNgs2VoiceControl.
         var block = destination[BlockArrayOffset..];
-        BinaryPrimitives.WriteUInt64LittleEndian(block[0x00..], info.DataOffset);
-        BinaryPrimitives.WriteUInt64LittleEndian(block[0x08..], info.DataSize);
-        BinaryPrimitives.WriteUInt32LittleEndian(block[0x10..], 0);
-        BinaryPrimitives.WriteUInt32LittleEndian(block[0x14..], 0);
-        BinaryPrimitives.WriteUInt32LittleEndian(block[0x18..], info.NumSamples);
+        BinaryPrimitives.WriteUInt32LittleEndian(block[BlockDataOffsetOffset..], info.DataOffset);
+        BinaryPrimitives.WriteUInt32LittleEndian(block[BlockDataSizeOffset..], info.DataSize);
+        BinaryPrimitives.WriteUInt32LittleEndian(block[BlockNumSamplesOffset..], info.NumSamples);
     }
 
     // True when the image starts with a container this parser understands.
