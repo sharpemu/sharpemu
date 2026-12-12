@@ -245,8 +245,9 @@ public static partial class Gen5SpirvTranslator
                 if (!IsBranch(terminator.Opcode)) continue;
                 if (!TryGetBranchTargetPc(terminator, out var target)) return false;
                 if (IsExitBranchTarget(instructions, target)) continue;
-                if (!TryFindBlock(blocks, target, out var destination) ||
-                    barrierPhases[destination] != barrierPhases[index]) return false;
+                if (!TryFindBlock(blocks, target, out var destination)) return false;
+                if (barrierPhases[destination] != barrierPhases[index] &&
+                    (destination <= index || !IsUniformMeshBarrierSkip(blocks, index, destination))) return false;
                 if (destination <= index)
                 {
                     for (var block = destination; block <= index; block++)
@@ -263,6 +264,53 @@ public static partial class Gen5SpirvTranslator
                     _meshLoopRegions[^1] = (previous.Start, Math.Max(previous.End, region.End));
                 }
                 else _meshLoopRegions.Add(region);
+            }
+            return true;
+        }
+
+        private bool IsUniformMeshBarrierSkip(IReadOnlyList<ShaderBlock> blocks, int branch, int target)
+        {
+            var instructions = _request.Program.Instructions;
+            var block = blocks[branch];
+            if (block.EndIndex - block.StartIndex < 4 || instructions[block.EndIndex - 1].Opcode is not ("SCbranchScc0" or "SCbranchScc1"))
+                return false;
+
+            // A flag can gate a whole barrier region from counts and user data shared by every wave.
+            // Accept the scalar flag test only when all its inputs still have their workgroup values.
+            var firstTest = instructions[block.EndIndex - 4];
+            var select = instructions[block.EndIndex - 3];
+            var secondTest = instructions[block.EndIndex - 2];
+            if (firstTest is not { Opcode: "SAndB32", Sources.Count: 2 } ||
+                select is not { Opcode: "SCselectB32", Sources.Count: 2, Destinations.Count: 1 } ||
+                secondTest is not { Opcode: "SAndB32", Sources.Count: 2 } ||
+                select.Destinations[0] is not { Kind: Gen5OperandKind.ScalarRegister, Value: < 102 } flag ||
+                !secondTest.Sources.Contains(flag)) return false;
+
+            var firstBarrier = block.EndIndex;
+            while (firstBarrier < blocks[target].StartIndex && instructions[firstBarrier].Opcode != "SBarrier") firstBarrier++;
+
+            bool IsUniformInput(Gen5Operand operand)
+            {
+                if (TryGetConstantOperand(operand, out _)) return true;
+                if (operand.Kind != Gen5OperandKind.ScalarRegister ||
+                    (operand.Value != 2 && (operand.Value is < 8 or >= 102 ||
+                        !_request.Bindings.UserDataRegisters.Contains(operand.Value)))) return false;
+                // A same-phase loop can revisit the test. Check writes through the first barrier, not just
+                // before the first visit. Edges coming back from a later phase cannot take the direct path.
+                for (var i = 0; i < firstBarrier; i++)
+                    if (MayWriteScalar(instructions[i], operand.Value)) return false;
+                return true;
+            }
+
+            if (!firstTest.Sources.All(IsUniformInput) || !select.Sources.All(IsUniformInput) ||
+                !secondTest.Sources.All(operand => operand == flag || IsUniformInput(operand))) return false;
+
+            // No earlier edge may enter the gated region independently of the uniform decision.
+            for (var i = 0; i < branch; i++)
+            {
+                var terminator = instructions[blocks[i].EndIndex - 1];
+                if (IsBranch(terminator.Opcode) && TryGetBranchTargetPc(terminator, out var pc) &&
+                    pc >= blocks[branch + 1].StartPc && pc < blocks[target].StartPc) return false;
             }
             return true;
         }
@@ -302,7 +350,8 @@ public static partial class Gen5SpirvTranslator
                 _module.AddStatement(SpirvOp.Branch, _meshBlockMerge);
                 _module.AddLabel(_meshBlockMerge);
 
-                // All surviving paths cross each barrier. Ended waves remain at the host barrier.
+                // All surviving waves reach or uniformly skip a guest barrier. Even ended or
+                // skipped waves participate in the host synchronization.
                 if (_request.Program.Instructions[blocks[index].EndIndex - 1].Opcode == "SBarrier")
                     EmitWave64Barrier();
             }
