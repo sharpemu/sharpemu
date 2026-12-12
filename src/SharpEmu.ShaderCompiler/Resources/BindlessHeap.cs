@@ -227,6 +227,15 @@ public readonly record struct BindlessHeapDescriptor(bool Sampler, ulong Base, u
         return target == 0 ? 0 : target + (PointeeOffset ?? 0);
     }
 
+    // How many dwords of the pointer field at this byte offset in the heap the shader's scalar buffer load reads (0 to 2):
+    // a dword past the V#'s range reads zero, as the translated s_buffer_load reads it (a raw V#, stride 0, counts bytes).
+    public int PointerDwordsInRange(ulong offset)
+    {
+        var end = (Stride == 0 ? Records : (ulong)Stride * Records) >> 2;
+        var first = offset >> 2;
+        return first >= end ? 0 : (int)Math.Min(PointerBytes / sizeof(uint), end - first);
+    }
+
     public static BindlessHeapDescriptor FromWords(bool sampler, ReadOnlySpan<uint> words, uint immediate = 0, bool r128 = false) =>
         new(sampler, words[0] | ((ulong)(words[1] & 0xFFFF) << 32), words[2], (words[1] >> 16) & 0x3FFF, immediate, r128);
 
@@ -234,10 +243,11 @@ public readonly record struct BindlessHeapDescriptor(bool Sampler, ulong Base, u
     // (a stride of the descriptor's size or less) are one view at whatever immediate the shader reads them, since the
     // read's whole offset picks the descriptor, and at whatever count: a texture heap the guest streams more textures into
     // grows from frame to frame and stays one view (ViewRecords is the count a draw names). A record view is keyed by the
-    // descriptor's offset in a record.
+    // descriptor's offset in a record. A view of pointers keeps its V#'s count, as a record view does: the shader loads the
+    // pointers through the V#, whose range bounds them (PointerDwordsInRange).
     public BindlessHeapDescriptor ViewKey => Stride > FieldBytes
         ? this with { Immediate = Immediate % Stride, Demand = 0 }
-        : this with { Records = 0, Immediate = 0, Demand = 0 };
+        : this with { Records = PointeeOffset is null ? 0 : Records, Immediate = 0, Demand = 0 };
 
     // How many records the view of this heap needs elements for: packed descriptors count the V#'s bytes over the
     // descriptor size (a raw V#, stride 0, counts bytes, a strided one records of its stride).

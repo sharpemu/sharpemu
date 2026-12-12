@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Runtime.InteropServices;
 using SharpEmu.Libs.VideoOut;
 using SharpEmu.ShaderCompiler.Resources;
 using Xunit;
@@ -340,4 +341,56 @@ public sealed class BindlessHeapRunTests
         Assert.Equal(heap.RecordWords(2), heap.Visits[2].Words);
         Assert.NotEqual(heap.Visits[1].Words, new FakeHeap(memory, MemoryBase, 64, indexes, sampler: false).RecordWords(1));
     }
+
+    // A pointer view's records hold pointers the shader loads with s_buffer_load from the table's V#, and each dword of such a
+    // load past the V#'s range reads zero. A view grown past the table's records on a shader's request (a probe one record past
+    // a table of pointers) reads a null pointer there, not the pointer that follows the table.
+    [Theory]
+    [InlineData(8u, 0u)]
+    [InlineData(0x40u, 8u)]
+    public void APointerRecordPastItsTablesRangeReadsANullPointer(uint stride, uint field)
+    {
+        var memory = new FakeCpuMemory(MemoryBase, 0x10000);
+        var table = new BindlessHeapViewTable(1000);
+        var heap = new BindlessHeapDescriptor(false, MemoryBase, 2, stride, field, Demand: 5) with { PointeeOffset = 0x20 };
+        table.Request(heap.Demand, 3);
+        var region = table.Acquire(heap, tick: 1, completedTick: 0, static _ => { }, out _)!;
+        Assert.Equal(3u, region.View.Records);
+        for (var record = 0u; record < 3; record++)
+        {
+            var target = MemoryBase + 0x8000 + record * 0x100ul;
+            Assert.True(memory.TryWrite(MemoryBase + record * stride + field, BitConverter.GetBytes(target)));
+            Assert.True(memory.TryWrite(target + 0x20, MemoryMarshal.AsBytes(PointeeDescriptor(record).AsSpan())));
+        }
+
+        Span<uint> words = stackalloc uint[8];
+        for (var record = 0u; record < 2; record++)
+        {
+            Assert.Equal(8, VulkanVideoPresenter.ReadHeapDescriptor(memory, region, record, words));
+            Assert.Equal(PointeeDescriptor(record), words.ToArray());
+        }
+
+        Assert.Equal(0, VulkanVideoPresenter.ReadHeapDescriptor(memory, region, 2, words));
+    }
+
+    // A raw V# of 12 bytes holds one pointer and the low dword of the next: that pointer's high dword reads zero.
+    [Fact]
+    public void APointersHighDwordPastItsTablesRangeReadsZero()
+    {
+        var memory = new FakeCpuMemory(MemoryBase, 0x10000);
+        var table = new BindlessHeapViewTable(1000);
+        var heap = new BindlessHeapDescriptor(false, MemoryBase, 12, 0, Demand: 5) with { PointeeOffset = 0x20 };
+        table.Request(heap.Demand, 2);
+        var region = table.Acquire(heap, tick: 1, completedTick: 0, static _ => { }, out _)!;
+        Assert.Equal(2u, region.View.Records);
+        var target = MemoryBase + 0x8100;
+        Assert.True(memory.TryWrite(MemoryBase + 8, BitConverter.GetBytes(target | 0x0000_0001_0000_0000ul)));
+        Assert.True(memory.TryWrite(target + 0x20, MemoryMarshal.AsBytes(PointeeDescriptor(1).AsSpan())));
+
+        Span<uint> words = stackalloc uint[8];
+        Assert.Equal(8, VulkanVideoPresenter.ReadHeapDescriptor(memory, region, 1, words));
+        Assert.Equal(PointeeDescriptor(1), words.ToArray());
+    }
+
+    private static uint[] PointeeDescriptor(uint record) => [.. Enumerable.Range(0, 8).Select(word => 0x1000u * (record + 1) + (uint)word)];
 }

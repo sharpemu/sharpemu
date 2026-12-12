@@ -78,8 +78,13 @@ internal static unsafe partial class VulkanVideoPresenter
         var address = region.View.DescriptorAddress(heap, record);
         if (heap.PointeeOffset is not null)
         {
+            // The shader loads the pointer through the table's V#: past its range (a view grown on a shader's request past
+            // the table's records) the pointer reads zero, as on the console, not the bytes after the table.
             Span<uint> pointer = stackalloc uint[2];
-            if (!memory.TryRead(address, MemoryMarshal.AsBytes(pointer)) || (address = heap.PointeeAddress(pointer)) == 0)
+            pointer.Clear();
+            var dwords = heap.PointerDwordsInRange((ulong)record * region.View.Stride + region.View.FieldOffset);
+            if (dwords == 0 || !memory.TryRead(address, MemoryMarshal.AsBytes(pointer[..dwords])) ||
+                (address = heap.PointeeAddress(pointer)) == 0)
             {
                 return 0;
             }
