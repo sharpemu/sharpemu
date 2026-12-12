@@ -658,6 +658,13 @@ internal static unsafe partial class VulkanVideoPresenter
 
             public bool TryCompare(ulong virtualAddress, ReadOnlySpan<byte> expected, out bool equal)
             {
+                if (presenter.OnResolveWorker)
+                {
+                    // The read fallback tracks the bytes for validation and defers pending publications to the stream thread.
+                    equal = false;
+                    return false;
+                }
+
                 if (presenter.OnCommandThread)
                 {
                     var bytes = expected.ToArray();

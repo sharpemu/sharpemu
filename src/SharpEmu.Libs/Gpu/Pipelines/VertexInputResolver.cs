@@ -58,8 +58,8 @@ public static class VertexInputResolver
 
     public static VertexTableMetadata RequireTables(CpuContext context, RegisteredShader shader)
     {
-        // Legacy fetches remain explicit buffer instructions in the frontend's IR, not AGC vertex tables.
-        if (shader.Frontend is { HasVertexTables: false })
+        // Direct programs and legacy fetches supply vertex data through shader instructions.
+        if (shader.IsRawProgram || shader.Frontend is { HasVertexTables: false })
             return new VertexTableMetadata();
         if (!TryReadTables(context, shader, GpuCommands.Registers.UserScalarRegisters.Capacity, out var metadata, out var error))
         {

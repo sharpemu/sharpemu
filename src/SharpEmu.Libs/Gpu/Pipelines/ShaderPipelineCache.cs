@@ -103,12 +103,18 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     }
 
     private ShaderSource PrepareSource(ulong codeAddress, ShaderStage stage, string label, uint[] userData, uint userDataBase, out ShaderHeaderEntry header,
-        ulong geometryPointer = 0)
+        ulong geometryPointer = 0, bool allowRawCode = false, uint rawScratchDwords = 0)
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramSourceRead);
-        header = _registry.RequireEntry(codeAddress, label, userData);
+        header = _registry.RequireEntry(codeAddress, label, userData, allowRawCode, rawScratchDwords);
         return SourceOf(header, IdentityOf(header, codeAddress, label), stage, userData, userDataBase, geometryPointer);
     }
+
+    private static uint RawScratchDwords(bool scratchEnable, uint scratchRingSize) =>
+        scratchEnable ? ((scratchRingSize >> 12) & 0x1FFFu) * 256u / 32u : 0u;
+
+    private static bool RawScratchKnown(bool scratchEnable, uint scratchRingSize) =>
+        !scratchEnable || RawScratchDwords(true, scratchRingSize) != 0;
 
     internal static ShaderSource SourceOf(ShaderHeaderEntry header, ulong hash, ShaderStage stage, uint[] userData, uint userDataBase, ulong geometryPointer)
     {
@@ -141,11 +147,11 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 
     // The header a pair found last stays its header while no shader was registered since.
     private ShaderSource PrepareSource(ulong codeAddress, ShaderStage stage, string label, uint[] userData, uint userDataBase, ref ShaderHeaderEntry? cached,
-        out ShaderHeaderEntry header, ulong geometryPointer = 0)
+        out ShaderHeaderEntry header, ulong geometryPointer = 0, bool allowRawCode = false, uint rawScratchDwords = 0)
     {
-        if (_registry.HasFrontend || cached is not { } known || known.Registrations != ShaderHeaderRegistry.Registrations)
+        if (_registry.HasFrontend || cached is not { RawCode: null } known || known.Registrations != ShaderHeaderRegistry.Registrations)
         {
-            var source = PrepareSource(codeAddress, stage, label, userData, userDataBase, out header, geometryPointer);
+            var source = PrepareSource(codeAddress, stage, label, userData, userDataBase, out header, geometryPointer, allowRawCode, rawScratchDwords);
             cached = header;
             return source;
         }
@@ -160,6 +166,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 
     internal ulong IdentityOf(ShaderHeaderEntry header, ulong codeAddress, string label)
     {
+        if (header.RawCode is not null)
+            return header.IdentityHash;
         if (header.Shader.Frontend is { } frontend)
             return ShaderIdentity.ComputeContent(_context.Memory, header.CodeRanges, label) ^ frontend.CacheDomain;
         var uses = header.IdentityUses;
@@ -452,7 +460,10 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         var vertexUserData = KeptUserData(_vertexUserData = pair.VertexUserData, vertexUserDataStamp, programsStamp,
             vertex.GeometryUserScalars, vertex.GeometryResource2.UserScalarCount, vertex.ExportAddress, vertexLabel);
         var vertexSource = PrepareSource(vertex.ExportAddress, tessellated ? ShaderStage.TessellationEvaluation : mesh is null ? ShaderStage.Vertex : ShaderStage.Mesh, vertexLabel, vertexUserData,
-            VertexUserDataBase, ref pair.VertexHeader, out var vertexHeader, vertex.GeometryUserDataAddress);
+            VertexUserDataBase, ref pair.VertexHeader, out var vertexHeader, vertex.GeometryUserDataAddress,
+            allowRawCode: !tessellated && RawScratchKnown(vertex.GeometryResource2.ScratchEnable, context.ScratchRingSize) &&
+                (mesh is null || RenderExecutor.IsNggExportPrimitiveShader(context.ShaderStages)),
+            rawScratchDwords: RawScratchDwords(vertex.GeometryResource2.ScratchEnable, context.ScratchRingSize));
         if (mesh is { Geometry.TaskLaunched: true } && !MeshTaskPayloadFits(mesh.Geometry, vertexSource))
             mesh = mesh with { Geometry = mesh.Geometry with { TaskLaunched = false } };
         bool borrowedVertex = false, borrowedPixel = false;
@@ -471,7 +482,9 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         {
             var pixelUserData = KeptUserData(pair.PixelUserData, pixelUserDataStamp, programsStamp,
                 pixel.UserScalars, pixel.Resource2.UserScalarCount, pixel.Address, "pixel");
-            pixelSource = PrepareSource(pixel.Address, ShaderStage.Pixel, "pixel", pixelUserData, userDataBase: 0, ref pair.PixelHeader, out var pixelHeader);
+            pixelSource = PrepareSource(pixel.Address, ShaderStage.Pixel, "pixel", pixelUserData, userDataBase: 0, ref pair.PixelHeader, out var pixelHeader,
+                allowRawCode: RawScratchKnown(pixel.Resource2.ScratchEnable, context.ScratchRingSize),
+                rawScratchDwords: RawScratchDwords(pixel.Resource2.ScratchEnable, context.ScratchRingSize));
             if (RenderTrace.Enabled)
                 RenderTrace.Write($"PixelDrawState shader=0x{pixelSource.Address:X16} hash=0x{pixelSource.Hash:X16} " +
                     $"user_data=[{string.Join(",", pixelSource.UserData.Select(word => $"{word:X8}"))}]");
@@ -574,7 +587,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         };
         // A program with shader calls reads its call tables at every draw: its call records, targets and ready fallback can
         // change while its registers and resources stay the same.
-        if (keptGraphics is not null && pair.Vertex.Entry is not { HasShaderCalls: true } &&
+        if (keptGraphics is not null && !vertexSource.Registered.IsRawProgram && pixelSource?.Registered.IsRawProgram != true &&
+            pair.Vertex.Entry is not { HasShaderCalls: true } &&
             (pixelSource is null || pair.Pixel.Entry is not { HasShaderCalls: true }))
         {
             KeepGraphicsPrograms(keptGraphics, programs, programsStamp, vertexUserDataStamp, pixelUserDataStamp, interfaceStamp,
@@ -609,7 +623,10 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         var planned = MeshDrawPlanner.Create(vertex, shaderInterface, context, userConfig,
             _host.MeshLimits, _host.MeshSubgroupSize);
         if (planned is not { } configuration) return null;
-        var registered = _registry.Require(vertex.ExportAddress, "mesh");
+        var registered = _registry.RequireEntry(vertex.ExportAddress, "mesh",
+            allowRawCode: RawScratchKnown(vertex.GeometryResource2.ScratchEnable, context.ScratchRingSize) &&
+                RenderExecutor.IsNggExportPrimitiveShader(context.ShaderStages),
+            rawScratchDwords: RawScratchDwords(vertex.GeometryResource2.ScratchEnable, context.ScratchRingSize)).Shader;
         return new MeshDrawConfiguration
         {
             Execution = configuration.Execution,
@@ -1244,6 +1261,9 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             out var systemRegisters, out var decoded);
         if (program.ImageCopy is not null)
             return program;
+        if (source is { Registered.IsRawProgram: true })
+            return WithPrediction(program, decoded is not null && program.Available && !program.Consumed ? KernelFor(decoded) : null, source, systemRegisters,
+                compute, dimensionX, dimensionY, dimensionZ, indirect);
         if (kept is null)
         {
             if (keptList.Count == KeptComputesPerShader)
@@ -1558,7 +1578,9 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramPreparation);
         var userData = UserData(compute.UserScalars, compute.UserScalarCount, probeWrittenRegisters: false, compute.Address, "compute").ToArray();
-        var source = PrepareSource(compute.Address, ShaderStage.Compute, "compute", userData, userDataBase: 0, out _);
+        var source = PrepareSource(compute.Address, ShaderStage.Compute, "compute", userData, userDataBase: 0, out _,
+            allowRawCode: RawScratchKnown(compute.ScratchEnable, compute.ScratchRingSize),
+            rawScratchDwords: RawScratchDwords(compute.ScratchEnable, compute.ScratchRingSize));
         var program = _programs.Decode(source);
         var systemRegisters = DecodeComputeSystemRegisters(compute);
         resolvedSource = source;
