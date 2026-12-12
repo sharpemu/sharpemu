@@ -192,9 +192,9 @@ public static partial class ImageRequestBuilders
             throw SubmissionScheduler.Fatal($"A 1D render target has a nonzero height: height={words.Height}.");
         }
 
-        if (!volume && words.Depth != 0)
+        if (is1D && words.Depth + 1 > view.ImageLayers)
         {
-            throw SubmissionScheduler.Fatal($"A render target that is not 3D has a nonzero depth: depth={words.Depth}.");
+            view = view with { ImageLayers = words.Depth + 1 };
         }
 
         if (is1D && samples != 1)
@@ -367,6 +367,8 @@ public static partial class ImageRequestBuilders
 
         if (!volume)
         {
+            // A 2D attachment needs the array prefix through CB_COLOR_VIEW.SLICE_MAX. MIP0_DEPTH
+            // can describe trailing layers that the current view does not access.
             backingSize = size * view.ImageLayers;
         }
 
