@@ -948,7 +948,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
                 if (ReferenceEquals(block, chain) || blockDescription.Data.Address != tailAddress ||
                     blockDescription.Resources.Levels != 1 || blockDescription.Resources.Layers != 1 ||
                     blockDescription.Extent.Width != (uint)blockWidth || blockDescription.Extent.Height != (uint)blockHeight ||
-                    blockDescription.BytesPerBlock != description.BytesPerBlock || blockDescription.TileMode != description.TileMode ||
+                    blockDescription.BytesPerBlock != description.BytesPerBlock || !blockDescription.SameTiling(description) ||
                     !block.IsGpuModified || !block.Backing.Exists || block.GpuWriteSequence <= chain.MergedTailSequence)
                 {
                     continue;

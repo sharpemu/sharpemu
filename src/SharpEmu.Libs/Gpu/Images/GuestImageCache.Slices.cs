@@ -319,7 +319,7 @@ public sealed partial class GuestImageCache
                 return false;
             }
 
-            if (requested.TileMode != cachedInfo.TileMode || (requested.Resources == cachedInfo.Resources && !SameMipLayout(requested, cachedInfo)))
+            if (!requested.SameTiling(cachedInfo) || (requested.Resources == cachedInfo.Resources && !SameMipLayout(requested, cachedInfo)))
             {
                 if (safeToDelete)
                 {

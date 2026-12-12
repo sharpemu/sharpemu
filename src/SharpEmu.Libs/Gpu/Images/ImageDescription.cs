@@ -101,6 +101,7 @@ public struct ImageDescription
     public uint BytesPerBlock;
     public uint Samples;
     public GuestTileMode TileMode;
+    public uint PipeBankXor;
     public bool Bgra16;
     public MipLevelLayouts MipLayout;
 
@@ -190,6 +191,20 @@ public struct ImageDescription
     public readonly bool IsCompatible(in ImageDescription other) =>
         PixelFormat == other.PixelFormat && Samples == other.Samples && BytesPerBlock == other.BytesPerBlock;
 
+    public readonly bool SameTiling(in ImageDescription other) => TileMode == other.TileMode && PipeBankXor == other.PipeBankXor;
+
+    public static ulong SplitPipeBankXor(GuestTileMode tileMode, ulong address, out uint pipeBankXor)
+    {
+        var blockMask = tileMode switch
+        {
+            GuestTileMode.Display4KBXor or GuestTileMode.Standard4KBXor => 0xFFFUL,
+            GuestTileMode.Display64KBXor => 0xFFFFUL,
+            _ => 0UL,
+        };
+        pipeBankXor = (uint)(address & blockMask);
+        return address & ~blockMask;
+    }
+
     // Return the matching mip level in the containing image, or -1 if none matches.
     public readonly int FindMatchingMipLevel(in ImageDescription container)
     {
@@ -215,7 +230,7 @@ public struct ImageDescription
         // A view inside another image's chain is found by guest level; an image holding only the
         // resident tail of its chain numbers its levels from another one, so it never matches.
         if (FirstLevel != 0 || container.FirstLevel != 0 ||
-            !IsCompatible(container) || TileMode != container.TileMode || Type != container.Type || IsVolume ||
+            !IsCompatible(container) || !SameTiling(container) || Type != container.Type || IsVolume ||
             Resources.Levels != 1 || Resources.Layers == 0 || container.Resources.Layers == 0 || mip < 0 ||
             (uint)mip >= container.Resources.Levels || container.Resources.Levels > MaxLevels ||
             !IsValidRange(Data) || !IsValidRange(container.Data) || Data.Address < container.Data.Address || Data.End > container.Data.End)

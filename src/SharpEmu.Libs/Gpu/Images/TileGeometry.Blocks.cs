@@ -299,6 +299,306 @@ public static partial class TileGeometry
         }
     }
 
+    private static uint Display4KBXorOffset(uint x, uint y, uint bytesPerElement)
+    {
+        uint offset = 0;
+        switch (bytesPerElement)
+        {
+            case 1:
+                offset ^= x & 0x007;
+                offset ^= (x << 3) & 0x040;
+                offset ^= (x << 1) & 0x100;
+                offset ^= (x << 5) & 0x200;
+                offset ^= (x << 4) & 0x400;
+                offset ^= (x << 6) & 0x800;
+                offset ^= (y << 3) & 0x020;
+                offset ^= (y << 4) & 0x190;
+                offset ^= (y << 2) & 0x208;
+                offset ^= (y << 5) & 0xc00;
+                return offset;
+            case 2:
+                offset ^= (x << 1) & 0x10e;
+                offset ^= (x << 5) & 0x200;
+                offset ^= (x << 4) & 0x480;
+                offset ^= (x << 6) & 0x800;
+                offset ^= (y << 4) & 0x070;
+                offset ^= (y << 5) & 0x100;
+                offset ^= (y << 3) & 0x200;
+                offset ^= (y << 6) & 0xc00;
+                return offset;
+            case 4:
+                offset ^= (x << 2) & 0x10c;
+                offset ^= (x << 6) & 0x200;
+                offset ^= (x << 5) & 0x480;
+                offset ^= (x << 7) & 0x800;
+                offset ^= (y << 4) & 0x070;
+                offset ^= (y << 5) & 0x100;
+                offset ^= (y << 3) & 0x200;
+                offset ^= (y << 6) & 0xc00;
+                return offset;
+            case 8:
+                offset ^= (x << 3) & 0x008;
+                offset ^= (x << 4) & 0x060;
+                offset ^= (x << 2) & 0x100;
+                offset ^= (x << 6) & 0x200;
+                offset ^= (x << 5) & 0x400;
+                offset ^= (x << 7) & 0x800;
+                offset ^= (y << 6) & 0x180;
+                offset ^= (y << 4) & 0x210;
+                offset ^= (y << 7) & 0xc00;
+                return offset;
+            case 16:
+                offset ^= (x << 4) & 0x010;
+                offset ^= (x << 5) & 0x040;
+                offset ^= (x << 3) & 0x100;
+                offset ^= (x << 7) & 0x200;
+                offset ^= (x << 6) & 0x400;
+                offset ^= (x << 8) & 0x800;
+                offset ^= (y << 5) & 0x020;
+                offset ^= (y << 6) & 0x180;
+                offset ^= (y << 4) & 0x200;
+                offset ^= (y << 7) & 0xc00;
+                return offset;
+            default:
+                throw SubmissionScheduler.Fatal($"The 4 KiB display tile block does not support this element size: bytes={bytesPerElement}.");
+        }
+    }
+
+    private static uint Display64KBXorOffset(uint x, uint y, uint bytesPerElement)
+    {
+        uint offset = 0;
+        switch (bytesPerElement)
+        {
+            case 1:
+                offset ^= x & 0x0007;
+                offset ^= (x << 3) & 0x0040;
+                offset ^= (x << 1) & 0x0100;
+                offset ^= (x << 5) & 0x0200;
+                offset ^= (x << 4) & 0x0400;
+                offset ^= (x << 6) & 0x0800;
+                offset ^= (x << 7) & 0x2000;
+                offset ^= (x << 8) & 0x8000;
+                offset ^= (y << 3) & 0x0020;
+                offset ^= (y << 4) & 0x0190;
+                offset ^= (y << 2) & 0x0208;
+                offset ^= (y << 5) & 0x0c00;
+                offset ^= (y << 6) & 0x1000;
+                offset ^= (y << 7) & 0x4000;
+                return offset;
+            case 2:
+                offset ^= (x << 1) & 0x010e;
+                offset ^= (x << 5) & 0x0200;
+                offset ^= (x << 4) & 0x0480;
+                offset ^= (x << 6) & 0x0800;
+                offset ^= (x << 7) & 0x2000;
+                offset ^= (x << 8) & 0x8000;
+                offset ^= (y << 4) & 0x0070;
+                offset ^= (y << 5) & 0x0100;
+                offset ^= (y << 3) & 0x0200;
+                offset ^= (y << 6) & 0x0c00;
+                offset ^= (y << 7) & 0x1000;
+                offset ^= (y << 8) & 0x4000;
+                return offset;
+            case 4:
+                offset ^= (x << 2) & 0x010c;
+                offset ^= (x << 6) & 0x0200;
+                offset ^= (x << 5) & 0x0480;
+                offset ^= (x << 7) & 0x0800;
+                offset ^= (x << 8) & 0x2000;
+                offset ^= (x << 9) & 0x8000;
+                offset ^= (y << 4) & 0x0070;
+                offset ^= (y << 5) & 0x0100;
+                offset ^= (y << 3) & 0x0200;
+                offset ^= (y << 6) & 0x0c00;
+                offset ^= (y << 7) & 0x1000;
+                offset ^= (y << 8) & 0x4000;
+                return offset;
+            case 8:
+                offset ^= (x << 3) & 0x0008;
+                offset ^= (x << 4) & 0x0060;
+                offset ^= (x << 2) & 0x0100;
+                offset ^= (x << 6) & 0x0200;
+                offset ^= (x << 5) & 0x0400;
+                offset ^= (x << 7) & 0x0800;
+                offset ^= (x << 8) & 0x2000;
+                offset ^= (x << 9) & 0x8000;
+                offset ^= (y << 6) & 0x0180;
+                offset ^= (y << 4) & 0x0210;
+                offset ^= (y << 7) & 0x0c00;
+                offset ^= (y << 8) & 0x1000;
+                offset ^= (y << 9) & 0x4000;
+                return offset;
+            case 16:
+                offset ^= (x << 4) & 0x0010;
+                offset ^= (x << 5) & 0x0040;
+                offset ^= (x << 3) & 0x0100;
+                offset ^= (x << 7) & 0x0200;
+                offset ^= (x << 6) & 0x0400;
+                offset ^= (x << 8) & 0x0800;
+                offset ^= (x << 9) & 0x2000;
+                offset ^= (x << 10) & 0x8000;
+                offset ^= (y << 5) & 0x0020;
+                offset ^= (y << 6) & 0x0180;
+                offset ^= (y << 4) & 0x0200;
+                offset ^= (y << 7) & 0x0c00;
+                offset ^= (y << 8) & 0x1000;
+                offset ^= (y << 9) & 0x4000;
+                return offset;
+            default:
+                throw SubmissionScheduler.Fatal($"The 64 KiB display tile block does not support this element size: bytes={bytesPerElement}.");
+        }
+    }
+
+    private static uint Standard4KBXorOffset(uint x, uint y, uint bytesPerElement)
+    {
+        uint offset = 0;
+        switch (bytesPerElement)
+        {
+            case 1:
+                offset ^= x & 0x00f;
+                offset ^= (x << 1) & 0x100;
+                offset ^= (x << 5) & 0x200;
+                offset ^= (x << 4) & 0x400;
+                offset ^= (x << 6) & 0x800;
+                offset ^= (y << 4) & 0x1f0;
+                offset ^= (y << 2) & 0x200;
+                offset ^= (y << 5) & 0xc00;
+                return offset;
+            case 2:
+                offset ^= (x << 1) & 0x10e;
+                offset ^= (x << 5) & 0x200;
+                offset ^= (x << 4) & 0x480;
+                offset ^= (x << 6) & 0x800;
+                offset ^= (y << 4) & 0x070;
+                offset ^= (y << 5) & 0x100;
+                offset ^= (y << 3) & 0x200;
+                offset ^= (y << 6) & 0xc00;
+                return offset;
+            case 4:
+                offset ^= (x << 2) & 0x10c;
+                offset ^= (x << 6) & 0x200;
+                offset ^= (x << 5) & 0x480;
+                offset ^= (x << 7) & 0x800;
+                offset ^= (y << 4) & 0x070;
+                offset ^= (y << 5) & 0x100;
+                offset ^= (y << 3) & 0x200;
+                offset ^= (y << 6) & 0xc00;
+                return offset;
+            case 8:
+                offset ^= (x << 3) & 0x008;
+                offset ^= (x << 2) & 0x100;
+                offset ^= (x << 6) & 0x200;
+                offset ^= (x << 5) & 0x4c0;
+                offset ^= (x << 7) & 0x800;
+                offset ^= (y << 6) & 0x100;
+                offset ^= (y << 4) & 0x230;
+                offset ^= (y << 7) & 0xc00;
+                return offset;
+            case 16:
+                offset ^= (x << 3) & 0x100;
+                offset ^= (x << 7) & 0x200;
+                offset ^= (x << 6) & 0x4c0;
+                offset ^= (x << 8) & 0x800;
+                offset ^= (y << 6) & 0x100;
+                offset ^= (y << 4) & 0x230;
+                offset ^= (y << 7) & 0xc00;
+                return offset;
+            default:
+                throw SubmissionScheduler.Fatal($"The 4 KiB standard tile block does not support this element size: bytes={bytesPerElement}.");
+        }
+    }
+
+    private static uint Standard4KB3DXorOffset(uint x, uint y, uint z, uint bytesPerElement)
+    {
+        uint offset = 0;
+        switch (bytesPerElement)
+        {
+            case 1:
+                offset ^= x & 0x003;
+                offset ^= (x << 2) & 0x100;
+                offset ^= (x << 4) & 0x040;
+                offset ^= (x << 5) & 0x400;
+                offset ^= (x << 6) & 0x200;
+                offset ^= (x << 7) & 0x800;
+                offset ^= (y << 3) & 0x008;
+                offset ^= (y << 4) & 0x220;
+                offset ^= (y << 6) & 0x500;
+                offset ^= (y << 8) & 0x800;
+                offset ^= (z << 2) & 0x104;
+                offset ^= (z << 3) & 0x010;
+                offset ^= (z << 4) & 0x200;
+                offset ^= (z << 5) & 0x080;
+                offset ^= (z << 7) & 0xc00;
+                return offset;
+            case 2:
+                offset ^= (x << 1) & 0x002;
+                offset ^= (x << 3) & 0x100;
+                offset ^= (x << 5) & 0x040;
+                offset ^= (x << 6) & 0x400;
+                offset ^= (x << 7) & 0x200;
+                offset ^= (x << 8) & 0x800;
+                offset ^= (y << 3) & 0x008;
+                offset ^= (y << 4) & 0x220;
+                offset ^= (y << 6) & 0x500;
+                offset ^= (y << 8) & 0x800;
+                offset ^= (z << 2) & 0x104;
+                offset ^= (z << 3) & 0x010;
+                offset ^= (z << 4) & 0x200;
+                offset ^= (z << 5) & 0x080;
+                offset ^= (z << 7) & 0xc00;
+                return offset;
+            case 4:
+                offset ^= (x << 2) & 0x004;
+                offset ^= (x << 3) & 0x100;
+                offset ^= (x << 5) & 0x040;
+                offset ^= (x << 6) & 0x400;
+                offset ^= (x << 7) & 0x200;
+                offset ^= (x << 8) & 0x800;
+                offset ^= (y << 3) & 0x008;
+                offset ^= (y << 4) & 0x220;
+                offset ^= (y << 6) & 0x500;
+                offset ^= (y << 8) & 0x800;
+                offset ^= (z << 3) & 0x100;
+                offset ^= (z << 4) & 0x010;
+                offset ^= (z << 5) & 0x200;
+                offset ^= (z << 6) & 0x080;
+                offset ^= (z << 8) & 0xc00;
+                return offset;
+            case 8:
+                offset ^= (x << 3) & 0x108;
+                offset ^= (x << 5) & 0x040;
+                offset ^= (x << 6) & 0x400;
+                offset ^= (x << 7) & 0x200;
+                offset ^= (x << 8) & 0x800;
+                offset ^= (y << 5) & 0x220;
+                offset ^= (y << 7) & 0x500;
+                offset ^= (y << 9) & 0x800;
+                offset ^= (z << 3) & 0x100;
+                offset ^= (z << 4) & 0x010;
+                offset ^= (z << 5) & 0x200;
+                offset ^= (z << 6) & 0x080;
+                offset ^= (z << 8) & 0xc00;
+                return offset;
+            case 16:
+                offset ^= (x << 4) & 0x100;
+                offset ^= (x << 6) & 0x040;
+                offset ^= (x << 7) & 0x400;
+                offset ^= (x << 8) & 0x200;
+                offset ^= (x << 9) & 0x800;
+                offset ^= (y << 5) & 0x220;
+                offset ^= (y << 7) & 0x500;
+                offset ^= (y << 9) & 0x800;
+                offset ^= (z << 3) & 0x100;
+                offset ^= (z << 4) & 0x010;
+                offset ^= (z << 5) & 0x200;
+                offset ^= (z << 6) & 0x080;
+                offset ^= (z << 8) & 0xc00;
+                return offset;
+            default:
+                throw SubmissionScheduler.Fatal($"The 4 KiB standard volume tile block does not support this element size: bytes={bytesPerElement}.");
+        }
+    }
+
     private static uint Depth64KB8X(uint x) =>
         (x & 0x0001) ^ ((x << 1) & 0x0004) ^ ((x << 2) & 0x0010) ^ ((x << 3) & 0x0040) ^ ((x << 5) & 0x0300) ^
         ((x << 4) & 0x0400) ^ ((x << 6) & 0x0800) ^ ((x << 7) & 0x2000) ^ ((x << 8) & 0x8000);
@@ -355,6 +655,14 @@ public static partial class TileGeometry
             case TileBlockKind.Standard4KB3D:
                 offset = Standard4KBVolumeOffset(x, y, z, bytes);
                 break;
+            case TileBlockKind.Standard4KB3DXor:
+                if (bytes > 16)
+                {
+                    return false;
+                }
+
+                offset = Standard4KB3DXorOffset(x, y, z, bytes);
+                break;
             case TileBlockKind.Standard64KB3D:
             case TileBlockKind.Prt64KB3D:
                 offset = Standard64KBVolumeOffset(x, y, z, bytes);
@@ -399,6 +707,30 @@ public static partial class TileGeometry
                 }
 
                 offset = Gen5RenderTargetOffset(x, y, bytes);
+                break;
+            case TileBlockKind.Display4KBXor:
+                if (bytes > 16)
+                {
+                    return false;
+                }
+
+                offset = Display4KBXorOffset(x, y, bytes);
+                break;
+            case TileBlockKind.Display64KBXor:
+                if (bytes > 16)
+                {
+                    return false;
+                }
+
+                offset = Display64KBXorOffset(x, y, bytes);
+                break;
+            case TileBlockKind.Standard4KBXor:
+                if (bytes > 16)
+                {
+                    return false;
+                }
+
+                offset = Standard4KBXorOffset(x, y, bytes);
                 break;
             case TileBlockKind.Depth64KB:
                 switch (bytes)
@@ -456,8 +788,46 @@ public static partial class TileGeometry
                 ? Gen5RenderTargetOffset(blockX * layout.BlockWidth, blockY * layout.BlockHeight, layout.BytesPerElement)
                 : RenderTargetOffset(blockX * layout.BlockWidth, blockY * layout.BlockHeight, layout.BytesPerElement);
         }
+        else if (layout.Kind == TileBlockKind.Display4KBXor)
+        {
+            if (blockX > uint.MaxValue / layout.BlockWidth || blockY > uint.MaxValue / layout.BlockHeight || layout.BytesPerElement > 16)
+            {
+                return false;
+            }
 
-        if (layout.Kind is TileBlockKind.RenderTarget64KB or TileBlockKind.RenderTarget64KBGen5 or TileBlockKind.Depth64KB)
+            byteOffset = Display4KBXorOffset(blockX * layout.BlockWidth, blockY * layout.BlockHeight, layout.BytesPerElement);
+        }
+        else if (layout.Kind == TileBlockKind.Display64KBXor)
+        {
+            if (blockX > uint.MaxValue / layout.BlockWidth || blockY > uint.MaxValue / layout.BlockHeight || layout.BytesPerElement > 16)
+            {
+                return false;
+            }
+
+            byteOffset = Display64KBXorOffset(blockX * layout.BlockWidth, blockY * layout.BlockHeight, layout.BytesPerElement);
+        }
+        else if (layout.Kind == TileBlockKind.Standard4KBXor)
+        {
+            if (blockX > uint.MaxValue / layout.BlockWidth || blockY > uint.MaxValue / layout.BlockHeight || layout.BytesPerElement > 16)
+            {
+                return false;
+            }
+
+            byteOffset = Standard4KBXorOffset(blockX * layout.BlockWidth, blockY * layout.BlockHeight, layout.BytesPerElement);
+        }
+        else if (layout.Kind == TileBlockKind.Standard4KB3DXor)
+        {
+            if (blockX > uint.MaxValue / layout.BlockWidth || blockY > uint.MaxValue / layout.BlockHeight ||
+                blockZ > uint.MaxValue / layout.BlockDepth || layout.BytesPerElement > 16)
+            {
+                return false;
+            }
+
+            byteOffset = Standard4KB3DXorOffset(blockX * layout.BlockWidth, blockY * layout.BlockHeight, blockZ * layout.BlockDepth, layout.BytesPerElement);
+        }
+
+        if (layout.Kind is TileBlockKind.RenderTarget64KB or TileBlockKind.RenderTarget64KBGen5 or TileBlockKind.Depth64KB or TileBlockKind.Display4KBXor
+            or TileBlockKind.Display64KBXor or TileBlockKind.Standard4KBXor)
         {
             byteOffset ^= ((blockZ & 8) << 5) ^ ((blockZ & 4) << 7) ^ ((blockZ & 2) << 9) ^ ((blockZ & 1) << 11);
         }
