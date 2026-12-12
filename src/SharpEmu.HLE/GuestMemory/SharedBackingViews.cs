@@ -519,6 +519,57 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
         return false;
     }
 
+    public bool TryAllowExecute(ulong address, ulong size)
+    {
+        if (size == 0 || ulong.MaxValue - address < size)
+        {
+            return false;
+        }
+
+        lock (_lock)
+        {
+            WaitForCopies();
+            if (!IsAvailable)
+            {
+                return false;
+            }
+
+            var end = address + size;
+            var current = address;
+            while (current < end)
+            {
+                if (!TryFindRecord(current, 1, out var record))
+                {
+                    return false;
+                }
+
+                current = record.Address + record.Size;
+                if (record.Protection == HostPageProtection.ReadWriteExecute)
+                {
+                    continue;
+                }
+
+                var access = _host.QueryAccess(record.Address, record.Size);
+                if (!TryUnmapSingleView(record.Address, record.Size, out var holePreserved) || !holePreserved)
+                {
+                    return false;
+                }
+
+                if (!TryMapReservedRange(record.Address, record.Size, record.Offset,
+                        HostPageProtection.ReadWriteExecute, record.WasRestored, out _))
+                {
+                    RestoreViewMapping(record);
+                    RestoreAccess(access, record.Address, record.Size, record.Protection);
+                    return false;
+                }
+
+                RestoreAccess(access, record.Address, record.Size, HostPageProtection.ReadWriteExecute);
+            }
+
+            return true;
+        }
+    }
+
     // A view's protection without write.
     private static HostPageProtection WithoutWrite(HostPageProtection protection) => protection switch
     {

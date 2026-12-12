@@ -51,7 +51,7 @@ public struct DepthConversionLayout
     public ulong TargetSliceStride;
 }
 
-// The 13 dwords every tiler shader reads, as a uniform block or as push constants.
+// The 14 dwords every tiler shader reads, as a uniform block or as push constants.
 [StructLayout(LayoutKind.Sequential, Pack = 4)]
 public struct TileTransferArguments
 {
@@ -68,14 +68,15 @@ public struct TileTransferArguments
     public uint TailX;
     public uint TailY;
     public uint Tail;
+    public uint PipeBankXor;
 
-    public const uint Size = 52;
+    public const uint Size = 56;
 }
 
 // Runs the tiling, detiling, depth conversion and channel swap compute passes.
 public sealed unsafe class GpuTiler : IDisposable
 {
-    private const uint KindCount = 11;
+    private const uint KindCount = 15;
     private const uint ElementSizeCount = 5;
     private const uint DirectionCount = 2;
     private const uint PipelineCount = KindCount * ElementSizeCount * DirectionCount;
@@ -631,6 +632,7 @@ public sealed unsafe class GpuTiler : IDisposable
                     TailX = transfer.TailX,
                     TailY = transfer.TailY,
                     Tail = transfer.Tail ? 1u : 0u,
+                    PipeBankXor = transfer.PipeBankXor,
                 },
             });
         }

@@ -42,6 +42,7 @@
   "Page.GameCount.One": "لعبة واحدة",
   "Page.GameCount.Other": "{0} لعبة",
 
+  "Library.Badge.Homebrew": "تطبيق Homebrew",
   "Library.SearchWatermark": "ابحث في المكتبة...",
   "Library.Versions.Title": "اختر إصدارًا",
   "Library.Versions.Description": "تم تثبيت عدة إصدارات. اختر أحدها للمتابعة.",
@@ -238,6 +239,19 @@
   "Options.Section.Environment.Desc": "مفاتيح التصحيح وتعديلات التوافق وخيارات الصوت.",
   "Options.Section.About.Desc": "معلومات الإصدار والتحديثات وروابط المجتمع.",
 
+  "Options.Homebrew.Tab": "Homebrew",
+  "Options.Homebrew.Warning": "دعم تطبيقات Homebrew تجريبي. نزّل هذه التطبيقات من مصادر تثق بها فقط. فقد تحتوي على برمجيات ضارة.",
+  "Options.Homebrew.Execution": "تشغيل تطبيقات Homebrew",
+  "Options.Homebrew.Execution.Desc": "عند إيقاف هذا الخيار، تُخفى تطبيقات Homebrew من المكتبة وقوائم الجوائز. يظل العرض التجريبي المرفق متاحًا.",
+  "Options.Homebrew.LaunchDisabled": "فعّل تشغيل تطبيقات Homebrew في الإعدادات ← Homebrew لبدء هذا التطبيق.",
+  "Options.Homebrew.LaunchMissingModule": "لم يتم العثور على الوحدة المطلوبة libSceLibcInternal.prx. ثبّتها من الإعدادات ← Homebrew.",
+  "Options.Homebrew.Module.InstalledVersion": "الإصدار المثبّت {0}",
+  "Options.Homebrew.Module.Installed": "مثبّت، الإصدار غير معروف",
+  "Options.Homebrew.Module.Missing": "ملف الوحدة غير موجود",
+  "Options.Homebrew.Module.Found": "تم العثور على ملف الوحدة",
+  "Options.Homebrew.Module.Update": "التحقق من التحديثات",
+  "Options.Homebrew.Module.Releases": "الإصدارات على GitHub",
+  "Options.Homebrew.Module.Checking": "جارٍ التحقق من أحدث إصدار…",
   "Common.On": "تشغيل",
   "Common.Off": "إيقاف",
 

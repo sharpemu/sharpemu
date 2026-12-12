@@ -1423,6 +1423,22 @@ public static partial class Gen5SpirvTranslator
                             GetRawSource(instruction, 1)),
                         GetRawSource(instruction, 2));
                     break;
+                case "VMsadU8":
+                {
+                    var source = GetRawSource(instruction, 0);
+                    var reference = GetRawSource(instruction, 1);
+                    result = GetRawSource(instruction, 2);
+                    for (uint bit = 0; bit < 32; bit += 8)
+                    {
+                        var value = _module.AddInstruction(SpirvOp.BitFieldUExtract, _uintType, source, UInt(bit), UInt(8));
+                        var referenceByte = _module.AddInstruction(SpirvOp.BitFieldUExtract, _uintType, reference, UInt(bit), UInt(8));
+                        var minimum = Ext(38, _uintType, value, referenceByte);
+                        var maximum = Ext(41, _uintType, value, referenceByte);
+                        var difference = ISubU(maximum, minimum);
+                        result = IAdd(result, SelectU(Equal(referenceByte, 0), UInt(0), difference));
+                    }
+                    break;
+                }
                 case "VSadU32":
                 {
                     var source0 = GetRawSource(instruction, 0);
@@ -3643,7 +3659,8 @@ public static partial class Gen5SpirvTranslator
             }
 
             var left = GetRawSource(instruction, 0);
-            if (instruction.Opcode.EndsWith("SaveexecB32", StringComparison.Ordinal))
+            var writeExec = instruction.Opcode is "SAndn1WrexecB32" or "SAndn2WrexecB32";
+            if (writeExec || instruction.Opcode.EndsWith("SaveexecB32", StringComparison.Ordinal))
             {
                 var oldExec64 = ExecutionWaveMask();
                 var oldExec = _module.AddInstruction(
@@ -3658,8 +3675,8 @@ public static partial class Gen5SpirvTranslator
                     "SOrSaveexecB32" => BitwiseOr(oldExec, left),
                     "SXorSaveexecB32" => _module.AddInstruction(
                         SpirvOp.BitwiseXor, _uintType, oldExec, left),
-                    "SAndn1SaveexecB32" => BitwiseAnd(notLeft, oldExec),
-                    "SAndn2SaveexecB32" => BitwiseAnd(left, notOldExec),
+                    "SAndn1SaveexecB32" or "SAndn1WrexecB32" => BitwiseAnd(notLeft, oldExec),
+                    "SAndn2SaveexecB32" or "SAndn2WrexecB32" => BitwiseAnd(left, notOldExec),
                     "SOrn1SaveexecB32" => BitwiseOr(notLeft, oldExec),
                     "SOrn2SaveexecB32" => BitwiseOr(left, notOldExec),
                     "SNandSaveexecB32" => _module.AddInstruction(
@@ -3682,13 +3699,16 @@ public static partial class Gen5SpirvTranslator
                     return false;
                 }
 
-                StoreS(destination, oldExec);
-                // B32 saveexec is the Wave32 form; EXEC_HI is zero.
-                var newExec64 = _module.AddInstruction(
-                    SpirvOp.UConvert,
-                    _ulongType,
-                    newExec);
-                StoreS64(126, newExec64);
+                StoreS(destination, writeExec ? newExec : oldExec);
+                if (writeExec)
+                {
+                    StoreS(126, newExec);
+                }
+                else
+                {
+                    // B32 saveexec is the Wave32 form; EXEC_HI is zero.
+                    StoreS64(126, Widen(newExec));
+                }
                 Store(_scc, IsNotZero(newExec));
                 return true;
             }
@@ -4340,7 +4360,8 @@ public static partial class Gen5SpirvTranslator
             }
 
             var left = GetRawSource64(instruction, 0);
-            if (instruction.Opcode.EndsWith("SaveexecB64", StringComparison.Ordinal))
+            var writeExec = instruction.Opcode is "SAndn1WrexecB64" or "SAndn2WrexecB64";
+            if (writeExec || instruction.Opcode.EndsWith("SaveexecB64", StringComparison.Ordinal))
             {
                 var oldExec = ExecutionWaveMask();
                 var notLeft = _module.AddInstruction(SpirvOp.Not, _ulongType, left);
@@ -4352,7 +4373,7 @@ public static partial class Gen5SpirvTranslator
                         SpirvOp.BitwiseOr, _ulongType, oldExec, left),
                     "SXorSaveexecB64" => _module.AddInstruction(
                         SpirvOp.BitwiseXor, _ulongType, oldExec, left),
-                    "SAndn2SaveexecB64" => _module.AddInstruction(
+                    "SAndn2SaveexecB64" or "SAndn2WrexecB64" => _module.AddInstruction(
                         SpirvOp.BitwiseAnd,
                         _ulongType,
                         left,
@@ -4360,7 +4381,7 @@ public static partial class Gen5SpirvTranslator
                             SpirvOp.Not,
                             _ulongType,
                             oldExec)),
-                    "SAndn1SaveexecB64" => _module.AddInstruction(
+                    "SAndn1SaveexecB64" or "SAndn1WrexecB64" => _module.AddInstruction(
                         SpirvOp.BitwiseAnd,
                         _ulongType,
                         notLeft,
@@ -4413,7 +4434,7 @@ public static partial class Gen5SpirvTranslator
 
                 newExec = NormalizeExecMask(newExec);
 
-                StoreS64(destination, oldExec);
+                StoreS64(destination, writeExec ? newExec : oldExec);
                 StoreS64(126, newExec);
                 Store(_scc, IsNotZero64(newExec));
                 return true;
@@ -5382,6 +5403,12 @@ public static partial class Gen5SpirvTranslator
                 return _module.Constant64(_ulongType, Gen5InlineConstants.DecodeAperture64(operand.Value));
             }
 
+            if (operand.Kind == Gen5OperandKind.EncodedConstant &&
+                Gen5InlineConstants.TryDecodeFloat64(operand.Value, out var floatingBits))
+            {
+                return _module.Constant64(_ulongType, floatingBits);
+            }
+
             // Scalar inline negative constants are signed immediates. B64
             // consumers sign-extend them, so -1 denotes a full 64-bit mask.
             if (operand.Kind == Gen5OperandKind.EncodedConstant &&
@@ -5500,22 +5527,8 @@ public static partial class Gen5SpirvTranslator
                 return false;
             }
 
-            double? floating = operand.Value switch
+            if (Gen5InlineConstants.TryDecodeFloat64(operand.Value, out bits))
             {
-                240 => 0.5,
-                241 => -0.5,
-                242 => 1.0,
-                243 => -1.0,
-                244 => 2.0,
-                245 => -2.0,
-                246 => 4.0,
-                247 => -4.0,
-                248 => 0.15915494309189535,
-                _ => null,
-            };
-            if (floating is { } constant)
-            {
-                bits = unchecked((ulong)BitConverter.DoubleToInt64Bits(constant));
                 return true;
             }
 

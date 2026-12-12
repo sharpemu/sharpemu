@@ -16,6 +16,10 @@ public enum TilerBlockShape
     RenderTarget64KB,
     Depth64KB,
     RenderTarget64KBGen5,
+    Display4KBXor,
+    Display64KBXor,
+    Standard4KBXor,
+    Standard4KB3DXor,
     GcnThin1D,
 }
 
@@ -32,7 +36,7 @@ public enum HtileDepthEncoding
 // the 16-bit depth conversions and the BGRA16 channel swap.
 public static class TilerShaders
 {
-    public const int ArgumentCount = 13;
+    public const int ArgumentCount = 14;
 
     private enum Axis
     {
@@ -269,6 +273,42 @@ public static class TilerShaders
         _ => [X(4, 0x410), X(5, 0x340), X(6, 0x800), X(11, 0xa000), Y(5, 0xf20), Y(6, 0x080), Y(10, 0x1000), Y(11, 0x4000)],
     };
 
+    private static Term[] Display4KBXorTerms(uint bytes) => bytes switch
+    {
+        1 => [X(0, 0x007), X(3, 0x040), X(1, 0x100), X(5, 0x200), X(4, 0x400), X(6, 0x800), Y(3, 0x020), Y(4, 0x190), Y(2, 0x208), Y(5, 0xc00)],
+        2 => [X(1, 0x10e), X(5, 0x200), X(4, 0x480), X(6, 0x800), Y(4, 0x070), Y(5, 0x100), Y(3, 0x200), Y(6, 0xc00)],
+        4 => [X(2, 0x10c), X(6, 0x200), X(5, 0x480), X(7, 0x800), Y(4, 0x070), Y(5, 0x100), Y(3, 0x200), Y(6, 0xc00)],
+        8 => [X(3, 0x008), X(4, 0x060), X(2, 0x100), X(6, 0x200), X(5, 0x400), X(7, 0x800), Y(6, 0x180), Y(4, 0x210), Y(7, 0xc00)],
+        _ => [X(4, 0x010), X(5, 0x040), X(3, 0x100), X(7, 0x200), X(6, 0x400), X(8, 0x800), Y(5, 0x020), Y(6, 0x180), Y(4, 0x200), Y(7, 0xc00)],
+    };
+
+    private static Term[] Standard4KBXorTerms(uint bytes) => bytes switch
+    {
+        1 => [X(0, 0x00f), X(1, 0x100), X(5, 0x200), X(4, 0x400), X(6, 0x800), Y(4, 0x1f0), Y(2, 0x200), Y(5, 0xc00)],
+        2 => [X(1, 0x10e), X(5, 0x200), X(4, 0x480), X(6, 0x800), Y(4, 0x070), Y(5, 0x100), Y(3, 0x200), Y(6, 0xc00)],
+        4 => [X(2, 0x10c), X(6, 0x200), X(5, 0x480), X(7, 0x800), Y(4, 0x070), Y(5, 0x100), Y(3, 0x200), Y(6, 0xc00)],
+        8 => [X(3, 0x008), X(2, 0x100), X(6, 0x200), X(5, 0x4c0), X(7, 0x800), Y(6, 0x100), Y(4, 0x230), Y(7, 0xc00)],
+        _ => [X(3, 0x100), X(7, 0x200), X(6, 0x4c0), X(8, 0x800), Y(6, 0x100), Y(4, 0x230), Y(7, 0xc00)],
+    };
+
+    private static Term[] Standard4KB3DXorTerms(uint bytes) => bytes switch
+    {
+        1 => [X(0, 0x003), X(2, 0x100), X(4, 0x040), X(5, 0x400), X(6, 0x200), X(7, 0x800), Y(3, 0x008), Y(4, 0x220), Y(6, 0x500), Y(8, 0x800), Z(2, 0x104), Z(3, 0x010), Z(4, 0x200), Z(5, 0x080), Z(7, 0xc00)],
+        2 => [X(1, 0x002), X(3, 0x100), X(5, 0x040), X(6, 0x400), X(7, 0x200), X(8, 0x800), Y(3, 0x008), Y(4, 0x220), Y(6, 0x500), Y(8, 0x800), Z(2, 0x104), Z(3, 0x010), Z(4, 0x200), Z(5, 0x080), Z(7, 0xc00)],
+        4 => [X(2, 0x004), X(3, 0x100), X(5, 0x040), X(6, 0x400), X(7, 0x200), X(8, 0x800), Y(3, 0x008), Y(4, 0x220), Y(6, 0x500), Y(8, 0x800), Z(3, 0x100), Z(4, 0x010), Z(5, 0x200), Z(6, 0x080), Z(8, 0xc00)],
+        8 => [X(3, 0x108), X(5, 0x040), X(6, 0x400), X(7, 0x200), X(8, 0x800), Y(5, 0x220), Y(7, 0x500), Y(9, 0x800), Z(3, 0x100), Z(4, 0x010), Z(5, 0x200), Z(6, 0x080), Z(8, 0xc00)],
+        _ => [X(4, 0x100), X(6, 0x040), X(7, 0x400), X(8, 0x200), X(9, 0x800), Y(5, 0x220), Y(7, 0x500), Y(9, 0x800), Z(3, 0x100), Z(4, 0x010), Z(5, 0x200), Z(6, 0x080), Z(8, 0xc00)],
+    };
+
+    private static Term[] Display64KBXorTerms(uint bytes) => bytes switch
+    {
+        1 => [X(0, 0x0007), X(3, 0x0040), X(1, 0x0100), X(5, 0x0200), X(4, 0x0400), X(6, 0x0800), X(7, 0x2000), X(8, 0x8000), Y(3, 0x0020), Y(4, 0x0190), Y(2, 0x0208), Y(5, 0x0c00), Y(6, 0x1000), Y(7, 0x4000)],
+        2 => [X(1, 0x010e), X(5, 0x0200), X(4, 0x0480), X(6, 0x0800), X(7, 0x2000), X(8, 0x8000), Y(4, 0x0070), Y(5, 0x0100), Y(3, 0x0200), Y(6, 0x0c00), Y(7, 0x1000), Y(8, 0x4000)],
+        4 => [X(2, 0x010c), X(6, 0x0200), X(5, 0x0480), X(7, 0x0800), X(8, 0x2000), X(9, 0x8000), Y(4, 0x0070), Y(5, 0x0100), Y(3, 0x0200), Y(6, 0x0c00), Y(7, 0x1000), Y(8, 0x4000)],
+        8 => [X(3, 0x0008), X(4, 0x0060), X(2, 0x0100), X(6, 0x0200), X(5, 0x0400), X(7, 0x0800), X(8, 0x2000), X(9, 0x8000), Y(6, 0x0180), Y(4, 0x0210), Y(7, 0x0c00), Y(8, 0x1000), Y(9, 0x4000)],
+        _ => [X(4, 0x0010), X(5, 0x0040), X(3, 0x0100), X(7, 0x0200), X(6, 0x0400), X(8, 0x0800), X(9, 0x2000), X(10, 0x8000), Y(5, 0x0020), Y(6, 0x0180), Y(4, 0x0200), Y(7, 0x0c00), Y(8, 0x1000), Y(9, 0x4000)],
+    };
+
     private static Term[] DepthTerms(uint bytes) => bytes switch
     {
         1 => [X(0, 1), X(1, 0x004), X(2, 0x010), X(3, 0x040), X(5, 0x300), X(4, 0x400), X(6, 0x800), X(7, 0x2000), X(8, 0x8000), Y(1, 0x002), Y(2, 0x008), Y(3, 0x0a0), Y(5, 0xf00), Y(6, 0x1000), Y(7, 0x4000)],
@@ -330,9 +370,10 @@ public static class TilerShaders
     private static ((uint Width, uint Height, uint Depth) Extent, uint BlockBytes) Shape(TilerBlockShape shape, uint bytes) => shape switch
     {
         TilerBlockShape.Standard256B => (ThinExtent(256, bytes, 16, 8, 4), 256),
-        TilerBlockShape.Standard4KB => (ThinExtent(4096, bytes, 64, 32, 16), 4096),
-        TilerBlockShape.Standard4KB3D => (Thick4KBExtent(bytes), 4096),
-        TilerBlockShape.Standard64KB or TilerBlockShape.Prt64KB or TilerBlockShape.RenderTarget64KB or TilerBlockShape.RenderTarget64KBGen5 => (ThinExtent(65536, bytes, 256, 128, 64), 65536),
+        TilerBlockShape.Standard4KB or TilerBlockShape.Display4KBXor or TilerBlockShape.Standard4KBXor => (ThinExtent(4096, bytes, 64, 32, 16), 4096),
+        TilerBlockShape.Standard4KB3D or TilerBlockShape.Standard4KB3DXor => (Thick4KBExtent(bytes), 4096),
+        TilerBlockShape.Standard64KB or TilerBlockShape.Prt64KB or TilerBlockShape.RenderTarget64KB or TilerBlockShape.RenderTarget64KBGen5
+            or TilerBlockShape.Display64KBXor => (ThinExtent(65536, bytes, 256, 128, 64), 65536),
         TilerBlockShape.Standard64KB3D or TilerBlockShape.Prt64KB3D => (Thick64KBExtent(bytes), 65536),
         TilerBlockShape.Depth64KB => (ThinExtent(65536, bytes, 256, 128, 128), 65536),
         TilerBlockShape.GcnThin1D => ((8, 8, 1), 64 * bytes),
@@ -381,6 +422,14 @@ public static class TilerShaders
                 return shaderModule.Xor(XorTerms(shaderModule, x, y, z, Gen5RenderTargetTerms(bytes)), ZSpread(shaderModule, z));
             case TilerBlockShape.Depth64KB:
                 return shaderModule.Xor(ZSpread(shaderModule, z), XorTerms(shaderModule, x, y, z, DepthTerms(bytes)));
+            case TilerBlockShape.Display4KBXor:
+                return shaderModule.Xor(XorTerms(shaderModule, x, y, z, Display4KBXorTerms(bytes)), ZSpread(shaderModule, z));
+            case TilerBlockShape.Display64KBXor:
+                return shaderModule.Xor(XorTerms(shaderModule, x, y, z, Display64KBXorTerms(bytes)), ZSpread(shaderModule, z));
+            case TilerBlockShape.Standard4KBXor:
+                return shaderModule.Xor(XorTerms(shaderModule, x, y, z, Standard4KBXorTerms(bytes)), ZSpread(shaderModule, z));
+            case TilerBlockShape.Standard4KB3DXor:
+                return XorTerms(shaderModule, x, y, z, Standard4KB3DXorTerms(bytes));
             case TilerBlockShape.GcnThin1D:
                 return XorTerms(shaderModule, x, y, z, GcnThin1DTerms(bytes));
             default:
@@ -446,7 +495,9 @@ public static class TilerShaders
         var blockY = builder.AddInstruction(SpirvOp.Select, shaderModule.UintType, tail, shaderModule.GetUnsignedConstant(0), shaderModule.Divide(py, shaderModule.GetUnsignedConstant(extent.Height)));
         var blockZ = builder.AddInstruction(SpirvOp.Select, shaderModule.UintType, tail, shaderModule.GetUnsignedConstant(0), shaderModule.Divide(pz, shaderModule.GetUnsignedConstant(extent.Depth)));
         var blockIndex = shaderModule.Add(shaderModule.Add(shaderModule.Multiply(blockZ, shaderModule.LoadArgument(9)), shaderModule.Multiply(blockY, shaderModule.LoadArgument(8))), blockX);
-        var offset = BlockOffset(shaderModule, shape, elementBytes, swizzleX, swizzleY, shaderModule.Add(pz, shaderModule.LoadArgument(5)));
+        var offset = shaderModule.Xor(
+            BlockOffset(shaderModule, shape, elementBytes, swizzleX, swizzleY, shaderModule.Add(pz, shaderModule.LoadArgument(5))),
+            shaderModule.LoadArgument(13));
         var tiled = shaderModule.Add(shaderModule.Multiply(blockIndex, shaderModule.GetUnsignedConstant(blockBytes)), offset);
         var linear = shaderModule.Add(shaderModule.Add(shaderModule.Multiply(pz, shaderModule.LoadArgument(7)), shaderModule.Multiply(py, shaderModule.LoadArgument(6))), shaderModule.Multiply(px, shaderModule.GetUnsignedConstant(elementBytes)));
         var sourceBase = shaderModule.LoadArgument(0);

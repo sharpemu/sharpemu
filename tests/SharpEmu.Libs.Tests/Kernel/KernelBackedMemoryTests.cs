@@ -523,7 +523,7 @@ public sealed class KernelBackedMemoryTests
         var backing = new AddressSearchRecorder();
         var method = typeof(KernelMemoryCompatExports).GetMethod("TrySelectBackingAddress",
             System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
-        object[] arguments = [backing, start, pageSize, pageSize, 0UL, 0UL, false];
+        object[] arguments = [backing, start, pageSize, pageSize, 0UL, 0UL, false, 0UL];
 
         Assert.True((bool)method.Invoke(null, arguments)!);
 
@@ -556,7 +556,7 @@ public sealed class KernelBackedMemoryTests
         var backing = new AddressSearchRecorder();
         var method = typeof(KernelMemoryCompatExports).GetMethod("TrySelectBackingAddress",
             System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
-        object[] arguments = [backing, 0UL, 0x4000UL, 0x4000UL, 0UL, 0UL, false];
+        object[] arguments = [backing, 0UL, 0x4000UL, 0x4000UL, 0UL, 0UL, false, 0UL];
 
         Assert.True((bool)method.Invoke(null, arguments)!);
         Assert.Equal(!OperatingSystem.IsWindows(), backing.PreferredOwnedReservation);

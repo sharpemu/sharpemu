@@ -58,7 +58,16 @@ public static class UserServiceExports
         ExportName = "sceUserServiceGetInitialUser",
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceUserService")]
-    public static int UserServiceGetInitialUser(CpuContext ctx)
+    public static int UserServiceGetInitialUser(CpuContext ctx) => WritePrimaryUser(ctx, "get_initial_user");
+
+    [SysAbiExport(
+        Nid = "eNb53LQJmIM",
+        ExportName = "sceUserServiceGetForegroundUser",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libSceUserService")]
+    public static int UserServiceGetForegroundUser(CpuContext ctx) => WritePrimaryUser(ctx, "get_foreground_user");
+
+    private static int WritePrimaryUser(CpuContext ctx, string trace)
     {
         var userIdAddress = ctx[CpuRegister.Rdi];
         if (userIdAddress == 0)
@@ -67,7 +76,7 @@ public static class UserServiceExports
         }
 
         return TryWriteInt32(ctx, userIdAddress, PrimaryUserId)
-            ? SetReturnWithTrace(ctx, 0, $"get_initial_user user={PrimaryUserId} out=0x{userIdAddress:X16}")
+            ? SetReturnWithTrace(ctx, 0, $"{trace} user={PrimaryUserId} out=0x{userIdAddress:X16}")
             : SetReturn(ctx, (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
     }
 

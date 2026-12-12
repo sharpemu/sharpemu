@@ -53,6 +53,7 @@ public class ShaderProgramInfo
     public uint UserDataCount { get; init; }
     public uint ParameterExportMask { get; init; }
     public uint? InputLocationMask { get; init; }
+    internal bool PixelProvokingVertexLast { get; init; }
     // Four component bits per color target (MRT0 in the low nibble) the pixel program exports.
     public uint PixelColorExportMasks { get; init; } = uint.MaxValue;
     public int VertexOffsetScalarRegister { get; init; } = NoScalarRegister;
@@ -72,6 +73,7 @@ public class ShaderProgramInfo
     public bool HasBitwiseExclusiveOr { get; init; }
     public Pipelines.ConstantFill? ConstantFill { get; init; }
     public Pipelines.BoundedFill? BoundedFill { get; init; }
+    internal Pipelines.HtileMaskShader? HtileMaskShader { get; init; }
     public Pipelines.BoundedCopy? BoundedCopy { get; init; }
     public bool StoresUniformValues { get; init; }
     public BufferResourceInfo[] Buffers { get; init; } = [];
@@ -295,6 +297,7 @@ public readonly record struct GuestGeometryConfiguration
     public bool IeeeMode { get; init; }
     public uint ScratchDwords { get; init; }
     public uint LocalDataShareDwords { get; init; }
+    public uint? ExportRingItemSize { get; init; }
     public uint PositionExportControl { get; init; }
     public ClipSpaceTransform ClipSpace { get; init; }
     // The program is launched by the task stage (MeshTaskLaunch): it reads its draw parameters from the task payload.

@@ -42,6 +42,7 @@
   "Page.GameCount.One": "1 juego",
   "Page.GameCount.Other": "{0} juegos",
 
+  "Library.Badge.Homebrew": "Aplicación homebrew",
   "Library.SearchWatermark": "Buscar en la biblioteca…",
   "Library.Versions.Title": "Elegir versión",
   "Library.Versions.Description": "Hay varias versiones instaladas. Elige una para continuar.",
@@ -238,6 +239,19 @@
   "Options.Section.Environment.Desc": "Interruptores de depuración, ajustes de compatibilidad y opciones de audio.",
   "Options.Section.About.Desc": "Información de la versión, actualizaciones y enlaces de la comunidad.",
 
+  "Options.Homebrew.Tab": "Homebrew",
+  "Options.Homebrew.Warning": "La compatibilidad con homebrew es experimental. Descarga aplicaciones homebrew solo de fuentes de confianza. Pueden contener código malicioso.",
+  "Options.Homebrew.Execution": "Ejecución de homebrew",
+  "Options.Homebrew.Execution.Desc": "Al desactivar esta opción, las aplicaciones homebrew se ocultan de la biblioteca y las listas de trofeos. La demo incluida sigue disponible.",
+  "Options.Homebrew.LaunchDisabled": "Activa la ejecución de homebrew en Ajustes → Homebrew para iniciar esta aplicación.",
+  "Options.Homebrew.LaunchMissingModule": "No se encontró el módulo requerido libSceLibcInternal.prx. Instálalo en Ajustes → Homebrew.",
+  "Options.Homebrew.Module.InstalledVersion": "Versión instalada {0}",
+  "Options.Homebrew.Module.Installed": "Instalada, versión desconocida",
+  "Options.Homebrew.Module.Missing": "No se encontró el archivo del módulo",
+  "Options.Homebrew.Module.Found": "Se encontró el archivo del módulo",
+  "Options.Homebrew.Module.Update": "Buscar actualizaciones",
+  "Options.Homebrew.Module.Releases": "Versiones en GitHub",
+  "Options.Homebrew.Module.Checking": "Buscando la última versión…",
   "Common.On": "Encendido",
   "Common.Off": "Apagado",
 

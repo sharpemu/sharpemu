@@ -586,7 +586,8 @@ internal static class Gen5EvaluableLowering
                     >= 193 and <= 208 => BitConverter.SingleToUInt32Bits(-(float)(operand.Value - 192)),
                     _ => bits,
                 };
-                var bits64 = operand.Value is >= 193 and <= 208 ? unchecked((ulong)(long)(int)bits) : bits;
+                if (!Gen5InlineConstants.TryDecodeFloat64(operand.Value, out var bits64))
+                    bits64 = operand.Value is >= 193 and <= 208 ? unchecked((ulong)(long)(int)bits) : bits;
                 lowered = new Gen5EvalOperand(Gen5EvalOperandKind.Constant, 0, bits, floatBits, bits64);
                 return true;
             default:

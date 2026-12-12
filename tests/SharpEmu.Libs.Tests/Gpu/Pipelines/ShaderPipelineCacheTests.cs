@@ -454,7 +454,7 @@ public sealed class ShaderPipelineCacheTests : IDisposable
 
     private static GraphicsPipelineDescription Describe(Action<RegisterBanks>? configure = null, GraphicsPrograms? programs = null, uint primitiveType = PrimitiveTriangleList, bool withDepth = false)
     {
-        var host = new RecordingRenderHost();
+        var host = new RecordingRenderHost { SupportsLastProvokingVertex = true };
         var provider = new DescribingProvider();
         if (programs is not null)
         {
@@ -618,6 +618,18 @@ public sealed class ShaderPipelineCacheTests : IDisposable
         Assert.Equal(new PipelineVertexBinding(16, true), state.Bindings[1]);
         Assert.Equal(new PipelineVertexAttribute(16, 0), state.Attributes[1]);
         Assert.Equal(new PipelineVertexAttribute(0, 1), state.Attributes[2]);
+    }
+
+    [Fact]
+    public void ProvokingVertexLast_ChangesThePipelineKeyAndRoundTrips()
+    {
+        var first = Describe();
+        var last = Describe(banks => banks.Context.RasterMode = RasterModeRegisters.Decode(1u << 19));
+
+        Assert.False(first.StaticParameters.ProvokingVertexLast);
+        Assert.True(last.StaticParameters.ProvokingVertexLast);
+        Assert.NotEqual(ShaderPipelineCache.KeyOf(first), ShaderPipelineCache.KeyOf(last));
+        Assert.True(PipelineStaticParameters.FromBytes(last.StaticParameters.Bytes).ProvokingVertexLast);
     }
 
     [Fact]

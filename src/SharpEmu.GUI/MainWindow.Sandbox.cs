@@ -99,7 +99,7 @@ public partial class MainWindow
         var entry = _allGames.FirstOrDefault(game => game.Path.Equals(launch.EbootPath, GameLibraryPath.Comparison));
         var packable = entry is null
             ? null
-            : GameVersions.PackableForGame(_allGames, entry)
+            : GameVersions.PackableForGame(EnabledGames(), entry)
                 .FirstOrDefault(game => game.Path.Equals(launch.EbootPath, GameLibraryPath.Comparison));
         var canPlayWithout = !SandboxLaunchPolicy.IsForcedOn(
             Environment.GetEnvironmentVariable(SandboxLaunchPolicy.Variable));

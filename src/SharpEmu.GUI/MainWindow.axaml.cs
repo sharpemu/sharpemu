@@ -418,6 +418,7 @@ public partial class MainWindow : Window
             ScheduleSettingsSave();
         };
         InitializePssrControls();
+        InitializeHomebrewControls();
         PortableDataToggle.IsCheckedChanged += (_, _) =>
         {
             var enabled = PortableDataToggle.IsChecked == true;
@@ -476,7 +477,7 @@ public partial class MainWindow : Window
         Opened += async (_, _) => await OnOpenedAsync();
         Closing += async (_, args) =>
         {
-            if (Sheets.Top is UpscalerInstallDialog installer && !installer.Installation.IsCompleted)
+            if (Sheets.Top is InstallProgressDialog installer && !installer.Installation.IsCompleted)
             {
                 args.Cancel = true;
                 installer.RequestCancel();
@@ -758,6 +759,7 @@ public partial class MainWindow : Window
         OptionsEnvironmentNav,
         OptionsLauncherNav,
         OptionsGnmModeNav,
+        OptionsHomebrewNav,
         OptionsAboutNav,
     ];
 
@@ -770,6 +772,7 @@ public partial class MainWindow : Window
         OptionsEnvironmentPanel,
         OptionsLauncherPanel,
         OptionsGnmModePanel,
+        OptionsHomebrewPanel,
         OptionsAboutPanel,
     ];
 
@@ -791,6 +794,10 @@ public partial class MainWindow : Window
         if (panels[section] == OptionsLauncherPanel)
         {
             RefreshTrophyTestGames();
+        }
+        else if (panels[section] == OptionsHomebrewPanel)
+        {
+            UpdateHomebrewModuleStatus();
         }
     }
 
@@ -1364,7 +1371,7 @@ public partial class MainWindow : Window
         {
             // Discord does not render activities without timestamps, so the
             // browsing state carries the launcher's start time.
-            var gameCount = GameVersions.Group(_allGames).Count();
+            var gameCount = GameVersions.Group(EnabledGames()).Count();
             var count = gameCount == 1
                 ? Localization.Instance.Get("Page.GameCount.One")
                 : Localization.Instance.Format("Page.GameCount.Other", gameCount);
@@ -1568,6 +1575,7 @@ public partial class MainWindow : Window
         RefreshChoices(_overlayModeChoices);
         RefreshChoices(_overlayCornerChoices);
         RefreshPssrChoices();
+        UpdateHomebrewModuleStatus();
         RefreshEnvironmentSettingChoices();
     }
 
@@ -2218,21 +2226,22 @@ public partial class MainWindow : Window
             }
         }
 
-        var (title, titleId, version, supportsPs5Pro) = TryReadParamJson(metadataPath);
+        var (title, titleId, version, supportsPs5Pro, isHomebrew) = TryReadParamJson(metadataPath);
         var compatibilityMode = title is null && titleId is null && GnmRuntime.UsesCompatibilityMode(fullPath);
         if (compatibilityMode)
             (title, titleId, version) = GnmRuntime.ReadApplicationInfo(fullPath);
         return new GameEntry(
             title ?? GameNameFor(metadataPath), titleId, version, fullPath, size,
             FindCoverFor(metadataPath), FindBackgroundFor(metadataPath), compatibilityMode,
-            supportsPs5Pro: !compatibilityMode && supportsPs5Pro);
+            supportsPs5Pro: !compatibilityMode && supportsPs5Pro,
+            isHomebrew: !compatibilityMode && isHomebrew);
     }
 
     /// <summary>
-    /// Reads the game title, title id, content version and PS5 Pro support from
+    /// Reads the game title, title id, content version, PS5 Pro support and whether it is homebrew from
     /// sce_sys/param.json next to the executable, when present.
     /// </summary>
-    private static (string? Title, string? TitleId, string? Version, bool SupportsPs5Pro) TryReadParamJson(string ebootPath)
+    private static (string? Title, string? TitleId, string? Version, bool SupportsPs5Pro, bool IsHomebrew) TryReadParamJson(string ebootPath)
     {
         try
         {
@@ -2305,7 +2314,8 @@ public partial class MainWindow : Window
                 string.IsNullOrWhiteSpace(title) ? null : title,
                 string.IsNullOrWhiteSpace(titleId) ? null : titleId,
                 string.IsNullOrWhiteSpace(version) ? null : version.Trim(),
-                Ps5ParamJsonReader.SupportsPs5Pro(root));
+                Ps5ParamJsonReader.SupportsPs5Pro(root),
+                Ps5ParamJsonReader.IsHomebrew(root));
         }
         catch (Exception)
         {
@@ -2649,7 +2659,7 @@ public partial class MainWindow : Window
         CtxLaunchVariables.IsEnabled = !_isRunning;
         CtxCopyTitleId.IsEnabled = game.TitleId is not null;
         CtxGameSettings.IsEnabled = true;
-        CtxPackZar.IsEnabled = GameVersions.PackableForGame(_allGames, game).Count > 0;
+        CtxPackZar.IsEnabled = GameVersions.PackableForGame(EnabledGames(), game).Count > 0;
         CtxInstallPkg.IsVisible = game.IsPackage;
         CtxInstallPkg.IsEnabled = !_isRunning;
         CtxTrophies.IsEnabled = !string.IsNullOrWhiteSpace(game.TitleId);
@@ -2664,7 +2674,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        var versions = GameVersions.PackableForGame(_allGames, selected);
+        var versions = GameVersions.PackableForGame(EnabledGames(), selected);
         if (await SelectGameVersionAsync(versions, forPacking: selected.HasMultipleVersions) is not { } game)
         {
             return;
@@ -2837,7 +2847,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        var versions = GameVersions.ForGame(_allGames, game);
+        var versions = GameVersions.ForGame(EnabledGames(), game);
         foreach (var version in versions)
         {
             if (!_settings.ExcludedGames.Contains(version.Path, GameLibraryPath.Comparer))
@@ -2847,7 +2857,7 @@ public partial class MainWindow : Window
         }
 
         _settings.Save();
-        _allGames.RemoveAll(candidate => GameVersions.SameGame(candidate, game));
+        _allGames.RemoveAll(candidate => versions.Contains(candidate));
         GameList.SelectedItem = null;
         RefreshVisibleGames();
     }
@@ -2859,7 +2869,7 @@ public partial class MainWindow : Window
         var selectedPath = selectedBefore?.Path;
         var desired = new List<GameEntry>(_allGames.Count);
 
-        foreach (var versions in GameVersions.Group(_allGames))
+        foreach (var versions in GameVersions.Group(EnabledGames()))
         {
             var hasProVersion = versions.Any(game => game.SupportsPs5Pro);
             foreach (var version in versions)
@@ -3147,7 +3157,7 @@ public partial class MainWindow : Window
         }
 
         var selection = proMode
-            ? SelectGameVersionAsync(GameVersions.ProEnhancedForGame(_allGames, selected))
+            ? SelectGameVersionAsync(GameVersions.ProEnhancedForGame(EnabledGames(), selected))
             : SelectGameVersionAsync(selected);
         if (await selection is not { } game || (proMode && !game.SupportsPs5Pro))
         {
@@ -3164,7 +3174,7 @@ public partial class MainWindow : Window
     }
 
     private Task<GameEntry?> SelectGameVersionAsync(GameEntry game) =>
-        SelectGameVersionAsync(GameVersions.ForGame(_allGames, game));
+        SelectGameVersionAsync(GameVersions.ForGame(EnabledGames(), game));
 
     private async Task<GameEntry?> SelectGameVersionAsync(IReadOnlyList<GameEntry> versions, bool forPacking = false)
     {
@@ -3177,7 +3187,7 @@ public partial class MainWindow : Window
             ? versions[0]
             : await Sheets.ShowAsync(new GameVersionDialog(versions, forPacking)) as GameEntry;
         return !_isClosing && chosen is not null
-            ? _allGames.FirstOrDefault(game => game.Path.Equals(chosen.Path, GameLibraryPath.Comparison))
+            ? EnabledGames().FirstOrDefault(game => game.Path.Equals(chosen.Path, GameLibraryPath.Comparison))
             : null;
     }
 
@@ -3188,15 +3198,21 @@ public partial class MainWindow : Window
         IReadOnlyList<string>? oneOffVariables = null,
         string? consoleModelOverride = null)
     {
-        if (_isRunning || Sheets.Top is UpscalerInstallDialog)
+        if (_isRunning || Sheets.Top is InstallProgressDialog)
         {
             return;
         }
 
-        var resolvedTitleId = string.IsNullOrWhiteSpace(titleId)
-            ? _allGames.FirstOrDefault(game =>
-                game.Path.Equals(ebootPath, GameLibraryPath.Comparison))?.TitleId
-            : titleId;
+        var game = _allGames.FirstOrDefault(entry => entry.Path.Equals(ebootPath, GameLibraryPath.Comparison));
+        if (game is not null && !IsGameEnabled(game))
+        {
+            var reason = Localization.Instance.Get("Options.Homebrew.LaunchDisabled");
+            AppendConsoleLine(reason, ErrorLineBrush);
+            ShowLaunchFailed(displayName, HomebrewSupport.DisabledExitCode, reason);
+            return;
+        }
+
+        var resolvedTitleId = string.IsNullOrWhiteSpace(titleId) ? game?.TitleId : titleId;
         // Compatibility-mode (GNM) executables carry their title id outside param.json.
         resolvedTitleId ??= GnmRuntime.ReadApplicationInfo(ebootPath).TitleId;
         var configuration = LaunchConfiguration.Load(ebootPath, resolvedTitleId).WithOneOff(oneOffVariables);
@@ -3293,6 +3309,8 @@ public partial class MainWindow : Window
             3 => "Exit.RuntimeException",
             4 => "Exit.EmulationError",
             -1073741819 => "Exit.EmulationError",
+            HomebrewSupport.DisabledExitCode => "Options.Homebrew.LaunchDisabled",
+            HomebrewSupport.MissingModuleExitCode => "Options.Homebrew.LaunchMissingModule",
             _ => "Exit.Unknown",
         };
         var stoppedByUser = exitCode == EmulatorProcess.HostStopExitCode;
@@ -3336,7 +3354,11 @@ public partial class MainWindow : Window
         }
 
         // The setting, unless this launch was chosen to run without the sandbox once; SHARPEMU_SANDBOX=0/1 still wins.
-        var process = new EmulatorProcess { SandboxEnabled = _settings.RunInSandbox && !launch.WithoutSandbox };
+        var process = new EmulatorProcess
+        {
+            SandboxEnabled = _settings.RunInSandbox && !launch.WithoutSandbox,
+            HomebrewModulePath = _settings.HomebrewEnabled ? HomebrewSupport.LibcPath : null,
+        };
         process.OutputReceived += OnEmulatorOutput;
         process.Exited += code => Dispatcher.UIThread.Post(() => OnEmulatorExited(code));
         process.SandboxActionBlocked += () => Dispatcher.UIThread.Post(ShowSandboxBlockedWarning);
@@ -3498,6 +3520,7 @@ public partial class MainWindow : Window
         LaunchVariablesButton.IsEnabled = GameList.SelectedItem is GameEntry;
         _libraryMenu.OpenFileButton.IsEnabled = !_isRunning;
         UpdateUpscalerInstallButtons();
+        HomebrewInstallButton.IsEnabled = !_isRunning;
     }
 
     // ---- Console ----

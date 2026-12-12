@@ -42,6 +42,7 @@
   "Page.GameCount.One": "1 spil",
   "Page.GameCount.Other": "{0} spil",
 
+  "Library.Badge.Homebrew": "Homebrew-program",
   "Library.SearchWatermark": "Søg i biblioteket…",
   "Library.Versions.Title": "Vælg en version",
   "Library.Versions.Description": "Flere versioner er installeret. Vælg en for at fortsætte.",
@@ -238,6 +239,19 @@
   "Options.Section.Environment.Desc": "Fejlfindingskontakter, kompatibilitetsjusteringer og lydindstillinger.",
   "Options.Section.About.Desc": "Buildoplysninger, opdateringer og fællesskabslinks.",
 
+  "Options.Homebrew.Tab": "Homebrew",
+  "Options.Homebrew.Warning": "Understøttelse af homebrew er eksperimentel. Hent kun homebrew-apps fra kilder, du stoler på. De kan indeholde skadelig kode.",
+  "Options.Homebrew.Execution": "Kør homebrew-apps",
+  "Options.Homebrew.Execution.Desc": "Når indstillingen er slået fra, skjules homebrew-apps i biblioteket og på trofælisterne. Den medfølgende demo er stadig tilgængelig.",
+  "Options.Homebrew.LaunchDisabled": "Slå homebrew til under Indstillinger → Homebrew for at starte denne app.",
+  "Options.Homebrew.LaunchMissingModule": "Det nødvendige modul libSceLibcInternal.prx blev ikke fundet. Installér det under Indstillinger → Homebrew.",
+  "Options.Homebrew.Module.InstalledVersion": "Installeret version {0}",
+  "Options.Homebrew.Module.Installed": "Installeret, ukendt version",
+  "Options.Homebrew.Module.Missing": "Modulfilen blev ikke fundet",
+  "Options.Homebrew.Module.Found": "Modulfilen blev fundet",
+  "Options.Homebrew.Module.Update": "Søg efter opdateringer",
+  "Options.Homebrew.Module.Releases": "Udgivelser på GitHub",
+  "Options.Homebrew.Module.Checking": "Søger efter den nyeste udgivelse…",
   "Common.On": "Til",
   "Common.Off": "Fra",
 

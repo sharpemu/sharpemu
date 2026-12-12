@@ -150,7 +150,7 @@ public static partial class VideoOutExports
     public static void ConfigureApplicationInfo(string? title, string? titleId, string? version) =>
         ConfigureApplicationInfo(title, titleId, version, proMode: false);
 
-    public static void ConfigureApplicationInfo(string? title, string? titleId, string? version, bool proMode)
+    public static void ConfigureApplicationInfo(string? title, string? titleId, string? version, bool proMode, bool homebrew = false)
     {
         var parts = new List<string>();
         if (!string.IsNullOrWhiteSpace(title))
@@ -161,6 +161,11 @@ public static partial class VideoOutExports
         if (!string.IsNullOrWhiteSpace(titleId))
         {
             parts.Add($"[{titleId.Trim()}]");
+        }
+
+        if (homebrew)
+        {
+            parts.Add("[Homebrew]");
         }
 
         if (proMode)
@@ -637,6 +642,50 @@ public static partial class VideoOutExports
 
     private const uint UhdWidth = 3840;
     private const uint UhdHeight = 2160;
+    private const int VideoOutResolutionStatusSize = 0x2C;
+
+    [SysAbiExport(
+        Nid = "6kPnj51T62Y",
+        ExportName = "sceVideoOutGetResolutionStatus",
+        Target = Generation.Gen5,
+        LibraryName = "libSceVideoOut")]
+    public static int VideoOutGetResolutionStatus(CpuContext ctx)
+    {
+        var handle = unchecked((int)ctx[CpuRegister.Rdi]);
+        var statusAddress = ctx[CpuRegister.Rsi];
+        if (statusAddress == 0)
+        {
+            return OrbisVideoOutErrorInvalidAddress;
+        }
+
+        if (!TryGetPort(handle, out var port))
+        {
+            return OrbisVideoOutErrorInvalidHandle;
+        }
+
+        var width = port.OutputWidth;
+        var height = port.OutputHeight;
+        lock (_stateGate)
+        {
+            if (ctx.TargetGeneration == Generation.Gen5 && Array.TrueForAll(port.Groups, group => group is null))
+            {
+                width = UhdWidth;
+                height = UhdHeight;
+            }
+        }
+
+        Span<byte> status = stackalloc byte[VideoOutResolutionStatusSize];
+        status.Clear();
+        BinaryPrimitives.WriteUInt32LittleEndian(status[0x00..0x04], width);
+        BinaryPrimitives.WriteUInt32LittleEndian(status[0x04..0x08], height);
+        BinaryPrimitives.WriteUInt32LittleEndian(status[0x08..0x0C], width);
+        BinaryPrimitives.WriteUInt32LittleEndian(status[0x0C..0x10], height);
+        BinaryPrimitives.WriteUInt64LittleEndian(status[0x10..0x18],
+            port.RefreshRate >= 119 ? SceVideoOutRefreshRate119_88Hz : SceVideoOutRefreshRate59_94Hz);
+        return ctx.Memory.TryWrite(statusAddress, status)
+            ? (int)OrbisGen2Result.ORBIS_GEN2_OK
+            : (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+    }
 
     internal static void WriteOutputStatus(Span<byte> status, uint width, uint height, uint refreshRate,
         bool hdrOutputSupported)

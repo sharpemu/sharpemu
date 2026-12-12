@@ -95,6 +95,9 @@ internal sealed partial class RenderRecorder
 
         NoteWholeWrites(record);
         _host.EndRendering();
+        if (record.MaskedHtileClear is { } pendingHtile)
+            _host.PrepareMaskedHtileDepthClear(pendingHtile.Address, pendingHtile.Size);
+
         using (_host.BeginPreparation())
         {
             PipelineHandle pipeline;
@@ -136,6 +139,9 @@ internal sealed partial class RenderRecorder
 
         if (record.BoundedCopy is { } wordCopy)
             _host.NoteGpuWordCopy(wordCopy.Destination, wordCopy.Words * sizeof(uint));
+
+        if (record.MaskedHtileClear is { } htile)
+            _host.NoteMaskedHtileDepthClear(htile.Address, htile.Size, htile.Depth);
 
         _host.ResetBindings();
     }

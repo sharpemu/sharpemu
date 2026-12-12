@@ -515,6 +515,8 @@ public sealed partial class GpuCommandInterpreter
             case 0x19:
             case 0x1A:
             case 0x1B:
+            case 0x24:
+            case 0x26:
                 break;
             case 0x38:
             {

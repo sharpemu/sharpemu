@@ -656,9 +656,9 @@ public sealed partial class ScalarValueGraph
                 }
             }
 
-            if (opcode.EndsWith("SaveexecB64", StringComparison.Ordinal) || opcode.EndsWith("SaveexecB32", StringComparison.Ordinal))
+            if (opcode.Contains("Saveexec", StringComparison.Ordinal) || opcode.Contains("Wrexec", StringComparison.Ordinal))
             {
-                ApplySaveExec(instruction, state, destinationRegister);
+                ApplyExecOperation(instruction, state, destinationRegister);
                 return;
             }
 
@@ -1075,7 +1075,7 @@ public sealed partial class ScalarValueGraph
             }
         }
 
-        private void ApplySaveExec(Gen5ShaderInstruction instruction, RegisterState state, uint destinationRegister)
+        private void ApplyExecOperation(Gen5ShaderInstruction instruction, RegisterState state, uint destinationRegister)
         {
             var opcode = instruction.Opcode;
             var wide = opcode.EndsWith("B64", StringComparison.Ordinal);
@@ -1084,7 +1084,8 @@ public sealed partial class ScalarValueGraph
             var oldHigh = state.Scalars[ExecHigh];
             var source = MaskOf(instruction.Sources[0], state);
             var (sourceLow, sourceHigh) = wide ? ReadPair(instruction.Sources[0], state) : (Read(instruction.Sources[0], state), _graph.Constant(0u));
-            var name = opcode[1..opcode.IndexOf("Saveexec", StringComparison.Ordinal)];
+            var writeExec = opcode.Contains("Wrexec", StringComparison.Ordinal);
+            var name = opcode[1..opcode.IndexOf(writeExec ? "Wrexec" : "Saveexec", StringComparison.Ordinal)];
             ScalarValue Combine(ScalarValue oldMask, ScalarValue sourceMask, ScalarValue oldBits, ScalarValue sourceBits, out ScalarValue raw)
             {
                 switch (name)
@@ -1124,6 +1125,25 @@ public sealed partial class ScalarValueGraph
 
             var newExec = Combine(oldExec, source, oldLow, sourceLow, out var newLow);
             Combine(oldExec, source, oldHigh, sourceHigh, out var newHigh);
+            if (writeExec)
+            {
+                if (wide)
+                {
+                    WriteMaskPair(state, destinationRegister, newLow, newHigh, newExec);
+                    WriteMaskPair(state, ExecLow, newLow, newHigh, newExec);
+                    state.Scc = NotZero(Binary(ScalarOperation.Or32, newLow, newHigh));
+                }
+                else
+                {
+                    state.WriteScalar(destinationRegister, newLow);
+                    state.WriteScalar(ExecLow, newLow);
+                    if (state.Scalars[ExecHigh] is { IsConstant: true, ConstantU32: 0 })
+                        state.Exec = newExec;
+                    state.Scc = NotZero(newLow);
+                }
+                return;
+            }
+
             if (wide)
             {
                 state.WritePair(destinationRegister, oldLow, oldHigh);
@@ -1933,6 +1953,9 @@ public sealed partial class ScalarValueGraph
                 return (_graph.Constant((uint)Gen5InlineConstants.DecodeAperture64(operand.Value)),
                     _graph.MemoryAperture(operand.Value));
             }
+
+            if (operand.Kind == Gen5OperandKind.EncodedConstant && Gen5InlineConstants.TryDecodeFloat64(operand.Value, out var bits))
+                return (_graph.Constant((uint)bits), _graph.Constant((uint)(bits >> 32)));
 
             var low = Read(operand, state);
             var negative = operand.Kind == Gen5OperandKind.EncodedConstant && operand.Value is >= 193 and <= 208;

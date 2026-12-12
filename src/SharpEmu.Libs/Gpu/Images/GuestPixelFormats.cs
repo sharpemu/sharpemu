@@ -131,7 +131,10 @@ public enum GuestTileMode : uint
     Standard4KB = 0x05,
     Standard64KB = 0x09,
     Prt = 0x11,
+    Standard4KBXor = 0x15,
+    Display4KBXor = 0x16,
     Depth = 0x18,
+    Display64KBXor = 0x1a,
     RenderTarget = 0x1b,
 }
 

@@ -352,6 +352,116 @@ public sealed unsafe class GuestFastPathStubTests
         Assert.True(DirectExecutionBackend.IsQueryStubImport(DirectExecutionBackend.WcschrStubNid));
     }
 
+    [Theory]
+    [InlineData(DirectExecutionBackend.ClockGettimeStubNid, 0)]
+    [InlineData(DirectExecutionBackend.ClockGettimeStubNid, 4)]
+    [InlineData(DirectExecutionBackend.KernelClockGettimeStubNid, 0)]
+    [InlineData(DirectExecutionBackend.KernelClockGettimeStubNid, 4)]
+    public void TheClockStubsReadTheClockTheExportReads(string nid, int clockId)
+    {
+        if (!NativeWindows)
+        {
+            return;
+        }
+
+        using var harness = new GuestStubTests.GuestStubHarness(fallback => DirectExecutionBackend.TryEmitGuestQueryStub(nid, fallback)!);
+        var manager = CreateManager();
+        var memory = new GuestMutexStubTests.DirectMemory();
+        var managedTime = memory.Allocate(16);
+        var stubTime = memory.Allocate(16);
+        for (var iteration = 0; iteration < 20; iteration++)
+        {
+            Assert.Equal(0UL, Dispatch(manager, memory, nid, (ulong)clockId, managedTime));
+            Assert.Equal(0UL, harness.Call((ulong)clockId, stubTime, 0, 0, 0));
+            var managedNanoseconds = *(long*)managedTime * 1_000_000_000 + *(long*)(managedTime + 8);
+            var stubNanoseconds = *(long*)stubTime * 1_000_000_000 + *(long*)(stubTime + 8);
+            Assert.InRange(*(long*)(stubTime + 8), 0, 999_999_999);
+            Assert.InRange(stubNanoseconds - managedNanoseconds, clockId == 0 ? -1_000_000_000 : 0, 1_000_000_000);
+        }
+
+        Assert.Equal(Sentinel, harness.Call(15, stubTime, 0, 0, 0));
+        Assert.Equal(Sentinel, harness.Call((ulong)clockId, 0, 0, 0, 0));
+        Assert.Equal(Sentinel, harness.Call((ulong)clockId, 0x8000_0000_0000UL, 0, 0, 0));
+    }
+
+    [Fact]
+    public void TheMonotonicClockStubTakesTheExportWhileTheHoldChanges()
+    {
+        if (!NativeWindows)
+        {
+            return;
+        }
+
+        using var harness = new GuestStubTests.GuestStubHarness(fallback =>
+            DirectExecutionBackend.TryEmitGuestQueryStub(DirectExecutionBackend.ClockGettimeStubNid, fallback)!);
+        var memory = new GuestMutexStubTests.DirectMemory();
+        var time = memory.Allocate(16);
+        var sequence = (long*)(GuestClockHold.NativeState + GuestClockHold.NativeSequenceOffset);
+        var paused = (long*)(GuestClockHold.NativeState + GuestClockHold.NativePausedOffset);
+        var savedSequence = *sequence;
+        var savedPaused = *paused;
+        try
+        {
+            *sequence = savedSequence | 1;
+            Assert.Equal(Sentinel, harness.Call(4, time, 0, 0, 0));
+            *sequence = savedSequence & ~1L;
+            *paused = 1;
+            Assert.Equal(Sentinel, harness.Call(4, time, 0, 0, 0));
+        }
+        finally
+        {
+            *paused = savedPaused;
+            *sequence = savedSequence;
+        }
+
+        Assert.Equal(0UL, harness.Call(4, time, 0, 0, 0));
+    }
+
+    [Theory]
+    [InlineData(DirectExecutionBackend.SchedYieldStubNid)]
+    [InlineData(DirectExecutionBackend.PosixPthreadYieldStubNid)]
+    [InlineData(DirectExecutionBackend.PthreadYieldStubNid)]
+    public void TheYieldStubsReturnZero(string nid)
+    {
+        if (!NativeWindows)
+        {
+            return;
+        }
+
+        using var harness = new GuestStubTests.GuestStubHarness(fallback => DirectExecutionBackend.TryEmitGuestQueryStub(nid, fallback)!);
+        for (var iteration = 0; iteration < 20; iteration++)
+        {
+            Assert.Equal(0UL, harness.Call(0, 0, 0, 0, 0));
+        }
+    }
+
+    [Theory]
+    [InlineData(DirectExecutionBackend.PosixPthreadOnceStubNid)]
+    [InlineData(DirectExecutionBackend.PthreadOnceStubNid)]
+    public void TheOnceStubAnswersOnlyACompletedOnce(string nid)
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        {
+            return;
+        }
+
+        using var harness = new GuestStubTests.GuestStubHarness(fallback => DirectExecutionBackend.TryEmitGuestQueryStub(nid, fallback)!);
+        var manager = CreateManager();
+        var memory = new GuestMutexStubTests.DirectMemory();
+        var once = memory.Allocate(16);
+        const ulong routine = 0x1000;
+        *(int*)once = DirectExecutionBackend.PthreadOnceDoneState;
+        Assert.Equal(0UL, Dispatch(manager, memory, nid, once, routine));
+        Assert.Equal(0UL, harness.Call(once, routine, 0, 0, 0));
+        Assert.Equal(Sentinel, harness.Call(once, 0, 0, 0, 0));
+        Assert.Equal(Sentinel, harness.Call(0, routine, 0, 0, 0));
+        foreach (var state in new[] { 0, 1 })
+        {
+            *(int*)once = state;
+            Assert.Equal(Sentinel, harness.Call(once, routine, 0, 0, 0));
+        }
+    }
+
     private static void WriteUnit(byte* region, int index, uint value, bool wide)
     {
         if (wide)

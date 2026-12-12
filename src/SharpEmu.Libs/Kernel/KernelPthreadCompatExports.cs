@@ -823,6 +823,8 @@ public static class KernelPthreadCompatExports
     [ThreadStatic]
     private static int _cancelState;
 
+    internal static bool IsCancellationEnabled => _cancelState == 0;
+
     [SysAbiExport(
         Nid = "lZzFeSxPl08",
         ExportName = "pthread_setcancelstate",

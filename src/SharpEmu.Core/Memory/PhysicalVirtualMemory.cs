@@ -1654,6 +1654,55 @@ public sealed unsafe class PhysicalVirtualMemory : IVirtualMemory, IGuestMemoryA
         }
     }
 
+    public bool TryAllowExecute(ulong address, ulong size)
+    {
+        if (size == 0 || size > ulong.MaxValue - address)
+        {
+            return false;
+        }
+
+        _gate.EnterWriteLock();
+        try
+        {
+            if (_backedSpace is null)
+            {
+                return true;
+            }
+
+            var end = address + size;
+            var searchStart = 0;
+            var searchEnd = _regions.Count;
+            while (searchStart < searchEnd)
+            {
+                var middle = searchStart + (searchEnd - searchStart) / 2;
+                if (_regions[middle].VirtualAddress <= address)
+                    searchStart = middle + 1;
+                else
+                    searchEnd = middle;
+            }
+
+            for (var index = Math.Max(0, searchStart - 1); index < _regions.Count; index++)
+            {
+                var region = _regions[index];
+                if (region.VirtualAddress >= end)
+                    break;
+                if (!region.IsBackedView || region.IsExecutable ||
+                    region.VirtualAddress + region.Size <= address)
+                    continue;
+                if (!_backedSpace.TryAllowExecute(region.VirtualAddress, region.Size))
+                    return false;
+                region.IsExecutable = true;
+                region.Protection = HostMemory.PAGE_EXECUTE_READWRITE;
+            }
+
+            return true;
+        }
+        finally
+        {
+            _gate.ExitWriteLock();
+        }
+    }
+
     public bool TryClearBacking(ulong offset, ulong size)
     {
         _gate.EnterWriteLock();

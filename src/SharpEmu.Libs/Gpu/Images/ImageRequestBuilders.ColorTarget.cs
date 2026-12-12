@@ -192,9 +192,9 @@ public static partial class ImageRequestBuilders
             throw SubmissionScheduler.Fatal($"A 1D render target has a nonzero height: height={words.Height}.");
         }
 
-        if (!volume && words.Depth != 0)
+        if (is1D && words.Depth + 1 > view.ImageLayers)
         {
-            throw SubmissionScheduler.Fatal($"A render target that is not 3D has a nonzero depth: depth={words.Depth}.");
+            view = view with { ImageLayers = words.Depth + 1 };
         }
 
         if (is1D && samples != 1)
@@ -223,7 +223,8 @@ public static partial class ImageRequestBuilders
         var standard4 = tileMode == GuestTileMode.Standard4KB;
         var standard64 = tileMode == GuestTileMode.Standard64KB;
         var depthTile = tileMode == GuestTileMode.Depth;
-        var textureTile = standard256 || standard4 || standard64 || depthTile;
+        var xorTile = tileMode is GuestTileMode.Display4KBXor or GuestTileMode.Display64KBXor or GuestTileMode.Standard4KBXor;
+        var textureTile = standard256 || standard4 || standard64 || depthTile || xorTile;
         bool tiled;
         switch (tileMode)
         {
@@ -231,6 +232,9 @@ public static partial class ImageRequestBuilders
             case GuestTileMode.Standard256B:
             case GuestTileMode.Standard4KB:
             case GuestTileMode.Standard64KB:
+            case GuestTileMode.Display4KBXor:
+            case GuestTileMode.Display64KBXor:
+            case GuestTileMode.Standard4KBXor:
             case GuestTileMode.Depth:
             case GuestTileMode.RenderTarget:
                 tiled = tileMode != GuestTileMode.Linear;
@@ -264,12 +268,13 @@ public static partial class ImageRequestBuilders
         }
 
         var transferFormat = ImageDescription.RenderTargetTransferFormat(bytesPerElement);
+        var baseAddress = ImageDescription.SplitPipeBankXor(tileMode, words.BaseAddress, out var pipeBankXor);
         TileTextureBlockLayout textureTileLayout = default;
         if (textureTile &&
             (!TileGeometry.TryGetTextureBlockLayout(transferFormat, tileMode, volume, out textureTileLayout) ||
-             (words.BaseAddress & (textureTileLayout.Block.BlockSize - 1UL)) != 0 ||
+             (baseAddress & (textureTileLayout.Block.BlockSize - 1UL)) != 0 ||
              words.FmaskCompression || words.FmaskCompressionDisabled || words.FmaskOneFragment || words.FastClear || words.DccEnabled ||
-             words.CmaskAddress != 0 || words.FmaskAddress != 0 || words.DccAddress != 0 || words.DataWriteOnDccClearToRegister))
+             words.DccAddress != 0 || words.DataWriteOnDccClearToRegister))
         {
             throw SubmissionScheduler.Fatal(
                 $"The texture-tiled render target is not supported: address=0x{words.BaseAddress:X16} tile={(uint)tileMode} info=0x{words.Info:X8} " +
@@ -362,6 +367,8 @@ public static partial class ImageRequestBuilders
 
         if (!volume)
         {
+            // A 2D attachment needs the array prefix through CB_COLOR_VIEW.SLICE_MAX. MIP0_DEPTH
+            // can describe trailing layers that the current view does not access.
             backingSize = size * view.ImageLayers;
         }
 
@@ -370,7 +377,7 @@ public static partial class ImageRequestBuilders
             throw SubmissionScheduler.Fatal($"The render-target backing is empty: address=0x{words.BaseAddress:X16}.");
         }
 
-        if (!new GuestSpan(words.BaseAddress, backingSize).IsValid)
+        if (!new GuestSpan(baseAddress, backingSize).IsValid)
         {
             throw SubmissionScheduler.Fatal($"The render-target backing range is invalid: address=0x{words.BaseAddress:X16} size=0x{backingSize:X}.");
         }
@@ -395,7 +402,7 @@ public static partial class ImageRequestBuilders
         }
 
         var description = ImageDescription.Create();
-        description.Data = new GuestSpan(words.BaseAddress, backingSize);
+        description.Data = new GuestSpan(baseAddress, backingSize);
         description.PixelFormat = targetFormat.HostFormat;
         description.GuestFormat = transferFormat;
         description.Type = imageType;
@@ -405,6 +412,7 @@ public static partial class ImageRequestBuilders
         description.BytesPerBlock = bytesPerElement;
         description.Samples = samples;
         description.TileMode = tileMode;
+        description.PipeBankXor = pipeBankXor;
         var hasDcc = words.DccEnabled && words.DccAddress != 0;
         if (hasDcc)
         {
@@ -489,7 +497,7 @@ public static partial class ImageRequestBuilders
         }
         if (normalizedDepth != 0) ReportNormalizedSliceRange(normalizedDepth);
         return new ColorTargetResolution(
-            request, words.BaseAddress, backingSize, viewExtent, words.MipLevel, view.BaseLayer, samples, targetFormat.ExportMapping,
+            request, baseAddress, backingSize, viewExtent, words.MipLevel, view.BaseLayer, samples, targetFormat.ExportMapping,
             clearSupported, fixedClearSupported, clearValue);
     }
 }

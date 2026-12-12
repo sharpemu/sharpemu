@@ -12,6 +12,8 @@ namespace SharpEmu.Libs.Gpu.Pipelines;
 // The pixel stage's static inputs: interpolators, system inputs and the color targets it exports to.
 public static class PixelStageInputResolver
 {
+    private const uint PointSpriteTextureBit = 1u << 17;
+    private static int _pointSpriteReported;
     private const uint InputPerspectiveSample = 0x0001;
     private const uint InputPerspectiveCenter = 0x0002;
     private const uint InputPerspectiveCentroid = 0x0004;
@@ -41,7 +43,8 @@ public static class PixelStageInputResolver
     {
         var enable = shaderInterface.PixelInputEnable;
         var address = shaderInterface.PixelInputAddress;
-        if ((enable & ~SupportedInputBits) != 0 || (address & ~SupportedInputBits) != 0 || enable != address)
+        // SPI_PS_INPUT_ADDR lays out the VGPRs, including slots reserved for disabled inputs.
+        if ((address & ~SupportedInputBits) != 0 || (enable & ~address) != 0)
         {
             throw SubmissionScheduler.Fatal(
                 $"The pixel input registers are not supported: shader=0x{shaderAddress:X16} enable=0x{enable:X8} address=0x{address:X8}.");
@@ -101,6 +104,11 @@ public static class PixelStageInputResolver
             interpolators[(int)index] = (shaderInterface.PixelInterpolatorWritten & (1u << (int)index)) != 0
                 ? shaderInterface.PixelInterpolatorSettings[index]
                 : index;
+            if ((interpolators[(int)index] & PointSpriteTextureBit) != 0 && Interlocked.Exchange(ref _pointSpriteReported, 1) == 0)
+            {
+                Console.Error.WriteLine(
+                    $"[GPU][WARN] Point sprite texture coordinates are not emulated; point draws read the interpolated parameter: shader=0x{shader.CodeAddress:X16} input={index} setting=0x{interpolators[(int)index]:X8}.");
+            }
         }
 
         Span<byte> outputModes = stackalloc byte[PixelInputInfo.TargetCount];
@@ -119,7 +127,7 @@ public static class PixelStageInputResolver
             SystemInputBase = CountSystemInputRegisters(shaderInterface, shader.CodeAddress),
             CustomInterpolationMask = customMask,
             PerspectiveCenterRegister = (activeInputs & InputPerspectiveCenter) != 0
-                ? ((activeInputs & InputPerspectiveSample) != 0 ? 2u : 0u)
+                ? ((shaderInterface.PixelInputAddress & InputPerspectiveSample) != 0 ? 2u : 0u)
                 : PixelInputInfo.NoPerspectiveCenterRegister,
             TargetExportFormats = shaderInterface.TargetOutputModes.ToArray(),
             ScratchDwords = shader.ScratchDwords,

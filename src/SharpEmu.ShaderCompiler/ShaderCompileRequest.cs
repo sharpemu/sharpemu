@@ -79,7 +79,8 @@ public readonly record struct MeshShaderConfiguration(
     // A culled primitive gets the degenerate indices (0, 0, 0), which cover no sample, instead of a
     // CullPrimitiveEXT output: chosen when that output's storage is all that keeps the program over the
     // device's output memory limit.
-    bool CullsByDegenerateIndices = false)
+    bool CullsByDegenerateIndices = false,
+    uint ExportRingItemSize = 4)
 {
     public static uint[] ParameterLocations(Gen5ShaderProgram program, int requiredOutputCount) =>
         program.Instructions.Select(instruction => instruction.Control).OfType<Gen5ExportControl>()
@@ -423,6 +424,7 @@ public sealed class ShaderCompileRequest
     public bool PixelPerPixelSampleInputs { get; init; }
     // The program reads its sample inputs at sample 0's programmed location (PixelSampleZero); zero is the pixel center.
     public ulong PixelSampleZeroState { get; init; }
+    public bool PixelProvokingVertexLast { get; init; }
     // SPI_BARYC_CNTL.FRONT_FACE_ALL_BITS: FRONT_FACE reads as all bits for a front face and zero for a back face, else as
     // +1.0 and -1.0.
     public bool PixelFrontFaceAllBits { get; init; }

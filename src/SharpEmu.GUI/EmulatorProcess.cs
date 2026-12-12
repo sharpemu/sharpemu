@@ -92,6 +92,8 @@ internal sealed class EmulatorProcess : IDisposable
     /// </summary>
     public bool SandboxEnabled { get; set; } = SandboxLaunchPolicy.GuiDefault;
 
+    internal string? HomebrewModulePath { get; init; }
+
     public void Start(string exePath, IReadOnlyList<string> arguments, string? workingDirectory,
         IReadOnlyDictionary<string, string?>? environment = null)
     {
@@ -134,7 +136,7 @@ internal sealed class EmulatorProcess : IDisposable
                 // SHARPEMU_VK_DISABLE_IMPLICITS also needs the Vulkan loader configured in the
                 // child's environment; undo those variables along with the game's own.
                 if (SharpEmu.Libs.VideoOut.RenderDocCapture.ApplyVulkanLoaderEnvironment())
-                    loaderVariables = ["VK_LOADER_DEBUG", "VK_LOADER_LAYERS_DISABLE", "VK_LOADER_LAYERS_ALLOW"];
+                    loaderVariables = ["VK_LOADER_LAYERS_DISABLE", "VK_LOADER_LAYERS_ALLOW"];
                 if (OperatingSystem.IsWindows()) StartWindows(exePath, arguments, workingDirectory);
                 else StartFallback(exePath, arguments, workingDirectory);
             }
@@ -322,7 +324,10 @@ internal sealed class EmulatorProcess : IDisposable
                     arguments.LastOrDefault(static argument => !argument.StartsWith("--", StringComparison.Ordinal)),
                     null,
                     arguments,
-                    Environment.GetEnvironmentVariable));
+                    Environment.GetEnvironmentVariable)
+                {
+                    HomebrewModulePath = HomebrewModulePath,
+                });
             }
 
             // The sandboxed child's pipe ends are not inheritable until the CreateProcessW call below (InheritListedHandles).

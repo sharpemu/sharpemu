@@ -314,6 +314,7 @@ public static class KernelExports
     {
         var value = ctx[CpuRegister.Rdi];
         // Run cleanup on the still-executable thread before unwinding it.
+        KernelPosixCompatExports.RunCleanupHandlers(ctx);
         LibcInternal.LibcInternalExports.RunThreadAtexitDestructors(ctx);
         KernelPthreadExtendedCompatExports.RunThreadLocalDestructors(ctx);
         KernelMemoryCompatExports.RunThreadDtors(ctx);
@@ -330,6 +331,7 @@ public static class KernelExports
     public static int PosixPthreadExit(CpuContext ctx)
     {
         var value = ctx[CpuRegister.Rdi];
+        KernelPosixCompatExports.RunCleanupHandlers(ctx);
         LibcInternal.LibcInternalExports.RunThreadAtexitDestructors(ctx);
         KernelPthreadExtendedCompatExports.RunThreadLocalDestructors(ctx);
         KernelMemoryCompatExports.RunThreadDtors(ctx);
@@ -412,6 +414,13 @@ public static class KernelExports
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libc")]
     public static int Fstat(CpuContext ctx) => KernelMemoryCompatExports.PosixFstat(ctx);
+
+    [SysAbiExport(
+        Nid = "A0O5kF5x4LQ",
+        ExportName = "_fstat",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libKernel")]
+    public static int FstatUnderscore(CpuContext ctx) => KernelMemoryCompatExports.PosixFstat(ctx);
 
     [SysAbiExport(
         Nid = "hcuQgD53UxM",
@@ -517,6 +526,78 @@ public static class KernelExports
     private static bool ShouldTracePthread()
     {
         return string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_LOG_PTHREADS"), "1", StringComparison.Ordinal);
+    }
+
+    private const int NotificationMessageOffset = 0x2D;
+    private const int NotificationMessageBytes = 3075;
+    private static readonly nint _sandboxRandomWord = AllocateGuestString("sharpemusb");
+
+    private static nint AllocateGuestString(string text)
+    {
+        var bytes = System.Text.Encoding.ASCII.GetBytes(text + "\0");
+        var memory = System.Runtime.InteropServices.Marshal.AllocHGlobal(bytes.Length);
+        System.Runtime.InteropServices.Marshal.Copy(bytes, 0, memory, bytes.Length);
+        return memory;
+    }
+
+    [SysAbiExport(
+        Nid = "9JYNqN6jAKI",
+        ExportName = "sceKernelDebugOutText",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libKernel")]
+    public static int KernelDebugOutText(CpuContext ctx)
+    {
+        var channel = unchecked((int)ctx[CpuRegister.Rdi]);
+        if (ctx[CpuRegister.Rsi] == 0 ||
+            !KernelMemoryCompatExports.TryReadNullTerminatedUtf8(ctx, ctx[CpuRegister.Rsi], 4096, out var text))
+        {
+            ctx[CpuRegister.Rax] = unchecked((ulong)(int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
+        }
+
+        Console.Error.Write($"[GUEST][DEBUG:{channel}] {text}");
+        if (!text.EndsWith('\n'))
+        {
+            Console.Error.WriteLine();
+        }
+
+        ctx[CpuRegister.Rax] = 0;
+        return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
+    [SysAbiExport(
+        Nid = "zl7hupSO0C0",
+        ExportName = "sceKernelSendNotificationRequest",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libKernel")]
+    public static int KernelSendNotificationRequest(CpuContext ctx)
+    {
+        var request = ctx[CpuRegister.Rsi];
+        var size = ctx[CpuRegister.Rdx];
+        if (request == 0 || size <= NotificationMessageOffset)
+        {
+            ctx[CpuRegister.Rax] = unchecked((ulong)(int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
+        }
+
+        var limit = (int)Math.Min(size - NotificationMessageOffset, (ulong)NotificationMessageBytes);
+        var text = KernelMemoryCompatExports.TryReadNullTerminatedUtf8(ctx, request + NotificationMessageOffset, limit, out var message)
+            ? message
+            : string.Empty;
+        Console.Error.WriteLine($"[GUEST][NOTIFY] {text}");
+        ctx[CpuRegister.Rax] = 0;
+        return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
+    [SysAbiExport(
+        Nid = "JGfTMBOdUJo",
+        ExportName = "sceKernelGetFsSandboxRandomWord",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libKernel")]
+    public static int KernelGetFsSandboxRandomWord(CpuContext ctx)
+    {
+        ctx[CpuRegister.Rax] = unchecked((ulong)_sandboxRandomWord);
+        return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
 
     [SysAbiExport(

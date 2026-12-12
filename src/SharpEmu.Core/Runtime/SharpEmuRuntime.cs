@@ -4,6 +4,7 @@
 using SharpEmu.Core;
 using SharpEmu.Core.Cpu;
 using SharpEmu.Core.Cpu.Disasm;
+using SharpEmu.Core.Cpu.Native;
 using SharpEmu.Core.Loader;
 using SharpEmu.Core.Mods;
 using SharpEmu.Core.Memory;
@@ -48,6 +49,7 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
     private readonly int _systemLanguage;
     private readonly string? _executableRelativePath;
     private readonly string? _modsDirectory;
+    private readonly bool _disableHomebrew;
     private readonly object _dynamicModuleGate = new();
     private bool _disposed;
 
@@ -72,7 +74,8 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         GuestGpuMemory? gpuMemory = null,
         int systemLanguage = 1,
         string? executableRelativePath = null,
-        string? modsDirectory = null)
+        string? modsDirectory = null,
+        bool disableHomebrew = false)
     {
         _gpuMemory = gpuMemory;
         _selfLoader = selfLoader ?? throw new ArgumentNullException(nameof(selfLoader));
@@ -93,6 +96,7 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         _systemLanguage = systemLanguage;
         _executableRelativePath = executableRelativePath;
         _modsDirectory = modsDirectory;
+        _disableHomebrew = disableHomebrew;
     }
 
     public static ISharpEmuRuntime CreateDefault(SharpEmuRuntimeOptions options = default)
@@ -145,7 +149,8 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
             fileSystem,
             gpuMemory,
             options.SystemLanguage ?? 1,
-            modsDirectory: options.ModsDirectory);
+            modsDirectory: options.ModsDirectory,
+            disableHomebrew: options.DisableHomebrew);
     }
 
     public SelfImage LoadImage(string ebootPath) => LoadImage(ebootPath, null);
@@ -217,8 +222,23 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         NpUniversalDataSystemExports.ResetRuntimeState();
         KernelModuleRegistry.Reset();
         var image = LoadImage(normalizedEbootPath, _executableRelativePath is null ? null : app0Root);
+        var requiresSharedLibc = HomebrewSupport.RequiresSharedLibc(image.IsHomebrew, gameImagePath);
+        if (requiresSharedLibc)
+        {
+            if (_disableHomebrew)
+            {
+                throw new HomebrewDisabledException();
+            }
+
+            var libcPath = HomebrewSupport.LibcPath;
+            if (!File.Exists(libcPath))
+            {
+                throw new HomebrewModuleMissingException(libcPath);
+            }
+        }
+
         VideoOutExports.ConfigureApplicationInfo(image.Title, image.TitleId, image.Version,
-            proMode: ConsoleHardware.IsPro && image.SupportsPs5Pro);
+            proMode: ConsoleHardware.IsPro && image.SupportsPs5Pro, homebrew: image.IsHomebrew);
         KernelMemoryCompatExports.ConfigureApplicationInfo(image.TitleId);
         KernelMemoryCompatExports.ConfigureTitleMemory(_virtualMemory as IGuestBackedSpace, image.MemoryBudget);
         AddcontEntitlements.ConfigureConceptId(image.ConceptId);
@@ -241,7 +261,8 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         HleDataSymbols.ConfigureProcessImageName(processImageName);
         MergeKnownHleDataSymbols(activeRuntimeSymbols);
         var loadedModuleImages = LoadAdjacentSceModules(_executableRelativePath is null ? ebootPath : Path.Combine(app0Root, "eboot.bin"),
-            image, activeImportStubs, activeRuntimeSymbols);
+            image, activeImportStubs, activeRuntimeSymbols, useInstalledHomebrewLibc: requiresSharedLibc && NeedsPayloadLibc(image));
+        ConfigurePayloadLibcModule(image, loadedModuleImages);
         RebindImportedDataSymbols(image, loadedModuleImages, activeRuntimeSymbols);
         KernelModuleRegistry.ConfigureModuleLoader(modulePath => LoadRequestedAppModule(
             modulePath,
@@ -815,7 +836,8 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         string ebootPath,
         SelfImage mainImage,
         IDictionary<ulong, string> importStubs,
-        IDictionary<string, ulong> runtimeSymbols)
+        IDictionary<string, ulong> runtimeSymbols,
+        bool useInstalledHomebrewLibc)
     {
         var loadedImages = new List<LoadedModuleImage>();
         var ebootDirectory = Path.GetDirectoryName(ebootPath);
@@ -826,27 +848,22 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
 
         var moduleDirectories = new[]
         {
-            (Path: Path.Combine(ebootDirectory, "sce_module"), StartAtBoot: true, LinkedOnly: false, SearchOption: SearchOption.TopDirectoryOnly),
-            (Path: Path.Combine(ebootDirectory, "sce_modules"), StartAtBoot: true, LinkedOnly: false, SearchOption: SearchOption.TopDirectoryOnly),
-            (Path: Path.Combine(ebootDirectory, "Media", "Modules"), StartAtBoot: true, LinkedOnly: false, SearchOption: SearchOption.TopDirectoryOnly),
+            (Path: Path.Combine(ebootDirectory, "sce_module"), StartAtBoot: true, LinkedOnly: false, NeededOnly: true, SearchOption: SearchOption.TopDirectoryOnly),
+            (Path: Path.Combine(ebootDirectory, "sce_modules"), StartAtBoot: true, LinkedOnly: false, NeededOnly: true, SearchOption: SearchOption.TopDirectoryOnly),
+            (Path: Path.Combine(ebootDirectory, "Media", "Modules"), StartAtBoot: true, LinkedOnly: false, NeededOnly: false, SearchOption: SearchOption.TopDirectoryOnly),
             // A linked PRX can be beside eboot.bin. Load only the app-root modules
             // named by the main image at boot, after the normal module directories
             // they may depend on. Map the other app-root modules so
             // sceKernelLoadStartModule can start them later.
-            (Path: ebootDirectory, StartAtBoot: true, LinkedOnly: true, SearchOption: SearchOption.TopDirectoryOnly),
-            (Path: ebootDirectory, StartAtBoot: false, LinkedOnly: false, SearchOption: SearchOption.TopDirectoryOnly),
+            (Path: ebootDirectory, StartAtBoot: true, LinkedOnly: true, NeededOnly: false, SearchOption: SearchOption.TopDirectoryOnly),
+            (Path: ebootDirectory, StartAtBoot: false, LinkedOnly: false, NeededOnly: false, SearchOption: SearchOption.TopDirectoryOnly),
             // Unity native plugins are loaded later through sceKernelLoadStartModule. Map
             // them up front so the HLE loader can return a real module handle and dlsym
             // can resolve their exports, but defer DT_INIT until the guest requests them.
-            (Path: Path.Combine(ebootDirectory, "Media", "Plugins"), StartAtBoot: false, LinkedOnly: false, SearchOption: SearchOption.TopDirectoryOnly),
+            (Path: Path.Combine(ebootDirectory, "Media", "Plugins"), StartAtBoot: false, LinkedOnly: false, NeededOnly: false, SearchOption: SearchOption.TopDirectoryOnly),
         }
         .Where(entry => Directory.Exists(entry.Path) || GameFileOverlay.IsDirectory(entry.Path))
         .ToArray();
-
-        if (moduleDirectories.Length == 0)
-        {
-            return loadedImages;
-        }
 
         var allModulePaths = moduleDirectories
             .SelectMany(directory => (Directory.Exists(directory.Path)
@@ -855,7 +872,7 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
                 .Distinct(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)
                 .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
                 .Where(path => !directory.LinkedOnly || IsMainImageLinkedModule(path, mainImage.ImportedModuleNames))
-                .Select(path => (Path: path, directory.StartAtBoot)))
+                .Select(path => (Path: path, directory.StartAtBoot, directory.NeededOnly)))
             .Where(entry =>
             {
                 var extension = Path.GetExtension(entry.Path);
@@ -868,7 +885,8 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
 
         var modulePaths = allModulePaths
             .Where(entry => ShouldPreloadModule(entry.Path))
-            .ToArray();
+            .ToList();
+        var installedLibc = useInstalledHomebrewLibc ? HomebrewSupport.LibcPath : null;
         var skippedModules = allModulePaths
             .Where(entry => !ShouldPreloadModule(entry.Path))
             .Select(entry => Path.GetFileName(entry.Path))
@@ -879,62 +897,94 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
             Console.Error.WriteLine($"[RUNTIME] Skipping {skippedModules.Length} core module(s): {string.Join(", ", skippedModules)}");
         }
 
-        if (modulePaths.Length == 0)
+        if (installedLibc is not null && File.Exists(installedLibc) &&
+            !modulePaths.Any(entry => string.Equals(entry.Path, installedLibc, StringComparison.OrdinalIgnoreCase)))
+        {
+            modulePaths.Add((installedLibc, StartAtBoot: true, NeededOnly: true));
+        }
+
+        if (modulePaths.Count == 0)
         {
             return loadedImages;
         }
 
         Console.Error.WriteLine($"[RUNTIME] Module search directories: {string.Join(", ", moduleDirectories.Select(entry => entry.Path))}");
-        Console.Error.WriteLine($"[RUNTIME] Loading {modulePaths.Length} module(s)...");
+        Console.Error.WriteLine($"[RUNTIME] Loading {modulePaths.Count} module(s)...");
         var loadedModules = 0;
         var failedModules = 0;
         var mergedImportCount = 0;
         var mergedSymbolCount = 0;
-        foreach (var moduleEntry in modulePaths)
+        var neededModuleNames = new List<string>(mainImage.ImportedModuleNames);
+        var pendingModules = modulePaths;
+        for (var progressed = true; progressed && pendingModules.Count != 0;)
         {
-            var modulePath = moduleEntry.Path;
-            try
+            progressed = false;
+            foreach (var moduleEntry in pendingModules.ToArray())
             {
-                var sourcePath = GameFileOverlay.ResolveFile(modulePath);
-                var fileInfo = new FileInfo(sourcePath);
-                if (!fileInfo.Exists || fileInfo.Length <= 0 || fileInfo.Length > int.MaxValue)
+                if (moduleEntry.NeededOnly && !IsMainImageLinkedModule(moduleEntry.Path, neededModuleNames))
                 {
-                    failedModules++;
                     continue;
                 }
 
-                var moduleBytes = GC.AllocateUninitializedArray<byte>((int)fileInfo.Length);
-                using (var stream = File.OpenRead(sourcePath))
+                pendingModules.Remove(moduleEntry);
+                progressed = true;
+                var modulePath = moduleEntry.Path;
+                if (modulePath == installedLibc && loadedImages.Any(IsPayloadLibc))
                 {
-                    stream.ReadExactly(moduleBytes);
+                    continue;
                 }
 
-                var moduleImage = _selfLoader.LoadAdditional(
-                    moduleBytes.AsSpan(),
-                    _virtualMemory,
-                    _moduleManager,
-                    _fileSystem,
-                    Path.GetDirectoryName(modulePath),
-                    Path.GetFileName(modulePath));
+                try
+                {
+                    var sourcePath = GameFileOverlay.ResolveFile(modulePath);
+                    var fileInfo = new FileInfo(sourcePath);
+                    if (!fileInfo.Exists || fileInfo.Length <= 0 || fileInfo.Length > int.MaxValue)
+                    {
+                        failedModules++;
+                        continue;
+                    }
 
-                mergedImportCount += MergeImportStubs(importStubs, moduleImage.ImportStubs, modulePath);
-                mergedSymbolCount += MergeRuntimeSymbols(runtimeSymbols, moduleImage.RuntimeSymbols);
-                var moduleHandle = RegisterLoadedModule(modulePath, moduleImage, isMain: false, isSystemModule: false);
-                var moduleName = Path.GetFileName(modulePath);
-                var startAtBoot = moduleEntry.StartAtBoot ||
-                    string.Equals(moduleName, "libfmod.prx", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(moduleName, "libfmodstudio.prx", StringComparison.OrdinalIgnoreCase);
-                loadedImages.Add(new LoadedModuleImage(modulePath, moduleImage, moduleHandle, startAtBoot));
-                loadedModules++;
+                    var moduleBytes = GC.AllocateUninitializedArray<byte>((int)fileInfo.Length);
+                    using (var stream = File.OpenRead(sourcePath))
+                    {
+                        stream.ReadExactly(moduleBytes);
+                    }
 
-                Console.Error.WriteLine(
-                    $"[RUNTIME] Loaded module {Path.GetFileName(modulePath)}: entry=0x{moduleImage.EntryPoint:X16}, imports={moduleImage.ImportStubs.Count}, symbols={moduleImage.RuntimeSymbols.Count}");
+                    var moduleImage = _selfLoader.LoadAdditional(
+                        moduleBytes.AsSpan(),
+                        _virtualMemory,
+                        _moduleManager,
+                        _fileSystem,
+                        Path.GetDirectoryName(modulePath),
+                        Path.GetFileName(modulePath));
+
+                    mergedImportCount += MergeImportStubs(importStubs, moduleImage.ImportStubs, modulePath);
+                    mergedSymbolCount += MergeRuntimeSymbols(runtimeSymbols, moduleImage.RuntimeSymbols);
+                    var moduleHandle = RegisterLoadedModule(modulePath, moduleImage, isMain: false, isSystemModule: false);
+                    var moduleName = Path.GetFileName(modulePath);
+                    var startAtBoot = moduleEntry.StartAtBoot ||
+                        string.Equals(moduleName, "libfmod.prx", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(moduleName, "libfmodstudio.prx", StringComparison.OrdinalIgnoreCase);
+                    loadedImages.Add(new LoadedModuleImage(modulePath, moduleImage, moduleHandle, startAtBoot));
+                    loadedModules++;
+                    neededModuleNames.AddRange(moduleImage.ImportedModuleNames);
+
+                    Console.Error.WriteLine(
+                        $"[RUNTIME] Loaded module {Path.GetFileName(modulePath)}: entry=0x{moduleImage.EntryPoint:X16}, imports={moduleImage.ImportStubs.Count}, symbols={moduleImage.RuntimeSymbols.Count}");
+                }
+                catch (Exception ex)
+                {
+                    failedModules++;
+                    Console.Error.WriteLine($"[RUNTIME] Module load failed: {modulePath} ({ex.GetType().Name}: {ex.Message})");
+                }
             }
-            catch (Exception ex)
-            {
-                failedModules++;
-                Console.Error.WriteLine($"[RUNTIME] Module load failed: {modulePath} ({ex.GetType().Name}: {ex.Message})");
-            }
+        }
+
+        if (pendingModules.Count != 0)
+        {
+            Console.Error.WriteLine(
+                $"[RUNTIME] Not loading {pendingModules.Count} module(s) at boot because no loaded image names them as needed modules: " +
+                string.Join(", ", pendingModules.Select(entry => Path.GetFileName(entry.Path))));
         }
 
         Console.Error.WriteLine(
@@ -1089,6 +1139,24 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         foreach (var entry in source)
         {
             destination.Add(entry);
+        }
+    }
+
+    private static bool NeedsPayloadLibc(SelfImage image) =>
+        image.ImportedModuleNames.Contains(HomebrewSupport.LibcModuleName, StringComparer.OrdinalIgnoreCase) &&
+        !image.ImportedModuleNames.Contains("libc", StringComparer.OrdinalIgnoreCase);
+
+    private static bool IsPayloadLibc(LoadedModuleImage module) =>
+        string.Equals(Path.GetFileNameWithoutExtension(module.Path), HomebrewSupport.LibcModuleName, StringComparison.OrdinalIgnoreCase);
+
+    private static void ConfigurePayloadLibcModule(SelfImage mainImage, IReadOnlyList<LoadedModuleImage> loadedModuleImages)
+    {
+        var enabled = NeedsPayloadLibc(mainImage) && loadedModuleImages.Any(IsPayloadLibc);
+        DirectExecutionBackend.ConfigurePayloadLibcModule(enabled);
+        if (enabled)
+        {
+            Console.Error.WriteLine(
+                $"[RUNTIME] {HomebrewSupport.LibcFileName} serves the payload SDK libc imports.");
         }
     }
 

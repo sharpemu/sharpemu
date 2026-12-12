@@ -42,6 +42,7 @@
   "Page.GameCount.One": "ゲーム 1本",
   "Page.GameCount.Other": "ゲーム {0}本",
 
+  "Library.Badge.Homebrew": "Homebrew アプリケーション",
   "Library.SearchWatermark": "ライブラリを検索…",
   "Library.Versions.Title": "バージョンを選択",
   "Library.Versions.Description": "複数のバージョンがインストールされています。続行するバージョンを選択してください。",
@@ -238,6 +239,19 @@
   "Options.Section.Environment.Desc": "デバッグ用スイッチ、互換性の調整、オーディオ設定。",
   "Options.Section.About.Desc": "ビルド情報、アップデート、コミュニティへのリンク。",
 
+  "Options.Homebrew.Tab": "Homebrew",
+  "Options.Homebrew.Warning": "Homebrew のサポートは実験的です。信頼できる配布元からのみダウンロードしてください。Homebrew アプリには悪意のあるコードが含まれている場合があります。",
+  "Options.Homebrew.Execution": "Homebrew の実行",
+  "Options.Homebrew.Execution.Desc": "オフにすると、Homebrew アプリがライブラリとトロフィー一覧に表示されなくなります。同梱のデモは引き続き利用できます。",
+  "Options.Homebrew.LaunchDisabled": "このアプリを起動するには、設定 → Homebrew で Homebrew の実行をオンにしてください。",
+  "Options.Homebrew.LaunchMissingModule": "必要なモジュール libSceLibcInternal.prx が見つかりません。設定 → Homebrew からインストールしてください。",
+  "Options.Homebrew.Module.InstalledVersion": "インストール済みのバージョン {0}",
+  "Options.Homebrew.Module.Installed": "インストール済み（バージョン不明）",
+  "Options.Homebrew.Module.Missing": "モジュールファイルが見つかりません",
+  "Options.Homebrew.Module.Found": "モジュールファイルが見つかりました",
+  "Options.Homebrew.Module.Update": "更新を確認",
+  "Options.Homebrew.Module.Releases": "GitHub のリリース",
+  "Options.Homebrew.Module.Checking": "最新リリースを確認中…",
   "Common.On": "オン",
   "Common.Off": "オフ",
 

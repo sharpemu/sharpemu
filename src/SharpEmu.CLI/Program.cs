@@ -465,6 +465,19 @@ internal static partial class Program
                 result = runtime.Run(ebootPath);
                 Console.Error.WriteLine($"[DEBUG] Result: {result}");
             }
+            catch (HomebrewDisabledException)
+            {
+                Localization.Instance.Load(GuiSettings.Load().Language);
+                Log.Error(Localization.Instance.Get("Options.Homebrew.LaunchDisabled"));
+                return HomebrewSupport.DisabledExitCode;
+            }
+            catch (HomebrewModuleMissingException exception)
+            {
+                Localization.Instance.Load(GuiSettings.Load().Language);
+                var message = Localization.Instance.Get("Options.Homebrew.LaunchMissingModule");
+                Log.Error($"{message} ({exception.FileName})");
+                return HomebrewSupport.MissingModuleExitCode;
+            }
             catch (Exception ex)
             {
                 Console.Error.WriteLine($"[DEBUG] Exception: {ex}");
@@ -710,7 +723,10 @@ internal static partial class Program
                     _preparedLaunch?.Path,
                     _preparedLaunch?.LogFile,
                     args,
-                    Environment.GetEnvironmentVariable));
+                    Environment.GetEnvironmentVariable)
+                {
+                    HomebrewModulePath = _preparedLaunch?.Runtime.DisableHomebrew == false ? HomebrewSupport.LibcPath : null,
+                });
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidOperationException)
             {
@@ -1876,6 +1892,7 @@ internal static partial class Program
             CpuEngine = cpuEngine,
             SystemLanguage = systemLanguage,
             Ps5Pro = consolePro,
+            DisableHomebrew = !launcher.HomebrewEnabled,
             StrictDynlibResolution = strictDynlibResolution ?? configured.Settings.StrictDynlibResolution,
             ImportTraceLimit = importTraceLimit,
         };

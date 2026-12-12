@@ -42,6 +42,7 @@
   "Page.GameCount.One": "1 game",
   "Page.GameCount.Other": "{0} games",
 
+  "Library.Badge.Homebrew": "Homebrew-applicatie",
   "Library.SearchWatermark": "Zoeken in bibliotheek…",
   "Library.Versions.Title": "Versie kiezen",
   "Library.Versions.Description": "Er zijn meerdere versies geïnstalleerd. Kies er een om door te gaan.",
@@ -238,6 +239,19 @@
   "Options.Section.Environment.Desc": "Debugschakelaars, compatibiliteitsaanpassingen en audio-opties.",
   "Options.Section.About.Desc": "Buildgegevens, updates en communitylinks.",
 
+  "Options.Homebrew.Tab": "Homebrew",
+  "Options.Homebrew.Warning": "Ondersteuning voor homebrew is experimenteel. Download homebrew-apps alleen van bronnen die je vertrouwt. Ze kunnen schadelijke code bevatten.",
+  "Options.Homebrew.Execution": "Homebrew uitvoeren",
+  "Options.Homebrew.Execution.Desc": "Als je dit uitschakelt, worden homebrew-apps verborgen in de bibliotheek en trofeeënlijsten. De meegeleverde demo blijft beschikbaar.",
+  "Options.Homebrew.LaunchDisabled": "Schakel homebrew in via Instellingen → Homebrew om deze app te starten.",
+  "Options.Homebrew.LaunchMissingModule": "De vereiste module libSceLibcInternal.prx is niet gevonden. Installeer de module via Instellingen → Homebrew.",
+  "Options.Homebrew.Module.InstalledVersion": "Geïnstalleerde versie {0}",
+  "Options.Homebrew.Module.Installed": "Geïnstalleerd, versie onbekend",
+  "Options.Homebrew.Module.Missing": "Modulebestand niet gevonden",
+  "Options.Homebrew.Module.Found": "Modulebestand gevonden",
+  "Options.Homebrew.Module.Update": "Controleren op updates",
+  "Options.Homebrew.Module.Releases": "Releases op GitHub",
+  "Options.Homebrew.Module.Checking": "Controleren op de nieuwste release…",
   "Common.On": "Aan",
   "Common.Off": "Uit",
 

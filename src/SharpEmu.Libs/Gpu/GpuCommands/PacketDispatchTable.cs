@@ -18,6 +18,7 @@ public static class PacketDispatchTable
         table[PacketOpcode.Nop] = static (interpreter, in packet, payload) => interpreter.NopPacket(in packet, payload);
         table[PacketOpcode.SetBase] = static (interpreter, in packet, payload) => interpreter.SetBasePacket(in packet, payload);
         table[PacketOpcode.ClearState] = static (interpreter, in packet, payload) => interpreter.ClearStatePacket(in packet, payload);
+        table[PacketOpcode.ContextControl] = static (interpreter, in packet, payload) => interpreter.ContextControlPacket(in packet, payload);
         table[PacketOpcode.IndexBase] = static (interpreter, in packet, payload) => interpreter.IndexBasePacket(in packet, payload);
         table[PacketOpcode.IndexBufferSize] = static (interpreter, in packet, payload) => interpreter.IndexBufferSizePacket(in packet, payload);
         table[PacketOpcode.DispatchDirect] = static (interpreter, in packet, payload) => interpreter.DispatchDirectPacket(in packet, payload);
@@ -52,6 +53,7 @@ public static class PacketDispatchTable
         table[PacketOpcode.Rewind] = static (interpreter, in packet, payload) => interpreter.RewindPacket(in packet, payload);
         table[PacketOpcode.SetContextRegister] = static (interpreter, in packet, payload) => interpreter.SetContextRegisterPacket(in packet, payload);
         table[PacketOpcode.SetShaderRegister] = static (interpreter, in packet, payload) => interpreter.SetShaderRegisterPacket(in packet, payload);
+        table[PacketOpcode.SetShaderRegisterIndex] = static (interpreter, in packet, payload) => interpreter.SetShaderRegisterIndexPacket(in packet, payload);
         table[PacketOpcode.SetUserConfigRegister] = static (interpreter, in packet, payload) => interpreter.SetUserConfigRegisterPacket(in packet, payload);
         table[PacketOpcode.SetUserConfigRegisterIndex] = static (interpreter, in packet, payload) => interpreter.SetUserConfigRegisterPacket(in packet, payload);
         table[PacketOpcode.SetContextRegisterIndirect] = static (interpreter, in packet, payload) => interpreter.SetContextRegisterTablePacket(in packet, payload);

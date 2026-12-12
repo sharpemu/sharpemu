@@ -35,6 +35,8 @@ public static partial class KernelMemoryCompatExports
     private const int KernelReadOnlyFileSystem = unchecked((int)0x8002001E);
     private const int KernelFileAlreadyExists = unchecked((int)0x80020011);
     private const int KernelIsDirectory = unchecked((int)0x80020015);
+    private const int KernelBrokenPipe = unchecked((int)0x80020020);
+    private const int KernelDirectoryNotEmpty = unchecked((int)0x80020042);
     private const int O_TRUNC = 0x0400;
     private const int O_DIRECTORY = 0x00020000;
     private const int OrbisKernelMapFixed = 0x0010;
@@ -166,6 +168,10 @@ public static partial class KernelMemoryCompatExports
     // Start the address search outside the host memory regions.
     private static readonly ulong DefaultMapSearchBase =
         OperatingSystem.IsWindows() ? 0x1_0000_0000UL : 0x20_0000_0000UL;
+    private const ulong Gen5KernelPlacementBase = 0x2_0000_0000UL;
+
+    private static ulong GuestPlacementBase(CpuContext ctx) =>
+        ctx.TargetGeneration == Generation.Gen5 ? Gen5KernelPlacementBase : DefaultMapSearchBase;
     private static ulong _threadAtexitCountCallback;
     private static ulong _threadAtexitReportCallback;
     private static ulong _threadDtorsCallback;
@@ -228,6 +234,7 @@ public static partial class KernelMemoryCompatExports
     private sealed class OpenDirectory
     {
         public required string Path { get; init; }
+        public string? GuestPath { get; init; }
         public required string[] Entries { get; init; }
         public int NextIndex { get; set; }
     }
@@ -1455,16 +1462,7 @@ public static partial class KernelMemoryCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
         }
 
-        if (stream == 0)
-        {
-            Console.Error.Write(text);
-            Console.Error.Flush();
-        }
-        else
-        {
-            Console.Out.Write(text);
-            Console.Out.Flush();
-        }
+        GuestConsoleOutput.Write(text, isError: stream == 0);
 
         ctx[CpuRegister.Rax] = unchecked((ulong)text.Length);
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
@@ -1488,6 +1486,11 @@ public static partial class KernelMemoryCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
         }
 
+        return KernelOpenGuestPath(ctx, guestPath, flags);
+    }
+
+    private static int KernelOpenGuestPath(CpuContext ctx, string guestPath, int flags)
+    {
         if (IsRandomDevicePath(guestPath) && (flags & O_DIRECTORY) == 0)
         {
             var randomFd = (int)Interlocked.Increment(ref _nextFileDescriptor);
@@ -1572,6 +1575,7 @@ public static partial class KernelMemoryCompatExports
                     _openDirectories[directoryFd] = new OpenDirectory
                     {
                         Path = hostPath,
+                        GuestPath = NormalizeAbsoluteGuestPath(ApplyGuestWorkingDirectory(guestPath)),
                         Entries = EnumerateDirectoryEntries(hostPath),
                         NextIndex = 0
                     };
@@ -1690,6 +1694,11 @@ public static partial class KernelMemoryCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
         }
 
+        return KernelStatGuestPath(ctx, guestPath, statAddress);
+    }
+
+    private static int KernelStatGuestPath(CpuContext ctx, string guestPath, ulong statAddress)
+    {
         var hostPath = ResolveGuestPath(guestPath);
         var statCacheKey = GetNegativeStatCacheKey(guestPath);
         if (statCacheKey is not null && IsNegativeStatCached(statCacheKey))
@@ -1738,6 +1747,9 @@ public static partial class KernelMemoryCompatExports
             KernelReadOnlyFileSystem => 30,
             KernelFileAlreadyExists => 17,
             KernelIsDirectory => 21,
+            (int)OrbisGen2Result.ORBIS_GEN2_ERROR_TRY_AGAIN => 35,
+            KernelBrokenPipe => 32,
+            KernelDirectoryNotEmpty => 66,
             _ => notFoundErrno,
         };
         KernelRuntimeCompatExports.TrySetErrno(ctx, errno);
@@ -2349,6 +2361,13 @@ public static partial class KernelMemoryCompatExports
         }
     }
 
+    [SysAbiExport(
+        Nid = "JGMio+21L4c",
+        ExportName = "mkdir",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libKernel")]
+    public static int PosixMkdir(CpuContext ctx) => PosixPathResult(ctx, KernelMkdir(ctx));
+
     // sceKernelUtimes(path, const SceKernelTimeval times[2]): access time, then
     // modification time, each { int64 sec; int64 usec }. A null array means "now".
     [SysAbiExport(
@@ -2497,6 +2516,11 @@ public static partial class KernelMemoryCompatExports
                 return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_FOUND;
             }
 
+            if (Directory.EnumerateFileSystemEntries(hostPath).Any())
+            {
+                return KernelDirectoryNotEmpty;
+            }
+
             Directory.Delete(hostPath, recursive: false);
             InvalidateNegativeStatCacheForPathAndAncestors(guestPath);
             AddNegativeStatCacheForGuestPath(guestPath);
@@ -2515,6 +2539,13 @@ public static partial class KernelMemoryCompatExports
         }
     }
 
+    [SysAbiExport(
+        Nid = "c7ZnT7V1B98",
+        ExportName = "rmdir",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libKernel")]
+    public static int PosixRmdir(CpuContext ctx) => PosixPathResult(ctx, KernelRmdir(ctx));
+
     private static int KernelCloseCore(CpuContext ctx, int fd)
     {
         if (fd is 0 or 1 or 2)
@@ -2531,6 +2562,7 @@ public static partial class KernelMemoryCompatExports
 
         Stream? stream;
         var notifyBinkClose = false;
+        var sharedByAnotherDescriptor = false;
         string? observedBinkPath = null;
         lock (_fdGate)
         {
@@ -2541,6 +2573,7 @@ public static partial class KernelMemoryCompatExports
             }
             else if (_openFiles.Remove(fd, out stream))
             {
+                sharedByAnotherDescriptor = _openFiles.Values.Any(other => ReferenceEquals(other, stream));
                 _binkGuestCompletionShims.Remove(fd);
                 if (_observedBinkGuestFiles.Remove(fd, out observedBinkPath))
                 {
@@ -2566,7 +2599,10 @@ public static partial class KernelMemoryCompatExports
         {
             HostMovieBridge.NotifyGuestMovieClosed(observedBinkPath!);
         }
-        stream.Dispose();
+        if (!sharedByAnotherDescriptor)
+        {
+            stream.Dispose();
+        }
         ctx[CpuRegister.Rax] = 0;
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
@@ -2642,6 +2678,11 @@ public static partial class KernelMemoryCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_FOUND;
         }
 
+        if (stream is GuestPipeEndStream pipeEnd)
+        {
+            return ReadGuestPipe(ctx, pipeEnd, bufferAddress, requested);
+        }
+
         // A host movie watchdog may have closed the decoder while the guest
         // still owns its Bink file descriptor. Return EOF so the guest closes
         // that descriptor and proceeds to the next movie instead of waiting
@@ -2655,7 +2696,7 @@ public static partial class KernelMemoryCompatExports
         long positionBefore;
         try
         {
-            positionBefore = stream.Position;
+            positionBefore = stream.CanSeek ? stream.Position : -1;
         }
         catch (IOException)
         {
@@ -2683,7 +2724,7 @@ public static partial class KernelMemoryCompatExports
         long positionAfter;
         try
         {
-            positionAfter = stream.Position;
+            positionAfter = stream.CanSeek ? stream.Position : -1;
         }
         catch (IOException)
         {
@@ -2871,20 +2912,15 @@ public static partial class KernelMemoryCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
         }
 
+        return WriteDescriptor(ctx, fd, payload);
+    }
+
+    private static int WriteDescriptor(CpuContext ctx, int fd, byte[] payload)
+    {
+        var requested = payload.Length;
         if (fd == 1 || fd == 2)
         {
-            var text = Encoding.UTF8.GetString(payload);
-            if (fd == 1)
-            {
-                Console.Out.Write(text);
-                Console.Out.Flush();
-            }
-            else
-            {
-                Console.Error.Write(text);
-                Console.Error.Flush();
-            }
-
+            GuestConsoleOutput.Write(Encoding.UTF8.GetString(payload), isError: fd == 2);
             ctx[CpuRegister.Rax] = unchecked((ulong)requested);
             return (int)OrbisGen2Result.ORBIS_GEN2_OK;
         }
@@ -2915,6 +2951,22 @@ public static partial class KernelMemoryCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_FOUND;
         }
 
+        if (stream is GuestPipeEndStream pipeEnd)
+        {
+            if (pipeEnd.WritePipe is not { } writePipe)
+            {
+                return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_FOUND;
+            }
+
+            if (!writePipe.Write(payload))
+            {
+                return KernelBrokenPipe;
+            }
+
+            ctx[CpuRegister.Rax] = unchecked((ulong)requested);
+            return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+        }
+
         stream.Write(payload, 0, requested);
         stream.Flush();
         ctx[CpuRegister.Rax] = unchecked((ulong)requested);
@@ -2942,6 +2994,72 @@ public static partial class KernelMemoryCompatExports
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libKernel")]
     public static int KernelWrite(CpuContext ctx) => KernelWriteUnderscore(ctx);
+
+    [SysAbiExport(
+        Nid = "Z2aKdxzS4KE",
+        ExportName = "writev",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libKernel")]
+    public static int PosixWritev(CpuContext ctx)
+    {
+        var result = WriteGathered(ctx);
+        return result == (int)OrbisGen2Result.ORBIS_GEN2_OK
+            ? 0
+            : PosixFailure(ctx, result, notFoundErrno: Ebadf);
+    }
+
+    [SysAbiExport(
+        Nid = "YSHRBRLn2pI",
+        ExportName = "_writev",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libKernel")]
+    public static int PosixWritevUnderscore(CpuContext ctx) => PosixWritev(ctx);
+
+    private static int WriteGathered(CpuContext ctx)
+    {
+        const int maxVectors = 1024;
+        const int vectorBytes = 16;
+        var fd = unchecked((int)ctx[CpuRegister.Rdi]);
+        var vectorsAddress = ctx[CpuRegister.Rsi];
+        var vectorCount = unchecked((int)ctx[CpuRegister.Rdx]);
+        if (vectorCount is < 0 or > maxVectors || (vectorCount > 0 && vectorsAddress == 0))
+        {
+            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
+        }
+
+        var vectors = new byte[vectorCount * vectorBytes];
+        if (vectorCount > 0 && !ctx.Memory.TryRead(vectorsAddress, vectors))
+        {
+            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+        }
+
+        long total = 0;
+        for (var index = 0; index < vectorCount; index++)
+        {
+            var length = BinaryPrimitives.ReadUInt64LittleEndian(vectors.AsSpan(index * vectorBytes + sizeof(ulong)));
+            if (length > int.MaxValue || (total += (long)length) > int.MaxValue)
+            {
+                return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
+            }
+        }
+
+        var payload = total == 0 ? Array.Empty<byte>() : GC.AllocateUninitializedArray<byte>((int)total);
+        var offset = 0;
+        for (var index = 0; index < vectorCount; index++)
+        {
+            var vector = vectors.AsSpan(index * vectorBytes);
+            var address = BinaryPrimitives.ReadUInt64LittleEndian(vector);
+            var length = (int)BinaryPrimitives.ReadUInt64LittleEndian(vector[sizeof(ulong)..]);
+            if (length != 0 && !ctx.Memory.TryRead(address, payload.AsSpan(offset, length)))
+            {
+                return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+            }
+
+            offset += length;
+        }
+
+        return WriteDescriptor(ctx, fd, payload);
+    }
 
     [SysAbiExport(
         Nid = "lLMT9vJAck0",
@@ -3424,7 +3542,30 @@ public static partial class KernelMemoryCompatExports
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libKernel")]
     public static int KernelReleaseDirectMemory(CpuContext ctx)
-        => RunMappingTransaction(() => ReleaseDirectMemoryCore(ctx));
+        => RunDirectReleaseTransaction(ctx, () => ReleaseDirectMemoryCore(ctx));
+
+    // A release whose pages no mapping inside GPU memory shows changes nothing the GPU worker reads.
+    private static int RunDirectReleaseTransaction(CpuContext ctx, Func<int> release)
+    {
+        var start = ctx[CpuRegister.Rdi];
+        var length = ctx[CpuRegister.Rsi];
+        return TryRunNewMappings(() => IsReleaseOutsideGpuMemory(start, length), release, out var direct)
+            ? direct
+            : RunMappingTransaction(release);
+    }
+
+    private static bool IsReleaseOutsideGpuMemory(ulong start, ulong length)
+    {
+        if (length == 0 || start > ulong.MaxValue - length)
+            return false;
+        foreach (var region in _mappedRegions.FindDirectOverlaps(start, length))
+        {
+            if (!IsUnmapOutsideGpuMemory(region.Address, region.Length))
+                return false;
+        }
+
+        return true;
+    }
 
     private static int ReleaseDirectMemoryCore(CpuContext ctx)
     {
@@ -3448,7 +3589,7 @@ public static partial class KernelMemoryCompatExports
     Target = Generation.Gen4 | Generation.Gen5,
     LibraryName = "libKernel")]
     public static int KernelCheckedReleaseDirectMemory(CpuContext ctx)
-        => RunMappingTransaction(() => CheckedReleaseDirectMemoryCore(ctx));
+        => RunDirectReleaseTransaction(ctx, () => CheckedReleaseDirectMemoryCore(ctx));
 
     private static int CheckedReleaseDirectMemoryCore(CpuContext ctx)
     {
@@ -3536,8 +3677,7 @@ public static partial class KernelMemoryCompatExports
             return MemoryFault;
         alignment = alignment == 0 ? OrbisPageSize : alignment;
         if ((flags & OrbisKernelMapFixed) != 0 &&
-            (requested == 0 || !IsAligned(requested, OrbisPageSize) ||
-             !IsAligned(requested, alignment) || requested > ulong.MaxValue - length))
+            (requested == 0 || !IsAligned(requested, OrbisPageSize) || requested > ulong.MaxValue - length))
             return MemoryInvalidArgument;
 
         lock (_memoryGate)
@@ -3551,7 +3691,8 @@ public static partial class KernelMemoryCompatExports
                 return MemoryNoSpace;
             }
             var space = ResolveBackingSpace(ctx);
-            if (space is null || !TrySelectBackingAddress(space, requested, length, alignment, flags, out var address))
+            if (space is null || !TrySelectBackingAddress(space, requested, length, alignment, flags, out var address,
+                    searchBase: GuestPlacementBase(ctx)))
             {
                 ReportMapFailure(space is null ? "no-backing" : "address-selection", requested, length, directMemoryStart, flags);
                 return MemoryNoSpace;
@@ -3628,7 +3769,8 @@ public static partial class KernelMemoryCompatExports
         if (length > _flexibleBacking.Available)
             return MemoryNoSpace;
         var space = ResolveBackingSpace(ctx);
-        if (space is null || !TrySelectBackingAddress(space, requested, length, alignment, flags, out address))
+        if (space is null || !TrySelectBackingAddress(space, requested, length, alignment, flags, out address,
+                searchBase: GuestPlacementBase(ctx)))
             return MemoryNoSpace;
         if (!_flexibleBacking.TryMap(space, address, length, mode, out var blocks))
             return MemoryNoSpace;
@@ -3713,7 +3855,18 @@ public static partial class KernelMemoryCompatExports
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libKernel")]
     public static int KernelMunmap(CpuContext ctx)
-        => RunMappingTransaction(() => UnmapMemoryCore(ctx));
+    {
+        var address = ctx[CpuRegister.Rdi];
+        var length = ctx[CpuRegister.Rsi];
+        // A range that no GPU-registered span or lazy aperture reaches holds nothing the GPU worker must drop first.
+        return TryRunNewMappings(() => IsUnmapOutsideGpuMemory(address, length), () => UnmapMemoryCore(ctx), out var direct)
+            ? direct
+            : RunMappingTransaction(() => UnmapMemoryCore(ctx), onlyUncachedUnmaps: memory => memory.IsRangeUncached(address, length));
+    }
+
+    private static bool IsUnmapOutsideGpuMemory(ulong address, ulong length) =>
+        length != 0 && address <= ulong.MaxValue - length && !GuestGpuMemoryHook.OverlapsRegistered(address, length) &&
+        !GuestGpuMemoryHook.OverlapsLazyRange(address, length);
 
     private static int UnmapMemoryCore(CpuContext ctx)
     {
@@ -3727,7 +3880,7 @@ public static partial class KernelMemoryCompatExports
             MappedRegion[] regions;
             using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.KernelUnmapRangeLookup))
                 regions = GetMappingSlices(address, length);
-            if (!MappingsCoverRange(regions, address, length))
+            if (regions.Length == 0)
                 return MemoryAccessDenied;
             var space = ResolveBackingSpace(ctx);
             if (space is null && regions.Any(region => region.IsDirect || region.IsFlexible || region.IsReserved))
@@ -3738,6 +3891,10 @@ public static partial class KernelMemoryCompatExports
                 {
                     if (!TryUnmapViews(space!, [region]))
                         return MemoryAccessDenied;
+                }
+                else if (_directMappingTransaction)
+                {
+                    UnregisterFreeRange(region.Address, region.Length);
                 }
                 else
                 {
@@ -5188,6 +5345,8 @@ public static partial class KernelMemoryCompatExports
         {
             return guestPath;
         }
+
+        guestPath = ApplyGuestWorkingDirectory(guestPath);
 
         var roots = RootConfigurationToken();
         if (_resolvedGuestPaths.TryGetValue(guestPath, out var memoized) &&

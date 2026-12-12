@@ -31,7 +31,7 @@ public sealed partial class GuestImageCache
     {
         if (cached.Data.Address != requested.Data.Address || cached.Data.Size != requested.Data.Size ||
             !SameExtent(cached.Extent, requested.Extent) || cached.Samples != requested.Samples ||
-            cached.BytesPerBlock != requested.BytesPerBlock || cached.TileMode != requested.TileMode ||
+            cached.BytesPerBlock != requested.BytesPerBlock || !cached.SameTiling(requested) ||
             !ViewFormatRules.AreCompatible(cached.PixelFormat, requested.PixelFormat))
         {
             return false;
@@ -348,7 +348,7 @@ public sealed partial class GuestImageCache
             cachedInfo.GuestFormat == GuestPixelFormat.Bits16UNorm && requested.GuestFormat == GuestPixelFormat.Bits16UInt &&
             requested.PixelFormat == Format.R16Uint && cached.Backing.Samples == 1 && requested.Samples == 1 &&
             requested.Data == cachedInfo.Data && SameExtent(requested.Extent, cachedInfo.Extent) && requested.Resources == cachedInfo.Resources &&
-            requested.Type == cachedInfo.Type && requested.Pitch == cachedInfo.Pitch && requested.TileMode == cachedInfo.TileMode &&
+            requested.Type == cachedInfo.Type && requested.Pitch == cachedInfo.Pitch && requested.SameTiling(cachedInfo) &&
             !requested.HasStencil && !cachedInfo.HasStencil && !requested.HasMetadata && !cachedInfo.HasMetadata;
         // A uint sample reads the float's bits. A Vulkan depth view would return a float to the integer sampler.
         var rawD32Texture =
@@ -356,7 +356,7 @@ public sealed partial class GuestImageCache
             cachedInfo.GuestFormat == GuestPixelFormat.Bits32Float && requested.GuestFormat == GuestPixelFormat.Bits32UInt &&
             requested.PixelFormat == Format.R32Uint && cached.Backing.Samples == 1 && requested.Samples == 1 &&
             requested.Data == cachedInfo.Data && SameExtent(requested.Extent, cachedInfo.Extent) && requested.Resources == cachedInfo.Resources &&
-            requested.Type == cachedInfo.Type && requested.Pitch == cachedInfo.Pitch && requested.TileMode == cachedInfo.TileMode &&
+            requested.Type == cachedInfo.Type && requested.Pitch == cachedInfo.Pitch && requested.SameTiling(cachedInfo) &&
             !requested.HasStencil && !cachedInfo.HasStencil && !requested.HasMetadata &&
             (!cachedInfo.HasMetadata || (cachedInfo.Metadata.Kind == MetadataKind.Htile && cachedInfo.Resources == SubresourceCount.Single));
         var recreate = cachedInfo.Resources < requested.Resources;
@@ -384,7 +384,7 @@ public sealed partial class GuestImageCache
                 var depthAspectOnly = !exactFormat && !requested.HasStencil && cachedInfo.HasStencil &&
                     DepthFormatRule.AspectTransferFormat(cached.Backing.Format) == requested.PixelFormat &&
                     requested.GuestFormat == cachedInfo.GuestFormat && requested.Data == cachedInfo.Data &&
-                    requested.Type == cachedInfo.Type && requested.TileMode == cachedInfo.TileMode &&
+                    requested.Type == cachedInfo.Type && requested.SameTiling(cachedInfo) &&
                     requested.Resources == cachedInfo.Resources && requested.Samples == cachedInfo.Samples &&
                     requested.Pitch == cachedInfo.Pitch && SameExtent(requested.Extent, cachedInfo.Extent) &&
                     SameMipLayout(requested, cachedInfo, (int)requested.Resources.Levels);
@@ -426,7 +426,7 @@ public sealed partial class GuestImageCache
             requested.Resources.Levels == 1 && cachedInfo.Resources.Levels == 1 &&
             requested.Resources.Layers != 0 && cachedInfo.Resources.Layers != 0 &&
             requested.Resources.Layers < cachedInfo.Resources.Layers &&
-            requested.Type == cachedInfo.Type && requested.Pitch == cachedInfo.Pitch && requested.TileMode == cachedInfo.TileMode &&
+            requested.Type == cachedInfo.Type && requested.Pitch == cachedInfo.Pitch && requested.SameTiling(cachedInfo) &&
             requested.MipLayout[0].Offset == 0 && cachedInfo.MipLayout[0].Offset == 0 &&
             requested.MipLayout[0].Size == requested.Data.Size && cachedInfo.MipLayout[0].Size == cachedInfo.Data.Size &&
             requested.Data.Size % requested.Resources.Layers == 0 && cachedInfo.Data.Size % cachedInfo.Resources.Layers == 0 &&
@@ -650,7 +650,7 @@ public sealed partial class GuestImageCache
             // now holds another resource: a texture's level 0 lies after its smaller levels, where a one-level image has its
             // own bytes. The image is neither viewed in the other format nor copied across, as a layout mismatch is not.
             if (requested.IsBlock != cachedInfo.IsBlock &&
-                (requested.TileMode != cachedInfo.TileMode ||
+                (!requested.SameTiling(cachedInfo) ||
                  !SameMipLayout(requested, cachedInfo, (int)Math.Min(requested.Resources.Levels, cachedInfo.Resources.Levels))))
             {
                 if (safeToDelete)
@@ -658,7 +658,7 @@ public sealed partial class GuestImageCache
                     ParkOrReleaseImage(cachedImageIdentifier);
                 }
 
-                TraceOverlapNoCopy(requested, role, cached, requested.TileMode != cachedInfo.TileMode ? "block class differs and different tile mode" : "block class differs and mip layout differs");
+                TraceOverlapNoCopy(requested, role, cached, !requested.SameTiling(cachedInfo) ? "block class differs and different tile mode" : "block class differs and mip layout differs");
                 return new OverlapResolution(mergedImageIdentifier);
             }
 
@@ -672,7 +672,7 @@ public sealed partial class GuestImageCache
                 return new OverlapResolution(GrowImage(requested, cachedImageIdentifier));
             }
 
-            if (requested.TileMode != cachedInfo.TileMode ||
+            if (!requested.SameTiling(cachedInfo) ||
                 (requested.Resources == cachedInfo.Resources && !SameMipLayout(requested, cachedInfo)))
             {
                 if (safeToDelete)
@@ -680,7 +680,7 @@ public sealed partial class GuestImageCache
                     ParkOrReleaseImage(cachedImageIdentifier);
                 }
 
-                TraceOverlapNoCopy(requested, role, cached, requested.TileMode != cachedInfo.TileMode ? "different tile mode" : "mip layout mismatch");
+                TraceOverlapNoCopy(requested, role, cached, !requested.SameTiling(cachedInfo) ? "different tile mode" : "mip layout mismatch");
                 return new OverlapResolution(mergedImageIdentifier);
             }
 

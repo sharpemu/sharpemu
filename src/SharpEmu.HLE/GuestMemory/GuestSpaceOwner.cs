@@ -255,6 +255,38 @@ public sealed class GuestSpaceOwner : IDisposable
         }
     }
 
+    public bool TryAllowExecute(ulong address, ulong size)
+    {
+        if (!IsValidAlignedRange(address, size))
+        {
+            return false;
+        }
+
+        using (EnterMappingLock())
+        {
+            var end = address + size;
+            var range = FindMappedRangeAtOrBelow(address);
+            if (range.Size == 0 || range.Address + range.Size <= address)
+                range = _mapped.FindAtOrAbove(address);
+            while (range.Size != 0 && range.Address < end)
+            {
+                if (range.Kind == RangeKind.Backed)
+                {
+                    var start = Math.Max(address, range.Address);
+                    var stop = Math.Min(end, range.Address + range.Size);
+                    if (!_views.TryAllowExecute(start, stop - start))
+                    {
+                        return false;
+                    }
+                }
+
+                range = _mapped.FindAtOrAbove(range.Address + range.Size);
+            }
+
+            return true;
+        }
+    }
+
     // Page watchers protect host pages, which are smaller than the guest page.
     public bool SetTransientAccess(ulong address, ulong size, HostPageProtection protection)
     {

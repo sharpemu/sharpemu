@@ -42,6 +42,7 @@
   "Page.GameCount.One": "1 jeu",
   "Page.GameCount.Other": "{0} jeux",
 
+  "Library.Badge.Homebrew": "Application homebrew",
   "Library.SearchWatermark": "Rechercher dans la bibliothèque…",
   "Library.Versions.Title": "Choisir une version",
   "Library.Versions.Description": "Plusieurs versions sont installées. Choisissez-en une pour continuer.",
@@ -253,6 +254,19 @@
   "Options.Section.Environment.Desc": "Commutateurs de débogage, ajustements de compatibilité et options audio.",
   "Options.Section.About.Desc": "Informations de version, mises à jour et liens de la communauté.",
 
+  "Options.Homebrew.Tab": "Homebrew",
+  "Options.Homebrew.Warning": "La prise en charge du homebrew est expérimentale. Téléchargez des applications homebrew uniquement depuis des sources fiables. Elles peuvent contenir du code malveillant.",
+  "Options.Homebrew.Execution": "Exécution des applications homebrew",
+  "Options.Homebrew.Execution.Desc": "Lorsque cette option est désactivée, les applications homebrew sont masquées dans la bibliothèque et les listes de trophées. La démo fournie reste disponible.",
+  "Options.Homebrew.LaunchDisabled": "Activez l’exécution des applications homebrew dans Paramètres → Homebrew pour lancer cette application.",
+  "Options.Homebrew.LaunchMissingModule": "Le module requis libSceLibcInternal.prx est introuvable. Installez-le dans Paramètres → Homebrew.",
+  "Options.Homebrew.Module.InstalledVersion": "Version installée {0}",
+  "Options.Homebrew.Module.Installed": "Installée, version inconnue",
+  "Options.Homebrew.Module.Missing": "Fichier du module introuvable",
+  "Options.Homebrew.Module.Found": "Fichier du module trouvé",
+  "Options.Homebrew.Module.Update": "Rechercher des mises à jour",
+  "Options.Homebrew.Module.Releases": "Versions sur GitHub",
+  "Options.Homebrew.Module.Checking": "Recherche de la dernière version…",
   "Common.On": "Activé",
   "Common.Off": "Désactivé",
 

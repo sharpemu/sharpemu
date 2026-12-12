@@ -42,6 +42,8 @@ public sealed class MeshDrawPlannerTests
     [Theory]
     [InlineData(false, 0x2000u, true)]
     [InlineData(true, 0x2000u, true)]
+    [InlineData(true, 0x00012010u, true)]
+    [InlineData(true, 0x02012010u, false)]
     [InlineData(false, 0x02002000u, false)]
     [InlineData(false, 0x2004u, false)]
     [InlineData(false, 0u, false)]
@@ -60,6 +62,19 @@ public sealed class MeshDrawPlannerTests
         Assert.Equal(triangleStrip ? 62u : 21u, plan.Value.Geometry.InputPrimitiveCountPerWorkgroup);
         Assert.Equal(triangleStrip ? 64u : 63u, plan.Value.Geometry.InputVertexCountPerWorkgroup);
         Assert.Equal(2304u, plan.Value.Geometry.LocalDataShareDwords);
+    }
+
+    [Theory]
+    [InlineData(1u)]
+    [InlineData(6u)]
+    public void NggExportStageUsesTheProgrammedRingItemSize(uint itemSize)
+    {
+        var banks = Banks();
+        banks.Context.ShaderStages = 0x00012010;
+        banks.Context.ShaderInterface.ExportRingItemSize = 0x8000 | itemSize;
+
+        var plan = Assert.IsType<MeshDrawPlan>(Create(banks, Limits));
+        Assert.Equal(itemSize, plan.Geometry.ExportRingItemSize);
     }
 
     [Theory]

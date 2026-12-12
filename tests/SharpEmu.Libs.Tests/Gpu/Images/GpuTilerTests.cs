@@ -136,7 +136,7 @@ internal static class TilerCases
                     }
 
                     if (!TileGeometry.TryGetBlockOffset(block, elementX, elementY, elementZ, out var offset) ||
-                        !TileGeometry.TryGetBlockXor(block, blockX, blockY, out var blockXor))
+                        !TileGeometry.TryGetBlockXor(block, blockX, blockY, blockZ, out var blockXor))
                     {
                         throw new InvalidOperationException($"No block offset for {kind} bytes={bytes} at ({elementX},{elementY},{elementZ}).");
                     }
@@ -203,7 +203,11 @@ public sealed class GpuTilerTests : IClassFixture<HeadlessVulkanFixture>
     public void CpuTwinCases_CoverEveryKindAndElementSize()
     {
         var cases = TilerCases.All().ToList();
-        Assert.Equal((44 + 39 + 9) + 15 + 10, cases.Count);
+        Assert.Equal((44 + 39 + 9) + 15 + 10 + 40, cases.Count);
+        foreach (var kind in new[] { TileBlockKind.Display4KBXor, TileBlockKind.Display64KBXor, TileBlockKind.Standard4KBXor, TileBlockKind.Standard4KB3DXor })
+        {
+            Assert.Equal(10, cases.Count(tilerCase => tilerCase.Transfer.Kind == kind));
+        }
         Assert.Equal(10, cases.Count(tilerCase => tilerCase.Transfer.Kind == TileBlockKind.GcnThin1D));
         Assert.All(cases, tilerCase => Assert.True(tilerCase.Transfer.SurfaceZ != 0 || tilerCase.Tiled.Length == (int)tilerCase.Transfer.TiledSize));
     }

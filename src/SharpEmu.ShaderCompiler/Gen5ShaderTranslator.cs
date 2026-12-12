@@ -838,6 +838,8 @@ public static partial class Gen5ShaderTranslator
             0x34 => "SAbsI32",
             0x37 => "SAndn1SaveexecB64",
             0x38 => "SOrn1SaveexecB64",
+            0x39 => "SAndn1WrexecB64",
+            0x3A => "SAndn2WrexecB64",
             0x3B => "SBitreplicateB64B32",
             0x3C => "SAndSaveexecB32",
             0x3D => "SOrSaveexecB32",
@@ -849,6 +851,8 @@ public static partial class Gen5ShaderTranslator
             0x43 => "SXnorSaveexecB32",
             0x44 => "SAndn1SaveexecB32",
             0x45 => "SOrn1SaveexecB32",
+            0x46 => "SAndn1WrexecB32",
+            0x47 => "SAndn2WrexecB32",
             _ => string.Empty,
         };
 
@@ -1506,6 +1510,7 @@ public static partial class Gen5ShaderTranslator
             0x15B => "VSadHiU8",
             0x15C => "VSadU16",
             0x15D => "VSadU32",
+            0x171 => "VMsadU8",
             0x15E => "VCvtPkU8F32",
             0x148 => "VBfeU32",
             0x149 => "VBfeI32",

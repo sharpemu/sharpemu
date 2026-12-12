@@ -326,7 +326,7 @@ public static partial class KernelMemoryCompatExports
         {
             foreach (var region in regions)
             {
-                if (region.IsReserved && _directMappingTransaction) UnregisterFreeRange(region.Address, region.Length);
+                if (_directMappingTransaction) UnregisterFreeRange(region.Address, region.Length);
                 else GuestGpuMemoryHook.NoteUnmapped(region.Address, region.Length);
             }
         }
@@ -390,7 +390,7 @@ public static partial class KernelMemoryCompatExports
     }
 
     private static bool TrySelectBackingAddress(IGuestBackedSpace space, ulong requested, ulong length,
-        ulong alignment, ulong flags, out ulong address, bool reuseReservation = true)
+        ulong alignment, ulong flags, out ulong address, bool reuseReservation = true, ulong searchBase = 0)
     {
         using var selectionProfile = GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.MappingAddressSelection);
         address = 0;
@@ -408,7 +408,7 @@ public static partial class KernelMemoryCompatExports
             address = requested;
             return true;
         }
-        var desired = requested != 0 ? requested : DefaultMapSearchBase;
+        var desired = requested != 0 ? requested : searchBase != 0 ? searchBase : DefaultMapSearchBase;
         while (true)
         {
             var hintedRegions = reuseReservation && desired == requested && requested != 0
@@ -579,7 +579,7 @@ public static partial class KernelMemoryCompatExports
             if (!selected && space is not null)
             {
                 selected = TrySelectBackingAddress(space, requested, length, alignment, flags,
-                    out address, reuseReservation: false);
+                    out address, reuseReservation: false, searchBase: GuestPlacementBase(ctx));
             }
 
             // A sparse reservation is only a guest mapping-table entry and
@@ -728,6 +728,7 @@ public static partial class KernelMemoryCompatExports
                 regions = GetMappingSlices(start, size);
                 if (!MappingsCoverRange(regions, start, size) || regions.Any(region => region.IsReserved) ||
                     !KernelVirtualRangeAllocator.TryResolveAddressSpace(ctx.Memory, out var space) ||
+                    ((mode & GuestPageProtection.Execute) != 0 && !space.TryAllowExecute(start, size)) ||
                     (!GuestGpuMemoryHook.NoteProtected(start, size, mode) && !space.TryProtect(start, size, mode)))
                     return MemoryAccessDenied;
             }

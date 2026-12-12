@@ -378,14 +378,27 @@ SPDX-License-Identifier: GPL-2.0-or-later
                                      FontSize="16"
                                      LineHeight="19.2" />
                         </Border>
-                        <Border Classes="pkgBadge"
-                                VerticalAlignment="Top"
-                                IsVisible="{Binding HasProVersion}"
-                                ToolTip.Tip="{Binding [Options.Console.Model.Ps5Pro],
-                                                      Source={x:Static local:Localization.Instance},
-                                                      x:CompileBindings=False}">
-                          <TextBlock Classes="pkgBadgeText" Text="Pro" />
-                        </Border>
+                        <StackPanel HorizontalAlignment="Left"
+                                    VerticalAlignment="Top"
+                                    Margin="6"
+                                    Spacing="4">
+                          <Border Classes="pkgBadge"
+                                  Margin="0"
+                                  IsVisible="{Binding HasProVersion}"
+                                  ToolTip.Tip="{Binding [Options.Console.Model.Ps5Pro],
+                                                        Source={x:Static local:Localization.Instance},
+                                                        x:CompileBindings=False}">
+                            <TextBlock Classes="pkgBadgeText" Text="Pro" />
+                          </Border>
+                          <Border Classes="pkgBadge"
+                                  Margin="0"
+                                  IsVisible="{Binding IsHomebrew}"
+                                  ToolTip.Tip="{Binding [Library.Badge.Homebrew],
+                                                        Source={x:Static local:Localization.Instance},
+                                                        x:CompileBindings=False}">
+                            <TextBlock Classes="pkgBadgeText" Text="Homebrew" />
+                          </Border>
+                        </StackPanel>
                         <Border Classes="pkgBadge"
                                 IsVisible="{Binding RunsFromPackage}">
                           <TextBlock Classes="pkgBadgeText" Text="{Binding ImageBadge}" />
@@ -1502,6 +1515,14 @@ SPDX-License-Identifier: GPL-2.0-or-later
                                  Text="GnmMode" />
                     </Grid>
                   </Button>
+                  <Button x:Name="OptionsHomebrewNav" Classes="optionsNav"
+                          AutomationProperties.Name="{Binding [Options.Homebrew.Tab], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}">
+                    <Grid ColumnDefinitions="36,*">
+                      <TextBlock Grid.Column="0" Classes="materialSymbol optionsNavIcon" Text="science" />
+                      <TextBlock Grid.Column="1" Classes="optionsNavLabel"
+                                 Text="{Binding [Options.Homebrew.Tab], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}" />
+                    </Grid>
+                  </Button>
                   <Button x:Name="OptionsAboutNav" Classes="optionsNav">
                     <Grid ColumnDefinitions="36,*">
                       <TextBlock Grid.Column="0"
@@ -1833,6 +1854,52 @@ SPDX-License-Identifier: GPL-2.0-or-later
                                      Text="{Binding [Options.GnmMode.TrophyKey.Invalid], Source={x:Static local:Localization.Instance}}" />
                         </StackPanel>
                       </local:SettingRow>
+                    </StackPanel>
+                  </Border>
+                </StackPanel>
+              </ScrollViewer>
+
+              <ScrollViewer x:Name="OptionsHomebrewPanel"
+                            Classes="optionsSectionPanel">
+                <StackPanel>
+                  <StackPanel Classes="optionsSectionHeader">
+                    <TextBlock Classes="optionsSectionTitle"
+                               Text="{Binding [Options.Homebrew.Tab], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}" />
+                  </StackPanel>
+                  <Border Classes="optionsGroup">
+                    <Grid ColumnDefinitions="Auto,*" ColumnSpacing="12" Margin="18,14">
+                      <TextBlock Classes="materialSymbol" Text="warning"
+                                 Foreground="{DynamicResource WarningBrush}" VerticalAlignment="Center" />
+                      <TextBlock Grid.Column="1" TextWrapping="Wrap" VerticalAlignment="Center"
+                                 Foreground="{DynamicResource WarningBrush}"
+                                 Text="{Binding [Options.Homebrew.Warning], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}" />
+                    </Grid>
+                  </Border>
+                  <Border Classes="optionsGroup">
+                    <StackPanel>
+                      <local:SettingRow Classes="optionRow"
+                                        Label="{Binding [Options.Homebrew.Execution], Source={x:Static local:Localization.Instance}}"
+                                        Description="{Binding [Options.Homebrew.Execution.Desc], Source={x:Static local:Localization.Instance}}">
+                        <ToggleSwitch x:Name="HomebrewExecutionToggle"
+                                      Classes="optionToggle"
+                                      AutomationProperties.Name="{Binding [Options.Homebrew.Execution], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}" />
+                      </local:SettingRow>
+                      <local:SettingRow Classes="optionRow" Label="libSceLibcInternal">
+                        <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
+                          <Button x:Name="HomebrewInstallButton" Classes="accent" />
+                          <Button x:Name="HomebrewModuleLinkButton" Classes="optionAction"
+                                  Content="{Binding [Options.Homebrew.Module.Releases], Source={x:Static local:Localization.Instance}}" />
+                        </StackPanel>
+                      </local:SettingRow>
+                      <Grid ColumnDefinitions="Auto,*" ColumnSpacing="12" Margin="18,4,18,16">
+                        <TextBlock x:Name="HomebrewFilesStatusIcon" Grid.Column="0"
+                                   Classes="materialSymbol" VerticalAlignment="Top" />
+                        <StackPanel Grid.Column="1" Spacing="4">
+                          <TextBlock x:Name="HomebrewFilesStatusTitle" FontWeight="SemiBold" TextWrapping="Wrap" />
+                          <TextBlock x:Name="HomebrewFilesStatusPath" Classes="optionsSectionDesc" TextWrapping="Wrap" />
+                          <TextBlock x:Name="HomebrewFilesStatusVersion" Classes="optionsSectionDesc" TextWrapping="Wrap" />
+                        </StackPanel>
+                      </Grid>
                     </StackPanel>
                   </Border>
                 </StackPanel>

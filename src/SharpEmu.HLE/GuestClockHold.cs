@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 
 namespace SharpEmu.HLE;
 
@@ -15,8 +16,13 @@ namespace SharpEmu.HLE;
 // those reads. Holding the native reads too is left for later. Nested and concurrent holds share one pause.
 // SHARPEMU_PAUSE_ON_COMPILE=0 turns off the holds for shader programs (Scope); other holders, such as the frame pacer,
 // pause the clock all the same.
-public static class GuestClockHold
+public static unsafe class GuestClockHold
 {
+    internal const int NativeSequenceOffset = 0;
+    internal const int NativePausedOffset = 8;
+    internal const int NativeHeldStopwatchOffset = 16;
+    private const int NativeStateSize = 64;
+
     public static bool CompileHolds { get; internal set; } =
         Environment.GetEnvironmentVariable("SHARPEMU_PAUSE_ON_COMPILE") != "0";
 
@@ -36,6 +42,23 @@ public static class GuestClockHold
     private static ulong _pausedAtTsc;
     private static ulong _heldTsc;
     private static Func<ulong> _rawTsc = static () => unchecked((ulong)Stopwatch.GetTimestamp());
+
+    internal static readonly nint NativeState = AllocateNativeState();
+
+    private static nint AllocateNativeState()
+    {
+        var state = NativeMemory.AlignedAlloc(NativeStateSize, NativeStateSize);
+        NativeMemory.Clear(state, NativeStateSize);
+        return (nint)state;
+    }
+
+    private static void PublishNativeState()
+    {
+        var state = (byte*)NativeState;
+        Volatile.Write(ref *(long*)(state + NativePausedOffset), Volatile.Read(ref _paused));
+        Volatile.Write(ref *(long*)(state + NativeHeldStopwatchOffset), Volatile.Read(ref _heldStopwatch));
+        Volatile.Write(ref *(long*)(state + NativeSequenceOffset), Volatile.Read(ref _sequence));
+    }
 
     // The host counter the guest TSC is read from. Set once by the kernel before the first pause.
     public static void SetTscSource(Func<ulong> rawTsc)
@@ -75,6 +98,7 @@ public static class GuestClockHold
         {
             if (_depth++ != 0) return;
             Interlocked.Increment(ref _sequence);
+            PublishNativeState();
             // Publish the hold before sampling its start. An expiring wait then either precedes the
             // pause or checks guest time through the sequence, even if sampling the host counter stalls.
             Interlocked.Increment(ref _generation);
@@ -82,6 +106,7 @@ public static class GuestClockHold
             Volatile.Write(ref _pausedAtTsc, _rawTsc());
             Volatile.Write(ref _paused, 1);
             Interlocked.Increment(ref _sequence);
+            PublishNativeState();
         }
     }
 
@@ -95,6 +120,7 @@ public static class GuestClockHold
             var nowStopwatch = Stopwatch.GetTimestamp();
             var nowTsc = _rawTsc();
             Interlocked.Increment(ref _sequence);
+            PublishNativeState();
             var pausedAt = Volatile.Read(ref _pausedAtStopwatch);
             Volatile.Write(ref _heldStopwatch, Volatile.Read(ref _heldStopwatch) + Math.Max(0, nowStopwatch - pausedAt));
             var pausedAtTsc = Volatile.Read(ref _pausedAtTsc);
@@ -102,6 +128,7 @@ public static class GuestClockHold
             Volatile.Write(ref _paused, 0);
             Volatile.Write(ref _generation, unchecked(_generation + 1));
             Interlocked.Increment(ref _sequence);
+            PublishNativeState();
 
             if (nowStopwatch >= _nextTrim)
             {

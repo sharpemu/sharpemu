@@ -219,6 +219,12 @@ internal static unsafe partial class VulkanVideoPresenter
             IGuestGpuBackend compiler)
         {
             var name = $"{(program.Mesh ? "ms" : "vs")}=0x{program.Hash:X16} shader=0x{program.Address:X16}";
+            if (state.ProvokingVertexLast && !_supportsLastProvokingVertex)
+            {
+                NoteGraphicsPrewarmFailure(name, "the device does not support the last provoking vertex per pipeline");
+                return false;
+            }
+
             if (!ShaderProgramCache.TryCompileVertexPrewarm(program, code, compiler, this, out var compiled, out var layout,
                     out var task, out var error, out var stale, Agc.AgcExports.ShaderFrontendForDomain))
             {

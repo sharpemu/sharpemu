@@ -44,6 +44,7 @@ public sealed class GuiSettings
     public bool TrophySound { get; set; } = true;
 
     public string GnmTrophyKey { get; set; } = string.Empty;
+    public bool HomebrewEnabled { get; set; }
 
     public string LibraryLayout { get; set; } = "Carousel";
 
