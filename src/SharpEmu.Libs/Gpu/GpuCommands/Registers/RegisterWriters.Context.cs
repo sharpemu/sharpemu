@@ -941,11 +941,6 @@ internal static partial class RegisterWriters
 
     private static void ColorDccControlEntry(RegisterBanks banks, uint offset, uint value)
     {
-        if (RegisterField.Bit(value, 9) && RegisterField.Bit(value, 20))
-        {
-            throw banks.Fatal($"The color target sets both independent DCC block sizes: offset=0x{offset:X4} dccControl=0x{value:X8}.");
-        }
-
         ref var target = ref ColorTarget(banks, offset, CbColor0DccControl, ColorSlotStride);
         target = target with { DccControl = value };
     }
@@ -1003,11 +998,6 @@ internal static partial class RegisterWriters
 
     private static void ColorAttrib3Entry(RegisterBanks banks, uint offset, uint value)
     {
-        if (RegisterField.Bit(value, 26) != RegisterField.Bit(value, 30))
-        {
-            throw banks.Fatal($"The color target metadata alignment differs between CMASK and DCC: offset=0x{offset:X4} attrib3=0x{value:X8}.");
-        }
-
         ref var target = ref ColorTarget(banks, offset, CbColor0Attrib3, 1);
         target = target with { Attrib3 = value };
     }
