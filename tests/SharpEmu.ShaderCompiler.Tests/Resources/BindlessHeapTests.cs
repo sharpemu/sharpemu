@@ -531,7 +531,7 @@ public sealed class BindlessHeapTests
         Assert.Empty(plan.NullBindlessDescriptorPcs);
         var record = Assert.Single(plan.HeapRecords);
         var heap = plan.DescriptorSources[(int)record.Source].Heap!;
-        Assert.Equal((8u, BindlessHeap.ImageRecordBytes, (uint?)0x558), (heap.Immediate, heap.RecordBytes, heap.PointeeOffset));
+        Assert.Equal((8u, BindlessHeap.ImageRecordBytes, (int?)0x558), (heap.Immediate, heap.RecordBytes, heap.PointeeOffset));
         Assert.Equal(40u, plan.Memory[heap.KeyMemoryIndex].Pc);
         Assert.Equal(new HeapRecordSource(heap.HeapSource, false, 8, PointeeOffset: 0x558), Assert.Single(plan.HeapRecordSources));
         for (var component = 0u; component < 8; component++)
@@ -543,6 +543,37 @@ public sealed class BindlessHeapTests
         var request = Request(program, bindlessHeap: true);
         Assert.Contains(heap.KeyMemoryIndex, request.IndirectOffsetKeyMemoryIndices);
         Assert.Equal([0u, BindlessHeap.FeedbackBinding], Compile(request).SetOneBindings);
+    }
+
+    // An s_load's immediate is a signed displacement: a T# 0x20 bytes before the pointer's target is read there, as the
+    // scalar load addresses it (sign-extended, 48-bit, dword-aligned), not 4 GiB above it.
+    [Fact]
+    public void APointerRecordsDescriptorBeforeItsTargetIsReadAtTheSignedDisplacement()
+    {
+        var program = Program(
+            MoveScalarRegister(0, 16, 0),
+            MoveScalarRegister(4, 17, 1),
+            MoveScalarRegister(8, 18, 2),
+            MoveScalarRegister(12, 19, 3),
+            MoveScalarRegister(16, 24, 4),
+            MoveScalarRegister(20, 25, 5),
+            MoveScalarRegister(24, 26, 6),
+            MoveScalarRegister(28, 27, 7),
+            ReadFirstLane(32, 106, 7),
+            Sop2(36, "SMulI32", 106, Gen5Operand.Scalar(106), Operand(0x278)),
+            ScalarBufferLoad(40, 16, destination: 20, count: 2, immediateOffset: 8, dynamicOffsetRegister: 106),
+            ScalarLoad(48, 20, destination: 0, count: 8, immediateOffset: -0x20),
+            Image(56, "ImageSample", 0, 24),
+            EndProgram(64));
+
+        var plan = Extract(program, stage: ShaderStage.Compute, bindlessNullDescriptors: true, bindlessHeap: true);
+
+        Assert.Empty(plan.NullBindlessDescriptorPcs);
+        var source = Assert.Single(plan.HeapRecordSources);
+        var table = new BindlessHeapDescriptor(false, 0x0001_0000, 12, 0x278, 8) with { PointeeOffset = source.PointeeOffset };
+        Assert.Equal(0x0020_1322_C570ul - 0x20, table.PointeeAddress([0x1322_C570, 0x0020]));
+        Assert.Equal(0x0000_FFFF_FFFF_FFF0ul, table.PointeeAddress([0x10, 0]));
+        Assert.Equal(0ul, table.PointeeAddress([0, 0]));
     }
 
     // The records of a pointer view hold 8-byte pointers: a table of 0x278-byte records is one element per record, a packed

@@ -149,8 +149,9 @@ public sealed record HeapRecordSelector(uint HeapSource, int KeyMemoryIndex, uin
 
     public bool R128 { get; init; }
 
-    // When set, the record's field at Immediate is a 64-bit pointer and the descriptor lies this many bytes past its target.
-    public uint? PointeeOffset { get; init; }
+    // When set, the record's field at Immediate is a 64-bit pointer and the descriptor lies this many bytes from its target
+    // (the signed immediate of the scalar load that reads it).
+    public int? PointeeOffset { get; init; }
 }
 
 // One image access whose image or sampler is a heap record.
@@ -194,14 +195,14 @@ public sealed record CallRecordCallee(CallRecordField[] Fields, CallRecordBuffer
 // A heap view of a program: the heap V# the plan evaluates for every draw, whether its records hold samplers, the
 // immediate offset the program reads them at, whether it reads them as 16-byte T#s (R128), and the descriptor's offset past
 // a pointer the records hold there (HeapRecordSelector.PointeeOffset).
-public sealed record HeapRecordSource(uint Source, bool Sampler, uint Immediate = 0, bool R128 = false, uint? PointeeOffset = null);
+public sealed record HeapRecordSource(uint Source, bool Sampler, uint Immediate = 0, bool R128 = false, int? PointeeOffset = null);
 
 // One heap view of a draw: the heap V#'s base address, record count and stride, the immediate offset of the view's reads,
 // whether its descriptors are 16-byte T#s, and, when its records hold pointers instead, the descriptor's offset past the
 // pointer's target. Demand names the program's view (its program and view number, never 0 for a planned view): the records
 // its shader reads past the view are its own, whatever address the guest puts the heap at.
 public readonly record struct BindlessHeapDescriptor(bool Sampler, ulong Base, uint Records, uint Stride, uint Immediate = 0, bool R128 = false,
-    ulong Demand = 0, uint? PointeeOffset = null)
+    ulong Demand = 0, int? PointeeOffset = null)
 {
     // The stored fields only: the printed computed properties (ViewKey is another descriptor) would recurse without end.
     private bool PrintMembers(System.Text.StringBuilder builder)
@@ -219,12 +220,14 @@ public readonly record struct BindlessHeapDescriptor(bool Sampler, ulong Base, u
     // The size of the field a record holds for the view: the descriptor, or a pointer to it.
     public uint FieldBytes => PointeeOffset is null ? DescriptorBytes : PointerBytes;
 
-    // Where the descriptor is that a record's pointer field (its two words) leads to; zero for a null pointer. A scalar
-    // load reads a 48-bit address.
+    // Where the descriptor is that a record's pointer field (its two words) leads to; zero for a null pointer. The scalar
+    // load adds its signed displacement to the pointer and reads the dword-aligned 48-bit address.
     public ulong PointeeAddress(ReadOnlySpan<uint> pointer)
     {
-        var target = pointer[0] | ((ulong)(pointer[1] & 0xFFFF) << 32);
-        return target == 0 ? 0 : target + (PointeeOffset ?? 0);
+        var target = pointer[0] | ((ulong)pointer[1] << 32);
+        return (target & DeviceAddressPaging.AddressMask) == 0
+            ? 0
+            : (target + unchecked((ulong)(long)(PointeeOffset ?? 0))) & DeviceAddressPaging.AddressMask & ~3ul;
     }
 
     // How many dwords of the pointer field at this byte offset in the heap the shader's scalar buffer load reads (0 to 2):

@@ -1786,7 +1786,8 @@ public sealed partial class ResourceTracker
             return;
         }
 
-        AddHeapRecord(handle, sampler, pc, heapSource, first.Offset, width, memoryIndices, reads, suppress, keyMemoryIndex, pointee);
+        // The immediate of the descriptor's s_load is signed: a descriptor can lie before the pointer's target.
+        AddHeapRecord(handle, sampler, pc, heapSource, first.Offset, width, memoryIndices, reads, suppress, keyMemoryIndex, unchecked((int?)pointee));
     }
 
     // A T# table read through a 64-bit address (s_load from user data) rather than a V#: the address and the table's
@@ -1856,7 +1857,7 @@ public sealed partial class ResourceTracker
     }
 
     private void AddHeapRecord(ScalarValue handle, bool sampler, uint pc, uint heapSource, uint immediate, int width,
-        int[] memoryIndices, ScalarValue[] reads, bool suppress, int? keyMemoryIndex = null, uint? pointee = null)
+        int[] memoryIndices, ScalarValue[] reads, bool suppress, int? keyMemoryIndex = null, int? pointee = null)
     {
         var instruction = _graph.Program.Instructions.FirstOrDefault(candidate => candidate.Pc == pc);
         var source = InternSource(new DescriptorSource
