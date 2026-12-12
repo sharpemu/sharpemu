@@ -461,9 +461,9 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             vertex.GeometryUserScalars, vertex.GeometryResource2.UserScalarCount, vertex.ExportAddress, vertexLabel);
         var vertexSource = PrepareSource(vertex.ExportAddress, tessellated ? ShaderStage.TessellationEvaluation : mesh is null ? ShaderStage.Vertex : ShaderStage.Mesh, vertexLabel, vertexUserData,
             VertexUserDataBase, ref pair.VertexHeader, out var vertexHeader, vertex.GeometryUserDataAddress,
-            allowRawCode: !tessellated && RawScratchKnown(vertex.GeometryResource2.ScratchEnable, context.ScratchRingSize) &&
+            allowRawCode: !tessellated && RawScratchKnown(vertex.GeometryResource2.ScratchEnable, shaderInterface.ScratchRingSize) &&
                 (mesh is null || RenderExecutor.IsNggExportPrimitiveShader(context.ShaderStages)),
-            rawScratchDwords: RawScratchDwords(vertex.GeometryResource2.ScratchEnable, context.ScratchRingSize));
+            rawScratchDwords: RawScratchDwords(vertex.GeometryResource2.ScratchEnable, shaderInterface.ScratchRingSize));
         if (mesh is { Geometry.TaskLaunched: true } && !MeshTaskPayloadFits(mesh.Geometry, vertexSource))
             mesh = mesh with { Geometry = mesh.Geometry with { TaskLaunched = false } };
         bool borrowedVertex = false, borrowedPixel = false;
@@ -483,8 +483,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             var pixelUserData = KeptUserData(pair.PixelUserData, pixelUserDataStamp, programsStamp,
                 pixel.UserScalars, pixel.Resource2.UserScalarCount, pixel.Address, "pixel");
             pixelSource = PrepareSource(pixel.Address, ShaderStage.Pixel, "pixel", pixelUserData, userDataBase: 0, ref pair.PixelHeader, out var pixelHeader,
-                allowRawCode: RawScratchKnown(pixel.Resource2.ScratchEnable, context.ScratchRingSize),
-                rawScratchDwords: RawScratchDwords(pixel.Resource2.ScratchEnable, context.ScratchRingSize));
+                allowRawCode: RawScratchKnown(pixel.Resource2.ScratchEnable, shaderInterface.ScratchRingSize),
+                rawScratchDwords: RawScratchDwords(pixel.Resource2.ScratchEnable, shaderInterface.ScratchRingSize));
             if (RenderTrace.Enabled)
                 RenderTrace.Write($"PixelDrawState shader=0x{pixelSource.Address:X16} hash=0x{pixelSource.Hash:X16} " +
                     $"user_data=[{string.Join(",", pixelSource.UserData.Select(word => $"{word:X8}"))}]");
@@ -625,9 +625,9 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             _host.MeshLimits, _host.MeshSubgroupSize);
         if (planned is not { } configuration) return null;
         var registered = _registry.RequireEntry(vertex.ExportAddress, "mesh",
-            allowRawCode: RawScratchKnown(vertex.GeometryResource2.ScratchEnable, context.ScratchRingSize) &&
+            allowRawCode: RawScratchKnown(vertex.GeometryResource2.ScratchEnable, shaderInterface.ScratchRingSize) &&
                 RenderExecutor.IsNggExportPrimitiveShader(context.ShaderStages),
-            rawScratchDwords: RawScratchDwords(vertex.GeometryResource2.ScratchEnable, context.ScratchRingSize)).Shader;
+            rawScratchDwords: RawScratchDwords(vertex.GeometryResource2.ScratchEnable, shaderInterface.ScratchRingSize)).Shader;
         return new MeshDrawConfiguration
         {
             Execution = configuration.Execution,

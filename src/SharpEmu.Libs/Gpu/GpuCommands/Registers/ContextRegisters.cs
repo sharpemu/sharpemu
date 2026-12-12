@@ -387,7 +387,6 @@ public sealed class ContextRegisters
     public uint RenderTargetMask;
     // PA_SC_MODE_CNTL_1, raw (diagnostic: PS_ITER_SAMPLE, bit 16, turns on per-sample shading for DB_EQAA.PS_ITER_SAMPLES).
     public uint ScanModeControl1;
-    public uint ScratchRingSize;
     public ScreenViewportRegisters ScreenViewport = new();
     public ClipControlRegisters Clip;
     public ColorControlRegisters ColorControl = new();

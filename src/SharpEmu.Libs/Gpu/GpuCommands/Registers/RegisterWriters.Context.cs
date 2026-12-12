@@ -188,7 +188,7 @@ internal static partial class RegisterWriters
             indirect[offset] = IgnoreEntry;
         }
 
-        indirect[SpiTmpringSize] = static (banks, _, value) => banks.Context.ScratchRingSize = value;
+        indirect[SpiTmpringSize] = static (banks, _, value) => banks.ShaderInterfaceForWrite.ScratchRingSize = value;
         indirect[SpiVsOutConfig] = static (banks, _, value) => banks.ShaderInterfaceForWrite.VertexOutputConfiguration = value;
         indirect[SpiInterpControl0] = IgnoreEntry;
         indirect[DbVrsOverrideCntl] = static (banks, offset, value) =>
