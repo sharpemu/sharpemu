@@ -22,15 +22,24 @@ public static partial class KernelRuntimeCompatExports
     [SysAbiExport(Nid = "aPcyptbOiZs", ExportName = "sigprocmask", Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libKernel")]
     public static int PosixSigprocmask(CpuContext ctx)
     {
+        var error = ChangeThreadSignalMask(ctx);
+        return error == 0 ? ctx.SetReturn(0) : SignalMaskFailure(ctx, error);
+    }
+
+    [SysAbiExport(Nid = "JZKw5+Wrnaw", ExportName = "pthread_sigmask", Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libKernel")]
+    public static int PthreadSigmask(CpuContext ctx) => ctx.SetReturn(ChangeThreadSignalMask(ctx));
+
+    private static int ChangeThreadSignalMask(CpuContext ctx)
+    {
         var how = (int)ctx[CpuRegister.Rdi];
         var source = ctx[CpuRegister.Rsi];
         var output = ctx[CpuRegister.Rdx];
         Span<byte> requested = stackalloc byte[16];
         if (source != 0 && (how is < 1 or > 3 || !ctx.Memory.TryRead(source, requested)))
-            return SignalMaskFailure(ctx, how is < 1 or > 3 ? 22 : 14);
+            return how is < 1 or > 3 ? 22 : 14;
         var mask = _posixSignalMask ??= new byte[16];
         if (output != 0 && !ctx.Memory.TryWrite(output, mask))
-            return SignalMaskFailure(ctx, 14);
+            return 14;
         if (source != 0)
             for (var i = 0; i < mask.Length; i++)
                 mask[i] = how switch
@@ -39,7 +48,7 @@ public static partial class KernelRuntimeCompatExports
                     2 => (byte)(mask[i] & ~requested[i]),
                     _ => requested[i],
                 };
-        return ctx.SetReturn(0);
+        return 0;
     }
 
     private static int SignalMaskFailure(CpuContext ctx, int errno)
