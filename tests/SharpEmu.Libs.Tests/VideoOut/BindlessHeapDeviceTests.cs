@@ -137,6 +137,58 @@ public sealed unsafe class BindlessHeapDeviceTests
         });
     }
 
+    // The records of a pointer view hold a pointer, and the T# lies past its target (a cull's per-object records). The frame
+    // scan reads each record as revalidation does, through the pointer: the other bytes of a record are no T#, so a record
+    // whose other fields change keeps its image, a pointer the guest moves rebinds the element, and a null pointer clears it.
+    [Fact]
+    public void FrameScanReadsThePointerRecordsDescriptorBehindItsPointer()
+    {
+        using var device = HeadlessVulkan.TryCreate(bindlessHeap: true);
+        if (!GatePrerequisites.Ready(device)) return;
+        using var presenter = new PresenterUnderTest(device);
+        var harness = presenter.Harness;
+        const GuestPageProtection access = GuestPageProtection.Read | GuestPageProtection.Write;
+        const uint stride = 0x40, field = 8;
+        const int pointee = 0x20;
+        var tableAddress = harness.MapBacked(0x10000, access);
+        var objects = harness.MapBacked(0x10000, access);
+        var first = harness.MapBacked(0x10000, access);
+        var second = harness.MapBacked(0x10000, access);
+        harness.Write(objects + pointee, MemoryMarshal.AsBytes(RegisterWords.Texture(first, GuestPixelFormat.Bits8_8_8_8UNorm, 4, 4).AsSpan()).ToArray());
+        harness.Write(objects + 0x100 + pointee, MemoryMarshal.AsBytes(RegisterWords.Texture(second, GuestPixelFormat.Bits8_8_8_8UNorm, 4, 4).AsSpan()).ToArray());
+        presenter.Run(() =>
+        {
+            if (!CreateHeap(presenter)) return;
+            try
+            {
+                var table = presenter.GetField<BindlessHeapViewTable>("_heapImageViews");
+                var region = table.Acquire(new BindlessHeapDescriptor(false, tableAddress, 1, stride, field) with { PointeeOffset = pointee },
+                    harness.Scheduler.CurrentTick, harness.Scheduler.CompletedTick, _ => { }, out _)!;
+                var held = presenter.GetField<System.Collections.IDictionary>("_heapEntriesByImage");
+                void Scan(long frame) => presenter.InvokeMethod("ScanWrittenRecords", region, frame);
+                void Point(ulong target) => harness.Write(tableAddress + field, BitConverter.GetBytes(target));
+
+                Point(objects);
+                Scan(1);
+                Assert.Equal(first, Assert.Single(held.Keys.Cast<CachedImage>()).Description.Data.Address);
+                harness.Write(tableAddress + field + 8, Enumerable.Repeat((byte)0xA5, 24).ToArray());
+                Scan(2);
+                Assert.Equal(first, Assert.Single(held.Keys.Cast<CachedImage>()).Description.Data.Address);
+                Point(objects + 0x100);
+                Scan(3);
+                Assert.Equal(second, Assert.Single(held.Keys.Cast<CachedImage>()).Description.Data.Address);
+                Point(0);
+                Scan(4);
+                Assert.Empty(held);
+            }
+            finally
+            {
+                harness.Scheduler.Finish();
+                presenter.InvokeMethod("DestroyBindlessHeap");
+            }
+        });
+    }
+
     // A record the guest writes after the frame scan first saw its view, in memory no image holds (a streamed texture), resolves
     // at once, before any shader marks it, and so does one that names another texture's memory at another extent (a texture
     // streamed over an unloaded one). A record whose memory an image the GPU writes holds at another extent (a render target's

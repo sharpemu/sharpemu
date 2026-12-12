@@ -67,6 +67,27 @@ internal static unsafe partial class VulkanVideoPresenter
         _ => -1,
     };
 
+    // The descriptor a record of the run holds, as the shader reads it: the record's own words, or, when the records hold
+    // pointers, the words past the pointer's target. Every read of a record (a new element, revalidation, the frame scan)
+    // goes through here, so they agree on what the record holds. The word count, or 0 when the record holds no readable
+    // descriptor (a null pointer, or memory that cannot be read).
+    internal static int ReadHeapDescriptor(SharpEmu.HLE.ICpuMemory memory, BindlessHeapViewTable.Region region, uint record, Span<uint> words)
+    {
+        var heap = region.Heap;
+        var count = checked((int)(heap.DescriptorBytes / sizeof(uint)));
+        var address = region.View.DescriptorAddress(heap, record);
+        if (heap.PointeeOffset is not null)
+        {
+            Span<uint> pointer = stackalloc uint[2];
+            if (!memory.TryRead(address, MemoryMarshal.AsBytes(pointer)) || (address = heap.PointeeAddress(pointer)) == 0)
+            {
+                return 0;
+            }
+        }
+
+        return memory.TryRead(address, MemoryMarshal.AsBytes(words[..count])) ? count : 0;
+    }
+
     // The end (exclusive) of the run of sorted record indexes that starts at start: every index in it is below records,
     // the run spans at most HeapRunMaxBytes, and no two neighbors are more than HeapRunGapBytes of records apart.
     internal static int HeapRecordRunEnd(ReadOnlySpan<uint> indexes, int start, uint recordBytes, uint records)
@@ -835,7 +856,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var next = scan.Scratch.AsSpan();
-            if (view.Stride == (uint)size)
+            if (heap.PointeeOffset is null && view.Stride == (uint)size)
             {
                 if (!_guestMemory.TryRead(view.DescriptorAddress(heap, 0), next))
                 {
@@ -844,10 +865,11 @@ internal static unsafe partial class VulkanVideoPresenter
             }
             else
             {
+                // Each record's descriptor as revalidation reads it: a pointer record's is past the pointer's target.
                 for (var record = 0; record < records; record++)
                 {
                     var words = next.Slice(record * size, size);
-                    if (!_guestMemory.TryRead(view.DescriptorAddress(heap, (uint)record), words))
+                    if (ReadHeapDescriptor(_guestMemory, region, (uint)record, MemoryMarshal.Cast<byte, uint>(words)) == 0)
                     {
                         words.Clear();
                     }
@@ -1466,19 +1488,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 return 0;
             }
 
-            var count = checked((int)(region.Heap.DescriptorBytes / sizeof(uint)));
-            var address = region.View.DescriptorAddress(region.Heap, entry.Index - region.View.First);
-            if (region.Heap.PointeeOffset is not null)
-            {
-                // The record holds a pointer; the descriptor lies past its target.
-                Span<uint> pointer = stackalloc uint[2];
-                if (!_guestMemory.TryRead(address, MemoryMarshal.AsBytes(pointer)) || (address = region.Heap.PointeeAddress(pointer)) == 0)
-                {
-                    return 0;
-                }
-            }
-
-            if (!_guestMemory.TryRead(address, MemoryMarshal.AsBytes(words[..count])))
+            var count = ReadHeapDescriptor(_guestMemory, region, entry.Index - region.View.First, words);
+            if (count == 0)
             {
                 return 0;
             }
