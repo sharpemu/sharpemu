@@ -1935,7 +1935,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 		}
 		if (IsLibcAllocatorExport(exportName))
 		{
-			return CanUseLleLibcAllocatorFamily();
+			return CanUseLleLibcAllocatorExport(exportName);
 		}
 		if (IsLibcNativeFormattingExport(exportName))
 		{
@@ -1956,15 +1956,28 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 		return IsSafeLleLibcExport(exportName);
 	}
 
-	private bool CanUseLleLibcAllocatorFamily()
+	// Require the core C allocator family in LLE libc so malloc/free/calloc/realloc
+	// share SceLibcHeap with LLE C++ operator new/delete. Older PS4 libc.prx modules
+	// may omit optional C11/POSIX exports such as aligned_alloc; only route those to
+	// LLE when the loaded libc.prx actually exports them.
+	private bool CanUseLleLibcAllocatorExport(string exportName)
 	{
-		return HasUsableLleLibcExport("gQX+4GDQjpM", "malloc") &&
-			   HasUsableLleLibcExport("tIhsqj0qsFE", "free") &&
-			   HasUsableLleLibcExport("2X5agFjKxMc", "calloc") &&
-			   HasUsableLleLibcExport("Y7aJ1uydPMo", "realloc") &&
-			   HasUsableLleLibcExport("Ujf3KzMvRmI", "memalign") &&
-			   HasUsableLleLibcExport("2Btkg8k24Zg", "aligned_alloc") &&
-			   HasUsableLleLibcExport("cVSk9y8URbc", "posix_memalign");
+		if (!HasUsableLleLibcExport("gQX+4GDQjpM", "malloc") ||
+			!HasUsableLleLibcExport("tIhsqj0qsFE", "free") ||
+			!HasUsableLleLibcExport("2X5agFjKxMc", "calloc") ||
+			!HasUsableLleLibcExport("Y7aJ1uydPMo", "realloc"))
+		{
+			return false;
+		}
+
+		return exportName switch
+		{
+			"memalign" => HasUsableLleLibcExport("Ujf3KzMvRmI", "memalign"),
+			"aligned_alloc" => HasUsableLleLibcExport("2Btkg8k24Zg", "aligned_alloc"),
+			"posix_memalign" => HasUsableLleLibcExport("cVSk9y8URbc", "posix_memalign"),
+			"malloc_usable_size" => HasUsableLleLibcExport(ComputePsNid("malloc_usable_size"), "malloc_usable_size"),
+			_ => true,
+		};
 	}
 
 	private bool HasUsableLleLibcExport(string nid, string exportName)
@@ -7349,6 +7362,8 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 				: 0;
 		long periodicSnapshotTicks = (long)((double)periodicSnapshotSeconds * Stopwatch.Frequency);
 		long lastPeriodicSnapshot = Stopwatch.GetTimestamp();
+		long importHistogramTicks = ImportHistogramWindowSeconds * Stopwatch.Frequency;
+		long lastImportHistogramDump = Stopwatch.GetTimestamp();
 		_stallWatchdogThread = new Thread(new ThreadStart(delegate
 		{
 			while (!_stallWatchdogStop)
@@ -7357,6 +7372,13 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 				if (_stallWatchdogStop)
 				{
 					break;
+				}
+				if (_logImportHistogram &&
+					Stopwatch.GetTimestamp() - lastImportHistogramDump >= importHistogramTicks)
+				{
+					lastImportHistogramDump = Stopwatch.GetTimestamp();
+					DumpImportHistogramWindow();
+					Console.Error.Flush();
 				}
 				if (GuestExecutionPause.IsEngaged)
 				{

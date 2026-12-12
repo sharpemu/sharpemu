@@ -356,7 +356,11 @@ public static partial class Ngs2Exports
                 if (!system.Callbacks.TryDequeue(out callback!)) return;
             }
             var scheduler = GuestThreadExecution.Scheduler;
-            if (scheduler is null) continue;
+            if (scheduler is null)
+            {
+                Trace($"callback skipped: voice=0x{callback.Voice:X} flag=0x{callback.Flag:X} reason=no-scheduler");
+                continue;
+            }
             if (system.CallbackBuffer == 0)
             {
                 if (!(ctx.Memory is IGuestMemoryAllocator allocator && allocator.TryAllocateGuestMemory(64, 16, out var allocated)) &&
@@ -373,7 +377,10 @@ public static partial class Ngs2Exports
             BinaryPrimitives.WriteUInt32LittleEndian(info[48..], callback.Block.Repeated);
             if (!ctx.Memory.TryWrite(system.CallbackBuffer, info)) return;
             if (!scheduler.TryCallGuestFunction(ctx, callback.Handler, system.CallbackBuffer, 0, 0, 0, 0, 0,
-                "ngs2_waveform_block", out _, out var error)) Trace($"callback failed: {error}");
+                "ngs2_waveform_block", out _, out var error))
+                Trace($"callback failed: voice=0x{callback.Voice:X} flag=0x{callback.Flag:X} handler=0x{callback.Handler:X} error={error}");
+            else
+                Trace($"callback delivered: voice=0x{callback.Voice:X} flag=0x{callback.Flag:X} handler=0x{callback.Handler:X} success");
         }
     }
 }

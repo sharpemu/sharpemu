@@ -519,6 +519,7 @@ public static partial class Ngs2Exports
             if (!Voices.TryGetValue(ctx[CpuRegister.Rdi], out var voice))
                 return SetReturn(ctx, OrbisNgs2ErrorInvalidVoiceHandle);
             BinaryPrimitives.WriteUInt32LittleEndian(state, StateFlags(voice));
+            TraceVoiceState(ctx[CpuRegister.Rdi], StateFlags(voice), voice.ErrorCode, "GetState");
             if (size >= 8) BinaryPrimitives.WriteInt32LittleEndian(state[4..], voice.ErrorCode);
             // SceNgs2VoiceState includes errorCode; the following uint64 fields are 8-byte aligned.
             if (size >= 56)
@@ -547,6 +548,7 @@ public static partial class Ngs2Exports
         {
             if (!Voices.TryGetValue(ctx[CpuRegister.Rdi], out var voice))
                 return SetReturn(ctx, OrbisNgs2ErrorInvalidVoiceHandle);
+            TraceVoiceState(ctx[CpuRegister.Rdi], StateFlags(voice), voice.ErrorCode, "GetStateFlags");
             return SetReturn(ctx, ctx[CpuRegister.Rsi] != 0 && ctx.TryWriteUInt32(ctx[CpuRegister.Rsi], StateFlags(voice))
                 ? 0 : OrbisNgs2ErrorInvalidOutAddress);
         }
@@ -774,6 +776,17 @@ public static partial class Ngs2Exports
 
         path = string.Empty;
         return false;
+    }
+
+    // Last (flags, error) traced per voice, so polling loops only log transitions. Guarded by StateGate.
+    private static readonly Dictionary<ulong, (uint Flags, int Error)> LastTracedVoiceState = new();
+
+    private static void TraceVoiceState(ulong handle, uint flags, int error, string caller)
+    {
+        if (!ShouldTrace()) return;
+        if (LastTracedVoiceState.TryGetValue(handle, out var last) && last == (flags, error)) return;
+        LastTracedVoiceState[handle] = (flags, error);
+        Trace($"voice-state voice=0x{handle:X} flags=0x{flags:X} error=0x{error:X} caller={caller}");
     }
 
     private static void Trace(string message)
