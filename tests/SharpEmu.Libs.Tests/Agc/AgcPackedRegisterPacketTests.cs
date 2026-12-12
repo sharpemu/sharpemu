@@ -195,6 +195,40 @@ public sealed class AgcPackedRegisterPacketTests
     }
 
     [Fact]
+    public void UcRegistersDirectEmitsOneUconfigPacketPerConsecutiveRun()
+    {
+        const ulong table = BaseAddress + 0x30000;
+        var memory = new FakeCpuMemory(BaseAddress, 0x80000);
+        WriteUInt64(memory, CursorAddress, PacketAddress);
+        WriteUInt64(memory, CommandBufferAddress + 0x18, table);
+        // Two consecutive uconfig offsets, then a gap.
+        (uint Offset, uint Value)[] entries = [(0x242, 0xA), (0x243, 0xB), (0x30B, 0xC)];
+        for (var i = 0; i < entries.Length; i++)
+        {
+            WriteUInt32(memory, table + (ulong)i * 8, entries[i].Offset);
+            WriteUInt32(memory, table + (ulong)i * 8 + 4, entries[i].Value);
+        }
+        var ctx = new CpuContext(memory, Generation.Gen5)
+        {
+            [CpuRegister.Rdi] = CommandBufferAddress,
+            [CpuRegister.Rsi] = table,
+            [CpuRegister.Rdx] = (uint)entries.Length,
+        };
+
+        AgcExports.CbSetUcRegistersDirect(ctx);
+
+        Assert.Equal(PacketAddress, ctx[CpuRegister.Rax]);
+        Assert.Equal(PacketHeader.Make(4, PacketOpcode.SetUserConfigRegister), ReadUInt32(memory, PacketAddress));
+        Assert.Equal(0x242u, ReadUInt32(memory, PacketAddress + 4));
+        Assert.Equal(0xAu, ReadUInt32(memory, PacketAddress + 8));
+        Assert.Equal(0xBu, ReadUInt32(memory, PacketAddress + 12));
+        Assert.Equal(PacketHeader.Make(3, PacketOpcode.SetUserConfigRegister), ReadUInt32(memory, PacketAddress + 16));
+        Assert.Equal(0x30Bu, ReadUInt32(memory, PacketAddress + 20));
+        Assert.Equal(0xCu, ReadUInt32(memory, PacketAddress + 24));
+        Assert.Equal(PacketAddress + 28, ReadUInt64(memory, CursorAddress));
+    }
+
+    [Fact]
     public void ShRegistersDirectWithAnUnreadableEntryWritesNothing()
     {
         // The last entry's value lies past the end of guest memory.
