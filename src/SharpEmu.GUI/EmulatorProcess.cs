@@ -134,7 +134,7 @@ internal sealed class EmulatorProcess : IDisposable
                 // SHARPEMU_VK_DISABLE_IMPLICITS also needs the Vulkan loader configured in the
                 // child's environment; undo those variables along with the game's own.
                 if (SharpEmu.Libs.VideoOut.RenderDocCapture.ApplyVulkanLoaderEnvironment())
-                    loaderVariables = ["VK_LOADER_DEBUG", "VK_LOADER_LAYERS_DISABLE", "VK_LOADER_LAYERS_ALLOW"];
+                    loaderVariables = ["VK_LOADER_LAYERS_DISABLE", "VK_LOADER_LAYERS_ALLOW"];
                 if (OperatingSystem.IsWindows()) StartWindows(exePath, arguments, workingDirectory);
                 else StartFallback(exePath, arguments, workingDirectory);
             }
