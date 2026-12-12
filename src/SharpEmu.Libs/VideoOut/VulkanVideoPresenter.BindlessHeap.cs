@@ -50,6 +50,7 @@ internal static unsafe partial class VulkanVideoPresenter
     // A run spans at most this many bytes and skips at most HeapRunGapBytes between two records it reads.
     internal const uint HeapRunMaxBytes = 64 << 10;
     internal const uint HeapRunGapBytes = 1 << 10;
+    private const ulong UnreadableHeapPointer = ulong.MaxValue;
 
     private static readonly int HeapTwoDimensionalSlot = Array.FindIndex(BindlessHeap.ImageClasses, static heapClass =>
         heapClass is { Dimension: ImageDimension.Dim2D, Cube: false, Compare: false });
@@ -87,13 +88,18 @@ internal static unsafe partial class VulkanVideoPresenter
         var dwords = heap.PointerDwordsInRange(offset);
         // Scalar V# loads ignore the low bits of the byte offset and read a dword-aligned device address.
         var address = (heap.Base + (offset & ~3ul)) & DeviceAddressPaging.AddressMask & ~3ul;
-        return dwords != 0 && memory.TryRead(address, MemoryMarshal.AsBytes(pointer[..dwords])) ? heap.PointeeAddress(pointer) : 0;
+        if (dwords == 0)
+        {
+            return 0;
+        }
+
+        return memory.TryRead(address, MemoryMarshal.AsBytes(pointer[..dwords])) ? heap.PointeeAddress(pointer) : UnreadableHeapPointer;
     }
 
     private static int ReadHeapDescriptorAt(SharpEmu.HLE.ICpuMemory memory, ulong address, uint bytes, Span<uint> words)
     {
         var count = checked((int)(bytes / sizeof(uint)));
-        return address != 0 && memory.TryRead(address, MemoryMarshal.AsBytes(words[..count])) ? count : 0;
+        return address is not (0 or UnreadableHeapPointer) && memory.TryRead(address, MemoryMarshal.AsBytes(words[..count])) ? count : 0;
     }
 
     // The end (exclusive) of the run of sorted record indexes that starts at start: every index in it is below records,
@@ -331,6 +337,8 @@ internal static unsafe partial class VulkanVideoPresenter
         // Render thread: advances where guest memory under the heaps may have changed. Each view's compares
         // remember the epoch they ran at.
         private long _heapMemoryEpoch;
+        // Ordered writes to pointees still require a scan, but they leave the pointer table's words alone.
+        private long _heapPointerEpoch;
         // The records the heaps views have read reach, as one sorted union of merged spans: a stream write overlaps the
         // union exactly when it overlaps some heap's records, and each test is a binary search however many heaps (whose
         // bases can move every frame) views have named. A command write elsewhere changes no record.
@@ -343,11 +351,22 @@ internal static unsafe partial class VulkanVideoPresenter
         // Rescans inside a frame, the records they found rewritten, and scans of a view with bytes on the GPU.
         internal static readonly SharpEmu.HLE.Diagnostics.ThreadCounter HeapRevalidationScans = new(), ChangedHeapRecords = new(), HeapGpuDirtyScans = new();
 
-        internal void NoteHeapMemoryChanged() => _heapMemoryEpoch++;
+        internal void NoteHeapMemoryChanged()
+        {
+            _heapMemoryEpoch++;
+            _heapPointerEpoch++;
+        }
 
         // Render thread: a command write or transfer of the stream landed on these bytes.
         internal void NoteStreamWrite(ulong address, ulong size)
         {
+            // A span test takes a size that does not wrap.
+            size = Math.Min(size, ulong.MaxValue - address);
+            if (size == 0)
+            {
+                return;
+            }
+
             // A batch can retire several overlapping regions. Rebuild their union once, before its next query.
             if (_heapSpansDirty)
             {
@@ -356,14 +375,18 @@ internal static unsafe partial class VulkanVideoPresenter
                 AddLiveHeapSpans(_heapSamplerViews);
             }
 
+            if (_heapSpans?.Overlaps(address, size) == true)
+            {
+                NoteHeapMemoryChanged();
+                return;
+            }
+
             if (_heapPointeeSpansDirty)
             {
                 RebuildHeapPointeeSpans();
             }
 
-            // A span test takes a size that does not wrap.
-            size = Math.Min(size, ulong.MaxValue - address);
-            if (size != 0 && (_heapSpans?.Overlaps(address, size) == true || _heapPointeeSpans?.Overlaps(address, size) == true))
+            if (_heapPointeeSpans?.Overlaps(address, size) == true)
             {
                 _heapMemoryEpoch++;
             }
@@ -381,7 +404,7 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 foreach (var address in scan.Pointees)
                 {
-                    if (address != 0)
+                    if (address is not (0 or UnreadableHeapPointer))
                     {
                         ranges.Add((address, scan.Heap.DescriptorBytes));
                     }
@@ -457,6 +480,7 @@ internal static unsafe partial class VulkanVideoPresenter
             public byte[] Words = [];
             public byte[] Scratch = [];
             public ulong[] Pointees = [];
+            public long PointerEpoch;
         }
 
         private Dictionary<BindlessHeapViewTable.Region, HeapRecordScan>? _heapRecordScans;
@@ -927,6 +951,9 @@ internal static unsafe partial class VulkanVideoPresenter
             var next = scan.Scratch.AsSpan();
             if (heap.PointeeOffset is not null)
             {
+                // Only reuse pointers during this frame, with the same view, when ordered writes missed the watched V#.
+                var reusePointers = rescan && scan.PointerEpoch == _heapPointerEpoch && region.StreamWriteRecords >= heap.Records;
+                scan.PointerEpoch = _heapPointerEpoch;
                 if (scan.Pointees.Length != records)
                 {
                     Array.Resize(ref scan.Pointees, records);
@@ -935,11 +962,15 @@ internal static unsafe partial class VulkanVideoPresenter
 
                 for (var record = 0; record < records; record++)
                 {
-                    var address = ReadHeapPointee(_guestMemory, heap, view, (uint)record);
-                    if (scan.Pointees[record] != address)
+                    var address = scan.Pointees[record];
+                    if (!reusePointers || address == UnreadableHeapPointer)
                     {
-                        scan.Pointees[record] = address;
-                        _heapPointeeSpansDirty = true;
+                        var current = ReadHeapPointee(_guestMemory, heap, view, (uint)record);
+                        if (address != current)
+                        {
+                            address = scan.Pointees[record] = current;
+                            _heapPointeeSpansDirty = true;
+                        }
                     }
 
                     // Watch the address even when its T# is currently unreadable or invalid.

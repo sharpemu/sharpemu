@@ -602,6 +602,75 @@ public sealed unsafe class BindlessHeapDeviceTests
         });
     }
 
+    [Fact]
+    public void PointerScanCountsGuestReadsForPointeeOnlyAndTableWrites()
+    {
+        using var device = HeadlessVulkan.TryCreate(bindlessHeap: true);
+        if (!GatePrerequisites.Ready(device)) return;
+        using var presenter = new PresenterUnderTest(device);
+        var harness = presenter.Harness;
+        const GuestPageProtection access = GuestPageProtection.Read | GuestPageProtection.Write;
+        const int records = 2600;
+        var table = harness.MapBacked(0x20000, access);
+        var pointee = harness.MapBacked(0x10000, access);
+        var heap = new BindlessHeapDescriptor(false, table, records, 8, PointeeOffset: 0);
+        harness.Write(table, MemoryMarshal.AsBytes(Enumerable.Repeat(pointee, records).ToArray().AsSpan()).ToArray());
+        var memory = new ReadCountingMemory(harness.Memory);
+        presenter.SetField("_guestMemory", memory);
+        presenter.Run(() =>
+        {
+            if (!CreateHeap(presenter)) return;
+            try
+            {
+                var write = PresenterUnderTest.PresenterType.GetMethod("WriteHeapViews", PresenterUnderTest.InstanceMembers)!
+                    .CreateDelegate<HeapViewWriter>(presenter.Instance);
+                int Draw()
+                {
+                    var before = memory.Reads;
+                    Span<uint> view = stackalloc uint[2];
+                    write([heap], view);
+                    return memory.Reads - before;
+                }
+
+                Assert.Equal(2 * records, Draw());
+                presenter.InvokeMethod("NoteStreamWrite", pointee + 32, 4UL);
+                Assert.Equal(0, Draw());
+
+                presenter.InvokeMethod("NoteStreamWrite", pointee, 32UL);
+                Assert.Equal(records, Draw());
+                Assert.Equal(3 * records, memory.Reads);
+
+                presenter.InvokeMethod("NoteStreamWrite", table, 8UL);
+                Assert.Equal(2 * records, Draw());
+                presenter.InvokeMethod("NoteHeapMemoryChanged");
+                Assert.Equal(2 * records, Draw());
+
+                var region = Assert.Single(presenter.GetField<BindlessHeapViewTable>("_heapImageViews").Regions);
+                var before = memory.Reads;
+                presenter.InvokeMethod("ScanWrittenRecords", region, long.MaxValue);
+                Assert.Equal(2 * records, memory.Reads - before);
+            }
+            finally
+            {
+                harness.Scheduler.Finish();
+                presenter.InvokeMethod("DestroyBindlessHeap");
+            }
+        });
+    }
+
+    private sealed class ReadCountingMemory(ICpuMemory memory) : ICpuMemory
+    {
+        public int Reads { get; private set; }
+
+        public bool TryRead(ulong virtualAddress, Span<byte> destination)
+        {
+            Reads++;
+            return memory.TryRead(virtualAddress, destination);
+        }
+
+        public bool TryWrite(ulong virtualAddress, ReadOnlySpan<byte> source) => memory.TryWrite(virtualAddress, source);
+    }
+
     [Theory]
     [InlineData("release images")]
     [InlineData("release samplers")]
