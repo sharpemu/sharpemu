@@ -258,6 +258,7 @@ public sealed partial class RenderExecutor
 
         if (ConsumesColorMetadataOperation(banks.Context) || TryResolveDepthStencilCopy(banks.Context, record))
         {
+            ResolveColorFastClearElimination(banks, record);
             TraceDisposition("metadata-operation");
             record.ResetBindings = true;
             Record(record);
@@ -593,6 +594,7 @@ public sealed partial class RenderExecutor
 
         if (ConsumesColorMetadataOperation(banks.Context) || TryResolveDepthStencilCopy(banks.Context, record))
         {
+            ResolveColorFastClearElimination(banks, record);
             TraceDrawTargets(banks, "metadata-operation");
             record.ResetBindings = true;
             Record(record);

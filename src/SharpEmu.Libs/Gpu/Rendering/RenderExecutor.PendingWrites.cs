@@ -85,6 +85,7 @@ public sealed partial class RenderExecutor
 
                 break;
             case ResolvedDrawKind.ClearColorTargets:
+            case ResolvedDrawKind.ColorFastClearElimination:
                 MarkTargets(record, sequence, into);
                 break;
             case ResolvedDrawKind.MultisampleResolve:

@@ -69,6 +69,7 @@ internal enum ResolvedDrawKind
     ClearColorTargets,
     MultisampleResolve,
     DepthStencilCopy,
+    ColorFastClearElimination,
     Tessellation,
 }
 

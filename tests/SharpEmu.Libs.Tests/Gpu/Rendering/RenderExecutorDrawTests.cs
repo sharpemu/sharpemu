@@ -505,6 +505,23 @@ public sealed class RenderExecutorDrawTests : IDisposable
     }
 
     [Theory]
+    [InlineData(2, true)]
+    [InlineData(5, false)]
+    [InlineData(6, false)]
+    public void ColorMetadataModes_AcquireATargetWithAPendingFastClearOnlyForEliminateFastClear(byte mode, bool acquires)
+    {
+        var banks = Banks();
+        var words = RegisterWords.Color(ColorBase, 64, 64, GuestTileMode.RenderTarget);
+        banks.Context.ColorTargets[0] = words with { Info = words.Info | (1u << 13), CmaskAddress = ColorBase + 0x40_0000 };
+        banks.Context.ColorControl.Mode = mode;
+        _executor.DrawAuto(1, banks, Auto(3));
+
+        Assert.Equal(acquires, _host.Calls.Contains("find_image 100000000 ColorTarget exact=False -> 1"));
+        Assert.DoesNotContain(_host.Calls, call => call.StartsWith("draw", StringComparison.Ordinal));
+        Assert.Contains("reset_bindings", _host.Calls);
+    }
+
+    [Theory]
     [InlineData(2)]
     [InlineData(5)]
     [InlineData(6)]
