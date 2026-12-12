@@ -353,12 +353,15 @@ public static partial class KernelMemoryCompatExports
         Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libKernel")]
     public static int PosixSync(CpuContext ctx)
     {
+        Stream[] streams;
         lock (_fdGate)
         {
-            foreach (var stream in _openFiles.Values)
-            {
-                try { FlushOpenFileToDisk(stream); } catch (IOException) { }
-            }
+            streams = _openFiles.Values.Distinct().ToArray();
+        }
+
+        foreach (var stream in streams)
+        {
+            try { stream.Flush(); } catch (IOException) { } catch (ObjectDisposedException) { }
         }
 
         ctx[CpuRegister.Rax] = 0;
