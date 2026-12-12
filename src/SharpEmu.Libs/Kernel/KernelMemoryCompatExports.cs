@@ -35,6 +35,8 @@ public static partial class KernelMemoryCompatExports
     private const int KernelReadOnlyFileSystem = unchecked((int)0x8002001E);
     private const int KernelFileAlreadyExists = unchecked((int)0x80020011);
     private const int KernelIsDirectory = unchecked((int)0x80020015);
+    private const int KernelBrokenPipe = unchecked((int)0x80020020);
+    private const int KernelDirectoryNotEmpty = unchecked((int)0x80020042);
     private const int O_TRUNC = 0x0400;
     private const int O_DIRECTORY = 0x00020000;
     private const int OrbisKernelMapFixed = 0x0010;
@@ -1733,6 +1735,9 @@ public static partial class KernelMemoryCompatExports
             KernelReadOnlyFileSystem => 30,
             KernelFileAlreadyExists => 17,
             KernelIsDirectory => 21,
+            (int)OrbisGen2Result.ORBIS_GEN2_ERROR_TRY_AGAIN => 35,
+            KernelBrokenPipe => 32,
+            KernelDirectoryNotEmpty => 66,
             _ => notFoundErrno,
         };
         KernelRuntimeCompatExports.TrySetErrno(ctx, errno);
@@ -2526,6 +2531,7 @@ public static partial class KernelMemoryCompatExports
 
         Stream? stream;
         var notifyBinkClose = false;
+        var sharedByAnotherDescriptor = false;
         string? observedBinkPath = null;
         lock (_fdGate)
         {
@@ -2536,6 +2542,7 @@ public static partial class KernelMemoryCompatExports
             }
             else if (_openFiles.Remove(fd, out stream))
             {
+                sharedByAnotherDescriptor = _openFiles.Values.Any(other => ReferenceEquals(other, stream));
                 _binkGuestCompletionShims.Remove(fd);
                 if (_observedBinkGuestFiles.Remove(fd, out observedBinkPath))
                 {
@@ -2561,7 +2568,10 @@ public static partial class KernelMemoryCompatExports
         {
             HostMovieBridge.NotifyGuestMovieClosed(observedBinkPath!);
         }
-        stream.Dispose();
+        if (!sharedByAnotherDescriptor)
+        {
+            stream.Dispose();
+        }
         ctx[CpuRegister.Rax] = 0;
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
@@ -2637,6 +2647,11 @@ public static partial class KernelMemoryCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_FOUND;
         }
 
+        if (stream is GuestPipeEndStream pipeEnd)
+        {
+            return ReadGuestPipe(ctx, pipeEnd, bufferAddress, requested);
+        }
+
         // A host movie watchdog may have closed the decoder while the guest
         // still owns its Bink file descriptor. Return EOF so the guest closes
         // that descriptor and proceeds to the next movie instead of waiting
@@ -2650,7 +2665,7 @@ public static partial class KernelMemoryCompatExports
         long positionBefore;
         try
         {
-            positionBefore = stream.Position;
+            positionBefore = stream.CanSeek ? stream.Position : -1;
         }
         catch (IOException)
         {
@@ -2678,7 +2693,7 @@ public static partial class KernelMemoryCompatExports
         long positionAfter;
         try
         {
-            positionAfter = stream.Position;
+            positionAfter = stream.CanSeek ? stream.Position : -1;
         }
         catch (IOException)
         {
@@ -2903,6 +2918,22 @@ public static partial class KernelMemoryCompatExports
         if (stream is null)
         {
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_FOUND;
+        }
+
+        if (stream is GuestPipeEndStream pipeEnd)
+        {
+            if (pipeEnd.WritePipe is not { } writePipe)
+            {
+                return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_FOUND;
+            }
+
+            if (!writePipe.Write(payload))
+            {
+                return KernelBrokenPipe;
+            }
+
+            ctx[CpuRegister.Rax] = unchecked((ulong)requested);
+            return (int)OrbisGen2Result.ORBIS_GEN2_OK;
         }
 
         stream.Write(payload, 0, requested);

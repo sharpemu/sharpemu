@@ -544,6 +544,10 @@ public static partial class KernelMemoryCompatExports
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
 
+    [SysAbiExport(Nid = "W8f1adVl+48", ExportName = "_dup2",
+        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libKernel")]
+    public static int PosixDup2Underscore(CpuContext ctx) => PosixDup2(ctx);
+
     [SysAbiExport(Nid = "wdUufa9g-D8", ExportName = "dup2",
         Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libKernel")]
     public static int PosixDup2(CpuContext ctx)
@@ -564,12 +568,13 @@ public static partial class KernelMemoryCompatExports
             }
 
             // If newFd names an open file, dup2 closes it first.
-            if (_openFiles.TryGetValue(newFd, out var existing) && !ReferenceEquals(existing, stream))
+            _openFiles.TryGetValue(newFd, out var existing);
+            _openFiles[newFd] = stream;
+            if (existing is not null && !ReferenceEquals(existing, stream) &&
+                !_openFiles.Values.Any(other => ReferenceEquals(other, existing)))
             {
                 try { existing.Dispose(); } catch (IOException) { }
             }
-
-            _openFiles[newFd] = stream;
             ctx[CpuRegister.Rax] = unchecked((ulong)newFd);
         }
 
@@ -581,6 +586,10 @@ public static partial class KernelMemoryCompatExports
     [SysAbiExport(Nid = "8nY19bKoiZk", ExportName = "fcntl",
         Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libKernel")]
     public static int PosixFcntl(CpuContext ctx) => KernelFcntlCore(ctx);
+
+    [SysAbiExport(Nid = "t0fXUzq61Z4", ExportName = "_fcntl",
+        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libKernel")]
+    public static int PosixFcntlUnderscore(CpuContext ctx) => KernelFcntlCore(ctx);
 
     [SysAbiExport(Nid = "SoZkxZkCHaw", ExportName = "sceKernelFcntl",
         Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libKernel")]
@@ -609,6 +618,16 @@ public static partial class KernelMemoryCompatExports
 
                 return (int)OrbisGen2Result.ORBIS_GEN2_OK;
 
+            case F_GETFL when TryGetPipeEnd(fd, out var pipeEnd):
+                ctx[CpuRegister.Rax] = unchecked((ulong)((pipeEnd.CanRead ? pipeEnd.CanWrite ? StatusReadWrite : 0 : StatusWriteOnly) |
+                    (pipeEnd.NonBlocking ? StatusNonBlocking : 0)));
+                return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+
+            case F_SETFL when TryGetPipeEnd(fd, out var pipeEnd):
+                pipeEnd.NonBlocking = (argument & StatusNonBlocking) != 0;
+                ctx[CpuRegister.Rax] = 0;
+                return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+
             case F_GETFD:
             case F_GETFL:
                 // No close-on-exec / status flags are tracked; report cleared.
@@ -632,41 +651,7 @@ public static partial class KernelMemoryCompatExports
 
     [SysAbiExport(Nid = "ku7D4q1Y9PI", ExportName = "poll",
         Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libKernel")]
-    public static int PosixPoll(CpuContext ctx)
-    {
-        var fdsAddress = ctx[CpuRegister.Rdi];
-        var count = unchecked((uint)ctx[CpuRegister.Rsi]);
-        if (fdsAddress == 0 || count == 0)
-        {
-            ctx[CpuRegister.Rax] = 0;
-            return (int)OrbisGen2Result.ORBIS_GEN2_OK;
-        }
-
-        // struct pollfd { int fd; short events; short revents; } == 8 bytes.
-        var ready = 0;
-        Span<byte> buffer = stackalloc byte[8];
-        for (uint i = 0; i < count && i < 4096; i++)
-        {
-            var entry = fdsAddress + i * 8;
-            if (!ctx.Memory.TryRead(entry, buffer))
-            {
-                break;
-            }
-
-            var events = BinaryPrimitives.ReadInt16LittleEndian(buffer[4..]);
-            var revents = (short)(events & (POLLIN | POLLOUT));
-            BinaryPrimitives.WriteInt16LittleEndian(buffer[6..], revents);
-            if (revents != 0)
-            {
-                ready++;
-            }
-
-            _ = ctx.Memory.TryWrite(entry, buffer);
-        }
-
-        ctx[CpuRegister.Rax] = unchecked((ulong)ready);
-        return (int)OrbisGen2Result.ORBIS_GEN2_OK;
-    }
+    public static int PosixPoll(CpuContext ctx) => PollDescriptors(ctx);
 
     [SysAbiExport(Nid = "T8fER+tIGgk", ExportName = "select",
         Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libKernel")]
