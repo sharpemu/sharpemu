@@ -2996,6 +2996,72 @@ public static partial class KernelMemoryCompatExports
     public static int KernelWrite(CpuContext ctx) => KernelWriteUnderscore(ctx);
 
     [SysAbiExport(
+        Nid = "Z2aKdxzS4KE",
+        ExportName = "writev",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libKernel")]
+    public static int PosixWritev(CpuContext ctx)
+    {
+        var result = WriteGathered(ctx);
+        return result == (int)OrbisGen2Result.ORBIS_GEN2_OK
+            ? 0
+            : PosixFailure(ctx, result, notFoundErrno: Ebadf);
+    }
+
+    [SysAbiExport(
+        Nid = "YSHRBRLn2pI",
+        ExportName = "_writev",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libKernel")]
+    public static int PosixWritevUnderscore(CpuContext ctx) => PosixWritev(ctx);
+
+    private static int WriteGathered(CpuContext ctx)
+    {
+        const int maxVectors = 1024;
+        const int vectorBytes = 16;
+        var fd = unchecked((int)ctx[CpuRegister.Rdi]);
+        var vectorsAddress = ctx[CpuRegister.Rsi];
+        var vectorCount = unchecked((int)ctx[CpuRegister.Rdx]);
+        if (vectorCount is < 0 or > maxVectors || (vectorCount > 0 && vectorsAddress == 0))
+        {
+            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
+        }
+
+        var vectors = new byte[vectorCount * vectorBytes];
+        if (vectorCount > 0 && !ctx.Memory.TryRead(vectorsAddress, vectors))
+        {
+            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+        }
+
+        long total = 0;
+        for (var index = 0; index < vectorCount; index++)
+        {
+            var length = BinaryPrimitives.ReadUInt64LittleEndian(vectors.AsSpan(index * vectorBytes + sizeof(ulong)));
+            if (length > int.MaxValue || (total += (long)length) > int.MaxValue)
+            {
+                return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
+            }
+        }
+
+        var payload = total == 0 ? Array.Empty<byte>() : GC.AllocateUninitializedArray<byte>((int)total);
+        var offset = 0;
+        for (var index = 0; index < vectorCount; index++)
+        {
+            var vector = vectors.AsSpan(index * vectorBytes);
+            var address = BinaryPrimitives.ReadUInt64LittleEndian(vector);
+            var length = (int)BinaryPrimitives.ReadUInt64LittleEndian(vector[sizeof(ulong)..]);
+            if (length != 0 && !ctx.Memory.TryRead(address, payload.AsSpan(offset, length)))
+            {
+                return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+            }
+
+            offset += length;
+        }
+
+        return WriteDescriptor(ctx, fd, payload);
+    }
+
+    [SysAbiExport(
         Nid = "lLMT9vJAck0",
         ExportName = "clock_gettime",
         Target = Generation.Gen4 | Generation.Gen5,
