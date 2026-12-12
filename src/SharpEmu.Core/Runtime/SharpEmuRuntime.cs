@@ -32,8 +32,6 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
 {
     private readonly record struct LoadedModuleImage(string Path, SelfImage Image, int Handle, bool StartAtBoot);
 
-    private const string PayloadLibcModuleName = "libSceLibcInternal";
-
     private static readonly HashSet<string> PreloadSkipModules = new(StringComparer.OrdinalIgnoreCase)
     {
         "libkernel.prx",
@@ -51,6 +49,7 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
     private readonly int _systemLanguage;
     private readonly string? _executableRelativePath;
     private readonly string? _modsDirectory;
+    private readonly bool _disableHomebrew;
     private readonly object _dynamicModuleGate = new();
     private bool _disposed;
 
@@ -75,7 +74,8 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         GuestGpuMemory? gpuMemory = null,
         int systemLanguage = 1,
         string? executableRelativePath = null,
-        string? modsDirectory = null)
+        string? modsDirectory = null,
+        bool disableHomebrew = false)
     {
         _gpuMemory = gpuMemory;
         _selfLoader = selfLoader ?? throw new ArgumentNullException(nameof(selfLoader));
@@ -96,6 +96,7 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         _systemLanguage = systemLanguage;
         _executableRelativePath = executableRelativePath;
         _modsDirectory = modsDirectory;
+        _disableHomebrew = disableHomebrew;
     }
 
     public static ISharpEmuRuntime CreateDefault(SharpEmuRuntimeOptions options = default)
@@ -148,7 +149,8 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
             fileSystem,
             gpuMemory,
             options.SystemLanguage ?? 1,
-            modsDirectory: options.ModsDirectory);
+            modsDirectory: options.ModsDirectory,
+            disableHomebrew: options.DisableHomebrew);
     }
 
     public SelfImage LoadImage(string ebootPath) => LoadImage(ebootPath, null);
@@ -220,6 +222,21 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         NpUniversalDataSystemExports.ResetRuntimeState();
         KernelModuleRegistry.Reset();
         var image = LoadImage(normalizedEbootPath, _executableRelativePath is null ? null : app0Root);
+        var requiresSharedLibc = HomebrewSupport.RequiresSharedLibc(image.IsHomebrew, gameImagePath);
+        if (requiresSharedLibc)
+        {
+            if (_disableHomebrew)
+            {
+                throw new HomebrewDisabledException();
+            }
+
+            var libcPath = HomebrewSupport.LibcPath;
+            if (!File.Exists(libcPath))
+            {
+                throw new HomebrewModuleMissingException(libcPath);
+            }
+        }
+
         VideoOutExports.ConfigureApplicationInfo(image.Title, image.TitleId, image.Version,
             proMode: ConsoleHardware.IsPro && image.SupportsPs5Pro, homebrew: image.IsHomebrew);
         KernelMemoryCompatExports.ConfigureApplicationInfo(image.TitleId);
@@ -244,7 +261,7 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         HleDataSymbols.ConfigureProcessImageName(processImageName);
         MergeKnownHleDataSymbols(activeRuntimeSymbols);
         var loadedModuleImages = LoadAdjacentSceModules(_executableRelativePath is null ? ebootPath : Path.Combine(app0Root, "eboot.bin"),
-            image, activeImportStubs, activeRuntimeSymbols);
+            image, activeImportStubs, activeRuntimeSymbols, useInstalledHomebrewLibc: requiresSharedLibc && NeedsPayloadLibc(image));
         ConfigurePayloadLibcModule(image, loadedModuleImages);
         RebindImportedDataSymbols(image, loadedModuleImages, activeRuntimeSymbols);
         KernelModuleRegistry.ConfigureModuleLoader(modulePath => LoadRequestedAppModule(
@@ -819,7 +836,8 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         string ebootPath,
         SelfImage mainImage,
         IDictionary<ulong, string> importStubs,
-        IDictionary<string, ulong> runtimeSymbols)
+        IDictionary<string, ulong> runtimeSymbols,
+        bool useInstalledHomebrewLibc)
     {
         var loadedImages = new List<LoadedModuleImage>();
         var ebootDirectory = Path.GetDirectoryName(ebootPath);
@@ -847,11 +865,6 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         .Where(entry => Directory.Exists(entry.Path) || GameFileOverlay.IsDirectory(entry.Path))
         .ToArray();
 
-        if (moduleDirectories.Length == 0)
-        {
-            return loadedImages;
-        }
-
         var allModulePaths = moduleDirectories
             .SelectMany(directory => (Directory.Exists(directory.Path)
                     ? Directory.EnumerateFiles(directory.Path, "*", directory.SearchOption) : [])
@@ -872,7 +885,8 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
 
         var modulePaths = allModulePaths
             .Where(entry => ShouldPreloadModule(entry.Path))
-            .ToArray();
+            .ToList();
+        var installedLibc = useInstalledHomebrewLibc ? HomebrewSupport.LibcPath : null;
         var skippedModules = allModulePaths
             .Where(entry => !ShouldPreloadModule(entry.Path))
             .Select(entry => Path.GetFileName(entry.Path))
@@ -883,19 +897,25 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
             Console.Error.WriteLine($"[RUNTIME] Skipping {skippedModules.Length} core module(s): {string.Join(", ", skippedModules)}");
         }
 
-        if (modulePaths.Length == 0)
+        if (installedLibc is not null && File.Exists(installedLibc) &&
+            !modulePaths.Any(entry => string.Equals(entry.Path, installedLibc, StringComparison.OrdinalIgnoreCase)))
+        {
+            modulePaths.Add((installedLibc, StartAtBoot: true, NeededOnly: true));
+        }
+
+        if (modulePaths.Count == 0)
         {
             return loadedImages;
         }
 
         Console.Error.WriteLine($"[RUNTIME] Module search directories: {string.Join(", ", moduleDirectories.Select(entry => entry.Path))}");
-        Console.Error.WriteLine($"[RUNTIME] Loading {modulePaths.Length} module(s)...");
+        Console.Error.WriteLine($"[RUNTIME] Loading {modulePaths.Count} module(s)...");
         var loadedModules = 0;
         var failedModules = 0;
         var mergedImportCount = 0;
         var mergedSymbolCount = 0;
         var neededModuleNames = new List<string>(mainImage.ImportedModuleNames);
-        var pendingModules = modulePaths.ToList();
+        var pendingModules = modulePaths;
         for (var progressed = true; progressed && pendingModules.Count != 0;)
         {
             progressed = false;
@@ -909,6 +929,11 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
                 pendingModules.Remove(moduleEntry);
                 progressed = true;
                 var modulePath = moduleEntry.Path;
+                if (modulePath == installedLibc && loadedImages.Any(IsPayloadLibc))
+                {
+                    continue;
+                }
+
                 try
                 {
                     var sourcePath = GameFileOverlay.ResolveFile(modulePath);
@@ -1117,21 +1142,21 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         }
     }
 
+    private static bool NeedsPayloadLibc(SelfImage image) =>
+        image.ImportedModuleNames.Contains(HomebrewSupport.LibcModuleName, StringComparer.OrdinalIgnoreCase) &&
+        !image.ImportedModuleNames.Contains("libc", StringComparer.OrdinalIgnoreCase);
+
+    private static bool IsPayloadLibc(LoadedModuleImage module) =>
+        string.Equals(Path.GetFileNameWithoutExtension(module.Path), HomebrewSupport.LibcModuleName, StringComparison.OrdinalIgnoreCase);
+
     private static void ConfigurePayloadLibcModule(SelfImage mainImage, IReadOnlyList<LoadedModuleImage> loadedModuleImages)
     {
-        var needsLibc = mainImage.ImportedModuleNames.Any(name => string.Equals(name, "libc", StringComparison.OrdinalIgnoreCase));
-        var needsLibcInternal = mainImage.ImportedModuleNames.Any(name =>
-            string.Equals(name, PayloadLibcModuleName, StringComparison.OrdinalIgnoreCase));
-        var moduleLoaded = loadedModuleImages.Any(module => string.Equals(
-            Path.GetFileNameWithoutExtension(module.Path),
-            PayloadLibcModuleName,
-            StringComparison.OrdinalIgnoreCase));
-        var enabled = !needsLibc && needsLibcInternal && moduleLoaded;
+        var enabled = NeedsPayloadLibc(mainImage) && loadedModuleImages.Any(IsPayloadLibc);
         DirectExecutionBackend.ConfigurePayloadLibcModule(enabled);
         if (enabled)
         {
             Console.Error.WriteLine(
-                $"[RUNTIME] {PayloadLibcModuleName}.prx serves the libc imports: the main image needs {PayloadLibcModuleName} and not libc, as payload SDK homebrew does.");
+                $"[RUNTIME] {HomebrewSupport.LibcFileName} serves the payload SDK libc imports.");
         }
     }
 

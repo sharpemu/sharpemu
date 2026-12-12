@@ -92,6 +92,8 @@ internal sealed class EmulatorProcess : IDisposable
     /// </summary>
     public bool SandboxEnabled { get; set; } = SandboxLaunchPolicy.GuiDefault;
 
+    internal string? HomebrewModulePath { get; init; }
+
     public void Start(string exePath, IReadOnlyList<string> arguments, string? workingDirectory,
         IReadOnlyDictionary<string, string?>? environment = null)
     {
@@ -322,7 +324,10 @@ internal sealed class EmulatorProcess : IDisposable
                     arguments.LastOrDefault(static argument => !argument.StartsWith("--", StringComparison.Ordinal)),
                     null,
                     arguments,
-                    Environment.GetEnvironmentVariable));
+                    Environment.GetEnvironmentVariable)
+                {
+                    HomebrewModulePath = HomebrewModulePath,
+                });
             }
 
             // The sandboxed child's pipe ends are not inheritable until the CreateProcessW call below (InheritListedHandles).

@@ -28,7 +28,7 @@ public partial class MainWindow
     }
 
     private IReadOnlyList<GameEntry> GamesWithTrophies() =>
-        _allGames.Where(g => !string.IsNullOrWhiteSpace(g.TitleId)).ToArray();
+        EnabledGames().Where(g => !string.IsNullOrWhiteSpace(g.TitleId)).ToArray();
 
     private void OpenTrophyHub()
     {
@@ -38,7 +38,7 @@ public partial class MainWindow
 
     private void OpenSelectedGameTrophies()
     {
-        if (GameList.SelectedItem is not GameEntry game || string.IsNullOrWhiteSpace(game.TitleId))
+        if (GameList.SelectedItem is not GameEntry game || !IsGameEnabled(game) || string.IsNullOrWhiteSpace(game.TitleId))
         {
             return;
         }
@@ -49,6 +49,12 @@ public partial class MainWindow
 
     private async void ShowTrophyToast(TrophyUnlockNotice notice, string? ebootPath)
     {
+        var game = _allGames.FirstOrDefault(g => g.Path.Equals(ebootPath, GameLibraryPath.Comparison));
+        if (game is not null && !IsGameEnabled(game))
+        {
+            return;
+        }
+
         IReadOnlyList<TrophyEntry> catalog = [];
         if (ebootPath is not null && TrophyUi.GameDirectory(ebootPath) is { } gameDirectory)
         {
@@ -58,7 +64,12 @@ public partial class MainWindow
         }
 
         var entry = catalog.FirstOrDefault(t => t.Id == notice.TrophyId);
-        var gameName = _allGames.FirstOrDefault(g => g.TitleId == notice.TitleId)?.Name;
+        if (game is not null && !IsGameEnabled(game))
+        {
+            return;
+        }
+
+        var gameName = game?.Name ?? EnabledGames().FirstOrDefault(g => g.TitleId == notice.TitleId)?.Name;
         TrophyToast.Show(new TrophyToastContent(notice.Name, entry?.Description ?? string.Empty, notice.Grade, entry?.IconPng,
             gameName, EarnedWith(catalog, notice.TrophyId), catalog.Count));
     }
@@ -69,7 +80,7 @@ public partial class MainWindow
     private void RefreshTrophyTestGames()
     {
         var selectedPath = (TrophyTestGameBox.SelectedItem as GameEntry)?.Path;
-        var games = _allGames.Where(g => !string.IsNullOrWhiteSpace(g.TitleId)).OrderBy(g => g.Name).ToList();
+        var games = GamesWithTrophies().OrderBy(g => g.Name).ToList();
         TrophyTestGameBox.ItemTemplate = new Avalonia.Controls.Templates.FuncDataTemplate<GameEntry>(
             (game, _) => new TextBlock { Text = game?.Name });
         TrophyTestGameBox.ItemsSource = games;

@@ -17,7 +17,7 @@ namespace SharpEmu.GUI;
 /// </summary>
 internal static class GameLibraryCache
 {
-    private const int CurrentVersion = 1;
+    private const int CurrentVersion = 2;
 
     private static readonly JsonSerializerOptions SerializerOptions = new()
     {

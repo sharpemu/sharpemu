@@ -47,7 +47,10 @@ public sealed record SandboxInputs(
     string? EbootPath,
     string? LogFilePath,
     IReadOnlyList<string> Arguments,
-    Func<string, string?> GetVariable);
+    Func<string, string?> GetVariable)
+{
+    public string? HomebrewModulePath { get; init; }
+}
 
 /// <summary>
 /// The folders an AppContainer child gets and the environment that makes it use exactly those folders. Inside the
@@ -105,6 +108,10 @@ public sealed record SandboxPlan(
         var inheritedFiles = new List<string>();
         builder.Add(executableDirectory, SandboxAccess.ReadExecute, "emulator folder");
         var game = AddGame(builder, inputs, executableDirectory, inheritedFiles, environment);
+        if (inputs.HomebrewModulePath is { } modulePath && File.Exists(modulePath))
+        {
+            builder.Add(Normalize(modulePath), SandboxAccess.ReadExecute, "homebrew runtime library", isFile: true);
+        }
 
         // Everything the emulator keeps (settings read, saves, caches, logs, mods, temp) lives under user/. The data
         // root itself is not granted: it may be the emulator folder (read-only here) or a folder of the user's own.
