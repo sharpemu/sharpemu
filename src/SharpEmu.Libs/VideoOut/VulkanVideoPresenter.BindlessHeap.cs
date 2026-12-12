@@ -82,7 +82,10 @@ internal static unsafe partial class VulkanVideoPresenter
             // the table's records) the pointer reads zero, as on the console, not the bytes after the table.
             Span<uint> pointer = stackalloc uint[2];
             pointer.Clear();
-            var dwords = heap.PointerDwordsInRange((ulong)record * region.View.Stride + region.View.FieldOffset);
+            var offset = (ulong)record * region.View.Stride + region.View.FieldOffset;
+            var dwords = heap.PointerDwordsInRange(offset);
+            // Scalar V# loads ignore the low bits of the byte offset and read a dword-aligned device address.
+            address = (heap.Base + (offset & ~3ul)) & DeviceAddressPaging.AddressMask & ~3ul;
             if (dwords == 0 || !memory.TryRead(address, MemoryMarshal.AsBytes(pointer[..dwords])) ||
                 (address = heap.PointeeAddress(pointer)) == 0)
             {

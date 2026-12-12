@@ -432,5 +432,21 @@ public sealed class BindlessHeapRunTests
         Assert.Equal(2, region.Heap.PointerDwordsInRange(8));
     }
 
+    [Fact]
+    public void PointerReadStartsAtTheScalarLoadsAlignedDword()
+    {
+        var memory = new FakeCpuMemory(MemoryBase, 0x10000);
+        var heap = new BindlessHeapDescriptor(false, MemoryBase, 1, 0x40, 2, PointeeOffset: 0);
+        var table = new BindlessHeapViewTable(1000);
+        var region = table.Acquire(heap, 1, 0, static _ => { }, out _)!;
+        var target = MemoryBase + 0x8100;
+        Assert.True(memory.TryWrite(MemoryBase, BitConverter.GetBytes(target)));
+        Assert.True(memory.TryWrite(target, MemoryMarshal.AsBytes(PointeeDescriptor(0).AsSpan())));
+
+        Span<uint> words = stackalloc uint[8];
+        Assert.Equal(8, VulkanVideoPresenter.ReadHeapDescriptor(memory, region, 0, words));
+        Assert.Equal(PointeeDescriptor(0), words.ToArray());
+    }
+
     private static uint[] PointeeDescriptor(uint record) => [.. Enumerable.Range(0, 8).Select(word => 0x1000u * (record + 1) + (uint)word)];
 }

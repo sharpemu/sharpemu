@@ -140,15 +140,17 @@ public sealed unsafe class BindlessHeapDeviceTests
     // The records of a pointer view hold a pointer, and the T# lies past its target (a cull's per-object records). The frame
     // scan reads each record as revalidation does, through the pointer: the other bytes of a record are no T#, so a record
     // whose other fields change keeps its image, a pointer the guest moves rebinds the element, and a null pointer clears it.
-    [Fact]
-    public void FrameScanReadsThePointerRecordsDescriptorBehindItsPointer()
+    [Theory]
+    [InlineData(8u)]
+    [InlineData(10u)]
+    public void FrameScanReadsThePointerRecordsDescriptorBehindItsPointer(uint field)
     {
         using var device = HeadlessVulkan.TryCreate(bindlessHeap: true);
         if (!GatePrerequisites.Ready(device)) return;
         using var presenter = new PresenterUnderTest(device);
         var harness = presenter.Harness;
         const GuestPageProtection access = GuestPageProtection.Read | GuestPageProtection.Write;
-        const uint stride = 0x40, field = 8;
+        const uint stride = 0x40;
         const int pointee = 0x20;
         var tableAddress = harness.MapBacked(0x10000, access);
         var objects = harness.MapBacked(0x10000, access);
@@ -166,7 +168,7 @@ public sealed unsafe class BindlessHeapDeviceTests
                     harness.Scheduler.CurrentTick, harness.Scheduler.CompletedTick, _ => { }, out _)!;
                 var held = presenter.GetField<System.Collections.IDictionary>("_heapEntriesByImage");
                 void Scan(long frame) => presenter.InvokeMethod("ScanWrittenRecords", region, frame);
-                void Point(ulong target) => harness.Write(tableAddress + field, BitConverter.GetBytes(target));
+                void Point(ulong target) => harness.Write(tableAddress + (field & ~3u), BitConverter.GetBytes(target));
 
                 Point(objects);
                 Scan(1);
