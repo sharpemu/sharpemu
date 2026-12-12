@@ -234,6 +234,7 @@ public static partial class KernelMemoryCompatExports
     private sealed class OpenDirectory
     {
         public required string Path { get; init; }
+        public string? GuestPath { get; init; }
         public required string[] Entries { get; init; }
         public int NextIndex { get; set; }
     }
@@ -1485,6 +1486,11 @@ public static partial class KernelMemoryCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
         }
 
+        return KernelOpenGuestPath(ctx, guestPath, flags);
+    }
+
+    private static int KernelOpenGuestPath(CpuContext ctx, string guestPath, int flags)
+    {
         if (IsRandomDevicePath(guestPath) && (flags & O_DIRECTORY) == 0)
         {
             var randomFd = (int)Interlocked.Increment(ref _nextFileDescriptor);
@@ -1569,6 +1575,7 @@ public static partial class KernelMemoryCompatExports
                     _openDirectories[directoryFd] = new OpenDirectory
                     {
                         Path = hostPath,
+                        GuestPath = NormalizeAbsoluteGuestPath(ApplyGuestWorkingDirectory(guestPath)),
                         Entries = EnumerateDirectoryEntries(hostPath),
                         NextIndex = 0
                     };
@@ -1687,6 +1694,11 @@ public static partial class KernelMemoryCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
         }
 
+        return KernelStatGuestPath(ctx, guestPath, statAddress);
+    }
+
+    private static int KernelStatGuestPath(CpuContext ctx, string guestPath, ulong statAddress)
+    {
         var hostPath = ResolveGuestPath(guestPath);
         var statCacheKey = GetNegativeStatCacheKey(guestPath);
         if (statCacheKey is not null && IsNegativeStatCached(statCacheKey))
@@ -2349,6 +2361,13 @@ public static partial class KernelMemoryCompatExports
         }
     }
 
+    [SysAbiExport(
+        Nid = "JGMio+21L4c",
+        ExportName = "mkdir",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libKernel")]
+    public static int PosixMkdir(CpuContext ctx) => PosixPathResult(ctx, KernelMkdir(ctx));
+
     // sceKernelUtimes(path, const SceKernelTimeval times[2]): access time, then
     // modification time, each { int64 sec; int64 usec }. A null array means "now".
     [SysAbiExport(
@@ -2497,6 +2516,11 @@ public static partial class KernelMemoryCompatExports
                 return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_FOUND;
             }
 
+            if (Directory.EnumerateFileSystemEntries(hostPath).Any())
+            {
+                return KernelDirectoryNotEmpty;
+            }
+
             Directory.Delete(hostPath, recursive: false);
             InvalidateNegativeStatCacheForPathAndAncestors(guestPath);
             AddNegativeStatCacheForGuestPath(guestPath);
@@ -2514,6 +2538,13 @@ public static partial class KernelMemoryCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_BUSY;
         }
     }
+
+    [SysAbiExport(
+        Nid = "c7ZnT7V1B98",
+        ExportName = "rmdir",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libKernel")]
+    public static int PosixRmdir(CpuContext ctx) => PosixPathResult(ctx, KernelRmdir(ctx));
 
     private static int KernelCloseCore(CpuContext ctx, int fd)
     {
@@ -5248,6 +5279,8 @@ public static partial class KernelMemoryCompatExports
         {
             return guestPath;
         }
+
+        guestPath = ApplyGuestWorkingDirectory(guestPath);
 
         var roots = RootConfigurationToken();
         if (_resolvedGuestPaths.TryGetValue(guestPath, out var memoized) &&
