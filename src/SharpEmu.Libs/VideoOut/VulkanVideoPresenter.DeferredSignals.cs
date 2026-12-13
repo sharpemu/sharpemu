@@ -251,6 +251,12 @@ internal static unsafe partial class VulkanVideoPresenter
                     EnsureBatchedGuestCommands();
                     dependency = _scheduler.CurrentTick;
                 }
+                Func<ulong>? readClock = null;
+                if (write.GpuClock && _referenceClock is { } clock)
+                {
+                    if (clock.NeedsReset) _recording?.EndRendering();
+                    readClock = clock.Record(BeginBatchedGuestStateCommands());
+                }
                 var isFlip = write.FlipRequestId != 0;
                 Action publication = () => PublishDeferredSignal(entry, isFlip, () =>
                 {
@@ -259,7 +265,8 @@ internal static unsafe partial class VulkanVideoPresenter
                         if (entry.Size != 0)
                         {
                             Span<byte> bytes = stackalloc byte[8];
-                            BinaryPrimitives.WriteUInt64LittleEndian(bytes, write.Value);
+                            var value = !write.GpuClock ? write.Value : readClock?.Invoke() ?? EndOfPipe.ReadReferenceClock();
+                            BinaryPrimitives.WriteUInt64LittleEndian(bytes, value);
                             if (!_guestMemory.TryWrite(write.Destination, bytes[..(int)entry.Size]))
                                 throw SubmissionScheduler.Fatal("Cannot publish a deferred end-of-pipe label.");
                         }

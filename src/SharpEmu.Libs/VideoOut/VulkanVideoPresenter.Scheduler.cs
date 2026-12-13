@@ -29,6 +29,8 @@ internal static unsafe partial class VulkanVideoPresenter
         internal SubmissionScheduler _scheduler = null!;
         internal VulkanCommandProfile? _gpuCommandProfile;
         internal VulkanOcclusionQueries? _occlusionQueries;
+        private string? _calibratedTimestampsExtension;
+        private GpuReferenceClock? _referenceClock;
         internal bool _supportsPreciseOcclusion;
         internal int _occlusionQueueId;
         internal GpuDeviceInfo _deviceInfo = null!;
@@ -58,6 +60,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var tickDevice = new VulkanTickDevice(_vk, _device, _queue, _queueFamilyIndex, _queueGate,
                 RenderPhaseProfile.Enabled ? _physicalDevice : default);
             _gpuCommandProfile = tickDevice.CommandProfile;
+            _referenceClock = GpuReferenceClock.TryCreate(_vk, _physicalDevice, _device, _queueFamilyIndex, _calibratedTimestampsExtension);
             _scheduler = new SubmissionScheduler(
                 tickDevice,
                 this,

@@ -95,6 +95,8 @@ public readonly record struct EndOfPipeWrite(
     long FlipArgument = 0,
     ulong FlipRequestId = 0,
     bool WaitForGpu = false,
+    // The value is the GPU's clock where it reaches the release; Value is only what the parser read.
+    bool GpuClock = false,
     // SHARPEMU_END_OF_PIPE_SOFT_WAITS: the host names the GPU tick that completes this write.
     EndOfPipeLanding? Landing = null);
 

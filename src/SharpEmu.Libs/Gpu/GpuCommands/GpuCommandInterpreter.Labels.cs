@@ -295,12 +295,13 @@ public sealed partial class GpuCommandInterpreter
         var kind = withInterrupt
             ? (withWriteBack ? EndOfPipeWriteKind.InterruptWriteBack64 : EndOfPipeWriteKind.Interrupt64)
             : (withWriteBack ? EndOfPipeWriteKind.ClockWriteBack : EndOfPipeWriteKind.ClockWrite);
-        PublishLabel(new EndOfPipeWrite(kind, SubmitId, destination, clock, eventId, contextId), true);
+        PublishLabel(new EndOfPipeWrite(kind, SubmitId, destination, clock, eventId, contextId, GpuClock: true), true);
     }
 
     private void PublishLabel(in EndOfPipeWrite write, bool is64Bit)
     {
-        var completion = write with { WaitForGpu = CompletionLabelsRequireGpu };
+        // A host that times the release on the GPU publishes the clock, and this queue's later labels, when it completes.
+        var completion = write with { WaitForGpu = CompletionLabelsRequireGpu || write.GpuClock };
         if (_host.TryDeferEndOfPipe(QueueId, in completion))
         {
             _lastWriteLength = 0;
@@ -308,7 +309,7 @@ public sealed partial class GpuCommandInterpreter
             Landings?.Forget(write.Destination);
             return;
         }
-        if (completion.WaitForGpu) _host.SynchronizeGpu();
+        if (CompletionLabelsRequireGpu) _host.SynchronizeGpu();
         if (is64Bit) WriteQword(write.Destination, write.Value);
         else WriteDword(write.Destination, (uint)write.Value);
         // SHARPEMU_END_OF_PIPE_SOFT_WAITS: the label is visible now; the host names the tick its release completes at.

@@ -7,6 +7,7 @@ using System.Text;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.Libs.Gpu.Vulkan;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.Libs.VideoOut.Upscaling;
 using SharpEmu.Libs.VideoOut.Upscaling.Fsr;
@@ -1461,6 +1462,9 @@ internal static unsafe partial class VulkanVideoPresenter
             var swapchainExtension = (byte*)SilkMarshal.StringToPtr("VK_KHR_swapchain");
             const string memoryBudgetName = "VK_EXT_memory_budget";
             var useMemoryBudget = IsDeviceExtensionAvailable(memoryBudgetName);
+            _calibratedTimestampsExtension = IsDeviceExtensionAvailable(GpuReferenceClock.KhrExtension) ? GpuReferenceClock.KhrExtension
+                : IsDeviceExtensionAvailable(GpuReferenceClock.ExtExtension) ? GpuReferenceClock.ExtExtension : null;
+            var calibratedTimestampsExtension = _calibratedTimestampsExtension is { } calibratedName ? (byte*)SilkMarshal.StringToPtr(calibratedName) : null;
             PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT pageable = default;
             PhysicalDeviceMemoryPriorityFeaturesEXT memoryPriority = default;
             var usePriority = IsDeviceExtensionAvailable(GpuResidency.PriorityExtension) &&
@@ -1508,7 +1512,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var dynamicExtensionPointers = new List<nint>();
             try
             {
-                var extensions = stackalloc byte*[36 + FsrDeviceFeatures.ExtensionCount + streamlineDeviceExtensions.Count + (_xess?.DeviceExtensions.Count ?? 0)];
+                var extensions = stackalloc byte*[37 + FsrDeviceFeatures.ExtensionCount + streamlineDeviceExtensions.Count + (_xess?.DeviceExtensions.Count ?? 0)];
                 var extensionCount = 0u;
                 extensions[extensionCount++] = swapchainExtension;
                 if (enableCheckpoints)
@@ -1519,6 +1523,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     extensions[extensionCount++] = stencilExportExtension;
                 if (useMemoryBudget)
                     extensions[extensionCount++] = memoryBudgetExtension;
+                if (calibratedTimestampsExtension != null)
+                    extensions[extensionCount++] = calibratedTimestampsExtension;
                 if (usePriority)
                 {
                     extensions[extensionCount++] = priorityExtension;
@@ -1980,6 +1986,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 SilkMarshal.Free((nint)swapchainExtension);
                 if (useMemoryBudget)
                     SilkMarshal.Free((nint)memoryBudgetExtension);
+                if (calibratedTimestampsExtension != null)
+                    SilkMarshal.Free((nint)calibratedTimestampsExtension);
                 if (usePriority)
                 {
                     SilkMarshal.Free((nint)priorityExtension);
