@@ -1,0 +1,80 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using SharpEmu.Logging;
+
+namespace SharpEmu.Libs.Pad;
+
+public sealed class GamepadProfile
+{
+    public string Guid { get; set; } = string.Empty;
+
+    public string Name { get; set; } = string.Empty;
+
+    public string? Bindings { get; set; }
+
+    [JsonIgnore]
+    public string? SdlMapping =>
+        string.IsNullOrWhiteSpace(Bindings) ? null : $"{Guid},{Name.Replace(',', ' ')},{Bindings.Trim().TrimEnd(',')},";
+
+    public static bool IsValidGuid(string? guid) => guid is { Length: 32 } && guid.All(char.IsAsciiHexDigit);
+}
+
+public sealed class InputSettings
+{
+    public const string EnvironmentVariable = "SHARPEMU_INPUT";
+
+    private static readonly SharpEmuLogger Log = SharpEmuLog.For("Pad");
+    private static readonly JsonSerializerOptions SerializerOptions = new()
+    {
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    };
+
+    public List<GamepadProfile> Gamepads { get; set; } = new();
+
+    [JsonIgnore]
+    public bool IsDefault => Gamepads.Count == 0;
+
+    public static InputSettings FromEnvironment() => Parse(Environment.GetEnvironmentVariable(EnvironmentVariable));
+
+    public static InputSettings Parse(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return new InputSettings();
+        }
+
+        try
+        {
+            return (JsonSerializer.Deserialize<InputSettings>(json) ?? new InputSettings()).Normalize();
+        }
+        catch (JsonException exception)
+        {
+            Log.Warn($"{EnvironmentVariable} does not hold valid input settings, so the default input applies: {exception.Message}");
+            return new InputSettings();
+        }
+    }
+
+    public string? ToEnvironment() => IsDefault ? null : JsonSerializer.Serialize(this, SerializerOptions);
+
+    public GamepadProfile? Find(string guid) =>
+        Gamepads.FirstOrDefault(profile => string.Equals(profile.Guid, guid, StringComparison.OrdinalIgnoreCase));
+
+    public InputSettings Normalize()
+    {
+        Gamepads = (Gamepads ?? [])
+            .OfType<GamepadProfile>()
+            .Where(profile => GamepadProfile.IsValidGuid(profile.Guid))
+            .GroupBy(profile => profile.Guid, StringComparer.OrdinalIgnoreCase)
+            .Select(group => group.Last())
+            .ToList();
+        foreach (var profile in Gamepads)
+        {
+            profile.Name ??= string.Empty;
+        }
+
+        return this;
+    }
+}

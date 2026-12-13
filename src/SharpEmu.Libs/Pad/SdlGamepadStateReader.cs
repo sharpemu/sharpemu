@@ -3,6 +3,7 @@
 
 using System.Runtime.InteropServices;
 using SharpEmu.HLE.Host;
+using SharpEmu.Logging;
 using SDL;
 using static SDL.SDL3;
 
@@ -10,6 +11,19 @@ namespace SharpEmu.Libs.Pad;
 
 internal static unsafe class SdlGamepadStateReader
 {
+    private static readonly SharpEmuLogger Log = SharpEmuLog.For("Pad");
+
+    public static void AddMappings(InputSettings input)
+    {
+        foreach (var profile in input.Gamepads)
+        {
+            if (profile.SdlMapping is { } mapping && SDL_AddGamepadMapping(mapping) < 0)
+            {
+                Log.Warn($"The controller mapping of {profile.Name} was not applied ({SDL_GetError()}): {mapping}");
+            }
+        }
+    }
+
     public static void EnableSonyHidApi()
     {
         fixed (byte* enabled = "1"u8)

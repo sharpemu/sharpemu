@@ -27,6 +27,7 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
     private static readonly long InputPollTicks = Stopwatch.Frequency / 250;
 
     private readonly HostVideoOptions _options;
+    private readonly InputSettings _input = InputSettings.FromEnvironment();
     private readonly Action? _toggleBackendHud;
     private readonly Action? _requestPssrCapture;
     private readonly object _gamepadGate = new();
@@ -105,6 +106,7 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
         SystemMenu.AttachWindow(ToggleFullscreen, () => _fullscreen);
         if (!GamepadBridgeClient.IsConfigured)
         {
+            SdlGamepadStateReader.AddMappings(_input);
             OpenFirstGamepad();
         }
 

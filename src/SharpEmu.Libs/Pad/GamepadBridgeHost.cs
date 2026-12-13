@@ -39,6 +39,7 @@ public sealed unsafe class GamepadBridgeHost : IDisposable
     private long _nextOpenAttempt;
     private long _nextAudioProbe;
     private readonly GamepadBridgePcmPump[] _pcmPumps;
+    private readonly InputSettings _input = InputSettings.FromEnvironment();
     private volatile bool _stop;
     private bool _disposed;
 
@@ -131,6 +132,7 @@ public sealed unsafe class GamepadBridgeHost : IDisposable
             return;
         }
 
+        SdlGamepadStateReader.AddMappings(_input);
         try
         {
             var events = stackalloc SDL_Event[32];
