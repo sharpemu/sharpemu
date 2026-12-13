@@ -13,6 +13,7 @@ public static class AcmExports
     private static readonly ConcurrentDictionary<uint, byte> Contexts = new();
     private static int _nextContextHandle;
     private static int _nextBatchHandle;
+    private static int _invalidReverbSpectrumReported;
 
     [SysAbiExport(
         Nid = "ZIXln2K3XMk",
@@ -424,6 +425,21 @@ public static class AcmExports
                         impulseFormat,
                         hReal,
                         hImaginary);
+                    if (!AcmConvolution.IsFiniteSpectrum(hReal, hImaginary))
+                    {
+                        // Keep the valid prefix of the filter. Data beyond a malformed partition cannot be
+                        // trusted, and a NaN in the accumulator would also persist in the next block's tail.
+                        if (Interlocked.Exchange(ref _invalidReverbSpectrumReported, 1) == 0)
+                        {
+                            Console.Error.WriteLine(
+                                $"[LOADER][WARN] ACM reverb filter 0x{impulseAddress:X16}, channel {impulseChannel}, " +
+                                $"partition {partition + 1}/{impulsePartitions} has non-finite coefficients. " +
+                                "Using the preceding partitions.");
+                        }
+
+                        break;
+                    }
+
                     AcmConvolution.MultiplyAccumulate(
                         xReal, xImaginary, hReal, hImaginary, accReal, accImaginary);
                 }

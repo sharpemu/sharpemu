@@ -20,9 +20,11 @@ public sealed class AcmConvReverbTests
     private ulong _next = MemoryBase + 0x1000;
 
     [Theory]
-    [InlineData(AcmConvolution.FormatFloat, 2e-4)]
-    [InlineData(AcmConvolution.FormatHalf, 2e-2)]
-    public void SharedInput_ConvolvesTheInputWithTheImpulseResponseAcrossBlocks(uint format, double tolerance)
+    [InlineData(AcmConvolution.FormatFloat, 2e-4, false)]
+    [InlineData(AcmConvolution.FormatHalf, 2e-2, false)]
+    [InlineData(AcmConvolution.FormatHalf, 2e-2, true)]
+    public void SharedInput_ConvolvesTheInputWithTheImpulseResponseAcrossBlocks(
+        uint format, double tolerance, bool invalidFilterTail)
     {
         const int blocks = 6;
         const float gain = 0.2f;
@@ -55,6 +57,11 @@ public sealed class AcmConvReverbTests
 
             AcmConvolution.WriteBins(real, imaginary, format, bytes);
             Write(impulseSpectra + (ulong)(partition * spectrumBytes), bytes);
+        }
+
+        if (invalidFilterTail)
+        {
+            Write(impulseSpectra + (ulong)spectrumBytes, BitConverter.GetBytes(BitConverter.HalfToUInt16Bits(Half.NaN)));
         }
 
         var impulseEntry = Allocate(16);
@@ -120,10 +127,11 @@ public sealed class AcmConvReverbTests
             MemoryMarshal.Cast<byte, float>(block).CopyTo(produced.AsSpan(index * BlockSize));
         }
 
+        var filterSamples = invalidFilterTail ? BlockSize : impulse.Length;
         for (var n = 0; n < signal.Length; n++)
         {
             var expected = 0.0;
-            for (var k = 0; k < impulse.Length && k <= n; k++)
+            for (var k = 0; k < filterSamples && k <= n; k++)
             {
                 expected += signal[n - k] * impulse[k];
             }

@@ -24,6 +24,19 @@ internal static class AcmConvolution
 
     internal static bool IsSupportedFormat(uint format) => format is FormatFloat or FormatHalf;
 
+    internal static bool IsFiniteSpectrum(ReadOnlySpan<float> real, ReadOnlySpan<float> imaginary)
+    {
+        for (var bin = 0; bin < real.Length; bin++)
+        {
+            if (!float.IsFinite(real[bin]) || !float.IsFinite(imaginary[bin]))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     /// <summary>Transforms a block of N samples into its N stored bins.</summary>
     internal static void ForwardBlock(ReadOnlySpan<float> block, Span<float> real, Span<float> imaginary)
     {
