@@ -645,7 +645,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 DebugUtilsMessageSeverityFlagsEXT.WarningBitExt => "[VULKAN][WARN]",
                 _ => "[VULKAN][INFO]",
             };
-            Console.Error.WriteLine($"{prefix} {message}");
+            var messageId = SilkMarshal.PtrToString((nint)callbackData->PMessageIdName) ?? "unnamed";
+            Console.Error.WriteLine($"{prefix} [{messageId}] {message}");
 
             if (severity == DebugUtilsMessageSeverityFlagsEXT.ErrorBitExt &&
                 message is not null &&
