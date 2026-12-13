@@ -4,6 +4,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using SharpEmu.HLE.Host;
+using SharpEmu.Logging;
 using SharpEmu.Libs.Overlay;
 using SharpEmu.Libs.Pad;
 using SharpEmu.Libs.SystemUi;
@@ -25,6 +26,7 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
         (GamepadBridgeClient.IsConfigured ? 0 : SDL_InitFlags.SDL_INIT_GAMEPAD);
     private static readonly long CursorHideDelayTicks = 2 * Stopwatch.Frequency;
     private static readonly long InputPollTicks = Stopwatch.Frequency / 250;
+    private static readonly SharpEmuLogger Log = SharpEmuLog.For("VideoOut");
 
     private readonly HostVideoOptions _options;
     private readonly InputSettings _input = InputSettings.FromEnvironment();
@@ -47,6 +49,9 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
     private bool _fullscreen;
     private bool _focused = true;
     private bool _cursorVisible = true;
+    private bool _mouseCaptured;
+    private ulong _eventClockNanoseconds;
+    private long _eventClockTimestamp;
     private long _cursorHideDeadline;
     private bool _surfaceRestorePending;
     private bool _hdrStateChangePending;
@@ -108,6 +113,7 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
         HostControllerLink.Connect(_bridge?.ControllerLink);
         SystemMenu.AttachWindow(ToggleFullscreen, () => _fullscreen);
         KeyboardLayout.Configure(_input);
+        MouseLook.Configure(_input);
         if (!GamepadBridgeClient.IsConfigured)
         {
             SdlGamepadStateReader.AddMappings(_input);
@@ -302,6 +308,7 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
                     using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.WindowEvents))
                     {
                         PumpEvents();
+                        UpdateMouseCapture();
                         RefreshOverlayTitle();
                     }
                     if (Volatile.Read(ref _closeRequested) != 0)
@@ -356,6 +363,7 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
         _disposed = true;
         SystemMenu.DetachWindow();
         PerfOverlay.Shutdown();
+        ReleaseMouse();
         SDL_ShowCursor();
         HostWindowInput.Disconnect();
         CloseGamepad();
@@ -386,6 +394,8 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
             _lastEventPumpTimestamp = timestamp;
         }
         SyncTextInput();
+        _eventClockNanoseconds = SDL_GetTicksNS();
+        _eventClockTimestamp = Stopwatch.GetTimestamp();
         SDL_Event windowEvent;
         while (PollWindowEvent(&windowEvent))
         {
@@ -446,14 +456,18 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
                     SystemDialogInput.OnText(PtrToStringUTF8(windowEvent.text.text) ?? string.Empty);
                     break;
                 case SDL_EventType.SDL_EVENT_MOUSE_MOTION:
-                    ShowCursorTemporarily();
+                    if (_mouseCaptured)
+                    {
+                        MouseLook.AddMotion(windowEvent.motion.xrel, windowEvent.motion.yrel, EventTimestamp(windowEvent.motion.timestamp));
+                    }
+                    else
+                    {
+                        ShowCursorTemporarily();
+                    }
                     break;
                 case SDL_EventType.SDL_EVENT_MOUSE_BUTTON_DOWN:
-                    ShowCursorTemporarily();
-                    if (windowEvent.button.button == 1 && windowEvent.button.clicks == 2)
-                    {
-                        ToggleFullscreen();
-                    }
+                case SDL_EventType.SDL_EVENT_MOUSE_BUTTON_UP:
+                    HandleMouseButton(windowEvent.button);
                     break;
                 case SDL_EventType.SDL_EVENT_GAMEPAD_ADDED:
                     if (_gamepad is null)
@@ -684,6 +698,89 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
         {
             HostWindowInput.SetKey(virtualKey, down);
         }
+    }
+
+    private void HandleMouseButton(SDL_MouseButtonEvent buttonEvent)
+    {
+        if (_mouseCaptured)
+        {
+            if (MouseButtonKey(buttonEvent.button) is { } key)
+            {
+                HostWindowInput.SetKey(key, buttonEvent.down);
+            }
+
+            return;
+        }
+
+        if (buttonEvent.down)
+        {
+            ShowCursorTemporarily();
+            if (buttonEvent.button == 1 && buttonEvent.clicks == 2)
+            {
+                ToggleFullscreen();
+            }
+        }
+    }
+
+    private static int? MouseButtonKey(byte button) => button switch
+    {
+        1 => KeyboardLayout.LeftMouseButton,
+        2 => KeyboardLayout.MiddleMouseButton,
+        3 => KeyboardLayout.RightMouseButton,
+        4 => KeyboardLayout.BackMouseButton,
+        5 => KeyboardLayout.ForwardMouseButton,
+        _ => null,
+    };
+
+    private long EventTimestamp(ulong eventNanoseconds)
+    {
+        var age = _eventClockNanoseconds - Math.Min(eventNanoseconds, _eventClockNanoseconds);
+        return _eventClockTimestamp - (long)(age * (double)Stopwatch.Frequency / 1_000_000_000);
+    }
+
+    private void UpdateMouseCapture()
+    {
+        var wanted = MouseLook.Enabled && _focused && !SystemDialogInput.MenuActive && !SystemDialogInput.Capturing;
+        if (wanted == _mouseCaptured || _window is null)
+        {
+            return;
+        }
+
+        if (!wanted)
+        {
+            ReleaseMouse();
+            return;
+        }
+
+        if (!SDL_SetWindowRelativeMouseMode(_window, true))
+        {
+            Log.Warn($"The cursor could not be held in the game window for immersive keyboard and mouse ({GetError()}); the mouse still moves the right stick.");
+        }
+
+        _mouseCaptured = true;
+        MouseLook.SetCaptured(true);
+    }
+
+    private void ReleaseMouse()
+    {
+        if (!_mouseCaptured)
+        {
+            return;
+        }
+
+        _mouseCaptured = false;
+        MouseLook.SetCaptured(false);
+        if (_window is not null)
+        {
+            SDL_SetWindowRelativeMouseMode(_window, false);
+        }
+
+        foreach (var key in KeyboardLayout.MouseButtons)
+        {
+            HostWindowInput.SetKey(key, false);
+        }
+
+        UpdateCursorVisibility();
     }
 
     internal static bool IsCaptureKey(SDL_Keycode key) => key == SDL_Keycode.SDLK_F12;

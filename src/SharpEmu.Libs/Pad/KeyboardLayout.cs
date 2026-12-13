@@ -22,6 +22,11 @@ internal readonly record struct KeyboardPadState(
 public sealed class KeyboardLayout
 {
     public const int NumpadEnterKey = 0x0E;
+    public const int LeftMouseButton = 0x01;
+    public const int RightMouseButton = 0x02;
+    public const int MiddleMouseButton = 0x04;
+    public const int BackMouseButton = 0x05;
+    public const int ForwardMouseButton = 0x06;
 
     public static IReadOnlyList<int> ReservedKeys { get; } = [0x70, 0x71, 0x72, 0x74, 0x79, 0x7A, 0x7B];
 
@@ -55,6 +60,20 @@ public sealed class KeyboardLayout
         ["-righty"] = [0x49],
         ["+righty"] = [0x4B],
     };
+
+    public static IReadOnlyList<int> MouseButtons { get; } = [LeftMouseButton, RightMouseButton, MiddleMouseButton, BackMouseButton, ForwardMouseButton];
+
+    public static IReadOnlyDictionary<string, int[]> ImmersiveMouseKeys { get; } = new Dictionary<string, int[]>(StringComparer.Ordinal)
+    {
+        ["righttrigger"] = [LeftMouseButton],
+        ["lefttrigger"] = [RightMouseButton],
+        ["rightstick"] = [MiddleMouseButton],
+    };
+
+    private static readonly IReadOnlyDictionary<string, int[]> ImmersiveDefaultKeys = DefaultKeys.ToDictionary(
+        entry => entry.Key,
+        entry => ImmersiveMouseKeys.TryGetValue(entry.Key, out var mouse) ? [.. entry.Value, .. mouse] : entry.Value,
+        StringComparer.Ordinal);
 
     private static readonly (string Element, uint Button)[] ButtonElements =
     [
@@ -95,11 +114,12 @@ public sealed class KeyboardLayout
     private readonly int[] _touchLeft;
     private readonly int[] _touchRight;
 
-    public KeyboardLayout(IReadOnlyDictionary<string, int[]>? keys)
+    public KeyboardLayout(IReadOnlyDictionary<string, int[]>? keys, bool immersiveMouse = false)
     {
         IsDefault = keys is null;
+        var defaults = DefaultKeysFor(immersiveMouse);
         int[] KeysOf(string element) =>
-            keys is not null && keys.TryGetValue(element, out var bound) ? bound : DefaultKeys[element];
+            keys is not null && keys.TryGetValue(element, out var bound) ? bound : defaults[element];
 
         _buttons = Array.ConvertAll(ButtonElements, entry => (entry.Button, KeysOf(entry.Element)));
         _leftNegativeX = KeysOf("-leftx");
@@ -116,6 +136,9 @@ public sealed class KeyboardLayout
         _touchRight = KeysOf("touchpad-right");
     }
 
+    public static IReadOnlyDictionary<string, int[]> DefaultKeysFor(bool immersiveMouse) =>
+        immersiveMouse ? ImmersiveDefaultKeys : DefaultKeys;
+
     public static KeyboardLayout Current => Active(0);
 
     public static KeyboardLayout Active(byte inputProfile)
@@ -128,13 +151,13 @@ public sealed class KeyboardLayout
 
     private static KeyboardLayout[] Build(InputSettings settings)
     {
-        var keyboard = new KeyboardLayout(settings.Keyboard);
+        var keyboard = new KeyboardLayout(settings.Keyboard, settings.ImmersiveMouse);
         var layouts = new KeyboardLayout[settings.Gamepads.Count + 1];
         layouts[0] = keyboard;
         for (var index = 0; index < settings.Gamepads.Count; index++)
         {
             layouts[index + 1] = settings.Gamepads[index].Keys is { } profileKeys
-                ? new KeyboardLayout(WithProfileKeys(settings.Keyboard, profileKeys))
+                ? new KeyboardLayout(WithProfileKeys(settings.Keyboard, profileKeys, DefaultKeysFor(settings.ImmersiveMouse)))
                 : keyboard;
         }
 
@@ -143,11 +166,12 @@ public sealed class KeyboardLayout
 
     private static Dictionary<string, int[]> WithProfileKeys(
         IReadOnlyDictionary<string, int[]>? keyboard,
-        IReadOnlyDictionary<string, int[]> profileKeys)
+        IReadOnlyDictionary<string, int[]> profileKeys,
+        IReadOnlyDictionary<string, int[]> defaults)
     {
         var claimed = profileKeys.Values.SelectMany(keys => keys).ToHashSet();
         var combined = new Dictionary<string, int[]>(StringComparer.Ordinal);
-        foreach (var (element, defaultKeys) in DefaultKeys)
+        foreach (var (element, defaultKeys) in defaults)
         {
             var layoutKeys = keyboard is not null && keyboard.TryGetValue(element, out var bound) ? bound : defaultKeys;
             var profile = profileKeys.TryGetValue(element, out var own) ? own : [];

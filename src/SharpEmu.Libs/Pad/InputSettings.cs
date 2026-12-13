@@ -40,6 +40,9 @@ public sealed class InputSettings
     public const string EnvironmentVariable = "SHARPEMU_INPUT";
     public const string KeyboardDevice = "keyboard";
     public const int MaximumDeadZone = 90;
+    public const int MinimumMouseSensitivity = 10;
+    public const int MaximumMouseSensitivity = 400;
+    public const int DefaultMouseSensitivity = 100;
 
     private static readonly SharpEmuLogger Log = SharpEmuLog.For("Pad");
     private static readonly JsonSerializerOptions SerializerOptions = new()
@@ -57,11 +60,17 @@ public sealed class InputSettings
 
     public Dictionary<string, int[]>? Keyboard { get; set; }
 
+    public bool ImmersiveMouse { get; set; }
+
+    public int MouseSensitivity { get; set; } = DefaultMouseSensitivity;
+
+    public bool InvertMouseY { get; set; }
+
     [JsonIgnore]
     public bool KeyboardOnly => string.Equals(Device, KeyboardDevice, StringComparison.OrdinalIgnoreCase);
 
     [JsonIgnore]
-    public bool IsDefault => Device is null && Gamepads.Count == 0 && Keyboard is null;
+    public bool IsDefault => Device is null && Gamepads.Count == 0 && Keyboard is null && !ImmersiveMouse;
 
     public static InputSettings FromEnvironment() => Parse(Environment.GetEnvironmentVariable(EnvironmentVariable));
 
@@ -116,6 +125,7 @@ public sealed class InputSettings
         }
 
         Keyboard = NormalizeKeys(Keyboard);
+        MouseSensitivity = Math.Clamp(MouseSensitivity, MinimumMouseSensitivity, MaximumMouseSensitivity);
         foreach (var profile in Gamepads)
         {
             profile.Keys = NormalizeKeys(profile.Keys) is { Count: > 0 } keys ? keys : null;

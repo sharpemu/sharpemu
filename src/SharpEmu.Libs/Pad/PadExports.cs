@@ -28,6 +28,7 @@ public static class PadExports
     private const int ExtendedControllerInformationSize = 0x2C;
     private const int PadDataSize = 0x78;
     private const float StandardGravity = 9.80665f;
+    internal const byte ReportedStickDeadZone = 30;
 
     private static readonly ConditionalWeakTable<ICpuMemory, PadSessionRegistry> Sessions = new();
     private static readonly long InputSampleIntervalTicks = Math.Max(1, Stopwatch.Frequency / 1000);
@@ -412,8 +413,8 @@ public static class PadExports
         BinaryPrimitives.WriteSingleLittleEndian(information[0x00..], 44.86f);
         BinaryPrimitives.WriteUInt16LittleEndian(information[0x04..], 1920);
         BinaryPrimitives.WriteUInt16LittleEndian(information[0x06..], 943);
-        information[0x08] = 30;
-        information[0x09] = 30;
+        information[0x08] = ReportedStickDeadZone;
+        information[0x09] = ReportedStickDeadZone;
         information[0x0A] = (byte)session.PortType;
         information[0x0B] = session.Connected ? (byte)1 : (byte)0;
         information[0x0C] = session.Connected ? (byte)1 : (byte)0;
@@ -456,8 +457,8 @@ public static class PadExports
         BinaryPrimitives.WriteSingleLittleEndian(information[0x00..], 44.86f);
         BinaryPrimitives.WriteUInt16LittleEndian(information[0x04..], 1920);
         BinaryPrimitives.WriteUInt16LittleEndian(information[0x06..], 943);
-        information[0x08] = 30;
-        information[0x09] = 30;
+        information[0x08] = ReportedStickDeadZone;
+        information[0x09] = ReportedStickDeadZone;
         information[0x0A] = (byte)session.PortType;
         information[0x0B] = session.Connected ? (byte)1 : (byte)0;
         information[0x0C] = session.Connected ? (byte)1 : (byte)0;
@@ -1184,6 +1185,12 @@ public static class PadExports
             }
         }
 
+        if (acceptsKeyboardInput && MouseLook.TryRead(now, out var mouseX, out var mouseY))
+        {
+            rightX = AddDeflection(rightX, mouseX);
+            rightY = AddDeflection(rightY, mouseY);
+        }
+
         if (!touch.First.Active && TouchPadPress.Touch(touchPadLeft, touchPadRight) is { } pressedHalf)
         {
             touch = new HostTouchState(pressedHalf, default);
@@ -1326,6 +1333,8 @@ public static class PadExports
             data[offset + 4] = point.Id;
         }
     }
+
+    private static byte AddDeflection(byte stick, byte deflection) => (byte)Math.Clamp(stick + deflection - 128, 0, 255);
 
     private static byte MergeAxis(byte controller, byte keyboard)
     {
