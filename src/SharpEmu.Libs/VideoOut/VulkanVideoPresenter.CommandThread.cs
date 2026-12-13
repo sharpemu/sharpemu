@@ -1288,6 +1288,7 @@ internal static partial class VulkanVideoPresenter
 
         private void PromoteRests()
         {
+            var previousCount = _waitingRests.Count;
             while (_restAfter.TryDequeue(out var entry))
             {
                 _waitingRests.Add(entry);
@@ -1296,6 +1297,11 @@ internal static partial class VulkanVideoPresenter
             if (_waitingRests.Count == 0)
             {
                 return;
+            }
+
+            if (_waitingRests.Count > 1 && _waitingRests.Count != previousCount)
+            {
+                _waitingRests.Sort(static (a, b) => b.Slice.Items[0].Sequence.CompareTo(a.Slice.Items[0].Sequence));
             }
 
             var executed = Volatile.Read(ref _executed);
