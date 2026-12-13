@@ -273,9 +273,9 @@ internal static unsafe partial class VulkanVideoPresenter
             Buffers.Add(use);
         }
 
-        public void AddImage(in ImageSliceUse use) => AddImageUse(use.Image, use.Expected, use.Request);
+        public void AddImage(in ImageSliceUse use) => AddImageUse(use.Image, use.Expected, use.Request, use.Depth);
 
-        public void AddImageUse(ResourceSlotIdentifier image, CachedImage expected, ImageRequest request)
+        public void AddImageUse(ResourceSlotIdentifier image, CachedImage expected, ImageRequest request, DepthTargetUse? depth = null)
         {
             var key = (image, request.Role, request.View);
             _imageIndex ??= new();
@@ -284,7 +284,7 @@ internal static unsafe partial class VulkanVideoPresenter
             for (var index = previous; index >= 0; index = _previousImageUses[index])
             {
                 ref readonly var known = ref CollectionsMarshal.AsSpan(Images)[index];
-                if (ReferenceEquals(known.Expected, expected) && SameRequest(known.Request, request))
+                if (ReferenceEquals(known.Expected, expected) && SameRequest(known.Request, request) && known.Depth == depth)
                 {
                     _usesShared.Increment();
                     return;
@@ -294,7 +294,7 @@ internal static unsafe partial class VulkanVideoPresenter
             // Keep distinct metadata requests, but retain each repeated variant only once.
             latest = Images.Count;
             _previousImageUses.Add(previous);
-            Images.Add(new ImageSliceUse(image, expected, request));
+            Images.Add(new ImageSliceUse(image, expected, request, depth));
         }
 
         internal static bool SameRequest(in ImageRequest left, in ImageRequest right) =>
@@ -1236,7 +1236,7 @@ internal static unsafe partial class VulkanVideoPresenter
             foreach (var use in requests.Images)
             {
                 var request = use.Request;
-                _imageCache.ApplySliceUse(use.Image, in request);
+                _imageCache.ApplySliceUse(use.Image, in request, use.Depth);
             }
 
             // The segment's depth binds mark their HTile here, in stream order: a read the render thread records later publishes them.
@@ -1901,13 +1901,13 @@ internal static unsafe partial class VulkanVideoPresenter
                 return new DepthAttachmentAcquisition(keptView, keptImage.Backing.Samples, false);
             }
 
-            if (!_imageCache.TryPrepareDepthTargetViewForSlice(depth.Image, resolution.Request, out var view))
+            if (!_imageCache.TryPrepareDepthTargetViewForSlice(depth.Image, resolution.Request, DepthUseOf(in depth), out var view))
             {
                 throw Serial("depth target acquire", resumable: true);
             }
 
             var image = Image(depth.Image);
-            Requests.AddImage(new ImageSliceUse(depth.Image, image, resolution.Request));
+            Requests.AddImage(new ImageSliceUse(depth.Image, image, resolution.Request, DepthUseOf(in depth)));
             _attachments.Add((depth.Image, resolution.Request, view, image));
             if (resolution.HasHtile && !HasDepthClear(depth.Image, resolution.Request.View))
             {

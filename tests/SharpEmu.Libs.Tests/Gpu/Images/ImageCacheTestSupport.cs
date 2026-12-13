@@ -95,6 +95,15 @@ internal static class ImageCacheTestSupport
         return imageIdentifier;
     }
 
+    // Finds the depth target and acquires its view for a bind that uses the aspects as given.
+    public static ResourceSlotIdentifier AcquireDepth(this CacheHarness harness, ref ImageRequest request, DepthTargetUse use)
+    {
+        var imageIdentifier = harness.Find(ref request);
+        var local = request;
+        harness.Worker.Run(() => harness.Images.AcquireDepthTargetView(imageIdentifier, local, use));
+        return imageIdentifier;
+    }
+
     public static void MarkGpuWritten(this CacheHarness harness, ResourceSlotIdentifier imageIdentifier) => harness.Worker.Run(() => harness.Images.MarkGpuWritten(imageIdentifier));
 
     public static CachedImage Image(this CacheHarness harness, ResourceSlotIdentifier imageIdentifier) => harness.Images.GetImage(imageIdentifier);

@@ -1178,7 +1178,7 @@ public sealed unsafe partial class GuestImageCacheTests
         {
             var local = _depth;
             var imageIdentifier = _harness.Find(ref local);
-            _harness.Worker.Run(() => _harness.Images.AcquireDepthTargetView(imageIdentifier, local, writes: false));
+            _harness.Worker.Run(() => _harness.Images.AcquireDepthTargetView(imageIdentifier, local, new DepthTargetUse(ImageAspectFlags.None, false)));
         }
 
         private void Draw(ImageRequest request, Action<Vk, CommandBuffer, Silk.NET.Vulkan.Image> clear)

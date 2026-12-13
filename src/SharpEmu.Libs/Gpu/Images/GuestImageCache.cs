@@ -839,11 +839,12 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     }
 
     public ImageView AcquireDepthTargetView(ResourceSlotIdentifier imageIdentifier, in ImageRequest request) =>
-        AcquireDepthTargetView(imageIdentifier, request, writes: true);
+        AcquireDepthTargetView(imageIdentifier, request, DepthTargetUse.Full);
 
-    // A bind that writes neither aspect (writes false: a depth test without depth or stencil writes) leaves the write order
+    // A bind that writes neither aspect (a depth test without depth or stencil writes) leaves the write order
     // alone: after a colour write over the same memory, the colour target stays the newer of a kept pair (NewerKeptAlias).
-    internal ImageView AcquireDepthTargetView(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, bool writes)
+    // The stencil plane is claimed only by a bind that tests or writes stencil (DepthTargetUse).
+    internal ImageView AcquireDepthTargetView(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, DepthTargetUse use)
     {
         if (SubmissionScheduler.ReadOnlyThread)
         {
@@ -865,7 +866,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         }
 
         TouchImage(image);
-        AcquireDepthTargetCore(imageIdentifier, image, in request, writes);
+        AcquireDepthTargetCore(imageIdentifier, image, in request, use, use.WritesAnyAspect);
         return image.GetOrCreateView(request.View);
     }
 
@@ -881,7 +882,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         MarkImageGpuWrite(_slots[imageIdentifier]);
     }
 
-    private void AcquireDepthTargetCore(ResourceSlotIdentifier imageIdentifier, CachedImage image, in ImageRequest request, bool writes = true)
+    private void AcquireDepthTargetCore(ResourceSlotIdentifier imageIdentifier, CachedImage image, in ImageRequest request, DepthTargetUse use, bool writes)
     {
         MarkImageGpuWrite(image, advanceOrder: writes);
         image.Uses.DepthTarget = true;
@@ -932,8 +933,14 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             var plane = StencilPlaneOfImage(image.Description, request.Description);
             DetachMovedStencilPlane(imageIdentifier, image, plane);
             image.Description.Stencil = plane;
-            RefreshStencilPlane(imageIdentifier, image, request.Description.Metadata.StencilCompressed);
-            TakeStencilOwnership(imageIdentifier, image);
+            // The DB reads the stencil plane only with the stencil test enabled and writes it only on a stencil write or clear.
+            // A bind that does neither leaves that memory to the guest, which can keep other data there (a colour texture):
+            // the image keeps the plane's range, and no record claims, uploads or owns it.
+            if (use.UsesStencil)
+            {
+                RefreshStencilPlane(imageIdentifier, image, request.Description.Metadata.StencilCompressed);
+                TakeStencilOwnership(imageIdentifier, image);
+            }
         }
 
         TakeGpuOwnership(image, advanceOrder: writes);

@@ -912,10 +912,10 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         var second = (CachedImage)RuntimeHelpers.GetUninitializedObject(typeof(CachedImage));
 
         foreach (var owner in new[] { first, second, first, second })
-            add.Invoke(requests, [slot, owner, request]);
+            add.Invoke(requests, [slot, owner, request, null]);
         Assert.Equal(new[] { first, second }, uses.Select(use => use.Expected));
         type.GetMethod("Reset")!.Invoke(requests, null);
-        add.Invoke(requests, [slot, second, request]);
+        add.Invoke(requests, [slot, second, request, null]);
         Assert.Same(second, Assert.Single(uses).Expected);
     }
 

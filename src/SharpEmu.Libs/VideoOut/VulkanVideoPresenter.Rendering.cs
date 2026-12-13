@@ -561,6 +561,11 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
+        // What the bind does to each aspect, from the draw's depth and stencil state: the stencil plane is claimed only by a bind that
+        // tests or writes stencil.
+        private static DepthTargetUse DepthUseOf(in DepthAttachmentState depth) =>
+            new(depth.Target.State.AttachmentWriteAspects(depth.Target.Target.Format), depth.Target.State.StencilTestEnabled);
+
         DepthAttachmentAcquisition IRenderHost.AcquireDepthAttachment(in DepthAttachmentState depth)
         {
             if (_worker)
@@ -576,8 +581,9 @@ internal static unsafe partial class VulkanVideoPresenter
 
             // The registers tell before the view whether the bind writes, the HTile clear state only after it (the view registers
             // the metadata). A bind that writes neither aspect leaves the write order alone (GuestImageCache.NewerKeptAlias).
-            var writes = depth.Target.State.AttachmentWriteAspects(resolution.Format) != ImageAspectFlags.None;
-            var view = _imageCache.AcquireDepthTargetView(depth.Image, resolution.Request, writes);
+            var use = DepthUseOf(in depth);
+            var writes = use.WritesAnyAspect;
+            var view = _imageCache.AcquireDepthTargetView(depth.Image, resolution.Request, use);
             EnsureBatchedGuestCommands();
             var layer = resolution.Request.View.BaseLayer;
             if (resolution.HasHtile && resolution.DepthClearEnabled && !_imageCache.ClearMetadata(resolution.HtileAddress))

@@ -8,7 +8,20 @@ using Silk.NET.Vulkan;
 
 namespace SharpEmu.Libs.Gpu.Images;
 
-public readonly record struct ImageSliceUse(ResourceSlotIdentifier Image, CachedImage Expected, ImageRequest Request);
+// What a depth bind does to the target's aspects. The stencil plane is the guest's memory: the depth image claims it only when
+// the bind tests or writes stencil (the DB leaves it alone otherwise), and takes its GPU ownership only when stencil is written.
+public readonly record struct DepthTargetUse(ImageAspectFlags Writes, bool StencilTested)
+{
+    public static DepthTargetUse Full { get; } = new(ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit, true);
+
+    public bool WritesAnyAspect => Writes != ImageAspectFlags.None;
+
+    public bool WritesStencil => (Writes & ImageAspectFlags.StencilBit) != 0;
+
+    public bool UsesStencil => StencilTested || WritesStencil;
+}
+
+public readonly record struct ImageSliceUse(ResourceSlotIdentifier Image, CachedImage Expected, ImageRequest Request, DepthTargetUse? Depth = null);
 
 // Lookups and view acquisitions that only read the cache, for recording threads that run ahead of
 // the stream order; the mutations they skip are applied in stream order by ApplyUse.
@@ -627,7 +640,7 @@ public sealed partial class GuestImageCache
         return true;
     }
 
-    public bool TryPrepareDepthTargetViewForSlice(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, out ImageView view)
+    public bool TryPrepareDepthTargetViewForSlice(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, DepthTargetUse use, out ImageView view)
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageAcquire);
         view = default;
@@ -674,18 +687,22 @@ public sealed partial class GuestImageCache
                 return SliceLookupFailed(SliceLookupFailure.DepthStencil, request.Role);
             }
 
-            var association = ResourceSlotIdentifier.Invalid;
-            foreach (var candidate in CollectImagesInRange(request.Description.Stencil.Address, request.Description.Stencil.Size))
+            // A bind that neither tests nor writes stencil claims no plane record (AcquireDepthTargetCore).
+            if (use.UsesStencil)
             {
-                if (_slots[candidate].Description.Data.Address == request.Description.Stencil.Address)
+                var association = ResourceSlotIdentifier.Invalid;
+                foreach (var candidate in CollectImagesInRange(request.Description.Stencil.Address, request.Description.Stencil.Size))
                 {
-                    association = candidate;
+                    if (_slots[candidate].Description.Data.Address == request.Description.Stencil.Address)
+                    {
+                        association = candidate;
+                    }
                 }
-            }
 
-            if (!association.IsValid)
-            {
-                return SliceLookupFailed(SliceLookupFailure.DepthStencilAssociation, request.Role);
+                if (!association.IsValid)
+                {
+                    return SliceLookupFailed(SliceLookupFailure.DepthStencilAssociation, request.Role);
+                }
             }
         }
 
@@ -876,7 +893,7 @@ public sealed partial class GuestImageCache
 
     // Applies in stream order what a slice's recording thread only read: recency, refreshes from
     // guest memory, GPU ownership, metadata registration and readback scheduling.
-    public void ApplySliceUse(ResourceSlotIdentifier imageIdentifier, in ImageRequest request)
+    public void ApplySliceUse(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, DepthTargetUse? depth = null)
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageAcquire);
         using var held = _lock.Hold();
@@ -898,7 +915,7 @@ public sealed partial class GuestImageCache
                 AcquireColorTargetCore(imageIdentifier, image, in request);
                 break;
             case ImageRole.DepthTarget:
-                AcquireDepthTargetCore(imageIdentifier, image, in request);
+                AcquireDepthTargetCore(imageIdentifier, image, in request, depth ?? DepthTargetUse.Full, writes: true);
                 break;
             default:
                 throw SubmissionScheduler.Fatal($"The slice image role is invalid: role={request.Role}.");
