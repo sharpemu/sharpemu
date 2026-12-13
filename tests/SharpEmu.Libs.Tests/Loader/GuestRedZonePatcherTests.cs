@@ -57,7 +57,7 @@ public sealed class GuestRedZonePatcherTests
         if (!OperatingSystem.IsWindows() ||
             RuntimeInformation.ProcessArchitecture != Architecture.X64) return;
         using var memory = new PhysicalVirtualMemory();
-        var imageBase = memory.AllocateAt(0, 0x10000);
+        var imageBase = AllocateImageInHole(memory, 0x10000);
         byte[] function = [0x48, 0x89, 0x44, 0x24, 0xF8,
             0x8B, 0x81, 0, 1, 0, 0, 0xB8, 0x2A, 0, 0, 0, 0xC3];
         Assert.True(memory.TryWrite(imageBase, function));
@@ -146,11 +146,7 @@ public sealed class GuestRedZonePatcherTests
         const ulong imageSize = 0x10000;
         // Put the image at the start of a large free hole so the trampoline range beside it
         // is free too: the runtime's heaps around an arbitrary address can leave none in reach.
-        const ulong holeSize = 0x4000000;
-        var hole = (ulong)HostMemory.Alloc(null, (nuint)holeSize, HostMemory.MEM_RESERVE, HostMemory.PAGE_NOACCESS);
-        Assert.NotEqual(0UL, hole);
-        Assert.True(HostMemory.Free((void*)hole, 0, HostMemory.MEM_RELEASE));
-        var imageBase = memory.AllocateAt(hole, imageSize);
+        var imageBase = AllocateImageInHole(memory, imageSize);
         const ulong expected = 0x1122_3344_5566_7788;
         // Save a value in the red zone before the memory read.
         // Read the saved value after the memory read and return it.
@@ -962,11 +958,7 @@ public sealed class GuestRedZonePatcherTests
         public static PatchedImage Create(byte[] function, (ulong Offset, uint Value)[] data, (ulong Offset, byte[] Bytes)? readOnlyData = null)
         {
             var memory = new PhysicalVirtualMemory();
-            const ulong holeSize = 0x4000000;
-            var hole = (ulong)HostMemory.Alloc(null, (nuint)holeSize, HostMemory.MEM_RESERVE, HostMemory.PAGE_NOACCESS);
-            Assert.NotEqual(0UL, hole);
-            Assert.True(HostMemory.Free((void*)hole, 0, HostMemory.MEM_RELEASE));
-            var imageBase = memory.AllocateAt(hole, ImageSize);
+            var imageBase = AllocateImageInHole(memory, ImageSize);
             Assert.True(memory.TryWrite(imageBase, function));
             Span<byte> word = stackalloc byte[sizeof(uint)];
             foreach (var (offset, value) in data)
@@ -1058,7 +1050,7 @@ public sealed class GuestRedZonePatcherTests
             return;
 
         using var memory = new PhysicalVirtualMemory();
-        var imageBase = memory.AllocateAt(0, 0x10000);
+        var imageBase = AllocateImageInHole(memory, 0x10000);
         byte[] function = [0x48, 0x89, 0x44, 0x24, 0xF8,
             0x8B, 0x81, 0x00, 0x01, 0x00, 0x00, .. separator,
             0x8B, 0x81, 0x00, 0x01, 0x00, 0x00, 0xC3];
@@ -1080,7 +1072,7 @@ public sealed class GuestRedZonePatcherTests
         foreach (var indirectJump in new[] { false, true })
         {
             using var memory = new PhysicalVirtualMemory();
-            var imageBase = memory.AllocateAt(0, 0x10000);
+            var imageBase = AllocateImageInHole(memory, 0x10000);
             byte[] function = [0x48, 0x89, 0x44, 0x24, 0xF8,
                 0x74, 0x06,
                 0x8B, 0x81, 0x00, 0x01, 0x00, 0x00,
@@ -1105,7 +1097,7 @@ public sealed class GuestRedZonePatcherTests
             return;
 
         using var memory = new PhysicalVirtualMemory();
-        var imageBase = memory.AllocateAt(0, 0x10000);
+        var imageBase = AllocateImageInHole(memory, 0x10000);
         byte[] function = [
             0x48, 0xC7, 0x44, 0x24, 0xF8, 0x2A, 0, 0, 0,
             0x8B, 0x05, 0xF1, 0x01, 0, 0,
@@ -1133,7 +1125,7 @@ public sealed class GuestRedZonePatcherTests
             return;
 
         using var memory = new PhysicalVirtualMemory();
-        var imageBase = memory.AllocateAt(0, 0x10000);
+        var imageBase = AllocateImageInHole(memory, 0x10000);
         var function = new List<byte> { 0x48, 0x89, 0x44, 0x24, 0xF8 };
         for (var index = 0; index < 1000; index++)
             function.AddRange(new byte[] { 0x8B, 0x81, 0, 1, 0, 0 });
@@ -1153,7 +1145,7 @@ public sealed class GuestRedZonePatcherTests
             RuntimeInformation.ProcessArchitecture != Architecture.X64) return;
 
         using var memory = new PhysicalVirtualMemory();
-        var imageBase = memory.AllocateAt(0, 0x10000);
+        var imageBase = AllocateImageInHole(memory, 0x10000);
         byte[] function = [0x48, 0x89, 0x44, 0x24, 0xF8,
             0x8B, 0x81, 0, 1, 0, 0,
             0x8B, 0x01, 0xFF, 0xE0];
@@ -1177,7 +1169,7 @@ public sealed class GuestRedZonePatcherTests
             return;
 
         using var memory = new PhysicalVirtualMemory();
-        var imageBase = memory.AllocateAt(0, 0x10000);
+        var imageBase = AllocateImageInHole(memory, 0x10000);
         var guardedAddress = imageBase + 0x4000;
         byte[] function = [
             0x48, 0xC7, 0x44, 0x24, 0xF8, 0x2A, 0, 0, 0,
@@ -1262,6 +1254,17 @@ public sealed class GuestRedZonePatcherTests
                 0, (ulong)function.Length),
             CreateProgramHeader(ProgramHeaderType.GnuEhFrame, ProgramHeaderFlags.Read, 0x8000, 32)];
         return GuestRedZonePatcher.Patch(memory, memory, headers, imageBase, 0x10000);
+    }
+
+    // Trampolines must land within rel32 reach of the image. An address the OS picks can sit among the
+    // gigabytes other tests hold, so place the image at the start of a free 64 MiB hole.
+    private static unsafe ulong AllocateImageInHole(PhysicalVirtualMemory memory, ulong size)
+    {
+        const ulong holeSize = 0x4000000;
+        var hole = (ulong)HostMemory.Alloc(null, (nuint)holeSize, HostMemory.MEM_RESERVE, HostMemory.PAGE_NOACCESS);
+        Assert.NotEqual(0UL, hole);
+        Assert.True(HostMemory.Free((void*)hole, 0, HostMemory.MEM_RELEASE));
+        return memory.AllocateAt(hole, size);
     }
 
     private static ProgramHeader CreateProgramHeader(

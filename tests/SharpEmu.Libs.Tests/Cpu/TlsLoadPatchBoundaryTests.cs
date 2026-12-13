@@ -260,7 +260,9 @@ public sealed class TlsLoadPatchBoundaryTests
     private sealed unsafe class PatchFixture : IDisposable
     {
         public const ulong ThreadPointer = 0x00007FFE00000000;
-        public nint Address { get; } = VirtualAlloc(0, 0x4000, 0x3000, 0x40);
+        // Top down: the low addresses are where parallel GPU tests take gigabytes, and the patch needs a free
+        // 64 KiB slab within rel32 reach of this code.
+        public nint Address { get; } = VirtualAlloc(0, 0x4000, 0x103000, 0x40);
         public nint HandlerAddress => Address + 0x3000;
         public int StubOffset => (int)typeof(DirectExecutionBackend)
             .GetField("_tlsPatchStubOffset", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(_backend)!;
