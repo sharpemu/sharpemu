@@ -755,6 +755,8 @@ internal sealed class LoggingTickDevice : IGpuTickDevice
 
     public ulong TimelineHandle => _inner.TimelineHandle;
 
+    public ulong[] LastSubmitWaitTicks { get; private set; } = [];
+
     public string[] Log
     {
         get
@@ -786,6 +788,7 @@ internal sealed class LoggingTickDevice : IGpuTickDevice
 
     public bool TrySubmit(ReadOnlySpan<nint> buffers, SubmitBundle bundle, out string failure)
     {
+        LastSubmitWaitTicks = bundle.WaitTicks.AsSpan(0, bundle.WaitCount).ToArray();
         for (var i = 0; i < bundle.SignalCount; i++)
         {
             if (bundle.SignalSemaphores[i] == TimelineHandle)

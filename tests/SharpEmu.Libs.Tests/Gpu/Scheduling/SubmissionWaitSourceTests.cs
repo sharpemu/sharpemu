@@ -11,12 +11,12 @@ namespace SharpEmu.Libs.Tests.Gpu.Scheduling;
 // dispatch whose LDS is in device memory (RenderExecutor.Dispatch), tessellation and DrawAuto arguments, atomic operands
 // and polled labels. Such a wait ends only if that work can complete without the command thread, so no submission may wait
 // on a semaphore that work the command thread has yet to translate would signal. Guest waits on other queues are resolved
-// on the command thread before the waiting work is translated; the one semaphore a submission waits on is the swapchain
-// image of a presentation, which the presentation engine signals (review3 #6).
+// on the command thread before the waiting work is translated. Presentation waits on the presentation engine,
+// and a write that overlaps a readback waits on the transfer queue. The readback's producer is already submitted.
 public sealed class SubmissionWaitSourceTests
 {
     [Fact]
-    public void OnlyAPresentationWaitsOnASemaphore()
+    public void SubmissionWaitsOnThePresentationEngineOrAnAlreadySubmittedReadback()
     {
         var addWait = typeof(SubmitBundle).GetMethod(nameof(SubmitBundle.AddWait))!;
         var callers = new List<string>();
@@ -45,6 +45,7 @@ public sealed class SubmissionWaitSourceTests
             }
         }
 
-        Assert.Equal(["Presenter.SubmitPresentation"], callers);
+        callers.Sort(StringComparer.Ordinal);
+        Assert.Equal(["Presenter.SubmitPresentation", "VulkanAsyncReadback.AddWriteWait"], callers);
     }
 }

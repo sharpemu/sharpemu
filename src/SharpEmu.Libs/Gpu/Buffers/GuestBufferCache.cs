@@ -4371,7 +4371,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         _storeDiff.StageFromShadows(buffer.CpuAddress, source, regions);
         foreach (var copy in regions)
         {
-            buffer.NoteGpuWrite(copy.DstOffset, copy.Size);
+            buffer.NoteGpuWrite(copy.DstOffset, copy.Size, PipelineStageFlags.TransferBit);
         }
 
         if (MeshDrawTrace.Active) MeshDrawTrace.Range("buffer-upload", guestAddress, size, $"bytes={totalSize} copies={regions.Length}");

@@ -442,7 +442,15 @@ public unsafe class GpuBuffer : IDisposable
 
     public long GpuWrites { get; private set; }
 
-    public void NoteGpuWrite(ulong offset, ulong size)
+    // Trimmed views share an allocation at different offsets. Sparse owners share
+    // the arena and already use arena-relative offsets.
+    internal object BackingIdentity => (object?)_backing ?? (object?)_arena ?? this;
+
+    internal ulong BackingOffset(ulong offset) => _memoryOffset + offset;
+
+    public void NoteGpuWrite(ulong offset, ulong size) => NoteGpuWrite(offset, size, PipelineStageFlags.AllCommandsBit);
+
+    internal void NoteGpuWrite(ulong offset, ulong size, PipelineStageFlags stages)
     {
         TouchResidency();
         GpuWrites++;
@@ -462,7 +470,9 @@ public unsafe class GpuBuffer : IDisposable
             return;
         }
 
-        _writeTicks.Assign(offset, Math.Min(size, Size - offset), tick);
+        size = Math.Min(size, Size - offset);
+        _scheduler.AsyncReadback?.OrderWriteAfterReads(this, offset, size, stages);
+        _writeTicks.Assign(offset, size, tick);
         if (_writeTicks.Count >= _writeTickPruneCount)
         {
             if (Volatile.Read(ref _foreignReads) == 0)
@@ -543,7 +553,7 @@ public unsafe class GpuBuffer : IDisposable
         }
 
         command.EndRendering();
-        NoteGpuWrite(destinationOffset, size);
+        NoteGpuWrite(destinationOffset, size, PipelineStageFlags.TransferBit);
         if (IsMapped)
         {
             command.NoteMappedMemoryWrite();
@@ -685,7 +695,7 @@ public unsafe class GpuBuffer : IDisposable
                         while (end < count && ReferenceEquals(_pending[end].Source, pair.Source) && ReferenceEquals(_pending[end].Destination, pair.Destination))
                         {
                             var copy = _pending[end];
-                            copy.Destination.NoteGpuWrite(copy.DestinationOffset, copy.Size);
+                            copy.Destination.NoteGpuWrite(copy.DestinationOffset, copy.Size, PipelineStageFlags.TransferBit);
                             if (copy.Destination.IsMapped)
                             {
                                 command.NoteMappedMemoryWrite();
@@ -739,7 +749,7 @@ public unsafe class GpuBuffer : IDisposable
 
         var command = _scheduler.Current;
         command.EndRendering();
-        NoteGpuWrite(offset, size);
+        NoteGpuWrite(offset, size, PipelineStageFlags.TransferBit);
         var vk = _device.Vk;
         var native = new CommandBuffer(command.TransferHandle);
         var before = CreateBarrier(offset, size, MemoryAccess, AccessFlags.TransferWriteBit);
