@@ -39,8 +39,18 @@ public unsafe class GpuBuffer : IDisposable
     private VkBuffer _handle;
     private DeviceMemory _memory;
     internal GpuResidency.Entry? Residency { get; }
+    private long _arenaTouchedFrame = -1;
     internal void TouchResidency()
     {
+        if (_arena is not null)
+        {
+            // The arena owns the memory: the pieces under this buffer are in use, like the memory of any other bound buffer.
+            if (_device.Residency is not { } residency || _arenaTouchedFrame == residency.Frame) return;
+            _arenaTouchedFrame = residency.Frame;
+            _arena.Touch(_rangeBegin, _rangeSize);
+            return;
+        }
+
         if (Usage is not (GpuBufferUsage.Upload or GpuBufferUsage.Download))
             Residency?.Use(_slab.HasValue ? GpuResidency.Role.Slab : GpuResidency.Role.BoundBuffer);
     }
@@ -228,7 +238,7 @@ public unsafe class GpuBuffer : IDisposable
         _device = arena.Device;
         _scheduler = arena.Scheduler;
         _arena = arena;
-        arena.Retain();
+        arena.Retain(rangeBegin, rangeSize);
         _handle = arena.Handle;
         Usage = GpuBufferUsage.DeviceLocal;
         CpuAddress = arena.Base;
@@ -404,6 +414,20 @@ public unsafe class GpuBuffer : IDisposable
         var barrier = CreateBarrier(Offset(address), size, MemoryAccess, MemoryAccess);
         VulkanSynchronization.PipelineBarrier(_device.Vk, new CommandBuffer(command.TransferHandle), PipelineStageFlags.AllCommandsBit,
             PipelineStageFlags.AllCommandsBit, DependencyFlags.ByRegionBit, 0, null, 1, &barrier, 0, null, BarrierSource.Copy);
+    }
+
+    // Orders the work recorded so far before later accesses of the same memory through another buffer.
+    internal void BarrierAliases(RecordingBuffer command)
+    {
+        command.EndRendering();
+        var barrier = new MemoryBarrier2
+        {
+            SType = StructureType.MemoryBarrier2,
+            SrcAccessMask = VulkanSynchronization.Access(MemoryAccess),
+            DstAccessMask = VulkanSynchronization.Access(MemoryAccess),
+        };
+        VulkanSynchronization.PipelineBarrier(_device.Vk, new CommandBuffer(command.TransferHandle), PipelineStageFlags.AllCommandsBit,
+            PipelineStageFlags.AllCommandsBit, 0, 1, &barrier, 0, null, 0, null, BarrierSource.Copy);
     }
 
     // A buffer that takes over another's bytes in place inherits the ticks of the GPU writes still in flight.
@@ -791,7 +815,7 @@ public unsafe class GpuBuffer : IDisposable
         {
             // The handle belongs to the arena: this buffer only gives up its reference.
             _handle = default;
-            arena.Release();
+            arena.Release(_rangeBegin, _rangeSize);
             return;
         }
 

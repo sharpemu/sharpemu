@@ -10,8 +10,8 @@ using static SharpEmu.Libs.Tests.Gpu.Images.ImageCacheTestSupport;
 
 namespace SharpEmu.Libs.Tests.Gpu.Buffers;
 
-// A merged range that reaches the large-buffer size moves into one sparse arena per guest mapping; after that, merging
-// inside the mapping recreates and copies nothing.
+// A merged range that reaches the large-buffer size moves into a sparse arena; after that, merging inside the arena
+// recreates and copies nothing. The arena follows the buffers, not the guest's mappings.
 [Collection(SchedulingStateCollection.Name)]
 public sealed class GuestBufferArenaTests : IClassFixture<HeadlessVulkanFixture>
 {
@@ -64,6 +64,38 @@ public sealed class GuestBufferArenaTests : IClassFixture<HeadlessVulkanFixture>
         }
 
         harness.Shutdown();
+    }
+
+    // Under pressure the driver moves the memory of the lowest priority out of video memory first. An arena in use ranks with
+    // the other buffers in use, and cools down with them.
+    [Fact]
+    public void ArenaMemoryInUseHasThePriorityOfABoundBuffer()
+    {
+        if (!Ready() || _vulkan!.DeviceInfo.Residency is not { } residency) return;
+        using var harness = new CacheHarness(_vulkan!);
+        var cache = harness.Cache;
+        cache.LargeBufferSize = Large;
+        var address = harness.MapBacked(Region, ReadWrite);
+        harness.Worker.Run(() =>
+        {
+            for (var begin = 0UL; begin + Chunk <= Region; begin += Mib) cache.ObtainBuffer(address + begin, Chunk, isWritten: true);
+            var owner = Owner(cache, address);
+            Assert.True(owner.IsArenaBacked);
+            AssertBands(GpuResidency.Band.High);
+            residency.Advance(residency.Frame + 2 * GpuResidency.ColdFrames);
+            AssertBands(GpuResidency.Band.Default);
+            cache.ObtainBuffer(address, Chunk, isWritten: true);
+            AssertBands(GpuResidency.Band.High);
+
+            void AssertBands(GpuResidency.Band band)
+            {
+                var entries = owner.Arena!.ResidencyForTest.ToArray();
+                Assert.NotEmpty(entries);
+                Assert.All(entries, entry => Assert.Equal(band, entry!.Applied));
+            }
+        });
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
     }
 
     [Fact]
@@ -180,6 +212,155 @@ public sealed class GuestBufferArenaTests : IClassFixture<HeadlessVulkanFixture>
         Assert.Equal(owner.Handle.Handle, again.Handle.Handle);
         Assert.Equal(pattern[..4096], harness.ReadBack(again, again.Offset(address), 4096));
         harness.Shutdown();
+    }
+
+    [Fact]
+    public void ARangeAcrossNeighbouringMappingsLivesInOneArena()
+    {
+        if (!Ready()) return;
+        using var harness = new CacheHarness(_vulkan!);
+        var cache = harness.Cache;
+        cache.LargeBufferSize = Large;
+        var (first, second) = harness.MapBackedNeighbours(4 * Mib, ReadWrite);
+        Assert.True(harness.Memory.TryGetMappingBounds(first, out _, out var firstEnd));
+        Assert.Equal(second, firstEnd);
+        var pattern = Pattern(8 * Mib);
+        harness.Write(first, pattern[..(int)(4 * Mib)]);
+        harness.Write(second, pattern[(int)(4 * Mib)..]);
+
+        // The first large range crosses the edge; the next ones lie in either mapping.
+        var across = harness.Worker.Run(() => cache.ObtainBuffer(second - 2 * Mib, 3 * Mib, isWritten: true).Buffer);
+        Assert.True(across.IsArenaBacked);
+        var before = harness.Worker.Run(() => cache.ObtainBuffer(first, 3 * Mib, isWritten: true).Buffer);
+        var after = harness.Worker.Run(() => cache.ObtainBuffer(second + Mib / 2, 3 * Mib, isWritten: true).Buffer);
+        Assert.Equal(across.Handle.Handle, before.Handle.Handle);
+        Assert.Equal(across.Handle.Handle, after.Handle.Handle);
+        foreach (var probe in new[] { 0UL, 2 * Mib, 4 * Mib - 4096, 4 * Mib, 5 * Mib, 7 * Mib })
+        {
+            var owner = harness.Worker.Run(() => Owner(cache, first + probe));
+            Assert.Equal(pattern[(int)probe..(int)(probe + 4096)], harness.ReadBack(owner, owner.Offset(first + probe), 4096));
+        }
+
+        harness.Shutdown();
+    }
+
+    [Fact]
+    public void ARangePastTheArenaKeepsItsMemoryInAWiderOne()
+    {
+        if (!Ready()) return;
+        using var harness = new CacheHarness(_vulkan!);
+        var cache = harness.Cache;
+        cache.LargeBufferSize = Large;
+        cache.ArenaRoom = 0;
+        var (first, second) = harness.MapBackedNeighbours(8 * Mib, ReadWrite);
+        var pattern = Pattern(8 * Mib);
+        harness.Write(first, pattern);
+        harness.Write(second, pattern);
+        var start = SparseGuestArena.BoundBytes;
+
+        // The arena ends with the first range. The write stays unsubmitted until after the wider arena exists.
+        var (low, wide, bound) = harness.Worker.Run(() =>
+        {
+            var owner = cache.ObtainBuffer(first, 8 * Mib, isWritten: true).Buffer;
+            Assert.True(owner.IsArenaBacked);
+            var before = SparseGuestArena.BoundBytes;
+            owner.Fill(owner.Offset(first + 5 * Mib), 0x8000, 0xABABABAB);
+            return (owner, cache.ObtainBuffer(second - Mib, 3 * Mib, isWritten: true).Buffer, before);
+        });
+        Assert.True(wide.IsArenaBacked);
+        Assert.NotSame(low, wide);
+        Assert.Equal(8 * Mib, (ulong)(bound - start));
+        Assert.True((ulong)(SparseGuestArena.BoundBytes - bound) <= 8 * Mib, "the memory of the first range was allocated again");
+        Assert.Equal(Enumerable.Repeat((byte)0xAB, 0x8000).ToArray(), harness.ReadBack(wide, wide.Offset(first + 5 * Mib), 0x8000));
+        Assert.Equal(pattern[..4096], harness.ReadBack(wide, wide.Offset(first), 4096));
+        Assert.Equal(pattern[(int)Mib..(int)(Mib + 4096)], harness.ReadBack(wide, wide.Offset(second + Mib), 4096));
+        harness.Shutdown();
+    }
+
+    [Fact]
+    public void ARangeAcrossTwoArenasJoinsThemAndMovesTheirOtherBuffers()
+    {
+        if (!Ready()) return;
+        using var harness = new CacheHarness(_vulkan!);
+        var cache = harness.Cache;
+        cache.LargeBufferSize = Large;
+        cache.ArenaRoom = 0;
+        var address = harness.MapBacked(16 * Mib, ReadWrite);
+        var pattern = Pattern(16 * Mib);
+        harness.Write(address, pattern);
+
+        harness.Worker.Run(() =>
+        {
+            var low = cache.ObtainBuffer(address, Large, isWritten: true).Buffer;
+            var high = cache.ObtainBuffer(address + 12 * Mib, Large, isWritten: true).Buffer;
+            Assert.NotEqual(low.Handle.Handle, high.Handle.Handle);
+            high.Fill(high.Offset(address + 12 * Mib), 0x1000, 0xCDCDCDCD);
+            // Reaches into both arenas' spans, and only overlaps the low buffer.
+            var across = cache.ObtainBuffer(address + Mib, 10 * Mib, isWritten: true).Buffer;
+            cache.ObtainBuffer(address + 10 * Mib, 3 * Mib, isWritten: true);
+            foreach (var probe in new[] { 0UL, 5 * Mib, 11 * Mib, 12 * Mib, 13 * Mib })
+            {
+                Assert.Equal(Owner(cache, address).Handle.Handle, Owner(cache, address + probe).Handle.Handle);
+            }
+        });
+
+        var owner = harness.Worker.Run(() => Owner(cache, address + 12 * Mib));
+        Assert.Equal(Enumerable.Repeat((byte)0xCD, 0x1000).ToArray(), harness.ReadBack(owner, owner.Offset(address + 12 * Mib), 0x1000));
+        foreach (var probe in new[] { 0UL, 6 * Mib, 13 * Mib })
+        {
+            owner = harness.Worker.Run(() => Owner(cache, address + probe));
+            Assert.Equal(pattern[(int)probe..(int)(probe + 4096)], harness.ReadBack(owner, owner.Offset(address + probe), 4096));
+        }
+
+        harness.Shutdown();
+    }
+
+    [Fact]
+    public void MemoryNoBufferLiesOnGoesBackAndReturnsWithTheGuestsData()
+    {
+        if (!Ready()) return;
+        using var harness = new CacheHarness(_vulkan!);
+        var cache = harness.Cache;
+        cache.LargeBufferSize = Large;
+        var address = harness.MapBacked(Region, ReadWrite);
+        var pattern = Pattern(4 * Mib);
+        harness.Write(address, pattern);
+        var far = address + 8 * Mib;
+        harness.Write(far, pattern);
+        var start = SparseGuestArena.BoundBytes;
+        harness.Worker.Run(() =>
+        {
+            cache.ObtainBuffer(address, 4 * Mib, isWritten: false, allowStream: false);
+            cache.ObtainBuffer(far, 4 * Mib, isWritten: false, allowStream: false);
+        });
+        var both = SparseGuestArena.BoundBytes - start;
+        Assert.True(both >= (long)(8 * Mib));
+
+        cache.SetCollectionThresholds(1, ulong.MaxValue);
+        harness.Worker.Run(() =>
+        {
+            for (var tick = 0; tick < 170; tick++)
+            {
+                cache.ObtainBuffer(address, 4 * Mib, isWritten: false, allowStream: false);
+                cache.RunGarbageCollector();
+                harness.Scheduler.Finish();
+            }
+
+            // The first call unbinds the idle memory, the second frees it once the bind is done.
+            cache.TrimArenas(Environment.TickCount64 + 10_000);
+            harness.Scheduler.Finish();
+            cache.TrimArenas(Environment.TickCount64 + 10_000);
+        });
+
+        Assert.False(cache.IsRegionRegistered(far, 0x1000));
+        Assert.Equal(both / 2, SparseGuestArena.BoundBytes - start);
+        var kept = harness.Worker.Run(() => Owner(cache, address));
+        Assert.Equal(pattern[..4096], harness.ReadBack(kept, kept.Offset(address), 4096));
+        var again = harness.Worker.Run(() => cache.ObtainBuffer(far, 4 * Mib, isWritten: false, allowStream: false).Buffer);
+        Assert.Equal(kept.Handle.Handle, again.Handle.Handle);
+        Assert.Equal(pattern[(int)Mib..(int)(Mib + 4096)], harness.ReadBack(again, again.Offset(far + Mib), 4096));
+        harness.Shutdown();
+        Assert.Equal(start, SparseGuestArena.BoundBytes);
     }
 
     [Fact]

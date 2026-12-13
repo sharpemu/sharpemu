@@ -1940,6 +1940,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         using var foreignRead = _device.Slabs.BeginForeignRead();
         MaintainTransferRings();
         ProcessPendingFaultBuffer();
+        TrimArenas(Environment.TickCount64);
         if (!_retirementPolicy.TryBeginCollection(_registry.RegisteredBytes, out var retirement))
         {
             return;
@@ -2004,6 +2005,14 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         {
             ReleaseDownloaded(bufferIdentifier);
         }
+    }
+
+    // Memory a buffer left is kept this long for the next one at the same addresses.
+    private const long ArenaIdleMilliseconds = 1000;
+
+    internal void TrimArenas(long now)
+    {
+        foreach (var arena in _arenas) arena.TrimIdle(now, ArenaIdleMilliseconds);
     }
 
     // A clean owner may still hold device-address stores that no scan has listed yet: its deletion waits until the newest
@@ -2097,7 +2106,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         _disposed = true;
         _tracker.ApplyPendingGpuProtections();
         _registry.Dispose();
-        foreach (var arena in _arenas.Values) arena.Release();
+        foreach (var arena in _arenas) arena.Release();
         _arenas.Clear();
         foreach (var ring in _retiredRings) ring.Dispose();
         _retiredRings.Clear();
@@ -3830,55 +3839,122 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         DeleteBuffer(overlappingBufferIdentifier);
     }
 
-    // Sparse arenas by the begin of the guest mapping they cover. Created the first time a merged range in the mapping
-    // reaches LargeBufferSize; a device without sparse binding keeps standalone buffers and the trim below.
-    private readonly Dictionary<ulong, SparseGuestArena> _arenas = [];
-    private readonly HashSet<ulong> _arenasRefused = [];
+    // The sparse arenas, which never overlap: a guest byte lives in at most one of them. One is made the first time a merged
+    // range reaches LargeBufferSize; a device without sparse binding keeps standalone buffers and the trim below.
+    private readonly List<SparseGuestArena> _arenas = [];
+
+    // The smallest span the device turned out to have no sparse buffer for.
+    private ulong _unsupportedArenaSize = ulong.MaxValue;
 
     // Off, every large buffer takes the trim path below (what a device without sparse binding does).
     internal bool SparseArenasEnabled { get; set; } = true;
 
-    // The arena that holds the merged range, or null when the range stays in a standalone buffer: no arena in the mapping
-    // and the range is below LargeBufferSize, the mapping is unknown or has no arena the device can make, or the range runs
-    // out of the arena (a buffer that straddles two mappings).
-    private SparseGuestArena? ObtainArena(ulong begin, ulong end, ulong mappingBegin, ulong mappingEnd)
+    // The address space a new arena reserves on each side of the range it is made for. Making an arena takes the driver longer
+    // the wider it is.
+    internal ulong ArenaRoom { get; set; } = 1UL << 30;
+
+    private bool ArenasPossible => SparseArenasEnabled && SparseGuestArena.IsSupported(_device);
+
+    private SparseGuestArena? FindArena(ulong begin, ulong end)
     {
-        // Only a large range goes to the arena. A small one that overlaps an arena buffer already merged to its size; one that
-        // does not stays a standalone buffer, which can be host-mapped and whose memory is freed on eviction.
-        // The arena may be the mapping's or the one over a partly mapped span that holds the mapping (see SparseSpans).
-        if (FindArena(begin, end) is { } existing)
+        foreach (var arena in _arenas)
         {
-            return end - begin >= LargeBufferSize ? existing : null;
+            if (arena.Contains(begin, end)) return arena;
         }
 
-        if (end - begin < LargeBufferSize || _arenasRefused.Contains(mappingBegin) || _arenas.ContainsKey(mappingBegin) ||
-            OverlapsArena(mappingBegin, mappingEnd))
+        return null;
+    }
+
+    // The arena that holds [begin, end). A range no arena holds whole gets a new one, which replaces every arena the range
+    // touches and keeps their memory. Null when the device cannot make it.
+    private SparseGuestArena? ObtainArena(ulong begin, ulong end)
+    {
+        if (FindArena(begin, end) is { } existing) return existing;
+
+        var replaced = new List<SparseGuestArena>();
+        foreach (var arena in _arenas)
         {
+            if (begin >= arena.Base + arena.Size || arena.Base >= end) continue;
+            replaced.Add(arena);
+        }
+
+        foreach (var arena in replaced)
+        {
+            begin = Math.Min(begin, arena.Base);
+            end = Math.Max(end, arena.Base + arena.Size);
+        }
+
+        // Room around the range, which costs no device memory, so that a heap growing by pieces does not make a new arena for
+        // each. It stops at the neighbours, which the range does not touch, and only the room is ever given up for size.
+        var room = Math.Max(ArenaRoom, replaced.Count == 0 ? 0 : end - begin);
+        var roomBegin = begin > room ? begin - room : 0;
+        var roomEnd = Math.Min(end + room, PageOwnerTable.AddressSpaceSize);
+        foreach (var arena in _arenas)
+        {
+            if (arena.Base + arena.Size <= begin) roomBegin = Math.Max(roomBegin, arena.Base + arena.Size);
+            else if (arena.Base >= end) roomEnd = Math.Min(roomEnd, arena.Base);
+        }
+
+        var created = (roomEnd - roomBegin <= SparseSpanLimit ? TryCreateArena(roomBegin, roomEnd, replaced) : null) ??
+            TryCreateArena(begin, end, replaced);
+        if (created is null)
+        {
+            Console.Error.WriteLine($"[GPU][WARN] No sparse arena for 0x{begin:X}-0x{end:X}; its large guest buffers stay standalone.");
             return null;
         }
 
-        var created = SparseGuestArena.TryCreate(_device, _scheduler, mappingBegin, mappingEnd);
-        if (created is null || !created.Contains(begin, end) || OverlapsArena(created.Base, created.Base + created.Size))
+        Console.Error.WriteLine($"[GPU][INFO] Sparse arena: span=0x{created.Base:X}-0x{created.Base + created.Size:X} " +
+            $"device_address=0x{created.DeviceAddress:X} replaced={replaced.Count}");
+        _arenas.Add(created);
+        foreach (var old in replaced)
         {
-            created?.Release();
-            _arenasRefused.Add(mappingBegin);
-            Console.Error.WriteLine(
-                $"[GPU][WARN] No sparse arena for the mapping 0x{mappingBegin:X}-0x{mappingEnd:X}; large guest buffers stay standalone.");
-            return null;
+            _arenas.Remove(old);
+            MoveBuffers(old, created);
+            old.Release();
         }
 
-        _arenas[mappingBegin] = created;
-        Console.Error.WriteLine(
-            $"[GPU][INFO] Sparse arena for the mapping 0x{mappingBegin:X}-0x{mappingEnd:X}: size=0x{created.Size:X} device_address=0x{created.DeviceAddress:X}");
         return created;
+    }
+
+    private SparseGuestArena? TryCreateArena(ulong begin, ulong end, List<SparseGuestArena> replaced)
+    {
+        if (end - begin >= _unsupportedArenaSize) return null;
+        var created = SparseGuestArena.TryCreate(_device, _scheduler, begin, end, replaced, out var unsupported);
+        if (created is null && unsupported) _unsupportedArenaSize = end - begin;
+        return created;
+    }
+
+    // Gives every buffer of a replaced arena an owner in the arena that now binds its memory. The old owners, and with them the
+    // old handle and device address, last until the work that names them is done.
+    private void MoveBuffers(SparseGuestArena from, SparseGuestArena to)
+    {
+        var moved = false;
+        foreach (var identifier in _registry.SnapshotRegisteredIdentifiers())
+        {
+            var old = _registry.GetBuffer(identifier);
+            if (!ReferenceEquals(old.Arena, from)) continue;
+            var owner = new GpuBuffer(to, old.RangeBegin, old.RangeSize);
+            owner.AddStreamScore(old.StreamScore);
+            owner.InheritGpuWrites(old);
+            if (!moved)
+            {
+                // Writes recorded through the old handle reach the same memory, which a barrier on the new one does not name.
+                owner.BarrierAliases(_scheduler.Current);
+                moved = true;
+            }
+
+            var replacement = _registry.AllocateBuffer(owner, owner.RangeBegin, owner.RangeSize);
+            DeleteBuffer(identifier);
+            Register(replacement);
+        }
     }
 
     private const ulong LargeBufferTraceSize = 1UL << 30;
     // One trace per distinct merged range, with no total cap.
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<(ulong Begin, ulong Size), byte> _largeBufferTraces = new();
 
-    // With required, the merged range must live in that arena whatever its size; Invalid when the arena cannot hold it.
-    private ResourceSlotIdentifier CreateBuffer(ulong guestAddress, ulong size, SparseGuestArena? required = null)
+    // With requireArena, the merged range must live in an arena whatever its size; Invalid when none can hold it.
+    private ResourceSlotIdentifier CreateBuffer(ulong guestAddress, ulong size, bool requireArena = false)
     {
         if (_scheduler.Current.IsInvalid)
         {
@@ -3888,16 +3964,20 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         var end = (guestAddress + size + CachingPageSize - 1) & ~(CachingPageSize - 1);
         guestAddress &= ~(CachingPageSize - 1);
         size = end - guestAddress;
-        // With sparse binding a range this large lives in one arena per mapping and nothing is trimmed. Without it, or when
-        // the arena cannot take the range, a large buffer is trimmed instead of merged: the fallback.
-        var mappingKnown = _backing.TryGetMappingBounds(guestAddress, out var mappingBegin, out var mappingEnd);
-        var arenaPossible = required is not null ||
-            (mappingKnown && SparseArenasEnabled && SparseGuestArena.IsSupported(_device) && !_arenasRefused.Contains(mappingBegin));
+        // With sparse binding a range this large lives in an arena and nothing is trimmed. Without it, or when the device cannot
+        // make the arena, a large buffer is trimmed instead of merged: the fallback. A small range stays standalone, which can
+        // be host-mapped; one that overlaps an arena buffer of that size has merged to it already.
+        var arenaPossible = requireArena || ArenasPossible;
         var overlap = ResolveOverlaps(guestAddress, size, allowTrim: !arenaPossible);
-        var arena = required is not null
-            ? required.Contains(overlap.Begin, overlap.End) ? required : null
-            : arenaPossible ? ObtainArena(overlap.Begin, overlap.End, mappingBegin, mappingEnd) : null;
-        if (required is not null && arena is null)
+        SparseGuestArena? arena = null;
+        if (arenaPossible && (requireArena || overlap.End - overlap.Begin >= LargeBufferSize))
+        {
+            arena = ObtainArena(overlap.Begin, overlap.End);
+            // A wider arena gives its buffers new owners.
+            overlap = ResolveOverlaps(guestAddress, size, allowTrim: false);
+        }
+
+        if (requireArena && arena is null)
         {
             return ResourceSlotIdentifier.Invalid;
         }
@@ -3931,11 +4011,11 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
 
         var mergedSize = overlap.End - overlap.Begin;
-        if (mergedSize >= LargeBufferTraceSize && _largeBufferTraces.TryAdd((overlap.Begin, mergedSize), 0))
+        if (arena is null && mergedSize >= LargeBufferTraceSize && _largeBufferTraces.TryAdd((overlap.Begin, mergedSize), 0))
         {
             Console.Error.WriteLine(
                 $"[GPU][INFO] Large guest buffer: request=0x{guestAddress:X}+0x{size:X} merged=0x{overlap.Begin:X}+0x{mergedSize:X} " +
-                $"stream={overlap.HasStreamLeap} mapping={(mappingKnown ? $"0x{mappingBegin:X}-0x{mappingEnd:X}" : "unknown")} arena={(arena is not null ? "yes" : arenaPossible ? "refused" : "unsupported")} " +
+                $"stream={overlap.HasStreamLeap} arena={(arenaPossible ? "refused" : "unsupported")} " +
                 $"overlapping={string.Join(',', overlapping.Select(id => $"0x{_registry.GetBuffer(id).RangeBegin:X}+0x{_registry.GetBuffer(id).RangeSize:X}"))}" +
                 $"{Environment.NewLine}{Environment.StackTrace}");
         }

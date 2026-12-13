@@ -49,19 +49,18 @@ public sealed unsafe partial class GuestBufferCache
         }
 
         var runs = new List<GuestSpan>();
-        if (!TryResolveSparseBinding(guestAddress, size, runs, out var begin, out var end) || ObtainSpanArena(begin, end) is not { } arena)
+        if (!TryResolveSparseBinding(guestAddress, size, runs, out var begin, out var end) || ObtainArena(begin, end) is null)
         {
             return null;
         }
 
-        GpuBuffer? owner = null;
         foreach (var run in runs)
         {
             CompleteGuestPublications?.Invoke(run.Address, run.Size, PublicationAccess.OverlaidRead);
             var identifier = _registry.FindContainingBuffer(run.Address, run.Size);
-            if (!identifier.IsValid || !ReferenceEquals(_registry.GetBuffer(identifier).Arena, arena))
+            if (!identifier.IsValid || !_registry.GetBuffer(identifier).IsArenaBacked)
             {
-                identifier = CreateBuffer(run.Address, run.Size, arena);
+                identifier = CreateBuffer(run.Address, run.Size, requireArena: true);
                 if (!identifier.IsValid)
                 {
                     return null;
@@ -72,16 +71,12 @@ public sealed unsafe partial class GuestBufferCache
             TouchBuffer(identifier);
             _ = SynchronizeBuffer(buffer, run.Address, run.Size, isWritten: false, isTexelBuffer: false, preserveCpuWriteHotPages: false);
             OverlayGuestPublications?.Invoke(buffer, buffer.Offset(run.Address), run.Address, run.Size);
-            owner = buffer;
         }
 
-        if (owner is null)
-        {
-            return null;
-        }
-
-        // Every arena buffer names the arena's handle with CpuAddress = the arena base, so any of them addresses the span.
-        return (owner, owner.Offset(guestAddress), arena.Base + arena.Size - guestAddress);
+        // Every arena buffer names the arena's handle with CpuAddress = the arena base, so any of them addresses the span. A run
+        // can have merged past the span and moved the earlier ones to a wider arena, so the owner is looked up last.
+        var owner = _registry.GetBuffer(_registry.FindContainingBuffer(runs[^1].Address, runs[^1].Size));
+        return (owner, owner.Offset(guestAddress), owner.CpuAddress + owner.Size - guestAddress);
     }
 
     private bool TryResolveSparseBinding(ulong guestAddress, ulong size, List<GuestSpan> runs, out ulong begin, out ulong end)
@@ -103,62 +98,5 @@ public sealed unsafe partial class GuestBufferCache
         }
 
         return true;
-    }
-
-    private SparseGuestArena? FindArena(ulong begin, ulong end)
-    {
-        foreach (var arena in _arenas.Values)
-        {
-            if (arena.Contains(begin, end))
-            {
-                return arena;
-            }
-        }
-
-        return null;
-    }
-
-    // Arenas never overlap: a guest byte lives in at most one of them.
-    private bool OverlapsArena(ulong begin, ulong end)
-    {
-        foreach (var arena in _arenas.Values)
-        {
-            if (begin < arena.Base + arena.Size && arena.Base < end)
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private bool CanCreateArena(ulong begin, ulong end) => !_arenasRefused.Contains(begin) && !OverlapsArena(begin, end);
-
-    private SparseGuestArena? ObtainSpanArena(ulong begin, ulong end)
-    {
-        if (FindArena(begin, end) is { } existing)
-        {
-            return existing;
-        }
-
-        if (!CanCreateArena(begin, end))
-        {
-            return null;
-        }
-
-        var created = SparseGuestArena.TryCreate(_device, _scheduler, begin, end);
-        if (created is null || OverlapsArena(created.Base, created.Base + created.Size))
-        {
-            created?.Release();
-            _arenasRefused.Add(begin);
-            Console.Error.WriteLine(
-                $"[GPU][WARN] No sparse arena for the partly mapped span 0x{begin:X}-0x{end:X}; its bindings keep their mapped prefix.");
-            return null;
-        }
-
-        _arenas[begin] = created;
-        Console.Error.WriteLine(
-            $"[GPU][INFO] Sparse arena for the partly mapped span 0x{begin:X}-0x{end:X}: size=0x{created.Size:X} device_address=0x{created.DeviceAddress:X}");
-        return created;
     }
 }

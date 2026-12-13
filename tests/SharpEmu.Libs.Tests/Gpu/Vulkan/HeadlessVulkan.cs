@@ -455,6 +455,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
         {
             SparseBinding = sparseTable,
             SparseResidencyBuffer = sparseTable,
+            SparseResidencyAliased = sparseTable && baseFeatures.SparseResidencyAliased,
             TessellationShader = baseFeatures.TessellationShader,
             GeometryShader = baseFeatures.GeometryShader,
             OcclusionQueryPrecise = baseFeatures.OcclusionQueryPrecise,
@@ -689,6 +690,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
         if (sparseTable)
         {
             result.DeviceInfo.SparseQueue = queue;
+            result.DeviceInfo.SparseAliasing = baseFeatures.SparseResidencyAliased;
             result.DeviceInfo.SparseQueueFamily = family;
         }
         result.DeviceInfo.ConfigureResidency(usePriority);

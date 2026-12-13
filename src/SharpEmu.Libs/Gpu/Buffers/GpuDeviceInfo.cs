@@ -28,6 +28,8 @@ public sealed unsafe class GpuDeviceInfo : IImageFormatSupport
 
     internal uint SparseQueueFamily { get; set; }
     internal Silk.NET.Vulkan.Queue SparseQueue { get; set; }
+    // The device takes one piece of memory bound to several sparse blocks or buffers (sparseResidencyAliased).
+    internal bool SparseAliasing { get; set; }
     internal bool MemoryBudgetSupported { get; init; }
     internal uint LocalBudgetHeap { get; } = uint.MaxValue;
     internal Func<uint, ulong, ulong>? ReleaseIdleMemory { get; set; }

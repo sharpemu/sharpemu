@@ -1047,6 +1047,7 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 SparseBinding = sparseTable,
                 SparseResidencyBuffer = sparseTable,
+                SparseResidencyAliased = sparseTable && supportedFeatures.SparseResidencyAliased,
                 TessellationShader = supportedFeatures.TessellationShader,
                 DepthBounds = supportedFeatures.DepthBounds,
                 FillModeNonSolid = supportedFeatures.FillModeNonSolid,
@@ -2027,6 +2028,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 MemoryBudgetSupported = useMemoryBudget,
                 SparseQueueFamily = _queueFamilyIndex,
                 SparseQueue = sparseTable ? _queue : default,
+                SparseAliasing = sparseTable && supportedFeatures.SparseResidencyAliased,
             };
             _deviceInfo.ConfigureResidency(usePriority);
             if (_readbackQueueFamilyIndex is { } readbackQueueFamily)
