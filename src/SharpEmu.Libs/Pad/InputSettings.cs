@@ -26,6 +26,10 @@ public sealed class GamepadProfile
     public Dictionary<string, int[]>? Keys { get; set; }
 
     [JsonIgnore]
+    public bool IsDefault =>
+        Bindings is null && LeftDeadZone == 0 && RightDeadZone == 0 && TouchPadLeft is null && TouchPadRight is null && Keys is null;
+
+    [JsonIgnore]
     public StickDeadZones DeadZones => new(LeftDeadZone / 100f, RightDeadZone / 100f);
 
     [JsonIgnore]

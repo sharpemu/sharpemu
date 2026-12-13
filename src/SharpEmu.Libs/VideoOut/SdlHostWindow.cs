@@ -472,11 +472,21 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
                     else
                     {
                         ShowCursorTemporarily();
+                        PointAtSystemMenu(SystemMenuPointer.Move, windowEvent.motion.x, windowEvent.motion.y);
                     }
                     break;
                 case SDL_EventType.SDL_EVENT_MOUSE_BUTTON_DOWN:
                 case SDL_EventType.SDL_EVENT_MOUSE_BUTTON_UP:
                     HandleMouseButton(windowEvent.button);
+                    break;
+                case SDL_EventType.SDL_EVENT_MOUSE_WHEEL:
+                    if (!_mouseCaptured && windowEvent.wheel.y != 0)
+                    {
+                        PointAtSystemMenu(
+                            windowEvent.wheel.y > 0 ? SystemMenuPointer.WheelUp : SystemMenuPointer.WheelDown,
+                            windowEvent.wheel.mouse_x,
+                            windowEvent.wheel.mouse_y);
+                    }
                     break;
                 case SDL_EventType.SDL_EVENT_GAMEPAD_ADDED:
                     if (_gamepad is null)
@@ -730,10 +740,35 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
         if (buttonEvent.down)
         {
             ShowCursorTemporarily();
+            if (SystemMenu.IsOpen)
+            {
+                if (buttonEvent.button == 1)
+                {
+                    PointAtSystemMenu(SystemMenuPointer.Click, buttonEvent.x, buttonEvent.y);
+                }
+
+                return;
+            }
+
             if (buttonEvent.button == 1 && buttonEvent.clicks == 2)
             {
                 ToggleFullscreen();
             }
+        }
+    }
+
+    private void PointAtSystemMenu(SystemMenuPointer action, float x, float y)
+    {
+        if (!SystemMenu.IsOpen || _window is null)
+        {
+            return;
+        }
+
+        int width;
+        int height;
+        if (SDL_GetWindowSize(_window, &width, &height))
+        {
+            SystemMenu.Pointer(action, x, y, width, height);
         }
     }
 

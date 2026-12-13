@@ -12,6 +12,7 @@ public enum OverlayIcon
     Fullscreen,
     Windowed,
     Performance,
+    Controls,
     Exit,
 }
 
@@ -104,6 +105,16 @@ public sealed partial class OverlayPainter
                     dial.MidY + MathF.Sin(needle) * size * 0.3f, _paint);
                 _paint.Style = SKPaintStyle.Fill;
                 Canvas.DrawCircle(cx, dial.MidY, size * 0.06f, _paint);
+                break;
+            case OverlayIcon.Controls:
+                var gamepad = new SKRect(box.Left + size * 0.04f, cy - size * 0.24f, box.Right - size * 0.04f,
+                    cy + size * 0.26f);
+                Canvas.DrawRoundRect(gamepad, size * 0.2f, size * 0.2f, _paint);
+                Canvas.DrawLine(cx - size * 0.3f, cy, cx - size * 0.12f, cy, _paint);
+                Canvas.DrawLine(cx - size * 0.21f, cy - size * 0.09f, cx - size * 0.21f, cy + size * 0.09f, _paint);
+                _paint.Style = SKPaintStyle.Fill;
+                Canvas.DrawCircle(cx + size * 0.17f, cy - size * 0.05f, size * 0.045f, _paint);
+                Canvas.DrawCircle(cx + size * 0.27f, cy + size * 0.05f, size * 0.045f, _paint);
                 break;
             case OverlayIcon.Exit:
                 var ring = SKRect.Create(cx - size * 0.4f, cy - size * 0.36f, size * 0.8f, size * 0.8f);
