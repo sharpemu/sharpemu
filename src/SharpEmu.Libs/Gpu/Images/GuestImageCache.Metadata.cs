@@ -271,6 +271,7 @@ public sealed partial class GuestImageCache
         var fullImage = range.BaseLevel == 0 && range.LevelCount == description.Resources.Levels &&
                         range.BaseLayer == 0 && range.LayerCount == layers;
         WatchImage(imageIdentifier);
+        HoldMemory(image);
         if (!fullImage && (image.IsBufferModified || image.IsCpuDirty))
         {
             PopulateFromGuest(imageIdentifier, RefreshRequest(image), "before-dcc-clear");

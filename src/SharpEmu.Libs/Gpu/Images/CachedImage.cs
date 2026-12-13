@@ -77,6 +77,11 @@ public sealed class ImageBacking
     public DeviceMemory Memory;
     public ulong AllocationSize;
     internal uint MemoryHeap = uint.MaxValue;
+    internal uint MemoryType = uint.MaxValue;
+    // The block of memory the image has a place in, if it has no allocation of its own, and whether its contents are there.
+    internal SharedImageMemory? Shared;
+    internal ulong Offset;
+    internal bool HoldsPlace;
     internal GpuResidency.Entry? Residency;
     public bool InSystemMemory;
 
@@ -136,9 +141,14 @@ public sealed unsafe partial class CachedImage : IDisposable
     public CachedImage? DimensionTwin;
     public bool DimensionTwinStale;
 
-    public CachedImage(GpuDeviceInfo device, SubmissionScheduler scheduler, IGuestBackedSpace guestBacking, in ImageDescription description,
+    // The draw or dispatch that last used the image's place in shared memory (GuestImageCache.EndImageUses).
+    internal ulong HeldUse;
+    // Finds a place in shared memory for an image with these requirements.
+    internal delegate SharedImagePlace? PlaceFinder(in MemoryRequirements requirements);
+
+    internal CachedImage(GpuDeviceInfo device, SubmissionScheduler scheduler, IGuestBackedSpace guestBacking, in ImageDescription description,
         ImageBackingPool? pool = null, Action? reportAllocationFailure = null, bool multisampleStorage = false,
-        bool deviceLocalOnly = false)
+        bool deviceLocalOnly = false, PlaceFinder? place = null)
     {
         _device = device;
         _scheduler = scheduler;
@@ -187,8 +197,9 @@ public sealed unsafe partial class CachedImage : IDisposable
         Backing.Usage = create.Usage;
 
         _poolKey = ImageBackingPool.KeyOf(create);
-        if (_pool is not null && _pool.TryTake(_poolKey, out Backing.Handle, out Backing.Memory, out Backing.AllocationSize, out Backing.MemoryHeap))
+        if (_pool is not null && _pool.TryTake(_poolKey, out Backing.Handle, out Backing.Memory, out Backing.AllocationSize, out Backing.MemoryType))
         {
+            Backing.MemoryHeap = device.GetMemoryHeapIndex(Backing.MemoryType);
             Backing.Residency = device.Residency?.Find(Backing.Memory);
             TouchResidency();
             return;
@@ -203,6 +214,11 @@ public sealed unsafe partial class CachedImage : IDisposable
         }
 
         vk.GetImageMemoryRequirements(device.Device, Backing.Handle, out var requirements);
+        if (place?.Invoke(requirements) is { } found && BindSharedMemory(found, requirements))
+        {
+            return;
+        }
+
         var allocateInfo = new MemoryAllocateInfo
         {
             SType = StructureType.MemoryAllocateInfo,
@@ -228,6 +244,7 @@ public sealed unsafe partial class CachedImage : IDisposable
                 allocated = device.AllocateMemory(allocateInfo, out Backing.Memory, GpuResidency.Role.Texture);
                 if (allocated == Result.Success)
                 {
+                    Backing.MemoryType = index;
                     Backing.MemoryHeap = device.GetMemoryHeapIndex(index);
                     if (!deviceLocal)
                     {
@@ -266,6 +283,34 @@ public sealed unsafe partial class CachedImage : IDisposable
 
         Backing.AllocationSize = requirements.Size;
         Backing.Residency = device.Residency?.Find(Backing.Memory);
+    }
+
+    private bool BindSharedMemory(SharedImagePlace place, in MemoryRequirements requirements)
+    {
+        var shared = place.Memory;
+        if (_device.Vk.BindImageMemory(_device.Device, Backing.Handle, shared.Memory, place.Offset) != Result.Success)
+        {
+            return false;
+        }
+
+        shared.AddBinding();
+        Backing.Shared = shared;
+        Backing.Offset = place.Offset;
+        Backing.Memory = shared.Memory;
+        Backing.AllocationSize = requirements.Size;
+        Backing.MemoryType = shared.MemoryType;
+        Backing.MemoryHeap = shared.Heap;
+        Backing.Residency = _device.Residency?.Find(shared.Memory);
+        return true;
+    }
+
+    internal bool HoldsMemory => Backing.Shared is null || Backing.HoldsPlace;
+
+    // Another image wrote the memory: the next transition discards what it finds there.
+    internal void ForgetBackingState()
+    {
+        Backing.State = ImageAccessState.Initial;
+        Backing.SubresourceStates = null;
     }
 
     internal void TouchResidency() => Backing.Residency?.Use(Uses.DepthTarget || (Description.IsDepth && IsGpuModified)
@@ -693,7 +738,7 @@ public sealed unsafe partial class CachedImage : IDisposable
 
     public bool IsWatched => WatchBegin != 0 && WatchEnd != 0;
 
-    public ulong AccountedSize => Backing.Exists ? ((Description.HeldGuestSize + 1023) & ~1023UL) + ColorProxyBytes : 0;
+    public ulong AccountedSize => Backing.Exists ? (Backing.Shared is null ? (Description.HeldGuestSize + 1023) & ~1023UL : 0) + ColorProxyBytes : 0;
 
     // The leading bytes of Description.Data the image's levels read from guest memory. An image of a
     // streamed texture's resident levels reads only the part that holds them; the unmapped rest of
@@ -911,7 +956,13 @@ public sealed unsafe partial class CachedImage : IDisposable
         Views.Clear();
         if (Backing.Exists)
         {
-            if (Backing.InSystemMemory || _pool is null || !_pool.TryReturn(_poolKey, Backing.Handle, Backing.Memory, Backing.AllocationSize, Backing.MemoryHeap))
+            if (Backing.Shared is { } shared)
+            {
+                _device.Vk.DestroyImage(_device.Device, Backing.Handle, null);
+                if (shared.RemoveBinding()) _device.FreeMemory(shared.Memory);
+                Backing.Shared = null;
+            }
+            else if (Backing.InSystemMemory || _pool is null || !_pool.TryReturn(_poolKey, Backing.Handle, Backing.Memory, Backing.AllocationSize, Backing.MemoryType))
             {
                 _device.Vk.DestroyImage(_device.Device, Backing.Handle, null);
                 _device.FreeMemory(Backing.Memory);
@@ -930,6 +981,10 @@ public sealed unsafe partial class CachedImage : IDisposable
         (Backing.Memory, other.Backing.Memory) = (other.Backing.Memory, Backing.Memory);
         (Backing.AllocationSize, other.Backing.AllocationSize) = (other.Backing.AllocationSize, Backing.AllocationSize);
         (Backing.MemoryHeap, other.Backing.MemoryHeap) = (other.Backing.MemoryHeap, Backing.MemoryHeap);
+        (Backing.MemoryType, other.Backing.MemoryType) = (other.Backing.MemoryType, Backing.MemoryType);
+        (Backing.Shared, other.Backing.Shared) = (other.Backing.Shared, Backing.Shared);
+        (Backing.Offset, other.Backing.Offset) = (other.Backing.Offset, Backing.Offset);
+        (Backing.HoldsPlace, other.Backing.HoldsPlace) = (other.Backing.HoldsPlace, Backing.HoldsPlace);
         (Backing.Residency, other.Backing.Residency) = (other.Backing.Residency, Backing.Residency);
         (Backing.InSystemMemory, other.Backing.InSystemMemory) = (other.Backing.InSystemMemory, Backing.InSystemMemory);
         (Backing.State, other.Backing.State) = (other.Backing.State, Backing.State);

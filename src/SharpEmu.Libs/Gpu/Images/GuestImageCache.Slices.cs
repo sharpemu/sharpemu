@@ -589,7 +589,7 @@ public sealed partial class GuestImageCache
         }
 
         var hasData = !ImageDescription.IsEmptyRange(image.Description.Data);
-        if (hasData && (!image.Registered || image.DepthOwner.IsValid || image.Binding.NeedsRebind))
+        if (hasData && (!image.Registered || image.DepthOwner.IsValid || image.Binding.NeedsRebind || !image.HoldsMemory))
         {
             return false;
         }
@@ -620,7 +620,7 @@ public sealed partial class GuestImageCache
 
         using var held = _lock.Read();
         var image = _slots.TryGet(imageIdentifier);
-        if (image is null || !image.Registered || image.DepthOwner.IsValid || image.Binding.NeedsRebind || ColorTargetNeedsNewBacking(image, request))
+        if (image is null || !image.Registered || image.DepthOwner.IsValid || image.Binding.NeedsRebind || !image.HoldsMemory || ColorTargetNeedsNewBacking(image, request))
         {
             return false;
         }
@@ -661,7 +661,7 @@ public sealed partial class GuestImageCache
             return SliceLookupFailed(SliceLookupFailure.DepthOwner, request.Role);
         }
 
-        if (image.Binding.NeedsRebind)
+        if (image.Binding.NeedsRebind || !image.HoldsMemory)
         {
             return SliceLookupFailed(SliceLookupFailure.DepthRebind, request.Role);
         }
@@ -840,7 +840,8 @@ public sealed partial class GuestImageCache
                 continue;
             }
 
-            if (!image.Registered || image.Parked || image.Binding.NeedsRebind || image.DepthOwner.IsValid)
+            if (!image.Registered || image.Parked || image.Binding.NeedsRebind || image.DepthOwner.IsValid ||
+                !image.HoldsMemory)
             {
                 return false;
             }

@@ -24,6 +24,7 @@ public sealed partial class GuestImageCache
         ExpireParkedImages(tick);
         if (endsFrame)
         {
+            ShareOutdatedMemory();
             ManageDeviceMemory(tick);
         }
 

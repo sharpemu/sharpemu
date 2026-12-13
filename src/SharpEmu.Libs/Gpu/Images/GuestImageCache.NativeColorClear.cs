@@ -274,6 +274,7 @@ public sealed unsafe partial class GuestImageCache
         using (var held = _lock.Hold())
         {
             var image = _slots[imageIdentifier];
+            HoldMemory(image);
             if (!ClearCoversImage(image, request))
             {
                 RefreshFromGuest(imageIdentifier, request);

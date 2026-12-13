@@ -554,6 +554,7 @@ public sealed unsafe partial class GuestImageCache
             return;
         }
 
+        HoldMemory(image);
         var measureUpload = RenderPhaseProfile.ImageUploadDetailsEnabled;
         ReportImageLifetime(image, "populate-attempt");
         var watchStarted = measureUpload ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
@@ -644,6 +645,7 @@ public sealed unsafe partial class GuestImageCache
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageRefresh);
         WatchImage(imageIdentifier);
         var image = _slots[imageIdentifier];
+        HoldMemory(image);
         if (image.IsMaybeCpuDirty)
         {
             var hash = image.HashGuestEdges();
@@ -1157,6 +1159,7 @@ public sealed unsafe partial class GuestImageCache
         if (aspect == ImageAspectFlags.ColorBit && layerCount == 0)
         {
             // The full color clear replaces all texels. Keep the watch without copying old data.
+            HoldMemory(image);
             WatchImage(selected);
         }
         else if (image.IsBufferModified || image.IsCpuDirty)

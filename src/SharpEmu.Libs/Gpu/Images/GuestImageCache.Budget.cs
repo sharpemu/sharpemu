@@ -102,7 +102,7 @@ public sealed partial class GuestImageCache
         {
             var image = _slots.TryGet(id);
             if (image is not { Registered: true, Parked: false, IsGpuModified: false, IsBufferModified: false, HeapChanged: null, DimensionTwin: null } ||
-                !image.Backing.Exists || image.Backing.MemoryHeap != heap || image.DepthOwner.IsValid ||
+                !image.Backing.Exists || image.Backing.Shared is not null || image.Backing.MemoryHeap != heap || image.DepthOwner.IsValid ||
                 image.Description.IsDepth || image.Description.HasStencil || image.Description.HasMetadata ||
                 image.Description.Metadata.Compression != DisplayCompression.Uncompressed || image.Uses.Storage ||
                 image.Uses.RenderTarget || image.Uses.DepthTarget || image.Uses.VideoOut || image.Binding.IsBound || image.Binding.IsTarget ||

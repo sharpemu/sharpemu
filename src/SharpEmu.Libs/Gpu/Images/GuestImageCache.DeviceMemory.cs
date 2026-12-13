@@ -208,7 +208,7 @@ public sealed partial class GuestImageCache
     }
 
     private static bool CanMoveBacking(CachedImage image) =>
-        image.Backing.Exists && (ViewFormatRules.FullAspects(image.Backing.Format) & ImageAspectFlags.StencilBit) == 0;
+        image.Backing is { Exists: true, Shared: null } && (ViewFormatRules.FullAspects(image.Backing.Format) & ImageAspectFlags.StencilBit) == 0;
 
     private void RetireAfterCurrentTick(CachedImage retired)
     {

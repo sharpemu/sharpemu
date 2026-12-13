@@ -38,6 +38,11 @@ public sealed unsafe partial class CachedImage
     // Barriers for the requested state; a repeated write always gets a barrier.
     public (List<ImageMemoryBarrier2> Barriers, PipelineStageFlags SourceStages) GetBarriers(AccessFlags access, PipelineStageFlags stage, SubresourceRange? range, bool guest = false)
     {
+        if (!HoldsMemory)
+        {
+            throw SubmissionScheduler.Fatal($"The image was used without its place in shared memory: address=0x{Description.Data.Address:X16} offset=0x{Backing.Offset:X}.");
+        }
+
         List<ImageMemoryBarrier2>? barriers = null;
         PipelineStageFlags sourceStages = 0;
         PipelineStageFlags keptStages = 0;

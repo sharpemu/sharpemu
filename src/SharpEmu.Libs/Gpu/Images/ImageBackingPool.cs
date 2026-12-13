@@ -27,7 +27,7 @@ public sealed unsafe class ImageBackingPool : IDisposable
         ImageCreateFlags Flags,
         ImageUsageFlags Usage);
 
-    private readonly record struct Entry(Image Handle, DeviceMemory Memory, ulong Size, uint Heap, long ReturnedAt);
+    private readonly record struct Entry(Image Handle, DeviceMemory Memory, ulong Size, uint MemoryType, long ReturnedAt);
 
     private readonly GpuDeviceInfo _device;
     private readonly Dictionary<Key, Stack<Entry>> _entries = new();
@@ -46,7 +46,7 @@ public sealed unsafe class ImageBackingPool : IDisposable
     internal static Key KeyOf(in ImageCreateInfo create) =>
         new(create.Format, create.ImageType, create.Extent, create.ArrayLayers, create.MipLevels, create.Samples, create.Flags, create.Usage);
 
-    public bool TryTake(in Key key, out Image handle, out DeviceMemory memory, out ulong size, out uint heap)
+    public bool TryTake(in Key key, out Image handle, out DeviceMemory memory, out ulong size, out uint memoryType)
     {
         using var held = _gate.EnterScope();
         if (_entries.TryGetValue(key, out var stack) && stack.TryPop(out var entry))
@@ -54,19 +54,19 @@ public sealed unsafe class ImageBackingPool : IDisposable
             RemoveOrder(key, entry);
             ReleaseEmptyStack(key, stack);
             _pooledBytes -= entry.Size;
-            (handle, memory, size, heap) = (entry.Handle, entry.Memory, entry.Size, entry.Heap);
+            (handle, memory, size, memoryType) = (entry.Handle, entry.Memory, entry.Size, entry.MemoryType);
             return true;
         }
 
         handle = default;
         memory = default;
         size = 0;
-        heap = uint.MaxValue;
+        memoryType = uint.MaxValue;
         return false;
     }
 
     // False when the pool is full for this key or disposed; the caller then destroys it.
-    public bool TryReturn(in Key key, Image handle, DeviceMemory memory, ulong size, uint heap)
+    public bool TryReturn(in Key key, Image handle, DeviceMemory memory, ulong size, uint memoryType)
     {
         using var held = _gate.EnterScope();
         if (_disposed || size > MaxPooledBytes)
@@ -86,7 +86,7 @@ public sealed unsafe class ImageBackingPool : IDisposable
             return false;
         }
 
-        var entry = new Entry(handle, memory, size, heap, Environment.TickCount64);
+        var entry = new Entry(handle, memory, size, memoryType, Environment.TickCount64);
         _device.Residency?.Find(memory)?.Use(GpuResidency.Role.IdleImage);
         stack.Push(entry);
         _order.AddLast((key, entry));
@@ -156,7 +156,7 @@ public sealed unsafe class ImageBackingPool : IDisposable
             var (key, entry) = node.Value;
             if (entry.ReturnedAt > returnedThrough)
                 break;
-            if (heap is null || entry.Heap == heap)
+            if (heap is null || _device.GetMemoryHeapIndex(entry.MemoryType) == heap)
             {
                 _order.Remove(node);
                 RemoveFromStack(key, entry);

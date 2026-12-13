@@ -516,6 +516,7 @@ internal static unsafe partial class VulkanVideoPresenter
         public void ResetBindings()
         {
             ResetImageBindings();
+            if (!_worker) _imageCache.EndImageUses();
             _hasBoundDepth = false;
             _depthClearRecordedSeparately = false;
             _boundGraphicsPipeline = null;

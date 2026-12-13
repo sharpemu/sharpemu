@@ -339,6 +339,7 @@ public sealed partial class GuestImageCache
         request.View = memo.View;
         image.LastAccessTick = _scheduler.CurrentTick;
         TouchImage(image);
+        HoldMemory(image);
         result = memo.Result;
         return true;
     }

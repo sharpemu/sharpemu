@@ -68,6 +68,7 @@ public sealed partial class GuestImageCache
         }
 
         _totalUsedMemory -= accounted;
+        LeaveSharedMemory(image);
         image.Registered = false;
         image.HeapChanged?.Invoke(image);
     }
@@ -143,7 +144,7 @@ public sealed partial class GuestImageCache
             image.DiscardBackingOnRetirement();
         // Descriptor set 1 still names a view of this image until the heap rewrites the element. A wait before that
         // can complete this tick and run its erase, and a draw recorded after it would read a destroyed view.
-        var bytes = (long)image.Backing.AllocationSize;
+        var bytes = image.Backing.Shared is not null ? 0 : (long)image.Backing.AllocationSize;
         if (image.HeapChanged is not null)
         {
             image.DeferredErase = () => EraseAfterCurrentTick(imageIdentifier, bytes, callerHoldsLock: false, discardBacking);
@@ -266,6 +267,8 @@ public sealed partial class GuestImageCache
     private void TouchImage(CachedImage image)
     {
         image.TouchResidency();
+        image.HeldUse = _imageUse;
+
         if (image.Registered)
         {
             // The first use in a frame keeps the frame of the use before it: an image used in each of the two frames before

@@ -545,6 +545,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
 
         image.LastAccessTick = _scheduler.CurrentTick;
         TouchImage(image);
+        HoldMemory(image);
         if (sameBacking && generation == _lookupGeneration)
         {
             RememberLookup(original, exactFormat, request.View, result);
@@ -1124,6 +1125,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             throw SubmissionScheduler.Fatal($"GPU ownership needs a native image or a stencil association: address=0x{image.Description.Data.Address:X16}.");
         }
 
+        HoldMemory(image);
         image.ClearBufferModified();
         if (image.IsCpuDirty)
         {
@@ -1198,7 +1200,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         [System.Runtime.CompilerServices.CallerMemberName] string creationPath = "")
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageCreate);
-        var imageIdentifier = _slots.Insert(new CachedImage(_device, _scheduler, _backing, description, _backingPool, _reportAllocationFailure));
+        var imageIdentifier = _slots.Insert(CreateImage(description));
         _createdImageCount++;
         if (_slots[imageIdentifier].Backing.InSystemMemory)
         {

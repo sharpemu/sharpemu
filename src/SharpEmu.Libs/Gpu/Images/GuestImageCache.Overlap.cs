@@ -199,6 +199,7 @@ public sealed partial class GuestImageCache
             throw SubmissionScheduler.Fatal($"An image copy needs equal sample counts: source={source.Backing.Samples} destination={destination.Backing.Samples}.");
         }
 
+        HoldMemory(destination);
         PrepareCopyTarget(destination);
         if (source.IsBufferModified)
         {
