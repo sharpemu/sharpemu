@@ -371,9 +371,10 @@ public static class AcmExports
             var outputs = BinaryPrimitives.ReadUInt64LittleEndian(output[0x10..]);
             if (BinaryPrimitives.ReadUInt32LittleEndian(impulse) != blockSize ||
                 BinaryPrimitives.ReadUInt32LittleEndian(output) != blockSize ||
-                impulsePartitions == 0 || impulseChannels == 0 || impulseChannels > channels ||
+                impulsePartitions == 0 || impulseChannels is 0 or > 64 ||
+                (impulseChannels != channels && impulseChannels != 1 && channels != 1) ||
                 !AcmConvolution.IsSupportedFormat(impulseFormat) || impulseEntries == 0 ||
-                outputChannels == 0 || outputChannels > channels || tails == 0 || outputs == 0)
+                outputChannels != Math.Max(channels, impulseChannels) || tails == 0 || outputs == 0)
             {
                 return OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
             }
@@ -390,10 +391,10 @@ public static class AcmExports
                 ref scratch.Impulse, (int)impulseByteCount).AsSpan(0, (int)impulseByteCount);
             for (var channel = 0u; channel < outputChannels; channel++)
             {
-                // A mono impulse response serves every channel of the shared input.
+                // A mono input or filter is shared across the other side's channels.
+                var inputChannel = channels == 1 ? 0u : channel;
                 var impulseChannel = impulseChannels == 1 ? 0u : channel;
-                if (impulseChannel >= impulseChannels ||
-                    !ctx.TryReadUInt64(impulseEntries + (impulseChannel * sizeof(ulong)), out var impulseEntry) ||
+                if (!ctx.TryReadUInt64(impulseEntries + (impulseChannel * sizeof(ulong)), out var impulseEntry) ||
                     impulseEntry == 0 ||
                     !ctx.TryReadUInt64(impulseEntry, out var impulseBase) || impulseBase == 0 ||
                     !ctx.Memory.TryRead(impulseBase, impulseBytes) ||
@@ -407,7 +408,7 @@ public static class AcmExports
 
                 accReal.Clear();
                 accImaginary.Clear();
-                var history = histories.AsSpan((int)channel * channelHistoryBytes, channelHistoryBytes);
+                var history = histories.AsSpan((int)inputChannel * channelHistoryBytes, channelHistoryBytes);
                 for (var partition = 0u; partition < partitionsToMix; partition++)
                 {
                     var slot = (int)((newestBlock + partition) % partitions);

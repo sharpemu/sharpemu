@@ -20,11 +20,12 @@ public sealed class AcmConvReverbTests
     private ulong _next = MemoryBase + 0x1000;
 
     [Theory]
-    [InlineData(AcmConvolution.FormatFloat, 2e-4, false)]
-    [InlineData(AcmConvolution.FormatHalf, 2e-2, false)]
-    [InlineData(AcmConvolution.FormatHalf, 2e-2, true)]
+    [InlineData(AcmConvolution.FormatFloat, 2e-4, 1, false)]
+    [InlineData(AcmConvolution.FormatHalf, 2e-2, 1, false)]
+    [InlineData(AcmConvolution.FormatFloat, 2e-4, 4, false)]
+    [InlineData(AcmConvolution.FormatHalf, 2e-2, 1, true)]
     public void SharedInput_ConvolvesTheInputWithTheImpulseResponseAcrossBlocks(
-        uint format, double tolerance, bool invalidFilterTail)
+        uint format, double tolerance, int outputChannels, bool invalidFilterTail)
     {
         const int blocks = 6;
         const float gain = 0.2f;
@@ -66,10 +67,15 @@ public sealed class AcmConvReverbTests
 
         var impulseEntry = Allocate(16);
         WriteUInt64(impulseEntry, impulseSpectra);
-        var impulseChannels = Allocate(8);
-        WriteUInt64(impulseChannels, impulseEntry);
+        var impulseChannels = Allocate(outputChannels * sizeof(ulong));
+        for (var channel = 0; channel < outputChannels; channel++)
+        {
+            WriteUInt64(impulseChannels + (ulong)(channel * sizeof(ulong)), impulseEntry);
+        }
+
         var impulseDescriptor = Allocate(0x20);
         WriteDescriptorHeader(impulseDescriptor, format);
+        WriteUInt32(impulseDescriptor + 8, (uint)outputChannels);
         WriteUInt64(impulseDescriptor + 0x18, impulseChannels);
 
         // The history spectra start out as stale memory: the job must not read them before it wrote them.
@@ -87,15 +93,19 @@ public sealed class AcmConvReverbTests
         WriteUInt64(inputDescriptor + 0x18, historyChannels);
         WriteUInt64(inputDescriptor + 0x20, inputBlocks);
 
-        var tailBlock = Allocate(BlockSize * 4);
-        var outputBlock = Allocate(BlockSize * 4);
-        var tails = Allocate(8);
-        WriteUInt64(tails, tailBlock);
-        var outputs = Allocate(8);
-        WriteUInt64(outputs, outputBlock);
+        var tails = Allocate(outputChannels * sizeof(ulong));
+        var outputs = Allocate(outputChannels * sizeof(ulong));
+        var outputBlocks = new ulong[outputChannels];
+        for (var channel = 0; channel < outputChannels; channel++)
+        {
+            outputBlocks[channel] = Allocate(BlockSize * sizeof(float));
+            WriteUInt64(outputs + (ulong)(channel * sizeof(ulong)), outputBlocks[channel]);
+            WriteUInt64(tails + (ulong)(channel * sizeof(ulong)), Allocate(BlockSize * sizeof(float)));
+        }
+
         var outputDescriptor = Allocate(0x18);
         WriteUInt32(outputDescriptor, BlockSize);
-        WriteUInt32(outputDescriptor + 4, 1);
+        WriteUInt32(outputDescriptor + 4, (uint)outputChannels);
         WriteUInt64(outputDescriptor + 8, tails);
         WriteUInt64(outputDescriptor + 0x10, outputs);
 
@@ -111,6 +121,8 @@ public sealed class AcmConvReverbTests
         var produced = new float[signal.Length];
         var ctx = new CpuContext(_memory, Generation.Gen5);
         Span<byte> historyState = stackalloc byte[8];
+        var block = new byte[BlockSize * sizeof(float)];
+        var otherOutput = new byte[block.Length];
         for (var index = 0; index < blocks; index++)
         {
             Write(inputBlock, MemoryMarshal.AsBytes(signal.AsSpan(index * BlockSize, BlockSize)).ToArray());
@@ -129,8 +141,13 @@ public sealed class AcmConvReverbTests
             Assert.True(_memory.TryRead(historyEntry + 8, historyState));
             Assert.Equal(0UL, BinaryPrimitives.ReadUInt64LittleEndian(historyState));
 
-            var block = new byte[BlockSize * 4];
-            Assert.True(_memory.TryRead(outputBlock, block));
+            Assert.True(_memory.TryRead(outputBlocks[0], block));
+            for (var channel = 1; channel < outputChannels; channel++)
+            {
+                Assert.True(_memory.TryRead(outputBlocks[channel], otherOutput));
+                Assert.Equal(block, otherOutput);
+            }
+
             MemoryMarshal.Cast<byte, float>(block).CopyTo(produced.AsSpan(index * BlockSize));
         }
 
