@@ -31,6 +31,8 @@ public enum HostGamepadButtons : uint
     Create = 1 << 16,
     Ps = 1 << 17,
     Mic = 1 << 18,
+    TouchPadLeft = 1 << 19,
+    TouchPadRight = 1 << 20,
 }
 
 public enum HostGamepadType : byte

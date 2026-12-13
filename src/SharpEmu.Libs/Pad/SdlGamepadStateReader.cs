@@ -144,7 +144,7 @@ internal static unsafe class SdlGamepadStateReader
     // A trigger past a quarter of its travel is also its digital button.
     public static bool IsTriggerPressed(byte value) => value > 64;
 
-    public static HostGamepadState Read(SDL_Gamepad* gamepad, StickDeadZones deadZones = default)
+    public static HostGamepadState Read(SDL_Gamepad* gamepad, StickDeadZones deadZones = default, TouchPadBindings touchPad = default)
     {
         var buttons = HostGamepadButtons.None;
         foreach (var (source, target) in ButtonMap)
@@ -163,6 +163,20 @@ internal static unsafe class SdlGamepadStateReader
         if (IsTriggerPressed(rightTrigger))
         {
             buttons |= HostGamepadButtons.R2;
+        }
+
+        if (touchPad.IsBound)
+        {
+            var joystick = SDL_GetGamepadJoystick(gamepad);
+            if (touchPad.Left.IsHeld(joystick))
+            {
+                buttons |= HostGamepadButtons.TouchPadLeft;
+            }
+
+            if (touchPad.Right.IsHeld(joystick))
+            {
+                buttons |= HostGamepadButtons.TouchPadRight;
+            }
         }
 
         var battery = 0;
@@ -235,8 +249,12 @@ internal static unsafe class SdlGamepadStateReader
     }
 
     // The state of the gamepad with its motion sensors and touchpad, as the window and the bridge both sample it.
-    public static HostGamepadState ReadFull(SDL_Gamepad* gamepad, TouchContactIds touchIds, StickDeadZones deadZones) =>
-        Read(gamepad, deadZones) with
+    public static HostGamepadState ReadFull(
+        SDL_Gamepad* gamepad,
+        TouchContactIds touchIds,
+        StickDeadZones deadZones,
+        TouchPadBindings touchPad) =>
+        Read(gamepad, deadZones, touchPad) with
         {
             Motion = ReadMotion(gamepad),
             Touch = ReadTouch(gamepad, touchIds),

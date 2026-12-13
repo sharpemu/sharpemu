@@ -36,6 +36,7 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
     private SDL_Gamepad* _gamepad;
     private readonly Pad.TouchContactIds _touchIds = new();
     private StickDeadZones _deadZones;
+    private TouchPadBindings _touchPad;
     private readonly SdlGamepadOutput _output;
     private readonly GamepadBridgeClient? _bridge;
     private readonly BridgeEvent[] _bridgeEvents = new BridgeEvent[64];
@@ -832,7 +833,9 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
                 return;
             }
 
-            _deadZones = _input.DeadZonesFor(SdlGamepadStateReader.GetGuid(SDL_GetGamepadID(_gamepad)));
+            var guid = SdlGamepadStateReader.GetGuid(SDL_GetGamepadID(_gamepad));
+            _deadZones = _input.DeadZonesFor(guid);
+            _touchPad = _input.TouchPadFor(guid);
             _output.Gamepad = _gamepad;
             _output.Type = SdlGamepadStateReader.MapGamepadType(SDL_GetRealGamepadType(_gamepad));
             SdlGamepadStateReader.EnableSensors(_gamepad);
@@ -878,7 +881,7 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
 
             if (updateDevices)
                 SDL_UpdateGamepads();
-            var state = SdlGamepadStateReader.ReadFull(_gamepad, _touchIds, _deadZones);
+            var state = SdlGamepadStateReader.ReadFull(_gamepad, _touchIds, _deadZones, _touchPad);
             HostWindowInput.SetGamepad(
                 DescribeGamepad(),
                 state);

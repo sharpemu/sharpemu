@@ -19,6 +19,10 @@ public sealed class GamepadProfile
 
     public int RightDeadZone { get; set; }
 
+    public string? TouchPadLeft { get; set; }
+
+    public string? TouchPadRight { get; set; }
+
     [JsonIgnore]
     public StickDeadZones DeadZones => new(LeftDeadZone / 100f, RightDeadZone / 100f);
 
@@ -82,6 +86,8 @@ public sealed class InputSettings
 
     public StickDeadZones DeadZonesFor(string? guid) => guid is not null && Find(guid) is { } profile ? profile.DeadZones : default;
 
+    internal TouchPadBindings TouchPadFor(string? guid) => TouchPadBindings.For(guid is null ? null : Find(guid));
+
     public InputSettings Normalize()
     {
         Gamepads = (Gamepads ?? [])
@@ -95,6 +101,8 @@ public sealed class InputSettings
             profile.Name ??= string.Empty;
             profile.LeftDeadZone = Math.Clamp(profile.LeftDeadZone, 0, MaximumDeadZone);
             profile.RightDeadZone = Math.Clamp(profile.RightDeadZone, 0, MaximumDeadZone);
+            profile.TouchPadLeft = JoystickSource.Parse(profile.TouchPadLeft).Kind == JoystickSourceKind.None ? null : profile.TouchPadLeft;
+            profile.TouchPadRight = JoystickSource.Parse(profile.TouchPadRight).Kind == JoystickSourceKind.None ? null : profile.TouchPadRight;
         }
 
         Keyboard = Keyboard?

@@ -1147,6 +1147,8 @@ public static class PadExports
         var rightY = keyboard.RightY;
         var l2 = keyboard.L2;
         var r2 = keyboard.R2;
+        var touchPadLeft = keyboard.TouchPadLeft;
+        var touchPadRight = keyboard.TouchPadRight;
         var gamepadType = HostGamepadType.Generic;
         var connection = HostGamepadConnection.Unknown;
         var motion = default(HostMotionState);
@@ -1170,6 +1172,8 @@ public static class PadExports
             rightY = MergeAxis(pad.RightY, rightY);
             l2 = Math.Max(l2, pad.LeftTrigger);
             r2 = Math.Max(r2, pad.RightTrigger);
+            touchPadLeft |= (pad.Buttons & HostGamepadButtons.TouchPadLeft) != 0;
+            touchPadRight |= (pad.Buttons & HostGamepadButtons.TouchPadRight) != 0;
             if (index == 0)
             {
                 gamepadType = pad.Type;
@@ -1179,9 +1183,9 @@ public static class PadExports
             }
         }
 
-        if (!touch.First.Active && keyboard.Touch is { } keyboardTouch)
+        if (!touch.First.Active && TouchPadPress.Touch(touchPadLeft, touchPadRight) is { } pressedHalf)
         {
-            touch = new HostTouchState(keyboardTouch, default);
+            touch = new HostTouchState(pressedHalf, default);
         }
 
         if (IsAutoCrossActive())
@@ -1290,7 +1294,7 @@ public static class PadExports
         if ((buttons & HostGamepadButtons.L3) != 0) result |= OrbisPadButton.L3;
         if ((buttons & HostGamepadButtons.R3) != 0) result |= OrbisPadButton.R3;
         if ((buttons & HostGamepadButtons.Options) != 0) result |= OrbisPadButton.Options;
-        if ((buttons & HostGamepadButtons.TouchPad) != 0) result |= OrbisPadButton.TouchPad;
+        if ((buttons & (HostGamepadButtons.TouchPad | HostGamepadButtons.TouchPadLeft | HostGamepadButtons.TouchPadRight)) != 0) result |= OrbisPadButton.TouchPad;
         return result;
     }
 

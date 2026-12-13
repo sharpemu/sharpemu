@@ -13,9 +13,10 @@ internal readonly record struct KeyboardPadState(
     byte RightY,
     byte L2,
     byte R2,
-    HostTouchPoint? Touch)
+    bool TouchPadLeft,
+    bool TouchPadRight)
 {
-    public static KeyboardPadState Released { get; } = new(0, 128, 128, 128, 128, 0, 0, null);
+    public static KeyboardPadState Released { get; } = new(0, 128, 128, 128, 128, 0, 0, false, false);
 }
 
 public sealed class KeyboardLayout
@@ -128,9 +129,6 @@ public sealed class KeyboardLayout
             }
         }
 
-        HostTouchPoint? touch = AnyDown(input, _touchLeft) ? new HostTouchPoint(true, 0, 0.25f, 0.5f)
-            : AnyDown(input, _touchRight) ? new HostTouchPoint(true, 0, 0.75f, 0.5f)
-            : null;
         return new KeyboardPadState(
             buttons,
             Axis(input, _leftNegativeX, _leftPositiveX),
@@ -139,7 +137,8 @@ public sealed class KeyboardLayout
             Axis(input, _rightNegativeY, _rightPositiveY),
             AnyDown(input, _leftTrigger) ? (byte)255 : (byte)0,
             AnyDown(input, _rightTrigger) ? (byte)255 : (byte)0,
-            touch);
+            AnyDown(input, _touchLeft),
+            AnyDown(input, _touchRight));
     }
 
     private static byte Axis(IHostInput input, int[] negativeKeys, int[] positiveKeys)
