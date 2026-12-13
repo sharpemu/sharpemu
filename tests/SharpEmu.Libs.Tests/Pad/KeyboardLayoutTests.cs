@@ -45,4 +45,50 @@ public sealed class KeyboardLayoutTests
             HostWindowInput.Disconnect();
         }
     }
+
+    [Fact]
+    public void AKeyBoundInTheActiveControllerProfilePressesItsInputInsteadOfItsKeyboardFunction()
+    {
+        const int z = 0x5A;
+        const string guid = "030000005e040000130b000011050000";
+        var settings = new InputSettings
+        {
+            Gamepads =
+            [
+                new GamepadProfile
+                {
+                    Guid = guid,
+                    Name = "Xbox Series X Controller",
+                    Keys = new Dictionary<string, int[]> { ["touchpad-left"] = [z] },
+                },
+            ],
+        }.Normalize();
+
+        KeyboardLayout.Configure(settings);
+        HostWindowInput.Connect();
+        try
+        {
+            HostWindowInput.SetGamepad(
+                "Xbox Series X Controller",
+                new HostGamepadState(true, HostGamepadButtons.None, 128, 128, 128, 128, 0, 0, InputProfile: settings.ProfileSlot(guid)));
+            HostWindowInput.SetKey(z, true);
+
+            var withController = PadExports.ReadHostDialogState();
+
+            Assert.Equal(OrbisPadButton.TouchPad, withController.Buttons);
+            Assert.True(withController.Touch.First.Active);
+            Assert.True(withController.Touch.First.X < 0.5f);
+
+            HostWindowInput.ClearGamepad();
+            var keyboardOnly = PadExports.ReadHostDialogState();
+
+            Assert.Equal(OrbisPadButton.Cross, keyboardOnly.Buttons);
+            Assert.False(keyboardOnly.Touch.First.Active);
+        }
+        finally
+        {
+            HostWindowInput.Disconnect();
+            KeyboardLayout.Configure(new InputSettings());
+        }
+    }
 }
