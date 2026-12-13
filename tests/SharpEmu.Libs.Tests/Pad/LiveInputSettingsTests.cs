@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Diagnostics;
-using System.Runtime.Versioning;
 using SharpEmu.Libs.Pad;
 using Xunit;
 
@@ -12,9 +11,13 @@ namespace SharpEmu.Libs.Tests.Pad;
 public sealed class LiveInputSettingsTests
 {
     [Fact]
-    [SupportedOSPlatform("windows")]
     public void ALauncherChangeReachesTheNextPadReadOfTheRunningGame()
     {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
         const int m = 0x4D;
         using var launcher = InputSettingsChannel.Create();
         using var game = InputSettingsChannel.Open(launcher.Handle)!;
