@@ -677,7 +677,7 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
             }
         }
 
-        if (TryMapVirtualKey(keyEvent.key, out var virtualKey))
+        if (TryMapVirtualKey(keyEvent.key, keyEvent.scancode, out var virtualKey))
         {
             HostWindowInput.SetKey(virtualKey, down);
         }
@@ -889,22 +889,67 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
 
     private string DescribeGamepad() => SdlGamepadStateReader.GetName(_gamepad);
 
-    private static bool TryMapVirtualKey(SDL_Keycode key, out int virtualKey)
+    private static bool TryMapVirtualKey(SDL_Keycode key, SDL_Scancode scancode, out int virtualKey)
     {
-        virtualKey = key switch
-        {
-            SDL_Keycode.SDLK_BACKSPACE => 0x08,
-            SDL_Keycode.SDLK_TAB => 0x09,
-            SDL_Keycode.SDLK_RETURN => 0x0D,
-            SDL_Keycode.SDLK_ESCAPE => 0x1B,
-            SDL_Keycode.SDLK_LEFT => 0x25,
-            SDL_Keycode.SDLK_UP => 0x26,
-            SDL_Keycode.SDLK_RIGHT => 0x27,
-            SDL_Keycode.SDLK_DOWN => 0x28,
-            SDL_Keycode.SDLK_DELETE => 0x2E,
-            >= SDL_Keycode.SDLK_A and <= SDL_Keycode.SDLK_Z => 0x41 + (int)(key - SDL_Keycode.SDLK_A),
-            _ => 0,
-        };
+        virtualKey = key is >= SDL_Keycode.SDLK_A and <= SDL_Keycode.SDLK_Z
+            ? 0x41 + (int)(key - SDL_Keycode.SDLK_A)
+            : scancode switch
+            {
+                >= SDL_Scancode.SDL_SCANCODE_1 and <= SDL_Scancode.SDL_SCANCODE_9 => 0x31 + (scancode - SDL_Scancode.SDL_SCANCODE_1),
+                SDL_Scancode.SDL_SCANCODE_0 => 0x30,
+                SDL_Scancode.SDL_SCANCODE_RETURN => 0x0D,
+                SDL_Scancode.SDL_SCANCODE_ESCAPE => 0x1B,
+                SDL_Scancode.SDL_SCANCODE_BACKSPACE => 0x08,
+                SDL_Scancode.SDL_SCANCODE_TAB => 0x09,
+                SDL_Scancode.SDL_SCANCODE_SPACE => 0x20,
+                SDL_Scancode.SDL_SCANCODE_MINUS => 0xBD,
+                SDL_Scancode.SDL_SCANCODE_EQUALS => 0xBB,
+                SDL_Scancode.SDL_SCANCODE_LEFTBRACKET => 0xDB,
+                SDL_Scancode.SDL_SCANCODE_RIGHTBRACKET => 0xDD,
+                SDL_Scancode.SDL_SCANCODE_BACKSLASH or SDL_Scancode.SDL_SCANCODE_NONUSHASH => 0xDC,
+                SDL_Scancode.SDL_SCANCODE_SEMICOLON => 0xBA,
+                SDL_Scancode.SDL_SCANCODE_APOSTROPHE => 0xDE,
+                SDL_Scancode.SDL_SCANCODE_GRAVE => 0xC0,
+                SDL_Scancode.SDL_SCANCODE_COMMA => 0xBC,
+                SDL_Scancode.SDL_SCANCODE_PERIOD => 0xBE,
+                SDL_Scancode.SDL_SCANCODE_SLASH => 0xBF,
+                SDL_Scancode.SDL_SCANCODE_NONUSBACKSLASH => 0xE2,
+                SDL_Scancode.SDL_SCANCODE_CAPSLOCK => 0x14,
+                >= SDL_Scancode.SDL_SCANCODE_F1 and <= SDL_Scancode.SDL_SCANCODE_F12 => 0x70 + (scancode - SDL_Scancode.SDL_SCANCODE_F1),
+                >= SDL_Scancode.SDL_SCANCODE_F13 and <= SDL_Scancode.SDL_SCANCODE_F24 => 0x7C + (scancode - SDL_Scancode.SDL_SCANCODE_F13),
+                SDL_Scancode.SDL_SCANCODE_PRINTSCREEN => 0x2C,
+                SDL_Scancode.SDL_SCANCODE_SCROLLLOCK => 0x91,
+                SDL_Scancode.SDL_SCANCODE_PAUSE => 0x13,
+                SDL_Scancode.SDL_SCANCODE_INSERT => 0x2D,
+                SDL_Scancode.SDL_SCANCODE_HOME => 0x24,
+                SDL_Scancode.SDL_SCANCODE_PAGEUP => 0x21,
+                SDL_Scancode.SDL_SCANCODE_DELETE => 0x2E,
+                SDL_Scancode.SDL_SCANCODE_END => 0x23,
+                SDL_Scancode.SDL_SCANCODE_PAGEDOWN => 0x22,
+                SDL_Scancode.SDL_SCANCODE_RIGHT => 0x27,
+                SDL_Scancode.SDL_SCANCODE_LEFT => 0x25,
+                SDL_Scancode.SDL_SCANCODE_DOWN => 0x28,
+                SDL_Scancode.SDL_SCANCODE_UP => 0x26,
+                SDL_Scancode.SDL_SCANCODE_NUMLOCKCLEAR => 0x90,
+                SDL_Scancode.SDL_SCANCODE_KP_DIVIDE => 0x6F,
+                SDL_Scancode.SDL_SCANCODE_KP_MULTIPLY => 0x6A,
+                SDL_Scancode.SDL_SCANCODE_KP_MINUS => 0x6D,
+                SDL_Scancode.SDL_SCANCODE_KP_PLUS => 0x6B,
+                SDL_Scancode.SDL_SCANCODE_KP_ENTER => KeyboardLayout.NumpadEnterKey,
+                >= SDL_Scancode.SDL_SCANCODE_KP_1 and <= SDL_Scancode.SDL_SCANCODE_KP_9 => 0x61 + (scancode - SDL_Scancode.SDL_SCANCODE_KP_1),
+                SDL_Scancode.SDL_SCANCODE_KP_0 => 0x60,
+                SDL_Scancode.SDL_SCANCODE_KP_PERIOD => 0x6E,
+                SDL_Scancode.SDL_SCANCODE_APPLICATION => 0x5D,
+                SDL_Scancode.SDL_SCANCODE_LCTRL => 0xA2,
+                SDL_Scancode.SDL_SCANCODE_LSHIFT => 0xA0,
+                SDL_Scancode.SDL_SCANCODE_LALT => 0xA4,
+                SDL_Scancode.SDL_SCANCODE_LGUI => 0x5B,
+                SDL_Scancode.SDL_SCANCODE_RCTRL => 0xA3,
+                SDL_Scancode.SDL_SCANCODE_RSHIFT => 0xA1,
+                SDL_Scancode.SDL_SCANCODE_RALT => 0xA5,
+                SDL_Scancode.SDL_SCANCODE_RGUI => 0x5C,
+                _ => 0,
+            };
         return virtualKey != 0;
     }
 

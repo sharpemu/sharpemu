@@ -47,11 +47,13 @@ public sealed class InputSettings
 
     public List<GamepadProfile> Gamepads { get; set; } = new();
 
+    public Dictionary<string, int[]>? Keyboard { get; set; }
+
     [JsonIgnore]
     public bool KeyboardOnly => string.Equals(Device, KeyboardDevice, StringComparison.OrdinalIgnoreCase);
 
     [JsonIgnore]
-    public bool IsDefault => Device is null && Gamepads.Count == 0;
+    public bool IsDefault => Device is null && Gamepads.Count == 0 && Keyboard is null;
 
     public static InputSettings FromEnvironment() => Parse(Environment.GetEnvironmentVariable(EnvironmentVariable));
 
@@ -95,6 +97,12 @@ public sealed class InputSettings
             profile.RightDeadZone = Math.Clamp(profile.RightDeadZone, 0, MaximumDeadZone);
         }
 
+        Keyboard = Keyboard?
+            .Where(entry => KeyboardLayout.DefaultKeys.ContainsKey(entry.Key))
+            .ToDictionary(
+                entry => entry.Key,
+                entry => (entry.Value ?? []).Where(key => key is > 0 and < 256 && !KeyboardLayout.ReservedKeys.Contains(key)).Distinct().ToArray(),
+                StringComparer.Ordinal);
         Device = KeyboardOnly ? KeyboardDevice : GamepadProfile.IsValidGuid(Device) ? Device : null;
         if (Device is null || KeyboardOnly || string.IsNullOrEmpty(DevicePath))
         {

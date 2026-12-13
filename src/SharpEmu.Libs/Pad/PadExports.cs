@@ -314,6 +314,8 @@ public static class PadExports
         {
             Console.Error.WriteLine(input.DescribeConnectedGamepad() is { } gamepadName
                 ? $"[LOADER][INFO] Controls: {gamepadName} connected (keyboard fallback also active)."
+                : !KeyboardLayout.Current.IsDefault
+                ? "[LOADER][INFO] Keyboard controls: the layout set in the launcher's Controllers settings, F3 = system menu, F5 = screenshot."
                 : "[LOADER][INFO] Keyboard controls: Arrow keys = D-pad, WASD = left stick, IJKL = right stick, Z/Enter = Cross, X/Esc = Circle, C = Square, V = Triangle, Q = L1, E = R1, R = L2, F = R2, Tab/Backspace = Options, T/Y = left/right touchpad press, F3 = system menu, F5 = screenshot. A DualSense or Xbox controller will be used automatically when plugged in.");
         }
 
@@ -1133,17 +1135,18 @@ public static class PadExports
 
         var input = HostPlatform.Current.Input;
         var acceptsKeyboardInput = input.IsHostWindowFocused();
-        var keyboardButtons = acceptsKeyboardInput ? ReadKeyboardButtons(input) : 0;
+        var keyboard = acceptsKeyboardInput ? KeyboardLayout.Current.Read(input) : KeyboardPadState.Released;
+        var keyboardButtons = keyboard.Buttons;
         var controllerButtons = 0u;
         var controllerLeftX = (byte)128;
         var controllerLeftY = (byte)128;
         var buttons = keyboardButtons;
-        var leftX = acceptsKeyboardInput ? ReadAnalogStick(input.IsKeyDown(0x41), input.IsKeyDown(0x44)) : (byte)128;
-        var leftY = acceptsKeyboardInput ? ReadAnalogStick(input.IsKeyDown(0x57), input.IsKeyDown(0x53)) : (byte)128;
-        var rightX = acceptsKeyboardInput ? ReadAnalogStick(input.IsKeyDown(0x4A), input.IsKeyDown(0x4C)) : (byte)128;
-        var rightY = acceptsKeyboardInput ? ReadAnalogStick(input.IsKeyDown(0x49), input.IsKeyDown(0x4B)) : (byte)128;
-        var l2 = acceptsKeyboardInput && input.IsKeyDown(0x52) ? (byte)255 : (byte)0;
-        var r2 = acceptsKeyboardInput && input.IsKeyDown(0x46) ? (byte)255 : (byte)0;
+        var leftX = keyboard.LeftX;
+        var leftY = keyboard.LeftY;
+        var rightX = keyboard.RightX;
+        var rightY = keyboard.RightY;
+        var l2 = keyboard.L2;
+        var r2 = keyboard.R2;
         var gamepadType = HostGamepadType.Generic;
         var connection = HostGamepadConnection.Unknown;
         var motion = default(HostMotionState);
@@ -1176,7 +1179,7 @@ public static class PadExports
             }
         }
 
-        if (!touch.First.Active && ReadKeyboardTouch(input, acceptsKeyboardInput) is { } keyboardTouch)
+        if (!touch.First.Active && keyboard.Touch is { } keyboardTouch)
         {
             touch = new HostTouchState(keyboardTouch, default);
         }
@@ -1317,46 +1320,6 @@ public static class PadExports
                 (ushort)Math.Round(Math.Clamp(point.Y, 0, 1) * 942));
             data[offset + 4] = point.Id;
         }
-    }
-
-    private static uint ReadKeyboardButtons(IHostInput input)
-    {
-        uint buttons = 0;
-        // D-pad
-        if (input.IsKeyDown(0x25)) buttons |= OrbisPadButton.Left;
-        if (input.IsKeyDown(0x27)) buttons |= OrbisPadButton.Right;
-        if (input.IsKeyDown(0x26)) buttons |= OrbisPadButton.Up;
-        if (input.IsKeyDown(0x28)) buttons |= OrbisPadButton.Down;
-        // Face buttons
-        if (input.IsKeyDown(0x5A) || input.IsKeyDown(0x0D)) buttons |= OrbisPadButton.Cross;    // Z / Enter
-        if (input.IsKeyDown(0x58) || input.IsKeyDown(0x1B)) buttons |= OrbisPadButton.Circle;   // X / Escape
-        if (input.IsKeyDown(0x43)) buttons |= OrbisPadButton.Square;                            // C
-        if (input.IsKeyDown(0x56)) buttons |= OrbisPadButton.Triangle;                          // V
-        // Shoulder buttons
-        if (input.IsKeyDown(0x51)) buttons |= OrbisPadButton.L1;                                // Q
-        if (input.IsKeyDown(0x45)) buttons |= OrbisPadButton.R1;                                // E
-        if (input.IsKeyDown(0x52)) buttons |= OrbisPadButton.L2;                                // R (digital)
-        if (input.IsKeyDown(0x46)) buttons |= OrbisPadButton.R2;                                // F (digital)
-        // Options (Start)
-        if (input.IsKeyDown(0x09) || input.IsKeyDown(0x08)) buttons |= OrbisPadButton.Options;  // Tab / Backspace
-        // Touchpad press on the left or right half
-        if (input.IsKeyDown(0x54) || input.IsKeyDown(0x59)) buttons |= OrbisPadButton.TouchPad; // T / Y
-        return buttons;
-    }
-
-    private static HostTouchPoint? ReadKeyboardTouch(IHostInput input, bool acceptsKeyboardInput)
-    {
-        if (!acceptsKeyboardInput) return null;
-        if (input.IsKeyDown(0x54)) return new HostTouchPoint(true, 0, 0.25f, 0.5f);
-        if (input.IsKeyDown(0x59)) return new HostTouchPoint(true, 0, 0.75f, 0.5f);
-        return null;
-    }
-
-    private static byte ReadAnalogStick(bool negative, bool positive)
-    {
-        if (negative && !positive) return 0;
-        if (positive && !negative) return 255;
-        return 128;
     }
 
     private static byte MergeAxis(byte controller, byte keyboard)
