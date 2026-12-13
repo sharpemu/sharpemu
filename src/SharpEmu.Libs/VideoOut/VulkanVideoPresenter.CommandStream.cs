@@ -316,8 +316,9 @@ internal static unsafe partial class VulkanVideoPresenter
 
         bool ICommandStreamHost.ValidateWorkerReads(ResolveReadLog reads)
         {
-            var published = reads.Publications != _guestPublications.Ordinal;
-            if (!published && reads.Version == _bufferCache.GpuModifiedVersion)
+            var anyPublished = reads.Publications != _guestPublications.Ordinal;
+            var gpuModified = reads.Version != _bufferCache.GpuModifiedVersion;
+            if (!anyPublished && !gpuModified)
             {
                 return true;
             }
@@ -327,12 +328,14 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 var bytes = reads.Bytes(index, out var address);
                 var size = (ulong)bytes.Length;
+                // Only a publication over these bytes can change them; a title adds labels elsewhere between most draws.
+                var published = anyPublished && _guestPublications.MayBeAddedAfter(reads.Publications, address, size);
                 if (published && HasPendingMemoryPublication(address, size))
                 {
                     return false;
                 }
 
-                if (!published && !_bufferCache.EverGpuWritten(address, size))
+                if (!published && (!gpuModified || !_bufferCache.EverGpuWritten(address, size)))
                 {
                     continue;
                 }

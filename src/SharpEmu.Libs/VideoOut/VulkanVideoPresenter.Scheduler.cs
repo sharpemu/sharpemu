@@ -104,10 +104,10 @@ internal static unsafe partial class VulkanVideoPresenter
             _guestBacking = backing;
             _bufferCache = new GuestBufferCache(_deviceInfo, _scheduler, _relay, memory.Pages, guest, backing);
             _bufferCache.GpuMemory = memory;
-            _bufferCache.CompleteGuestPublications = (address, size, access) => CompleteOverlappingPublications(address, size,
-                includeLabels: access is GuestBufferCache.PublicationAccess.Write or GuestBufferCache.PublicationAccess.HostRead,
-                skipGpuSlots: access == GuestBufferCache.PublicationAccess.OverlaidRead);
+            _bufferCache.CompleteGuestPublications = CompleteGuestPublications;
             _bufferCache.OverlayGuestPublications = OverlayPendingDumps;
+            _bufferCache.ApplyGuestPublications = ApplyPendingValuesToOwners;
+            _bufferCache.ReapplyGuestPublications = ReapplyPendingValues;
             _bufferCache.PublicationOrdinal = () => _guestPublications.Ordinal;
             _bufferCache.StreamOffsetAlignment = Math.Max(_bufferCache.StreamOffsetAlignment, GuestStorageBufferOffsetAlignment);
             _bufferCache.DefersGpuWriteProtection = true;

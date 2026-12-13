@@ -52,7 +52,7 @@ internal sealed class RecordingCommandStreamHost : ICommandStreamHost
     public Func<int, bool>? CrossQueueHold { get; set; }
     public bool TryDeferOrderedWrite(int queueId, ulong address, ReadOnlySpan<byte> source) =>
         OrderedWrite?.Invoke(queueId, address, source) == true;
-    public bool MustHoldForCrossQueueOrder(int queueId) => CrossQueueHold?.Invoke(queueId) == true;
+    public bool MustHoldForLabelOrder(int queueId) => CrossQueueHold?.Invoke(queueId) == true;
     public delegate bool DeferredLabelReader(int queueId, ulong address, ulong size, out bool deferred, out ulong value);
     public bool TryReadDeferredLabel(int queueId, ulong address, ulong size, out bool deferred, out ulong value)
     {

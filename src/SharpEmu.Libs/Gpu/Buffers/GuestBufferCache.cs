@@ -141,13 +141,19 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     public IGuestImageCache? ImageCache { get; set; }
 
-    // An overlaid read gets pending dump values copied in by OverlayGuestPublications instead of waiting.
-    internal enum PublicationAccess { Read, OverlaidRead, HostRead, Write }
+    // An overlaid read gets pending dump values and held command writes copied in by OverlayGuestPublications instead of waiting.
+    // A buffer write records the held command writes inside its range before itself instead of waiting for them.
+    internal enum PublicationAccess { Read, OverlaidRead, HostRead, Write, BufferWrite }
 
     internal Action<ulong, ulong, PublicationAccess>? CompleteGuestPublications { get; set; }
 
     // Arguments: buffer, offset of the guest address in that buffer, guest address, size.
     internal Action<GpuBuffer, ulong, ulong, ulong>? OverlayGuestPublications { get; set; }
+
+    // A shader that reads through a device address names no binding to overlay, so the persistent buffers themselves take
+    // the pending values before it runs, and take them again after each upload over them.
+    internal Action? ApplyGuestPublications { get; set; }
+    internal Action<GpuBuffer, ulong, ulong>? ReapplyGuestPublications { get; set; }
 
     internal Func<long>? PublicationOrdinal { get; set; }
 
@@ -371,7 +377,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             throw SubmissionScheduler.ReadOnlyViolation("buffer obtain");
         }
 
-        CompleteGuestPublications?.Invoke(guestAddress, size, isWritten ? PublicationAccess.Write : PublicationAccess.OverlaidRead);
+        CompleteGuestPublications?.Invoke(guestAddress, size, isWritten ? PublicationAccess.BufferWrite : PublicationAccess.OverlaidRead);
         if (isWritten && ImageClearTrace.Enabled) ImageCache?.TraceGuestWrite("shader-buffer-write", guestAddress, size, shaderHash: traceShaderHash);
         if (MeshDrawTrace.Active) MeshDrawTrace.Range("buffer-obtain", guestAddress, size, $"written={isWritten} texel={isTexelBuffer} hash=0x{traceShaderHash:X16}", remember: true);
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.BufferAcquisitionChecks);
@@ -1504,6 +1510,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         if (traceAddress != 0)
             GuestGpuMemoryHook.Trace(traceAddress, 1,
                 $"device-address-preparation covered={traceCovered} registered={IsRegionRegistered(traceAddress, 1)} submission_tick={_scheduler.CurrentTick} collection_tick={_retirementPolicy.CurrentTick}");
+        ApplyGuestPublications?.Invoke();
         _faultProcessPending = true;
     }
 
@@ -1890,6 +1897,14 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     private readonly record struct CleanSync(ulong Address, ulong Size, long Serial, long Epoch, ulong Tick);
     private CleanSync[]? _cleanSyncs;
+
+    // A range a shader reads through a device address.
+    public void SynchronizeDeviceAddressRange(ulong guestAddress, ulong size)
+    {
+        CompleteGuestPublications?.Invoke(guestAddress, size, PublicationAccess.OverlaidRead);
+        SynchronizeBuffersInRange(guestAddress, size);
+        ApplyGuestPublications?.Invoke();
+    }
 
     public void SynchronizeBuffersInRange(ulong guestAddress, ulong size)
     {
@@ -3417,6 +3432,19 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         return true;
     }
 
+    internal bool CanRecordHeldWrite(ulong guestAddress, ulong size) =>
+        ((guestAddress | size) & 3) == 0 && IsValidRange(guestAddress, size) &&
+        !(RequireImageCache().MayHaveImageBytes(guestAddress, size) && RequireImageCache().QueryRegion(guestAddress, size).ImageBytes);
+
+    // A held command write that a GPU write follows: only the GPU copy takes it, and the GPU owns its bytes from here, so
+    // a CPU read waits for this point of the stream.
+    internal void RecordHeldWrite(ulong guestAddress, ReadOnlySpan<byte> data)
+    {
+        using var managedWriteClaim = ReserveGpuWrite(guestAddress, (ulong)data.Length);
+        var (destination, _) = ObtainBuffer(guestAddress, (ulong)data.Length, isWritten: true);
+        WriteDataBuffer(destination, guestAddress, data);
+    }
+
     public static long ReadbacksStarted;
     public static long ReadbacksNoWriter;
     public static long ReadbacksTooLarge;
@@ -4407,9 +4435,22 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 native, PipelineStageFlags.TransferBit, PipelineStageFlags.AllCommandsBit, DependencyFlags.ByRegionBit,
                 0, null, 1, &after, 0, null, BarrierSource.Upload);
         }
+
+        if (ReapplyGuestPublications is { } reapply)
+        {
+            var begin = ulong.MaxValue;
+            var end = 0UL;
+            foreach (var copy in regions)
+            {
+                begin = Math.Min(begin, copy.DstOffset);
+                end = Math.Max(end, copy.DstOffset + copy.Size);
+            }
+
+            if (begin < end) reapply(buffer, buffer.CpuAddress + begin, end - begin);
+        }
     }
 
-    private GpuBuffer? FindOwner(ulong guestAddress, ulong size)
+    internal GpuBuffer? FindOwner(ulong guestAddress, ulong size)
     {
         return _registry.TryGetRegisteredBuffer(_registry.FindContainingBuffer(guestAddress, size));
     }

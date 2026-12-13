@@ -36,7 +36,7 @@ internal sealed class DeferredSignalHarness : IDisposable, IEndOfPipeSink, IFlip
         Runner.Host.PendingMemoryPublication = host.HasPendingMemoryPublication;
         Runner.Host.DeferredLabelRead = host.TryReadDeferredLabel;
         Runner.Host.OrderedWrite = host.TryDeferOrderedWrite;
-        Runner.Host.CrossQueueHold = host.MustHoldForCrossQueueOrder;
+        Runner.Host.CrossQueueHold = host.MustHoldForLabelOrder;
         Runner.Host.DeferredEndOfPipe = (queue, write) => host.TryDeferEndOfPipe(queue, in write);
     }
 

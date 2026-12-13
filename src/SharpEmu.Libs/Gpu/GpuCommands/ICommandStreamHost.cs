@@ -236,12 +236,12 @@ public interface ICommandStreamHost
 
     bool HasPendingMemoryPublication(ulong address, ulong size) => false;
 
-    // After a wait on another queue's unpublished label, this queue's writes must not land first.
+    // After a wait on an unpublished label, this queue's own or another's, the queue's writes must not land first.
     // True when the write was held back; the host publishes it after that label.
     bool TryDeferOrderedWrite(int queueId, ulong address, ReadOnlySpan<byte> source) => false;
 
     // True when a read-modify-write must wait for the same reason; the caller suspends and retries.
-    bool MustHoldForCrossQueueOrder(int queueId) => false;
+    bool MustHoldForLabelOrder(int queueId) => false;
 
     // Returns false when a pending publication hides the bytes from the command processor.
     bool TryReadDeferredLabel(int queueId, ulong address, ulong size, out bool deferred, out ulong value)

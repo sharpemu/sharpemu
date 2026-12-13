@@ -27,7 +27,7 @@ public sealed partial class GpuCommandInterpreter
         }
 
         // A compare-swap loop applies once per try and suspends while the compare fails.
-        if (_host.MustHoldForCrossQueueOrder(QueueId))
+        if (_host.MustHoldForLabelOrder(QueueId))
         {
             Suspend();
             return 8;
@@ -75,7 +75,7 @@ public sealed partial class GpuCommandInterpreter
 
         if (semaphore.IsSignal)
         {
-            if (_host.MustHoldForCrossQueueOrder(QueueId))
+            if (_host.MustHoldForLabelOrder(QueueId))
             {
                 Suspend();
                 return 3;
@@ -89,7 +89,7 @@ public sealed partial class GpuCommandInterpreter
         }
 
         // A wait takes one token, or suspends until a signal adds one.
-        if (_host.MustHoldForCrossQueueOrder(QueueId))
+        if (_host.MustHoldForLabelOrder(QueueId))
         {
             Suspend();
             return 3;

@@ -310,6 +310,70 @@ public sealed class DeferredSignalPublicationTests
         Assert.Equal(2, harness.Pending.Count);
     }
 
+    // A title may keep a label inside its command buffer, wait for it there, and then write the flag that tells the CPU to
+    // reuse the buffer. The CPU must not see the flag while the label has yet to land, or the label overwrites new commands.
+    [Fact]
+    public void WriteAfterOwnLabelWaitIsHeldUntilTheLabelPublishes()
+    {
+        using var harness = new DeferredSignalHarness();
+        var runner = harness.Runner;
+        runner.Interpreter.CompletionLabelsRequireGpu = true;
+        var flag = StreamRunner.LabelAddress + 0x200;
+        Assert.Equal(SubmissionProgress.Complete, runner.Run(Label(StreamRunner.LabelAddress, 1),
+            StreamRunner.Packet(PacketOpcode.WaitRegisterMemory, 0x13, StreamRunner.Low(StreamRunner.LabelAddress),
+                StreamRunner.High(StreamRunner.LabelAddress), 1, uint.MaxValue, 0),
+            StreamRunner.Packet(PacketOpcode.WriteData, 0x00000500u, StreamRunner.Low(flag), StreamRunner.High(flag), 5)));
+        Assert.Equal(0u, runner.Host.ReadDword(StreamRunner.LabelAddress));
+        Assert.Equal(0u, runner.Host.ReadDword(flag));
+        harness.Scheduler.Flush();
+        harness.Device.Complete(1);
+        harness.Scheduler.RunCompletedOperations();
+        Assert.Equal(1u, runner.Host.ReadDword(StreamRunner.LabelAddress));
+        Assert.Equal(5u, runner.Host.ReadDword(flag));
+        Assert.Equal(0, harness.Pending.Count);
+    }
+
+    // Compute results stay off the own-label window: only another queue's label sends them to the GPU.
+    [Fact]
+    public void OwnLabelWaitKeepsKernelWritesOnTheCpu()
+    {
+        using var harness = new DeferredSignalHarness();
+        var runner = harness.Runner;
+        runner.Interpreter.CompletionLabelsRequireGpu = true;
+        Assert.Equal(SubmissionProgress.Complete, runner.Run(Label(StreamRunner.LabelAddress, 1),
+            StreamRunner.Packet(PacketOpcode.WaitRegisterMemory, 0x13, StreamRunner.Low(StreamRunner.LabelAddress),
+                StreamRunner.High(StreamRunner.LabelAddress), 1, uint.MaxValue, 0)));
+        var host = (ICommandStreamHost)harness.Presenter;
+        var stream = (SharpEmu.Libs.VideoOut.IKernelWriteStream)harness.Presenter;
+        Assert.True(host.MustHoldForLabelOrder(0));
+        Assert.False(stream.InCrossQueueOrderWindow);
+        // Another queue that waits for a write held behind that label keeps its own command writes behind it as well.
+        var flag = StreamRunner.LabelAddress + 0x200;
+        Assert.True(host.TryDeferOrderedWrite(0, flag, [1, 0, 0, 0]));
+        Assert.True(host.TryReadDeferredLabel(33, flag, 4, out var deferred, out var value));
+        Assert.True(deferred);
+        Assert.Equal(1ul, value);
+        Assert.True(host.MustHoldForLabelOrder(33));
+        Assert.False(stream.InCrossQueueOrderWindow);
+        // Passing a wait on the label itself is a cross-queue dependency.
+        Assert.True(host.TryReadDeferredLabel(33, StreamRunner.LabelAddress, 4, out _, out _));
+        Assert.True(stream.InCrossQueueOrderWindow);
+    }
+
+    // Without a wait the two are unordered on hardware as well, so the write stays immediate.
+    [Fact]
+    public void WriteAfterOwnLabelWithoutAWaitStaysImmediate()
+    {
+        using var harness = new DeferredSignalHarness();
+        var runner = harness.Runner;
+        runner.Interpreter.CompletionLabelsRequireGpu = true;
+        var flag = StreamRunner.LabelAddress + 0x200;
+        Assert.Equal(SubmissionProgress.Complete, runner.Run(Label(StreamRunner.LabelAddress, 1),
+            StreamRunner.Packet(PacketOpcode.WriteData, 0x00000500u, StreamRunner.Low(flag), StreamRunner.High(flag), 5)));
+        Assert.Equal(0u, runner.Host.ReadDword(StreamRunner.LabelAddress));
+        Assert.Equal(5u, runner.Host.ReadDword(flag));
+    }
+
     [Fact]
     public void GpuCompletionLabelWaitsForItsTickWithoutAnEarlierDump()
     {
@@ -409,7 +473,7 @@ public sealed class DeferredSignalPublicationTests
         return label;
     }
 
-    // A cross-queue window whose foreign label publishes between MustHoldForCrossQueueOrder's window check and its wake
+    // A cross-queue window whose foreign label publishes between MustHoldForLabelOrder's window check and its wake
     // arm. A later entry keeps the foreign queue pending, so the publication saw no armed wake and woke nobody; the method
     // must not report a hold that nothing will wake.
     [Fact]
@@ -419,8 +483,8 @@ public sealed class DeferredSignalPublicationTests
         var foreign = ForeignLabel(harness);
         _ = harness.Pending.AddAfterPending(1, 0x6008, 4, 1);
         harness.Set("_crossQueueWindows", new Dictionary<int, PendingGuestPublications.Entry> { [0] = foreign });
-        harness.Set("CrossQueueHoldCheckedForTest", (Action)(() => harness.PublishDeferredSignal(foreign)));
-        var held = ((ICommandStreamHost)harness.Presenter).MustHoldForCrossQueueOrder(0);
+        harness.Set("LabelOrderHoldCheckedForTest", (Action)(() => harness.PublishDeferredSignal(foreign)));
+        var held = ((ICommandStreamHost)harness.Presenter).MustHoldForLabelOrder(0);
         Assert.True(foreign.Completed);
         Assert.True(harness.Pending.HasQueue(1));
         Assert.False(held);
@@ -433,7 +497,7 @@ public sealed class DeferredSignalPublicationTests
         using var harness = new DeferredSignalHarness();
         var foreign = ForeignLabel(harness);
         harness.Set("_crossQueueWindows", new Dictionary<int, PendingGuestPublications.Entry> { [0] = foreign });
-        Assert.True(((ICommandStreamHost)harness.Presenter).MustHoldForCrossQueueOrder(0));
+        Assert.True(((ICommandStreamHost)harness.Presenter).MustHoldForLabelOrder(0));
         Assert.Equal(1, (int)harness.Get("_partialLabelReadBlocked")!);
     }
 
@@ -445,7 +509,7 @@ public sealed class DeferredSignalPublicationTests
         var foreign = ForeignLabel(harness);
         harness.Set("_crossQueueWindows", new Dictionary<int, PendingGuestPublications.Entry> { [0] = foreign });
         harness.PublishDeferredSignal(foreign);
-        Assert.False(((ICommandStreamHost)harness.Presenter).MustHoldForCrossQueueOrder(0));
+        Assert.False(((ICommandStreamHost)harness.Presenter).MustHoldForLabelOrder(0));
         Assert.Equal(0, (int)harness.Get("_partialLabelReadBlocked")!);
     }
 
@@ -457,7 +521,7 @@ public sealed class DeferredSignalPublicationTests
         var foreign = ForeignLabel(harness);
         _ = harness.Pending.AddAfterPending(1, 0x6008, 4, 1);
         harness.Set("_crossQueueWindows", new Dictionary<int, PendingGuestPublications.Entry> { [0] = foreign });
-        Assert.True(((ICommandStreamHost)harness.Presenter).MustHoldForCrossQueueOrder(0));
+        Assert.True(((ICommandStreamHost)harness.Presenter).MustHoldForLabelOrder(0));
         harness.PublishDeferredSignal(foreign);
         Assert.True(foreign.Completed);
         Assert.Equal(0, (int)harness.Get("_partialLabelReadBlocked")!);

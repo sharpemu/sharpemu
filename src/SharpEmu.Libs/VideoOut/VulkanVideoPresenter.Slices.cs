@@ -1217,7 +1217,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
                 foreach (var (address, size) in requests.SyncRanges)
                 {
-                    _bufferCache.SynchronizeBuffersInRange(address, size);
+                    _bufferCache.SynchronizeDeviceAddressRange(address, size);
                 }
 
                 _bufferCache.ApplyRecordedBufferUses(requests.Buffers, requests.BufferSerial, requests.CleanBufferEpoch, _guestPublications);

@@ -122,16 +122,17 @@ public sealed class PendingGuestPublicationTests
         var pending = new PendingGuestPublications();
         var held = pending.AddWrite(1, 0x1000, 4, [0x44, 0x33, 0x22, 0x11]);
         var bytes = new byte[4];
-        Assert.True(pending.TryOverlayLabels(0, 0x1000, bytes, out var covered, out var foreign));
+        Assert.True(pending.TryOverlayLabels(0, 0x1000, bytes, out var covered, out var own, out var foreign));
         Assert.Equal(0xF, covered);
         Assert.Equal(0x1122_3344u, System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(bytes));
         Assert.Same(held, foreign);
-        Assert.True(pending.TryOverlayLabels(1, 0x1002, new byte[4], out covered, out foreign));
+        Assert.True(pending.TryOverlayLabels(1, 0x1002, new byte[4], out covered, out own, out foreign));
         Assert.Equal(0x3, covered);
         Assert.Null(foreign);
+        Assert.Same(held, own);
         Assert.False(pending.TryOverlayLabels(0x1000, new byte[4], out _));
         pending.Add(2, 0x1000, 8);
-        Assert.False(pending.TryOverlayLabels(0, 0x1000, new byte[4], out _, out _));
+        Assert.False(pending.TryOverlayLabels(0, 0x1000, new byte[4], out _, out _, out _));
     }
 
     [Fact]

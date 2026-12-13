@@ -3,6 +3,7 @@
 
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.Scheduling;
 
@@ -52,7 +53,7 @@ internal static unsafe partial class VulkanVideoPresenter
             value = 0;
             if (size is not (4 or 8)) return !HasPendingMemoryPublication(address, size);
             Span<byte> bytes = stackalloc byte[(int)size];
-            if (!_guestPublications.TryOverlayLabels(queueId, address, bytes, out var covered, out var newestForeign))
+            if (!_guestPublications.TryOverlayLabels(queueId, address, bytes, out var covered, out var newestOwn, out var newestForeign))
             {
                 return false;
             }
@@ -76,16 +77,29 @@ internal static unsafe partial class VulkanVideoPresenter
             if (newestForeign is not null)
             {
                 KeepOrderAfterForeignLabel(queueId, newestForeign.Ordinal);
-                var windows = _crossQueueWindows ??= new();
-                if (!windows.TryGetValue(queueId, out var current) || current.Completed || current.Ordinal < newestForeign.Ordinal)
-                    windows[queueId] = newestForeign;
+                OpenOrderWindow(newestForeign.HeldWrite ? _writeWindows ??= new() : _crossQueueWindows ??= new(), queueId, newestForeign);
             }
+            // The queue's later signals already publish after its own label; its later writes do not.
+            if (newestOwn is not null) OpenOrderWindow(_writeWindows ??= new(), queueId, newestOwn);
             return true;
         }
 
         // The newest foreign label each queue passed a wait on; its writes follow that label until it publishes.
         // Accessed on the command thread only.
         private Dictionary<int, PendingGuestPublications.Entry>? _crossQueueWindows;
+
+        // The same for the queue's own labels, and for held writes of any queue, which only carry the order of the label
+        // they follow. Command writes follow these, as a CPU polls them; compute results do not.
+        private Dictionary<int, PendingGuestPublications.Entry>? _writeWindows;
+
+        private static void OpenOrderWindow(Dictionary<int, PendingGuestPublications.Entry> windows, int queueId, PendingGuestPublications.Entry label)
+        {
+            if (!windows.TryGetValue(queueId, out var current) || current.Completed || current.Ordinal < label.Ordinal)
+                windows[queueId] = label;
+        }
+
+        private bool InOrderWindow(int queueId) => InCrossQueueOrderWindow(queueId) ||
+            _writeWindows is { } windows && windows.TryGetValue(queueId, out var entry) && !entry.Completed;
 
         private bool InCrossQueueOrderWindow(int queueId) =>
             _crossQueueWindows is { } windows && windows.TryGetValue(queueId, out var entry) && !entry.Completed;
@@ -108,22 +122,22 @@ internal static unsafe partial class VulkanVideoPresenter
             return false;
         }
 
-        // Test hook: runs between MustHoldForCrossQueueOrder's window check and its wake arm.
-        internal Action? CrossQueueHoldCheckedForTest = null;
+        // Test hook: runs between MustHoldForLabelOrder's window check and its wake arm.
+        internal Action? LabelOrderHoldCheckedForTest = null;
 
-        public bool MustHoldForCrossQueueOrder(int queueId)
+        public bool MustHoldForLabelOrder(int queueId)
         {
-            if (!InCrossQueueOrderWindow(queueId)) return false;
-            CrossQueueHoldCheckedForTest?.Invoke();
-            // The foreign label is deferred, so its publication must wake this suspended queue. Check again after arming: a
+            if (!InOrderWindow(queueId)) return false;
+            LabelOrderHoldCheckedForTest?.Invoke();
+            // The label is deferred, so its publication must wake this suspended queue. Check again after arming: a
             // publication that completed the entry before the arm saw no armed wake, so holding then would never be woken.
             Volatile.Write(ref _partialLabelReadBlocked, 1);
-            return InCrossQueueOrderWindow(queueId);
+            return InOrderWindow(queueId);
         }
 
         public bool TryDeferOrderedWrite(int queueId, ulong address, ReadOnlySpan<byte> source)
         {
-            if (!InCrossQueueOrderWindow(queueId)) return false;
+            if (!InOrderWindow(queueId)) return false;
             var payload = source.ToArray();
             var entry = _guestPublications.AddWrite(queueId, address, (ulong)source.Length, payload);
             try
@@ -139,14 +153,14 @@ internal static unsafe partial class VulkanVideoPresenter
             return true;
         }
 
-        // Queued after the ordering entry, so the scheduler publishes it after the foreign label.
+        // Queued after the label or the ordering entry, so the scheduler publishes it after the label.
         private void RecordDeferredWrite(PendingGuestPublications.Entry entry, byte[] payload)
         {
             try
             {
                 var tick = _scheduler.QueueMemoryPublication(() => PublishGuestEntry(entry, () =>
                 {
-                    if (!_guestMemory.TryWrite(entry.Address, payload))
+                    if (entry.Size != 0 && !_guestMemory.TryWrite(entry.Address, payload))
                         throw SubmissionScheduler.Fatal($"Cannot publish a held-back command write: address=0x{entry.Address:X16}.");
                 }), _guestPublications.PredecessorTick(entry));
                 _guestPublications.Register(entry, tick);
@@ -158,6 +172,21 @@ internal static unsafe partial class VulkanVideoPresenter
                 FailGuestPublications(exception);
                 throw;
             }
+        }
+
+        // A buffer write waits for earlier publications of its range, except for held writes it can take into the stream.
+        private void CompleteGuestPublications(ulong address, ulong size, GuestBufferCache.PublicationAccess access)
+        {
+            if (access == GuestBufferCache.PublicationAccess.BufferWrite && !OnCommandThread &&
+                _guestPublications.TakeHeldWrites(address, size, _bufferCache.CanRecordHeldWrite) is { } writes)
+            {
+                foreach (var (target, payload) in writes) _bufferCache.RecordHeldWrite(target, payload);
+            }
+
+            CompleteOverlappingPublications(address, size,
+                includeLabels: access is GuestBufferCache.PublicationAccess.Write or GuestBufferCache.PublicationAccess.BufferWrite or
+                    GuestBufferCache.PublicationAccess.HostRead,
+                skipGpuSlots: access == GuestBufferCache.PublicationAccess.OverlaidRead);
         }
 
         // On hardware a wait on another queue's label passes only after that label lands, so this

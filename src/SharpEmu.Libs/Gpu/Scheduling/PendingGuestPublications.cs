@@ -9,7 +9,7 @@ internal sealed class PendingGuestPublications
     {
         internal readonly int Queue = queue;
         internal readonly ulong Address = address;
-        internal readonly ulong Size = size;
+        internal ulong Size = size;
         internal ulong Tick;
         internal bool Publishing;
         internal bool Registered;
@@ -19,6 +19,12 @@ internal sealed class PendingGuestPublications
         // they take a deferred label, and keep their order after it (ForwardHeldWrites).
         internal bool HeldWrite;
         internal byte[]? Payload;
+        // A held write of whole dwords can be put into a reading buffer, like a dump with a GPU slot.
+        internal bool CanOverlayPayload;
+        // Set once the value is in the persistent buffer over the range, with the registrations it was found under.
+        // Only the render thread uses them.
+        internal bool InOwner;
+        internal long OwnerSerial;
         internal ulong Value;
         // A dump with a GPU slot can be copied into a reading buffer instead of waited for.
         internal long GpuSlot = -1;
@@ -47,6 +53,12 @@ internal sealed class PendingGuestPublications
         _queueEntries[entry.Queue] = _queueEntries.GetValueOrDefault(entry.Queue) + 1;
         _queueNewest[entry.Queue] = entry.Ordinal;
         Index(entry, 1);
+        if (entry.Size != 0)
+        {
+            var last = (entry.Address + entry.Size - 1) >> PageShift;
+            for (var page = entry.Address >> PageShift; page <= last; page++)
+                Volatile.Write(ref _pageOrdinals[FilterSlot(page)], entry.Ordinal);
+        }
         // A worker that sees this ordinal must also see the new range in the overlap filters.
         Volatile.Write(ref _nextOrdinal, entry.Ordinal);
     }
@@ -58,6 +70,21 @@ internal sealed class PendingGuestPublications
     }
     private readonly int[] _pageFilter = new int[1 << PageFilterBits];
     private readonly int[] _regionFilter = new int[1 << PageFilterBits];
+    // The ordinal of the newest publication added over each page, kept after it publishes. Pages that share a slot only
+    // make a range look newer.
+    private readonly long[] _pageOrdinals = new long[1 << PageFilterBits];
+
+    // False when no publication was added over the range after the given ordinal, so none changed or hides its bytes.
+    internal bool MayBeAddedAfter(long ordinal, ulong address, ulong size)
+    {
+        if (size == 0 || address > ulong.MaxValue - size || _failure is not null) return true;
+        var first = address >> PageShift;
+        var last = (address + size - 1) >> PageShift;
+        if (last - first >= 64) return true;
+        for (var page = first; page <= last; page++)
+            if (Volatile.Read(ref _pageOrdinals[FilterSlot(page)]) > ordinal) return true;
+        return false;
+    }
     private int _rangedEntries;
     // Pending dumps are few; resource reads scan this copy without the lock.
     private volatile Entry[] _dumps = [];
@@ -138,7 +165,7 @@ internal sealed class PendingGuestPublications
             foreach (var dump in dumps)
             {
                 if (address >= dump.Address + dump.Size || dump.Address >= address + size) continue;
-                if (skipGpuSlots && dump.GpuSlot >= 0) continue;
+                if (skipGpuSlots && (dump.GpuSlot >= 0 || dump.CanOverlayPayload)) continue;
                 found = true;
                 if (!dump.Publishing) tick = Math.Max(tick, dump.Tick);
             }
@@ -167,7 +194,7 @@ internal sealed class PendingGuestPublications
                 continue;
             }
             rawOverlap = true;
-            if (skipGpuSlots && dump.GpuSlot >= 0) continue;
+            if (skipGpuSlots && (dump.GpuSlot >= 0 || dump.CanOverlayPayload)) continue;
             found = true;
             if (!dump.Publishing) tick = Math.Max(tick, dump.Tick);
         }
@@ -194,13 +221,15 @@ internal sealed class PendingGuestPublications
 
     // The command processor sees deferred label bytes at once; a pending dump hides the range.
     internal bool TryOverlayLabels(ulong address, Span<byte> bytes, out int coveredMask) =>
-        TryOverlayLabels(-1, address, bytes, out coveredMask, out _);
+        TryOverlayLabels(-1, address, bytes, out coveredMask, out _, out _);
 
-    // newestForeign is the newest used label of another queue; the reader must keep its order after it.
+    // newestOwn and newestForeign are the newest used labels of the reader's queue and of another queue; the reader must
+    // keep its order after both.
     internal bool TryOverlayLabels(int readerQueue, ulong address, Span<byte> bytes, out int coveredMask,
-        out Entry? newestForeign)
+        out Entry? newestOwn, out Entry? newestForeign)
     {
         coveredMask = 0;
+        newestOwn = null;
         newestForeign = null;
         var size = (ulong)bytes.Length;
         if (size == 0 || address > ulong.MaxValue - size || !MayOverlap(address, size)) return true;
@@ -219,7 +248,8 @@ internal sealed class PendingGuestPublications
                         return false;
                     }
 
-                    if (entry.Queue != readerQueue) newestForeign = entry;
+                    if (entry.Queue == readerQueue) newestOwn = entry;
+                    else newestForeign = entry;
                     var heldFirst = Math.Max(address, entry.Address);
                     var heldLast = Math.Min(address + size, entry.Address + entry.Size);
                     for (var byteAddress = heldFirst; byteAddress < heldLast; byteAddress++)
@@ -232,7 +262,8 @@ internal sealed class PendingGuestPublications
                     continue;
                 }
 
-                if (readerQueue >= 0 && entry.Queue != readerQueue) newestForeign = entry;
+                if (entry.Queue == readerQueue) newestOwn = entry;
+                else if (readerQueue >= 0) newestForeign = entry;
                 var first = Math.Max(address, entry.Address);
                 var last = Math.Min(address + size, entry.Address + entry.Size);
                 for (var byteAddress = first; byteAddress < last; byteAddress++)
@@ -281,6 +312,9 @@ internal sealed class PendingGuestPublications
 
     internal bool ForwardHeldWrites { get; set; } = DefaultForwardHeldWrites;
 
+    // The limit of vkCmdUpdateBuffer.
+    private const ulong MaxOverlayPayloadBytes = 65536;
+
     internal Entry AddWrite(int queue, ulong address, ulong size, byte[]? payload = null)
     {
         if (size == 0 || address > ulong.MaxValue - size)
@@ -288,10 +322,46 @@ internal sealed class PendingGuestPublications
         lock (_gate)
         {
             ThrowIfFailed();
-            var entry = new Entry(queue, address, size) { HeldWrite = true, Payload = payload };
+            var entry = new Entry(queue, address, size)
+            {
+                HeldWrite = true,
+                Payload = payload,
+                CanOverlayPayload = payload is not null && ((address | size) & 3) == 0 && size <= MaxOverlayPayloadBytes,
+            };
             _entries.Add(entry);
             Track(entry);
             return entry;
+        }
+    }
+
+    // Hands the recorded held writes inside a range over to the GPU work about to write that range: the caller records
+    // them in the stream, so that work need not wait for them, and the CPU still sees neither before the GPU ran. Each
+    // entry stays as an ordering entry. Takes nothing when another publication overlaps the range, and needs a wait then.
+    internal List<(ulong Address, byte[] Payload)>? TakeHeldWrites(ulong address, ulong size, Func<ulong, ulong, bool> canTake)
+    {
+        if (size == 0 || address > ulong.MaxValue - size || _failure is not null || !DumpOverlap(_dumps, address, size, false, out _)) return null;
+        lock (_gate)
+        {
+            List<Entry>? held = null;
+            foreach (var entry in _entries)
+            {
+                if (entry.Size == 0 || !entry.Registered || address >= entry.Address + entry.Size || entry.Address >= address + size) continue;
+                if (!entry.HeldWrite || entry.Payload is null || entry.Publishing || entry.Address < address ||
+                    entry.Address + entry.Size > address + size || !canTake(entry.Address, entry.Size)) return null;
+                (held ??= []).Add(entry);
+            }
+
+            if (held is null) return null;
+            var writes = new List<(ulong, byte[])>(held.Count);
+            foreach (var entry in held)
+            {
+                writes.Add((entry.Address, entry.Payload!));
+                Index(entry, -1);
+                entry.Size = 0;
+                entry.Payload = null;
+            }
+
+            return writes;
         }
     }
 

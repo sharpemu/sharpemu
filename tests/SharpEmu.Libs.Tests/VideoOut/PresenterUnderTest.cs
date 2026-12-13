@@ -88,8 +88,9 @@ internal sealed class PresenterUnderTest : IDisposable
         SetField("_scheduler", Harness.Scheduler);
         SetField("_guestPublications", new PendingGuestPublications());
         Harness.Cache.CompleteGuestPublications = (address, size, access) =>
-            InvokeMethod("CompleteOverlappingPublications", address, size, access is GuestBufferCache.PublicationAccess.Write or GuestBufferCache.PublicationAccess.HostRead,
-                access == GuestBufferCache.PublicationAccess.OverlaidRead);
+            InvokeMethod("CompleteGuestPublications", address, size, access);
+        Harness.Cache.ApplyGuestPublications = () => _ = InvokeMethod("ApplyPendingValuesToOwners");
+        Harness.Cache.ReapplyGuestPublications = (buffer, address, size) => _ = InvokeMethod("ReapplyPendingValues", buffer, address, size);
         Harness.Cache.OverlayGuestPublications = (buffer, offset, address, size) =>
             InvokeMethod("OverlayPendingDumps", buffer, offset, address, size);
         SetField("_relay", Harness.Worker.Relay);
