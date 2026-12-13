@@ -144,7 +144,7 @@ internal static unsafe class SdlGamepadStateReader
     // A trigger past a quarter of its travel is also its digital button.
     public static bool IsTriggerPressed(byte value) => value > 64;
 
-    public static HostGamepadState Read(SDL_Gamepad* gamepad)
+    public static HostGamepadState Read(SDL_Gamepad* gamepad, StickDeadZones deadZones = default)
     {
         var buttons = HostGamepadButtons.None;
         foreach (var (source, target) in ButtonMap)
@@ -167,13 +167,21 @@ internal static unsafe class SdlGamepadStateReader
 
         var battery = 0;
         SDL_GetGamepadPowerInfo(gamepad, &battery);
+        var (leftX, leftY) = StickDeadZone.Apply(
+            SDL_GetGamepadAxis(gamepad, SDL_GamepadAxis.SDL_GAMEPAD_AXIS_LEFTX),
+            SDL_GetGamepadAxis(gamepad, SDL_GamepadAxis.SDL_GAMEPAD_AXIS_LEFTY),
+            deadZones.Left);
+        var (rightX, rightY) = StickDeadZone.Apply(
+            SDL_GetGamepadAxis(gamepad, SDL_GamepadAxis.SDL_GAMEPAD_AXIS_RIGHTX),
+            SDL_GetGamepadAxis(gamepad, SDL_GamepadAxis.SDL_GAMEPAD_AXIS_RIGHTY),
+            deadZones.Right);
         return new HostGamepadState(
             Connected: true,
             Buttons: buttons,
-            LeftX: HostWindowInput.ToStickByte(SDL_GetGamepadAxis(gamepad, SDL_GamepadAxis.SDL_GAMEPAD_AXIS_LEFTX)),
-            LeftY: HostWindowInput.ToStickByte(SDL_GetGamepadAxis(gamepad, SDL_GamepadAxis.SDL_GAMEPAD_AXIS_LEFTY)),
-            RightX: HostWindowInput.ToStickByte(SDL_GetGamepadAxis(gamepad, SDL_GamepadAxis.SDL_GAMEPAD_AXIS_RIGHTX)),
-            RightY: HostWindowInput.ToStickByte(SDL_GetGamepadAxis(gamepad, SDL_GamepadAxis.SDL_GAMEPAD_AXIS_RIGHTY)),
+            LeftX: HostWindowInput.ToStickByte(leftX),
+            LeftY: HostWindowInput.ToStickByte(leftY),
+            RightX: HostWindowInput.ToStickByte(rightX),
+            RightY: HostWindowInput.ToStickByte(rightY),
             LeftTrigger: leftTrigger,
             RightTrigger: rightTrigger,
             Type: MapGamepadType(SDL_GetRealGamepadType(gamepad)),
@@ -227,8 +235,8 @@ internal static unsafe class SdlGamepadStateReader
     }
 
     // The state of the gamepad with its motion sensors and touchpad, as the window and the bridge both sample it.
-    public static HostGamepadState ReadFull(SDL_Gamepad* gamepad, TouchContactIds touchIds) =>
-        Read(gamepad) with
+    public static HostGamepadState ReadFull(SDL_Gamepad* gamepad, TouchContactIds touchIds, StickDeadZones deadZones) =>
+        Read(gamepad, deadZones) with
         {
             Motion = ReadMotion(gamepad),
             Touch = ReadTouch(gamepad, touchIds),

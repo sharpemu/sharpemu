@@ -35,6 +35,7 @@ public sealed unsafe class GamepadBridgeHost : IDisposable
     private readonly GamepadBridgeOutputReader _outputReader;
     private SDL_Gamepad* _gamepad;
     private TouchContactIds _touchIds = new();
+    private StickDeadZones _deadZones;
     private string _gamepadName = string.Empty;
     private long _nextOpenAttempt;
     private long _nextAudioProbe;
@@ -183,7 +184,7 @@ public sealed unsafe class GamepadBridgeHost : IDisposable
             return;
         }
 
-        _section.Memory.WriteInput(SdlGamepadStateReader.ReadFull(_gamepad, _touchIds), _gamepadName);
+        _section.Memory.WriteInput(SdlGamepadStateReader.ReadFull(_gamepad, _touchIds, _deadZones), _gamepadName);
         PublishAudioPads(force: false);
         _outputReader.Poll(_output, _output);
         foreach (var pump in _pcmPumps)
@@ -297,6 +298,7 @@ public sealed unsafe class GamepadBridgeHost : IDisposable
         }
 
         _touchIds = new TouchContactIds();
+        _deadZones = _input.DeadZonesFor(SdlGamepadStateReader.GetGuid(SDL_GetGamepadID(gamepad)));
         _gamepadName = SdlGamepadStateReader.GetName(gamepad);
         SdlGamepadStateReader.EnableSensors(gamepad);
         lock (_gate)

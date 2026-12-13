@@ -15,6 +15,13 @@ public sealed class GamepadProfile
 
     public string? Bindings { get; set; }
 
+    public int LeftDeadZone { get; set; }
+
+    public int RightDeadZone { get; set; }
+
+    [JsonIgnore]
+    public StickDeadZones DeadZones => new(LeftDeadZone / 100f, RightDeadZone / 100f);
+
     [JsonIgnore]
     public string? SdlMapping =>
         string.IsNullOrWhiteSpace(Bindings) ? null : $"{Guid},{Name.Replace(',', ' ')},{Bindings.Trim().TrimEnd(',')},";
@@ -26,6 +33,7 @@ public sealed class InputSettings
 {
     public const string EnvironmentVariable = "SHARPEMU_INPUT";
     public const string KeyboardDevice = "keyboard";
+    public const int MaximumDeadZone = 90;
 
     private static readonly SharpEmuLogger Log = SharpEmuLog.For("Pad");
     private static readonly JsonSerializerOptions SerializerOptions = new()
@@ -70,6 +78,8 @@ public sealed class InputSettings
     public GamepadProfile? Find(string guid) =>
         Gamepads.FirstOrDefault(profile => string.Equals(profile.Guid, guid, StringComparison.OrdinalIgnoreCase));
 
+    public StickDeadZones DeadZonesFor(string? guid) => guid is not null && Find(guid) is { } profile ? profile.DeadZones : default;
+
     public InputSettings Normalize()
     {
         Gamepads = (Gamepads ?? [])
@@ -81,6 +91,8 @@ public sealed class InputSettings
         foreach (var profile in Gamepads)
         {
             profile.Name ??= string.Empty;
+            profile.LeftDeadZone = Math.Clamp(profile.LeftDeadZone, 0, MaximumDeadZone);
+            profile.RightDeadZone = Math.Clamp(profile.RightDeadZone, 0, MaximumDeadZone);
         }
 
         Device = KeyboardOnly ? KeyboardDevice : GamepadProfile.IsValidGuid(Device) ? Device : null;
