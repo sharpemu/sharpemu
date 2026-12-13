@@ -1646,6 +1646,33 @@ SPDX-License-Identifier: GPL-2.0-or-later
                                   HorizontalContentAlignment="Left"
                                   VerticalAlignment="Center" />
                       </local:SettingRow>
+                      <local:SettingRow x:Name="ControllerImmersiveMouseRow"
+                                        Classes="optionRow"
+                                        Label="{Binding [Options.Controllers.ImmersiveMouse.Label], Source={x:Static local:Localization.Instance}}"
+                                        Description="{Binding [Options.Controllers.ImmersiveMouse.Desc], Source={x:Static local:Localization.Instance}}">
+                        <ToggleSwitch x:Name="ControllerImmersiveMouseToggle"
+                                      Classes="optionToggle" />
+                      </local:SettingRow>
+                      <local:SettingRow x:Name="ControllerMouseSensitivityRow"
+                                        Classes="optionRow"
+                                        Label="{Binding [Options.Controllers.MouseSensitivity.Label], Source={x:Static local:Localization.Instance}}"
+                                        Description="{Binding [Options.Controllers.MouseSensitivity.Desc], Source={x:Static local:Localization.Instance}}">
+                        <StackPanel Orientation="Horizontal" Spacing="12">
+                          <Slider x:Name="ControllerMouseSensitivitySlider"
+                                  Classes="appearanceSlider"
+                                  SmallChange="5"
+                                  LargeChange="25"
+                                  IsSnapToTickEnabled="True"
+                                  TickFrequency="5" />
+                          <TextBlock x:Name="ControllerMouseSensitivityText" Classes="sliderValue" />
+                        </StackPanel>
+                      </local:SettingRow>
+                      <local:SettingRow x:Name="ControllerInvertMouseRow"
+                                        Classes="optionRow"
+                                        Label="{Binding [Options.Controllers.InvertMouse.Label], Source={x:Static local:Localization.Instance}}">
+                        <ToggleSwitch x:Name="ControllerInvertMouseToggle"
+                                      Classes="optionToggle" />
+                      </local:SettingRow>
                       <local:SettingRow x:Name="ControllerMappingRow"
                                         Classes="optionRow"
                                         Label="{Binding [Options.Controllers.Mapping.Label], Source={x:Static local:Localization.Instance}}">

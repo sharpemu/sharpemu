@@ -253,11 +253,11 @@ public static class ControllerMapping
     }
 
     public static int[] KeysOf(InputSettings settings, string element) =>
-        settings.Keyboard is { } keyboard && keyboard.TryGetValue(element, out var keys) ? keys : KeyboardLayout.DefaultKeys[element];
+        settings.Keyboard is { } keyboard && keyboard.TryGetValue(element, out var keys) ? keys : KeyboardLayout.DefaultKeysFor(settings.ImmersiveMouse)[element];
 
     public static void SetKeys(InputSettings settings, string element, int[] keys)
     {
-        settings.Keyboard ??= KeyboardLayout.DefaultKeys.ToDictionary(entry => entry.Key, entry => entry.Value, StringComparer.Ordinal);
+        settings.Keyboard ??= KeyboardLayout.DefaultKeysFor(settings.ImmersiveMouse).ToDictionary(entry => entry.Key, entry => entry.Value, StringComparer.Ordinal);
         settings.Keyboard[element] = keys;
     }
 
@@ -521,8 +521,28 @@ public static class ControllerMapping
                 _ => null,
             };
 
+    public static (int Key, bool Down)? MouseButtonKey(PointerUpdateKind kind) => kind switch
+    {
+        PointerUpdateKind.LeftButtonPressed => (KeyboardLayout.LeftMouseButton, true),
+        PointerUpdateKind.LeftButtonReleased => (KeyboardLayout.LeftMouseButton, false),
+        PointerUpdateKind.RightButtonPressed => (KeyboardLayout.RightMouseButton, true),
+        PointerUpdateKind.RightButtonReleased => (KeyboardLayout.RightMouseButton, false),
+        PointerUpdateKind.MiddleButtonPressed => (KeyboardLayout.MiddleMouseButton, true),
+        PointerUpdateKind.MiddleButtonReleased => (KeyboardLayout.MiddleMouseButton, false),
+        PointerUpdateKind.XButton1Pressed => (KeyboardLayout.BackMouseButton, true),
+        PointerUpdateKind.XButton1Released => (KeyboardLayout.BackMouseButton, false),
+        PointerUpdateKind.XButton2Pressed => (KeyboardLayout.ForwardMouseButton, true),
+        PointerUpdateKind.XButton2Released => (KeyboardLayout.ForwardMouseButton, false),
+        _ => null,
+    };
+
     public static string KeyName(int key) => key switch
     {
+        KeyboardLayout.LeftMouseButton => Localization.Instance.Get("Options.Controllers.Mouse.Left"),
+        KeyboardLayout.RightMouseButton => Localization.Instance.Get("Options.Controllers.Mouse.Right"),
+        KeyboardLayout.MiddleMouseButton => Localization.Instance.Get("Options.Controllers.Mouse.Middle"),
+        KeyboardLayout.BackMouseButton => Localization.Instance.Get("Options.Controllers.Mouse.Back"),
+        KeyboardLayout.ForwardMouseButton => Localization.Instance.Get("Options.Controllers.Mouse.Forward"),
         >= 0x41 and <= 0x5A or >= 0x30 and <= 0x39 => ((char)key).ToString(),
         >= 0x70 and <= 0x87 => $"F{(key - 0x6F).ToString(CultureInfo.InvariantCulture)}",
         >= 0x60 and <= 0x69 => $"Num {(key - 0x60).ToString(CultureInfo.InvariantCulture)}",

@@ -1,9 +1,11 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
+using Avalonia.VisualTree;
 using SharpEmu.Libs.Pad;
 
 namespace SharpEmu.GUI;
@@ -33,7 +35,7 @@ public partial class ControllerCaptureDialog : SheetView
         CancelButton.Click += (_, _) => Close();
     }
 
-    public ControllerCaptureDialog(ControllerInput input, string deviceName, IEnumerable<int> heldKeys, bool acceptsKeys) : this()
+    public ControllerCaptureDialog(ControllerInput input, string deviceName, IEnumerable<int> heldKeys, bool acceptsKeys, bool acceptsMouse = false) : this()
     {
         _kind = input.Kind;
         var localization = Localization.Instance;
@@ -63,6 +65,14 @@ public partial class ControllerCaptureDialog : SheetView
             _heldKeys.UnionWith(heldKeys);
             AddHandler(KeyDownEvent, OnCaptureKeyDown, RoutingStrategies.Tunnel, handledEventsToo: true);
             AddHandler(KeyUpEvent, OnCaptureKeyUp, RoutingStrategies.Tunnel, handledEventsToo: true);
+        }
+
+        if (acceptsMouse)
+        {
+            MousePromptText.IsVisible = true;
+            MousePromptText.Text = localization.Get("Options.Controllers.Capture.Mouse");
+            AddHandler(PointerPressedEvent, OnCapturePointer, RoutingStrategies.Tunnel, handledEventsToo: true);
+            AddHandler(PointerReleasedEvent, OnCapturePointer, RoutingStrategies.Tunnel, handledEventsToo: true);
         }
     }
 
@@ -127,8 +137,39 @@ public partial class ControllerCaptureDialog : SheetView
     private void OnCaptureKeyDown(object? sender, KeyEventArgs e)
     {
         e.Handled = true;
-        if (!IsOpen || ControllerMapping.VirtualKey(e.Key, e.PhysicalKey) is not { } key ||
-            _heldKeys.Contains(key) || KeyboardLayout.ReservedKeys.Contains(key) || key == _firstKey)
+        if (ControllerMapping.VirtualKey(e.Key, e.PhysicalKey) is { } key)
+        {
+            CaptureKey(key);
+        }
+    }
+
+    private void OnCapturePointer(object? sender, PointerEventArgs e)
+    {
+        if (e.Pointer.Type != PointerType.Mouse ||
+            ControllerMapping.MouseButtonKey(e.GetCurrentPoint(this).Properties.PointerUpdateKind) is not { } change)
+        {
+            return;
+        }
+
+        if (!change.Down)
+        {
+            _heldKeys.Remove(change.Key);
+            return;
+        }
+
+        if (change.Key == KeyboardLayout.LeftMouseButton &&
+            (e.Source as Visual)?.FindAncestorOfType<Button>(includeSelf: true) is not null)
+        {
+            return;
+        }
+
+        e.Handled = true;
+        CaptureKey(change.Key);
+    }
+
+    private void CaptureKey(int key)
+    {
+        if (!IsOpen || _heldKeys.Contains(key) || KeyboardLayout.ReservedKeys.Contains(key) || key == _firstKey)
         {
             return;
         }

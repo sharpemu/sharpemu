@@ -81,8 +81,15 @@ public partial class MainWindow
         ControllerResetButton.Click += (_, _) => ResetEditedMapping();
         ControllerLeftDeadZoneSlider.ValueChanged += (_, _) => SetDeadZone(left: true, ControllerLeftDeadZoneSlider.Value);
         ControllerRightDeadZoneSlider.ValueChanged += (_, _) => SetDeadZone(left: false, ControllerRightDeadZoneSlider.Value);
+        ControllerMouseSensitivitySlider.Minimum = InputSettings.MinimumMouseSensitivity;
+        ControllerMouseSensitivitySlider.Maximum = InputSettings.MaximumMouseSensitivity;
+        ControllerImmersiveMouseToggle.IsCheckedChanged += (_, _) => SetImmersiveMouse(ControllerImmersiveMouseToggle.IsChecked == true);
+        ControllerMouseSensitivitySlider.ValueChanged += (_, _) => SetMouseSensitivity(ControllerMouseSensitivitySlider.Value);
+        ControllerInvertMouseToggle.IsCheckedChanged += (_, _) => SetInvertMouse(ControllerInvertMouseToggle.IsChecked == true);
         AddHandler(KeyDownEvent, (_, e) => TrackPressedKey(e, down: true), RoutingStrategies.Tunnel, handledEventsToo: true);
         AddHandler(KeyUpEvent, (_, e) => TrackPressedKey(e, down: false), RoutingStrategies.Tunnel, handledEventsToo: true);
+        AddHandler(PointerPressedEvent, (_, e) => TrackPressedMouseButton(e), RoutingStrategies.Tunnel, handledEventsToo: true);
+        AddHandler(PointerReleasedEvent, (_, e) => TrackPressedMouseButton(e), RoutingStrategies.Tunnel, handledEventsToo: true);
         ControllerTestButton.Click += (_, _) => ToggleInputTest();
         AddHandler(KeyDownEvent, OnInputTestKey, RoutingStrategies.Tunnel);
         AddHandler(KeyUpEvent, OnInputTestKey, RoutingStrategies.Tunnel);
@@ -160,6 +167,24 @@ public partial class MainWindow
         else
         {
             _pressedKeys.Remove(key);
+        }
+    }
+
+    private void TrackPressedMouseButton(PointerEventArgs e)
+    {
+        if (!Input.ImmersiveMouse || e.Pointer.Type != PointerType.Mouse ||
+            ControllerMapping.MouseButtonKey(e.GetCurrentPoint(this).Properties.PointerUpdateKind) is not { } change)
+        {
+            return;
+        }
+
+        if (change.Down)
+        {
+            _pressedKeys.Add(change.Key);
+        }
+        else
+        {
+            _pressedKeys.Remove(change.Key);
         }
     }
 
@@ -393,6 +418,12 @@ public partial class MainWindow
         var testing = _inputTest is not null;
         ControllerResetButton.IsEnabled = !testing && (keyboard ? Input.Keyboard is not null : profile is not null);
         ControllerDeviceBox.IsEnabled = !testing;
+        ControllerImmersiveMouseToggle.IsEnabled = !testing;
+        ControllerMouseSensitivityRow.IsVisible = Input.ImmersiveMouse;
+        ControllerMouseSensitivitySlider.IsEnabled = !testing;
+        ControllerInvertMouseRow.IsVisible = Input.ImmersiveMouse;
+        ControllerInvertMouseToggle.IsEnabled = !testing;
+        ControllerMouseSensitivityText.Text = $"{Input.MouseSensitivity}%";
         ControllerTestRow.IsVisible = editing;
         ControllerTestButtonLabel.Text = localization.Get(testing ? "Options.Controllers.Test.Stop" : "Options.Controllers.Test.Start");
         ControllerTestPanel.IsVisible = testing;
@@ -405,6 +436,9 @@ public partial class MainWindow
         _controllerControlsUpdating = true;
         ControllerLeftDeadZoneSlider.Value = profile?.LeftDeadZone ?? 0;
         ControllerRightDeadZoneSlider.Value = profile?.RightDeadZone ?? 0;
+        ControllerImmersiveMouseToggle.IsChecked = Input.ImmersiveMouse;
+        ControllerMouseSensitivitySlider.Value = Input.MouseSensitivity;
+        ControllerInvertMouseToggle.IsChecked = Input.InvertMouseY;
         _controllerControlsUpdating = false;
         ControllerLeftDeadZoneText.Text = $"{profile?.LeftDeadZone ?? 0}%";
         ControllerRightDeadZoneText.Text = $"{profile?.RightDeadZone ?? 0}%";
@@ -468,12 +502,14 @@ public partial class MainWindow
             return;
         }
 
+        var acceptsKeys = keyboard || ControllerMapping.KeyElements(input.Element).Count > 0;
         var controller = _editedController;
         var dialog = new ControllerCaptureDialog(
             input,
             keyboard ? Localization.Instance.Get("Options.Controllers.Device.Keyboard") : controller!.Value.Name,
             _pressedKeys.ToArray(),
-            acceptsKeys: keyboard || ControllerMapping.KeyElements(input.Element).Count > 0);
+            acceptsKeys,
+            acceptsMouse: acceptsKeys && Input.ImmersiveMouse);
         _controllerCapture = dialog;
         _controllerCaptureId = keyboard ? null : controller!.Value.Id;
         try
@@ -571,12 +607,63 @@ public partial class MainWindow
         }
 
         ControllerMapping.SetKeys(Input, input.Element, key is { } bound ? [bound] : []);
-        if (Input.Keyboard!.All(entry => KeyboardLayout.DefaultKeys[entry.Key].SequenceEqual(entry.Value)))
+        var defaults = KeyboardLayout.DefaultKeysFor(Input.ImmersiveMouse);
+        if (Input.Keyboard!.All(entry => defaults[entry.Key].SequenceEqual(entry.Value)))
         {
             Input.Keyboard = null;
         }
 
         OnInputMappingsChanged(controllerMappings: false);
+    }
+
+    private void SetImmersiveMouse(bool enabled)
+    {
+        if (_controllerControlsUpdating || Input.ImmersiveMouse == enabled)
+        {
+            return;
+        }
+
+        Input.ImmersiveMouse = enabled;
+        if (enabled && Input.Keyboard is { } keyboard &&
+            !keyboard.Values.Any(keys => keys.Any(KeyboardLayout.MouseButtons.Contains)))
+        {
+            foreach (var (element, mouseButtons) in KeyboardLayout.ImmersiveMouseKeys)
+            {
+                keyboard[element] = [.. ControllerMapping.KeysOf(Input, element), .. mouseButtons];
+            }
+        }
+
+        if (!enabled)
+        {
+            _pressedKeys.ExceptWith(KeyboardLayout.MouseButtons);
+        }
+
+        ScheduleSettingsSave();
+        RefreshControllerMappingTexts();
+    }
+
+    private void SetMouseSensitivity(double value)
+    {
+        var percent = (int)Math.Round(value);
+        if (_controllerControlsUpdating || percent == Input.MouseSensitivity)
+        {
+            return;
+        }
+
+        Input.MouseSensitivity = percent;
+        ControllerMouseSensitivityText.Text = $"{percent}%";
+        ScheduleSettingsSave();
+    }
+
+    private void SetInvertMouse(bool inverted)
+    {
+        if (_controllerControlsUpdating || Input.InvertMouseY == inverted)
+        {
+            return;
+        }
+
+        Input.InvertMouseY = inverted;
+        ScheduleSettingsSave();
     }
 
     private void SetDeadZone(bool left, double value)
