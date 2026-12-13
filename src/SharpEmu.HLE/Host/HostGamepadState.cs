@@ -31,6 +31,8 @@ public enum HostGamepadButtons : uint
     Create = 1 << 16,
     Ps = 1 << 17,
     Mic = 1 << 18,
+    TouchPadLeft = 1 << 19,
+    TouchPadRight = 1 << 20,
 }
 
 public enum HostGamepadType : byte
@@ -89,7 +91,8 @@ public readonly record struct HostGamepadState(
     HostGamepadConnection Connection = HostGamepadConnection.Unknown,
     HostMotionState Motion = default,
     HostTouchState Touch = default,
-    byte BatteryPercent = 0);
+    byte BatteryPercent = 0,
+    byte InputProfile = 0);
 
 /// <summary>A complete 11-byte DualSense adaptive-trigger command.</summary>
 public readonly record struct HostAdaptiveTriggerEffect(

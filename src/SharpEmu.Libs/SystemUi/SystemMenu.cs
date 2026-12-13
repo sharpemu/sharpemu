@@ -17,7 +17,16 @@ internal enum SystemMenuAction
     Screenshot,
     Fullscreen,
     Performance,
+    Controls,
     Quit,
+}
+
+internal enum SystemMenuPointer
+{
+    Move,
+    Click,
+    WheelUp,
+    WheelDown,
 }
 
 internal static class SystemMenu
@@ -36,6 +45,8 @@ internal static class SystemMenu
     private const uint MenuShortcutButtons = OrbisPadButton.L1 | OrbisPadButton.R1 | OrbisPadButton.R3;
     private const uint StickLeft = 0x10000000;
     private const uint StickRight = 0x20000000;
+    private const uint StickUp = 0x40000000;
+    private const uint StickDown = 0x08000000;
     private const byte StickLow = 64;
     private const byte StickHigh = 192;
     private const byte DimScale = 64;
@@ -52,6 +63,7 @@ internal static class SystemMenu
         SystemMenuAction.Screenshot,
         SystemMenuAction.Fullscreen,
         SystemMenuAction.Performance,
+        SystemMenuAction.Controls,
         SystemMenuAction.Quit,
     ];
 
@@ -65,6 +77,10 @@ internal static class SystemMenu
     private static CapturedFrame? _frame;
     private static int _focus;
     private static bool _confirmQuit;
+    private static bool _controlsOpen;
+    private static int _controlFocus;
+    private static int _shownVersion;
+    private static LiveInputSettings.ActiveController? _shownController;
     private static long _sequence;
     private static uint _previousButtons;
     private static long? _menuHoldSince;
@@ -84,6 +100,8 @@ internal static class SystemMenu
         Open,
         Quitting,
     }
+
+    internal static bool IsOpen => _state == MenuState.Open;
 
     internal static CapturedFrame? FrozenFrame => _state is MenuState.Open or MenuState.Quitting ? _frame : null;
 
@@ -142,6 +160,7 @@ internal static class SystemMenu
         _openingSince = Stopwatch.GetTimestamp();
         _focus = 0;
         _confirmQuit = false;
+        _controlsOpen = false;
         VulkanVideoPresenter.RequestFrameCapture(CapturedCallback);
         Console.Error.WriteLine("[LOADER][INFO] system_menu.opening");
     }
@@ -244,11 +263,17 @@ internal static class SystemMenu
         {
             switch (key)
             {
-                case KeyLeft or KeyUp:
-                    changed |= Move(-1);
+                case KeyLeft:
+                    changed |= _controlsOpen ? Adjust(-1) : Move(-1);
                     break;
-                case KeyRight or KeyDown:
-                    changed |= Move(1);
+                case KeyRight:
+                    changed |= _controlsOpen ? Adjust(1) : Move(1);
+                    break;
+                case KeyUp:
+                    changed |= _controlsOpen ? MoveControl(-1) : Move(-1);
+                    break;
+                case KeyDown:
+                    changed |= _controlsOpen ? MoveControl(1) : Move(1);
                     break;
                 case KeyEnter or KeySpace or KeyZ:
                     Activate();
@@ -286,13 +311,21 @@ internal static class SystemMenu
             }
             else if ((pressed & (OrbisPadButton.Left | StickLeft)) != 0)
             {
-                changed |= Move(-1);
+                changed |= _controlsOpen ? Adjust(-1) : Move(-1);
                 Arm(-1, now);
             }
             else if ((pressed & (OrbisPadButton.Right | StickRight)) != 0)
             {
-                changed |= Move(1);
+                changed |= _controlsOpen ? Adjust(1) : Move(1);
                 Arm(1, now);
+            }
+            else if (_controlsOpen && (pressed & (OrbisPadButton.Up | StickUp)) != 0)
+            {
+                changed |= MoveControl(-1);
+            }
+            else if (_controlsOpen && (pressed & (OrbisPadButton.Down | StickDown)) != 0)
+            {
+                changed |= MoveControl(1);
             }
 
             if (_state != MenuState.Open)
@@ -311,13 +344,110 @@ internal static class SystemMenu
         else if (now >= _repeatAt)
         {
             _repeatAt = now + RepeatTicks;
-            changed |= Move(held);
+            changed |= _controlsOpen ? Adjust(held) : Move(held);
         }
 
+        changed |= _controlsOpen && (LiveInputSettings.Version != _shownVersion || LiveInputSettings.Controller != _shownController);
         if (changed)
         {
             Publish();
         }
+    }
+
+    internal static void Pointer(SystemMenuPointer action, float x, float y, float windowWidth, float windowHeight)
+    {
+        if (_state != MenuState.Open || _confirmQuit ||
+            SystemMenuLayer.Instance.HitTest(x, y, windowWidth, windowHeight) is not { } hit)
+        {
+            return;
+        }
+
+        var changed = false;
+        if (hit.Kind == SystemMenuHitKind.Tile)
+        {
+            if (_controlsOpen || hit.Index >= Actions.Length)
+            {
+                return;
+            }
+
+            changed = _focus != hit.Index;
+            _focus = hit.Index;
+            if (action == SystemMenuPointer.Click)
+            {
+                Activate();
+                changed = true;
+            }
+        }
+        else if (_controlsOpen)
+        {
+            changed = _controlFocus != hit.Index;
+            _controlFocus = hit.Index;
+            changed |= (action, hit.Kind) switch
+            {
+                (SystemMenuPointer.Click, SystemMenuHitKind.Decrease) => Adjust(-1),
+                (SystemMenuPointer.Click, SystemMenuHitKind.Increase) => Adjust(1),
+                (SystemMenuPointer.Click, _) when SystemMenuControls.IsToggle(FocusedControl()) => Adjust(0),
+                (SystemMenuPointer.WheelUp, _) => Adjust(1),
+                (SystemMenuPointer.WheelDown, _) => Adjust(-1),
+                _ => false,
+            };
+        }
+
+        if (changed && _state == MenuState.Open)
+        {
+            Publish();
+        }
+    }
+
+    private static bool MoveControl(int delta)
+    {
+        var count = SystemMenuControls.Available(LiveInputSettings.Controller).Count;
+        var focus = Math.Clamp(_controlFocus + delta, 0, count - 1);
+        if (focus == _controlFocus)
+        {
+            return false;
+        }
+
+        _controlFocus = focus;
+        return true;
+    }
+
+    private static SystemMenuControl FocusedControl()
+    {
+        var controls = SystemMenuControls.Available(LiveInputSettings.Controller);
+        _controlFocus = Math.Clamp(_controlFocus, 0, controls.Count - 1);
+        return controls[_controlFocus];
+    }
+
+    private static bool Adjust(int delta)
+    {
+        if (SystemMenuControls.Adjust(LiveInputSettings.Current, FocusedControl(), delta, LiveInputSettings.Controller) is not { } next)
+        {
+            return false;
+        }
+
+        LiveInputSettings.Apply(next, sendToLauncher: true);
+        return true;
+    }
+
+    private static SystemMenuControlRow[] ControlRows()
+    {
+        var settings = LiveInputSettings.Current;
+        var controller = LiveInputSettings.Controller;
+        var controls = SystemMenuControls.Available(controller);
+        _controlFocus = Math.Clamp(_controlFocus, 0, controls.Count - 1);
+        var rows = new SystemMenuControlRow[controls.Count];
+        for (var index = 0; index < rows.Length; index++)
+        {
+            var control = controls[index];
+            rows[index] = new SystemMenuControlRow(
+                SystemMenuLayer.Text(control.ToString()),
+                SystemMenuControls.Value(settings, control, controller),
+                SystemMenuControls.IsToggle(control),
+                SystemMenuControls.IsOn(settings, control));
+        }
+
+        return rows;
     }
 
     private static void Arm(int direction, long now)
@@ -351,6 +481,12 @@ internal static class SystemMenu
             return;
         }
 
+        if (_controlsOpen)
+        {
+            Adjust(0);
+            return;
+        }
+
         switch (Actions[_focus])
         {
             case SystemMenuAction.Resume:
@@ -365,6 +501,10 @@ internal static class SystemMenu
             case SystemMenuAction.Performance:
                 PerfOverlay.Toggle();
                 break;
+            case SystemMenuAction.Controls:
+                _controlsOpen = true;
+                _controlFocus = 0;
+                break;
             case SystemMenuAction.Quit:
                 _confirmQuit = true;
                 break;
@@ -376,6 +516,12 @@ internal static class SystemMenu
         if (_confirmQuit)
         {
             _confirmQuit = false;
+            return;
+        }
+
+        if (_controlsOpen)
+        {
+            _controlsOpen = false;
             return;
         }
 
@@ -393,6 +539,8 @@ internal static class SystemMenu
 
     private static void Publish()
     {
+        _shownVersion = LiveInputSettings.Version;
+        _shownController = LiveInputSettings.Controller;
         var fullscreen = _isFullscreen?.Invoke() ?? false;
         var performance = PerfOverlay.Enabled;
         var tiles = new SystemMenuTile[Actions.Length];
@@ -410,13 +558,15 @@ internal static class SystemMenu
                 SystemMenuAction.Performance => new SystemMenuTile(OverlayIcon.Performance,
                     SystemMenuLayer.Text("Performance"), SystemMenuLayer.Text(performance ? "On" : "Off"),
                     performance),
+                SystemMenuAction.Controls => new SystemMenuTile(OverlayIcon.Controls, SystemMenuLayer.Text("Controls"), null,
+                    false),
                 _ => new SystemMenuTile(OverlayIcon.Exit, SystemMenuLayer.Text("Quit"), null, false),
             };
         }
 
         var (title, iconPath) = Application.Value;
         SystemMenuLayer.Instance.Show(new SystemMenuView(title, iconPath, tiles, _focus, _scheme, _confirmQuit,
-            _state == MenuState.Quitting));
+            _state == MenuState.Quitting, _controlsOpen ? ControlRows() : null, _controlFocus));
     }
 
     private static PausedFrame Backdrop(CapturedFrame? frame)
@@ -460,6 +610,16 @@ internal static class SystemMenu
         if (state.ControllerLeftX > StickHigh)
         {
             mask |= StickRight;
+        }
+
+        if (state.ControllerLeftY < StickLow)
+        {
+            mask |= StickUp;
+        }
+
+        if (state.ControllerLeftY > StickHigh)
+        {
+            mask |= StickDown;
         }
 
         return mask;

@@ -107,6 +107,8 @@ public sealed class GuiSettings
 
     public bool RunInSandboxChosenByUser { get; set; }
 
+    public SharpEmu.Libs.Pad.InputSettings Input { get; set; } = new();
+
     /// <summary>
     /// Discord application ID used for Rich Presence; the default is the
     /// SharpEmu application. Override to rebrand what Discord shows as
@@ -151,6 +153,7 @@ public sealed class GuiSettings
 
         settings.GameFolders = FilterNullOrEmpty(settings.GameFolders);
         settings.ExcludedGames = FilterNullOrEmpty(settings.ExcludedGames);
+        settings.Input = (settings.Input ?? new SharpEmu.Libs.Pad.InputSettings()).Normalize();
         settings.Language ??= "en";
         settings.GnmTrophyKey = GnmTrophyPackageReader.TryNormalizeKey(settings.GnmTrophyKey, out var trophyKey)
             ? trophyKey : string.Empty;

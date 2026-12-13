@@ -55,6 +55,9 @@ internal sealed class GamepadBridgeClient : IDisposable
 
     public bool TryReadState(out HostGamepadState state, out string? name) => Memory.TryReadInput(out state, out name);
 
+    public bool TryReadState(out HostGamepadState state, out string? name, out BridgeControllerGuid guid) =>
+        Memory.TryReadInput(out state, out name, out guid);
+
     /// <summary>Copies the events since the last call, in order; 0 when there are none.</summary>
     public int ReadEvents(Span<BridgeEvent> destination) => Memory.ReadEvents(ref _readIndex, destination);
 
