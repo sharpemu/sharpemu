@@ -513,7 +513,7 @@
   "Options.Controllers.Capture.SecondKeyX": "İndi sağ üçün klavişi basın.",
   "Options.Controllers.Capture.SecondKeyY": "İndi aşağı üçün klavişi basın.",
   "Options.Controllers.ImmersiveMouse.Label": "İmmersiv klaviatura və siçan",
-  "Options.Controllers.ImmersiveMouse.Desc": "Siçan kameranı sağ çubuq vasitəsilə fırladır, siçan düymələri isə klavişlər kimi təyin edilə bilər (standart olaraq sol klik = R2, sağ klik = L2, orta klik = R3). Oyunda kursor pəncərədə qalır; onu azad etmək üçün sistem menyusunu (F3) açın və ya başqa pəncərəyə keçin.",
+  "Options.Controllers.ImmersiveMouse.Desc": "Siçan kameranı sağ çubuq vasitəsilə fırladır, siçan düymələri isə klavişlər kimi təyin edilə bilər (standart olaraq sol klik = R2, sağ klik = L2, orta klik = R3). Oyunda kursor pəncərədə qalır; onu azad etmək üçün sistem menyusunu (F3) açın və ya başqa pəncərəyə keçin. Oyunun öz kamera həssaslığı ayarı siçanın nə qədər sürətlə fırlada biləcəyini məhdudlaşdırır; fırlanma yavaş görünürsə, onu oyunda artırın.",
   "Options.Controllers.MouseSensitivity.Label": "Siçanın həssaslığı",
   "Options.Controllers.MouseSensitivity.Desc": "Müəyyən siçan sürətində sağ çubuğun nə qədər hərəkət etdiyi.",
   "Options.Controllers.InvertMouse.Label": "Siçanın şaquli oxunu tərsinə çevir",

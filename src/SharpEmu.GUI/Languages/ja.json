@@ -323,7 +323,7 @@
   "Options.Controllers.Capture.SecondKeyX": "次に右のキーを押してください。",
   "Options.Controllers.Capture.SecondKeyY": "次に下のキーを押してください。",
   "Options.Controllers.ImmersiveMouse.Label": "没入型キーボードとマウス",
-  "Options.Controllers.ImmersiveMouse.Desc": "マウスで右スティックを操作してカメラを回せます。マウスボタンもキーと同じように割り当てられます（初期設定は左クリック = R2、右クリック = L2、中クリック = R3）。ゲーム中はカーソルがウィンドウ内に固定されます。解除するにはシステムメニュー（F3）を開くか、別のウィンドウに切り替えてください。",
+  "Options.Controllers.ImmersiveMouse.Desc": "マウスで右スティックを操作してカメラを回せます。マウスボタンもキーと同じように割り当てられます（初期設定は左クリック = R2、右クリック = L2、中クリック = R3）。ゲーム中はカーソルがウィンドウ内に固定されます。解除するにはシステムメニュー（F3）を開くか、別のウィンドウに切り替えてください。ゲーム側のカメラ感度設定によって、マウスで回せる速さの上限が決まります。回転が遅いと感じたらゲーム内で上げてください。",
   "Options.Controllers.MouseSensitivity.Label": "マウス感度",
   "Options.Controllers.MouseSensitivity.Desc": "マウスの速さに対して右スティックがどれだけ動くかを設定します。",
   "Options.Controllers.InvertMouse.Label": "マウスの上下を反転",

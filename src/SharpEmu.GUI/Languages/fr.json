@@ -338,7 +338,7 @@
   "Options.Controllers.Capture.SecondKeyX": "Appuyez maintenant sur la touche pour la droite.",
   "Options.Controllers.Capture.SecondKeyY": "Appuyez maintenant sur la touche pour le bas.",
   "Options.Controllers.ImmersiveMouse.Label": "Clavier et souris immersifs",
-  "Options.Controllers.ImmersiveMouse.Desc": "La souris tourne la caméra via le joystick droit, et ses boutons s’assignent comme des touches (par défaut, clic gauche = R2, clic droit = L2, clic du milieu = R3). En jeu, le curseur reste dans la fenêtre ; ouvrez le menu système (F3) ou changez de fenêtre pour le libérer.",
+  "Options.Controllers.ImmersiveMouse.Desc": "La souris tourne la caméra via le joystick droit, et ses boutons s’assignent comme des touches (par défaut, clic gauche = R2, clic droit = L2, clic du milieu = R3). En jeu, le curseur reste dans la fenêtre ; ouvrez le menu système (F3) ou changez de fenêtre pour le libérer. Le réglage de sensibilité de la caméra du jeu limite la vitesse à laquelle la souris peut tourner ; augmentez-le dans le jeu si la rotation semble lente.",
   "Options.Controllers.MouseSensitivity.Label": "Sensibilité de la souris",
   "Options.Controllers.MouseSensitivity.Desc": "Amplitude du joystick droit pour une vitesse de souris donnée.",
   "Options.Controllers.InvertMouse.Label": "Inverser l’axe vertical de la souris",

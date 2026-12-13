@@ -323,7 +323,7 @@
   "Options.Controllers.Capture.SecondKeyX": "Tryk nu på tasten for højre.",
   "Options.Controllers.Capture.SecondKeyY": "Tryk nu på tasten for ned.",
   "Options.Controllers.ImmersiveMouse.Label": "Immersivt tastatur og mus",
-  "Options.Controllers.ImmersiveMouse.Desc": "Musen drejer kameraet via højre stick, og museknapper kan tildeles som taster (som standard venstreklik = R2, højreklik = L2 og midterklik = R3). I spillet bliver markøren i vinduet; åbn systemmenuen (F3) eller skift vindue for at frigøre den.",
+  "Options.Controllers.ImmersiveMouse.Desc": "Musen drejer kameraet via højre stick, og museknapper kan tildeles som taster (som standard venstreklik = R2, højreklik = L2 og midterklik = R3). I spillet bliver markøren i vinduet; åbn systemmenuen (F3) eller skift vindue for at frigøre den. Spillets egen kamerafølsomhed begrænser, hvor hurtigt musen kan dreje; hæv den i spillet, hvis drejningen føles langsom.",
   "Options.Controllers.MouseSensitivity.Label": "Musefølsomhed",
   "Options.Controllers.MouseSensitivity.Desc": "Hvor langt højre stick bevæger sig ved en given musehastighed.",
   "Options.Controllers.InvertMouse.Label": "Inverter musens lodrette akse",

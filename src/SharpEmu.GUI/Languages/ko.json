@@ -323,7 +323,7 @@
   "Options.Controllers.Capture.SecondKeyX": "이제 오른쪽 키를 누르세요.",
   "Options.Controllers.Capture.SecondKeyY": "이제 아래쪽 키를 누르세요.",
   "Options.Controllers.ImmersiveMouse.Label": "몰입형 키보드 및 마우스",
-  "Options.Controllers.ImmersiveMouse.Desc": "마우스로 오른쪽 스틱을 움직여 카메라를 돌리며, 마우스 버튼도 키처럼 지정할 수 있습니다(기본값: 왼쪽 클릭 = R2, 오른쪽 클릭 = L2, 가운데 클릭 = R3). 게임 중에는 커서가 창 안에 고정됩니다. 해제하려면 시스템 메뉴(F3)를 열거나 다른 창으로 전환하세요.",
+  "Options.Controllers.ImmersiveMouse.Desc": "마우스로 오른쪽 스틱을 움직여 카메라를 돌리며, 마우스 버튼도 키처럼 지정할 수 있습니다(기본값: 왼쪽 클릭 = R2, 오른쪽 클릭 = L2, 가운데 클릭 = R3). 게임 중에는 커서가 창 안에 고정됩니다. 해제하려면 시스템 메뉴(F3)를 열거나 다른 창으로 전환하세요. 게임 자체의 카메라 감도 설정이 마우스로 돌릴 수 있는 속도를 제한합니다. 회전이 느리게 느껴지면 게임에서 높이세요.",
   "Options.Controllers.MouseSensitivity.Label": "마우스 감도",
   "Options.Controllers.MouseSensitivity.Desc": "마우스 속도에 따라 오른쪽 스틱이 움직이는 정도입니다.",
   "Options.Controllers.InvertMouse.Label": "마우스 세로축 반전",

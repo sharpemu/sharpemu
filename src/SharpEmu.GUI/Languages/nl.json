@@ -323,7 +323,7 @@
   "Options.Controllers.Capture.SecondKeyX": "Druk nu op de toets voor rechts.",
   "Options.Controllers.Capture.SecondKeyY": "Druk nu op de toets voor omlaag.",
   "Options.Controllers.ImmersiveMouse.Label": "Immersief toetsenbord en muis",
-  "Options.Controllers.ImmersiveMouse.Desc": "De muis draait de camera via de rechterstick, en muisknoppen zijn net als toetsen toe te wijzen (standaard linksklik = R2, rechtsklik = L2, middelklik = R3). In het spel blijft de cursor in het venster; open het systeemmenu (F3) of wissel van venster om hem vrij te geven.",
+  "Options.Controllers.ImmersiveMouse.Desc": "De muis draait de camera via de rechterstick, en muisknoppen zijn net als toetsen toe te wijzen (standaard linksklik = R2, rechtsklik = L2, middelklik = R3). In het spel blijft de cursor in het venster; open het systeemmenu (F3) of wissel van venster om hem vrij te geven. De cameragevoeligheid van het spel zelf bepaalt hoe snel de muis kan draaien; verhoog die in het spel als draaien traag aanvoelt.",
   "Options.Controllers.MouseSensitivity.Label": "Muisgevoeligheid",
   "Options.Controllers.MouseSensitivity.Desc": "Hoe ver de rechterstick beweegt bij een bepaalde muissnelheid.",
   "Options.Controllers.InvertMouse.Label": "Verticale muisas omkeren",

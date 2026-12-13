@@ -323,7 +323,7 @@
   "Options.Controllers.Capture.SecondKeyX": "Ahora pulsa la tecla para la derecha.",
   "Options.Controllers.Capture.SecondKeyY": "Ahora pulsa la tecla para abajo.",
   "Options.Controllers.ImmersiveMouse.Label": "Teclado y ratón inmersivos",
-  "Options.Controllers.ImmersiveMouse.Desc": "El ratón gira la cámara mediante la palanca derecha y sus botones se asignan como teclas (por defecto, clic izquierdo = R2, clic derecho = L2 y clic central = R3). En el juego, el cursor se queda en la ventana; abre el menú del sistema (F3) o cambia de ventana para liberarlo.",
+  "Options.Controllers.ImmersiveMouse.Desc": "El ratón gira la cámara mediante la palanca derecha y sus botones se asignan como teclas (por defecto, clic izquierdo = R2, clic derecho = L2 y clic central = R3). En el juego, el cursor se queda en la ventana; abre el menú del sistema (F3) o cambia de ventana para liberarlo. La sensibilidad de cámara del propio juego limita lo rápido que puede girar el ratón; súbela en el juego si el giro resulta lento.",
   "Options.Controllers.MouseSensitivity.Label": "Sensibilidad del ratón",
   "Options.Controllers.MouseSensitivity.Desc": "Cuánto se mueve la palanca derecha para una velocidad del ratón dada.",
   "Options.Controllers.InvertMouse.Label": "Invertir el eje vertical del ratón",

@@ -336,7 +336,7 @@
   "Options.Controllers.Capture.SecondKeyX": "Most nyomd meg a jobbra billentyűt.",
   "Options.Controllers.Capture.SecondKeyY": "Most nyomd meg a le billentyűt.",
   "Options.Controllers.ImmersiveMouse.Label": "Immerzív billentyűzet és egér",
-  "Options.Controllers.ImmersiveMouse.Desc": "Az egér a jobb karon keresztül forgatja a kamerát, és az egérgombok a billentyűkhöz hasonlóan kioszthatók (alapértelmezés szerint bal kattintás = R2, jobb kattintás = L2, középső kattintás = R3). Játék közben a kurzor az ablakban marad; a felszabadításához nyisd meg a rendszermenüt (F3), vagy válts ablakot.",
+  "Options.Controllers.ImmersiveMouse.Desc": "Az egér a jobb karon keresztül forgatja a kamerát, és az egérgombok a billentyűkhöz hasonlóan kioszthatók (alapértelmezés szerint bal kattintás = R2, jobb kattintás = L2, középső kattintás = R3). Játék közben a kurzor az ablakban marad; a felszabadításához nyisd meg a rendszermenüt (F3), vagy válts ablakot. A játék saját kameraérzékenysége korlátozza, milyen gyorsan fordíthat az egér; növeld a játékban, ha a fordulás lassúnak tűnik.",
   "Options.Controllers.MouseSensitivity.Label": "Egérérzékenység",
   "Options.Controllers.MouseSensitivity.Desc": "Mennyire mozdul el a jobb kar adott egérsebességnél.",
   "Options.Controllers.InvertMouse.Label": "Függőleges egértengely megfordítása",

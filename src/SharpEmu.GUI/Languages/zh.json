@@ -499,7 +499,7 @@
   "Options.Controllers.Capture.SecondKeyX": "现在按下向右的按键。",
   "Options.Controllers.Capture.SecondKeyY": "现在按下向下的按键。",
   "Options.Controllers.ImmersiveMouse.Label": "沉浸式键盘和鼠标",
-  "Options.Controllers.ImmersiveMouse.Desc": "鼠标通过右摇杆转动镜头，鼠标按键也可以像键盘按键一样绑定（默认：左键 = R2，右键 = L2，中键 = R3）。游戏中光标会锁定在窗口内；打开系统菜单（F3）或切换窗口即可释放光标。",
+  "Options.Controllers.ImmersiveMouse.Desc": "鼠标通过右摇杆转动镜头，鼠标按键也可以像键盘按键一样绑定（默认：左键 = R2，右键 = L2，中键 = R3）。游戏中光标会锁定在窗口内；打开系统菜单（F3）或切换窗口即可释放光标。游戏自身的镜头灵敏度设置会限制鼠标转动的速度；如果转动感觉太慢，请在游戏中调高。",
   "Options.Controllers.MouseSensitivity.Label": "鼠标灵敏度",
   "Options.Controllers.MouseSensitivity.Desc": "在给定鼠标速度下右摇杆的偏移幅度。",
   "Options.Controllers.InvertMouse.Label": "反转鼠标垂直轴",

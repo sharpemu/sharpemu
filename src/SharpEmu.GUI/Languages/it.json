@@ -326,7 +326,7 @@
   "Options.Controllers.Capture.SecondKeyX": "Ora premi il tasto per destra.",
   "Options.Controllers.Capture.SecondKeyY": "Ora premi il tasto per giù.",
   "Options.Controllers.ImmersiveMouse.Label": "Tastiera e mouse immersivi",
-  "Options.Controllers.ImmersiveMouse.Desc": "Il mouse ruota la visuale tramite la levetta destra e i suoi pulsanti si assegnano come tasti (di default clic sinistro = R2, clic destro = L2, clic centrale = R3). In gioco il cursore resta nella finestra; apri il menu di sistema (F3) o cambia finestra per liberarlo.",
+  "Options.Controllers.ImmersiveMouse.Desc": "Il mouse ruota la visuale tramite la levetta destra e i suoi pulsanti si assegnano come tasti (di default clic sinistro = R2, clic destro = L2, clic centrale = R3). In gioco il cursore resta nella finestra; apri il menu di sistema (F3) o cambia finestra per liberarlo. La sensibilità della visuale del gioco limita la velocità con cui il mouse può ruotare; aumentala nel gioco se la rotazione sembra lenta.",
   "Options.Controllers.MouseSensitivity.Label": "Sensibilità del mouse",
   "Options.Controllers.MouseSensitivity.Desc": "Quanto si sposta la levetta destra per una data velocità del mouse.",
   "Options.Controllers.InvertMouse.Label": "Inverti l’asse verticale del mouse",

@@ -336,7 +336,7 @@
   "Options.Controllers.Capture.SecondKeyX": "Agora prima a tecla para a direita.",
   "Options.Controllers.Capture.SecondKeyY": "Agora prima a tecla para baixo.",
   "Options.Controllers.ImmersiveMouse.Label": "Teclado e rato imersivos",
-  "Options.Controllers.ImmersiveMouse.Desc": "O rato roda a câmara através do manípulo direito, e os botões do rato podem ser mapeados como teclas (por predefinição, clique esquerdo = R2, clique direito = L2 e clique do meio = R3). No jogo, o cursor fica na janela; abra o menu do sistema (F3) ou mude de janela para o libertar.",
+  "Options.Controllers.ImmersiveMouse.Desc": "O rato roda a câmara através do manípulo direito, e os botões do rato podem ser mapeados como teclas (por predefinição, clique esquerdo = R2, clique direito = L2 e clique do meio = R3). No jogo, o cursor fica na janela; abra o menu do sistema (F3) ou mude de janela para o libertar. A sensibilidade da câmara do próprio jogo limita a velocidade a que o rato pode rodar; aumente-a no jogo se a rotação parecer lenta.",
   "Options.Controllers.MouseSensitivity.Label": "Sensibilidade do rato",
   "Options.Controllers.MouseSensitivity.Desc": "Quanto o manípulo direito se move para uma dada velocidade do rato.",
   "Options.Controllers.InvertMouse.Label": "Inverter o eixo vertical do rato",

@@ -527,7 +527,7 @@
   "Options.Controllers.Capture.SecondKeyX": "Teraz naciśnij klawisz ruchu w prawo.",
   "Options.Controllers.Capture.SecondKeyY": "Teraz naciśnij klawisz ruchu w dół.",
   "Options.Controllers.ImmersiveMouse.Label": "Immersyjna klawiatura i mysz",
-  "Options.Controllers.ImmersiveMouse.Desc": "Mysz obraca kamerę za pomocą prawej gałki, a przyciski myszy można przypisywać jak klawisze (domyślnie lewy przycisk = R2, prawy = L2, środkowy = R3). W grze kursor pozostaje w oknie; aby go uwolnić, otwórz menu systemowe (F3) lub przełącz okno.",
+  "Options.Controllers.ImmersiveMouse.Desc": "Mysz obraca kamerę za pomocą prawej gałki, a przyciski myszy można przypisywać jak klawisze (domyślnie lewy przycisk = R2, prawy = L2, środkowy = R3). W grze kursor pozostaje w oknie; aby go uwolnić, otwórz menu systemowe (F3) lub przełącz okno. Własna czułość kamery w grze ogranicza, jak szybko mysz może obracać; zwiększ ją w grze, jeśli obrót wydaje się wolny.",
   "Options.Controllers.MouseSensitivity.Label": "Czułość myszy",
   "Options.Controllers.MouseSensitivity.Desc": "Jak daleko przesuwa się prawa gałka przy danej prędkości myszy.",
   "Options.Controllers.InvertMouse.Label": "Odwróć pionową oś myszy",

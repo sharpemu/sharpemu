@@ -459,7 +459,7 @@
   "Options.Controllers.Capture.SecondKeyX": "Şimdi sağ için tuşa basın.",
   "Options.Controllers.Capture.SecondKeyY": "Şimdi aşağı için tuşa basın.",
   "Options.Controllers.ImmersiveMouse.Label": "Sürükleyici klavye ve fare",
-  "Options.Controllers.ImmersiveMouse.Desc": "Fare, kamerayı sağ çubuk üzerinden döndürür ve fare tuşları klavye tuşları gibi eşlenebilir (varsayılan olarak sol tık = R2, sağ tık = L2, orta tık = R3). Oyunda imleç pencerede kalır; serbest bırakmak için sistem menüsünü (F3) açın veya başka bir pencereye geçin.",
+  "Options.Controllers.ImmersiveMouse.Desc": "Fare, kamerayı sağ çubuk üzerinden döndürür ve fare tuşları klavye tuşları gibi eşlenebilir (varsayılan olarak sol tık = R2, sağ tık = L2, orta tık = R3). Oyunda imleç pencerede kalır; serbest bırakmak için sistem menüsünü (F3) açın veya başka bir pencereye geçin. Oyunun kendi kamera hassasiyeti ayarı, farenin ne kadar hızlı döndürebileceğini sınırlar; dönüş yavaş geliyorsa oyunda bu ayarı artırın.",
   "Options.Controllers.MouseSensitivity.Label": "Fare hassasiyeti",
   "Options.Controllers.MouseSensitivity.Desc": "Belirli bir fare hızında sağ çubuğun ne kadar hareket ettiği.",
   "Options.Controllers.InvertMouse.Label": "Farenin dikey eksenini ters çevir",

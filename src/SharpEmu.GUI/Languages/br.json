@@ -336,7 +336,7 @@
   "Options.Controllers.Capture.SecondKeyX": "Agora pressione a tecla para a direita.",
   "Options.Controllers.Capture.SecondKeyY": "Agora pressione a tecla para baixo.",
   "Options.Controllers.ImmersiveMouse.Label": "Teclado e mouse imersivos",
-  "Options.Controllers.ImmersiveMouse.Desc": "O mouse gira a câmera pelo analógico direito, e os botões do mouse podem ser mapeados como teclas (por padrão, clique esquerdo = R2, clique direito = L2 e clique do meio = R3). No jogo, o cursor fica preso na janela; abra o menu do sistema (F3) ou troque de janela para liberá-lo.",
+  "Options.Controllers.ImmersiveMouse.Desc": "O mouse gira a câmera pelo analógico direito, e os botões do mouse podem ser mapeados como teclas (por padrão, clique esquerdo = R2, clique direito = L2 e clique do meio = R3). No jogo, o cursor fica preso na janela; abra o menu do sistema (F3) ou troque de janela para liberá-lo. A sensibilidade da câmera do próprio jogo limita a velocidade com que o mouse pode girar; aumente-a no jogo se o giro parecer lento.",
   "Options.Controllers.MouseSensitivity.Label": "Sensibilidade do mouse",
   "Options.Controllers.MouseSensitivity.Desc": "Quanto o analógico direito se move para uma dada velocidade do mouse.",
   "Options.Controllers.InvertMouse.Label": "Inverter o eixo vertical do mouse",

@@ -323,7 +323,7 @@
   "Options.Controllers.Capture.SecondKeyX": "Drücke jetzt die Taste für rechts.",
   "Options.Controllers.Capture.SecondKeyY": "Drücke jetzt die Taste für unten.",
   "Options.Controllers.ImmersiveMouse.Label": "Immersive Tastatur und Maus",
-  "Options.Controllers.ImmersiveMouse.Desc": "Die Maus dreht die Kamera über den rechten Stick, und Maustasten lassen sich wie Tasten belegen (standardmäßig Linksklick = R2, Rechtsklick = L2, Mittelklick = R3). Im Spiel bleibt der Mauszeiger im Fenster; öffne das Systemmenü (F3) oder wechsle das Fenster, um ihn freizugeben.",
+  "Options.Controllers.ImmersiveMouse.Desc": "Die Maus dreht die Kamera über den rechten Stick, und Maustasten lassen sich wie Tasten belegen (standardmäßig Linksklick = R2, Rechtsklick = L2, Mittelklick = R3). Im Spiel bleibt der Mauszeiger im Fenster; öffne das Systemmenü (F3) oder wechsle das Fenster, um ihn freizugeben. Die Kameraempfindlichkeit des Spiels begrenzt, wie schnell die Maus drehen kann; erhöhe sie im Spiel, wenn sich das Drehen langsam anfühlt.",
   "Options.Controllers.MouseSensitivity.Label": "Mausempfindlichkeit",
   "Options.Controllers.MouseSensitivity.Desc": "Wie weit sich der rechte Stick bei einer bestimmten Mausgeschwindigkeit bewegt.",
   "Options.Controllers.InvertMouse.Label": "Vertikale Mausachse umkehren",

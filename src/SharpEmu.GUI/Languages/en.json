@@ -523,7 +523,7 @@
   "Options.Controllers.Capture.SecondKeyX": "Now press the key for right.",
   "Options.Controllers.Capture.SecondKeyY": "Now press the key for down.",
   "Options.Controllers.ImmersiveMouse.Label": "Immersive keyboard and mouse",
-  "Options.Controllers.ImmersiveMouse.Desc": "The mouse turns the camera through the right stick, and mouse buttons can be bound like keys (by default left click is R2, right click L2 and middle click R3). In the game the cursor stays in the window; open the system menu (F3) or switch windows to free it.",
+  "Options.Controllers.ImmersiveMouse.Desc": "The mouse turns the camera through the right stick, and mouse buttons can be bound like keys (by default left click is R2, right click L2 and middle click R3). In the game the cursor stays in the window; open the system menu (F3) or switch windows to free it. The game's own camera sensitivity setting limits how fast the mouse can turn; raise it in the game if turning feels slow.",
   "Options.Controllers.MouseSensitivity.Label": "Mouse sensitivity",
   "Options.Controllers.MouseSensitivity.Desc": "How far the right stick moves for a given mouse speed.",
   "Options.Controllers.InvertMouse.Label": "Invert mouse vertical axis",

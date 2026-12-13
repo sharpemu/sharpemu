@@ -527,7 +527,7 @@
   "Options.Controllers.Capture.SecondKeyX": "Nüüd vajuta paremale liikumise klahvi.",
   "Options.Controllers.Capture.SecondKeyY": "Nüüd vajuta alla liikumise klahvi.",
   "Options.Controllers.ImmersiveMouse.Label": "Kaasahaarav klaviatuur ja hiir",
-  "Options.Controllers.ImmersiveMouse.Desc": "Hiir pöörab kaamerat parema juhtkangi kaudu ning hiire nuppe saab määrata nagu klahve (vaikimisi vasak klõps = R2, parem klõps = L2, keskmine klõps = R3). Mängus jääb kursor aknasse; selle vabastamiseks ava süsteemimenüü (F3) või vaheta akent.",
+  "Options.Controllers.ImmersiveMouse.Desc": "Hiir pöörab kaamerat parema juhtkangi kaudu ning hiire nuppe saab määrata nagu klahve (vaikimisi vasak klõps = R2, parem klõps = L2, keskmine klõps = R3). Mängus jääb kursor aknasse; selle vabastamiseks ava süsteemimenüü (F3) või vaheta akent. Mängu enda kaamera tundlikkus piirab, kui kiiresti hiir saab pöörata; tõsta seda mängus, kui pööramine tundub aeglane.",
   "Options.Controllers.MouseSensitivity.Label": "Hiire tundlikkus",
   "Options.Controllers.MouseSensitivity.Desc": "Kui palju parem juhtkang antud hiirekiiruse juures liigub.",
   "Options.Controllers.InvertMouse.Label": "Pööra hiire vertikaaltelg ümber",
