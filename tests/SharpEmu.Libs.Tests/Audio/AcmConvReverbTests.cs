@@ -110,6 +110,7 @@ public sealed class AcmConvReverbTests
 
         var produced = new float[signal.Length];
         var ctx = new CpuContext(_memory, Generation.Gen5);
+        Span<byte> historyState = stackalloc byte[8];
         for (var index = 0; index < blocks; index++)
         {
             Write(inputBlock, MemoryMarshal.AsBytes(signal.AsSpan(index * BlockSize, BlockSize)).ToArray());
@@ -121,6 +122,12 @@ public sealed class AcmConvReverbTests
             ctx[CpuRegister.R9] = gains;
             ctx[CpuRegister.Rsp] = stack;
             Assert.Equal(0, AcmExports.AcmConvReverbSharedInput(ctx));
+
+            Assert.True(_memory.TryRead(inputDescriptor + 0x10, historyState));
+            Assert.Equal((uint)(Partitions - 1 - (index % Partitions)), BinaryPrimitives.ReadUInt32LittleEndian(historyState));
+            Assert.Equal((uint)Math.Min(index + 1, Partitions), BinaryPrimitives.ReadUInt32LittleEndian(historyState[4..]));
+            Assert.True(_memory.TryRead(historyEntry + 8, historyState));
+            Assert.Equal(0UL, BinaryPrimitives.ReadUInt64LittleEndian(historyState));
 
             var block = new byte[BlockSize * 4];
             Assert.True(_memory.TryRead(outputBlock, block));

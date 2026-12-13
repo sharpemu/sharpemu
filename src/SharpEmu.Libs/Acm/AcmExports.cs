@@ -242,13 +242,8 @@ public static class AcmExports
     public static int AcmPanner(CpuContext ctx) =>
         AdvanceBatchInfo(ctx, 512);
 
-    // Input descriptor: u32 block size, u32 partitions, u32 channels, u32 spectrum format, u64 reserved,
-    // u64 per-channel history entries, u64 per-channel input blocks. A history entry is {u64 spectra, u64 state}; the
-    // title zeroes the state when it sets the entry up, and the job keeps the newest partition in its low half and
-    // the count of partitions written so far in its high half, so spectra older than the first block read as silence.
-    // Impulse response descriptor: u32 block size, u32 partitions, u32 channels, u32 spectrum format, u64 reserved,
-    // u64 per-channel entries ({u64 spectra, u64 reserved}). Output descriptor: u32 block size, u32 channels,
-    // u64 per-channel tail blocks, u64 per-channel output blocks.
+    // The input descriptor owns the ring position and the number of valid history partitions for all its channels.
+    // Each history entry points to its spectra and block metadata. Callers can rebuild that entry for every batch.
     private static OrbisGen2Result RunConvReverbSharedInput(
         CpuContext ctx,
         ulong inputAddress,
@@ -272,28 +267,35 @@ public static class AcmExports
         var partitions = BinaryPrimitives.ReadUInt32LittleEndian(input[4..]);
         var channels = BinaryPrimitives.ReadUInt32LittleEndian(input[8..]);
         var format = BinaryPrimitives.ReadUInt32LittleEndian(input[12..]);
+        var currentBlock = BinaryPrimitives.ReadUInt32LittleEndian(input[0x10..]);
+        var availableBlocks = BinaryPrimitives.ReadUInt32LittleEndian(input[0x14..]);
         var historyEntries = BinaryPrimitives.ReadUInt64LittleEndian(input[0x18..]);
         var inputBlocks = BinaryPrimitives.ReadUInt64LittleEndian(input[0x20..]);
         if (blockSize is < 16 or > 4096 || (blockSize & (blockSize - 1)) != 0 ||
             partitions is 0 or > 65536 || channels is 0 or > 64 ||
+            (availableBlocks != 0 && currentBlock > partitions) || availableBlocks > partitions ||
             !AcmConvolution.IsSupportedFormat(format) || historyEntries == 0 || inputBlocks == 0)
         {
             return OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
         }
 
         var n = (int)blockSize;
-        var binBytes = AcmConvolution.BinBytes(format);
-        var spectrumBytes = n * binBytes;
+        var spectrumBytes = n * AcmConvolution.BinBytes(format);
+        var historyBytes = (ulong)partitions * (uint)spectrumBytes;
+        if (historyBytes * channels > (ulong)Array.MaxLength)
+        {
+            return OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
+        }
+
+        var channelHistoryBytes = (int)historyBytes;
+        var newestBlock = (availableBlocks == 0 || currentBlock == 0 ? partitions : currentBlock) - 1;
+        var validBlocks = Math.Min(availableBlocks + 1, partitions);
         // A long impulse response moves megabytes per block, so the job reuses its working buffers on each thread.
         var scratch = t_convScratch ??= new ConvolutionScratch();
-        var historyBytes = (int)partitions * spectrumBytes;
-        var histories = ConvolutionScratch.Fit(ref scratch.Histories, (int)channels * historyBytes);
-        Span<uint> newest = stackalloc uint[(int)channels];
-        Span<uint> written = stackalloc uint[(int)channels];
+        var histories = ConvolutionScratch.Fit(ref scratch.Histories, (int)channels * channelHistoryBytes);
         var block = ConvolutionScratch.Fit(ref scratch.Block, n).AsSpan(0, n);
         var real = ConvolutionScratch.Fit(ref scratch.Real, n).AsSpan(0, n);
         var imaginary = ConvolutionScratch.Fit(ref scratch.Imaginary, n).AsSpan(0, n);
-        Span<byte> entry = stackalloc byte[16];
 
         // Record this block's spectrum as the newest history partition of each input channel.
         for (var channel = 0u; channel < channels; channel++)
@@ -301,15 +303,11 @@ public static class AcmExports
             if (!ctx.TryReadUInt64(historyEntries + (channel * sizeof(ulong)), out var entryAddress) ||
                 !ctx.TryReadUInt64(inputBlocks + (channel * sizeof(ulong)), out var blockAddress) ||
                 entryAddress == 0 || blockAddress == 0 ||
-                !ctx.Memory.TryRead(entryAddress, entry))
+                !ctx.TryReadUInt64(entryAddress, out var historyBase))
             {
                 return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
             }
 
-            var historyBase = BinaryPrimitives.ReadUInt64LittleEndian(entry);
-            var state = BinaryPrimitives.ReadUInt64LittleEndian(entry[8..]);
-            var filled = (uint)Math.Min(state >> 32, partitions);
-            var slot = filled == 0 ? 0u : (uint)((uint)state + 1) % partitions;
             if (historyBase == 0 ||
                 !ctx.Memory.TryRead(blockAddress, System.Runtime.InteropServices.MemoryMarshal.AsBytes(block)))
             {
@@ -317,28 +315,18 @@ public static class AcmExports
             }
 
             AcmConvolution.ForwardBlock(block, real, imaginary);
-            var history = histories.AsSpan((int)channel * historyBytes, historyBytes);
+            var history = histories.AsSpan((int)channel * channelHistoryBytes, channelHistoryBytes);
             if (!ctx.Memory.TryRead(historyBase, history))
             {
                 return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
             }
 
-            var newestSpectrum = history.Slice((int)slot * spectrumBytes, spectrumBytes);
+            var newestSpectrum = history.Slice((int)newestBlock * spectrumBytes, spectrumBytes);
             AcmConvolution.WriteBins(real, imaginary, format, newestSpectrum);
-            if (!ctx.Memory.TryWrite(historyBase + (slot * (ulong)spectrumBytes), newestSpectrum))
+            if (!ctx.Memory.TryWrite(historyBase + (newestBlock * (ulong)spectrumBytes), newestSpectrum))
             {
                 return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
             }
-
-            filled = Math.Min(filled + 1, partitions);
-            BinaryPrimitives.WriteUInt64LittleEndian(entry[8..], ((ulong)filled << 32) | slot);
-            if (!ctx.Memory.TryWrite(entryAddress, entry))
-            {
-                return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
-            }
-
-            newest[(int)channel] = slot;
-            written[(int)channel] = filled;
         }
 
         Span<byte> impulse = stackalloc byte[0x20];
@@ -383,8 +371,7 @@ public static class AcmExports
             var outputs = BinaryPrimitives.ReadUInt64LittleEndian(output[0x10..]);
             if (BinaryPrimitives.ReadUInt32LittleEndian(impulse) != blockSize ||
                 BinaryPrimitives.ReadUInt32LittleEndian(output) != blockSize ||
-                impulsePartitions == 0 || impulsePartitions > partitions ||
-                impulseChannels == 0 || impulseChannels > channels ||
+                impulsePartitions == 0 || impulseChannels == 0 || impulseChannels > channels ||
                 !AcmConvolution.IsSupportedFormat(impulseFormat) || impulseEntries == 0 ||
                 outputChannels == 0 || outputChannels > channels || tails == 0 || outputs == 0)
             {
@@ -392,9 +379,15 @@ public static class AcmExports
             }
 
             var impulseSpectrumBytes = n * AcmConvolution.BinBytes(impulseFormat);
+            var partitionsToMix = Math.Min(impulsePartitions, validBlocks);
+            var impulseByteCount = (ulong)partitionsToMix * (uint)impulseSpectrumBytes;
+            if (impulseByteCount > (ulong)Array.MaxLength)
+            {
+                return OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
+            }
+
             var impulseBytes = ConvolutionScratch.Fit(
-                ref scratch.Impulse, (int)impulsePartitions * impulseSpectrumBytes)
-                .AsSpan(0, (int)impulsePartitions * impulseSpectrumBytes);
+                ref scratch.Impulse, (int)impulseByteCount).AsSpan(0, (int)impulseByteCount);
             for (var channel = 0u; channel < outputChannels; channel++)
             {
                 // A mono impulse response serves every channel of the shared input.
@@ -414,10 +407,10 @@ public static class AcmExports
 
                 accReal.Clear();
                 accImaginary.Clear();
-                var history = histories.AsSpan((int)channel * historyBytes, historyBytes);
-                for (var partition = 0u; partition < Math.Min(impulsePartitions, written[(int)channel]); partition++)
+                var history = histories.AsSpan((int)channel * channelHistoryBytes, channelHistoryBytes);
+                for (var partition = 0u; partition < partitionsToMix; partition++)
                 {
-                    var slot = (int)((newest[(int)channel] + partitions - partition) % partitions);
+                    var slot = (int)((newestBlock + partition) % partitions);
                     AcmConvolution.ReadBins(
                         history.Slice(slot * spectrumBytes, spectrumBytes), format, xReal, xImaginary);
                     AcmConvolution.ReadBins(
@@ -459,7 +452,11 @@ public static class AcmExports
             }
         }
 
-        return OrbisGen2Result.ORBIS_GEN2_OK;
+        BinaryPrimitives.WriteUInt32LittleEndian(input[0x10..], newestBlock);
+        BinaryPrimitives.WriteUInt32LittleEndian(input[0x14..], validBlocks);
+        return ctx.Memory.TryWrite(inputAddress + 0x10, input[0x10..0x18])
+            ? OrbisGen2Result.ORBIS_GEN2_OK
+            : OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
     }
 
     [ThreadStatic]
