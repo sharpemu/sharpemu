@@ -16,6 +16,10 @@ SPDX-License-Identifier: GPL-2.0-or-later
     <TextBlock x:Name="PromptText"
                TextWrapping="Wrap" />
 
+    <TextBlock x:Name="KeyPromptText"
+               TextWrapping="Wrap"
+               IsVisible="False" />
+
     <TextBlock x:Name="CountdownText"
                Foreground="{StaticResource MutedBrush}" />
 

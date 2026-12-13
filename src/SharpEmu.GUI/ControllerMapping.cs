@@ -127,6 +127,7 @@ public static class ControllerMapping
         new("rightstick", null, "R3", ControllerInputKind.Key, ControllerInputGroup.Buttons, HostGamepadButtons.R3),
         new("start", "Options.Controllers.Input.Options", null, ControllerInputKind.Key, ControllerInputGroup.Buttons, HostGamepadButtons.Options),
         new("back", "Options.Controllers.Input.Create", null, ControllerInputKind.Key, ControllerInputGroup.Buttons, HostGamepadButtons.Create),
+        new("touchpad", "Options.Controllers.Input.TouchPad", null, ControllerInputKind.Key, ControllerInputGroup.Buttons, HostGamepadButtons.TouchPad),
         new(TouchPadLeft, "Options.Controllers.Input.TouchPadLeft", null, ControllerInputKind.Key, ControllerInputGroup.Buttons, HostGamepadButtons.TouchPadLeft),
         new(TouchPadRight, "Options.Controllers.Input.TouchPadRight", null, ControllerInputKind.Key, ControllerInputGroup.Buttons, HostGamepadButtons.TouchPadRight),
         new("dpup", "Options.Controllers.Input.Up", null, ControllerInputKind.Key, ControllerInputGroup.DPad, HostGamepadButtons.Up),
@@ -164,11 +165,28 @@ public static class ControllerMapping
         return sources.Length == 0 ? DescribeSource(null) : string.Join(" / ", sources.Select(DescribeSource));
     }
 
-    public static string DescribeController(GamepadProfile? profile, string? defaultBindings, string element) => element switch
+    public static string DescribeController(GamepadProfile? profile, string? defaultBindings, string element)
     {
-        TouchPadLeft => DescribeSource(profile?.TouchPadLeft),
-        TouchPadRight => DescribeSource(profile?.TouchPadRight),
-        _ => Describe(profile?.Bindings ?? defaultBindings, element),
+        var device = element switch
+        {
+            TouchPadLeft => profile?.TouchPadLeft is { } left ? DescribeSource(left) : null,
+            TouchPadRight => profile?.TouchPadRight is { } right ? DescribeSource(right) : null,
+            _ => Sources(profile?.Bindings ?? defaultBindings, element).Any() ? Describe(profile?.Bindings ?? defaultBindings, element) : null,
+        };
+        var keys = DescribeProfileKeys(profile, element);
+        return device is null ? keys ?? DescribeSource(null)
+            : keys is null ? device
+            : $"{device} Â· {keys}";
+    }
+
+    public static IReadOnlyList<string> KeyElements(string element) => element switch
+    {
+        "leftx" => ["-leftx", "+leftx"],
+        "lefty" => ["-lefty", "+lefty"],
+        "rightx" => ["-rightx", "+rightx"],
+        "righty" => ["-righty", "+righty"],
+        "guide" or "misc1" => [],
+        _ => [element],
     };
 
     public static void SetControllerBinding(GamepadProfile profile, string? defaultBindings, string element, string? source)
@@ -188,9 +206,40 @@ public static class ControllerMapping
         }
     }
 
+    public static void SetControllerKeys(GamepadProfile profile, string element, int? key, int? secondKey = null)
+    {
+        var elements = KeyElements(element);
+        if (elements.Count == 0)
+        {
+            return;
+        }
+
+        profile.Keys ??= new Dictionary<string, int[]>(StringComparer.Ordinal);
+        profile.Keys.Remove(elements[0]);
+        if (elements.Count > 1)
+        {
+            profile.Keys.Remove(elements[1]);
+        }
+
+        if (key is { } first)
+        {
+            profile.Keys[elements[0]] = [first];
+        }
+
+        if (secondKey is { } second && elements.Count > 1)
+        {
+            profile.Keys[elements[1]] = [second];
+        }
+
+        if (profile.Keys.Count == 0)
+        {
+            profile.Keys = null;
+        }
+    }
+
     public static bool IsDefault(GamepadProfile profile) =>
         profile.Bindings is null && profile.LeftDeadZone == 0 && profile.RightDeadZone == 0 &&
-        profile.TouchPadLeft is null && profile.TouchPadRight is null;
+        profile.TouchPadLeft is null && profile.TouchPadRight is null && profile.Keys is null;
 
     public static string SetBinding(string? bindings, string element, string? source)
     {
@@ -212,9 +261,31 @@ public static class ControllerMapping
         settings.Keyboard[element] = keys;
     }
 
-    public static HostGamepadState KeyboardState(InputSettings settings, IReadOnlySet<int> pressed)
+    public static HostGamepadState KeyboardState(InputSettings settings, IReadOnlySet<int> pressed) =>
+        KeyState(element => KeysOf(settings, element), pressed);
+
+    public static HostGamepadState ProfileKeyState(GamepadProfile? profile, IReadOnlySet<int> pressed) =>
+        KeyState(element => profile?.Keys is { } keys && keys.TryGetValue(element, out var bound) ? bound : [], pressed);
+
+    public static HostGamepadState WithKeys(in HostGamepadState device, in HostGamepadState keys)
     {
-        bool Held(string element) => KeysOf(settings, element).Any(pressed.Contains);
+        static byte Axis(byte device, byte key) => key != 128 && Math.Abs(device - 128) <= 10 ? key : device;
+
+        return device with
+        {
+            Buttons = device.Buttons | keys.Buttons,
+            LeftX = Axis(device.LeftX, keys.LeftX),
+            LeftY = Axis(device.LeftY, keys.LeftY),
+            RightX = Axis(device.RightX, keys.RightX),
+            RightY = Axis(device.RightY, keys.RightY),
+            LeftTrigger = Math.Max(device.LeftTrigger, keys.LeftTrigger),
+            RightTrigger = Math.Max(device.RightTrigger, keys.RightTrigger),
+        };
+    }
+
+    private static HostGamepadState KeyState(Func<string, int[]> keysOf, IReadOnlySet<int> pressed)
+    {
+        bool Held(string element) => keysOf(element).Any(pressed.Contains);
         byte Axis(string negative, string positive) =>
             Held(negative) == Held(positive) ? (byte)128 : Held(negative) ? (byte)0 : (byte)255;
 
@@ -236,6 +307,24 @@ public static class ControllerMapping
             Axis("-righty", "+righty"),
             Held("lefttrigger") ? (byte)255 : (byte)0,
             Held("righttrigger") ? (byte)255 : (byte)0);
+    }
+
+    private static string? DescribeProfileKeys(GamepadProfile? profile, string element)
+    {
+        if (profile?.Keys is not { } keys)
+        {
+            return null;
+        }
+
+        var elements = KeyElements(element);
+        var arrows = elements.Count == 2 ? element.EndsWith('x') ? new[] { "← ", "→ " } : ["↑ ", "↓ "] : [""];
+        var parts = elements
+            .Select((keyElement, index) => keys.TryGetValue(keyElement, out var bound) && bound.Length > 0
+                ? arrows[index] + string.Join(", ", bound.Select(KeyName))
+                : null)
+            .OfType<string>()
+            .ToArray();
+        return parts.Length == 0 ? null : Localization.Instance.Format("Options.Controllers.Source.Key", string.Join(" ", parts));
     }
 
     public static string DescribeKeys(IReadOnlyList<int> keys) =>
@@ -348,7 +437,7 @@ public static class ControllerMapping
             int.TryParse(source.AsSpan(1, dot - 1), NumberStyles.None, CultureInfo.InvariantCulture, out var hat) &&
             int.TryParse(source.AsSpan(dot + 1), NumberStyles.None, CultureInfo.InvariantCulture, out var direction))
         {
-            var arrow = direction switch { 1 => "↑", 2 => "→", 4 => "↓", 8 => "←", _ => direction.ToString(CultureInfo.InvariantCulture) };
+            var arrow = direction switch { 1 => "â", 2 => "â", 4 => "â", 8 => "â", _ => direction.ToString(CultureInfo.InvariantCulture) };
             return localization.Format("Options.Controllers.Source.Hat", hat, arrow);
         }
 
@@ -449,10 +538,10 @@ public static class ControllerMapping
         0x22 => "Page Down",
         0x23 => "End",
         0x24 => "Home",
-        0x25 => "←",
-        0x26 => "↑",
-        0x27 => "→",
-        0x28 => "↓",
+        0x25 => "â",
+        0x26 => "â",
+        0x27 => "â",
+        0x28 => "â",
         0x2C => "Print Screen",
         0x2D => "Insert",
         0x2E => "Delete",

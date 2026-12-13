@@ -219,8 +219,14 @@ public partial class MainWindow
         }
 
         _controllerCapture?.Observe(_controllerInputs, now);
+        var profile = Input.Find(controller.Guid);
+        if (profile?.Keys is not null)
+        {
+            state = ControllerMapping.WithKeys(state, ControllerMapping.ProfileKeyState(profile, _pressedKeys));
+        }
+
         UpdateControllerMeters(state);
-        UpdateInputTest(padConnected, pad, state, Input.Find(controller.Guid)?.DeadZones ?? default, now);
+        UpdateInputTest(padConnected, pad, state, profile?.DeadZones ?? default, now);
     }
 
     private void RefreshControllerList()
@@ -391,7 +397,7 @@ public partial class MainWindow
         ControllerTestButtonLabel.Text = localization.Get(testing ? "Options.Controllers.Test.Stop" : "Options.Controllers.Test.Start");
         ControllerTestPanel.IsVisible = testing;
         ControllerTestHowTo.Text = localization.Get(
-            testing && _inputTestKeyboard ? "Options.Controllers.Test.HowToStopKeyboard" : "Options.Controllers.Test.HowToStop");
+            testing && (_inputTestKeyboard || IsTestedProfileKey(EscapeKey)) ? "Options.Controllers.Test.HowToStopKeyboard" : "Options.Controllers.Test.HowToStop");
 
         var deadZones = !keyboard && controller is not null;
         ControllerLeftDeadZoneRow.IsVisible = deadZones;
@@ -466,7 +472,8 @@ public partial class MainWindow
         var dialog = new ControllerCaptureDialog(
             input,
             keyboard ? Localization.Instance.Get("Options.Controllers.Device.Keyboard") : controller!.Value.Name,
-            keyboard ? _pressedKeys.ToArray() : []);
+            _pressedKeys.ToArray(),
+            acceptsKeys: keyboard || ControllerMapping.KeyElements(input.Element).Count > 0);
         _controllerCapture = dialog;
         _controllerCaptureId = keyboard ? null : controller!.Value.Id;
         try
@@ -482,7 +489,7 @@ public partial class MainWindow
             }
             else if (_editedController is { } current && current.Id == controller!.Value.Id)
             {
-                SetControllerBinding(input, result.Source);
+                SetControllerBinding(input, result);
             }
         }
         finally
@@ -520,11 +527,11 @@ public partial class MainWindow
         }
         else
         {
-            SetControllerBinding(input, null);
+            SetControllerBinding(input, new ControllerCaptureResult(null));
         }
     }
 
-    private void SetControllerBinding(ControllerInput input, string? source)
+    private void SetControllerBinding(ControllerInput input, ControllerCaptureResult result)
     {
         if (_editedController is not { } controller)
         {
@@ -542,7 +549,16 @@ public partial class MainWindow
         var defaultBindings = profile.Bindings is null
             ? ControllerMapping.FromSdl(controller.Guid, controller.Name, SdlLauncherGamepad.GetMapping(controller.Id)).Bindings
             : null;
-        ControllerMapping.SetControllerBinding(profile, defaultBindings, input.Element, source);
+        if (result.Key is null || result.Source is not null)
+        {
+            ControllerMapping.SetControllerBinding(profile, defaultBindings, input.Element, result.Source);
+        }
+
+        if (result.Key is not null || result.Source is null)
+        {
+            ControllerMapping.SetControllerKeys(profile, input.Element, result.Key, result.SecondKey);
+        }
+
         RemoveIfDefault(profile);
         OnInputMappingsChanged(controllerMappings: true);
     }
@@ -689,7 +705,7 @@ public partial class MainWindow
             return;
         }
 
-        if (_inputTestKeyboard)
+        if (_inputTestKeyboard || (ControllerMapping.VirtualKey(e.Key, e.PhysicalKey) is { } key && IsTestedProfileKey(key)))
         {
             e.Handled = true;
         }
@@ -700,6 +716,10 @@ public partial class MainWindow
         }
     }
 
+    private bool IsTestedProfileKey(int key) =>
+        !_inputTestKeyboard && _editedController is { } controller &&
+        Input.Find(controller.Guid)?.Keys is { } keys && keys.Values.Any(bound => bound.Contains(key));
+
     private void UpdateInputTest(bool padConnected, in HostGamepadState pad, in HostGamepadState state, StickDeadZones deadZones, long now)
     {
         if (_inputTest is not { } test)
@@ -708,7 +728,7 @@ public partial class MainWindow
         }
 
         var held = (padConnected && (pad.Buttons & HostGamepadButtons.Circle) != 0) ||
-                   (_inputTestKeyboard && _pressedKeys.Contains(EscapeKey));
+                   ((_inputTestKeyboard || IsTestedProfileKey(EscapeKey)) && _pressedKeys.Contains(EscapeKey));
         if (test.Update(held, now))
         {
             StopInputTest();

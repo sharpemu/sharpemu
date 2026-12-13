@@ -8,7 +8,7 @@ using SharpEmu.Libs.Pad;
 
 namespace SharpEmu.GUI;
 
-public sealed record ControllerCaptureResult(string? Source, int? Key = null);
+public sealed record ControllerCaptureResult(string? Source, int? Key = null, int? SecondKey = null);
 
 public partial class ControllerCaptureDialog : SheetView
 {
@@ -23,6 +23,7 @@ public partial class ControllerCaptureDialog : SheetView
     private long _deadline;
     private string? _pendingSource;
     private long _pendingUntil;
+    private int? _firstKey;
 
     public ControllerCaptureDialog()
     {
@@ -32,7 +33,7 @@ public partial class ControllerCaptureDialog : SheetView
         CancelButton.Click += (_, _) => Close();
     }
 
-    public ControllerCaptureDialog(ControllerInput input, string deviceName, IEnumerable<int> heldKeys) : this()
+    public ControllerCaptureDialog(ControllerInput input, string deviceName, IEnumerable<int> heldKeys, bool acceptsKeys) : this()
     {
         _kind = input.Kind;
         var localization = Localization.Instance;
@@ -46,7 +47,18 @@ public partial class ControllerCaptureDialog : SheetView
                 _ => "Options.Controllers.Capture.Press",
             },
             deviceName);
-        if (_kind == ControllerInputKind.Key)
+        if (acceptsKeys && _kind != ControllerInputKind.Key)
+        {
+            KeyPromptText.IsVisible = true;
+            KeyPromptText.Text = localization.Get(_kind switch
+            {
+                ControllerInputKind.StickX => "Options.Controllers.Capture.OrKeysX",
+                ControllerInputKind.StickY => "Options.Controllers.Capture.OrKeysY",
+                _ => "Options.Controllers.Capture.OrKey",
+            });
+        }
+
+        if (acceptsKeys)
         {
             _heldKeys.UnionWith(heldKeys);
             AddHandler(KeyDownEvent, OnCaptureKeyDown, RoutingStrategies.Tunnel, handledEventsToo: true);
@@ -80,7 +92,7 @@ public partial class ControllerCaptureDialog : SheetView
 
     public void Observe(RawControllerInputs inputs, long now)
     {
-        if (!IsOpen || _kind == ControllerInputKind.Key)
+        if (!IsOpen || _kind == ControllerInputKind.Key || _firstKey is not null)
         {
             return;
         }
@@ -115,11 +127,28 @@ public partial class ControllerCaptureDialog : SheetView
     private void OnCaptureKeyDown(object? sender, KeyEventArgs e)
     {
         e.Handled = true;
-        if (IsOpen && ControllerMapping.VirtualKey(e.Key, e.PhysicalKey) is { } key &&
-            !_heldKeys.Contains(key) && !KeyboardLayout.ReservedKeys.Contains(key))
+        if (!IsOpen || ControllerMapping.VirtualKey(e.Key, e.PhysicalKey) is not { } key ||
+            _heldKeys.Contains(key) || KeyboardLayout.ReservedKeys.Contains(key) || key == _firstKey)
+        {
+            return;
+        }
+
+        if (_kind is not (ControllerInputKind.StickX or ControllerInputKind.StickY))
         {
             Close(new ControllerCaptureResult(null, key));
+            return;
         }
+
+        if (_firstKey is { } first)
+        {
+            Close(new ControllerCaptureResult(null, first, key));
+            return;
+        }
+
+        _firstKey = key;
+        _deadline = Environment.TickCount64 + TimeoutMilliseconds;
+        KeyPromptText.Text = Localization.Instance.Get(
+            _kind == ControllerInputKind.StickX ? "Options.Controllers.Capture.SecondKeyX" : "Options.Controllers.Capture.SecondKeyY");
     }
 
     private void OnCaptureKeyUp(object? sender, KeyEventArgs e)
