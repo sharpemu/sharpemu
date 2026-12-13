@@ -3507,7 +3507,7 @@ public static partial class Gen5SpirvTranslator
                     var byteOffset = pairOffset * offsetStride + (uint)(component % 2) * sizeof(uint);
                     values[component] = control.Gds
                         ? LoadBlockWord(_globalDataShare, GlobalDataShareIndex(address, byteOffset))
-                        : Load(_uintType, LdsPointer(address, byteOffset));
+                        : LoadLds(LdsPointer(address, byteOffset));
                 }
                 for (var component = 0; component < values.Length; component++)
                     StoreV(instruction.Destinations[component].Value, values[component], guardWithExec: false);

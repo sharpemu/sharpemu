@@ -252,6 +252,10 @@ public static partial class Gen5SpirvTranslator
         private uint _ldsElementPointer;
         private uint _lds64ElementPointer;
         private uint _ldsDwordMask;
+        // The guest's LDS allocation in dwords (compute LDS_SIZE, mesh LDS), 0 when unknown. The hardware returns 0 for a
+        // DS read at or above it (a negative address too) and drops such a write; LdsPointer notes each pointer's bound check.
+        private uint _ldsGuestDwords;
+        private readonly Dictionary<uint, uint> _ldsPointerInRange = new();
         private uint _scratch;
         private uint _scratchElementPointer;
         private uint _scratchDwordCount;
@@ -909,6 +913,7 @@ public static partial class Gen5SpirvTranslator
             {
                 _ldsDwordCount = ComputeLdsGuestDwordCount();
                 _ldsDwordMask = _ldsDwordCount - 1;
+                _ldsGuestDwords = Math.Min(_request.LocalDataShareDwords, _ldsDwordCount);
                 _ldsElementPointer = _storageUintPointer;
                 _ldsSpillBase = _module.AddGlobalVariable(_privateUintPointer, SpirvStorageClass.Private, UInt(0));
                 _module.AddName(_ldsSpillBase, "ldsSpillBase");
@@ -931,6 +936,12 @@ public static partial class Gen5SpirvTranslator
             }
             _ldsDwordCount = dwordCount;
             _ldsDwordMask = dwordCount - 1;
+            _ldsGuestDwords = _stage switch
+            {
+                Gen5SpirvStage.Mesh => dwordCount,
+                Gen5SpirvStage.Compute => Math.Min(_request.LocalDataShareDwords, dwordCount),
+                _ => 0,
+            };
             var arrayDwordCount = _stage == Gen5SpirvStage.Mesh ? dwordCount : _waveLowering.ReserveLdsDwords(dwordCount);
 
             var ldsArrayType = _module.TypeArray(_uintType, arrayDwordCount);
@@ -3455,8 +3466,7 @@ public static partial class Gen5SpirvTranslator
                     {
                         address = IAdd(BitwiseAnd(address, UInt(0xFFFF)), ShiftLeftLogical(GuestWaveLane(), UInt(2)));
                     }
-                    var value = Load(
-                        _uintType,
+                    var value = LoadLds(
                         LdsPointer(address, control.SingleOffsetBytes));
                     StoreV(instruction.Destinations[0].Value, value);
                     return true;
@@ -3473,7 +3483,7 @@ public static partial class Gen5SpirvTranslator
                     var byteAddress = control.SingleOffsetBytes == 0
                         ? address
                         : IAdd(address, UInt(control.SingleOffsetBytes));
-                    var word = Load(_uintType, LdsPointer(address, control.SingleOffsetBytes));
+                    var word = LoadLds(LdsPointer(address, control.SingleOffsetBytes));
                     var shift = ShiftLeftLogical(BitwiseAnd(byteAddress, UInt(3)), UInt(3));
                     var packed = ShiftRightLogical(word, shift);
                     var signedByte = _module.AddInstruction(
@@ -3505,7 +3515,7 @@ public static partial class Gen5SpirvTranslator
                     var byteAddress = control.SingleOffsetBytes == 0
                         ? address
                         : IAdd(address, UInt(control.SingleOffsetBytes));
-                    var word = Load(_uintType, LdsPointer(address, control.SingleOffsetBytes));
+                    var word = LoadLds(LdsPointer(address, control.SingleOffsetBytes));
                     var byteRead = instruction.Opcode.StartsWith("DsReadU8", StringComparison.Ordinal) ||
                         instruction.Opcode.StartsWith("DsReadI8", StringComparison.Ordinal);
                     var signedRead = instruction.Opcode.StartsWith("DsReadI", StringComparison.Ordinal);
@@ -3545,8 +3555,7 @@ public static partial class Gen5SpirvTranslator
                     var offset = control.SingleOffsetBytes;
                     for (var dword = 0; dword < dwordCount; dword++)
                     {
-                        var value = Load(
-                            _uintType,
+                        var value = LoadLds(
                             LdsPointer(address, offset + (uint)(dword * sizeof(uint))));
                         StoreV(instruction.Destinations[dword].Value, value);
                     }
@@ -3568,13 +3577,11 @@ public static partial class Gen5SpirvTranslator
 
                     var st64 = instruction.Opcode == "DsRead2St64B32";
                     var address = GetRawSource(instruction, 0);
-                    var first = Load(
-                        _uintType,
+                    var first = LoadLds(
                         LdsPointer(
                             address,
                             EffectiveDsPairOffsetBytes(control.Offset0, st64)));
-                    var second = Load(
-                        _uintType,
+                    var second = LoadLds(
                         LdsPointer(
                             address,
                             EffectiveDsPairOffsetBytes(control.Offset1, st64)));
@@ -3732,24 +3739,50 @@ public static partial class Gen5SpirvTranslator
             if (_ldsRingBase != 0) return LocalDataRingPointer(addressWithOffset);
             // Bound the dword index. Mesh LDS need not have a power-of-two size.
             var dwordIndex = ShiftRightLogical(addressWithOffset, UInt(2));
+            uint pointer;
             if (_ldsSpillBase != 0)
             {
-                return BlockWordPointer(_ldsSpill, IAdd(Load(_uintType, _ldsSpillBase), BitwiseAnd(dwordIndex, UInt(_ldsDwordMask))));
+                pointer = BlockWordPointer(_ldsSpill, IAdd(Load(_uintType, _ldsSpillBase), BitwiseAnd(dwordIndex, UInt(_ldsDwordMask))));
+            }
+            else
+            {
+                var index = (_ldsDwordCount & _ldsDwordMask) == 0
+                    ? BitwiseAnd(dwordIndex, UInt(_ldsDwordMask))
+                    : _module.AddInstruction(SpirvOp.UMod, _uintType, dwordIndex, UInt(_ldsDwordCount));
+                pointer = _module.AddInstruction(
+                    SpirvOp.AccessChain,
+                    _ldsElementPointer,
+                    _lds,
+                    index);
             }
 
-            var index = (_ldsDwordCount & _ldsDwordMask) == 0
-                ? BitwiseAnd(dwordIndex, UInt(_ldsDwordMask))
-                : _module.AddInstruction(SpirvOp.UMod, _uintType, dwordIndex, UInt(_ldsDwordCount));
-            return _module.AddInstruction(
-                SpirvOp.AccessChain,
-                _ldsElementPointer,
-                _lds,
-                index);
+            // The wrapped index keeps the access inside the array; LoadLds and StoreLds discard it outside the allocation.
+            if (_ldsGuestDwords != 0)
+            {
+                _ldsPointerInRange[pointer] = _module.AddInstruction(SpirvOp.ULessThan, _boolType, dwordIndex, UInt(_ldsGuestDwords));
+            }
+
+            return pointer;
+        }
+
+        // A DS read: 0 outside the guest's LDS allocation (a negative address too), as on the hardware.
+        private uint LoadLds(uint pointer)
+        {
+            var value = Load(_uintType, pointer);
+            return _ldsPointerInRange.TryGetValue(pointer, out var inRange)
+                ? _module.AddInstruction(SpirvOp.Select, _uintType, inRange, value, UInt(0))
+                : value;
         }
 
         private void StoreLds(uint pointer, uint value)
         {
             var active = Load(_boolType, _exec);
+            // A write outside the guest's LDS allocation is dropped, as on the hardware.
+            if (_ldsPointerInRange.TryGetValue(pointer, out var inRange))
+            {
+                active = _module.AddInstruction(SpirvOp.LogicalAnd, _boolType, active, inRange);
+            }
+
             // Inactive lanes must not read and write back another lane's shared value.
             EmitConditional(active, () => Store(pointer, value));
         }
