@@ -44,6 +44,66 @@ public sealed class Gen5FloatContractionTests
         Assert.Equal(kept ? arithmetic.Length : 0, decorated.Count);
     }
 
+    // V_MAD_F32, V_MADMK_F32, V_MADAK_F32 and V_MAC_F32 round the product before the add (Ghost of Yotei's foliage depth
+    // prepass sums rand * 1000 + freq * time with V_MADMK, its depth-Equal colour pass with V_MAD in the other order). Each is
+    // one multiply feeding one add, both NoContraction in every stage; only V_FMA_F32 is a fused GLSL Fma.
+    [Theory]
+    [InlineData(ShaderStage.Vertex, "VMadF32")]
+    [InlineData(ShaderStage.Vertex, "VMadMkF32")]
+    [InlineData(ShaderStage.Vertex, "VMadAkF32")]
+    [InlineData(ShaderStage.Vertex, "VMacF32")]
+    [InlineData(ShaderStage.Pixel, "VMadF32")]
+    [InlineData(ShaderStage.Pixel, "VMacF32")]
+    [InlineData(ShaderStage.Compute, "VMadMkF32")]
+    [InlineData(ShaderStage.Compute, "VMacF32")]
+    public void MultiplyAddRoundsTheProductBeforeTheAdd(ShaderStage stage, string opcode)
+    {
+        var literal = new Gen5Operand(Gen5OperandKind.LiteralConstant, BitConverter.SingleToUInt32Bits(1000f));
+        var mad = opcode switch
+        {
+            "VMadMkF32" => Vop3(0, opcode, 2, Gen5Operand.Vector(0), literal, Gen5Operand.Vector(1)),
+            "VMadAkF32" => Vop3(0, opcode, 2, Gen5Operand.Vector(0), Gen5Operand.Vector(1), literal),
+            "VMacF32" => Vop2(0, opcode, 2, Gen5Operand.Vector(0), Gen5Operand.Vector(1)),
+            _ => Vop3(0, opcode, 2, Gen5Operand.Vector(0), Gen5Operand.Vector(1), Gen5Operand.Vector(3)),
+        };
+        var request = Request(Program(mad, EndProgram(12)), stage);
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var module = ReadInstructions(shader.Spirv);
+        Assert.DoesNotContain(module, instruction => IsGlslFma(module, instruction));
+        var products = module.Where(instruction => instruction.Opcode == SpirvOp.FMul).ToDictionary(instruction => instruction.Operands[1]);
+        var add = Assert.Single(module, instruction => instruction.Opcode == SpirvOp.FAdd && products.ContainsKey(instruction.Operands[2]));
+        var multiply = products[add.Operands[2]];
+        var decorated = NoContractionTargets(module);
+        Assert.Contains(multiply.Operands[1], decorated);
+        Assert.Contains(add.Operands[1], decorated);
+    }
+
+    [Theory]
+    [InlineData(ShaderStage.Vertex, "VFmaF32")]
+    [InlineData(ShaderStage.Pixel, "VFmaF32")]
+    [InlineData(ShaderStage.Vertex, "VFmacF32")]
+    public void FusedMultiplyAddStaysOneFma(ShaderStage stage, string opcode)
+    {
+        var fma = opcode == "VFmacF32"
+            ? Vop2(0, opcode, 2, Gen5Operand.Vector(0), Gen5Operand.Vector(1))
+            : Vop3(0, opcode, 2, Gen5Operand.Vector(0), Gen5Operand.Vector(1), Gen5Operand.Vector(3));
+        var request = Request(Program(fma, EndProgram(12)), stage);
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var module = ReadInstructions(shader.Spirv);
+        Assert.Single(module, instruction => IsGlslFma(module, instruction));
+    }
+
+    private static bool IsGlslFma(List<(SpirvOp Opcode, uint[] Operands)> module, (SpirvOp Opcode, uint[] Operands) instruction)
+    {
+        var glsl = module.Where(import => import.Opcode == SpirvOp.ExtInstImport &&
+            Literal(import.Operands.AsSpan(1)) == "GLSL.std.450").Select(import => import.Operands[0]).SingleOrDefault();
+        return instruction.Opcode == SpirvOp.ExtInst && glsl != 0 && instruction.Operands[2] == glsl && instruction.Operands[3] == 50;
+    }
+
+    private static List<uint> NoContractionTargets(List<(SpirvOp Opcode, uint[] Operands)> module) =>
+        module.Where(instruction => instruction.Opcode == SpirvOp.Decorate && instruction.Operands.Length == 2 &&
+            instruction.Operands[1] == (uint)SpirvDecoration.NoContraction).Select(instruction => instruction.Operands[0]).ToList();
+
     // V_FRACT clamps a fraction that rounds to one at the destination precision to the largest value below one. Where the
     // module preserves NaN the clamp is one compare and one select; its threshold differs from the clamped value, so a driver
     // cannot fold it into a minimum that turns NaN into that value. Otherwise the source bits are classified.

@@ -268,5 +268,71 @@ public sealed class FloatSemanticsDeviceTests(HeadlessVulkanFixture fixture) : I
         }
     }
 
+    // Ghost of Yotei's foliage depth prepass forms its wind phase as V_MADMK(rand, 1000, freq * time); the depth-Equal
+    // colour pass as V_MAD(freq, time, 1000 * rand). The guest rounds each product, so both orders give the same bits.
+    // A fused lowering rounds once and differs by an ulp on about a third of the lanes, which drops leaves from the Equal test.
+    [Fact]
+    public void MultiplyAddInEitherOrderMatchesTheRoundedProductSum()
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
+        const float Freq = 1.7317f;
+        const float Time = 523.3711f;
+        const float OneOver255 = 1f / 255f;
+        var thousand = new Gen5Operand(Gen5OperandKind.LiteralConstant, Bits(1000f));
+        var program = Program(
+            Vop1(0, "VCvtF32U32", 1, Gen5Operand.Vector(0)),
+            Nop(4),
+            Nop(12),
+            Nop(20),
+            Vop3(28, "VMulF32", 2, Gen5Operand.Vector(1), Gen5Operand.Scalar(8)),
+            Vop3(36, "VMulF32", 3, Gen5Operand.Scalar(9), Gen5Operand.Scalar(10)),
+            Vop3(44, "VMadMkF32", 12, Gen5Operand.Vector(2), thousand, Gen5Operand.Vector(3)),
+            Vop3(56, "VMulF32", 5, thousand, Gen5Operand.Vector(2)),
+            Vop3(68, "VMadF32", 13, Gen5Operand.Scalar(9), Gen5Operand.Scalar(10), Gen5Operand.Vector(5)),
+            Vop1(76, "VMovB32", 14, Gen5Operand.Vector(5)),
+            Vop3(80, "VMacF32", 14, Gen5Operand.Scalar(9), Gen5Operand.Scalar(10)),
+            Vop3(88, "VFmaF32", 15, Gen5Operand.Vector(2), thousand, Gen5Operand.Vector(3)),
+            Vop2(100, "VLshlrevB32", 7, Operand(5), Gen5Operand.Vector(0)),
+            BufferAccess(104, "BufferStoreDwordx4", 4, vectorData: 12, dwords: 4, offsetEnabled: true, vectorAddress: 7),
+            EndProgram(112));
+        var (plan, resources, layout) = Prepare(program);
+        var request = new ShaderCompileRequest(plan, resources, layout)
+        {
+            LocalSizeX = ThreadCount, ThreadCountX = ThreadCount, WaveSize = 32,
+        };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        using var harness = new ImageTestHarness(vulkan);
+        using var runner = new LayoutComputeRunner(harness, request, shader.Spirv);
+        var result = runner.CreateBuffer(ThreadCount * RowBytes);
+        var registers = new uint[256];
+        registers[6] = ThreadCount * RowBytes;
+        // Runtime user data, as the game's constants are: a driver could fold literal operands before honouring NoContraction.
+        registers[8] = Bits(OneOver255);
+        registers[9] = Bits(Freq);
+        registers[10] = Bits(Time);
+        harness.Run(() => runner.Dispatch(registers,
+            new Dictionary<DescriptorBindingKind, GpuBuffer[]> { [DescriptorBindingKind.Buffers] = [result] }, 1));
+        var actual = runner.ReadBack(result, 0, ThreadCount * RowBytes);
+        var fusedDiffers = 0;
+        for (var lane = 0u; lane < ThreadCount; lane++)
+        {
+            var row = actual.AsSpan((int)(lane * RowBytes));
+            var rand = Mul(lane, OneOver255);
+            var randProduct = Mul(rand, 1000f);
+            var timeProduct = Mul(Freq, Time);
+            var expected = Bits(randProduct + timeProduct);
+            var fused = Bits(MathF.FusedMultiplyAdd(rand, 1000f, timeProduct));
+            fusedDiffers += fused != expected ? 1 : 0;
+            Assert.Equal(
+                (lane, expected, expected, expected, fused),
+                (lane, BinaryPrimitives.ReadUInt32LittleEndian(row), BinaryPrimitives.ReadUInt32LittleEndian(row[4..]),
+                    BinaryPrimitives.ReadUInt32LittleEndian(row[8..]), BinaryPrimitives.ReadUInt32LittleEndian(row[12..])));
+        }
+
+        Assert.True(fusedDiffers > 0, "no lane separates the fused from the rounded-product sum");
+        static float Mul(float left, float right) => left * right;
+    }
+
     private static uint Bits(float value) => BitConverter.SingleToUInt32Bits(value);
 }

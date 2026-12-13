@@ -861,10 +861,31 @@ public static partial class Gen5SpirvTranslator
                         HasZeroProduct(a, b), sumWithZero, Bitcast(_uintType, fused))));
                     break;
                 }
+                // V_MAD_F32 and V_MAC_F32 round the product before the add; only V_FMA* is fused. Two programs that sum
+                // the same two products in either order (a depth prepass and its depth-Equal colour pass) agree bit for
+                // bit on the guest, so neither step may be fused by the driver in any stage.
                 case "VMadF32":
-                case "VFmaF32":
                 case "VMadMkF32":
                 case "VMadAkF32":
+                    result = EmitFloatResult(
+                        instruction,
+                        EmitPreciseFloat(
+                            SpirvOp.FAdd,
+                            EmitPreciseFloat(SpirvOp.FMul, GetFloatSource(instruction, 0), GetFloatSource(instruction, 1)),
+                            GetFloatSource(instruction, 2)));
+                    break;
+                case "VMacF32":
+                {
+                    var addend = ApplyFloatSourceModifiers(instruction, 2, Bitcast(_floatType, LoadV(destination)));
+                    result = EmitFloatResult(
+                        instruction,
+                        EmitPreciseFloat(
+                            SpirvOp.FAdd,
+                            EmitPreciseFloat(SpirvOp.FMul, GetFloatSource(instruction, 0), GetFloatSource(instruction, 1)),
+                            addend));
+                    break;
+                }
+                case "VFmaF32":
                 case "VFmaMkF32":
                 case "VFmaAkF32":
                     result = EmitFloatResult(
@@ -876,7 +897,6 @@ public static partial class Gen5SpirvTranslator
                             GetFloatSource(instruction, 1),
                             GetFloatSource(instruction, 2)));
                     break;
-                case "VMacF32":
                 case "VFmacF32":
                 {
                     var addend = ApplyFloatSourceModifiers(instruction, 2, Bitcast(_floatType, LoadV(destination)));
