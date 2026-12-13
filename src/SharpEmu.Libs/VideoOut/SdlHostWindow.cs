@@ -456,6 +456,11 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
                     {
                         OpenFirstGamepad();
                     }
+                    else if (SdlGamepadStateReader.HasBetterGamepad(_gamepad, _input))
+                    {
+                        CloseGamepad();
+                        OpenFirstGamepad();
+                    }
                     break;
                 case SDL_EventType.SDL_EVENT_GAMEPAD_REMOVED:
                     if (_gamepad is not null && !SDL_GamepadConnected(_gamepad))
@@ -820,7 +825,7 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
     {
         lock (_gamepadGate)
         {
-            _gamepad = SdlGamepadStateReader.OpenPreferredGamepad();
+            _gamepad = SdlGamepadStateReader.OpenPreferredGamepad(_input);
             if (_gamepad is null)
             {
                 return;

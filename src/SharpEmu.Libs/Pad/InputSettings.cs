@@ -25,6 +25,7 @@ public sealed class GamepadProfile
 public sealed class InputSettings
 {
     public const string EnvironmentVariable = "SHARPEMU_INPUT";
+    public const string KeyboardDevice = "keyboard";
 
     private static readonly SharpEmuLogger Log = SharpEmuLog.For("Pad");
     private static readonly JsonSerializerOptions SerializerOptions = new()
@@ -32,10 +33,17 @@ public sealed class InputSettings
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     };
 
+    public string? Device { get; set; }
+
+    public string? DevicePath { get; set; }
+
     public List<GamepadProfile> Gamepads { get; set; } = new();
 
     [JsonIgnore]
-    public bool IsDefault => Gamepads.Count == 0;
+    public bool KeyboardOnly => string.Equals(Device, KeyboardDevice, StringComparison.OrdinalIgnoreCase);
+
+    [JsonIgnore]
+    public bool IsDefault => Device is null && Gamepads.Count == 0;
 
     public static InputSettings FromEnvironment() => Parse(Environment.GetEnvironmentVariable(EnvironmentVariable));
 
@@ -73,6 +81,12 @@ public sealed class InputSettings
         foreach (var profile in Gamepads)
         {
             profile.Name ??= string.Empty;
+        }
+
+        Device = KeyboardOnly ? KeyboardDevice : GamepadProfile.IsValidGuid(Device) ? Device : null;
+        if (Device is null || KeyboardOnly || string.IsNullOrEmpty(DevicePath))
+        {
+            DevicePath = null;
         }
 
         return this;

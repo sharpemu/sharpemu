@@ -35,8 +35,13 @@ internal static unsafe class SdlGamepadStateReader
         }
     }
 
-    public static SDL_Gamepad* OpenPreferredGamepad()
+    public static SDL_Gamepad* OpenPreferredGamepad(InputSettings? input = null)
     {
+        if (input?.KeyboardOnly == true)
+        {
+            return null;
+        }
+
         using var gamepads = SDL_GetGamepads();
         if (gamepads is null || gamepads.Count == 0)
         {
@@ -44,17 +49,61 @@ internal static unsafe class SdlGamepadStateReader
         }
 
         var selected = gamepads[0];
-        for (var index = 0; index < gamepads.Count; index++)
+        var selectedRank = ChoiceRank(selected, input);
+        for (var index = 1; index < gamepads.Count; index++)
         {
-            var type = SDL_GetRealGamepadTypeForID(gamepads[index]);
-            if (type is SDL_GamepadType.SDL_GAMEPAD_TYPE_PS5 or SDL_GamepadType.SDL_GAMEPAD_TYPE_PS4)
+            var rank = ChoiceRank(gamepads[index], input);
+            if (rank > selectedRank)
             {
                 selected = gamepads[index];
-                break;
+                selectedRank = rank;
             }
         }
 
+        if (input?.Device is not null && selectedRank == 0)
+        {
+            Log.Info($"The chosen controller is not connected; {SDL_GetGamepadNameForID(selected)} is used until it is.");
+        }
+
         return SDL_OpenGamepad(selected);
+    }
+
+    public static bool HasBetterGamepad(SDL_Gamepad* open, InputSettings input)
+    {
+        if (input.Device is null || input.KeyboardOnly)
+        {
+            return false;
+        }
+
+        var openRank = ChoiceRank(SDL_GetGamepadID(open), input);
+        using var gamepads = SDL_GetGamepads();
+        for (var index = 0; gamepads is not null && index < gamepads.Count; index++)
+        {
+            if (ChoiceRank(gamepads[index], input) > openRank)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public static string? GetGuid(SDL_JoystickID id)
+    {
+        var text = stackalloc byte[33];
+        SDL_GUIDToString(SDL_GetJoystickGUIDForID(id), text, 33);
+        var guid = Marshal.PtrToStringUTF8((nint)text);
+        return string.IsNullOrEmpty(guid) || guid.All(character => character == '0') ? null : guid;
+    }
+
+    private static int ChoiceRank(SDL_JoystickID id, InputSettings? input)
+    {
+        if (input?.Device is not { } device || !string.Equals(GetGuid(id), device, StringComparison.OrdinalIgnoreCase))
+        {
+            return 0;
+        }
+
+        return input.DevicePath is { } path && string.Equals(SDL_GetJoystickPathForID(id), path, StringComparison.Ordinal) ? 2 : 1;
     }
 
     // SDL's gamepad buttons and the pad buttons they are, for a state read and a button event alike.

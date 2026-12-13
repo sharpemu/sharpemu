@@ -163,7 +163,8 @@ public sealed unsafe class GamepadBridgeHost : IDisposable
     {
         SDL_UpdateGamepads();
         var added = DrainEvents(events);
-        if (_gamepad is not null && !SDL_GamepadConnected(_gamepad))
+        if (_gamepad is not null && (!SDL_GamepadConnected(_gamepad) ||
+                                     (added && SdlGamepadStateReader.HasBetterGamepad(_gamepad, _input))))
         {
             CloseGamepad(announce: true);
         }
@@ -289,7 +290,7 @@ public sealed unsafe class GamepadBridgeHost : IDisposable
 
     private void OpenGamepad()
     {
-        var gamepad = SdlGamepadStateReader.OpenPreferredGamepad();
+        var gamepad = SdlGamepadStateReader.OpenPreferredGamepad(_input);
         if (gamepad is null)
         {
             return;
