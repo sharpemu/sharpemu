@@ -106,6 +106,70 @@ public sealed class SubmissionSchedulerTests
     }
 
     [Fact]
+    public void ADeferredFlushThatAPublicationWaitsOnIsSubmittedAtOnce()
+    {
+        _device.CompleteOnSubmit = true;
+        using var scheduler = NewActiveScheduler(_device, _rendering);
+
+        Assert.Equal(1UL, scheduler.FlushDeferred([]));
+        Assert.Empty(_device.Submits);
+
+        scheduler.QueueMemoryPublication(static () => { });
+        Assert.Equal(2UL, scheduler.FlushDeferred([]));
+        var submit = Assert.Single(_device.Submits);
+        Assert.Equal(2UL, submit.Tick);
+        Assert.Equal(new[] { "b0", "b1" }, submit.Buffers.Select(_device.Name));
+
+        // The publication's work is on the GPU, so later flushes are batched again.
+        Assert.Equal(3UL, scheduler.FlushDeferred([]));
+        Assert.Single(_device.Submits);
+    }
+
+    [Fact]
+    public void KnownCompletedPublicationsRunInQueueOrderWithoutQueryingTheDevice()
+    {
+        var scheduler = NewActiveScheduler(_device, _rendering);
+        try
+        {
+            KnownCompletedPublicationsRunInQueueOrder(scheduler);
+        }
+        finally
+        {
+            _device.CompleteOnSubmit = true;
+            _device.Complete(scheduler.CurrentTick);
+            scheduler.Dispose();
+        }
+    }
+
+    private void KnownCompletedPublicationsRunInQueueOrder(SubmissionScheduler scheduler)
+    {
+        var ran = new List<string>();
+        scheduler.QueueMemoryPublication(() => ran.Add("first"));
+        Assert.Equal(1UL, scheduler.Flush());
+        scheduler.QueueCompletionAction(() => ran.Add("action"));
+        scheduler.QueueMemoryPublication(() => ran.Add("second"));
+        Assert.Equal(2UL, scheduler.Flush());
+        _device.Complete(2);
+
+        // Nothing has read the completion from the device yet.
+        scheduler.RunKnownCompletedPublications();
+        Assert.Empty(ran);
+
+        // The completion worker reads it when the GPU finishes.
+        scheduler.RefreshCompletedTick();
+        var reads = _device.Log.Count(static entry => entry == "read");
+        scheduler.RunKnownCompletedPublications();
+        Assert.Equal(new[] { "first" }, ran);
+        Assert.Equal(reads, _device.Log.Count(static entry => entry == "read"));
+
+        // A completion action keeps its place; the publication behind it waits for the full drain.
+        scheduler.RunKnownCompletedPublications();
+        Assert.Equal(new[] { "first" }, ran);
+        scheduler.RunCompletedOperations();
+        Assert.Equal(new[] { "first", "action", "second" }, ran);
+    }
+
+    [Fact]
     public void AnUnendedTrailingBufferIsFatal()
     {
         _device.CompleteOnSubmit = true;

@@ -55,6 +55,8 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
     private ulong _lastMemoryDrainTick;
     private bool _publishingMemory;
     private ulong _pendingTailTick;
+    // The latest tick a queued memory publication depends on.
+    private ulong _publicationTailTick;
     private ulong _enqueueSequence;
     private const int MaxDeferredSubmissions = 8;
     private readonly List<nint> _deferredBuffers = new();
@@ -69,6 +71,7 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
     private static readonly HLE.Diagnostics.ThreadCounter _heldTime = new();
     private static readonly HLE.Diagnostics.ThreadCounter _submitsAtLimit = new();
     private static readonly HLE.Diagnostics.ThreadCounter _submitsEnsured = new();
+    private static readonly HLE.Diagnostics.ThreadCounter _submitsForPublication = new();
     private static readonly HLE.Diagnostics.ThreadCounter _submitsFolded = new();
     private static readonly HLE.Diagnostics.ThreadCounter _completions = new();
     private static readonly HLE.Diagnostics.ThreadCounter _completionAfterSubmit = new();
@@ -77,7 +80,7 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
     {
         var held = _heldTicks.Take();
         var completions = _completions.Take();
-        return FormattableString.Invariant($"tick_hold=ticks:{held},avg_us:{Microseconds(_heldTime.Take(), held):F1} submits=limit:{_submitsAtLimit.Take()},ensure:{_submitsEnsured.Take()},fold:{_submitsFolded.Take()} ") +
+        return FormattableString.Invariant($"tick_hold=ticks:{held},avg_us:{Microseconds(_heldTime.Take(), held):F1} submits=limit:{_submitsAtLimit.Take()},ensure:{_submitsEnsured.Take()},publication:{_submitsForPublication.Take()},fold:{_submitsFolded.Take()} ") +
             FormattableString.Invariant($"completion_callbacks={completions}/after_submit_us:{Microseconds(_completionAfterSubmit.Take(), completions):F1}");
     }
 
@@ -411,9 +414,16 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
 
         _submitted?.Invoke(tick);
         Interlocked.Increment(ref _deferredSubmissions);
+        // A queued publication on a deferred tick lands only once that work reaches the GPU, so the guest
+        // would wait on SharpEmu's batching rather than on the GPU.
         if (_deferredTicks.Count >= MaxDeferredSubmissions)
         {
             _submitsAtLimit.Increment();
+            SubmitDeferred();
+        }
+        else if (Volatile.Read(ref _publicationTailTick) >= _deferredTicks[0])
+        {
+            _submitsForPublication.Increment();
             SubmitDeferred();
         }
 
@@ -571,6 +581,31 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
         }
     }
 
+    // Runs the leading memory publications whose tick the completion worker already saw finish, without
+    // querying the device, so the queue owner can publish them between its commands. It stops at the first
+    // other operation, which keeps its place for RunCompletedOperations.
+    internal void RunKnownCompletedPublications()
+    {
+        if (InsideTickCallback)
+            throw Fatal("Cannot publish guest memory inside a completion callback.");
+        for (;;)
+        {
+            TickWork operation;
+            lock (_operationLock)
+            {
+                if (_publishingMemory || _pending.Count == 0) return;
+                var head = _pending.Peek();
+                if (!head.MemoryPublication || !_timeline.IsTickComplete(head.Tick)) return;
+                operation = _pending.Dequeue();
+            }
+
+            WaitForPriorityOperations(operation.Tick);
+            _publishingMemory = true;
+            try { operation.Callback(); }
+            finally { _publishingMemory = false; }
+        }
+    }
+
     // Slices recorded ahead of the stream may still reference what a completion action destroys;
     // while any is unjoined the action waits until the slices cut so far have been submitted.
     public long BeginSliceCut()
@@ -664,6 +699,7 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
                 throw Fatal("Cannot publish memory for an unknown submission tick.");
             // Keep ready results behind earlier work without attaching them to an unused future tick.
             var tick = _pending.Count == 0 && _parked.Count == 0 ? dependencyTick : Math.Max(dependencyTick, _pendingTailTick);
+            if (tick > _publicationTailTick) Volatile.Write(ref _publicationTailTick, tick);
             if (_parked.Count != 0)
             {
                 _parked.Enqueue(new ParkedWork(operation, _cutGeneration, tick, MemoryPublication: true));

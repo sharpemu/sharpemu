@@ -618,6 +618,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private void RunRelayBetweenCommandItems()
         {
+            // A label whose GPU work has finished publishes at the next command, not after the rest of the batch.
+            _scheduler.RunKnownCompletedPublications();
             _bufferCache.PumpEagerReadbacks();
             if (_relay.HasPendingCommands)
             {
