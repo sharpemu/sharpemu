@@ -1362,6 +1362,6 @@ public static class PadExports
     private static byte MergeAxis(byte controller, byte keyboard)
     {
         const int Deadzone = 10;
-        return Math.Abs(controller - 128) > Deadzone ? controller : keyboard;
+        return keyboard != 128 && Math.Abs(controller - 128) <= Deadzone ? keyboard : controller;
     }
 }
