@@ -1443,7 +1443,8 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             if (OnCommandThread)
             {
-                if (!_guestPublications.HasQueue(queueId) && _translation.TryEndFrameBeforeCapture(handle, index))
+                // The capture gates on the publications recorded before it, which are the same when the parser goes on.
+                if (_translation.TryEndFrameBeforeCapture(handle, index))
                 {
                     PostGpuFlip(handle, index, mode, argument, recordedId: requestId);
                     return;

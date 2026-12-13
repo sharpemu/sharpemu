@@ -262,6 +262,45 @@ public sealed class AsyncFlipTests(HeadlessVulkanFixture fixture) : IClassFixtur
         }
     }
 
+    // The capture runs at the flip's place in the stream whether or not labels are pending, so the parser goes on.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ARecordedFlipDoesNotStopTheParserBehindAPendingLabel(bool pendingLabel)
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var stream = new FlipStream(fixture.Vulkan!);
+        using var surface = new FlipSurface(stream);
+        var publications = stream.Presenter.GetField<PendingGuestPublications>("_guestPublications");
+        var memory = stream.Presenter.Harness;
+        var label = memory.MapBacked(0x10000, GuestPageProtection.Read | GuestPageProtection.Write);
+        Assert.Equal(0, VideoOutExports.TryReserveFlipRequest(stream.Handle, 0, 0, 5, gpuQueued: true, out var request));
+        var captured = false;
+        stream.Presenter.SetField("FlipCaptureStartedForTest", (Action)(() =>
+        {
+            captured = true;
+            // The earlier label is recorded by now, so the capture sees it as its predecessor.
+            Assert.Equal(pendingLabel, publications.LastRecorded(0) is not null);
+        }));
+        stream.Run(() =>
+        {
+            if (pendingLabel)
+                Assert.True(stream.Host.TryDeferEndOfPipe(0, new(EndOfPipeWriteKind.Write32, 1, label, 9) { WaitForGpu = true }));
+            stream.Host.PrepareRecordedGpuFlip(0, stream.Handle, 0, request, 0, 5);
+            var completion = new EndOfPipeWrite(EndOfPipeWriteKind.Flip, 1, FlipHandle: stream.Handle, FlipIndex: 0, FlipRequestId: request);
+            if (!stream.Host.TryDeferEndOfPipe(0, completion)) stream.Host.RecordEndOfPipe(completion);
+            stream.Host.Flush();
+        }, waiting =>
+        {
+            Assert.False(waiting);
+            Assert.False(captured);
+        });
+        Assert.True(captured);
+        Assert.Equal(request, surface.Dequeue());
+        VideoOutExports.MarkFlipPresented(request);
+        Assert.Equal(pendingLabel ? 9u : 0u, BitConverter.ToUInt32(memory.Read(label, 4)));
+    }
+
     [Fact]
     public void FourReservationsPrecedeCaptureAndNextFrameDrawSurvivesTheDrain()
     {
