@@ -39,6 +39,7 @@ public sealed class KeyboardLayout
         ["rightstick"] = [],
         ["start"] = [0x09, 0x08],
         ["back"] = [],
+        ["touchpad"] = [],
         ["touchpad-left"] = [0x54],
         ["touchpad-right"] = [0x59],
         ["dpup"] = [0x26],
@@ -73,11 +74,12 @@ public sealed class KeyboardLayout
         ("rightstick", OrbisPadButton.R3),
         ("start", OrbisPadButton.Options),
         ("back", OrbisPadButton.Share),
+        ("touchpad", OrbisPadButton.TouchPad),
         ("touchpad-left", OrbisPadButton.TouchPad),
         ("touchpad-right", OrbisPadButton.TouchPad),
     ];
 
-    private static KeyboardLayout? _current;
+    private static KeyboardLayout[]? _layouts;
 
     private readonly (uint Button, int[] Keys)[] _buttons;
     private readonly int[] _leftNegativeX;
@@ -114,7 +116,46 @@ public sealed class KeyboardLayout
         _touchRight = KeysOf("touchpad-right");
     }
 
-    public static KeyboardLayout Current => _current ??= new KeyboardLayout(InputSettings.FromEnvironment().Keyboard);
+    public static KeyboardLayout Current => Active(0);
+
+    public static KeyboardLayout Active(byte inputProfile)
+    {
+        var layouts = _layouts ??= Build(InputSettings.FromEnvironment());
+        return inputProfile < layouts.Length ? layouts[inputProfile] : layouts[0];
+    }
+
+    internal static void Configure(InputSettings settings) => _layouts = Build(settings);
+
+    private static KeyboardLayout[] Build(InputSettings settings)
+    {
+        var keyboard = new KeyboardLayout(settings.Keyboard);
+        var layouts = new KeyboardLayout[settings.Gamepads.Count + 1];
+        layouts[0] = keyboard;
+        for (var index = 0; index < settings.Gamepads.Count; index++)
+        {
+            layouts[index + 1] = settings.Gamepads[index].Keys is { } profileKeys
+                ? new KeyboardLayout(WithProfileKeys(settings.Keyboard, profileKeys))
+                : keyboard;
+        }
+
+        return layouts;
+    }
+
+    private static Dictionary<string, int[]> WithProfileKeys(
+        IReadOnlyDictionary<string, int[]>? keyboard,
+        IReadOnlyDictionary<string, int[]> profileKeys)
+    {
+        var claimed = profileKeys.Values.SelectMany(keys => keys).ToHashSet();
+        var combined = new Dictionary<string, int[]>(StringComparer.Ordinal);
+        foreach (var (element, defaultKeys) in DefaultKeys)
+        {
+            var layoutKeys = keyboard is not null && keyboard.TryGetValue(element, out var bound) ? bound : defaultKeys;
+            var profile = profileKeys.TryGetValue(element, out var own) ? own : [];
+            combined[element] = layoutKeys.Where(key => !claimed.Contains(key)).Concat(profile).Distinct().ToArray();
+        }
+
+        return combined;
+    }
 
     public bool IsDefault { get; }
 

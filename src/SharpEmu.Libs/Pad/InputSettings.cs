@@ -23,6 +23,8 @@ public sealed class GamepadProfile
 
     public string? TouchPadRight { get; set; }
 
+    public Dictionary<string, int[]>? Keys { get; set; }
+
     [JsonIgnore]
     public StickDeadZones DeadZones => new(LeftDeadZone / 100f, RightDeadZone / 100f);
 
@@ -90,6 +92,12 @@ public sealed class InputSettings
 
     internal TouchPadBindings TouchPadFor(string? guid) => TouchPadBindings.For(guid is null ? null : Find(guid));
 
+    public byte ProfileSlot(string? guid)
+    {
+        var index = guid is null ? -1 : Gamepads.FindIndex(profile => string.Equals(profile.Guid, guid, StringComparison.OrdinalIgnoreCase));
+        return index is >= 0 and < byte.MaxValue ? (byte)(index + 1) : (byte)0;
+    }
+
     public InputSettings Normalize()
     {
         Gamepads = (Gamepads ?? [])
@@ -107,12 +115,12 @@ public sealed class InputSettings
             profile.TouchPadRight = JoystickSource.Parse(profile.TouchPadRight).Kind == JoystickSourceKind.None ? null : profile.TouchPadRight;
         }
 
-        Keyboard = Keyboard?
-            .Where(entry => KeyboardLayout.DefaultKeys.ContainsKey(entry.Key))
-            .ToDictionary(
-                entry => entry.Key,
-                entry => (entry.Value ?? []).Where(key => key is > 0 and < 256 && !KeyboardLayout.ReservedKeys.Contains(key)).Distinct().ToArray(),
-                StringComparer.Ordinal);
+        Keyboard = NormalizeKeys(Keyboard);
+        foreach (var profile in Gamepads)
+        {
+            profile.Keys = NormalizeKeys(profile.Keys) is { Count: > 0 } keys ? keys : null;
+        }
+
         Device = KeyboardOnly ? KeyboardDevice : GamepadProfile.IsValidGuid(Device) ? Device : null;
         if (Device is null || KeyboardOnly || string.IsNullOrEmpty(DevicePath))
         {
@@ -126,4 +134,12 @@ public sealed class InputSettings
 
         return this;
     }
+
+    private static Dictionary<string, int[]>? NormalizeKeys(Dictionary<string, int[]>? keys) =>
+        keys?
+            .Where(entry => KeyboardLayout.DefaultKeys.ContainsKey(entry.Key))
+            .ToDictionary(
+                entry => entry.Key,
+                entry => (entry.Value ?? []).Where(key => key is > 0 and < 256 && !KeyboardLayout.ReservedKeys.Contains(key)).Distinct().ToArray(),
+                StringComparer.Ordinal);
 }

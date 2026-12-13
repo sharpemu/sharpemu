@@ -253,9 +253,11 @@ internal static unsafe class SdlGamepadStateReader
         SDL_Gamepad* gamepad,
         TouchContactIds touchIds,
         StickDeadZones deadZones,
-        TouchPadBindings touchPad) =>
+        TouchPadBindings touchPad,
+        byte inputProfile) =>
         Read(gamepad, deadZones, touchPad) with
         {
+            InputProfile = inputProfile,
             Motion = ReadMotion(gamepad),
             Touch = ReadTouch(gamepad, touchIds),
         };

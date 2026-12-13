@@ -37,6 +37,7 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
     private readonly Pad.TouchContactIds _touchIds = new();
     private StickDeadZones _deadZones;
     private TouchPadBindings _touchPad;
+    private byte _inputProfile;
     private readonly SdlGamepadOutput _output;
     private readonly GamepadBridgeClient? _bridge;
     private readonly BridgeEvent[] _bridgeEvents = new BridgeEvent[64];
@@ -106,6 +107,7 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
         HostWindowInput.Connect(_bridge is null ? this : _bridge.Output);
         HostControllerLink.Connect(_bridge?.ControllerLink);
         SystemMenu.AttachWindow(ToggleFullscreen, () => _fullscreen);
+        KeyboardLayout.Configure(_input);
         if (!GamepadBridgeClient.IsConfigured)
         {
             SdlGamepadStateReader.AddMappings(_input);
@@ -836,6 +838,7 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
             var guid = SdlGamepadStateReader.GetGuid(SDL_GetGamepadID(_gamepad));
             _deadZones = _input.DeadZonesFor(guid);
             _touchPad = _input.TouchPadFor(guid);
+            _inputProfile = _input.ProfileSlot(guid);
             _output.Gamepad = _gamepad;
             _output.Type = SdlGamepadStateReader.MapGamepadType(SDL_GetRealGamepadType(_gamepad));
             SdlGamepadStateReader.EnableSensors(_gamepad);
@@ -881,7 +884,7 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
 
             if (updateDevices)
                 SDL_UpdateGamepads();
-            var state = SdlGamepadStateReader.ReadFull(_gamepad, _touchIds, _deadZones, _touchPad);
+            var state = SdlGamepadStateReader.ReadFull(_gamepad, _touchIds, _deadZones, _touchPad, _inputProfile);
             HostWindowInput.SetGamepad(
                 DescribeGamepad(),
                 state);

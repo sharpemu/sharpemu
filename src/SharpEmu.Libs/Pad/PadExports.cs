@@ -1135,7 +1135,10 @@ public static class PadExports
 
         var input = HostPlatform.Current.Input;
         var acceptsKeyboardInput = input.IsHostWindowFocused();
-        var keyboard = acceptsKeyboardInput ? KeyboardLayout.Current.Read(input) : KeyboardPadState.Released;
+        Span<HostGamepadState> gamepads = stackalloc HostGamepadState[2];
+        var gamepadCount = input.GetGamepadStates(gamepads);
+        var keyboardLayout = KeyboardLayout.Active(gamepadCount > 0 ? gamepads[0].InputProfile : (byte)0);
+        var keyboard = acceptsKeyboardInput ? keyboardLayout.Read(input) : KeyboardPadState.Released;
         var keyboardButtons = keyboard.Buttons;
         var controllerButtons = 0u;
         var controllerLeftX = (byte)128;
@@ -1154,8 +1157,6 @@ public static class PadExports
         var motion = default(HostMotionState);
         var touch = default(HostTouchState);
 
-        Span<HostGamepadState> gamepads = stackalloc HostGamepadState[2];
-        var gamepadCount = input.GetGamepadStates(gamepads);
         for (var index = 0; index < gamepadCount; index++)
         {
             var pad = gamepads[index];

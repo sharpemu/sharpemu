@@ -248,7 +248,7 @@ internal unsafe struct InputPayload
     public uint Buttons;
     public byte LeftX, LeftY, RightX, RightY, LeftTrigger, RightTrigger;
     public byte MotionAvailable;
-    public byte Reserved;
+    public byte InputProfile;
     public float AccelX, AccelY, AccelZ;
     public float GyroX, GyroY, GyroZ;
     public float OrientationX, OrientationY, OrientationZ, OrientationW;
@@ -267,6 +267,7 @@ internal unsafe struct InputPayload
             Type = (byte)state.Type,
             Connection = (byte)state.Connection,
             Battery = state.BatteryPercent,
+            InputProfile = state.InputProfile,
             Buttons = (uint)state.Buttons,
             LeftX = state.LeftX,
             LeftY = state.LeftY,
@@ -345,7 +346,8 @@ internal unsafe struct InputPayload
             new HostTouchState(
                 new HostTouchPoint(Touch1Active != 0, Touch1Id, Touch1X, Touch1Y),
                 new HostTouchPoint(Touch2Active != 0, Touch2Id, Touch2X, Touch2Y)),
-            Battery);
+            Battery,
+            InputProfile);
         var length = Math.Min((int)NameLength, GamepadBridgeMemory.MaxNameBytes);
         fixed (byte* text = Name)
         {
