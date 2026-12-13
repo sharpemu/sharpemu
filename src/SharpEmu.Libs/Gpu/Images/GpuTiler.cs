@@ -237,6 +237,12 @@ public sealed unsafe class GpuTiler : IDisposable
     private nint _uploadScratchCommand;
     private TilerBufferSpan _uploadScratch;
 
+    // The linear bytes of a color transfer that share one scratch. A larger image goes through it window by window:
+    // a scratch of its whole size takes the in-flight budget alone and makes the next upload wait for the GPU.
+    internal ulong LinearWindowBytes { get; set; } = 64UL << 20;
+
+    internal ulong ScratchInFlightBytes { get { lock (_scratchGate) return _scratchInFlightBytes; } }
+
     // Called between two uploads, when no scratch of the tick being recorded is still waiting to be read.
     public void RelieveScratchPressure()
     {
@@ -837,6 +843,27 @@ public sealed unsafe class GpuTiler : IDisposable
         }
 
         Record(true, source.Buffer, source.Offset, linearCapacity, tiled, tiledOffset, tiledCapacity, dispatches, false);
+    }
+
+    // TileImage through one scratch of the largest window's size. Record's barriers order each window after the last.
+    internal void TileImage(CachedImage image, List<LinearTransferWindow> windows, VkBuffer tiled, ulong tiledOffset, ulong tiledCapacity)
+    {
+        var targetBase = tiledOffset & (StorageAlignment - 1);
+        var prepared = new List<TransferDispatch>[windows.Count];
+        ulong largest = 0;
+        for (var index = 0; index < prepared.Length; index++)
+        {
+            prepared[index] = [];
+            Prepare(true, tiledCapacity, windows[index].Size, CollectionsMarshal.AsSpan(windows[index].Tiles), 0, targetBase, prepared[index]);
+            largest = Math.Max(largest, windows[index].Size);
+        }
+
+        var linear = AllocateScratch((largest + 3) & ~3UL);
+        for (var index = 0; index < prepared.Length; index++)
+        {
+            image.DownloadToBuffer(CollectionsMarshal.AsSpan(windows[index].Regions), linear.Buffer, 0, linear.Size);
+            Record(true, linear.Buffer, linear.Offset, windows[index].Size, tiled, tiledOffset, tiledCapacity, prepared[index], false);
+        }
     }
 
     public TilerBufferSpan GetScratchBuffer(ulong size) => AllocateScratch((size + 3) & ~3UL);

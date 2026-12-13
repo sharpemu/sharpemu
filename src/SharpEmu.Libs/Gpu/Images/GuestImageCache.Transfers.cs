@@ -461,6 +461,18 @@ public sealed unsafe partial class GuestImageCache
             }
 
             var readSize = GuestReadSize(info, plan);
+            if (plan.Tiled && !plan.SwapBgra16 && plan.LinearSize > _tiler.LinearWindowBytes)
+            {
+                TraceDetilePath(image, true, plan.Tiles.Count, plan.LinearSize);
+                foreach (var window in LinearTransferWindows.Split(plan.Regions, plan.Tiles, _tiler.LinearWindowBytes))
+                {
+                    UploadRegions(image, window.Regions, _tiler.Detile(source.Handle, sourceOffset, readSize, window.Size,
+                        System.Runtime.InteropServices.CollectionsMarshal.AsSpan(window.Tiles), immediateUpload: true));
+                }
+
+                return;
+            }
+
             var linear = new TilerBufferSpan(source.Handle, sourceOffset, readSize);
             if (plan.Tiled)
             {
@@ -781,6 +793,13 @@ public sealed unsafe partial class GuestImageCache
             }
 
             image.DownloadToBuffer(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(color.Regions), destination.Handle, destinationOffset, destinationSize);
+            return;
+        }
+
+        if (swap == ColorChannelSwap.None && color.LinearSize > _tiler.LinearWindowBytes)
+        {
+            _tiler.TileImage(image, LinearTransferWindows.Split(color.Regions, color.Tiles, _tiler.LinearWindowBytes),
+                destination.Handle, destinationOffset, destinationSize);
             return;
         }
 
