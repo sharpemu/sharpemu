@@ -978,6 +978,7 @@ public partial class MainWindow : Window
 
     private void PollGamepad()
     {
+        TakeInputSettingsFromGame();
         var gamepadConnected = SdlLauncherGamepad.TryGetState(out var pad);
         PollControllerMappingPage(gamepadConnected, pad);
         if (!gamepadConnected)

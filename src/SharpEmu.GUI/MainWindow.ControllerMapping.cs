@@ -360,7 +360,7 @@ public partial class MainWindow
         Input.Device = choice.Device;
         Input.DevicePath = choice.Path;
         Input.DeviceName = choice.Name;
-        ScheduleSettingsSave();
+        SaveInputSettings();
         RebuildInputDeviceChoices();
     }
 
@@ -638,7 +638,7 @@ public partial class MainWindow
             _pressedKeys.ExceptWith(KeyboardLayout.MouseButtons);
         }
 
-        ScheduleSettingsSave();
+        SaveInputSettings();
         RefreshControllerMappingTexts();
     }
 
@@ -652,7 +652,7 @@ public partial class MainWindow
 
         Input.MouseSensitivity = percent;
         ControllerMouseSensitivityText.Text = $"{percent}%";
-        ScheduleSettingsSave();
+        SaveInputSettings();
     }
 
     private void SetInvertMouse(bool inverted)
@@ -663,7 +663,7 @@ public partial class MainWindow
         }
 
         Input.InvertMouseY = inverted;
-        ScheduleSettingsSave();
+        SaveInputSettings();
     }
 
     private void SetDeadZone(bool left, double value)
@@ -697,7 +697,7 @@ public partial class MainWindow
         }
 
         RemoveIfDefault(profile);
-        ScheduleSettingsSave();
+        SaveInputSettings();
         RefreshControllerMappingTexts();
     }
 
@@ -734,8 +734,27 @@ public partial class MainWindow
             _controllerListRefreshAt = 0;
         }
 
-        ScheduleSettingsSave();
+        SaveInputSettings();
         LoadEditedDevice();
+    }
+
+    private void SaveInputSettings()
+    {
+        ScheduleSettingsSave();
+        _emulator?.UpdateInputSettings(Input, sendToGame: true);
+    }
+
+    private void TakeInputSettingsFromGame()
+    {
+        if (_emulator is not { } emulator || !emulator.TryTakeInputSettingsFromGame(out var settings) || settings is null)
+        {
+            return;
+        }
+
+        _settings.Input = settings;
+        emulator.UpdateInputSettings(settings, sendToGame: false);
+        ScheduleSettingsSave();
+        RebuildInputDeviceChoices();
     }
 
     private bool IsNavigationPaused() => _inputTest is not null || IsCapturingFromNavigationPad();

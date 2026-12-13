@@ -7,6 +7,8 @@ using System.Text;
 using Microsoft.Win32.SafeHandles;
 using SharpEmu.HLE.Host.Windows;
 using SharpEmu.HLE.Diagnostics;
+using SharpEmu.Libs.Pad;
+using SharpEmu.Logging;
 
 namespace SharpEmu.GUI;
 
@@ -40,12 +42,15 @@ internal sealed class EmulatorProcess : IDisposable
     private const int GracefulStopMilliseconds = 10_000;
     private const uint WindowCloseMessage = 0x0010;
 
+    private static readonly SharpEmuLogger Log = SharpEmuLog.For("GUI");
+
     private readonly object _sync = new();
     private readonly ManualResetEventSlim _exited = new(false);
     private int _processId;
     private nint _processHandle;
     private nint _jobHandle;
     private IDisposable? _gamepadBridge;
+    private IDisposable? _inputChannel;
     // Holds the handles the sandboxed child inherited (its game archive) until it exits.
     private IDisposable? _sandbox;
     private SandboxJobMonitor? _sandboxMonitor;
@@ -145,6 +150,41 @@ internal sealed class EmulatorProcess : IDisposable
                 foreach (var name in (environment?.Keys ?? []).Concat(loaderVariables).Concat(gcDefaults).Distinct(StringComparer.OrdinalIgnoreCase))
                     Environment.SetEnvironmentVariable(name, previous.GetValueOrDefault(name));
             }
+        }
+    }
+
+    public void UpdateInputSettings(InputSettings settings, bool sendToGame)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        lock (_sync)
+        {
+            if (sendToGame && _inputChannel is InputSettingsChannel channel)
+            {
+                channel.SendToGame(settings);
+            }
+
+            if (_gamepadBridge is GamepadBridgeHost bridge)
+            {
+                bridge.UpdateSettings(settings.Clone());
+            }
+        }
+    }
+
+    public bool TryTakeInputSettingsFromGame(out InputSettings? settings)
+    {
+        settings = null;
+        if (!OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+
+        lock (_sync)
+        {
+            return _inputChannel is InputSettingsChannel channel && channel.TryReceiveFromGame(out settings);
         }
     }
 
@@ -310,12 +350,14 @@ internal sealed class EmulatorProcess : IDisposable
         WindowsAppContainerSandbox? sandbox = null;
         SandboxJobMonitor? sandboxMonitor = null;
         SharpEmu.Libs.Pad.GamepadBridgeHost? gamepadBridge = null;
+        InputSettingsChannel? inputChannel = null;
 
         try
         {
             // The child runs in an AppContainer limited to the folders of this launch when the GUI setting is on
             // (default) or SHARPEMU_SANDBOX=1; SHARPEMU_SANDBOX=0 forces it off. Failing to set that up fails the
             // launch: it never falls back to an unconfined child.
+            inputChannel = CreateInputChannel();
             if (SandboxLaunchPolicy.ShouldSandbox(SandboxEnabled, Environment.GetEnvironmentVariable(SandboxLaunchPolicy.Variable)))
             {
                 sandbox = WindowsAppContainerSandbox.Create(new SandboxInputs(
@@ -380,14 +422,18 @@ internal sealed class EmulatorProcess : IDisposable
                 // The AppContainer child sees no controller: this process reads it and shares it (see GamepadBridgeHost).
                 // The launcher's own menu polling stops meanwhile, so one thread uses SDL gamepads.
                 gamepadBridge = SharpEmu.Libs.Pad.GamepadBridgeHost.TryStart();
-                if (gamepadBridge is null)
+                nint[] childHandles = [stdoutWrite, stderrWrite];
+                if (gamepadBridge is not null)
                 {
-                    sandbox.AddHandleList(attributeList, stdoutWrite, stderrWrite);
+                    childHandles = [.. childHandles, gamepadBridge.Handle];
                 }
-                else
+
+                if (inputChannel is not null)
                 {
-                    sandbox.AddHandleList(attributeList, stdoutWrite, stderrWrite, gamepadBridge.Handle);
+                    childHandles = [.. childHandles, inputChannel.Handle];
                 }
+
+                sandbox.AddHandleList(attributeList, childHandles);
             }
 
             var startup = new StartupInfoEx();
@@ -404,11 +450,14 @@ internal sealed class EmulatorProcess : IDisposable
             lock (EnvironmentGate)
             {
                 var previousValue = Environment.GetEnvironmentVariable(MitigatedChildEnvironment);
+                var previousChannel = Environment.GetEnvironmentVariable(InputSettingsChannel.EnvironmentVariable);
                 IDisposable? inheritScope = null;
                 try
                 {
                     Environment.SetEnvironmentVariable(MitigatedChildEnvironment, "1");
-                    inheritScope = sandbox?.InheritListedHandles();
+                    Environment.SetEnvironmentVariable(InputSettingsChannel.EnvironmentVariable, inputChannel?.ChildEnvironment.Value);
+                    inheritScope = sandbox?.InheritListedHandles() ??
+                        (inputChannel is null ? null : WindowsAppContainerSandbox.InheritScope(inputChannel.Handle));
                     if (!CreateProcessW(
                             null,
                             commandLine,
@@ -431,6 +480,7 @@ internal sealed class EmulatorProcess : IDisposable
                 {
                     inheritScope?.Dispose();
                     Environment.SetEnvironmentVariable(MitigatedChildEnvironment, previousValue);
+                    Environment.SetEnvironmentVariable(InputSettingsChannel.EnvironmentVariable, previousChannel);
                 }
             }
 
@@ -481,11 +531,13 @@ internal sealed class EmulatorProcess : IDisposable
             lock (_sync)
             {
                 _gamepadBridge = gamepadBridge;
+                _inputChannel = inputChannel;
                 _sandbox = sandbox;
                 _sandboxMonitor = sandboxMonitor;
             }
 
             gamepadBridge = null;
+            inputChannel = null;
             sandbox = null;
             sandboxMonitor = null;
 
@@ -508,6 +560,7 @@ internal sealed class EmulatorProcess : IDisposable
         {
             sandboxMonitor?.Dispose();
             gamepadBridge?.Dispose();
+            inputChannel?.Dispose();
             sandbox?.Dispose();
             if (sandboxJob != 0)
             {
@@ -546,6 +599,20 @@ internal sealed class EmulatorProcess : IDisposable
             {
                 Marshal.FreeHGlobal(mitigationPolicies);
             }
+        }
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private static InputSettingsChannel? CreateInputChannel()
+    {
+        try
+        {
+            return InputSettingsChannel.Create();
+        }
+        catch (InvalidOperationException exception)
+        {
+            Log.Warn($"Input settings changed while the game runs will not reach it: {exception.Message}");
+            return null;
         }
     }
 
@@ -600,6 +667,7 @@ internal sealed class EmulatorProcess : IDisposable
     {
         int exitCode;
         IDisposable? bridge;
+        IDisposable? inputChannel;
         IDisposable? sandboxMonitor;
         IDisposable? sandbox;
         lock (_sync)
@@ -627,6 +695,8 @@ internal sealed class EmulatorProcess : IDisposable
             _processId = 0;
             bridge = _gamepadBridge;
             _gamepadBridge = null;
+            inputChannel = _inputChannel;
+            _inputChannel = null;
             sandbox = _sandbox;
             _sandbox = null;
             sandboxMonitor = _sandboxMonitor;
@@ -634,6 +704,7 @@ internal sealed class EmulatorProcess : IDisposable
         }
 
         bridge?.Dispose();
+        inputChannel?.Dispose();
         sandboxMonitor?.Dispose();
         sandbox?.Dispose();
 
