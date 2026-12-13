@@ -1,0 +1,33 @@
+<!--
+Copyright (C) 2026 SharpEmu Emulator Project
+SPDX-License-Identifier: GPL-2.0-or-later
+-->
+
+<local:SheetView xmlns="https://github.com/avaloniaui"
+                 xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                 xmlns:local="clr-namespace:SharpEmu.GUI"
+                 x:Class="SharpEmu.GUI.ControllerCaptureDialog"
+                 SheetWidth="520">
+  <StackPanel Margin="28" Spacing="14">
+    <TextBlock x:Name="TitleText"
+               Classes="sheetTitle"
+               TextWrapping="Wrap" />
+
+    <TextBlock x:Name="PromptText"
+               TextWrapping="Wrap" />
+
+    <TextBlock x:Name="CountdownText"
+               Foreground="{StaticResource MutedBrush}" />
+
+    <StackPanel Margin="0,8,0,0"
+                Orientation="Horizontal"
+                HorizontalAlignment="Right"
+                Spacing="10">
+      <Button x:Name="ClearButton"
+              Classes="ghost"
+              Content="{Binding [Options.Controllers.Capture.Clear], Source={x:Static local:Localization.Instance}}" />
+      <Button x:Name="CancelButton"
+              Content="{Binding [Common.Cancel], Source={x:Static local:Localization.Instance}}" />
+    </StackPanel>
+  </StackPanel>
+</local:SheetView>

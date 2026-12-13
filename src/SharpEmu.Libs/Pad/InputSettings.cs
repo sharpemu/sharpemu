@@ -49,6 +49,8 @@ public sealed class InputSettings
 
     public string? DevicePath { get; set; }
 
+    public string? DeviceName { get; set; }
+
     public List<GamepadProfile> Gamepads { get; set; } = new();
 
     public Dictionary<string, int[]>? Keyboard { get; set; }
@@ -115,6 +117,11 @@ public sealed class InputSettings
         if (Device is null || KeyboardOnly || string.IsNullOrEmpty(DevicePath))
         {
             DevicePath = null;
+        }
+
+        if (Device is null || KeyboardOnly)
+        {
+            DeviceName = null;
         }
 
         return this;

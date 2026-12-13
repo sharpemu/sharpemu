@@ -380,6 +380,7 @@ public partial class MainWindow : Window
         WireGameOptions();
         BuildEnvironmentSettingRows();
         BuildScopedRows();
+        InitializeControllerMapping();
         HideUnsupportedPlatformOptions();
         InitializeOptionGroupDividers();
 
@@ -755,6 +756,7 @@ public partial class MainWindow : Window
         OptionsGeneralNav,
         OptionsLoggingNav,
         OptionsGraphicsNav,
+        OptionsControllersNav,
         OptionsPssrNav,
         OptionsEnvironmentNav,
         OptionsLauncherNav,
@@ -768,6 +770,7 @@ public partial class MainWindow : Window
         OptionsGeneralPanel,
         OptionsLoggingPanel,
         OptionsGraphicsPanel,
+        OptionsControllersPanel,
         OptionsPssrPanel,
         OptionsEnvironmentPanel,
         OptionsLauncherPanel,
@@ -975,7 +978,9 @@ public partial class MainWindow : Window
 
     private void PollGamepad()
     {
-        if (!SdlLauncherGamepad.TryGetState(out var pad))
+        var gamepadConnected = SdlLauncherGamepad.TryGetState(out var pad);
+        PollControllerMappingPage(gamepadConnected, pad);
+        if (!gamepadConnected)
         {
             _previousPadButtons = HostGamepadButtons.None;
             SetGamepadConnected(false);
@@ -993,6 +998,12 @@ public partial class MainWindow : Window
         {
             // Ignore input while the launcher is in the background, e.g. the
             // game window is focused and using the same controller.
+            _previousPadButtons = pad.Buttons;
+            return;
+        }
+
+        if (IsNavigationPaused())
+        {
             _previousPadButtons = pad.Buttons;
             return;
         }
@@ -1293,6 +1304,7 @@ public partial class MainWindow : Window
         UpdateEmptyStateTexts();
         UpdateLibraryLayoutButton();
         UpdateTitleMusicControls();
+        RebuildInputDeviceChoices();
         if (_isGameSettingsOpen || _globalGameSettingsAttached)
         {
             UpdateGameCustomEnvironmentSummary();
