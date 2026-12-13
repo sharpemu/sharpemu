@@ -1629,6 +1629,55 @@ internal static unsafe partial class VulkanVideoPresenter
             return count;
         }
 
+        private readonly struct RebindKey(int slot, bool r128, bool scanOnly, uint[] words) : IEquatable<RebindKey>
+        {
+            private readonly int _slot = slot;
+            private readonly bool _r128 = r128;
+            private readonly bool _scanOnly = scanOnly;
+            private readonly uint[] _words = words;
+
+            public bool Equals(RebindKey other) => _slot == other._slot && _r128 == other._r128 && _scanOnly == other._scanOnly &&
+                _words.AsSpan().SequenceEqual(other._words);
+
+            public override bool Equals(object? obj) => obj is RebindKey other && Equals(other);
+
+            public override int GetHashCode()
+            {
+                var hash = new HashCode();
+                hash.Add(_slot);
+                hash.Add(_r128);
+                hash.Add(_scanOnly);
+                foreach (var word in _words) hash.Add(word);
+                return hash.ToHashCode();
+            }
+        }
+
+        // Gives an image element of the same record and array the image and view source resolved to in this refresh, as its
+        // own resolution would: the lookup source made is what this one would find.
+        private void ResolveHeapEntryLike(HeapEntry entry, HeapEntry source)
+        {
+            var previous = DetachHeapEntry(entry);
+            var image = source.Image!;
+            entry.Image = image;
+            entry.ImageIdentifier = source.ImageIdentifier;
+            entry.Request = source.Request;
+            entry.Resolved = true;
+            entry.NumericClass = source.NumericClass;
+            _heapEntriesByImage[image].Add(entry);
+            HeapResolved.Increment();
+            WriteHeapImage(entry, new ImageView(source.NativeHandle));
+            entry.BackingGeneration = source.BackingGeneration;
+            if (HeapPointerStatistics.Enabled && entry.Region is { Heap.PointeeOffset: not null } pointerRegion)
+            {
+                WriteHeapPointerStatsReason(entry, pointerRegion);
+            }
+
+            SettleHeapImage(previous);
+        }
+
+        // Called before each heap element's image lookup (tests count lookups).
+        internal Action? HeapImageLookupForTest;
+
         private void ResolveHeapEntry(HeapEntry entry)
         {
             var previous = DetachHeapEntry(entry);
@@ -1748,6 +1797,7 @@ internal static unsafe partial class VulkanVideoPresenter
             CompleteOverlappingPublications(request.Description.Data.Address, request.Description.Data.Size, includeLabels: false);
             _imageCache.SynchronizeColorMetadata(request);
             _ = BeginBatchedGuestCommands();
+            HeapImageLookupForTest?.Invoke();
             var identifier = _imageCache.FindImage(ref request, resolution.ExactFormat);
             resolution = resolution with { Request = request };
             identifier = ImageRequestBuilders.ValidateTextureOwner(_imageCache, identifier, resolution);
@@ -2125,9 +2175,24 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     // An element that named a view of a retired backing takes a view of the new backing in the descriptor
                     // the exchange reserved; the write of the last such element releases the retired backing.
+                    // Elements that hold one T# in one array resolve alike: the first one's lookup (with the replacement or copy
+                    // it makes) is what the others would find, so they take its image and view and write their own descriptor.
+                    // A replaced image's elements often repeat a few T#s (a depth/R32 pair: ~1.5k elements, one T#).
+                    var resolvedBy = new Dictionary<RebindKey, HeapEntry>();
                     foreach (var entry in entries.ToArray())
                     {
+                        var key = new RebindKey(entry.Slot, entry.Region is { Heap.R128: true }, IsScanOnly(entry), entry.Words);
+                        if (resolvedBy.TryGetValue(key, out var source))
+                        {
+                            ResolveHeapEntryLike(entry, source);
+                            continue;
+                        }
+
                         ResolveHeapEntry(entry);
+                        if (entry.Resolved && entry.Image is not null && entry.Slot < BindlessHeap.ImageKinds.Length)
+                        {
+                            resolvedBy[key] = entry;
+                        }
                     }
 
                     continue;

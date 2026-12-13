@@ -393,6 +393,69 @@ public sealed unsafe class BindlessHeapDeviceTests
         });
     }
 
+    // Many records of one table hold one T# (a depth/R32 pair's ~1.5k elements in Ghost of Yotei's village). When their image
+    // must be found again, one lookup finds it for all of them, and each element still takes a view of the new backing.
+    [Fact]
+    public void RebindOfElementsThatRepeatOneRecordLooksTheImageUpOnce()
+    {
+        using var device = HeadlessVulkan.TryCreate(bindlessHeap: true);
+        if (!GatePrerequisites.Ready(device)) return;
+        using var presenter = new PresenterUnderTest(device);
+        var harness = presenter.Harness;
+        const GuestPageProtection access = GuestPageProtection.Read | GuestPageProtection.Write;
+        const int records = 8;
+        var tableAddress = harness.MapBacked(0x10000, access);
+        var texture = harness.MapBacked(0x10000, access);
+        presenter.Run(() =>
+        {
+            if (!CreateHeap(presenter)) return;
+            try
+            {
+                var table = presenter.GetField<BindlessHeapViewTable>("_heapImageViews");
+                var region = table.Acquire(new(false, tableAddress, records, 32), harness.Scheduler.CurrentTick,
+                    harness.Scheduler.CompletedTick, _ => { }, out _)!;
+                // A new view of several records takes its records as the baseline; the ones written after it resolve.
+                presenter.InvokeMethod("ScanWrittenRecords", region, 1L);
+                var words = RegisterWords.Texture(texture, GuestPixelFormat.Bits8_8_8_8UNorm, 4, 4);
+                for (var i = 0; i < records; i++)
+                {
+                    harness.Write(tableAddress + (ulong)(i * 32), MemoryMarshal.AsBytes(words.AsSpan()).ToArray());
+                }
+
+                presenter.InvokeMethod("ScanWrittenRecords", region, 2L);
+                var held = presenter.GetField<System.Collections.IDictionary>("_heapEntriesByImage");
+                var image = Assert.Single(held.Keys.Cast<CachedImage>());
+                var entries = ((System.Collections.IList)held[image]!).Cast<object>().ToArray();
+                Assert.Equal(records, entries.Length);
+                var entryType = entries[0].GetType();
+                // A shader has read the records: the elements are the shaders' (not only the scan's).
+                foreach (var entry in entries) entryType.GetField("Written")!.SetValue(entry, false);
+                ulong NativeHandle(object entry) => (ulong)entryType.GetField("NativeHandle")!.GetValue(entry)!;
+                var retiredView = NativeHandle(entries[0]);
+                var identifier = (ResourceSlotIdentifier)entryType.GetField("ImageIdentifier")!.GetValue(entries[0])!;
+
+                presenter.InvokeMethod("BeginBatchedGuestCommands");
+                harness.Images.MoveToDeviceMemoryForTest(identifier);
+                var lookups = 0;
+                presenter.SetField("HeapImageLookupForTest", (Action)(() => lookups++));
+                presenter.InvokeMethod("RefreshChangedHeapImages");
+
+                Assert.Equal(1, lookups);
+                Assert.Null(image.DeferredBackingRelease);
+                var view = NativeHandle(entries[0]);
+                Assert.NotEqual(0UL, view);
+                Assert.NotEqual(retiredView, view);
+                Assert.All(entries, entry => Assert.Equal(view, NativeHandle(entry)));
+                Assert.Equal(records, ((System.Collections.IList)held[image]!).Count);
+            }
+            finally
+            {
+                harness.Scheduler.Finish();
+                presenter.InvokeMethod("DestroyBindlessHeap");
+            }
+        });
+    }
+
     // The image descriptors the heap holds back for the rewrite of elements whose image's backing moves.
     private static long ReservedImageDescriptors(PresenterUnderTest presenter)
     {
