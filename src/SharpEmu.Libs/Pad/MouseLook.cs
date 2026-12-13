@@ -90,10 +90,13 @@ public static class MouseLook
             Enabled = settings.ImmersiveMouse;
             _sensitivity = settings.MouseSensitivity / 100f;
             _invertY = settings.InvertMouseY;
-            _captured = false;
+            _captured &= settings.ImmersiveMouse;
             _stick.Reset();
         }
+    }
 
+    internal static void Announce(InputSettings settings)
+    {
         if (settings.ImmersiveMouse)
         {
             Log.Info(

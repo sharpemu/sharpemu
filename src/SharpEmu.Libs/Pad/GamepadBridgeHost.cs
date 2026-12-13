@@ -42,7 +42,9 @@ public sealed unsafe class GamepadBridgeHost : IDisposable
     private long _nextOpenAttempt;
     private long _nextAudioProbe;
     private readonly GamepadBridgePcmPump[] _pcmPumps;
-    private readonly InputSettings _input = InputSettings.FromEnvironment();
+    private InputSettings _input = InputSettings.FromEnvironment();
+    private InputSettings? _pendingInput;
+    private string? _gamepadGuid;
     private volatile bool _stop;
     private bool _disposed;
 
@@ -97,6 +99,8 @@ public sealed unsafe class GamepadBridgeHost : IDisposable
             return null;
         }
     }
+
+    public void UpdateSettings(InputSettings settings) => Volatile.Write(ref _pendingInput, settings);
 
     public void Dispose()
     {
@@ -164,6 +168,11 @@ public sealed unsafe class GamepadBridgeHost : IDisposable
 
     private void PollOnce(SDL_Event* events)
     {
+        if (Interlocked.Exchange(ref _pendingInput, null) is { } next)
+        {
+            ApplyInput(next);
+        }
+
         SDL_UpdateGamepads();
         var added = DrainEvents(events);
         if (_gamepad is not null && (!SDL_GamepadConnected(_gamepad) ||
@@ -186,7 +195,8 @@ public sealed unsafe class GamepadBridgeHost : IDisposable
             return;
         }
 
-        _section.Memory.WriteInput(SdlGamepadStateReader.ReadFull(_gamepad, _touchIds, _deadZones, _touchPad, _inputProfile), _gamepadName);
+        _section.Memory.WriteInput(
+            SdlGamepadStateReader.ReadFull(_gamepad, _touchIds, _deadZones, _touchPad, _inputProfile), _gamepadName, _gamepadGuid);
         PublishAudioPads(force: false);
         _outputReader.Poll(_output, _output);
         foreach (var pump in _pcmPumps)
@@ -300,10 +310,8 @@ public sealed unsafe class GamepadBridgeHost : IDisposable
         }
 
         _touchIds = new TouchContactIds();
-        var guid = SdlGamepadStateReader.GetGuid(SDL_GetGamepadID(gamepad));
-        _deadZones = _input.DeadZonesFor(guid);
-        _touchPad = _input.TouchPadFor(guid);
-        _inputProfile = _input.ProfileSlot(guid);
+        _gamepadGuid = SdlGamepadStateReader.GetGuid(SDL_GetGamepadID(gamepad));
+        ApplyProfile();
         _gamepadName = SdlGamepadStateReader.GetName(gamepad);
         SdlGamepadStateReader.EnableSensors(gamepad);
         lock (_gate)
@@ -317,6 +325,28 @@ public sealed unsafe class GamepadBridgeHost : IDisposable
         Console.Error.WriteLine(
             $"[LOADER][INFO] gamepad bridge: gamepad connected: {_gamepadName} " +
             $"type={_output.Type} connection={SdlGamepadStateReader.GetConnection(gamepad)}");
+    }
+
+    private void ApplyInput(InputSettings next)
+    {
+        var previous = _input;
+        _input = next;
+        SdlGamepadStateReader.ReplaceMappings(previous, next);
+        if (_gamepad is not null && !SdlGamepadStateReader.SameDeviceChoice(previous, next))
+        {
+            CloseGamepad(announce: true);
+            _nextOpenAttempt = 0;
+            return;
+        }
+
+        ApplyProfile();
+    }
+
+    private void ApplyProfile()
+    {
+        _deadZones = _input.DeadZonesFor(_gamepadGuid);
+        _touchPad = _input.TouchPadFor(_gamepadGuid);
+        _inputProfile = _input.ProfileSlot(_gamepadGuid);
     }
 
     private void CloseGamepad(bool announce)

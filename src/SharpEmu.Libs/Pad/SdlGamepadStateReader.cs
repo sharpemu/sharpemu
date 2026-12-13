@@ -24,6 +24,19 @@ internal static unsafe class SdlGamepadStateReader
         }
     }
 
+    public static void ReplaceMappings(InputSettings previous, InputSettings next)
+    {
+        if (!previous.Gamepads.Select(profile => profile.SdlMapping).SequenceEqual(next.Gamepads.Select(profile => profile.SdlMapping)))
+        {
+            SDL_ReloadGamepadMappings();
+            AddMappings(next);
+        }
+    }
+
+    public static bool SameDeviceChoice(InputSettings previous, InputSettings next) =>
+        string.Equals(previous.Device, next.Device, StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(previous.DevicePath, next.DevicePath, StringComparison.Ordinal);
+
     public static void EnableSonyHidApi()
     {
         fixed (byte* enabled = "1"u8)

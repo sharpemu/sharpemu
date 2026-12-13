@@ -29,7 +29,9 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
     private static readonly SharpEmuLogger Log = SharpEmuLog.For("VideoOut");
 
     private readonly HostVideoOptions _options;
-    private readonly InputSettings _input = InputSettings.FromEnvironment();
+    private InputSettings _input = LiveInputSettings.Current;
+    private int _inputVersion = LiveInputSettings.Version;
+    private BridgeControllerGuid _bridgeGuid;
     private readonly Action? _toggleBackendHud;
     private readonly Action? _requestPssrCapture;
     private readonly object _gamepadGate = new();
@@ -114,6 +116,7 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
         SystemMenu.AttachWindow(ToggleFullscreen, () => _fullscreen);
         KeyboardLayout.Configure(_input);
         MouseLook.Configure(_input);
+        MouseLook.Announce(_input);
         if (!GamepadBridgeClient.IsConfigured)
         {
             SdlGamepadStateReader.AddMappings(_input);
@@ -309,6 +312,12 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
                     {
                         PumpEvents();
                         UpdateMouseCapture();
+                        LiveInputSettings.Poll(pollTimestamp);
+                        if (LiveInputSettings.Version != _inputVersion)
+                        {
+                            ApplyInputSettings();
+                        }
+
                         RefreshOverlayTitle();
                     }
                     if (Volatile.Read(ref _closeRequested) != 0)
@@ -532,9 +541,15 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
 
     private void SampleBridgeGamepad()
     {
-        if (_bridge is null || !_bridge.TryReadState(out var state, out var name))
+        if (_bridge is null || !_bridge.TryReadState(out var state, out var name, out var guid))
         {
             return;
+        }
+
+        if (!guid.Equals(_bridgeGuid))
+        {
+            _bridgeGuid = guid;
+            LiveInputSettings.SetActiveController(guid.IsEmpty ? null : guid.ToString(), name);
         }
 
         if (!state.Connected)
@@ -933,9 +948,8 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
             }
 
             var guid = SdlGamepadStateReader.GetGuid(SDL_GetGamepadID(_gamepad));
-            _deadZones = _input.DeadZonesFor(guid);
-            _touchPad = _input.TouchPadFor(guid);
-            _inputProfile = _input.ProfileSlot(guid);
+            ApplyProfile(guid);
+            LiveInputSettings.SetActiveController(guid, SdlGamepadStateReader.GetName(_gamepad));
             _output.Gamepad = _gamepad;
             _output.Type = SdlGamepadStateReader.MapGamepadType(SDL_GetRealGamepadType(_gamepad));
             SdlGamepadStateReader.EnableSensors(_gamepad);
@@ -945,6 +959,37 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
             $"[LOADER][INFO] SDL gamepad connected: {DescribeGamepad()} " +
             $"type={_output.Type} connection={SdlGamepadStateReader.GetConnection(_gamepad)}");
         SampleGamepad();
+    }
+
+    private void ApplyInputSettings()
+    {
+        _inputVersion = LiveInputSettings.Version;
+        var previous = _input;
+        _input = LiveInputSettings.Current;
+        if (GamepadBridgeClient.IsConfigured)
+        {
+            return;
+        }
+
+        SdlGamepadStateReader.ReplaceMappings(previous, _input);
+        if (_gamepad is null || !SdlGamepadStateReader.SameDeviceChoice(previous, _input))
+        {
+            CloseGamepad();
+            OpenFirstGamepad();
+            return;
+        }
+
+        lock (_gamepadGate)
+        {
+            ApplyProfile(SdlGamepadStateReader.GetGuid(SDL_GetGamepadID(_gamepad)));
+        }
+    }
+
+    private void ApplyProfile(string? guid)
+    {
+        _deadZones = _input.DeadZonesFor(guid);
+        _touchPad = _input.TouchPadFor(guid);
+        _inputProfile = _input.ProfileSlot(guid);
     }
 
     private void CloseGamepad()
@@ -961,6 +1006,7 @@ internal sealed unsafe class SdlHostWindow : IDisposable, IHostGamepadOutput
         }
 
         HostWindowInput.ClearGamepad();
+        LiveInputSettings.SetActiveController(null, null);
     }
 
     private void SampleGamepad(bool updateDevices = true)

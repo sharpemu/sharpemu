@@ -92,7 +92,11 @@ public sealed class InputSettings
         }
     }
 
-    public string? ToEnvironment() => IsDefault ? null : JsonSerializer.Serialize(this, SerializerOptions);
+    public string? ToEnvironment() => IsDefault ? null : Serialize();
+
+    public string Serialize() => JsonSerializer.Serialize(this, SerializerOptions);
+
+    public InputSettings Clone() => Parse(Serialize());
 
     public GamepadProfile? Find(string guid) =>
         Gamepads.FirstOrDefault(profile => string.Equals(profile.Guid, guid, StringComparison.OrdinalIgnoreCase));
