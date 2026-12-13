@@ -120,7 +120,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         _bdaPageTable = _sparseTable?.Buffer ?? new GpuBuffer(device, scheduler, GpuBufferUsage.DeviceLocal, 0, GpuBuffer.AllFlags, BdaPageTableSize);
         _tracker = new GuestPageTracker(pages);
         _managedWrites = pages.ManagedWrites;
-        _stageCapacity = new(this, GpuBufferUsage.Upload, 16 * MiB, 512 * MiB);
+        _stageCapacity = new(this, GpuBufferUsage.Upload, 16 * MiB, MaximumStagingRingSize);
         // Up to three helper threads copy a large sweep's guest bytes with the render thread, and a large upload's.
         _sweepCopy = new ParallelGuestCopy(guest, Math.Clamp(Environment.ProcessorCount - 1, 0, 3));
         _uploader = new GuestBufferUploader(device, scheduler, guest, _staging, _sweepCopy);
@@ -565,6 +565,14 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     }
 
     private const int UploadRunBudgetPages = 256;
+    internal const ulong MaximumStagingRingSize = 512UL << 20;
+
+    // Tests lower it so a source above the ring does not need gigabytes of host address space.
+    internal ulong StagingRingLimit
+    {
+        get => _stageCapacity.Maximum;
+        set => _stageCapacity.Maximum = value;
+    }
     public static long WidenedUploads;
     public static long WidenedUploadBytes;
     private const int StreamUseSlots = 1024;
@@ -628,7 +636,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             throw SubmissionScheduler.Fatal("Cannot find the device buffer that owns the GPU-dirty image source.");
         }
 
-        var staging = _stageCapacity.Request(size);
+        var staging = StagingFor(size);
         if (!staging.TryMap(size, out var stageOffset, 16))
         {
             throw SubmissionScheduler.Fatal(
@@ -659,6 +667,20 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         // every byte marked clean is copied from its actual guest backing.
         _ = SynchronizeBuffer(owner, guestAddress, size, false, false);
         return (owner, owner.Offset(guestAddress));
+    }
+
+    // The upload ring is capped; a larger image (a 16320x16320 virtual texture pool is 1 GiB) gets a
+    // buffer of its own, released like a replaced ring generation once its commands complete.
+    private GpuRingBuffer StagingFor(ulong size)
+    {
+        if (size <= _stageCapacity.Maximum || size > int.MaxValue)
+        {
+            return _stageCapacity.Request(size);
+        }
+
+        var dedicated = new GpuRingBuffer(_device, _scheduler, GpuBufferUsage.Upload, size);
+        _retiredRings.Add(dedicated);
+        return dedicated;
     }
 
     // A GPU-side write into guest memory waits out overlapping reserved managed CPU writes (GuestWriteReservations); entered

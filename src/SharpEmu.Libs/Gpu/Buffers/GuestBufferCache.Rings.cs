@@ -18,11 +18,18 @@ public sealed partial class GuestBufferCache
         private readonly GpuBufferUsage _usage;
         private readonly BufferUsageFlags _flags;
         private bool IsStream => _flags == GpuBuffer.AddressedFlags;
-        private readonly ulong _minimum, _maximum;
+        private readonly ulong _minimum;
+        private ulong _maximum;
         private long _nextReview;
         private ulong _peak, _tick, _tickBytes;
         private bool _exported;
         public GpuRingBuffer Buffer { get; private set; }
+
+        public ulong Maximum
+        {
+            get => _maximum;
+            set => _maximum = value >= _minimum ? value : throw new ArgumentOutOfRangeException(nameof(value));
+        }
 
         public TransferRing(GuestBufferCache cache, GpuBufferUsage usage, ulong minimum, ulong maximum, BufferUsageFlags flags = GpuBuffer.AllFlags)
         {
