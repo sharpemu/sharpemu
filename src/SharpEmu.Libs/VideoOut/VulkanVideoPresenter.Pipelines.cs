@@ -542,7 +542,9 @@ internal static unsafe partial class VulkanVideoPresenter
         // one window are left to the round trip of the first of them: no round trip is added, and the words read are the same.
         public void PrepareGuestWordReads(ReadOnlySpan<ulong> addresses)
         {
-            if (!OnCommandThread || addresses.Length < 2)
+            // A run barrier can resolve a worker's member here while the renderer waits for it.
+            // Worker reads must succeed locally or fall back to serial resolution.
+            if (!OnCommandThread || OnResolveWorker || addresses.Length < 2)
             {
                 return;
             }

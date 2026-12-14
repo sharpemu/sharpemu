@@ -1389,7 +1389,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             }
         }
 
-        return kept is { Entry: { HasShaderCalls: false } entry, Source: not null } && (!forDeferral || kept.Kernel is null) &&
+        return kept is { Entry: { HasShaderCalls: false } entry, Source: not null } &&
+            (!forDeferral || (kept.Kernel is null && !kept.WorkerRefused)) &&
             SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.CanMaterializeFast(entry.Plan)
             ? kept
             : null;
@@ -1436,7 +1437,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 
     // On the command thread: takes a direct dispatch for a deferred dispatch worker. The kept state is left as the rebind
     // path leaves it, but for the program, which the worker resolves: the program's next dispatch on the command thread
-    // rebinds. An identity recheck turn moves to that dispatch, unless a recheck already waits for one.
+    // rebinds. A pending identity check covers the deferred uses up to the next boundary, which refuses the
+    // deferral so that dispatch resolves on the command thread and runs the check.
     internal bool ClaimDeferral(KeptComputeProgram kept, ComputeStageRegisters compute, uint dimensionX, uint dimensionY, uint dimensionZ,
         uint dispatchInitiator, DeferredDispatchInputs inputs)
     {
@@ -2193,6 +2195,7 @@ internal sealed class KeptComputeProgram
     // The identity recheck turn came while one of the program's dispatches was deferred: its next dispatch on the command
     // thread resolves it from scratch.
     public bool RecheckDue;
+    public volatile bool WorkerRefused;
     public long Registrations;
     public uint DispatchInitiator;
     public bool GpuThreadCounts;

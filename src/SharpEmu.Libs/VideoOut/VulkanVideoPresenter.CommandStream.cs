@@ -976,7 +976,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 _translation.BeginSubmission(queueId, submissionId, geometrySnapshots, _commandStream.GetInterpreter(queueId));
                 // Workers use queue-independent recording buffers. The join binds their
                 // submission context and adopts occlusion queries on the render thread.
-                _commandThread!.PostBetweenSegments(() => BeginSubmissionContext(queueId, submissionId));
+                _commandThread!.PostSubmissionContext(() => BeginSubmissionContext(queueId, submissionId));
                 return;
             }
             BeginSubmissionContext(queueId, submissionId);

@@ -400,6 +400,24 @@ public sealed class GpuCommandInterpreterDrawTests
         Assert.Equal(runner.Host.IndexedDraws[0].PacketAddress + 20, runner.Host.IndexedDraws[1].PacketAddress);
     }
 
+    [Theory]
+    [InlineData(0u, 1u << 25)]
+    [InlineData(1u, 1u << 24)]
+    public void OversizedIndirectIndexRangesStayBounded(uint type, uint count)
+    {
+        var runner = new StreamRunner();
+        runner.Host.ResolvesIndirectDrawOnGpu = true;
+        runner.Run(SetBase(Arguments, dispatch: false),
+            StreamRunner.Packet(PacketOpcode.IndexBase, StreamRunner.Low(Indices), StreamRunner.High(Indices)),
+            StreamRunner.Packet(PacketOpcode.IndexType, type),
+            StreamRunner.Packet(PacketOpcode.IndexBufferSize, uint.MaxValue),
+            StreamRunner.Packet(PacketOpcode.DrawIndexIndirect, 16, 0, 0, 2));
+        var draw = Assert.Single(runner.Host.IndexedDraws);
+        Assert.Equal(count, draw.IndexCount);
+        Assert.False(draw.UnboundedIndexBuffer);
+        Assert.Equal(uint.MaxValue, runner.Interpreter.IndexBufferSize);
+    }
+
     [Fact]
     public void UnsizedIndexedIndirectDraws_LearnTheIndexRangeBeforeUsingTheGpu()
     {

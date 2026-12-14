@@ -297,6 +297,16 @@ internal static partial class VulkanVideoPresenter
             Enqueue(new Item { Kind = Kind.Call, Action = action, Label = caller });
         }
 
+        // Only the producer touches this slot. A submission that blocks before posting
+        // any work must not interrupt rendering for the preceding queue.
+        private Item? _pendingContext;
+
+        public void PostSubmissionContext(Action action, [CallerMemberName] string caller = "")
+        {
+            EnsureProducerThread();
+            _pendingContext = new Item { Kind = Kind.Call, Action = action, CarryableCall = true, Label = caller };
+        }
+
         // An asynchronous call eligible for storage beside the preceding slice. It still cuts recording.
         public void PostBetweenSegments(Action action, [CallerMemberName] string caller = "")
         {
@@ -740,6 +750,18 @@ internal static partial class VulkanVideoPresenter
         }
 
         private void EnqueueOwned(Item item)
+        {
+            if (_pendingContext is { } context)
+            {
+                _pendingContext = null;
+                Presenter.NotePost(context.Label!);
+                EnqueueOne(context);
+            }
+
+            EnqueueOne(item);
+        }
+
+        private void EnqueueOne(Item item)
         {
             ThrowIfFailed();
             if (Outstanding >= MaxOutstanding)

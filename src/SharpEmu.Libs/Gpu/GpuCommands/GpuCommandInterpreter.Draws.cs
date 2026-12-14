@@ -41,7 +41,7 @@ public sealed partial class GpuCommandInterpreter
             (DrawRegisterLocations.Names(locations.StartInstance) && instance < 0)) return 0;
 
         int limit = Math.Min(32, words.Length / 5);
-        var indexCount = IndexBufferSize;
+        var indexCount = BoundIndexCount;
         if (indexCount == 0)
         {
             // Leave the periodic CPU sample to TryGetGpuIndexRange.
@@ -305,7 +305,7 @@ public sealed partial class GpuCommandInterpreter
         var baseVertex = Word(12);
         var indexedStartInstance = Word(16);
         var indexAddress = IndexBaseAddress + (startIndex * IndexElementSize);
-        var indexCount = IndexBufferSize != 0 ? Math.Min(indexCountPerInstance, IndexBufferSize) : indexCountPerInstance;
+        var indexCount = IndexBufferSize != 0 ? Math.Min(indexCountPerInstance, BoundIndexCount) : indexCountPerInstance;
         if (IndirectInstanceInherit != IndirectInstanceInheritance.None) InstanceCount = indexedInstanceCount;
         if (IndexBufferSize == 0 && IndexTypeAndSize is 0 or 1)
         {
@@ -370,11 +370,17 @@ public sealed partial class GpuCommandInterpreter
     private readonly Dictionary<ulong, ulong> _indexExtents = new();
     private uint _indexExtentDraws;
 
+    // A size beyond the bindable range is still bounded. Keep it distinct from
+    // an unset size, which needs periodic argument reads to learn its extent.
+    private uint BoundIndexCount => IndexTypeAndSize is 0 or 1
+        ? Math.Min(IndexBufferSize, (uint)(MaxIndexExtentBytes / IndexElementSize))
+        : IndexBufferSize;
+
     private bool TryGetGpuIndexRange(out uint indexCount)
     {
         if (IndexBufferSize != 0)
         {
-            indexCount = IndexBufferSize;
+            indexCount = BoundIndexCount;
             return true;
         }
 
