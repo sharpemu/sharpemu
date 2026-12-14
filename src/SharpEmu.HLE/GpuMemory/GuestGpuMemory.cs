@@ -132,6 +132,76 @@ public sealed class GuestGpuMemory : IDisposable
         }
     }
 
+    // Only a mapped and permitted destination can bypass the faulting stores. Keep
+    // the usual reservation and both image and buffer notifications for the write.
+    internal unsafe bool TryWriteProtected(ulong destination, ulong argument, ulong size, bool fill)
+    {
+        if (size == 0 || size > int.MaxValue || AddressSpace is not IGuestBackedSpace backing ||
+            !Covers(destination, size) || !GuestPermitsThroughout(destination, size, GuestPageProtection.Write))
+            return false;
+        if (!fill && (Overlaps(destination, argument, size) || !Covers(argument, size) ||
+            !GuestPermitsThroughout(argument, size, GuestPageProtection.Read) || Buffers?.MayHoldGpuData(argument, size) == true))
+            return false;
+        if (!backing.TryResolveBackingAlias(destination, size, out _) ||
+            (!fill && !backing.TryResolveBackingAlias(argument, size, out _))) return false;
+
+        var write = BeginManagedWrite(destination, size, emulatorWrite: true);
+        var changed = t_changedRuns ??= [];
+        var compared = false;
+        try
+        {
+            if (!backing.TryEnterBackingAliasAccess(out var lease)) return false;
+            try
+            {
+                ulong source = 0;
+                if (!backing.TryResolveBackingAlias(destination, size, out var target) || target == 0 ||
+                    (!fill && (!backing.TryResolveBackingAlias(argument, size, out source) || source == 0 ||
+                        Overlaps(source, target, size)))) return false;
+
+                changed.Clear();
+                WriteChangedPages(destination, (byte*)source, (byte)argument, (byte*)target, size, changed);
+                compared = true;
+                return true;
+            }
+            finally
+            {
+                backing.ExitBackingAliasAccess(lease);
+            }
+        }
+        finally
+        {
+            if (compared) write.LandChangedRuns(changed);
+            else write.Dispose();
+        }
+
+        static bool Overlaps(ulong left, ulong right, ulong length) =>
+            left < right ? right - left < length : left - right < length;
+    }
+
+    internal void ReleaseCopyDestination(ulong destination, ulong size)
+    {
+        if (size == 0 || !new GuestSpan(destination, size).IsValid) return;
+        var end = destination + size;
+        for (var page = destination & ~(TrackerLayout.PageBytes - 1); page < end; page += TrackerLayout.PageBytes)
+        {
+            if (!ReadOnlyPageMap.IsSet(page)) continue;
+            TryResolveFault(FaultKind.Write, Math.Max(page, destination));
+            if (ReadOnlyPageMap.IsSet(page)) ReadOnlyPageMap.Clear(page);
+        }
+    }
+
+    private bool GuestPermitsThroughout(ulong address, ulong size, GuestPageProtection needed)
+    {
+        var end = address + size;
+        for (var cursor = address; cursor < end;)
+        {
+            if ((_pages.Permissions.Lookup(cursor, out var validEnd) & needed) == 0 || validEnd <= cursor) return false;
+            cursor = validEnd;
+        }
+
+        return true;
+    }
+
     private bool TryRetryReleasedWrite(ulong address, ulong size)
     {
         var version = _pages.GetWriteRestorationVersion(address);
@@ -172,6 +242,72 @@ public sealed class GuestGpuMemory : IDisposable
                 attempt?.Dispose();
             }
         }
+
+        public void LandChangedRuns(List<(ulong Address, ulong Size)> changed)
+        {
+            if (memory is null || attempt?.Released == true) return;
+            try
+            {
+                memory.NoteEmulatorWriteRuns(address, size, changed);
+            }
+            finally
+            {
+                attempt?.Dispose();
+            }
+        }
+    }
+
+    private void NoteEmulatorWriteRuns(ulong address, ulong size, List<(ulong Address, ulong Size)> changed)
+    {
+        if (!CoversWrites(address, size))
+        {
+            return;
+        }
+
+        Interlocked.MemoryBarrier();
+        if (Buffers is { } buffers)
+        {
+            foreach (var (runAddress, runSize) in changed) _ = buffers.NoteEmulatorWrite(runAddress, runSize);
+        }
+
+        _ = Images?.MarkCpuWrite(address, size);
+    }
+
+    [ThreadStatic] private static List<(ulong Address, ulong Size)>? t_changedRuns;
+
+    // Compare clipped pages, treating GPU-owned bytes as unknown. Only changed
+    // runs need a new buffer upload. The image store still receives the entire write.
+    private unsafe void WriteChangedPages(ulong destination, byte* from, byte value, byte* to, ulong size,
+        List<(ulong Address, ulong Size)> runs)
+    {
+        var buffers = Buffers;
+        var gpuData = buffers?.MayHoldGpuData(destination, size) == true;
+        ulong runStart = 0, runEnd = 0;
+        for (ulong offset = 0; offset < size;)
+        {
+            var address = destination + offset;
+            var length = Math.Min(size - offset, TrackerLayout.PageBytes - (address & (TrackerLayout.PageBytes - 1)));
+            var target = new Span<byte>(to + offset, (int)length);
+            var unchanged = from != null
+                ? new ReadOnlySpan<byte>(from + offset, (int)length).SequenceEqual(target)
+                : target.IndexOfAnyExcept(value) < 0;
+            if (unchanged && !(gpuData && buffers!.MayHoldGpuData(address, length)))
+            {
+                if (runEnd != 0) runs.Add((runStart, runEnd - runStart));
+                runEnd = 0;
+            }
+            else
+            {
+                if (from != null) new ReadOnlySpan<byte>(from + offset, (int)length).CopyTo(target);
+                else target.Fill(value);
+                if (runEnd == 0) runStart = address;
+                runEnd = address + length;
+            }
+
+            offset += length;
+        }
+
+        if (runEnd != 0) runs.Add((runStart, runEnd - runStart));
     }
 
     // emulatorWrite: the write goes through one backing view, so the stores take PrepareEmulatorWrite before it and

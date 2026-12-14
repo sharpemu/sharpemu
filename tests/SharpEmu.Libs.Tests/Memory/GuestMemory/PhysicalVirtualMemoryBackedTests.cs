@@ -354,6 +354,51 @@ public sealed unsafe class PhysicalVirtualMemoryBackedTests
         public bool DownloadToCpu(ulong downloadAddress, ulong downloadSize) => true;
     }
 
+    private sealed class ProtectedWrites : IGuestBufferStore
+    {
+        public readonly List<(ulong, ulong)> Changes = [];
+        public bool MayHoldGpuData(ulong address, ulong size) => false;
+        public bool MarkCpuWrite(ulong address, ulong size) => throw new InvalidOperationException();
+        public bool DownloadToCpu(ulong address, ulong size) => throw new InvalidOperationException();
+        public void MarkCpuWriteLanded(ulong address, ulong size) => Changes.Add((address, size));
+    }
+
+    [NativePageProtectionFact]
+    public void AProtectedCopyLeavesUnchangedPagesCleanAndWatched()
+    {
+        if (!Supported) return;
+        const GuestPageProtection access = GuestPageProtection.Read | GuestPageProtection.Write;
+        const ulong page = TrackerLayout.PageBytes;
+        var host = HostViewMemory.Create();
+        using var memory = new PhysicalVirtualMemory(viewHost: host, backingBytes: BackingSize);
+        var source = Hold(memory, host);
+        var target = Hold(memory, host);
+        Assert.True(memory.TryMapBacked(source, Segment, 0, access, out _));
+        Assert.True(memory.TryMapBacked(target, Segment, 2 * Segment, access, out _));
+        *(ulong*)(source + page) = Marker;
+        using var gpu = new GuestGpuMemory(memory);
+        gpu.Register(source, Segment, access);
+        gpu.Register(target, Segment, access);
+        var writes = new ProtectedWrites();
+        gpu.AttachStores(writes, null);
+        _ = ReadOnlyPageMap.Address;
+        gpu.Pages.AddWatch(target, 2 * page, false);
+        try
+        {
+            Assert.True(gpu.TryWriteProtected(target, source, 2 * page, fill: false));
+            Assert.Equal(Marker, *(ulong*)(target + page));
+            Assert.True(gpu.TryWriteProtected(target, 0, page, fill: true));
+            Assert.Equal((target + page, page), Assert.Single(writes.Changes));
+            Assert.True(ReadOnlyPageMap.IsSet(target + page));
+            Assert.False(gpu.TryWriteProtected(target, target + 1, page, fill: false));
+        }
+        finally
+        {
+            gpu.Pages.RemoveWatch(target, 2 * page, false);
+        }
+        Assert.False(ReadOnlyPageMap.IsSet(target + page));
+    }
+
     [NativePageProtectionFact]
     public void ManagedWritesMarkTheGpuStoresAgainOnceTheBytesLand()
     {

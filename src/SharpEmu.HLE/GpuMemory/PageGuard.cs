@@ -391,6 +391,8 @@ public sealed class PageGuard : IDisposable
             GpuMemoryAccessProfile.Operation.HostProtection, GpuMemoryAccessProfile.Operation.FaultHostProtection, size);
         if (GuestGpuMemoryHook.Traces(address, size))
             GuestGpuMemoryHook.Trace(address, size, $"host-protect derived={allowedAccess}");
+        ReadOnlyPageMap.Note(address, size,
+            (allowedAccess & (GuestPageProtection.Read | GuestPageProtection.Write)) == GuestPageProtection.Read);
         if (!_addressSpace.TryProtect(address, size, allowedAccess))
         {
             OnFatal($"Could not change page access at 0x{address:X16}, new=0x{(uint)allowedAccess:X8}.");
