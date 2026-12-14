@@ -35,9 +35,47 @@ public sealed unsafe class ImageBackingPool : IDisposable
     private readonly LinkedList<(Key Key, Entry Entry)> _order = new();
     private readonly Lock _gate = new();
     private ulong _pooledBytes;
+    private CachedImage? _completedStencilStorage;
+    private long _stencilReturnedAt;
     private bool _disposed;
 
     public ImageBackingPool(GpuDeviceInfo device) => _device = device;
+
+    // Stencil preparations always copy the current attachment into an R8_UINT working image.
+    // Keep one completed image with its views and tracked layouts. Only its shape is shared.
+    internal CachedImage? TakeStencilStorage(uint width, uint height, uint layers)
+    {
+        using var held = _gate.EnterScope();
+        if (_completedStencilStorage is not { } image) return null;
+        _completedStencilStorage = null;
+        var backing = image.Backing;
+        _pooledBytes -= backing.AllocationSize;
+        if (backing.Extent.Width != width || backing.Extent.Height != height || backing.Layers != layers)
+        {
+            image.Dispose();
+            return null;
+        }
+
+        image.Binding = default;
+        image.Uses = default;
+        image.TouchResidency();
+        return image;
+    }
+
+    internal bool TryReturnStencilStorage(CachedImage image)
+    {
+        using var held = _gate.EnterScope();
+        var backing = image.Backing;
+        if (_disposed || _completedStencilStorage is not null || backing.InSystemMemory ||
+            _pooledBytes + backing.AllocationSize > MaxPooledBytes)
+            return false;
+
+        _completedStencilStorage = image;
+        _stencilReturnedAt = Environment.TickCount64;
+        _pooledBytes += backing.AllocationSize;
+        backing.Residency?.Use(GpuResidency.Role.IdleImage);
+        return true;
+    }
 
     // SHARPEMU_IMAGE_BACKING_POOL=0 destroys every retired image as before.
     public static readonly bool Enabled = !string.Equals(
@@ -150,6 +188,15 @@ public sealed unsafe class ImageBackingPool : IDisposable
     {
         using var held = _gate.EnterScope();
         ulong freed = 0;
+        if (target > 0 && limit > 0 && _completedStencilStorage is { } stencil && _stencilReturnedAt <= returnedThrough &&
+            (heap is null || stencil.Backing.MemoryHeap == heap))
+        {
+            freed = stencil.Backing.AllocationSize;
+            _pooledBytes -= freed;
+            _completedStencilStorage = null;
+            stencil.Dispose();
+            limit--;
+        }
         for (var node = _order.First; node is not null && freed < target && limit > 0;)
         {
             var next = node.Next;
@@ -179,6 +226,8 @@ public sealed unsafe class ImageBackingPool : IDisposable
         }
 
         _disposed = true;
+        _completedStencilStorage?.Dispose();
+        _completedStencilStorage = null;
         foreach (var (_, entry) in _order)
         {
             Destroy(entry);

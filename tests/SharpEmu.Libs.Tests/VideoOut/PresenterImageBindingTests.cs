@@ -657,6 +657,7 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
                     recycledTextures = textures;
                     var working = (CachedImage)GetFieldValue(textures.GetValue(textures.Length - 1)!, "CachedImage");
                     workingImages.Add(working);
+                    if (dispatchIndex != 0) Assert.NotSame(workingImages[0], working);
                     Assert.NotSame(attachment, working);
                     Assert.Equal(Format.R8Uint, working.Backing.Format);
                     // A view smaller than the attachment (dynamic resolution) gets a storage image of the view's size.
@@ -698,6 +699,13 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
         });
 
         harness.Finish();
+        presenter.Run(() =>
+        {
+            harness.Scheduler.WaitForAllPriorityOperations();
+            if (!ImageBackingPool.Enabled) return;
+            using var reused = attachment.CreateStencilStorageImage(viewSize, viewSize);
+            Assert.Same(Assert.Single(workingImages, image => image.Backing.Exists), reused);
+        });
         Assert.All(workingImages, image => Assert.False(image.Backing.Exists));
         var stencil = harness.ReadImageBytes(attachment, ImageAspectFlags.StencilBit);
         for (var layer = 0; layer < layers; layer++)

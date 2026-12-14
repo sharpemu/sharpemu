@@ -249,12 +249,43 @@ internal static unsafe partial class VulkanVideoPresenter
         public readonly List<BufferSliceUse> Buffers = new();
         public readonly List<(ulong Address, ulong Size)> SyncRanges = new();
         public readonly List<ImageSliceUse> Images = new();
+        private const int BufferSlotBits = 8;
+        private readonly byte[] _bufferSlots = new byte[1 << BufferSlotBits];
         private HashSet<BufferSliceUse>? _bufferSet;
         private Dictionary<(ResourceSlotIdentifier Image, ImageRole Role, ImageViewDescription View), int>? _imageIndex;
         private readonly List<int> _previousImageUses = new();
 
+        private bool TryAddFlatBuffer(in BufferSliceUse use)
+        {
+            var slots = _bufferSlots;
+            var hash = unchecked((use.Address ^ System.Numerics.BitOperations.RotateLeft(use.Size, 23)) * 0x9E3779B97F4A7C15UL);
+            var slot = (int)(hash >> (64 - BufferSlotBits));
+            var uses = CollectionsMarshal.AsSpan(Buffers);
+            for (var probe = 0; probe < 8; probe++, slot = (slot + 1) & (slots.Length - 1))
+            {
+                var index = slots[slot] - 1;
+                if (index < 0)
+                {
+                    if (uses.Length >= byte.MaxValue) break;
+                    slots[slot] = (byte)(uses.Length + 1);
+                    Buffers.Add(use);
+                    return true;
+                }
+
+                if (uses[index] == use)
+                {
+                    _usesShared.Increment();
+                    return true;
+                }
+            }
+
+            // AddBuffer seeds the empty set from Buffers, including every prior flat insertion.
+            return false;
+        }
+
         public void AddBuffer(in BufferSliceUse use)
         {
+            if (_bufferSet is not { Count: > 0 } && TryAddFlatBuffer(use)) return;
             if (Buffers.Count != 0)
             {
                 _bufferSet ??= new();
@@ -375,6 +406,7 @@ internal static unsafe partial class VulkanVideoPresenter
             Buffers.Clear();
             SyncRanges.Clear();
             Images.Clear();
+            Array.Clear(_bufferSlots);
             _bufferSet?.Clear();
             _imageIndex?.Clear();
             _previousImageUses.Clear();

@@ -212,7 +212,7 @@ internal static unsafe partial class VulkanVideoPresenter
                             }
                             finally
                             {
-                                owner._scheduler.QueueCompletionAction(storage.Dispose);
+                                owner._scheduler.QueueCompletionAction(storage.RetireStencilStorage);
                             }
                         }
                     }

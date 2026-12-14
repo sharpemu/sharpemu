@@ -573,6 +573,8 @@ public sealed unsafe partial class CachedImage
         return (uint)Math.Min(rows, capacity / rowSize);
     }
 
+    private ImageBackingPool? _stencilStoragePool;
+
     // A storage image holds the stencil bytes while the shader runs; the attachment stays the owner.
     // `width` x `height` is the storage view the shader binds, which can cover only the top-left
     // part of the attachment (a dynamic-resolution pass): the shader then sees that size.
@@ -587,6 +589,12 @@ public sealed unsafe partial class CachedImage
                 $"view={width}x{height} attachment={Backing.Extent.Width}x{Backing.Extent.Height} mips={Backing.MipLevels} samples={Backing.Samples}.");
         }
 
+        var pool = _pool;
+        if (pool?.TakeStencilStorage(width, height, Backing.Layers) is { } completed)
+        {
+            return completed;
+        }
+
         var description = ImageDescription.Create();
         description.PixelFormat = Format.R8Uint;
         description.GuestFormat = GuestPixelFormat.Bits8UInt;
@@ -594,7 +602,14 @@ public sealed unsafe partial class CachedImage
         description.Resources = new SubresourceCount(1, Backing.Layers);
         description.Pitch = width;
         description.BytesPerBlock = 1;
-        return new CachedImage(_device, _scheduler, _guestBacking, description);
+        return new CachedImage(_device, _scheduler, _guestBacking, description) { _stencilStoragePool = pool };
+    }
+
+    // Called by the existing completion action, after all descriptors and both transfers have finished on the GPU.
+    internal void RetireStencilStorage()
+    {
+        if (_stencilStoragePool is not null && _stencilStoragePool.TryReturnStencilStorage(this)) return;
+        Dispose();
     }
 
     public void CopyStencilStorage(CachedImage storage, GpuBuffer buffer, bool writeBack)

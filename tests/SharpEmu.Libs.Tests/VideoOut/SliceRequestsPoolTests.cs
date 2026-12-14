@@ -38,6 +38,12 @@ public sealed class SliceRequestsPoolTests
                 continue;
             }
 
+            if (value is byte[] slots)
+            {
+                Assert.All(slots, slot => Assert.Equal(0, slot));
+                continue;
+            }
+
             if (value is IEnumerable items)
             {
                 Assert.False(items.GetEnumerator().MoveNext(), field.Name);
@@ -63,6 +69,11 @@ public sealed class SliceRequestsPoolTests
         Reset(requests);
         AddBuffers(requests, second, first, second);
         Assert.Equal([second, first], buffers);
+
+        var extra = Enumerable.Range(1, 300).Select(i => first with { Address = (ulong)i }).ToArray();
+        AddBuffers(requests, extra);
+        AddBuffers(requests, extra);
+        Assert.Equal(new[] { second, first }.Concat(extra), buffers);
     }
 
     [Fact]
@@ -117,6 +128,11 @@ public sealed class SliceRequestsPoolTests
     private static void Dirty(object requests, FieldInfo field)
     {
         var type = field.FieldType;
+        if (field.GetValue(requests) is byte[] slots)
+        {
+            Array.Fill(slots, byte.MaxValue);
+            return;
+        }
         if (type == typeof(bool))
         {
             field.SetValue(requests, true);

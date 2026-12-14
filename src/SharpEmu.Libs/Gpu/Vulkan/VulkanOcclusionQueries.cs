@@ -13,6 +13,7 @@ internal sealed unsafe partial class VulkanOcclusionQueries(Vk vulkan, Device de
     internal sealed class Group
     {
         public ulong Sum;
+        public ulong HostOnlySum;
         public long Recorded;
         public long Completed;
         public ulong SubmittedTick;
@@ -27,6 +28,7 @@ internal sealed unsafe partial class VulkanOcclusionQueries(Vk vulkan, Device de
         public readonly long[] TraceIds = VisibilityResultTrace.Enabled ? new long[Capacity] : [];
         public uint Count;
         public uint ReducedCount;
+        public bool HasSecondReader;
         // For the fatal report of a result that is not ready: the tick the block's results were read at and whether a
         // render worker recorded it.
         public ulong SubmittedTick;
@@ -231,9 +233,12 @@ internal sealed unsafe partial class VulkanOcclusionQueries(Vk vulkan, Device de
         if (_active)
             throw SubmissionScheduler.Fatal("An occlusion query must end before submission.");
 
-        ReduceRecordedQueries();
         foreach (var block in _recorded)
         {
+            if (HasGpuResults && block.ReducedCount < block.Count)
+            {
+                _unreduced.Add(block);
+            }
             for (var index = 0; index < block.Count; index++)
                 if (block.Groups[index] is { } group) group.SubmittedTick = scheduler.CurrentTick;
             var submitted = block;
@@ -258,6 +263,17 @@ internal sealed unsafe partial class VulkanOcclusionQueries(Vk vulkan, Device de
                     DescribeTimeline(scheduler.CompletedTick, scheduler.CurrentTick));
         }
 
+        // A guest publication below can run other callbacks. Account for the entire omitted
+        // suffix before publishing any result or letting the block return to the worker pool.
+        if (_unreduced.Remove(block))
+        {
+            for (var index = block.ReducedCount; index < block.Count; index++)
+            {
+                var group = block.Groups[index]!;
+                group.HostOnlySum = unchecked(group.HostOnlySum + results[(int)index]);
+            }
+        }
+
         for (var index = 0; index < results.Length; index++)
         {
             var queueId = block.Queues[index];
@@ -277,7 +293,14 @@ internal sealed unsafe partial class VulkanOcclusionQueries(Vk vulkan, Device de
                 VisibilityResultTrace.Occlusion($"complete query={block.TraceIds[index]} queue={queueId} samples={results[index]} cumulative={_samples[queueId]}");
         }
         // The timeline callback runs after all uses of this pool have completed.
-        ReturnBlock(block);
+        ReleaseQueryReader(block);
+    }
+
+    // Both callbacks run on the queue owner. The pool may be reset by a worker as soon as it is returned.
+    private void ReleaseQueryReader(Block block)
+    {
+        if (block.HasSecondReader) block.HasSecondReader = false;
+        else ReturnBlock(block);
     }
 
     public void Dispose()
