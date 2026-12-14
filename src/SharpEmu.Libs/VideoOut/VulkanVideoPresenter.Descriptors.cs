@@ -1210,6 +1210,17 @@ internal static unsafe partial class VulkanVideoPresenter
                 _ = _bufferCache.DeviceAddressFallbackBuffer;
             }
 
+            // Making the LDS slots records the clear of their flags into the render thread's command buffer, before this dispatch.
+            if (layout.Find(DescriptorBindingKind.LocalDataShareSpill) is not null && !_bufferCache.HasLocalDataShareSpill)
+            {
+                if (_worker)
+                {
+                    throw Serial("LDS slots", resumable: true);
+                }
+
+                _ = _bufferCache.LocalDataShareSpillBuffer;
+            }
+
             using var stallProfile = DescriptorStallProfile.Measure(DescriptorStallProfile.Operation.Prepare, program.Hash, info.Buffers.Count, info.Images.Count, info.Samplers.Count);
             if (snapshot.Images.Length != info.Images.Count || snapshot.Samplers.Length != info.Samplers.Count || snapshot.Buffers.Length != info.Buffers.Count)
             {
@@ -2854,6 +2865,12 @@ internal static unsafe partial class VulkanVideoPresenter
                                         ? throw Serial("device address fallback", resumable: true)
                                         : _bufferCache.DeviceAddressFallbackBuffer;
                                     bufferInfos[bufferIndex++] = new DescriptorBufferInfo { Buffer = fallback.Handle, Offset = 0, Range = fallback.Size };
+                                    break;
+                                }
+                                case DescriptorBindingKind.LocalDataShareSpill:
+                                {
+                                    var slots = _bufferCache.LocalDataShareSpillBuffer;
+                                    bufferInfos[bufferIndex++] = new DescriptorBufferInfo { Buffer = slots.Handle, Offset = 0, Range = slots.Size };
                                     break;
                                 }
                                 case DescriptorBindingKind.DeviceAddressPageTable:

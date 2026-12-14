@@ -321,7 +321,7 @@ public static partial class Gen5SpirvTranslator
             }
             if (_stage == Gen5SpirvStage.Compute)
             {
-                var guestBytes = UsesLds() ? ComputeLdsGuestDwordCount() * sizeof(uint) : 0u;
+                var guestBytes = UsesLds() && !UsesLdsSpill ? ComputeLdsGuestDwordCount() * sizeof(uint) : 0u;
                 var exchangeBytes = _waveLowering is EmulatedWave64Lowering emulated
                     ? emulated.ComputeExchangeDwords * (ulong)sizeof(uint) : 0;
                 if (guestBytes + exchangeBytes > request.MaxComputeSharedMemoryBytes)
@@ -413,6 +413,11 @@ public static partial class Gen5SpirvTranslator
                         break;
                     case DescriptorBindingKind.DeviceAddressFallback:
                         _deviceAddressFallback = DeclareWordBlock("deviceAddressFallback", number);
+                        break;
+                    case DescriptorBindingKind.LocalDataShareSpill:
+                        // Coherent: the lanes of a workgroup exchange values through it as through shared memory.
+                        _ldsSpill = DeclareWordBlock("ldsSpill", number);
+                        _module.AddDecoration(_ldsSpill, SpirvDecoration.Coherent);
                         break;
                     default:
                         DeclareImageClass(binding, number);
@@ -1971,7 +1976,7 @@ public static partial class Gen5SpirvTranslator
 
             var canShare = addressSpace is FlatAddressSpace.Shared or FlatAddressSpace.SharedOrPrivate;
             var canPrivate = addressSpace is FlatAddressSpace.Private or FlatAddressSpace.SharedOrPrivate;
-            if (canShare && _lds == 0)
+            if (canShare && _lds == 0 && _ldsSpillBase == 0)
             {
                 error = "a shared flat aperture access has no LDS storage";
                 return false;
