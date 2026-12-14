@@ -41,8 +41,7 @@ public sealed unsafe partial class SharedBackingViews
                 {
                     // Close admission before checking access leases. The exchange prevents reordering.
                     Interlocked.Exchange(ref _copyAccessBlocked, 1);
-                    var spin = new SpinWait();
-                    while (Volatile.Read(ref _activeAccesses) != 0) spin.SpinOnce();
+                    WaitForAccesses();
                 }
                 _copyReservations[index] = new CopyReservation(sourceOffset, destinationOffset, size);
                 _activeCopies++;

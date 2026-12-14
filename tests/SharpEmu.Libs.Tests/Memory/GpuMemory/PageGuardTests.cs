@@ -192,23 +192,26 @@ public sealed class PageGuardTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void SweepCanBatchSeparatedRunsOnlyAcrossAnAlreadyReadOnlyGap(bool writableHole)
+    [InlineData(16, false)]
+    [InlineData(16, true)]
+    [InlineData(17, false)]
+    [InlineData(80, false)]
+    [InlineData(80, true)]
+    public void SweepCanBatchSeparatedRunsOnlyAcrossAnAlreadyReadOnlyGap(int gap, bool writableHole)
     {
         using var guard = new PageGuard(_space);
-        guard.AddWatch(Block + 2 * 4096, 80 * 4096, blockReads: false);
-        if (writableHole) guard.RemoveWatch(Block + 40 * 4096, 4096, blockReads: false);
+        guard.AddWatch(Block + 2 * 4096, (ulong)gap * 4096, blockReads: false);
+        if (writableHole) guard.RemoveWatch(Block + 8 * 4096, 4096, blockReads: false);
         _space.Protects.Clear();
         var mask = new PageMask();
         mask.Set(1);
-        mask.Set(82);
+        mask.Set(gap + 2);
         guard.AddWatchMask(Block, mask, false, ProtectionCause.SweepReprotect);
-        if (!writableHole)
-            Assert.Equal((Block + 4096, 82 * 4096UL, GuestPageProtection.Read), Assert.Single(_space.Protects));
+        if (!writableHole && gap <= 16)
+            Assert.Equal((Block + 4096, (ulong)(gap + 2) * 4096, GuestPageProtection.Read), Assert.Single(_space.Protects));
         else
             Assert.Equal(new[] { (Block + 4096, 4096UL, GuestPageProtection.Read),
-                (Block + 82 * 4096, 4096UL, GuestPageProtection.Read) }, _space.Protects);
+                (Block + (ulong)(gap + 2) * 4096, 4096UL, GuestPageProtection.Read) }, _space.Protects);
     }
 
     [Fact]

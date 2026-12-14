@@ -99,11 +99,7 @@ public sealed class GuestGpuMemory : IDisposable
         bool handled;
         if (kind == FaultKind.Write)
         {
-            var groupAddress = address & ~(GuestWriteGranule - 1);
-            var (markAddress, markSize) = CoversWrites(groupAddress, GuestWriteGranule) && GuestPermits(kind, groupAddress) && GuestPermits(kind, groupAddress + GuestWriteGranule - 1)
-                ? (groupAddress, GuestWriteGranule)
-                : (address, faultSize);
-            handled = (buffers?.MarkCpuWrite(markAddress, markSize) ?? false) | (images?.MarkCpuWrite(address, faultSize) ?? false);
+            handled = (buffers?.MarkCpuWrite(address, faultSize) ?? false) | (images?.MarkCpuWrite(address, faultSize) ?? false);
         }
         else
         {
@@ -154,8 +150,6 @@ public sealed class GuestGpuMemory : IDisposable
         _lastWriteRetryVersion = version;
         return true;
     }
-
-    private const ulong GuestWriteGranule = 0x4000;
 
     // Both hooks execute outside admission/tracker/image locks. The reserved hook is for
     // deterministic tests only: it must never request work from the GPU queue.

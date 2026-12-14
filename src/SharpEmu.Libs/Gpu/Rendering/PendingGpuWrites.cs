@@ -32,6 +32,10 @@ public sealed class PendingGpuWrites
     private readonly Level _fine = new(FineShift);
     private readonly Level _coarse = new(CoarseShift);
     private readonly ReaderWriterLockSlim _gate = new(LockRecursionPolicy.NoRecursion);
+    private const int ReaderStride = 32;
+    private readonly int[] _readers = new int[32 * ReaderStride];
+    private int _writing;
+
     private readonly Dictionary<(ulong Address, ulong Size), Entry> _entries = new();
     private long _everythingSince;
     private int _sweepAt = SweepThreshold;
@@ -289,7 +293,7 @@ public sealed class PendingGpuWrites
             return;
         }
 
-        _gate.EnterReadLock();
+        var slot = EnterRead();
         try
         {
             if (_entries.TryGetValue((address, size), out var remarked))
@@ -318,12 +322,21 @@ public sealed class PendingGpuWrites
         }
         finally
         {
-            _gate.ExitReadLock();
+            ExitRead(slot);
         }
 
         _gate.EnterWriteLock();
         try
         {
+            // The exchange pairs with reader registration. A racing reader either
+            // observes the closed gate or is counted while the writer drains it.
+            Interlocked.Exchange(ref _writing, 1);
+            for (var i = 0; i < _readers.Length; i += ReaderStride)
+            {
+                var spin = new SpinWait();
+                while (Volatile.Read(ref _readers[i]) != 0) spin.SpinOnce();
+            }
+
             if (_entries.TryGetValue((address, size), out var remarked))
             {
                 remarked.NoteSequence(sequence, Volatile.Read(ref _released));
@@ -379,6 +392,7 @@ public sealed class PendingGpuWrites
         }
         finally
         {
+            Volatile.Write(ref _writing, 0);
             _gate.ExitWriteLock();
         }
     }
@@ -532,7 +546,7 @@ public sealed class PendingGpuWrites
         }
 
         var wideRead = ((address + size - 1) >> FineShift) - (address >> FineShift) >= MaxFineBlocksPerRead || address + size < address;
-        _gate.EnterReadLock();
+        var slot = EnterRead();
         try
         {
             if (wideRead)
@@ -555,13 +569,13 @@ public sealed class PendingGpuWrites
         }
         finally
         {
-            _gate.ExitReadLock();
+            ExitRead(slot);
         }
     }
 
     public PendingWriteKind? KindBetween(ulong address, ulong size, long afterSequence, long beforeSequence)
     {
-        _gate.EnterReadLock();
+        var slot = EnterRead();
         try
         {
             foreach (var entry in _entries.Values)
@@ -578,8 +592,30 @@ public sealed class PendingGpuWrites
         }
         finally
         {
-            _gate.ExitReadLock();
+            ExitRead(slot);
         }
+    }
+
+    private bool TryEnterRead(out int slot)
+    {
+        slot = (Environment.CurrentManagedThreadId & 31) * ReaderStride;
+        Interlocked.Increment(ref _readers[slot]);
+        if (Volatile.Read(ref _writing) == 0) return true;
+        Interlocked.Decrement(ref _readers[slot]);
+        return false;
+    }
+
+    private int EnterRead()
+    {
+        if (TryEnterRead(out var slot)) return slot;
+        _gate.EnterReadLock();
+        return -1;
+    }
+
+    private void ExitRead(int slot)
+    {
+        if (slot < 0) _gate.ExitReadLock();
+        else Interlocked.Decrement(ref _readers[slot]);
     }
 
     // A cached writer saves the bucket scan. Order its verdict against complete insertions and sweeps.
@@ -587,7 +623,7 @@ public sealed class PendingGpuWrites
     {
         var entry = Volatile.Read(ref _lastPending);
         if (size != 0 && entry is not null && entry.Address < address + size && address < entry.Address + entry.Size &&
-            _gate.TryEnterReadLock(0))
+            TryEnterRead(out var slot))
         {
             try
             {
@@ -599,7 +635,7 @@ public sealed class PendingGpuWrites
                     return true;
                 }
             }
-            finally { _gate.ExitReadLock(); }
+            finally { ExitRead(slot); }
         }
         return TryGetPending(address, size, out _, remember: true);
     }
@@ -637,7 +673,7 @@ public sealed class PendingGpuWrites
         }
 
         Entry? match = null;
-        _gate.EnterReadLock();
+        var slot = EnterRead();
         try
         {
             _lockedScans.Increment();
@@ -668,7 +704,7 @@ public sealed class PendingGpuWrites
         }
         finally
         {
-            _gate.ExitReadLock();
+            ExitRead(slot);
         }
 
         if (sequence == 0)

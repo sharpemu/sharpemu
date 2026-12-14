@@ -1737,7 +1737,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 total += upload.TotalSize;
 
             var staging = total <= SweepStagingLimit ? _stageCapacity.Request(total) : null;
-            if (staging is not null && staging.TryMap(total, out var baseOffset, 4) && StageSweep(staging, copies, baseOffset, total))
+            if (staging is not null && staging.TryMap(total, out var baseOffset, 4) && StageSweep(staging, copies, baseOffset))
             {
                 staging.Commit();
                 var uploadBase = baseOffset;
@@ -1770,9 +1770,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
     }
 
-    // Copies the sweep's guest bytes into the reservation at baseOffset, each buffer's after the last;
-    // helper threads take part once the sweep stages ParallelSweepCopyBytes. False when a read failed.
-    private bool StageSweep(GpuRingBuffer staging, Span<BufferCopy> copies, ulong baseOffset, ulong total)
+    // Stage the sweep in buffer order on the caller. Independent uploads still use the copy workers.
+    private bool StageSweep(GpuRingBuffer staging, Span<BufferCopy> copies, ulong baseOffset)
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.BufferStagingUpload);
         var pieces = 0;
@@ -1799,7 +1798,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 uploadBase += upload.TotalSize;
             }
 
-            return _sweepCopy.Run(_sweepPieces, count, parallel: total >= ParallelSweepCopyBytes);
+            return _sweepCopy.Run(_sweepPieces, count, parallel: false);
         }
     }
 

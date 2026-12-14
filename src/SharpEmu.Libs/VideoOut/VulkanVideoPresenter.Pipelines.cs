@@ -406,7 +406,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var size = (ulong)destination.Length;
             var worker = _resolveWorker!;
             if (!scalar && !clean && DirectPageReads && TryGetCleanReadPage(address, size, out var directPage, out _) && directPage == worker.DirectPage &&
-                ReferenceEquals(_guestBacking.BackingAliasSnapshot, worker.DirectSnapshot) && _guestBacking.TryEnterBackingAliasAccess())
+                ReferenceEquals(_guestBacking.BackingAliasSnapshot, worker.DirectSnapshot) && _guestBacking.TryEnterBackingAliasAccess(out var lease))
             {
                 try
                 {
@@ -414,7 +414,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
                 finally
                 {
-                    _guestBacking.ExitBackingAliasAccess();
+                    _guestBacking.ExitBackingAliasAccess(lease);
                 }
 
                 worker.Reads.Add(address, destination);
@@ -784,7 +784,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private bool TryReadAliasBytes(ulong address, Span<byte> destination)
         {
-            if (_guestBacking?.TryEnterBackingAliasAccess() != true) return false;
+            if (_guestBacking is null || !_guestBacking.TryEnterBackingAliasAccess(out var lease)) return false;
             try
             {
                 if (!TryGetAliasPointer(address, (ulong)destination.Length, out var pointer)) return false;
@@ -794,7 +794,7 @@ internal static unsafe partial class VulkanVideoPresenter
             finally
             {
                 // Release the lease before a fallback can wait for a copy reservation.
-                _guestBacking.ExitBackingAliasAccess();
+                _guestBacking.ExitBackingAliasAccess(lease);
             }
         }
 

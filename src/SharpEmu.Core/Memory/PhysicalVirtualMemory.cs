@@ -1314,6 +1314,14 @@ public sealed unsafe class PhysicalVirtualMemory : IVirtualMemory, IGuestMemoryA
 
     public void ExitBackingAliasAccess() => _backedSpace?.ExitAliasAccess();
 
+    public bool TryEnterBackingAliasAccess(out int lease)
+    {
+        lease = 0;
+        return !_disposed && _backedSpace is { } backed && backed.TryEnterAliasAccess(out lease);
+    }
+
+    public void ExitBackingAliasAccess(int lease) => _backedSpace?.ExitAliasAccess(lease);
+
     public bool TryResolveBackingAlias(ulong address, ulong size, out ulong alias)
     {
         alias = 0;
