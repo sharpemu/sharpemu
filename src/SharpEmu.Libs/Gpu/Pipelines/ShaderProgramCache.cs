@@ -2156,11 +2156,12 @@ internal sealed partial class ShaderProgramCache
         var usesBufferLengths = source.Registered.Frontend?.RequiresExplicitBufferLengths ?? false;
         var tessellationHull = options.TessellationHull;
         var usesTessellationData = options.Tessellation is not null || tessellationHull is not null;
+        var tableBlocks = UsesComputeTableBlock(plan, _host.TableBlocks);
         _pendingTranslations[source.Hash] = new(entry, plan, specialization, pushDataCursor, Task.Run(() =>
         {
             var resources = ResourceMaterializer.ApplyTo(plan, specialization);
             var layout = AllocateLayout(program, plan, resources, userDataBase, userDataCount, pushDataCursor, info.DispatchThreadDimensions,
-                usesBufferLengths: usesBufferLengths, usesTessellationData: usesTessellationData);
+                usesBufferLengths: usesBufferLengths, usesTessellationData: usesTessellationData, tableBlocks: tableBlocks);
             var request = BuildComputeRequest(plan, resources, layout, info, systemRegisters, sharedInt64Atomics, execGuardElision,
                 signedZeroInfNanPreserve, wave64Native, subgroup32, imageInt64Atomics, bufferInt64Atomics: bufferInt64Atomics,
                 robustBufferAccess2: robustBufferAccess2, nativeFloat16Conversions: nativeFloat16, tessellationHull: tessellationHull,
@@ -2173,9 +2174,26 @@ internal sealed partial class ShaderProgramCache
         throw new ShaderProgramPendingException();
     }
 
-    // Table blocks are for graphics stages: compute programs that read their buffers through them gave wrong results
-    // or stalled, so compute programs keep descriptor buffer bindings.
-    private bool UsesTableBlocks(ShaderStage stage) => UsesTableBlocks(_host, stage);
+    // A native compute program with a full-range V# can require more bytes than a Vulkan storage descriptor can expose.
+    // Use device addresses for that program's bindings. Ordinary compute keeps its descriptor bindings.
+    private static bool UsesComputeTableBlock(ShaderResourcePlan plan, bool supported)
+    {
+        if (!supported || plan.NormalizeBufferDescriptor is not null)
+        {
+            return false;
+        }
+
+        foreach (var buffer in plan.Info.Buffers)
+        {
+            var recordCount = plan.DescriptorSources[(int)buffer.Source].Dwords[2];
+            if (recordCount is { IsConstant: true, ConstantU32: uint.MaxValue })
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     private static bool UsesTableBlocks(IShaderPipelineHost host, ShaderStage stage) =>
         host.TableBlocks && stage is not (ShaderStage.Compute or ShaderStage.Mesh);
@@ -2208,7 +2226,7 @@ internal sealed partial class ShaderProgramCache
                 layout = AllocateLayout(program, plan, resources, source.UserDataBase, (uint)source.UserData.Length, pushDataCursor,
                     source.Stage == ShaderStage.Compute && options.ComputeInfo!.DispatchThreadDimensions,
                     usesMeshDrawParameters: source.Stage == ShaderStage.Mesh, pushDataAtTop: PushDataAtTop(source.Stage),
-                    tableBlocks: UsesTableBlocks(source.Stage),
+                    tableBlocks: source.Stage == ShaderStage.Compute ? UsesComputeTableBlock(plan, _host.TableBlocks) : UsesTableBlocks(_host, source.Stage),
                     usesBufferLengths: source.Registered.Frontend?.RequiresExplicitBufferLengths ?? false,
                     usesTessellationData: options.Tessellation is not null || options.TessellationHull is not null);
             }
@@ -2796,7 +2814,7 @@ internal sealed partial class ShaderProgramCache
             var resources = ResourceMaterializer.ApplyTo(plan, specialization);
             layout = AllocateLayout(program, plan, resources, record.UserDataBase, record.UserDataCount, record.PushDataCursor,
                 record.Info.DispatchThreadDimensions, usesBufferLengths: frontend?.RequiresExplicitBufferLengths ?? false,
-                tableBlocks: tableBlocks);
+                tableBlocks: UsesComputeTableBlock(plan, tableBlocks));
             var request = BuildComputeRequest(plan, resources, layout, record.Info, record.SystemRegisters,
                 sharedInt64Atomics, execGuardElision, signedZeroInfNanPreserve, hostWave64Supported, hostComputeSubgroup32,
                 imageInt64Atomics, shaderDeviceClock, bufferInt64Atomics, robustBufferAccess2, nativeFloat16Conversions,

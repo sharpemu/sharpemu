@@ -495,6 +495,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     nativeFloat16Conversions: _nativeFloat16Conversions,
                     subgroupVotesAsBallots: _subgroupVotesAsBallots,
                     roundingModeRteFloat32: _supportsShaderRoundingModeRteFloat32,
+                    tableBlocks: ((IShaderPipelineHost)this).TableBlocks,
                     frontendOf: Agc.AgcExports.ShaderFrontendForDomain))
             {
                 NoteShaderPrewarmFailure("cs", record.Hash, record.Address, error);
