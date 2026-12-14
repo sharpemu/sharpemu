@@ -1386,7 +1386,7 @@ public static partial class ResourceMaterializer
         return true;
     }
 
-    private static bool ValidImageDescriptor(ReadOnlySpan<uint> descriptor, bool r128)
+    internal static bool ValidImageDescriptor(ReadOnlySpan<uint> descriptor, bool r128)
     {
         var type = GuestImageFormat.ImageTypeOf(descriptor);
         var format = GuestImageFormat.FormatOf(descriptor);
@@ -1986,7 +1986,7 @@ public static partial class ResourceMaterializer
     private static bool RequiresPointSampler(ImageNumericClass numericClass, uint conversionFormat) =>
         numericClass == ImageNumericClass.Sint || conversionFormat != GuestImageFormat.Invalid;
 
-    private static uint StorageMipCount(ImageResource image, ReadOnlySpan<uint> descriptor)
+    internal static uint StorageMipCount(ImageResource image, ReadOnlySpan<uint> descriptor)
     {
         if (image.MipMode != ImageMipMode.DynamicStorage || NullImageDescriptor(descriptor))
         {

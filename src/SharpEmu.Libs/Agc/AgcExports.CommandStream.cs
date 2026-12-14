@@ -461,11 +461,22 @@ public static partial class AgcExports
             RecordKnownColorTargets(state, banks);
             state.FrameDrawCount++;
             state.SawIndexedDraw |= indexed;
-            if (_resolvePool is { } pool && Producing && _executor.DrawHasTargets(banks) && DrawKnownNotToWrite(banks))
+            PendingMark[]? predicted = null;
+            HeldWriterTemplates.Template? template = null;
+            if (_resolvePool is { } pool && Producing && _executor.DrawHasTargets(banks) &&
+                (DrawKnownNotToWrite(banks, out var writer) ||
+                 writer && indexed && _currentQueueId == 0 && indexedArguments.Opcode == PacketOpcode.DrawIndexOffset2 &&
+                 IndirectArguments is not null && indexedArguments.IndexCount != 0 && indexedArguments.InstanceCount != 0 &&
+                 indexedArguments.IndirectArgumentsAddress == 0 && state.CurrentIndexSnapshot is null && state.CurrentVertexSnapshot is null &&
+                 (predicted = HeldWriters.Predict((banks.Shader.Vertex.ExportAddress, banks.Shader.Pixel.Address),
+                     HeldWriterInputs(banks, indexedArguments.StartInstanceUserData, indexedArguments.BaseVertexUserData), banks, out template)) is not null))
             {
                 _executor.PrepareDeferredTargetWrites(banks);
+                // Preserve any indirect operands before taking the writer's sequence.
+                if (predicted is not null)
+                    foreach (var mark in predicted) IndirectArguments!.BeforeShaderWrite(mark.Address, mark.Size);
                 var deferStarted = DcbParseProfile.Begin();
-                DeferDraw(pool, submitId, banks, indexed, in indexedArguments, in autoArguments);
+                DeferDraw(pool, submitId, banks, indexed, in indexedArguments, in autoArguments, predicted: predicted, template: template);
                 DcbParseProfile.RecordDraw(deferStarted);
                 state.CurrentIndexSnapshot = null;
                 state.CurrentVertexSnapshot = null;
@@ -481,6 +492,7 @@ public static partial class AgcExports
             var executor = _executor!;
             var drawStarted = DcbParseProfile.Begin();
             _learningKey = (banks.Shader.Vertex.ExportAddress, banks.Shader.Pixel.Address);
+            _learningBanks = banks;
             try
             {
                 if (indexed)
@@ -495,6 +507,7 @@ public static partial class AgcExports
             finally
             {
                 _learningKey = default;
+                _learningBanks = null;
                 DcbParseProfile.RecordDraw(drawStarted);
                 state.CurrentIndexSnapshot = null;
                 state.CurrentVertexSnapshot = null;

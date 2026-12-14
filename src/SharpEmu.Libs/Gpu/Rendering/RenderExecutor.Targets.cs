@@ -83,10 +83,23 @@ public sealed partial class RenderExecutor
         return layout.ColorCount != 0 || layout.Depth is not null;
     }
 
+    internal (ulong Mapping, bool PixelActive, bool DepthBound) ProgramTargets(RegisterBanks banks)
+    {
+        var layout = ResolveTargetLayout(banks);
+        var mapping = 0x0101_0101_0101_0101ul * ColorComponentMap.Identity.Packed;
+        for (var index = 0; index < layout.ColorCount; index++)
+        {
+            var shift = (int)layout.ColorSlots[index] * 8;
+            mapping = (mapping & ~(0xFFul << shift)) | ((ulong)layout.Colors[index].ExportMapping.Packed << shift);
+        }
+
+        return (mapping, layout.PixelActive, layout.Depth is not null);
+    }
+
     private DrawResolution?[]? _priorLayouts;
     private int _evictLayout;
 
-    // Deferred draws have read-only shader buffers. Their attachments still count as writes
+    // Attachments of a deferred draw count as writes
     // in this queue's interval. A grouped call declines when its own records share a target.
     internal bool PrepareDeferredTargetWrites(RegisterBanks banks, ulong argumentPage = 0)
     {

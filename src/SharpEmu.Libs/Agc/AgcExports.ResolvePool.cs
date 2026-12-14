@@ -48,6 +48,8 @@ public static partial class AgcExports
         public long Sequence;
         public long FrontendImageVersion;
         public ResolvedDraw? Record;
+        public PendingMark[]? PredictedMarks;
+        public HeldWriterTemplates.Template? PredictedFrom;
         // The sequence of the deferred draw right before this one when no register was written between them, or 0.
         public long RepeatOf;
         public string? SerialReason;
@@ -103,6 +105,8 @@ public static partial class AgcExports
         {
             _owner = 0;
             Record = null;
+            PredictedMarks = null;
+            PredictedFrom = null;
             RepeatOf = 0;
             SerialReason = null;
             Failure = null;
@@ -168,10 +172,9 @@ public static partial class AgcExports
 
         private static readonly bool DeferDeviceAddressReaders = Environment.GetEnvironmentVariable("SHARPEMU_DEFER_DEVICE_ADDRESS_READERS") != "0";
 
-        // Only a draw whose shaders are known not to write memory resolves ahead of the stream: its
-        // pending-write marks are then render targets only, which the stream never reads back.
-        private bool DrawKnownNotToWrite(RegisterBanks banks)
+        private bool DrawKnownNotToWrite(RegisterBanks banks, out bool writer)
         {
+            writer = false;
             if (_drawWrites.TryGetValue((banks.Shader.Vertex.ExportAddress, banks.Shader.Pixel.Address), out var known) &&
                 known.Registrations == ShaderHeaderRegistry.Registrations)
             {
@@ -185,6 +188,7 @@ public static partial class AgcExports
                     return true;
                 }
 
+                writer = true;
                 Interlocked.Increment(ref _deferredHeldWriters);
             }
 
@@ -201,10 +205,13 @@ public static partial class AgcExports
                     !record.WritesMemory && RenderExecutor.SafeForRun(record.State.Programs.VertexInput.Stage.Program) &&
                     (!record.State.PixelActive || RenderExecutor.SafeForRun(record.State.Programs.PixelInput.Stage.Program)),
                     !writes && record.WritesMemory);
+                if (writes && _learningBanks is { } banks && _currentQueueId == 0)
+                    HeldWriters.Learn(_learningKey, HeldWriterInputs(banks, record.State.StartInstanceUserData, record.State.BaseVertexUserData), record);
             }
         }
 
-        private void DeferDraw(ResolvePool pool, ulong submitId, RegisterBanks banks, bool indexed, in DrawIndexedArguments indexedArguments, in DrawAutoArguments autoArguments, uint[]? offsets = null)
+        private void DeferDraw(ResolvePool pool, ulong submitId, RegisterBanks banks, bool indexed, in DrawIndexedArguments indexedArguments, in DrawAutoArguments autoArguments,
+            uint[]? offsets = null, PendingMark[]? predicted = null, HeldWriterTemplates.Template? template = null)
         {
             var work = _spareDeferred.TryDequeue(out var spare) ? spare : new DeferredDraw();
             work.CaptureBanks(banks, ref _ownedSnapshotSlots);
@@ -214,6 +221,12 @@ public static partial class AgcExports
             work.AutoArguments = autoArguments;
             work.IndirectOffsets = offsets;
             work.Sequence = pool.EnqueueCountedDraw(Sink!, work);
+            if (predicted is not null)
+            {
+                work.PredictedMarks = predicted;
+                work.PredictedFrom = template;
+                foreach (var mark in predicted) _executor!.PendingWrites.Mark(mark.Address, mark.Size, work.Sequence, mark.Kind);
+            }
             Interlocked.Increment(ref _deferredDraws);
             var repeatable = indexed && offsets is null && indexedArguments.OffsetSource == DrawOffsetSource.IndirectArguments;
             var route = -1;
@@ -224,7 +237,7 @@ public static partial class AgcExports
                 route = _repeatRoute;
             }
 
-            work.Offer();
+            if (predicted is null) work.Offer();
             route = pool.Dispatch(work, route);
             _repeatPrevious = repeatable;
             if (repeatable)
@@ -508,6 +521,7 @@ public static partial class AgcExports
                 // The worker's copy of its last repeatable record, with its reads, image version and shader registrations;
                 // a repeat of that draw starts from it. TemplateSequence is -1 when there is none.
                 public readonly ResolvedDraw Template = new();
+                public readonly List<PendingMark> Marks = [];
                 public readonly ResolveReadLog TemplateReads = new();
                 public long TemplateFrontendVersion;
                 public long TemplateRegistrations;
@@ -628,6 +642,13 @@ public static partial class AgcExports
                 // Kept programs and program keys depend on the shader registrations a resolve began with.
                 var registrations = ShaderHeaderRegistry.Registrations;
                 ResolveInFull(worker, work);
+                if (work.PredictedMarks is not null)
+                {
+                    worker.TemplateSequence = -1;
+                    ConfirmHeldWriter(worker.Executor, worker.Marks, _owner._pool!, work);
+                    return;
+                }
+
                 if (work.Record is { RepeatableArguments: true } record && work.SerialReason is null && work.Failure is null)
                 {
                     worker.Template.CopyFrom(record);
