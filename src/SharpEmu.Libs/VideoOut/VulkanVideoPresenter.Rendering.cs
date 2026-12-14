@@ -307,6 +307,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
         IImageFormatSupport IRenderHost.FormatSupport => _deviceInfo;
 
+        public bool IsRecordingWorker => _worker;
+
         public bool IsRecording
         {
             get
