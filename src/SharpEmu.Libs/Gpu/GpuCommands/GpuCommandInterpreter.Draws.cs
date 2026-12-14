@@ -25,7 +25,7 @@ public sealed partial class GpuCommandInterpreter
     {
         if (packet.Remaining < 10 || !window.Holds(packet.PacketAddress, 10)) return 0;
         int start = window.IndexOf(packet.PacketAddress);
-        if (window.Words[start + 5] != packet.Header || (window.Words[start + 4] & ~0x20u) != 2u) return 0;
+        if (window.Words[start + 5] != packet.Header || !SupportsIndirectDrawInitiator(window.Words[start + 4], indexed: true)) return 0;
         if (!_host.ResolvesIndirectDrawOnGpu || IndexTypeAndSize > 1 || IndexBaseAddress == 0 || DrawIndirectArgumentsBase == 0 ||
             IndexedDrawTrace.Enabled || Rendering.RenderTrace.Enabled || Rendering.ScissorTrace.Instance is { Active: true } ||
             !Rendering.RenderExecutor.RunsPlainVertexProgram(TypedRegisters.Context.ShaderStages) ||
@@ -154,11 +154,18 @@ public sealed partial class GpuCommandInterpreter
 
     internal enum IndirectInstanceInheritance { None, CpuReadRecords, All }
 
+    private static bool SupportsIndirectDrawInitiator(uint initiator, bool indexed)
+    {
+        var source = initiator & ~0x20u;
+        // Source 0 fetches indices from the index buffer. Existing indirect builders also emit source 2.
+        return source == 2u || (indexed && source == 0u);
+    }
+
     // Indirect arguments are read from guest memory now, as the packet executes.
     internal void DrawIndirect(ulong packetAddress, uint opcode, uint dataOffset, uint drawInitiator, bool indexed,
         DrawRegisterLocations locations = default)
     {
-        if ((drawInitiator & ~0x20u) != 2u)
+        if (!SupportsIndirectDrawInitiator(drawInitiator, indexed))
         {
             throw _host.Fatal($"The indirect draw initiator is not supported: initiator=0x{drawInitiator:X8} address=0x{packetAddress:X16}.");
         }
@@ -174,7 +181,7 @@ public sealed partial class GpuCommandInterpreter
     internal void DrawIndirectMulti(ulong packetAddress, uint opcode, uint dataOffset, uint maxCountOrCount, ulong countAddress, uint strideInBytes, uint drawInitiator, bool indexed,
         DrawRegisterLocations locations = default)
     {
-        if ((drawInitiator & ~0x20u) != 2u)
+        if (!SupportsIndirectDrawInitiator(drawInitiator, indexed))
         {
             throw _host.Fatal($"The indirect draw initiator is not supported: initiator=0x{drawInitiator:X8} address=0x{packetAddress:X16}.");
         }
