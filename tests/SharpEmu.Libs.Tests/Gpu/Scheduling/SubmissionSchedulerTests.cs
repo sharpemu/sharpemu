@@ -127,6 +127,21 @@ public sealed class SubmissionSchedulerTests
     }
 
     [Fact]
+    public void AReadbackSignalIncludesAllTrailingBuffersOfItsWriter()
+    {
+        _device.CompleteOnSubmit = true;
+        using var scheduler = NewActiveScheduler(_device, _rendering);
+        var worker = scheduler.CreateRecordingBuffer(new RecordingRenderingState());
+        scheduler.BeginRecording(worker);
+        scheduler.EndRecording(worker);
+        var first = scheduler.FlushDeferred([worker]);
+        var second = scheduler.FlushDeferred([]);
+        scheduler.EnsureReadbackSubmitted(first);
+        Assert.Equal((2, first), _device.ReadbackBoundary);
+        Assert.Equal(second, Assert.Single(_device.Submits).Tick);
+    }
+
+    [Fact]
     public void AnUnendedTrailingBufferIsFatal()
     {
         _device.CompleteOnSubmit = true;

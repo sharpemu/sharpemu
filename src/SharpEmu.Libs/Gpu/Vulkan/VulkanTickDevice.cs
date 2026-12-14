@@ -61,12 +61,14 @@ internal sealed unsafe class VulkanCommandPool : IGpuCommandBufferSource, IDispo
 
     public void Trim() => _vk.TrimCommandPool(_device, _pool, 0);
 
-    public void BeginBuffer(nint buffer)
+    public void BeginBuffer(nint buffer) => BeginBuffer(buffer, CommandBufferUsageFlags.OneTimeSubmitBit);
+
+    internal void BeginBuffer(nint buffer, CommandBufferUsageFlags usage)
     {
         var beginInfo = new CommandBufferBeginInfo
         {
             SType = StructureType.CommandBufferBeginInfo,
-            Flags = CommandBufferUsageFlags.OneTimeSubmitBit,
+            Flags = usage,
         };
         VulkanTickDevice.RequireSuccess(_vk.BeginCommandBuffer(new CommandBuffer(buffer), &beginInfo), "vkBeginCommandBuffer(scheduler)");
         _profile?.BeginBuffer(new CommandBuffer(buffer));
@@ -104,6 +106,34 @@ internal sealed unsafe class VulkanTickDevice : IGpuTickDevice
     private readonly VulkanCommandPool _pool;
     private readonly List<VulkanCommandPool> _pools = new();
     private readonly VkSemaphore _timeline;
+    private readonly Dictionary<(MemoryBarrierRequest? Memory, bool HostRead), nint> _barrierBuffers = new();
+    internal Action<nint, MemoryBarrierRequest>? RepeatableBarrierRecorder { get; init; }
+
+    internal nint GetBarrierBuffer(MemoryBarrierRequest? memory, bool hostRead, Action<nint, MemoryBarrierRequest>? recorder)
+    {
+        // The presenter opts in only its stateless global memory barrier. Timestamp queries,
+        // arbitrary recorder callbacks and unbounded new barrier combinations use ordinary recording.
+        if (CommandProfile is not null || (memory.HasValue && (recorder is null || recorder != RepeatableBarrierRecorder))) return 0;
+        var key = (memory, hostRead);
+        if (_barrierBuffers.TryGetValue(key, out var buffer)) return buffer;
+        if (_barrierBuffers.Count == 16) return 0;
+
+        buffer = _pool.AllocateBuffers(1)[0];
+        try
+        {
+            _pool.BeginBuffer(buffer, CommandBufferUsageFlags.SimultaneousUseBit);
+            if (memory is { } barrier) recorder!(buffer, barrier);
+            _pool.EndBuffer(buffer, hostRead);
+            _barrierBuffers.Add(key, buffer);
+        }
+        catch
+        {
+            _pool.FreeBuffer(buffer);
+            throw;
+        }
+        // The device's main pool owns these immutable primaries until scheduler shutdown drains the queue.
+        return buffer;
+    }
 
     public VulkanTickDevice(Vk vk, Device device, Queue queue, uint queueFamilyIndex, object queueGate, PhysicalDevice profilePhysicalDevice = default)
     {

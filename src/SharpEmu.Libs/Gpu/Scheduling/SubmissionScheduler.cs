@@ -49,6 +49,8 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
     private ulong _coalescedWake;
     // Only the presenter's idempotent wake qualifies. Other completion delegates observe every tick.
     internal bool CompletionOnlyWakesRenderer { get; init; }
+    // The presenter retires resource lists in this callback without observing the current recording.
+    internal bool SubmissionCallbackOnlyRetiresResources { get; init; }
     private bool _priorityActive;
     private ulong _priorityActiveTick;
     private OperationState _state = OperationState.Open;
@@ -416,7 +418,23 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
             }
         }
 
-        _command.End();
+        if (trailing.Length == 1 && ReferenceEquals(trailing[0].Owner, this) &&
+            _device is Vulkan.VulkanTickDevice { CommandProfile: null } vk &&
+            MemoryBarrierRecorder is not null && MemoryBarrierRecorder == vk.RepeatableBarrierRecorder)
+        {
+            _command.FoldTailRequest(trailing[0]);
+        }
+
+        // A barrier-only prologue can use an immutable simultaneous-use primary.
+        // The current recording stays open and has not issued any native commands.
+        nint barrierBuffer = 0;
+        if ((_submitted is null || SubmissionCallbackOnlyRetiresResources) &&
+            _device is Vulkan.VulkanTickDevice { CommandProfile: null } device &&
+            _command.TryGetBarrierOnlyRecording(out var barrier))
+        {
+            barrierBuffer = device.GetBarrierBuffer(barrier, true, MemoryBarrierRecorder);
+        }
+        if (barrierBuffer == 0) _command.End();
         ulong tick;
         lock (_operationLock)
         {
@@ -438,7 +456,7 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
             }
         }
 
-        _deferredBuffers.Add(_command.Buffer);
+        _deferredBuffers.Add(barrierBuffer != 0 ? barrierBuffer : _command.Buffer);
         foreach (var recording in trailing)
         {
             _deferredBuffers.Add(recording.Buffer);
@@ -447,7 +465,7 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
         _deferredEnds[_deferredTicks.Count] = _deferredBuffers.Count;
         _deferredTicks.Add(tick);
         NoteReserved(tick, System.Diagnostics.Stopwatch.GetTimestamp(), submitted: false);
-        _command.Submitted(tick);
+        if (barrierBuffer == 0) _command.Submitted(tick);
         foreach (var recording in trailing)
         {
             recording.Submitted(tick);
@@ -473,7 +491,15 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
             }
         }
 
-        BeginNextCommandBuffer();
+        if (barrierBuffer == 0)
+        {
+            BeginNextCommandBuffer();
+        }
+        else
+        {
+            BindCurrentContext();
+            _command.ResetRecordingState();
+        }
         return tick;
     }
 

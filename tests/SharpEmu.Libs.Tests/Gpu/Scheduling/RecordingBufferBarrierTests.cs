@@ -86,6 +86,33 @@ public sealed class RecordingBufferBarrierTests
         Assert.Single(recorded);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OnlyTheFirstWorkerDependencyCoversATrailingRequest(bool earlierTransfer)
+    {
+        _device.CompleteOnSubmit = true;
+        using var scheduler = NewActiveScheduler(_device, _rendering);
+        var recorded = new List<nint>();
+        scheduler.MemoryBarrierRecorder = (buffer, _) => recorded.Add(buffer);
+        var full = new MemoryBarrierRequest(PipelineStageFlags.AllCommandsBit, PipelineStageFlags.AllCommandsBit,
+            AccessFlags.MemoryWriteBit, AccessFlags.MemoryReadBit | AccessFlags.MemoryWriteBit);
+        var worker = scheduler.CreateRecordingBuffer(new RecordingRenderingState());
+        scheduler.BeginRecording(worker);
+        if (earlierTransfer) _ = worker.TransferHandle;
+        worker.RequestMemoryBarrier(full);
+        _ = worker.Handle;
+        Assert.True(worker.HandleRecordedFullBarrier);
+        _ = worker.Handle;
+        Assert.False(worker.HandleRecordedFullBarrier);
+        scheduler.EndRecording(worker);
+        scheduler.Current.RequestMemoryBarrier(full);
+        scheduler.Current.FoldTailRequest(worker);
+        _ = scheduler.Current.Handle;
+        Assert.Equal(earlierTransfer ? 2 : 1, recorded.Count);
+        scheduler.DiscardRecording(worker);
+    }
+
     [Fact]
     public void ARequestFoldsTheDeferredBarrierIntoOneRecord()
     {
