@@ -56,6 +56,9 @@ internal sealed class PendingGuestPublications
     {
         lock (_gate) return _queueNewest.TryGetValue(queue, out var newest) && newest > ordinal;
     }
+
+    // Remember additions even after retirement. A collision only forces an extra comparison.
+    private readonly long[] _pageAdded = new long[1 << PageFilterBits];
     private readonly int[] _pageFilter = new int[1 << PageFilterBits];
     private readonly int[] _regionFilter = new int[1 << PageFilterBits];
     private int _rangedEntries;
@@ -75,6 +78,17 @@ internal sealed class PendingGuestPublications
     [ThreadStatic] private static DumpGap _lastDumpGap;
 
     private static int FilterSlot(ulong page) => (int)((page * 0x9E37_79B9_7F4A_7C15UL) >> (64 - PageFilterBits));
+
+    internal bool AddedSince(ulong address, ulong size, long ordinal)
+    {
+        if (_failure is not null || size == 0 || address > ulong.MaxValue - size) return true;
+        var first = address >> PageShift;
+        var last = (address + size - 1) >> PageShift;
+        if (last - first >= 64) return true;
+        for (var page = first; page <= last; page++)
+            if (Volatile.Read(ref _pageAdded[FilterSlot(page)]) > ordinal) return true;
+        return false;
+    }
 
     // Descriptor and buffer lookups call this often; a range with no pending page skips the lock.
     private bool MayOverlap(ulong address, ulong size)
@@ -101,7 +115,11 @@ internal sealed class PendingGuestPublications
         if (entry.Size == 0) return;
         var last = (entry.Address + entry.Size - 1) >> PageShift;
         for (var page = entry.Address >> PageShift; page <= last; page++)
-            Interlocked.Add(ref _pageFilter[FilterSlot(page)], delta);
+        {
+            var slot = FilterSlot(page);
+            if (delta > 0) Volatile.Write(ref _pageAdded[slot], entry.Ordinal);
+            Interlocked.Add(ref _pageFilter[slot], delta);
+        }
         var lastRegion = (entry.Address + entry.Size - 1) >> RegionShift;
         for (var region = entry.Address >> RegionShift; region <= lastRegion; region++)
             Interlocked.Add(ref _regionFilter[FilterSlot(region)], delta);

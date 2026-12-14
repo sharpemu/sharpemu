@@ -332,7 +332,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     return false;
                 }
 
-                if (!published && !_bufferCache.EverGpuWritten(address, size))
+                if ((!published || !_guestPublications.AddedSince(address, size, reads.Publications)) &&
+                    !_bufferCache.EverGpuWritten(address, size))
                 {
                     continue;
                 }

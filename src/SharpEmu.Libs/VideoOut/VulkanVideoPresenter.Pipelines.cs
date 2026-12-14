@@ -490,7 +490,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private void NoteUncleanRead(ulong address, ulong size)
         {
-            if (Reads is not { } pages || !TryGetCleanReadPage(address, size, out var page, out var slot) || pages.Tags[slot] != page + 1)
+            if (Reads is not { } pages || !TryGetCleanReadPage(address, size, out var page, out var slot) || pages.Tags[TaggedSlot(pages, page, slot)] != page + 1)
             {
                 CommandReadCounts[6].Increment();
                 return;
@@ -773,13 +773,14 @@ internal static unsafe partial class VulkanVideoPresenter
         private CleanReadPages? _renderReads;
         private CleanReadPages? _commandReads;
 
-        private CleanReadPages? Reads => OnResolveWorker ? _resolveWorker!.CleanReads ??= new CleanReadPages() : OnCommandThread ? _commandReads : _renderReads;
+        private CleanReadPages? Reads => OnResolveWorker ? _resolveWorker!.CleanReads ??= new CleanReadPages(true) : OnCommandThread ? _commandReads : _renderReads;
 
-        private sealed class CleanReadPages
+        private sealed class CleanReadPages(bool oneThread)
         {
-            public readonly ulong[] Tags = new ulong[CleanReadPageSlots];
-            public readonly ulong[] Aliases = new ulong[CleanReadPageSlots];
-            public readonly object?[] Snapshots = new object?[CleanReadPageSlots];
+            public readonly bool OneThread = oneThread;
+            public ulong[] Tags = new ulong[CleanReadPageSlots];
+            public ulong[] Aliases = new ulong[CleanReadPageSlots];
+            public object?[] Snapshots = new object?[CleanReadPageSlots];
         }
 
         private bool TryReadAliasBytes(ulong address, Span<byte> destination)
@@ -801,8 +802,8 @@ internal static unsafe partial class VulkanVideoPresenter
         private void RememberDirectPage(ResolveWorkerState worker, ulong address, ulong size)
         {
             if (!DirectPageReads || !TryGetCleanReadPage(address, size, out var page, out var slot) || Reads is not { } pages ||
-                pages.Tags[slot] != page + 1 || pages.Aliases[slot] == 0 || _guestBacking.BackingAliasSnapshot is not { } snapshot ||
-                !ReferenceEquals(pages.Snapshots[slot], snapshot))
+                pages.Tags[slot = TaggedSlot(pages, page, slot)] != page + 1 || pages.Aliases[slot] == 0 ||
+                _guestBacking.BackingAliasSnapshot is not { } snapshot || !ReferenceEquals(pages.Snapshots[slot], snapshot))
             {
                 return;
             }
@@ -816,7 +817,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             pointer = null;
             if (Reads is not { } pages ||
-                !TryGetCleanReadPage(address, size, out var page, out var slot) || pages.Tags[slot] != page + 1 ||
+                !TryGetCleanReadPage(address, size, out var page, out var slot) || pages.Tags[slot = TaggedSlot(pages, page, slot)] != page + 1 ||
                 _guestBacking.BackingAliasSnapshot is not { } snapshot)
             {
                 return false;
@@ -846,11 +847,41 @@ internal static unsafe partial class VulkanVideoPresenter
                 new SharpEmu.HLE.GpuMemory.GuestSpan(page, CleanReadPageBytes).IsValid;
         }
 
+        // A thread-local cache can keep a displaced page with its matching alias and snapshot.
+        private static int SecondSlot(ulong page) => CleanReadPageSlots + (int)(((page / CleanReadPageBytes) * 0x9E3779B97F4A7C15UL) >> 50);
+
+        // The slot that holds the page's tag, or the page's first slot when none does.
+        private static int TaggedSlot(CleanReadPages pages, ulong page, int slot)
+        {
+            if (pages.Tags[slot] == page + 1 || pages.Tags.Length == CleanReadPageSlots)
+            {
+                return slot;
+            }
+
+            var second = SecondSlot(page);
+            return pages.Tags[second] == page + 1 ? second : slot;
+        }
+
+        private static void MoveToSecondSlot(CleanReadPages pages, int slot)
+        {
+            if (pages.Tags.Length == CleanReadPageSlots)
+            {
+                Array.Resize(ref pages.Tags, 2 * CleanReadPageSlots);
+                Array.Resize(ref pages.Aliases, 2 * CleanReadPageSlots);
+                Array.Resize(ref pages.Snapshots, 2 * CleanReadPageSlots);
+            }
+
+            var second = SecondSlot(pages.Tags[slot] - 1);
+            pages.Tags[second] = pages.Tags[slot];
+            pages.Aliases[second] = pages.Aliases[slot];
+            pages.Snapshots[second] = pages.Snapshots[slot];
+        }
+
         private bool IsCleanReadPage(ulong address, ulong size)
         {
             if (Reads is not { } pages ||
                 !TryGetCleanReadPage(address, size, out var page, out var slot) ||
-                pages.Tags[slot] != page + 1 ||
+                pages.Tags[TaggedSlot(pages, page, slot)] != page + 1 ||
                 _bufferCache.MayHaveGpuDirtyPages(page, CleanReadPageBytes))
             {
                 return false;
@@ -896,10 +927,15 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var pages = worker
-                ? _resolveWorker!.CleanReads ??= new CleanReadPages()
-                : command ? _commandReads ??= new CleanReadPages() : _renderReads ??= new CleanReadPages();
-            if (pages.Tags[slot] != page + 1)
+                ? _resolveWorker!.CleanReads ??= new CleanReadPages(true)
+                : command ? _commandReads ??= new CleanReadPages(true) : _renderReads ??= new CleanReadPages(false);
+            if (pages.Tags[TaggedSlot(pages, page, slot)] != page + 1)
             {
+                if (pages.Tags[slot] != 0 && pages.OneThread)
+                {
+                    MoveToSecondSlot(pages, slot);
+                }
+
                 pages.Tags[slot] = page + 1;
                 pages.Aliases[slot] = 0;
                 pages.Snapshots[slot] = null;
