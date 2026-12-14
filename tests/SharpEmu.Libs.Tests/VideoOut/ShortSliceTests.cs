@@ -152,7 +152,8 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
         using var presenter = new PresenterUnderTest(fixture.Vulkan!);
         presenter.Run(() =>
         {
-            using var cutter = new Cutter(presenter);
+            // A single lane keeps even the 63-item case below the first wave size.
+            using var cutter = new Cutter(presenter, workers: 1);
             if (earlier) cutter.Call(() => cutter.Executed.Add(-1));
             for (var i = 0; i < items; i++) cutter.Add(i);
             Assert.Equal(eligible ? new[] { items } : [], cutter.Cut().Select(slice => slice.Count));

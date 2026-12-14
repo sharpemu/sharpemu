@@ -30,8 +30,8 @@ public sealed class SlicePipelineTests(HeadlessVulkanFixture fixture) : IClassFi
         var owner = typeof(VulkanVideoPresenter);
         var workers = owner.GetNestedType("RenderWorkerPool", BindingFlags.NonPublic)!;
         var pool = Activator.CreateInstance(workers, presenter.Instance, 0)!;
-        // Advertise four lanes but leave their queues undrained until our simulated worker publishes.
-        workers.GetField("_threads", PresenterUnderTest.InstanceMembers)!.SetValue(pool, new Thread[4]);
+        // Two lanes keep the terminal suffix in one slice. Leave the queues undrained until the simulated worker publishes.
+        workers.GetField("_threads", PresenterUnderTest.InstanceMembers)!.SetValue(pool, new Thread[terminal ? 2 : 4]);
         using var semaphore = (SemaphoreSlim)workers.GetField("_available", PresenterUnderTest.InstanceMembers)!.GetValue(pool)!;
         presenter.SetField("_workers", pool);
         try
@@ -55,7 +55,7 @@ public sealed class SlicePipelineTests(HeadlessVulkanFixture fixture) : IClassFi
                 if (count == 512)
                 {
                     var sizes = slices.Select(s => ((IList)s.GetType().GetField("Items")!.GetValue(s)!).Count);
-                    Assert.Equal(new[] { 64, 64, 64, 64, 256 }, sizes);
+                    Assert.Equal(new[] { 32, 32, 32, 32, 96, 96, 96, 96 }, sizes);
                 }
                 if (terminal)
                 {

@@ -531,9 +531,33 @@ internal static unsafe partial class VulkanVideoPresenter
         public int Count;
         public string? SerialReason;
         public bool StopsRecording;
+        public bool YieldedPrefix;
+        public int InlineAfter;
+        public long ReleaseTo;
+        public long Opened;
         public RecordingBuffer? Buffer;
         public List<VulkanOcclusionQueries.Block>? QueryBlocks;
         public int DrawCount;
+    }
+
+    private static long _inlineTicksPerItem;
+
+    // Split the tail so that joining the prefix and executing the inline part overlap
+    // the remaining recording. A zero split just makes the prefix available earlier.
+    internal static int InlineShare(int tail, int recorded, long worker, long inline, long join)
+    {
+        if (tail < 4) return -1;
+        var balanced = (tail * worker - recorded * join) / (worker + inline);
+        return (int)Math.Clamp(balanced, 0, Math.Min(tail, 16));
+    }
+
+    private static int InlineShare(int tail, SliceSegment segment)
+    {
+        var worker = (System.Diagnostics.Stopwatch.GetTimestamp() - segment.Opened) / segment.Count;
+        var inline = Volatile.Read(ref _inlineTicksPerItem);
+        if (worker <= 0) worker = inline > 0 ? inline : Math.Max(1, System.Diagnostics.Stopwatch.Frequency * 7 / 1_000_000);
+        var join = Math.Max(1, System.Diagnostics.Stopwatch.Frequency * 12 / 10_000_000);
+        return InlineShare(tail, segment.Count, worker, inline > 0 ? inline : worker, join);
     }
 
     private sealed class RenderSlice
@@ -553,6 +577,9 @@ internal static unsafe partial class VulkanVideoPresenter
         public bool Submitted;
         public bool WatchHead;
         public long HeadWaitTicks;
+        public int ItemsStarted;
+        public bool YieldRequested;
+        public bool TakeoverRequested;
         public bool Dispatched;
         public long DispatchedAt;
         public int Origin;
@@ -571,9 +598,11 @@ internal static unsafe partial class VulkanVideoPresenter
         private volatile bool _stopping;
         private readonly Thread[] _threads;
         private readonly RecordingHost[] _hosts;
+        private readonly Presenter _presenter;
 
         public RenderWorkerPool(Presenter presenter, int count)
         {
+            _presenter = presenter;
             _hosts = new RecordingHost[count];
             _threads = new Thread[count];
             for (var index = 0; index < count; index++)
@@ -600,6 +629,21 @@ internal static unsafe partial class VulkanVideoPresenter
             SubmissionScheduler.MarkReadOnlyThread(static operation => new SerialRequiredException("unguarded " + operation));
             while (true)
             {
+                if (_presenter._commandThread is { Backlog: > 0 } thread)
+                {
+                    try
+                    {
+                        while (_available.CurrentCount == 0 && thread.RecycleFinished(_available, int.MaxValue) != 0)
+                        {
+                        }
+                    }
+                    catch (Exception exception)
+                    {
+                        thread.ReportFailure(exception);
+                        Presenter.WakeRenderThread();
+                    }
+                }
+
                 if (!host.WaitForWork(_available)) continue;
                 if (!_urgent.TryDequeue(out var slice) && !_queue.TryDequeue(out slice))
                 {
@@ -809,6 +853,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var relayTicks = 0L;
             var spinner = new SpinWait();
             SliceSegment? segment;
+            var requested = false;
             while (!slice.Segments.TryDequeue(out segment))
             {
                 if (slice.Done.IsSet)
@@ -829,10 +874,30 @@ internal static unsafe partial class VulkanVideoPresenter
                     return null;
                 }
 
+                if (!requested)
+                {
+                    requested = true;
+                    var available = slice.Items.Count - Volatile.Read(ref slice.ItemsStarted);
+                    if (slice.Origin == 0 && available >= CommandThread.RestChunkItems &&
+                        slice.Items.Count >= CommandThread.MinimumSliceItems + CommandThread.RestChunkItems && !slice.YieldRequested)
+                        Volatile.Write(ref slice.YieldRequested, true);
+                    else if (available >= 4 && slice.Items[0].Graphics)
+                        Volatile.Write(ref slice.TakeoverRequested, true);
+                }
+
                 if (_relay.HasPendingCommands)
                 {
                     relayTicks += RunRelayInSegmentWait(whileWaiting);
                     continue;
+                }
+
+                // Keep feeding the workers without executing any later unit ahead of this segment.
+                if (_commandThread is { } thread)
+                {
+                    var started = System.Diagnostics.Stopwatch.GetTimestamp();
+                    var added = thread.CutDuringWait() || (thread.Backlog > 0 && thread.RecycleFinished(null, 8) > 0);
+                    relayTicks += System.Diagnostics.Stopwatch.GetTimestamp() - started;
+                    if (added) continue;
                 }
 
                 if (spinner.Count < 200)
@@ -1320,6 +1385,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private SliceRequests Requests => _segment?.Requests ?? throw SubmissionScheduler.Fatal("The recording host is not recording a slice.");
 
+        private readonly AgcExports.CommandStreamTranslation.SliceResolver _sliceResolver = new();
+
         internal void RecordSlice(RenderSlice slice)
         {
             slice.Host = this;
@@ -1331,12 +1398,13 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 for (var index = 0; index < slice.Items.Count; index++)
                 {
+                    Volatile.Write(ref slice.ItemsStarted, index + 1);
                     var started = RenderPhaseProfile.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                     var depthClearMark = -1;
                     var htileMarkCount = 0;
                     try
                     {
-                        if (!_presenter._translation.CanRecordDeferred(slice.Items[index].Work!))
+                        if (!_presenter._translation.CanRecordDeferred(slice.Items[index].Work!, _sliceResolver))
                         {
                             const string reason = "unresolved draw";
                             Interlocked.Increment(ref _serialReasons.GetOrAdd(reason, static _ => new StrongBox<long>()).Value);
@@ -1369,7 +1437,32 @@ internal static unsafe partial class VulkanVideoPresenter
                         }
 
                         segment!.Count++;
+                        var release = AgcExports.CommandStreamTranslation.ReleaseSequence(slice.Items[index].Work!);
+                        segment.ReleaseTo = Math.Max(release, segment.ReleaseTo);
                         NoteReadsVersion(segment.Requests, slice.Items[index].Work!);
+
+                        // Only the worker can seal a prefix. The untouched tail is safe to queue again.
+                        if (segment.Count >= CommandThread.MinimumSliceItems &&
+                            slice.Items.Count - index - 1 >= CommandThread.RestChunkItems && Volatile.Read(ref slice.YieldRequested))
+                        {
+                            slice.Resume = index + 1;
+                            segment.YieldedPrefix = true;
+                            break;
+                        }
+
+                        if (Volatile.Read(ref slice.TakeoverRequested))
+                        {
+                            var taken = InlineShare(slice.Items.Count - index - 1, segment);
+                            if (taken >= 0)
+                            {
+                                Volatile.Write(ref slice.TakeoverRequested, false);
+                                segment.InlineAfter = taken;
+                                EndSegment(slice, segment);
+                                segment = null;
+                                index += taken;
+                                Volatile.Write(ref slice.ItemsStarted, index + 1);
+                            }
+                        }
                     }
                     catch (SerialRequiredException serial)
                     {
@@ -1488,7 +1581,11 @@ internal static unsafe partial class VulkanVideoPresenter
         private SliceSegment BeginSegment(int first)
         {
             _segmentStartExecuted = _presenter._commandThread!.Executed;
-            var segment = new SliceSegment(_presenter.RentSliceRequests()) { First = first };
+            var segment = new SliceSegment(_presenter.RentSliceRequests())
+            {
+                First = first,
+                Opened = System.Diagnostics.Stopwatch.GetTimestamp(),
+            };
             segment.Requests.BufferSerial = _buffers.Serial;
             segment.Requests.CleanBufferEpoch = _bufferCache.CpuDirtyEpoch;
             segment.Requests.LookupGeneration = _imageCache.LookupGeneration;

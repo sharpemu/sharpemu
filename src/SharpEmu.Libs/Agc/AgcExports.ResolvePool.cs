@@ -60,8 +60,48 @@ public static partial class AgcExports
                 ? Diagnostics.ItemCostTally.IndirectDraw
                 : Diagnostics.ItemCostTally.DirectDraw;
 
+        // A draw can be claimed once. If the slice wins, both the queue and the stream must
+        // release the shell before reuse. A refused attempt can hand an unclaimed queue entry back.
+        private const int Queued = 1, Pool = 2, Slice = 3, Dropped = 4, Returning = 5;
+        private int _owner;
+
+        public void Offer() => Volatile.Write(ref _owner, Queued);
+
+        public bool TryClaim() => Volatile.Read(ref _owner) == Queued &&
+            Interlocked.CompareExchange(ref _owner, Slice, Queued) == Queued;
+
+        public bool TryRelease() => Interlocked.CompareExchange(ref _owner, Queued, Slice) == Slice;
+
+        public bool CanRecycle() => Volatile.Read(ref _owner) != Slice ||
+            Interlocked.CompareExchange(ref _owner, Returning, Slice) != Slice;
+
+        public enum QueueAction { Resolve, Skip, Recycle }
+
+        public QueueAction Dequeue()
+        {
+            while (true)
+            {
+                switch (Volatile.Read(ref _owner))
+                {
+                    case 0:
+                        return QueueAction.Resolve;
+                    case Queued:
+                        if (Interlocked.CompareExchange(ref _owner, Pool, Queued) == Queued) return QueueAction.Resolve;
+                        break;
+                    case Slice:
+                        if (Interlocked.CompareExchange(ref _owner, Dropped, Slice) == Slice) return QueueAction.Skip;
+                        break;
+                    case Returning:
+                        return QueueAction.Recycle;
+                    default:
+                        throw new InvalidOperationException("A deferred draw was dequeued twice.");
+                }
+            }
+        }
+
         public void Reset()
         {
+            _owner = 0;
             Record = null;
             RepeatOf = 0;
             SerialReason = null;
@@ -173,7 +213,7 @@ public static partial class AgcExports
             work.IndexedArguments = indexedArguments;
             work.AutoArguments = autoArguments;
             work.IndirectOffsets = offsets;
-            work.Sequence = Sink!.EnqueueDeferred(work, isDraw: true);
+            work.Sequence = pool.EnqueueCountedDraw(Sink!, work);
             Interlocked.Increment(ref _deferredDraws);
             var repeatable = indexed && offsets is null && indexedArguments.OffsetSource == DrawOffsetSource.IndirectArguments;
             var route = -1;
@@ -184,6 +224,7 @@ public static partial class AgcExports
                 route = _repeatRoute;
             }
 
+            work.Offer();
             route = pool.Dispatch(work, route);
             _repeatPrevious = repeatable;
             if (repeatable)
@@ -242,9 +283,72 @@ public static partial class AgcExports
             deferred.Done.Wait();
         }
 
+        internal sealed class SliceResolver
+        {
+            private readonly CapturingSink _sink = new();
+            private RenderExecutor? _executor;
+
+            public void Resolve(CommandStreamTranslation owner, DeferredDraw draw)
+            {
+                var released = false;
+                try
+                {
+                    _executor ??= new RenderExecutor(owner._host.RenderHost!, owner._pipelines!, _sink,
+                        owner._executor!.PendingWrites, owner._pool);
+                    draw.FrontendImageVersion = owner._pipelines!.FrontendImageVersion;
+                    owner._host.BeginStrictWorkerResolve(draw.Sequence, draw.Reads);
+                    ShaderProgramCache.SpeculativeResolve = true;
+                    try
+                    {
+                        draw.Record = CaptureDraw(_executor, _sink, draw);
+                        if (draw.Record is null) draw.SerialReason = "slice resolve produced no draw";
+                    }
+                    finally
+                    {
+                        ShaderProgramCache.SpeculativeResolve = false;
+                        owner._host.EndWorkerResolve();
+                    }
+                }
+                catch (Exception exception) when (exception is not OutOfMemoryException)
+                {
+                    // The in-order path retries the operation and reports any genuine error.
+                    draw.SerialReason = exception.Message;
+                }
+                finally
+                {
+                    if (draw.SerialReason is { } reason)
+                    {
+                        draw.Reads.Clear();
+                        draw.SerialReason = null;
+                        released = draw.TryRelease();
+                        if (!released) draw.SerialReason = reason;
+                    }
+                    if (!released) draw.Done.Set();
+                }
+            }
+        }
+
+        private static ResolvedDraw? CaptureDraw(RenderExecutor executor, CapturingSink sink, DeferredDraw work)
+        {
+            sink.Sequence = work.Sequence;
+            sink.Draw = null;
+            if (work.Indexed)
+            {
+                if (work.IndirectOffsets is { } offsets)
+                    executor.DrawIndexedCore(work.SubmitId, work.Banks, in work.IndexedArguments, offsets);
+                else
+                    executor.DrawIndexed(work.SubmitId, work.Banks, in work.IndexedArguments);
+            }
+            else
+            {
+                executor.DrawAuto(work.SubmitId, work.Banks, in work.AutoArguments);
+            }
+            return sink.Draw;
+        }
+
         // On a render worker recording a slice: the worker's result when it still holds, otherwise the
         // render thread takes the draw in order through JoinDeferredDraw.
-        internal bool CanRecordDeferred(DeferredWork work)
+        internal bool CanRecordDeferred(DeferredWork work, SliceResolver? resolver = null)
         {
             if (work is DeferredDispatch dispatch)
             {
@@ -256,6 +360,7 @@ public static partial class AgcExports
                 return true;
             }
 
+            if (resolver is not null && deferred.TryClaim()) resolver.Resolve(this, deferred);
             if (!deferred.Done.IsSet)
             {
                 var started = Stopwatch.GetTimestamp();
@@ -286,14 +391,18 @@ public static partial class AgcExports
         private bool ValidateDeferredReads(DeferredDraw deferred) =>
             deferred.FrontendImageVersion == _pipelines!.FrontendImageVersion && _host.ValidateWorkerReads(deferred.Reads);
 
-        private void CompleteDeferredDraw(DeferredDraw deferred)
+        private void ReturnDraw(DeferredDraw deferred)
         {
-            var record = deferred.Record!;
-            _executor!.PendingWrites.Release(record.Sequence);
-            _pool!.Return(record);
-            Interlocked.Increment(ref _deferredValid);
             deferred.Reset();
             _spareDeferred.Enqueue(deferred);
+        }
+
+        private void RecycleDeferredDraw(DeferredDraw deferred)
+        {
+            var record = deferred.Record!;
+            _pool!.Return(record);
+            Interlocked.Increment(ref _deferredValid);
+            if (deferred.CanRecycle()) ReturnDraw(deferred);
         }
 
         private void JoinDeferredDraw(DeferredDraw deferred)
@@ -340,8 +449,7 @@ public static partial class AgcExports
                     _recorder.Record(ResolveOnThisThread(deferred, next));
                 }
             }
-            deferred.Reset();
-            _spareDeferred.Enqueue(deferred);
+            if (deferred.CanRecycle()) ReturnDraw(deferred);
         }
 
         private ResolvedDraw ResolveOnThisThread(DeferredDraw deferred, DrawIndexedArguments? next = null)
@@ -424,6 +532,9 @@ public static partial class AgcExports
 
             // One shader pair keeps one worker while that worker keeps up; a run of its draws spills to
             // the least loaded worker rather than wait in line. A repeat goes to the worker of the draw it repeats.
+            public long EnqueueCountedDraw(IDeferredWorkSink sink, DeferredDraw work) =>
+                sink.EnqueueCountedDraw(work, ref _pending);
+
             public int Dispatch(DeferredDraw work, int repeatRoute)
             {
                 var shader = work.Banks.Shader;
@@ -445,7 +556,6 @@ public static partial class AgcExports
                     }
                 }
 
-                Interlocked.Increment(ref _pending);
                 _workers[route].Queue.Add(work);
                 return route;
             }
@@ -478,6 +588,14 @@ public static partial class AgcExports
                 RenderPhaseProfile.AttachResolveWorker();
                 foreach (var work in worker.Queue.GetConsumingEnumerable())
                 {
+                    var action = work.Dequeue();
+                    if (action != DeferredDraw.QueueAction.Resolve)
+                    {
+                        if (action == DeferredDraw.QueueAction.Recycle) _owner.ReturnDraw(work);
+                        FinishPending();
+                        continue;
+                    }
+
                     var allocated = RenderPhaseProfile.Enabled ? GC.GetAllocatedBytesForCurrentThread() : 0;
                     Resolve(worker, work);
                     if (allocated != 0)
@@ -485,15 +603,16 @@ public static partial class AgcExports
                         Interlocked.Add(ref _poolAllocated, GC.GetAllocatedBytesForCurrentThread() - allocated);
                     }
 
-                    if (Interlocked.Decrement(ref _pending) == 0)
-                    {
-                        lock (_drained)
-                        {
-                            Monitor.PulseAll(_drained);
-                        }
-                    }
-
+                    FinishPending();
                     work.Done.Set();
+                }
+            }
+
+            private void FinishPending()
+            {
+                if (Interlocked.Decrement(ref _pending) == 0)
+                {
+                    lock (_drained) Monitor.PulseAll(_drained);
                 }
             }
 
@@ -570,21 +689,7 @@ public static partial class AgcExports
                 host.BeginWorkerResolve(work.Sequence, work.Reads);
                 try
                 {
-                    worker.Sink.Sequence = work.Sequence;
-                    worker.Sink.Draw = null;
-                    if (work.Indexed)
-                    {
-                        if (work.IndirectOffsets is { } offsets)
-                            worker.Executor.DrawIndexedCore(work.SubmitId, work.Banks, in work.IndexedArguments, offsets);
-                        else
-                            worker.Executor.DrawIndexed(work.SubmitId, work.Banks, in work.IndexedArguments);
-                    }
-                    else
-                    {
-                        worker.Executor.DrawAuto(work.SubmitId, work.Banks, in work.AutoArguments);
-                    }
-
-                    work.Record = worker.Sink.Draw;
+                    work.Record = CaptureDraw(worker.Executor, worker.Sink, work);
                 }
                 catch (SerialResolveRequiredException serial)
                 {

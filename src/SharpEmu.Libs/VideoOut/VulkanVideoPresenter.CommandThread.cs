@@ -58,6 +58,7 @@ internal static partial class VulkanVideoPresenter
             public volatile bool EndsBurst;
             public Kind Kind;
             public bool IsDraw;
+            public bool Graphics;
             public AgcExports.DeferredWork? Work;
             public Action? Action;
             public ulong Address;
@@ -105,10 +106,10 @@ internal static partial class VulkanVideoPresenter
             public RenderSlice? Slice;
         }
 
-        private const int SliceItems = 256;
-        private const int MinimumSliceItems = 8;
+        private const int SliceItems = 96;
+        internal const int MinimumSliceItems = 8;
         private const int RestInlineItems = 8;
-        private const int RestChunkItems = 32;
+        internal const int RestChunkItems = 32;
         internal const ulong SmallTransferBytes = 64;
 
         private readonly Presenter _presenter;
@@ -288,9 +289,38 @@ internal static partial class VulkanVideoPresenter
             return item.Sequence;
         }
 
-        // A deferred item carries the order points the stream passed before it.
-        private Item NewDeferred(AgcExports.DeferredWork work, bool isDraw) =>
-            new() { Kind = Kind.Deferred, Work = work, IsDraw = isDraw, OrderPoint = Volatile.Read(ref _orderPoints) };
+        private Item?[]? _drawItems;
+        private int _drawSlot;
+        private long _drawReusableThrough;
+
+        private Item NewDeferred(AgcExports.DeferredWork work, bool isDraw)
+        {
+            Item item;
+            if (isDraw && work is AgcExports.DeferredDraw)
+            {
+                const int capacity = 4096;
+                var slots = _drawItems ??= new Item?[capacity];
+                ref var slot = ref slots[unchecked(_drawSlot++) & (capacity - 1)];
+                if (slot is null) item = slot = new Item();
+                else if (slot.Sequence != 0 && slot.Sequence <= Volatile.Read(ref _drawReusableThrough)) item = slot;
+                else item = new Item();
+            }
+            else item = new Item();
+
+            item.Kind = Kind.Deferred;
+            item.IsDraw = isDraw;
+            item.Graphics = _presenter._translation?.PostingGraphics == true;
+            item.Work = work;
+            item.OrderPoint = Volatile.Read(ref _orderPoints);
+            return item;
+        }
+
+        private int FinishBatch(int ran)
+        {
+            // All joined workers have signalled completion here. Recyclers may still hold the items.
+            if (_drawItems is not null && Backlog == 0) Volatile.Write(ref _drawReusableThrough, Executed);
+            return ran;
+        }
 
         public void Post(Action action, [CallerMemberName] string caller = "")
         {
@@ -774,17 +804,34 @@ internal static partial class VulkanVideoPresenter
 
         private void EnqueueOwned(Item item)
         {
+            FlushPendingContext();
+            EnqueueOne(item);
+        }
+
+        private void FlushPendingContext()
+        {
             if (_pendingContext is { } context)
             {
                 _pendingContext = null;
                 Presenter.NotePost(context.Label!);
                 EnqueueOne(context);
             }
-
-            EnqueueOne(item);
         }
 
-        private void EnqueueOne(Item item)
+        public long EnqueueCountedDraw(AgcExports.DeferredWork work, ref int pending)
+        {
+            EnsureProducerThread();
+            var item = NewDeferred(work, isDraw: true);
+            FlushPendingContext();
+            PrepareEnqueue(item);
+            // The interlocked count fences publication before checking for a sleeping consumer.
+            Volatile.Write(ref _enqueued, item.Sequence);
+            Interlocked.Increment(ref pending);
+            if (_consumerIdle) Presenter.WakeRenderThread();
+            return item.Sequence;
+        }
+
+        private void PrepareEnqueue(Item item)
         {
             ThrowIfFailed();
             if (Outstanding >= MaxOutstanding)
@@ -795,6 +842,11 @@ internal static partial class VulkanVideoPresenter
             // Only the interpreter posts. Publish the initialized slot before testing the render thread's idle flag.
             item.Sequence = _enqueued + 1;
             _handoff.Add(item);
+        }
+
+        private void EnqueueOne(Item item)
+        {
+            PrepareEnqueue(item);
             Interlocked.Exchange(ref _enqueued, item.Sequence);
             if (_consumerIdle || item.Sync)
             {
@@ -962,7 +1014,7 @@ internal static partial class VulkanVideoPresenter
                     {
                         _partnerSize = 0;
                         ThrowIfFailed();
-                        return ran;
+                        return FinishBatch(ran);
                     }
 
                     if (_presenter.SlicesEnabled && _cutting.Items.Count >= 2 * RestChunkItems)
@@ -1003,9 +1055,16 @@ internal static partial class VulkanVideoPresenter
 
                 if (ran >= maxItems || ((ran & 31) == 0 && ran != 0 && Stopwatch.GetTimestamp() >= deadline))
                 {
-                    return ran;
+                    return FinishBatch(ran);
                 }
             }
+        }
+
+        public bool CutDuringWait()
+        {
+            var before = _units.Count;
+            FillUnits();
+            return _units.Count != before;
         }
 
         // A fill cuts slices up to the look-ahead limit rather than a fixed number of items, so the render workers keep
@@ -1179,6 +1238,74 @@ internal static partial class VulkanVideoPresenter
             _presenter.DispatchSlice(slice);
         }
 
+        private readonly record struct Finished(List<Item> Items, int First, int End);
+        private readonly ConcurrentQueue<Finished> _finished = new();
+        private int _backlog;
+        public int Backlog => Volatile.Read(ref _backlog);
+
+        private void FinishJoined(RenderSlice slice, SliceSegment segment, int end)
+        {
+            if (segment.Count == 0) return;
+            var translation = _presenter._translation;
+            if (Volatile.Read(ref _waitingForSequence) != long.MaxValue)
+            {
+                for (var i = segment.First; i < end; i++)
+                {
+                    var item = slice.Items[i];
+                    translation.ReleaseJoined(AgcExports.CommandStreamTranslation.ReleaseSequence(item.Work!));
+                    translation.RecycleJoined(item.Work!);
+                    CompleteItem(item);
+                    if (RenderPhaseProfile.Enabled)
+                        Diagnostics.ItemCostTally.Note(item.Work!.CostKind, Diagnostics.ItemCostTally.Joined, 0);
+                }
+                return;
+            }
+
+            // Pending writes retire monotonically. Publish the last item only after releasing the whole prefix.
+            translation.ReleaseJoined(segment.ReleaseTo);
+            var last = slice.Items[end - 1];
+            Volatile.Write(ref _executed, last.Sequence);
+            var backlog = Interlocked.Add(ref _backlog, segment.Count);
+            NotifyCompletion(last);
+            if (RenderPhaseProfile.Enabled)
+            {
+                for (var i = segment.First; i < end; i++)
+                    Diagnostics.ItemCostTally.Note(slice.Items[i].Work!.CostKind, Diagnostics.ItemCostTally.Joined, 0);
+            }
+
+            // Only unordered record returns remain. Bound the queue even if every worker stays busy.
+            _finished.Enqueue(new Finished(slice.Items, segment.First, end));
+            if (backlog > 1024)
+            {
+                for (var left = segment.Count; left > 0;)
+                {
+                    var done = RecycleFinished(null, left);
+                    if (done == 0) break;
+                    left -= done;
+                }
+            }
+        }
+
+        public int RecycleFinished(SemaphoreSlim? available, int limit)
+        {
+            if (!_finished.TryDequeue(out var batch)) return 0;
+            var position = batch.First;
+            try
+            {
+                while (position < batch.End && position - batch.First < limit)
+                {
+                    _presenter._translation.RecycleJoined(batch.Items[position++].Work!);
+                    if (available is not null && available.CurrentCount != 0) break;
+                }
+            }
+            finally
+            {
+                if (position < batch.End) _finished.Enqueue(batch with { First = position });
+                Interlocked.Add(ref _backlog, batch.First - position);
+            }
+            return position - batch.First;
+        }
+
         private int JoinSlice(RenderSlice slice, Action betweenItems)
         {
             var ran = 0;
@@ -1227,6 +1354,12 @@ internal static partial class VulkanVideoPresenter
                         break;
                     }
                     var end = segment.First + segment.Count;
+                    if (segment.YieldedPrefix)
+                    {
+                        QueueRestChunks(slice, end);
+                        suffixQueued = true;
+                    }
+
                     if (segment.Count != 0)
                     {
                         ObserveOrderPoint(slice.Items[end - 1].OrderPoint);
@@ -1243,16 +1376,8 @@ internal static partial class VulkanVideoPresenter
                     }
                     if (joined)
                     {
-                        for (var position = segment.First; position < end; position++)
-                        {
-                            var item = slice.Items[position];
-                            _presenter._translation.CompleteDeferred(item.Work!);
-                            CompleteItem(item);
-                            if (RenderPhaseProfile.Enabled)
-                                Diagnostics.ItemCostTally.Note(item.Work!.CostKind, Diagnostics.ItemCostTally.Joined, 0);
-                            ran++;
-                        }
-
+                        FinishJoined(slice, segment, end);
+                        ran += segment.Count;
                         betweenItems();
                     }
                     else
@@ -1286,6 +1411,20 @@ internal static partial class VulkanVideoPresenter
                             QueueRestChunks(slice, suffix);
                             suffixQueued = true;
                         }
+                    }
+
+                    if (segment.InlineAfter != 0)
+                    {
+                        var started = Stopwatch.GetTimestamp();
+                        for (var position = end; position < end + segment.InlineAfter; position++)
+                        {
+                            RunInline(slice.Items[position], betweenItems);
+                            ran++;
+                        }
+
+                        var elapsed = Math.Max(1, (Stopwatch.GetTimestamp() - started) / segment.InlineAfter);
+                        var average = _inlineTicksPerItem;
+                        Volatile.Write(ref _inlineTicksPerItem, average == 0 ? elapsed : average + (elapsed - average) / 8);
                     }
 
                     _presenter.ReturnSliceRequests(segment.Requests);
@@ -1445,6 +1584,11 @@ internal static partial class VulkanVideoPresenter
         {
             // Pair the completion with the producer's check after registering a waiter.
             Interlocked.Exchange(ref _executed, item.Sequence);
+            NotifyCompletion(item);
+        }
+
+        private void NotifyCompletion(Item item)
+        {
             // One pulse per wait: the producer sets its flag again if it keeps waiting.
             var wakeForSync = item.Sync && _waitingForSync;
             var wakeForSpace = _waitingForSpace && Outstanding < ResumeBelow;
@@ -1647,6 +1791,9 @@ internal static partial class VulkanVideoPresenter
             }
 
             runItems();
+            while (RecycleFinished(null, int.MaxValue) != 0)
+            {
+            }
         }
 
         private void Run()

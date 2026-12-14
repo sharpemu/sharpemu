@@ -49,6 +49,13 @@ public static partial class AgcExports
 
         long EnqueueDeferred(DeferredWork work, bool isDraw);
 
+        long EnqueueCountedDraw(DeferredWork work, ref int pending)
+        {
+            var sequence = EnqueueDeferred(work, isDraw: true);
+            Interlocked.Increment(ref pending);
+            return sequence;
+        }
+
         void WaitPending(long sequence);
 
         void NoteKnownWrite(KnownGpuWrite known, long sequence);
@@ -181,6 +188,7 @@ public static partial class AgcExports
         private readonly SubmittedGpuState _gpuState;
         private SubmittedDcbState? _current;
         private int _currentQueueId;
+        internal bool PostingGraphics => _currentQueueId == 0;
         private readonly ShaderPipelineCache? _pipelines;
         private readonly RenderExecutor? _executor;
         private readonly RenderRecorder? _recorder;
@@ -404,27 +412,39 @@ public static partial class AgcExports
         }
 
         // A recorder for another recording thread: it neither releases pending writes nor returns the
-        // records; CompleteDeferred does both once the work is joined in stream order.
+        // records; ReleaseJoined and RecycleJoined do that once the work is joined in stream order.
         internal RenderRecorder CreateWorkerRecorder(IRenderHost host) =>
             new(host, _pipelines ?? throw _host.Fatal("The translation has no pipelines."), RenderExecutor.DefaultStrictDrawResources, pendingWrites: null, _pool, returnsRecords: false);
 
-        internal void CompleteDeferred(DeferredWork work)
+        internal static long ReleaseSequence(DeferredWork work) => work switch
+        {
+            ResolvedDrawWork draw => draw.Record.Sequence,
+            ResolvedDispatchWork dispatch => dispatch.Record.Sequence,
+            DeferredDraw deferred => deferred.Record!.Sequence,
+            DeferredDispatch dispatch => dispatch.Sequence,
+            _ => 0,
+        };
+
+        internal void ReleaseJoined(long sequence)
+        {
+            if (sequence != 0) _executor!.PendingWrites.Release(sequence);
+        }
+
+        internal void RecycleJoined(DeferredWork work)
         {
             switch (work)
             {
                 case ResolvedDrawWork draw:
-                    _executor!.PendingWrites.Release(draw.Record.Sequence);
                     _pool!.Return(draw.Record);
                     break;
                 case ResolvedDispatchWork dispatch:
-                    _executor!.PendingWrites.Release(dispatch.Record.Sequence);
                     _pool!.Return(dispatch.Record);
                     break;
                 case DeferredDraw deferred:
-                    CompleteDeferredDraw(deferred);
+                    RecycleDeferredDraw(deferred);
                     break;
                 case DeferredDispatch dispatch:
-                    CompleteDeferredDispatch(dispatch);
+                    RecycleDeferredDispatch(dispatch);
                     break;
             }
         }

@@ -33,6 +33,36 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
     public SliceRecordingTests(HeadlessVulkanFixture fixture) => _vulkan = fixture.Vulkan;
 
     [Fact]
+    public void AClaimedDrawReturnsOnlyAfterBothConsumersReleaseIt()
+    {
+        var draw = new AgcExports.DeferredDraw();
+        draw.Offer();
+        Assert.True(draw.TryClaim());
+        Assert.False(draw.CanRecycle());
+        Assert.Equal(AgcExports.DeferredDraw.QueueAction.Recycle, draw.Dequeue());
+        draw.Reset();
+        draw.Offer();
+        Assert.True(draw.TryClaim());
+        Assert.Equal(AgcExports.DeferredDraw.QueueAction.Skip, draw.Dequeue());
+        Assert.False(draw.TryRelease());
+        Assert.True(draw.CanRecycle());
+        draw.Reset();
+        draw.Offer();
+        Assert.True(draw.TryClaim());
+        Assert.True(draw.TryRelease());
+        Assert.Equal(AgcExports.DeferredDraw.QueueAction.Resolve, draw.Dequeue());
+        Assert.False(draw.TryClaim());
+    }
+
+    [Theory]
+    [InlineData(3, 1, -1)]
+    [InlineData(4, 8, 0)]
+    [InlineData(32, 8, 12)]
+    [InlineData(96, 1, 16)]
+    public void InlineItemsLeaveRoomForTheJoin(int tail, int prefix, int expected) =>
+        Assert.Equal(expected, VulkanVideoPresenter.InlineShare(tail, prefix, 1, 1, 1));
+
+    [Fact]
     public unsafe void StoppingWorkersKeepsSliceUploadsUntilTheirSubmissionCompletes()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;

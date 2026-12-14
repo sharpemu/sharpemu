@@ -111,9 +111,8 @@ public static partial class AgcExports
             runs.Return(deferred);
         }
 
-        private void CompleteDeferredDispatch(DeferredDispatch deferred)
+        private void RecycleDeferredDispatch(DeferredDispatch deferred)
         {
-            _executor!.PendingWrites.Release(deferred.Sequence);
             if (Volatile.Read(ref deferred.Resolved) == 1 && deferred.Record is { } record)
             {
                 _pool!.Return(record);

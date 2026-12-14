@@ -91,7 +91,7 @@ public sealed partial class ShortSliceTests
             var pool = presenter.GetField<object?>("_workers");
             if (pool is null) return;
             var workers = (int)pool.GetType().GetProperty("Count")!.GetValue(pool)!;
-            var width = workers > 1 ? Math.Max(32, 256 / workers) : 256;
+            var width = workers > 1 ? Math.Max(32, 96 / workers) : 96;
             var half = width / 2;
             var split = workers > 1 && !distant;
             var first = new AgcExports.DeferredDispatch { Sequence = 1, Cancelled = true };
