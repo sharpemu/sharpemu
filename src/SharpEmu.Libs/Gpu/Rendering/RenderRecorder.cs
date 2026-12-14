@@ -28,6 +28,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     private readonly VertexBufferRange[] _vertexRanges = new VertexBufferRange[VertexInputInfo.MaxBuffers];
     private readonly KeptPipeline _pipeline = new();
     private readonly InPlaceDraw _inPlace = new();
+    private DrawState _scratchState = DrawState.Create();
     private long _sequence;
     private static int _meshDrawsOverLimits;
     private static readonly ThreadCounter _inPlaceDraws = new();
@@ -437,7 +438,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             SetDebugInformation(in record.Debug);
         }
 
-        var state = record.State;
+        ref var state = ref _scratchState;
+        DrawState.CopyBound(ref state, in record.State);
         if (record.Kind != ResolvedDrawKind.Draw)
         {
             _inPlace.Valid = false;
@@ -503,7 +505,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     {
         for (var index = 0; index < state.ColorCount; index++)
         {
-            state.Colors[index] = FindColorTarget(state.Colors[index], exactFormat: false);
+            FindColorTarget(ref state.Colors[index], exactFormat: false);
         }
 
         if (state.DepthResolved)
@@ -518,7 +520,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         }
     }
 
-    private ColorTargetState FindColorTarget(ColorTargetState target, bool exactFormat)
+    private void FindColorTarget(ref ColorTargetState target, bool exactFormat)
     {
         var request = target.Resolution.Request;
         var extent = target.Resolution.Extent;
@@ -528,13 +530,14 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             Request = request, Extent = extent, BaseMipLevel = request.View.BaseLevel, BaseArrayLayer = request.View.BaseLayer,
         };
         _host.BindRenderTarget(target.Image);
-        return target;
     }
 
     private void ResolveMultisample(ResolvedDraw record)
     {
-        var from = FindColorTarget(record.ResolveSource, exactFormat: true);
-        var to = FindColorTarget(record.ResolveDestination, exactFormat: true);
+        var from = record.ResolveSource;
+        var to = record.ResolveDestination;
+        FindColorTarget(ref from, exactFormat: true);
+        FindColorTarget(ref to, exactFormat: true);
         if (!from.Image.IsValid || !to.Image.IsValid)
         {
             return;

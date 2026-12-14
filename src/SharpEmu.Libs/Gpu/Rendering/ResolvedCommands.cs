@@ -58,6 +58,22 @@ internal struct DrawState
         BaseVertexUserData = baseVertexUserData;
     }
 
+    public static void CopyBound(ref DrawState destination, in DrawState source)
+    {
+        destination.Targets = source.Targets;
+        var count = (int)source.ColorCount;
+        ((ReadOnlySpan<ColorTargetState>)source.Colors)[..count].CopyTo((Span<ColorTargetState>)destination.Colors);
+        destination.ColorCount = source.ColorCount;
+        destination.Depth = source.Depth;
+        destination.DepthResolved = source.DepthResolved;
+        destination.WritesStencil = source.WritesStencil;
+        destination.PixelActive = source.PixelActive;
+        destination.Rendering = source.Rendering;
+        destination.Programs = source.Programs;
+        destination.StartInstanceUserData = source.StartInstanceUserData;
+        destination.BaseVertexUserData = source.BaseVertexUserData;
+    }
+
     public static ReadOnlySpan<ColorTargetState> BoundColors(ref DrawState state) =>
         ((ReadOnlySpan<ColorTargetState>)state.Colors)[..(int)state.ColorCount];
 }
@@ -142,7 +158,7 @@ internal sealed class ResolvedDraw
         TargetsResolved = source.TargetsResolved;
         SubmitId = source.SubmitId;
         Draw = source.Draw;
-        State = source.State;
+        DrawState.CopyBound(ref State, in source.State);
         Topology = source.Topology;
         PrimitiveRestart = source.PrimitiveRestart;
         PrimitiveType = source.PrimitiveType;
@@ -164,10 +180,13 @@ internal sealed class ResolvedDraw
         IndexedTrace = source.IndexedTrace;
         PacketAddress = source.PacketAddress;
         Clear = source.Clear;
-        ResolveSource = source.ResolveSource;
-        ResolveDestination = source.ResolveDestination;
-        CopyRead = source.CopyRead;
-        CopyWrite = source.CopyWrite;
+        if (source.Kind is ResolvedDrawKind.MultisampleResolve or ResolvedDrawKind.DepthStencilCopy)
+        {
+            ResolveSource = source.ResolveSource;
+            ResolveDestination = source.ResolveDestination;
+            CopyRead = source.CopyRead;
+            CopyWrite = source.CopyWrite;
+        }
         CopyReadFormat = source.CopyReadFormat;
         CopyWriteFormat = source.CopyWriteFormat;
         CopyExtent = source.CopyExtent;

@@ -1339,6 +1339,25 @@ public sealed class RenderExecutorDrawTests : IDisposable
     }
 
     [Fact]
+    public void AlternatingDepthLayoutsRetainTheirOwnTargetVersions()
+    {
+        if (RenderTrace.Enabled) return;
+        var banks = Banks(withDepth: true);
+        Assert.True(_executor.DrawHasTargets(banks));
+        var original = TargetLayoutVersion();
+        var depth = banks.Context.DepthTarget;
+        banks.PrepareContextWrite();
+        banks.Context.DepthTarget = default;
+        banks.MarkWritten(1u << (int)RegisterStamp.DepthTargets);
+        Assert.True(_executor.DrawHasTargets(banks));
+        Assert.NotEqual(original, TargetLayoutVersion());
+        banks.Context.DepthTarget = depth;
+        banks.MarkWritten(1u << (int)RegisterStamp.DepthTargets);
+        Assert.True(_executor.DrawHasTargets(banks));
+        Assert.Equal(original, TargetLayoutVersion());
+    }
+
+    [Fact]
     public void TargetRestoreWitnessFollowsRebuiltAttachmentsAndResetsWithTheDraw()
     {
         var banks = Banks(withDepth: true);

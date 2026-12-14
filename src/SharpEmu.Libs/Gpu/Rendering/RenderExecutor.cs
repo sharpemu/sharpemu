@@ -65,7 +65,7 @@ public sealed partial class RenderExecutor
     private static int _tessellationWarningShown;
 
     private readonly IRenderHost _host;
-    private readonly DrawResolution _drawResolution = new();
+    private DrawResolution _drawResolution = new();
     private readonly IShaderPipelineProvider _pipelines;
     private readonly IResolvedCommandSink _recorder;
     private readonly RecordPool _pool;
