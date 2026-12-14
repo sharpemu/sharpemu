@@ -529,7 +529,7 @@ public sealed class RenderExecutorDrawTests : IDisposable
     {
         var banks = Banks(withDepth: true);
         banks.Context.ColorControl.Mode = mode;
-        banks.Context.DepthTarget = banks.Context.DepthTarget with { ZInfo = 0 };
+        banks.Context.DepthTarget = banks.Context.DepthTarget with { ZInfo = 2 };
 
         Assert.False(_executor.DrawHasTargets(banks));
         _executor.DrawIndexed(1, banks, Indexed(3));
@@ -544,11 +544,11 @@ public sealed class RenderExecutorDrawTests : IDisposable
     public void NormalDraws_StillRejectAnUnsupportedDepthFormat()
     {
         var banks = Banks(withDepth: true);
-        banks.Context.DepthTarget = banks.Context.DepthTarget with { ZInfo = 0 };
+        banks.Context.DepthTarget = banks.Context.DepthTarget with { ZInfo = 2 };
 
         var exception = Assert.Throws<SchedulerFatalException>(() => _executor.DrawHasTargets(banks));
 
-        Assert.Contains("zFormat=0 stencil=False", exception.Message);
+        Assert.Contains("zFormat=2 stencil=False", exception.Message);
     }
 
     [Theory]

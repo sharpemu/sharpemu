@@ -767,6 +767,18 @@ public sealed class ImageRequestBuildersTests : IClassFixture<HeadlessVulkanFixt
         Assert.Null(ImageRequestBuilders.DepthTarget(unbound, _vulkan.DeviceInfo));
     }
 
+    [Theory]
+    [InlineData(0UL, 0u)]
+    [InlineData(Base, 0x003F003Fu)]
+    public void DepthTarget_InvalidFormatsLeaveTheAttachmentUnbound(ulong address, uint size)
+    {
+        using var fatal = new FatalScope();
+        var words = new DepthTargetWords(0x80000180, 0x20000180, 0x03000000, size, true, 0, 0, 2,
+            address, address, address, address, 0);
+
+        Assert.Null(ImageRequestBuilders.DepthTarget(in words, null!));
+    }
+
     [Fact]
     public void DepthTarget_RejectsAMissingDepthBase()
     {
