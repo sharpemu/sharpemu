@@ -119,9 +119,92 @@ public sealed class TrackedRegion
     }
 
     // Count only clean-to-dirty transitions. Repeated reads cannot make a page hot.
+    // The guest released a clean page. A quiet group can be protected ahead of the
+    // next upload, without claiming that its pending CPU writes have reached the GPU.
+    private PageMask _prearmCandidates, _prearmed, _prearmExcluded;
+    private long _prearmExcludedSince;
+    private readonly long[] _releaseStamps = new long[PageMask.Groups];
+    private volatile bool _hasPrearmCandidates;
+
+    private void NoteRelease(int start, int end)
+    {
+        var now = System.Diagnostics.Stopwatch.GetTimestamp();
+        for (var group = start >> 6; group <= (end - 1) >> 6; group++) Volatile.Write(ref _releaseStamps[group], now);
+        var any = false;
+        for (var page = start; page < end; page++)
+        {
+            if (_cpuDirty.Get(page) || _gpuDirty.Get(page)) continue;
+            _prearmCandidates.Set(page);
+            any = true;
+        }
+
+        if (any && !_hasPrearmCandidates)
+        {
+            _hasPrearmCandidates = true;
+            _owner?.NotePrearmCandidates(BaseAddress / BlockBytes);
+        }
+    }
+
+    internal bool MayArmQuietPages(long now, long quietTicks)
+    {
+        if (!_hasPrearmCandidates) return false;
+        var any = false;
+        for (var group = 0; group < PageMask.Groups; group++)
+        {
+            if (_prearmCandidates.Word(group) == 0) continue;
+            if (now - Volatile.Read(ref _releaseStamps[group]) >= quietTicks) return true;
+            any = true;
+        }
+
+        return !any;
+    }
+
+    internal int ArmQuietPages(long now, long quietTicks)
+    {
+        if (!_hasPrearmCandidates) return 0;
+        PageMask quiet = default;
+        var left = false;
+        for (var group = 0; group < PageMask.Groups; group++)
+        {
+            var candidates = _prearmCandidates.Word(group);
+            if (candidates == 0) continue;
+            if (now - _releaseStamps[group] < quietTicks)
+            {
+                left = true;
+                continue;
+            }
+
+            quiet.SetWord(group, candidates);
+            _prearmCandidates.SetWord(group, 0);
+        }
+
+        if (!left)
+        {
+            _hasPrearmCandidates = false;
+            _owner?.ClearPrearmCandidates(BaseAddress / BlockBytes);
+        }
+
+        if (quiet.None) return 0;
+        var arm = quiet & _cpuDirty & _writable & ~_gpuDirty;
+        if (_prearmExcluded.Any)
+        {
+            if (now - _prearmExcludedSince >= 4 * System.Diagnostics.Stopwatch.Frequency)
+                _prearmExcluded = default;
+            else
+                arm &= ~_prearmExcluded;
+        }
+
+        if (arm.None) return 0;
+        _protectedWhileDirty |= arm;
+        _prearmed |= arm;
+        UpdateCpuProtection(ProtectionCause.SweepReprotect, ProtectionCause.CpuWriteRelease);
+        return arm.CountPages();
+    }
+
     public void MarkCpuWrite(ulong address, ulong size)
     {
         var (start, end) = GetPageRange(address, size);
+        if (_owner is { PrearmTracking: true }) NoteRelease(start, end);
         for (var page = start; page < end; page++)
         {
             if (_cpuDirty.Get(page))
@@ -337,6 +420,9 @@ public sealed class TrackedRegion
     public void ResetCpuWriteHeat(ulong address, ulong size)
     {
         var (start, end) = GetPageRange(address, size);
+        _prearmCandidates.UnsetRange(start, end);
+        _prearmExcluded.UnsetRange(start, end);
+        _prearmed.UnsetRange(start, end);
         _recentCpuUploads.UnsetRange(start, end);
         _repeatedCpuWrites.UnsetRange(start, end);
         _hotCpuWrites.UnsetRange(start, end);
@@ -394,6 +480,18 @@ public sealed class TrackedRegion
         }
 
         var writable = _cpuDirty & ~_protectedWhileDirty;
+        if (_hasPrearmCandidates) _prearmCandidates &= writable;
+        if (_prearmed.Any)
+        {
+            // A fault beat the upload. Leave those pages writable on subsequent passes.
+            var faulted = _prearmed & writable;
+            if (faulted.Any)
+            {
+                if (_prearmExcluded.None) _prearmExcludedSince = System.Diagnostics.Stopwatch.GetTimestamp();
+                _prearmExcluded |= faulted;
+            }
+            _prearmed &= _protectedWhileDirty;
+        }
         var protect = _writable & ~writable;
         var release = writable & ~_writable;
         _writable = writable;

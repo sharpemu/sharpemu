@@ -1395,11 +1395,44 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     public void PrepareWindowedBda(IReadOnlyList<GuestSpan> windows, ulong windowMapping, ulong fullMapping) =>
         PrepareBda(windows, WindowBdaState(windowMapping, fullMapping));
 
+    private GuestPageTracker.WindowProtection? _windowProtection;
+    private Thread? _protectionThread;
+
+    private void ProtectQuietPages()
+    {
+        SharpEmu.HLE.Host.HostLaneReservation.ApplyToGuestThread();
+        const int quietMicroseconds = 400;
+        var frequency = System.Diagnostics.Stopwatch.Frequency;
+        var quiet = quietMicroseconds * frequency / 1_000_000;
+        while (_tracker.PrearmTracking)
+        {
+            var start = System.Diagnostics.Stopwatch.GetTimestamp();
+            _tracker.ArmQuietPages(quiet, 4096);
+            var busy = System.Diagnostics.Stopwatch.GetTimestamp() - start;
+            // Bound the duty cycle without making the guest spin on a low-priority lock owner.
+            HostHighResolutionSleep.SleepMicroseconds((ulong)Math.Max(quietMicroseconds, (busy * 1_000_000 + frequency - 1) / frequency * 7));
+        }
+    }
+
+    private void StopProtectionThread()
+    {
+        _tracker.PrearmTracking = false;
+        _protectionThread?.Join();
+        _protectionThread = null;
+    }
+
     private void PrepareBda(IReadOnlyList<GuestSpan> spans, BdaSweepState state)
     {
         if (SubmissionScheduler.ReadOnlyThread)
         {
             throw SubmissionScheduler.ReadOnlyViolation("bda");
+        }
+
+        if (_protectionThread is null)
+        {
+            _tracker.PrearmTracking = true;
+            _protectionThread = new Thread(ProtectQuietPages) { IsBackground = true, Name = "SharpEmu page protection" };
+            _protectionThread.Start();
         }
 
         var traceAddress = GuestGpuMemoryHook.TraceAddress;
@@ -1438,8 +1471,12 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                     {
                         _handleWindows.Sort();
                         // Only a registered buffer has anything to upload, so only the pages buffers cover are looked at.
-                        _tracker.ForEachCoveredCpuDirtyPageRun(plan, _bufferPages, _uploadClearedRun ??= UploadClearedRun,
-                            _flushClearedRuns ??= FlushClearedRuns);
+                        _uploadClearedRun ??= UploadClearedRun;
+                        _flushClearedRuns ??= FlushClearedRuns;
+                        if (ReferenceEquals(state, _bdaFull))
+                            _tracker.ForEachCoveredCpuDirtyPageRun(plan, _bufferPages, _uploadClearedRun, _flushClearedRuns);
+                        else
+                            (_windowProtection ??= new(_tracker)).Sweep(plan, _bufferPages, _uploadClearedRun, _flushClearedRuns);
                     }
                     else
                     {
@@ -2034,6 +2071,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         var drained = false;
         try
         {
+            StopProtectionThread();
             DrainFaultReadbacks();
             AbandonEagerReadbacks();
             if (_scheduler.Active)
@@ -2094,6 +2132,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             return;
         }
 
+        StopProtectionThread();
         _disposed = true;
         _tracker.ApplyPendingGpuProtections();
         _registry.Dispose();
@@ -2105,6 +2144,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         _download.Dispose();
         _stream.Dispose();
         _staging.Dispose();
+        _windowProtection?.Dispose();
         _sweepCopy.Dispose();
         if (_sparseTable is null) _bdaPageTable.Dispose();
         else _sparseTable.Dispose();

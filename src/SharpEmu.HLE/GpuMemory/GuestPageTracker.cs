@@ -7,7 +7,7 @@ using SharpEmu.HLE.GuestMemory;
 
 namespace SharpEmu.HLE.GpuMemory;
 
-public sealed class GuestPageTracker
+public sealed partial class GuestPageTracker
 {
     [ThreadStatic]
     private static UploadScratch? _availableUploadScratch;
@@ -166,6 +166,51 @@ public sealed class GuestPageTracker
         }
 
         return false;
+    }
+
+    internal volatile bool PrearmTracking;
+    private readonly long[] _prearmBlocks = new long[(TrackerLayout.BlockCount + 63) / 64];
+    private int _prearmFirstWord = int.MaxValue;
+    private int _prearmEndWord;
+
+    internal void NotePrearmCandidates(ulong block)
+    {
+        var word = (int)(block >> 6);
+        Interlocked.Or(ref _prearmBlocks[word], 1L << (int)(block & 63));
+        int seen;
+        while (word < (seen = Volatile.Read(ref _prearmFirstWord)) && Interlocked.CompareExchange(ref _prearmFirstWord, word, seen) != seen) { }
+        while (word >= (seen = Volatile.Read(ref _prearmEndWord)) && Interlocked.CompareExchange(ref _prearmEndWord, word + 1, seen) != seen) { }
+    }
+
+    internal void ClearPrearmCandidates(ulong block) =>
+        Interlocked.And(ref _prearmBlocks[block >> 6], ~(1L << (int)(block & 63)));
+
+    internal int ArmQuietPages(long quietTicks, int budgetPages)
+    {
+        var armed = 0;
+        var end = Math.Min(Volatile.Read(ref _prearmEndWord), _prearmBlocks.Length);
+        for (var word = Volatile.Read(ref _prearmFirstWord); word < end && armed < budgetPages; word++)
+        {
+            var bits = (ulong)Volatile.Read(ref _prearmBlocks[word]);
+            while (bits != 0 && armed < budgetPages)
+            {
+                var block = (ulong)word * 64 + (ulong)System.Numerics.BitOperations.TrailingZeroCount(bits);
+                bits &= bits - 1;
+                if (Volatile.Read(ref _regions[block]) is not { } region) continue;
+                var now = Stopwatch.GetTimestamp();
+                if (!region.MayArmQuietPages(now, quietTicks)) continue;
+                if (!region.Lock.TryEnter()) continue;
+                try
+                {
+                    armed += region.ArmQuietPages(now, quietTicks);
+                }
+                finally
+                {
+                    region.Lock.Exit();
+                }
+            }
+        }
+        return armed;
     }
 
     public long CpuDirtyEpoch => _cpuDirtySummary.Epoch;
@@ -858,14 +903,21 @@ public sealed class GuestPageTracker
         return new SweepPlan { Spans = copy, Blocks = blocks, FirstWord = firstWord };
     }
 
-    public void ForEachCoveredCpuDirtyPageRun(SweepPlan plan, PageCoverage coverage, Action<ulong, ulong> visit, Action? blockVisited = null)
+    public void ForEachCoveredCpuDirtyPageRun(SweepPlan plan, PageCoverage coverage, Action<ulong, ulong> visit, Action? blockVisited = null) =>
+        TakeSweepBlocks(plan, coverage, visit, blockVisited, null, 0, TrackerLayout.BlockCount);
+
+    private void TakeSweepBlocks(SweepPlan plan, PageCoverage coverage, Action<ulong, ulong> visit, Action? blockVisited,
+        List<ProtectedBlock>? held, ulong firstBlock, ulong endBlock)
     {
         var nextSpan = 0;
-        for (var offset = 0; offset < plan.Blocks.Length; offset++)
+        for (var offset = Math.Max(0, (int)(firstBlock / 64) - plan.FirstWord); offset < plan.Blocks.Length; offset++)
         {
             var word = plan.FirstWord + offset;
+            if ((ulong)word * 64 >= endBlock) break;
             var pending = plan.Blocks[offset] & coverage.BlockWord(word) &
                 (~(ulong)Volatile.Read(ref _presentRegions[word]) | _cpuDirtySummary.Word(word));
+            if ((ulong)word == firstBlock / 64) pending &= ulong.MaxValue << (int)(firstBlock % 64);
+            if ((ulong)word == endBlock / 64) pending &= (1UL << (int)(endBlock % 64)) - 1;
             while (pending != 0)
             {
                 var block = (ulong)word * 64 + (ulong)System.Numerics.BitOperations.TrailingZeroCount(pending);
@@ -915,13 +967,9 @@ public sealed class GuestPageTracker
 
                 try
                 {
-                    foreach (var (runStart, runEnd) in taken)
-                    {
-                        SweepPagesTaken.Add(runEnd - runStart);
-                        visit(block * BlockBytes + (ulong)runStart * PageBytes, (ulong)(runEnd - runStart) * PageBytes);
-                    }
-
-                    blockVisited?.Invoke();
+                    var entry = new ProtectedBlock(region, taken);
+                    if (held is null) entry.Visit(visit, blockVisited);
+                    else held.Add(entry);
                 }
                 catch
                 {
