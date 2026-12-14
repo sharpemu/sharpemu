@@ -2034,6 +2034,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         var drained = false;
         try
         {
+            DrainFaultReadbacks();
             AbandonEagerReadbacks();
             if (_scheduler.Active)
             {
@@ -2126,6 +2127,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         if (!_relay.IsGpuQueueThread && AsyncReadback is { } readback && GuestReadsAwaitOffQueue)
         {
+            var guestFault = !isWrite && source == GuestMemoryProfile.ReadbackSource.StoreDownload;
+            if (guestFault && TryJoinFaultTransfer(guestAddress, size, readback) is { } result) return result;
+
             var slotWaits = 0;
             for (var attempt = 0; ; attempt++)
             {
@@ -2143,6 +2147,20 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                     {
                         beginStarted = System.Diagnostics.Stopwatch.GetTimestamp();
                         pending = BeginReadMemoryOnGpu(guestAddress, size, isWrite, source, allowPending, markHot, waitForSlot, out slotsBusy);
+                        if (guestFault && pending is not null)
+                        {
+                            if (pending.Eager && readback.TryAcquireReady(pending.Ticket.Value, out _))
+                            {
+                                if (CompleteReadMemoryOnGpu(pending, consumed: true)) pending = null;
+                                else pending.FaultState = FaultReadbackState.Retry;
+                            }
+                            else
+                            {
+                                pending.FaultState = FaultReadbackState.Pending;
+                                if (!pending.Eager) _faultReadbacks.Add(pending);
+                                ShareTransfer(pending, readback);
+                            }
+                        }
                         completedAtBegin = _scheduler.CompletedTick;
                         frameAtBegin = FrameTicks.LatestSubmittedFrame + 1;
                         beginEnded = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -2173,9 +2191,11 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 readback.Wait(pending.Ticket);
                 NoteGuestReadback(pending, completedAtBegin, frameAtBegin, beginStarted - beginPosted, beginEnded - beginStarted,
                     System.Diagnostics.Stopwatch.GetTimestamp() - gpuWaitStarted, beginStarted);
+                if (pending.FaultState == FaultReadbackState.Landed) return true;
+                if (pending.FaultState == FaultReadbackState.Retry) continue;
                 var complete = false;
                 var completePosted = System.Diagnostics.Stopwatch.GetTimestamp();
-                if (!_relay.TryRunOnGpuQueue(() => complete = CompleteReadMemoryOnGpu(pending, consumed: true)))
+                if (!_relay.TryRunOnGpuQueue(() => complete = CompleteFaultReadback(pending)))
                 {
                     return AwaitShutdown();
                 }
@@ -2238,7 +2258,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     internal long MappedWindowsConsumed { get; private set; }
     private static long _reportedMappedWindowsConsumed;
 
-    private readonly record struct HotWindow(ulong Key, ulong Address, ulong Size, long LastHit, int Strikes = 0, long MutedUntil = 0);
+    private readonly record struct HotWindow(ulong Key, ulong Address, ulong Size, long LastHit, int Strikes = 0, long MutedUntil = 0, long LastGuestFault = -1);
 
     // A window the guest read back is read ahead after its next GPU write, once that write's tick has completed: the copy
     // waits on nothing, and it usually lands before the guest reads the window again.
@@ -2272,12 +2292,12 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         _submitExpiry = Math.Min(_submitExpiry, hot.LastHit + HotWindowLifetime + 1);
     }
 
-    private void NoteHotReadback(ulong guestAddress, ulong size)
+    private void NoteHotReadback(ulong guestAddress, ulong size, bool guestFault = false)
     {
         var key = HotKeyFor(guestAddress, size);
         _hotWindows[key] = _hotWindows.TryGetValue(key, out var hot)
-            ? hot with { Address = guestAddress, Size = size, LastHit = _batchSerial }
-            : new HotWindow(key, guestAddress, size, _batchSerial);
+            ? hot with { Address = guestAddress, Size = size, LastHit = _batchSerial, LastGuestFault = guestFault ? _batchSerial : hot.LastGuestFault }
+            : new HotWindow(key, guestAddress, size, _batchSerial, LastGuestFault: guestFault ? _batchSerial : -1);
     }
 
     internal long EagerReadbacksWasted { get; private set; }
@@ -2366,6 +2386,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             var completed = _scheduler.Timeline.CompletedTick;
             if (completed >= _submitWriterTick || _batchSerial >= _submitExpiry)
                 StartEagerCandidates(completed);
+            if (_eagerCandidates.Count == 1) TryStartSubmittedFaultWindow(readback, completed);
         }
     }
 
@@ -2374,6 +2395,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // readbacks in flight are checked at most every EagerLandCheckTicks.
     internal void PumpEagerReadbacks()
     {
+        PumpFaultReadbacks();
         if ((_eagerCandidates.Count == 0 && _eagerDownloads.Count == 0) || AsyncReadback is not { } readback)
         {
             return;
@@ -2473,6 +2495,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             if (readback.IsComplete(pending.Ticket))
             {
                 _eagerDownloads.RemoveAt(index);
+                ForgetTransfer(pending);
                 _ = CompleteReadMemoryOnGpu(pending, consumed: false);
                 landed = true;
             }
@@ -2484,6 +2507,20 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // Starts the candidates whose newest write completed by the given tick; true when the readbacks in flight reached the cap
     // before every candidate was looked at.
     private bool StartEagerCandidates(ulong completed)
+    {
+        var batch = AsyncReadback;
+        batch?.BeginBatch();
+        try
+        {
+            return StartEagerCandidatesCore(completed);
+        }
+        finally
+        {
+            batch?.EndBatch();
+        }
+    }
+
+    private bool StartEagerCandidatesCore(ulong completed)
     {
         var nextWriter = ulong.MaxValue;
         var nextExpiry = long.MaxValue;
@@ -2541,7 +2578,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         Nothing,
     }
 
-    private EagerStart StartEagerReadback(HotWindow hot)
+    private EagerStart StartEagerReadback(HotWindow hot, ulong acquiredWriter = 0)
     {
         if (FindOwner(hot.Address, hot.Size) is not { } buffer)
         {
@@ -2561,7 +2598,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         // The copy starts only once the window's newest writer has finished, so it never waits on the readback queue.
         var waitTick = PendingEagerWriter(buffer, copies);
-        if (waitTick != 0)
+        if (waitTick > acquiredWriter)
         {
             _eagerWaitTicks[hot.Key] = waitTick;
             _nextEagerTick = Math.Min(_nextEagerTick, waitTick);
@@ -2578,7 +2615,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             copy.Buffer.RetainForeignRead();
         }
 
-        _eagerDownloads.Add(new PendingDownload
+        var pending = new PendingDownload
         {
             HotKey = hot.Key,
             Ticket = ticket,
@@ -2592,7 +2629,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             Eager = true,
             Source = GuestMemoryProfile.ReadbackSource.ShaderResourceRead,
             Started = System.Diagnostics.Stopwatch.GetTimestamp(),
-        });
+        };
+        _eagerDownloads.Add(pending);
+        if (AsyncReadback is { } readback) ShareTransfer(pending, readback);
         EagerReadbacksStarted++;
         Interlocked.Increment(ref _reportedEagerStarted);
         return EagerStart.Started;
@@ -2623,7 +2662,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         return false;
     }
 
-    private PendingDownload? TakeEagerReadback(ulong guestAddress, ulong size)
+    private PendingDownload? TakeEagerReadback(ulong guestAddress, ulong size, bool guestFault = false)
     {
         for (var index = _eagerDownloads.Count - 1; index >= 0; index--)
         {
@@ -2632,7 +2671,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 guestAddress - pending.WindowBegin <= pending.WindowEnd - pending.WindowBegin - size)
             {
                 _eagerDownloads.RemoveAt(index);
-                NoteHotReadback(guestAddress, size);
+                ForgetTransfer(pending);
+                NoteHotReadback(guestAddress, size, guestFault);
                 return pending;
             }
         }
@@ -2660,6 +2700,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         foreach (var pending in _eagerDownloads)
         {
+            ForgetTransfer(pending);
             readback.Wait(pending.Ticket);
             readback.Complete(pending.Ticket, null);
             foreach (var copy in pending.Copies)
@@ -2706,6 +2747,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     private sealed record PendingDownload
     {
+        public VulkanAsyncReadback? SharedQueue;
+        public volatile FaultReadbackState FaultState;
         public required VulkanAsyncReadback.Ticket Ticket { get; init; }
         public required List<DownloadPiece> Copies { get; init; }
         public required ulong[] WriteTicks { get; init; }
@@ -2736,7 +2779,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         var buffer = _registry.GetBuffer(FindBuffer(guestAddress, size));
         var copies = CollectReadbackWindow(buffer, guestAddress, size, out var windowBegin, out var windowEnd);
 
-        if (!isWrite && allowPending && TakeEagerReadback(guestAddress, size) is { } eager)
+        if (!isWrite && allowPending && TakeEagerReadback(guestAddress, size, source == GuestMemoryProfile.ReadbackSource.StoreDownload) is { } eager)
         {
             return eager with { GuestAddress = guestAddress, Size = size, IsWrite = isWrite, Source = source };
         }
@@ -2754,7 +2797,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         if (markHot && copies.Count != 0)
         {
-            NoteHotReadback(guestAddress, size);
+            NoteHotReadback(guestAddress, size, source == GuestMemoryProfile.ReadbackSource.StoreDownload);
         }
 
         // Demand takes a real eager ticket first. A private snapshot never lands in a background poll.
