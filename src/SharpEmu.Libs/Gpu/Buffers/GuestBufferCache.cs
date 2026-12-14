@@ -1395,6 +1395,12 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     public void PrepareWindowedBda(IReadOnlyList<GuestSpan> windows, ulong windowMapping, ulong fullMapping) =>
         PrepareBda(windows, WindowBdaState(windowMapping, fullMapping));
 
+    private readonly BdaSweepState _finiteSweep = new();
+    private readonly List<GuestSpan> _finiteSpans = [];
+
+    internal void PrepareFiniteWindowedBda(List<GuestSpan> wide, ulong key, ulong mapping, List<GuestSpan> finite) =>
+        PrepareBda(wide, WindowBdaState(key, mapping), finite);
+
     private GuestPageTracker.WindowProtection? _windowProtection;
     private Thread? _protectionThread;
 
@@ -1421,7 +1427,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         _protectionThread = null;
     }
 
-    private void PrepareBda(IReadOnlyList<GuestSpan> spans, BdaSweepState state)
+    private void PrepareBda(IReadOnlyList<GuestSpan> spans, BdaSweepState state, List<GuestSpan>? finite = null)
     {
         if (SubmissionScheduler.ReadOnlyThread)
         {
@@ -1453,8 +1459,28 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
             var epoch = _tracker.CpuDirtyEpoch;
             var registrations = _registrationGeneration;
-            if (!state.Swept || registrations != state.Registrations ||
-                (epoch != state.Epoch && (!ObservationGated || _observation != state.Observation)))
+            bool NeedsSweep(BdaSweepState previous) => !previous.Swept || registrations != previous.Registrations ||
+                (epoch != previous.Epoch && (!ObservationGated || _observation != previous.Observation));
+
+            var sweep = NeedsSweep(state);
+            if (sweep && finite is not null)
+            {
+                // The ordinary window received its residency touches and would sweep at this
+                // observation. Leave its proof untouched: a later wide reader must see dirty
+                // pages outside this shader's reach. The finite plan has its own exact span key.
+                if (!_finiteSweep.InUse || _finiteSweep.Mapping != state.Mapping || _finiteSweep.FullMapping != state.FullMapping ||
+                    !CollectionsMarshal.AsSpan(_finiteSpans).SequenceEqual(CollectionsMarshal.AsSpan(finite)))
+                {
+                    _finiteSpans.Clear();
+                    _finiteSpans.AddRange(finite);
+                    _finiteSweep.Reset(state.Mapping, state.FullMapping);
+                }
+                state = _finiteSweep;
+                spans = finite;
+                sweep = NeedsSweep(state);
+            }
+
+            if (sweep)
             {
                 if (!state.PlanBuilt)
                 {

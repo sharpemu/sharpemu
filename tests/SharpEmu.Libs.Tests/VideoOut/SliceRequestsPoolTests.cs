@@ -161,6 +161,10 @@ public sealed class SliceRequestsPoolTests
         {
             field.SetValue(requests, 7L);
         }
+        else if (type.IsEnum)
+        {
+            field.SetValue(requests, Enum.GetValues(type).GetValue(1));
+        }
         else if (type == typeof(ulong))
         {
             field.SetValue(requests, 7UL);

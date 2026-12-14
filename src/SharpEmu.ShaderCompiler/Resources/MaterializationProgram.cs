@@ -31,7 +31,22 @@ internal sealed partial class MaterializationProgram
         public ReadLayout? Layout;
     }
 
-    private readonly record struct WordRun(int Start, int End, int Bytes);
+    internal readonly record struct WordRun(int Start, int End, int Bytes);
+
+    internal interface ILevelReader
+    {
+        bool TryLevel(WordRun[] runs, ulong[] addresses, int[] targets, int[] offsets, ulong[] values, bool[] valid);
+        bool TryGuard(ulong address, Span<uint> words);
+    }
+
+    [ThreadStatic] internal static bool IndirectRebind;
+
+    // A recorder, a speculative read or a replacement delegate must still see every read.
+    private static ILevelReader? LevelReader(ResourceRuntimeInputs inputs) =>
+        IndirectRebind && !inputs.ReadsClean && inputs.TablePhase is null && !ResourceMaterializer.SpeculativeReadActive &&
+        inputs.ReadResidentMemory?.Target is ILevelReader host && ReferenceEquals(host, inputs.ReadMemory?.Target) &&
+        ReferenceEquals(host, inputs.PrepareWordReads?.Target) && ReferenceEquals(host, inputs.ReadCleanMemory?.Target)
+            ? host : null;
 
     // A level often loads each descriptor in consecutive words from one pointer. Only the
     // offsets and result registers are static. Resolve the live pointers and read the bytes
@@ -121,6 +136,9 @@ internal sealed partial class MaterializationProgram
                 if (prepare is not null)
                     for (var i = run.Start + 1; i < run.End; i++) addresses[i] = address + (uint)offsets[i];
             }
+
+            if (runs.Length > 1 && LevelReader(inputs) is { } reader &&
+                reader.TryLevel(runs, addresses, targets, offsets, scratch.Values, scratch.Valid)) return true;
 
             prepare?.Invoke(addresses.AsSpan(0, reads.Length));
             foreach (var run in runs)

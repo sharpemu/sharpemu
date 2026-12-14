@@ -1253,7 +1253,9 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                 var rebound = !indirect && Tickets is { } tickets &&
                     tickets.TryTake(kept, compute, dispatchInitiator, dimensionX, dimensionY, dimensionZ) is { } ticket
                     ? TakeComputeTicket(tickets, ticket, kept, entry, compute, dispatchInitiator, dimensionX, dimensionY, dimensionZ)
-                    : RebindComputeProgram(kept, entry, compute, dispatchInitiator, dimensionX, dimensionY, dimensionZ);
+                    : indirect && !ShaderProgramCache.SpeculativeResolve
+                        ? RebindIndirect(kept, entry, compute, dispatchInitiator, dimensionX, dimensionY, dimensionZ)
+                        : RebindComputeProgram(kept, entry, compute, dispatchInitiator, dimensionX, dimensionY, dimensionZ);
                 KeepComputeProgram(kept, rebound, compute, dimensionX, dimensionY, dimensionZ);
                 return WithPrediction(rebound, kept.Kernel, kept.Source, kept.SystemRegisters, compute, dimensionX, dimensionY, dimensionZ, indirect);
             }
@@ -1302,6 +1304,15 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         kept.DimensionX = dimensionX;
         kept.DimensionY = dimensionY;
         kept.DimensionZ = dimensionZ;
+    }
+
+    private ComputeProgram RebindIndirect(KeptComputeProgram kept, ProgramSourceEntry entry, ComputeStageRegisters compute,
+        uint initiator, uint x, uint y, uint z)
+    {
+        var previous = MaterializationProgram.IndirectRebind;
+        MaterializationProgram.IndirectRebind = true;
+        try { return RebindComputeProgram(kept, entry, compute, initiator, x, y, z); }
+        finally { MaterializationProgram.IndirectRebind = previous; }
     }
 
     private ComputeProgram RebindComputeProgram(KeptComputeProgram kept, ProgramSourceEntry entry, ComputeStageRegisters compute, uint dispatchInitiator,

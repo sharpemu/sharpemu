@@ -405,6 +405,8 @@ internal static unsafe partial class VulkanVideoPresenter
         // The windows of the segment's windowed device-address programs; one program that is not windowed sweeps every
         // mapped span.
         public readonly List<(ulong Start, ulong End)> BdaWindows = new();
+        public readonly List<(ulong Start, ulong End)> FiniteWindows = [];
+        public WindowProof FiniteProof;
         public bool BdaFullSweep;
 
         public void Reset()
@@ -444,6 +446,8 @@ internal static unsafe partial class VulkanVideoPresenter
             BdaSpans = null;
             BdaMapping = 0;
             BdaWindows.Clear();
+            FiniteWindows.Clear();
+            FiniteProof = WindowProof.None;
             BdaFullSweep = false;
         }
     }
@@ -1369,7 +1373,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     if (!requests.BdaFullSweep && requests.BdaWindows.Count != 0)
                     {
                         GuestBufferCache.ClipSpansToWindows(spans, requests.BdaWindows, _prologueWindowSpans);
-                        _bufferCache.PrepareWindowedBda(_prologueWindowSpans, GuestBufferCache.MappingKey(_prologueWindowSpans), mapping);
+                        Recording.PrepareWindows(_prologueWindowSpans, mapping, requests.FiniteWindows, requests.FiniteProof);
                     }
                     else
                     {

@@ -51,6 +51,8 @@ public class ShaderProgramInfo
     public Pipelines.IShaderFrontend? Frontend { get; init; }
     public uint UserDataBase { get; init; }
     public uint UserDataCount { get; init; }
+    internal Gen5ComputeSystemRegisters? ComputeSystemRegisters { get; init; }
+    internal ShaderResourcePlan? Plan { get; init; }
     public uint ParameterExportMask { get; init; }
     public uint? InputLocationMask { get; init; }
     internal bool PixelProvokingVertexLast { get; init; }
