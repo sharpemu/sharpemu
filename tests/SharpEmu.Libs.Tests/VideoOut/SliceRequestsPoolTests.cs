@@ -7,6 +7,7 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Buffers;
+using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.VideoOut;
 using Xunit;
@@ -35,6 +36,13 @@ public sealed class SliceRequestsPoolTests
             var value = field.GetValue(requests);
             if (value is null)
             {
+                continue;
+            }
+
+            if (value is RecordedBufferReadPlan plan)
+            {
+                Assert.Empty(plan.Runs);
+                Assert.Empty(plan.Owners);
                 continue;
             }
 
@@ -133,7 +141,19 @@ public sealed class SliceRequestsPoolTests
             Array.Fill(slots, byte.MaxValue);
             return;
         }
-        if (type == typeof(bool))
+        if (type == typeof(RecordedBufferReadPlan))
+        {
+            var plan = new RecordedBufferReadPlan();
+            plan.Runs.Add(default);
+            plan.Owners.Add(default);
+            field.SetValue(requests, plan);
+        }
+        else if (type == typeof(SliceImageValidationProof))
+        {
+            var cache = (GuestImageCache)RuntimeHelpers.GetUninitializedObject(typeof(GuestImageCache));
+            field.SetValue(requests, new SliceImageValidationProof(cache));
+        }
+        else if (type == typeof(bool))
         {
             field.SetValue(requests, true);
         }

@@ -458,6 +458,7 @@ public sealed partial class GuestImageCache
         if (cached.Binding.IsBound || cached.Binding.IsTarget)
         {
             cached.Binding.NeedsRebind = true;
+            BumpStateEpoch();
         }
 
         if (cached.Backing.Samples == replacement.Backing.Samples)
@@ -867,6 +868,7 @@ public sealed partial class GuestImageCache
         if (source.Binding.IsBound || source.Binding.IsTarget)
         {
             source.Binding.NeedsRebind = true;
+            BumpStateEpoch();
         }
 
         ReleaseImage(sourceImageIdentifier);
@@ -899,6 +901,7 @@ public sealed partial class GuestImageCache
         if (cached.Binding.IsBound || cached.Binding.IsTarget)
         {
             cached.Binding.NeedsRebind = true;
+            BumpStateEpoch();
         }
 
         CopyWholeImage(replacementImageIdentifier, cachedImageIdentifier);
@@ -1006,6 +1009,7 @@ public sealed partial class GuestImageCache
         }
         record.HoldsSplitStencil = false;
         record.AssociateDepth(depthImageIdentifier);
+        BumpStateEpoch();
         return association;
     }
 }

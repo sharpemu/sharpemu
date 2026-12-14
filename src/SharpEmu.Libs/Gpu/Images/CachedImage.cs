@@ -129,6 +129,8 @@ public sealed unsafe partial class CachedImage : IDisposable
     // current tick. The heap runs it once every element that names the image holds a view of the new backing.
     internal Action? DeferredBackingRelease;
     public bool Registered;
+    internal GuestImageCache? RegistrationCache;
+    internal ResourceSlotIdentifier RegistrationSlot;
     public uint QueryEpoch;
     public ulong WatchBegin;
     public ulong WatchEnd;

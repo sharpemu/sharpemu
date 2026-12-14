@@ -330,9 +330,16 @@ public sealed partial class GuestImageCacheTests
         var generation = harness.Images.MetadataGeneration;
         Assert.True(harness.Images.ValidateSliceImages(uses, lookup, generation));
 
+        var proof = new SliceImageValidationProof(harness.Images);
+        proof.Add(identifier, image);
+        Assert.True(proof.Holds(harness.Images, 1));
+        Assert.False(proof.Holds(harness.Images, 2));
+
         // A CMask fast clear the host took as a fill of code 0x00: the next lookup reads it from the bytes as a clear.
         harness.Worker.Run(() => harness.Cache.FillDccMetadata(cmask, 0x1000, 0u));
         Assert.False(harness.Images.MetadataUnchangedSinceForTest(generation, cmask, 0x1000));
+        Assert.True(harness.Images.ValidateSliceImages(uses, lookup, generation, null, out var recheck, proof));
+        Assert.True(recheck);
         Assert.False(harness.Images.ValidateSliceImages(uses, lookup, generation));
         harness.Shutdown();
     }

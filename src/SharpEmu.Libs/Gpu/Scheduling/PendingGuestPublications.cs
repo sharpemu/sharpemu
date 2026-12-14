@@ -127,6 +127,8 @@ internal sealed class PendingGuestPublications
         return current.Length != 0 && !ReferenceEquals(current, checkedSnapshot);
     }
 
+    internal bool ReadSnapshotIsCurrent(Entry[] snapshot) => _failure is null && ReferenceEquals(_dumps, snapshot);
+
     private bool DumpOverlap(Entry[] dumps, ulong address, ulong size, bool skipGpuSlots, out ulong tick)
     {
         var found = false;

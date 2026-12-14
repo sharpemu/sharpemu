@@ -149,8 +149,10 @@ public sealed class GuestBufferObtainMemoTests(HeadlessVulkanFixture fixture) : 
         harness.Shutdown();
     }
 
-    [Fact]
-    public void PrologueReadsTouchEveryOwnerWithTheProductionPublicationCallbacks()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PrologueReadsTouchEveryOwnerWithTheProductionPublicationCallbacks(bool grouped)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var presenter = new PresenterUnderTest(_vulkan!);
@@ -175,7 +177,10 @@ public sealed class GuestBufferObtainMemoTests(HeadlessVulkanFixture fixture) : 
             }
             var serial = cache.RegistrationSerial;
             var clean = cache.CpuDirtyEpoch;
-            int Join() => cache.ApplyRecordedBufferUses(uses, serial, clean, publications);
+            var plan = grouped ? new RecordedBufferReadPlan() : null;
+            plan?.Build(uses);
+            if (grouped) Assert.Equal(uses.Count, Assert.Single(plan!.Runs).End);
+            int Join() => cache.ApplyRecordedBufferUses(uses, serial, clean, publications, grouped, plan);
             var owners = uses.Select(use => use.Buffer.CacheIdentifier).Distinct().ToHashSet();
             var fields = BindingFlags.Instance | BindingFlags.NonPublic;
             var registry = (GuestBufferRegistry<GpuBuffer>)typeof(GuestBufferCache).GetField("_registry", fields)!.GetValue(cache)!;

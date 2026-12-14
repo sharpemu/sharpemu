@@ -36,10 +36,15 @@ internal sealed class GpuResidency(Action<DeviceMemory, float> setPriority)
         internal long LastUse = -1;
         internal bool Live = true;
 
-        internal void Use(Role kind)
+        internal bool UseIsCurrent(Role kind)
         {
             var frame = Volatile.Read(ref owner._frame);
-            if (Volatile.Read(ref LastUse) == frame && Kind == kind) return;
+            return Volatile.Read(ref LastUse) == frame && Kind == kind;
+        }
+
+        internal void Use(Role kind)
+        {
+            if (UseIsCurrent(kind)) return;
             lock (owner._gate)
             {
                 if (!Live) return;

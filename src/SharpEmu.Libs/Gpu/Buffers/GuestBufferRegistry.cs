@@ -230,6 +230,10 @@ internal sealed class GuestBufferRegistry<TBuffer> : IDisposable where TBuffer :
         _recency.AddLast(entry.RecencyNode!);
     }
 
+    internal bool UseIsCurrent(ResourceSlotIdentifier identifier, TBuffer buffer, ulong tick) =>
+        FindEntry(identifier) is { State: BufferLifetimeState.Registered } entry &&
+        ReferenceEquals(entry.Resource, buffer) && tick <= entry.LastUseTick;
+
     public bool HasRetirementCandidate(ulong latestTick) =>
         _recency.First is { } oldest && oldest.Value.LastUseTick <= latestTick;
 

@@ -249,6 +249,7 @@ internal static unsafe partial class VulkanVideoPresenter
         public readonly List<BufferSliceUse> Buffers = new();
         public readonly List<(ulong Address, ulong Size)> SyncRanges = new();
         public readonly List<ImageSliceUse> Images = new();
+        public SliceImageValidationProof ImageProof;
         private const int BufferSlotBits = 8;
         private readonly byte[] _bufferSlots = new byte[1 << BufferSlotBits];
         private HashSet<BufferSliceUse>? _bufferSet;
@@ -325,6 +326,7 @@ internal static unsafe partial class VulkanVideoPresenter
             // Keep distinct metadata requests, but retain each repeated variant only once.
             latest = Images.Count;
             _previousImageUses.Add(previous);
+            ImageProof.Add(image, expected);
             Images.Add(new ImageSliceUse(image, expected, request, depth));
         }
 
@@ -342,9 +344,13 @@ internal static unsafe partial class VulkanVideoPresenter
         public bool NeedsBdaTouch;
         public bool WritesDeviceAddresses;
         public bool ReadsUnmappedMemory;
+        public List<PendingColorMetadataUse>? PendingColorMetadataUses;
+        public long PendingMetadataWriter;
         public List<GuestSpan>? GpuWordCopies;
         public long BufferSerial;
         public long? CleanBufferEpoch;
+        public bool Graphics;
+        public RecordedBufferReadPlan? BufferReadPlan;
         public long? ReadsVersion;
         public long ReadPublications;
         public long ReadFrontendVersion;
@@ -406,6 +412,7 @@ internal static unsafe partial class VulkanVideoPresenter
             Buffers.Clear();
             SyncRanges.Clear();
             Images.Clear();
+            ImageProof = default;
             Array.Clear(_bufferSlots);
             _bufferSet?.Clear();
             _imageIndex?.Clear();
@@ -415,9 +422,13 @@ internal static unsafe partial class VulkanVideoPresenter
             NeedsBdaTouch = false;
             WritesDeviceAddresses = false;
             ReadsUnmappedMemory = false;
+            PendingColorMetadataUses?.Clear();
+            PendingMetadataWriter = 0;
             GpuWordCopies?.Clear();
             BufferSerial = 0;
             CleanBufferEpoch = null;
+            Graphics = false;
+            BufferReadPlan?.Clear();
             ReadsVersion = null;
             ReadPublications = 0;
             ReadFrontendVersion = 0;
@@ -1086,7 +1097,9 @@ internal static unsafe partial class VulkanVideoPresenter
 
             var started = System.Diagnostics.Stopwatch.GetTimestamp();
             var valid = _imageCache.ValidateSliceImages(requests.Images, requests.LookupGeneration, requests.MetadataGeneration,
-                requests.DepthClearKeys.Count != 0 ? requests.DepthClearKeys : null);
+                requests.DepthClearKeys.Count != 0 ? requests.DepthClearKeys : null, out var changedNative, requests.ImageProof);
+            if (valid && requests.PendingMetadataWriter != 0)
+                valid = PendingColorMetadataStillHolds(requests, changedNative);
             var imagesDone = System.Diagnostics.Stopwatch.GetTimestamp();
             _validateImageTicks.Add(imagesDone - started);
             if (!valid)
@@ -1110,11 +1123,19 @@ internal static unsafe partial class VulkanVideoPresenter
                 return RefuseSegment(4);
             }
 
+            if (changedNative) (_changedColors ??= []).Clear();
             foreach (var (image, request) in requests.NativeColorUses)
             {
                 var range = request.Description.Metadata.Range;
                 if (_bufferCache.HasGpuDirtyBytes(range.Address, range.Size) || !_imageCache.NativeColorClearSettled(image, request))
                 {
+                    if (changedNative)
+                    {
+                        var colors = _changedColors!;
+                        if (colors.Count == 0 || colors[^1].Image != image || !SliceRequests.SameRequest(colors[^1].Request, request))
+                            colors.Add((image, request));
+                        continue;
+                    }
                     _nativeColorRechecksFailed.Increment();
                     return RefuseSegment(5);
                 }
@@ -1143,7 +1164,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             // Last, so nothing refuses the segment after its entries are applied.
-            if (requests.NativeColorEntries.Count != 0 && !ApplyNativeColorEntries(requests))
+            if ((changedNative || requests.NativeColorEntries.Count != 0) && !ApplyNativeColorEntries(slice, segment, changedNative))
             {
                 return RefuseSegment(8);
             }
@@ -1157,27 +1178,75 @@ internal static unsafe partial class VulkanVideoPresenter
             return false;
         }
 
-        // The native color clears the segment's worker passed with only their registration out of date. The segment is
-        // refused when one would now record a clear or its metadata is GPU-dirty; otherwise each serial apply runs in stream
-        // order, updating the registration without recording anything.
-        private bool ApplyNativeColorEntries(SliceRequests requests)
+        private List<(ResourceSlotIdentifier Image, ImageRequest Request)>? _changedColors;
+
+        // Validate every entry before making any change. A clear may move to the prologue
+        // only when the other recorded operations cannot observe it.
+        private bool ApplyNativeColorEntries(RenderSlice slice, SliceSegment segment, bool changedNative)
         {
-            foreach (var (image, request) in requests.NativeColorEntries)
+            var requests = segment.Requests;
+            var clears = false;
+            if (changedNative)
             {
-                var range = request.Description.Metadata.Range;
-                if (_bufferCache.HasGpuDirtyBytes(range.Address, range.Size) ||
-                    _imageCache.PredictNativeColorClear(image, request) is NativeColorClearPrediction.ClearCode or NativeColorClearPrediction.BadView)
+                foreach (var use in requests.Images)
+                    if (use.Request.Description.Metadata.NativeColorClear &&
+                        !HasRecordedNativeColorUse(requests, use) && !IsNativeColorEntry(requests, use)) return false;
+                foreach (var (image, request) in _changedColors!)
+                    if (SharesKeys(requests, image, request) || !Appliable(image, request)) return false;
+            }
+            foreach (var (image, request) in requests.NativeColorEntries)
+                if (!Appliable(image, request)) return false;
+
+            if (changedNative)
+                foreach (var (image, request) in _changedColors!) Apply(image, request);
+            foreach (var (image, request) in requests.NativeColorEntries) Apply(image, request);
+            return true;
+
+            bool Appliable(ResourceSlotIdentifier image, in ImageRequest request)
+            {
+                var keys = request.Description.Metadata.Range;
+                if (_bufferCache.HasGpuDirtyBytes(keys.Address, keys.Size)) return false;
+                switch (_imageCache.PredictNativeColorClear(image, request))
                 {
-                    return false;
+                    case NativeColorClearPrediction.BadView:
+                        return false;
+                    case NativeColorClearPrediction.ClearCode:
+                        if (!changedNative || HasPendingMemoryPublication(keys.Address, keys.Size) ||
+                            FindImageUse(requests, image, request) is not { } use ||
+                            !CanApplyColorClear(slice, segment, use, keys)) return false;
+                        clears = true;
+                        break;
                 }
+                return true;
             }
 
-            foreach (var (image, request) in requests.NativeColorEntries)
+            void Apply(ResourceSlotIdentifier image, in ImageRequest request)
             {
+                if (clears)
+                {
+                    Recording.EndRendering();
+                    EnsureBatchedGuestCommands();
+                }
+
                 _imageCache.ApplyNativeColorClear(image, request);
             }
+        }
 
-            return true;
+        private static ImageSliceUse? FindImageUse(SliceRequests requests, ResourceSlotIdentifier image, in ImageRequest request)
+        {
+            foreach (var use in requests.Images)
+                if (use.Image == image && SliceRequests.SameRequest(use.Request, request)) return use;
+            return null;
+        }
+
+        private static bool SharesKeys(SliceRequests requests, ResourceSlotIdentifier image, in ImageRequest request)
+        {
+            var keys = ColorMetadataRange(request.Description);
+            foreach (var use in requests.Images)
+                if ((use.Image != image || !SliceRequests.SameRequest(use.Request, request)) &&
+                    (RangesOverlap(keys, ColorMetadataRange(use.Request.Description)) || RangesOverlap(keys, ColorMetadataRange(use.Expected.Description))))
+                    return true;
+            return requests.GpuWordCopies?.Exists(copy => RangesOverlap(keys, copy)) == true;
         }
 
         // A clear the join records ahead of the segment needs the area of its view's first rendering, and no other use of its
@@ -1317,7 +1386,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     _bufferCache.SynchronizeBuffersInRange(address, size);
                 }
 
-                _bufferCache.ApplyRecordedBufferUses(requests.Buffers, requests.BufferSerial, requests.CleanBufferEpoch, _guestPublications);
+                _bufferCache.ApplyRecordedBufferUses(requests.Buffers, requests.BufferSerial, requests.CleanBufferEpoch,
+                    _guestPublications, requests.Graphics, requests.BufferReadPlan);
             }
             finally
             {
@@ -1402,6 +1472,9 @@ internal static unsafe partial class VulkanVideoPresenter
                     var started = RenderPhaseProfile.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                     var depthClearMark = -1;
                     var htileMarkCount = 0;
+                    int pendingMark = 0, nativeUses = 0, nativeEntries = 0;
+                    long pendingWriter = 0;
+                    _deferredMetadataForItem = false;
                     try
                     {
                         if (!_presenter._translation.CanRecordDeferred(slice.Items[index].Work!, _sliceResolver))
@@ -1423,7 +1496,17 @@ internal static unsafe partial class VulkanVideoPresenter
                             continue;
                         }
 
-                        segment ??= BeginSegment(index);
+                        if (segment is null)
+                        {
+                            _segmentFirstSequence = slice.Items[index].Sequence;
+                            segment = BeginSegment(index);
+                            segment.Requests.Graphics = slice.Items[0].Graphics;
+                            if (segment.Requests.Graphics) segment.Requests.ImageProof = new SliceImageValidationProof(_imageCache);
+                        }
+                        pendingMark = segment.Requests.PendingColorMetadataUses?.Count ?? 0;
+                        pendingWriter = segment.Requests.PendingMetadataWriter;
+                        nativeUses = segment.Requests.NativeColorUses.Count;
+                        nativeEntries = segment.Requests.NativeColorEntries.Count;
                         depthClearMark = segment.Requests.DepthClears.Count;
                         htileMarkCount = segment.Requests.HtileMarks.Count;
                         _itemSequence = slice.Items[index].Sequence;
@@ -1479,6 +1562,7 @@ internal static unsafe partial class VulkanVideoPresenter
                             segment.Requests.HtileMarks.RemoveRange(htileMarkCount, segment.Requests.HtileMarks.Count - htileMarkCount);
                         }
 
+                        DropPendingColorMetadata(segment!.Requests, pendingMark, pendingWriter, nativeUses, nativeEntries);
                         segment!.SerialReason = serial.Message;
                         segment.StopsRecording = !serial.Resumable;
                         Interlocked.Increment(ref _serialReasons.GetOrAdd(serial.Message, static _ => new StrongBox<long>()).Value);
@@ -1620,6 +1704,9 @@ internal static unsafe partial class VulkanVideoPresenter
 
             segment.Buffer = _workerBuffer;
             segment.DrawCount = _sliceDrawCount;
+            var requests = segment.Requests;
+            if (segment.Count != 0 && requests.Graphics && requests.Buffers.Count >= 2)
+                (requests.BufferReadPlan ??= new()).Build(requests.Buffers);
             slice.Segments.Enqueue(segment);
             slice.Progress.Set();
         }
@@ -1830,7 +1917,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private long _segmentStartExecuted;
 
-        private void StopBeforePendingMetadataWrite(in ImageRequest request, CachedImage? image)
+        private void StopBeforePendingMetadataWrite(in ImageRequest request, CachedImage? image, ResourceSlotIdentifier identifier = default)
         {
             if (!_worker || !StopBeforeMetadataWrites)
             {
@@ -1842,6 +1929,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 image is null ? 0 : LatestPendingMetadataWrite(thread, image.Description));
             if (writer != 0)
             {
+                if (writer < _segmentFirstSequence && TryDeferPendingColorMetadata(identifier, image, request, writer)) return;
                 throw new SerialRequiredException("pending metadata write", resumable: false, restAfter: writer);
             }
         }
@@ -1957,7 +2045,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     $"The color target backing does not match its request: address=0x{target.Address:X16} backingSamples={image.Backing.Samples} samples={target.Resolution.Samples}.");
             }
 
-            StopBeforePendingMetadataWrite(target.Request, image);
+            StopBeforePendingMetadataWrite(target.Request, image, target.ImageIdentifier);
             target.View = view;
             target.Image = image;
             Requests.AddImage(new ImageSliceUse(target.ImageIdentifier, image, target.Request));
@@ -1966,24 +2054,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 new SubresourceRange(range.BaseLevel, range.LevelCount, range.BaseLayer, range.LayerCount), BeginBatchedGuestStateCommands());
             target.Clear = false;
             target.ClearValue = default;
-            var description = target.Request.Description;
-            if (description.Metadata.Kind == MetadataKind.Dcc && description.Metadata.Range.Size == 0)
-            {
-                var metadataAddress = description.Metadata.Range.Address;
-                for (uint layer = 0; layer < range.LayerCount; layer++)
-                {
-                    if (_imageCache.IsMetadataCleared(metadataAddress, range.BaseLayer + layer))
-                    {
-                        throw Serial("pending dcc clear");
-                    }
-
-                    if (description.DccSliceSize != 0 &&
-                        _imageCache.TryReadGuestDccClear(metadataAddress, description.DccSliceSize, range.BaseLayer + layer, out _, out _))
-                    {
-                        throw Serial("guest dcc clear");
-                    }
-                }
-            }
+            if (PendingColorTargetDccClear(_imageCache, target.Request) is { } pending) throw Serial(pending);
 
             _attachments.Add((target.ImageIdentifier, target.Request, view, image));
         }
@@ -2172,7 +2243,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var image = Image(imageIdentifier);
-            StopBeforePendingMetadataWrite(request, image);
+            StopBeforePendingMetadataWrite(request, image, imageIdentifier);
             Requests.AddImageUse(imageIdentifier, image, request);
             return view;
         }

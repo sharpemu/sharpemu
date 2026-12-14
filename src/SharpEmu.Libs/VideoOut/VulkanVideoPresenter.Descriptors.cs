@@ -2478,7 +2478,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     if (_worker)
                     {
-                        StopBeforePendingMetadataWrite(binding.Request, binding.CachedImage);
+                        StopBeforePendingMetadataWrite(binding.Request, binding.CachedImage, binding.ImageIdentifier);
                         Requests.AddImageUse(binding.ImageIdentifier, binding.CachedImage, binding.Request);
                     }
 
