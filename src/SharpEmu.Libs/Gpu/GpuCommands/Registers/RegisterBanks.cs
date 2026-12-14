@@ -468,7 +468,10 @@ public sealed class RegisterBanks
         MarkWritten(RegisterStamps.AllBits);
     }
 
-    public void ApplyContextState(ContextStateOperation operation)
+    public void ApplyContextState(ContextStateOperation operation) => ApplyContextState(operation, default);
+
+    // Only the interpreter uses a stamp frame. Its writers detach shared parts before mutation.
+    internal void ApplyContextState(ContextStateOperation operation, Span<ulong> frame)
     {
         var previousViewport = Context.ScreenViewport.Primary;
         switch (operation)
@@ -478,7 +481,7 @@ public sealed class RegisterBanks
                 CompositeDepthSizeXy = null;
                 break;
             case ContextStateOperation.Push:
-                Push();
+                Push(frame);
                 break;
             case ContextStateOperation.Pop:
                 if (_savedContext is null)
@@ -487,12 +490,18 @@ public sealed class RegisterBanks
                 }
 
                 OwnContext(_savedContext);
+                if (!frame.IsEmpty)
+                {
+                    // An earlier draw can still refer to the restored bank.
+                    _contextShared = true;
+                    frame.CopyTo(_stamps[..frame.Length]);
+                }
                 CompositeDepthSizeXy = _savedCompositeDepthSizeXy;
                 _savedContext = null;
                 _savedCompositeDepthSizeXy = null;
                 break;
             case ContextStateOperation.PushClear:
-                Push();
+                Push(frame);
                 OwnContext(new ContextRegisters());
                 CompositeDepthSizeXy = null;
                 break;
@@ -500,7 +509,8 @@ public sealed class RegisterBanks
                 throw Fatal($"The context state operation is unknown: operation={(uint)operation}.");
         }
 
-        MarkWritten(RegisterStamps.ContextBits);
+        if (frame.IsEmpty || operation is ContextStateOperation.Clear or ContextStateOperation.PushClear)
+            MarkWritten(RegisterStamps.ContextBits);
         if (Rendering.RenderTrace.Enabled)
         {
             var currentViewport = Context.ScreenViewport.Primary;
@@ -510,14 +520,15 @@ public sealed class RegisterBanks
         }
     }
 
-    private void Push()
+    private void Push(Span<ulong> frame)
     {
         if (_savedContext is not null)
         {
             throw Fatal("The context state is already pushed.");
         }
 
-        _savedContext = Context.Copy();
+        _savedContext = frame.IsEmpty ? Context.Copy() : ShareContext();
+        _stamps[..frame.Length].CopyTo(frame);
         _savedCompositeDepthSizeXy = CompositeDepthSizeXy;
     }
 }

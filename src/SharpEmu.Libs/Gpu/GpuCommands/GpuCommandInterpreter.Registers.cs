@@ -14,6 +14,63 @@ public sealed partial class GpuCommandInterpreter
 
     private readonly uint[] _contextValues = new uint[RegisterBankLayout.ContextRegisterCount];
     private readonly bool[] _contextKnown = new bool[RegisterBankLayout.ContextRegisterCount];
+    private readonly ulong[] _contextStamps = new ulong[(int)RegisterStamp.ContextDynamic + 1];
+    private uint[]? _pushedValues;
+    private bool[]? _pushedKnown;
+
+    // Save packet values and write stamps with the same bank as the typed state.
+    private void ApplyContextOperation(ContextStateOperation operation)
+    {
+        TypedRegisters.ApplyContextState(operation, _contextStamps);
+        if (operation is ContextStateOperation.Push or ContextStateOperation.PushClear)
+        {
+            _contextValues.CopyTo(_pushedValues ??= new uint[_contextValues.Length], 0);
+            _contextKnown.CopyTo(_pushedKnown ??= new bool[_contextKnown.Length], 0);
+        }
+
+        if (operation == ContextStateOperation.Pop)
+        {
+            _pushedValues!.CopyTo(_contextValues, 0);
+            _pushedKnown!.CopyTo(_contextKnown, 0);
+        }
+        else if (operation != ContextStateOperation.Push)
+        {
+            LoadContextDefaults();
+        }
+    }
+
+    private void LoadContextDefaults()
+    {
+        ClearShadow.Values.CopyTo(_contextValues, 0);
+        ClearShadow.Valid.CopyTo(_contextKnown, 0);
+    }
+
+    private static class ClearShadow
+    {
+        internal static readonly uint[] Values = new uint[RegisterBankLayout.ContextRegisterCount];
+        internal static readonly bool[] Valid = new bool[RegisterBankLayout.ContextRegisterCount];
+
+        static ClearShadow()
+        {
+            // Test the reset encoding once. Some zero writes also set presence bits or depend on other registers.
+            var reset = new ContextRegisters();
+            Values[ContextRegisterOffset.VgtMultiPrimIbResetIndex] = reset.PrimitiveResetIndex;
+            Values[ContextRegisterOffset.DbDepthBoundsMax] = BitConverter.SingleToUInt32Bits(reset.DepthBoundsMax);
+            Values[ContextRegisterOffset.PaSuLineCntl] = (uint)(reset.LineWidth * 8);
+            Values[ContextRegisterOffset.DbCountControl] = reset.DepthCountControl;
+            Valid[ContextRegisterOffset.DbCountControl] = true;
+            var scratch = new RegisterBanks(message => new InvalidOperationException(message));
+            for (uint i = 0; i < Valid.Length; i++)
+            {
+                if (Valid[i] || RegisterWriteTable.ContextIndirect[i] is not { } write ||
+                    i is >= ContextRegisterOffset.PaClUserClipPlane0X and <= ContextRegisterOffset.PaClUserClipPlane5W)
+                    continue;
+                write(scratch, i, Values[i]);
+                Valid[i] = RegisterContent.SameContext(scratch.Context, reset);
+                if (!Valid[i]) scratch.Reset();
+            }
+        }
+    }
 
     private static int _contextTableSkipWarnings;
     private static readonly bool TraceRegisterTables =

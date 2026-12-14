@@ -75,6 +75,29 @@ public sealed class GpuCommandInterpreterRegisterTests
         Assert.Contains("centroid priority packet", fatal.Message);
     }
 
+    [Theory]
+    [InlineData(ContextStateOperation.Push)]
+    [InlineData(ContextStateOperation.PushClear)]
+    public void PopRestoresTheSharedBankAndItsWriteStamps(ContextStateOperation operation)
+    {
+        var runner = new StreamRunner();
+        var banks = runner.Interpreter.TypedRegisters;
+        uint[] State(ContextStateOperation op) => StreamRunner.CustomPacket(Nop, PacketCustomCode.ContextState, (uint)op, 0);
+        uint[] Mask(uint value) => StreamRunner.Packet(PacketOpcode.SetContextRegister, ContextRegisterOffset.CbTargetMask, value);
+        runner.Run(Mask(15));
+        var (bank, stamp) = (banks.Context, banks.ContextStamp);
+        runner.Run(State(operation));
+        Assert.Equal(operation == ContextStateOperation.Push, stamp == banks.ContextStamp);
+        runner.Run(Mask(1));
+        runner.Run(State(ContextStateOperation.Pop));
+        runner.Host.WriteWords(Table, Pairs((ContextRegisterOffset.CbTargetMask, 15)));
+        runner.Run(Table5(PacketOpcode.SetContextRegisterIndirect, Table, 1));
+        Assert.Same(bank, banks.Context);
+        Assert.Equal(stamp, banks.ContextStamp);
+        runner.Run(Mask(2));
+        Assert.Equal(15u, bank.RenderTargetMask);
+    }
+
     [Fact]
     public void TypedBanks_FollowTheContextStateAndTheReset()
     {
