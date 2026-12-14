@@ -258,6 +258,23 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
         }
     }
 
+    // The owner of the range retired and its pages went back to the CPU: the next owner's buffer holds none of the
+    // shadows' bytes, so its first upload of each page must be whole.
+    public void DropShadows(ulong address, ulong size)
+    {
+        if (!Enabled || Volatile.Read(ref _trackedCount) == 0 || size == 0)
+            return;
+
+        lock (_lock)
+        {
+            if (_shadows.Count == 0)
+                return;
+
+            for (var page = address & ~PageMask; page < address + size; page += PageBytes)
+                DropShadow(page);
+        }
+    }
+
     // Guest memory just received downloaded bytes: they are what the CPU sees now, not a CPU change to upload.
     public void NoteDownloaded(ulong address, ReadOnlySpan<byte> bytes)
     {

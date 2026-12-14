@@ -2122,6 +2122,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             else
             {
                 _tracker.UntrackMemory(buffer.RangeBegin, buffer.RangeSize);
+                _storeDiff.DropShadows(buffer.RangeBegin, buffer.RangeSize);
                 DeleteBuffer(bufferIdentifier);
             }
 
@@ -3192,6 +3193,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         _tracker.ClearGpuDirtyPages(buffer.RangeBegin, buffer.RangeSize);
 
         _tracker.UntrackMemory(buffer.RangeBegin, buffer.RangeSize);
+        _storeDiff.DropShadows(buffer.RangeBegin, buffer.RangeSize);
         Unregister(bufferIdentifier);
         CompleteRetirementAfterSubmittedWork(bufferIdentifier);
     }

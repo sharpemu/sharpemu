@@ -142,5 +142,48 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
         Assert.Equal(template, harness.ReadBack(buffer, offset + 0x100, 20));
         harness.Shutdown();
     }
+
+    // A shadow describes one owner's buffer. The collector retires an owner and gives its pages back to the CPU;
+    // the next owner of the page starts with memory that holds none of the shadow's bytes, so its first upload must be
+    // whole. Diffed against the old shadow, the record's template (unchanged since) would never reach it.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ANewOwnerOfARetiredPageReceivesTheWholePage(bool reportedPagesDownload)
+    {
+        if (_vulkan is null) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var record = address + 0x100;
+        byte[] template = [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        var (old, oldOffset) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+
+        harness.Write(record, template);
+        harness.Cache.InvalidateMemory(record, 20);
+        // Reported beyond the record's page, the owner holds GPU-written pages and retires through a download.
+        harness.Worker.Run(() => harness.Cache.NoteDeviceAddressWrites(address, reportedPagesDownload ? Page : StoreDiffUploads.PageBytes));
+        harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+        Assert.Equal(1, harness.Cache.ShadowPages);
+
+        // Memory a later buffer may reuse holds the allocator's fill; then the owner retires and the range goes back to
+        // the CPU.
+        harness.Worker.Run(() => old.Fill(oldOffset + 0x100, 0x100, 0x81818181));
+        harness.Cache.SetCollectionThresholds(1, reportedPagesDownload ? 1UL : ulong.MaxValue);
+        harness.Worker.Run(() =>
+        {
+            for (var tick = 0; tick < 161 && harness.Cache.BufferCount != 0; tick++)
+            {
+                harness.Cache.RunGarbageCollector();
+                harness.Scheduler.Finish();
+            }
+        });
+        Assert.Equal(0, harness.Cache.BufferCount);
+        Assert.True(template.AsSpan().SequenceEqual(harness.Read(record, 20)), "guest memory lost the template");
+        harness.Cache.SetCollectionThresholds(ulong.MaxValue, ulong.MaxValue);
+
+        var (buffer, offset) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+        Assert.Equal(template, harness.ReadBack(buffer, offset + 0x100, 20));
+        harness.Shutdown();
+    }
 }
 
