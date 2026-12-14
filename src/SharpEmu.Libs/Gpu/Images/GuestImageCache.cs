@@ -519,6 +519,17 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             {
                 result = ReplaceCompressedForStorage(request.Description, result);
             }
+            // A view of the blocks of one level and layer inside the compressed image (an encoder's output) is a view of the
+            // image only when the image can give it: Vulkan views blocks one level and one layer at a time, and a storage
+            // view needs storage usage. Otherwise the request keeps its own image, as before such views were matched.
+            else if ((viewMip >= 0 || viewLayer >= 0) && resolved.Description.ViewsBlocksOf(request.Description) &&
+                     (request.Description.IsBlock || (request.Role == ImageRole.StorageImage && (resolved.Backing.Usage & ImageUsageFlags.StorageBit) == 0) ||
+                      request.View.LevelCount > 1 || request.View.LayerCount > 1))
+            {
+                result = ResourceSlotIdentifier.Invalid;
+                viewMip = -1;
+                viewLayer = -1;
+            }
         }
 
         if (result.IsValid && request.Role == ImageRole.ColorTarget)

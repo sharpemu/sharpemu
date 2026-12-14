@@ -696,7 +696,13 @@ public sealed unsafe partial class CachedImage
         var width = Math.Max(Backing.Extent.Width >> (int)mip, 1);
         var height = Math.Max(Backing.Extent.Height >> (int)mip, 1);
         var depth = Math.Max(Backing.Extent.Depth >> (int)mip, 1);
-        if (width != source.Backing.Extent.Width || height != source.Backing.Extent.Height)
+        // An uncompressed image of a compressed level's blocks (ImageDescription.ViewsBlocksOf) matches it in blocks. Vulkan
+        // measures a copy between the two classes in the source's texels.
+        var blockView = Description.IsBlock != source.Description.IsBlock;
+        var shift = blockView && Description.IsBlock ? 2 : 0;
+        var sourceShift = blockView && source.Description.IsBlock ? 2 : 0;
+        if ((width + (1u << shift) - 1) >> shift != (source.Backing.Extent.Width + (1u << sourceShift) - 1) >> sourceShift ||
+            (height + (1u << shift) - 1) >> shift != (source.Backing.Extent.Height + (1u << sourceShift) - 1) >> sourceShift)
         {
             throw SubmissionScheduler.Fatal($"The mip copy source extent does not match the target mip: source={source.Backing.Extent.Width}x{source.Backing.Extent.Height} mip={width}x{height}.");
         }
@@ -721,7 +727,7 @@ public sealed unsafe partial class CachedImage
             {
                 SrcSubresource = new ImageSubresourceLayers(aspect, 0, 0, sourceLayers),
                 DstSubresource = new ImageSubresourceLayers(aspect, mip, layer, destinationLayers),
-                Extent = new Extent3D(width, height, depth),
+                Extent = blockView ? new Extent3D(source.Backing.Extent.Width, source.Backing.Extent.Height, depth) : new Extent3D(width, height, depth),
             };
         }
 

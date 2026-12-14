@@ -209,13 +209,20 @@ public struct ImageDescription
         return -1;
     }
 
-    // Return the matching slice in the containing mip level, or -1 if none matches.
+    // An uncompressed image whose texels are as large as a compressed image's blocks, or the other way round: a GPU texture
+    // encoder writes the blocks of one level and layer of a compressed image through such an image.
+    public readonly bool ViewsBlocksOf(in ImageDescription other) =>
+        IsBlock != other.IsBlock && Samples == other.Samples && BytesPerBlock == other.BytesPerBlock;
+
+    // Return the matching slice in the containing mip level, or -1 if none matches. A view of the other block class is
+    // compared in blocks: a compressed side states its extent, pitch and height in texels.
     public readonly int FindMatchingArraySlice(in ImageDescription container, int mip)
     {
         // A view inside another image's chain is found by guest level; an image holding only the
         // resident tail of its chain numbers its levels from another one, so it never matches.
+        var blockView = ViewsBlocksOf(container);
         if (FirstLevel != 0 || container.FirstLevel != 0 ||
-            !IsCompatible(container) || TileMode != container.TileMode || Type != container.Type || IsVolume ||
+            !(IsCompatible(container) || blockView) || TileMode != container.TileMode || Type != container.Type || IsVolume ||
             Resources.Levels != 1 || Resources.Layers == 0 || container.Resources.Layers == 0 || mip < 0 ||
             (uint)mip >= container.Resources.Levels || container.Resources.Levels > MaxLevels ||
             !IsValidRange(Data) || !IsValidRange(container.Data) || Data.Address < container.Data.Address || Data.End > container.Data.End)
@@ -230,8 +237,12 @@ public struct ImageDescription
         }
 
         var layout = container.MipLayout[mip];
-        if (Extent.Width != Math.Max(container.Extent.Width >> mip, 1) || Extent.Height != Math.Max(container.Extent.Height >> mip, 1) ||
-            Extent.Depth != container.Extent.Depth || MipLayout[0].Pitch != layout.Pitch || MipLayout[0].Height != layout.Height ||
+        var shift = blockView && IsBlock ? 2 : 0;
+        var containerShift = blockView && container.IsBlock ? 2 : 0;
+        if (Blocks(Extent.Width, shift) != Blocks(Math.Max(container.Extent.Width >> mip, 1), containerShift) ||
+            Blocks(Extent.Height, shift) != Blocks(Math.Max(container.Extent.Height >> mip, 1), containerShift) ||
+            Extent.Depth != container.Extent.Depth || MipLayout[0].Pitch >> shift != layout.Pitch >> containerShift ||
+            MipLayout[0].Height >> shift != layout.Height >> containerShift ||
             layout.Size == 0 || layout.Size % container.Resources.Layers != 0 ||
             container.Data.Size % container.Resources.Layers != 0 || Data.Size % Resources.Layers != 0)
         {
@@ -262,6 +273,8 @@ public struct ImageDescription
 
         return (int)layer;
     }
+
+    private static uint Blocks(uint texels, int shift) => (texels + (1u << shift) - 1) >> shift;
 
     public readonly bool IsSupportedDepthTarget
     {
