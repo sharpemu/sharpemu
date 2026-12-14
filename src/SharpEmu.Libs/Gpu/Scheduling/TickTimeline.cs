@@ -6,11 +6,15 @@ namespace SharpEmu.Libs.Gpu.Scheduling;
 public sealed class TickTimeline
 {
     private readonly IGpuTickDevice _device;
+    private readonly Action<ulong>? _ensureSubmitted;
     private ulong _gpuTick;
     private ulong _lastSubmittedTick;
     private ulong _currentTick = 1;
 
     public TickTimeline(IGpuTickDevice device) => _device = device;
+
+    internal TickTimeline(IGpuTickDevice device, Action<ulong> ensureSubmitted) : this(device) =>
+        _ensureSubmitted = ensureSubmitted;
 
     public ulong CurrentTick => Volatile.Read(ref _currentTick);
 
@@ -50,6 +54,7 @@ public sealed class TickTimeline
             return;
         }
 
+        if (tick < CurrentTick && tick > LastSubmittedTick) _ensureSubmitted?.Invoke(tick);
         RefreshCompletedTick();
         if (IsTickComplete(tick))
         {

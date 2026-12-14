@@ -55,6 +55,7 @@ internal static partial class VulkanVideoPresenter
 
         internal sealed class Item
         {
+            public volatile bool EndsBurst;
             public Kind Kind;
             public bool IsDraw;
             public AgcExports.DeferredWork? Work;
@@ -361,6 +362,22 @@ internal static partial class VulkanVideoPresenter
         public void PostWordCopy(ulong address, byte[] data, int length, bool pooled) =>
             PostStore(address, data, length, kernel: true, pooled: pooled, wordCopy: true);
 
+        private readonly Item?[] _lastLabels = new Item?[CommandStreamQueue.QueueCount];
+        private ulong _labelQueues;
+
+        // A label that already retired simply misses the hint. The consumer alone
+        // decides whether to submit and always publishes the store in stream order.
+        private void MarkBurstEnds()
+        {
+            while (_labelQueues != 0)
+            {
+                var queue = System.Numerics.BitOperations.TrailingZeroCount(_labelQueues);
+                _labelQueues &= _labelQueues - 1;
+                _lastLabels[queue]!.EndsBurst = true;
+                _lastLabels[queue] = null;
+            }
+        }
+
         private void PostStore(ulong address, byte[] data, int length, bool kernel, bool pooled, bool wordCopy = false)
         {
             EnsureProducerThread();
@@ -370,6 +387,12 @@ internal static partial class VulkanVideoPresenter
                 Large = PendingStorePages.IsLarge(address, (ulong)length),
                 Label = wordCopy ? "WordCopy" : kernel ? "KernelStore" : "Store",
             };
+            var queue = GpuCommandInterpreter.PostingLabelQueue - 1;
+            if ((uint)queue < CommandStreamQueue.QueueCount && !kernel && !wordCopy)
+            {
+                _lastLabels[queue] = item;
+                _labelQueues |= 1UL << queue;
+            }
             lock (_writeLock)
             {
                 _pendingWrites.Enqueue(item);
@@ -1491,6 +1514,7 @@ internal static partial class VulkanVideoPresenter
                         // The store can be an end-of-pipe label that tells the guest earlier GPU writes are done. Their
                         // pages must block CPU reads before it lands, not only at the next submission.
                         _presenter._bufferCache.ApplyPendingGpuProtections();
+                        if (item.EndsBurst) _presenter.SubmitBurst();
                         ApplyWrite(item);
                         // Earlier stream items may have registered keys since the copy was posted.
                         if (item.WordCopy) _presenter._imageCache.NoteMetadataCopy(item.Address, (ulong)item.Length);
@@ -1652,6 +1676,7 @@ internal static partial class VulkanVideoPresenter
                     {
                         case SliceResult.NoWork:
                             _producerState = ProducerIdle;
+                            MarkBurstEnds();
                             _ = _queue.WaitForWork(8);
                             if (tally)
                             {
@@ -1697,6 +1722,7 @@ internal static partial class VulkanVideoPresenter
         // retry interval without progress.
         private void WaitBlocked(ref long lastProgress)
         {
+            MarkBurstEnds();
             var remaining = RetryTicks - (Stopwatch.GetTimestamp() - lastProgress);
             if (remaining <= 0)
             {

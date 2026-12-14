@@ -8,7 +8,7 @@ using Silk.NET.Vulkan;
 
 namespace SharpEmu.Libs.Gpu.Scheduling;
 
-public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
+public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
 {
     internal static Action<string> OnFatal = message => Environment.FailFast(message);
 
@@ -22,7 +22,8 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
         Closed,
     }
 
-    private readonly record struct TickWork(Action Callback, ulong Tick, bool MemoryPublication = false, bool Presentation = false);
+    private readonly record struct TickWork(Action Callback, ulong Tick, bool MemoryPublication = false, bool Presentation = false,
+        bool PriorityAction = false);
     private readonly record struct ParkedWork(Action Callback, long Generation, ulong Tick = 0, bool MemoryPublication = false);
     private readonly record struct SubmissionTraceEntry(ulong Tick, uint Op, ulong SubmitId,
         uint Arg0, uint Arg1, uint Arg2, uint Arg3, ulong Arg4);
@@ -44,6 +45,10 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
     private readonly object _operationLock = new();
     private readonly Thread _priorityThread;
     private int _presentationCompletions;
+    private int _priorityActions;
+    private ulong _coalescedWake;
+    // Only the presenter's idempotent wake qualifies. Other completion delegates observe every tick.
+    internal bool CompletionOnlyWakesRenderer { get; init; }
     private bool _priorityActive;
     private ulong _priorityActiveTick;
     private OperationState _state = OperationState.Open;
@@ -57,8 +62,12 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
     private ulong _pendingTailTick;
     private ulong _enqueueSequence;
     private const int MaxDeferredSubmissions = 8;
-    private readonly List<nint> _deferredBuffers = new();
-    private readonly List<ulong> _deferredTicks = new();
+    private static readonly long PrefixAge = (System.Diagnostics.Stopwatch.Frequency * 850L + 999_999) / 1_000_000;
+    private ulong _prefixEnd;
+    internal bool SubmitWorkerAvailable => _submitWorker is not { } worker || worker.HandedThrough <= _timeline.LastSubmittedTick;
+    private List<nint> _deferredBuffers = new();
+    private List<ulong> _deferredTicks = new();
+    private readonly int[] _deferredEnds = new int[MaxDeferredSubmissions];
     private static long _deferredSubmissions;
     private static long _batchedSubmissions;
     private const int TickLedgerSize = 4096;
@@ -97,9 +106,9 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
         Volatile.Write(ref _ledgerTicks[slot], tick);
     }
 
-    private void NoteDeferredSubmitted(long now)
+    private void NoteDeferredSubmitted(List<ulong> ticks, long now)
     {
-        foreach (var tick in _deferredTicks)
+        foreach (var tick in ticks)
         {
             var slot = tick % TickLedgerSize;
             if (Volatile.Read(ref _ledgerTicks[slot]) != tick)
@@ -128,7 +137,7 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
         _prepareSubmit = prepareSubmit;
         _submitted = submitted;
         _completed = completed;
-        _timeline = new TickTimeline(device);
+        _timeline = new TickTimeline(device, EnsureSubmitted);
         _command = new RecordingBuffer(this, device, rendering);
         _priorityThread = new Thread(RunPriorityWorker) { IsBackground = true, Name = "SharpEmu GPU priority" };
         _priorityThread.Start();
@@ -149,7 +158,14 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
         }
     }
 
-    internal object QueueGate => _device.QueueGate;
+    internal object QueueGate
+    {
+        get
+        {
+            WaitForHandedOffSubmissions();
+            return _device.QueueGate;
+        }
+    }
     public ulong CurrentTick => _timeline.CurrentTick;
 
     public ulong CompletedTick => _timeline.CompletedTick;
@@ -206,8 +222,8 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
     public void Dispose()
     {
         Volatile.Write(ref _disposeRequested, true);
-        Shutdown();
-        DisposeDeviceOnceClosed();
+        try { Shutdown(); }
+        finally { DisposeDeviceOnceClosed(); }
     }
 
     private void DisposeDeviceOnceClosed()
@@ -222,6 +238,8 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
             _deviceDisposed = true;
         }
 
+        // Failure abandons the rejected ticks. Only previously accepted driver work can still use the device.
+        if (_deferredSubmitFailure is not null) _timeline.Wait(_timeline.LastSubmittedTick);
         _device.Dispose();
     }
 
@@ -262,20 +280,38 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
             }
         }
 
-        if (!_command.IsInvalid)
+        try
         {
-            Submit();
+            if (!_command.IsInvalid) Submit();
+            else SubmitDeferred();
+            _timeline.Wait(CurrentTick - 1);
+            RunCompletedOperations();
+            WaitForAllPriorityOperations();
+        }
+        catch when (_deferredSubmitFailure is not null)
+        {
+            CloseWorkers(abandon: true);
+            throw;
         }
 
-        _timeline.Wait(CurrentTick - 1);
-        RunCompletedOperations();
-        WaitForAllPriorityOperations();
+        CloseWorkers(abandon: false);
+    }
+
+    private void CloseWorkers(bool abandon)
+    {
         lock (_operationLock)
         {
+            if (abandon)
+            {
+                _pending.Clear();
+                _parked.Clear();
+                _priority.Clear();
+            }
             _stopRequested = true;
             Monitor.PulseAll(_operationLock);
         }
 
+        _submitWorker?.Stop();
         _priorityThread.Join();
         lock (_operationLock)
         {
@@ -298,6 +334,7 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
 
     public void Begin(SubmissionContext context)
     {
+        ThrowIfDeferredSubmitFailed();
         lock (_operationLock)
         {
             if (_state != OperationState.Open)
@@ -358,6 +395,7 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
 
     public ulong FlushDeferred(ReadOnlySpan<RecordingBuffer> trailing)
     {
+        ThrowIfDeferredSubmitFailed();
         if (_command.IsInvalid)
         {
             throw Fatal("Cannot submit without a command buffer that is recording.");
@@ -382,14 +420,19 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
         ulong tick;
         lock (_operationLock)
         {
-            lock (_device.QueueGate)
-            {
-                tick = _timeline.ReserveTick();
-            }
+            // Reservation does not touch the driver queue, which can still be submitting the previous batch.
+            tick = _timeline.ReserveTick();
 
-            if (_completed is { } completed)
+            // The first callback can wake the renderer for the whole batch. Only
+            // coalesce idempotent wakes and never cross an explicit priority action.
+            if (CompletionOnlyWakesRenderer && _deferredTicks.Count != 0 && _priorityActions == 0)
+            {
+                _coalescedWake = tick;
+            }
+            else if (_completed is { } completed)
             {
                 var reserved = tick;
+                _coalescedWake = 0;
                 _priority.Enqueue(new TickWork(() => completed(reserved), reserved));
                 Monitor.Pulse(_operationLock);
             }
@@ -401,6 +444,7 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
             _deferredBuffers.Add(recording.Buffer);
         }
 
+        _deferredEnds[_deferredTicks.Count] = _deferredBuffers.Count;
         _deferredTicks.Add(tick);
         NoteReserved(tick, System.Diagnostics.Stopwatch.GetTimestamp(), submitted: false);
         _command.Submitted(tick);
@@ -411,10 +455,22 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
 
         _submitted?.Invoke(tick);
         Interlocked.Increment(ref _deferredSubmissions);
-        if (_deferredTicks.Count >= MaxDeferredSubmissions)
+        if (_deferredTicks.Count >= MaxDeferredSubmissions || tick == _prefixEnd)
         {
             _submitsAtLimit.Increment();
-            SubmitDeferred();
+            SendDeferredBatch();
+        }
+        else if (CompletionOnlyWakesRenderer && _prefixEnd == 0 && _deferredTicks.Count > 1 && SubmitWorkerAvailable &&
+                 CompletedTick < tick && tick - CompletedTick <= 16)
+        {
+            var first = _deferredTicks[0];
+            var oldest = ReservedAt(first);
+            if (oldest > 0 && ReservedAt(tick) - oldest >= PrefixAge)
+            {
+                // Keep the original batch boundary even after sending a closed prefix.
+                SendDeferredBatch();
+                _prefixEnd = first + MaxDeferredSubmissions - 1;
+            }
         }
 
         BeginNextCommandBuffer();
@@ -423,43 +479,63 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
 
     public void SubmitDeferred()
     {
+        SendDeferredBatch();
+        WaitForHandedOffSubmissions();
+    }
+
+    internal void SendBurst()
+    {
+        if (_deferredTicks.Count != 0 && SubmitWorkerAvailable) SendDeferredBatch();
+    }
+
+    private void SendDeferredBatch(ulong readbackTick = 0)
+    {
+        _prefixEnd = 0;
+        ThrowIfDeferredSubmitFailed();
         if (_deferredTicks.Count == 0)
         {
             return;
         }
 
-        var submit = new SubmitBundle();
-        var last = _deferredTicks[^1];
-        Span<nint> buffers = stackalloc nint[_deferredBuffers.Count];
-        CollectionsMarshal.AsSpan(_deferredBuffers).CopyTo(buffers);
-        bool submitted;
-        string failure;
+        WaitForHandedOffSubmissions();
+        var worker = _submitWorker;
+        if (worker is null)
+        {
+            worker = new DeferredSubmitWorker(this);
+            Volatile.Write(ref _submitWorker, worker);
+        }
+        // A waiting download can observe the end of its writer before the rest of
+        // the batch. The final tick still owns all later completion notifications.
+        var index = readbackTick == 0 ? -1 : _deferredTicks.IndexOf(readbackTick);
+        var split = index >= 0 && index < _deferredTicks.Count - 1;
         lock (_operationLock)
         {
-            lock (_device.QueueGate)
-            {
-                submit.AddSignal(_timeline.Handle, last);
-                submitted = _device.TrySubmit(buffers, submit, out failure);
-            }
-
-            if (submitted)
-            {
-                _timeline.NoteSubmitted(last);
-                NoteDeferredSubmitted(System.Diagnostics.Stopwatch.GetTimestamp());
-            }
+            if (split) QueueFinalWakeLocked();
+            else _coalescedWake = 0;
         }
+        worker.HandOff(split ? _deferredEnds[index] : 0, readbackTick);
+    }
 
-        if (!submitted)
+    internal void EnsureReadbackSubmitted(ulong tick)
+    {
+        if (_deferredTicks.Count > 1 && tick >= _deferredTicks[0] && tick < _deferredTicks[^1])
         {
-            throw Fatal($"vkQueueSubmit failed for the deferred buffers: {failure}, tick={last}");
+            SendDeferredBatch(tick);
+            WaitForHandedOffSubmissions(tick);
+            return;
         }
-
-        _deferredBuffers.Clear();
-        _deferredTicks.Clear();
+        EnsureSubmitted(tick);
     }
 
     public void EnsureSubmitted(ulong tick)
     {
+        ThrowIfDeferredSubmitFailed();
+        if (tick <= _timeline.LastSubmittedTick) return;
+        if (Volatile.Read(ref _submitWorker) is { } worker && tick <= worker.HandedThrough)
+        {
+            WaitForHandedOffSubmissions(tick);
+            return;
+        }
         if (_deferredTicks.Count != 0 && tick >= _deferredTicks[0])
         {
             _submitsEnsured.Increment();
@@ -481,6 +557,7 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
         {
             Submit();
         }
+        else SubmitDeferred();
 
         _timeline.Wait(CurrentTick - 1);
         BeginNextCommandBuffer();
@@ -541,9 +618,11 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
 
     public void RunCompletedOperations()
     {
+        ThrowIfDeferredSubmitFailed();
         _timeline.RefreshCompletedTick();
         for (;;)
         {
+            bool onlyWakes;
             TickWork operation;
             lock (_operationLock)
             {
@@ -555,9 +634,11 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
                 if (_publishingMemory && _pending.Peek().MemoryPublication) return;
 
                 operation = _pending.Dequeue();
+                onlyWakes = CompletionOnlyWakesRenderer && _priorityActions == 0 && !InsideTickCallback;
             }
 
-            WaitForPriorityOperations(operation.Tick);
+            if (onlyWakes) ThrowIfDeferredSubmitFailed();
+            else WaitForPriorityOperations(operation.Tick);
             if (operation.MemoryPublication)
             {
                 if (InsideTickCallback)
@@ -690,6 +771,14 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
         }
     }
 
+    private void QueueFinalWakeLocked()
+    {
+        var tick = _coalescedWake;
+        if (tick == 0) return;
+        _coalescedWake = 0;
+        _priority.Enqueue(new TickWork(() => _completed!(tick), tick));
+    }
+
     public void QueuePriorityCompletionAction(Action operation) => QueuePriorityCompletionAction(operation, presentation: false);
 
     internal void QueuePriorityCompletionAction(Action operation, bool presentation)
@@ -700,7 +789,9 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
             if (_state == OperationState.Open)
             {
                 if (presentation) _presentationCompletions++;
-                _priority.Enqueue(new TickWork(operation, CurrentTick, Presentation: presentation));
+                QueueFinalWakeLocked();
+                _priorityActions++;
+                _priority.Enqueue(new TickWork(operation, CurrentTick, Presentation: presentation, PriorityAction: true));
                 Monitor.Pulse(_operationLock);
                 return;
             }
@@ -724,13 +815,15 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
             throw Fatal("Cannot drain priority operations from the scheduler's own deferred callback.");
         }
 
+        EnsureSubmitted(CurrentTick - 1);
         lock (_operationLock)
         {
-            while (_priority.Count != 0 || _priorityActive)
+            while (_deferredSubmitFailure is null && (_priority.Count != 0 || _priorityActive))
             {
                 Monitor.Wait(_operationLock);
             }
         }
+        ThrowIfDeferredSubmitFailed();
     }
 
     public void WaitForPriorityOperations(ulong tick)
@@ -740,14 +833,16 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
             throw Fatal("Cannot wait for priority operations from the scheduler's own deferred callback.");
         }
 
+        EnsureSubmitted(Math.Min(tick, CurrentTick - 1));
         lock (_operationLock)
         {
-            while ((_priorityActive && _priorityActiveTick <= tick) ||
-                   (_priority.Count != 0 && _priority.Peek().Tick <= tick))
+            while (_deferredSubmitFailure is null && ((_priorityActive && _priorityActiveTick <= tick) ||
+                   (_priority.Count != 0 && _priority.Peek().Tick <= tick)))
             {
                 Monitor.Wait(_operationLock);
             }
         }
+        ThrowIfDeferredSubmitFailed();
     }
 
     // Uses the last completed tick read from the device; it does not query the device.
@@ -806,6 +901,7 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
     // buffers were ended by their recording threads and execute after the current buffer.
     public ulong Submit(SubmitBundle? bundle = null, ReadOnlySpan<RecordingBuffer> trailing = default)
     {
+        WaitForHandedOffSubmissions();
         var submit = bundle == null ? new SubmitBundle() : new SubmitBundle(bundle);
         if (_command.IsInvalid)
         {
@@ -818,6 +914,7 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
             throw Fatal($"The submission exceeds its capacity: waits={submit.WaitCount} signals={submit.SignalCount}.");
         }
 
+        _prefixEnd = 0;
         var deferred = _deferredBuffers.Count;
         Span<nint> buffers = stackalloc nint[deferred + 1 + trailing.Length];
         CollectionsMarshal.AsSpan(_deferredBuffers).CopyTo(buffers);
@@ -854,15 +951,16 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
                 if (deferred != 0)
                 {
                     _submitsFolded.Increment();
-                    NoteDeferredSubmitted(now);
+                    NoteDeferredSubmitted(_deferredTicks, now);
                 }
             }
 
+            _coalescedWake = 0;
             if (submitted && _completed is { } completed)
             {
                 _priority.Enqueue(new TickWork(() => completed(tick), tick));
-                Monitor.Pulse(_operationLock);
             }
+            if (submitted) Monitor.PulseAll(_operationLock);
         }
 
         if (submitted && deferred != 0)
@@ -917,12 +1015,14 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
             TickWork operation;
             lock (_operationLock)
             {
-                while (!_stopRequested && _priority.Count == 0)
+                // A reserved tick can still be in the owner's batch or waiting on the submit thread.
+                while (!_stopRequested && _deferredSubmitFailure is null &&
+                       (_priority.Count == 0 || _priority.Peek().Tick > _timeline.LastSubmittedTick))
                 {
                     Monitor.Wait(_operationLock);
                 }
 
-                if (_stopRequested)
+                if (_stopRequested || _deferredSubmitFailure is not null)
                 {
                     return;
                 }
@@ -947,6 +1047,7 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
             lock (_operationLock)
             {
                 if (operation.Presentation) _presentationCompletions--;
+                if (operation.PriorityAction) _priorityActions--;
                 _priorityActive = false;
                 _priorityActiveTick = 0;
                 Monitor.PulseAll(_operationLock);

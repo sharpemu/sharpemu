@@ -2774,7 +2774,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
 
         var busy = false;
-        if (copies.Count != 0 && allowPending && TryBeginDownloadAsync(copies, out var ticket, out var writeTicks, out busy))
+        if (copies.Count != 0 && allowPending && TryBeginDownloadAsync(copies, out var ticket, out var writeTicks, out busy,
+            guestRead: !isWrite && source == GuestMemoryProfile.ReadbackSource.StoreDownload))
         {
             foreach (var copy in copies)
             {
@@ -3460,7 +3461,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         GuestReadbackFrameAge[(int)Math.Clamp(age, 0, GuestReadbackFrameAge.Length - 1)].Increment();
     }
 
-    private bool TryBeginDownloadAsync(List<DownloadPiece> copies, out VulkanAsyncReadback.Ticket ticket, out ulong[] writeTicks, out bool busy)
+    private bool TryBeginDownloadAsync(List<DownloadPiece> copies, out VulkanAsyncReadback.Ticket ticket, out ulong[] writeTicks,
+        out bool busy, bool guestRead = false)
     {
         ticket = null!;
         writeTicks = [];
@@ -3499,7 +3501,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
         else
         {
-            _scheduler.EnsureSubmitted(waitTick);
+            if (guestRead) _scheduler.EnsureReadbackSubmitted(waitTick);
+            else _scheduler.EnsureSubmitted(waitTick);
         }
 
         var pieces = new ReadbackPiece[copies.Count];

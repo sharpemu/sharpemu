@@ -63,7 +63,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 this,
                 PrepareSubmission,
                 CompleteGuestSubmission,
-                _ => WakeRenderThread());
+                _ => WakeRenderThread()) { CompletionOnlyWakesRenderer = true };
         }
 
         private void PrepareSubmission(SubmitBundle bundle)

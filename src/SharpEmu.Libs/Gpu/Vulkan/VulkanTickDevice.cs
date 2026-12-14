@@ -198,7 +198,21 @@ internal sealed unsafe class VulkanTickDevice : IGpuTickDevice
         return pool;
     }
 
-    public bool TrySubmit(ReadOnlySpan<nint> buffers, SubmitBundle bundle, out string failure)
+    public bool TrySubmit(ReadOnlySpan<nint> buffers, SubmitBundle bundle, out string failure) =>
+        TrySubmit(buffers, bundle, markProfile: true, out failure);
+
+    public void PrepareWorkerSubmit(ReadOnlySpan<nint> buffers)
+    {
+        // These entries belong to the recording thread. A buffer cannot be collected or reused
+        // before its accepted timeline signal completes, even if it is marked here before submit.
+        if (CommandProfile is not { } profile) return;
+        foreach (var buffer in buffers) profile.MarkSubmitted(buffer);
+    }
+
+    public bool TrySubmitOnWorker(ReadOnlySpan<nint> buffers, SubmitBundle bundle, out string failure) =>
+        TrySubmit(buffers, bundle, markProfile: false, out failure);
+
+    private bool TrySubmit(ReadOnlySpan<nint> buffers, SubmitBundle bundle, bool markProfile, out string failure)
     {
         fixed (ulong* waitSemaphores = bundle.WaitSemaphores)
         fixed (ulong* waitTicks = bundle.WaitTicks)
@@ -256,14 +270,25 @@ internal sealed unsafe class VulkanTickDevice : IGpuTickDevice
                 Diagnostics.SubmitSiteTally.Note();
             }
 
-            var result = _vk.QueueSubmit2(_queue, 1, &submitInfo, default);
-            if (result == Result.Success && CommandProfile is { } profile)
+            Result result;
+            if (bundle.ReadbackEnd > 0 && bundle.ReadbackEnd < buffers.Length &&
+                bundle.WaitCount == 0 && bundle.SignalCount == 1 && bundle.ReadbackTick < signalTicks[0])
             {
-                foreach (var buffer in buffers)
-                {
-                    profile.MarkSubmitted(buffer);
-                }
+                var split = stackalloc SubmitInfo2[2];
+                split[0] = split[1] = submitInfo;
+                var writer = signalInfos[0];
+                writer.Value = bundle.ReadbackTick;
+                split[0].PSignalSemaphoreInfos = &writer;
+                split[0].CommandBufferInfoCount = (uint)bundle.ReadbackEnd;
+                split[1].PCommandBufferInfos += bundle.ReadbackEnd;
+                split[1].CommandBufferInfoCount -= (uint)bundle.ReadbackEnd;
+                result = _vk.QueueSubmit2(_queue, 2, split, default);
             }
+            else
+            {
+                result = _vk.QueueSubmit2(_queue, 1, &submitInfo, default);
+            }
+            if (result == Result.Success && markProfile) PrepareWorkerSubmit(buffers);
 
             failure = result.ToString();
             return result == Result.Success;

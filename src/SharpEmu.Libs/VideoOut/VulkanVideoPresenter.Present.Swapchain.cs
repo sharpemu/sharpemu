@@ -486,6 +486,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _swapchainRecreateDeferred = false;
             Console.Error.WriteLine(
                 $"[LOADER][INFO] Vulkan VideoOut recreating swapchain after {operation}: {result}");
+            _scheduler?.WaitForHandedOffSubmissions();
             lock (_queueGate)
             {
                 _vk.DeviceWaitIdle(_device);
