@@ -37,6 +37,17 @@ public readonly record struct ImageAccessState(PipelineStageFlags Stage, AccessF
 
     public bool RepeatsAttachmentAccess(AccessFlags access) =>
         Layout == ImageLayout.General && Access == access && access != 0 && (access & ~AttachmentAccess) == 0;
+
+    // set only by depth-target accesses that name their aspects: the aspects
+    // shaders sampled and attachments wrote since the barrier that began this state. An access that does not name them
+    // clears them.
+    public bool AspectsKnown { get; init; }
+
+    public ImageAspectFlags SampledAspects { get; init; }
+
+    public ImageAspectFlags WrittenAspects { get; init; }
+
+    public ImageAccessState WithoutAspects() => this with { AspectsKnown = false, SampledAspects = 0, WrittenAspects = 0 };
 }
 
 public struct ImageUses

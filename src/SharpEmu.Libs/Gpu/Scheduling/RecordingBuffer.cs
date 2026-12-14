@@ -70,6 +70,11 @@ public sealed class RecordingBuffer
     internal long LastWorkerUse;
     private readonly IRenderingState _rendering;
     private SubmissionContext? _context;
+    private static readonly MemoryBarrierRequest FullMemoryBarrier = new(
+        PipelineStageFlags.AllCommandsBit, PipelineStageFlags.AllCommandsBit,
+        AccessFlags.MemoryWriteBit, AccessFlags.MemoryReadBit | AccessFlags.MemoryWriteBit);
+
+    internal bool HandleRecordedFullBarrier { get; private set; }
     private bool _handleWasRequested;
     private MemoryBarrierRequest _pendingBarrier;
     private bool _hasPendingBarrier;
@@ -173,6 +178,7 @@ public sealed class RecordingBuffer
     {
         get
         {
+            HandleRecordedFullBarrier = false;
             if (IsInvalid)
             {
                 throw SubmissionScheduler.Fatal("The command buffer is not recording.");
@@ -277,6 +283,7 @@ public sealed class RecordingBuffer
 
     private void FlushPendingBarrier()
     {
+        HandleRecordedFullBarrier = false;
         if (!_hasPendingBarrier)
         {
             return;
@@ -290,6 +297,7 @@ public sealed class RecordingBuffer
 
         var recorder = Owner.MemoryBarrierRecorder ??
             throw SubmissionScheduler.Fatal("A memory barrier was requested without a recorder.");
+        HandleRecordedFullBarrier = _pendingBarrier.Covers(FullMemoryBarrier);
         recorder(Buffer, _pendingBarrier);
         RecordedBarriers++;
     }
@@ -375,6 +383,7 @@ public sealed class RecordingBuffer
         _source.BeginBuffer(Buffer);
         Ended = false;
         Generation = Interlocked.Increment(ref s_recordingGeneration);
+        HandleRecordedFullBarrier = false;
         _handleWasRequested = false;
         _hasPendingBarrier = false;
         _hasDeferredBarrier = false;

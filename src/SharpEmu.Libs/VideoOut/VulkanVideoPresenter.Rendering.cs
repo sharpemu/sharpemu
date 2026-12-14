@@ -653,6 +653,18 @@ internal static unsafe partial class VulkanVideoPresenter
             _hasBoundDepth = true;
             _boundDepth = depth;
             _boundDepthLoadState = depth.LoadState;
+            if (_imageCache.PeekImage(depth.Image) is { } image)
+            {
+                var written = depth.LoadState.AttachmentWriteAspects(depth.Target.Target.Format);
+                if (_worker)
+                {
+                    _hazards!.NoteAttachmentWrites(image, written);
+                }
+                else if (image.Backing.SubresourceStates is null)
+                {
+                    image.Backing.State = DepthAspectRule.NoteAttachmentWrites(image.Backing.State, written);
+                }
+            }
         }
 
         private readonly StagePreparationMemo?[] _keptTextureSets = new StagePreparationMemo?[2];
@@ -689,10 +701,11 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public void TransitionDepthAttachment(in DepthAttachmentState depth, ImageAspectFlags writeAspects)
         {
-            var command = BeginBatchedGuestCommands();
+            var command = BeginBatchedGuestStateCommands();
             var image = Image(depth.Image);
             var view = depth.Target.Target.Request.View;
             var access = AccessFlags.DepthStencilAttachmentReadBit | (writeAspects != 0 ? AccessFlags.DepthStencilAttachmentWriteBit : 0);
+            // The aspect rule records sampling, not attachment tests: an earlier scope's depth writes still order this scope.
             TransitionImage(image, access, new SubresourceRange(view.BaseLevel, view.LevelCount, view.BaseLayer, view.LayerCount), command);
             _hasBoundDepth = true;
             _boundDepth = depth;
@@ -789,7 +802,7 @@ internal static unsafe partial class VulkanVideoPresenter
         public void BindVertexBuffers(ReadOnlySpan<BufferBinding> bindings, VertexInputInfo input)
         {
             if (bindings.IsEmpty) return;
-            var command = BeginBatchedGuestCommands();
+            var command = BeginBatchedGuestStateCommands();
             if (VertexBuffersAlreadyBound(command, bindings))
             {
                 return;
@@ -811,7 +824,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public void BindIndexBuffer(BufferBinding binding, IndexType type)
         {
-            var command = BeginBatchedGuestCommands();
+            var command = BeginBatchedGuestStateCommands();
             if (!IndexBufferAlreadyBound(command, new VkBuffer(binding.Handle), binding.Offset, type))
             {
                 using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
@@ -1023,7 +1036,8 @@ internal static unsafe partial class VulkanVideoPresenter
             PrepareDepthFeedback(bindings);
             PrepareStencilFeedback(bindings);
 
-            var command = BeginBatchedGuestTransferCommands();
+            // The loop records image barriers only.
+            var command = BeginBatchedGuestStateCommands();
             for (var index = 0; index < bindings.Length; index++)
             {
                 var binding = bindings[index];
@@ -1059,7 +1073,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     var attachmentAccess = overlaps
                         ? AccessFlags.DepthStencilAttachmentReadBit | (writes != 0 ? AccessFlags.DepthStencilAttachmentWriteBit : 0)
                         : 0;
-                    TransitionImage(image, AccessFlags.ShaderReadBit | attachmentAccess, range, command);
+                    TransitionImage(image, AccessFlags.ShaderReadBit | attachmentAccess, range, command,
+                        depth: overlaps ? DepthAspectUse.Named(sampledAspects, writes) : default);
                 }
                 else if ((imageBinding.ForceGeneral || imageBinding.IsTarget) && !image.Description.IsDepth)
                 {
@@ -1196,7 +1211,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             SetOcclusionCounting(state.DepthCountControl);
             using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawDynamicStateRecording);
-            var command = BeginBatchedGuestCommands();
+            var command = BeginBatchedGuestStateCommands();
             if (_gpuCommandProfile is not null)
             {
                 _profileMeshDrawState = new(0, 0, state.ViewportWidth, state.ViewportHeight,
@@ -2049,6 +2064,8 @@ internal static unsafe partial class VulkanVideoPresenter
             var permuted = physicalAxisOfLogical is not [0, 1, 2];
             var permutedArguments = permuted ? UploadTransient(stackalloc byte[3 * sizeof(uint)], 16) : default;
             var command = BeginBatchedGuestCommands();
+            // Only the barrier emitted by this handle can cover the argument read.
+            var argumentsOrdered = CurrentRecording().HandleRecordedFullBarrier;
             _gpuCommandProfile?.WriteMarker(command, VulkanCommandProfile.IntervalKind.Preparation);
             var barrier = new BufferMemoryBarrier2
             {
@@ -2061,8 +2078,11 @@ internal static unsafe partial class VulkanVideoPresenter
                 Offset = offset,
                 Size = 3u * sizeof(uint),
             };
-            VulkanSynchronization.PipelineBarrier(_vk,command, PipelineStageFlags.AllCommandsBit,
-                permuted ? PipelineStageFlags.TransferBit : PipelineStageFlags.DrawIndirectBit, 0, 0, null, 1, &barrier, 0, null, BarrierSource.IndirectDispatch);
+            if (!argumentsOrdered)
+            {
+                VulkanSynchronization.PipelineBarrier(_vk, command, PipelineStageFlags.AllCommandsBit,
+                    permuted ? PipelineStageFlags.TransferBit : PipelineStageFlags.DrawIndirectBit, 0, 0, null, 1, &barrier, 0, null, BarrierSource.IndirectDispatch);
+            }
             if (permuted)
             {
                 var permutedBuffer = new VkBuffer(permutedArguments.Handle);

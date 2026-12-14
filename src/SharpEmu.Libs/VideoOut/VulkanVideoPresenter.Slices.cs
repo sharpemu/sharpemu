@@ -1776,16 +1776,17 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private readonly record struct SliceUseEntry(ulong Address, ulong Size, bool Written, bool Texel, bool InvalidateImages, BufferSnapshot Snapshot, GpuBuffer Buffer);
 
-        private void TransitionImage(CachedImage image, AccessFlags access, SubresourceRange? range, CommandBuffer command, bool guest = false)
+        private void TransitionImage(CachedImage image, AccessFlags access, SubresourceRange? range, CommandBuffer command, bool guest = false,
+            DepthAspectUse depth = default)
         {
             if (!_worker)
             {
-                image.Transition(access, range, command, guest);
+                image.Transition(access, range, command, guest, depth);
                 return;
             }
 
             var stage = SliceHazards.StagesOf(access);
-            var barriers = _hazards!.Transition(image, access, stage, out var sourceStages, guest);
+            var barriers = _hazards!.Transition(image, access, stage, out var sourceStages, guest, depth);
             if (barriers.Count == 0)
             {
                 return;
@@ -1836,7 +1837,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 target.Image = keptImage;
                 var keptRange = target.Request.View;
                 TransitionImage(keptImage, AccessFlags.ColorAttachmentReadBit | AccessFlags.ColorAttachmentWriteBit,
-                    new SubresourceRange(keptRange.BaseLevel, keptRange.LevelCount, keptRange.BaseLayer, keptRange.LayerCount), BeginBatchedGuestCommands());
+                    new SubresourceRange(keptRange.BaseLevel, keptRange.LevelCount, keptRange.BaseLayer, keptRange.LayerCount), BeginBatchedGuestStateCommands());
                 target.Clear = false;
                 target.ClearValue = default;
                 return;
@@ -1865,7 +1866,7 @@ internal static unsafe partial class VulkanVideoPresenter
             Requests.AddImage(new ImageSliceUse(target.ImageIdentifier, image, target.Request));
             var range = target.Request.View;
             TransitionImage(image, AccessFlags.ColorAttachmentReadBit | AccessFlags.ColorAttachmentWriteBit,
-                new SubresourceRange(range.BaseLevel, range.LevelCount, range.BaseLayer, range.LayerCount), BeginBatchedGuestCommands());
+                new SubresourceRange(range.BaseLevel, range.LevelCount, range.BaseLayer, range.LayerCount), BeginBatchedGuestStateCommands());
             target.Clear = false;
             target.ClearValue = default;
             var description = target.Request.Description;

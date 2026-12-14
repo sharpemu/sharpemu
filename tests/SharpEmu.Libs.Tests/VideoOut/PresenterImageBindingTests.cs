@@ -412,6 +412,19 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
     }
 
     [Fact]
+    public void DepthReadsCanShareStencilWritesUntilTheSampledAspectChanges()
+    {
+        var stencil = DepthAspectUse.Named(0, ImageAspectFlags.StencilBit);
+        var depth = DepthAspectUse.Named(ImageAspectFlags.DepthBit, 0);
+        var state = DepthAspectRule.Begin(default, stencil);
+        Assert.False(DepthAspectRule.Conflicts(state, depth));
+        state = DepthAspectRule.Join(state, AccessFlags.ShaderReadBit, PipelineStageFlags.FragmentShaderBit, depth);
+        Assert.True(DepthAspectRule.Conflicts(state, DepthAspectUse.Named(0, ImageAspectFlags.DepthBit)));
+        Assert.True(DepthAspectRule.Conflicts(state, DepthAspectUse.Named(ImageAspectFlags.StencilBit, 0)));
+        Assert.False(DepthAspectRule.NoteAttachmentWrites(state, ImageAspectFlags.DepthBit).AspectsKnown);
+    }
+
+    [Fact]
     public void StencilStorage_OfAnotherDepthSurface_ResolvesToTheOwnerOfThatPlane()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
