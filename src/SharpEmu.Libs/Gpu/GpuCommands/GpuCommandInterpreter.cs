@@ -209,6 +209,7 @@ public sealed partial class GpuCommandInterpreter
         IndirectArguments?.Clear();
         Registers.Reset();
         TypedRegisters.Reset();
+        Array.Clear(_contextKnown);
         IndexTypeAndSize = 0;
         IndexBufferSize = 0;
         UserDataMarker = 0;

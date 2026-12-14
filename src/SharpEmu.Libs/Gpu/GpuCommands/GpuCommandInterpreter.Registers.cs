@@ -12,6 +12,9 @@ public sealed partial class GpuCommandInterpreter
 {
     private const uint RegisterTableSentinel = 0xFFFF_FFFFu;
 
+    private readonly uint[] _contextValues = new uint[RegisterBankLayout.ContextRegisterCount];
+    private readonly bool[] _contextKnown = new bool[RegisterBankLayout.ContextRegisterCount];
+
     private static int _contextTableSkipWarnings;
     private static readonly bool TraceRegisterTables =
         Environment.GetEnvironmentVariable("SHARPEMU_LOG_AGC") == "1";
@@ -65,6 +68,11 @@ public sealed partial class GpuCommandInterpreter
         }
 
         var consumed = RegisterWriteTable.WriteContextPacket(TypedRegisters, in packet, offset, payload.Slice(1, (int)count));
+        for (var index = 0u; index < consumed && index < count; index++)
+        {
+            _contextValues[offset + index] = payload[1 + (int)index];
+            _contextKnown[offset + index] = true;
+        }
         if (ScissorTrace.Instance is { Active: true } trace)
         {
             for (var index = 0u; index < consumed && index < count; index++)
@@ -239,6 +247,12 @@ public sealed partial class GpuCommandInterpreter
         return 4;
     }
 
+    private ReadOnlySpan<byte> SubmittedTable(ulong packetAddress)
+    {
+        if (_execution?.TableBlock is { } block) return block.Find(packetAddress);
+        return _submittedRegisterTables is { } tables && tables.TryGetValue(packetAddress, out var bytes) ? bytes : default;
+    }
+
     // Read bounded blocks when the packet executes. Apply entries in table order.
     private void ApplyRegisterTable(RegisterBank bank, ulong tableAddress, uint count, in PacketContext packet,
         ReadOnlySpan<uint> payload)
@@ -284,10 +298,11 @@ public sealed partial class GpuCommandInterpreter
             return;
         }
 
-        byte[]? retained = null;
-        if (_submittedRegisterTables is { } tables && tables.TryGetValue(packet.PacketAddress, out var submitted) &&
-            (ulong)submitted.Length == (ulong)count * entryBytes && !gpuWritten)
-            retained = submitted;
+        var skipRepeatedContext = bank == RegisterBank.Context && ScissorTrace.Instance is not { Active: true } &&
+            !RenderTrace.Enabled && !TraceRegisterTables;
+        var retained = gpuWritten ? default : SubmittedTable(packet.PacketAddress);
+        if ((ulong)retained.Length != (ulong)count * entryBytes) retained = default;
+        scoped ReadOnlySpan<byte> entries = default;
         for (var index = 0u; index < count; index++)
         {
             var blockEntry = (int)(index % entriesPerBlock);
@@ -298,9 +313,10 @@ public sealed partial class GpuCommandInterpreter
                 RenderPhaseProfile.RecordCommandRead(RenderPhaseProfile.CommandReadKind.RegisterTable, blockBytes);
                 var capturedBeforeSynchronization = TraceRegisterTables &&
                     _host.Memory.TryRead(blockAddress, beforeSynchronization[..blockBytes]);
-                if (retained is not null)
+                entries = tableBlock[..blockBytes];
+                if (!retained.IsEmpty)
                 {
-                    retained.AsSpan((int)index * entryBytes, blockBytes).CopyTo(tableBlock);
+                    entries = retained.Slice((int)index * entryBytes, blockBytes);
                 }
                 else if (!(gpuWritten
                     ? _host.TryReadGuest(blockAddress, tableBlock[..blockBytes])
@@ -312,13 +328,13 @@ public sealed partial class GpuCommandInterpreter
                 {
                     TraceRegisterTableRead(bank, packet, tableAddress, count, index,
                         capturedBeforeSynchronization ? beforeSynchronization[..blockBytes] : default,
-                        tableBlock[..blockBytes]);
+                        entries);
                 }
             }
 
             var entryOffset = blockEntry * entryBytes;
-            var rawOffset = BinaryPrimitives.ReadUInt32LittleEndian(tableBlock[entryOffset..]);
-            var value = BinaryPrimitives.ReadUInt32LittleEndian(tableBlock[(entryOffset + sizeof(uint))..]);
+            var rawOffset = BinaryPrimitives.ReadUInt32LittleEndian(entries[entryOffset..]);
+            var value = BinaryPrimitives.ReadUInt32LittleEndian(entries[(entryOffset + sizeof(uint))..]);
             var offset = RegisterBankLayout.Normalize(rawOffset);
             if (bank == RegisterBank.Context && offset == 0 && (value & 0xCu) != 0)
             {
@@ -328,7 +344,7 @@ public sealed partial class GpuCommandInterpreter
                     $"header=0x{packet.Header:X8} packet=0x{packet.PacketAddress:X16} table=0x{tableAddress:X16} " +
                     $"entry={index} count={count} raw=0x{rawOffset:X8} value=0x{value:X8} " +
                     $"payload={string.Join(',', payload.ToArray().Select(word => word.ToString("X8")))} " +
-                    $"block_start={blockStart} bytes={Convert.ToHexString(tableBlock[..capturedBytes])}");
+                    $"block_start={blockStart} bytes={Convert.ToHexString(entries[..capturedBytes])}");
             }
             switch (bank)
             {
@@ -348,6 +364,15 @@ public sealed partial class GpuCommandInterpreter
                         continue;
                     }
 
+                    // Depth writes also clear a composite extent even when the bits are unchanged.
+                    if (skipRepeatedContext && _contextKnown[offset] && _contextValues[offset] == value &&
+                        offset is not (RegisterBankLayout.DepthZInfo or RegisterBankLayout.DepthSizeXy))
+                    {
+                        continue;
+                    }
+
+                    _contextValues[offset] = value;
+                    _contextKnown[offset] = true;
                     ClearCompositeDepthExtent(offset);
                     RegisterWriteTable.WriteContextEntry(TypedRegisters, offset, value, tableAddress);
                     if (ScissorTrace.Instance is { Active: true } trace)

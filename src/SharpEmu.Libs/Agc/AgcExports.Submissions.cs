@@ -79,7 +79,8 @@ public static partial class AgcExports
                 return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
             }
 
-            var registerTables = CaptureSubmittedTables(ctx, commandAddress, commandBytes.AsSpan(0, commandLength));
+            var block = commandLength >= 512 ? new SubmittedTableBlock(commandAddress, commandLength) : null;
+            var registerTables = CaptureSubmittedTables(ctx, commandAddress, commandBytes.AsSpan(0, commandLength), block);
             var snapshots = CaptureSubmittedGeometry(ctx, gpuState, commandAddress, dwordCount);
             SubmissionFlowProfile.RecordGuest(SubmissionFlowProfile.EventKind.GeometryCaptureFinished,
                 0, gpuState.SubmissionSequence + 1, commandAddress, dwordCount);
@@ -94,8 +95,9 @@ public static partial class AgcExports
                 commandAddress,
                 dwordCount,
                 ++gpuState.SubmissionSequence,
-                new SubmittedCommandBuffer(commandBytes, snapshots, registerTables) { Length = commandLength, Pooled = true }))
+                new SubmittedCommandBuffer(commandBytes, snapshots, registerTables) { Length = commandLength, Pooled = true, TableBlock = block }))
             {
+                block?.Dispose();
                 return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_CANCELED);
             }
             if (profileEnabled)
@@ -422,7 +424,8 @@ public static partial class AgcExports
     private const int MaxRememberedTableBytes = 8192;
     [ThreadStatic] private static Dictionary<ulong, byte[]>? _lastSubmission;
 
-    internal static IReadOnlyDictionary<ulong, byte[]>? CaptureSubmittedTables(CpuContext ctx, ulong address, ReadOnlySpan<byte> commands)
+    internal static IReadOnlyDictionary<ulong, byte[]>? CaptureSubmittedTables(CpuContext ctx, ulong address, ReadOnlySpan<byte> commands,
+        SubmittedTableBlock? block = null)
     {
         var words = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(commands);
         Dictionary<ulong, byte[]>? tables = null;
@@ -445,6 +448,17 @@ public static partial class AgcExports
                 var size = (int)count * 8;
                 if (size != 0 && size <= remainingBytes)
                 {
+                    if (block is not null)
+                    {
+                        if (ctx.Memory.TryRead(target, block.Reserve(size)))
+                        {
+                            block.Commit(offset, size);
+                            remainingBytes -= size;
+                        }
+                        offset += length;
+                        continue;
+                    }
+
                     ulong key = address + (ulong)offset * 4;
                     byte[]? previousTable = null;
                     prior?.TryGetValue(key, out previousTable);

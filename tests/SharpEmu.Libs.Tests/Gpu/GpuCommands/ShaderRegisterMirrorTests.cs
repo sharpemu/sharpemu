@@ -24,6 +24,17 @@ public sealed class ShaderRegisterMirrorTests
     }
 
     [Fact]
+    public void RangeWritesCountOnlyNewBitsAcrossWordBoundaries()
+    {
+        var mirror = new ShaderRegisterMirror();
+        mirror.SetRange(0, new uint[64]);
+        mirror.SetRange(63, [1, 2, 3]);
+        mirror.SetRange(64, [4, 5, 6]);
+        Assert.Equal(67, mirror.Count);
+        Assert.Equal(4u, mirror[64]);
+    }
+
+    [Fact]
     public void Clear_ForgetsEveryRegisterIncludingOnesOutsideTheBank()
     {
         var mirror = new ShaderRegisterMirror();

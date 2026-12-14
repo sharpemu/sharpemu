@@ -172,6 +172,21 @@ public sealed class GpuCommandInterpreterRegisterTests
     }
 
     [Fact]
+    public void SubmittedTableOffsetsStayWithinTheCommandDirectory()
+    {
+        using var tables = new SubmittedTableBlock(Table, 512);
+        tables.Reserve(16).Fill(7);
+        tables.Commit(1, 16);
+        tables.Reserve(8192).Fill(9);
+        tables.Commit(127, 8192);
+        Assert.True(tables.Find(Table).IsEmpty);
+        Assert.True(tables.Find(Table + 5).IsEmpty);
+        Assert.True(tables.Find(Table + 512).IsEmpty);
+        Assert.Equal(7, tables.Find(Table + 4)[15]);
+        Assert.Equal(9, tables.Find(Table + 508)[8191]);
+    }
+
+    [Fact]
     public void NativeTables_ApplyPairsWithSkipsAndBounds()
     {
         var runner = new StreamRunner();

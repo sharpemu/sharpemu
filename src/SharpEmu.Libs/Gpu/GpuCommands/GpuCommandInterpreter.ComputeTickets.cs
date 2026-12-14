@@ -246,12 +246,8 @@ public sealed partial class GpuCommandInterpreter
             return false;
         }
 
-        ReadOnlySpan<byte> table;
-        if (_submittedRegisterTables is { } tables && tables.TryGetValue(packetAddress, out var submitted) && submitted.Length == bytes)
-        {
-            table = submitted;
-        }
-        else
+        var table = SubmittedTable(packetAddress);
+        if (table.Length != bytes)
         {
             var buffer = _ticketTable ??= new byte[(int)TicketTableEntries * entryBytes];
             if (!TryReadCommand(tableAddress, buffer.AsSpan(0, bytes)))
