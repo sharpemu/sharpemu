@@ -1219,7 +1219,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
-            Interlocked.Increment(ref _perfDrawCount);
+            _perfDrawCount.Increment();
             PerfOverlay.RecordDraw();
             EnsureGuestSubmissionCapacity();
             Recording.EndRendering();

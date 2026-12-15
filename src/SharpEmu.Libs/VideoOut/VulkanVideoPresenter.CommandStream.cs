@@ -603,14 +603,14 @@ internal static unsafe partial class VulkanVideoPresenter
             using var translationScope = RenderPhaseProfile.MeasureDetail(work.IsDispatch
                 ? RenderPhaseProfile.Phase.CommandDispatchTranslation
                 : RenderPhaseProfile.Phase.CommandDrawTranslation);
-            var started = System.Diagnostics.Stopwatch.GetTimestamp();
+            var started = VideoOutExports.LogFrameRate ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             try
             {
                 _translation.RunDeferred(work);
             }
             finally
             {
-                Interlocked.Add(ref _perfDrawTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
+                if (VideoOutExports.LogFrameRate) Interlocked.Add(ref _perfDrawTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
             }
         }
 
@@ -1475,14 +1475,14 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             using var translationScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.CommandDrawTranslation);
-            var started = System.Diagnostics.Stopwatch.GetTimestamp();
+            var started = VideoOutExports.LogFrameRate ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             try
             {
                 _translation.DrawIndexed(submitId, in arguments);
             }
             finally
             {
-                Interlocked.Add(ref _perfDrawTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
+                if (VideoOutExports.LogFrameRate) Interlocked.Add(ref _perfDrawTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
             }
         }
 
@@ -1495,14 +1495,14 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             using var translationScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.CommandDrawTranslation);
-            var started = System.Diagnostics.Stopwatch.GetTimestamp();
+            var started = VideoOutExports.LogFrameRate ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             try
             {
                 _translation.DrawAuto(submitId, in arguments);
             }
             finally
             {
-                Interlocked.Add(ref _perfDrawTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
+                if (VideoOutExports.LogFrameRate) Interlocked.Add(ref _perfDrawTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
             }
         }
 
@@ -1534,14 +1534,14 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
             using var translationScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.CommandDispatchTranslation);
-            var started = System.Diagnostics.Stopwatch.GetTimestamp();
+            var started = VideoOutExports.LogFrameRate ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             try
             {
                 _translation.Dispatch(submitId, groupsX, groupsY, groupsZ, dispatchInitiator, indirectArgumentsAddress);
             }
             finally
             {
-                Interlocked.Add(ref _perfDrawTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
+                if (VideoOutExports.LogFrameRate) Interlocked.Add(ref _perfDrawTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
             }
         }
 

@@ -1793,7 +1793,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     else _bufferCache.NoteDeviceAddressWriter();
                 }
             }
-            Interlocked.Increment(ref _perfDrawCount);
+            _perfDrawCount.Increment();
             PerfOverlay.RecordDraw();
             if (_worker)
             {
