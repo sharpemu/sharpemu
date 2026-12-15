@@ -40,6 +40,7 @@ internal sealed class PendingGuestPublications
     private long _nextOrdinal;
 
     internal long Ordinal => Interlocked.Read(ref _nextOrdinal);
+    internal bool NoPendingRanges => _failure is null && Volatile.Read(ref _rangedEntries) == 0;
 
     private void Track(Entry entry)
     {

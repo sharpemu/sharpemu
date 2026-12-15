@@ -13,6 +13,8 @@ public sealed class IndirectLevelTests
     private sealed class Reader : MaterializationProgram.ILevelReader
     {
         internal bool Decline;
+        public bool CanSkipFullGuard { get; set; }
+        internal int GuardReads;
         internal int Prepared, ReadCalls;
         internal uint Base = 0x4000;
 
@@ -61,6 +63,7 @@ public sealed class IndirectLevelTests
         public bool TryGuard(ulong address, Span<uint> words)
         {
             if (Decline) return false;
+            GuardReads++;
             Assert.Equal(0x1000ul, address);
             for (var i = 0; i < words.Length; i++) words[i] = At(address + 4u * (uint)i);
             return true;
@@ -98,5 +101,31 @@ public sealed class IndirectLevelTests
         Assert.Equal(0x7000u, Read(plan, inputs).Buffers[0][0]);
         Assert.True(reader.ReadCalls > 0);
         Assert.True(reader.Prepared > 0);
+    }
+
+    [Fact]
+    public void OnlyCompleteMasksCanSkipSideEffectFreeWriteGuards()
+    {
+        ShaderResourcePlan plan;
+        var previous = ResourceBranchBlock.WritesOverride;
+        ResourceBranchBlock.WritesOverride = true;
+        try
+        {
+            plan = Extract(Program(ScalarLoad(0, 0, 16, 4),
+                ScalarBufferLoad(8, 4, 24), Sopc(16, "SCmpEqU32", Gen5Operand.Scalar(24), Operand(0)),
+                Branch(20, "SCbranchScc1", 2), BufferLoad(24, 8), BufferStore(32, 16), EndProgram(40)), userDataCount: 12);
+        }
+        finally { ResourceBranchBlock.WritesOverride = previous; }
+        Assert.Single(plan.ResourceBranchWrites);
+        var reader = new Reader { Base = 0x3000 };
+        var all = reader.Inputs([0x1000, 0, 0, 0, 0x2000, 0, 256, 0, 0x9000, 0, 256, 0]);
+        Assert.Contains(Read(plan, all).Buffers, b => b[0] == 0x9000);
+        Assert.Equal(1, reader.GuardReads);
+        reader.CanSkipFullGuard = true;
+        Assert.Contains(Read(plan, all).Buffers, b => b[0] == 0x9000);
+        Assert.Equal(1, reader.GuardReads);
+        var overlap = reader.Inputs([0x1000, 0, 0, 0, 0x3000, 0, 256, 0, 0x9000, 0, 256, 0]);
+        Assert.Contains(Read(plan, overlap).Buffers, b => b[0] == 0x9000);
+        Assert.Equal(2, reader.GuardReads);
     }
 }

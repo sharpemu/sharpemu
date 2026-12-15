@@ -241,7 +241,10 @@ internal sealed partial class MaterializationProgram
                 }
             }
 
-            if (_guarded && !GuardHolds(inputs, clean, scratch))
+            if (!_guarded) return;
+            // A failed guard can only add sources. Still probe when reads may complete guest publications.
+            if (!active.AsSpan().Contains(false) && clean.Target is ILevelReader { CanSkipFullGuard: true }) return;
+            if (!GuardHolds(inputs, clean, scratch))
             {
                 Array.Fill(active, true);
             }

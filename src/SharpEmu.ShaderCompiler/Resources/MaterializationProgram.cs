@@ -35,6 +35,7 @@ internal sealed partial class MaterializationProgram
 
     internal interface ILevelReader
     {
+        bool CanSkipFullGuard => false;
         bool TryLevel(WordRun[] runs, ulong[] addresses, int[] targets, int[] offsets, ulong[] values, bool[] valid);
         bool TryGuard(ulong address, Span<uint> words);
     }

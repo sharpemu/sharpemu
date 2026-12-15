@@ -12,6 +12,9 @@ internal static unsafe partial class VulkanVideoPresenter
     // Page proofs never span a callback, a slow read, or another level.
     private sealed partial class Presenter : MaterializationProgram.ILevelReader
     {
+        bool MaterializationProgram.ILevelReader.CanSkipFullGuard =>
+            OnCommandThread && !OnResolveWorker && _guestPublications.NoPendingRanges;
+
         bool MaterializationProgram.ILevelReader.TryLevel(MaterializationProgram.WordRun[] runs, ulong[] addresses,
             int[] targets, int[] offsets, ulong[] values, bool[] valid)
         {
