@@ -113,6 +113,66 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
         presenter.Harness.Shutdown();
     }
 
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    public void WorkerWriterScopesPreserveSegmentEntryAndGuestFlushes(bool writerScopes, bool writes)
+    {
+        var batches = (bool)PresenterUnderTest.RecordingHostType.GetField("BatchBarriers",
+            System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.GetValue(null)!;
+        if (!Ready() || !DefersGlobalBarriers || !batches) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        presenter.LoadRenderingCommands();
+        presenter.Run(() =>
+        {
+            var current = presenter.Harness.Scheduler.Current;
+            var pendingField = typeof(RecordingBuffer).GetField("_hasPendingBarrier",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            bool Pending() => (bool)pendingField.GetValue(current)!;
+            var state = new RenderingState { Width = 1, Height = 1, Layers = 1, Samples = 1 };
+            ((ICommandStreamHost)presenter.Instance).EmitGlobalBarrier();
+            Assert.True(Pending());
+            presenter.SetField("_worker", true);
+            presenter.SetField("_workerBuffer", current);
+            presenter.SetField("_writerScopes", writerScopes);
+            try
+            {
+                // The first scope records the segment entry barrier; a flush inside a writing scope ends it.
+                var recorded = current.RecordedBarriers;
+                presenter.RenderHost.PrepareMemoryWritingDraw();
+                presenter.RenderHost.BeginRendering(in state);
+                Assert.Equal(recorded + 1, current.RecordedBarriers);
+                presenter.InvokeMethod("RecordGuestCacheFlush");
+                Assert.True(Pending());
+                _ = current.Handle;
+                Assert.True(current.CanOmitScopeRequest);
+
+                // Only a worker scope whose first draw writes memory starts without the speculative barrier.
+                recorded = current.RecordedBarriers;
+                if (writes) presenter.RenderHost.PrepareMemoryWritingDraw();
+                presenter.RenderHost.BeginRendering(in state);
+                presenter.RenderHost.BeginRendering(in state);
+                Assert.Equal(recorded + (writerScopes && writes ? 0 : 1), current.RecordedBarriers);
+                presenter.InvokeMethod("RecordGuestCacheFlush");
+                Assert.Equal(!writes, presenter.GetField<bool>("_globalBarrierAfterRendering"));
+                Assert.Equal(!writes, presenter.GetField<bool>("_renderingActive"));
+                if (!writes) presenter.RenderHost.PrepareMemoryWritingDraw();
+                Assert.True(Pending());
+                Assert.False(current.CanOmitScopeRequest);
+                _ = current.Handle;
+            }
+            finally
+            {
+                presenter.SetField("_worker", false);
+                presenter.SetField("_workerBuffer", null!);
+            }
+        });
+        presenter.Harness.Finish();
+        presenter.Harness.Shutdown();
+        _vulkan!.AssertNoValidationMessages();
+    }
+
     [Fact]
     public void BeginPreparation_AcquiresMovieFrameOnceAndRetainsItUntilReplacement()
     {

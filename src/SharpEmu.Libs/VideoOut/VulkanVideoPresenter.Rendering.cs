@@ -280,6 +280,8 @@ internal static unsafe partial class VulkanVideoPresenter
         internal bool _renderingWritesMemory;
         private bool _nextDrawWritesMemory;
         internal bool _globalBarrierAfterRendering;
+        // A graphics worker segment: see BeginRendering.
+        private bool _writerScopes;
         // Attachment barriers that order this rendering scope before later work; see TryDeferUntilRenderingEnds.
         private readonly List<ImageMemoryBarrier2> _barriersAfterRendering = new();
         private PipelineStageFlags _afterRenderingSourceStages;
@@ -1524,7 +1526,10 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             EndRendering();
-            if (DeferGlobalBarriers && BatchBarriers)
+            // A scope whose first draw writes memory never defers a guest flush: a flush inside it ends the scope
+            // and orders all preceding draws. After the segment entry barrier it needs no speculative barrier.
+            if (DeferGlobalBarriers && BatchBarriers &&
+                !(_writerScopes && _nextDrawWritesMemory && _workerBuffer!.CanOmitScopeRequest))
             {
                 // A guest cache flush inside this scope may be deferred to its end; this keeps
                 // everything recorded before the scope ordered before its draws either way.

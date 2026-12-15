@@ -121,6 +121,10 @@ public sealed class RecordingBuffer
 
     internal bool HasPendingCommands => _handleWasRequested || _hasPendingBarrier || _hasDeferredBarrier || _rendering.IsRendering;
 
+    // The segment entry barrier is recorded and no independent request is waiting.
+    internal bool CanOmitScopeRequest => RecordedBarriers != _recordedBarriersAtBegin &&
+        !_hasPendingBarrier && !_hasDeferredBarrier && !_checkedWindow;
+
     // Changes whenever a deferred barrier is recorded or a buffer starts, so a caller can tell whether
     // the work it deferred is still outstanding.
     public long DeferredPromotions { get; private set; }

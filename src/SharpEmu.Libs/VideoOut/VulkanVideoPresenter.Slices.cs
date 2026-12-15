@@ -1505,6 +1505,7 @@ internal static unsafe partial class VulkanVideoPresenter
                             _segmentFirstSequence = slice.Items[index].Sequence;
                             segment = BeginSegment(index);
                             segment.Requests.Graphics = slice.Items[0].Graphics;
+                            _writerScopes = segment.Requests.Graphics;
                             if (segment.Requests.Graphics) segment.Requests.ImageProof = new SliceImageValidationProof(_imageCache);
                         }
                         pendingMark = segment.Requests.PendingColorMetadataUses?.Count ?? 0;
@@ -1990,7 +1991,10 @@ internal static unsafe partial class VulkanVideoPresenter
             EndRendering(ScopeBreak.SliceImage);
             fixed (ImageMemoryBarrier2* pointer = CollectionsMarshal.AsSpan(barriers))
             {
-                VulkanSynchronization.PipelineBarrier(_vk, command, source, stage, DependencyFlags.ByRegionBit, 0, null, 0, null, (uint)barriers.Count, pointer, BarrierSource.SliceImage);
+                // A shader can sample outside its fragment's tile. Keep image dependencies global
+                // when a memory-writing scope can begin without a speculative full barrier.
+                var flags = _writerScopes ? 0 : DependencyFlags.ByRegionBit;
+                VulkanSynchronization.PipelineBarrier(_vk, command, source, stage, flags, 0, null, 0, null, (uint)barriers.Count, pointer, BarrierSource.SliceImage);
             }
         }
 
