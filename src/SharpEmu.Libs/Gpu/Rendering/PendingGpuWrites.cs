@@ -73,13 +73,18 @@ public sealed class PendingGpuWrites
         private long _window = compact ? 1 : -1;
         private long _prunedThrough;
 
-        public void NoteSequence(long value, long released)
+        public void NoteSequence(long value, long released, bool locked = false)
         {
             var bits = Volatile.Read(ref _window);
             if (bits >= 0 && released < _first &&
                 value >= _first && value - _first < 63)
             {
                 var bit = 1L << (int)(value - _first);
+                if (locked)
+                {
+                    Volatile.Write(ref _window, bits | bit);
+                    return;
+                }
                 while (bits >= 0)
                 {
                     var found = Interlocked.CompareExchange(ref _window, bits | bit, bits);
@@ -90,7 +95,10 @@ public sealed class PendingGpuWrites
                     bits = found;
                 }
             }
-            lock (this)
+            if (locked) NotePromoted();
+            else lock (this) NotePromoted();
+
+            void NotePromoted()
             {
                 // The common short history needs neither a List nor its backing array.
                 var sequences = _sequences ??= [_first];
@@ -318,6 +326,28 @@ public sealed class PendingGpuWrites
     // The sequence history, bucket updates and witness of a mark that renews an existing entry.
     private void Remark(Entry remarked, long sequence, PendingWriteKind kind)
     {
+        // A fully indexed range that fits one read is renewed under its own lock: every sequence is retained,
+        // and only a newer witness repeats the bucket updates an older completed write already covered. Every
+        // renewal of such a range takes this path, so its sequence is never stored both ways at once.
+        if (remarked.FullyIndexed && remarked.LastBlock - remarked.FirstBlock < MaxFineBlocksPerRead)
+        {
+            lock (remarked)
+            {
+                var released = Released;
+                remarked.NoteSequence(sequence, released, locked: true);
+                if (remarked.Sequence <= released || sequence < remarked.Oldest)
+                    Volatile.Write(ref remarked.Oldest, sequence);
+                if (sequence > remarked.Sequence) Volatile.Write(ref remarked.Sequence, sequence);
+                remarked.Kind = kind;
+                if (sequence > remarked.WitnessSequence)
+                {
+                    for (var block = remarked.FirstBlock; block <= remarked.LastBlock; block++)
+                        remarked.Level.NoteNewest(Bucket(block), sequence);
+                    Volatile.Write(ref remarked.WitnessSequence, sequence);
+                }
+            }
+            return;
+        }
         remarked.NoteSequence(sequence, Volatile.Read(ref _released));
         if (Volatile.Read(ref remarked.Sequence) <= Volatile.Read(ref _released))
         {
