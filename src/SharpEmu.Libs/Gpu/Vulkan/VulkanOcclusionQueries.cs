@@ -26,7 +26,14 @@ internal sealed unsafe partial class VulkanOcclusionQueries(Vk vulkan, Device de
         public readonly int[] Queues = new int[Capacity];
         public readonly Group?[] Groups = new Group?[Capacity];
         public readonly long[] TraceIds = VisibilityResultTrace.Enabled ? new long[Capacity] : [];
+        // Only native pool indices move. Queues, groups, trace IDs and reduction buffers stay zero-based.
+        public uint First;
         public uint Count;
+        public uint Next => First + Count;
+
+        // A canceled recording may never have executed its reset. Only a submitted, retired
+        // block has an unused suffix known to be reset. Leave room for a short burst.
+        internal uint ReusableStart => SubmittedTick != 0 && Count != 0 && Next <= Capacity - 16 ? Next : 0;
         public uint ReducedCount;
         public bool HasSecondReader;
         // For the fatal report of a result that is not ready: the tick the block's results were read at and whether a
@@ -88,7 +95,7 @@ internal sealed unsafe partial class VulkanOcclusionQueries(Vk vulkan, Device de
         if (_active)
             throw SubmissionScheduler.Fatal("An occlusion query is already active.");
 
-        if (_current is null || _current.Count == Capacity)
+        if (_current is null || IsFull(_current))
         {
             _current = RentBlock(command);
             _recorded.Add(_current);
@@ -98,7 +105,7 @@ internal sealed unsafe partial class VulkanOcclusionQueries(Vk vulkan, Device de
         var group = GroupOf(queueId);
         group.Recorded++;
         _current.Groups[_current.Count] = group;
-        vulkan.CmdBeginQuery(command, _current.Pool, _current.Count, QueryControlFlags.PreciseBit);
+        vulkan.CmdBeginQuery(command, _current.Pool, _current.Next, QueryControlFlags.PreciseBit);
         _active = true;
         if (VisibilityResultTrace.Enabled)
         {
@@ -136,20 +143,22 @@ internal sealed unsafe partial class VulkanOcclusionQueries(Vk vulkan, Device de
             }
         }
 
+        block.First = block.ReusableStart;
         block.Count = 0;
         block.ReducedCount = 0;
         block.SubmittedTick = 0;
         block.Adopted = false;
-        vulkan.CmdResetQueryPool(command, block.Pool, 0, Capacity);
+        if (block.First == 0)
+            vulkan.CmdResetQueryPool(command, block.Pool, 0, Capacity);
         return block;
     }
 
-    internal static bool IsFull(Block block) => block.Count == Capacity;
+    internal static bool IsFull(Block block) => block.Next == Capacity;
 
     internal void BeginInBlock(CommandBuffer command, Block block) =>
-        vulkan.CmdBeginQuery(command, block.Pool, block.Count, QueryControlFlags.PreciseBit);
+        vulkan.CmdBeginQuery(command, block.Pool, block.Next, QueryControlFlags.PreciseBit);
 
-    internal void EndInBlock(CommandBuffer command, Block block) => vulkan.CmdEndQuery(command, block.Pool, block.Count++);
+    internal void EndInBlock(CommandBuffer command, Block block) => vulkan.CmdEndQuery(command, block.Pool, block.First + block.Count++);
 
     internal void Adopt(Block block, int queueId)
     {
@@ -193,7 +202,7 @@ internal sealed unsafe partial class VulkanOcclusionQueries(Vk vulkan, Device de
         Span<ulong> pairs = stackalloc ulong[(int)block.Count * 2];
         fixed (ulong* data = pairs)
         {
-            _ = vulkan.GetQueryPoolResults(device, block.Pool, 0, block.Count, (nuint)(pairs.Length * sizeof(ulong)), data,
+            _ = vulkan.GetQueryPoolResults(device, block.Pool, block.First, block.Count, (nuint)(pairs.Length * sizeof(ulong)), data,
                 2 * sizeof(ulong), QueryResultFlags.Result64Bit | QueryResultFlags.ResultWithAvailabilityBit);
         }
 
@@ -224,7 +233,7 @@ internal sealed unsafe partial class VulkanOcclusionQueries(Vk vulkan, Device de
         if (!_active) return;
         if (VisibilityResultTrace.Enabled)
             VisibilityResultTrace.Occlusion($"end query={_traceId} draws={_traceDraws} selectedIndexCount={IndexedDrawTrace.SelectedCount} selectedDraws={_traceSelectedDraws}");
-        vulkan.CmdEndQuery(command, _current!.Pool, _current.Count++);
+        EndInBlock(command, _current!);
         _active = false;
     }
 
@@ -254,7 +263,7 @@ internal sealed unsafe partial class VulkanOcclusionQueries(Vk vulkan, Device de
         Span<ulong> results = stackalloc ulong[(int)block.Count];
         fixed (ulong* data = results)
         {
-            var status = vulkan.GetQueryPoolResults(device, block.Pool, 0, block.Count,
+            var status = vulkan.GetQueryPoolResults(device, block.Pool, block.First, block.Count,
                 (nuint)(results.Length * sizeof(ulong)), data, sizeof(ulong), QueryResultFlags.Result64Bit);
             if (status == Result.NotReady)
                 GpuHangReport.DumpIfDeviceLost("occlusion query NotReady after its tick completed");

@@ -16,6 +16,22 @@ namespace SharpEmu.Libs.Tests.VideoOut;
 [Collection(SchedulingStateCollection.Name)]
 public sealed class OrderedOcclusionDumpTests
 {
+    [Fact]
+    public void QueryPoolTailRequiresSubmittedQueriesAndSpace()
+    {
+        var block = new VulkanOcclusionQueries.Block(default) { First = 37, Count = 6 };
+        Assert.Equal(0u, block.ReusableStart);
+        block.SubmittedTick = 4;
+        Assert.Equal(43u, block.ReusableStart);
+        block.First = 234;
+        Assert.Equal(240u, block.ReusableStart);
+        block.Count++;
+        Assert.Equal(0u, block.ReusableStart);
+        Assert.False(VulkanOcclusionQueries.IsFull(block));
+        block.Count = 22;
+        Assert.True(VulkanOcclusionQueries.IsFull(block));
+    }
+
     [Theory]
     [InlineData(false, 0UL)]
     [InlineData(true, 0UL)]

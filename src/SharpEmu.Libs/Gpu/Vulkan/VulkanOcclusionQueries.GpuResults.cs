@@ -60,7 +60,7 @@ internal sealed unsafe partial class VulkanOcclusionQueries
         if (block.ReducedCount == block.Count) return;
         var first = block.ReducedCount;
         var command = new CommandBuffer(_gpuScheduler!.Current.Handle);
-        vulkan.CmdCopyQueryPoolResults(command, block.Pool, first, block.Count - first, _queryResults!.Handle,
+        vulkan.CmdCopyQueryPoolResults(command, block.Pool, block.First + first, block.Count - first, _queryResults!.Handle,
             first * sizeof(ulong), sizeof(ulong), QueryResultFlags.Result64Bit | QueryResultFlags.ResultWaitBit);
         while (first < block.Count)
         {
