@@ -103,16 +103,17 @@ public partial class Wave64HalfMaskDeviceTests(HeadlessVulkanFixture fixture) : 
     // dispatchLimits the thread count comes with each dispatch instead, and the pipeline runs once per entry.
     protected uint[] Run(uint localDataShareDwords = 0, uint sizeX = 8, uint sizeY = 8, bool? laneLocal = null,
         uint? fixedThreadsX = null, uint? fixedThreadsY = null, (uint X, uint Y)[]? dispatchLimits = null, bool needsHalfWaveSubgroups = false,
-        Func<byte[], byte[]>? probe = null, uint waveSize = 64, uint maxSharedMemoryBytes = uint.MaxValue)
+        Func<byte[], byte[]>? probe = null, uint waveSize = 64, uint maxSharedMemoryBytes = uint.MaxValue, bool privateSpills = false)
     {
         var threads = sizeX * sizeY;
-        Add(Vop2(0, "VLshlrevB32", 5, Operand(2), Gen5Operand.Vector(2)));
-        Add(BufferAccess(0, "BufferStoreDword", 4, vectorData: 4, offsetEnabled: true, vectorAddress: 5));
-        Add(EndProgram(0));
-        var program = Program([.. _instructions]);
+        var program = Program([.. _instructions,
+            Vop2(_pc, "VLshlrevB32", 5, Operand(2), Gen5Operand.Vector(2)),
+            BufferAccess(_pc + 8, "BufferStoreDword", 4, vectorData: 4, offsetEnabled: true, vectorAddress: 5),
+            EndProgram(_pc + 16)]);
         if (laneLocal is { } expected)
         {
-            Assert.Equal(expected, Gen5WaveLaneLocalAnalysis.IsLaneLocal(program, new HashSet<uint>(), out var reason));
+            Assert.Equal(expected, Gen5WaveLaneLocalAnalysis.IsLaneLocal(program, new HashSet<uint>(),
+                privateSpills ? localDataShareDwords : 0, out var reason));
             Assert.True(expected || reason.Length != 0);
         }
 
@@ -122,6 +123,7 @@ public partial class Wave64HalfMaskDeviceTests(HeadlessVulkanFixture fixture) : 
         {
             LocalSizeX = sizeX, LocalSizeY = sizeY, ThreadCountX = fixedThreadsX ?? sizeX, ThreadCountY = fixedThreadsY ?? sizeY,
             WaveSize = waveSize, LocalDataShareDwords = localDataShareDwords, HostComputeSubgroup32 = HostSubgroup32,
+            EnableWave64PrivateSpills = privateSpills,
             MaxComputeSharedMemoryBytes = Math.Min(maxSharedMemoryBytes, fixture.Vulkan.DeviceInfo.MaxComputeSharedMemoryBytes),
         };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);

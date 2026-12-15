@@ -1,7 +1,11 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Runtime.InteropServices;
+using SharpEmu.GnmMode.Shaders;
+using SharpEmu.HLE;
 using SharpEmu.ShaderCompiler;
+using SharpEmu.ShaderCompiler.Ir;
 using Xunit;
 using static SharpEmu.ShaderCompiler.Tests.Resources.ResourceTestProgram;
 
@@ -10,6 +14,51 @@ namespace SharpEmu.Libs.Tests.Gpu.Vulkan;
 public sealed class Wave64Subgroup32DeviceTests(HeadlessVulkanFixture fixture) : Wave64HalfMaskDeviceTests(fixture)
 {
     protected override bool HostSubgroup32 => true;
+
+    [Fact]
+    public void OrdinaryDsAddressingIsRefusedForBothDecoders()
+    {
+        // Zero M0 before an ordinary ds_write_b32 v0, v1.
+        uint[] words = [0xB07C0000, 0xD8340000, 0x00000100, 0xBF810000];
+        var bytes = MemoryMarshal.AsBytes(words.AsSpan());
+        var memory = new FakeCpuMemory(0x1000, bytes.Length);
+        Assert.True(memory.TryWrite(0x1000, bytes));
+        Assert.True(GcnShaderDecoder.TryDecode(memory, 0x1000, (uint)bytes.Length, out var gcn, out var error), error);
+        Assert.True(Gen5ShaderTranslator.TryDecodeProgram(new CpuContext(memory, Generation.Gen5), 0x1000, out var gen5, out error), error);
+        foreach (var program in new[] { gcn, gen5 })
+        {
+            Assert.Equal("DsWriteB32", program.Instructions[1].Opcode);
+            Assert.False(Gen5WaveLaneLocalAnalysis.IsLaneLocal(program, new HashSet<uint>(), 64, out var reason));
+            Assert.Contains("LDS", reason);
+        }
+    }
+
+    [Fact]
+    public void PrivateAddtidSpillsMatchPairedLanesAcrossMaskedWrites()
+    {
+        if (!Ready()) return;
+        Lane();
+        var m0 = Gen5Operand.Scalar(124);
+        Add(MoveScalar(0, 124, 0));
+        Add(Vop2(0, "VAddU32", 3, Operand(0x10000), Gen5Operand.Vector(2)));
+        Add(DataShare(0, "DsWriteAddtidB32", false, [m0, Gen5Operand.Vector(2)], []));
+        Add(DataShare(0, "DsWriteAddtidB32", false, [m0, Gen5Operand.Vector(3)], [], offset1: 1));
+        Add(Vopc(0, "VCmpxLeU32", Operand(37), 2));
+        Add(DataShare(0, "DsWriteAddtidB32", false, [m0, Gen5Operand.Vector(3)], []));
+        Add(Sop1(0, "SMovB64", Exec, AllLanes));
+        Add(DataShare(0, "DsReadAddtidB32", false, [m0], [4]));
+        Add(DataShare(0, "DsReadAddtidB32", false, [m0], [6], offset1: 1));
+        Add(Vop2(0, "VAddU32", 4, Gen5Operand.Vector(6), Gen5Operand.Vector(4)));
+
+        var paired = Run(localDataShareDwords: 128, sizeX: 64, sizeY: 1, laneLocal: false);
+        var halves = Run(localDataShareDwords: 128, sizeX: 64, sizeY: 1, laneLocal: true,
+            needsHalfWaveSubgroups: true, privateSpills: true);
+        Assert.Equal(paired, halves);
+        for (uint lane = 0; lane < 64; lane++)
+        {
+            Assert.Equal((lane >= 37 ? 0x20000u : 0x10000u) + 2 * lane, halves[lane]);
+        }
+    }
 
     [Fact]
     public void LaneLocalArithmetic_UsesPairedLanesUnlessHalfWavesAreEnabled()

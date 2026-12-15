@@ -16,7 +16,7 @@ public static partial class Gen5SpirvTranslator
         private static readonly bool LaneLocalWave64Enabled = !string.Equals(
             Environment.GetEnvironmentVariable("SHARPEMU_WAVE64_LANE_LOCAL"), "0", StringComparison.Ordinal);
 
-        private static bool CanRunHalfWaves(ShaderCompileRequest request, int[] physicalAxisOfLogical)
+        private bool CanRunHalfWaves(ShaderCompileRequest request, int[] physicalAxisOfLogical)
         {
             if (!LaneLocalWave64Enabled ||
                 physicalAxisOfLogical is not [0, 1, 2])
@@ -28,7 +28,11 @@ public static partial class Gen5SpirvTranslator
                 .Where(static memory => memory.AddressSpace is FlatAddressSpace.Shared or FlatAddressSpace.SharedOrPrivate)
                 .Select(static memory => memory.Pc)
                 .ToHashSet();
-            return Ir.Gen5WaveLaneLocalAnalysis.IsLaneLocal(request.Program, sharedFlatPcs, out _);
+            var threads = (ulong)_localSizeX * _localSizeY * _localSizeZ;
+            var singleWaveLds = request.EnableWave64PrivateSpills && threads == 64 && _physicalGroupAxisOfLogical is [0, 1, 2] &&
+                !EmulatedWave64Lowering.GroupCanBePartial(this, threads) && !request.Program.TessellationRegisters.LocalDataRing
+                ? Math.Min(request.LocalDataShareDwords, LdsDwordCount) : 0;
+            return Ir.Gen5WaveLaneLocalAnalysis.IsLaneLocal(request.Program, sharedFlatPcs, singleWaveLds, out _);
         }
 
         private bool UsesHalfWaveSubgroups => _waveLowering is HalfWave64Lowering && UsesSubgroupOperations();
