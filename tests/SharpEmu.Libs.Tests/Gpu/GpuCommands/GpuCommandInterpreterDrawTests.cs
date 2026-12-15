@@ -331,6 +331,28 @@ public sealed class GpuCommandInterpreterDrawTests
     }
 
     [Fact]
+    public void SubmittedRegisterTableFeedsTheFollowingIndexedRun()
+    {
+        var runner = new StreamRunner();
+        runner.Host.ResolvesIndirectDrawOnGpu = true;
+        runner.Host.IndexedRuns = [];
+        runner.Host.WriteWords(Indices, [0x10u, 17u]);
+        var stream = StreamRunner.Concat(SetBase(Arguments, dispatch: false),
+            StreamRunner.Packet(PacketOpcode.SetUserConfigRegister, UserConfigRegisterOffset.VgtPrimitiveType, 4),
+            StreamRunner.Packet(PacketOpcode.IndexBase, StreamRunner.Low(Indices), StreamRunner.High(Indices)),
+            StreamRunner.Packet(PacketOpcode.IndexBufferSize, 40),
+            StreamRunner.Packet(PacketOpcode.SetShaderRegisterIndirect, StreamRunner.Low(Indices), StreamRunner.High(Indices), 0, 1),
+            StreamRunner.Packet(PacketOpcode.DrawIndexIndirect, 64, 0, 0, 2),
+            StreamRunner.Packet(PacketOpcode.DrawIndexIndirect, 96, 0, 0, 2));
+        var bytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(stream.AsSpan()).ToArray();
+        // The two draws straddle a page boundary in the submitted command bytes.
+        var address = StreamRunner.CommandAddress + 4096 - (ulong)bytes.Length + 5 * sizeof(uint);
+        Assert.Equal(SubmissionProgress.Complete, runner.Interpreter.Process(runner.Commands, address, (uint)stream.Length, bytes));
+        Assert.Equal(17u, runner.Interpreter.Registers.Shader[0x10]);
+        Assert.Equal(new uint[] { 0, 32 }, Assert.Single(runner.Host.IndexedRuns));
+    }
+
+    [Fact]
     public void IndexedRunKeepsArgumentOrderAndStopsBeforeAnotherPageOrRegisterWrite()
     {
         var runner = new StreamRunner();
