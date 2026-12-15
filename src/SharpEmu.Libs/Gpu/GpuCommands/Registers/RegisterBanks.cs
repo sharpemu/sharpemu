@@ -374,6 +374,43 @@ public sealed class RegisterBanks
     private static bool Overlaps(uint first, uint last, uint windowStart) =>
         first < windowStart + UserScalarWindow && last >= windowStart;
 
+    // A packet wholly inside one private user-data bank has one writer and one stamp.
+    internal bool TryWritePrivateScalars(uint offset, ReadOnlySpan<uint> values)
+    {
+        if (values.IsEmpty) return false;
+        uint slot;
+        RegisterStamp stamp;
+        UserScalarRegisters target;
+        if ((slot = offset - ShaderRegisterOffset.SpiShaderUserDataGs0) < RegisterWriters.GraphicsUserScalarCount)
+        {
+            if (_vertexShared || _geometryScalarsShared) return false;
+            target = Shader.Vertex.GeometryUserScalars;
+            stamp = RegisterStamp.VertexUserData;
+        }
+        else if ((slot = offset - ShaderRegisterOffset.SpiShaderUserDataPs0) < RegisterWriters.GraphicsUserScalarCount)
+        {
+            if (_pixelShared || _pixelScalarsShared) return false;
+            target = Shader.Pixel.UserScalars;
+            stamp = RegisterStamp.PixelUserData;
+        }
+        else if ((slot = offset - ShaderRegisterOffset.ComputeUserData0) < RegisterWriters.ComputeUserScalarCount)
+        {
+            if (_computeShared || _computeScalarsShared || values.Length > RegisterWriters.ComputeUserScalarCount - slot) return false;
+            target = Shader.Compute.UserScalars;
+            stamp = RegisterStamp.ComputeUserData;
+        }
+        else return false;
+
+        if (values.Length > RegisterWriters.GraphicsUserScalarCount - slot) return false;
+        if (!RegisterWriters.Matches(target, slot, values, UserDataMarker))
+        {
+            target.SetRange(slot, values, UserDataMarker);
+            MarkWritten(1u << (int)stamp);
+        }
+        UserDataMarker = UserScalarKind.Unknown;
+        return true;
+    }
+
     // The shader bank's offsets: pixel below SPI_SHADER_PGM_LO_VS, the geometry stages up to the
     // compute range, compute from there.
     public void PrepareShaderWrite(uint offset, uint count)

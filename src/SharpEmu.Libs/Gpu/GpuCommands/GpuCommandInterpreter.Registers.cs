@@ -235,6 +235,8 @@ public sealed partial class GpuCommandInterpreter
         }
 
         Registers.Shader.SetRange(offset, values);
+        if (ReferenceEquals(_packetHandlers, PacketDispatchTable.Opcodes) && !Rendering.RenderTrace.Enabled &&
+            TypedRegisters.TryWritePrivateScalars(offset, values)) return count + 1;
         return RegisterWriteTable.WriteShaderPacket(TypedRegisters, in packet, offset, values) + 1;
     }
 

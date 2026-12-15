@@ -8,8 +8,8 @@ namespace SharpEmu.Libs.Gpu.GpuCommands.Registers;
 // The shader bank writers: stage programs, user scalars and the compute stage.
 internal static partial class RegisterWriters
 {
-    private const uint GraphicsUserScalarCount = 32;
-    private const uint ComputeUserScalarCount = 16;
+    internal const uint GraphicsUserScalarCount = 32;
+    internal const uint ComputeUserScalarCount = 16;
     private const uint UserAccumulatorCount = 4;
     private const uint UserAccumulatorValueMask = 0x7Fu;
 
@@ -131,7 +131,7 @@ internal static partial class RegisterWriters
         return false;
     }
 
-    private static bool Matches(UserScalarRegisters target, uint slot, ReadOnlySpan<uint> values, UserScalarKind marker)
+    internal static bool Matches(UserScalarRegisters target, uint slot, ReadOnlySpan<uint> values, UserScalarKind marker)
     {
         var end = (int)slot + values.Length;
         if (end > target.Count || end > UserScalarRegisters.Capacity ||
