@@ -367,6 +367,18 @@ internal static unsafe partial class VulkanVideoPresenter
         // write, publication, store or GPU-dirty byte over any range it read refuses it, and every range must read the same now.
         bool ICommandStreamHost.ValidateTicketReads(ResolveReadLog reads)
         {
+            // Repeat the command thread's clean-word test. An intervening
+            // publication, release or mapping change can require a real read.
+            if (reads.CleanMisses is { Count: > 0 } misses)
+            {
+                if (!OnCommandThread) return false;
+                foreach (var address in misses)
+                {
+                    if (HasPendingMemoryPublication(address, sizeof(uint)) || !_guestMemory.CanRead(address, sizeof(uint)) ||
+                        !(IsGpuOwnedForCleanRead(address, sizeof(uint)) || IsPendingOnCommandThread(address, sizeof(uint)))) return false;
+                }
+            }
+
             Span<byte> current = stackalloc byte[256];
             var thread = _commandThread;
             for (var index = 0; index < reads.Count; index++)

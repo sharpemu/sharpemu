@@ -9,6 +9,20 @@ namespace SharpEmu.Libs.Tests.Gpu.GpuCommands;
 
 public sealed class ResolveReadLogTests
 {
+    [Fact]
+    public void CleanMissesStayWithOneTicket()
+    {
+        var reads = new ResolveReadLog();
+        Assert.False(reads.RecordCleanMiss(4));
+        reads.TrackCleanMisses = true;
+        for (ulong i = 0; i < 32; i++) Assert.True(reads.RecordCleanMiss(4 * i));
+        Assert.False(reads.RecordCleanMiss(128));
+        Assert.Equal(124ul, reads.CleanMisses![31]);
+        reads.ClearForPool();
+        Assert.Empty(reads.CleanMisses!);
+        Assert.False(reads.RecordCleanMiss(0));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

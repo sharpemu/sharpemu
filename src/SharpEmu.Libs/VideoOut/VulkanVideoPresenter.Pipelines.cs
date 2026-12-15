@@ -332,11 +332,13 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 if (IsGpuOwnedForWorkerCleanRead(address, sizeof(uint)))
                 {
+                    if (_resolveWorker!.Reads.RecordCleanMiss(address)) return false;
                     return RefuseResourceRead("gpu owned");
                 }
 
                 if (IsPendingForWorker(address, sizeof(uint)))
                 {
+                    if (_resolveWorker!.Reads.RecordCleanMiss(address)) return false;
                     return RefuseResourceRead("pending");
                 }
 

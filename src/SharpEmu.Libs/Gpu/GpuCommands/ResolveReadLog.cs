@@ -34,6 +34,18 @@ public sealed class ResolveReadLog
 
     public int Count { get; private set; }
 
+    // A ticket may observe that a clean-only branch probe is unavailable. Its
+    // result is the failed probe itself, never a substitute value for the word.
+    internal bool TrackCleanMisses;
+    internal List<ulong>? CleanMisses { get; private set; }
+
+    internal bool RecordCleanMiss(ulong address)
+    {
+        if (!TrackCleanMisses || CleanMisses is { Count: >= 32 }) return false;
+        (CleanMisses ??= []).Add(address);
+        return true;
+    }
+
     // The GPU-modified version of the buffer cache when the reads began.
     public long Version;
     public long Publications;
@@ -137,6 +149,8 @@ public sealed class ResolveReadLog
 
     public void Clear()
     {
+        TrackCleanMisses = false;
+        CleanMisses?.Clear();
         Count = 0;
         _byteCount = 0;
         if (_bytes.Length > 1 << 20)
