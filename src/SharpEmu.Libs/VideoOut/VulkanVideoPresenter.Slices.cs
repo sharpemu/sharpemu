@@ -676,11 +676,11 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
 
                 var allocated = RenderPhaseProfile.Enabled ? GC.GetAllocatedBytesForCurrentThread() : 0;
-                var busyStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+                var busyStarted = RenderPhaseProfile.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                 try
                 {
                     host.RecordSlice(slice);
-                    _workerItems.Add(slice.Resume);
+                    if (RenderPhaseProfile.Enabled) _workerItems.Add(slice.Resume);
                 }
                 catch (Exception exception)
                 {
@@ -693,7 +693,7 @@ internal static unsafe partial class VulkanVideoPresenter
                         _workerAllocated.Add(GC.GetAllocatedBytesForCurrentThread() - allocated);
                     }
 
-                    _workerBusyTicks.Add(System.Diagnostics.Stopwatch.GetTimestamp() - busyStarted);
+                    if (RenderPhaseProfile.Enabled) _workerBusyTicks.Add(System.Diagnostics.Stopwatch.GetTimestamp() - busyStarted);
                     slice.Done.Set();
                     slice.Progress.Set();
                 }
@@ -851,7 +851,7 @@ internal static unsafe partial class VulkanVideoPresenter
         internal static long NoteJoin(long started)
         {
             var ticks = System.Diagnostics.Stopwatch.GetTimestamp() - started;
-            _joinTicks.Add(ticks);
+            if (RenderPhaseProfile.Enabled) _joinTicks.Add(ticks);
             return ticks;
         }
 
@@ -983,11 +983,11 @@ internal static unsafe partial class VulkanVideoPresenter
                     return false;
                 }
 
-                var validateStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+                var validateStarted = RenderPhaseProfile.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                 // The segment's items take the mapping changes handed to the GPU queue before them, as items recorded here do.
                 RunPendingCommands();
                 var valid = ValidateSegment(slice, segment);
-                _validateTicks.Add(System.Diagnostics.Stopwatch.GetTimestamp() - validateStarted);
+                if (RenderPhaseProfile.Enabled) _validateTicks.Add(System.Diagnostics.Stopwatch.GetTimestamp() - validateStarted);
                 if (!valid)
                 {
                     _slicesInvalid.Increment();
@@ -997,9 +997,9 @@ internal static unsafe partial class VulkanVideoPresenter
                     return false;
                 }
 
-                var prologueStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+                var prologueStarted = RenderPhaseProfile.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                 RecordSlicePrologue(segment.Requests);
-                _prologueTicks.Add(System.Diagnostics.Stopwatch.GetTimestamp() - prologueStarted);
+                if (RenderPhaseProfile.Enabled) _prologueTicks.Add(System.Diagnostics.Stopwatch.GetTimestamp() - prologueStarted);
                 var uploads = _spareSubmissionResources is { Count: not 0 } spare ? spare.Pop() : new SubmissionUploadResources();
                 uploads.DebugName = "SharpEmu slice";
                 _batchResources.Add(uploads);
@@ -1099,13 +1099,13 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
             }
 
-            var started = System.Diagnostics.Stopwatch.GetTimestamp();
+            var started = RenderPhaseProfile.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             var valid = _imageCache.ValidateSliceImages(requests.Images, requests.LookupGeneration, requests.MetadataGeneration,
                 requests.DepthClearKeys.Count != 0 ? requests.DepthClearKeys : null, out var changedNative, requests.ImageProof);
             if (valid && requests.PendingMetadataWriter != 0)
                 valid = PendingColorMetadataStillHolds(requests, changedNative);
-            var imagesDone = System.Diagnostics.Stopwatch.GetTimestamp();
-            _validateImageTicks.Add(imagesDone - started);
+            var imagesDone = RenderPhaseProfile.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            if (RenderPhaseProfile.Enabled) _validateImageTicks.Add(imagesDone - started);
             if (!valid)
             {
                 return RefuseSegment(3);
@@ -1120,8 +1120,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 valid = _bufferCache.ValidateSliceBuffers(requests.Buffers);
             }
 
-            var buffersDone = System.Diagnostics.Stopwatch.GetTimestamp();
-            _validateBufferTicks.Add(buffersDone - imagesDone);
+            var buffersDone = RenderPhaseProfile.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            if (RenderPhaseProfile.Enabled) _validateBufferTicks.Add(buffersDone - imagesDone);
             if (!valid)
             {
                 return RefuseSegment(4);
@@ -1156,7 +1156,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 valid = ValidateDeferredItems(slice, segment);
             }
 
-            _validateDeferredTicks.Add(System.Diagnostics.Stopwatch.GetTimestamp() - buffersDone);
+            if (RenderPhaseProfile.Enabled) _validateDeferredTicks.Add(System.Diagnostics.Stopwatch.GetTimestamp() - buffersDone);
             if (!valid)
             {
                 return RefuseSegment(6);
@@ -1484,7 +1484,7 @@ internal static unsafe partial class VulkanVideoPresenter
                         if (!_presenter._translation.CanRecordDeferred(slice.Items[index].Work!, _sliceResolver))
                         {
                             const string reason = "unresolved draw";
-                            Interlocked.Increment(ref _serialReasons.GetOrAdd(reason, static _ => new StrongBox<long>()).Value);
+                            if (RenderPhaseProfile.Enabled) Interlocked.Increment(ref _serialReasons.GetOrAdd(reason, static _ => new StrongBox<long>()).Value);
                             if (segment is null)
                             {
                                 slice.Segments.Enqueue(new SliceSegment(_presenter.RentSliceRequests()) { First = index, SerialReason = reason });
@@ -1569,7 +1569,7 @@ internal static unsafe partial class VulkanVideoPresenter
                         DropPendingColorMetadata(segment!.Requests, pendingMark, pendingWriter, nativeUses, nativeEntries);
                         segment!.SerialReason = serial.Message;
                         segment.StopsRecording = !serial.Resumable;
-                        Interlocked.Increment(ref _serialReasons.GetOrAdd(serial.Message, static _ => new StrongBox<long>()).Value);
+                        if (RenderPhaseProfile.Enabled) Interlocked.Increment(ref _serialReasons.GetOrAdd(serial.Message, static _ => new StrongBox<long>()).Value);
                         EndSegment(slice, segment);
                         segment = null;
                         if (!serial.Resumable || index + 1 == slice.Items.Count)
@@ -2006,7 +2006,7 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 if (kept.Image == imageIdentifier && SliceRequests.SameRequest(kept.Request, request))
                 {
-                    Interlocked.Increment(ref _attachmentsKept);
+                    if (RenderPhaseProfile.Enabled) Interlocked.Increment(ref _attachmentsKept);
                     view = kept.View;
                     image = kept.Cached;
                     return true;

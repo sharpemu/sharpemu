@@ -1365,9 +1365,10 @@ internal static partial class VulkanVideoPresenter
                         ObserveOrderPoint(slice.Items[end - 1].OrderPoint);
                     }
 
-                    var joinStarted = Stopwatch.GetTimestamp();
+                    var timeJoin = watchHead || RenderPhaseProfile.Enabled;
+                    var joinStarted = timeJoin ? Stopwatch.GetTimestamp() : 0;
                     var joined = _presenter.JoinSegment(slice, segment);
-                    var joinTicks = Presenter.NoteJoin(joinStarted);
+                    var joinTicks = timeJoin ? Presenter.NoteJoin(joinStarted) : 0;
                     if (watchHead)
                     {
                         NoteHeadWait(joined && slice.HeadWaitTicks > _headJoinCost);

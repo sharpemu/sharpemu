@@ -576,7 +576,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     private bool StreamUseExceeded(ulong guestAddress, ulong size)
     {
-        Interlocked.Increment(ref StreamUses);
+        if (RenderPhaseProfile.Enabled) Interlocked.Increment(ref StreamUses);
         ref var slot = ref _streamUses[(int)(((guestAddress >> 4) ^ (guestAddress >> 17) ^ (size * 0x9E3779B1UL)) & (StreamUseSlots - 1))];
         if (slot.Address != guestAddress || slot.Size != size)
         {

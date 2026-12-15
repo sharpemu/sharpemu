@@ -451,7 +451,7 @@ public static partial class AgcExports
 
         private bool TryRunExecutorDraw(ulong submitId, SubmittedDcbState state, bool indexed, in DrawIndexedArguments indexedArguments, in DrawAutoArguments autoArguments)
         {
-            Diagnostics.DispatchRunTally.NoteDraw();
+            if (RenderPhaseProfile.Enabled) Diagnostics.DispatchRunTally.NoteDraw();
             if (_executor is null)
             {
                 return false;
@@ -594,7 +594,7 @@ public static partial class AgcExports
                 !_drawWrites.TryGetValue((banks.Shader.Vertex.ExportAddress, banks.Shader.Pixel.Address), out var known) ||
                 !known.Group || known.Registrations != ShaderHeaderRegistry.Registrations || !_executor.CanGroupIndexed(banks, in first) ||
                 !_executor.PrepareDeferredTargetWrites(banks, first.IndirectArgumentsAddress)) return false;
-            Diagnostics.DispatchRunTally.NoteDraw();
+            if (RenderPhaseProfile.Enabled) Diagnostics.DispatchRunTally.NoteDraw();
             RecordIndexedDrawState(in first);
             RecordKnownColorTargets(state, banks);
             var run = offsets.ToArray();
@@ -673,9 +673,12 @@ public static partial class AgcExports
             {
                 state.FrameDispatchCount++;
                 var banks = RequireTypedRegisters(state);
-                var compute = banks.Shader.Compute;
-                Diagnostics.DispatchRunTally.NoteDispatch(state, compute.Address, compute.ThreadsX, compute.ThreadsY, compute.ThreadsZ, compute.LocalDataShareSize,
-                    compute.UserScalars.ValueSpan((int)Math.Min(compute.UserScalarCount, (uint)UserScalarRegisters.Capacity)), endX, endY, endZ, indirectArgumentsAddress != 0);
+                if (RenderPhaseProfile.Enabled)
+                {
+                    var compute = banks.Shader.Compute;
+                    Diagnostics.DispatchRunTally.NoteDispatch(state, compute.Address, compute.ThreadsX, compute.ThreadsY, compute.ThreadsZ, compute.LocalDataShareSize,
+                        compute.UserScalars.ValueSpan((int)Math.Min(compute.UserScalarCount, (uint)UserScalarRegisters.Capacity)), endX, endY, endZ, indirectArgumentsAddress != 0);
+                }
                 ExecuteDispatch(executor, submitId, banks, endX, endY, endZ, dispatchInitiator, indirectArgumentsAddress);
                 return;
             }

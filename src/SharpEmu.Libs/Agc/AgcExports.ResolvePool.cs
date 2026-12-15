@@ -136,6 +136,7 @@ public static partial class AgcExports
 
     internal static void NoteWorkerShadowRead(int source)
     {
+        if (!RenderPhaseProfile.Enabled) return;
         Interlocked.Increment(ref _workerShadowReads);
         Interlocked.Increment(ref _workerShadowSources[source]);
     }
@@ -180,7 +181,7 @@ public static partial class AgcExports
             {
                 if (!known.Writes)
                 {
-                    if (known.DeviceAddressReader)
+                    if (RenderPhaseProfile.Enabled && known.DeviceAddressReader)
                     {
                         Interlocked.Increment(ref _deferredDeviceAddressReaders);
                     }
@@ -189,10 +190,10 @@ public static partial class AgcExports
                 }
 
                 writer = true;
-                Interlocked.Increment(ref _deferredHeldWriters);
+                if (RenderPhaseProfile.Enabled) Interlocked.Increment(ref _deferredHeldWriters);
             }
 
-            Interlocked.Increment(ref _deferredHeld);
+            if (RenderPhaseProfile.Enabled) Interlocked.Increment(ref _deferredHeld);
             return false;
         }
 
@@ -227,7 +228,7 @@ public static partial class AgcExports
                 work.PredictedFrom = template;
                 foreach (var mark in predicted) _executor!.PendingWrites.Mark(mark.Address, mark.Size, work.Sequence, mark.Kind);
             }
-            Interlocked.Increment(ref _deferredDraws);
+            if (RenderPhaseProfile.Enabled) Interlocked.Increment(ref _deferredDraws);
             var repeatable = indexed && offsets is null && indexedArguments.OffsetSource == DrawOffsetSource.IndirectArguments;
             var route = -1;
             if (repeatable && _repeatPrevious && work.Sequence == _repeatSequence + 1 && submitId == _repeatSubmit &&
@@ -376,10 +377,13 @@ public static partial class AgcExports
             if (resolver is not null && deferred.TryClaim()) resolver.Resolve(this, deferred);
             if (!deferred.Done.IsSet)
             {
-                var started = Stopwatch.GetTimestamp();
+                var started = RenderPhaseProfile.Enabled ? Stopwatch.GetTimestamp() : 0;
                 WaitResolved(deferred);
-                Interlocked.Increment(ref _recordWaits);
-                Interlocked.Add(ref _recordWaitTicks, Stopwatch.GetTimestamp() - started);
+                if (RenderPhaseProfile.Enabled)
+                {
+                    Interlocked.Increment(ref _recordWaits);
+                    Interlocked.Add(ref _recordWaitTicks, Stopwatch.GetTimestamp() - started);
+                }
             }
 
             if (deferred.Failure is { } failure)
@@ -414,15 +418,15 @@ public static partial class AgcExports
         {
             var record = deferred.Record!;
             _pool!.Return(record);
-            Interlocked.Increment(ref _deferredValid);
+            if (RenderPhaseProfile.Enabled) Interlocked.Increment(ref _deferredValid);
             if (deferred.CanRecycle()) ReturnDraw(deferred);
         }
 
         private void JoinDeferredDraw(DeferredDraw deferred)
         {
-            var waitStarted = Stopwatch.GetTimestamp();
+            var waitStarted = RenderPhaseProfile.Enabled ? Stopwatch.GetTimestamp() : 0;
             WaitResolved(deferred);
-            Interlocked.Add(ref _deferredJoinWaitTicks, Stopwatch.GetTimestamp() - waitStarted);
+            if (RenderPhaseProfile.Enabled) Interlocked.Add(ref _deferredJoinWaitTicks, Stopwatch.GetTimestamp() - waitStarted);
             if (deferred.Failure is { } failure)
             {
                 throw new InvalidOperationException("A resolve worker failed.", failure);
@@ -431,7 +435,7 @@ public static partial class AgcExports
             var record = deferred.Record;
             if (deferred.SerialReason is { } reason)
             {
-                _deferredSerialReasons.AddOrUpdate(reason, 1, static (_, count) => count + 1);
+                if (RenderPhaseProfile.Enabled) _deferredSerialReasons.AddOrUpdate(reason, 1, static (_, count) => count + 1);
                 record = ResolveOnThisThread(deferred);
             }
             else if (record is null)
@@ -440,11 +444,11 @@ public static partial class AgcExports
             }
             else if (!ValidateDeferredReads(deferred))
             {
-                Interlocked.Increment(ref _deferredInvalid);
+                if (RenderPhaseProfile.Enabled) Interlocked.Increment(ref _deferredInvalid);
                 _pool!.Return(record);
                 record = ResolveOnThisThread(deferred);
             }
-            else
+            else if (RenderPhaseProfile.Enabled)
             {
                 Interlocked.Increment(ref _deferredValid);
             }
@@ -467,7 +471,7 @@ public static partial class AgcExports
 
         private ResolvedDraw ResolveOnThisThread(DeferredDraw deferred, DrawIndexedArguments? next = null)
         {
-            var started = Stopwatch.GetTimestamp();
+            var started = RenderPhaseProfile.Enabled ? Stopwatch.GetTimestamp() : 0;
             var sink = _joinSink ??= new CapturingSink();
             var executor = _joinExecutor ??= new RenderExecutor(_host.RenderHost!, _pipelines!, sink, _executor!.PendingWrites, _pool);
             sink.Sequence = deferred.Sequence;
@@ -485,7 +489,7 @@ public static partial class AgcExports
                 executor.DrawAuto(deferred.SubmitId, deferred.Banks, in deferred.AutoArguments);
             }
 
-            Interlocked.Add(ref _deferredSerialTicks, Stopwatch.GetTimestamp() - started);
+            if (RenderPhaseProfile.Enabled) Interlocked.Add(ref _deferredSerialTicks, Stopwatch.GetTimestamp() - started);
             return sink.Draw ?? throw _host.Fatal("The serial resolve of a deferred draw produced no draw.");
         }
 
@@ -564,7 +568,7 @@ public static partial class AgcExports
                         }
                     }
 
-                    if (route != preferred)
+                    if (RenderPhaseProfile.Enabled && route != preferred)
                     {
                         Interlocked.Increment(ref _deferredSpilled);
                     }

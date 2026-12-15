@@ -512,7 +512,7 @@ internal static unsafe partial class VulkanVideoPresenter
             if (!_worker && memo.ProvenGeneration == proofGeneration && memo.ProvenCollection == proofCollection &&
                 proofTick - memo.ProvenTick < ProvenMemoTicks)
             {
-                Interlocked.Increment(ref _stageMemoProven);
+                if (RenderPhaseProfile.Enabled) Interlocked.Increment(ref _stageMemoProven);
                 return true;
             }
 
@@ -554,7 +554,7 @@ internal static unsafe partial class VulkanVideoPresenter
                         : _imageCache.TryTouchRememberedSet(remembered, ref generation)))
                 {
                     memo.Invalidate();
-                    Interlocked.Increment(ref _stageMemoStale);
+                    if (RenderPhaseProfile.Enabled) Interlocked.Increment(ref _stageMemoStale);
                     return false;
                 }
             }
