@@ -259,13 +259,14 @@ public struct ImageDescription
             return -1;
         }
 
+        var levelOffset = layout.Offset + TailLocationOffset(container, mip);
         var addressDelta = Data.Address - container.Data.Address;
-        if (addressDelta < layout.Offset || (addressDelta - layout.Offset) % sliceStride != 0)
+        if (addressDelta < levelOffset || (addressDelta - levelOffset) % sliceStride != 0)
         {
             return -1;
         }
 
-        var layer = (addressDelta - layout.Offset) / sliceStride;
+        var layer = (addressDelta - levelOffset) / sliceStride;
         if (layer > int.MaxValue || layer >= container.Resources.Layers || Resources.Layers > container.Resources.Layers - layer)
         {
             return -1;
@@ -275,6 +276,24 @@ public struct ImageDescription
     }
 
     private static uint Blocks(uint texels, int shift) => (texels + (1u << shift) - 1) >> shift;
+
+    // The levels in a tiled chain's mip tail share one block of each layer: a level's element (0,0) is at its tail location
+    // in that block, which is where an image of that level alone starts.
+    private static ulong TailLocationOffset(in ImageDescription container, int mip)
+    {
+        if (!container.IsTiled || container.Resources.Levels <= 1 ||
+            !TileGeometry.TryGetTiledTextureLayout(
+                new TiledSurfaceDescription(container.GuestFormat, container.TileMode, TileSurfaceDimension.Flat2D,
+                    container.Extent.Width, container.Extent.Height, 1, container.Resources.Levels),
+                out var surface) ||
+            (uint)mip < surface.FirstTailLevel)
+        {
+            return 0;
+        }
+
+        var tail = surface.Mips[mip];
+        return TileGeometry.TryGetBlockOffset(surface.Texture.Block, tail.TailX, tail.TailY, 0, out var offset) ? offset : 0;
+    }
 
     public readonly bool IsSupportedDepthTarget
     {
