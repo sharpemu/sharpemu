@@ -69,7 +69,7 @@ public static class PixelStageInputResolver
         ReadOnlySpan<byte> targetOutputModes,
         ReadOnlySpan<ColorComponentMap> targetExportMapping,
         uint inputCount,
-        uint[]? semantics = null, bool stencilBound = true)
+        uint[]? semantics = null, bool stencilBound = true, PixelInputInfo? prior = null)
     {
         var activeInputs = shaderInterface.PixelInputEnable & shaderInterface.PixelInputAddress;
         var customMask = 0u;
@@ -121,14 +121,35 @@ public static class PixelStageInputResolver
 
         var control = shaderInterface.DepthShaderControl;
         var stencilExport = stencilBound && control.StencilRefExportEnable;
+        var systemBase = CountSystemInputRegisters(shaderInterface, shader.CodeAddress);
+        var perspectiveCenter = (activeInputs & InputPerspectiveCenter) != 0
+            ? ((shaderInterface.PixelInputAddress & InputPerspectiveSample) != 0 ? 2u : 0u)
+            : PixelInputInfo.NoPerspectiveCenterRegister;
+        var frontMask = (activeInputs & InputFrontFace) != 0 && (shaderInterface.BarycentricControl & BarycentricFrontFaceAllBits) != 0;
+        // DEPTH_BEFORE_SHADER tests depth before the shader whatever it exports or kills, as early fragment tests do;
+        // otherwise only an early-then-late Z order whose shader cannot kill, replace depth or set coverage tests early:
+        // alpha to mask must gate the depth write, and early fragment tests write depth before the shader's coverage.
+        var early = control.DepthBeforeShader ||
+            (control.DepthExportOrder == 1 && !control.KillEnable && !control.DepthExportEnable && !stencilExport && !control.MaskExportEnable &&
+             !shaderInterface.AlphaToMask);
+        // The caller checks the program, output bindings, IEEE mode and PixelInputEnable; the address only widens it.
+        if (prior is not null && prior.InputCount == inputCount && prior.SystemInputBase == systemBase &&
+            prior.PerspectiveCenterRegister == perspectiveCenter && prior.CustomInterpolationMask == customMask &&
+            prior.ScratchDwords == shader.ScratchDwords && prior.FrontFaceAllBits == frontMask &&
+            prior.KillEnable == control.KillEnable && prior.DepthExportEnable == control.DepthExportEnable &&
+            prior.StencilRefExportEnable == stencilExport && prior.SampleMaskExportEnable == control.MaskExportEnable &&
+            prior.ExecuteOnNoop == control.ExecuteOnNoop && prior.EarlyDepth == early &&
+            interpolators[..(int)inputCount].SequenceEqual(prior.InterpolatorSettings.AsSpan(0, (int)inputCount)) &&
+            outputModes.SequenceEqual(prior.TargetOutputModes) && mappings.SequenceEqual(prior.TargetExportMappings) &&
+            shaderInterface.TargetOutputModes.AsSpan().SequenceEqual(prior.TargetExportFormats))
+            return prior;
+
         var info = new PixelInputInfo
         {
             InputCount = inputCount,
-            SystemInputBase = CountSystemInputRegisters(shaderInterface, shader.CodeAddress),
+            SystemInputBase = systemBase,
             CustomInterpolationMask = customMask,
-            PerspectiveCenterRegister = (activeInputs & InputPerspectiveCenter) != 0
-                ? ((shaderInterface.PixelInputAddress & InputPerspectiveSample) != 0 ? 2u : 0u)
-                : PixelInputInfo.NoPerspectiveCenterRegister,
+            PerspectiveCenterRegister = perspectiveCenter,
             TargetExportFormats = shaderInterface.TargetOutputModes.ToArray(),
             ScratchDwords = shader.ScratchDwords,
             PositionX = (activeInputs & InputPositionX) != 0,
@@ -136,19 +157,14 @@ public static class PixelStageInputResolver
             PositionZ = (activeInputs & InputPositionZ) != 0,
             PositionW = (activeInputs & InputPositionW) != 0,
             FrontFace = (activeInputs & InputFrontFace) != 0,
-            FrontFaceAllBits = (activeInputs & InputFrontFace) != 0 && (shaderInterface.BarycentricControl & BarycentricFrontFaceAllBits) != 0,
+            FrontFaceAllBits = frontMask,
             SampleShading = (activeInputs & (InputPerspectiveSample | InputLinearSample)) != 0,
             NoPerspective = (activeInputs & InputLinearCenter) != 0,
             KillEnable = control.KillEnable,
             DepthExportEnable = control.DepthExportEnable,
             StencilRefExportEnable = stencilExport,
             SampleMaskExportEnable = control.MaskExportEnable,
-            // DEPTH_BEFORE_SHADER tests depth before the shader whatever it exports or kills, as early fragment tests do;
-            // otherwise only an early-then-late Z order whose shader cannot kill, replace depth or set coverage tests early:
-            // alpha to mask must gate the depth write, and early fragment tests write depth before the shader's coverage.
-            EarlyDepth = control.DepthBeforeShader ||
-                (control.DepthExportOrder == 1 && !control.KillEnable && !control.DepthExportEnable && !stencilExport && !control.MaskExportEnable &&
-                 !shaderInterface.AlphaToMask),
+            EarlyDepth = early,
             ExecuteOnNoop = control.ExecuteOnNoop,
         };
         interpolators[..(int)inputCount].CopyTo(info.InterpolatorSettings);

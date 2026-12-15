@@ -118,6 +118,58 @@ public sealed class ProgramInputDependenciesTests : IDisposable
     }
 
     [Fact]
+    public void RepeatedPixelTemplateChecksEffectiveControlsAndAllTargetArrays()
+    {
+        var registers = Banks().Context.ShaderInterface;
+        registers.PixelInputEnable = registers.PixelInputAddress = 0x1000;
+        registers.DepthShaderControl.DepthExportOrder = 1;
+        byte[] modes = [1, 0, 0, 0, 0, 0, 0, 0];
+        var maps = Enumerable.Repeat(ColorComponentMap.Identity, 8).ToArray();
+        var prior = PixelStageInputResolver.Resolve(_context, Shader(), registers, modes, maps, 2, [0]);
+        PixelInputInfo Read() => PixelStageInputResolver.Resolve(_context, Shader(), registers, modes, maps, 2, [0], true, prior);
+        Assert.True(prior.EarlyDepth);
+        Assert.Same(prior, Read());
+        registers.PixelInterpolatorWritten = 2;
+        registers.PixelInterpolatorSettings[1] = 1;
+        Assert.Same(prior, Read());
+        registers.PixelInterpolatorSettings[1] = 9;
+        Assert.NotSame(prior, Read());
+        registers.PixelInterpolatorWritten = 0;
+        registers.BarycentricControl = 1u << 24;
+        Assert.True(Read().FrontFaceAllBits);
+        registers.BarycentricControl = 0;
+        registers.AlphaToMaskEnable = true;
+        Assert.False(Read().EarlyDepth);
+        registers.AlphaToMaskEnable = false;
+        registers.DepthShaderControl.ExecuteOnNoop = true;
+        Assert.True(Read().ExecuteOnNoop);
+        registers.DepthShaderControl.ExecuteOnNoop = false;
+        maps[0] = new ColorComponentMap((byte)(maps[0].Packed ^ 1));
+        Assert.NotSame(prior, Read());
+        maps[0] = ColorComponentMap.Identity;
+        modes[0] = 2;
+        Assert.NotSame(prior, Read());
+        modes[0] = 1;
+        registers.TargetOutputModes[4] = 1;
+        Assert.NotSame(prior, Read());
+        registers.TargetOutputModes[4] = 0;
+        Assert.Same(prior, Read());
+        Assert.Equal(1u, prior.InterpolatorSettings[1]);
+
+        // Moving a reserved sample slot keeps the register count but moves the center's register.
+        registers.PixelInputEnable = 0x1002;
+        registers.PixelInputAddress = 0x1003;
+        prior = PixelStageInputResolver.Resolve(_context, Shader(), registers, modes, maps, 2, [0]);
+        Assert.Same(prior, Read());
+        registers.PixelInputAddress = 0x1012;
+        var moved = Read();
+        Assert.NotSame(prior, moved);
+        Assert.Equal(prior.SystemInputBase, moved.SystemInputBase);
+        Assert.Equal(2u, prior.PerspectiveCenterRegister);
+        Assert.Equal(0u, moved.PerspectiveCenterRegister);
+    }
+
+    [Fact]
     public void ResolvingPixelInputsChecksTheInterpolatorCountBeforeSystemRegisters()
     {
         var registers = Banks().Context.ShaderInterface;

@@ -724,10 +724,16 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             return borrowed ? info : info.WithoutStage();
         }
 
+        // A changed interface stamp can describe the same static inputs. Resolve the targets again and
+        // check the interpolators and controls before borrowing the kept template.
+        var prior = kept.Info?.IeeeMode == ieeeMode && kept.InputEnable == banks.Context.ShaderInterface.PixelInputEnable &&
+            (kept.Key with { InterfaceStamp = key.InterfaceStamp }) == key ? kept.Info : null;
         var resolved = ResolvePixelInput(banks.Context, source, header, targetExportMapping, depthBound, stencilBound, out outputs, out attributeCount,
-            out dropUnwritten, out kept.PackedParameterMask, kept.Outputs);
+            out dropUnwritten, out kept.PackedParameterMask, kept.Outputs, prior);
+        borrowed = ReferenceEquals(resolved, kept.Info);
+        kept.InputEnable = banks.Context.ShaderInterface.PixelInputEnable;
         kept.Key = key;
-        kept.CompileOptions = null;
+        if (!borrowed) kept.CompileOptions = null;
         kept.Info = resolved;
         kept.Outputs = outputs;
         kept.AttributeCount = attributeCount;
@@ -737,7 +743,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 
     private PixelInputInfo ResolvePixelInput(ContextRegisters context, ShaderSource source, ShaderHeaderEntry header,
         ReadOnlySpan<ColorComponentMap> targetExportMapping, bool depthBound, bool stencilBound, out Gen5PixelOutputBinding[] outputs, out uint attributeCount,
-        out bool dropUnwritten, out uint packedParameterMask, Gen5PixelOutputBinding[] priorOutputs)
+        out bool dropUnwritten, out uint packedParameterMask, Gen5PixelOutputBinding[] priorOutputs, PixelInputInfo? prior)
     {
         var shaderInterface = context.ShaderInterface;
         var pixelProgram = _programs.Decode(source);
@@ -762,7 +768,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         Span<ColorComponentMap> outputMappings = stackalloc ColorComponentMap[PixelInputInfo.TargetCount];
         outputs = ResolveBoundTargets(context, targetExportMapping, dropUnwritten ? pixelProgram.PixelColorExportMasks : null, outputModes, outputMappings, priorOutputs);
         var info = PixelStageInputResolver.Resolve(_context, source.Registered, shaderInterface, outputModes, outputMappings, inputCount,
-            InputSemantics(header), stencilBound);
+            InputSemantics(header), stencilBound, ReferenceEquals(outputs, priorOutputs) ? prior : null);
         packedParameterMask = inputs.HasHalfInterpolation
             ? Gen5PixelInputMapping.PackedLocations(pixelProgram, info.InterpolatorSettings.AsSpan(0, (int)info.InputCount))
             : 0;
@@ -2311,6 +2317,7 @@ internal sealed class KeptPixelInput
 
     public PixelInputKey Key;
     public PixelInputInfo? Info;
+    public uint InputEnable;
     public Gen5PixelOutputBinding[] Outputs = [];
     public uint AttributeCount;
     public bool DropUnwritten;
