@@ -139,6 +139,48 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    // The view of the first layer starts where the array does; one layer of it is still that layer of the array, as a view
+    // of any later layer is.
+    [Fact]
+    public void FindImage_AnUncompressedViewOfTheFirstLayerOfACompressedArrayViewsThatLayer()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var compressed = CompressedArray(address);
+        var compressedId = harness.Acquire(ref compressed);
+
+        var alias = BlockAliasLayer(address, 0);
+        var aliasId = harness.Acquire(ref alias);
+
+        Assert.Equal(compressedId, aliasId);
+        Assert.Equal(0u, alias.View.BaseLayer);
+        Assert.Equal(Format.R16G16B16A16Uint, alias.View.Format);
+        harness.Shutdown();
+    }
+
+    // A compressed image cannot be drawn into: a colour target over the blocks of one of its layers keeps its own image.
+    [Fact]
+    public void FindImage_AColorTargetOverTheBlocksOfALayerOfACompressedArrayIsItsOwnImage()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var compressed = CompressedArray(address);
+        var compressedId = harness.Acquire(ref compressed);
+
+        var target = AsColorTarget(BlockAliasLayer(address, 2));
+        var targetId = harness.Acquire(ref target);
+
+        Assert.NotEqual(compressedId, targetId);
+        Assert.False(harness.Image(targetId).Description.IsBlock);
+        Assert.Equal(new Extent3D(16, 16, 1), harness.Image(targetId).Description.Extent);
+        var array = CompressedArray(address);
+        Assert.Equal(compressedId, harness.Find(ref array));
+        Assert.True(harness.Image(compressedId).Description.IsBlock);
+        harness.Shutdown();
+    }
+
     // The encoder writes the blocks through a storage view. Without storage usage on the compressed image the write keeps
     // its own image (the separate image the view had before), so the storage view never names an image that cannot store.
     [Fact]

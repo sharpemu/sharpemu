@@ -457,6 +457,12 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
                     result = overlap.Image;
                     viewMip = overlap.Mip;
                     viewLayer = overlap.Layer;
+                    // A view of one level or layer of an image is found; another overlapping image would be compared with
+                    // the whole image and lose the level and layer.
+                    if (viewMip >= 0 || viewLayer >= 0)
+                    {
+                        break;
+                    }
                 }
             }
         }
@@ -520,10 +526,12 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
                 result = ReplaceCompressedForStorage(request.Description, result);
             }
             // A view of the blocks of one level and layer inside the compressed image (an encoder's output) is a view of the
-            // image only when the image can give it: Vulkan views blocks one level and one layer at a time, and a storage
-            // view needs storage usage. Otherwise the request keeps its own image, as before such views were matched.
+            // image only when the image can give it: Vulkan views blocks one level and one layer at a time, for sampling or
+            // storage only (a compressed image is never drawn into), and a storage view needs storage usage. Otherwise the
+            // request keeps its own image, as before such views were matched.
             else if ((viewMip >= 0 || viewLayer >= 0) && resolved.Description.ViewsBlocksOf(request.Description) &&
-                     (request.Description.IsBlock || (request.Role == ImageRole.StorageImage && (resolved.Backing.Usage & ImageUsageFlags.StorageBit) == 0) ||
+                     (request.Description.IsBlock || request.Role is not (ImageRole.Texture or ImageRole.StorageImage) ||
+                      (request.Role == ImageRole.StorageImage && (resolved.Backing.Usage & ImageUsageFlags.StorageBit) == 0) ||
                       request.View.LevelCount > 1 || request.View.LayerCount > 1))
             {
                 result = ResourceSlotIdentifier.Invalid;

@@ -173,7 +173,8 @@ public sealed partial class GuestImageCache
                 (request.Role == ImageRole.StorageImage && resolved.Description.IsBlock && !request.Description.IsBlock &&
                  (resolved.Backing.Usage & ImageUsageFlags.StorageBit) == 0) ||
                 ((viewMip >= 0 || viewLayer >= 0) && resolved.Description.ViewsBlocksOf(request.Description) &&
-                 (request.Description.IsBlock || request.View.LevelCount > 1 || request.View.LayerCount > 1)))
+                 (request.Description.IsBlock || request.Role is not (ImageRole.Texture or ImageRole.StorageImage) ||
+                  request.View.LevelCount > 1 || request.View.LayerCount > 1)))
             {
                 result = ResourceSlotIdentifier.Invalid;
                 return SliceLookupFailed(SliceLookupFailure.ViewType, request.Role);
@@ -258,6 +259,10 @@ public sealed partial class GuestImageCache
                 result = resolved;
                 mip = resolvedMip;
                 layer = resolvedLayer;
+                if (mip >= 0 || layer >= 0)
+                {
+                    break;
+                }
             }
         }
 

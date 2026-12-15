@@ -760,10 +760,17 @@ public sealed partial class GuestImageCache
             // every level both hold in the same place, as a compressor's view of a texture's blocks is. Otherwise the memory
             // now holds another resource: a texture's level 0 lies after its smaller levels, where a one-level image has its
             // own bytes. The image is neither viewed in the other format nor copied across, as a layout mismatch is not.
+            // A view of one level and layer that starts where the image does is a view of that subresource (the first layer of a
+            // one-level array), as a view of any later one is.
             if (requested.IsBlock != cachedInfo.IsBlock &&
                 (requested.TileMode != cachedInfo.TileMode ||
                  !SameMipLayout(requested, cachedInfo, (int)Math.Min(requested.Resources.Levels, cachedInfo.Resources.Levels))))
             {
+                if (requested.FindMatchingMipLevel(cachedInfo) is var viewMip and >= 0)
+                {
+                    return new OverlapResolution(cachedImageIdentifier, viewMip, requested.FindMatchingArraySlice(cachedInfo, viewMip));
+                }
+
                 if (safeToDelete)
                 {
                     ParkOrReleaseImage(cachedImageIdentifier);
