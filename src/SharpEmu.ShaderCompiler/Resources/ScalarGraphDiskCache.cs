@@ -8,31 +8,22 @@ using System.Text.Json;
 
 namespace SharpEmu.ShaderCompiler.Resources;
 
-// The running game's folder for the scalar graph disk cache: the presenter names it beside the game's pipeline cache.
-public static class ShaderAnalysisCache
-{
-    public static void UseGameFolder(string folder) => ScalarGraphDiskCache.UseGameFolder(folder);
-}
-
 internal static class ScalarGraphDiskCache
 {
     // 5: zlib-compressed entries.
     private const int Version = 5;
     private const int MaxEntryBytes = 32 * 1024 * 1024;
-    // Each game keeps its own cache, up to 8 GiB of compressed entries, trimmed by last use. One small folder shared by
-    // every game and trimmed by write time cannot hold one game's graphs: a game's opening and half an hour of play can
-    // build hundreds of megabytes of them, and play keeps adding graphs. A warm graph takes about a third off planning.
+    // The named folder holds up to 8 GiB of compressed entries, trimmed by last use: a game's opening and half an hour of
+    // play can build hundreds of megabytes of graphs.
     private const long MaxCacheBytes = 8L * 1024 * 1024 * 1024;
     // A trim that passes the cap stops at this size, so the writes after it do not each list and trim the folder again.
     private const long TrimTargetBytes = MaxCacheBytes / 10 * 9;
-    // SHARPEMU_SHADER_ANALYSIS_CACHE_PATH names the folder ("0" turns the cache off). Otherwise it is the running game's
-    // folder (UseGameFolder), kept like its pipeline binaries and prewarm list, so no game trims another's graphs; until a
-    // game names its folder the cache is off.
+    // SHARPEMU_SHADER_ANALYSIS_CACHE_PATH names the folder; without it (or with "0") graphs are built in memory. A warm
+    // entry costs more than the build it replaces: on 3683 recorded vertex/pixel programs of one game, planning took
+    // 2.44 ms and allocated 2.76 MB per program without the cache and 3.03 ms / 3.18 MB with every entry warm (the key
+    // over the program, the file open, read, digest and inflate, and the last-use touch), at every program size.
     private static readonly string? CachePath =
         Environment.GetEnvironmentVariable("SHARPEMU_SHADER_ANALYSIS_CACHE_PATH") is { Length: > 0 } configured ? configured : null;
-    private static volatile string? _gameFolder;
-
-    internal static void UseGameFolder(string folder) => _gameFolder = folder;
     private static readonly bool Trace = Environment.GetEnvironmentVariable("SHARPEMU_PROFILE_SHADER_PLANNING") == "1";
     private static readonly object WriteLock = new();
     // Each folder's size as last listed plus what this process wrote since (under WriteLock).
@@ -41,7 +32,7 @@ internal static class ScalarGraphDiskCache
     internal static ScalarValueGraph Build(Gen5ShaderProgram program, uint userDataBase, uint userDataCount,
         IReadOnlySet<uint>? fixedFunctionVertexLoads, uint waveSize, string? cachePath = null, ulong excludedUserDataRegisters = 0, int dynamicUserData = -1)
     {
-        var directory = cachePath ?? CachePath ?? _gameFolder ?? "0";
+        var directory = cachePath ?? CachePath ?? "0";
         if (directory == "0") return ScalarValueGraph.Build(program, userDataBase, userDataCount, fixedFunctionVertexLoads, waveSize, excludedUserDataRegisters, dynamicUserData);
         var key = Key(program, userDataBase, userDataCount, fixedFunctionVertexLoads, waveSize, excludedUserDataRegisters, dynamicUserData);
         var path = Path.Combine(directory, key + ".graph");

@@ -129,11 +129,10 @@ internal static unsafe partial class VulkanVideoPresenter
 
             CreateDevice();
             CreatePipelineCache();
-            // The scalar graph and translation disk caches keep this game's entries beside its pipeline cache.
+            // The translation disk cache keeps this game's entries beside its pipeline cache.
             var gameCache = VulkanPipelineCacheStorage.ResolvePath(
                 VideoOutExports.GetApplicationTitleId(),
                 Environment.GetEnvironmentVariable("SHARPEMU_VK_PIPELINE_CACHE_PATH"));
-            SharpEmu.ShaderCompiler.Resources.ShaderAnalysisCache.UseGameFolder(gameCache + ".analysis");
             HeapRecordPath = gameCache + ".heap-plans";
             // Its entries are the translator's output for their requests, so every build with the same translator shares
             // them (TranslationDiskCache.Translator); the device's features are request fields, part of each key.
