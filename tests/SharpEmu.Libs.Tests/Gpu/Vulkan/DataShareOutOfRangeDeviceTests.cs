@@ -93,31 +93,35 @@ public sealed class DataShareOutOfRangeDeviceTests(HeadlessVulkanFixture fixture
         Assert.Equal([11u, 22u, 0u, 0u, 44u, 55u, 33u], Run(program, 256, 7));
     }
 
-    // An atomic or a sub-dword write past the allocation must not reach the word it wraps onto (LDS[0] here): it changes
-    // nothing and a returning atomic returns 0.
+    // An atomic or a sub-dword write past the allocation must not reach the word it wraps onto: at 1024 that is LDS[0], at -4
+    // LDS[255]. It changes nothing and a returning atomic returns 0. Both words are read back.
     [Fact]
     public void AtomicsAndSubDwordWritesPastTheAllocationLeaveValidWordsAlone()
     {
         if (!GatePrerequisites.Ready(fixture.Vulkan, shaderInt64: true)) return;
         var program = Program(
             MoveVector(0, 1, 0), MoveVector(8, 2, 1024), MoveVector(16, 3, 0x12345678), MoveVector(24, 4, 3),
-            MoveVector(32, 5, 0xFFFFFFFC),
-            DataShare(40, "DsWriteB32", false, [Gen5Operand.Vector(1), Gen5Operand.Vector(3)], []),
-            DataShare(48, "DsAddRtnU32", false, [Gen5Operand.Vector(2), Gen5Operand.Vector(4)], [8]),  // 1024: returns 0
-            DataShare(56, "DsAddU32", false, [Gen5Operand.Vector(5), Gen5Operand.Vector(4)], []),      // -4: dropped
-            DataShare(64, "DsReadB32", false, [Gen5Operand.Vector(1)], [9]),
-            DataShare(72, "DsWriteB8", false, [Gen5Operand.Vector(2), Gen5Operand.Vector(4)], []),     // 1024: dropped
-            DataShare(80, "DsWriteB16", false, [Gen5Operand.Vector(5), Gen5Operand.Vector(4)], []),    // -4: dropped
-            DataShare(88, "DsReadB32", false, [Gen5Operand.Vector(1)], [10]),
-            DataShare(96, "DsAddRtnU32", false, [Gen5Operand.Vector(1), Gen5Operand.Vector(4)], [11]),
-            BufferAccess(104, "BufferStoreDwordx4", ResultRegister, 0, 4, vectorData: 8),
-            EndProgram(112));
-        Assert.Equal([0u, 0x12345678u, 0x12345678u, 0x12345678u], Run(program, 256, 4));
+            MoveVector(32, 5, 0xFFFFFFFC), MoveVector(40, 6, 1020), MoveVector(48, 7, 0xAAAA5555),
+            DataShare(56, "DsWriteB32", false, [Gen5Operand.Vector(1), Gen5Operand.Vector(3)], []),
+            DataShare(64, "DsWriteB32", false, [Gen5Operand.Vector(6), Gen5Operand.Vector(7)], []),
+            DataShare(72, "DsAddRtnU32", false, [Gen5Operand.Vector(2), Gen5Operand.Vector(4)], [8]),  // 1024: returns 0
+            DataShare(80, "DsAddU32", false, [Gen5Operand.Vector(5), Gen5Operand.Vector(4)], []),      // -4: dropped
+            DataShare(88, "DsReadB32", false, [Gen5Operand.Vector(1)], [9]),
+            DataShare(96, "DsWriteB8", false, [Gen5Operand.Vector(2), Gen5Operand.Vector(4)], []),     // 1024: dropped
+            DataShare(104, "DsWriteB16", false, [Gen5Operand.Vector(5), Gen5Operand.Vector(4)], []),   // -4: dropped
+            DataShare(112, "DsReadB32", false, [Gen5Operand.Vector(1)], [10]),
+            DataShare(120, "DsAddRtnU32", false, [Gen5Operand.Vector(1), Gen5Operand.Vector(4)], [11]),
+            DataShare(128, "DsReadB32", false, [Gen5Operand.Vector(6)], [12]),                       // LDS[255]
+            BufferAccess(136, "BufferStoreDwordx4", ResultRegister, 0, 4, vectorData: 8),
+            BufferAccess(144, "BufferStoreDword", ResultRegister, 16, 1, vectorData: 12),
+            EndProgram(152));
+        Assert.Equal([0u, 0x12345678u, 0x12345678u, 0x12345678u, 0xAAAA5555u], Run(program, 256, 5));
     }
 
     // A FLAT access through the shared aperture is a DS access and takes the same bound. A 384-dword allocation has a
-    // 512-dword host array: a flat load of dword 384 read the padding (here set through the wrapped exchange) where a DS read
-    // returns 0.
+    // 512-dword host array. Each value differs: an exchange that seeded the padding (0x33333333), a flat store into it
+    // (0x22222222) and a flat store at 2048 that would wrap onto LDS[0]. The flat load and a second exchange read the padding
+    // word; LDS[0] is read back.
     [Fact]
     public void SharedApertureFlatAccessPastTheAllocationIsOutOfRange()
     {
@@ -127,13 +131,36 @@ public sealed class DataShareOutOfRangeDeviceTests(HeadlessVulkanFixture fixture
             MoveVector(4, 1, 0), MoveVector(12, 5, 0x11111111),
             DataShare(20, "DsWriteB32", false, [Gen5Operand.Vector(1), Gen5Operand.Vector(5)], []),
             MoveVector(28, 2, 1536), Vop1(36, "VMovB32", 3, Gen5Operand.Scalar(9)), MoveVector(40, 4, 0x22222222),
-            DataShare(48, "DsWrxchgRtnB32", false, [Gen5Operand.Vector(2), Gen5Operand.Vector(4)], [10]), // dropped
-            GlobalMemory(56, "FlatStoreDword", 125, 2, 4, 4, 0),             // aperture + 1536: dropped
-            GlobalMemory(64, "FlatLoadDword", 125, 2, 8, 8, 0),              // aperture + 1536: 0
-            DataShare(72, "DsReadB32", false, [Gen5Operand.Vector(1)], [9]),
-            BufferAccess(80, "BufferStoreDwordx2", ResultRegister, 0, 2, vectorData: 8),
-            EndProgram(88));
-        Assert.Equal([0u, 0x11111111u], Run(program, 384, 2));
+            MoveVector(48, 6, 0x33333333), MoveVector(56, 7, 0x44444444),
+            MoveVector(64, 12, 2048), Vop1(72, "VMovB32", 13, Gen5Operand.Scalar(9)),
+            DataShare(76, "DsWrxchgRtnB32", false, [Gen5Operand.Vector(2), Gen5Operand.Vector(6)], [10]), // dropped, 0
+            GlobalMemory(84, "FlatStoreDword", 125, 2, 4, 4, 0),             // aperture + 1536: dropped
+            GlobalMemory(92, "FlatStoreDword", 125, 12, 4, 4, 0),            // aperture + 2048: dropped
+            GlobalMemory(100, "FlatLoadDword", 125, 2, 8, 8, 0),             // aperture + 1536: 0
+            DataShare(108, "DsWrxchgRtnB32", false, [Gen5Operand.Vector(2), Gen5Operand.Vector(7)], [11]), // dropped, 0
+            DataShare(116, "DsReadB32", false, [Gen5Operand.Vector(1)], [9]),
+            BufferAccess(124, "BufferStoreDwordx4", ResultRegister, 0, 4, vectorData: 8),
+            EndProgram(132));
+        Assert.Equal([0u, 0x11111111u, 0u, 0u], Run(program, 384, 4));
+    }
+
+    // A FLAT dword at byte 1021 of a 1 KiB allocation ends past it (bytes 1021..1024): the store is dropped and the load
+    // returns 0, while its dword index (255) alone is in range. LDS[255] keeps its value.
+    [Fact]
+    public void SharedApertureFlatDwordEndingPastTheAllocationIsOutOfRange()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan, shaderInt64: true)) return;
+        var program = Program(
+            Sop1(0, "SMovB64", 8, Gen5Operand.Source(235)),                  // s[8:9] = the shared aperture base
+            MoveVector(4, 1, 1020), MoveVector(12, 5, 0x77777777),
+            DataShare(20, "DsWriteB32", false, [Gen5Operand.Vector(1), Gen5Operand.Vector(5)], []),
+            MoveVector(28, 2, 1021), Vop1(36, "VMovB32", 3, Gen5Operand.Scalar(9)), MoveVector(40, 4, 0x22222222),
+            GlobalMemory(48, "FlatStoreDword", 125, 2, 4, 4, 0),             // aperture + 1021: dropped
+            GlobalMemory(56, "FlatLoadDword", 125, 2, 8, 8, 0),              // aperture + 1021: 0
+            DataShare(64, "DsReadB32", false, [Gen5Operand.Vector(1)], [9]),
+            BufferAccess(72, "BufferStoreDwordx2", ResultRegister, 0, 2, vectorData: 8),
+            EndProgram(80));
+        Assert.Equal([0u, 0x77777777u], Run(program, 256, 2));
     }
 
     // One invocation (the newer tests) or a wave whose EXEC the program narrows to lane 0 (the fog case).

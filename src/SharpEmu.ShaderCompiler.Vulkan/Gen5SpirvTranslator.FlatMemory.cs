@@ -86,8 +86,12 @@ public static partial class Gen5SpirvTranslator
             var index = ShiftRightLogical(offset, UInt(2));
             var dwords = (int)control.DwordCount;
             var count = _ldsGuestDwords != 0 ? _ldsGuestDwords : _ldsDwordCount;
-            // No array to bound it (the tessellation LDS ring): reads return 0 and writes are dropped, as before.
-            var inRange = count == 0 ? _module.ConstantBool(false) : LdsInRange(index, control.DwordCount, count);
+            // The operand's last byte must lie inside: a FLAT offset need not be dword aligned, and one at byte 1021 of 1 KiB
+            // has an in-range dword index but ends past the allocation. No array to bound it (the tessellation LDS ring):
+            // reads return 0 and writes are dropped, as before.
+            var operandBytes = control.DwordCount * sizeof(uint);
+            var inRange = count * sizeof(uint) < operandBytes ? _module.ConstantBool(false)
+                : UCmp(SpirvOp.ULessThan, offset, UInt(count * sizeof(uint) - operandBytes + 1));
             if (store)
             {
                 var values = Enumerable.Range(0, dwords).Select(dword => LoadV(control.SourceVectorRegister + (uint)dword)).ToArray();
