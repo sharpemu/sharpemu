@@ -996,6 +996,15 @@ internal static partial class VulkanVideoPresenter
             }
         }
 
+        // A continuous stream can refill the queue before the consumer reaches the empty-queue clear, which would keep
+        // completed slices and stores reachable. Release the consumed prefix between units; no worker sees this list,
+        // and moving at most one remaining entry per retired entry bounds the copy.
+        private void TrimConsumedUnits()
+        {
+            _units.RemoveRange(0, _unitHead);
+            _unitHead = 0;
+        }
+
         // The consumer side, on the render thread. Draws and dispatches are cut into slices that the
         // render workers record ahead; everything is completed in stream order, slices by joining
         // them, other items by running them here. Runs until the deadline or until nothing is left;
@@ -1005,6 +1014,9 @@ internal static partial class VulkanVideoPresenter
             var ran = 0;
             for (;;)
             {
+                if (_unitHead >= 64 && _unitHead >= _units.Count - _unitHead)
+                    TrimConsumedUnits();
+
                 FillUnits();
                 PromoteRests();
                 if (_unitHead == _units.Count)

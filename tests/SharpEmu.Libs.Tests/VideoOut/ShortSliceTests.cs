@@ -18,6 +18,28 @@ namespace SharpEmu.Libs.Tests.VideoOut;
 [Collection(SchedulingStateCollection.Name)]
 public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : IClassFixture<HeadlessVulkanFixture>
 {
+    [Fact]
+    public void TrimmingConsumedUnitsKeepsPendingCallsAndSlicesInOrderAcrossBatches()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var presenter = new PresenterUnderTest(fixture.Vulkan!);
+        presenter.Run(() =>
+        {
+            using var cutter = new Cutter(presenter);
+            for (var i = 0; i < 512; i++)
+            {
+                var position = i;
+                cutter.Call(() => cutter.Executed.Add(position));
+            }
+            for (var i = 512; i < 544; i++) cutter.Add(i);
+            cutter.Call(() => cutter.Executed.Add(544));
+            Assert.Equal(128, cutter.Run(128));
+            Assert.Equal(256, cutter.Run(256));
+            Assert.Equal(161, cutter.Run());
+            Assert.Equal(Enumerable.Range(0, 545), cutter.Executed);
+        });
+    }
+
     private sealed record Marker(int Position, bool Dispatch = false) : AgcExports.DeferredWork
     {
         public override bool IsDispatch => Dispatch;
