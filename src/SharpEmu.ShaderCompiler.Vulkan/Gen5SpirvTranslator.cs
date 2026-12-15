@@ -2420,6 +2420,12 @@ public static partial class Gen5SpirvTranslator
                     continue;
                 }
 
+                if (exitsAtLeave && target == end)
+                {
+                    error = $"a branch at 0x{terminator.Pc:X} enters the block after its construct";
+                    return false;
+                }
+
                 if (target > end || (latch >= 0 && target == end))
                 {
                     if (latch < 0 && target > end)
