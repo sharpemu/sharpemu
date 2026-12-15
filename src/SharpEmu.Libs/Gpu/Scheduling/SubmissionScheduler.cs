@@ -70,6 +70,8 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
     private List<nint> _deferredBuffers = new();
     private List<ulong> _deferredTicks = new();
     private readonly int[] _deferredEnds = new int[MaxDeferredSubmissions];
+    // A deferred slice ended without its own host-read barrier.
+    private bool _hostReadTail;
     private static long _deferredSubmissions;
     private static long _batchedSubmissions;
     private const int TickLedgerSize = 4096;
@@ -460,6 +462,7 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
         foreach (var recording in trailing)
         {
             _deferredBuffers.Add(recording.Buffer);
+            _hostReadTail |= recording.HostReadAtSubmit;
         }
 
         _deferredEnds[_deferredTicks.Count] = _deferredBuffers.Count;
@@ -539,7 +542,18 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
             if (split) QueueFinalWakeLocked();
             else _coalescedWake = 0;
         }
-        worker.HandOff(split ? _deferredEnds[index] : 0, readbackTick);
+        var readbackEnd = split ? _deferredEnds[index] : 0;
+        if (_hostReadTail)
+        {
+            // A device-to-host dependency covers the earlier commands on the queue. Put one
+            // before each timeline signal of the batch instead of one at the end of each slice.
+            var tail = ((Vulkan.VulkanTickDevice)_device).HostReadTail();
+            if (split) _deferredBuffers.Insert(readbackEnd++, tail);
+            _deferredBuffers.Add(tail);
+            _hostReadTail = false;
+        }
+
+        worker.HandOff(readbackEnd, readbackTick);
     }
 
     internal void EnsureReadbackSubmitted(ulong tick)
@@ -911,6 +925,11 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
 
     public void EndRecording(RecordingBuffer buffer) => buffer.End();
 
+    // Only the presenter hands its slices back, through FlushDeferred or Submit, which put a shared
+    // host-read barrier before each timeline signal. A profiled device keeps one per recording.
+    internal void EndSliceRecording(RecordingBuffer buffer) =>
+        buffer.End(hostRead: _device is not Vulkan.VulkanTickDevice { CommandProfile: null });
+
     public void EndDiscardedRecording(RecordingBuffer buffer) => buffer.EndDiscarded();
 
     public void NoteMappedMemoryWrite()
@@ -942,7 +961,11 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
 
         _prefixEnd = 0;
         var deferred = _deferredBuffers.Count;
-        Span<nint> buffers = stackalloc nint[deferred + 1 + trailing.Length];
+        // The current buffer's host-read barrier covers the deferred buffers before it, not a slice after it.
+        var release = false;
+        foreach (var recording in trailing) release |= recording.HostReadAtSubmit;
+        Span<nint> buffers = stackalloc nint[deferred + 1 + trailing.Length + (release ? 1 : 0)];
+        if (release) buffers[^1] = ((Vulkan.VulkanTickDevice)_device).HostReadTail();
         CollectionsMarshal.AsSpan(_deferredBuffers).CopyTo(buffers);
         for (var index = 0; index < trailing.Length; index++)
         {
@@ -994,6 +1017,7 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
             Interlocked.Increment(ref _batchedSubmissions);
             _deferredBuffers.Clear();
             _deferredTicks.Clear();
+            _hostReadTail = false;
         }
 
         if (MeshDrawTrace.Enabled) MeshDrawTrace.Submitted((ulong)buffers[deferred], tick, submitted, failure);

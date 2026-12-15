@@ -121,6 +121,11 @@ public sealed class RecordingBuffer
 
     internal bool HasPendingCommands => _handleWasRequested || _hasPendingBarrier || _hasDeferredBarrier || _rendering.IsRendering;
 
+    // A presenter slice can end without its own host-read barrier. The scheduler then puts one
+    // shared device-to-host dependency before the timeline signal that covers the slice.
+    internal bool HostReadAtSubmit { get; private set; }
+    internal bool CoversHostReads => Ended && (_hostReadRecorded || HostReadAtSubmit);
+
     // The segment entry barrier is recorded and no independent request is waiting.
     internal bool CanOmitScopeRequest => RecordedBarriers != _recordedBarriersAtBegin &&
         !_hasPendingBarrier && !_hasDeferredBarrier && !_checkedWindow;
@@ -399,7 +404,7 @@ public sealed class RecordingBuffer
     internal void FoldTailRequest(RecordingBuffer next)
     {
         if (_hasPendingBarrier && _pendingBarrier == FullMemoryBarrier && !_hasDeferredBarrier &&
-            !_rendering.IsRendering && !_checkedWindow && next._leadingFullBarrier && next._hostReadRecorded)
+            !_rendering.IsRendering && !_checkedWindow && next._leadingFullBarrier && next.CoversHostReads)
             _hasPendingBarrier = false;
     }
 
@@ -423,16 +428,18 @@ public sealed class RecordingBuffer
         _checkedWindow = false;
         _recordedBarriersAtBegin = RecordedBarriers;
         _hostReadRecorded = false;
+        HostReadAtSubmit = false;
         MayWriteMappedMemory = false;
         DeferredPromotions = Interlocked.Increment(ref s_promotionGeneration);
         SetDebugInfo((uint)RecordedOperation.Unknown, 0);
     }
 
-    internal void End()
+    internal void End(bool hostRead = true)
     {
         EndRendering();
         _checkedWindow = false;
-        _hostReadRecorded = true;
+        _hostReadRecorded = hostRead;
+        HostReadAtSubmit = !hostRead;
         _source.EndBuffer(Handle, _hostReadRecorded);
         if (Vulkan.GpuSyncProfile.Enabled)
         {

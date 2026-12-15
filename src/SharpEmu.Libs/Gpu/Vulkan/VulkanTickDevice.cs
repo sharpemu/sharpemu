@@ -135,6 +135,17 @@ internal sealed unsafe class VulkanTickDevice : IGpuTickDevice
         return buffer;
     }
 
+    // Queue owner only. The immutable buffer may occur in several outstanding submissions.
+    private nint _hostReadTail;
+    internal nint HostReadTail()
+    {
+        if (_hostReadTail != 0) return _hostReadTail;
+        var buffer = _pool.AllocateBuffers(1)[0];
+        _pool.BeginBuffer(buffer, CommandBufferUsageFlags.SimultaneousUseBit);
+        _pool.EndBuffer(buffer, hostRead: true);
+        return _hostReadTail = buffer;
+    }
+
     public VulkanTickDevice(Vk vk, Device device, Queue queue, uint queueFamilyIndex, object queueGate, PhysicalDevice profilePhysicalDevice = default)
     {
         _vk = vk;

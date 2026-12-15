@@ -1704,7 +1704,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
             else
             {
-                _scheduler.EndRecording(_workerBuffer!);
+                _scheduler.EndSliceRecording(_workerBuffer!);
             }
 
             segment.Buffer = _workerBuffer;
