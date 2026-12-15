@@ -155,8 +155,19 @@ public sealed partial class RenderExecutor
         }
     }
 
+    private PendingGpuWrites.PairTargets? _drawTargets;
+
     private void MarkTargets(ResolvedDraw record, long sequence, List<PendingMark>? into)
     {
+        // Collect-only callers must keep their own order relative to indirect argument reads.
+        PendingGpuWrites.PairTargets? batch = null;
+        if (into is null)
+        {
+            batch = _drawTargets ??= new(PendingWrites);
+            into = batch.Marks;
+            into.Clear();
+        }
+
         ref var state = ref record.State;
         for (var index = 0; index < state.ColorCount; index++)
         {
@@ -170,6 +181,8 @@ public sealed partial class RenderExecutor
             if (state.WritesStencil)
                 Mark(state.Depth.Target.Target.Request.Description.Stencil, sequence, PendingWriteKind.Target, into);
         }
+
+        if (batch is { Marks.Count: > 0 }) batch.Publish(sequence);
     }
 
     private void Mark(in GuestSpan data, long sequence, PendingWriteKind kind, List<PendingMark>? into) => MarkRange(data.Address, data.Size, sequence, kind, into);

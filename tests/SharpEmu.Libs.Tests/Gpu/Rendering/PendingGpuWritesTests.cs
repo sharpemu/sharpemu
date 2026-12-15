@@ -9,6 +9,28 @@ namespace SharpEmu.Libs.Tests.Gpu.Rendering;
 
 public sealed class PendingGpuWritesTests
 {
+    [Fact]
+    public void ATargetBatchRenewsLiveEntriesAndMarksSweptOnesAgain()
+    {
+        var pending = new PendingGpuWrites();
+        var batch = new PendingGpuWrites.PairTargets(pending);
+        batch.Marks.Add(new PendingMark(0x1000, 4, PendingWriteKind.Target));
+        batch.Marks.Add(new PendingMark(0x2000, 4, PendingWriteKind.Target));
+        batch.Publish(1);
+        batch.Publish(2);
+        pending.Release(1);
+        Assert.True(pending.HasPending(0x1000, 4));
+        Assert.True(pending.HasPending(0x2000, 4));
+
+        pending.Release(2);
+        for (uint i = 0; i < 513; i++) pending.Mark(0x4000 + i * 4, 4, 2);
+        Assert.False(pending.HasPending(0x1000, 4));
+        batch.Publish(3);
+        Assert.True(pending.HasPending(0x1000, 4));
+        Assert.True(pending.HasPending(0x2000, 4));
+        Assert.True(pending.HasPendingBetween(0x2000, 4, 2, 4));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

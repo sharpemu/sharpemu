@@ -277,6 +277,67 @@ public sealed class PendingGpuWrites
 
     public long Generation => Volatile.Read(ref _generation);
 
+    // A resolved draw's attachment marks, published under one read gate. Only Sweep removes entries, under the
+    // write gate, and it zeros WitnessSequence first, so under the read gate a live cached entry is the
+    // dictionary's entry for its range. A miss falls back to Mark, which handles insertion and oversized ranges.
+    internal sealed class PairTargets(PendingGpuWrites owner)
+    {
+        internal readonly List<PendingMark> Marks = new(RenderingState.ColorAttachmentCapacity + 2);
+        private readonly Entry?[] _entries = new Entry?[RenderingState.ColorAttachmentCapacity + 2];
+
+        private Entry? Find(int index)
+        {
+            var mark = Marks[index];
+            var entry = _entries[index];
+            if (entry is not null && entry.Address == mark.Address && entry.Size == mark.Size &&
+                Volatile.Read(ref entry.WitnessSequence) != 0) return entry;
+            owner._entries.TryGetValue((mark.Address, mark.Size), out entry);
+            return _entries[index] = entry;
+        }
+
+        internal void Publish(long sequence)
+        {
+            var i = 0;
+            var slot = owner.EnterRead();
+            try
+            {
+                for (; i < Marks.Count && Find(i) is { } entry; i++)
+                {
+                    Interlocked.Increment(ref owner._generation);
+                    owner.Remark(entry, sequence, PendingWriteKind.Target);
+                }
+            }
+            finally { owner.ExitRead(slot); }
+            if (i != 0) Interlocked.Add(ref _remarked, i);
+
+            for (; i < Marks.Count; i++)
+                owner.Mark(Marks[i].Address, Marks[i].Size, sequence, PendingWriteKind.Target);
+        }
+    }
+
+    // The sequence history, bucket updates and witness of a mark that renews an existing entry.
+    private void Remark(Entry remarked, long sequence, PendingWriteKind kind)
+    {
+        remarked.NoteSequence(sequence, Volatile.Read(ref _released));
+        if (Volatile.Read(ref remarked.Sequence) <= Volatile.Read(ref _released))
+        {
+            Volatile.Write(ref remarked.Oldest, sequence);
+        }
+        else
+        {
+            LowerTo(ref remarked.Oldest, sequence);
+        }
+
+        RaiseTo(ref remarked.Sequence, sequence);
+        remarked.Kind = kind;
+        for (var block = remarked.FirstBlock; block <= remarked.LastBlock; block++)
+        {
+            remarked.Level.NoteNewest(Bucket(block), sequence);
+        }
+
+        RaiseTo(ref remarked.WitnessSequence, sequence);
+    }
+
     public void Mark(ulong address, ulong size, long sequence, PendingWriteKind kind = PendingWriteKind.Other)
     {
         if (size == 0)
@@ -298,24 +359,7 @@ public sealed class PendingGpuWrites
         {
             if (_entries.TryGetValue((address, size), out var remarked))
             {
-                remarked.NoteSequence(sequence, Volatile.Read(ref _released));
-                if (Volatile.Read(ref remarked.Sequence) <= Volatile.Read(ref _released))
-                {
-                    Volatile.Write(ref remarked.Oldest, sequence);
-                }
-                else
-                {
-                    LowerTo(ref remarked.Oldest, sequence);
-                }
-
-                RaiseTo(ref remarked.Sequence, sequence);
-                remarked.Kind = kind;
-                for (var block = remarked.FirstBlock; block <= remarked.LastBlock; block++)
-                {
-                    remarked.Level.NoteNewest(Bucket(block), sequence);
-                }
-
-                RaiseTo(ref remarked.WitnessSequence, sequence);
+                Remark(remarked, sequence, kind);
                 Interlocked.Increment(ref _remarked);
                 return;
             }
@@ -339,24 +383,7 @@ public sealed class PendingGpuWrites
 
             if (_entries.TryGetValue((address, size), out var remarked))
             {
-                remarked.NoteSequence(sequence, Volatile.Read(ref _released));
-                if (Volatile.Read(ref remarked.Sequence) <= Volatile.Read(ref _released))
-                {
-                    Volatile.Write(ref remarked.Oldest, sequence);
-                }
-                else
-                {
-                    LowerTo(ref remarked.Oldest, sequence);
-                }
-
-                RaiseTo(ref remarked.Sequence, sequence);
-                remarked.Kind = kind;
-                for (var block = remarked.FirstBlock; block <= remarked.LastBlock; block++)
-                {
-                    remarked.Level.NoteNewest(Bucket(block), sequence);
-                }
-
-                RaiseTo(ref remarked.WitnessSequence, sequence);
+                Remark(remarked, sequence, kind);
                 Interlocked.Increment(ref _remarked);
                 return;
             }
