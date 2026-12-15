@@ -3467,8 +3467,9 @@ public static partial class Gen5SpirvTranslator
                     var value = GetRawSource(instruction, component + 1);
                     if (control.Gds)
                         StoreGlobalDataShareWord(GlobalDataShareIndex(address, byteOffset), value);
-                    else
-                        StoreLds(LdsIndex(address, byteOffset), value);
+                    else if (component % 2 == 0)
+                        // Each address of the pair is one B64 operand, checked as a whole (see LoadLds).
+                        StoreLds(LdsIndex(address, byteOffset), value, GetRawSource(instruction, component + 2));
                 }
             });
             return true;
@@ -3495,9 +3496,11 @@ public static partial class Gen5SpirvTranslator
                 {
                     var pairOffset = component < 2 ? control.Offset0 : control.Offset1;
                     var byteOffset = pairOffset * offsetStride + (uint)(component % 2) * sizeof(uint);
-                    values[component] = control.Gds
-                        ? LoadBlockWord(_globalDataShare, GlobalDataShareIndex(address, byteOffset))
-                        : LoadLds(LdsIndex(address, byteOffset))[0];
+                    if (control.Gds)
+                        values[component] = LoadBlockWord(_globalDataShare, GlobalDataShareIndex(address, byteOffset));
+                    else if (component % 2 == 0)
+                        // Each address of the pair is one B64 operand, checked as a whole (see LoadLds).
+                        LoadLds(LdsIndex(address, byteOffset), 2).CopyTo(values, component);
                 }
                 for (var component = 0; component < values.Length; component++)
                     StoreV(instruction.Destinations[component].Value, values[component], guardWithExec: false);

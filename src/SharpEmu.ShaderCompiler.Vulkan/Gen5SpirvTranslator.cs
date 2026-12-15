@@ -3317,8 +3317,7 @@ public static partial class Gen5SpirvTranslator
 
                     var address = GetRawSource(instruction, 0);
                     var offset = control.SingleOffsetBytes;
-                    StoreLds(LdsIndex(address, offset), GetRawSource(instruction, 1));
-                    StoreLds(LdsIndex(address, offset + sizeof(uint)), GetRawSource(instruction, 2));
+                    StoreLds(LdsIndex(address, offset), GetRawSource(instruction, 1), GetRawSource(instruction, 2));
                     return true;
                 }
                 case "DsAddU64":
@@ -3404,15 +3403,8 @@ public static partial class Gen5SpirvTranslator
                         return false;
                     }
 
-                    var address = GetRawSource(instruction, 0);
-                    var offset = control.SingleOffsetBytes;
-                    for (var dword = 0; dword < dwordCount; dword++)
-                    {
-                        StoreLds(
-                            LdsIndex(address, offset + (uint)(dword * sizeof(uint))),
-                            GetRawSource(instruction, 1 + dword));
-                    }
-
+                    var values = Enumerable.Range(1, dwordCount).Select(source => GetRawSource(instruction, source)).ToArray();
+                    StoreLds(LdsIndex(GetRawSource(instruction, 0), control.SingleOffsetBytes), values);
                     return true;
                 }
                 case "DsWrite2B64":
@@ -3546,12 +3538,10 @@ public static partial class Gen5SpirvTranslator
                         return false;
                     }
 
-                    var address = GetRawSource(instruction, 0);
-                    var offset = control.SingleOffsetBytes;
+                    var values = LoadLds(LdsIndex(GetRawSource(instruction, 0), control.SingleOffsetBytes), dwordCount);
                     for (var dword = 0; dword < dwordCount; dword++)
                     {
-                        var value = LoadLds(LdsIndex(address, offset + (uint)(dword * sizeof(uint))))[0];
-                        StoreV(instruction.Destinations[dword].Value, value);
+                        StoreV(instruction.Destinations[dword].Value, values[dword]);
                     }
 
                     return true;
@@ -3758,7 +3748,12 @@ public static partial class Gen5SpirvTranslator
         private uint LdsPointer(uint index, int dword) => LdsPointer(dword == 0 ? index : IAdd(index, UInt((uint)dword)));
 
         // A DS read of `dwords` consecutive words: 0 outside the guest allocation, as on the hardware (a negative address too).
-        // The words are checked as one operand: if any of them is outside, all of them read 0.
+        // A multi-dword access (B64/B96/B128, each address of a READ2_B64/WRITE2_B64) is checked as one operand: if any of its
+        // dwords is outside, the read returns 0 in all of them and the write stores none. AMD's RDNA3 ISA (3.3.4.1) specifies
+        // the whole-result zero for a partially out-of-range read; the GCN3 and RDNA2 texts do not cover the split case, and no
+        // text covers the write, so that half is the simplest choice that never touches a word outside the allocation. A
+        // naturally aligned operand (B64 at 8 bytes, B96/B128 at 16) cannot straddle an allocation that is a multiple of
+        // 512 bytes: per-dword and whole-operand checks differ only for an under-aligned access. One compare per operand.
         private uint[] LoadLds(uint index, int dwords = 1) => LoadLdsWhen(index, dwords, LdsInRange(index, (uint)dwords));
 
         private uint[] LoadLdsWhen(uint index, int dwords, uint inRange)
@@ -3782,7 +3777,7 @@ public static partial class Gen5SpirvTranslator
             return [.. values.Select(value => _module.AddInstruction(SpirvOp.Phi, _uintType, UInt(0), skippedBlock, value, accessedBlock))];
         }
 
-        // A DS write of consecutive words, dropped as a whole when any of them is outside the guest allocation.
+        // A DS write of consecutive words, dropped as a whole when any of them is outside the guest allocation (see LoadLds).
         private void StoreLds(uint index, params uint[] values)
         {
             var inRange = LdsInRange(index, (uint)values.Length);

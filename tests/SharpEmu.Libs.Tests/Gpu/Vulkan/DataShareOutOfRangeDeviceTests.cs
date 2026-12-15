@@ -46,6 +46,53 @@ public sealed class DataShareOutOfRangeDeviceTests(HeadlessVulkanFixture fixture
         Assert.Equal([0u, 0x11111111u, 0xDEADBEEFu], Run(program, 256, 3, threads: 32));
     }
 
+    // A multi-dword access that reaches past the allocation is out of range as a whole: the read returns 0 in every dword and
+    // the write changes no word, the in-range first dword included (see LoadLds for the evidence).
+    [Theory]
+    [InlineData("B64", 2)]
+    [InlineData("B96", 3)]
+    [InlineData("B128", 4)]
+    public void WideAccessPastTheAllocationIsOutOfRangeAsAWhole(string width, int dwords)
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan, shaderInt64: true)) return;
+        var data = Enumerable.Range(2, dwords).Select(index => Gen5Operand.Vector((uint)index)).ToArray();
+        var reads = Enumerable.Range(8, dwords).Select(index => (uint)index).ToArray();
+        var program = Program(
+            MoveVector(0, 1, 1020), MoveVector(8, 2, 20), MoveVector(16, 3, 30), MoveVector(24, 4, 40), MoveVector(32, 5, 50),
+            MoveVector(40, 6, 0), MoveVector(48, 7, 0x77),
+            DataShare(56, "DsWriteB32", false, [Gen5Operand.Vector(1), Gen5Operand.Vector(7)], []),    // LDS[1020] = 0x77
+            DataShare(64, "DsWriteB32", false, [Gen5Operand.Vector(6), Gen5Operand.Vector(5)], []),    // LDS[0] = 50
+            DataShare(72, "DsWrite" + width, false, [Gen5Operand.Vector(1), .. data], []),             // 1020.. : dropped
+            DataShare(80, "DsRead" + width, false, [Gen5Operand.Vector(1)], reads),                   // 1020.. : all 0
+            DataShare(88, "DsReadB32", false, [Gen5Operand.Vector(1)], [8u + (uint)dwords]),
+            DataShare(96, "DsReadB32", false, [Gen5Operand.Vector(6)], [9u + (uint)dwords]),
+            BufferAccess(104, "BufferStoreDwordx4", ResultRegister, 0, 4, vectorData: 8),
+            BufferAccess(112, "BufferStoreDwordx2", ResultRegister, 16, 2, vectorData: 12),
+            EndProgram(120));
+        uint[] expected = [.. Enumerable.Repeat(0u, dwords), 0x77, 50];
+        Assert.Equal(expected, Run(program, 256, dwords + 2));
+    }
+
+    // The two addresses of READ2_B64/WRITE2_B64 are two accesses: one in range is served, the other, which straddles the end,
+    // reads 0 and writes nothing.
+    [Fact]
+    public void PairedB64AccessesAreCheckedPerAddress()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan, shaderInt64: true)) return;
+        var program = Program(
+            MoveVector(0, 1, 1012), MoveVector(8, 2, 11), MoveVector(16, 3, 22), MoveVector(24, 4, 33), MoveVector(32, 6, 0),
+            DataShare(40, "DsWriteB96", false, [Gen5Operand.Vector(1), Gen5Operand.Vector(2), Gen5Operand.Vector(3), Gen5Operand.Vector(4)], []),
+            DataShare(48, "DsRead2B64", false, [Gen5Operand.Vector(1)], [8, 9, 10, 11], 0, 1),          // 1012 in, 1020 straddles
+            MoveVector(56, 2, 44), MoveVector(64, 3, 55), MoveVector(72, 4, 66), MoveVector(80, 5, 77),
+            DataShare(88, "DsWrite2B64", false,
+                [Gen5Operand.Vector(1), Gen5Operand.Vector(2), Gen5Operand.Vector(3), Gen5Operand.Vector(4), Gen5Operand.Vector(5)], [], 0, 1),
+            DataShare(96, "DsReadB96", false, [Gen5Operand.Vector(1)], [12, 13, 14]),
+            BufferAccess(104, "BufferStoreDwordx4", ResultRegister, 0, 4, vectorData: 8),
+            BufferAccess(112, "BufferStoreDwordx3", ResultRegister, 16, 3, vectorData: 12),
+            EndProgram(120));
+        Assert.Equal([11u, 22u, 0u, 0u, 44u, 55u, 33u], Run(program, 256, 7));
+    }
+
     // An atomic or a sub-dword write past the allocation must not reach the word it wraps onto (LDS[0] here): it changes
     // nothing and a returning atomic returns 0.
     [Fact]
