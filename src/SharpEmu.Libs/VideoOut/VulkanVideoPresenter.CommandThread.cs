@@ -298,7 +298,8 @@ internal static partial class VulkanVideoPresenter
             Item item;
             if (isDraw && work is AgcExports.DeferredDraw)
             {
-                const int capacity = 4096;
+                // The producer can wrap before the recyclers drain, even with a 4096-item outstanding limit.
+                const int capacity = 8192;
                 var slots = _drawItems ??= new Item?[capacity];
                 ref var slot = ref slots[unchecked(_drawSlot++) & (capacity - 1)];
                 if (slot is null) item = slot = new Item();
