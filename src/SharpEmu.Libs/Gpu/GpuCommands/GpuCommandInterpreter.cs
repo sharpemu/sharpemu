@@ -32,6 +32,7 @@ public sealed partial class GpuCommandInterpreter
     public const uint RingChunkBytes = 0x10000;
 
     private readonly ICommandStreamHost _host;
+    private readonly RegisterBanks.CommandStampBatch _commandStamps = new();
     private PacketHandler?[] _packetHandlers = PacketDispatchTable.Opcodes;
     private readonly List<uint[]> _payloadScratchByDepth = new();
     private readonly List<PacketWindow> _packetWindowsByDepth = new();
@@ -273,13 +274,16 @@ public sealed partial class GpuCommandInterpreter
         _runs = _host.DispatchRuns;
         try
         {
-            var direct = QueueId == 0 && !RenderPhaseProfile.Enabled && !Diagnostics.PacketHandlerTally.Enabled &&
-                ReferenceEquals(_packetHandlers, PacketDispatchTable.Opcodes) && !commandBytes.IsEmpty &&
+            var native = ReferenceEquals(_packetHandlers, PacketDispatchTable.Opcodes);
+            if (native) _commandStamps.Begin(TypedRegisters);
+            var direct = native && QueueId == 0 && !RenderPhaseProfile.Enabled && !Diagnostics.PacketHandlerTally.Enabled &&
+                !commandBytes.IsEmpty &&
                 (ulong)commandBytes.Length == (ulong)dwordCount * sizeof(uint) && address <= ulong.MaxValue - (ulong)commandBytes.Length;
             RunPackets(execution, 0, direct ? MemoryMarshal.Cast<byte, uint>(commandBytes.Span) : default);
         }
         finally
         {
+            TypedRegisters.EndCommandStamps();
             if (execution.IsEmpty) IndirectArguments?.Clear();
             _execution = null;
             _submittedCommands = default;

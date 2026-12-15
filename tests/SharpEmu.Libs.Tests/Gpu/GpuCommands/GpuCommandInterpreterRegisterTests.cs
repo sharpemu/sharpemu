@@ -28,6 +28,23 @@ public sealed class GpuCommandInterpreterRegisterTests
     }
 
     [Fact]
+    public void RegisterStampsAdvanceAcrossSliceAndWriterChanges()
+    {
+        var runner = new StreamRunner();
+        var banks = runner.Interpreter.TypedRegisters;
+        runner.Run(StreamRunner.Packet(PacketOpcode.SetContextRegister, 0x8E, 1));
+        var snapshot = banks.Snapshot();
+        var other = banks.Clone();
+        other.MarkWritten(RegisterStamps.ContextBits);
+        banks.MarkWritten(RegisterStamps.ContextBits);
+        Assert.True(banks.ContextStamp > other.ContextStamp);
+        var previous = banks.ContextStamp;
+        runner.Run(StreamRunner.Packet(PacketOpcode.SetContextRegister, 0x8E, 2));
+        Assert.True(banks.ContextStamp > previous);
+        Assert.True(snapshot.ContextStamp < other.ContextStamp);
+    }
+
+    [Fact]
     public void DirectPackets_WriteTheRightBank()
     {
         var runner = new StreamRunner();

@@ -11,6 +11,7 @@ public sealed class RegisterBanks
     private ContextRegisters? _savedContext;
     private uint? _savedCompositeDepthSizeXy;
     private static long _writeSerial;
+    private CommandStampBatch? _commandBatch;
     private RegisterStampSet _stamps = InitialStamps();
 
     public RegisterBanks(Func<string, Exception> fatal)
@@ -57,12 +58,39 @@ public sealed class RegisterBanks
     {
         while (stampBits != 0)
         {
-            _stamps[System.Numerics.BitOperations.TrailingZeroCount(stampBits)] = NextSerial();
+            _stamps[System.Numerics.BitOperations.TrailingZeroCount(stampBits)] = _commandBatch?.Next() ?? NextSerial();
             stampBits &= stampBits - 1;
         }
     }
 
     private static ulong NextSerial() => (ulong)Interlocked.Increment(ref _writeSerial);
+
+    // Composite stamps take the maximum within one bank. Reserve disjoint ranges per
+    // slice and discard the tail before another writer can take over the bank.
+    internal sealed class CommandStampBatch
+    {
+        private const int Size = 1024;
+        private ulong _cursor, _limit;
+
+        internal void Begin(RegisterBanks banks)
+        {
+            _cursor = _limit = 0;
+            banks._commandBatch = this;
+        }
+
+        internal ulong Next()
+        {
+            if (_cursor == _limit)
+            {
+                _limit = (ulong)Interlocked.Add(ref _writeSerial, Size);
+                _cursor = _limit - Size;
+            }
+
+            return ++_cursor;
+        }
+    }
+
+    internal void EndCommandStamps() => _commandBatch = null;
 
     private static RegisterStampSet InitialStamps()
     {
