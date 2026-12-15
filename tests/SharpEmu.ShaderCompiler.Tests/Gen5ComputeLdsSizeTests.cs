@@ -36,6 +36,52 @@ public sealed class Gen5ComputeLdsSizeTests
         Assert.Equal(4096u, WorkgroupLdsDwords(4000, 64 * 1024));
     }
 
+    // An out-of-range DS read must not load the word its address wraps onto: a load whose value a select then discards
+    // still races with another wave's valid write to that word. The one LDS load sits in a block entered only when the
+    // bound check (index < 256 dwords) holds.
+    [Fact]
+    public void DsReadOnlyLoadsLdsOnTheInRangeBranch()
+    {
+        var program = Program(
+            DataShare(0, "DsReadB32", false, [Gen5Operand.Vector(0)], [1]), EndProgram(8));
+        var (plan, resources, layout) = Prepare(program);
+        var request = new ShaderCompileRequest(plan, resources, layout)
+        {
+            LocalSizeX = 32, WaveSize = 32, LocalDataShareDwords = 256,
+        };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+
+        var words = new uint[shader.Spirv.Length / sizeof(uint)];
+        Buffer.BlockCopy(shader.Spirv, 0, words, 0, shader.Spirv.Length);
+        var ldsVariables = new HashSet<uint>();
+        var ldsPointers = new HashSet<uint>();
+        var ldsLoadBlocks = new List<uint>();
+        var bounds = new HashSet<uint>();
+        var comparisons = new HashSet<uint>();
+        var conditionsWithBoundsCheck = new HashSet<uint>();
+        var guardedBlocks = new HashSet<uint>();
+        uint block = 0;
+        for (var index = 5; index < words.Length; index += (int)(words[index] >> 16))
+        {
+            var instruction = words.AsSpan(index, (int)(words[index] >> 16));
+            switch (instruction[0] & 0xFFFF)
+            {
+                case 43 when instruction.Length == 4 && instruction[3] == 256: bounds.Add(instruction[2]); break; // OpConstant
+                case 59 when instruction[3] == 4: ldsVariables.Add(instruction[2]); break; // OpVariable Workgroup
+                case 65 when ldsVariables.Contains(instruction[3]): ldsPointers.Add(instruction[2]); break; // OpAccessChain
+                case 61 when ldsPointers.Contains(instruction[3]): ldsLoadBlocks.Add(block); break; // OpLoad
+                case 176 when bounds.Contains(instruction[4]): comparisons.Add(instruction[2]); break; // OpULessThan
+                case 167 when comparisons.Contains(instruction[3]) || comparisons.Contains(instruction[4]):
+                    conditionsWithBoundsCheck.Add(instruction[2]); break; // OpLogicalAnd
+                case 248: block = instruction[1]; break; // OpLabel
+                case 250 when comparisons.Contains(instruction[1]) || conditionsWithBoundsCheck.Contains(instruction[1]):
+                    guardedBlocks.Add(instruction[2]); break; // OpBranchConditional
+            }
+        }
+
+        Assert.Contains(Assert.Single(ldsLoadBlocks), guardedBlocks);
+    }
+
     private static uint WorkgroupLdsDwords(uint declaredDwords, uint deviceBytes)
     {
         var program = Program(

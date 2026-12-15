@@ -2015,17 +2015,7 @@ public static partial class Gen5SpirvTranslator
             var isPrivate = _module.AddInstruction(SpirvOp.IEqual, _boolType, aperture,
                 UInt(Gen5InlineConstants.PrivateApertureHigh >> Gen5InlineConstants.ApertureShift));
 
-            void Shared()
-            {
-                for (uint index = 0; index < control.DwordCount; index++)
-                {
-                    var pointer = LdsPointer(offset, index * sizeof(uint));
-                    if (store)
-                        Store(pointer, LoadV(control.SourceVectorRegister + index));
-                    else
-                        StoreV(control.DestinationVectorRegister + index, Load(_uintType, pointer));
-                }
-            }
+            void Shared() => EmitFlatSharedDwords(control, offset, store);
 
             void Private()
             {
@@ -3478,7 +3468,7 @@ public static partial class Gen5SpirvTranslator
                     if (control.Gds)
                         StoreGlobalDataShareWord(GlobalDataShareIndex(address, byteOffset), value);
                     else
-                        StoreLds(LdsPointer(address, byteOffset), value);
+                        StoreLds(LdsIndex(address, byteOffset), value);
                 }
             });
             return true;
@@ -3507,7 +3497,7 @@ public static partial class Gen5SpirvTranslator
                     var byteOffset = pairOffset * offsetStride + (uint)(component % 2) * sizeof(uint);
                     values[component] = control.Gds
                         ? LoadBlockWord(_globalDataShare, GlobalDataShareIndex(address, byteOffset))
-                        : LoadLds(LdsPointer(address, byteOffset));
+                        : LoadLds(LdsIndex(address, byteOffset))[0];
                 }
                 for (var component = 0; component < values.Length; component++)
                     StoreV(instruction.Destinations[component].Value, values[component], guardWithExec: false);

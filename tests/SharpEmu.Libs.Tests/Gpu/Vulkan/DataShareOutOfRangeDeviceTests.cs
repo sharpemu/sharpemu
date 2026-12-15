@@ -43,13 +43,62 @@ public sealed class DataShareOutOfRangeDeviceTests(HeadlessVulkanFixture fixture
             DataShare(96, "DsReadB32", false, [Gen5Operand.Vector(1)], [12]),              // address 1020
             BufferAccess(104, "BufferStoreDwordx3", ResultRegister, 0, 3, vectorData: 10, offsetEnabled: true, vectorAddress: 6),
             EndProgram(112));
+        Assert.Equal([0u, 0x11111111u, 0xDEADBEEFu], Run(program, 256, 3, threads: 32));
+    }
+
+    // An atomic or a sub-dword write past the allocation must not reach the word it wraps onto (LDS[0] here): it changes
+    // nothing and a returning atomic returns 0.
+    [Fact]
+    public void AtomicsAndSubDwordWritesPastTheAllocationLeaveValidWordsAlone()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan, shaderInt64: true)) return;
+        var program = Program(
+            MoveVector(0, 1, 0), MoveVector(8, 2, 1024), MoveVector(16, 3, 0x12345678), MoveVector(24, 4, 3),
+            MoveVector(32, 5, 0xFFFFFFFC),
+            DataShare(40, "DsWriteB32", false, [Gen5Operand.Vector(1), Gen5Operand.Vector(3)], []),
+            DataShare(48, "DsAddRtnU32", false, [Gen5Operand.Vector(2), Gen5Operand.Vector(4)], [8]),  // 1024: returns 0
+            DataShare(56, "DsAddU32", false, [Gen5Operand.Vector(5), Gen5Operand.Vector(4)], []),      // -4: dropped
+            DataShare(64, "DsReadB32", false, [Gen5Operand.Vector(1)], [9]),
+            DataShare(72, "DsWriteB8", false, [Gen5Operand.Vector(2), Gen5Operand.Vector(4)], []),     // 1024: dropped
+            DataShare(80, "DsWriteB16", false, [Gen5Operand.Vector(5), Gen5Operand.Vector(4)], []),    // -4: dropped
+            DataShare(88, "DsReadB32", false, [Gen5Operand.Vector(1)], [10]),
+            DataShare(96, "DsAddRtnU32", false, [Gen5Operand.Vector(1), Gen5Operand.Vector(4)], [11]),
+            BufferAccess(104, "BufferStoreDwordx4", ResultRegister, 0, 4, vectorData: 8),
+            EndProgram(112));
+        Assert.Equal([0u, 0x12345678u, 0x12345678u, 0x12345678u], Run(program, 256, 4));
+    }
+
+    // A FLAT access through the shared aperture is a DS access and takes the same bound. A 384-dword allocation has a
+    // 512-dword host array: a flat load of dword 384 read the padding (here set through the wrapped exchange) where a DS read
+    // returns 0.
+    [Fact]
+    public void SharedApertureFlatAccessPastTheAllocationIsOutOfRange()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan, shaderInt64: true)) return;
+        var program = Program(
+            Sop1(0, "SMovB64", 8, Gen5Operand.Source(235)),                  // s[8:9] = the shared aperture base
+            MoveVector(4, 1, 0), MoveVector(12, 5, 0x11111111),
+            DataShare(20, "DsWriteB32", false, [Gen5Operand.Vector(1), Gen5Operand.Vector(5)], []),
+            MoveVector(28, 2, 1536), Vop1(36, "VMovB32", 3, Gen5Operand.Scalar(9)), MoveVector(40, 4, 0x22222222),
+            DataShare(48, "DsWrxchgRtnB32", false, [Gen5Operand.Vector(2), Gen5Operand.Vector(4)], [10]), // dropped
+            GlobalMemory(56, "FlatStoreDword", 125, 2, 4, 4, 0),             // aperture + 1536: dropped
+            GlobalMemory(64, "FlatLoadDword", 125, 2, 8, 8, 0),              // aperture + 1536: 0
+            DataShare(72, "DsReadB32", false, [Gen5Operand.Vector(1)], [9]),
+            BufferAccess(80, "BufferStoreDwordx2", ResultRegister, 0, 2, vectorData: 8),
+            EndProgram(88));
+        Assert.Equal([0u, 0x11111111u], Run(program, 384, 2));
+    }
+
+    // One invocation (the newer tests) or a wave whose EXEC the program narrows to lane 0 (the fog case).
+    private uint[] Run(Gen5ShaderProgram program, uint ldsDwords, int resultDwords, uint threads = 1)
+    {
         var (plan, resources, layout) = Prepare(program);
         var request = new ShaderCompileRequest(plan, resources, layout)
         {
-            LocalSizeX = 32, ThreadCountX = 32, WaveSize = 32, LocalDataShareDwords = 256,
+            LocalSizeX = threads, ThreadCountX = threads, WaveSize = 32, LocalDataShareDwords = ldsDwords,
         };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
-        using var harness = new ImageTestHarness(vulkan);
+        using var harness = new ImageTestHarness(fixture.Vulkan);
         using var runner = new LayoutComputeRunner(harness, request, shader.Spirv);
         var result = runner.CreateBuffer(ResultBytes);
         var registers = new uint[256];
@@ -57,8 +106,8 @@ public sealed class DataShareOutOfRangeDeviceTests(HeadlessVulkanFixture fixture
         harness.Run(() => runner.Dispatch(registers,
             new Dictionary<DescriptorBindingKind, GpuBuffer[]> { [DescriptorBindingKind.Buffers] = [result] }, 1));
         var bytes = runner.ReadBack(result, 0, ResultBytes);
-        uint[] words = [.. Enumerable.Range(0, 3).Select(index => BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(index * 4)))];
-        output.WriteLine($"LDS[-4] = 0x{words[0]:X8}, LDS[0] = 0x{words[1]:X8}, LDS[1020] = 0x{words[2]:X8}");
-        Assert.Equal([0u, 0x11111111u, 0xDEADBEEFu], words);
+        uint[] words = [.. Enumerable.Range(0, resultDwords).Select(index => BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(index * 4)))];
+        output.WriteLine(string.Join(", ", words.Select(word => $"0x{word:X8}")));
+        return words;
     }
 }
