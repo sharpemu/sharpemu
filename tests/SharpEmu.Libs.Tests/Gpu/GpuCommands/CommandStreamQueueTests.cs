@@ -132,6 +132,24 @@ public sealed class CommandStreamQueueTests
         Assert.Equal(gpuProduced ? 11u : 7u, queue.GetInterpreter(0).Registers.Shader[0x10]);
     }
 
+    [Fact]
+    public void CapturedTableResumesAtTheFirstCompositeEntryAcrossBlocks()
+    {
+        var (_, queue) = NewQueue();
+        var table = StreamRunner.TableAddress;
+        var packet = StreamRunner.Packet(PacketOpcode.SetUserConfigRegisterIndirect,
+            StreamRunner.Low(table), StreamRunner.High(table), 0, 131);
+        uint[] pairs = [.. Enumerable.Repeat(new uint[] { 0x4000_0243, 1 }, 129).SelectMany(p => p),
+            RegisterBankLayout.DepthSizeXy, 0x77, 0x243, 2];
+        static byte[] Bytes(uint[] words) => System.Runtime.InteropServices.MemoryMarshal.AsBytes(words.AsSpan()).ToArray();
+        queue.EnqueueGraphics(Graphics, (uint)packet.Length, 7, new SubmittedCommandBuffer(Bytes(packet), null,
+            new Dictionary<ulong, byte[]> { [Graphics] = Bytes(pairs) }));
+
+        Assert.Equal(SliceResult.Completed, queue.ProcessOne());
+        Assert.Equal(0x77u, queue.GetInterpreter(0).TypedRegisters.Context.DepthTarget.DepthSizeXy);
+        Assert.Equal(2u, queue.GetInterpreter(0).IndexTypeAndSize);
+    }
+
     private static uint[] ReleaseMemoryInterrupt(ulong label, uint value) =>
         StreamRunner.Packet(
             PacketOpcode.ReleaseMemory,
