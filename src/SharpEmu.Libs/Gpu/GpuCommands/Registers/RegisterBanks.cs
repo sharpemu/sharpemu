@@ -137,6 +137,17 @@ public sealed class RegisterBanks
     // deferred draw takes one per draw, and between draws only a few parts change.
     public RegisterBanks Snapshot() => Snapshot(null);
 
+    // A pooled draw keeps the two shells only. Snapshot overwrites these references before
+    // reuse. The stages and context themselves can still belong to the live bank or a record.
+    internal void ReleaseSnapshotReferences()
+    {
+        Context = null!;
+        UserConfig = null!;
+        Shader.Vertex = null!;
+        Shader.Pixel = null!;
+        Shader.Compute = null!;
+    }
+
     private ulong _lastDrawGeometryData;
     private ulong _lastDrawPixelData;
 
@@ -146,8 +157,12 @@ public sealed class RegisterBanks
     {
         var geometryStamp = Stamp(RegisterStamp.VertexUserData);
         var pixelStamp = Stamp(RegisterStamp.PixelUserData);
-        bool copyVertex = !_vertexShared && !_geometryScalarsShared && _lastDrawGeometryData != geometryStamp;
-        bool copyPixel = !_pixelShared && !_pixelScalarsShared && _lastDrawPixelData != pixelStamp;
+        // Even when successive draws have the same scalar stamp, publishing the live
+        // stage forces a clone on the next write. Use storage the draw already owns.
+        bool copyVertex = !_vertexShared && !_geometryScalarsShared &&
+            (_lastDrawGeometryData != geometryStamp || vertex is not null);
+        bool copyPixel = !_pixelShared && !_pixelScalarsShared &&
+            (_lastDrawPixelData != pixelStamp || pixel is not null);
         _lastDrawGeometryData = geometryStamp;
         _lastDrawPixelData = pixelStamp;
 

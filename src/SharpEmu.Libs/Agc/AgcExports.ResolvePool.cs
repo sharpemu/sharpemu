@@ -112,6 +112,8 @@ public static partial class AgcExports
             Failure = null;
             IndirectOffsets = null;
             FrontendImageVersion = 0;
+            if (Banks is { IsSnapshot: true })
+                Banks.ReleaseSnapshotReferences();
             Reads.ClearForPool();
             Done.Reset();
         }
