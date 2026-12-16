@@ -364,6 +364,7 @@ public static class AcmExports
             var impulsePartitions = BinaryPrimitives.ReadUInt32LittleEndian(impulse[4..]);
             var impulseChannels = BinaryPrimitives.ReadUInt32LittleEndian(impulse[8..]);
             var impulseFormat = BinaryPrimitives.ReadUInt32LittleEndian(impulse[12..]);
+            var impulseGains = BinaryPrimitives.ReadUInt64LittleEndian(impulse[0x10..]);
             var impulseEntries = BinaryPrimitives.ReadUInt64LittleEndian(impulse[0x18..]);
             var outputChannels = BinaryPrimitives.ReadUInt32LittleEndian(output[4..]);
             var tails = BinaryPrimitives.ReadUInt64LittleEndian(output[8..]);
@@ -380,6 +381,18 @@ public static class AcmExports
 
             var impulseBinBytes = AcmConvolution.BinBytes(impulseFormat);
             var partitionsToMix = (int)Math.Min(impulsePartitions, validBlocks);
+            var partitionGains = ConvolutionScratch.Fit(ref scratch.PartitionGains, partitionsToMix)
+                .AsSpan(0, partitionsToMix);
+            if (impulseGains == 0)
+            {
+                partitionGains.Fill(1f);
+            }
+            else if (!ctx.Memory.TryRead(
+                         impulseGains, System.Runtime.InteropServices.MemoryMarshal.AsBytes(partitionGains)))
+            {
+                return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+            }
+
             var partitionBytes = ConvolutionScratch.Fit(ref scratch.PartitionBytes, partitionsToMix)
                 .AsSpan(0, partitionsToMix);
             var sizeRecords = ConvolutionScratch.Fit(ref scratch.PartitionSizeRecords, partitionsToMix * sizeof(uint))
@@ -441,7 +454,9 @@ public static class AcmExports
                 {
                     var filter = filterBytes.Slice(filterOffset, partitionBytes[partition]);
                     filterOffset += filter.Length;
-                    if (!AcmConvolution.IsFiniteSpectrum(filter, impulseFormat))
+                    var partitionGain = partitionGains[partition];
+                    if (!float.IsFinite(partitionGain) ||
+                        (partitionGain != 0 && !AcmConvolution.IsFiniteSpectrum(filter, impulseFormat)))
                     {
                         // Keep the valid prefix of the filter. Data beyond a malformed partition cannot be
                         // trusted, and a NaN in the accumulator would also persist in the next block's tail.
@@ -449,14 +464,14 @@ public static class AcmExports
                         {
                             Console.Error.WriteLine(
                                 $"[LOADER][WARN] ACM reverb filter 0x{impulseAddress:X16}, channel {impulseChannel}, " +
-                                $"partition {partition + 1}/{impulsePartitions} has non-finite coefficients. " +
+                                $"partition {partition + 1}/{impulsePartitions} has a non-finite gain or coefficients. " +
                                 "Using the preceding partitions.");
                         }
 
                         break;
                     }
 
-                    if (filter.IsEmpty)
+                    if (partitionGain == 0 || filter.IsEmpty)
                     {
                         continue;
                     }
@@ -468,7 +483,7 @@ public static class AcmExports
                         format,
                         filter,
                         impulseFormat,
-                        1f,
+                        partitionGain,
                         accumulator[..(bins * 2)]);
                 }
 
@@ -513,6 +528,7 @@ public static class AcmExports
         public float[] Accumulator = [];
         public float[] AccumulatorReal = [];
         public float[] AccumulatorImaginary = [];
+        public float[] PartitionGains = [];
         public int[] PartitionBytes = [];
         public byte[] PartitionSizeRecords = [];
         public float[] Samples = [];
