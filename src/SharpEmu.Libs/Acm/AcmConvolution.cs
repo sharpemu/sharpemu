@@ -1,7 +1,11 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Numerics;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 
 namespace SharpEmu.Libs.Acm;
 
@@ -24,17 +28,36 @@ internal static class AcmConvolution
 
     internal static bool IsSupportedFormat(uint format) => format is FormatFloat or FormatHalf;
 
-    internal static bool IsFiniteSpectrum(ReadOnlySpan<float> real, ReadOnlySpan<float> imaginary)
+    internal static bool IsFiniteSpectrum(ReadOnlySpan<byte> spectrum, uint format) =>
+        format == FormatFloat
+            ? !AnyHasAllBitsSet(MemoryMarshal.Cast<byte, uint>(spectrum), 0x7F80_0000u)
+            : !AnyHasAllBitsSet(MemoryMarshal.Cast<byte, ushort>(spectrum), (ushort)0x7C00);
+
+    private static bool AnyHasAllBitsSet<T>(ReadOnlySpan<T> values, T mask)
+        where T : unmanaged, IBinaryInteger<T>
     {
-        for (var bin = 0; bin < real.Length; bin++)
+        var index = 0;
+        if (Vector256.IsHardwareAccelerated)
         {
-            if (!float.IsFinite(real[bin]) || !float.IsFinite(imaginary[bin]))
+            var masks = Vector256.Create(mask);
+            for (; index <= values.Length - Vector256<T>.Count; index += Vector256<T>.Count)
             {
-                return false;
+                if (Vector256.EqualsAny(Vector256.Create(values.Slice(index, Vector256<T>.Count)) & masks, masks))
+                {
+                    return true;
+                }
             }
         }
 
-        return true;
+        for (; index < values.Length; index++)
+        {
+            if ((values[index] & mask) == mask)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>Transforms a block of N samples into its N stored bins.</summary>
@@ -81,44 +104,81 @@ internal static class AcmConvolution
         }
     }
 
-    /// <summary>Adds X * H into the accumulator.</summary>
     internal static void MultiplyAccumulate(
-        ReadOnlySpan<float> xReal,
-        ReadOnlySpan<float> xImaginary,
-        ReadOnlySpan<float> hReal,
-        ReadOnlySpan<float> hImaginary,
-        Span<float> accReal,
-        Span<float> accImaginary)
+        ReadOnlySpan<byte> input,
+        uint inputFormat,
+        ReadOnlySpan<byte> filter,
+        uint filterFormat,
+        float gain,
+        Span<float> accumulator)
     {
-        for (var k = 0; k < accReal.Length; k++)
+        var values = accumulator.Length;
+        if (input.Length != values * BinBytes(inputFormat) / 2 || filter.Length != values * BinBytes(filterFormat) / 2)
         {
-            accReal[k] += (xReal[k] * hReal[k]) - (xImaginary[k] * hImaginary[k]);
-            accImaginary[k] += (xImaginary[k] * hReal[k]) + (xReal[k] * hImaginary[k]);
+            throw new ArgumentException("The spectra and the accumulator must hold the same number of bins.");
+        }
+
+        var index = 0;
+        if (Vector256.IsHardwareAccelerated)
+        {
+            var scale = Vector256.Create(gain);
+            var imaginarySigns = Vector256.Create(-1f, 1f, -1f, 1f, -1f, 1f, -1f, 1f);
+            var realLanes = Vector256.Create(0, 0, 2, 2, 4, 4, 6, 6);
+            var imaginaryLanes = Vector256.Create(1, 1, 3, 3, 5, 5, 7, 7);
+            var swappedLanes = Vector256.Create(1, 0, 3, 2, 5, 4, 7, 6);
+            for (; index <= values - Vector256<float>.Count; index += Vector256<float>.Count)
+            {
+                var x = LoadBins(input, inputFormat, index);
+                var h = LoadBins(filter, filterFormat, index) * scale;
+                var sum = Vector256.Create(accumulator.Slice(index, Vector256<float>.Count)) +
+                    (x * Vector256.Shuffle(h, realLanes)) +
+                    (Vector256.Shuffle(x, swappedLanes) * Vector256.Shuffle(h, imaginaryLanes) * imaginarySigns);
+                sum.CopyTo(accumulator.Slice(index, Vector256<float>.Count));
+            }
+        }
+
+        for (; index < values; index += 2)
+        {
+            var xReal = ReadValue(input, inputFormat, index);
+            var xImaginary = ReadValue(input, inputFormat, index + 1);
+            var hReal = gain * ReadValue(filter, filterFormat, index);
+            var hImaginary = gain * ReadValue(filter, filterFormat, index + 1);
+            accumulator[index] += (xReal * hReal) - (xImaginary * hImaginary);
+            accumulator[index + 1] += (xImaginary * hReal) + (xReal * hImaginary);
         }
     }
 
-    /// <summary>Reads N interleaved (real, imaginary) bins in the given storage format.</summary>
-    internal static void ReadBins(ReadOnlySpan<byte> source, uint format, Span<float> real, Span<float> imaginary)
+    private static Vector256<float> LoadBins(ReadOnlySpan<byte> source, uint format, int index)
     {
         if (format == FormatFloat)
         {
-            var values = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(source);
-            for (var k = 0; k < real.Length; k++)
-            {
-                real[k] = values[2 * k];
-                imaginary[k] = values[(2 * k) + 1];
-            }
-
-            return;
+            return Vector256.Create(MemoryMarshal.Cast<byte, float>(source).Slice(index, Vector256<float>.Count));
         }
 
-        var halves = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, Half>(source);
-        for (var k = 0; k < real.Length; k++)
-        {
-            real[k] = (float)halves[2 * k];
-            imaginary[k] = (float)halves[(2 * k) + 1];
-        }
+        var halves = Vector128.Create(MemoryMarshal.Cast<byte, ushort>(source).Slice(index, Vector128<ushort>.Count));
+        return HalfToSingle(Vector256.WidenLower(halves.ToVector256Unsafe()));
     }
+
+    private static Vector256<float> HalfToSingle(Vector256<uint> half)
+    {
+        var exponentMask = Vector256.Create(0x0F80_0000u);
+        var exponentBias = Vector256.Create(0x3800_0000u);
+        var bits = (half & Vector256.Create(0x7FFFu)) << 13;
+        var exponent = bits & exponentMask;
+        bits += exponentBias;
+        bits += Vector256.Equals(exponent, exponentMask) & exponentBias;
+        var subnormal = (bits + Vector256.Create(0x0080_0000u)).AsSingle() - Vector256.Create(1f / 16384f);
+        var magnitude = Vector256.ConditionalSelect(
+            Vector256.Equals(exponent, Vector256<uint>.Zero).AsSingle(),
+            subnormal,
+            bits.AsSingle());
+        return (magnitude.AsUInt32() | ((half & Vector256.Create(0x8000u)) << 16)).AsSingle();
+    }
+
+    private static float ReadValue(ReadOnlySpan<byte> source, uint format, int index) =>
+        format == FormatFloat
+            ? BinaryPrimitives.ReadSingleLittleEndian(source[(index * sizeof(float))..])
+            : (float)BinaryPrimitives.ReadHalfLittleEndian(source[(index * 2)..]);
 
     /// <summary>Writes N interleaved (real, imaginary) bins in the given storage format.</summary>
     internal static void WriteBins(ReadOnlySpan<float> real, ReadOnlySpan<float> imaginary, uint format, Span<byte> destination)

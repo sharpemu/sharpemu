@@ -332,12 +332,9 @@ public static class AcmExports
         Span<byte> impulse = stackalloc byte[0x20];
         Span<byte> output = stackalloc byte[0x18];
         Span<byte> gainBytes = stackalloc byte[sizeof(float)];
+        var accumulator = ConvolutionScratch.Fit(ref scratch.Accumulator, n * 2).AsSpan(0, n * 2);
         var accReal = ConvolutionScratch.Fit(ref scratch.AccumulatorReal, n).AsSpan(0, n);
         var accImaginary = ConvolutionScratch.Fit(ref scratch.AccumulatorImaginary, n).AsSpan(0, n);
-        var hReal = ConvolutionScratch.Fit(ref scratch.ImpulseReal, n).AsSpan(0, n);
-        var hImaginary = ConvolutionScratch.Fit(ref scratch.ImpulseImaginary, n).AsSpan(0, n);
-        var xReal = ConvolutionScratch.Fit(ref scratch.InputReal, n).AsSpan(0, n);
-        var xImaginary = ConvolutionScratch.Fit(ref scratch.InputImaginary, n).AsSpan(0, n);
         var samples = ConvolutionScratch.Fit(ref scratch.Samples, n * 2).AsSpan(0, n * 2);
         var tail = ConvolutionScratch.Fit(ref scratch.Tail, n).AsSpan(0, n);
         for (var index = 0u; index < Math.Min(outputCount, 64u); index++)
@@ -406,20 +403,13 @@ public static class AcmExports
                     return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
                 }
 
-                accReal.Clear();
-                accImaginary.Clear();
+                accumulator.Clear();
                 var history = histories.AsSpan((int)inputChannel * channelHistoryBytes, channelHistoryBytes);
                 for (var partition = 0u; partition < partitionsToMix; partition++)
                 {
                     var slot = (int)((newestBlock + partition) % partitions);
-                    AcmConvolution.ReadBins(
-                        history.Slice(slot * spectrumBytes, spectrumBytes), format, xReal, xImaginary);
-                    AcmConvolution.ReadBins(
-                        impulseBytes.Slice((int)partition * impulseSpectrumBytes, impulseSpectrumBytes),
-                        impulseFormat,
-                        hReal,
-                        hImaginary);
-                    if (!AcmConvolution.IsFiniteSpectrum(hReal, hImaginary))
+                    var filter = impulseBytes.Slice((int)partition * impulseSpectrumBytes, impulseSpectrumBytes);
+                    if (!AcmConvolution.IsFiniteSpectrum(filter, impulseFormat))
                     {
                         // Keep the valid prefix of the filter. Data beyond a malformed partition cannot be
                         // trusted, and a NaN in the accumulator would also persist in the next block's tail.
@@ -435,7 +425,18 @@ public static class AcmExports
                     }
 
                     AcmConvolution.MultiplyAccumulate(
-                        xReal, xImaginary, hReal, hImaginary, accReal, accImaginary);
+                        history.Slice(slot * spectrumBytes, spectrumBytes),
+                        format,
+                        filter,
+                        impulseFormat,
+                        1f,
+                        accumulator);
+                }
+
+                for (var bin = 0; bin < n; bin++)
+                {
+                    accReal[bin] = accumulator[bin * 2];
+                    accImaginary[bin] = accumulator[(bin * 2) + 1];
                 }
 
                 AcmConvolution.InverseBlock(accReal, accImaginary, samples);
@@ -470,12 +471,9 @@ public static class AcmExports
         public float[] Block = [];
         public float[] Real = [];
         public float[] Imaginary = [];
+        public float[] Accumulator = [];
         public float[] AccumulatorReal = [];
         public float[] AccumulatorImaginary = [];
-        public float[] ImpulseReal = [];
-        public float[] ImpulseImaginary = [];
-        public float[] InputReal = [];
-        public float[] InputImaginary = [];
         public float[] Samples = [];
         public float[] Tail = [];
 
