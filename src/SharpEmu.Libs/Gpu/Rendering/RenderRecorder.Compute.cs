@@ -71,7 +71,7 @@ internal sealed partial class RenderRecorder
             bool consumed;
             using (VideoOut.RenderPhaseProfile.MeasureDetail(VideoOut.RenderPhaseProfile.Phase.DispatchConsume))
             {
-                consumed = !record.WritesFetchedArguments && TryConsume(record, program);
+                consumed = !record.DeviceCopy && !record.WritesFetchedArguments && TryConsume(record, program);
             }
 
             if (VideoOut.RenderPhaseProfile.Enabled)

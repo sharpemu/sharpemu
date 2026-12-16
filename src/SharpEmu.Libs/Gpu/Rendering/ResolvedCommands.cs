@@ -259,7 +259,17 @@ internal readonly record struct MetadataBufferProbe(ulong Address, ulong Size, b
 internal readonly record struct ConstantFillCandidate(ulong Address, ulong Size, uint Value);
 internal readonly record struct HtileDepthClear(ulong Address, ulong Size, float Depth);
 
-internal readonly record struct BoundedCopyCandidate(ulong Destination, ulong Source, ulong Modulus, ulong Words);
+internal readonly record struct BoundedCopyCandidate(ulong Destination, ulong Source, ulong Modulus, ulong Words)
+{
+    // A copy of at least 1 MiB of distinct words between disjoint ranges runs as the guest's own dispatch: on the device
+    // it is cheaper than staging the source and writing the destination through the host.
+    internal bool LargeLinearCopy =>
+        Words is >= 262144 and <= Buffers.GuestBufferCache.MaxHostCopyWords &&
+        Modulus >= Words && Modulus <= Buffers.GuestBufferCache.MaxHostCopyWords &&
+        Source != 0 && Destination != 0 && ((Source | Destination) & 3) == 0 &&
+        Math.Max(Source, Destination) <= ulong.MaxValue - Words * sizeof(uint) &&
+        Math.Max(Source, Destination) - Math.Min(Source, Destination) >= Words * sizeof(uint);
+}
 
 internal sealed class ResolvedDispatch
 {
@@ -283,6 +293,7 @@ internal sealed class ResolvedDispatch
     public ConstantFillCandidate? BoundedFill;
     public HtileDepthClear? MaskedHtileClear;
     public BoundedCopyCandidate? BoundedCopy;
+    public bool DeviceCopy;
     public ComputeImageClear? ImageClear;
     public bool HasStorageWrites;
     // The guest waits and completion releases the stream passed before this dispatch (RenderExecutor.NoteGuestSync).
@@ -310,6 +321,7 @@ internal sealed class ResolvedDispatch
         BoundedFill = null;
         MaskedHtileClear = null;
         BoundedCopy = null;
+        DeviceCopy = false;
         ImageClear = null;
         HasStorageWrites = false;
     }
