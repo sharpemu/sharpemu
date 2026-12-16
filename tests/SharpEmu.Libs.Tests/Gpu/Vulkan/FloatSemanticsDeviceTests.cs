@@ -325,9 +325,11 @@ public sealed class FloatSemanticsDeviceTests(HeadlessVulkanFixture fixture) : I
             var fused = Bits(MathF.FusedMultiplyAdd(rand, 1000f, timeProduct));
             fusedDiffers += fused != expected ? 1 : 0;
             Assert.Equal(
-                (lane, expected, expected, expected, fused),
+                (lane, expected, expected, expected),
                 (lane, BinaryPrimitives.ReadUInt32LittleEndian(row), BinaryPrimitives.ReadUInt32LittleEndian(row[4..]),
-                    BinaryPrimitives.ReadUInt32LittleEndian(row[8..]), BinaryPrimitives.ReadUInt32LittleEndian(row[12..])));
+                    BinaryPrimitives.ReadUInt32LittleEndian(row[8..])));
+            // V_FMA_F32 lowers to GLSL Fma, which Vulkan lets a host round once or twice; it is only a control here.
+            Assert.Contains(BinaryPrimitives.ReadUInt32LittleEndian(row[12..]), new[] { fused, expected });
         }
 
         Assert.True(fusedDiffers > 0, "no lane separates the fused from the rounded-product sum");
