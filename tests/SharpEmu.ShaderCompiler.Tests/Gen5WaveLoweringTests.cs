@@ -14,7 +14,7 @@ namespace SharpEmu.ShaderCompiler.Tests;
 // and whether the workgroup exchange / rendezvous machinery exists.
 public sealed class Gen5WaveLoweringTests
 {
-    public enum Lowering { Wave32, NativeWave64, EmulatedWave64 }
+    public enum Lowering { Wave32, NativeWave64, EmulatedWave64, HalfWave64 }
 
     private sealed record Module(
         IReadOnlyList<(SpirvOp Op, uint[] Operands)> Instructions,
@@ -73,6 +73,7 @@ public sealed class Gen5WaveLoweringTests
         {
             WaveSize = lowering == Lowering.Wave32 ? 32u : 64u,
             HostWave64Supported = lowering == Lowering.NativeWave64,
+            HostComputeSubgroup32 = lowering == Lowering.HalfWave64,
             LocalSizeX = threads,
         };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(configured, out var shader, out var error), error);
@@ -135,6 +136,25 @@ public sealed class Gen5WaveLoweringTests
         var indices = module.BallotExtractIndices();
         Assert.Contains(0u, indices);
         Assert.Contains(1u, indices);
+    }
+
+    [Theory]
+    [InlineData("VCmpLtU32", "VCndmaskB32")]
+    [InlineData("VCmpxLtU32", "VAddU32")]
+    public void HalfWave64_LanePredicatesDoNotReadBackTheirOwnBallot(string opcode, string consumer)
+    {
+        var program = Program(
+            Vopc(0, opcode, Operand(5), 0),
+            Vop2(4, consumer, 2, Operand(17), Gen5Operand.Vector(0)),
+            BufferAccess(8, "BufferStoreDword", 4, vectorData: 2, offsetEnabled: true, vectorAddress: 0),
+            EndProgram(16));
+
+        Assert.True(Ir.Gen5WaveLaneLocalAnalysis.IsLaneLocal(program, new HashSet<uint>(), out var reason), reason);
+        var module = Compile(program, Lowering.HalfWave64);
+        var conditions = module.Instructions.Where(i => i.Op == SpirvOp.GroupNonUniformBallot)
+            .Select(i => i.Operands[3]).ToHashSet();
+        var compare = Assert.Single(module.Instructions, i => i.Op == SpirvOp.ULessThan && conditions.Contains(i.Operands[1]));
+        Assert.Contains(module.Instructions, i => i.Op == SpirvOp.Select && i.Operands[2] == compare.Operands[1]);
     }
 
     [Fact]

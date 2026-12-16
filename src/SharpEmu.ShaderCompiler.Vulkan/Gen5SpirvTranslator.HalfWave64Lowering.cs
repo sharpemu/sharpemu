@@ -186,8 +186,23 @@ public static partial class Gen5SpirvTranslator
 
             public uint NormalizeExecMask(uint mask) => mask;
 
-            public void StoreWaveMask(uint register, uint condition) =>
-                _context.StoreS64(register, BooleanToWaveMask(condition));
+            public void StoreWaveMask(uint register, uint condition)
+            {
+                var mask = BooleanToWaveMask(condition);
+                if (register is not (106 or 126))
+                {
+                    _context.StoreS64(register, mask);
+                    return;
+                }
+
+                // Each invocation contributes its own bit to the ballot. Moving the word to the upper
+                // half moves the guest lane by the same 32 bits. Keep both words for scalar reads,
+                // but use the original bit directly for this lane instead of extracting it again.
+                var context = _context;
+                context.Store(context.ScalarPointer(register), context.Narrow(mask));
+                context.Store(context.ScalarPointer(register + 1), context.Narrow(context.ShiftRightLogical64(mask, context.ULong(32))));
+                context.Store(register == 106 ? context._vcc : context._exec, condition);
+            }
         }
     }
 }

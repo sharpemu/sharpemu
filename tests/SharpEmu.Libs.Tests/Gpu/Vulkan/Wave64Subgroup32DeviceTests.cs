@@ -61,6 +61,24 @@ public sealed class Wave64Subgroup32DeviceTests(HeadlessVulkanFixture fixture) :
     }
 
     [Fact]
+    public void HalfWavePredicatesMatchTheSavedMaskAcrossBothHalves()
+    {
+        if (!Ready()) return;
+        Lane();
+        Add(Vopc(0, "VCmpxLeU32", Operand(13), 2));
+        Add(Vopc(0, "VCmpGtU32", Operand(51), 2));
+        Add(Sop1(0, "SMovB64", 20, Gen5Operand.Scalar(Vcc)));
+        Add(Sop1(0, "SMovB64", Exec, AllLanes));
+        Add(Vop2(0, "VCndmaskB32", 4, Operand(0), Gen5Operand.Vector(2)));
+        Add(Vop3(0, "VCndmaskB32", 5, Operand(0), Operand(100), Gen5Operand.Scalar(20)));
+        Add(Vop2(0, "VAddU32", 4, Gen5Operand.Vector(5), Gen5Operand.Vector(4)));
+
+        var lanes = Run(laneLocal: true, needsHalfWaveSubgroups: true);
+        for (uint lane = 0; lane < 64; lane++)
+            Assert.Equal(lane is >= 13 and < 51 ? lane + 100 : 0u, lanes[lane]);
+    }
+
+    [Fact]
     public void LaneLocalArithmetic_UsesPairedLanesUnlessHalfWavesAreEnabled()
     {
         if (!Ready()) return;
