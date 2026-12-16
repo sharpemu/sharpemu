@@ -5,6 +5,7 @@ namespace SharpEmu.Libs.VideoOut;
 
 using System.Buffers;
 using SharpEmu.HLE;
+using TrackerLayout = SharpEmu.HLE.GpuMemory.TrackerLayout;
 using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Gpu;
 using SharpEmu.Libs.Gpu.GpuCommands;
@@ -322,6 +323,12 @@ internal static unsafe partial class VulkanVideoPresenter
                 return true;
             }
 
+            if (!published && _guestBacking is { } backing && ReferenceEquals(backing, _guestMemory) &&
+                CompareScannedReads(reads, backing) is { } match)
+            {
+                return match;
+            }
+
             Span<byte> current = stackalloc byte[256];
             for (var index = 0; index < reads.Count; index++)
             {
@@ -366,6 +373,42 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             return true;
+        }
+
+        // Compares the reads left by the history scan in place under one backing lease, without copying them. Null
+        // when the lease or an address cannot be resolved: the caller then repeats the ordinary walk.
+        private bool? CompareScannedReads(ResolveReadLog reads, IGuestBackedSpace backing)
+        {
+            var tracker = _bufferCache.HistoryTracker;
+            var index = reads.SkipUnwrittenPages(tracker, 0);
+            if (index == reads.Count) return true;
+            if (!backing.TryEnterBackingAliasAccess(out var lease)) return null;
+            try
+            {
+                do
+                {
+                    var bytes = reads.Bytes(index, out var address);
+                    var size = (ulong)bytes.Length;
+                    if (address == 0 || address >= TrackerLayout.SpaceBytes || size == 0 ||
+                        size > TrackerLayout.SpaceBytes - address) return null;
+                    // The scan stops at a single-page read only when its page has a GPU write; a read that crosses
+                    // pages stops before that test and still needs it.
+                    if (address % TrackerLayout.PageBytes + size <= TrackerLayout.PageBytes ||
+                        _bufferCache.EverGpuWritten(address, size))
+                    {
+                        if (_bufferCache.HasGpuDirtyBytes(address, size)) return false;
+                        if (!backing.TryResolveBackingAlias(address, size, out var alias) || alias == 0) return null;
+                        if (!new ReadOnlySpan<byte>((void*)alias, bytes.Length).SequenceEqual(bytes)) return false;
+                    }
+
+                    index = reads.SkipUnwrittenPages(tracker, index + 1);
+                } while (index < reads.Count);
+                return true;
+            }
+            finally
+            {
+                backing.ExitBackingAliasAccess(lease);
+            }
         }
 
         SharpEmu.Libs.Gpu.Pipelines.ComputeTickets? ICommandStreamHost.ComputeTickets => _translation.ComputeTicketPool;
