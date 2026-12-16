@@ -77,6 +77,43 @@ public sealed class KernelBatchMapCarveTests
         }
     }
 
+    // A host map that fails partway through a run that was cut out up front puts back what the batch did not reach: the
+    // pages after the failed entry keep their bytes and their GPU coverage.
+    [Fact]
+    public void HostMapFailureKeepsTheMappingsTheBatchDidNotReach()
+    {
+        using var test = new BackedKernelMemory();
+        var (address, _) = Prepare(test);
+        using var memory = new GuestGpuMemory(test.Memory);
+        GuestGpuMemoryHook.Attach(memory);
+        try
+        {
+            Assert.Equal(address, test.Map(0, Pool, address));
+            WriteMarkers(test, address, 0);
+            memory.AttachGpuQueue(new InlineRelay(), null);
+            // Pages 16..23 take source pages 7..0 (no two continue each other in direct memory); the host fails page 21.
+            var failed = false;
+            test.Host.FailMapViewWhen = (at, _, size) => !failed && at == address + 21 * Page && size == Page && (failed = true);
+            var entries = Enumerable.Range(0, 8).Select(index => (16 + index, 7 - index)).ToArray();
+            Assert.Equal((unchecked((int)0x8002000C), 5), Batch(test, address, entries));
+            Assert.True(failed);
+            for (var page = 0; page < Pages; page++)
+            {
+                var expected = page is >= 16 and < 21 ? 0xB000UL + (ulong)(23 - page) : 0xA000UL + (ulong)page;
+                Assert.True(test.Context.TryReadUInt64(address + (ulong)page * Page + 8, out var value), $"page {page}");
+                Assert.Equal(expected, value);
+            }
+
+            Assert.True(memory.Covers(address, Pool));
+        }
+        finally
+        {
+            test.Host.FailMapViewWhen = null;
+            memory.AttachGpuQueue(null, null);
+            GuestGpuMemoryHook.Attach(null);
+        }
+    }
+
     // The batch runs on the GPU worker while guest threads read the rest of the pool and map elsewhere: every read sees
     // the pool's bytes, and nothing deadlocks on the mapping locks.
     [Fact]

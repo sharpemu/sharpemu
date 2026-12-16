@@ -136,6 +136,119 @@ public sealed class KernelBatchMapGroupTests
         ExpectPages(test, address, _ => null);
     }
 
+    // A run's view that fails after its destination was cleared puts the destination back before the entries map one by
+    // one, so an entry that then fails leaves the mappings after it as they were.
+    [Fact]
+    public void RunWhoseViewFailsPutsItsDestinationBack()
+    {
+        using var test = new BackedKernelMemory();
+        var address = Prepare(test);
+        // Pages 8..15 each hold their own mapping of source page 32 + page (none longer than an entry: nothing is cut out
+        // up front).
+        for (var page = 8; page < 16; page++)
+            Assert.Equal(address + (ulong)page * Page, test.Map(Pool + (ulong)(32 + page) * Page, Page, address + (ulong)page * Page));
+        var runFailed = false;
+        var entryFailed = false;
+        // Every view for a run of the new sources fails (a failed run is tried again from the next entry), and so does
+        // the lone entry that maps source page 5 at page 13.
+        test.Host.FailMapViewWhen = (at, offset, size) =>
+            (size > Page && offset < Pool + 8 * Page && (runFailed = true)) ||
+            (!entryFailed && at == address + 13 * Page && offset == Pool + 5 * Page && size == Page && (entryFailed = true));
+        try
+        {
+            var entries = Enumerable.Range(0, 8).Select(index => (MapDirect, 8 + index, index)).ToArray();
+            var outcome = Batch(test, address, entries);
+            Assert.True(runFailed && entryFailed);
+            Assert.Equal((unchecked((int)0x8002000C), 5), outcome);
+            ExpectPages(test, address, page => page switch
+            {
+                >= 8 and < 13 => 0xB000UL + (ulong)(page - 8),
+                // A lone fixed map whose host view fails leaves its own range empty, as before.
+                13 => null,
+                14 or 15 => 0xB000UL + (ulong)(32 + page),
+                _ => null,
+            });
+        }
+        finally
+        {
+            test.Host.FailMapViewWhen = null;
+        }
+    }
+
+    // An entry that maps over the batch's own table changes the entries after it, as it would if the entries ran one by
+    // one: neither the run's lookahead nor the cut made up front reads or removes the table before that entry.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EntryOverTheBatchTableChangesTheEntriesAfterIt(bool oneOldMapping)
+    {
+        using var test = new BackedKernelMemory();
+        var address = Prepare(test);
+        // Pages 8..11 hold source pages 40..43, as one mapping (cut out up front) or one mapping each.
+        if (oneOldMapping)
+            Assert.Equal(address + 8 * Page, test.Map(Pool + 40 * Page, 4 * Page, address + 8 * Page));
+        else
+            for (var page = 8; page < 12; page++)
+                Assert.Equal(address + (ulong)page * Page, test.Map(Pool + (ulong)(32 + page) * Page, Page, address + (ulong)page * Page));
+        // Source page 20 holds the table as page 8 reads once the first entry maps it there: sources 1..3 for pages 9..11.
+        var stage = address + 32 * Page;
+        Assert.Equal(stage, test.Map(Pool + 20 * Page, Page, stage));
+        WriteTable(test.Context, stage + 0x100, address, [(MapDirect, 8, 20), (MapDirect, 9, 1), (MapDirect, 10, 2), (MapDirect, 11, 3)], Pool);
+        Assert.Equal(0, test.Unmap(stage, Page));
+
+        // The table as written names sources 20..23, one continuous run.
+        var table = address + 8 * Page + 0x100;
+        Assert.Equal((0, 4), Batch(test, address, [(MapDirect, 8, 20), (MapDirect, 9, 21), (MapDirect, 10, 22), (MapDirect, 11, 23)],
+            table: table));
+        ExpectPages(test, address, page => page switch
+        {
+            8 => 0xB000UL + 20,
+            >= 9 and < 12 => 0xB000UL + (ulong)(page - 8),
+            _ => null,
+        });
+    }
+
+    // A host unmap that fails on the second of two adjacent views leaves both mappings as they were (the munmap fails
+    // whole), and a later munmap of the same range removes both.
+    [Fact]
+    public void UnmapThatFailsOnTheSecondViewKeepsBothMappings()
+    {
+        using var test = new BackedKernelMemory();
+        var address = Prepare(test);
+        Assert.Equal(address + 8 * Page, test.Map(Pool + 1 * Page, Page, address + 8 * Page));
+        Assert.Equal(address + 9 * Page, test.Map(Pool + 5 * Page, Page, address + 9 * Page));
+        test.Host.FailNext(FailingHostViews.Op.UnmapView, afterCalls: 1);
+        Assert.NotEqual(0, test.Unmap(address + 8 * Page, 2 * Page));
+        ExpectPages(test, address, page => page switch { 8 => 0xB000UL + 1, 9 => 0xB000UL + 5, _ => null });
+        Assert.Equal((address + 9 * Page, address + 10 * Page), test.Query(address + 9 * Page + 0x100));
+        Assert.Equal(0, test.Unmap(address + 8 * Page, 2 * Page));
+        ExpectPages(test, address, _ => null);
+    }
+
+    // Every entry of a run the GPU may write is covered for device-address stores from its map on, as a lone entry is.
+    [Fact]
+    public void EveryEntryOfAGpuWritableRunIsCovered()
+    {
+        using var test = new BackedKernelMemory();
+        var address = Prepare(test);
+        using var memory = new GuestGpuMemory(test.Memory);
+        GuestGpuMemoryHook.Attach(memory);
+        try
+        {
+            var maps = 0;
+            test.Host.AfterMapView = () => maps++;
+            Assert.Equal((0, 8), Batch(test, address, Enumerable.Range(0, 8).Select(index => (MapDirect, 8 + index, index)).ToArray()));
+            Assert.Equal(1, maps);
+            for (var page = 8; page < 16; page++)
+                Assert.True(memory.Covers(address + (ulong)page * Page, Page), $"page {page}");
+        }
+        finally
+        {
+            test.Host.AfterMapView = null;
+            GuestGpuMemoryHook.Attach(null);
+        }
+    }
+
     // Runs mapped on a GPU worker while a guest thread reads one run and unmaps and maps single entries of another:
     // reads see the right bytes, and nothing deadlocks on the mapping locks.
     [Fact]
@@ -228,10 +341,22 @@ public sealed class KernelBatchMapGroupTests
     }
 
     private static (int Result, int Processed) Batch(BackedKernelMemory test, ulong address,
-        (int Op, int Page, int Source)[] entries, ulong sourceBase = Pool)
+        (int Op, int Page, int Source)[] entries, ulong sourceBase = Pool, ulong table = 0)
     {
         var context = new CpuContext(test.Memory, Generation.Gen5);
-        var table = test.Output + 0x400;
+        table = table == 0 ? test.Output + 0x400 : table;
+        WriteTable(context, table, address, entries, sourceBase);
+        context[CpuRegister.Rdi] = table;
+        context[CpuRegister.Rsi] = (ulong)entries.Length;
+        context[CpuRegister.Rdx] = test.Output + 0x3F0;
+        var result = KernelMemoryCompatExports.KernelBatchMap(context);
+        Assert.True(context.TryReadUInt32(test.Output + 0x3F0, out var processed));
+        return (result, (int)processed);
+    }
+
+    private static void WriteTable(CpuContext context, ulong table, ulong address, (int Op, int Page, int Source)[] entries,
+        ulong sourceBase)
+    {
         for (var index = 0; index < entries.Length; index++)
         {
             var entry = table + (ulong)index * 32;
@@ -240,12 +365,5 @@ public sealed class KernelBatchMapGroupTests
             Assert.True(context.TryWriteUInt64(entry + 16, Page));
             Assert.True(context.TryWriteUInt64(entry + 24, 0x33 | ((ulong)(uint)entries[index].Op << 32)));
         }
-
-        context[CpuRegister.Rdi] = table;
-        context[CpuRegister.Rsi] = (ulong)entries.Length;
-        context[CpuRegister.Rdx] = test.Output + 0x3F0;
-        var result = KernelMemoryCompatExports.KernelBatchMap(context);
-        Assert.True(context.TryReadUInt32(test.Output + 0x3F0, out var processed));
-        return (result, (int)processed);
     }
 }
