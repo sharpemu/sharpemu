@@ -32,6 +32,16 @@ internal static unsafe partial class VulkanVideoPresenter
             return compile();
         }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
+    // A burst of dispatches can queue the recording workers' next pipelines behind earlier builds. On larger
+    // desktop hosts leave at least four logical processors and a quarter of the machine for other work.
+    // Linked builds can be large, so keep their previous limit as well as their memory admission check.
+    internal static (int Total, int Linked) ComputeCompileLimits(int processors, bool nativeDesktop)
+    {
+        var linked = Math.Max(2, processors / 2);
+        var total = nativeDesktop ? Math.Max(linked, Math.Min(processors - 4, processors * 3 / 4)) : linked;
+        return (total, linked);
+    }
+
     // One created pipeline with the layout it binds and the description its rectangle-list variants derive from.
     private sealed class RenderPipelineEntry
     {
@@ -2239,8 +2249,12 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public Task? GetComputePipelineCompletion(ShaderProgram program) =>
             _pendingComputePipelines.TryGetValue(program.Id, out var pending) ? pending.Compile : null;
-        private static readonly SemaphoreSlim _computeCompileSlots =
-            new(Math.Max(2, Environment.ProcessorCount / 2));
+
+        private static readonly (int Total, int Linked) _computeLimits =
+            ComputeCompileLimits(Environment.ProcessorCount, OperatingSystem.IsWindows() || OperatingSystem.IsLinux());
+        private static readonly SemaphoreSlim _computeCompileSlots = new(_computeLimits.Total);
+        private static readonly SemaphoreSlim? _linkedCompileSlots =
+            _computeLimits.Linked < _computeLimits.Total ? new(_computeLimits.Linked) : null;
 
         // A linked compile starts only when LinkedCompileAdmission admits it (free commit for its estimate beside
         // the linked compiles already running, one large one at a time). Until then the fallback that serves a pending
@@ -2447,12 +2461,20 @@ internal static unsafe partial class VulkanVideoPresenter
                         return default;
                     }
 
+                    SemaphoreSlim? linkedSlot = null;
                     try
                     {
                     // Each compile blocks its thread inside the Metal compiler service,
                     // so the number in flight is bounded instead of one thread per
-                    // program the frame happens to touch.
+                    // program the frame happens to touch. Acquire the narrower linked limit
+                    // first so a queued linked build never occupies a shared slot.
                     var slotStart = ComputeCompileProfile.Start();
+                    if (linkedAdmitted && _linkedCompileSlots is not null)
+                    {
+                        _linkedCompileSlots.Wait();
+                        linkedSlot = _linkedCompileSlots;
+                    }
+
                     _computeCompileSlots.Wait();
                     ComputeCompileProfile.Record(ComputeCompileProfile.Part.SlotWait, slotStart);
                     var compileStart = Stopwatch.GetTimestamp();
@@ -2479,6 +2501,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     }
                     finally
                     {
+                        linkedSlot?.Release();
                         if (linkedAdmitted) ReleaseLinkedAdmission(started.SpirvBytes);
                     }
                 });
