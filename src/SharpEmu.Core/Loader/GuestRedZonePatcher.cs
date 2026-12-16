@@ -938,11 +938,24 @@ internal static partial class GuestRedZonePatcher
         if (load.Mnemonic != Mnemonic.Movsxd || load.OpCount != 2 ||
             load.GetOpKind(0) != OpKind.Register || load.GetOpRegister(0) != targetRegister ||
             load.GetOpKind(1) != OpKind.Memory || load.MemorySize.GetSize() != sizeof(int) ||
-            load.MemoryBase != tableRegister || load.MemoryIndexScale != sizeof(int) ||
-            load.MemoryIndex.GetSize() != sizeof(ulong) || load.MemoryIndex.GetFullRegister() == tableRegister.GetFullRegister() ||
-            load.MemoryDisplacement64 != 0 || knownBranchTargets.Contains(load.IP))
+            load.MemoryIndexScale != sizeof(int) || load.MemoryIndex.GetSize() != sizeof(ulong) ||
+            load.MemoryIndex == tableRegister || load.MemoryDisplacement64 != 0 || knownBranchTargets.Contains(load.IP))
         {
             return false;
+        }
+
+        // The load can overwrite its own base: mov B, T; movsxd T, [T + S*4]; add T, B.
+        // Require the full address to be saved immediately before the load, then trace its original register.
+        if (load.MemoryBase != tableRegister)
+        {
+            if (load.MemoryBase != targetRegister || load.MemoryIndex == targetRegister || loadIndex == 0 ||
+                !TryGetFullRegisterCopy(decoded[loadIndex - 1].Instruction, tableRegister, out var source, out var size) ||
+                source != targetRegister || size != sizeof(ulong))
+            {
+                return false;
+            }
+
+            tableRegister = source;
         }
 
         var entryLimit = MaximumJumpTableEntries;

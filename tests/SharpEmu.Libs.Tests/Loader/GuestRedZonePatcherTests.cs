@@ -439,6 +439,42 @@ public sealed class GuestRedZonePatcherTests
         }
     }
 
+    [Fact]
+    public unsafe void ResolvesASwitchThatOverwritesItsTableBaseWithTheOffset()
+    {
+        if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            return;
+
+        var function = BuildSwitchFunction([0x48, 0x89, 0x4C, 0x24, 0xD0], [0x49, 0x89, 0xC1]); // mov r9, rax
+        using var image = PatchedImage.Create(function.Code, [(0x2100, 100u)], (SwitchTableOffset, function.Table));
+        Assert.Equal(0, image.Result.UnrelocatableSites);
+        Assert.Equal(0, image.Result.FailedSites);
+        Assert.True(image.Result.PatchedSites >= 4);
+
+        var call = (delegate* unmanaged<ulong, ulong, ulong>)image.Base;
+        for (var selector = 0UL; selector < 4; selector++)
+        {
+            Assert.Equal(101UL + selector, call(selector, image.Base + 0x2100));
+        }
+
+        Assert.Equal(0UL, call(7, image.Base + 0x2100));
+    }
+
+    [Theory]
+    [InlineData("4989D1")]       // mov r9, rdx (unrelated base)
+    [InlineData("4189C1")]       // mov r9d, eax (truncated base)
+    [InlineData("4989C148FFC0")] // mov r9, rax followed by inc rax
+    public void KeepsRefusingAnIndirectJumpWhoseAddendIsNotTheLoadBase(string setup)
+    {
+        if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            return;
+
+        var function = BuildSwitchFunction([0x48, 0x89, 0x4C, 0x24, 0xD0], Convert.FromHexString(setup));
+        using var image = PatchedImage.Create(function.Code, [(0x2100, 100u)], (SwitchTableOffset, function.Table));
+        Assert.Equal(0, image.Result.PatchedSites);
+        Assert.True(image.Result.IndirectBranchRefusals >= 4);
+    }
+
     // A setup instruction that writes the selector keeps the jump unresolved: the targets the table names are no longer the ones reached.
     [Fact]
     public void KeepsRefusingASwitchWhoseSetupChangesTheSelector()
@@ -904,17 +940,28 @@ public sealed class GuestRedZonePatcherTests
     private const int SwitchTableOffset = 0x2000;
 
     // switch (ecx) { case 0..3: return *rdx + ecx + 1; default: return 0; } as a jump table, for the Windows argument registers.
-    private static (byte[] Code, byte[] Table) BuildSwitchFunction(byte[] spill)
+    private static (byte[] Code, byte[] Table) BuildSwitchFunction(byte[] spill, byte[]? saveBase = null)
     {
         var code = new List<byte>();
         code.AddRange([0x83, 0xF9, 0x03]);                          // cmp ecx, 3
         var boundsBranch = code.Count;
         code.AddRange([0x77, 0x00]);                                // ja default
         var tableLoad = code.Count;
-        code.AddRange([0x4C, 0x8D, 0x0D, 0, 0, 0, 0]);              // lea r9, [rip + table]
+        if (saveBase is null)
+            code.AddRange([0x4C, 0x8D, 0x0D, 0, 0, 0, 0]);          // lea r9, [rip + table]
+        else
+            code.AddRange([0x48, 0x8D, 0x05, 0, 0, 0, 0]);          // lea rax, [rip + table]
         code.AddRange([0x48, 0x89, 0x54, 0x24, 0xD8]);              // mov [rsp-0x28], rdx
         code.AddRange(spill);                                       // mov [rsp-0x30], rcx (or a register write)
-        code.AddRange([0x49, 0x63, 0x04, 0x89]);                    // movsxd rax, [r9 + rcx*4]
+        if (saveBase is null)
+        {
+            code.AddRange([0x49, 0x63, 0x04, 0x89]);                // movsxd rax, [r9 + rcx*4]
+        }
+        else
+        {
+            code.AddRange(saveBase);
+            code.AddRange([0x48, 0x63, 0x04, 0x88]);                // movsxd rax, [rax + rcx*4]
+        }
         code.AddRange([0x4C, 0x01, 0xC8]);                          // add rax, r9
         code.AddRange([0xFF, 0xE0]);                                // jmp rax
         var caseOffsets = new int[4];
