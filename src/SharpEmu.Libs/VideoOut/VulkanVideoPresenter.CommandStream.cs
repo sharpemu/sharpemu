@@ -325,6 +325,13 @@ internal static unsafe partial class VulkanVideoPresenter
             Span<byte> current = stackalloc byte[256];
             for (var index = 0; index < reads.Count; index++)
             {
+                // Without a new publication, reads on pages with no GPU-write history are skipped below anyway.
+                if (!published)
+                {
+                    index = reads.SkipUnwrittenPages(_bufferCache.HistoryTracker, index);
+                    if (index == reads.Count) break;
+                }
+
                 var bytes = reads.Bytes(index, out var address);
                 var size = (ulong)bytes.Length;
                 if (published && HasPendingMemoryPublication(address, size))

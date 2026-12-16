@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE.Diagnostics;
+using SharpEmu.HLE.GpuMemory;
 
 namespace SharpEmu.Libs.Gpu.GpuCommands;
 
@@ -97,6 +98,22 @@ public sealed class ResolveReadLog
     {
         address = _addresses[index];
         return _bytes.AsSpan(_offsets[index], _lengths[index]);
+    }
+
+    // The reads from start on that never touched a GPU-written page, tested by their page's history bit without loading
+    // their bytes. Stops at a read that is empty, outside tracked space, split across pages or on a GPU-written page.
+    internal int SkipUnwrittenPages(GuestPageTracker tracker, int start)
+    {
+        var i = start;
+        for (; i < Count; i++)
+        {
+            var address = _addresses[i];
+            var size = (ulong)_lengths[i];
+            if (address == 0 || address >= TrackerLayout.SpaceBytes || size == 0 ||
+                address % TrackerLayout.PageBytes + size > TrackerLayout.PageBytes ||
+                tracker.MayHaveGpuWrittenPage(address / TrackerLayout.PageBytes)) break;
+        }
+        return i;
     }
 
     public void CopyFrom(ResolveReadLog source)

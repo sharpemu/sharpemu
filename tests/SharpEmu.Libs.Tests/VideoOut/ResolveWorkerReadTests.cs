@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE;
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Scheduling;
@@ -106,5 +107,42 @@ public sealed class ResolveWorkerReadTests : IClassFixture<HeadlessVulkanFixture
 
         Assert.Equal(0, drawReads.Count);
         Assert.Equal(0, ticketReads.Count);
+    }
+
+    // Reads on pages with no GPU-write history are skipped by their page bit. A read split across pages or on a
+    // GPU-written page stops the skip and gets the full check.
+    [Fact]
+    public void WorkerReadsSkipOnlyWholePagesWithoutGpuWrites()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var harness = presenter.Harness;
+        var host = (ICommandStreamHost)presenter.Instance;
+        var address = harness.MapBacked(0x10000, GuestPageProtection.Read | GuestPageProtection.Write);
+        var written = address + TrackerLayout.PageBytes;
+        presenter.Run(() =>
+        {
+            _ = harness.Cache.ObtainBuffer(address, 2 * TrackerLayout.PageBytes, isWritten: false, allowStream: false);
+            _ = harness.Cache.ObtainBuffer(written, 4, isWritten: true);
+            var reads = new ResolveReadLog();
+            host.BeginWorkerResolve(1, reads);
+            for (var i = 0; i < 90; i++) reads.Add(address, 0u);
+            reads.Add(written - 2, 0u);
+            reads.Add(address, 0u);
+            reads.Add(written, 0u);
+            reads.Add(address, 0u);
+            host.EndWorkerResolve();
+            reads.Version = -1;
+            var tracker = harness.Cache.HistoryTracker;
+            Assert.Equal(90, reads.SkipUnwrittenPages(tracker, 0));
+            Assert.Equal(92, reads.SkipUnwrittenPages(tracker, 91));
+            Assert.Equal(94, reads.SkipUnwrittenPages(tracker, 93));
+            Assert.False(host.ValidateWorkerReads(reads));
+            Assert.True(harness.Cache.TryWriteOverGpuBytes(written, new byte[4]));
+            Assert.True(host.ValidateWorkerReads(reads));
+            harness.Write(written, BitConverter.GetBytes(0x10000u));
+            Assert.False(host.ValidateWorkerReads(reads));
+        });
+        harness.Shutdown();
     }
 }

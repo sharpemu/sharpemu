@@ -1138,6 +1138,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     }
 
     public bool EverGpuWritten(ulong guestAddress, ulong size) => _tracker.MayHaveGpuWrittenPages(guestAddress, size);
+    internal GuestPageTracker HistoryTracker => _tracker;
 
     public long GpuModifiedVersion => Volatile.Read(ref _gpuModifiedVersion);
 

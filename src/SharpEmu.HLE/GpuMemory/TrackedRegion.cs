@@ -69,6 +69,8 @@ public sealed class TrackedRegion
         return _gpuEver.AnyInRange(start, end);
     }
 
+    internal bool WasGpuWrittenPage(int page) => _gpuEver.Get(page);
+
     public bool IsCpuDirtyThroughout(ulong offset, ulong size) => AllSet(_cpuDirty, offset, size);
 
     public bool IsCpuWritableThroughout(ulong offset, ulong size) => AllSet(_writable, offset, size);
