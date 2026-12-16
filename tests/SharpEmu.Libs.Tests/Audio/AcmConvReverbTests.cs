@@ -166,6 +166,153 @@ public sealed class AcmConvReverbTests
         }
     }
 
+    [Fact]
+    public void SharedInput_ReadsPackedFilterPartitionsAtTheirSizesAndScalesThemByTheirGains()
+    {
+        var binCounts = new[] { BlockSize, 100, 37 };
+        var partitionGains = new[] { 0.75f, 0f, 0.25f };
+        var random = new System.Random(7);
+        var fullSpectra = new float[Partitions * BlockSize * 2];
+        var packedSpectra = new List<float>();
+        var sizeRecords = new byte[Partitions * sizeof(uint)];
+        for (var partition = 0; partition < Partitions; partition++)
+        {
+            for (var bin = 0; bin < binCounts[partition]; bin++)
+            {
+                var real = (float)((random.NextDouble() * 2) - 1);
+                var imaginary = bin == 0 ? 0f : (float)((random.NextDouble() * 2) - 1);
+                fullSpectra[((partition * BlockSize) + bin) * 2] = partitionGains[partition] * real;
+                fullSpectra[(((partition * BlockSize) + bin) * 2) + 1] = partitionGains[partition] * imaginary;
+                packedSpectra.Add(real);
+                packedSpectra.Add(imaginary);
+            }
+
+            var partitionBytes = (ushort)(binCounts[partition] * 8);
+            BinaryPrimitives.WriteUInt16LittleEndian(sizeRecords.AsSpan(partition * sizeof(uint)), partitionBytes);
+            BinaryPrimitives.WriteUInt16LittleEndian(sizeRecords.AsSpan((partition * sizeof(uint)) + 2), partitionBytes);
+        }
+
+        var signal = new float[6 * BlockSize];
+        for (var i = 0; i < signal.Length; i++)
+        {
+            signal[i] = (float)((random.NextDouble() * 2) - 1);
+        }
+
+        var (fullResult, expected) = RunFloatFilter(
+            MemoryMarshal.AsBytes(fullSpectra.AsSpan()).ToArray(), null, null, signal);
+        var (packedResult, produced) = RunFloatFilter(
+            MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(packedSpectra)).ToArray(),
+            sizeRecords,
+            partitionGains,
+            signal);
+
+        Assert.Equal(0, fullResult);
+        Assert.Equal(0, packedResult);
+        for (var i = 0; i < signal.Length; i++)
+        {
+            Assert.True(
+                Math.Abs(expected[i] - produced[i]) <= 1e-4 * (1 + Math.Abs(expected[i])),
+                $"sample {i}: expected {expected[i]}, produced {produced[i]}");
+        }
+    }
+
+    [Fact]
+    public void SharedInput_RejectsAFilterPartitionSizeThatSplitsABin()
+    {
+        var sizeRecords = new byte[Partitions * sizeof(uint)];
+        BinaryPrimitives.WriteUInt16LittleEndian(sizeRecords, BlockSize * 8);
+        BinaryPrimitives.WriteUInt16LittleEndian(sizeRecords.AsSpan(sizeof(uint)), 12);
+
+        var (result, _) = RunFloatFilter(
+            new byte[Partitions * BlockSize * 8], sizeRecords, null, new float[Partitions * BlockSize]);
+
+        Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT, result);
+    }
+
+    private (int Result, float[] Output) RunFloatFilter(
+        byte[] filterSpectra, byte[]? sizeRecords, float[]? partitionGains, float[] signal)
+    {
+        const uint format = AcmConvolution.FormatFloat;
+        var spectra = Allocate(filterSpectra.Length);
+        Write(spectra, filterSpectra);
+        var impulseEntry = Allocate(16);
+        WriteUInt64(impulseEntry, spectra);
+        if (sizeRecords is not null)
+        {
+            var sizes = Allocate(sizeRecords.Length);
+            Write(sizes, sizeRecords);
+            WriteUInt64(impulseEntry + 8, sizes);
+        }
+
+        var impulseChannels = Allocate(8);
+        WriteUInt64(impulseChannels, impulseEntry);
+        var impulseDescriptor = Allocate(0x20);
+        WriteDescriptorHeader(impulseDescriptor, format);
+        if (partitionGains is not null)
+        {
+            var gainTable = Allocate(partitionGains.Length * sizeof(float));
+            Write(gainTable, MemoryMarshal.AsBytes(partitionGains.AsSpan()).ToArray());
+            WriteUInt64(impulseDescriptor + 0x10, gainTable);
+        }
+
+        WriteUInt64(impulseDescriptor + 0x18, impulseChannels);
+
+        var historyEntry = Allocate(16);
+        WriteUInt64(historyEntry, Allocate(Partitions * BlockSize * 8));
+        var historyChannels = Allocate(8);
+        WriteUInt64(historyChannels, historyEntry);
+        var inputBlock = Allocate(BlockSize * sizeof(float));
+        var inputBlocks = Allocate(8);
+        WriteUInt64(inputBlocks, inputBlock);
+        var inputDescriptor = Allocate(0x28);
+        WriteDescriptorHeader(inputDescriptor, format);
+        WriteUInt64(inputDescriptor + 0x18, historyChannels);
+        WriteUInt64(inputDescriptor + 0x20, inputBlocks);
+
+        var outputBlock = Allocate(BlockSize * sizeof(float));
+        var tails = Allocate(8);
+        WriteUInt64(tails, Allocate(BlockSize * sizeof(float)));
+        var outputs = Allocate(8);
+        WriteUInt64(outputs, outputBlock);
+        var outputDescriptor = Allocate(0x18);
+        WriteUInt32(outputDescriptor, BlockSize);
+        WriteUInt32(outputDescriptor + 4, 1);
+        WriteUInt64(outputDescriptor + 8, tails);
+        WriteUInt64(outputDescriptor + 0x10, outputs);
+
+        var impulseDescriptors = Allocate(8);
+        WriteUInt64(impulseDescriptors, impulseDescriptor);
+        var outputDescriptors = Allocate(8);
+        WriteUInt64(outputDescriptors, outputDescriptor);
+        var stack = Allocate(0x40);
+        WriteUInt64(stack + 8, outputDescriptors);
+
+        var produced = new float[signal.Length];
+        var ctx = new CpuContext(_memory, Generation.Gen5);
+        var block = new byte[BlockSize * sizeof(float)];
+        for (var index = 0; index < signal.Length / BlockSize; index++)
+        {
+            Write(inputBlock, MemoryMarshal.AsBytes(signal.AsSpan(index * BlockSize, BlockSize)).ToArray());
+            ctx[CpuRegister.Rdi] = 0;
+            ctx[CpuRegister.Rsi] = 1;
+            ctx[CpuRegister.Rdx] = inputDescriptor;
+            ctx[CpuRegister.Rcx] = 1;
+            ctx[CpuRegister.R8] = impulseDescriptors;
+            ctx[CpuRegister.R9] = 0;
+            ctx[CpuRegister.Rsp] = stack;
+            var result = AcmExports.AcmConvReverbSharedInput(ctx);
+            if (result != 0)
+            {
+                return (result, produced);
+            }
+
+            Assert.True(_memory.TryRead(outputBlock, block));
+            MemoryMarshal.Cast<byte, float>(block).CopyTo(produced.AsSpan(index * BlockSize));
+        }
+
+        return (0, produced);
+    }
+
     private void WriteDescriptorHeader(ulong address, uint format)
     {
         WriteUInt32(address, BlockSize);
