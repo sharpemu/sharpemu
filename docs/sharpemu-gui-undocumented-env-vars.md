@@ -343,6 +343,7 @@ These variables change the GPU path or the Vulkan presenter.
 | `SHARPEMU_WAVE64_HALF_MASKS` | `0` | Disables per-half mask lowering for eligible wave64 mask operations when the shader uses the shared-memory exchange path. Enabled by default. | `Gen5SpirvTranslator.EmulatedWave64Lowering.cs` |
 | `SHARPEMU_WAVE64_LANE_LOCAL` | `0` | Disables splitting eligible lane-local wave64 compute shaders into two independent half waves. Enabled by default. | `Gen5SpirvTranslator.HalfWave64Lowering.cs` |
 | `SHARPEMU_WAVE64_PAIRED` | `0`, `small` or `1` | Controls paired-lane lowering for eligible wave64 compute workgroups on 32-lane host subgroups. `0` disables pairing, `small` pairs workgroups larger than one guest wave, and `1` or unset permits pairing at every size. | `Gen5SpirvTranslator.PairedLanes.cs` |
+| `SHARPEMU_WAVE64_PRIVATE_SPILLS` | `0` | Keeps paired-lane lowering for wave64 compute shaders whose only shared-memory use is private per-lane spill storage. By default those shaders run as two independent half waves. | `ShaderCompileRequest.cs` |
 
 ### Pipeline caches and prewarm
 
