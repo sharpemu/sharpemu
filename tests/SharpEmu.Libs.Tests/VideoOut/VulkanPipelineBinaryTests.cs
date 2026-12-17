@@ -297,6 +297,43 @@ public sealed class VulkanPipelineBinaryTests(HeadlessVulkanFixture fixture) : I
     }
 
     [Fact]
+    public void AQueuedComputeBuildIsReusableBeforeAndAfterTheWriterFinishes()
+    {
+        using var vulkan = HeadlessVulkan.TryCreate(pipelineBinaries: true);
+        if (!GatePrerequisites.Ready(vulkan)) return;
+        var directory = Directory.CreateTempSubdirectory("SharpEmuQueued");
+        try
+        {
+            using var compute = new ComputeObjects(vulkan.Vk, vulkan.Device, workGroupWidth: 23);
+            for (var pass = 0; pass < 2; pass++)
+            {
+                using var presenter = new PresenterUnderTest(vulkan);
+                presenter.InvokeMethod("InitializePipelineBinaries", directory.FullName);
+                presenter.SetField("_pipelineBinarySlowMilliseconds", double.MaxValue);
+                presenter.SetField("_queueFastPipelineBinaries", true);
+                presenter.SetField("_sharedPipelineBinaryBytes", 1);
+                try
+                {
+                    compute.Build(presenter);
+                    compute.Build(presenter);
+                    Assert.Equal(1 + pass, presenter.GetField<int>("_pipelineBinaryLoads"));
+                }
+                finally
+                {
+                    presenter.GetField<SharpEmu.Libs.VideoOut.PipelineBinaryWrites>("_pipelineBinaryWrites").Finish();
+                }
+
+                Assert.Single(directory.GetFiles("*.bin"));
+                Assert.Equal(1 - pass, presenter.GetField<int>("_pipelineBinaryStores"));
+            }
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
     public void AFastBuildStoresNothingAndAKeyNeedsAFile()
     {
         var vulkan = fixture.Vulkan;
