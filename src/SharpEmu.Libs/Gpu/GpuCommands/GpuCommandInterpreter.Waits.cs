@@ -76,6 +76,7 @@ public sealed partial class GpuCommandInterpreter
             _ = WaitOperation.TryCompare(ownValue, reference, mask, compareFunction, out satisfied);
             if (satisfied)
             {
+                _host.NoteGuestSync();
                 return;
             }
         }
@@ -92,6 +93,7 @@ public sealed partial class GpuCommandInterpreter
             _host.NoteGuestOrderPoint();
         }
 
+        _host.NoteGuestSync();
         // Met by the label bytes in guest memory, not a deferred label or this queue's own write.
         if (!deferred && Landings is { } landings && _execution is { } execution &&
             landings.Admit(QueueId, address, is64Bit ? 8 : 4, compareFunction, reference, mask, value, CompletedGpuTick) is { } landing)
@@ -269,6 +271,7 @@ public sealed partial class GpuCommandInterpreter
 
         // The CPU sets the valid bit after it wrote the rest of the buffer and the memory its commands read.
         _host.NoteGuestOrderPoint();
+        _host.NoteGuestSync();
     }
 
     internal uint WaitRegisterMemory32Packet(in PacketContext packet, ReadOnlySpan<uint> payload) =>

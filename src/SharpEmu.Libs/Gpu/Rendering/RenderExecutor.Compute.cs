@@ -30,10 +30,17 @@ public sealed partial class RenderExecutor
         (dispatchInitiator & DispatchInitiatorUseThreadDimensions) != 0 && indirectArgumentsAddress != 0 &&
         _host.ResolvesIndirectThreadDispatchOnGpu;
 
+    // The stream passed a wait on memory or released a completion. Each dispatch carries the count at its place in the
+    // stream, so the dispatch chain sees one between two dispatches whichever thread resolves and records them.
+    internal long GuestSyncs { get; private set; }
+
+    public void NoteGuestSync() => GuestSyncs++;
+
     public void Dispatch(ulong submitId, RegisterBanks banks, uint groupsX, uint groupsY, uint groupsZ, uint dispatchInitiator, ulong indirectArgumentsAddress = 0)
     {
         var compute = banks.Shader.Compute;
         var record = _pool.RentDispatch();
+        record.GuestSyncs = GuestSyncs;
         record.Debug = new DebugInformation(RecordedOperation.DispatchDirect, submitId, groupsX, groupsY, groupsZ, dispatchInitiator, compute.Address);
         record.Skipped = true;
         record.SubmitId = submitId;

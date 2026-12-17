@@ -1079,6 +1079,8 @@ internal static unsafe partial class VulkanVideoPresenter
             RunGuestCacheCollection(endsFrame: false);
         }
 
+        public void NoteGuestSync() => _translation.NoteGuestSync();
+
         public void EmitGlobalBarrier()
         {
             if (OnCommandThread)

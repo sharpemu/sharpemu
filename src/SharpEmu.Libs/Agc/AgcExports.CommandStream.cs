@@ -710,6 +710,8 @@ public static partial class AgcExports
                 $"pixel=0x{banks.Shader.Pixel.Address:X16} size={displayBuffer.Width}x{displayBuffer.Height}");
         }
 
+        public void NoteGuestSync() => _executor?.NoteGuestSync();
+
         // The interpreter cleared its banks; the translation state drops what it derived from them.
         public void QueueReset(int queueId)
         {

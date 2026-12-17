@@ -54,8 +54,10 @@ public sealed partial class GpuCommandInterpreter
         if (atomic.Command == 1 && !comparePassed)
         {
             Suspend();
+            return 8;
         }
 
+        _host.NoteGuestSync();
         return 8;
     }
 
@@ -85,6 +87,7 @@ public sealed partial class GpuCommandInterpreter
                 throw _host.Fatal($"The semaphore cannot be signaled: address=0x{semaphore.Address:X16}.");
             }
 
+            _host.NoteGuestSync();
             return 3;
         }
 
@@ -102,8 +105,10 @@ public sealed partial class GpuCommandInterpreter
         if (priorValue == 0)
         {
             Suspend();
+            return 3;
         }
 
+        _host.NoteGuestSync();
         return 3;
     }
 

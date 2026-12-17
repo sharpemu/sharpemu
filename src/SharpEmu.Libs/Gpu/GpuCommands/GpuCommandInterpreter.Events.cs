@@ -113,6 +113,7 @@ public sealed partial class GpuCommandInterpreter
             }
 
             IndirectArguments?.Clear();
+            _host.NoteGuestSync();
             try
             {
                 _host.PrepareRecordedGpuFlip(QueueId, flip.Handle, flip.Index, id, flip.Mode, flip.Arg);
@@ -242,7 +243,11 @@ public sealed partial class GpuCommandInterpreter
                 }
                 _host.Flush();
                 if (VideoOut.VideoOutExports.IsAgcBufferSafe((int)payload[1], (int)payload[2],
-                    Address(payload[3], payload[4]), _displayWaitOrder)) _displayWaitAddress = 0;
+                    Address(payload[3], payload[4]), _displayWaitOrder))
+                {
+                    _displayWaitAddress = 0;
+                    _host.NoteGuestSync();
+                }
                 else Suspend();
                 return packet.Length - 1;
             }
