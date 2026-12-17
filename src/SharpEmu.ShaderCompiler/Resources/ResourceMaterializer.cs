@@ -626,6 +626,14 @@ public static partial class ResourceMaterializer
         return DescriptorBindingAliases.Group(images, views, uses);
     }
 
+    // An exact descriptor hit needs neither the per-word mask nor a second equality check.
+    // A changed descriptor can still match when only the recorded statistics differ.
+    internal static bool MatchImageWords(ReadOnlySpan<uint> key, ReadOnlySpan<uint> current, uint ignoredEnableBits, out bool changed)
+    {
+        changed = !current.SequenceEqual(key);
+        return !changed || (current.Length == key.Length && SameUnlessStatistics(key, current, ignoredEnableBits));
+    }
+
     private static bool MatchesOutput(SpecializationMemo memo, MaterializationProgram.Output output, int bufferCount, int imageCount, int samplerCount,
         out bool statisticsDiffer)
     {
@@ -654,14 +662,12 @@ public static partial class ResourceMaterializer
 
         for (var index = 0; index < imageCount; index++)
         {
-            var current = output.Source(bufferCount + index);
-            var key = memo.KeyImages[index];
-            if (current.Length != key.Length || !SameUnlessStatistics(key, current, memo.IgnoredEnableBits))
+            if (!MatchImageWords(memo.KeyImages[index], output.Source(bufferCount + index), memo.IgnoredEnableBits, out var changed))
             {
                 return Fail();
             }
 
-            statisticsDiffer |= !current.SequenceEqual(key);
+            statisticsDiffer |= changed;
         }
 
         return true;

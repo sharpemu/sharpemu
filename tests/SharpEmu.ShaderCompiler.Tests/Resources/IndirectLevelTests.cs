@@ -104,6 +104,50 @@ public sealed class IndirectLevelTests
     }
 
     [Fact]
+    public void LinearRunsKeepHighBitWordsAndTheReadCount()
+    {
+        var plan = Extract(Program(ScalarLoad(0, 0, 8, 4), ScalarLoad(8, 2, 12, 4), BufferLoad(16, 8),
+            BufferLoad(24, 12), EndProgram(32)), userDataCount: 4);
+        var reader = new Reader { Decline = true };
+        var inputs = reader.Inputs([0x1000, 0, 0x2000, 0]);
+        Assert.Equal(0x4000u, Read(plan, inputs).Buffers[0][0]);
+        var calls = reader.ReadCalls;
+        reader.Base = 0x80007000;
+        Assert.Equal(reader.Base, Read(plan, inputs).Buffers[0][0]);
+        Assert.Equal(2 * calls, reader.ReadCalls);
+    }
+
+    [Theory]
+    [InlineData(3ul, 4L, false, 0ul)]
+    [InlineData(7ul, -8L, false, 0ul)]
+    [InlineData(7ul, -4L, true, 0ul)]
+    [InlineData(0xFFFF_FFFF_FFF0ul, 0L, true, 0xFFFF_FFFF_FFF0ul)]
+    [InlineData(0xFFFF_FFFF_FFF4ul, 0L, false, 0ul)]
+    [InlineData(0xFFFF_FFFF_FFFCul, 4L, false, 0ul)]
+    public void FixedRunChecksBothEndsOfTheGuestAddressRange(ulong pointer, long delta, bool fits, ulong first)
+    {
+        var run = new MaterializationProgram.WordRun(0, 4, 16, 0, delta);
+        Assert.Equal(fits, run.TryFixedAddress(pointer, out var address));
+        if (fits) Assert.Equal(first, address);
+    }
+
+    [Fact]
+    public void ImageKeyShortcutStillChecksTheStatisticsMaskAndDescriptorLength()
+    {
+        uint[] key = [1, 2, 3, 4, 5, 6, 7, 8];
+        uint[] current = [.. key];
+        Assert.True(ResourceMaterializer.MatchImageWords(key, current, 1u, out var changed));
+        Assert.False(changed);
+        current[5] ^= 1;
+        Assert.True(ResourceMaterializer.MatchImageWords(key, current, 1u, out changed));
+        Assert.True(changed);
+        Assert.False(ResourceMaterializer.MatchImageWords(key, current, 0, out _));
+        current[7]++;
+        Assert.False(ResourceMaterializer.MatchImageWords(key, current, 1u, out _));
+        Assert.False(ResourceMaterializer.MatchImageWords(key, current.AsSpan(0, 7), 1u, out _));
+    }
+
+    [Fact]
     public void OnlyCompleteMasksCanSkipSideEffectFreeWriteGuards()
     {
         ShaderResourcePlan plan;

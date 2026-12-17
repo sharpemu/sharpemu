@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 
 namespace SharpEmu.ShaderCompiler.Resources;
 
@@ -31,7 +33,17 @@ internal sealed partial class MaterializationProgram
         public ReadLayout? Layout;
     }
 
-    internal readonly record struct WordRun(int Start, int End, int Bytes);
+    internal readonly record struct WordRun(int Start, int End, int Bytes, int LinearTarget = -1, long Displacement = long.MinValue)
+    {
+        // A signed instruction offset plus a uint offset fits in 33 bits.
+        // An underflow therefore lands above the 48-bit guest range.
+        internal bool TryFixedAddress(ulong pointer, out ulong address)
+        {
+            var aligned = pointer & ~3ul;
+            address = unchecked(aligned + (ulong)Displacement);
+            return aligned != 0 && address <= AddressMask - (uint)(Bytes - sizeof(uint));
+        }
+    }
 
     internal interface ILevelReader
     {
@@ -84,10 +96,33 @@ internal sealed partial class MaterializationProgram
                 }
                 var bytes = (int)(last - origin) + sizeof(uint);
                 useful |= bytes > sizeof(uint);
-                runs.Add(new WordRun(start, end, bytes));
+                // Prove both strides once. Sorted reads may repeat a source or skip a register.
+                var linear = BitConverter.IsLittleEndian && end - start >= 4 && bytes == (end - start) * sizeof(uint);
+                for (var i = start + 1; linear && i < end; i++)
+                    linear = offsets[i] == (i - start) * sizeof(uint) && reads[i].Target == first.Target + (i - start);
+                // Without a dynamic offset, a pointer load's address is its aligned pointer plus a constant.
+                var displacement = first.Offset < 0 && first.Kind != ScalarValueKind.ScalarBufferWord ? origin : long.MinValue;
+                runs.Add(new WordRun(start, end, bytes, linear ? first.Target : -1, displacement));
                 start = end;
             }
             return useful ? new([.. runs], Array.ConvertAll(reads, read => read.Target), offsets) : null;
+        }
+
+        // The reader already completed into private scratch. Widen four unsigned words
+        // per load, then finish the tail without reading beyond the guest range.
+        private static void StoreLinear(in WordRun run, ReadOnlySpan<byte> bytes, Scratch scratch)
+        {
+            var words = MemoryMarshal.Cast<byte, uint>(bytes);
+            var values = scratch.Values.AsSpan(run.LinearTarget, words.Length);
+            var i = 0;
+            if (Vector256.IsHardwareAccelerated)
+                for (; i <= words.Length - 4; i += 4)
+                {
+                    var packed = Vector128.LoadUnsafe(ref MemoryMarshal.GetReference(words), (nuint)i);
+                    Vector256.WidenLower(packed.ToVector256()).StoreUnsafe(ref MemoryMarshal.GetReference(values), (nuint)i);
+                }
+            for (; i < words.Length; i++) values[i] = words[i];
+            scratch.Valid.AsSpan(run.LinearTarget, words.Length).Fill(true);
         }
 
         private static long RelativeOffset(ReadStep read) => read.Kind == ScalarValueKind.ScalarBufferWord
@@ -111,20 +146,28 @@ internal sealed partial class MaterializationProgram
 
                 var high = scratch.Values[first.High];
                 var pointer = ((high << 32) | (uint)scratch.Values[first.Low]) & AddressMask;
-                var records = buffer ? scratch.Values[first.Records] : 0;
-                var dynamicOffset = first.Offset >= 0 ? (uint)scratch.Values[first.Offset] : 0;
-                if ((pointer & ~3ul) == 0 || RuntimeValueEvaluator.ResolveRawAddress(first.Kind, pointer, high, records, first.Immediate,
-                    dynamicOffset + first.ConstantOffset, out var address) != RuntimeValueEvaluator.RawAddress.Read)
-                    return false;
+                ulong address;
+                if (run.Displacement != long.MinValue)
+                {
+                    if (!run.TryFixedAddress(pointer, out address)) return false;
+                }
+                else
+                {
+                    var records = buffer ? scratch.Values[first.Records] : 0;
+                    var dynamicOffset = first.Offset >= 0 ? (uint)scratch.Values[first.Offset] : 0;
+                    if ((pointer & ~3ul) == 0 || RuntimeValueEvaluator.ResolveRawAddress(first.Kind, pointer, high, records, first.Immediate,
+                        dynamicOffset + first.ConstantOffset, out address) != RuntimeValueEvaluator.RawAddress.Read)
+                        return false;
 
-                // Monotone offsets make the last word the tightest bound. On overflow or a
-                // partially out-of-bounds V# the ordinary evaluator handles each word.
-                ref readonly var last = ref reads[run.End - 1];
-                if (run.Bytes > sizeof(uint) && (buffer
-                    ? RuntimeValueEvaluator.ResolveRawAddress(last.Kind, pointer, high, records, last.Immediate,
-                        dynamicOffset + last.ConstantOffset, out _) != RuntimeValueEvaluator.RawAddress.Read
-                    : (ulong)(run.Bytes - sizeof(uint)) > AddressMask - address))
-                    return false;
+                    // Monotone offsets make the last word the tightest bound. On overflow or a
+                    // partially out-of-bounds V# the ordinary evaluator handles each word.
+                    ref readonly var last = ref reads[run.End - 1];
+                    if (run.Bytes > sizeof(uint) && (buffer
+                        ? RuntimeValueEvaluator.ResolveRawAddress(last.Kind, pointer, high, records, last.Immediate,
+                            dynamicOffset + last.ConstantOffset, out _) != RuntimeValueEvaluator.RawAddress.Read
+                        : (ulong)(run.Bytes - sizeof(uint)) > AddressMask - address))
+                        return false;
+                }
 
                 // The normal reader can merge adjacent reads from different pointers, and
                 // dynamic read order sorts by address. Fall back before invoking any host hook.
@@ -150,6 +193,11 @@ internal sealed partial class MaterializationProgram
                     var bytes = scratch.ReadBuffer(run.Bytes);
                     if (resident(address, bytes, inputs.ReadsClean))
                     {
+                        if (run.LinearTarget >= 0)
+                        {
+                            StoreLinear(in run, bytes, scratch);
+                            continue;
+                        }
                         for (var i = run.Start; i < run.End; i++)
                         {
                             scratch.Values[targets[i]] = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(bytes[offsets[i]..]);
