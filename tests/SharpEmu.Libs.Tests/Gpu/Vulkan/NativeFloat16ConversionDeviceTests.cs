@@ -217,6 +217,9 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
             (0x3BFF, 0x3BFF, 0xBBFE, 0x0004), // (1 - 2^-11)^2 - (1 - 2^-10) = 2^-22
             (0xBC01, 0x3C01, 0x3C02, 0x8010),
             (0x4001, 0x4001, 0xC402, 0x0040), // (2 + 2^-9)^2 - (4 + 2^-7) = 2^-18
+            // 99/256 * 331/256 + 1024 = 1024.5 + 2^-16: an f32 Fma loses the 2^-16 and its narrowing ties down to 1024.
+            (0x3630, 0x3D2C, 0x6400, 0x6401),
+            (0xB630, 0x3D2C, 0xE400, 0xE401),
         ];
         var program = Program(Numbered(
         [
