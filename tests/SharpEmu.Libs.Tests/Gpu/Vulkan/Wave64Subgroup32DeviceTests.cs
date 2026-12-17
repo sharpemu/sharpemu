@@ -107,6 +107,28 @@ public sealed class Wave64Subgroup32DeviceTests(HeadlessVulkanFixture fixture) :
     }
 
     [Fact]
+    public void PairedAluKeepsInactiveValuesForOtherLanesAndRestoredExec()
+    {
+        if (!Ready()) return;
+        Lane();
+        Add(MoveVector(0, 4, 83));
+        Add(Vopc(0, "VCmpxLeU32", Operand(13), 2));
+        Add(Vop2(0, "VXorB32", 4, Operand(37), Gen5Operand.Vector(2)));
+        Add(Vopc(0, "VCmpxGtU32", Operand(51), 2));
+        Add(ReadLane(0, 18, 4, 0));
+        Add(Vop2(0, "VAddU32", 4, Gen5Operand.Scalar(18), Gen5Operand.Vector(4)));
+        Add(Sop1(0, "SMovB64", Exec, AllLanes));
+        Add(Vop2(0, "VAddU32", 4, Operand(1), Gen5Operand.Vector(4)));
+
+        var lanes = Run(laneLocal: false);
+        for (uint lane = 0; lane < 64; lane++)
+        {
+            var first = lane < 13 ? 83u : lane ^ 37u;
+            Assert.Equal(first + (lane is >= 13 and < 51 ? 83u : 0u) + 1, lanes[lane]);
+        }
+    }
+
+    [Fact]
     public void WriteLane_WritesOneLaneOfTheUpperHalf()
     {
         if (!Ready()) return;

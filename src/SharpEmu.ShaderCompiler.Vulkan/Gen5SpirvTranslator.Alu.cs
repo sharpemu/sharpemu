@@ -4773,6 +4773,17 @@ public static partial class Gen5SpirvTranslator
                 _ => throw new InvalidOperationException($"unsupported source {operand}"),
             };
 
+            // Paired passes keep inactive VGPRs for later masks. A lane-local ALU operation under the
+            // same or narrower EXEC can consume the producer directly. Keep the stored value intact
+            // for the next mask, memory addresses and instructions reading a different lane.
+            if (_pairedLanes && _inLanePass && operand.Kind == Gen5OperandKind.VectorRegister &&
+                instruction.Encoding is Gen5ShaderEncoding.Vop1 or Gen5ShaderEncoding.Vop2 or
+                    Gen5ShaderEncoding.Vop3 or Gen5ShaderEncoding.Vopc &&
+                !ReadsOtherLanes(instruction))
+            {
+                value = _module.ValueWhenActive(value, Load(_boolType, _exec));
+            }
+
             // DPP16 remaps src0 across lanes before the VALU operation. The IR
             // has always preserved this control, but treating it as an ordinary
             // local VGPR read breaks every wave reduction used by the XPR

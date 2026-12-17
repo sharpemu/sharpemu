@@ -852,6 +852,21 @@ public sealed partial class SpirvModuleBuilder
     private bool Defines(uint id, SpirvOp opcode, out Definition definition) =>
         _definitions.TryGetValue(id, out definition) && definition.Opcode == opcode;
 
+    // Return the same value on every invocation where active is true, including a mask narrowed by a compare.
+    internal uint ValueWhenActive(uint value, uint active)
+    {
+        if (!Defines(value, SpirvOp.Select, out var select)) return value;
+
+        var guard = select.Operands[0];
+        if (active == guard || Defines(active, SpirvOp.LogicalAnd, out var both) &&
+            (both.Operands[0] == guard || both.Operands[1] == guard))
+        {
+            return select.Operands[1];
+        }
+
+        return value;
+    }
+
     // The largest value a 32-bit unsigned id can hold, from its definition: a constant, a logical right shift by a constant
     // or an AND with a constant.
     private ulong UpperBound(uint id)
