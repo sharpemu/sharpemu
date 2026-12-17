@@ -109,6 +109,10 @@ public static partial class Gen5SpirvTranslator
             var belowOne = half ? 2047f / 2048f : MathF.BitDecrement(1f);
             if (_request.ShaderSignedZeroInfNanPreserveFloat32Supported)
             {
+                // For nonnegative finite f32, x - floor(x) is exactly representable below one.
+                // Fract of infinity or NaN stays NaN under the ordered clamp. A narrower result can still round up.
+                if (!half && _module.IsNonNegativeOrNanF32(source, _glsl)) return fraction;
+
                 // The fraction of an infinity or a NaN is then a NaN, and an ordered compare keeps it. The threshold
                 // differs from the clamped value, so a driver cannot fold the select into a minimum that drops NaN; every
                 // half fraction from 1 - 2^-12 up rounds to one.

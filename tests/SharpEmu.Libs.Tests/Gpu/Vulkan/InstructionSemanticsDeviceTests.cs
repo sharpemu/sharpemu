@@ -318,6 +318,21 @@ public sealed class InstructionSemanticsDeviceTests(HeadlessVulkanFixture fixtur
         Check([Unary(half ? 95u : 32u)], inputs.Select(x => new Row(x, 0, 0, Fraction(x))), half ? 16 : 32, preserveNan: preserveNan);
     }
 
+    [Fact]
+    public void FractionOfASquaredFractionKeepsTheFirstClampAndPropagatesNan()
+    {
+        // v1 = fract(v1), v1 = v1 * v1, v0 = fract(v1)
+        Check([Unary(32) | (1u << 17), 0x10020301, Unary(32)], [
+            new(0xB22BCC77, 0, 0, 0x3F7FFFFE),
+            new(0x3F7FFFFF, 0, 0, 0x3F7FFFFE),
+            new(0xBF000000, 0, 0, 0x3E800000),
+            new(0x80000000, 0, 0, 0),
+            new(0x7FC00000, 0, 0, 0x7FC00000),
+            new(0x7F800000, 0, 0, 0x7FC00000),
+            new(0xFF800000, 0, 0, 0x7FC00000),
+        ], nanWidth: 32, preserveNan: true);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

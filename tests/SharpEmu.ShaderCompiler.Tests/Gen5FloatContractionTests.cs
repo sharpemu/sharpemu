@@ -75,6 +75,24 @@ public sealed class Gen5FloatContractionTests
         Assert.Equal(half ? 0x3F7FE000u : 0x3F7FFFFFu, Constant(select.Operands[3]));
     }
 
+    [Theory]
+    [InlineData(0x3F000000u, 1)]
+    [InlineData(0xBF000000u, 2)]
+    public void FractionOfScaledFractionsKeepsTheClampWhenTheSumCanBeNegative(uint addend, int clamps)
+    {
+        var (plan, resources, layout) = Prepare(Program(
+            Vop1(0, "VFractF32", 2, Gen5Operand.Vector(1)),
+            Vop2(4, "VMulF32", 3, Gen5Operand.Vector(2), Gen5Operand.Vector(2)),
+            Vop3(8, "VFmaF32", 4, Gen5Operand.Vector(2), Gen5Operand.Vector(3), Gen5Operand.Source(255, addend)),
+            Vop1(16, "VFractF32", 0, Gen5Operand.Vector(4)),
+            EndProgram(20)));
+        var request = new ShaderCompileRequest(plan, resources, layout) { ShaderSignedZeroInfNanPreserveFloat32Supported = true };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var module = ReadInstructions(shader.Spirv);
+        Assert.Equal(2, module.Count(i => i.Opcode == SpirvOp.ExtInst && i.Operands[3] == 10));
+        Assert.Equal(clamps, module.Count(i => i.Opcode == SpirvOp.FOrdGreaterThanEqual));
+    }
+
     private static string Literal(ReadOnlySpan<uint> words)
     {
         var bytes = new byte[words.Length * sizeof(uint)];

@@ -867,6 +867,24 @@ public sealed partial class SpirvModuleBuilder
         return value;
     }
 
+    // A short proof for chains of scaled fractions. NaN is allowed because the caller uses an ordered
+    // comparison. Stop at unknown inputs and bound the work even when an expression shares both operands.
+    internal bool IsNonNegativeOrNanF32(uint id, uint glsl, int depth = 6)
+    {
+        if (_floatConstantBits.TryGetValue(id, out var bits)) return (bits >> 31) == 0;
+        if (depth == 0 || !_definitions.TryGetValue(id, out var value) || !IsFloat32Type(value.Type)) return false;
+
+        bool Known(uint operand) => IsNonNegativeOrNanF32(operand, glsl, depth - 1);
+        return (value.Opcode, value.Operands) switch
+        {
+            (SpirvOp.ExtInst, [var set, 10, _]) when set == glsl => true, // Fract
+            (SpirvOp.ExtInst, [var set, GlslFma, var a, var b, var c]) when set == glsl => Known(a) && Known(b) && Known(c),
+            (SpirvOp.FMul or SpirvOp.FAdd, [var a, var b]) => Known(a) && Known(b),
+            (SpirvOp.Select, [_, var a, var b]) => Known(a) && Known(b),
+            _ => false,
+        };
+    }
+
     // The largest value a 32-bit unsigned id can hold, from its definition: a constant, a logical right shift by a constant
     // or an AND with a constant.
     private ulong UpperBound(uint id)
