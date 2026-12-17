@@ -604,6 +604,20 @@ public sealed class ImageRequestBuildersTests : IClassFixture<HeadlessVulkanFixt
     }
 
     [Fact]
+    public void NullVolumeSampleBindsAZeroMappedVolumeView()
+    {
+        var image = new ImageResource { ResourceClass = ImageResourceClass.Sampled, Dimension = ImageDimension.Dim3D,
+            NumericClass = ImageNumericClass.Float };
+        var texture = ImageRequestBuilders.Texture(new uint[8], ImageRequestBuilders.ShapeOf(image));
+        Assert.Equal(ImageRole.Texture, texture.Request.Role);
+        Assert.Equal(GuestImageType.Color3D, texture.Request.Description.Type);
+        Assert.Equal(new Extent3D(1, 1, 1), texture.Request.Description.Extent);
+        Assert.Equal(ImageViewType.Type3D, texture.Request.View.Type);
+        Assert.Equal(ImageRequestBuilders.NullTextureMapping, texture.Request.View.Mapping);
+        Assert.Equal(0u, texture.Swizzle);
+    }
+
+    [Fact]
     public void Texture_AnAtomicOnA64BitTexelViewsTheImageAsR64()
     {
         var words = RegisterWords.Texture(Base, GuestPixelFormat.Bits32_32UInt, 64, 64);

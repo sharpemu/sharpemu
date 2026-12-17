@@ -263,6 +263,31 @@ public class ResourceBranchTests
     private protected static readonly uint[] VolumeImage = [.. ResourceTrackerTests.ImageDescriptor()[..3],
         (ResourceTrackerTests.ImageDescriptor()[3] & 0x0FFFFFFFu) | (GuestImageFormat.ImageType3D << 28), 0, 0, 0, 0];
 
+    [Fact]
+    public void NullVolumeSampleSharesTheVolumeSpecializationButARealPlaneDoesNot()
+    {
+        var plan = Extract(Program(Image(0, "ImageSampleLz", 0, 8, dimension: 2), EndProgram(8)), userDataCount: 12);
+        ResourceRuntimeInputs Texture(uint[] words) => Inputs([.. words, 0, 0, 0, 0], readCleanMemory: CleanRead);
+        var empty = Materialize(plan, Texture(new uint[8]), out var absent);
+        var filled = Materialize(plan, Texture(VolumeImage), out var volume);
+        Materialize(plan, Texture(ResourceTrackerTests.ImageDescriptor()), out var plane);
+        Assert.All(Assert.Single(empty.Images), word => Assert.Equal(0u, word));
+        Assert.Equal(VolumeImage, Assert.Single(filled.Images));
+        Assert.Equal(ImageDimension.Dim3D, Assert.Single(absent.Images).Dimension);
+        Assert.Equal(volume, absent);
+        Assert.Equal(ImageDimension.Dim2D, Assert.Single(plane.Images).Dimension);
+        Assert.NotEqual(volume, plane);
+    }
+
+    [Fact]
+    public void NullVolumeSampleRetainsTheFallbackShapeWhenTheProgramQueriesIt()
+    {
+        var plan = Extract(Program(Image(0, "ImageSampleLz", 0, 8, dimension: 2),
+            Image(8, "ImageGetResinfo", 0, 8, dimension: 2), EndProgram(16)), userDataCount: 12);
+        Materialize(plan, Inputs(new uint[12], readCleanMemory: CleanRead), out var specialization);
+        Assert.Equal(ImageDimension.Dim2D, Assert.Single(specialization.Images).Dimension);
+    }
+
     private protected static ShaderResourcePlan ExtractWithWrites(Gen5ShaderProgram program, bool allowed)
     {
         ResourceBranchBlock.WritesOverride = allowed;
