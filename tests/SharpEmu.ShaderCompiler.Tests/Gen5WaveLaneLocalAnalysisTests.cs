@@ -205,6 +205,31 @@ public sealed class Gen5WaveLaneLocalAnalysisTests
         AssertRefused("a barrier");
     }
 
+    // A merge sort's pass stores one element per lane, waits for the wave's stores (s_waitcnt_vscnt null, 0) and loads
+    // what the other lanes stored in its next pass.
+    [Fact]
+    public void AWaitForTheWavesStores_IsRefused()
+    {
+        Lane();
+        Add(BufferAccess(0, "BufferStoreDword", 4, vectorData: 2, offsetEnabled: true, vectorAddress: 0));
+        Add(new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Sopk, "SWaitcnt", [0xBBFD0000u], [Gen5Operand.Source(0)], [], null));
+        Add(BufferAccess(0, "BufferLoadDword", 4, vectorData: 4, offsetEnabled: true, vectorAddress: 2));
+
+        AssertRefused("a wait for the wave's stores");
+    }
+
+    // s_waitcnt (SOPP) and a nonzero store count order nothing between the lanes.
+    [Theory]
+    [InlineData(Gen5ShaderEncoding.Sopp, 0xBF8CC07Fu)]
+    [InlineData(Gen5ShaderEncoding.Sopk, 0xBBFD0001u)]
+    public void AWaitThatLeavesStoresInFlight_IsLaneLocal(Gen5ShaderEncoding encoding, uint word)
+    {
+        Lane();
+        Add(new Gen5ShaderInstruction(0, encoding, "SWaitcnt", [word], [], [], null));
+
+        Assert.True(Analyze(out var reason), reason);
+    }
+
     [Fact]
     public void AWorkgroupBarrier_IsRefusedEvenOutsideAnExecSkip()
     {
