@@ -46,13 +46,13 @@ public static partial class Gen5SpirvTranslator
 
         private uint EmitLog2F32(uint input)
         {
-            var source = EmitFlushF32DenormToSignedZero(input);
-            var bits = Bitcast(_uintType, source);
-            var mantissa = Bitcast(_floatType, BitwiseOr(BitwiseAnd(bits, UInt(0x7FFFFF)), UInt(0x3F800000)));
-            var upper = _module.AddInstruction(SpirvOp.FOrdGreaterThanEqual, _boolType, mantissa, Float(4f / 3));
-            var reduced = _module.AddInstruction(SpirvOp.Select, _floatType, upper,
-                _module.AddInstruction(SpirvOp.FMul, _floatType, mantissa, Float(0.5f)), mantissa);
-            var exponent = ISubU(ShiftRightLogical(bits, UInt(23)), SelectU(upper, UInt(126), UInt(127)));
+            // Subtracting the bits of 2/3 borrows one exponent step for mantissas
+            // below 4/3. The remainder restores the same reduced value in [2/3, 4/3).
+            var bits = Bitcast(_uintType, input);
+            var origin = UInt(BitConverter.SingleToUInt32Bits(2f / 3));
+            var offset = ISubU(bits, origin);
+            var reduced = Bitcast(_floatType, IAdd(BitwiseAnd(offset, UInt(0x7FFFFF)), origin));
+            var exponent = ShiftRightArithmetic(offset, UInt(23));
             var whole = _module.AddInstruction(SpirvOp.ConvertSToF, _floatType, Bitcast(_intType, exponent));
             var x = _module.AddInstruction(SpirvOp.FSub, _floatType, reduced, Float(1));
 
@@ -70,10 +70,12 @@ public static partial class Gen5SpirvTranslator
             var fractional = Ext(50, _floatType, x, Float(1.442695022f), correction);
             var value = _module.AddInstruction(SpirvOp.FAdd, _floatType, whole, fractional);
 
-            var positive = _module.AddInstruction(SpirvOp.FOrdGreaterThan, _boolType, source, Float(0));
-            value = _module.AddInstruction(SpirvOp.Select, _floatType, Equal(bits, 0x7F800000), source, value);
-            var domain = SelectU(Equal(BitwiseAnd(bits, UInt(0x7FFFFFFF)), 0), UInt(0xFF800000), UInt(0xFFC00000));
-            return _module.AddInstruction(SpirvOp.Select, _floatType, positive, value, Bitcast(_floatType, domain));
+            // Unsigned bits above +infinity are negative or NaN. Both signs of
+            // zero and subnormal inputs take precedence and map to -infinity.
+            var infinity = UInt(0x7F800000);
+            var special = SelectU(Equal(bits, 0x7F800000), infinity, UInt(0xFFC00000));
+            var result = SelectU(UCmp(SpirvOp.ULessThan, bits, infinity), Bitcast(_uintType, value), special);
+            return Bitcast(_floatType, SelectU(HasZeroExponent(input), UInt(0xFF800000), result));
         }
 
         private uint EmitFraction(uint source, bool half)
