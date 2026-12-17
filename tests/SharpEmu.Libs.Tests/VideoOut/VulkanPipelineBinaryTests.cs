@@ -20,7 +20,7 @@ namespace SharpEmu.Libs.Tests.VideoOut;
 public sealed class VulkanPipelineBinaryTests(HeadlessVulkanFixture fixture) : IClassFixture<HeadlessVulkanFixture>
 {
     [Fact]
-    public unsafe void PrewarmedBinaryDispatchesWithTheSameBitsAfterReleasingCapture()
+    public unsafe void SharedComputeBinaryDispatchesWithTheSameBitsAfterReleasingCapture()
     {
         using var vulkan = HeadlessVulkan.TryCreate(pipelineBinaries: true);
         if (!GatePrerequisites.Ready(vulkan)) return;
@@ -39,21 +39,22 @@ public sealed class VulkanPipelineBinaryTests(HeadlessVulkanFixture fixture) : I
             presenter.InvokeMethod("InitializePipelineBinaries", directory.FullName);
             presenter.SetField("_pipelineBinarySlowMilliseconds", 0.0);
             presenter.SetField("_sharedPipelineBinaryBytes", 1);
-            Run(prewarm: true); // Initial compile and capture.
-            Run(prewarm: false); // A runtime import of the same file.
-            Assert.Equal(0, presenter.GetField<int>("_releasedPrewarmImports"));
-            Run(prewarm: true);
-            Assert.Equal(2, presenter.GetField<int>("_pipelineBinaryLoads"));
             var release = OperatingSystem.IsWindows() && properties.VendorID == 0x10de;
-            Assert.Equal(release ? 1 : 0, presenter.GetField<int>("_releasedPrewarmImports"));
-            Assert.False(presenter.GetField<bool>("_disablePrewarmImportCapture"));
+            Run(); // Initial compile and capture.
+            Assert.Equal(0, presenter.GetField<int>("_releasedImports"));
+            Run();
+            Assert.Equal(release ? 1 : 0, presenter.GetField<int>("_releasedImports"));
+            Run();
+            Assert.Equal(2, presenter.GetField<int>("_pipelineBinaryLoads"));
+            Assert.Equal(release ? 2 : 0, presenter.GetField<int>("_releasedImports"));
+            Assert.False(presenter.GetField<bool>("_disableImportCapture"));
             harness.AssertNoValidationMessages();
 
-            void Run(bool prewarm)
+            void Run()
             {
                 using var runner = new LayoutComputeRunner(harness, request, shader.Spirv, (module, pipelineLayout, subgroup) =>
                     (Pipeline)presenter.InvokeMethod("CompileComputePipeline", vulkan.Vk, vulkan.Device, default(PipelineCache),
-                        module, pipelineLayout, subgroup, prewarm)!);
+                        module, pipelineLayout, subgroup)!);
                 var output = runner.CreateBuffer(256);
                 var bindings = new Dictionary<DescriptorBindingKind, GpuBuffer[]> { [DescriptorBindingKind.Buffers] = [output] };
                 var registers = new uint[256];
@@ -76,7 +77,7 @@ public sealed class VulkanPipelineBinaryTests(HeadlessVulkanFixture fixture) : I
     }
 
     private unsafe delegate Result ImportCompute(
-        ComputePipelineCreateInfo* info, PipelineCreateFlags2 flags,
+        void* info, void** next, PipelineCreateFlags2 flags,
         delegate*<Vk, Device, PipelineCache, void*, Pipeline*, Result> create, Pipeline* pipeline);
 
     [Fact]
@@ -84,7 +85,7 @@ public sealed class VulkanPipelineBinaryTests(HeadlessVulkanFixture fixture) : I
     {
         var type = PresenterUnderTest.PresenterType;
         var presenter = System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(type);
-        var import = type.GetMethod("ImportPrewarmedComputePipeline", PresenterUnderTest.InstanceMembers)!
+        var import = type.GetMethod("ImportSharedPipeline", PresenterUnderTest.InstanceMembers)!
             .CreateDelegate<ImportCompute>(presenter);
         PipelineBinaryKHR* handles = stackalloc PipelineBinaryKHR[] { new(41), new(43) };
         var binaries = new PipelineBinaryInfoKHR
@@ -97,15 +98,15 @@ public sealed class VulkanPipelineBinaryTests(HeadlessVulkanFixture fixture) : I
         };
         var extra = (PipelineCreateFlags2)PipelineCreateFlags.CreateAllowDerivativesBit;
         Pipeline pipeline = default;
-        Assert.Equal(Result.ErrorInitializationFailed, import(&info, extra, &RefuseBinaries, &pipeline));
-        Assert.False((bool)type.GetField("_disablePrewarmImportCapture", PresenterUnderTest.InstanceMembers)!.GetValue(presenter)!);
+        Assert.Equal(Result.ErrorInitializationFailed, import(&info, &info.PNext, extra, &RefuseBinaries, &pipeline));
+        Assert.False((bool)type.GetField("_disableImportCapture", PresenterUnderTest.InstanceMembers)!.GetValue(presenter)!);
         Assert.True(info.PNext == &binaries);
-        Assert.Equal(Result.Success, import(&info, extra, &RefuseCapture, &pipeline));
+        Assert.Equal(Result.Success, import(&info, &info.PNext, extra, &RefuseCapture, &pipeline));
         Assert.Equal(7UL, pipeline.Handle);
-        Assert.True((bool)type.GetField("_disablePrewarmImportCapture", PresenterUnderTest.InstanceMembers)!.GetValue(presenter)!);
+        Assert.True((bool)type.GetField("_disableImportCapture", PresenterUnderTest.InstanceMembers)!.GetValue(presenter)!);
         Assert.True(info.PNext == &binaries);
         pipeline = default;
-        Assert.Equal(Result.Success, import(&info, extra, &OrdinaryImport, &pipeline));
+        Assert.Equal(Result.Success, import(&info, &info.PNext, extra, &OrdinaryImport, &pipeline));
         Assert.Equal(7UL, pipeline.Handle);
 
         static Result RefuseCapture(Vk vk, Device device, PipelineCache cache, void* info, Pipeline* output)
@@ -458,7 +459,7 @@ public sealed class VulkanPipelineBinaryTests(HeadlessVulkanFixture fixture) : I
 
         public void Build(PresenterUnderTest presenter)
         {
-            var pipeline = (Pipeline)presenter.InvokeMethod("CompileComputePipeline", _vk, _device, _cache, _module, _layout, 0u, false)!;
+            var pipeline = (Pipeline)presenter.InvokeMethod("CompileComputePipeline", _vk, _device, _cache, _module, _layout, 0u)!;
             Assert.NotEqual(0ul, pipeline.Handle);
             _vk.DestroyPipeline(_device, pipeline, null);
         }

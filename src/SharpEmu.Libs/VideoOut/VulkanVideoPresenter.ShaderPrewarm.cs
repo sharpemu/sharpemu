@@ -550,7 +550,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 module = CreateShaderModule(payload);
                 linkedCache = linked ? CreateLinkedPipelineCache(record.Hash) : null;
                 var cache = ResolveGuestPipelineCache(linkedCache?.Cache);
-                pipeline = CompileComputePipeline(_vk, _device, cache, module, pipelineLayout, requiredSubgroupSize, prewarm: !linked);
+                pipeline = CompileComputePipeline(_vk, _device, cache, module, pipelineLayout, requiredSubgroupSize);
                 created = true;
                 if (cache.Handle == _pipelineCache.Handle) MarkPipelineCacheDirty();
                 // A plain record's pipeline waits, with the layouts it was compiled with, for the session's request (a

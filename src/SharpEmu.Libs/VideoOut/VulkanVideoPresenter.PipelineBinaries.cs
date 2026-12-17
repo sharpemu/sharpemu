@@ -37,8 +37,8 @@ internal static unsafe partial class VulkanVideoPresenter
         private KhrPipelineBinary? _pipelineBinaries;
         private string? _pipelineBinaryDirectory;
         private string _pipelineBinaryGlobalKey = "";
-        private bool _disablePrewarmImportCapture;
-        private int _releasedPrewarmImports;
+        private bool _disableImportCapture;
+        private int _releasedImports;
         private int _pipelineBinaryRefusals;
         private int _pipelineBinaryLoads;
         private int _pipelineBinaryStores;
@@ -103,15 +103,14 @@ internal static unsafe partial class VulkanVideoPresenter
             delegate*<Vk, Device, PipelineCache, void*, Pipeline*, Result> create,
             out Pipeline pipeline,
             out double milliseconds,
-            PipelineCreateFlags2 extraFlags = 0,
-            bool prewarmCompute = false)
+            PipelineCreateFlags2 extraFlags = 0)
         {
             var started = Stopwatch.GetTimestamp();
             var key = PipelineBinaryKey(createInfo);
             var build = key is null ? null : _pipelineBuilds.Begin(Convert.ToHexString(key));
             try
             {
-                var result = LoadOrBuildPipeline(createInfo, next, cache, create, key, out pipeline, extraFlags, prewarmCompute);
+                var result = LoadOrBuildPipeline(createInfo, next, cache, create, key, out pipeline, extraFlags);
                 milliseconds = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
                 return result;
             }
@@ -131,8 +130,7 @@ internal static unsafe partial class VulkanVideoPresenter
             delegate*<Vk, Device, PipelineCache, void*, Pipeline*, Result> create,
             byte[]? key,
             out Pipeline pipeline,
-            PipelineCreateFlags2 extraFlags,
-            bool prewarmCompute)
+            PipelineCreateFlags2 extraFlags)
         {
             var started = Stopwatch.GetTimestamp();
             var original = *next;
@@ -150,10 +148,10 @@ internal static unsafe partial class VulkanVideoPresenter
                         PPipelineBinaries = handles,
                     };
                     *next = &binaryInfo;
-                    if (prewarmCompute && sharedPart && original == null && OperatingSystem.IsWindows() &&
+                    if (sharedPart && OperatingSystem.IsWindows() &&
                         _physicalDeviceVendorId == NvidiaVendorId)
                     {
-                        result = ImportPrewarmedComputePipeline((ComputePipelineCreateInfo*)createInfo, extraFlags, create, &created);
+                        result = ImportSharedPipeline(createInfo, next, extraFlags, create, &created);
                     }
                     else
                     {
@@ -205,29 +203,32 @@ internal static unsafe partial class VulkanVideoPresenter
             return result;
         }
 
-        private Result ImportPrewarmedComputePipeline(
-            ComputePipelineCreateInfo* info, PipelineCreateFlags2 extraFlags,
+        private Result ImportSharedPipeline(
+            void* info, void** next, PipelineCreateFlags2 extraFlags,
             delegate*<Vk, Device, PipelineCache, void*, Pipeline*, Result> create, Pipeline* pipeline)
         {
-            if (!Volatile.Read(ref _disablePrewarmImportCapture))
+            if (!Volatile.Read(ref _disableImportCapture))
             {
                 // NVIDIA can retain a shared compression dictionary per live import. Capture lets the
                 // driver release its copy immediately while the pipeline remains usable.
+                var flags = *(StructureType*)info == StructureType.ComputePipelineCreateInfo
+                    ? ((ComputePipelineCreateInfo*)info)->Flags
+                    : ((GraphicsPipelineCreateInfo*)info)->Flags;
                 var capture = new PipelineCreateFlags2CreateInfoKHR
                 {
                     SType = StructureType.PipelineCreateFlags2CreateInfoKhr,
-                    PNext = info->PNext,
-                    Flags = PipelineCreateFlags2.Vk2CaptureDataBitKhr | extraFlags | (PipelineCreateFlags2)info->Flags,
+                    PNext = *next,
+                    Flags = PipelineCreateFlags2.Vk2CaptureDataBitKhr | extraFlags | (PipelineCreateFlags2)flags,
                 };
-                info->PNext = &capture;
+                *next = &capture;
                 var result = create(_vk, _device, default, info, pipeline);
-                info->PNext = capture.PNext;
+                *next = capture.PNext;
                 if (result == Result.Success)
                 {
                     if (ReleasePipelineCapture(*pipeline) == Result.Success)
-                        Interlocked.Increment(ref _releasedPrewarmImports);
+                        Interlocked.Increment(ref _releasedImports);
                     else
-                        Volatile.Write(ref _disablePrewarmImportCapture, true);
+                        Volatile.Write(ref _disableImportCapture, true);
                     return result;
                 }
 
@@ -235,7 +236,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 // Capture stays on when the binaries themselves are refused.
                 result = create(_vk, _device, default, info, pipeline);
                 if (result == Result.Success)
-                    Volatile.Write(ref _disablePrewarmImportCapture, true);
+                    Volatile.Write(ref _disableImportCapture, true);
                 return result;
             }
 

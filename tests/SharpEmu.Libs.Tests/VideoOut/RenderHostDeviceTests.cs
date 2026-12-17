@@ -1106,8 +1106,10 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
         DrawWithEarlyPixelLibrary(presenter, throughWorkers, rectangle);
     }
 
-    [Fact]
-    public void ShaderLibrariesReloadFromBinariesAndLinkWithFreshInterfaceParts()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ShaderLibrariesReloadFromBinariesAndLinkWithFreshInterfaceParts(bool forceShared)
     {
         using var vulkan = HeadlessVulkan.TryCreate(pipelineBinaries: true);
         if (!GatePrerequisites.Ready(vulkan) || !vulkan.SupportsGraphicsPipelineLibrary) return;
@@ -1120,11 +1122,20 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
                 using var presenter = new PresenterUnderTest(vulkan);
                 presenter.InvokeMethod("InitializePipelineBinaries", directory.FullName);
                 presenter.SetField("_pipelineBinarySlowMilliseconds", 0.0);
+                vulkan.Vk.GetPhysicalDeviceProperties(vulkan.Physical, out var properties);
+                presenter.SetField("_physicalDeviceVendorId", properties.VendorID);
+                if (forceShared) presenter.SetField("_sharedPipelineBinaryBytes", 1);
                 DrawWithEarlyPixelLibrary(presenter, throughWorkers: true, rectangle: false);
 
                 Assert.Equal(2, directory.GetFiles("*.bin").Length);
                 Assert.Equal(pass == 0 ? 2 : 0, presenter.GetField<int>("_pipelineBinaryStores"));
                 Assert.Equal(pass == 0 ? 0 : 2, presenter.GetField<int>("_pipelineBinaryLoads"));
+                if (forceShared)
+                {
+                    var release = OperatingSystem.IsWindows() && properties.VendorID == 0x10de;
+                    Assert.Equal(pass == 1 && release ? 2 : 0, presenter.GetField<int>("_releasedImports"));
+                    Assert.False(presenter.GetField<bool>("_disableImportCapture"));
+                }
             }
         }
         finally
