@@ -257,6 +257,13 @@ public static partial class Gen5SpirvTranslator
                 Load(_uintType, _subgroupIdInput),
                 UInt(2 * PairedHalfLaneCount));
             var guestThreads = checked(_localSizeX * _localSizeY * _localSizeZ);
+            // Each complete wave occupies one full subgroup. Only an unbounded dispatch
+            // guarantees that all lanes of both halves start enabled in every group.
+            var fullWaves = guestThreads % (2 * PairedHalfLaneCount) == 0 &&
+                _request.Bindings is not { UsesDispatchThreadLimits: true } &&
+                _request.ThreadCountX == ShaderCompileRequest.UnboundedThreadCount &&
+                _request.ThreadCountY == ShaderCompileRequest.UnboundedThreadCount &&
+                _request.ThreadCountZ == ShaderCompileRequest.UnboundedThreadCount;
             var limits = new uint[3];
             var groups = new uint[3];
             for (uint component = 0; component < 3; component++)
@@ -286,6 +293,7 @@ public static partial class Gen5SpirvTranslator
                 for (uint component = 0; component < 3; component++)
                 {
                     StoreV(component, local[component], guardWithExec: false);
+                    if (fullWaves) continue;
                     var global = IAdd(
                         _module.AddInstruction(SpirvOp.IMul, _uintType, groups[component], UInt(sizes[component])),
                         local[component]);
@@ -294,12 +302,12 @@ public static partial class Gen5SpirvTranslator
                         _module.AddInstruction(SpirvOp.ULessThan, _boolType, global, limits[component]));
                 }
 
-                active[half] = inBounds;
+                active[half] = fullWaves ? _module.ConstantBool(true) : inBounds;
             }
 
             SelectLaneHalf(0);
-            var lowerActive = HalfBallot(active[0]);
-            var upperActive = HalfBallot(active[1]);
+            var lowerActive = fullWaves ? UInt(uint.MaxValue) : HalfBallot(active[0]);
+            var upperActive = fullWaves ? UInt(uint.MaxValue) : HalfBallot(active[1]);
             StoreS(126, lowerActive);
             StoreS(127, upperActive);
             Store(_programActive, _canExpandLaunchMask ? IsNotZero(BitwiseOr(lowerActive, upperActive)) :

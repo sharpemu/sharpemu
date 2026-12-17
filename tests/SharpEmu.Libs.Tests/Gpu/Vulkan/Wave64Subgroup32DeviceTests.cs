@@ -34,6 +34,26 @@ public sealed class Wave64Subgroup32DeviceTests(HeadlessVulkanFixture fixture) :
     }
 
     [Fact]
+    public void PairedLaunchKeepsPartialWavesAndDispatchLimits()
+    {
+        if (!Ready()) return;
+        Lane();
+        Add(Sop1(0, "SBcnt1I32B64", 14, Gen5Operand.Scalar(Exec)));
+        Add(Vop2(0, "VAddU32", 4, Gen5Operand.Scalar(14), Gen5Operand.Vector(2)));
+        const uint unbounded = ShaderCompileRequest.UnboundedThreadCount;
+        var full = Run(sizeX: 128, sizeY: 1, laneLocal: false, fixedThreadsX: unbounded, fixedThreadsY: unbounded);
+        var tail = Run(sizeX: 96, sizeY: 1, laneLocal: false, fixedThreadsX: unbounded, fixedThreadsY: unbounded);
+        var bounded = Run(sizeX: 64, sizeY: 1, laneLocal: false, fixedThreadsX: unbounded, fixedThreadsY: unbounded,
+            dispatchLimits: [(41, 1)]);
+        for (uint i = 0; i < full.Length; i++)
+        {
+            Assert.Equal(i + 64, full[i]);
+            if (i < tail.Length) Assert.Equal(i + (i < 64 ? 64u : 32u), tail[i]);
+            if (i < bounded.Length) Assert.Equal(i < 41 ? i + 41 : 0, bounded[i]);
+        }
+    }
+
+    [Fact]
     public void PrivateAddtidSpillsMatchPairedLanesAcrossMaskedWrites()
     {
         if (!Ready()) return;

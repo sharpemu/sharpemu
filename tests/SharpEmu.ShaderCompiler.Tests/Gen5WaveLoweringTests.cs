@@ -157,6 +157,32 @@ public sealed class Gen5WaveLoweringTests
         Assert.Contains(module.Instructions, i => i.Op == SpirvOp.Select && i.Operands[2] == compare.Operands[1]);
     }
 
+    }
+
+    [Fact]
+    public void PairedLaunchOnlyOmitsBallotsForCompleteUnboundedWaves()
+    {
+        var (plan, resources, layout) = Prepare(Program(
+            ReadLane(0, 20, 0, 33),
+            Sop1(8, "SBcnt1I32B64", 22, Gen5Operand.Scalar(126)),
+            Vop2(12, "VAddU32", 2, Gen5Operand.Scalar(22), Gen5Operand.Vector(0)),
+            BufferAccess(16, "BufferStoreDword", 4, vectorData: 2, offsetEnabled: true, vectorAddress: 0),
+            EndProgram(24)));
+
+        int Ballots(uint threads, uint limit = ShaderCompileRequest.UnboundedThreadCount)
+        {
+            var request = new ShaderCompileRequest(plan, resources, layout)
+            {
+                HostComputeSubgroup32 = true, WaveSize = 64, LocalSizeX = threads, ThreadCountX = limit,
+            };
+            Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+            return Parse(shader.Spirv).Count(SpirvOp.GroupNonUniformBallot);
+        }
+
+        Assert.Equal(0, Ballots(64));
+        Assert.Equal(0, Ballots(128));
+        Assert.True(Ballots(96) >= 2);
+        Assert.True(Ballots(64, 41) >= 2);
     [Fact]
     public void PairedAluConsumesTheActiveValueBeforeRestoringTheMask()
     {
