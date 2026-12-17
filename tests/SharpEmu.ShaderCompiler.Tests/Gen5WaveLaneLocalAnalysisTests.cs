@@ -1,7 +1,9 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Runtime.InteropServices;
 using SharpEmu.ShaderCompiler.Ir;
+using SharpEmu.ShaderCompiler.Vulkan;
 using Xunit;
 using static SharpEmu.ShaderCompiler.Tests.Resources.ResourceTestProgram;
 
@@ -205,29 +207,65 @@ public sealed class Gen5WaveLaneLocalAnalysisTests
         AssertRefused("a barrier");
     }
 
-    // A merge sort's pass stores one element per lane, waits for the wave's stores (s_waitcnt_vscnt null, 0) and loads
-    // what the other lanes stored in its next pass.
-    [Fact]
-    public void AWaitForTheWavesStores_IsRefused()
+    private void StoreWaitLoad(uint waitWord)
     {
         Lane();
         Add(BufferAccess(0, "BufferStoreDword", 4, vectorData: 2, offsetEnabled: true, vectorAddress: 0));
-        Add(new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Sopk, "SWaitcnt", [0xBBFD0000u], [Gen5Operand.Source(0)], [], null));
+        Add(new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Sopk, "SWaitcnt", [waitWord], [Gen5Operand.Source(0)], [], null));
         Add(BufferAccess(0, "BufferLoadDword", 4, vectorData: 4, offsetEnabled: true, vectorAddress: 2));
+    }
+
+    // A merge sort's pass stores one element per lane, waits for the wave's stores (s_waitcnt_vscnt null, 0) and loads
+    // what the other lanes stored in its next pass. A count of 1 still waits for all stores but the newest.
+    [Theory]
+    [InlineData(0xBBFD0000u)]
+    [InlineData(0xBBFD0001u)]
+    public void AWaitForTheWavesStores_IsRefused(uint word)
+    {
+        StoreWaitLoad(word);
 
         AssertRefused("a wait for the wave's stores");
     }
 
-    // s_waitcnt (SOPP) and a nonzero store count order nothing between the lanes.
+    // s_waitcnt (SOPP) and a store count of 63 (the counter's maximum: no wait) order nothing between the lanes.
     [Theory]
     [InlineData(Gen5ShaderEncoding.Sopp, 0xBF8CC07Fu)]
-    [InlineData(Gen5ShaderEncoding.Sopk, 0xBBFD0001u)]
+    [InlineData(Gen5ShaderEncoding.Sopk, 0xBBFD003Fu)]
     public void AWaitThatLeavesStoresInFlight_IsLaneLocal(Gen5ShaderEncoding encoding, uint word)
     {
         Lane();
         Add(new Gen5ShaderInstruction(0, encoding, "SWaitcnt", [word], [], [], null));
 
         Assert.True(Analyze(out var reason), reason);
+    }
+
+    // On a host with 32-lane subgroups the translator runs a lane-local wave64 kernel as two halves that never meet
+    // (local size 64). With a wait for the wave's stores it keeps the wave in one host subgroup (local size 32, two guest
+    // lanes per invocation).
+    [Theory]
+    [InlineData(0xBBFD003Fu, 64u)]
+    [InlineData(0xBBFD0000u, 32u)]
+    public void AWaitForTheWavesStores_LeavesTheHalfWaveLowering(uint word, uint localSizeX)
+    {
+        StoreWaitLoad(word);
+        Add(Vop2(0, "VLshlrevB32", 5, Operand(2), Gen5Operand.Vector(2)));
+        Add(BufferAccess(0, "BufferStoreDword", 4, vectorData: 4, offsetEnabled: true, vectorAddress: 5));
+        Add(EndProgram(0));
+        var (plan, resources, layout) = Prepare(Program([.. _instructions]));
+        var request = new ShaderCompileRequest(plan, resources, layout)
+        {
+            LocalSizeX = 64, ThreadCountX = 64, WaveSize = 64, HostComputeSubgroup32 = true, HostWave64Supported = false,
+        };
+
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var words = MemoryMarshal.Cast<byte, uint>(shader.Spirv);
+        var offset = 5;
+        while ((words[offset] & 0xFFFF) != (uint)SpirvOp.ExecutionMode || words[offset + 2] != (uint)SpirvExecutionMode.LocalSize)
+        {
+            offset += (int)(words[offset] >> 16);
+        }
+
+        Assert.Equal(localSizeX, words[offset + 3]);
     }
 
     [Fact]

@@ -702,10 +702,11 @@ public static class Gen5WaveLaneLocalAnalysis
             return "LDS";
         }
 
-        // s_waitcnt_vscnt null, 0: every vector store of the wave has completed, so what follows may load what any of
-        // its lanes stored (a merge sort's next pass). Two halves that never meet cannot give it the other half's stores.
+        // s_waitcnt_vscnt null, n below 63 (63 = no wait): vector stores of the wave have completed, so what follows may
+        // load what any of its lanes stored (a merge sort's next pass). Two halves that never meet cannot give it the
+        // other half's stores.
         if (opcode == "SWaitcnt" && instruction.Words.Count != 0 && ((instruction.Words[0] >> 23) & 0x1F) == 0x17 &&
-            ((instruction.Words[0] >> 16) & 0x7F) == 125 && (instruction.Words[0] & 0x3F) == 0)
+            ((instruction.Words[0] >> 16) & 0x7F) == 125 && (instruction.Words[0] & 0x3F) != 0x3F)
         {
             return "a wait for the wave's stores";
         }
