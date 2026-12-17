@@ -43,6 +43,25 @@ public sealed class KernelRuntimeCompatExportsTests
     }
 
     [Fact]
+    public void ASystemModuleIsReportedUnloadedUntilTheGuestLoadsIt()
+    {
+        const ulong imeDialogModule = 0x96;
+        var context = new CpuContext(new FakeCpuMemory(MemoryBase, 1), Generation.Gen5);
+        uint Call(Func<CpuContext, int> export)
+        {
+            context[CpuRegister.Rdi] = imeDialogModule;
+            Assert.Equal(0, export(context));
+            return (uint)context[CpuRegister.Rax];
+        }
+
+        Call(KernelRuntimeCompatExports.SysmoduleUnloadModule);
+        Assert.Equal(0x805A1001u, Call(KernelRuntimeCompatExports.SysmoduleIsLoaded));
+        Assert.Equal(0u, Call(KernelRuntimeCompatExports.SysmoduleLoadModule));
+        Assert.Equal(0u, Call(KernelRuntimeCompatExports.SysmoduleIsLoaded));
+        Call(KernelRuntimeCompatExports.SysmoduleUnloadModule);
+    }
+
+    [Fact]
     public void ProcessTimespecAndMicrosecondsUseTheSameElapsedCounter()
     {
         var before = KernelRuntimeCompatExports.ReadProcessTimeMicroseconds();
