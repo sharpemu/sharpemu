@@ -128,6 +128,34 @@ public sealed class Wave64Subgroup32DeviceTests(HeadlessVulkanFixture fixture) :
         }
     }
 
+    [Theory]
+    [InlineData("VMacF32")]
+    [InlineData("VFmacF32")]
+    [InlineData("VFmacLegacyF32")]
+    [InlineData("VDot2cF32F16")]
+    public void PairedAccumulatorPreservesInactiveBitsAcrossNarrowingAndRestore(string opcode)
+    {
+        if (!Ready()) return;
+        Lane();
+        Add(ReadLane(0, 18, 2, 13));
+        Add(MoveVector(0, 4, 0x80000000));
+        Add(MoveVector(0, 6, opcode == "VDot2cF32F16" ? 0x3C003C00u : BitConverter.SingleToUInt32Bits(1)));
+        Add(Vopc(0, "VCmpxLeU32", Gen5Operand.Scalar(18), 2));
+        Add(Vop1(0, "VCvtF32U32", 4, Gen5Operand.Vector(2)));
+        Add(Vopc(0, "VCmpxGtU32", Operand(51), 2));
+        var factor = opcode == "VDot2cF32F16" ? 0x3C003C00u : BitConverter.SingleToUInt32Bits(2);
+        Add(Vop2(0, opcode, 4, Operand(factor), Gen5Operand.Vector(6)));
+        Add(Vop2(0, opcode, 4, Operand(factor), Gen5Operand.Vector(6)));
+        Add(Sop1(0, "SMovB64", Exec, AllLanes));
+
+        var lanes = Run(laneLocal: false);
+        for (uint lane = 0; lane < 64; lane++)
+        {
+            var expected = lane < 13 ? 0x80000000u : BitConverter.SingleToUInt32Bits(lane < 51 ? lane + 4 : lane);
+            Assert.Equal(expected, lanes[lane]);
+        }
+    }
+
     [Fact]
     public void WriteLane_WritesOneLaneOfTheUpperHalf()
     {

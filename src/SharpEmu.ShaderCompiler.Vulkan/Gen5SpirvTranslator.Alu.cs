@@ -851,7 +851,7 @@ public static partial class Gen5SpirvTranslator
                     var a = GetFloatSource(instruction, 0);
                     var b = GetFloatSource(instruction, 1);
                     var acc = instruction.Opcode == "VFmaLegacyF32" ? GetFloatSource(instruction, 2)
-                        : ApplyFloatSourceModifiers(instruction, 2, Bitcast(_floatType, LoadV(destination)));
+                        : ApplyFloatSourceModifiers(instruction, 2, Bitcast(_floatType, LoadVectorSource(instruction, destination)));
                     acc = EmitFlushF32DenormToSignedZero(acc);
                     var fused = Ext(50, _floatType, a, b, acc);
                     // A zero legacy product contributes +0, including when the other factor is NaN.
@@ -878,7 +878,7 @@ public static partial class Gen5SpirvTranslator
                 case "VMacF32":
                 case "VFmacF32":
                 {
-                    var addend = ApplyFloatSourceModifiers(instruction, 2, Bitcast(_floatType, LoadV(destination)));
+                    var addend = ApplyFloatSourceModifiers(instruction, 2, Bitcast(_floatType, LoadVectorSource(instruction, destination)));
                     result = EmitFloatResult(
                         instruction,
                         Ext(
@@ -914,7 +914,7 @@ public static partial class Gen5SpirvTranslator
                             SpirvOp.FAdd,
                             _floatType,
                             dot,
-                            Bitcast(_floatType, LoadV(destination))));
+                            Bitcast(_floatType, LoadVectorSource(instruction, destination))));
                     break;
                 }
                 case "VMax3F16":
@@ -4727,6 +4727,22 @@ public static partial class Gen5SpirvTranslator
             return true;
         }
 
+        // Explicit operands and implicit accumulators both read the current lane. Keep the
+        // masked register intact for other lanes and for reads after EXEC is restored.
+        private uint LoadVectorSource(Gen5ShaderInstruction instruction, uint register)
+        {
+            var value = LoadV(register);
+            if (_pairedLanes && _inLanePass &&
+                instruction.Encoding is Gen5ShaderEncoding.Vop1 or Gen5ShaderEncoding.Vop2 or
+                    Gen5ShaderEncoding.Vop3 or Gen5ShaderEncoding.Vopc &&
+                !ReadsOtherLanes(instruction))
+            {
+                return _module.ValueWhenActive(value, Load(_boolType, _exec));
+            }
+
+            return value;
+        }
+
         private uint GetRawSource(
             Gen5ShaderInstruction instruction,
             int sourceIndex,
@@ -4741,7 +4757,7 @@ public static partial class Gen5SpirvTranslator
             var operand = instruction.Sources[sourceIndex];
             uint value = operand.Kind switch
             {
-                Gen5OperandKind.VectorRegister => LoadV(operand.Value),
+                Gen5OperandKind.VectorRegister => LoadVectorSource(instruction, operand.Value),
                 Gen5OperandKind.ScalarRegister => LoadS(operand.Value),
                 Gen5OperandKind.LiteralConstant => UInt(operand.Value),
                 Gen5OperandKind.EncodedConstant when operand.Value is >= 235 and <= 238 =>
@@ -4772,17 +4788,6 @@ public static partial class Gen5SpirvTranslator
                     out var inline) => UInt(inline),
                 _ => throw new InvalidOperationException($"unsupported source {operand}"),
             };
-
-            // Paired passes keep inactive VGPRs for later masks. A lane-local ALU operation under the
-            // same or narrower EXEC can consume the producer directly. Keep the stored value intact
-            // for the next mask, memory addresses and instructions reading a different lane.
-            if (_pairedLanes && _inLanePass && operand.Kind == Gen5OperandKind.VectorRegister &&
-                instruction.Encoding is Gen5ShaderEncoding.Vop1 or Gen5ShaderEncoding.Vop2 or
-                    Gen5ShaderEncoding.Vop3 or Gen5ShaderEncoding.Vopc &&
-                !ReadsOtherLanes(instruction))
-            {
-                value = _module.ValueWhenActive(value, Load(_boolType, _exec));
-            }
 
             // DPP16 remaps src0 across lanes before the VALU operation. The IR
             // has always preserved this control, but treating it as an ordinary

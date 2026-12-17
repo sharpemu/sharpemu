@@ -178,6 +178,27 @@ public sealed class Gen5WaveLoweringTests
     }
 
     [Fact]
+    public void PairedAccumulatorUsesTheActiveProducerInBothHalves()
+    {
+        var program = Program(
+            ReadLane(0, 20, 0, 13),
+            Sop1(8, "SMovB64", 22, Gen5Operand.Scalar(126)),
+            Vopc(12, "VCmpxLeU32", Gen5Operand.Scalar(20), 0),
+            Vop1(16, "VCvtF32U32", 2, Gen5Operand.Vector(0)),
+            Vop2(20, "VMacF32", 2, Operand(0x40000000), Gen5Operand.Vector(2)),
+            Sop1(24, "SMovB64", 126, Gen5Operand.Scalar(22)),
+            BufferAccess(28, "BufferStoreDword", 4, vectorData: 2, offsetEnabled: true, vectorAddress: 0),
+            EndProgram(36));
+
+        var module = Compile(program, Lowering.PairedWave64);
+        var converted = module.Instructions.Where(i => i.Op == SpirvOp.ConvertUToF).Select(i => i.Operands[1]).ToHashSet();
+        var addends = module.Instructions.Where(i => i.Op == SpirvOp.ExtInst && i.Operands[3] == 50)
+            .Select(i => i.Operands[6]).ToHashSet();
+        Assert.Equal(2, addends.Count);
+        Assert.Subset(converted, addends);
+    }
+
+    [Fact]
     public void OnlyTheEmulatedLoweringDeclaresTheExchange()
     {
         foreach (var lowering in new[] { Lowering.Wave32, Lowering.NativeWave64 })
