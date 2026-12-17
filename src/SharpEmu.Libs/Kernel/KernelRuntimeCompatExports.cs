@@ -23,6 +23,7 @@ public static partial class KernelRuntimeCompatExports
     private const ulong TlsProcParamOffset = 0x100;
     private const ulong TlsMallocReplaceOffset = 0x200;
     private const ulong TlsNewReplaceOffset = 0x300;
+    private const int SysmoduleErrorUnloaded = unchecked((int)0x805A1001);
     private const int MallocReplaceSize = 0x70;
     private const int NewReplaceSize = 0x68;
     private const int OrbisTimesecSize = sizeof(long) + sizeof(uint) + sizeof(uint);
@@ -1601,7 +1602,7 @@ public static partial class KernelRuntimeCompatExports
             loaded |= _loadedSysmodules.Contains(moduleId);
         }
 
-        ctx[CpuRegister.Rax] = loaded ? 0UL : unchecked((ulong)(int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_FOUND);
+        ctx[CpuRegister.Rax] = loaded ? 0UL : unchecked((ulong)SysmoduleErrorUnloaded);
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
 
