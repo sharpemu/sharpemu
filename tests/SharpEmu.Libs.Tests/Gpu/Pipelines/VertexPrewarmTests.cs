@@ -420,7 +420,7 @@ public sealed class VertexPrewarmTests : IDisposable
             list.RecordPreRasterization(identity, state);
         }
 
-        Assert.Equal(new MeshTaskLaunchInfo(4, true), runtime);
+        Assert.Equal(new MeshTaskLaunchInfo(4, true, PackInstances: true), runtime);
         using var reloaded = Open();
         var part = Assert.IsType<PreRasterizationPrewarmItem>(Assert.Single(reloaded.LoadedGraphicsPrewarm()));
         Assert.True(ShaderProgramCache.TryCompileVertexPrewarm(part.Program, part.Code, new FakeShaderCompiler(Compile), host,

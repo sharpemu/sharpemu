@@ -1158,6 +1158,7 @@ internal static unsafe partial class VulkanVideoPresenter
             values[2] = _meshShaderLimits.MaxGroupCountX;
             values[3] = _meshShaderLimits.MaxGroupCountY;
             values[4] = _meshShaderLimits.MaxGroupTotalCount;
+            values[5] = task.PackInstances ? 1u : 0u;
             uint[] ids =
             [
                 SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.SpecPrimitivesPerGroup,
@@ -1165,6 +1166,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.SpecMaxGroupCountX,
                 SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.SpecMaxGroupCountY,
                 SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.SpecMaxGroupTotalCount,
+                SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.SpecPackInstances,
             ];
             for (var index = 0; index < ids.Length; index++)
             {
@@ -1180,7 +1182,7 @@ internal static unsafe partial class VulkanVideoPresenter
             };
         }
 
-        private const int TaskSpecializationValues = 5;
+        private const int TaskSpecializationValues = 6;
 
         // The task stage of a task-launched mesh program's pipeline or pre-rasterization part; the graphics prewarm
         // builds the same one. entries and values hold TaskSpecializationValues each and, like specialization, outlive

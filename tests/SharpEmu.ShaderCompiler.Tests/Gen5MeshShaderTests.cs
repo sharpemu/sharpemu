@@ -55,7 +55,7 @@ public sealed class Gen5MeshShaderTests
         Assert.Equal(new[]
             {
                 (SpirvMeshTask.SpecPrimitivesPerGroup, 1u), (SpirvMeshTask.SpecPointList, 0u), (SpirvMeshTask.SpecMaxGroupCountX, 1u),
-                (SpirvMeshTask.SpecMaxGroupCountY, 1u), (SpirvMeshTask.SpecMaxGroupTotalCount, 1u),
+                (SpirvMeshTask.SpecMaxGroupCountY, 1u), (SpirvMeshTask.SpecMaxGroupTotalCount, 1u), (SpirvMeshTask.SpecPackInstances, 0u),
             },
             module.Where(instruction => instruction.Op == SpirvOp.SpecConstant)
                 .Select(instruction => (specIds[instruction.Operands[1]], instruction.Operands[2])).Order());
@@ -142,7 +142,7 @@ public sealed class Gen5MeshShaderTests
         var task = Compile(mesh with { TaskLaunched = true });
 
         Assert.True(layout.UsesPushData);
-        var parameters = Enumerable.Range(0, 6)
+        var parameters = Enumerable.Range(0, (int)BindingLayout.MeshDrawParameterCount)
             .Select(index => (ulong)(layout.PushDataStartDword + layout.MeshDrawParametersDword) + (ulong)index).ToHashSet();
         Assert.True(PushDataReads(shaderData, parameters) >= parameters.Count);
         Assert.Equal(0, PushDataReads(task, parameters));

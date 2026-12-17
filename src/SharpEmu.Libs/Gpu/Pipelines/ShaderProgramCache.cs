@@ -3297,7 +3297,8 @@ internal sealed partial class ShaderProgramCache
 
     // What a task-launched mesh program's pipelines specialize the generic task stage with; the prewarm takes the same.
     internal static MeshTaskLaunchInfo? TaskLaunch(ShaderCompileRequest request) => request.Mesh is { TaskLaunched: true } mesh
-        ? new MeshTaskLaunchInfo(mesh.InputPrimitiveCountPerWorkgroup, mesh.InputPointList)
+        ? new MeshTaskLaunchInfo(mesh.InputPrimitiveCountPerWorkgroup, mesh.InputPointList,
+            MeshInstancePacking.Enabled && !mesh.InputTriangleStrip && !mesh.InputLineList)
         : null;
 }
 

@@ -215,6 +215,7 @@ internal sealed unsafe class MeshIndirectPipeline : IDisposable
                 var address = _output.DeviceAddress + SpirvMeshIndirect.HeaderWords * 4;
                 _push[9] = (uint)address;
                 _push[10] = (uint)(address >> 32);
+                _push[11] = request.PackInstances ? 1u : 0u;
             }
             catch
             {

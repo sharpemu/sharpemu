@@ -24,9 +24,17 @@ public static class SpirvMeshTask
     public const uint SpecMaxGroupCountX = 2;
     public const uint SpecMaxGroupCountY = 3;
     public const uint SpecMaxGroupTotalCount = 4;
+    public const uint SpecPackInstances = 5;
 
-    // { DrawCount, FirstVertex, FirstInstance }: the first three of the mesh shader's draw parameters.
-    public const uint PayloadWordCount = 3;
+    // { DrawCount, FirstVertex, FirstInstance, PackedInstanceCount }.
+    public const uint PayloadWordCount = 4;
+
+    internal static uint? PayloadMember(int drawParameter) => drawParameter switch
+    {
+        < 3 => (uint)drawParameter,
+        6 => 3u,
+        _ => null,
+    };
 
     public static byte[] Create()
     {
@@ -54,6 +62,7 @@ public static class SpirvMeshTask
         var maxGroupsX = Specialization(SpecMaxGroupCountX, 1);
         var maxGroupsY = Specialization(SpecMaxGroupCountY, 1);
         var maxGroups = Specialization(SpecMaxGroupTotalCount, 1);
+        var packInstances = Specialization(SpecPackInstances, 0);
         var pushArray = module.TypeArray(uintType, PushWordCount);
         module.AddDecoration(pushArray, SpirvDecoration.ArrayStride, 4);
         var pushStructure = module.TypeStruct(pushArray);
@@ -124,10 +133,11 @@ public static class SpirvMeshTask
         var rangeValid = And(Compare(SpirvOp.ULessThanEqual, requestedFirst, capacity),
             Compare(SpirvOp.ULessThanEqual, requested, room));
         var nonzeroGroups = Select(Compare(SpirvOp.IEqual, groups, Constant(0)), Constant(1), groups);
+        var (instanceGroups, packedInstances) = SpirvMeshIndirect.PackInstances(module, uintType, boolType, packInstances, perGroup, primitives, instances);
         var limitsValid = And(And(Compare(SpirvOp.ULessThanEqual, groups, maxGroupsX),
-            Compare(SpirvOp.ULessThanEqual, instances, maxGroupsY)),
+            Compare(SpirvOp.ULessThanEqual, instanceGroups, maxGroupsY)),
             Compare(SpirvOp.LogicalOr, Compare(SpirvOp.IEqual, groups, Constant(0)),
-                Compare(SpirvOp.ULessThanEqual, instances, Operation(SpirvOp.UDiv, maxGroups, nonzeroGroups))));
+                Compare(SpirvOp.ULessThanEqual, instanceGroups, Operation(SpirvOp.UDiv, maxGroups, nonzeroGroups))));
         var execute = And(active, limitsValid);
         // The helper's nonzero statuses, counted: 2 (over the mesh limits) in word 0, 1 (a range past
         // the capacity) in word 1. Device-scope relaxed atomics.
@@ -143,8 +153,9 @@ public static class SpirvMeshTask
         Pass(0, Select(execute, vertices, Constant(0)));
         Pass(1, firstIndex);
         Pass(2, firstInstance);
+        Pass(3, packedInstances);
         module.AddStatement(SpirvOp.EmitMeshTasksExt, Select(execute, groups, Constant(0)),
-            Select(execute, instances, Constant(0)), Select(execute, Constant(1), Constant(0)), payload);
+            Select(execute, instanceGroups, Constant(0)), Select(execute, Constant(1), Constant(0)), payload);
         module.EndFunction();
         module.AddEntryPoint(SpirvExecutionModel.TaskExt, main, "main", [push, payload]);
         module.AddExecutionMode(main, SpirvExecutionMode.LocalSize, 1, 1, 1);

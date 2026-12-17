@@ -548,7 +548,7 @@ public static partial class Gen5SpirvTranslator
         {
             var mesh = _request.Mesh!.Value;
             var parameterBase = _request.Bindings.MeshDrawParametersDword;
-            var parameters = new uint[6];
+            var parameters = new uint[Resources.BindingLayout.MeshDrawParameterCount];
             for (var index = 0; index < parameters.Length; index++)
             {
                 parameters[index] = DeclarePrivateValue(_uintType);
@@ -572,6 +572,7 @@ public static partial class Gen5SpirvTranslator
             var drawCount = Load(_uintType, parameters[0]);
             var firstVertex = Load(_uintType, parameters[1]);
             var firstInstance = Load(_uintType, parameters[2]);
+            var packedInstanceCount = Load(_uintType, parameters[6]);
             var lane = MeshInvocationIndex();
             var group = Load(_uvec3Type, _workGroupIdInput);
             var groupX = _module.AddInstruction(SpirvOp.CompositeExtract, _uintType, group, 0);
@@ -583,8 +584,26 @@ public static partial class Gen5SpirvTranslator
                 primitiveStart, UInt(primitiveVertexStep));
             var remaining = SaturatingSubtract(drawCount, vertexStart);
             var vertices = UnsignedMinimum(remaining, UInt(mesh.InputVertexCountPerWorkgroup));
-            var primitives = mesh.InputPointList ? vertices : mesh.InputTriangleStrip ? SaturatingSubtract(vertices, UInt(2))
-                : _module.AddInstruction(SpirvOp.UDiv, _uintType, vertices, UInt(primitiveVertexStep));
+            uint PrimitivesOf(uint vertexCount) => mesh.InputPointList ? vertexCount
+                : mesh.InputTriangleStrip ? SaturatingSubtract(vertexCount, UInt(2))
+                : _module.AddInstruction(SpirvOp.UDiv, _uintType, vertexCount, UInt(primitiveVertexStep));
+            uint Multiply(uint left, uint right) => _module.AddInstruction(SpirvOp.IMul, _uintType, left, right);
+            uint Divide(uint left, uint right) => _module.AddInstruction(SpirvOp.UDiv, _uintType, left, right);
+            var primitives = PrimitivesOf(vertices);
+
+            var packsInstances = IsNotZero(packedInstanceCount);
+            uint WhenPacked(uint packed, uint single) => _module.AddInstruction(SpirvOp.Select, _uintType, packsInstances, packed, single);
+            var instancePrimitives = WhenPacked(PrimitivesOf(drawCount), UInt(1));
+            var instanceVertices = mesh.InputTriangleStrip ? IAdd(instancePrimitives, UInt(2)) : Multiply(instancePrimitives, UInt(primitiveVertexStep));
+            var instancesPerGroup = WhenPacked(UnsignedMinimum(
+                Divide(UInt(mesh.InputPrimitiveCountPerWorkgroup), instancePrimitives),
+                Divide(UInt(mesh.InputVertexCountPerWorkgroup), instanceVertices)), UInt(1));
+            var groupFirstInstance = Multiply(groupY, instancesPerGroup);
+            var groupInstances = UnsignedMinimum(SaturatingSubtract(packedInstanceCount, groupFirstInstance), instancesPerGroup);
+            vertices = WhenPacked(Multiply(groupInstances, instanceVertices), vertices);
+            primitives = WhenPacked(Multiply(groupInstances, instancePrimitives), primitives);
+            var vertexInstance = WhenPacked(Divide(lane, instanceVertices), UInt(0));
+            var instanceVertex = _module.AddInstruction(SpirvOp.ISub, _uintType, lane, Multiply(vertexInstance, instanceVertices));
             var wave = _module.AddInstruction(SpirvOp.UDiv, _uintType,
                 lane, UInt(_waveLaneCount));
             var waveBase = _module.AddInstruction(SpirvOp.IMul, _uintType,
@@ -602,12 +621,19 @@ public static partial class Gen5SpirvTranslator
             // The thread group's vertex and primitive counts, as the vertex route stores them in s2.
             StoreS(2, BitwiseOr(ShiftLeftLogical(vertices, UInt(12)), ShiftLeftLogical(primitives, UInt(22))));
 
-            var first = _module.AddInstruction(SpirvOp.IMul, _uintType, lane, UInt(primitiveVertexStep));
+            var first = Multiply(lane, UInt(primitiveVertexStep));
+            var instancePrimitive = lane;
+            if (mesh.InputTriangleStrip)
+            {
+                var primitiveInstance = WhenPacked(Divide(lane, instancePrimitives), UInt(0));
+                instancePrimitive = _module.AddInstruction(SpirvOp.ISub, _uintType, lane, Multiply(primitiveInstance, instancePrimitives));
+                first = IAdd(Multiply(primitiveInstance, instanceVertices), instancePrimitive);
+            }
             var second = mesh.InputPointList ? UInt(0) : IAdd(first, UInt(1));
             var third = mesh.InputPointList || mesh.InputLineList ? UInt(0) : IAdd(first, UInt(2));
             if (mesh.InputTriangleStrip)
             {
-                var odd = IsNotZero(BitwiseAnd(IAdd(primitiveStart, lane), UInt(1)));
+                var odd = IsNotZero(BitwiseAnd(IAdd(primitiveStart, instancePrimitive), UInt(1)));
                 var originalFirst = first;
                 first = _module.AddInstruction(SpirvOp.Select, _uintType, odd, second, first);
                 second = _module.AddInstruction(SpirvOp.Select, _uintType, odd, originalFirst, second);
@@ -620,7 +646,7 @@ public static partial class Gen5SpirvTranslator
             var thirdOffset = BitwiseAnd(ScaleOffset(third), UInt(0xFFFF));
             StoreV(0, BitwiseOr(firstOffset, ShiftLeftLogical(secondOffset, UInt(16))), guardWithExec: false);
             StoreV(1, thirdOffset, guardWithExec: false);
-            var vertexOrdinal = IAdd(vertexStart, lane);
+            var vertexOrdinal = IAdd(vertexStart, instanceVertex);
             var vertexIndex = DeclarePrivateValue(_uintType);
             Store(vertexIndex, IAdd(firstVertex, vertexOrdinal));
             var indexed = IsNotZero(Load(_uintType, parameters[3]));
@@ -633,14 +659,14 @@ public static partial class Gen5SpirvTranslator
                     DeviceWordPointer(IAdd64(address, offset)), 2u, 4u));
             });
             StoreV(5, Load(_uintType, vertexIndex), guardWithExec: false);
-            StoreV(8, IAdd(firstInstance, groupY), guardWithExec: false);
+            StoreV(8, IAdd(firstInstance, IAdd(groupFirstInstance, vertexInstance)), guardWithExec: false);
         }
 
-        // A draw parameter of a task-launched draw. The payload holds the first three (SpirvMeshTask);
+        // A draw parameter of a task-launched draw. The payload holds the first three and the packed instances (SpirvMeshTask);
         // the draw is not indexed, so the others are 0.
-        private uint TaskPayloadParameter(int index) => index < SpirvMeshTask.PayloadWordCount
+        private uint TaskPayloadParameter(int index) => SpirvMeshTask.PayloadMember(index) is { } member
             ? Load(_uintType, _module.AddInstruction(SpirvOp.AccessChain,
-                _module.TypePointer(SpirvStorageClass.TaskPayloadWorkgroupExt, _uintType), _meshTaskPayload, UInt((uint)index)))
+                _module.TypePointer(SpirvStorageClass.TaskPayloadWorkgroupExt, _uintType), _meshTaskPayload, UInt(member)))
             : UInt(0);
 
         private uint SaturatingSubtract(uint value, uint decrement) =>

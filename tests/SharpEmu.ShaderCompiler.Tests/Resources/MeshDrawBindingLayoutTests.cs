@@ -11,8 +11,8 @@ namespace SharpEmu.ShaderCompiler.Tests.Resources;
 public sealed class MeshDrawBindingLayoutTests
 {
     [Theory]
-    [InlineData(19u, true)]
-    [InlineData(20u, false)]
+    [InlineData(18u, true)]
+    [InlineData(19u, false)]
     public void StatisticsAndMeshParametersHaveSeparateRanges(uint cursor, bool usesPushData)
     {
         var info = BufferInfo();
@@ -25,13 +25,13 @@ public sealed class MeshDrawBindingLayoutTests
         Assert.Equal(5u, layout.MipStatisticsDword);
         Assert.Equal(2u, layout.MipStatisticsCount);
         Assert.Equal(7u, layout.MeshDrawParametersDword);
-        Assert.Equal(13u, layout.ShaderDataDwordCount);
+        Assert.Equal(14u, layout.ShaderDataDwordCount);
         Assert.Equal(usesPushData, layout.UsesPushData);
         Assert.NotNull(layout.Find(DescriptorBindingKind.MipStatistics));
         Assert.Equal(!usesPushData, layout.Find(DescriptorBindingKind.ShaderData) is not null);
         var next = cursor;
         layout.AdvancePushData(ref next);
-        Assert.Equal(usesPushData ? cursor + 13 : cursor, next);
+        Assert.Equal(usesPushData ? cursor + 14 : cursor, next);
         BindingLayoutValidator.Validate(layout, info, [0u], false, false, true, Hash, ShaderStage.Mesh);
         var plain = BindingLayout.Allocate(BufferInfo(), [0u], false, false, true, cursor,
             usesMeshDrawParameters: true);
@@ -42,8 +42,8 @@ public sealed class MeshDrawBindingLayoutTests
 
     [Theory]
     [InlineData(0u, true)]
-    [InlineData(21u, true)]
-    [InlineData(22u, false)]
+    [InlineData(20u, true)]
+    [InlineData(21u, false)]
     [InlineData(32u, false)]
     public void ParametersFollowPackedOffsetsAndUseTheFullAllocation(uint cursor, bool usesPushData)
     {
@@ -54,13 +54,13 @@ public sealed class MeshDrawBindingLayoutTests
         Assert.True(layout.UsesMeshDrawParameters);
         Assert.Equal(3u, layout.MemoryOffsetDword);
         Assert.Equal(5u, layout.MeshDrawParametersDword);
-        Assert.Equal(11u, layout.ShaderDataDwordCount);
+        Assert.Equal(12u, layout.ShaderDataDwordCount);
         Assert.Equal(usesPushData, layout.UsesPushData);
         Assert.Equal(usesPushData ? cursor : PushData.NoStart, layout.PushDataStartDword);
         Assert.Equal(!usesPushData, layout.Find(DescriptorBindingKind.ShaderData) is not null);
         var nextCursor = cursor;
         layout.AdvancePushData(ref nextCursor);
-        Assert.Equal(usesPushData ? cursor + 11 : cursor, nextCursor);
+        Assert.Equal(usesPushData ? cursor + 12 : cursor, nextCursor);
         BindingLayoutValidator.Validate(layout, info, [0u], false, false, true, Hash, ShaderStage.Mesh);
     }
 
@@ -85,7 +85,7 @@ public sealed class MeshDrawBindingLayoutTests
         var layout = BindingLayout.Allocate(info, [], false, false, false,
             usesDispatchThreadLimits: true, usesMeshDrawParameters: true);
         Assert.Equal(3u, layout.MeshDrawParametersDword);
-        Assert.Equal(9u, layout.ShaderDataDwordCount);
+        Assert.Equal(10u, layout.ShaderDataDwordCount);
         Assert.Throws<ResourcePlanException>(() =>
             BindingLayoutValidator.Validate(layout, info, [], false, false, false, Hash, stage));
     }
@@ -115,7 +115,7 @@ public sealed class MeshDrawBindingLayoutTests
         var (_, _, compute) = Prepare(program);
         Assert.True(mesh.UsesMeshDrawParameters);
         Assert.False(compute.UsesMeshDrawParameters);
-        Assert.Equal(compute.ShaderDataDwordCount + 6, mesh.ShaderDataDwordCount);
+        Assert.Equal(compute.ShaderDataDwordCount + 7, mesh.ShaderDataDwordCount);
         BindingLayoutValidator.Validate(mesh, meshResources.Info, mesh.UserDataRegisters,
             false, false, false, Hash, ShaderStage.Mesh);
     }

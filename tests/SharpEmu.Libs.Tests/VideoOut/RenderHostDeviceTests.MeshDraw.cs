@@ -58,10 +58,28 @@ public sealed unsafe partial class RenderHostDeviceTests
     public void MeshDrawCullsThePrimitivesTheGuestCulls(bool culled, bool degenerateCulling) =>
         RenderMeshDraw(32, indexed: false, culled: culled, degenerateCulling: degenerateCulling);
 
+    // Two instances share a workgroup and the third is alone in the next one: each of them covers the target, and the
+    // instance after the last is not drawn.
+    [Theory]
+    [InlineData(0u, false, false)]
+    [InlineData(1u, false, false)]
+    [InlineData(2u, false, false)]
+    [InlineData(3u, false, false)]
+    [InlineData(1u, true, false)]
+    [InlineData(2u, true, false)]
+    [InlineData(3u, true, false)]
+    [InlineData(1u, true, true)]
+    [InlineData(2u, true, true)]
+    [InlineData(3u, true, true)]
+    public void MeshDrawPacksInstancesIntoAWorkgroup(uint coveringInstance, bool indirect, bool taskLaunched) =>
+        RenderMeshDraw(64, indexed: false, indirect: indirect, taskLaunched: taskLaunched, gpuArguments: indirect,
+            culled: coveringInstance == 3, coveringInstance: coveringInstance);
+
     private void RenderMeshDraw(uint waveSize, bool indexed, ulong? traceShaderAddress = null,
         bool indirect = false, bool wideIndices = false, bool taskLaunched = false, bool gpuArguments = false,
-        bool culled = false, bool degenerateCulling = false)
+        bool culled = false, bool degenerateCulling = false, uint? coveringInstance = null)
     {
+        var instances = (byte)(coveringInstance is null ? 1 : 3);
         if (!GatePrerequisites.Ready(_vulkan, shaderInt64: true)) return;
         if (!_vulkan.SupportsMeshShaders || !_vulkan.SupportsDynamicRendering || _vulkan.SubgroupSize != 32 ||
             (taskLaunched && !_vulkan.SupportsTaskShaders))
@@ -93,7 +111,7 @@ public sealed unsafe partial class RenderHostDeviceTests
         var banks = Banks(words);
         if (traceShaderAddress is { } shaderAddress) banks.Shader.Vertex.ExportAddress = shaderAddress;
         banks.Context.ShaderStages = 0x20;
-        var provider = new MeshFrameProgramProvider((IShaderPipelineHost)presenter.Instance, waveSize, taskLaunched, culled, degenerateCulling);
+        var provider = new MeshFrameProgramProvider((IShaderPipelineHost)presenter.Instance, waveSize, taskLaunched, culled, degenerateCulling, coveringInstance);
         var executor = new RenderExecutor(presenter.RenderHost, provider);
         if (indexed)
         {
@@ -126,7 +144,7 @@ public sealed unsafe partial class RenderHostDeviceTests
             if (gpuArguments)
             {
                 var sourceArguments = harness.MapBacked(0x10000, ReadWrite);
-                harness.Write(sourceArguments, [3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+                harness.Write(sourceArguments, [3, 0, 0, 0, instances, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
                 presenter.Run(() => harness.Cache.CopyBuffer(arguments, sourceArguments, 16, false, false));
             }
             else
@@ -138,7 +156,7 @@ public sealed unsafe partial class RenderHostDeviceTests
         }
         else
         {
-            presenter.Run(() => executor.DrawAuto(1, banks, Draw()));
+            presenter.Run(() => executor.DrawAuto(1, banks, Draw() with { InstanceCount = instances }));
         }
         presenter.Run(() => presenter.InvokeMethod("FlushBatchedGuestCommands"));
         harness.Finish();
@@ -154,29 +172,57 @@ public sealed unsafe partial class RenderHostDeviceTests
     }
 
     private sealed class MeshFrameProgramProvider(IShaderPipelineHost host, uint waveSize, bool taskLaunched = false, bool culled = false,
-        bool degenerateCulling = false) : IShaderPipelineProvider
+        bool degenerateCulling = false, uint? coveringInstance = null) : IShaderPipelineProvider
     {
         public bool MeshShadersSupported => true;
 
         public GraphicsPrograms GetMeshGraphicsPrograms(RegisterBanks banks, UserConfigRegisters userConfig,
             ReadOnlySpan<ColorComponentMap> targetExportMapping, bool pixelActive, bool depthBound)
         {
+            var groupPrimitives = coveringInstance is null ? 1u : 2u;
             var instructions = new List<Gen5ShaderInstruction>();
             void Add(Gen5ShaderInstruction instruction) => instructions.Add(instruction with { Pc = (uint)instructions.Count * 8 });
-            Add(Vopc(0, "VCmpEqU32", Operand(1), 5));
+            var vertex = 5u;
+            if (coveringInstance is { } instance)
+            {
+                vertex = 15;
+                Add(Vopc(0, "VCmpEqU32", Operand(instance), 8));
+                Add(Vop2(0, "VCndmaskB32", vertex, Operand(0), Gen5Operand.Vector(5)));
+            }
+            Add(Vopc(0, "VCmpEqU32", Operand(1), vertex));
             Add(Vop2(0, "VCndmaskB32", 10, Operand(BitConverter.SingleToUInt32Bits(-1)), Operand(BitConverter.SingleToUInt32Bits(3))));
-            Add(Vopc(0, "VCmpEqU32", Operand(2), 5));
+            Add(Vopc(0, "VCmpEqU32", Operand(2), vertex));
             Add(Vop2(0, "VCndmaskB32", 11, Operand(BitConverter.SingleToUInt32Bits(-1)), Operand(BitConverter.SingleToUInt32Bits(3))));
             Add(MoveVector(0, 12, 0));
             Add(MoveVector(0, 13, BitConverter.SingleToUInt32Bits(1)));
             Add(new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Exp, "Exp", [0, 0],
                 [Gen5Operand.Vector(10), Gen5Operand.Vector(11), Gen5Operand.Vector(12), Gen5Operand.Vector(13)], [],
                 new Gen5ExportControl(12, 15, false, false, false)));
-            Add(MoveVector(0, 14, (1u << 10) | (2u << 20) | (culled ? 0x80000000u : 0u)));
+            if (coveringInstance is null)
+            {
+                Add(MoveVector(0, 14, (1u << 10) | (2u << 20) | (culled ? 0x80000000u : 0u)));
+            }
+            else
+            {
+                Add(Vop3(0, "VBfeU32", 14, Gen5Operand.Vector(0), Operand(2), Operand(9)));
+                Add(Vop3(0, "VBfeU32", 16, Gen5Operand.Vector(0), Operand(18), Operand(9)));
+                Add(Vop3(0, "VLshlOrU32", 14, Gen5Operand.Vector(16), Operand(10), Gen5Operand.Vector(14)));
+                Add(Vop3(0, "VLshlOrU32", 14, Gen5Operand.Vector(1), Operand(18), Gen5Operand.Vector(14)));
+            }
             Add(new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Exp, "Exp", [0, 0],
                 [Gen5Operand.Vector(14), Gen5Operand.Vector(14), Gen5Operand.Vector(14), Gen5Operand.Vector(14)], [],
                 new Gen5ExportControl(20, 1, false, true, false)));
-            Add(MoveScalar(0, 124, 3 | (1u << 12)));
+            if (coveringInstance is null)
+            {
+                Add(MoveScalar(0, 124, 3 | (1u << 12)));
+            }
+            else
+            {
+                Add(Sop2(0, "SBfeU32", 4, Gen5Operand.Scalar(2), Operand((9u << 16) | 12)));
+                Add(Sop2(0, "SBfeU32", 5, Gen5Operand.Scalar(2), Operand((9u << 16) | 22)));
+                Add(Sop2(0, "SLshlB32", 5, Gen5Operand.Scalar(5), Operand(12)));
+                Add(Sop2(0, "SOrB32", 124, Gen5Operand.Scalar(4), Gen5Operand.Scalar(5)));
+            }
             Add(new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Sopp, "SSendmsg", [0xBF900009], [], [], null));
             Add(EndProgram(0));
             var program = Program([.. instructions]);
@@ -186,7 +232,7 @@ public sealed unsafe partial class RenderHostDeviceTests
             var request = new ShaderCompileRequest(plan, resources, layout)
             {
                 WaveSize = waveSize, LocalSizeX = waveSize,
-                Mesh = new MeshShaderConfiguration(3, 1, 0, 1, 3, 0, false, 32, TaskLaunched: taskLaunched,
+                Mesh = new MeshShaderConfiguration(3 * groupPrimitives, groupPrimitives, 0, groupPrimitives, 3 * groupPrimitives, 0, false, 32, TaskLaunched: taskLaunched,
                     CullsByDegenerateIndices: degenerateCulling),
             };
             Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var compiled, out var error), error);
@@ -197,7 +243,7 @@ public sealed unsafe partial class RenderHostDeviceTests
             var meshInfo = new ShaderProgramInfo
             {
                 Stage = ShaderStageKind.Mesh, Hash = 1, Resources = resources, Bindings = layout,
-                MeshTask = taskLaunched ? new MeshTaskLaunchInfo(1, false) : null,
+                MeshTask = taskLaunched ? new MeshTaskLaunchInfo(groupPrimitives, false, PackInstances: true) : null,
             };
             return new GraphicsPrograms
             {
@@ -211,7 +257,8 @@ public sealed unsafe partial class RenderHostDeviceTests
                 {
                     Geometry = new GuestGeometryConfiguration
                     {
-                        WaveSize = waveSize, ThreadsPerGroup = waveSize, InputPrimitiveCountPerWorkgroup = 1,
+                        WaveSize = waveSize, ThreadsPerGroup = waveSize, InputPrimitiveCountPerWorkgroup = groupPrimitives,
+                        InputVertexCountPerWorkgroup = 3 * groupPrimitives,
                         TaskLaunched = taskLaunched,
                     },
                     Execution = new MeshExecutionLimits { MaxGroupCountX = 65535, MaxGroupCountY = 65535, MaxGroupTotalCount = 65535 },

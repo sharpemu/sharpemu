@@ -657,13 +657,16 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         ref readonly var indexSource = ref record.Index;
         using var preparation = _host.BeginPreparation();
         using var indirectMesh = meshInput is not null && emission.IndirectArgumentsAddress != 0
-            ? _host.PrepareIndirectMeshDraw(emission.Indexed
+            ? _host.PrepareIndirectMeshDraw((emission.Indexed
                 ? new IndirectMeshDrawRequest(emission.IndirectArgumentsAddress,
                     indexSource.Address, draw.Count, indexSource.Type == IndexType.Uint16 ? 2u : 4u,
                     topology == PrimitiveTopology.PointList, meshInput.Geometry.InputPrimitiveCountPerWorkgroup, meshInput.Execution)
                 : IndirectMeshDrawRequest.ForAutomaticDraw(emission.IndirectArgumentsAddress,
                     topology == PrimitiveTopology.PointList, meshInput.Geometry.InputPrimitiveCountPerWorkgroup, meshInput.Execution)
-                    with { TaskLaunched = meshInput.Geometry.TaskLaunched })
+                    with { TaskLaunched = meshInput.Geometry.TaskLaunched }) with
+                {
+                    PackInstances = MeshInstancePacking.Enabled && topology is PrimitiveTopology.PointList or PrimitiveTopology.TriangleList,
+                })
             : null;
         // Only an automatic indirect draw resolves a task-launched program; anything else is a broken join.
         if (meshInput is { Geometry.TaskLaunched: true } && (emission.IndirectArgumentsAddress == 0 || emission.Indexed))
@@ -741,7 +744,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             {
                 MeshDraw = indirectMesh is null
                     ? new MeshDrawParameters(meshVertexCount, emission.Indexed ? 0 : emission.FirstVertex,
-                        emission.FirstInstance, emission.Indexed ? 4u : 0u, indexAddress)
+                        emission.FirstInstance, emission.Indexed ? 4u : 0u, indexAddress,
+                        MeshInstancePacking.InstancesPerGroup(meshInput.Geometry, meshVertexCount, draw.InstanceCount) > 1 ? draw.InstanceCount : 0)
                     : new MeshDrawParameters(0, 0, 0, uint.MaxValue, indirectMesh.ParametersAddress),
             };
             vertexInput = vertexInput.WithoutStage();
@@ -1424,12 +1428,12 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     {
         ref readonly var draw = ref record.Draw;
         ref readonly var emission = ref record.Emission;
-        var primitiveCount = mesh.Geometry.InputPointList ? meshVertexCount
-            : mesh.Geometry.InputLineList ? meshVertexCount / 2
-            : mesh.Geometry.InputTriangleStrip ? (meshVertexCount >= 3 ? meshVertexCount - 2 : 0) : meshVertexCount / 3;
+        var primitiveCount = MeshInstancePacking.PrimitiveCount(mesh.Geometry, meshVertexCount);
+        var instancesPerGroup = MeshInstancePacking.InstancesPerGroup(mesh.Geometry, meshVertexCount, draw.InstanceCount);
+        var instanceGroupCount = (uint)(((ulong)draw.InstanceCount + instancesPerGroup - 1) / instancesPerGroup);
         var groupCount = (uint)(((ulong)primitiveCount + mesh.Geometry.InputPrimitiveCountPerWorkgroup - 1) / mesh.Geometry.InputPrimitiveCountPerWorkgroup);
-        var totalGroupCount = (ulong)groupCount * draw.InstanceCount;
-        if (groupCount > mesh.Execution.MaxGroupCountX || draw.InstanceCount > mesh.Execution.MaxGroupCountY ||
+        var totalGroupCount = (ulong)groupCount * instanceGroupCount;
+        if (groupCount > mesh.Execution.MaxGroupCountX || instanceGroupCount > mesh.Execution.MaxGroupCountY ||
             totalGroupCount > mesh.Execution.MaxGroupTotalCount)
         {
             // Left out, as the GPU preparation leaves out an indirect draw over the limits.
@@ -1437,7 +1441,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             if ((left & (left - 1)) == 0)
             {
                 Console.Error.WriteLine($"[GPU][WARN] A mesh draw over the device group limits was left out ({left} so far): " +
-                    $"groups={groupCount}/{mesh.Execution.MaxGroupCountX} instances={draw.InstanceCount}/{mesh.Execution.MaxGroupCountY} " +
+                    $"groups={groupCount}/{mesh.Execution.MaxGroupCountX} instances={draw.InstanceCount} instance_groups={instanceGroupCount}/{mesh.Execution.MaxGroupCountY} " +
                     $"total={totalGroupCount}/{mesh.Execution.MaxGroupTotalCount} vertices={draw.Count} " +
                     $"hash=0x{(record.State.Programs.VertexInput.Stage.Program?.Hash ?? 0ul):X16}.");
             }
@@ -1451,10 +1455,10 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 $"threads={mesh.Geometry.ThreadsPerGroup} ldsDwords={mesh.Geometry.LocalDataShareDwords}");
         }
 
-        _host.DrawMeshTasks(groupCount, draw.InstanceCount, 1);
+        _host.DrawMeshTasks(groupCount, instanceGroupCount, 1);
         if (MeshDrawTrace.Active)
         {
-            MeshDrawTrace.Write("command-recorded", $"groups={groupCount}/{draw.InstanceCount}/1 threads={mesh.Geometry.ThreadsPerGroup} wave={mesh.Geometry.WaveSize} lds={mesh.Geometry.LocalDataShareDwords} firstVertex={emission.FirstVertex} firstInstance={emission.FirstInstance}");
+            MeshDrawTrace.Write("command-recorded", $"groups={groupCount}/{instanceGroupCount}/1 threads={mesh.Geometry.ThreadsPerGroup} wave={mesh.Geometry.WaveSize} lds={mesh.Geometry.LocalDataShareDwords} firstVertex={emission.FirstVertex} firstInstance={emission.FirstInstance}");
             MeshDrawTrace.Recorded();
         }
     }

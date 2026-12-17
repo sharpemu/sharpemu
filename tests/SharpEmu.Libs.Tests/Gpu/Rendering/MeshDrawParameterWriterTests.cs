@@ -16,19 +16,19 @@ public sealed class MeshDrawParameterWriterTests
 {
     [Theory]
     [InlineData(0u)]
+    [InlineData(20u)]
     [InlineData(21u)]
-    [InlineData(22u)]
     [InlineData(32u)]
-    public void Writer_PreservesPackedDataAndWritesAllSixParameters(uint pushCursor)
+    public void Writer_PreservesPackedDataAndWritesEveryParameter(uint pushCursor)
     {
         var layout = Layout(pushCursor);
-        var stage = Stage(layout) with { MeshDraw = new MeshDrawParameters(91, 12, 7, 4, 0xFEDCBA9876543210UL) };
+        var stage = Stage(layout) with { MeshDraw = new MeshDrawParameters(91, 12, 7, 4, 0xFEDCBA9876543210UL, 33) };
         var data = Enumerable.Repeat(0xA5A5A5A5u, (int)layout.ShaderDataDwordCount).ToArray();
         stage.WriteMeshDrawParameters(data);
         Assert.Equal(5u, layout.MeshDrawParametersDword);
         Assert.All(data.Take(5), value => Assert.Equal(0xA5A5A5A5u, value));
-        Assert.Equal(new uint[] { 91, 12, 7, 4, 0x76543210u, 0xFEDCBA98u }, data[5..]);
-        Assert.Equal(pushCursor <= 21, layout.UsesPushData);
+        Assert.Equal(new uint[] { 91, 12, 7, 4, 0x76543210u, 0xFEDCBA98u, 33 }, data[5..]);
+        Assert.Equal(pushCursor <= 20, layout.UsesPushData);
     }
 
     [Fact]

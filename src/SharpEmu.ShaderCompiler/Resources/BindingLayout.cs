@@ -424,7 +424,9 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
 
     public uint MeshDrawParametersDword => MipStatisticsDword + MipStatisticsCount;
 
-    public uint CallArgumentsDword => MeshDrawParametersDword + (UsesMeshDrawParameters ? 6u : 0u);
+    public const uint MeshDrawParameterCount = 7;
+
+    public uint CallArgumentsDword => MeshDrawParametersDword + (UsesMeshDrawParameters ? MeshDrawParameterCount : 0u);
 
     public uint CallTargetsDword => CallArgumentsDword + CallArgumentCount * 2;
 
@@ -729,7 +731,7 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
         var compareImageCount = info.Images.Any(image => image.ColorCompareView >= 0) ? (uint)info.Images.Count : 0;
         var bufferFormatCount = (uint)info.Buffers.Count(buffer => buffer.FormatSlot >= 0);
         var shaderDataDwords = memoryOffsetDword + (usesTableBlock ? 2u : (memoryOffsetCount + 3) / 4) + (usesBufferLengths ? memoryOffsetCount : 0) +
-            (usesDispatchThreadLimits ? 3u : 0u) + mipStatisticsCount + (usesMeshDrawParameters ? 6u : 0u) +
+            (usesDispatchThreadLimits ? 3u : 0u) + mipStatisticsCount + (usesMeshDrawParameters ? MeshDrawParameterCount : 0u) +
             (usesTessellationData ? Gen5TessellationData.DwordCount : 0u) + callArgumentCount * 2 + callTargetCount * 2 +
             (bufferStrideCount + 1) / 2 + (storageImageSwizzleCount + 1) / 2 +
             (compareSamplerCount + 7) / 8 + (compareImageCount + 31) / 32 + bufferFormatCount + info.HeapViewCount * HeapView.DwordCount +
