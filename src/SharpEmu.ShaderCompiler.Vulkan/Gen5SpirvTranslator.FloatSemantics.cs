@@ -10,34 +10,8 @@ public static partial class Gen5SpirvTranslator
         private uint EmitFlushF32DenormToSignedZero(uint value)
         {
             var bits = Bitcast(_uintType, value);
-            var absolute = _module.AddInstruction(
-                SpirvOp.BitwiseAnd,
-                _uintType,
-                bits,
-                UInt(0x7FFF_FFFF));
-            var sign = _module.AddInstruction(
-                SpirvOp.BitwiseAnd,
-                _uintType,
-                bits,
-                UInt(0x8000_0000));
-            var nonZero = IsNotZero(absolute);
-            var subnormal = _module.AddInstruction(
-                SpirvOp.ULessThan,
-                _boolType,
-                absolute,
-                UInt(0x0080_0000));
-            var flush = _module.AddInstruction(
-                SpirvOp.LogicalAnd,
-                _boolType,
-                nonZero,
-                subnormal);
-            var selected = _module.AddInstruction(
-                SpirvOp.Select,
-                _uintType,
-                flush,
-                sign,
-                bits);
-            return Bitcast(_floatType, selected);
+            // Both signed zeros already consist of their sign bit alone.
+            return Bitcast(_floatType, SelectU(HasZeroExponent(value), BitwiseAnd(bits, UInt(0x8000_0000)), bits));
         }
 
         private uint HasZeroExponent(uint value) =>

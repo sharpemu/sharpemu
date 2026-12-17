@@ -185,6 +185,17 @@ public sealed class InstructionSemanticsDeviceTests(HeadlessVulkanFixture fixtur
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public void ReciprocalPreservesTheSignOfFlushedInputs(bool negative)
+    {
+        var sign = negative ? 0x8000_0000u : 0u;
+        Check([Unary(0x2A)], [new(sign, 0, 0, sign | 0x7F80_0000),
+            new(sign | 1, 0, 0, sign | 0x7F80_0000), new(sign | 0x007F_FFFF, 0, 0, sign | 0x7F80_0000),
+            new(sign | 0x0080_0000, 0, 0, sign | 0x7E80_0000), new(sign | 0x7F80_0000, 0, 0, sign)]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public void LogAndExpUseBaseTwoAndFlushSingleDenormals(bool logarithm)
     {
         Row[] rows = logarithm
