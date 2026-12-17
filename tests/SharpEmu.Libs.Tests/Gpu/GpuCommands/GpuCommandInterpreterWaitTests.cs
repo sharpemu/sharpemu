@@ -78,6 +78,44 @@ public sealed class GpuCommandInterpreterWaitTests
         Assert.Equal(3u, runner.Interpreter.InstanceCount);
     }
 
+    // Every packet the guest orders its queues with is told to the host once it passes, so the dispatch chain orders the
+    // dispatches on either side of it; a packet that suspends tells nothing until it passes.
+    [Theory]
+    [InlineData("release")]
+    [InlineData("wait")]
+    [InlineData("semaphore-wait")]
+    [InlineData("atomic")]
+    [InlineData("atomic-compare-wait")]
+    public void APassedGuestSyncIsToldToTheHost(string kind)
+    {
+        var runner = new StreamRunner();
+        runner.Host.WriteDword(Label, 0);
+        runner.Host.WriteQword(Data + 0x100, 0);
+        runner.Host.WriteDword(Data, 10);
+        var dispatch = StreamRunner.Packet(PacketOpcode.DispatchDirect, 1, 1, 1, 0x41);
+        var packet = kind switch
+        {
+            "release" => StreamRunner.Packet(PacketOpcode.ReleaseMemory, 0x28u | (5u << 8), 1u << 29, StreamRunner.Low(Label), StreamRunner.High(Label), 7, 0, 0),
+            "wait" => Wait32(3, Label, 7, 0xFFFF_FFFF),
+            "semaphore-wait" => Semaphore(Data + 0x100, 7),
+            "atomic" => Atomic(0x0F, 0, Data, 5, 0),
+            _ => Atomic(0x08, 1, Data, 99, 20),
+        };
+        var suspends = kind is "wait" or "semaphore-wait" or "atomic-compare-wait";
+
+        Assert.Equal(suspends ? SubmissionProgress.Blocked : SubmissionProgress.Complete, runner.Run(dispatch, packet, dispatch));
+        if (suspends)
+        {
+            Assert.Equal(0, runner.Host.GuestSyncs);
+            runner.Host.WriteDword(Label, 7);
+            runner.Host.WriteQword(Data + 0x100, 1);
+            runner.Host.WriteDword(Data, 20);
+            Assert.Equal(SubmissionProgress.Complete, runner.Run());
+        }
+
+        Assert.Equal(1, runner.Host.GuestSyncs);
+    }
+
     private static uint[] Rewind(bool valid) => StreamRunner.Packet(PacketOpcode.Rewind, valid ? 0x8000_0000u : 0u);
 
     // A label in guest memory that meets a wait, and a rewind the CPU made valid, order the guest CPU's earlier stores

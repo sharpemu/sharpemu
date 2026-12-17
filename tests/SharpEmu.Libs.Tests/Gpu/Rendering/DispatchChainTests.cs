@@ -5,6 +5,7 @@ using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using SharpEmu.ShaderCompiler.Resources;
 using Xunit;
+using ImageResourceClass = SharpEmu.Libs.Gpu.Rendering.ImageResourceClass;
 using static SharpEmu.Libs.Tests.Gpu.Rendering.RenderExecutorFixtures;
 
 namespace SharpEmu.Libs.Tests.Gpu.Rendering;
@@ -49,26 +50,144 @@ public sealed class DispatchChainTests : IDisposable
         _executor.Dispatch(submitId, Banks(), 1, 1, 1, 0x41);
     }
 
-    // SHARPEMU_CHAIN_SAME_PROGRAM_WRITES: dispatches of one program the guest left unordered may write the same span.
-    [Theory]
-    [InlineData(true, 1)]
-    [InlineData(false, 2)]
-    public void SameProgramWritesOverOneSpanShareTheChain(bool sameProgramWrites, int barriers)
+    private static ShaderStageResources OtherProgram(BufferResourceInfo access, uint[] descriptor) =>
+        Stage(new ShaderProgramInfo { Stage = ShaderStageKind.Compute, Hash = 0x0BAD_C0DE, Buffers = [access] }, [descriptor]);
+
+    private void DispatchIndirect(ulong submitId, ShaderStageResources stage, ulong arguments)
     {
-        DispatchChain.SameProgramWrites = sameProgramWrites;
+        _pipelines.Compute = ComputeProgram(stage);
+        _executor.Dispatch(submitId, Banks(), 1, 1, 1, 0x41, indirectArgumentsAddress: arguments);
+    }
+
+    // The guest put no wait or cache event between these dispatches, so on the GPU they run concurrently and it does not
+    // rely on their order: whatever their buffers share, the second barrier is dropped.
+    [Theory]
+    [InlineData("write-write-same-program")]
+    [InlineData("write-write-two-programs")]
+    [InlineData("read-after-write")]
+    [InlineData("write-after-read")]
+    [InlineData("atomic-after-write")]
+    [InlineData("read-after-atomic")]
+    [InlineData("buffer-with-no-records")]
+    public void BufferAccessesTheGuestLeftUnorderedShareTheChain(string overlap)
+    {
+        var a16 = BufferDescriptor(BufferA, 4, 16);
+        switch (overlap)
+        {
+            case "write-write-same-program":
+                Dispatch(1, [Written], [a16]);
+                Dispatch(2, [Written], [a16]);
+                break;
+            case "write-write-two-programs":
+                Dispatch(1, [Written], [a16]);
+                DispatchStage(2, OtherProgram(Written, a16));
+                break;
+            case "read-after-write":
+                Dispatch(1, [Written], [a16]);
+                Dispatch(2, [Read], [BufferDescriptor(BufferA + 0x20, 4, 4)]);
+                break;
+            case "write-after-read":
+                Dispatch(1, [Read, Written], [a16, BufferDescriptor(BufferB, 4, 16)]);
+                Dispatch(2, [Written], [BufferDescriptor(BufferA + 0x10, 4, 4)]);
+                break;
+            case "atomic-after-write":
+                Dispatch(1, [Written], [a16]);
+                Dispatch(2, [Atomic], [a16]);
+                break;
+            case "read-after-atomic":
+                Dispatch(1, [Atomic], [a16]);
+                Dispatch(2, [Read], [BufferDescriptor(BufferA + 0x20, 4, 4)]);
+                break;
+            default:
+                // Same bytes as the chain write, but no records: the dispatch reaches none of them.
+                Dispatch(1, [Written], [a16]);
+                Dispatch(2, [Read, Written], [BufferDescriptor(BufferA, 4, 0), BufferDescriptor(BufferB, 4, 16)]);
+                break;
+        }
+
+        Assert.Equal(1, HazardBarriers);
+    }
+
+    // The guest waited or released a completion between the dispatches: it may rely on their order, so the barrier stays.
+    // The wait itself takes none: dispatches that share nothing still run together.
+    [Theory]
+    [InlineData(true, 2)]
+    [InlineData(false, 1)]
+    public void ABarrierIsNotDroppedAcrossAGuestWait(bool overlapping, int barriers)
+    {
         Dispatch(1, [Written], [BufferDescriptor(BufferA, 4, 16)]);
-        Dispatch(2, [Written], [BufferDescriptor(BufferA, 4, 16)]);
+        _executor.NoteGuestSync();
+        Dispatch(2, [Read], [BufferDescriptor(overlapping ? BufferA + 0x20 : BufferB, 4, 4)]);
 
         Assert.Equal(barriers, HazardBarriers);
     }
 
-    [Fact]
-    public void WritesOverOneSpanByTwoProgramsKeepTheBarrier()
+    // A barrier was dropped and the guest then waited: the first dispatch behind the wait takes the barrier, whatever it
+    // touches, so everything left unordered is ordered there. Without the wait nothing does.
+    [Theory]
+    [InlineData(true, 2)]
+    [InlineData(false, 1)]
+    public void ABarrierDroppedInFrontOfAGuestWaitIsTakenBehindIt(bool wait, int barriers)
     {
-        DispatchChain.SameProgramWrites = true;
         Dispatch(1, [Written], [BufferDescriptor(BufferA, 4, 16)]);
-        var other = new ShaderProgramInfo { Stage = ShaderStageKind.Compute, Hash = 0x0BAD_C0DE, Buffers = [Written] };
-        DispatchStage(2, Stage(other, [BufferDescriptor(BufferA, 4, 16)]));
+        Dispatch(2, [Read, Written], [BufferDescriptor(BufferA + 0x20, 4, 4), BufferDescriptor(BufferB, 4, 16)]);
+        Assert.Equal(1, HazardBarriers);
+        if (wait)
+        {
+            _executor.NoteGuestSync();
+        }
+
+        var third = OtherProgram(Written, BufferDescriptor(BufferB + 0x1000, 4, 16));
+        DispatchStage(3, third);
+        DispatchStage(4, third);
+
+        Assert.Equal(barriers, HazardBarriers);
+    }
+
+    // The emulator itself orders images and the indirect arguments it reads before a dispatch's shaders run: the barrier
+    // stays when an earlier dispatch of the chain used either, and when the dispatch reads its arguments from bytes
+    // written in the chain, also in front of a dropped barrier.
+    [Theory]
+    [InlineData("image")]
+    [InlineData("arguments")]
+    [InlineData("argument-read")]
+    [InlineData("argument-read-after-a-dropped-barrier")]
+    public void ABarrierIsNotDroppedOverWhatTheEmulatorOrders(string earlier)
+    {
+        var a16 = BufferDescriptor(BufferA, 4, 16);
+        var reader = Stage(Program(ShaderStageKind.Compute, buffers: [Read, Written]), buffers: [a16, BufferDescriptor(BufferB, 4, 16)]);
+        switch (earlier)
+        {
+            case "image":
+                DispatchStage(1, new(Program(ShaderStageKind.Compute, buffers: [Written], images: [new ImageResourceInfo(ImageResourceClass.Sampled, false)]),
+                    new ResourceSnapshot { Buffers = [a16], Images = [[0x0012_3400, 0, 0, 0, 0, 0, 0, 0]] }));
+                DispatchStage(2, reader);
+                break;
+            case "arguments":
+                DispatchIndirect(1, Stage(Program(ShaderStageKind.Compute, buffers: [Written]), buffers: [a16]), BufferB + 0x1000);
+                DispatchStage(2, reader);
+                break;
+            case "argument-read":
+                Dispatch(1, [Written], [a16]);
+                DispatchIndirect(2, reader, BufferA + 0x10);
+                break;
+            default:
+                Dispatch(1, [Written], [a16]);
+                DispatchStage(2, reader);
+                DispatchIndirect(3, Stage(Program(ShaderStageKind.Compute, buffers: [Read]), buffers: [BufferDescriptor(BufferB, 4, 16)]), BufferA + 0x10);
+                break;
+        }
+
+        Assert.Equal(2, HazardBarriers);
+    }
+
+    // A write of unknown extent may reach anything, indirect arguments included.
+    [Fact]
+    public void AnUnplannedWriteKeepsTheBarrier()
+    {
+        Dispatch(1, [Written], [BufferDescriptor(BufferA, 4, 16)]);
+        DispatchStage(2, new(new ShaderProgramInfo { Stage = ShaderStageKind.Compute, Buffers = [Written], UsesDeviceAddresses = true },
+            new ResourceSnapshot { Buffers = [BufferDescriptor(BufferB, 4, 16)], DeviceAddressRanges = [new(1, 0, 0, false, true)] }));
 
         Assert.Equal(2, HazardBarriers);
     }
@@ -81,38 +200,6 @@ public sealed class DispatchChainTests : IDisposable
         Dispatch(2, [Atomic], [BufferDescriptor(BufferA, 4, 16)]);
 
         Assert.Equal(1, HazardBarriers);
-    }
-
-    [Fact]
-    public void AnAtomicOverAPlainWriteKeepsTheBarrier()
-    {
-        DispatchChain.SameProgramWrites = true;
-        Dispatch(1, [Written], [BufferDescriptor(BufferA, 4, 16)]);
-        Dispatch(2, [Atomic], [BufferDescriptor(BufferA, 4, 16)]);
-
-        Assert.Equal(2, HazardBarriers);
-    }
-
-    [Fact]
-    public void APlainReadOfAnAtomicSpanKeepsTheBarrier()
-    {
-        DispatchChain.SameProgramWrites = true;
-        Dispatch(1, [Atomic], [BufferDescriptor(BufferA, 4, 16)]);
-        Dispatch(2, [Read], [BufferDescriptor(BufferA + 0x20, 4, 4)]);
-
-        Assert.Equal(2, HazardBarriers);
-    }
-
-    [Fact]
-    public void SameProgramWritersShareTheChainUntilAReaderOfTheirBytes()
-    {
-        DispatchChain.SameProgramWrites = true;
-        Dispatch(1, [Written], [BufferDescriptor(BufferA, 4, 16)]);
-        Dispatch(2, [Written], [BufferDescriptor(BufferA, 4, 16)]);
-        Dispatch(3, [Written], [BufferDescriptor(BufferA, 4, 16)]);
-        Dispatch(4, [Read], [BufferDescriptor(BufferA + 0x20, 4, 4)]);
-
-        Assert.Equal(2, HazardBarriers);
     }
 
     [Fact]
@@ -206,24 +293,6 @@ public sealed class DispatchChainTests : IDisposable
         Assert.DoesNotContain("access_barrier", _host.Calls);
         var window = _host.Calls.IndexOf("checked_begin");
         Assert.True(window >= 0 && _host.Calls.IndexOf("dispatch 1 1 1") > window && _host.Calls.IndexOf("checked_end") > _host.Calls.IndexOf("dispatch 1 1 1"));
-    }
-
-    [Fact]
-    public void AReadOfAChainWriteTakesTheHazardBarrier()
-    {
-        Dispatch(1, [Written], [BufferDescriptor(BufferA, 4, 16)]);
-        Dispatch(2, [Read], [BufferDescriptor(BufferA + 0x20, 4, 4)]);
-
-        Assert.Equal(2, HazardBarriers);
-    }
-
-    [Fact]
-    public void AWriteOverAChainReadTakesTheHazardBarrier()
-    {
-        Dispatch(1, [Read, Written], [BufferDescriptor(BufferA, 4, 16), BufferDescriptor(BufferB, 4, 16)]);
-        Dispatch(2, [Written], [BufferDescriptor(BufferA + 0x10, 4, 4)]);
-
-        Assert.Equal(2, HazardBarriers);
     }
 
     [Fact]
