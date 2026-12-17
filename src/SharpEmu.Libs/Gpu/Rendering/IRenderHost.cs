@@ -211,6 +211,12 @@ public interface IRenderHost
     ulong UploadMeshVertexIndices(ReadOnlySpan<uint> indices) =>
         throw new NotSupportedException("The renderer does not support indexed mesh inputs.");
 
+    bool TryGetMeshIndexAddress(ulong address, ulong size, out ulong deviceAddress)
+    {
+        deviceAddress = 0;
+        return false;
+    }
+
     bool SupportsIndirectMeshDraw => false;
 
     IIndirectMeshDraw PrepareIndirectMeshDraw(in IndirectMeshDrawRequest request) =>

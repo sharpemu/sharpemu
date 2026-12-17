@@ -692,6 +692,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             }
 
             ulong indexAddress = 0;
+            var indexElementSize = emission.Indexed ? 4u : 0u;
+            var firstVertex = emission.Indexed ? 0 : emission.FirstVertex;
             if (emission.Indexed && indirectMesh is null)
             {
                 var byteCount = checked((int)indexSource.Size);
@@ -707,35 +709,24 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                     return;
                 }
 
-                byte[]? rentedBytes = null;
-                uint[]? rentedIndices = null;
-                try
+                if (DirectMeshIndices && !triangleStrip && !record.PrimitiveRestart && indexSource.HostData is null &&
+                    indexSource.Address % elementSize == 0 &&
+                    _host.TryGetMeshIndexAddress(indexSource.Address, indexSource.Size, out indexAddress))
                 {
-                    var bytes = indexSource.HostData is { } hostData ? hostData.AsSpan(0, byteCount)
-                        : (rentedBytes = System.Buffers.ArrayPool<byte>.Shared.Rent(byteCount)).AsSpan(0, byteCount);
-                    if (indexSource.HostData is null && !_host.TryReadGuest(indexSource.Address, bytes))
-                        throw _host.Fatal("The mesh index buffer cannot be read.");
-                    rentedIndices = System.Buffers.ArrayPool<uint>.Shared.Rent(capacity);
-                    var written = pointList
-                        ? MeshIndexAssembly.ExpandPoints(bytes, rentedIndices.AsSpan(0, capacity), elementSize,
-                            emission.VertexOffset, record.PrimitiveRestart, elementSize == 2 ? ushort.MaxValue : uint.MaxValue)
-                        : MeshIndexAssembly.ExpandTriangles(bytes, rentedIndices.AsSpan(0, capacity),
-                        elementSize, emission.VertexOffset, triangleStrip, record.PrimitiveRestart,
-                        elementSize == 2 ? ushort.MaxValue : uint.MaxValue, context.RasterMode.ProvokingVertexLast);
-                    if (lineList) written &= ~1;
-                    meshVertexCount = checked((uint)written);
-                    if (written == 0)
-                    {
-                        IndexedDrawTrace.Write(record.IndexedTrace, "no-primitives", submitId, record.PacketAddress);
-                        return;
-                    }
-
-                    indexAddress = _host.UploadMeshVertexIndices(rentedIndices.AsSpan(0, written));
+                    indexElementSize = elementSize;
+                    firstVertex = unchecked((uint)emission.VertexOffset);
+                    meshVertexCount = (uint)(lineList ? capacity & ~1 : capacity);
                 }
-                finally
+                else
                 {
-                    if (rentedIndices is not null) System.Buffers.ArrayPool<uint>.Shared.Return(rentedIndices);
-                    if (rentedBytes is not null) System.Buffers.ArrayPool<byte>.Shared.Return(rentedBytes);
+                    indexAddress = ExpandMeshIndices(record, in indexSource, in emission, elementSize, byteCount, capacity, pointList, lineList, triangleStrip,
+                        out meshVertexCount);
+                }
+
+                if (meshVertexCount == 0)
+                {
+                    IndexedDrawTrace.Write(record.IndexedTrace, "no-primitives", submitId, record.PacketAddress);
+                    return;
                 }
             }
 
@@ -743,8 +734,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             var meshStage = vertexInput.Stage with
             {
                 MeshDraw = indirectMesh is null
-                    ? new MeshDrawParameters(meshVertexCount, emission.Indexed ? 0 : emission.FirstVertex,
-                        emission.FirstInstance, emission.Indexed ? 4u : 0u, indexAddress,
+                    ? new MeshDrawParameters(meshVertexCount, firstVertex, emission.FirstInstance, indexElementSize, indexAddress,
                         MeshInstancePacking.InstancesPerGroup(meshInput.Geometry, meshVertexCount, draw.InstanceCount) > 1 ? draw.InstanceCount : 0)
                     : new MeshDrawParameters(0, 0, 0, uint.MaxValue, indirectMesh.ParametersAddress),
             };
@@ -1422,6 +1412,37 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         _host.SealDrawReplay();
         _drawReplays.Increment();
         return true;
+    }
+
+    private static readonly bool DirectMeshIndices = Environment.GetEnvironmentVariable("SHARPEMU_DIRECT_MESH_INDICES") != "0";
+
+    private ulong ExpandMeshIndices(ResolvedDraw record, in IndexSource indexSource, in DrawEmission emission, uint elementSize, int byteCount,
+        int capacity, bool pointList, bool lineList, bool triangleStrip, out uint vertexCount)
+    {
+        byte[]? rentedBytes = null;
+        uint[]? rentedIndices = null;
+        try
+        {
+            var bytes = indexSource.HostData is { } hostData ? hostData.AsSpan(0, byteCount)
+                : (rentedBytes = System.Buffers.ArrayPool<byte>.Shared.Rent(byteCount)).AsSpan(0, byteCount);
+            if (indexSource.HostData is null && !_host.TryReadGuest(indexSource.Address, bytes))
+                throw _host.Fatal("The mesh index buffer cannot be read.");
+            rentedIndices = System.Buffers.ArrayPool<uint>.Shared.Rent(capacity);
+            var restartIndex = elementSize == 2 ? ushort.MaxValue : uint.MaxValue;
+            var written = pointList
+                ? MeshIndexAssembly.ExpandPoints(bytes, rentedIndices.AsSpan(0, capacity), elementSize,
+                    emission.VertexOffset, record.PrimitiveRestart, restartIndex)
+                : MeshIndexAssembly.ExpandTriangles(bytes, rentedIndices.AsSpan(0, capacity), elementSize, emission.VertexOffset,
+                    triangleStrip, record.PrimitiveRestart, restartIndex, record.Context.RasterMode.ProvokingVertexLast);
+            if (lineList) written &= ~1;
+            vertexCount = checked((uint)written);
+            return written == 0 ? 0 : _host.UploadMeshVertexIndices(rentedIndices.AsSpan(0, written));
+        }
+        finally
+        {
+            if (rentedIndices is not null) System.Buffers.ArrayPool<uint>.Shared.Return(rentedIndices);
+            if (rentedBytes is not null) System.Buffers.ArrayPool<byte>.Shared.Return(rentedBytes);
+        }
     }
 
     private void DrawMeshTasks(ResolvedDraw record, MeshDrawConfiguration mesh, uint meshVertexCount)

@@ -654,9 +654,14 @@ public static partial class Gen5SpirvTranslator
             EmitConditional(LogicalAnd(indexed, inputActive), () =>
             {
                 var address = Pair64(Load(_uintType, parameters[4]), Load(_uintType, parameters[5]));
-                var offset = _module.AddInstruction(SpirvOp.IMul, _ulongType, Widen(vertexOrdinal), ULong(4));
-                Store(vertexIndex, _module.AddInstruction(SpirvOp.Load, _uintType,
-                    DeviceWordPointer(IAdd64(address, offset)), 2u, 4u));
+                var shortIndices = _module.AddInstruction(SpirvOp.IEqual, _boolType, Load(_uintType, parameters[3]), UInt(2));
+                var elementBytes = _module.AddInstruction(SpirvOp.Select, _uintType, shortIndices, UInt(2), UInt(4));
+                var elementAddress = IAdd64(address, _module.AddInstruction(SpirvOp.IMul, _ulongType, Widen(vertexOrdinal), Widen(elementBytes)));
+                var word = _module.AddInstruction(SpirvOp.Load, _uintType, DeviceWordPointer(
+                    _module.AddInstruction(SpirvOp.BitwiseAnd, _ulongType, elementAddress, ULong(~3ul))), 2u, 4u);
+                var halfShift = Multiply(BitwiseAnd(_module.AddInstruction(SpirvOp.UConvert, _uintType, elementAddress), UInt(2)), UInt(8));
+                var shortIndex = _module.AddInstruction(SpirvOp.BitFieldUExtract, _uintType, word, halfShift, UInt(16));
+                Store(vertexIndex, IAdd(firstVertex, _module.AddInstruction(SpirvOp.Select, _uintType, shortIndices, shortIndex, word)));
             });
             StoreV(5, Load(_uintType, vertexIndex), guardWithExec: false);
             StoreV(8, IAdd(firstInstance, IAdd(groupFirstInstance, vertexInstance)), guardWithExec: false);

@@ -26,7 +26,7 @@ public sealed unsafe partial class RenderHostDeviceTests
     [InlineData(64u, false)]
     [InlineData(32u, true)]
     [InlineData(64u, true)]
-    public void MeshDrawRendersGuestInputsAndRetainsUploadedIndices(uint waveSize, bool indexed)
+    public void MeshDrawRendersGuestInputsWithoutUploadingIndices(uint waveSize, bool indexed)
         => RenderMeshDraw(waveSize, indexed);
 
     [Theory]
@@ -161,7 +161,7 @@ public sealed unsafe partial class RenderHostDeviceTests
         presenter.Run(() => presenter.InvokeMethod("FlushBatchedGuestCommands"));
         harness.Finish();
         presenter.Run(() => presenter.InvokeMethod("WaitForAllGuestSubmissions"));
-        if (indexed && !indirect) Assert.Equal(16UL, presenter.HostBuffers.CachedBytes);
+        if (indexed && !indirect) Assert.Equal(0UL, presenter.HostBuffers.CachedBytes);
         var pixels = harness.ReadImageBytes(TargetImage(presenter, words));
         Assert.All(Enumerable.Range(0, (int)(Size * Size)), index =>
         {
