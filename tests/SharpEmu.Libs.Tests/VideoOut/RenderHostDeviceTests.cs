@@ -1103,6 +1103,38 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
         }
 
         using var presenter = new PresenterUnderTest(_vulkan);
+        DrawWithEarlyPixelLibrary(presenter, throughWorkers, rectangle);
+    }
+
+    [Fact]
+    public void ShaderLibrariesReloadFromBinariesAndLinkWithFreshInterfaceParts()
+    {
+        using var vulkan = HeadlessVulkan.TryCreate(pipelineBinaries: true);
+        if (!GatePrerequisites.Ready(vulkan) || !vulkan.SupportsGraphicsPipelineLibrary) return;
+
+        var directory = Directory.CreateTempSubdirectory("SharpEmuLibrary");
+        try
+        {
+            for (var pass = 0; pass < 2; pass++)
+            {
+                using var presenter = new PresenterUnderTest(vulkan);
+                presenter.InvokeMethod("InitializePipelineBinaries", directory.FullName);
+                presenter.SetField("_pipelineBinarySlowMilliseconds", 0.0);
+                DrawWithEarlyPixelLibrary(presenter, throughWorkers: true, rectangle: false);
+
+                Assert.Equal(2, directory.GetFiles("*.bin").Length);
+                Assert.Equal(pass == 0 ? 2 : 0, presenter.GetField<int>("_pipelineBinaryStores"));
+                Assert.Equal(pass == 0 ? 0 : 2, presenter.GetField<int>("_pipelineBinaryLoads"));
+            }
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    private static void DrawWithEarlyPixelLibrary(PresenterUnderTest presenter, bool throughWorkers, bool rectangle)
+    {
         presenter.SetField("_graphicsPipelineLibraries", true);
         presenter.LoadRenderingCommands();
         var harness = presenter.Harness;
