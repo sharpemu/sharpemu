@@ -186,6 +186,7 @@ public static partial class Gen5SpirvTranslator
         private uint _longType;
         private uint _ulongType;
         private uint _steppedClock;
+        private bool _fmaDeclared;
         private uint _floatType;
         private uint _vec2Type;
         private uint _vec3Type;

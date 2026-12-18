@@ -182,15 +182,19 @@ public sealed class Gen5Float16ArithmeticTests
         Assert.Contains((ushort)SpirvCapability.Float16, ReadCapabilities(shader.Spirv));
     }
 
-    // With NativeFloat16Conversions v_fma_f16, v_pk_fma_f16 and v_pk_fmac_f16 are one f16 Fma, without the conversions and
-    // the round-to-odd sequence of the f32 form; without SignedZeroInfNanPreserve for 32 bits they keep the f32 form.
+    // With NativeFloat16Conversions and shaderFmaFloat16 v_fma_f16, v_pk_fma_f16 and v_pk_fmac_f16 are one OpFmaKHR, without
+    // the conversions and the round-to-odd sequence of the f32 form. Without SignedZeroInfNanPreserve for 32 bits, or without
+    // shaderFmaFloat16, they keep the f32 form: Vulkan lets GLSL Fma round the product and the sum apart.
     [Theory]
-    [InlineData("VFmaF16", true)]
-    [InlineData("VPkFmaF16", true)]
-    [InlineData("VPkFmacF16", true)]
-    [InlineData("VFmaF16", false)]
-    [InlineData("VPkFmaF16", false)]
-    public void NativeFloat16MultiplyAddIsOneFma(string opcode, bool preserveNan)
+    [InlineData("VFmaF16", true, true)]
+    [InlineData("VPkFmaF16", true, true)]
+    [InlineData("VPkFmacF16", true, true)]
+    [InlineData("VFmaF16", false, true)]
+    [InlineData("VPkFmaF16", false, true)]
+    [InlineData("VFmaF16", true, false)]
+    [InlineData("VPkFmaF16", true, false)]
+    [InlineData("VPkFmacF16", true, false)]
+    public void NativeFloat16MultiplyAddIsOneFma(string opcode, bool preserveNan, bool fmaFloat16)
     {
         var a = Gen5Operand.Vector(1);
         var b = Gen5Operand.Vector(2);
@@ -207,11 +211,28 @@ public sealed class Gen5Float16ArithmeticTests
         var request = new ShaderCompileRequest(plan, resources, layout)
         {
             NativeFloat16Conversions = true, ShaderSignedZeroInfNanPreserveFloat32Supported = preserveNan,
+            SupportsFmaFloat16 = fmaFloat16,
         };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
         var opcodes = ReadOpcodes(shader.Spirv);
-        Assert.Equal(preserveNan, !opcodes.Contains((ushort)SpirvOp.FConvert));
-        Assert.Equal(preserveNan ? 1 : 0, CountGlslFma(shader.Spirv));
+        var native = preserveNan && fmaFloat16;
+        Assert.Equal(native, !opcodes.Contains((ushort)SpirvOp.FConvert));
+        Assert.Equal(native ? 1 : 0, opcodes.Count(op => op == (ushort)SpirvOp.FmaKhr));
+        Assert.Equal(native, DeclaresCapability(shader.Spirv, SpirvCapability.FmaKhr));
+        Assert.Equal(0, CountGlslFma(shader.Spirv));
+    }
+
+    private static bool DeclaresCapability(byte[] spirv, SpirvCapability capability)
+    {
+        for (var offset = 5 * sizeof(uint); offset < spirv.Length;)
+        {
+            var header = BinaryPrimitives.ReadUInt32LittleEndian(spirv.AsSpan(offset));
+            if ((ushort)header == (ushort)SpirvOp.Capability &&
+                BinaryPrimitives.ReadUInt32LittleEndian(spirv.AsSpan(offset + sizeof(uint))) == (uint)capability) return true;
+            offset += (int)(header >> 16) * sizeof(uint);
+        }
+
+        return false;
     }
 
     private static int CountGlslFma(byte[] spirv)

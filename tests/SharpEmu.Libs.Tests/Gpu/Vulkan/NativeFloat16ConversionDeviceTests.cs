@@ -250,6 +250,8 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
         using var pair = new KernelPair(fixture.Vulkan!, program, rows, preserveNan);
         pair.Dispatch(0, 1);
         var (integer, native) = pair.Read();
+        // With shaderFmaFloat16 the multiply-adds are OpFmaKHR (the packed pair's two share one), else the round-to-odd form.
+        Assert.Equal(preserveNan && fixture.Vulkan!.SupportsFmaFloat16 ? 2 : 0, CountOpcode(pair.NativeSpirv, 4427));
         AssertSame(integer, native, word => $"row {word / (rowBytes / 4)} result {word % (rowBytes / 4) - 4}");
         for (var row = 0; row < cases.Length; row++)
         {
@@ -470,6 +472,19 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
         return false;
     }
 
+    private static int CountOpcode(byte[] spirv, ushort opcode)
+    {
+        var count = 0;
+        for (var offset = 20; offset < spirv.Length;)
+        {
+            var header = BinaryPrimitives.ReadUInt32LittleEndian(spirv.AsSpan(offset));
+            if ((ushort)header == opcode) count++;
+            offset += (int)(header >> 16) * 4;
+        }
+
+        return count;
+    }
+
     private static Gen5ShaderInstruction Mix(string opcode, uint destination, Gen5Operand[] sources, Gen5Vop3pControl control) =>
         new(0, Gen5ShaderEncoding.Vop3p, opcode, [0u, 0u], sources, [Gen5Operand.Vector(destination)], control);
 
@@ -523,6 +538,9 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
         private readonly (LayoutComputeRunner Runner, GpuBuffer Buffer)[] _kernels;
         private readonly uint _size;
 
+        // The module of the native kernel.
+        public byte[] NativeSpirv { get; private set; } = [];
+
         public KernelPair(HeadlessVulkan vulkan, Gen5ShaderProgram program, byte[] buffer, bool preserveNan)
         {
             _harness = new ImageTestHarness(vulkan);
@@ -534,10 +552,11 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
                 {
                     LocalSizeX = Lanes, WaveSize = 32, ShaderSignedZeroInfNanPreserveFloat32Supported = preserveNan,
                     ComputeSystemRegisters = new Gen5ComputeSystemRegisters(WorkGroupRegister, null, null, null),
-                    NativeFloat16Conversions = native,
+                    NativeFloat16Conversions = native, SupportsFmaFloat16 = native && vulkan.SupportsFmaFloat16,
                 };
                 Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
                 Assert.Equal(native, DeclaresFloat16(shader.Spirv));
+                if (native) NativeSpirv = shader.Spirv;
                 var runner = new LayoutComputeRunner(_harness, request, shader.Spirv);
                 return (runner, runner.CreateBuffer(buffer));
             })];

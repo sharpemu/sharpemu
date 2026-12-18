@@ -197,6 +197,7 @@ public enum SpirvOp : ushort
     EmitMeshTasksExt = 5294,
     SetMeshOutputsExt = 5295,
     ReadClockKhr = 5056,
+    FmaKhr = 4427,
 }
 
 public enum SpirvCapability : uint
@@ -247,6 +248,7 @@ public enum SpirvCapability : uint
     RoundingModeRte = 4467,
     MeshShadingExt = 5283,
     ShaderClockKhr = 5055,
+    FmaKhr = 6030,
 }
 
 public enum SpirvStorageClass : uint
