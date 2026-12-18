@@ -248,6 +248,16 @@ public static partial class Gen5SpirvTranslator
             StoreS(register + (uint)_laneHalf, word);
         }
 
+        // Replacing both entry ballots with all ones requires a full host subgroup. Paired
+        // compute uses fixed or required 32-lane subgroups and a multiple of 32 in local X.
+        // Emit SPIR-V 1.6 for this case so Vulkan also guarantees every invocation is active.
+        private bool UsesFullPairedSubgroups =>
+            _pairedLanes && (ulong)_localSizeX * _localSizeY * _localSizeZ % (2 * PairedHalfLaneCount) == 0 &&
+            _request.Bindings is not { UsesDispatchThreadLimits: true } &&
+            _request.ThreadCountX == ShaderCompileRequest.UnboundedThreadCount &&
+            _request.ThreadCountY == ShaderCompileRequest.UnboundedThreadCount &&
+            _request.ThreadCountZ == ShaderCompileRequest.UnboundedThreadCount;
+
         private void EmitPairedComputeInitialState()
         {
             var workGroupId = Load(_uvec3Type, _workGroupIdInput);
@@ -257,13 +267,7 @@ public static partial class Gen5SpirvTranslator
                 Load(_uintType, _subgroupIdInput),
                 UInt(2 * PairedHalfLaneCount));
             var guestThreads = checked(_localSizeX * _localSizeY * _localSizeZ);
-            // Each complete wave occupies one full subgroup. Only an unbounded dispatch
-            // guarantees that all lanes of both halves start enabled in every group.
-            var fullWaves = guestThreads % (2 * PairedHalfLaneCount) == 0 &&
-                _request.Bindings is not { UsesDispatchThreadLimits: true } &&
-                _request.ThreadCountX == ShaderCompileRequest.UnboundedThreadCount &&
-                _request.ThreadCountY == ShaderCompileRequest.UnboundedThreadCount &&
-                _request.ThreadCountZ == ShaderCompileRequest.UnboundedThreadCount;
+            var fullWaves = UsesFullPairedSubgroups;
             var limits = new uint[3];
             var groups = new uint[3];
             for (uint component = 0; component < 3; component++)

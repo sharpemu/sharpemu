@@ -169,20 +169,26 @@ public sealed class Gen5WaveLoweringTests
             BufferAccess(16, "BufferStoreDword", 4, vectorData: 2, offsetEnabled: true, vectorAddress: 0),
             EndProgram(24)));
 
-        int Ballots(uint threads, uint limit = ShaderCompileRequest.UnboundedThreadCount)
+        int Ballots(uint sizeX, uint version, uint sizeY = 1, uint limit = ShaderCompileRequest.UnboundedThreadCount)
         {
             var request = new ShaderCompileRequest(plan, resources, layout)
             {
-                HostComputeSubgroup32 = true, WaveSize = 64, LocalSizeX = threads, ThreadCountX = limit,
+                HostComputeSubgroup32 = true, WaveSize = 64, LocalSizeX = sizeX, LocalSizeY = sizeY, ThreadCountX = limit,
             };
             Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
-            return Parse(shader.Spirv).Count(SpirvOp.GroupNonUniformBallot);
+            Assert.Equal(version, BinaryPrimitives.ReadUInt32LittleEndian(shader.Spirv.AsSpan(sizeof(uint))));
+            var module = Parse(shader.Spirv);
+            var size = Assert.Single(module.Instructions, i => i.Op == SpirvOp.ExecutionMode &&
+                i.Operands[1] == (uint)SpirvExecutionMode.LocalSize);
+            Assert.Equal(new uint[] { (sizeX * sizeY + 63) / 64 * 32, 1, 1 }, size.Operands[2..]);
+            return module.Count(SpirvOp.GroupNonUniformBallot);
         }
 
-        Assert.Equal(0, Ballots(64));
-        Assert.Equal(0, Ballots(128));
-        Assert.True(Ballots(96) >= 2);
-        Assert.True(Ballots(64, 41) >= 2);
+        Assert.Equal(0, Ballots(64, 0x00010600));
+        Assert.Equal(0, Ballots(128, 0x00010600));
+        Assert.Equal(0, Ballots(8, 0x00010600, sizeY: 8));
+        Assert.True(Ballots(96, 0x00010500) >= 2);
+        Assert.True(Ballots(64, 0x00010500, limit: 41) >= 2);
     [Fact]
     public void PairedAluConsumesTheActiveValueBeforeRestoringTheMask()
     {
