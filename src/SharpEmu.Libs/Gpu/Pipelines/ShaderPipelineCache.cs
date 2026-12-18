@@ -702,7 +702,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         return true;
     }
 
-    // The vertex tables of the draw and the clip-space transform when clipping is off.
+    // Borrow the pixel input template only when the program, interface and bound targets agree.
     private PixelInputInfo PreparePixelInput(RegisterBanks banks, ShaderSource source, ShaderHeaderEntry header,
         ReadOnlySpan<ColorComponentMap> targetExportMapping, bool depthBound, KeptPixelInput kept, out Gen5PixelOutputBinding[] outputs,
         out uint attributeCount, out bool dropUnwritten, bool ieeeMode, out bool borrowed)
@@ -767,7 +767,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         Span<byte> outputModes = stackalloc byte[PixelInputInfo.TargetCount];
         Span<ColorComponentMap> outputMappings = stackalloc ColorComponentMap[PixelInputInfo.TargetCount];
         outputs = ResolveBoundTargets(context, targetExportMapping, dropUnwritten ? pixelProgram.PixelColorExportMasks : null, outputModes, outputMappings, priorOutputs);
-        var info = PixelStageInputResolver.Resolve(_context, source.Registered, shaderInterface, outputModes, outputMappings, inputCount,
+        var info = PixelStageInputResolver.ResolveWithPrior(_context, source.Registered, shaderInterface, outputModes, outputMappings, inputCount,
             InputSemantics(header), stencilBound, ReferenceEquals(outputs, priorOutputs) ? prior : null);
         packedParameterMask = inputs.HasHalfInterpolation
             ? Gen5PixelInputMapping.PackedLocations(pixelProgram, info.InterpolatorSettings.AsSpan(0, (int)info.InputCount))

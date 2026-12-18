@@ -106,7 +106,11 @@ public sealed class ProgramInputDependenciesTests : IDisposable
         registers.PixelInterpolatorSettings[0] = 3;
         byte[] modes = [1, 0, 0, 0, 0, 0, 0, 0];
         var maps = Enumerable.Repeat(ColorComponentMap.Identity, 8).ToArray();
-        var info = PixelStageInputResolver.Resolve(_context, Shader(), registers, modes, maps, 2, [0]);
+        // Bind the original public signature, including both optional parameters.
+        Func<CpuContext, RegisteredShader, ShaderInterfaceRegisters, ReadOnlySpan<byte>, ReadOnlySpan<ColorComponentMap>,
+            uint, uint[]?, bool, PixelInputInfo> resolve = PixelStageInputResolver.Resolve;
+        Assert.True(resolve.Method.IsPublic);
+        var info = resolve(_context, Shader(), registers, modes, maps, 2, [0], true);
         registers.PixelInterpolatorSettings[0] = 9;
         registers.TargetOutputModes[0] = modes[0] = 0;
         maps[0] = default;
@@ -126,7 +130,7 @@ public sealed class ProgramInputDependenciesTests : IDisposable
         byte[] modes = [1, 0, 0, 0, 0, 0, 0, 0];
         var maps = Enumerable.Repeat(ColorComponentMap.Identity, 8).ToArray();
         var prior = PixelStageInputResolver.Resolve(_context, Shader(), registers, modes, maps, 2, [0]);
-        PixelInputInfo Read() => PixelStageInputResolver.Resolve(_context, Shader(), registers, modes, maps, 2, [0], true, prior);
+        PixelInputInfo Read() => PixelStageInputResolver.ResolveWithPrior(_context, Shader(), registers, modes, maps, 2, [0], true, prior);
         Assert.True(prior.EarlyDepth);
         Assert.Same(prior, Read());
         registers.PixelInterpolatorWritten = 2;

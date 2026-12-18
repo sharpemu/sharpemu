@@ -69,7 +69,17 @@ public static class PixelStageInputResolver
         ReadOnlySpan<byte> targetOutputModes,
         ReadOnlySpan<ColorComponentMap> targetExportMapping,
         uint inputCount,
-        uint[]? semantics = null, bool stencilBound = true, PixelInputInfo? prior = null)
+        uint[]? semantics = null, bool stencilBound = true)
+        => ResolveWithPrior(context, shader, shaderInterface, targetOutputModes, targetExportMapping, inputCount, semantics, stencilBound, null);
+
+    internal static PixelInputInfo ResolveWithPrior(
+        CpuContext context,
+        RegisteredShader shader,
+        ShaderInterfaceRegisters shaderInterface,
+        ReadOnlySpan<byte> targetOutputModes,
+        ReadOnlySpan<ColorComponentMap> targetExportMapping,
+        uint inputCount,
+        uint[]? semantics, bool stencilBound, PixelInputInfo? prior)
     {
         var activeInputs = shaderInterface.PixelInputEnable & shaderInterface.PixelInputAddress;
         var customMask = 0u;
