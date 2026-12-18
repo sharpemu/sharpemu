@@ -1,7 +1,6 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-using System.Numerics;
 using System.Runtime.CompilerServices;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.ShaderCompiler;
@@ -26,10 +25,7 @@ internal static class FiniteAddressWindows
         var instructions = plan.Graph.Program.Instructions;
         // The symbolic graph starts with full EXEC. The backend can enter a partial wave.
         // A shader reading that mask can fold it into an apparently constant offset.
-        // The graph writes only an image result's first register; the others would keep stale values.
         return !(Gen5ShaderCallLinker.IsLinked(plan.Graph.Program) || instructions.Any(i =>
-            i.Control is Gen5ImageControl image && !i.Opcode.StartsWith("ImageStore", StringComparison.Ordinal) &&
-                (BitOperations.PopCount(image.Dmask) > 1 || i.Opcode.StartsWith("ImageGather", StringComparison.Ordinal)) ||
             i.Opcode.Contains("exec", StringComparison.OrdinalIgnoreCase) ||
             i.Opcode.Contains("Movrel", StringComparison.OrdinalIgnoreCase) || i.Opcode.Contains("GprIdx", StringComparison.OrdinalIgnoreCase) ||
             i.Opcode is "SSetpcB64" or "SSwappcB64" or "SRfeB64" or "VReadfirstlaneB32" or "VReadlaneB32" or "VWritelaneB32" ||
