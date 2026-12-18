@@ -209,6 +209,11 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
 
         var metadataBaseLayer = request.View.BaseLayer;
         var result = LookUpImage(ref request, exactFormat);
+        if (request.Role == ImageRole.ColorTarget)
+        {
+            ReturnStencilPlaneToColor(result);
+        }
+
         if (_insertedOverGpuImages == result)
         {
             _insertedOverGpuImages = ResourceSlotIdentifier.Invalid;

@@ -906,6 +906,40 @@ public sealed partial class GuestImageCache
         return replacementImageIdentifier;
     }
 
+    private static bool CanHoldStencilPlane(CachedImage image) =>
+        image.Description.PixelFormat is Format.Undefined or Format.R8Uint or Format.R8Unorm;
+
+    private static bool CopiesStencilPlane(CachedImage depth, CachedImage plane) =>
+        plane.Backing.Exists && plane.Backing.Format is Format.R8Uint or Format.R8Unorm &&
+        plane.Backing.ImageType == ImageType.Type2D && depth.Backing.Samples == 1 && plane.Backing.Samples == 1 &&
+        depth.Backing.MipLevels == 1 && plane.Backing.MipLevels == 1 && plane.Backing.Layers == depth.Backing.Layers &&
+        plane.Backing.Extent.Width <= depth.Backing.Extent.Width && plane.Backing.Extent.Height <= depth.Backing.Extent.Height;
+
+    private void ReturnStencilPlaneToColor(ResourceSlotIdentifier planeId)
+    {
+        using var held = _lock.Hold();
+        var plane = _slots[planeId];
+        if (!plane.DepthOwner.IsValid)
+        {
+            return;
+        }
+
+        var depth = _slots.TryGet(plane.DepthOwner);
+        plane.AssociateDepth(ResourceSlotIdentifier.Invalid);
+        InvalidateLookups(plane.Description.Data.Address, plane.Description.Data.End);
+        if (depth is null || plane.IsDefinitelyCpuDirty || plane.IsBufferModified || !CopiesStencilPlane(depth, plane))
+        {
+            return;
+        }
+
+        depth.CopyStencilStorage(plane, _bufferCache.GetTransferRing(GpuBufferUsage.DeviceLocal, plane.Description.Data.Size), writeBack: false);
+        WatchImage(planeId);
+        if (plane.IsGpuModified)
+        {
+            TakeGpuOwnership(plane);
+        }
+    }
+
     private ResourceSlotIdentifier AssociateStencilRange(ResourceSlotIdentifier depthImageIdentifier, GuestSpan stencil, bool restoreNativeStencil = false)
     {
         if (!ImageDescription.IsValidRange(stencil))
@@ -926,7 +960,7 @@ public sealed partial class GuestImageCache
         foreach (var imageIdentifier in FindImagesInRange(stencil.Address, stencil.Size, pageOverlap: false))
         {
             var owner = _slots.TryGet(imageIdentifier);
-            if (owner != null && owner.Description.Data == stencil &&
+            if (owner != null && CanHoldStencilPlane(owner) && owner.Description.Data == stencil &&
                 (owner.Description.Extent.Equals(depth.Description.Extent) || owner.HoldsSplitStencil &&
                     owner.Description.Extent.Width == depth.Description.Extent.Width && owner.Description.Extent.Height <= depth.Description.Extent.Height &&
                     owner.Description.Resources.Layers == depth.Description.Resources.Layers))
