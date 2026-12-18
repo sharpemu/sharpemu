@@ -107,6 +107,30 @@ public sealed class RtcExportsTests
         AssertRtc(TimeAddress, 2000, 1, 1, 0, 0, 0, 0);
     }
 
+    // Regression test: ticks large enough to overflow the scale to DateTime ticks threw
+    // OverflowException out of the export instead of returning an Rtc error.
+    [Theory]
+    [InlineData(315_537_897_600_000_000UL)] // first tick past 9999-12-31T23:59:59.999999
+    [InlineData(1_000_000_000_000_000_000UL)]
+    [InlineData(ulong.MaxValue)]
+    public void SetTick_OutOfRange_ReturnsInvalidArgument(ulong tick)
+    {
+        Assert.True(_ctx.TryWriteUInt64(TickAddress, tick));
+        _ctx[CpuRegister.Rdi] = TimeAddress;
+        _ctx[CpuRegister.Rsi] = TickAddress;
+
+        Assert.Equal(unchecked((int)0x80B50004), RtcExports.RtcSetTick(_ctx));
+    }
+
+    [Fact]
+    public void SetWin32FileTime_OutOfRange_ReturnsInvalidValue()
+    {
+        _ctx[CpuRegister.Rdi] = TimeAddress;
+        _ctx[CpuRegister.Rsi] = unchecked((ulong)long.MaxValue);
+
+        Assert.Equal(unchecked((int)0x80B50003), RtcExports.RtcSetWin32FileTime(_ctx));
+    }
+
     [Fact]
     public void GetWin32FileTime_UnixEpoch_MatchesKnownFileTime()
     {
