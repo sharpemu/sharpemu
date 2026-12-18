@@ -55,6 +55,29 @@ public sealed unsafe partial class GuestImageCacheTests
     }
 
     [Fact]
+    public void ADepthTargetOverTheStencilPlaneOfAnother_StaysUsable()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x30000, ReadWrite);
+        var sharedAddress = address + 0x20000;
+        var depthOnly = AsDepthTarget(LinearRequest(sharedAddress, 0x10000, Format.R32Sfloat, GuestPixelFormat.Bits32Float,
+            GuestImageType.Color2D, new Extent3D(64, 64, 1), 1, 4, 1), Format.D32Sfloat);
+        var depthOnlyId = harness.Acquire(ref depthOnly);
+
+        var combined = AsDepthTarget(LinearRequest(address, 0x10000, Format.R32Sfloat, GuestPixelFormat.Bits32Float,
+            GuestImageType.Color2D, new Extent3D(64, 64, 1), 1, 4, 1), Format.D32SfloatS8Uint);
+        combined.Description.Stencil = new GuestSpan(sharedAddress, 0x10000);
+        combined.View = combined.View with { Aspect = ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit };
+        var combinedId = harness.Acquire(ref combined);
+        harness.MarkGpuWritten(combinedId);
+
+        Assert.Equal(depthOnlyId, harness.Acquire(ref depthOnly));
+        Assert.False(harness.Image(depthOnlyId).DepthOwner.IsValid);
+        Assert.Equal(combinedId, harness.Acquire(ref combined));
+    }
+
+    [Fact]
     public void StencilAssociation_ReleasesFormerImageWriteProtection()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
