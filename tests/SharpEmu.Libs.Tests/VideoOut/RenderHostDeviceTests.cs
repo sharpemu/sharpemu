@@ -1144,6 +1144,43 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
         }
     }
 
+    [Fact]
+    public void FileBackedGraphicsLibrariesUseThePipelineCacheEvenWithBinariesEnabled()
+    {
+        using var vulkan = HeadlessVulkan.TryCreate(pipelineBinaries: true);
+        if (!GatePrerequisites.Ready(vulkan) || !vulkan.SupportsGraphicsPipelineLibrary) return;
+
+        var directory = Directory.CreateTempSubdirectory("SharpEmuLibrary");
+        var create = new PipelineCacheCreateInfo { SType = StructureType.PipelineCacheCreateInfo };
+        try
+        {
+            Assert.Equal(Result.Success, vulkan.Vk.CreatePipelineCache(vulkan.Device, in create, null, out var cache));
+            try
+            {
+                using var presenter = new PresenterUnderTest(vulkan);
+                presenter.InvokeMethod("InitializePipelineBinaries", directory.FullName);
+                Assert.NotNull(presenter.GetField<object>("_pipelineBinaries"));
+                presenter.SetField("_pipelineBinarySlowMilliseconds", 0.0);
+                presenter.SetField("_pipelineCachePath", Path.Combine(directory.FullName, "driver.bin"));
+                presenter.SetField("_pipelineCache", cache);
+                DrawWithEarlyPixelLibrary(presenter, throughWorkers: true, rectangle: false);
+
+                Assert.True(presenter.GetField<long>("_pipelineCacheChanges") > 0);
+                Assert.Equal(0, presenter.GetField<int>("_pipelineBinaryStores"));
+                Assert.Equal(0, presenter.GetField<int>("_pipelineBinaryLoads"));
+                Assert.Empty(directory.GetFiles("*.bin"));
+            }
+            finally
+            {
+                vulkan.Vk.DestroyPipelineCache(vulkan.Device, cache, null);
+            }
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
     private static void DrawWithEarlyPixelLibrary(PresenterUnderTest presenter, bool throughWorkers, bool rectangle)
     {
         presenter.SetField("_graphicsPipelineLibraries", true);
