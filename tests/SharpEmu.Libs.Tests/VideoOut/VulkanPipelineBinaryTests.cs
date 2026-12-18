@@ -335,7 +335,7 @@ public sealed class VulkanPipelineBinaryTests(HeadlessVulkanFixture fixture) : I
     }
 
     [Fact]
-    public void AFastBuildStoresNothingAndAKeyNeedsAFile()
+    public void BuildsBelowAnExplicitThresholdAreNotStored()
     {
         var vulkan = fixture.Vulkan;
         if (!GatePrerequisites.Ready(vulkan) || BinaryDevice.TryCreate(vulkan) is not { } device) return;
@@ -347,6 +347,7 @@ public sealed class VulkanPipelineBinaryTests(HeadlessVulkanFixture fixture) : I
         {
             presenter.InvokeMethod("InitializePipelineBinaries", directory);
             presenter.SetField("_pipelineBinarySlowMilliseconds", double.MaxValue);
+            presenter.SetField("_queueFastPipelineBinaries", false);
             using var compute = new ComputeObjects(vulkan.Vk, device.Handle, workGroupWidth: 22);
             compute.Build(presenter);
             compute.Build(presenter);

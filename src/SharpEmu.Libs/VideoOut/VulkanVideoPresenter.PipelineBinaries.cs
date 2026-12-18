@@ -17,12 +17,8 @@ internal static unsafe partial class VulkanVideoPresenter
 {
     private sealed partial class Presenter
     {
-        // Pipelines are kept as pipeline binaries (VK_KHR_pipeline_binary), one file per driver
-        // pipeline key. The driver's own shader cache does not keep them: a pipeline that captures its data is built
-        // without a pipeline cache, and NVIDIA's cache has a size limit besides (1 GiB for every Vulkan and OpenGL program
-        // together, storing nothing once it is full). A pipeline whose key has a file is created from its binaries without
-        // compiling. A build that takes the store threshold or longer (PipelineBinaryStorePolicy, 20 ms by default) writes
-        // its file at once, since a forced close saves nothing.
+        // Keep pipeline binaries (VK_KHR_pipeline_binary) in one file per driver pipeline key.
+        // By default, builds under 20 ms queue the file write and slower builds save it immediately.
         // NVIDIA compresses the binaries with the dictionary of the executable's own shader cache file and adds that 2 MiB
         // dictionary to pipeline binaries, so large binaries are kept once, by content, in the shared
         // folder. Once the driver starts a new cache file (a new dictionary), it refuses the old files: those pipelines
@@ -45,10 +41,8 @@ internal static unsafe partial class VulkanVideoPresenter
         private readonly ConcurrentDictionary<string, byte[]> _sharedPipelineBinaries = new();
         private readonly PipelineBuildGate _pipelineBuilds = new();
 
-        // A build at least this long stores its binaries (PipelineBinaryStorePolicy: SHARPEMU_PIPELINE_BINARY_MS, default
-        // 20 ms), and a binary at least this large is shared (tests lower both).
-        private double _pipelineBinarySlowMilliseconds = PipelineBinaryStorePolicy.Milliseconds;
-        private readonly bool _queueFastPipelineBinaries = PipelineBinaryStorePolicy.QueueFastBuilds;
+        private double _pipelineBinarySlowMilliseconds = PipelineBinaryStorePolicy.Current.Milliseconds;
+        private readonly bool _queueFastPipelineBinaries = PipelineBinaryStorePolicy.Current.QueueFastBuilds;
         private PipelineBinaryWrites? _pipelineBinaryWrites;
         private int _sharedPipelineBinaryBytes = 1 << 20;
 
@@ -56,8 +50,7 @@ internal static unsafe partial class VulkanVideoPresenter
             Environment.GetEnvironmentVariable("SHARPEMU_VK_PIPELINE_CACHE") != "0" &&
             Environment.GetEnvironmentVariable("SHARPEMU_VK_PIPELINE_BINARIES") != "0";
 
-        // Once the device exists: the files go beside the pipeline cache path, under the driver's global key, which a
-        // driver change replaces.
+        // Files live beside the pipeline cache. Each file's signature includes the driver's global key.
         private void InitializePipelineBinaries(string directory)
         {
             if (!_vk.TryGetDeviceExtension(_instance, _device, out KhrPipelineBinary binaries))
@@ -91,11 +84,9 @@ internal static unsafe partial class VulkanVideoPresenter
         private static Result CreateComputePipelineCall(Vk vk, Device device, PipelineCache cache, void* info, Pipeline* pipeline) =>
             vk.CreateComputePipelines(device, cache, 1, (ComputePipelineCreateInfo*)info, null, pipeline);
 
-        // Creates a pipeline from the binaries stored under its driver key, else builds it (capturing its data while
-        // binaries are on) and stores the binaries of a slow build. next is the create info's pNext field. cache is used
-        // only by a build that neither uses nor captures binaries (VUIDs pNext-09616 and pNext-09617). Safe on compile
-        // workers: it reads only state that device setup wrote. One thread at a time creates a key (PipelineBuildGate), so
-        // milliseconds includes any wait for another thread's build of it.
+        // Import by driver key or build and apply the store policy. next is the create info's pNext field.
+        // Only builds without import or capture use cache (VUIDs pNext-09616 and pNext-09617).
+        // PipelineBuildGate serializes builds of a key, so milliseconds includes any wait for that key.
         private Result CreatePipelineWithBinaries(
             void* createInfo,
             void** next,
