@@ -48,6 +48,14 @@ public sealed unsafe partial class RenderHostDeviceTests
     public void TaskLaunchedIndirectMeshDrawRendersGuestInputs(uint waveSize, bool gpuArguments)
         => RenderMeshDraw(waveSize, false, indirect: true, taskLaunched: true, gpuArguments: gpuArguments);
 
+    [Theory]
+    [InlineData(32u, false)]
+    [InlineData(64u, false)]
+    [InlineData(32u, true)]
+    [InlineData(64u, true)]
+    public void TaskLaunchedIndexedMeshDrawRendersGuestInputs(uint waveSize, bool wideIndices)
+        => RenderMeshDraw(waveSize, true, indirect: true, wideIndices: wideIndices, taskLaunched: true);
+
     // A primitive the guest culls (bit 31 of its export) draws nothing, whether it is culled through CullPrimitiveEXT or,
     // when that output would not fit the device's output memory, through degenerate indices; one it keeps covers the target.
     [Theory]
@@ -111,7 +119,7 @@ public sealed unsafe partial class RenderHostDeviceTests
         var banks = Banks(words);
         if (traceShaderAddress is { } shaderAddress) banks.Shader.Vertex.ExportAddress = shaderAddress;
         banks.Context.ShaderStages = 0x20;
-        var provider = new MeshFrameProgramProvider((IShaderPipelineHost)presenter.Instance, waveSize, taskLaunched, culled, degenerateCulling, coveringInstance);
+        var provider = new MeshFrameProgramProvider((IShaderPipelineHost)presenter.Instance, waveSize, taskLaunched, culled, degenerateCulling, coveringInstance, indexed);
         var executor = new RenderExecutor(presenter.RenderHost, provider);
         if (indexed)
         {
@@ -172,7 +180,7 @@ public sealed unsafe partial class RenderHostDeviceTests
     }
 
     private sealed class MeshFrameProgramProvider(IShaderPipelineHost host, uint waveSize, bool taskLaunched = false, bool culled = false,
-        bool degenerateCulling = false, uint? coveringInstance = null) : IShaderPipelineProvider
+        bool degenerateCulling = false, uint? coveringInstance = null, bool indexed = false) : IShaderPipelineProvider
     {
         public bool MeshShadersSupported => true;
 
@@ -232,7 +240,7 @@ public sealed unsafe partial class RenderHostDeviceTests
             var request = new ShaderCompileRequest(plan, resources, layout)
             {
                 WaveSize = waveSize, LocalSizeX = waveSize,
-                Mesh = new MeshShaderConfiguration(3 * groupPrimitives, groupPrimitives, 0, groupPrimitives, 3 * groupPrimitives, 0, false, 32, TaskLaunched: taskLaunched,
+                Mesh = new MeshShaderConfiguration(3 * groupPrimitives, groupPrimitives, 0, groupPrimitives, 3 * groupPrimitives, 0, false, 32, TaskLaunched: taskLaunched, TaskIndexed: taskLaunched && indexed,
                     CullsByDegenerateIndices: degenerateCulling),
             };
             Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var compiled, out var error), error);
@@ -243,7 +251,7 @@ public sealed unsafe partial class RenderHostDeviceTests
             var meshInfo = new ShaderProgramInfo
             {
                 Stage = ShaderStageKind.Mesh, Hash = 1, Resources = resources, Bindings = layout,
-                MeshTask = taskLaunched ? new MeshTaskLaunchInfo(groupPrimitives, false, PackInstances: true) : null,
+                MeshTask = taskLaunched ? new MeshTaskLaunchInfo(groupPrimitives, false, PackInstances: true, Indexed: indexed) : null,
             };
             return new GraphicsPrograms
             {
@@ -260,6 +268,7 @@ public sealed unsafe partial class RenderHostDeviceTests
                         WaveSize = waveSize, ThreadsPerGroup = waveSize, InputPrimitiveCountPerWorkgroup = groupPrimitives,
                         InputVertexCountPerWorkgroup = 3 * groupPrimitives,
                         TaskLaunched = taskLaunched,
+                        TaskIndexed = taskLaunched && indexed,
                     },
                     Execution = new MeshExecutionLimits { MaxGroupCountX = 65535, MaxGroupCountY = 65535, MaxGroupTotalCount = 65535 },
                 },

@@ -132,7 +132,7 @@ public static class StageStaticKey
         // A task-launched program is another translation; the keys of the others are unchanged.
         if (info.Geometry.TaskLaunched)
         {
-            key.Add(TaskLaunchedMark);
+            key.Add(info.Geometry.TaskIndexed ? TaskIndexedMark : TaskLaunchedMark);
         }
 
         if (info.Geometry.ExportRingItemSize is { } size && size != 4u)
@@ -142,6 +142,7 @@ public static class StageStaticKey
     }
 
     private const uint TaskLaunchedMark = 0x7A5C1A0Du;
+    private const uint TaskIndexedMark = 0x7A5C1A0Eu;
 
     // The dispatch mode is static; exact thread limits arrive with each dispatch.
     public static void Build(ComputeInputInfo info, List<uint> key)

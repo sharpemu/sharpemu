@@ -1435,7 +1435,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _vk.GetPhysicalDeviceProperties(_physicalDevice, out var taskLimitProperties);
             _supportsTaskShader = MeshTaskLaunch.Configured && _supportsMeshShader && meshFeatures.TaskShader &&
                 taskLimitProperties.Limits.MaxPushConstantsSize >=
-                    SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.PushOffsetBytes + SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.PushWordCount * 4u;
+                    SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.PushOffsetBytes + SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.IndexedPushWordCount * 4u;
             MeshTaskLaunch.DeviceSupported = _supportsTaskShader;
             if (MeshTaskLaunch.Configured)
             {

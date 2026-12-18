@@ -159,7 +159,7 @@ public static partial class Gen5SpirvTranslator
             {
                 // The task stage's payload, which carries the draw parameters (SpirvMeshTask).
                 _meshTaskPayload = _module.AddGlobalVariable(
-                    _module.TypePointer(SpirvStorageClass.TaskPayloadWorkgroupExt, SpirvMeshTask.PayloadType(_module, _uintType)),
+                    _module.TypePointer(SpirvStorageClass.TaskPayloadWorkgroupExt, SpirvMeshTask.PayloadType(_module, _uintType, mesh.TaskIndexed)),
                     SpirvStorageClass.TaskPayloadWorkgroupExt);
                 _interfaces.Add(_meshTaskPayload);
             }
@@ -667,9 +667,9 @@ public static partial class Gen5SpirvTranslator
             StoreV(8, IAdd(firstInstance, IAdd(groupFirstInstance, vertexInstance)), guardWithExec: false);
         }
 
-        // A draw parameter of a task-launched draw. The payload holds the first three and the packed instances (SpirvMeshTask);
-        // the draw is not indexed, so the others are 0.
-        private uint TaskPayloadParameter(int index) => SpirvMeshTask.PayloadMember(index) is { } member
+        // A draw parameter of a task-launched draw. The payload holds the first three and the packed instances (SpirvMeshTask),
+        // and the index buffer of an indexed draw; the others are 0.
+        private uint TaskPayloadParameter(int index) => SpirvMeshTask.PayloadMember(index, _request.Mesh!.Value.TaskIndexed) is { } member
             ? Load(_uintType, _module.AddInstruction(SpirvOp.AccessChain,
                 _module.TypePointer(SpirvStorageClass.TaskPayloadWorkgroupExt, _uintType), _meshTaskPayload, UInt(member)))
             : UInt(0);

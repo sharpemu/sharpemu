@@ -323,10 +323,11 @@ public readonly record struct GuestGeometryConfiguration
     public ClipSpaceTransform ClipSpace { get; init; }
     // The program is launched by the task stage (MeshTaskLaunch): it reads its draw parameters from the task payload.
     public bool TaskLaunched { get; init; }
+    public bool TaskIndexed { get; init; }
 }
 
 // What the task stage of a task-launched mesh program is specialized with.
-public readonly record struct MeshTaskLaunchInfo(uint PrimitivesPerGroup, bool PointList, bool PackInstances = false);
+public readonly record struct MeshTaskLaunchInfo(uint PrimitivesPerGroup, bool PointList, bool PackInstances = false, bool Indexed = false);
 
 public sealed class PixelInputInfo
 {

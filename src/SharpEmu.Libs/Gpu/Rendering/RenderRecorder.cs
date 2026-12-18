@@ -662,16 +662,17 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                     indexSource.Address, draw.Count, indexSource.Type == IndexType.Uint16 ? 2u : 4u,
                     topology == PrimitiveTopology.PointList, meshInput.Geometry.InputPrimitiveCountPerWorkgroup, meshInput.Execution)
                 : IndirectMeshDrawRequest.ForAutomaticDraw(emission.IndirectArgumentsAddress,
-                    topology == PrimitiveTopology.PointList, meshInput.Geometry.InputPrimitiveCountPerWorkgroup, meshInput.Execution)
-                    with { TaskLaunched = meshInput.Geometry.TaskLaunched }) with
+                    topology == PrimitiveTopology.PointList, meshInput.Geometry.InputPrimitiveCountPerWorkgroup, meshInput.Execution)) with
                 {
+                    TaskLaunched = meshInput.Geometry.TaskLaunched,
                     PackInstances = MeshInstancePacking.Enabled && topology is PrimitiveTopology.PointList or PrimitiveTopology.TriangleList,
                 })
             : null;
-        // Only an automatic indirect draw resolves a task-launched program; anything else is a broken join.
-        if (meshInput is { Geometry.TaskLaunched: true } && (emission.IndirectArgumentsAddress == 0 || emission.Indexed))
+        // Only an indirect draw resolves a task-launched program; anything else is a broken join.
+        if (meshInput is { Geometry.TaskLaunched: true } &&
+            (emission.IndirectArgumentsAddress == 0 || emission.Indexed != meshInput.Geometry.TaskIndexed))
         {
-            throw _host.Fatal("A task-launched mesh program reached a draw that is not automatic and indirect.");
+            throw _host.Fatal("A task-launched mesh program reached a draw of another kind.");
         }
 
         if (meshInput is null && indirectMesh is null && TryReplayDraw(record, ref state, inPlace, vertexInput, pixelInput, in indexSource, in emission, in draw))

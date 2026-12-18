@@ -2605,7 +2605,9 @@ internal sealed partial class ShaderProgramCache
     }
 
     private static uint MeshPayloadBytes(MeshShaderConfiguration mesh) =>
-        mesh.TaskLaunched ? SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.PayloadWordCount * 4 : 0u;
+        !mesh.TaskLaunched ? 0u
+            : (mesh.TaskIndexed ? SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.IndexedPayloadWordCount
+                : SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.PayloadWordCount) * 4;
 
     private static bool MeshOutputsFit(ShaderCompileRequest request, MeshShaderLimits limits)
     {
@@ -2651,7 +2653,8 @@ internal sealed partial class ShaderProgramCache
                 info.Geometry.LocalDataShareDwords, info.Geometry.InputTriangleStrip, info.Execution.DeviceSubgroupLaneCount,
                 info.Geometry.InputPointList, info.Geometry.InputLineList, TaskLaunched: info.Geometry.TaskLaunched,
                 CullsByDegenerateIndices: degenerateCulledPrimitives,
-                ExportRingItemSize: info.Geometry.ExportRingItemSize.GetValueOrDefault(4u)),
+                ExportRingItemSize: info.Geometry.ExportRingItemSize.GetValueOrDefault(4u),
+                TaskIndexed: info.Geometry.TaskIndexed),
         };
     }
 
@@ -3298,7 +3301,7 @@ internal sealed partial class ShaderProgramCache
     // What a task-launched mesh program's pipelines specialize the generic task stage with; the prewarm takes the same.
     internal static MeshTaskLaunchInfo? TaskLaunch(ShaderCompileRequest request) => request.Mesh is { TaskLaunched: true } mesh
         ? new MeshTaskLaunchInfo(mesh.InputPrimitiveCountPerWorkgroup, mesh.InputPointList,
-            MeshInstancePacking.Enabled && !mesh.InputTriangleStrip && !mesh.InputLineList)
+            MeshInstancePacking.Enabled && !mesh.InputTriangleStrip && !mesh.InputLineList, mesh.TaskIndexed)
         : null;
 }
 

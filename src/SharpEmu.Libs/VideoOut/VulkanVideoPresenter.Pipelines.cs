@@ -1130,19 +1130,21 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         private ShaderModule _meshTaskModule;
+        private ShaderModule _indexedMeshTaskModule;
         private static readonly object MeshTaskModuleGate = new();
 
         // The generic task stage of task-launched mesh pipelines; pipelines compile on worker threads.
-        private ShaderModule RequireMeshTaskModule()
+        private ShaderModule RequireMeshTaskModule(bool indexed)
         {
             lock (MeshTaskModuleGate)
             {
-                if (_meshTaskModule.Handle == 0)
+                ref var module = ref indexed ? ref _indexedMeshTaskModule : ref _meshTaskModule;
+                if (module.Handle == 0)
                 {
-                    _meshTaskModule = CreateShaderModule(SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.Create());
+                    module = CreateShaderModule(SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.Create(indexed));
                 }
 
-                return _meshTaskModule;
+                return module;
             }
         }
 
@@ -1195,7 +1197,7 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 SType = StructureType.PipelineShaderStageCreateInfo,
                 Stage = ShaderStageFlags.TaskBitExt,
-                Module = RequireMeshTaskModule(),
+                Module = RequireMeshTaskModule(task.Indexed),
                 PName = entryPoint,
                 PSpecializationInfo = specialization,
             };
@@ -1371,7 +1373,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             StageFlags = ShaderStageFlags.TaskBitExt,
             Offset = SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.PushOffsetBytes,
-            Size = SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.PushWordCount * 4u,
+            Size = SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.IndexedPushWordCount * 4u,
         };
 
         // A program that reads bindless heap records also binds the heap as set 1.
@@ -2703,7 +2705,9 @@ internal static unsafe partial class VulkanVideoPresenter
             lock (MeshTaskModuleGate)
             {
                 if (_meshTaskModule.Handle != 0) _vk.DestroyShaderModule(_device, _meshTaskModule, null);
+                if (_indexedMeshTaskModule.Handle != 0) _vk.DestroyShaderModule(_device, _indexedMeshTaskModule, null);
                 _meshTaskModule = default;
+                _indexedMeshTaskModule = default;
             }
 
             _rectangleStageCode.Clear();

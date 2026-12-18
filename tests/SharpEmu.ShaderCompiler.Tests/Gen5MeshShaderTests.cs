@@ -16,9 +16,11 @@ public sealed class Gen5MeshShaderTests
     public void IndirectMeshPreparationValidates()
         => ValidateWithInstalledSdk(SpirvMeshIndirect.Create());
 
-    [Fact]
-    public void TaskStageValidates()
-        => ValidateWithInstalledSdk(SpirvMeshTask.Create());
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TaskStageValidates(bool indexed)
+        => ValidateWithInstalledSdk(SpirvMeshTask.Create(indexed));
 
     // The task stage's host interface: one TaskEXT invocation, eight push words after the shared push
     // data, five specialization constants with their defaults, and one emit that passes the payload.
@@ -150,6 +152,9 @@ public sealed class Gen5MeshShaderTests
         // The validator checks each stage alone, so the payload the two stages share is compared here.
         Assert.Equal(TaskPayloadMembers(ReadInstructions(SpirvMeshTask.Create())), TaskPayloadMembers(ReadInstructions(task)));
         ValidateWithInstalledSdk(task);
+        var indexedTask = Compile(mesh with { TaskLaunched = true, TaskIndexed = true });
+        Assert.Equal(TaskPayloadMembers(ReadInstructions(SpirvMeshTask.Create(indexed: true))), TaskPayloadMembers(ReadInstructions(indexedTask)));
+        ValidateWithInstalledSdk(indexedTask);
     }
 
     // An allocating mesh program with a position and a primitive export.

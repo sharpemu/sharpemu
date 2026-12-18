@@ -241,19 +241,20 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         bool depthBound) =>
         GetMeshGraphicsPrograms(banks, userConfig, targetExportMapping, pixelActive, depthBound, taskLaunch: false);
 
-    // taskLaunch: an automatic indirect draw launched by the task stage (MeshTaskLaunch).
+    // taskLaunch: an indirect draw launched by the task stage (MeshTaskLaunch).
     public GraphicsPrograms GetMeshGraphicsPrograms(
         RegisterBanks banks,
         UserConfigRegisters userConfig,
         ReadOnlySpan<ColorComponentMap> targetExportMapping,
         bool pixelActive,
         bool depthBound,
-        bool taskLaunch)
+        bool taskLaunch,
+        bool taskIndexed = false)
     {
         var vertex = banks.Shader.Vertex;
         var context = banks.Context;
         var shaderInterface = context.ShaderInterface;
-        var mesh = PrepareMeshInput(vertex, shaderInterface, context, userConfig, taskLaunch);
+        var mesh = PrepareMeshInput(vertex, shaderInterface, context, userConfig, taskLaunch, taskIndexed);
         if (MeshDrawTrace.Active)
         {
             var group = userConfig.GeometryEngineControl;
@@ -465,7 +466,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                 (mesh is null || RenderExecutor.IsNggExportPrimitiveShader(context.ShaderStages)),
             rawScratchDwords: RawScratchDwords(vertex.GeometryResource2.ScratchEnable, shaderInterface.ScratchRingSize));
         if (mesh is { Geometry.TaskLaunched: true } && !MeshTaskPayloadFits(mesh.Geometry, vertexSource))
-            mesh = mesh with { Geometry = mesh.Geometry with { TaskLaunched = false } };
+            mesh = mesh with { Geometry = mesh.Geometry with { TaskLaunched = false, TaskIndexed = false } };
         bool borrowedVertex = false, borrowedPixel = false;
         var vertexInfo = tessellated ? new VertexInputInfo { PositionExportControl = shaderInterface.VertexOutputControl }
             : mesh is null
@@ -603,8 +604,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 
     private bool MeshTaskPayloadFits(GuestGeometryConfiguration geometry, ShaderSource source)
     {
-        // Reserve the task payload's three words rounded up, as in the task launch plan.
-        const uint payloadBytes = 16;
+        var payloadBytes = geometry.TaskIndexed ? 32u : 16u;
         var limit = _host.MeshLimits.MaxPayloadAndSharedMemoryBytes;
         // At most the packed layer/viewport word needs staging (AuxiliaryPositionOutputs.SharedWordsPerVertex).
         var words = geometry.PositionExportControl == 0 ? 0u : 1u;
@@ -619,7 +619,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 
     private MeshDrawConfiguration? PrepareMeshInput(VertexStageRegisters vertex,
         ShaderInterfaceRegisters shaderInterface, ContextRegisters context,
-        UserConfigRegisters userConfig, bool taskLaunch = false)
+        UserConfigRegisters userConfig, bool taskLaunch = false, bool taskIndexed = false)
     {
         var planned = MeshDrawPlanner.Create(vertex, shaderInterface, context, userConfig,
             _host.MeshLimits, _host.MeshSubgroupSize);
@@ -637,6 +637,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                 ScratchDwords = Math.Max(registered.ScratchDwords, registered.ContinuationScratchDwords),
                 ClipSpace = ResolveClipSpace(context),
                 TaskLaunched = taskLaunch,
+                TaskIndexed = taskIndexed,
             },
         };
     }

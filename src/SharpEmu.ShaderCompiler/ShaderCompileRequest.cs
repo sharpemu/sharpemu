@@ -80,7 +80,8 @@ public readonly record struct MeshShaderConfiguration(
     // CullPrimitiveEXT output: chosen when that output's storage is all that keeps the program over the
     // device's output memory limit.
     bool CullsByDegenerateIndices = false,
-    uint ExportRingItemSize = 4)
+    uint ExportRingItemSize = 4,
+    bool TaskIndexed = false)
 {
     public static uint[] ParameterLocations(Gen5ShaderProgram program, int requiredOutputCount) =>
         program.Instructions.Select(instruction => instruction.Control).OfType<Gen5ExportControl>()
