@@ -242,6 +242,45 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    // The game's 1x1 default texture: a program writes it as storage every frame and bindless tables read it as a 1D and as
+    // a 2D texture. Each write may replace the stale twin once, but the images over its memory stay one of each type (the
+    // game reached 127 write watches on the page and failed).
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void ASingleRowImageWrittenAsStorageAndReadAsBothTypesKeepsOneImageOfEachType(bool storageTwoDimensions, bool readTwoDimensionsFirst)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        harness.Write(address, Bytes(0x10203040u));
+        var images = new List<CachedImage>();
+        var counts = new List<int>();
+        for (var round = 0; round < 6; round++)
+        {
+            var storage = SingletonRequest(address, 1, storageTwoDimensions);
+            storage.Role = ImageRole.StorageImage;
+            var written = harness.Image(harness.Acquire(ref storage));
+            Assert.True(written.SupportsViewType(storage.View));
+            written.MarkGpuModified();
+            images.Add(written);
+            foreach (var twoDimensions in new[] { readTwoDimensionsFirst, !readTwoDimensionsFirst })
+            {
+                var texture = SingletonRequest(address, 1, twoDimensions);
+                var read = harness.Image(harness.Acquire(ref texture));
+                Assert.True(read.SupportsViewType(texture.View));
+                images.Add(read);
+            }
+
+            counts.Add(images.Distinct().Count(image => image.Registered));
+        }
+
+        Assert.True(counts.All(count => count <= 2), $"registered images per round: {string.Join(",", counts)}");
+        harness.Shutdown();
+    }
+
     [Fact]
     public void SingletonVolumeKeepsItsCompatibleTwoDimensionalView()
     {

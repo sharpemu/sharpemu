@@ -414,9 +414,13 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             request = ImageRequestBuilders.WithWholeMipChain(request);
         }
 
+        // Of a single-row image's dimension twins, the one of the requested type serves the request, whatever its role: a
+        // storage lookup that took the other twin grew another image of its type each time and left the first one behind.
         foreach (var imageIdentifier in candidates)
         {
-            if (HasSameBacking(_slots[imageIdentifier].Description, request.Description, exactFormat))
+            var cached = _slots[imageIdentifier];
+            if (HasSameBacking(cached.Description, request.Description, exactFormat) &&
+                (!result.IsValid || cached.SupportsViewType(request.View) || !_slots[result].SupportsViewType(request.View)))
             {
                 result = imageIdentifier;
             }
