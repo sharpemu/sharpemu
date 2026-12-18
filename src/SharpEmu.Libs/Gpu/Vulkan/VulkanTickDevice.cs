@@ -141,8 +141,16 @@ internal sealed unsafe class VulkanTickDevice : IGpuTickDevice
     {
         if (_hostReadTail != 0) return _hostReadTail;
         var buffer = _pool.AllocateBuffers(1)[0];
-        _pool.BeginBuffer(buffer, CommandBufferUsageFlags.SimultaneousUseBit);
-        _pool.EndBuffer(buffer, hostRead: true);
+        try
+        {
+            _pool.BeginBuffer(buffer, CommandBufferUsageFlags.SimultaneousUseBit);
+            _pool.EndBuffer(buffer, hostRead: true);
+        }
+        catch
+        {
+            _pool.FreeBuffer(buffer);
+            throw;
+        }
         return _hostReadTail = buffer;
     }
 
