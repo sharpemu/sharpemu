@@ -212,7 +212,8 @@ internal static partial class VulkanVideoPresenter
 
         public bool HasWork => Outstanding != 0 || _failure is not null;
 
-        public long NextSequence => Volatile.Read(ref _enqueued) + 1;
+        // The sequence the next enqueued item gets: a pending submission context is enqueued in front of it.
+        public long NextSequence => Volatile.Read(ref _enqueued) + (_pendingContext is null ? 1 : 2);
 
         public long Executed => Volatile.Read(ref _executed);
 
