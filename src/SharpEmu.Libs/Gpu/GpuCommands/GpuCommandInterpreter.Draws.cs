@@ -38,7 +38,7 @@ public sealed partial class GpuCommandInterpreter
             (DrawRegisterLocations.Names(locations.StartInstance) && instance < 0)) return 0;
 
         int limit = Math.Min(32, words.Length / 5);
-        var indexCount = DrawIndexBufferSize;
+        var indexCount = IndexBufferSize;
         if (indexCount == 0)
         {
             // Leave the periodic CPU sample to TryGetGpuIndexRange.
@@ -63,7 +63,7 @@ public sealed partial class GpuCommandInterpreter
         }
         if (count < 2) return 0;
         var args = new DrawIndexedArguments(packet.PacketAddress, packet.Opcode, indexCount, IndexBaseAddress,
-            IndexTypeAndSize, 1, 0, 0, DrawOffsetSource.IndirectArguments, first, DrawIndexBufferSize == 0, instance, BaseVertexUserData: vertex);
+            IndexTypeAndSize, 1, 0, 0, DrawOffsetSource.IndirectArguments, first, IndexBufferSize == 0, instance, BaseVertexUserData: vertex);
         var windowReads = IndirectArguments;
         if (windowReads is { MayHaveSavedReads: true })
             for (var i = 0; i < count; i++)
@@ -72,7 +72,7 @@ public sealed partial class GpuCommandInterpreter
         if (windowReads is not null)
             for (var i = 0; i < count; i++)
                 windowReads.Fetch(first + offsets[i], (int)DrawIndexedIndirectArgumentsSize);
-        if (DrawIndexBufferSize == 0) _indexExtentDraws += (uint)count;
+        if (IndexBufferSize == 0) _indexExtentDraws += (uint)count;
         if (IndirectInstanceInherit == IndirectInstanceInheritance.All)
             _deferredInstanceCountAddress = first + offsets[count - 1] + 4;
         return count;
@@ -291,7 +291,7 @@ public sealed partial class GpuCommandInterpreter
                 trace.DrawIssued(TypedRegisters, SubmitId, QueueId, packetAddress);
             _host.DrawIndexed(SubmitId, new DrawIndexedArguments(
                 packetAddress, opcode, gpuIndexCount, IndexBaseAddress, IndexTypeAndSize, 1, 0, 0,
-                DrawOffsetSource.IndirectArguments, argumentsAddress, UnboundedIndexBuffer: DrawIndexBufferSize == 0,
+                DrawOffsetSource.IndirectArguments, argumentsAddress, UnboundedIndexBuffer: IndexBufferSize == 0,
                 StartInstanceUserData: startInstanceUserData, BaseVertexUserData: baseVertexUserData));
             return;
         }
@@ -302,9 +302,9 @@ public sealed partial class GpuCommandInterpreter
         var baseVertex = Word(12);
         var indexedStartInstance = Word(16);
         var indexAddress = IndexBaseAddress + (startIndex * IndexElementSize);
-        var indexCount = DrawIndexBufferSize != 0 ? Math.Min(indexCountPerInstance, IndexBufferSize) : indexCountPerInstance;
+        var indexCount = IndexBufferSize != 0 ? Math.Min(indexCountPerInstance, IndexBufferSize) : indexCountPerInstance;
         if (IndirectInstanceInherit != IndirectInstanceInheritance.None) InstanceCount = indexedInstanceCount;
-        if (DrawIndexBufferSize == 0 && IndexTypeAndSize is 0 or 1)
+        if (IndexBufferSize == 0 && IndexTypeAndSize is 0 or 1)
         {
             LearnIndexExtent(startIndex, indexCountPerInstance);
         }
@@ -367,14 +367,9 @@ public sealed partial class GpuCommandInterpreter
     private readonly Dictionary<ulong, ulong> _indexExtents = new();
     private uint _indexExtentDraws;
 
-    // A size beyond the GPU path's bound (a guest's "unbounded" value) counts as no size: indirect draws use the
-    // learned extent, which periodic argument reads keep, instead of reading every draw's arguments on the CPU.
-    private uint DrawIndexBufferSize =>
-        IndexTypeAndSize is 0 or 1 && (ulong)IndexBufferSize * IndexElementSize > MaxIndexExtentBytes ? 0 : IndexBufferSize;
-
     private bool TryGetGpuIndexRange(out uint indexCount)
     {
-        if (DrawIndexBufferSize != 0)
+        if (IndexBufferSize != 0)
         {
             indexCount = IndexBufferSize;
             return true;

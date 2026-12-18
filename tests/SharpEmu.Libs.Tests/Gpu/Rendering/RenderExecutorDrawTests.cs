@@ -270,6 +270,20 @@ public sealed class RenderExecutorDrawTests : IDisposable
         Assert.DoesNotContain(_host.Calls, c => c.StartsWith("draw_indexed ", StringComparison.Ordinal));
     }
 
+    // A declared index buffer up to the GPU path's bound is bound whole; a larger one reads its arguments on the CPU.
+    [Theory]
+    [InlineData(0x2A0_0000u, true)]
+    [InlineData(0x800_0001u, false)]
+    public void IndirectIndexedDraw_BindsADeclaredIndexBufferUpToTheBound(uint indexCount, bool gpu)
+    {
+        WriteIndirectArguments(6, 2, 4, 3, 1);
+        _pipelines.Graphics = Programs(vertexBuffers: [new VertexInputBuffer(VertexBase, 16, 4)]);
+        var arguments = Indexed(indexCount, source: DrawOffsetSource.IndirectArguments) with { IndirectArgumentsAddress = IndirectArguments };
+        _executor.DrawIndexed(7, Banks(), arguments);
+
+        Assert.Equal(gpu, _host.Calls.Any(c => c.StartsWith("draw_indexed_indirect", StringComparison.Ordinal)));
+    }
+
     // A GPU-culled automatic draw reads its four arguments on the GPU, so nothing here waits for the culling pass. So does a
     // triangle strip whose state cannot make it a metadata clear quad (RenderExecutorAdaptationTests).
     [Theory]
