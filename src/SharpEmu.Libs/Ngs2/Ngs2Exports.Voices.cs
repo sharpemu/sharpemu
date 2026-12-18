@@ -188,7 +188,8 @@ public static partial class Ngs2Exports
     private static int AddBlocks(CpuContext ctx, VoiceState voice, ulong address, uint count, uint flags)
     {
         if (count > 256 || count != 0 && address == 0 || (flags & 12) == 0 && voice.Blocks.Count + count > 1024) return InvalidControlSize;
-        Span<byte> data = stackalloc byte[Ngs2WaveformParser.BlockSize];
+        var layout = Ngs2WaveformParser.BlockLayout(ctx.TargetGeneration);
+        Span<byte> data = stackalloc byte[layout.Size];
         var blocks = new List<WaveBlock>((int)count);
         var frameBytes = voice.Channels * PcmSampleBytes(voice.WaveformType);
         var atrac9 = voice.Atrac9?.Config;
@@ -196,10 +197,10 @@ public static partial class Ngs2Exports
         for (uint index = 0; index < count; index++)
         {
             if (address > ulong.MaxValue - (ulong)data.Length || !ctx.Memory.TryRead(address, data)) return InvalidControlAddress;
-            ulong offset = BinaryPrimitives.ReadUInt32LittleEndian(data[Ngs2WaveformParser.BlockDataOffsetOffset..]);
-            ulong length = BinaryPrimitives.ReadUInt32LittleEndian(data[Ngs2WaveformParser.BlockDataSizeOffset..]);
-            var skip = BinaryPrimitives.ReadUInt32LittleEndian(data[Ngs2WaveformParser.BlockNumSkipSamplesOffset..]);
-            var samples = BinaryPrimitives.ReadUInt32LittleEndian(data[Ngs2WaveformParser.BlockNumSamplesOffset..]);
+            var offset = layout.ReadDataOffset(data);
+            var length = layout.ReadDataSize(data);
+            var skip = BinaryPrimitives.ReadUInt32LittleEndian(data[layout.NumSkipSamplesOffset..]);
+            var samples = BinaryPrimitives.ReadUInt32LittleEndian(data[layout.NumSamplesOffset..]);
             short[]? decoded = null;
             if (voice.WaveformType == 0x1c)
             {
@@ -224,10 +225,10 @@ public static partial class Ngs2Exports
                 ByteLength = length,
                 Skip = skip,
                 Frames = frames,
-                Repeats = BinaryPrimitives.ReadUInt32LittleEndian(data[Ngs2WaveformParser.BlockNumRepeatsOffset..]),
+                Repeats = BinaryPrimitives.ReadUInt32LittleEndian(data[layout.NumRepeatsOffset..]),
                 JoinPrevious = (flags & 1) != 0 && (flags & 16) == 0,
                 Continuous = (flags & 1) != 0,
-                UserData = BinaryPrimitives.ReadUInt64LittleEndian(data[Ngs2WaveformParser.BlockUserDataOffset..]),
+                UserData = BinaryPrimitives.ReadUInt64LittleEndian(data[layout.UserDataOffset..]),
                 Decoded = decoded,
             };
             if (atrac9 is not null)

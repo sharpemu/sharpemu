@@ -72,11 +72,11 @@ public sealed class Ngs2WaveformBlockTests
     }
 
     [Fact]
-    public void RangesBeyondTheBlocks32BitFieldsAreRejected()
+    public void LargePcmRangesDoNotOverflow32BitByteOffsets()
     {
         var context = Context(0x1a, position: uint.MaxValue, count: uint.MaxValue);
-        Assert.Equal(unchecked((int)0x804A8431), Ngs2Exports.Ngs2CalcWaveformBlock(context));
-        AssertUntouched();
+        Assert.Equal(0, Ngs2Exports.Ngs2CalcWaveformBlock(context));
+        AssertBlock((ulong)uint.MaxValue * 16, (ulong)uint.MaxValue * 16, 0, uint.MaxValue);
     }
 
     [Theory]
@@ -131,20 +131,18 @@ public sealed class Ngs2WaveformBlockTests
         return context;
     }
 
-    // SceNgs2WaveformBlock: uint32 dataOffset, dataSize, numRepeats, numSkipSamples,
-    // numSamples, reserved, then uintptr userData (0x20 bytes).
-    private void AssertBlock(uint offset, uint size, uint skip, uint count)
+    private void AssertBlock(ulong offset, ulong size, uint skip, uint count)
     {
         var data = new byte[48];
         Assert.True(_memory.TryRead(Output, data));
-        Assert.Equal(offset, BinaryPrimitives.ReadUInt32LittleEndian(data));
-        Assert.Equal(size, BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(4)));
-        Assert.Equal(0u, BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(8)));
-        Assert.Equal(skip, BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(12)));
-        Assert.Equal(count, BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(16)));
-        Assert.Equal(0u, BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(20)));
-        Assert.Equal(0UL, BinaryPrimitives.ReadUInt64LittleEndian(data.AsSpan(24)));
-        Assert.All(data[32..], value => Assert.Equal((byte)0xa5, value));
+        Assert.Equal(offset, BinaryPrimitives.ReadUInt64LittleEndian(data));
+        Assert.Equal(size, BinaryPrimitives.ReadUInt64LittleEndian(data.AsSpan(8)));
+        Assert.Equal(0u, BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(16)));
+        Assert.Equal(skip, BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(20)));
+        Assert.Equal(count, BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(24)));
+        Assert.Equal(0u, BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(28)));
+        Assert.Equal(0UL, BinaryPrimitives.ReadUInt64LittleEndian(data.AsSpan(32)));
+        Assert.All(data[40..], value => Assert.Equal((byte)0xa5, value));
     }
 
     private void AssertUntouched()

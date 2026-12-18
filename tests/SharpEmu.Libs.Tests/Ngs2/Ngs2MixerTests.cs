@@ -17,8 +17,6 @@ public sealed partial class Ngs2MixerTests : IDisposable
     private const ulong Base = 0x100000000;
     private const ulong Params = Base + 0x1000;
     private const ulong Blocks = Base + 0x3000;
-    // sizeof(SceNgs2WaveformBlock).
-    private const int BlockStride = 0x20;
     private const ulong Samples = Base + 0x4000;
     private const ulong Output = Base + 0x8000;
     private readonly FakeCpuMemory _memory = new(Base, 0x20000);
@@ -137,7 +135,7 @@ public sealed partial class Ngs2MixerTests : IDisposable
     {
         Setup(rate: 24000); Pcm(0, 8192, 16384, 24576);
         Block(Blocks, 0, 4, 2);
-        Block(Blocks + BlockStride, 4, 4, 2);
+        Block(Blocks + 40, 4, 4, 2);
         Control(_voice, Parameter(0x10000001, 32, data =>
         {
             U64(data, 8, Samples); U32(data, 16, flags); U32(data, 20, 2); U64(data, 24, Blocks);
@@ -175,7 +173,7 @@ public sealed partial class Ngs2MixerTests : IDisposable
         Play();
         var expected = Enumerable.Range(0, 4).SelectMany(_ => Render()).ToArray();
         Setup(rate: 44100);
-        for (var i = 0; i < 4; i++) Block(Blocks + (ulong)(i * BlockStride), (ulong)(i * 8), 8, 4);
+        for (var i = 0; i < 4; i++) Block(Blocks + (ulong)(i * 40), (ulong)(i * 8), 8, 4);
         Control(_voice, Parameter(0x10000001, 32, data =>
         {
             U64(data, 8, Samples); U32(data, 16, 1); U32(data, 20, 4); U64(data, 24, Blocks);
@@ -233,7 +231,7 @@ public sealed partial class Ngs2MixerTests : IDisposable
     {
         Setup(); Pcm(0, 8192, 16384, 24576);
         Block(Blocks, 2, 4, 1, repeats: 1, skip: 1);
-        Block(Blocks + BlockStride, 6, 2, 1);
+        Block(Blocks + 40, 6, 2, 1);
         Add(count: 2); Play();
         Assert.Equal(new[] { .5f, .5f, .5f, .5f, .75f, .75f, 0f, 0f }, Render());
         _ctx[CpuRegister.Rdi] = _voice;
@@ -245,11 +243,30 @@ public sealed partial class Ngs2MixerTests : IDisposable
     }
 
     [Fact]
+    public void Ps4TitlesQueueBlocksInTheNarrowBlockLayout()
+    {
+        Setup(); Pcm(0, 8192, 16384, 24576);
+        var blocks = new byte[0x40];
+        U32(blocks, 0x00, 2); U32(blocks, 0x04, 4); U32(blocks, 0x08, 1); U32(blocks, 0x0C, 1); U32(blocks, 0x10, 1);
+        U32(blocks, 0x20, 6); U32(blocks, 0x24, 2); U32(blocks, 0x30, 1);
+        Write(Blocks, blocks);
+        Write(Params, Parameter(0x10000001, 32, data =>
+        {
+            U64(data, 8, Samples); U32(data, 20, 2); U64(data, 24, Blocks);
+        }));
+        var ps4 = new CpuContext(_memory, Generation.Gen4);
+        ps4[CpuRegister.Rdi] = _voice; ps4[CpuRegister.Rsi] = Params;
+        Assert.Equal(0, Ngs2Exports.Ngs2VoiceControl(ps4));
+        Play();
+        Assert.Equal(new[] { .5f, .5f, .5f, .5f, .75f, .75f, 0f, 0f }, Render());
+    }
+
+    [Fact]
     public void SamplerStateUsesAlignedCountersAfterTheBaseStateErrorCode()
     {
         Setup(); Pcm(8192, 8192, 8192, 8192, 16384, 16384, 16384, 16384);
         Block(Blocks, 0, 16, 8);
-        _ctx.TryWriteUInt64(Blocks + 0x18, 0x12345678);
+        _ctx.TryWriteUInt64(Blocks + 32, 0x12345678);
         Control(_voice, Parameter(0x10000001, 32, data =>
         {
             U64(data, 8, Samples); U32(data, 20, 1); U64(data, 24, Blocks);
@@ -462,9 +479,8 @@ public sealed partial class Ngs2MixerTests : IDisposable
     }
     private void Block(ulong address, ulong offset, ulong size, uint samples, uint repeats = 0, uint skip = 0)
     {
-        // SceNgs2WaveformBlock: uint32 dataOffset, dataSize, numRepeats, numSkipSamples, numSamples, reserved; uintptr userData.
-        var data = new byte[BlockStride]; U32(data, 0, checked((uint)offset)); U32(data, 4, checked((uint)size));
-        U32(data, 8, repeats); U32(data, 12, skip); U32(data, 16, samples); Write(address, data);
+        var data = new byte[40]; U64(data, 0, offset); U64(data, 8, size);
+        U32(data, 16, repeats); U32(data, 20, skip); U32(data, 24, samples); Write(address, data);
     }
     private void Pcm(params short[] samples)
     {

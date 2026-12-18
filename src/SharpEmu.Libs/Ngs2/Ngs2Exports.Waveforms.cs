@@ -56,15 +56,14 @@ public static partial class Ngs2Exports
         var frames = (skip + count + frameSamples - 1) / frameSamples;
         var dataOffset = position / frameSamples * frameBytes;
         var dataSize = frames * frameBytes;
-        // SceNgs2WaveformBlock carries 32-bit offsets and sizes.
-        if (dataOffset > uint.MaxValue || dataSize > uint.MaxValue)
+        var layout = Ngs2WaveformParser.BlockLayout(ctx.TargetGeneration);
+        if (dataOffset > layout.MaxDataValue || dataSize > layout.MaxDataValue)
             return SetReturn(ctx, InvalidWaveformFormat);
-        Span<byte> block = stackalloc byte[Ngs2WaveformParser.BlockSize];
+        Span<byte> block = stackalloc byte[layout.Size];
         block.Clear();
-        BinaryPrimitives.WriteUInt32LittleEndian(block[Ngs2WaveformParser.BlockDataOffsetOffset..], (uint)dataOffset);
-        BinaryPrimitives.WriteUInt32LittleEndian(block[Ngs2WaveformParser.BlockDataSizeOffset..], (uint)dataSize);
-        BinaryPrimitives.WriteUInt32LittleEndian(block[Ngs2WaveformParser.BlockNumSkipSamplesOffset..], (uint)skip);
-        BinaryPrimitives.WriteUInt32LittleEndian(block[Ngs2WaveformParser.BlockNumSamplesOffset..], count);
+        layout.WriteData(block, dataOffset, dataSize);
+        BinaryPrimitives.WriteUInt32LittleEndian(block[layout.NumSkipSamplesOffset..], (uint)skip);
+        BinaryPrimitives.WriteUInt32LittleEndian(block[layout.NumSamplesOffset..], count);
         return SetReturn(ctx, ctx.Memory.TryWrite(output, block) ? 0 : OrbisNgs2ErrorInvalidParseOutAddress);
     }
 

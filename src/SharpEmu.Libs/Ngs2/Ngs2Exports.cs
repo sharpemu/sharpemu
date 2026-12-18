@@ -737,8 +737,9 @@ public static partial class Ngs2Exports
             }
         }
 
-        Span<byte> info = stackalloc byte[Ngs2WaveformParser.WaveformInfoSize];
-        Ngs2WaveformParser.Write(parsed, info);
+        var blockLayout = Ngs2WaveformParser.BlockLayout(ctx.TargetGeneration);
+        Span<byte> info = stackalloc byte[blockLayout.WaveformInfoSize];
+        Ngs2WaveformParser.Write(parsed, blockLayout, info);
         if (!ctx.Memory.TryWrite(outInfoAddress, info))
         {
             return SetReturn(ctx, OrbisNgs2ErrorInvalidParseOutAddress);

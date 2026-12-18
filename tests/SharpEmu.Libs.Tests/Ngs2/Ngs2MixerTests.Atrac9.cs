@@ -65,7 +65,7 @@ public sealed partial class Ngs2MixerTests
     {
         SetupAtrac9(); SilentAtrac9();
         Block(Blocks, 0, 192, 4);
-        Block(Blocks + BlockStride, 0, 192, 4);
+        Block(Blocks + 40, 0, 192, 4);
         QueueAtrac9(count: 2, flags: 1); Play(); Render(); Render();
         _ctx[CpuRegister.Rdi] = _voice; _ctx[CpuRegister.Rsi] = Params; _ctx[CpuRegister.Rdx] = 56;
         Assert.Equal(0, Ngs2Exports.Ngs2VoiceGetState(_ctx));
