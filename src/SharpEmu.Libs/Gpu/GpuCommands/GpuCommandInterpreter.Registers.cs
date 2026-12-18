@@ -73,6 +73,10 @@ public sealed partial class GpuCommandInterpreter
         }
     }
 
+    // A clip plane write checks PA_CL_CLIP_CNTL, so an unchanged plane value is still written.
+    private static bool Repeatable(uint offset) =>
+        offset is not (>= ContextRegisterOffset.PaClUserClipPlane0X and <= ContextRegisterOffset.PaClUserClipPlane5W);
+
     private static int _contextTableSkipWarnings;
     private static readonly bool TraceRegisterTables =
         Environment.GetEnvironmentVariable("SHARPEMU_LOG_AGC") == "1";
@@ -126,11 +130,8 @@ public sealed partial class GpuCommandInterpreter
         }
 
         var consumed = RegisterWriteTable.WriteContextPacket(TypedRegisters, in packet, offset, payload.Slice(1, (int)count));
-        for (var index = 0u; index < consumed && index < count; index++)
-        {
-            _contextValues[offset + index] = payload[1 + (int)index];
-            _contextKnown[offset + index] = true;
-        }
+        // A direct writer can ignore a value that the table writer applies, so a direct write records no repeat.
+        _contextKnown.AsSpan((int)offset, (int)Math.Min(consumed, count)).Clear();
         if (ScissorTrace.Instance is { Active: true } trace)
         {
             for (var index = 0u; index < consumed && index < count; index++)
@@ -442,7 +443,7 @@ public sealed partial class GpuCommandInterpreter
                     }
 
                     _contextValues[offset] = value;
-                    _contextKnown[offset] = true;
+                    _contextKnown[offset] = Repeatable(offset);
                     ClearCompositeDepthExtent(offset);
                     RegisterWriteTable.WriteContextEntry(TypedRegisters, offset, value, tableAddress);
                     if (ScissorTrace.Instance is { Active: true } trace)
@@ -521,7 +522,7 @@ public sealed partial class GpuCommandInterpreter
                 var value = (uint)(pair >> 32);
                 if (_contextKnown[offset] && _contextValues[offset] == value) continue;
                 _contextValues[offset] = value;
-                _contextKnown[offset] = true;
+                _contextKnown[offset] = Repeatable(offset);
                 RegisterWriteTable.WriteContextEntry(TypedRegisters, offset, value, tableAddress);
             }
         }

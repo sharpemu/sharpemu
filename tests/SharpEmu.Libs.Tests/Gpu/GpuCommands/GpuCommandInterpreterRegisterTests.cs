@@ -101,18 +101,33 @@ public sealed class GpuCommandInterpreterRegisterTests
         var banks = runner.Interpreter.TypedRegisters;
         uint[] State(ContextStateOperation op) => StreamRunner.CustomPacket(Nop, PacketCustomCode.ContextState, (uint)op, 0);
         uint[] Mask(uint value) => StreamRunner.Packet(PacketOpcode.SetContextRegister, ContextRegisterOffset.CbTargetMask, value);
-        runner.Run(Mask(15));
+        runner.Host.WriteWords(Table, Pairs((ContextRegisterOffset.CbTargetMask, 15)));
+        runner.Run(Table5(PacketOpcode.SetContextRegisterIndirect, Table, 1));
         var (bank, stamp) = (banks.Context, banks.ContextStamp);
         runner.Run(State(operation));
         Assert.Equal(operation == ContextStateOperation.Push, stamp == banks.ContextStamp);
         runner.Run(Mask(1));
         runner.Run(State(ContextStateOperation.Pop));
-        runner.Host.WriteWords(Table, Pairs((ContextRegisterOffset.CbTargetMask, 15)));
         runner.Run(Table5(PacketOpcode.SetContextRegisterIndirect, Table, 1));
         Assert.Same(bank, banks.Context);
         Assert.Equal(stamp, banks.ContextStamp);
         runner.Run(Mask(2));
         Assert.Equal(15u, bank.RenderTargetMask);
+    }
+
+    [Fact]
+    public void RepeatedTableWritesStillApplyIgnoredDirectValuesAndClipPlaneChecks()
+    {
+        var runner = new StreamRunner();
+        runner.Run(StreamRunner.Packet(PacketOpcode.SetContextRegister, ContextRegisterOffset.PaScModeCntl1, 0x10000));
+        runner.Host.WriteWords(Table, Pairs((ContextRegisterOffset.PaScModeCntl1, 0x10000)));
+        runner.Run(Table5(PacketOpcode.SetContextRegisterIndirect, Table, 1));
+        Assert.Equal(0x10000u, runner.Interpreter.TypedRegisters.Context.ScanModeControl1);
+
+        runner.Host.WriteWords(Table, Pairs((ContextRegisterOffset.PaClUserClipPlane0X, 0)));
+        runner.Run(Table5(PacketOpcode.SetContextRegisterIndirect, Table, 1));
+        runner.Run(StreamRunner.Packet(PacketOpcode.SetContextRegister, ContextRegisterOffset.PaClClipCntl, 1));
+        Assert.Contains("User clip planes", runner.RunExpectingFatal(Table5(PacketOpcode.SetContextRegisterIndirect, Table, 1)).Message);
     }
 
     [Fact]
