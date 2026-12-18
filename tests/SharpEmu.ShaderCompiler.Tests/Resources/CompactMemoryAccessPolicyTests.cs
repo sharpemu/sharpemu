@@ -124,6 +124,46 @@ public sealed class CompactMemoryAccessPolicyTests
         Assert.True(compact.Length * 4 < standard.Length, $"{compact.Length} compact against {standard.Length} default bytes");
     }
 
+    // Ghost of Yotei's compute program F84BC15C66F7B4DB makes ~128 D16 xyzw and x formatted reads through V#s it loads
+    // from memory: ~240 dwords by destination, below the threshold. Lowered by default (every format decoded at each read),
+    // it became 6.3 MB of SPIR-V that the NVIDIA compiler had not finished after 13 minutes. Each such read costs the default
+    // lowering eight device dwords, so the program takes compact access.
+    [Fact]
+    public void ComputeProgramOfDeviceFormattedReadsBelowThresholdByDestinationTakesCompactLowering()
+    {
+        const int halves = 96;
+        const int singles = 16;
+        var code = new List<Gen5ShaderInstruction>
+        {
+            Vop2(0x00, "VAddU32", 2, Operand(unchecked((uint)InputAddress)), Gen5Operand.Vector(0)),
+            ReadFirstLane(0x08, 12, 2),
+            MoveScalar(0x0C, 13, (uint)(InputAddress >> 32)),
+            ScalarLoad(0x10, 12, 16, count: 4),
+        };
+        var pc = 0x18u;
+        for (var index = 0; index < halves + singles; index++)
+        {
+            code.Add(index < halves
+                ? BufferAccess(pc, "BufferLoadFormatD16Xyzw", 16, 8 * index, 2, vectorData: (uint)(4 + 2 * (index % 16)))
+                : BufferAccess(pc, "BufferLoadFormatX", 16, 8 * index, 1, vectorData: (uint)(4 + index % 32)));
+            pc += 8;
+        }
+
+        code.Add(EndProgram(pc));
+        var program = Program([.. code]);
+        var (plan, _, layout) = Prepare(program, stage: ShaderStage.Compute, userDataCount: 0);
+        Assert.Equal(halves + singles, plan.Memory.Entries.Count(static access => access.DeviceDescriptor));
+        // The four V# dwords the program reads through its scalar address come first.
+        Assert.True(4 + halves * 2 + singles < CompactMemoryAccessPolicy.DefaultThreshold);
+        Assert.Equal(4 + (halves + singles) * CompactMemoryAccessPolicy.RunTimeFormatReadDwords,
+            CompactMemoryAccessPolicy.CountDeviceAddressDwords(plan));
+        Assert.True(plan.Info.UsesDeviceAddressFallback);
+        Assert.NotNull(layout.Find(DescriptorBindingKind.DeviceAddressFallback));
+        var compact = Compile(program, compact: true);
+        var standard = Compile(program, compact: false);
+        Assert.True(compact.Length * 4 < standard.Length, $"{compact.Length} compact against {standard.Length} default bytes");
+    }
+
     // Before the policy, a large non-linked compute program received the per-dword branch lowering: every global dword
     // resolved its page through two branches, a conditional fault atomic and a conditional load.
     [Fact]
