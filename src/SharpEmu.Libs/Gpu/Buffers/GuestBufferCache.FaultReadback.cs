@@ -54,7 +54,8 @@ public sealed partial class GuestBufferCache
             tracked = _tracker.HasRegion(address, size);
             landed = tracked && !_tracker.HasGpuDirtyPages(address, size);
         })) return AwaitShutdown();
-        if (!tracked) return false;
+        // A region removed meanwhile leaves the fault to the ordinary path, which retries the access.
+        if (!tracked) return null;
         return landed ? true : null;
     }
 
