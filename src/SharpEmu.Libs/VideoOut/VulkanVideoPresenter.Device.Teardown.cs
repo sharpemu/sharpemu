@@ -54,6 +54,8 @@ internal static unsafe partial class VulkanVideoPresenter
             _descriptorPoolStock?.Dispose();
             _descriptorPoolStock = null;
             _contentUploads.Dispose();
+            _meshIndexGroups?.Dispose();
+            _meshIndexGroups = null;
             _imageCache.Dispose();
             _samplerStore.Dispose();
             _bufferCache.AsyncReadback?.Dispose();

@@ -2145,6 +2145,12 @@ internal static unsafe partial class VulkanVideoPresenter
             CreateImageCache();
             _descriptorHeap = new DescriptorHeap(_deviceInfo, _scheduler);
             _contentUploads = new ContentUploadArena(_deviceInfo, _scheduler);
+            if (_supportsMeshShader && MeshIndexGroups.Enabled)
+            {
+                _meshIndexGroups = new MeshIndexGroupCache(_bufferCache, bytes =>
+                    new GpuBuffer(_deviceInfo, _scheduler, GpuMemoryPlacement.StreamRing, 0, GpuBuffer.AddressedFlags, bytes));
+            }
+
             CreateBindlessHeapLayout();
             CreateCommandStream();
             LoadDebugUtilsCommands();

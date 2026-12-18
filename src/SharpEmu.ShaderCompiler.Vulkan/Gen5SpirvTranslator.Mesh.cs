@@ -602,6 +602,26 @@ public static partial class Gen5SpirvTranslator
             var groupInstances = UnsignedMinimum(SaturatingSubtract(packedInstanceCount, groupFirstInstance), instancesPerGroup);
             vertices = WhenPacked(Multiply(groupInstances, instanceVertices), vertices);
             primitives = WhenPacked(Multiply(groupInstances, instancePrimitives), primitives);
+            var grouped = mesh.IndexGroups
+                ? _module.AddInstruction(SpirvOp.IEqual, _boolType, Load(_uintType, parameters[3]), UInt(MeshShaderConfiguration.IndexGroupTag)) : 0;
+            uint WhenGrouped(uint fromRecord, uint computed) =>
+                mesh.IndexGroups ? _module.AddInstruction(SpirvOp.Select, _uintType, grouped, fromRecord, computed) : computed;
+            var sharedVertexCapacity = BitwiseAnd(drawCount, UInt(0xFFFF));
+            var groupRecord = 0u;
+            uint RecordWord(uint word) => _module.AddInstruction(SpirvOp.Load, _uintType,
+                DeviceWordPointer(IAdd64(groupRecord, Widen(Multiply(word, UInt(4))))), 2u, 4u);
+            if (mesh.IndexGroups)
+            {
+                var recordWords = IAdd(IAdd(sharedVertexCapacity, ShiftRightLogical(drawCount, UInt(16))), UInt(1));
+                groupRecord = IAdd64(Pair64(Load(_uintType, parameters[4]), Load(_uintType, parameters[5])),
+                    Widen(Multiply(groupX, Multiply(recordWords, UInt(4)))));
+                var counts = DeclarePrivateValue(_uintType);
+                Store(counts, UInt(0));
+                EmitConditional(grouped, () => Store(counts, RecordWord(UInt(0))));
+                vertices = WhenGrouped(BitwiseAnd(Load(_uintType, counts), UInt(0xFFFF)), vertices);
+                primitives = WhenGrouped(ShiftRightLogical(Load(_uintType, counts), UInt(16)), primitives);
+            }
+
             var vertexInstance = WhenPacked(Divide(lane, instanceVertices), UInt(0));
             var instanceVertex = _module.AddInstruction(SpirvOp.ISub, _uintType, lane, Multiply(vertexInstance, instanceVertices));
             var wave = _module.AddInstruction(SpirvOp.UDiv, _uintType,
@@ -638,6 +658,18 @@ public static partial class Gen5SpirvTranslator
                 first = _module.AddInstruction(SpirvOp.Select, _uintType, odd, second, first);
                 second = _module.AddInstruction(SpirvOp.Select, _uintType, odd, originalFirst, second);
             }
+            if (mesh.IndexGroups)
+            {
+                var corners = DeclarePrivateValue(_uintType);
+                Store(corners, UInt(0));
+                EmitConditional(LogicalAnd(grouped, _module.AddInstruction(SpirvOp.ULessThan, _boolType, lane, primitives)), () =>
+                    Store(corners, RecordWord(IAdd(IAdd(sharedVertexCapacity, UInt(1)), lane))));
+                uint Corner(uint index) => _module.AddInstruction(SpirvOp.BitFieldUExtract, _uintType, Load(_uintType, corners), UInt(index * 8), UInt(8));
+                first = WhenGrouped(Corner(0), first);
+                second = WhenGrouped(Corner(1), second);
+                third = WhenGrouped(Corner(2), third);
+            }
+
             // Packed GS input offsets are in units of the programmed ESGS ring item size.
             var itemSize = UInt(mesh.ExportRingItemSize);
             uint ScaleOffset(uint index) => _module.AddInstruction(SpirvOp.IMul, _uintType, index, itemSize);
@@ -657,6 +689,12 @@ public static partial class Gen5SpirvTranslator
                 var shortIndices = _module.AddInstruction(SpirvOp.IEqual, _boolType, Load(_uintType, parameters[3]), UInt(2));
                 var elementBytes = _module.AddInstruction(SpirvOp.Select, _uintType, shortIndices, UInt(2), UInt(4));
                 var elementAddress = IAdd64(address, _module.AddInstruction(SpirvOp.IMul, _ulongType, Widen(vertexOrdinal), Widen(elementBytes)));
+                if (mesh.IndexGroups)
+                {
+                    elementAddress = _module.AddInstruction(SpirvOp.Select, _ulongType, grouped,
+                        IAdd64(groupRecord, Widen(Multiply(IAdd(lane, UInt(1)), UInt(4)))), elementAddress);
+                }
+
                 var word = _module.AddInstruction(SpirvOp.Load, _uintType, DeviceWordPointer(
                     _module.AddInstruction(SpirvOp.BitwiseAnd, _ulongType, elementAddress, ULong(~3ul))), 2u, 4u);
                 var halfShift = Multiply(BitwiseAnd(_module.AddInstruction(SpirvOp.UConvert, _uintType, elementAddress), UInt(2)), UInt(8));

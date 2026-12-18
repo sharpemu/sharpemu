@@ -605,6 +605,7 @@ internal static class RenderPhaseProfile
         if (SharpEmu.Libs.Agc.AgcExports.DirectDrawsEnabled) Console.Error.WriteLine(VulkanVideoPresenter.TakeDirectReport());
         Console.Error.WriteLine(VulkanVideoPresenter.TakeStagePreparationReport());
         Console.Error.WriteLine(SharpEmu.Libs.Gpu.Buffers.ContentUploadArena.TakeReport());
+        Console.Error.WriteLine(SharpEmu.Libs.Gpu.Rendering.MeshIndexGroupCache.TakeReport());
         ReportResolveWorker(seconds, frames);
         Console.Error.WriteLine(SharpEmu.Libs.Gpu.Images.GuestImageCache.TakeLookupReport());
         Console.Error.WriteLine(SharpEmu.Libs.Gpu.Images.GuestImageCache.TakeDccReport());

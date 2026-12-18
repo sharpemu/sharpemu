@@ -2654,7 +2654,9 @@ internal sealed partial class ShaderProgramCache
                 info.Geometry.InputPointList, info.Geometry.InputLineList, TaskLaunched: info.Geometry.TaskLaunched,
                 CullsByDegenerateIndices: degenerateCulledPrimitives,
                 ExportRingItemSize: info.Geometry.ExportRingItemSize.GetValueOrDefault(4u),
-                TaskIndexed: info.Geometry.TaskIndexed),
+                TaskIndexed: info.Geometry.TaskIndexed,
+                IndexGroups: MeshIndexGroups.Enabled && !info.Geometry.TaskLaunched && !info.Geometry.InputTriangleStrip &&
+                    !info.Geometry.InputPointList && !info.Geometry.InputLineList),
         };
     }
 

@@ -683,6 +683,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
 
         _replayValid = false;
         var meshVertexCount = draw.Count;
+        var sharedGroupCount = 0u;
         if (MeshDrawTrace.Active)
             MeshDrawTrace.Write("programs", $"mesh={meshInput is not null} vertexHash=0x{vertexInput.Stage.Program?.Hash:X16} pixelHash=0x{pixelInput.Stage.Program?.Hash:X16} pixelActive={state.PixelActive}");
         if (meshInput is not null)
@@ -693,6 +694,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             }
 
             ulong indexAddress = 0;
+            MeshIndexGroupTable indexGroups = default;
             var indexElementSize = emission.Indexed ? 4u : 0u;
             var firstVertex = emission.Indexed ? 0 : emission.FirstVertex;
             if (emission.Indexed && indirectMesh is null)
@@ -717,6 +719,12 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                     indexElementSize = elementSize;
                     firstVertex = unchecked((uint)emission.VertexOffset);
                     meshVertexCount = (uint)(lineList ? capacity & ~1 : capacity);
+                    if (TryGetIndexGroups(in indexSource, meshInput.Geometry, topology, meshVertexCount, elementSize, out indexGroups))
+                    {
+                        indexElementSize = ShaderCompiler.MeshShaderConfiguration.IndexGroupTag;
+                        indexAddress = indexGroups.Address;
+                        sharedGroupCount = indexGroups.GroupCount;
+                    }
                 }
                 else
                 {
@@ -735,7 +743,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             var meshStage = vertexInput.Stage with
             {
                 MeshDraw = indirectMesh is null
-                    ? new MeshDrawParameters(meshVertexCount, firstVertex, emission.FirstInstance, indexElementSize, indexAddress,
+                    ? new MeshDrawParameters(indexGroups.GroupCount != 0 ? meshInput.Geometry.SharedVertexCapacity | (meshInput.Geometry.SharedPrimitiveCapacity << 16) : meshVertexCount,
+                        firstVertex, emission.FirstInstance, indexElementSize, indexAddress,
                         MeshInstancePacking.InstancesPerGroup(meshInput.Geometry, meshVertexCount, draw.InstanceCount) > 1 ? draw.InstanceCount : 0)
                     : new MeshDrawParameters(0, 0, 0, uint.MaxValue, indirectMesh.ParametersAddress),
             };
@@ -980,7 +989,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         }
         else if (meshInput is { } mesh)
         {
-            DrawMeshTasks(record, mesh, meshVertexCount);
+            DrawMeshTasks(record, mesh, meshVertexCount, sharedGroupCount);
         }
         else if (emission.IndirectArgumentsAddress != 0 && emission.Indexed)
         {
@@ -1446,14 +1455,29 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         }
     }
 
-    private void DrawMeshTasks(ResolvedDraw record, MeshDrawConfiguration mesh, uint meshVertexCount)
+    private bool TryGetIndexGroups(in IndexSource source, in GuestGeometryConfiguration geometry, PrimitiveTopology topology, uint indexCount,
+        uint elementSize, out MeshIndexGroupTable groups)
+    {
+        groups = default;
+        if (topology != PrimitiveTopology.TriangleList || geometry.SharedPrimitiveCapacity == 0 || geometry.TaskLaunched ||
+            indexCount / 3 <= geometry.InputPrimitiveCountPerWorkgroup)
+        {
+            return false;
+        }
+
+        return _host.TryGetMeshIndexGroups(new MeshIndexGroupRequest(source.Address, indexCount, elementSize,
+            geometry.SharedVertexCapacity, geometry.SharedPrimitiveCapacity), out groups);
+    }
+
+    private void DrawMeshTasks(ResolvedDraw record, MeshDrawConfiguration mesh, uint meshVertexCount, uint sharedGroupCount)
     {
         ref readonly var draw = ref record.Draw;
         ref readonly var emission = ref record.Emission;
         var primitiveCount = MeshInstancePacking.PrimitiveCount(mesh.Geometry, meshVertexCount);
         var instancesPerGroup = MeshInstancePacking.InstancesPerGroup(mesh.Geometry, meshVertexCount, draw.InstanceCount);
         var instanceGroupCount = (uint)(((ulong)draw.InstanceCount + instancesPerGroup - 1) / instancesPerGroup);
-        var groupCount = (uint)(((ulong)primitiveCount + mesh.Geometry.InputPrimitiveCountPerWorkgroup - 1) / mesh.Geometry.InputPrimitiveCountPerWorkgroup);
+        var groupCount = sharedGroupCount != 0 ? sharedGroupCount
+            : (uint)(((ulong)primitiveCount + mesh.Geometry.InputPrimitiveCountPerWorkgroup - 1) / mesh.Geometry.InputPrimitiveCountPerWorkgroup);
         var totalGroupCount = (ulong)groupCount * instanceGroupCount;
         if (groupCount > mesh.Execution.MaxGroupCountX || instanceGroupCount > mesh.Execution.MaxGroupCountY ||
             totalGroupCount > mesh.Execution.MaxGroupTotalCount)

@@ -217,6 +217,12 @@ public interface IRenderHost
         return false;
     }
 
+    bool TryGetMeshIndexGroups(in MeshIndexGroupRequest request, out MeshIndexGroupTable groups)
+    {
+        groups = default;
+        return false;
+    }
+
     bool SupportsIndirectMeshDraw => false;
 
     IIndirectMeshDraw PrepareIndirectMeshDraw(in IndirectMeshDrawRequest request) =>

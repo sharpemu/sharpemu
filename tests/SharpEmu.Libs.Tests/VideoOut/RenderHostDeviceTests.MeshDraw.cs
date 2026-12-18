@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Images;
@@ -56,6 +57,21 @@ public sealed unsafe partial class RenderHostDeviceTests
     public void TaskLaunchedIndexedMeshDrawRendersGuestInputs(uint waveSize, bool wideIndices)
         => RenderMeshDraw(waveSize, true, indirect: true, wideIndices: wideIndices, taskLaunched: true);
 
+    // The index buffer itself covers nothing; only the records of its groups hold the covering triangle.
+    [Theory]
+    [InlineData(32u)]
+    [InlineData(64u)]
+    public void IndexedMeshDrawReadsTheRecordsOfItsGroups(uint waveSize)
+        => RenderMeshDraw(waveSize, true, coveringInstance: 0, indexGroups: true);
+
+    private sealed class FixedIndexSource(byte[] indices) : IMeshIndexSource
+    {
+        public MeshIndexStamp Stamp => default;
+        public bool MayHaveUnpublishedWrites(ulong address, ulong size) => false;
+        public bool WrittenSince(ulong address, ulong size, in MeshIndexStamp stamp) => false;
+        public bool TryRead(ulong address, Span<byte> destination) => indices.AsSpan(0, destination.Length).TryCopyTo(destination);
+    }
+
     // A primitive the guest culls (bit 31 of its export) draws nothing, whether it is culled through CullPrimitiveEXT or,
     // when that output would not fit the device's output memory, through degenerate indices; one it keeps covers the target.
     [Theory]
@@ -85,7 +101,7 @@ public sealed unsafe partial class RenderHostDeviceTests
 
     private void RenderMeshDraw(uint waveSize, bool indexed, ulong? traceShaderAddress = null,
         bool indirect = false, bool wideIndices = false, bool taskLaunched = false, bool gpuArguments = false,
-        bool culled = false, bool degenerateCulling = false, uint? coveringInstance = null)
+        bool culled = false, bool degenerateCulling = false, uint? coveringInstance = null, bool indexGroups = false)
     {
         var instances = (byte)(coveringInstance is null ? 1 : 3);
         if (!GatePrerequisites.Ready(_vulkan, shaderInt64: true)) return;
@@ -119,7 +135,7 @@ public sealed unsafe partial class RenderHostDeviceTests
         var banks = Banks(words);
         if (traceShaderAddress is { } shaderAddress) banks.Shader.Vertex.ExportAddress = shaderAddress;
         banks.Context.ShaderStages = 0x20;
-        var provider = new MeshFrameProgramProvider((IShaderPipelineHost)presenter.Instance, waveSize, taskLaunched, culled, degenerateCulling, coveringInstance, indexed);
+        var provider = new MeshFrameProgramProvider((IShaderPipelineHost)presenter.Instance, waveSize, taskLaunched, culled, degenerateCulling, coveringInstance, indexed, indexGroups);
         var executor = new RenderExecutor(presenter.RenderHost, provider);
         if (indexed)
         {
@@ -137,6 +153,26 @@ public sealed unsafe partial class RenderHostDeviceTests
                 presenter.Run(() => executor.DrawIndexed(1, banks,
                     new DrawIndexedArguments(0, 0, 4, indices, wideIndices ? 1u : 0u, 1, 0, 0,
                         DrawOffsetSource.Packet) with { IndirectArgumentsAddress = arguments }));
+            }
+            else if (indexGroups)
+            {
+                harness.Write(indices, [.. Enumerable.Repeat(new byte[] { 9, 0 }, 15).SelectMany(index => index)]);
+                var source = new FixedIndexSource([9, 0, 8, 0, 7, 0, 8, 0, 7, 0, 6, 0, 5, 0, 5, 0, 1, 0, 1, 0, 2, 0, 3, 0, 9, 0, 9, 0, 9, 0]);
+                using var cache = new MeshIndexGroupCache(source, bytes => new GpuBuffer(_vulkan.DeviceInfo, harness.Scheduler,
+                    GpuMemoryPlacement.StreamRing, 0, GpuBuffer.AddressedFlags, bytes), startThread: false);
+                var request = new MeshIndexGroupRequest(indices, 15, 2, 4, 2);
+                Assert.False(cache.TryGet(request, out _));
+                cache.Update();
+                Assert.False(cache.TryGet(request, out _));
+                cache.BuildQueued();
+                Assert.True(cache.TryGet(request, out var groups));
+                Assert.Equal(3u, groups.GroupCount);
+                presenter.SetField("_meshIndexGroups", cache);
+                presenter.Run(() => executor.DrawIndexed(1, banks,
+                    new DrawIndexedArguments(0, 0, 15, indices, 0, 1, -1, 0, DrawOffsetSource.Packet)));
+                presenter.Run(() => presenter.InvokeMethod("FlushBatchedGuestCommands"));
+                harness.Finish();
+                presenter.SetField("_meshIndexGroups", null);
             }
             else
             {
@@ -180,7 +216,7 @@ public sealed unsafe partial class RenderHostDeviceTests
     }
 
     private sealed class MeshFrameProgramProvider(IShaderPipelineHost host, uint waveSize, bool taskLaunched = false, bool culled = false,
-        bool degenerateCulling = false, uint? coveringInstance = null, bool indexed = false) : IShaderPipelineProvider
+        bool degenerateCulling = false, uint? coveringInstance = null, bool indexed = false, bool indexGroups = false) : IShaderPipelineProvider
     {
         public bool MeshShadersSupported => true;
 
@@ -241,7 +277,7 @@ public sealed unsafe partial class RenderHostDeviceTests
             {
                 WaveSize = waveSize, LocalSizeX = waveSize,
                 Mesh = new MeshShaderConfiguration(3 * groupPrimitives, groupPrimitives, 0, groupPrimitives, 3 * groupPrimitives, 0, false, 32, TaskLaunched: taskLaunched, TaskIndexed: taskLaunched && indexed,
-                    CullsByDegenerateIndices: degenerateCulling),
+                    CullsByDegenerateIndices: degenerateCulling, IndexGroups: indexGroups),
             };
             Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var compiled, out var error), error);
             var meshProgram = new ShaderProgram(1, host.CreateShaderModule(
@@ -269,6 +305,8 @@ public sealed unsafe partial class RenderHostDeviceTests
                         InputVertexCountPerWorkgroup = 3 * groupPrimitives,
                         TaskLaunched = taskLaunched,
                         TaskIndexed = taskLaunched && indexed,
+                        SharedVertexCapacity = indexGroups ? 4u : 0,
+                        SharedPrimitiveCapacity = indexGroups ? 2u : 0,
                     },
                     Execution = new MeshExecutionLimits { MaxGroupCountX = 65535, MaxGroupCountY = 65535, MaxGroupTotalCount = 65535 },
                 },

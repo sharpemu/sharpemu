@@ -324,6 +324,9 @@ public readonly record struct GuestGeometryConfiguration
     // The program is launched by the task stage (MeshTaskLaunch): it reads its draw parameters from the task payload.
     public bool TaskLaunched { get; init; }
     public bool TaskIndexed { get; init; }
+    // The vertices and primitives of a group whose triangles share vertices; 0 when sharing does not make groups larger.
+    public uint SharedVertexCapacity { get; init; }
+    public uint SharedPrimitiveCapacity { get; init; }
 }
 
 // What the task stage of a task-launched mesh program is specialized with.

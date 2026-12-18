@@ -97,6 +97,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private SampleCountFlags _noAttachmentSampleCounts;
         internal DescriptorHeap _descriptorHeap = null!;
         internal SharpEmu.Libs.Gpu.Buffers.ContentUploadArena _contentUploads = null!;
+        internal SharpEmu.Libs.Gpu.Rendering.MeshIndexGroupCache? _meshIndexGroups;
 
         uint IShaderPipelineHost.MaxPushDescriptors => _maxPushDescriptors;
 
