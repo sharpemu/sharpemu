@@ -223,7 +223,7 @@ public static partial class AgcExports
             work.IndexedArguments = indexedArguments;
             work.AutoArguments = autoArguments;
             work.IndirectOffsets = offsets;
-            work.Sequence = pool.EnqueueCountedDraw(Sink!, work);
+            work.Sequence = Sink!.EnqueueDeferred(work, isDraw: true);
             if (predicted is not null)
             {
                 work.PredictedMarks = predicted;
@@ -508,14 +508,10 @@ public static partial class AgcExports
             public void Record(ResolvedDispatch record) => throw SubmissionScheduler.Fatal("A dispatch reached a draw resolve sink.");
         }
 
-        // Resolves deferred draws on worker threads. One shader pair always goes to the same worker, so
-        // a worker's program and materialization memos stay warm and its draws stay in stream order.
         private sealed class ResolvePool : IDisposable
         {
             private readonly CommandStreamTranslation _owner;
             private readonly Worker[] _workers;
-            private readonly object _drained = new();
-            private int _pending;
 
             private sealed class Worker
             {
@@ -552,9 +548,6 @@ public static partial class AgcExports
 
             // One shader pair keeps one worker while that worker keeps up; a run of its draws spills to
             // the least loaded worker rather than wait in line. A repeat goes to the worker of the draw it repeats.
-            public long EnqueueCountedDraw(IDeferredWorkSink sink, DeferredDraw work) =>
-                sink.EnqueueCountedDraw(work, ref _pending);
-
             public int Dispatch(DeferredDraw work, int repeatRoute)
             {
                 var shader = work.Banks.Shader;
@@ -580,28 +573,6 @@ public static partial class AgcExports
                 return route;
             }
 
-            public void WaitAllResolved()
-            {
-                var spinner = new SpinWait();
-                while (Volatile.Read(ref _pending) != 0 && spinner.Count < 200)
-                {
-                    spinner.SpinOnce(sleep1Threshold: -1);
-                }
-
-                if (Volatile.Read(ref _pending) == 0)
-                {
-                    return;
-                }
-
-                lock (_drained)
-                {
-                    while (Volatile.Read(ref _pending) != 0)
-                    {
-                        Monitor.Wait(_drained, 1);
-                    }
-                }
-            }
-
             private void Run(Worker worker)
             {
                 SharpEmu.HLE.Host.HostLaneReservation.ApplyToHostWorkerThread();
@@ -612,7 +583,6 @@ public static partial class AgcExports
                     if (action != DeferredDraw.QueueAction.Resolve)
                     {
                         if (action == DeferredDraw.QueueAction.Recycle) _owner.ReturnDraw(work);
-                        FinishPending();
                         continue;
                     }
 
@@ -623,16 +593,7 @@ public static partial class AgcExports
                         Interlocked.Add(ref _poolAllocated, GC.GetAllocatedBytesForCurrentThread() - allocated);
                     }
 
-                    FinishPending();
                     work.Done.Set();
-                }
-            }
-
-            private void FinishPending()
-            {
-                if (Interlocked.Decrement(ref _pending) == 0)
-                {
-                    lock (_drained) Monitor.PulseAll(_drained);
                 }
             }
 

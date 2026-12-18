@@ -49,13 +49,6 @@ public static partial class AgcExports
 
         long EnqueueDeferred(DeferredWork work, bool isDraw);
 
-        long EnqueueCountedDraw(DeferredWork work, ref int pending)
-        {
-            var sequence = EnqueueDeferred(work, isDraw: true);
-            Interlocked.Increment(ref pending);
-            return sequence;
-        }
-
         void WaitPending(long sequence);
 
         void NoteKnownWrite(KnownGpuWrite known, long sequence);

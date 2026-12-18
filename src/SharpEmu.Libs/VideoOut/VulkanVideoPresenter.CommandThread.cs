@@ -819,20 +819,7 @@ internal static partial class VulkanVideoPresenter
             }
         }
 
-        public long EnqueueCountedDraw(AgcExports.DeferredWork work, ref int pending)
-        {
-            EnsureProducerThread();
-            var item = NewDeferred(work, isDraw: true);
-            FlushPendingContext();
-            PrepareEnqueue(item);
-            // The interlocked count fences publication before checking for a sleeping consumer.
-            Volatile.Write(ref _enqueued, item.Sequence);
-            Interlocked.Increment(ref pending);
-            if (_consumerIdle) Presenter.WakeRenderThread();
-            return item.Sequence;
-        }
-
-        private void PrepareEnqueue(Item item)
+        private void EnqueueOne(Item item)
         {
             ThrowIfFailed();
             if (Outstanding >= MaxOutstanding)
@@ -843,11 +830,6 @@ internal static partial class VulkanVideoPresenter
             // Only the interpreter posts. Publish the initialized slot before testing the render thread's idle flag.
             item.Sequence = _enqueued + 1;
             _handoff.Add(item);
-        }
-
-        private void EnqueueOne(Item item)
-        {
-            PrepareEnqueue(item);
             Interlocked.Exchange(ref _enqueued, item.Sequence);
             if (_consumerIdle || item.Sync)
             {
