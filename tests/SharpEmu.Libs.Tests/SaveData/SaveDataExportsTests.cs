@@ -874,6 +874,19 @@ public sealed class SaveDataExportsTests : IDisposable
             SaveDataExports.SaveDataDeleteTransactionResource(Reg(rdi: unchecked((uint)second))));
     }
 
+    [Fact]
+    public void UmountInCommitMode_CommitsThePreparedUpdateOfItsMount()
+    {
+        Assert.Equal(0, Mount());
+        WriteAscii(MountPointStr, MountPoint);
+        var resource = SaveDataExports.SaveDataCreateTransactionResource(Reg(rdi: 0x1000));
+        Prepare(resource);
+
+        Assert.Equal(0, SaveDataExports.SaveDataUmount2(Reg(rdi: 1, rsi: MountPointStr)));
+
+        Assert.Equal(0, SaveDataExports.SaveDataDeleteTransactionResource(Reg(rdi: unchecked((uint)resource))));
+    }
+
     private void Prepare(int resource)
     {
         Span<byte> param = stackalloc byte[0x28];
