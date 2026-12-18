@@ -268,11 +268,13 @@ public sealed class GpuCommandInterpreterDrawTests
         Assert.Equal(0ul, runner.Host.IndexedDraws[1].IndirectArgumentsAddress);
         Assert.Equal(40u, runner.Host.IndexedDraws[1].IndexCount);
 
+        // A size past the GPU path's bound counts as no size: the first draw reads its arguments and learns the extent.
         runner.Run(StreamRunner.Packet(PacketOpcode.IndexType, 1),
             StreamRunner.Packet(PacketOpcode.IndexBufferSize, uint.MaxValue),
             StreamRunner.Packet(PacketOpcode.DrawIndexIndirect, 16, 0, 0, 2));
-        Assert.Equal(1u << 24, runner.Host.IndexedDraws[2].IndexCount);
-        Assert.False(runner.Host.IndexedDraws[2].UnboundedIndexBuffer);
+        runner.Run(StreamRunner.Packet(PacketOpcode.DrawIndexIndirect, 16, 0, 0, 2));
+        Assert.Equal((50u, 0ul), (runner.Host.IndexedDraws[2].IndexCount, runner.Host.IndexedDraws[2].IndirectArgumentsAddress));
+        Assert.Equal((Arguments + 16, true), (runner.Host.IndexedDraws[3].IndirectArgumentsAddress, runner.Host.IndexedDraws[3].UnboundedIndexBuffer));
         Assert.Equal(uint.MaxValue, runner.Interpreter.IndexBufferSize);
     }
 
