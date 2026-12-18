@@ -5,7 +5,7 @@ using System.Globalization;
 
 namespace SharpEmu.ShaderCompiler.Resources;
 
-// Chooses the branch-free device-address lowering for a compute program that reads many dwords through device
+// Chooses the branch-free device-address lowering for a program of any stage that reads many dwords through device
 // addresses. Gen5SpirvTranslator's compact memory access was first used only by programs with shader calls (#1120);
 // the default lowering gives every device-address dword its own page-table branch, unmapped-page branch, conditional
 // load and fault atomic. A 26 KB compute program with ~2,000 such dwords became tens of thousands of SPIR-V blocks,
@@ -19,7 +19,7 @@ namespace SharpEmu.ShaderCompiler.Resources;
 // removing a significant number of blocks.
 public static class CompactMemoryAccessPolicy
 {
-    // Device-address dwords of a compute program at or above which compact access is chosen. The count undercounts what
+    // Device-address dwords of a program at or above which compact access is chosen. The count undercounts what
     // the default lowering emits (it resolved 2.5 to 8 times as many pages in the programs measured). In the Ghost of Yotei
     // compute corpus no program counts between 80 and 280, and the programs at 281 or more lowered by default to 9,000 or
     // more blocks each.
@@ -75,8 +75,10 @@ public static class CompactMemoryAccessPolicy
         return count;
     }
 
-    public static bool Prefers(ShaderResourcePlan plan, ShaderStage stage) => Prefers(plan, stage, Threshold);
+    // Every stage: a vertex program reading ~130 formatted elements through device V#s lowered by default to 3 MB of SPIR-V
+    // (each load decodes every buffer format in line), a driver compilation of 20 to 40 s that the draw waits for.
+    public static bool Prefers(ShaderResourcePlan plan) => Prefers(plan, Threshold);
 
-    public static bool Prefers(ShaderResourcePlan plan, ShaderStage stage, int threshold) =>
-        stage == ShaderStage.Compute && threshold != int.MaxValue && CountDeviceAddressDwords(plan) >= threshold;
+    public static bool Prefers(ShaderResourcePlan plan, int threshold) =>
+        threshold != int.MaxValue && CountDeviceAddressDwords(plan) >= threshold;
 }

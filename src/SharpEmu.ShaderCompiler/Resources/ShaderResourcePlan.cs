@@ -324,10 +324,10 @@ public sealed partial class ShaderResourcePlan
             plan.Info.UsesDeviceAddresses = true;
             plan.Info.WritesDeviceAddresses = true;
         }
-        // A program with shader calls, or a compute program with many device-address dwords (CompactMemoryAccessPolicy),
+        // A program with shader calls, or a program with many device-address dwords (CompactMemoryAccessPolicy),
         // reads device addresses without branches; an access it does not make reads the host's fallback address.
         if (plan.Info.UsesDeviceAddresses &&
-            (Gen5ShaderCallLinker.IsLinked(program) || CompactMemoryAccessPolicy.Prefers(plan, stage)))
+            (Gen5ShaderCallLinker.IsLinked(program) || CompactMemoryAccessPolicy.Prefers(plan)))
             plan.Info.UsesDeviceAddressFallback = true;
         if (callMarks && program.Instructions.Any(static instruction => instruction.Control is ShaderCallFaultControl { ReturnPc: not null }))
             plan.Info.UsesCallMarks = true;

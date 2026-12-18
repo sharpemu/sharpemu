@@ -55,7 +55,7 @@ public sealed class CompactMemoryAccessPolicyTests
         code.Add(EndProgram(0x08 + 64 * 8));
         var plan = Extract(Program([.. code]));
         Assert.Equal(0, CompactMemoryAccessPolicy.CountDeviceAddressDwords(plan));
-        Assert.False(CompactMemoryAccessPolicy.Prefers(plan, ShaderStage.Compute, 1));
+        Assert.False(CompactMemoryAccessPolicy.Prefers(plan, 1));
     }
 
     // A program that reads few dwords through device addresses keeps the default lowering, whatever its number of
@@ -86,10 +86,43 @@ public sealed class CompactMemoryAccessPolicyTests
     [InlineData(ShaderStage.Compute, 4, 4, true)]
     [InlineData(ShaderStage.Compute, 5, 4, true)]
     [InlineData(ShaderStage.Compute, 5, int.MaxValue, false)]
-    [InlineData(ShaderStage.Pixel, 5, 4, false)]
-    [InlineData(ShaderStage.Vertex, 5, 4, false)]
-    public void SelectsOnlyComputeProgramsWithManyDeviceAddressDwords(ShaderStage stage, int dwords, int threshold, bool expected) =>
-        Assert.Equal(expected, CompactMemoryAccessPolicy.Prefers(Extract(CopyProgram(dwords), userDataCount: 0), stage, threshold));
+    [InlineData(ShaderStage.Pixel, 5, 4, true)]
+    [InlineData(ShaderStage.Vertex, 3, 4, false)]
+    [InlineData(ShaderStage.Vertex, 5, 4, true)]
+    public void SelectsProgramsOfEveryStageWithManyDeviceAddressDwords(ShaderStage stage, int dwords, int threshold, bool expected) =>
+        Assert.Equal(expected, CompactMemoryAccessPolicy.Prefers(Extract(CopyProgram(dwords), userDataCount: 0, stage: stage), threshold));
+
+    // Ghost of Yotei's vertex program 5CD169FBB55F026F reads ~130 formatted elements through V#s it loads from memory. The
+    // default lowering decodes every buffer format in line at each load: 3.1 MB of SPIR-V, 20 to 40 s of driver compile
+    // that the draw waits for. Compact access reads each element's dwords once and decodes them in a fraction of that.
+    [Fact]
+    public void VertexProgramOfManyDeviceFormattedLoadsTakesCompactLowering()
+    {
+        const int loads = 128;
+        var code = new List<Gen5ShaderInstruction>
+        {
+            Vop2(0x00, "VAddU32", 2, Operand(unchecked((uint)InputAddress)), Gen5Operand.Vector(0)),
+            ReadFirstLane(0x08, 12, 2),
+            MoveScalar(0x0C, 13, (uint)(InputAddress >> 32)),
+            ScalarLoad(0x10, 12, 16, count: 4),
+        };
+        var pc = 0x18u;
+        for (var index = 0; index < loads; index++)
+        {
+            code.Add(BufferAccess(pc, "BufferLoadFormatD16Xyzw", 16, 8 * index, 2, vectorData: (uint)(4 + 2 * (index % 16))));
+            pc += 8;
+        }
+
+        code.Add(EndProgram(pc));
+        var program = Program([.. code]);
+        var (plan, _, layout) = Prepare(program, stage: ShaderStage.Vertex, userDataCount: 0);
+        Assert.Equal(loads, plan.Memory.Entries.Count(static access => access.DeviceDescriptor));
+        Assert.True(plan.Info.UsesDeviceAddressFallback);
+        Assert.NotNull(layout.Find(DescriptorBindingKind.DeviceAddressFallback));
+        var compact = Compile(program, compact: true, ShaderStage.Vertex);
+        var standard = Compile(program, compact: false, ShaderStage.Vertex);
+        Assert.True(compact.Length * 4 < standard.Length, $"{compact.Length} compact against {standard.Length} default bytes");
+    }
 
     // Before the policy, a large non-linked compute program received the per-dword branch lowering: every global dword
     // resolved its page through two branches, a conditional fault atomic and a conditional load.
@@ -194,9 +227,9 @@ public sealed class CompactMemoryAccessPolicyTests
         return written;
     }
 
-    private static byte[] Compile(Gen5ShaderProgram program, bool compact)
+    private static byte[] Compile(Gen5ShaderProgram program, bool compact, ShaderStage stage = ShaderStage.Compute)
     {
-        var plan = Extract(program, userDataCount: 0);
+        var plan = Extract(program, userDataCount: 0, stage: stage);
         Assert.True(plan.Info.UsesDeviceAddresses);
         plan.Info.UsesDeviceAddressFallback = compact;
         var resources = ResourceMaterializer.ApplyTo(plan, ResourceSpecialization.Default(plan.Info));
