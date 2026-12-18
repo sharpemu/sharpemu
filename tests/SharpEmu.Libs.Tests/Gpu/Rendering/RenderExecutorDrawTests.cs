@@ -3,14 +3,18 @@
 
 using System.Buffers.Binary;
 using System.Reflection;
+using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
+using SharpEmu.ShaderCompiler.Resources;
+using SharpEmu.ShaderCompiler.Tests.Resources;
 using Silk.NET.Vulkan;
 using Xunit;
+using Guest = SharpEmu.ShaderCompiler.Tests.Resources.ResourceTestProgram;
 using static SharpEmu.Libs.Tests.Gpu.Rendering.RenderExecutorFixtures;
 
 namespace SharpEmu.Libs.Tests.Gpu.Rendering;
@@ -1314,6 +1318,18 @@ public sealed class RenderExecutorDrawTests : IDisposable
         banks.MarkWritten(RegisterStamps.ContextBits);
         _executor.DrawIndexed(1, banks, Indexed(3));
         Assert.Equal(resolved + 1, TargetLayoutVersion());
+
+        if (RenderTrace.Enabled) return;
+        var depth = banks.Context.DepthTarget;
+        banks.PrepareContextWrite();
+        banks.Context.DepthTarget = default;
+        banks.MarkWritten(1u << (int)RegisterStamp.DepthTargets);
+        Assert.True(_executor.DrawHasTargets(banks));
+        Assert.NotEqual(resolved + 1, TargetLayoutVersion());
+        banks.Context.DepthTarget = depth;
+        banks.MarkWritten(1u << (int)RegisterStamp.DepthTargets);
+        Assert.True(_executor.DrawHasTargets(banks));
+        Assert.Equal(resolved + 1, TargetLayoutVersion());
     }
 
     [Fact]
@@ -1339,22 +1355,44 @@ public sealed class RenderExecutorDrawTests : IDisposable
     }
 
     [Fact]
-    public void AlternatingDepthLayoutsRetainTheirOwnTargetVersions()
+    public void PredictCurrentWritesAndRejectDifferentResolvedRanges()
     {
-        if (RenderTrace.Enabled) return;
-        var banks = Banks(withDepth: true);
-        Assert.True(_executor.DrawHasTargets(banks));
-        var original = TargetLayoutVersion();
-        var depth = banks.Context.DepthTarget;
-        banks.PrepareContextWrite();
-        banks.Context.DepthTarget = default;
-        banks.MarkWritten(1u << (int)RegisterStamp.DepthTargets);
-        Assert.True(_executor.DrawHasTargets(banks));
-        Assert.NotEqual(original, TargetLayoutVersion());
-        banks.Context.DepthTarget = depth;
-        banks.MarkWritten(1u << (int)RegisterStamp.DepthTargets);
-        Assert.True(_executor.DrawHasTargets(banks));
-        Assert.Equal(original, TargetLayoutVersion());
+        var pair = (VertexShader, PixelShader);
+        var banks = Banks();
+        banks.Shader.Pixel.UserScalars.SetRange(0, [0x1000, 0], UserScalarKind.Unknown);
+        var memory = new TestWordMemory { Words = BufferDescriptor(0x20000, 4, 16) };
+        var plan = Guest.Extract(Guest.Program(Guest.ScalarLoad(0, 0, 4, 4), Guest.BufferStore(8, 4), Guest.EndProgram(16)),
+            userDataCount: 2, stage: ShaderStage.Pixel);
+        var userData = banks.Shader.Pixel.UserScalars.ValueSpan(2).ToArray();
+        var snapshot = new ResourceSnapshot();
+        var specialization = new ResourceSpecialization();
+        Assert.True(ResourceMaterializer.Materialize(plan, Guest.Inputs(userData, memory.Read, memory.Read), ref snapshot, ref specialization,
+            out var failure), failure.ToString());
+        var resources = ResourceMaterializer.ApplyTo(plan, specialization);
+        var program = new ShaderProgramInfo
+        {
+            Stage = ShaderStageKind.Pixel, UserDataCount = (uint)userData.Length, Plan = plan, Resources = resources,
+            Buffers = [.. resources.Info.Buffers.Select(static buffer =>
+                new BufferResourceInfo(buffer.Read, buffer.Written, buffer.Atomic, buffer.Formatted, buffer.Scalar, buffer.MaxByteExtent))],
+        };
+        var record = new ResolvedDraw { Kind = ResolvedDrawKind.Draw };
+        record.State.PixelActive = true;
+        record.State.Programs = Programs(pixelStage: new ShaderStageResources(program, snapshot));
+        var inputs = new AgcExports.HeldWriterTemplates.Inputs(1, 0, banks.Context.ShaderStages, -1, -1, _executor.ProgramTargets(banks));
+        var templates = new AgcExports.HeldWriterTemplates(memory.Read, null);
+        templates.Learn(pair, inputs, record);
+        Assert.Equal(new PendingMark(0x20000, 64, PendingWriteKind.Buffer), Assert.Single(templates.Predict(pair, inputs, banks, out _)!));
+        memory.FailAddress = 0x1008;
+        Assert.Null(templates.Predict(pair, inputs, banks, out _));
+        memory.FailAddress = ulong.MaxValue;
+        BufferDescriptor(0x30000, 4, 8).CopyTo(memory.Words, 0);
+        var marks = templates.Predict(pair, inputs, banks, out var template);
+        Assert.Equal(new PendingMark(0x30000, 32, PendingWriteKind.Buffer), Assert.Single(marks!));
+        var draw = new AgcExports.DeferredDraw { PredictedMarks = marks, PredictedFrom = template, Record = record };
+        AgcExports.CommandStreamTranslation.ConfirmHeldWriter(_executor, [], new RecordPool(), draw);
+        Assert.NotNull(draw.SerialReason);
+        Assert.Null(draw.Record);
+        Assert.Null(templates.Predict(pair, inputs, banks, out _));
     }
 
     [Fact]

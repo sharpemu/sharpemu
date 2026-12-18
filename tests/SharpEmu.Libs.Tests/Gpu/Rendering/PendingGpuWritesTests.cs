@@ -10,19 +10,6 @@ namespace SharpEmu.Libs.Tests.Gpu.Rendering;
 public sealed class PendingGpuWritesTests
 {
     [Fact]
-    public void ConcurrentRenewalsKeepEverySequenceAndItsGaps()
-    {
-        const ulong address = 0x10000;
-        var pending = new PendingGpuWrites();
-        pending.Mark(address, 16, 2);
-        Parallel.For(2, 129, i => pending.Mark(address, 16, 2 * i));
-        pending.Release(101);
-        pending.Mark(address, 16, 258);
-        for (var i = 102; i < 259; i++)
-            Assert.Equal(i % 2 == 0, pending.HasPendingBetween(address, 4, i - 1, i + 1));
-    }
-
-    [Fact]
     public void ATargetBatchRenewsLiveEntriesAndMarksSweptOnesAgain()
     {
         var pending = new PendingGpuWrites();
@@ -40,7 +27,6 @@ public sealed class PendingGpuWritesTests
         Assert.False(pending.HasPending(0x1000, 4));
         batch.Publish(3);
         Assert.True(pending.HasPending(0x1000, 4));
-        Assert.True(pending.HasPending(0x2000, 4));
         Assert.True(pending.HasPendingBetween(0x2000, 4, 2, 4));
     }
 

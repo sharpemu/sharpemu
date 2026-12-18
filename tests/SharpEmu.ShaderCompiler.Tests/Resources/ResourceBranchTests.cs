@@ -288,17 +288,12 @@ public class ResourceBranchTests
         Assert.Equal(ImageDimension.Dim2D, Assert.Single(specialization.Images).Dimension);
     }
 
-    private protected static ShaderResourcePlan ExtractWithWrites(Gen5ShaderProgram program, bool allowed)
+    internal static ShaderResourcePlan ExtractWithWrites(Gen5ShaderProgram program, bool allowed, uint userDataCount = 64)
     {
+        var previous = ResourceBranchBlock.WritesOverride;
         ResourceBranchBlock.WritesOverride = allowed;
-        try
-        {
-            return Extract(program);
-        }
-        finally
-        {
-            ResourceBranchBlock.WritesOverride = null;
-        }
+        try { return Extract(program, userDataCount: userDataCount); }
+        finally { ResourceBranchBlock.WritesOverride = previous; }
     }
 
     private static ResourceRuntimeInputs CountedInputs(uint count, uint writtenBase, uint writtenWord1)

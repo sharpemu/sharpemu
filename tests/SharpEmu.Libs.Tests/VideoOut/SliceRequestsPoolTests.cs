@@ -43,16 +43,10 @@ public sealed class SliceRequestsPoolTests
             {
                 Assert.Empty(plan.Runs);
                 Assert.Empty(plan.Owners);
-                continue;
             }
-
-            if (value is byte[] slots)
-            {
+            else if (value is byte[] slots)
                 Assert.All(slots, slot => Assert.Equal(0, slot));
-                continue;
-            }
-
-            if (value is IEnumerable items)
+            else if (value is IEnumerable items)
             {
                 Assert.False(items.GetEnumerator().MoveNext(), field.Name);
             }
@@ -137,11 +131,8 @@ public sealed class SliceRequestsPoolTests
     {
         var type = field.FieldType;
         if (field.GetValue(requests) is byte[] slots)
-        {
             Array.Fill(slots, byte.MaxValue);
-            return;
-        }
-        if (type == typeof(RecordedBufferReadPlan))
+        else if (type == typeof(RecordedBufferReadPlan))
         {
             var plan = new RecordedBufferReadPlan();
             plan.Runs.Add(default);
@@ -162,9 +153,7 @@ public sealed class SliceRequestsPoolTests
             field.SetValue(requests, 7L);
         }
         else if (type.IsEnum)
-        {
             field.SetValue(requests, Enum.GetValues(type).GetValue(1));
-        }
         else if (type == typeof(ulong))
         {
             field.SetValue(requests, 7UL);

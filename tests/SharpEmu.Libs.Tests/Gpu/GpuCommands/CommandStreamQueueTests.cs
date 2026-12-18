@@ -142,29 +142,25 @@ public sealed class CommandStreamQueueTests
         uint[] pairs = [.. Enumerable.Repeat(new uint[] { 0x4000_0243, 1 }, 129).SelectMany(p => p),
             RegisterBankLayout.DepthSizeXy, 0x77, 0x243, 2];
         static byte[] Bytes(uint[] words) => System.Runtime.InteropServices.MemoryMarshal.AsBytes(words.AsSpan()).ToArray();
-        queue.EnqueueGraphics(Graphics, (uint)packet.Length, 7, new SubmittedCommandBuffer(Bytes(packet), null,
-            new Dictionary<ulong, byte[]> { [Graphics] = Bytes(pairs) }));
-
-        Assert.Equal(SliceResult.Completed, queue.ProcessOne());
-        Assert.Equal(0x77u, queue.GetInterpreter(0).TypedRegisters.Context.DepthTarget.DepthSizeXy);
-        Assert.Equal(2u, queue.GetInterpreter(0).IndexTypeAndSize);
-
-        // A pooled capture must survive a wait before the table, then retire with the submission.
         var wait = WaitEqual(Label, 1);
         var bytes = Bytes([.. wait, .. packet]);
         using var block = new SubmittedTableBlock(Graphics, bytes.Length);
-        pairs[^3] = 0x88;
         var data = Bytes(pairs);
         data.AsSpan().CopyTo(block.Reserve(data.Length));
         block.Commit(wait.Length, data.Length);
+        var offset = Graphics + (ulong)wait.Length * sizeof(uint);
+        Assert.True(block.Find(offset).SequenceEqual(data));
+        Assert.True(block.Find(offset + 1).IsEmpty);
+        Assert.True(block.Find(Graphics + (ulong)bytes.Length).IsEmpty);
         host.WriteDword(Label, 0);
         queue.EnqueueGraphics(Graphics, (uint)(bytes.Length / sizeof(uint)), 8, new SubmittedCommandBuffer(bytes, null) { TableBlock = block });
         Assert.Equal(SliceResult.BlockedWithoutProgress, queue.ProcessOne());
         host.WriteDword(Label, 1);
         queue.RetryBlocked();
         Assert.Equal(SliceResult.Completed, queue.ProcessOne());
-        Assert.Equal(0x88u, queue.GetInterpreter(0).TypedRegisters.Context.DepthTarget.DepthSizeXy);
-        Assert.True(block.Find(Graphics + (ulong)wait.Length * sizeof(uint)).IsEmpty);
+        Assert.Equal(0x77u, queue.GetInterpreter(0).TypedRegisters.Context.DepthTarget.DepthSizeXy);
+        Assert.Equal(2u, queue.GetInterpreter(0).IndexTypeAndSize);
+        Assert.True(block.Find(offset).IsEmpty);
     }
 
     private static uint[] ReleaseMemoryInterrupt(ulong label, uint value) =>

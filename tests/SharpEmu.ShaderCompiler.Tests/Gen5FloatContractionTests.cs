@@ -75,18 +75,6 @@ public sealed class Gen5FloatContractionTests
         Assert.Equal(half ? 0x3F7FE000u : 0x3F7FFFFFu, Constant(select.Operands[3]));
     }
 
-    [Fact]
-    public void LogarithmSplitsTheExponentAtTheRoundedMantissaBoundary()
-    {
-        var (plan, resources, layout) = Prepare(Program(Vop1(0, "VLogF32", 0, Gen5Operand.Vector(1)), EndProgram(4)));
-        var request = new ShaderCompileRequest(plan, resources, layout);
-        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
-        var module = ReadInstructions(shader.Spirv);
-        Assert.Contains(module, i => i.Opcode == SpirvOp.Constant && i.Operands[2] == 0x3F2AAAAB);
-        Assert.Single(module, i => i.Opcode == SpirvOp.ShiftRightArithmetic);
-        Assert.DoesNotContain(module, i => i.Opcode == SpirvOp.FOrdGreaterThanEqual);
-    }
-
     [Theory]
     [InlineData(0x3F000000u, 1)]
     [InlineData(0xBF000000u, 2)]

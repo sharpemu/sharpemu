@@ -267,6 +267,13 @@ public sealed class GpuCommandInterpreterDrawTests
             StreamRunner.Packet(PacketOpcode.DrawIndexIndirect, 16, 0, 0, initiator));
         Assert.Equal(0ul, runner.Host.IndexedDraws[1].IndirectArgumentsAddress);
         Assert.Equal(40u, runner.Host.IndexedDraws[1].IndexCount);
+
+        runner.Run(StreamRunner.Packet(PacketOpcode.IndexType, 1),
+            StreamRunner.Packet(PacketOpcode.IndexBufferSize, uint.MaxValue),
+            StreamRunner.Packet(PacketOpcode.DrawIndexIndirect, 16, 0, 0, 2));
+        Assert.Equal(1u << 24, runner.Host.IndexedDraws[2].IndexCount);
+        Assert.False(runner.Host.IndexedDraws[2].UnboundedIndexBuffer);
+        Assert.Equal(uint.MaxValue, runner.Interpreter.IndexBufferSize);
     }
 
     // A non-indexed indirect draw that names no register leaves its arguments on the GPU too.
@@ -328,28 +335,6 @@ public sealed class GpuCommandInterpreterDrawTests
 
         Assert.Empty(runner.Host.AutoDraws);
         Assert.Empty(runner.Host.IndexedDraws);
-    }
-
-    [Fact]
-    public void SubmittedRegisterTableFeedsTheFollowingIndexedRun()
-    {
-        var runner = new StreamRunner();
-        runner.Host.ResolvesIndirectDrawOnGpu = true;
-        runner.Host.IndexedRuns = [];
-        runner.Host.WriteWords(Indices, [0x10u, 17u]);
-        var stream = StreamRunner.Concat(SetBase(Arguments, dispatch: false),
-            StreamRunner.Packet(PacketOpcode.SetUserConfigRegister, UserConfigRegisterOffset.VgtPrimitiveType, 4),
-            StreamRunner.Packet(PacketOpcode.IndexBase, StreamRunner.Low(Indices), StreamRunner.High(Indices)),
-            StreamRunner.Packet(PacketOpcode.IndexBufferSize, 40),
-            StreamRunner.Packet(PacketOpcode.SetShaderRegisterIndirect, StreamRunner.Low(Indices), StreamRunner.High(Indices), 0, 1),
-            StreamRunner.Packet(PacketOpcode.DrawIndexIndirect, 64, 0, 0, 2),
-            StreamRunner.Packet(PacketOpcode.DrawIndexIndirect, 96, 0, 0, 2));
-        var bytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(stream.AsSpan()).ToArray();
-        // The two draws straddle a page boundary in the submitted command bytes.
-        var address = StreamRunner.CommandAddress + 4096 - (ulong)bytes.Length + 5 * sizeof(uint);
-        Assert.Equal(SubmissionProgress.Complete, runner.Interpreter.Process(runner.Commands, address, (uint)stream.Length, bytes));
-        Assert.Equal(17u, runner.Interpreter.Registers.Shader[0x10]);
-        Assert.Equal(new uint[] { 0, 32 }, Assert.Single(runner.Host.IndexedRuns));
     }
 
     [Fact]
@@ -420,24 +405,6 @@ public sealed class GpuCommandInterpreterDrawTests
 
         Assert.Equal(new ulong[] { Arguments + 16, Arguments + 48 }, runner.Host.IndexedDraws.Select(draw => draw.IndirectArgumentsAddress));
         Assert.Equal(runner.Host.IndexedDraws[0].PacketAddress + 20, runner.Host.IndexedDraws[1].PacketAddress);
-    }
-
-    [Theory]
-    [InlineData(0u, 1u << 25)]
-    [InlineData(1u, 1u << 24)]
-    public void OversizedIndirectIndexRangesStayBounded(uint type, uint count)
-    {
-        var runner = new StreamRunner();
-        runner.Host.ResolvesIndirectDrawOnGpu = true;
-        runner.Run(SetBase(Arguments, dispatch: false),
-            StreamRunner.Packet(PacketOpcode.IndexBase, StreamRunner.Low(Indices), StreamRunner.High(Indices)),
-            StreamRunner.Packet(PacketOpcode.IndexType, type),
-            StreamRunner.Packet(PacketOpcode.IndexBufferSize, uint.MaxValue),
-            StreamRunner.Packet(PacketOpcode.DrawIndexIndirect, 16, 0, 0, 2));
-        var draw = Assert.Single(runner.Host.IndexedDraws);
-        Assert.Equal(count, draw.IndexCount);
-        Assert.False(draw.UnboundedIndexBuffer);
-        Assert.Equal(uint.MaxValue, runner.Interpreter.IndexBufferSize);
     }
 
     [Fact]

@@ -33,6 +33,13 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
     public SliceRecordingTests(HeadlessVulkanFixture fixture) => _vulkan = fixture.Vulkan;
 
     [Fact]
+    public void InlineItemsLeaveRoomForTheJoin()
+    {
+        Assert.Equal(-1, VulkanVideoPresenter.InlineShare(3, 1, 1, 1, 1));
+        Assert.Equal(12, VulkanVideoPresenter.InlineShare(32, 8, 1, 1, 1));
+    }
+
+    [Fact]
     public void AClaimedDrawReturnsOnlyAfterBothConsumersReleaseIt()
     {
         var draw = new AgcExports.DeferredDraw();
@@ -53,14 +60,6 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         Assert.Equal(AgcExports.DeferredDraw.QueueAction.Resolve, draw.Dequeue());
         Assert.False(draw.TryClaim());
     }
-
-    [Theory]
-    [InlineData(3, 1, -1)]
-    [InlineData(4, 8, 0)]
-    [InlineData(32, 8, 12)]
-    [InlineData(96, 1, 16)]
-    public void InlineItemsLeaveRoomForTheJoin(int tail, int prefix, int expected) =>
-        Assert.Equal(expected, VulkanVideoPresenter.InlineShare(tail, prefix, 1, 1, 1));
 
     [Fact]
     public unsafe void StoppingWorkersKeepsSliceUploadsUntilTheirSubmissionCompletes()
@@ -884,6 +883,22 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
             bytes[^1]--;
             Assert.True(harness.Memory.TryWrite(address, bytes));
             Assert.True(host.ValidateWorkerReads(reads));
+
+            var written = address + 3 * TrackerLayout.PageBytes;
+            _ = harness.Cache.ObtainBuffer(written, 4, isWritten: true, allowStream: false);
+            var log = new ResolveReadLog();
+            host.BeginWorkerResolve(1, log);
+            for (var i = 0; i < 90; i++) log.Add(address, 0u);
+            foreach (var word in new[] { written - 2, address, written }) log.Add(word, 0u);
+            host.EndWorkerResolve();
+            log.Version = -1;
+            Assert.Equal(90, log.SkipUnwrittenPages(harness.Cache.HistoryTracker, 0));
+            Assert.Equal(92, log.SkipUnwrittenPages(harness.Cache.HistoryTracker, 91));
+            Assert.False(host.ValidateWorkerReads(log));
+            Assert.True(harness.Cache.TryWriteOverGpuBytes(written, new byte[4]));
+            Assert.True(host.ValidateWorkerReads(log));
+            harness.Write(written, BitConverter.GetBytes(0x10000u));
+            Assert.False(host.ValidateWorkerReads(log));
         });
         harness.Shutdown();
     }

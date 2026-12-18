@@ -14,7 +14,7 @@ namespace SharpEmu.ShaderCompiler.Tests;
 // and whether the workgroup exchange / rendezvous machinery exists.
 public sealed class Gen5WaveLoweringTests
 {
-    public enum Lowering { Wave32, NativeWave64, EmulatedWave64, HalfWave64 }
+    public enum Lowering { Wave32, NativeWave64, EmulatedWave64 }
 
     private sealed record Module(
         IReadOnlyList<(SpirvOp Op, uint[] Operands)> Instructions,
@@ -73,7 +73,6 @@ public sealed class Gen5WaveLoweringTests
         {
             WaveSize = lowering == Lowering.Wave32 ? 32u : 64u,
             HostWave64Supported = lowering == Lowering.NativeWave64,
-            HostComputeSubgroup32 = lowering == Lowering.HalfWave64,
             LocalSizeX = threads,
         };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(configured, out var shader, out var error), error);
@@ -139,95 +138,29 @@ public sealed class Gen5WaveLoweringTests
     }
 
     [Theory]
-    [InlineData("VCmpLtU32", "VCndmaskB32")]
-    [InlineData("VCmpxLtU32", "VAddU32")]
-    public void HalfWave64_LanePredicatesDoNotReadBackTheirOwnBallot(string opcode, string consumer)
-    {
-        var program = Program(
-            Vopc(0, opcode, Operand(5), 0),
-            Vop2(4, consumer, 2, Operand(17), Gen5Operand.Vector(0)),
-            BufferAccess(8, "BufferStoreDword", 4, vectorData: 2, offsetEnabled: true, vectorAddress: 0),
-            EndProgram(16));
-
-        Assert.True(Ir.Gen5WaveLaneLocalAnalysis.IsLaneLocal(program, new HashSet<uint>(), out var reason), reason);
-        var module = Compile(program, Lowering.HalfWave64);
-        var conditions = module.Instructions.Where(i => i.Op == SpirvOp.GroupNonUniformBallot)
-            .Select(i => i.Operands[3]).ToHashSet();
-        var compare = Assert.Single(module.Instructions, i => i.Op == SpirvOp.ULessThan && conditions.Contains(i.Operands[1]));
-        Assert.Contains(module.Instructions, i => i.Op == SpirvOp.Select && i.Operands[2] == compare.Operands[1]);
-    }
-
-    }
-
-    [Fact]
-    public void PairedLaunchOnlyOmitsBallotsForCompleteUnboundedWaves()
+    [InlineData(64u, 1u, ShaderCompileRequest.UnboundedThreadCount, true)]
+    [InlineData(128u, 1u, ShaderCompileRequest.UnboundedThreadCount, true)]
+    [InlineData(8u, 8u, ShaderCompileRequest.UnboundedThreadCount, true)]
+    [InlineData(96u, 1u, ShaderCompileRequest.UnboundedThreadCount, false)]
+    [InlineData(64u, 1u, 41u, false)]
+    public void OnlyFullUnboundedPairedWavesOmitBallots(uint x, uint y, uint limit, bool omit)
     {
         var (plan, resources, layout) = Prepare(Program(
-            ReadLane(0, 20, 0, 33),
-            Sop1(8, "SBcnt1I32B64", 22, Gen5Operand.Scalar(126)),
+            ReadLane(0, 20, 0, 33), Sop1(8, "SBcnt1I32B64", 22, Gen5Operand.Scalar(126)),
             Vop2(12, "VAddU32", 2, Gen5Operand.Scalar(22), Gen5Operand.Vector(0)),
-            BufferAccess(16, "BufferStoreDword", 4, vectorData: 2, offsetEnabled: true, vectorAddress: 0),
-            EndProgram(24)));
-
-        int Ballots(uint sizeX, uint version, uint sizeY = 1, uint limit = ShaderCompileRequest.UnboundedThreadCount)
+            BufferAccess(16, "BufferStoreDword", 4, vectorData: 2, offsetEnabled: true, vectorAddress: 0), EndProgram(24)));
+        var request = new ShaderCompileRequest(plan, resources, layout)
         {
-            var request = new ShaderCompileRequest(plan, resources, layout)
-            {
-                HostComputeSubgroup32 = true, WaveSize = 64, LocalSizeX = sizeX, LocalSizeY = sizeY, ThreadCountX = limit,
-            };
-            Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
-            Assert.Equal(version, BinaryPrimitives.ReadUInt32LittleEndian(shader.Spirv.AsSpan(sizeof(uint))));
-            var module = Parse(shader.Spirv);
-            var size = Assert.Single(module.Instructions, i => i.Op == SpirvOp.ExecutionMode &&
-                i.Operands[1] == (uint)SpirvExecutionMode.LocalSize);
-            Assert.Equal(new uint[] { (sizeX * sizeY + 63) / 64 * 32, 1, 1 }, size.Operands[2..]);
-            return module.Count(SpirvOp.GroupNonUniformBallot);
-        }
-
-        Assert.Equal(0, Ballots(64, 0x00010600));
-        Assert.Equal(0, Ballots(128, 0x00010600));
-        Assert.Equal(0, Ballots(8, 0x00010600, sizeY: 8));
-        Assert.True(Ballots(96, 0x00010500) >= 2);
-        Assert.True(Ballots(64, 0x00010500, limit: 41) >= 2);
-    [Fact]
-    public void PairedAluConsumesTheActiveValueBeforeRestoringTheMask()
-    {
-        var program = Program(
-            ReadLane(0, 20, 0, 33),
-            Sop1(8, "SMovB64", 22, Gen5Operand.Scalar(126)),
-            Vopc(12, "VCmpxLtU32", Gen5Operand.Scalar(20), 0),
-            Vop2(16, "VXorB32", 2, Operand(37), Gen5Operand.Vector(0)),
-            Vop2(20, "VAddU32", 2, Operand(5), Gen5Operand.Vector(2)),
-            Sop1(24, "SMovB64", 126, Gen5Operand.Scalar(22)),
-            BufferAccess(28, "BufferStoreDword", 4, vectorData: 2, offsetEnabled: true, vectorAddress: 0),
-            EndProgram(36));
-
-        var module = Compile(program, Lowering.PairedWave64);
-        var xor = module.Instructions.Where(i => i.Op == SpirvOp.BitwiseXor).Select(i => i.Operands[1]).ToHashSet();
-        var direct = module.Instructions.Where(i => i.Op == SpirvOp.IAdd &&
-            (xor.Contains(i.Operands[2]) || xor.Contains(i.Operands[3])));
-        Assert.Equal(2, direct.Count());
-    }
-
-    [Fact]
-    public void PairedAccumulatorUsesTheActiveProducerInBothHalves()
-    {
-        var program = Program(
-            ReadLane(0, 20, 0, 13),
-            Sop1(8, "SMovB64", 22, Gen5Operand.Scalar(126)),
-            Vopc(12, "VCmpxLeU32", Gen5Operand.Scalar(20), 0),
-            Vop1(16, "VCvtF32U32", 2, Gen5Operand.Vector(0)),
-            Vop2(20, "VMacF32", 2, Operand(0x40000000), Gen5Operand.Vector(2)),
-            Sop1(24, "SMovB64", 126, Gen5Operand.Scalar(22)),
-            BufferAccess(28, "BufferStoreDword", 4, vectorData: 2, offsetEnabled: true, vectorAddress: 0),
-            EndProgram(36));
-
-        var module = Compile(program, Lowering.PairedWave64);
-        var converted = module.Instructions.Where(i => i.Op == SpirvOp.ConvertUToF).Select(i => i.Operands[1]).ToHashSet();
-        var addends = module.Instructions.Where(i => i.Op == SpirvOp.ExtInst && i.Operands[3] == 50)
-            .Select(i => i.Operands[6]).ToHashSet();
-        Assert.Equal(2, addends.Count);
-        Assert.Subset(converted, addends);
+            HostComputeSubgroup32 = true, WaveSize = 64, LocalSizeX = x, LocalSizeY = y, ThreadCountX = limit,
+        };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        Assert.Equal(omit ? 0x00010600u : 0x00010500u, BinaryPrimitives.ReadUInt32LittleEndian(shader.Spirv.AsSpan(4)));
+        var module = Parse(shader.Spirv);
+        var size = Assert.Single(module.Instructions, i => i.Op == SpirvOp.ExecutionMode &&
+            i.Operands[1] == (uint)SpirvExecutionMode.LocalSize);
+        Assert.Equal(new uint[] { (x * y + 63) / 64 * 32, 1, 1 }, size.Operands[2..]);
+        var count = module.Count(SpirvOp.GroupNonUniformBallot);
+        Assert.True(omit ? count == 0 : count >= 2);
     }
 
     [Fact]

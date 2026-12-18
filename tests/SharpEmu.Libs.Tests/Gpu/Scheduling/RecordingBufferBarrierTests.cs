@@ -87,10 +87,9 @@ public sealed class RecordingBufferBarrierTests
     }
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    public void OnlyTheFirstWorkerDependencyCoversATrailingRequest(bool earlierTransfer, bool sharedHostRead)
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OnlyTheFirstWorkerDependencyCoversATrailingRequest(bool earlierTransfer)
     {
         _device.CompleteOnSubmit = true;
         using var scheduler = NewActiveScheduler(_device, _rendering);
@@ -103,15 +102,9 @@ public sealed class RecordingBufferBarrierTests
         if (earlierTransfer) _ = worker.TransferHandle;
         worker.RequestMemoryBarrier(full);
         _ = worker.Handle;
-        Assert.True(worker.HandleRecordedFullBarrier);
-        _ = worker.Handle;
-        Assert.False(worker.HandleRecordedFullBarrier);
-        Assert.False(worker.CoversHostReads);
-        if (sharedHostRead) worker.End(hostRead: false);
-        else scheduler.EndRecording(worker);
-        // A slice that leaves its host read to the submission still covers the request.
+        worker.End(hostRead: false);
         Assert.True(worker.CoversHostReads);
-        Assert.Equal(sharedHostRead, worker.HostReadAtSubmit);
+        Assert.True(worker.HostReadAtSubmit);
         scheduler.Current.RequestMemoryBarrier(full);
         scheduler.Current.FoldTailRequest(worker);
         _ = scheduler.Current.Handle;

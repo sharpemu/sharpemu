@@ -19,11 +19,9 @@ public sealed class OrderedOcclusionDumpTests
     [Fact]
     public void QueryPoolTailRequiresSubmittedQueriesAndSpace()
     {
-        var block = new VulkanOcclusionQueries.Block(default) { First = 37, Count = 6 };
+        var block = new VulkanOcclusionQueries.Block(default) { First = 234, Count = 6 };
         Assert.Equal(0u, block.ReusableStart);
         block.SubmittedTick = 4;
-        Assert.Equal(43u, block.ReusableStart);
-        block.First = 234;
         Assert.Equal(240u, block.ReusableStart);
         block.Count++;
         Assert.Equal(0u, block.ReusableStart);

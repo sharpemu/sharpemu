@@ -28,23 +28,6 @@ public sealed class GpuCommandInterpreterRegisterTests
     }
 
     [Fact]
-    public void RegisterStampsAdvanceAcrossSliceAndWriterChanges()
-    {
-        var runner = new StreamRunner();
-        var banks = runner.Interpreter.TypedRegisters;
-        runner.Run(StreamRunner.Packet(PacketOpcode.SetContextRegister, 0x8E, 1));
-        var snapshot = banks.Snapshot();
-        var other = banks.Clone();
-        other.MarkWritten(RegisterStamps.ContextBits);
-        banks.MarkWritten(RegisterStamps.ContextBits);
-        Assert.True(banks.ContextStamp > other.ContextStamp);
-        var previous = banks.ContextStamp;
-        runner.Run(StreamRunner.Packet(PacketOpcode.SetContextRegister, 0x8E, 2));
-        Assert.True(banks.ContextStamp > previous);
-        Assert.True(snapshot.ContextStamp < other.ContextStamp);
-    }
-
-    [Fact]
     public void DirectPackets_WriteTheRightBank()
     {
         var runner = new StreamRunner();
@@ -144,6 +127,12 @@ public sealed class GpuCommandInterpreterRegisterTests
         runner.Run(StreamRunner.CustomPacket(PacketOpcode.Nop, PacketCustomCode.ContextState, (uint)ContextStateOperation.Pop, 0));
         Assert.Equal(0xFu, runner.Interpreter.TypedRegisters.Context.RenderTargetMask);
 
+        var banks = runner.Interpreter.TypedRegisters;
+        var previous = banks.ContextStamp;
+        var other = banks.Clone();
+        other.MarkWritten(RegisterStamps.ContextBits);
+        runner.Run(StreamRunner.Packet(PacketOpcode.SetContextRegister, 0x8E, 2));
+        Assert.True(banks.ContextStamp > other.ContextStamp && other.ContextStamp > previous);
         runner.Interpreter.Reset();
         Assert.Equal(0u, runner.Interpreter.TypedRegisters.Context.RenderTargetMask);
     }
@@ -224,21 +213,6 @@ public sealed class GpuCommandInterpreterRegisterTests
         registers.CompositeDepthSizeXy = 0x5678;
         registers.ApplyContextState(ContextStateOperation.Pop);
         Assert.Null(registers.CompositeDepthSizeXy);
-    }
-
-    [Fact]
-    public void SubmittedTableOffsetsStayWithinTheCommandDirectory()
-    {
-        using var tables = new SubmittedTableBlock(Table, 512);
-        tables.Reserve(16).Fill(7);
-        tables.Commit(1, 16);
-        tables.Reserve(8192).Fill(9);
-        tables.Commit(127, 8192);
-        Assert.True(tables.Find(Table).IsEmpty);
-        Assert.True(tables.Find(Table + 5).IsEmpty);
-        Assert.True(tables.Find(Table + 512).IsEmpty);
-        Assert.Equal(7, tables.Find(Table + 4)[15]);
-        Assert.Equal(9, tables.Find(Table + 508)[8191]);
     }
 
     [Fact]

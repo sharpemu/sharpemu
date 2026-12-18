@@ -122,166 +122,28 @@ public sealed class Gen5WaveLaneLocalAnalysisTests
         AssertRefused("LDS");
     }
 
-    private uint Spill(uint offset = 0, bool gds = false) =>
-        Add(DataShare(0, "DsWriteAddtidB32", gds, [M0, Gen5Operand.Vector(2)], [], offset & 255, offset >> 8));
+    private static Gen5ShaderInstruction Spill(uint pc, uint offset = 0, bool gds = false) =>
+        DataShare(pc, "DsWriteAddtidB32", gds, [M0, Gen5Operand.Vector(2)], [], offset & 255, offset >> 8);
 
-    private void Reload(uint offset = 0) =>
-        Add(DataShare(0, "DsReadAddtidB32", false, [M0], [4], offset & 255, offset >> 8));
+    private static Gen5ShaderInstruction Reload(uint pc, uint offset = 0) =>
+        DataShare(pc, "DsReadAddtidB32", false, [M0], [4], offset & 255, offset >> 8);
 
-    private bool AnalyzeSpills(out string reason, uint dwords = 128, params uint[] sharedFlatPcs) =>
-        Gen5WaveLaneLocalAnalysis.IsLaneLocal(Program([.. _instructions, EndProgram(_pc)]), sharedFlatPcs.ToHashSet(), dwords, out reason);
-
-    [Fact]
-    public void PrivateSlotsCanRepeatAndEndAtTheDeclaredLimit()
-    {
-        Add(new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Sopk, "SMovkI32", [0xB07C0000],
-            [new Gen5Operand(Gen5OperandKind.EncodedConstant, 0)], [M0], null));
-        Spill();
-        Spill(256);
-        Reload();
-        Reload(256);
-
-        Assert.True(AnalyzeSpills(out var reason), reason);
-        Assert.False(AnalyzeSpills(out _, 127));
-        AssertRefused("LDS");
-    }
+    private static bool PrivateSlots(Gen5ShaderProgram program, uint dwords = 128, params uint[] shared) =>
+        Gen5WaveLaneLocalAnalysis.IsLaneLocal(program, shared.ToHashSet(), dwords, out _);
 
     [Theory]
-    [InlineData(1u)]
-    [InlineData(4u)]
-    [InlineData(252u)]
-    [InlineData(512u)]
-    public void MisalignedOverlappingOrOutOfRangeSlotsAreRefused(uint offset)
+    [InlineData(64u, false, true)]
+    [InlineData(64u, true, false)]
+    [InlineData(128u, false, false)]
+    public void OnlyOneCompleteUnremappedWaveCanUsePrivateSlots(uint threads, bool remapGroups, bool eligible)
     {
-        Add(MoveScalar(0, 124, 0));
-        Spill();
-        Reload(offset);
-
-        Assert.False(AnalyzeSpills(out _));
-    }
-
-    [Fact]
-    public void ABranchCannotBypassTheBaseEvenWhenBothPathsReachTheSpill()
-    {
-        var branch = Add(Branch(0, "SCbranchScc0", 0));
-        Add(MoveScalar(0, 124, 0));
-        Point(branch, Spill());
-        Reload();
-
-        Assert.False(AnalyzeSpills(out _));
-    }
-
-    [Fact]
-    public void ASecondWriteToM0IsRefusedIncludingPairAndRangeWrites()
-    {
-        Add(MoveScalar(0, 124, 0));
-        Spill();
-        var pc = Add(MoveScalarRegister(0, 124, 2));
-        Reload();
-        Assert.False(AnalyzeSpills(out _));
-        foreach (var write in new[] { Sop1(pc, "SMovB64", 123, Operand(0)), ScalarLoad(pc, 2, 122, 4), MoveScalar(pc, 124, 0) })
-        {
-            _instructions[2] = write;
-            Assert.False(AnalyzeSpills(out _));
-        }
-    }
-
-    [Fact]
-    public void OnlyAnImmediateZeroBaseIsAccepted()
-    {
-        Add(Nop(0));
-        Spill();
-        Assert.False(AnalyzeSpills(out _));
-        _instructions[0] = MoveScalarRegister(0, 124, 2);
-        Assert.False(AnalyzeSpills(out _));
-        _instructions[0] = MoveScalar(0, 124, 256);
-        Assert.False(AnalyzeSpills(out _));
-    }
-
-    [Fact]
-    public void OtherSharedAccessIsRefusedAlongsidePrivateSpills()
-    {
-        Add(MoveScalar(0, 124, 0));
-        Spill();
-        Reload();
-        var pc = Add(GlobalMemory(0, "FlatLoadDword", 0, 1, 3, 0));
-        Assert.False(AnalyzeSpills(out _, 128, pc));
-        Assert.False(AnalyzeSpills(out _));
-        _instructions[^1] = DataShareWrite(pc, false);
-        Assert.False(AnalyzeSpills(out _));
-        _instructions[^1] = Vop1(pc, "VMovB32", 4, Gen5Operand.Source(235));
-        Assert.False(AnalyzeSpills(out _));
-        _instructions.RemoveAt(_instructions.Count - 1);
-        Spill(gds: true);
-        Assert.False(AnalyzeSpills(out _));
-    }
-
-    [Fact]
-    public void SpillsDoNotMakeAnEmptyHalfSafeForReadFirstLane()
-    {
-        Add(MoveScalar(0, 124, 0));
-        Spill();
-        Reload();
-        Add(Vopc(0, "VCmpxLeU32", Operand(40), 2));
-        Add(ReadFirstLane(0, 20, 4));
-
-        Assert.False(AnalyzeSpills(out var reason));
-        Assert.Contains("no active lane", reason);
-    }
-
-    [Fact]
-    public void ScalarStateStillCannotEscapeALaneMaskBranchAfterSpilling()
-    {
-        Add(MoveScalar(0, 124, 0));
-        Spill();
-        Reload();
-        Add(MoveScalar(0, 20, 5));
-        Add(Vopc(0, "VCmpxLeU32", Operand(40), 4));
-        SkipUnlessActive(() => Add(MoveScalar(0, 20, 77)));
-        Add(MoveVectorFromScalar(0, 4, 20));
-
-        Assert.False(AnalyzeSpills(out var reason));
-        Assert.Contains("scalar state escapes", reason);
-    }
-
-    [Fact]
-    public void SpillsStillRequireTheFullLaneLocalProof()
-    {
-        Add(MoveScalar(0, 124, 0));
-        Add(MoveVector(0, 4, 7));
-        Spill();
-        Reload();
-        var pc = Add(ReadFirstLane(0, 20, 4));
-        Assert.False(AnalyzeSpills(out var reason));
-        Assert.Contains("outside a waterfall", reason);
-        _instructions[^1] = ReadLane(pc, 20, 4, 45);
-        Assert.False(AnalyzeSpills(out reason));
-        Assert.Contains("V_READLANE", reason);
-        _instructions[^1] = new Gen5ShaderInstruction(pc, Gen5ShaderEncoding.Sopp, "SBarrier", [0u], [], [], null);
-        Assert.False(AnalyzeSpills(out reason));
-        Assert.Contains("a barrier", reason);
-    }
-
-    [Theory]
-    [InlineData(64u, 64u, false, false, true)]
-    [InlineData(32u, 32u, false, false, false)]
-    [InlineData(64u, 63u, false, false, false)]
-    [InlineData(64u, 64u, true, false, false)]
-    [InlineData(64u, 64u, false, true, false)]
-    [InlineData(128u, 128u, false, false, false)]
-    public void OnlyOneCompleteWaveCanUsePrivateSlots(uint size, uint threads, bool dispatchLimits, bool remapGroups, bool eligible)
-    {
-        Add(MoveScalar(0, 124, 0));
-        Spill();
-        Reload();
-        Add(EndProgram(0));
-        var (plan, resources, layout) = Prepare(Program([.. _instructions]), usesDispatchThreadLimits: dispatchLimits);
+        var (plan, resources, layout) = Prepare(Program(MoveScalar(0, 124, 0), Spill(8), Reload(16), EndProgram(24)));
         byte[] Compile(bool enable)
         {
             var request = new ShaderCompileRequest(plan, resources, layout)
             {
                 WaveSize = 64, HostComputeSubgroup32 = true, EnableWave64PrivateSpills = enable,
-                LocalDataShareDwords = 64, LocalSizeX = size, ThreadCountX = threads,
+                LocalDataShareDwords = 64, LocalSizeX = threads, ThreadCountX = threads,
                 ComputeSystemRegisters = remapGroups ? new Gen5ComputeSystemRegisters(null, 2, null, null) : null,
             };
             Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
@@ -290,6 +152,37 @@ public sealed class Gen5WaveLaneLocalAnalysisTests
 
         var enabled = Environment.GetEnvironmentVariable("SHARPEMU_WAVE64_LANE_LOCAL") != "0";
         Assert.Equal(eligible && enabled, !Compile(false).AsSpan().SequenceEqual(Compile(true)));
+    }
+
+    [Fact]
+    public void PrivateSlotsRequireAnUnclobberedBaseAndDisjointInRangeWords()
+    {
+        var zero = MoveScalar(0, 124, 0);
+        var full = Program(zero, Spill(8), Spill(16, 256), Reload(24), Reload(32, 256), EndProgram(40));
+        Assert.True(PrivateSlots(full));
+        Assert.False(PrivateSlots(full, 127));
+        foreach (uint offset in new uint[] { 1, 4, 512 })
+            Assert.False(PrivateSlots(Program(zero, Spill(8), Reload(16, offset), EndProgram(24))));
+        foreach (var first in new[] { Nop(0), MoveScalarRegister(0, 124, 2), MoveScalar(0, 124, 256) })
+            Assert.False(PrivateSlots(Program(first, Spill(8), EndProgram(16))));
+        Assert.False(PrivateSlots(Program(Branch(0, "SCbranchScc0", 3), MoveScalar(8, 124, 0), Spill(16), EndProgram(24))));
+        foreach (var write in new[] { Sop1(16, "SMovB64", 123, Operand(0)), ScalarLoad(16, 2, 122, 4), MoveScalar(16, 124, 0) })
+            Assert.False(PrivateSlots(Program(zero, Spill(8), write, Reload(24), EndProgram(32))));
+    }
+
+    [Fact]
+    public void PrivateSpillsStillRequireIndependentHalves()
+    {
+        static Gen5ShaderProgram With(params Gen5ShaderInstruction[] tail) =>
+            Program([MoveScalar(0, 124, 0), Spill(8), Reload(16), .. tail, EndProgram(tail[^1].Pc + 8)]);
+        var flat = With(GlobalMemory(24, "FlatLoadDword", 0, 1, 3, 0));
+        Assert.False(PrivateSlots(flat, 128, 24));
+        Assert.False(PrivateSlots(With(DataShareWrite(24, false))));
+        Assert.False(PrivateSlots(With(Spill(24, gds: true))));
+        Assert.False(PrivateSlots(With(ReadLane(24, 20, 4, 45))));
+        Assert.False(PrivateSlots(With(Vopc(24, "VCmpxLeU32", Operand(40), 2), ReadFirstLane(32, 20, 4))));
+        Assert.False(PrivateSlots(With(MoveScalar(24, 20, 5), Vopc(32, "VCmpxLeU32", Operand(40), 4),
+            Branch(40, "SCbranchExecz", 3), MoveScalar(48, 20, 77), Sop1(56, "SMovB64", Exec, AllLanes), MoveVectorFromScalar(64, 4, 20))));
     }
 
     [Fact]

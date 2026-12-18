@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Buffers.Binary;
-using System.Reflection;
 using SharpEmu.HLE;
 using SharpEmu.Libs.Diagnostics;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
@@ -157,6 +156,10 @@ public sealed class KeptStageInputsTests : IDisposable
         var second = Read();
         Assert.Equal(4, frontend.Reads);
         Assert.Same(first.InterpolatorSettings, second.InterpolatorSettings);
+        var stage = new ShaderStageResources(null, new ResourceSnapshot(), 32);
+        var copy = second.CopyWithStage(in stage);
+        Assert.Equal(stage, copy.Stage);
+        Assert.Same(second.InterpolatorSettings, copy.InterpolatorSettings);
         Assert.Same(first.TargetOutputModes, second.TargetOutputModes);
 
         frontend.ScratchDwords = 8;
@@ -428,41 +431,7 @@ public sealed class KeptStageInputsTests : IDisposable
         var changed = Programs(pixelActive: false);
         Assert.NotSame(cached, changed);
         Assert.Equal(32u, changed.VertexInput.Buffers[0].Stride);
-    }
-
-    [Fact]
-    public void RefreshedInputsCopyEverySettingAndOwnOnlyTheNewStage()
-    {
-        var old = new ShaderStageResources(null, new ResourceSnapshot(), 16);
         var next = new ShaderStageResources(null, new ResourceSnapshot(), 32);
-        var vertex = new VertexInputInfo
-        {
-            Stage = old, IeeeMode = true, FetchEmbedded = true, FetchAttributeRegister = 3, FetchBufferRegister = 5,
-            ScratchDwords = 9, PositionExportControl = 2, StartInstanceUserData = 4, BaseVertexUserData = 7,
-        };
-        var pixel = new PixelInputInfo
-        {
-            Stage = old, InputCount = 3, SystemInputBase = 2, CustomInterpolationMask = 6, PerspectiveCenterRegister = 1,
-            IeeeMode = true, ScratchDwords = 8, PositionX = true, PositionW = true, FrontFaceAllBits = true,
-            NoPerspective = true, KillEnable = true, StencilRefExportEnable = true, SampleMaskExportEnable = true,
-            SampleShading = true, EarlyDepth = true, ExecuteOnNoop = true,
-        };
-        AssertRefreshed(vertex, vertex.CopyWithStage(in next), next);
-        AssertRefreshed(pixel, pixel.CopyWithStage(in next), next);
-        Assert.Equal(old, vertex.Stage);
-        Assert.Equal(old, pixel.Stage);
-    }
-
-    // Every field except the stage carries over, and arrays stay shared with the template.
-    private static void AssertRefreshed<T>(T source, T copy, ShaderStageResources stage) where T : class
-    {
-        Assert.NotSame(source, copy);
-        foreach (var field in typeof(T).GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
-        {
-            var actual = field.GetValue(copy);
-            if (field.FieldType == typeof(ShaderStageResources)) Assert.Equal(stage, actual);
-            else if (field.FieldType.IsValueType) Assert.Equal(field.GetValue(source), actual);
-            else Assert.Same(field.GetValue(source), actual);
-        }
+        Assert.Equal(next, changed.VertexInput.CopyWithStage(in next).Stage);
     }
 }

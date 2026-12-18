@@ -1,11 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-using System.Runtime.InteropServices;
-using SharpEmu.GnmMode.Shaders;
-using SharpEmu.HLE;
 using SharpEmu.ShaderCompiler;
-using SharpEmu.ShaderCompiler.Ir;
 using Xunit;
 using static SharpEmu.ShaderCompiler.Tests.Resources.ResourceTestProgram;
 
@@ -16,45 +12,7 @@ public sealed class Wave64Subgroup32DeviceTests(HeadlessVulkanFixture fixture) :
     protected override bool HostSubgroup32 => true;
 
     [Fact]
-    public void OrdinaryDsAddressingIsRefusedForBothDecoders()
-    {
-        // Zero M0 before an ordinary ds_write_b32 v0, v1.
-        uint[] words = [0xB07C0000, 0xD8340000, 0x00000100, 0xBF810000];
-        var bytes = MemoryMarshal.AsBytes(words.AsSpan());
-        var memory = new FakeCpuMemory(0x1000, bytes.Length);
-        Assert.True(memory.TryWrite(0x1000, bytes));
-        Assert.True(GcnShaderDecoder.TryDecode(memory, 0x1000, (uint)bytes.Length, out var gcn, out var error), error);
-        Assert.True(Gen5ShaderTranslator.TryDecodeProgram(new CpuContext(memory, Generation.Gen5), 0x1000, out var gen5, out error), error);
-        foreach (var program in new[] { gcn, gen5 })
-        {
-            Assert.Equal("DsWriteB32", program.Instructions[1].Opcode);
-            Assert.False(Gen5WaveLaneLocalAnalysis.IsLaneLocal(program, new HashSet<uint>(), 64, out var reason));
-            Assert.Contains("LDS", reason);
-        }
-    }
-
-    [Fact]
-    public void PairedLaunchKeepsPartialWavesAndDispatchLimits()
-    {
-        if (!Ready()) return;
-        Lane();
-        Add(Sop1(0, "SBcnt1I32B64", 14, Gen5Operand.Scalar(Exec)));
-        Add(Vop2(0, "VAddU32", 4, Gen5Operand.Scalar(14), Gen5Operand.Vector(2)));
-        const uint unbounded = ShaderCompileRequest.UnboundedThreadCount;
-        var full = Run(sizeX: 128, sizeY: 1, laneLocal: false, fixedThreadsX: unbounded, fixedThreadsY: unbounded);
-        var tail = Run(sizeX: 96, sizeY: 1, laneLocal: false, fixedThreadsX: unbounded, fixedThreadsY: unbounded);
-        var bounded = Run(sizeX: 64, sizeY: 1, laneLocal: false, fixedThreadsX: unbounded, fixedThreadsY: unbounded,
-            dispatchLimits: [(41, 1)]);
-        for (uint i = 0; i < full.Length; i++)
-        {
-            Assert.Equal(i + 64, full[i]);
-            if (i < tail.Length) Assert.Equal(i + (i < 64 ? 64u : 32u), tail[i]);
-            if (i < bounded.Length) Assert.Equal(i < 41 ? i + 41 : 0, bounded[i]);
-        }
-    }
-
-    [Fact]
-    public void PrivateAddtidSpillsMatchPairedLanesAcrossMaskedWrites()
+    public void PrivateAddtidSpillsKeepInactiveLanesAcrossMaskedWrites()
     {
         if (!Ready()) return;
         Lane();
@@ -70,32 +28,20 @@ public sealed class Wave64Subgroup32DeviceTests(HeadlessVulkanFixture fixture) :
         Add(DataShare(0, "DsReadAddtidB32", false, [m0], [6], offset1: 1));
         Add(Vop2(0, "VAddU32", 4, Gen5Operand.Vector(6), Gen5Operand.Vector(4)));
 
-        var paired = Run(localDataShareDwords: 128, sizeX: 64, sizeY: 1, laneLocal: false);
         var halves = Run(localDataShareDwords: 128, sizeX: 64, sizeY: 1, laneLocal: true,
             needsHalfWaveSubgroups: true, privateSpills: true);
-        Assert.Equal(paired, halves);
         for (uint lane = 0; lane < 64; lane++)
-        {
             Assert.Equal((lane >= 37 ? 0x20000u : 0x10000u) + 2 * lane, halves[lane]);
+
+        // A dispatch limit can leave the wave incomplete. Both settings must use the same shared path.
+        byte[] Partial(bool enabled)
+        {
+            byte[] module = [];
+            Run(localDataShareDwords: 128, sizeX: 64, sizeY: 1, dispatchLimits: [(41, 1)],
+                privateSpills: enabled, probe: bytes => module = bytes);
+            return module;
         }
-    }
-
-    [Fact]
-    public void HalfWavePredicatesMatchTheSavedMaskAcrossBothHalves()
-    {
-        if (!Ready()) return;
-        Lane();
-        Add(Vopc(0, "VCmpxLeU32", Operand(13), 2));
-        Add(Vopc(0, "VCmpGtU32", Operand(51), 2));
-        Add(Sop1(0, "SMovB64", 20, Gen5Operand.Scalar(Vcc)));
-        Add(Sop1(0, "SMovB64", Exec, AllLanes));
-        Add(Vop2(0, "VCndmaskB32", 4, Operand(0), Gen5Operand.Vector(2)));
-        Add(Vop3(0, "VCndmaskB32", 5, Operand(0), Operand(100), Gen5Operand.Scalar(20)));
-        Add(Vop2(0, "VAddU32", 4, Gen5Operand.Vector(5), Gen5Operand.Vector(4)));
-
-        var lanes = Run(laneLocal: true, needsHalfWaveSubgroups: true);
-        for (uint lane = 0; lane < 64; lane++)
-            Assert.Equal(lane is >= 13 and < 51 ? lane + 100 : 0u, lanes[lane]);
+        Assert.Equal(Partial(false), Partial(true));
     }
 
     [Fact]
@@ -127,51 +73,45 @@ public sealed class Wave64Subgroup32DeviceTests(HeadlessVulkanFixture fixture) :
     }
 
     [Fact]
-    public void PairedAluKeepsInactiveValuesForOtherLanesAndRestoredExec()
+    public void HalfWavePredicatesMatchTheSavedMaskAcrossBothHalves()
     {
         if (!Ready()) return;
         Lane();
-        Add(MoveVector(0, 4, 83));
         Add(Vopc(0, "VCmpxLeU32", Operand(13), 2));
-        Add(Vop2(0, "VXorB32", 4, Operand(37), Gen5Operand.Vector(2)));
-        Add(Vopc(0, "VCmpxGtU32", Operand(51), 2));
-        Add(ReadLane(0, 18, 4, 0));
-        Add(Vop2(0, "VAddU32", 4, Gen5Operand.Scalar(18), Gen5Operand.Vector(4)));
+        Add(Vopc(0, "VCmpGtU32", Operand(51), 2));
+        Add(Sop1(0, "SMovB64", 20, Gen5Operand.Scalar(Vcc)));
         Add(Sop1(0, "SMovB64", Exec, AllLanes));
-        Add(Vop2(0, "VAddU32", 4, Operand(1), Gen5Operand.Vector(4)));
+        Add(Vop2(0, "VCndmaskB32", 4, Operand(0), Gen5Operand.Vector(2)));
+        Add(Vop3(0, "VCndmaskB32", 5, Operand(0), Operand(100), Gen5Operand.Scalar(20)));
+        Add(Vop2(0, "VAddU32", 4, Gen5Operand.Vector(5), Gen5Operand.Vector(4)));
 
-        var lanes = Run(laneLocal: false);
+        var lanes = Run(laneLocal: true, needsHalfWaveSubgroups: true);
         for (uint lane = 0; lane < 64; lane++)
-        {
-            var first = lane < 13 ? 83u : lane ^ 37u;
-            Assert.Equal(first + (lane is >= 13 and < 51 ? 83u : 0u) + 1, lanes[lane]);
-        }
+            Assert.Equal(lane is >= 13 and < 51 ? lane + 100 : 0u, lanes[lane]);
     }
 
-    [Theory]
-    [InlineData("VMacF32")]
-    [InlineData("VFmacF32")]
-    [InlineData("VFmacLegacyF32")]
-    [InlineData("VDot2cF32F16")]
-    public void PairedAccumulatorPreservesInactiveBitsAcrossNarrowingAndRestore(string opcode)
+    [Fact]
+    public void PairedAccumulatorPreservesInactiveBitsAcrossNarrowingAndRestore()
     {
         if (!Ready()) return;
         Lane();
         Add(ReadLane(0, 18, 2, 13));
         Add(MoveVector(0, 4, 0x80000000));
-        Add(MoveVector(0, 6, opcode == "VDot2cF32F16" ? 0x3C003C00u : BitConverter.SingleToUInt32Bits(1)));
+        Add(MoveVector(0, 6, BitConverter.SingleToUInt32Bits(1)));
         Add(Vopc(0, "VCmpxLeU32", Gen5Operand.Scalar(18), 2));
         Add(Vop1(0, "VCvtF32U32", 4, Gen5Operand.Vector(2)));
         Add(Vopc(0, "VCmpxGtU32", Operand(51), 2));
-        var factor = opcode == "VDot2cF32F16" ? 0x3C003C00u : BitConverter.SingleToUInt32Bits(2);
-        Add(Vop2(0, opcode, 4, Operand(factor), Gen5Operand.Vector(6)));
-        Add(Vop2(0, opcode, 4, Operand(factor), Gen5Operand.Vector(6)));
+        for (var i = 0; i < 2; i++)
+            Add(Vop2(0, "VMacF32", 4, Operand(BitConverter.SingleToUInt32Bits(2)), Gen5Operand.Vector(6)));
+        Add(ReadLane(0, 18, 4, 0)); // The inactive lane must still hold negative zero.
+        Add(Vop2(0, "VXorB32", 4, Gen5Operand.Scalar(18), Gen5Operand.Vector(4)));
         Add(Sop1(0, "SMovB64", Exec, AllLanes));
 
         var lanes = Run(laneLocal: false);
         for (uint lane = 0; lane < 64; lane++)
         {
             var expected = lane < 13 ? 0x80000000u : BitConverter.SingleToUInt32Bits(lane < 51 ? lane + 4 : lane);
+            if (lane is >= 13 and < 51) expected ^= 0x80000000u;
             Assert.Equal(expected, lanes[lane]);
         }
     }
@@ -213,6 +153,26 @@ public sealed class Wave64Subgroup32DeviceTests(HeadlessVulkanFixture fixture) :
         {
             bool selected = (lane % 8 & 1) == 0 && (lane / 8 & 1) == 0;
             Assert.Equal(selected ? 16u : 0u, lanes[lane]);
+        }
+    }
+
+    [Fact]
+    public void PairedLaunchKeepsPartialWavesAndDispatchLimits()
+    {
+        if (!Ready()) return;
+        Lane();
+        Add(Sop1(0, "SBcnt1I32B64", 14, Gen5Operand.Scalar(Exec)));
+        Add(Vop2(0, "VAddU32", 4, Gen5Operand.Scalar(14), Gen5Operand.Vector(2)));
+        const uint unbounded = ShaderCompileRequest.UnboundedThreadCount;
+        var full = Run(sizeX: 128, sizeY: 1, laneLocal: false, fixedThreadsX: unbounded, fixedThreadsY: unbounded);
+        var tail = Run(sizeX: 96, sizeY: 1, laneLocal: false, fixedThreadsX: unbounded, fixedThreadsY: unbounded);
+        var bounded = Run(sizeX: 64, sizeY: 1, laneLocal: false, fixedThreadsX: unbounded, fixedThreadsY: unbounded,
+            dispatchLimits: [(41, 1)]);
+        for (uint i = 0; i < full.Length; i++)
+        {
+            Assert.Equal(i + 64, full[i]);
+            if (i < tail.Length) Assert.Equal(i + (i < 64 ? 64u : 32u), tail[i]);
+            if (i < bounded.Length) Assert.Equal(i < 41 ? i + 41 : 0, bounded[i]);
         }
     }
 

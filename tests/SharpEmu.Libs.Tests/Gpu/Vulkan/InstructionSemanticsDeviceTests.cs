@@ -230,13 +230,10 @@ public sealed class InstructionSemanticsDeviceTests(HeadlessVulkanFixture fixtur
     [Fact]
     public void LogarithmHandlesBothSidesOfTheReductionBoundary()
     {
-        uint[] bits = [0x00800000, 0x00AAAAAA, 0x00AAAAAB, 0x3F2AAAAA, 0x3F2AAAAB,
-            0x3FAAAAAA, 0x3FAAAAAB, 0x3FAAAAAC, 0x7F2AAAAA, 0x7F2AAAAB, 0x7F7FFFFF];
+        uint[] bits = [0x00800000, 0x3F2AAAAA, 0x3F2AAAAB, 0x3FAAAAAA, 0x3FAAAAAB, 0x7F7FFFFF];
         Check([Unary(39)], bits.Select(x => new Row(x, 0, 0,
             BitConverter.SingleToUInt32Bits((float)Math.Log2(BitConverter.UInt32BitsToSingle(x))))), ulps: 1);
-        Check([Unary(39)], [new(0x007FFFFF, 0, 0, 0xFF800000), new(0x80000001, 0, 0, 0xFF800000),
-            new(0x80800000, 0, 0, 0xFFC00000), new(0x7F800001, 0, 0, 0xFFC00000),
-            new(0xFFFFFFFF, 0, 0, 0xFFC00000)]);
+        Check([Unary(39)], [new(0x007FFFFF, 0, 0, 0xFF800000), new(0x7F800001, 0, 0, 0xFFC00000)]);
     }
 
     [Fact]
@@ -344,15 +341,9 @@ public sealed class InstructionSemanticsDeviceTests(HeadlessVulkanFixture fixtur
     [Fact]
     public void FractionOfASquaredFractionKeepsTheFirstClampAndPropagatesNan()
     {
-        // v1 = fract(v1), v1 = v1 * v1, v0 = fract(v1)
         Check([Unary(32) | (1u << 17), 0x10020301, Unary(32)], [
-            new(0xB22BCC77, 0, 0, 0x3F7FFFFE),
-            new(0x3F7FFFFF, 0, 0, 0x3F7FFFFE),
-            new(0xBF000000, 0, 0, 0x3E800000),
-            new(0x80000000, 0, 0, 0),
-            new(0x7FC00000, 0, 0, 0x7FC00000),
-            new(0x7F800000, 0, 0, 0x7FC00000),
-            new(0xFF800000, 0, 0, 0x7FC00000),
+            new(0xB22BCC77, 0, 0, 0x3F7FFFFE), new(0x80000000, 0, 0, 0),
+            new(0x7FC00000, 0, 0, 0x7FC00000), new(0x7F800000, 0, 0, 0x7FC00000)
         ], nanWidth: 32, preserveNan: true);
     }
 

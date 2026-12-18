@@ -19,8 +19,10 @@ namespace SharpEmu.Libs.Tests.VideoOut;
 
 public sealed class VulkanPipelineBinaryTests(HeadlessVulkanFixture fixture) : IClassFixture<HeadlessVulkanFixture>
 {
-    [Fact]
-    public unsafe void SharedComputeBinaryDispatchesWithTheSameBitsAfterReleasingCapture()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public unsafe void SharedComputeBinaryDispatchesWithTheSameBitsAfterReleasingCapture(bool queued)
     {
         using var vulkan = HeadlessVulkan.TryCreate(pipelineBinaries: true);
         if (!GatePrerequisites.Ready(vulkan)) return;
@@ -37,13 +39,16 @@ public sealed class VulkanPipelineBinaryTests(HeadlessVulkanFixture fixture) : I
             vulkan.Vk.GetPhysicalDeviceProperties(vulkan.Physical, out var properties);
             presenter.SetField("_physicalDeviceVendorId", properties.VendorID);
             presenter.InvokeMethod("InitializePipelineBinaries", directory.FullName);
-            presenter.SetField("_pipelineBinarySlowMilliseconds", 0.0);
+            presenter.SetField("_pipelineBinarySlowMilliseconds", queued ? double.MaxValue : 0.0);
+            presenter.SetField("_queueFastPipelineBinaries", queued);
             presenter.SetField("_sharedPipelineBinaryBytes", 1);
             var release = OperatingSystem.IsWindows() && properties.VendorID == 0x10de;
             Run(); // Initial compile and capture.
             Assert.Equal(0, presenter.GetField<int>("_releasedImports"));
             Run();
             Assert.Equal(release ? 1 : 0, presenter.GetField<int>("_releasedImports"));
+            presenter.GetField<SharpEmu.Libs.VideoOut.PipelineBinaryWrites>("_pipelineBinaryWrites").Finish();
+            Assert.Single(directory.GetFiles("*.bin"));
             Run();
             Assert.Equal(2, presenter.GetField<int>("_pipelineBinaryLoads"));
             Assert.Equal(release ? 2 : 0, presenter.GetField<int>("_releasedImports"));
@@ -294,43 +299,6 @@ public sealed class VulkanPipelineBinaryTests(HeadlessVulkanFixture fixture) : I
             presenter.SetField("_device", harnessDevice);
             device.Dispose();
             if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
-        }
-    }
-
-    [Fact]
-    public void AQueuedComputeBuildIsReusableBeforeAndAfterTheWriterFinishes()
-    {
-        using var vulkan = HeadlessVulkan.TryCreate(pipelineBinaries: true);
-        if (!GatePrerequisites.Ready(vulkan)) return;
-        var directory = Directory.CreateTempSubdirectory("SharpEmuQueued");
-        try
-        {
-            using var compute = new ComputeObjects(vulkan.Vk, vulkan.Device, workGroupWidth: 23);
-            for (var pass = 0; pass < 2; pass++)
-            {
-                using var presenter = new PresenterUnderTest(vulkan);
-                presenter.InvokeMethod("InitializePipelineBinaries", directory.FullName);
-                presenter.SetField("_pipelineBinarySlowMilliseconds", double.MaxValue);
-                presenter.SetField("_queueFastPipelineBinaries", true);
-                presenter.SetField("_sharedPipelineBinaryBytes", 1);
-                try
-                {
-                    compute.Build(presenter);
-                    compute.Build(presenter);
-                    Assert.Equal(1 + pass, presenter.GetField<int>("_pipelineBinaryLoads"));
-                }
-                finally
-                {
-                    presenter.GetField<SharpEmu.Libs.VideoOut.PipelineBinaryWrites>("_pipelineBinaryWrites").Finish();
-                }
-
-                Assert.Single(directory.GetFiles("*.bin"));
-                Assert.Equal(1 - pass, presenter.GetField<int>("_pipelineBinaryStores"));
-            }
-        }
-        finally
-        {
-            directory.Delete(recursive: true);
         }
     }
 

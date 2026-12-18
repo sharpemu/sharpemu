@@ -18,28 +18,6 @@ namespace SharpEmu.Libs.Tests.VideoOut;
 [Collection(SchedulingStateCollection.Name)]
 public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : IClassFixture<HeadlessVulkanFixture>
 {
-    [Fact]
-    public void TrimmingConsumedUnitsKeepsPendingCallsAndSlicesInOrderAcrossBatches()
-    {
-        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
-        using var presenter = new PresenterUnderTest(fixture.Vulkan!);
-        presenter.Run(() =>
-        {
-            using var cutter = new Cutter(presenter);
-            for (var i = 0; i < 512; i++)
-            {
-                var position = i;
-                cutter.Call(() => cutter.Executed.Add(position));
-            }
-            for (var i = 512; i < 544; i++) cutter.Add(i);
-            cutter.Call(() => cutter.Executed.Add(544));
-            Assert.Equal(128, cutter.Run(128));
-            Assert.Equal(256, cutter.Run(256));
-            Assert.Equal(161, cutter.Run());
-            Assert.Equal(Enumerable.Range(0, 545), cutter.Executed);
-        });
-    }
-
     private sealed record Marker(int Position, bool Dispatch = false) : AgcExports.DeferredWork
     {
         public override bool IsDispatch => Dispatch;
@@ -160,6 +138,15 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
             Assert.Equal(new[] { 8 }, cutter.Cut().Select(slice => slice.Count));
             Assert.Equal(48, cutter.Run());
             Assert.Equal(Enumerable.Range(0, 48), cutter.Executed);
+
+            // Trimming earlier batches must leave later slices and calls in order.
+            foreach (var i in Enumerable.Range(48, 512)) cutter.Call(() => cutter.Executed.Add(i));
+            for (var i = 560; i < 592; i++) cutter.Add(i);
+            cutter.Call(() => cutter.Executed.Add(592));
+            Assert.Equal(128, cutter.Run(128));
+            Assert.Equal(256, cutter.Run(256));
+            Assert.Equal(161, cutter.Run());
+            Assert.Equal(Enumerable.Range(0, 593), cutter.Executed);
         });
     }
 

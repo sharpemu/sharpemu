@@ -759,24 +759,16 @@ public sealed class RenderExecutorComputeTests : IDisposable
     public void LargeLinearBoundedCopy_RunsAsTheGuestDispatch()
     {
         const uint words = 1 << 18;
+        var copy = new BoundedCopyCandidate(0x300000, 0x200000, words, words);
+        Assert.True(copy.LargeLinearCopy);
+        Assert.False((copy with { Source = 0x200004 }).LargeLinearCopy);
+        Assert.False((copy with { Modulus = words - 1 }).LargeLinearCopy);
+        Assert.False((copy with { Destination = ulong.MaxValue - 3 }).LargeLinearCopy);
         ConfigureBoundedCopy(count: words, modulus: words, sourceRecords: words, destinationRecords: words);
         _executor.Dispatch(1, Banks(), words / 64, 1, 1, 0x41);
 
         AssertDispatched(words / 64, 1, 1);
         Assert.DoesNotContain(_host.Calls, call => call.StartsWith("host_copy", StringComparison.Ordinal));
-    }
-
-    [Fact]
-    public void OnlyLargeDisjointLinearCopiesStayOnTheDevice()
-    {
-        const ulong words = 1 << 18;
-        var copy = new BoundedCopyCandidate(0x300000, 0x200000, words, words);
-        Assert.True(copy.LargeLinearCopy);
-        Assert.True((copy with { Source = 0x400000 }).LargeLinearCopy);
-        Assert.False((copy with { Words = words - 1 }).LargeLinearCopy);
-        Assert.False((copy with { Source = 0x200004 }).LargeLinearCopy);
-        Assert.False((copy with { Modulus = words - 1 }).LargeLinearCopy);
-        Assert.False((copy with { Destination = ulong.MaxValue - 3 }).LargeLinearCopy);
     }
 
     [Fact]

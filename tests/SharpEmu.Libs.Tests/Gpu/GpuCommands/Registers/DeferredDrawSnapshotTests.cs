@@ -12,24 +12,6 @@ namespace SharpEmu.Libs.Tests.Gpu.GpuCommands.Registers;
 
 public sealed class DeferredDrawSnapshotTests
 {
-    [Fact]
-    public void RetiringTheShellLeavesTheDrawIntactAndRebindsEveryBank()
-    {
-        var live = Banks();
-        var shell = live.Snapshot();
-        var draw = shell.Context;
-        shell.ReleaseSnapshotReferences();
-        Assert.Null(shell.Context);
-        Assert.Same(draw, live.Context);
-        var next = Banks();
-        Assert.Same(shell, next.Snapshot(shell));
-        Assert.Same(next.Context, shell.Context);
-        Assert.Same(next.UserConfig, shell.UserConfig);
-        Assert.Same(next.Shader.Vertex, shell.Shader.Vertex);
-        Assert.Same(next.Shader.Pixel, shell.Shader.Pixel);
-        Assert.Same(next.Shader.Compute, shell.Shader.Compute);
-    }
-
     private static RegisterBanks Banks() => new(static message => new InvalidOperationException(message));
 
     private static void Scalars(RegisterBanks banks, uint offset, uint word)
@@ -85,6 +67,15 @@ public sealed class DeferredDrawSnapshotTests
         overflow.CaptureBanks(live, ref full);
         Assert.Same(live.Shader.Vertex, overflow.Banks.Shader.Vertex);
         Assert.Equal(AgcExports.DeferredDraw.MaxOwnedSnapshots, full);
+
+        var draw = ordinary.Context;
+        ordinary.ReleaseSnapshotReferences();
+        Assert.Null(ordinary.Context);
+        Assert.Same(draw, live.Context);
+        var next = Banks();
+        Assert.Same(ordinary, next.Snapshot(ordinary));
+        Assert.Same(next.Context, ordinary.Context);
+        Assert.Same(next.Shader.Pixel, ordinary.Shader.Pixel);
     }
 
     [Fact]

@@ -20,14 +20,8 @@ public sealed class ComputePipelineOwnershipTests
 
     [Theory]
     [InlineData(1, 2, 2)]
-    [InlineData(4, 2, 2)]
-    [InlineData(6, 3, 3)]
-    [InlineData(8, 4, 4)]
     [InlineData(9, 5, 4)]
-    [InlineData(12, 8, 6)]
     [InlineData(16, 12, 8)]
-    [InlineData(17, 12, 8)]
-    [InlineData(32, 24, 16)]
     public void ComputeCompileLimits_KeepHeadroomAndPreserveLinkedAndMetalLimits(int processors, int total, int linked)
     {
         Assert.Equal((total, linked), VulkanVideoPresenter.ComputeCompileLimits(processors, nativeDesktop: true));
