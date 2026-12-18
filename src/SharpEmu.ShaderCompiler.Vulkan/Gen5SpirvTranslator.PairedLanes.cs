@@ -451,7 +451,8 @@ public static partial class Gen5SpirvTranslator
             // The lanes of a guest wave complete their LDS accesses in order, so a lane may read what another lane
             // of its wave just wrote without a barrier. The invocations of a host subgroup are not in lockstep: as
             // the emulated lowering does, separate writes from the next reads, reads from the next writes, and end
-            // every block that touched LDS with a barrier. A group of one wave waits for the whole group.
+            // every block that touched LDS with a barrier. A group of one wave waits for the whole group. LDS atomics are
+            // left unordered against the reads and writes around them, as in the emulated lowering.
             private int _sharedMemoryPhase;
 
             public void BeginBlock() => _sharedMemoryPhase = 0;
