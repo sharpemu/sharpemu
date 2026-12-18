@@ -514,6 +514,8 @@ public sealed class BindlessHeapTests
     public void APackedViewsElementsAreTheDescriptorsItsReadsReach(uint immediate, uint records)
     {
         var heap = new BindlessHeapDescriptor(false, 0x20_1353_3780, records, 0, immediate);
+        // A run is re-keyed from its key (BindlessHeapViewTable.Move, Unkey): the key's own key is itself.
+        Assert.Equal(heap.ViewKey, heap.ViewKey.ViewKey);
         var view = HeapView.Of(heap, first: 1706, records: 33);
         for (var key = 0u; key < 4 * BindlessHeap.ImageRecordBytes; key += BindlessHeap.ImageRecordBytes)
         {
