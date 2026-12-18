@@ -512,7 +512,7 @@ internal static unsafe partial class VulkanVideoPresenter
             if (!_worker && memo.ProvenGeneration == proofGeneration && memo.ProvenCollection == proofCollection &&
                 proofTick - memo.ProvenTick < ProvenMemoTicks)
             {
-                if (RenderPhaseProfile.Enabled) Interlocked.Increment(ref _stageMemoProven);
+                Interlocked.Increment(ref _stageMemoProven);
                 return true;
             }
 

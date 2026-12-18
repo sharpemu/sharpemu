@@ -79,8 +79,7 @@ public sealed unsafe partial class RenderHostDeviceTests
         var proven = PresenterUnderTest.RecordingHostType.GetField("_stageMemoProven", BindingFlags.Static | BindingFlags.NonPublic)!;
         var before = (long)proven.GetValue(null)!;
         Assert.Equal(first, BindOneImage(presenter, program, words, 0x1000));
-        // The proof is counted only while profiling.
-        Assert.Equal(before + (SharpEmu.Libs.VideoOut.RenderPhaseProfile.Enabled ? 1 : 0), (long)proven.GetValue(null)!);
+        Assert.Equal(before + 1, (long)proven.GetValue(null)!);
         Assert.Empty(fatal.Messages);
         presenter.Harness.Shutdown();
     }
