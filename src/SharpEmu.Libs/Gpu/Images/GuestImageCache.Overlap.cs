@@ -906,6 +906,9 @@ public sealed partial class GuestImageCache
         return replacementImageIdentifier;
     }
 
+    private static bool CanHoldStencilPlane(CachedImage image) =>
+        image.Description.PixelFormat is Format.Undefined or Format.R8Uint or Format.R8Unorm;
+
     private ResourceSlotIdentifier AssociateStencilRange(ResourceSlotIdentifier depthImageIdentifier, GuestSpan stencil, bool restoreNativeStencil = false)
     {
         if (!ImageDescription.IsValidRange(stencil))
@@ -926,7 +929,7 @@ public sealed partial class GuestImageCache
         foreach (var imageIdentifier in FindImagesInRange(stencil.Address, stencil.Size, pageOverlap: false))
         {
             var owner = _slots.TryGet(imageIdentifier);
-            if (owner != null && !owner.Description.IsDepth && owner.Description.Data == stencil &&
+            if (owner != null && CanHoldStencilPlane(owner) && owner.Description.Data == stencil &&
                 (owner.Description.Extent.Equals(depth.Description.Extent) || owner.HoldsSplitStencil &&
                     owner.Description.Extent.Width == depth.Description.Extent.Width && owner.Description.Extent.Height <= depth.Description.Extent.Height &&
                     owner.Description.Resources.Layers == depth.Description.Resources.Layers))
