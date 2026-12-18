@@ -50,6 +50,7 @@ internal static unsafe partial class VulkanVideoPresenter
             if (endsFrame)
             {
                 _meshIndexGroups?.Update();
+                _meshLocalDataPool?.TouchResidency();
             }
         }
 

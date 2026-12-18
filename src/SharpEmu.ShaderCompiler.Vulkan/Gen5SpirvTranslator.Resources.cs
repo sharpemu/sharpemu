@@ -2160,7 +2160,7 @@ public static partial class Gen5SpirvTranslator
 
             var canShare = addressSpace is FlatAddressSpace.Shared or FlatAddressSpace.SharedOrPrivate;
             var canPrivate = addressSpace is FlatAddressSpace.Private or FlatAddressSpace.SharedOrPrivate;
-            if (canShare && _lds == 0 && _ldsSpillBase == 0)
+            if (canShare && _lds == 0 && _ldsSpillBase == 0 && _meshLocalDataSlot == 0)
             {
                 error = "a shared flat aperture access has no LDS storage";
                 return false;

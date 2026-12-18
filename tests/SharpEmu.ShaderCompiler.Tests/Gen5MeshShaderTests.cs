@@ -157,6 +157,45 @@ public sealed class Gen5MeshShaderTests
         ValidateWithInstalledSdk(indexedTask);
     }
 
+    [Theory]
+    [InlineData(64u, 64u, 32u)]
+    [InlineData(32u, 32u, 32u)]
+    public void AMeshProgramKeepsItsLocalDataInThePool(uint waveSize, uint localSize, uint hostSubgroupSize)
+    {
+        var instructions = AllocatingMeshProgram().Instructions;
+        Gen5ShaderInstruction[] shared =
+        [
+            new(0, Gen5ShaderEncoding.Ds, "DsWriteB32", [0, 0], [Gen5Operand.Vector(5), Gen5Operand.Vector(5)], [], new Gen5DataShareControl(0, 0, false)),
+            new(8, Gen5ShaderEncoding.Sopp, "SBarrier", [0], [], [], null),
+            new(12, Gen5ShaderEncoding.Ds, "DsReadB32", [0, 0], [Gen5Operand.Vector(5)], [Gen5Operand.Vector(6)], new Gen5DataShareControl(0, 0, false)),
+        ];
+        var program = new Gen5ShaderProgram(0, [.. shared, .. instructions.Select(instruction => instruction with { Pc = instruction.Pc + 20 })]);
+        var (plan, resources, layout) = ResourceTestProgram.Prepare(program, ShaderStage.Mesh, userDataCount: 0);
+        byte[] Compile(BindingLayout bindings)
+        {
+            var request = new ShaderCompileRequest(plan, resources, bindings)
+            {
+                WaveSize = waveSize, LocalSizeX = localSize,
+                Mesh = new MeshShaderConfiguration(localSize, 16, 0, 8, 24, 3968, DeviceSubgroupLaneCount: hostSubgroupSize),
+            };
+            Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+            return shader.Spirv;
+        }
+
+        var pooled = Compile(BindingLayout.Allocate(resources.Info, layout.UserDataRegisters, false, false, false,
+            usesMeshDrawParameters: true, usesMeshLocalDataPool: true));
+        ValidateWithInstalledSdk(pooled);
+        bool DeclaresLocalData(byte[] spirv)
+        {
+            var module = ReadInstructions(spirv);
+            var constants = Constants(module);
+            return module.Any(instruction => instruction.Op == SpirvOp.TypeArray && constants.TryGetValue(instruction.Operands[2], out var length) && length == 3968);
+        }
+
+        Assert.True(DeclaresLocalData(Compile(layout)));
+        Assert.False(DeclaresLocalData(pooled));
+    }
+
     // An allocating mesh program with a position and a primitive export.
     private static Gen5ShaderProgram AllocatingMeshProgram() => new(0,
     [

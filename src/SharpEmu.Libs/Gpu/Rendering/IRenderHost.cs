@@ -223,6 +223,9 @@ public interface IRenderHost
         return false;
     }
 
+    // The address of the MeshLocalDataPool buffer, in units of its alignment.
+    uint GetMeshLocalDataPool() => throw new NotSupportedException("The renderer has no local data pool for mesh programs.");
+
     bool SupportsIndirectMeshDraw => false;
 
     IIndirectMeshDraw PrepareIndirectMeshDraw(in IndirectMeshDrawRequest request) =>

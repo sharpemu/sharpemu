@@ -375,7 +375,7 @@ public static partial class Gen5SpirvTranslator
                 _module.AddStatement(SpirvOp.Branch, _meshBlockMerge);
                 _module.AddLabel(_meshBlockMerge);
             }
-            _module.AddStatement(SpirvOp.ControlBarrier, UInt(3), UInt(2), UInt(0x108));
+            _module.AddStatement(SpirvOp.ControlBarrier, UInt(3), UInt(2), UInt(0x8 | LdsMemorySemantics));
             if (_directMeshBlocks || _convergedMeshDispatch) BeginMeshBlockSelection();
         }
 
@@ -518,6 +518,7 @@ public static partial class Gen5SpirvTranslator
             }
             if (_pairedMeshLanes) SelectMeshHalf(0);
             EmitWave64Barrier();
+            if (_meshLocalDataSlot != 0) SelectMeshLocalDataSlot();
         }
 
         private void InitializeMeshLaneState()
@@ -535,6 +536,7 @@ public static partial class Gen5SpirvTranslator
             {
                 Store(MeshArrayElement(_meshAllocation, _uintType, UInt(0), SpirvStorageClass.Workgroup), UInt(0));
                 Store(MeshArrayElement(_meshAllocation, _uintType, UInt(1), SpirvStorageClass.Workgroup), UInt(0));
+                if (_meshLocalDataSlot != 0 && _logicalHalf == 0) AcquireMeshLocalDataSlot();
             });
             if (_meshLayerViewportValues != 0)
             {
@@ -846,6 +848,7 @@ public static partial class Gen5SpirvTranslator
         private void CommitMeshOutputs()
         {
             EmitWave64Barrier();
+            if (_meshLocalDataSlot != 0) ReleaseMeshLocalDataSlot();
             var mesh = _request.Mesh!.Value;
             var vertices = Load(_uintType, MeshArrayElement(_meshAllocation, _uintType,
                 UInt(0), SpirvStorageClass.Workgroup));

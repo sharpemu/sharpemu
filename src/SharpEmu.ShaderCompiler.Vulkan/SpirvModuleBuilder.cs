@@ -147,6 +147,7 @@ public enum SpirvOp : ushort
     ControlBarrier = 224,
     MemoryBarrier = 225,
     AtomicLoad = 227,
+    AtomicStore = 228,
     AtomicExchange = 229,
     AtomicCompareExchange = 230,
     AtomicIIncrement = 232,

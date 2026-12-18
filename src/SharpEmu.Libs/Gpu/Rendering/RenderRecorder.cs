@@ -740,13 +740,14 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             }
 
             // The programs may be kept for other draws: the mesh parameters of this draw go on a copy.
+            var localDataPool = vertexInput.Stage.Program is { Bindings.UsesMeshLocalDataPool: true } ? _host.GetMeshLocalDataPool() : 0;
             var meshStage = vertexInput.Stage with
             {
-                MeshDraw = indirectMesh is null
+                MeshDraw = (indirectMesh is null
                     ? new MeshDrawParameters(indexGroups.GroupCount != 0 ? meshInput.Geometry.SharedVertexCapacity | (meshInput.Geometry.SharedPrimitiveCapacity << 16) : meshVertexCount,
                         firstVertex, emission.FirstInstance, indexElementSize, indexAddress,
                         MeshInstancePacking.InstancesPerGroup(meshInput.Geometry, meshVertexCount, draw.InstanceCount) > 1 ? draw.InstanceCount : 0)
-                    : new MeshDrawParameters(0, 0, 0, uint.MaxValue, indirectMesh.ParametersAddress),
+                    : new MeshDrawParameters(0, 0, 0, uint.MaxValue, indirectMesh.ParametersAddress)) with { LocalDataPool = localDataPool },
             };
             vertexInput = vertexInput.WithoutStage();
             vertexInput.Stage = meshStage;

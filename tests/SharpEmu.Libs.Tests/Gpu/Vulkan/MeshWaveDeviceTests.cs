@@ -491,8 +491,11 @@ public sealed class MeshWaveDeviceTests(HeadlessVulkanFixture fixture) : IClassF
 
     // The thread group shares its LDS, so the lanes of a mesh shader that OR their own bit into one word must all be seen
     // afterwards: a triangle marks itself in the mask of each of its vertices this way.
-    [Fact]
-    public void MeshLanesAccumulateBitsInOneSharedWord()
+    // With the local data share in the pool's buffer, the groups that run together keep apart and every slot is free afterwards.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MeshLanesAccumulateBitsInOneSharedWord(bool pooled)
     {
         var vulkan = fixture.Vulkan;
         if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
@@ -521,6 +524,11 @@ public sealed class MeshWaveDeviceTests(HeadlessVulkanFixture fixture) : IClassF
         Add(BufferAccess(0, "BufferStoreDword", 8, vectorData: 10, offsetEnabled: true, vectorAddress: 7));
         Add(EndProgram(0));
         var (plan, resources, layout) = Prepare(Program([.. instructions]), ShaderStage.Mesh);
+        if (pooled)
+        {
+            layout = BindingLayout.Allocate(resources.Info, layout.UserDataRegisters, false, false, false, usesMeshDrawParameters: true, usesMeshLocalDataPool: true);
+        }
+
         var request = new ShaderCompileRequest(plan, resources, layout)
         {
             WaveSize = 64, LocalSizeX = 64,
@@ -529,15 +537,27 @@ public sealed class MeshWaveDeviceTests(HeadlessVulkanFixture fixture) : IClassF
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
         using var harness = new ImageTestHarness(vulkan);
         using var runner = new LayoutComputeRunner(harness, request, shader.Spirv);
+        using var pool = new GpuBuffer(vulkan.DeviceInfo, harness.Scheduler, GpuBufferUsage.DeviceLocal, 0, GpuBuffer.AddressedFlags, MeshLocalDataPool.Size + 65536);
+        harness.Run(() => pool.Fill(0, pool.Size, uint.MaxValue));
+        var poolAddress = (pool.DeviceAddress + 65535) & ~65535UL;
+        var poolOffset = poolAddress - pool.DeviceAddress;
+        harness.Run(() => pool.Fill(poolOffset, MeshLocalDataPool.DataOffset, 0));
         var output = runner.CreateBuffer(new byte[256]);
         var registers = new uint[256];
         registers[10] = 256;
         harness.Run(() => runner.Dispatch(registers,
             new Dictionary<DescriptorBindingKind, GpuBuffer[]> { [DescriptorBindingKind.Buffers] = [output] },
-            1, meshDrawParameters: [3, 0, 0, 0, 0, 0]));
+            pooled ? 64u : 1u, meshDrawParameters: pooled ? [3, 0, 0, 0, 0, 0, 0, (uint)(poolAddress >> MeshLocalDataPool.AddressShift)] : [3, 0, 0, 0, 0, 0]));
         var bytes = runner.ReadBack(output, 0, 256);
         for (var lane = 0; lane < 64; lane++)
             Assert.Equal(uint.MaxValue, BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(lane * 4)));
+        if (pooled)
+        {
+            var header = runner.ReadBack(pool, poolOffset, MeshLocalDataPool.DataOffset);
+            Assert.True(BinaryPrimitives.ReadUInt32LittleEndian(header) >= 64);
+            Assert.All(header[(int)MeshLocalDataPool.FlagsOffset..], value => Assert.Equal(0, value));
+        }
+
         harness.AssertNoValidationMessages();
     }
 }

@@ -215,6 +215,7 @@ public readonly record struct ShaderStageResources(ShaderProgramInfo? Program, R
         shaderData[offset + 4] = (uint)draw.IndexAddress;
         shaderData[offset + 5] = (uint)(draw.IndexAddress >> 32);
         shaderData[offset + 6] = draw.PackedInstanceCount;
+        if (layout.UsesMeshLocalDataPool) shaderData[(int)layout.MeshLocalDataPoolDword] = draw.LocalDataPool;
     }
 }
 
@@ -226,7 +227,10 @@ public readonly record struct MeshDrawParameters(
     uint FirstInstance,
     uint IndexElementSize,
     ulong IndexAddress,
-    uint PackedInstanceCount = 0);
+    uint PackedInstanceCount = 0)
+{
+    public uint LocalDataPool { get; init; }
+}
 
 // The vertex buffer words of one fetch slot as the vertex program declares them.
 public readonly record struct VertexInputBuffer(ulong Address, uint Stride, uint RecordCount, bool PerInstance = false)

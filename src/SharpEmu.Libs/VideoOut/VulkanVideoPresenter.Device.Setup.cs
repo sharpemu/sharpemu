@@ -819,6 +819,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     meshProperties.MaxMeshOutputComponents)
                 {
                     MaxPayloadAndSharedMemoryBytes = meshProperties.MaxMeshPayloadAndSharedMemorySize,
+                    FastSharedMemoryBytes = MeshLocalDataPools && _physicalDeviceVendorId == NvidiaVendorId ? NvidiaFastMeshSharedMemoryBytes : 0,
                     MaxClipDistances = properties.Limits.MaxClipDistances,
                     MaxCullDistances = properties.Limits.MaxCullDistances,
                     MaxCombinedClipAndCullDistances = properties.Limits.MaxCombinedClipAndCullDistances,

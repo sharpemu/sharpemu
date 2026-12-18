@@ -298,7 +298,7 @@ internal sealed unsafe class LayoutComputeRunner : IDisposable
         }
         if (layout.UsesMeshDrawParameters)
         {
-            if (meshDrawParameters is not { Length: 6 or 7 }) throw new InvalidOperationException("The mesh draw requires its parameters.");
+            if (meshDrawParameters is not { Length: >= 6 }) throw new InvalidOperationException("The mesh draw requires its parameters.");
             meshDrawParameters.CopyTo(shaderData, (int)layout.MeshDrawParametersDword);
         }
         if (layout.CallArgumentCount != 0)

@@ -68,6 +68,9 @@ public readonly record struct MeshShaderLimits(
     public uint MaxCullDistances { get; init; }
     public uint MaxCombinedClipAndCullDistances { get; init; }
     public uint MaxPayloadAndSharedMemoryBytes { get; init; } = MaxSharedMemoryBytes;
+
+    // More shared memory than this slows the device down; 0 when the amount does not matter.
+    public uint FastSharedMemoryBytes { get; init; }
 }
 
 // The host objects the shader and pipeline caches need: modules, pipelines, limits and guest readers.
