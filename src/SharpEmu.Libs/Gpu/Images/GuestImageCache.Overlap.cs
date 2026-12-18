@@ -939,9 +939,11 @@ public sealed partial class GuestImageCache
         return ResourceSlotIdentifier.Invalid;
     }
 
-    // An image of the other dimensional type beside the partner, filled from guest memory like any new image.
-    private ResourceSlotIdentifier InsertDimensionTwin(in ImageDescription description, CachedImage partner)
+    // An image of the other dimensional type beside the partner, filled from guest memory like any new image, or with the
+    // partner's contents when the GPU wrote the partner (guest memory does not hold them).
+    private ResourceSlotIdentifier InsertDimensionTwin(in ImageDescription description, ResourceSlotIdentifier partnerIdentifier)
     {
+        var partner = _slots[partnerIdentifier];
         if (partner.DimensionTwin is { } previous)
         {
             previous.DimensionTwin = null;
@@ -950,7 +952,13 @@ public sealed partial class GuestImageCache
         var twinIdentifier = InsertImage(description);
         var twin = _slots[twinIdentifier];
         twin.Uses = partner.Uses;
-        if (_bufferCache.HasGpuDirtyBytes(twin.Description.Data.Address, twin.Description.Data.Size))
+        if (partner.IsGpuModified || partner.IsBufferModified)
+        {
+            // As GrowImage fills its replacement; the twins are linked after the copy, which dates the twin's contents.
+            PopulateFromGuest(twinIdentifier, ImageRequest.Refresh(description, UploadRole(twin)), "dimension-twin");
+            CopyWholeImage(twinIdentifier, partnerIdentifier);
+        }
+        else if (_bufferCache.HasGpuDirtyBytes(twin.Description.Data.Address, twin.Description.Data.Size))
         {
             twin.MarkBufferModified();
         }

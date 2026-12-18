@@ -501,13 +501,12 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
                 var replacement = resolved.Description;
                 replacement.Type = request.View.Type is ImageViewType.Type1D or ImageViewType.Type1DArray
                     ? GuestImageType.Color1D : GuestImageType.Color2D;
-                // A texture read both as 1D and as 2D keeps an image of each type while both hold the guest's contents.
+                // A texture read both as 1D and as 2D keeps an image of each type, with the guest's contents or the GPU's.
                 // Replacing one with the other on every lookup recreated the image endlessly when both types were read.
-                result = request.Role == ImageRole.Texture && !resolved.IsGpuModified && !resolved.IsBufferModified &&
-                    !resolved.DimensionTwinStale
+                result = request.Role == ImageRole.Texture
                     ? FindDimensionTwin(candidates, resolved, request.View) is { IsValid: true } twin
                         ? twin
-                        : InsertDimensionTwin(replacement, resolved)
+                        : InsertDimensionTwin(replacement, result)
                     : GrowImage(replacement, result);
             }
             // A volume view needs a 3D image, and only a volume request makes one: an image made from any other request

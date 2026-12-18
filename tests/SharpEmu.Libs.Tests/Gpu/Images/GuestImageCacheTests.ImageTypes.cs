@@ -59,7 +59,7 @@ public sealed partial class GuestImageCacheTests
     [InlineData(false, true, 2u)]
     [InlineData(true, false, 2u)]
     [InlineData(true, true, 2u)]
-    public void SingletonImageTypeChangePreservesContentsAndRetiresOnlyAGpuWrittenBacking(
+    public void SingletonImageTypeChangePreservesContentsAndKeepsTheSourceImage(
         bool startWithTwoDimensions, bool gpuModified, uint layers)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
@@ -85,9 +85,9 @@ public sealed partial class GuestImageCacheTests
         var destinationIdentifier = harness.Acquire(ref destination);
         var destinationImage = harness.Image(destinationIdentifier);
         Assert.NotEqual(sourceIdentifier, destinationIdentifier);
-        // Guest contents keep the image of the other type beside the new one; GPU-written contents move into it.
-        Assert.Equal(!gpuModified, sourceImage.Registered);
-        Assert.Equal(gpuModified, sourceImage.Binding.NeedsRebind);
+        // The image of the other type is kept beside the new one, which starts with its guest or GPU-written contents.
+        Assert.True(sourceImage.Registered);
+        Assert.False(sourceImage.Binding.NeedsRebind);
         Assert.NotEqual(0ul, sourceImage.Backing.Handle.Handle);
         Assert.Equal(startWithTwoDimensions ? ImageType.Type1D : ImageType.Type2D, destinationImage.Backing.ImageType);
         Assert.True(destinationImage.SupportsViewType(destination.View));
@@ -97,13 +97,11 @@ public sealed partial class GuestImageCacheTests
         var expected = Enumerable.Range(0, (int)layers)
             .Select(layer => gpuModified ? deviceValue : guestValue + (uint)layer).ToArray();
         Assert.Equal(Bytes(expected), harness.ReadImageBytes(destinationImage));
-        Assert.Equal(gpuModified, sourceImage.Backing.Handle.Handle == 0);
         for (uint layer = 0; layer < layers; layer++)
             Assert.Equal(Bytes(guestValue + layer), harness.Read(address + layer * sliceSize, sizeof(uint)));
 
         var restoredIdentifier = harness.Acquire(ref source);
-        Assert.NotEqual(destinationIdentifier, restoredIdentifier);
-        Assert.Equal(!gpuModified, restoredIdentifier == sourceIdentifier);
+        Assert.Equal(sourceIdentifier, restoredIdentifier);
         Assert.Equal(Bytes(expected), harness.ReadImageBytes(harness.Image(restoredIdentifier)));
         harness.Shutdown();
     }
@@ -163,6 +161,54 @@ public sealed partial class GuestImageCacheTests
         Assert.True(harness.Image(secondIdentifier).Registered);
         Assert.Equal(Bytes(0x10203040u), harness.ReadImageBytes(harness.Image(firstIdentifier)));
         Assert.Equal(Bytes(0x10203040u), harness.ReadImageBytes(harness.Image(secondIdentifier)));
+        harness.Shutdown();
+    }
+
+    // A texture the GPU wrote (the game's 1x1 default texture: a 1D T# that a bindless table also reads through its 2D
+    // class) and that is then read as both types replaces its image once, not on every lookup.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void AGpuWrittenSingleRowTextureReadAsBothTypesIsNotRecreatedOnEveryLookup(bool startWithTwoDimensions, bool fill)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        harness.Write(address, Bytes(0x10203040u));
+        var first = SingletonRequest(address, 1, startWithTwoDimensions);
+        _ = harness.Acquire(ref first);
+        if (fill)
+        {
+            Assert.True(harness.Worker.Run(() => harness.Images.TryClearImageFromBuffer(address, 256, 0x50607080u)));
+        }
+        else
+        {
+            harness.Worker.Run(() =>
+            {
+                var (buffer, offset) = harness.Cache.ObtainBuffer(address, 256, isWritten: true, isTexelBuffer: true);
+                buffer.Fill(offset, 256, 0x50607080u);
+                harness.Images.InvalidateMemoryFromGpu(address, 256);
+            });
+        }
+
+        var second = SingletonRequest(address, 1, !startWithTwoDimensions);
+        _ = harness.Acquire(ref second);
+        first = SingletonRequest(address, 1, startWithTwoDimensions);
+        var firstIdentifier = harness.Acquire(ref first);
+        second = SingletonRequest(address, 1, !startWithTwoDimensions);
+        var secondIdentifier = harness.Acquire(ref second);
+        for (var round = 0; round < 3; round++)
+        {
+            first = SingletonRequest(address, 1, startWithTwoDimensions);
+            second = SingletonRequest(address, 1, !startWithTwoDimensions);
+            Assert.Equal(firstIdentifier, harness.Acquire(ref first));
+            Assert.Equal(secondIdentifier, harness.Acquire(ref second));
+        }
+
+        Assert.Equal(Bytes(0x50607080u), harness.ReadImageBytes(harness.Image(firstIdentifier)));
+        Assert.Equal(Bytes(0x50607080u), harness.ReadImageBytes(harness.Image(secondIdentifier)));
         harness.Shutdown();
     }
 
