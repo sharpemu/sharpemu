@@ -21,6 +21,7 @@ public static partial class AgcExports
         public readonly DeferredDispatchInputs Inputs = new();
         public ulong SubmitId;
         public long Sequence;
+        public long GuestSyncs;
         public int Index;
         public int TableMark;
         public int Depth;
@@ -162,6 +163,7 @@ public static partial class AgcExports
             var record = executor.ResolveDeferredDispatch(deferred.SubmitId, inputs.Compute, inputs.GroupsX, inputs.GroupsY, inputs.GroupsZ, inputs.Initiator,
                 program, serialOnly: true) ?? throw _host.Fatal("The serial resolve of a deferred dispatch produced no record.");
             record.Sequence = deferred.Sequence;
+            record.GuestSyncs = deferred.GuestSyncs;
             return record;
         }
 
@@ -306,6 +308,7 @@ public static partial class AgcExports
                 item.WindowGeneration = item.ArgumentWindow?.Generation ?? 0;
                 item.ArgumentReads = item.ArgumentWindow?.WorkerReads ?? [];
                 item.SubmitId = site.SubmitId;
+                item.GuestSyncs = _owner._executor!.GuestSyncs;
                 item.Index = index;
                 item.TableMark = _tableCount;
                 item.Depth = site.Depth;
@@ -517,6 +520,7 @@ public static partial class AgcExports
                     }
 
                     record.Sequence = item.Sequence;
+                    record.GuestSyncs = item.GuestSyncs;
                     executor.CollectDispatchWrites(record, item.Marks);
                     item.Record = record;
                     foreach (var read in item.ArgumentReads)

@@ -183,6 +183,13 @@ public interface ICommandStreamHost
     {
     }
 
+    // The stream passed a wait (on memory, a semaphore, an atomic compare, a rewind, a flip or a display buffer), signaled
+    // a semaphore, applied an atomic operation or released a completion (a label, an interrupt, a flip): the guest may
+    // rely on the order of the dispatches on either side of it, so the host orders them as the rule before did.
+    void NoteGuestSync()
+    {
+    }
+
     void Flush();
 
     void FlushSlice() => Flush();

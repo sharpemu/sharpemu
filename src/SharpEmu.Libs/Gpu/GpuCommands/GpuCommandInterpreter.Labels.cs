@@ -91,6 +91,7 @@ public sealed partial class GpuCommandInterpreter
         uint interruptContextId)
     {
         IndirectArguments?.Clear();
+        _host.NoteGuestSync();
         if (cachePolicy != 0)
         {
             throw _host.Fatal($"The end-of-pipe cache policy is not supported: policy={cachePolicy} destination=0x{destination:X16}.");
@@ -413,6 +414,7 @@ public sealed partial class GpuCommandInterpreter
                 _host.EmitGlobalBarrier();
             }
 
+            _host.NoteGuestSync();
             TriggerReleaseInterrupt(interruptSelector, interruptContextId);
             return;
         }
@@ -653,6 +655,7 @@ public sealed partial class GpuCommandInterpreter
     private void FinishFlip(EndOfPipeWrite write, bool deferred)
     {
         IndirectArguments?.Clear();
+        _host.NoteGuestSync();
         var hasLabel = write.Kind != EndOfPipeWriteKind.Flip;
         if (deferred && _host.TryPostPublicationFlip(QueueId,
             write with { WaitForGpu = hasLabel && CompletionLabelsRequireGpu }, out var immediate))
@@ -686,6 +689,9 @@ public sealed partial class GpuCommandInterpreter
         if (!_host.IsFlipDone((int)videoOutHandle, (int)displayBufferIndex))
         {
             Suspend();
+            return;
         }
+
+        _host.NoteGuestSync();
     }
 }

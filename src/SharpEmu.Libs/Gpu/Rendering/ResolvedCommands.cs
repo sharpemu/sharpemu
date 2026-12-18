@@ -266,10 +266,13 @@ internal sealed class ResolvedDispatch
     public BoundedCopyCandidate? BoundedCopy;
     public ComputeImageClear? ImageClear;
     public bool HasStorageWrites;
+    // The guest waits and completion releases the stream passed before this dispatch (RenderExecutor.NoteGuestSync).
+    public long GuestSyncs;
 
     public void Reset()
     {
         Sequence = 0;
+        GuestSyncs = 0;
         Debug = default;
         Skipped = false;
         SubmitId = 0;
