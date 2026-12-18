@@ -27,7 +27,7 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
     private readonly Slot[] _slots;
     private readonly VkSemaphore _timeline;
     private readonly object _gate = new();
-    private ulong _signaled;
+    private SubmissionSignals _signals;
     private int _waiters;
     private bool _disposed;
 
@@ -36,6 +36,34 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
     private int _batchDepth;
     private int _batchThread;
     private readonly List<(CommandBuffer Command, ulong WaitTick, ulong Signal)> _pendingSubmits = new();
+
+    // A deferred ticket may already be visible when its submit fails. Never reuse
+    // its value or let a later signal make the failed copy appear complete.
+    internal struct SubmissionSignals
+    {
+        private Result _failure;
+        public ulong Accepted { get; private set; }
+
+        public void ThrowIfFailed() => Require(_failure, "vkQueueSubmit2(readback)");
+
+        public ulong Next(int pending)
+        {
+            ThrowIfFailed();
+            return Accepted + (ulong)pending + 1;
+        }
+
+        public void Submitted(Result result, ulong last, bool batch = false)
+        {
+            _failure = result;
+            Require(result, batch ? "vkQueueSubmit2(readback batch)" : "vkQueueSubmit2(readback)");
+            Accepted = last;
+        }
+
+        public void ThrowIfRejected(ulong ticket)
+        {
+            if (ticket > Accepted) ThrowIfFailed();
+        }
+    }
 
     public void BeginBatch()
     {
@@ -100,8 +128,16 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
             };
         }
 
+        SubmitBatch((uint)count, submits);
+    }
+
+    private void SubmitBatch(uint count, SubmitInfo2* submits)
+    {
+        var last = _pendingSubmits[^1].Signal;
+        var result = _device.Vk.QueueSubmit2(_queue, count, submits, default);
         _pendingSubmits.Clear();
-        Require(_device.Vk.QueueSubmit2(_queue, (uint)count, submits, default), "vkQueueSubmit2(readback batch)");
+        if (result != Result.Success) Monitor.PulseAll(_gate);
+        _signals.Submitted(result, last, batch: true);
     }
 
     // Each copy owns a different slot. Once all writers have finished, a single wait on the
@@ -144,8 +180,7 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
             PSignalSemaphoreInfos = &signal,
         };
 
-        _pendingSubmits.Clear();
-        Require(_device.Vk.QueueSubmit2(_queue, 1, &folded, default), "vkQueueSubmit2(readback batch)");
+        SubmitBatch(1, &folded);
         return true;
     }
 
@@ -209,6 +244,7 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
         Ticket ticket;
         lock (_gate)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             var slot = _slots[0];
             if (slot.Busy)
             {
@@ -249,6 +285,7 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
     {
         lock (_gate)
         {
+            _signals.ThrowIfFailed();
             FlushPendingSubmitsLocked();
             for (var index = 1; index < _slots.Length; index++)
             {
@@ -266,6 +303,7 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
     {
         lock (_gate)
         {
+            _signals.ThrowIfRejected(ticket.Value);
             if (_disposed)
             {
                 return true;
@@ -285,6 +323,7 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
     {
         lock (_gate)
         {
+            _signals.ThrowIfRejected(earliest);
             completed = 0;
             if (_disposed) return false;
             var result = _device.Vk.GetSemaphoreCounterValue(_device.Device, _timeline, out completed);
@@ -358,6 +397,7 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
     {
         lock (_gate)
         {
+            _signals.ThrowIfRejected(ticket.Value);
             if (_disposed)
             {
                 return;
@@ -407,6 +447,7 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
         {
             try
             {
+                _signals.ThrowIfRejected(ticket.Value);
                 if (!_disposed && consume is not null && ticket.Slot.Staging is { } staging)
                 {
                     for (var index = 0; index < ticket.Offsets.Length; index++)
@@ -482,7 +523,7 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
         }
         Require(vk.EndCommandBuffer(command), "vkEndCommandBuffer(readback)");
 
-        var signalValue = ++_signaled;
+        var signalValue = _signals.Next(_pendingSubmits.Count);
         if (defer)
         {
             _pendingSubmits.Add((command, waitTick, signalValue));
@@ -523,7 +564,7 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
             SignalSemaphoreInfoCount = 1,
             PSignalSemaphoreInfos = &signal,
         };
-        Require(vk.QueueSubmit2(_queue, 1, &submit, default), "vkQueueSubmit2(readback)");
+        _signals.Submitted(vk.QueueSubmit2(_queue, 1, &submit, default), signalValue);
         slot.Busy = true;
         return new Ticket(slot, signalValue, offsets, sizes);
     }
@@ -555,20 +596,26 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
 
     public void Dispose()
     {
-        var vk = _device.Vk;
-        ulong signaled;
-        lock (_gate)
+        var release = false;
+        try
         {
-            FlushPendingSubmitsLocked();
-            if (_disposed)
+            lock (_gate)
             {
-                return;
+                if (_disposed) return;
+                _disposed = true;
+                release = true;
+                FlushPendingSubmitsLocked();
             }
-
-            _disposed = true;
-            signaled = _signaled;
         }
+        finally
+        {
+            if (release) Release(_signals.Accepted);
+        }
+    }
 
+    private void Release(ulong signaled)
+    {
+        var vk = _device.Vk;
         if (signaled != 0)
         {
             var semaphore = _timeline;
