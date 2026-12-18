@@ -135,7 +135,7 @@ public sealed class CommandStreamQueueTests
     [Fact]
     public void CapturedTableResumesAtTheFirstCompositeEntryAcrossBlocks()
     {
-        var (_, queue) = NewQueue();
+        var (host, queue) = NewQueue();
         var table = StreamRunner.TableAddress;
         var packet = StreamRunner.Packet(PacketOpcode.SetUserConfigRegisterIndirect,
             StreamRunner.Low(table), StreamRunner.High(table), 0, 131);
@@ -148,6 +148,23 @@ public sealed class CommandStreamQueueTests
         Assert.Equal(SliceResult.Completed, queue.ProcessOne());
         Assert.Equal(0x77u, queue.GetInterpreter(0).TypedRegisters.Context.DepthTarget.DepthSizeXy);
         Assert.Equal(2u, queue.GetInterpreter(0).IndexTypeAndSize);
+
+        // A pooled capture must survive a wait before the table, then retire with the submission.
+        var wait = WaitEqual(Label, 1);
+        var bytes = Bytes([.. wait, .. packet]);
+        using var block = new SubmittedTableBlock(Graphics, bytes.Length);
+        pairs[^3] = 0x88;
+        var data = Bytes(pairs);
+        data.AsSpan().CopyTo(block.Reserve(data.Length));
+        block.Commit(wait.Length, data.Length);
+        host.WriteDword(Label, 0);
+        queue.EnqueueGraphics(Graphics, (uint)(bytes.Length / sizeof(uint)), 8, new SubmittedCommandBuffer(bytes, null) { TableBlock = block });
+        Assert.Equal(SliceResult.BlockedWithoutProgress, queue.ProcessOne());
+        host.WriteDword(Label, 1);
+        queue.RetryBlocked();
+        Assert.Equal(SliceResult.Completed, queue.ProcessOne());
+        Assert.Equal(0x88u, queue.GetInterpreter(0).TypedRegisters.Context.DepthTarget.DepthSizeXy);
+        Assert.True(block.Find(Graphics + (ulong)wait.Length * sizeof(uint)).IsEmpty);
     }
 
     private static uint[] ReleaseMemoryInterrupt(ulong label, uint value) =>

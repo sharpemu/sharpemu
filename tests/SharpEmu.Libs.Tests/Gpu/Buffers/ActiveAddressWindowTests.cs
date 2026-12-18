@@ -71,6 +71,17 @@ public sealed class ActiveAddressWindowTests
         table[program.Plan!.DeviceAddressRanges[1].BaseLow.Payload] += 8;
         Assert.False(ActiveAddressWindows.TryAppend(program, ranges, table, windows, out _));
         Assert.Equal(3, windows.Count);
+
+        // New active lanes or an image load naming v4 but writing through v7 invalidate the index.
+        foreach (var change in new[] { Sop1(20, "SMovB64", 126, Gen5Operand.Scalar(8)), Image(20, "ImageLoad", 8) })
+        {
+            var next = change.Pc + (uint)change.Words.Count * sizeof(uint);
+            (program, ranges, table) = Setup(Select(8, 4, 128, 193), Shift(16, 4), change, Load(next, 18, 7));
+            windows.Clear();
+            Assert.True(ActiveAddressWindows.TryAppend(program, ranges, table, windows, out narrowed));
+            Assert.False(narrowed);
+            Assert.Equal((ranges[0].Base, ranges[0].Base + program.DeviceAddressWindowBytes), Assert.Single(windows));
+        }
     }
 
     [Fact]
