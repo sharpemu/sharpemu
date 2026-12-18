@@ -554,7 +554,7 @@ internal static unsafe partial class VulkanVideoPresenter
                         : _imageCache.TryTouchRememberedSet(remembered, ref generation)))
                 {
                     memo.Invalidate();
-                    if (RenderPhaseProfile.Enabled) Interlocked.Increment(ref _stageMemoStale);
+                    Interlocked.Increment(ref _stageMemoStale);
                     return false;
                 }
             }
