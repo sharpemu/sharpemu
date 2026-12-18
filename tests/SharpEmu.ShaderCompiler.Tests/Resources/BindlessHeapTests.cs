@@ -502,6 +502,33 @@ public sealed class BindlessHeapTests
             (last.Word0 & HeapView.ElementMask, last.Word0 >> HeapView.ElementBits, last.Word1 & HeapView.ElementMask, last.Word1 >> HeapView.ElementBits));
     }
 
+    // Packed descriptors need not start at the heap's base: Ghost of Yotei's probe-lighting CS (E8E383355F93AB53) reads its
+    // 32-slot T# tables at +16, +1040 and +2096 of one struct (key = slot * 32), so every T# sits 16 bytes into a 32-byte
+    // step from the base. The view's elements are the descriptors the reads reach (base + key + immediate); its elements
+    // used to be the 32-byte steps from the base, so each read landed mid-record and took the null element (the baked probe
+    // G-buffer read black, the lighting probes stayed zero and the village water lost its sky ambient).
+    [Theory]
+    [InlineData(16u, 32u)]
+    [InlineData(1040u, 1056u)]
+    [InlineData(2096u, 2112u)]
+    public void APackedViewsElementsAreTheDescriptorsItsReadsReach(uint immediate, uint records)
+    {
+        var heap = new BindlessHeapDescriptor(false, 0x20_1353_3780, records, 0, immediate);
+        var view = HeapView.Of(heap, first: 1706, records: 33);
+        for (var key = 0u; key < 4 * BindlessHeap.ImageRecordBytes; key += BindlessHeap.ImageRecordBytes)
+        {
+            // The element the shader takes (Gen5SpirvTranslator.HeapRecordIndex): record offset / stride, at the field offset.
+            var offset = key + immediate;
+            var record = offset / view.Stride;
+            Assert.Equal(view.FieldOffset, offset - record * view.Stride);
+            Assert.Equal(heap.Base + offset, view.DescriptorAddress(heap, record));
+        }
+
+        // Reads at the same phase share one run; another phase is another view.
+        Assert.Equal(heap.ViewKey, (heap with { Immediate = 16, Records = 32 }).ViewKey);
+        Assert.NotEqual(heap.ViewKey, (heap with { Immediate = 0, Records = 32 }).ViewKey);
+    }
+
     // A T# read through a pointer that a heap record holds (Ghost of Yotei's grass occlusion cull samples its depth
     // pyramid through a per-object record's pointer, inside a per-object waterfall) is a heap record of that table: the
     // pointer field is the key, and the descriptor lies at the load's immediate past the pointer's target. It used to read

@@ -245,8 +245,8 @@ public readonly record struct BindlessHeapDescriptor(bool Sampler, ulong Base, u
         new(sampler, words[0] | ((ulong)(words[1] & 0xFFFF) << 32), words[2], (words[1] >> 16) & 0x3FFF, immediate, r128);
 
     // The heap as its view sees it, which keys the view's run of elements (BindlessHeapViewTable). Packed descriptors
-    // (a stride of the descriptor's size or less) are one view at whatever immediate the shader reads them, since the
-    // read's whole offset picks the descriptor, and at whatever count: a texture heap the guest streams more textures into
+    // (a stride of the descriptor's size or less) are one view at whatever immediate the shader reads them in the same
+    // descriptor step, since the read's whole offset picks the descriptor, and at whatever count: a texture heap the guest streams more textures into
     // grows from frame to frame and stays one view (ViewRecords is the count a draw names). A record view is keyed by the
     // descriptor's offset in a record. Whole pointer fields can also share a run across V# bounds. A partial pointer needs
     // its own run because its zero-filled high dword can name a different descriptor from the complete pointer.
@@ -313,12 +313,13 @@ public readonly record struct HeapView(uint First, uint Stride, uint FieldOffset
 
     // The records of a heap V# are its elements when they can hold more than the descriptor: the shader's key picks the
     // record and its immediate the field. A V# whose stride is the descriptor's size or less (a byte buffer, say) is
-    // read as packed descriptors, whichever part of the offset the shader keeps in its key.
+    // read as packed descriptors a descriptor apart, starting where the immediate puts them in that step (a table of T#s
+    // 16 bytes into a struct): the key picks the descriptor.
     public static HeapView Of(in BindlessHeapDescriptor heap, uint first, uint records)
     {
         var fieldBytes = heap.FieldBytes;
         return heap.Stride <= fieldBytes
-            ? new HeapView(first, fieldBytes, 0, records)
+            ? new HeapView(first, fieldBytes, heap.Immediate % fieldBytes, records)
             : new HeapView(first, heap.Stride, heap.Immediate % heap.Stride, records);
     }
 
