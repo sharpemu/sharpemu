@@ -587,6 +587,8 @@ public sealed unsafe partial class CachedImage : IDisposable
         RawWriteAfterGpuWrite = false;
         _gpuModified = true;
         TouchResidency();
+        // Of two dimension twins, the one written last holds the texture: the other is stale, this one no longer is.
+        DimensionTwinStale = false;
         if (DimensionTwin is { } twin)
         {
             twin.DimensionTwinStale = true;
