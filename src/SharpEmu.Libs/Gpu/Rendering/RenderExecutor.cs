@@ -159,7 +159,7 @@ public sealed partial class RenderExecutor
 
     // A declared index buffer is bound whole, so an indirect draw needs no argument read to bound its indices. Past
     // this, its draws read their arguments on the CPU.
-    private const ulong MaxIndirectIndexBufferBytes = 256ul << 20;
+    internal const ulong MaxIndirectIndexBufferBytes = 256ul << 20;
 
     // List inputs ignore restart and use the learned index extent as their capacity.
     // Other mesh inputs keep the CPU path.

@@ -46,7 +46,7 @@ public sealed partial class GpuCommandInterpreter
             if (!_indexExtents.TryGetValue(IndexBaseAddress, out var extent)) return 0;
             indexCount = (uint)(extent / IndexElementSize);
         }
-        if (indexCount == 0 || (ulong)indexCount * IndexElementSize > 64ul << 20) return 0;
+        if (indexCount == 0 || (ulong)indexCount * IndexElementSize > Rendering.RenderExecutor.MaxIndirectIndexBufferBytes) return 0;
 
         Span<uint> offsets = stackalloc uint[32];
         ulong first = DrawIndirectArgumentsBase + words[1];
