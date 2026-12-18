@@ -107,6 +107,29 @@ public sealed class RtcExportsTests
         AssertRtc(TimeAddress, 2000, 1, 1, 0, 0, 0, 0);
     }
 
+    [Fact]
+    public void SetTimeT_LastRepresentableSecond_ConvertsToDate()
+    {
+        _ctx[CpuRegister.Rdi] = TimeAddress;
+        _ctx[CpuRegister.Rsi] = 253_402_300_799UL; // 9999-12-31T23:59:59 UTC
+
+        Assert.Equal(0, RtcExports.RtcSetTimeT(_ctx));
+        AssertRtc(TimeAddress, 9999, 12, 31, 23, 59, 59, 0);
+    }
+
+    // Regression test: the seconds-to-tick multiplication wrapped for huge time_t values, so
+    // LONG_MAX produced an unrelated date and reported success.
+    [Theory]
+    [InlineData(253_402_300_800L)] // first second past 9999-12-31
+    [InlineData(long.MaxValue)]
+    public void SetTimeT_OutOfRange_ReturnsInvalidValue(long timeSeconds)
+    {
+        _ctx[CpuRegister.Rdi] = TimeAddress;
+        _ctx[CpuRegister.Rsi] = unchecked((ulong)timeSeconds);
+
+        Assert.Equal(unchecked((int)0x80B50003), RtcExports.RtcSetTimeT(_ctx));
+    }
+
     // Regression test: ticks large enough to overflow the scale to DateTime ticks threw
     // OverflowException out of the export instead of returning an Rtc error.
     [Theory]

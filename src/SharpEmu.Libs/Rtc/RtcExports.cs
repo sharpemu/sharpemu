@@ -705,12 +705,14 @@ public static class RtcExports
         }
 
         var timeSeconds = unchecked((long)ctx[CpuRegister.Rsi]);
-        if (timeSeconds < 0)
+        // Larger values would wrap the tick computation into an unrelated, valid-looking date.
+        if (timeSeconds < 0 ||
+            (ulong)timeSeconds > (ulong.MaxValue - UnixEpochTicks) / MicrosecondsPerSecond)
         {
             return unchecked((int)0x80B50003);
         }
 
-        var tick = UnixEpochTicks + unchecked((ulong)timeSeconds) * MicrosecondsPerSecond;
+        var tick = UnixEpochTicks + (ulong)timeSeconds * MicrosecondsPerSecond;
         if (!TryConvertTickToRtcDateTime(tick, out var time))
         {
             return unchecked((int)0x80B50003);
