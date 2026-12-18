@@ -26,6 +26,18 @@ public sealed class DeviceAddressWindowTests
         Assert.True(range.Base + plan.DeviceAddressWindowBytes >= 0x1000ul + Window - 1 + 8 + 4);
     }
 
+    // image_load v[4:5] names only v4. The global read's offset v5 is texel data, not the zero moved into it before.
+    [Fact]
+    public void AnImageLoadReplacesEveryRegisterItReturns()
+    {
+        var plan = Extract(Program(MoveVector(0, 5, 0), Image(4, "ImageLoad", 8, dmask: 0x3),
+            GlobalAccess(12, "GlobalLoadDword", 2, vectorAddress: 5), EndProgram(20)));
+
+        Assert.False(plan.DeviceAddressReadsBounded);
+        var global = Enumerable.Range(0, plan.Memory.Count).Single(index => plan.Memory[index].Kind == MemoryResourceKind.Global);
+        Assert.True(plan.Accesses[global]?.Offset is not { IsUndefined: false });
+    }
+
     // A negative immediate reaches below the base; the host's range base starts there and the window still covers the top.
     [Fact]
     public void ANegativeImmediateStartsTheWindowBelowTheBase()

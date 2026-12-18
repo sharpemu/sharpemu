@@ -1887,6 +1887,18 @@ public sealed partial class ScalarValueGraph
                     state.WriteScalar(destination.Value, _graph.Undefined(ScalarValueType.U32));
                 }
             }
+
+            // An image instruction names only its first data register, but it writes every returned dword.
+            if (instruction.Control is Gen5ImageControl returned && instruction.Destinations.Count == 1)
+            {
+                var channels = instruction.Opcode.StartsWith("ImageGather", StringComparison.Ordinal)
+                    ? 4 : Math.Max(System.Numerics.BitOperations.PopCount(returned.Dmask), 1);
+                for (var extra = 1; extra < (returned.D16 ? (channels + 1) / 2 : channels); extra++)
+                {
+                    state.ClearLanes(returned.VectorData + (uint)extra);
+                    state.WriteVector(returned.VectorData + (uint)extra, _graph.Undefined(ScalarValueType.U32));
+                }
+            }
         }
 
         // A scalar address pair when the access has one, else the vector address pair.
