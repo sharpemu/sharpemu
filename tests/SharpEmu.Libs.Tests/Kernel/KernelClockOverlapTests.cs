@@ -87,8 +87,9 @@ public sealed class KernelClockOverlapTests
         var ctx = new CpuContext(new FakeCpuMemory(Base, 4096), Generation.Gen5);
         var handle = KernelWaitParityTests.CreateQueue(ctx);
         ThreadPool.GetMinThreads(out var minimum, out _);
-        using var release = new ManualResetEventSlim();
-        using var started = new CountdownEvent(minimum);
+        // Not disposed: work items the pool starts late still use both after the test has returned.
+        var release = new ManualResetEventSlim();
+        var started = new CountdownEvent(minimum);
         for (var i = 0; i < minimum + 8; i++)
         {
             ThreadPool.UnsafeQueueUserWorkItem(_ =>
@@ -124,8 +125,9 @@ public sealed class KernelClockOverlapTests
         var ctx = new CpuContext(new FakeCpuMemory(Base, 4096), Generation.Gen5);
         var handle = KernelWaitParityTests.CreateQueue(ctx);
         ThreadPool.GetMinThreads(out var minimum, out _);
-        using var release = new ManualResetEventSlim();
-        using var started = new CountdownEvent(minimum);
+        // Not disposed: work items the pool starts late still use both after the test has returned.
+        var release = new ManualResetEventSlim();
+        var started = new CountdownEvent(minimum);
         for (var i = 0; i < minimum + 8; i++)
         {
             ThreadPool.UnsafeQueueUserWorkItem(_ =>
