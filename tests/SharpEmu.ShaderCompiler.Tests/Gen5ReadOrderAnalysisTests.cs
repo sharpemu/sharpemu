@@ -1,0 +1,73 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using SharpEmu.ShaderCompiler;
+using SharpEmu.ShaderCompiler.Ir;
+using Xunit;
+using static SharpEmu.ShaderCompiler.Tests.Resources.ResourceTestProgram;
+
+namespace SharpEmu.ShaderCompiler.Tests;
+
+// How an ordered read's value (a GLC load or a returning GLC atomic) is followed to the branch it decides; the wait after
+// the read is the acquire when it decides a branch with a GLC read behind it.
+public sealed class Gen5ReadOrderAnalysisTests
+{
+    private const uint Resource = 4;
+    private const uint VmWait = 0xBF8C3F70;
+
+    // The last arriver (B0C4F2A65D9C3434 pc 1212-1408): a returning atomic counts the arrivals, a lane permute hands each
+    // lane its count, and the lane that sees the final count reads what the others published. A permute moves values
+    // between lanes and reads no memory: the count is still the atomic's value at the branch, so the wait after the
+    // atomic is the acquire.
+    [Theory]
+    [InlineData("DsBpermuteB32")]
+    [InlineData("DsPermuteB32")]
+    [InlineData("DsSwizzleB32")]
+    public void ALanePermuteKeepsTheLastArriversCount(string permute)
+    {
+        Assert.Equal([8u], Waits([
+            Glc(BufferAccess(0, "BufferAtomicSub", Resource, vectorData: 8)),
+            Wait(8),
+            DataShare(12, permute, false, [Gen5Operand.Vector(18), Gen5Operand.Vector(8)], [9]),
+            new Gen5ShaderInstruction(20, Gen5ShaderEncoding.Sopp, "SWaitcnt", [LdsWait], [], [], null),
+            ReadFirstLane(24, 30, 9),
+            Sopc(28, "SCmpEqU32", Gen5Operand.Scalar(30), Operand(0)),
+            Branch(32, "SCbranchScc0", 5),
+            .. Sums(36)]));
+    }
+
+    // An LDS read is memory: a value written there and read back is not followed (the address is not tracked).
+    [Fact]
+    public void AnLdsReadDoesNotCarryTheAtomicsValue()
+    {
+        Assert.Empty(Waits([
+            Glc(BufferAccess(0, "BufferAtomicSub", Resource, vectorData: 8)),
+            Wait(8),
+            DataShare(12, "DsReadB32", false, [Gen5Operand.Vector(8)], [9]),
+            new Gen5ShaderInstruction(20, Gen5ShaderEncoding.Sopp, "SWaitcnt", [LdsWait], [], [], null),
+            ReadFirstLane(24, 30, 9),
+            Sopc(28, "SCmpEqU32", Gen5Operand.Scalar(30), Operand(0)),
+            Branch(32, "SCbranchScc0", 5),
+            .. Sums(36)]));
+    }
+
+    // S_WAITCNT LGKMCNT(0) alone (VMCNT and EXPCNT at their maximum).
+    private const uint LdsWait = 0xBF8CC07F;
+
+    private static uint[] Waits(Gen5ShaderInstruction[] instructions) =>
+        Gen5ReadOrderAnalysis.AcquireWaits(instructions).Order().ToArray();
+
+    // The sums (GLC, x4), a wait and a store of what was read.
+    private static Gen5ShaderInstruction[] Sums(uint pc) =>
+    [
+        Glc(BufferAccess(pc, "BufferLoadDwordx4", Resource, offsetEnabled: true, vectorData: 12, dwords: 4)),
+        Wait(pc + 8),
+        BufferAccess(pc + 12, "BufferStoreDwordx4", Resource, offset: 64, offsetEnabled: true, vectorData: 12, dwords: 4),
+        EndProgram(pc + 20),
+    ];
+
+    private static Gen5ShaderInstruction Glc(Gen5ShaderInstruction instruction) =>
+        instruction with { Control = ((Gen5BufferMemoryControl)instruction.Control!) with { Glc = true } };
+
+    private static Gen5ShaderInstruction Wait(uint pc) => new(pc, Gen5ShaderEncoding.Sopp, "SWaitcnt", [VmWait], [], [], null);
+}

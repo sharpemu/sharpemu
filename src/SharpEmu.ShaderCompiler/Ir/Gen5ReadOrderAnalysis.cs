@@ -81,7 +81,7 @@ public static class Gen5ReadOrderAnalysis
         // Forward: the registers (vector registers by byte) that may hold a value derived from an ordered read's result, on
         // entry to each instruction. An instruction that reads such a register passes it on to what it writes; one that reads
         // none clears what it overwrites. A memory read's result is the memory's value, not its address's: only an ordered
-        // read's result starts one.
+        // read's result starts one. A lane permute is no memory read: it passes its value on (the last arriver's count).
         const int Words = RegisterKeys / 64;
         var reads = new ulong[count * Words];
         var gen = new ulong[count * Words];
@@ -98,7 +98,7 @@ public static class Gen5ReadOrderAnalysis
             ordered[index] = IsOrderedRead(instruction);
             memory[index] = instruction.Encoding is Gen5ShaderEncoding.Mubuf or Gen5ShaderEncoding.Mtbuf or
                 Gen5ShaderEncoding.Flat or Gen5ShaderEncoding.Mimg or Gen5ShaderEncoding.Ds or Gen5ShaderEncoding.Smem or
-                Gen5ShaderEncoding.Smrd;
+                Gen5ShaderEncoding.Smrd && !IsLanePermute(instruction);
         }
 
         bool Tainted(int index, ReadOnlySpan<ulong> state)
@@ -404,6 +404,11 @@ public static class Gen5ReadOrderAnalysis
 
         return (generated, killsAll ? generated : []);
     }
+
+    // DS_PERMUTE, DS_BPERMUTE and DS_SWIZZLE move values between the lanes of the wave through the LDS crossbar and read
+    // no LDS memory: what they write is their data operand's value.
+    private static bool IsLanePermute(Gen5ShaderInstruction instruction) =>
+        instruction.Opcode is "DsBpermuteB32" or "DsPermuteB32" or "DsSwizzleB32";
 
     // A GLC load, or an atomic that returns the value before it (GLC), of a buffer or a global address.
     private static bool IsOrderedRead(Gen5ShaderInstruction instruction) =>
