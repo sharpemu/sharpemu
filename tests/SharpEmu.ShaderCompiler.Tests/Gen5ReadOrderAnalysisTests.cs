@@ -67,6 +67,21 @@ public sealed class Gen5ReadOrderAnalysisTests
             .. Sums(32)]));
     }
 
+    // A DPP move keeps the old value in the lanes whose source row is off: v8 still holds the polled value there.
+    [Fact]
+    public void ADppWriteKeepsThePolledValue()
+    {
+        Assert.Equal([8u], Waits([
+            Poll(0, "BufferLoadDword"),
+            Wait(8),
+            new Gen5ShaderInstruction(12, Gen5ShaderEncoding.Vop1, "VMovB32", [0u, 0u], [Gen5Operand.Vector(20)],
+                [Gen5Operand.Vector(8)], new Gen5DppControl(0x111, false, false, 0, 0, 0xF, 0x5)),
+            ReadFirstLane(20, 30, 8),
+            Sopc(24, "SCmpEqU32", Gen5Operand.Scalar(30), Operand(0)),
+            Branch(28, "SCbranchScc1", -8),
+            .. Sums(32)]));
+    }
+
     // The last arriver (B0C4F2A65D9C3434 pc 1212-1408): a returning atomic counts the arrivals, a lane permute hands each
     // lane its count, and the lane that sees the final count reads what the others published. A permute moves values
     // between lanes and reads no memory: the count is still the atomic's value at the branch, so the wait after the
