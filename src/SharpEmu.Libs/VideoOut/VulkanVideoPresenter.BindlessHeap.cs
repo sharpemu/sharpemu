@@ -239,6 +239,8 @@ internal static unsafe partial class VulkanVideoPresenter
             public int BackingGeneration;
             // A move of its image's backing reserved the descriptor its next write takes (TryReserveRewrite).
             public bool RewriteReserved;
+            // Where it is in its image's elements (_heapEntriesByImage), so it leaves them without a search or a shift.
+            public int ImagePosition;
         }
 
         private bool _bindlessHeapSupported;
@@ -252,6 +254,8 @@ internal static unsafe partial class VulkanVideoPresenter
             private long _released;
             // Descriptors held back for writes that must not fail (TryReserve), not taken or given back yet.
             private long _reserved;
+            // Descriptors more than one element holds (Share), with the number of holders beyond the first. Render thread only.
+            private readonly Dictionary<uint, int> _sharers = new();
 
             private long Free => (long)capacity - _next + Interlocked.Read(ref _released);
 
@@ -288,6 +292,29 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
 
                 return _next < capacity ? _next++ : throw Exhausted();
+            }
+
+            // One more element holds the descriptor; it is released after the last holder lets go (Disown).
+            public void Share(uint descriptor) => _sharers[descriptor] = _sharers.GetValueOrDefault(descriptor) + 1;
+
+            // A holder lets go of the descriptor: true when it was the last one, which retires it.
+            public bool Disown(uint descriptor)
+            {
+                if (!_sharers.TryGetValue(descriptor, out var others))
+                {
+                    return true;
+                }
+
+                if (others == 1)
+                {
+                    _sharers.Remove(descriptor);
+                }
+                else
+                {
+                    _sharers[descriptor] = others - 1;
+                }
+
+                return false;
             }
 
             public void Release(uint descriptor)
@@ -1653,7 +1680,7 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         // Gives an image element of the same record and array the image and view source resolved to in this refresh, as its
-        // own resolution would: the lookup source made is what this one would find.
+        // own resolution would: the lookup source made is what this one would find. It shares source's descriptor of the view.
         private void ResolveHeapEntryLike(HeapEntry entry, HeapEntry source)
         {
             var previous = DetachHeapEntry(entry);
@@ -1663,9 +1690,9 @@ internal static unsafe partial class VulkanVideoPresenter
             entry.Request = source.Request;
             entry.Resolved = true;
             entry.NumericClass = source.NumericClass;
-            _heapEntriesByImage[image].Add(entry);
+            AddImageEntry(_heapEntriesByImage[image], entry);
             HeapResolved.Increment();
-            WriteHeapImage(entry, new ImageView(source.NativeHandle));
+            ShareHeapImage(entry, source);
             entry.BackingGeneration = source.BackingGeneration;
             SettleHeapImage(previous);
         }
@@ -1822,8 +1849,14 @@ internal static unsafe partial class VulkanVideoPresenter
                 image.HeapChanged = _heapImageChanged;
             }
 
-            entries.Add(entry);
+            AddImageEntry(entries, entry);
             return view;
+        }
+
+        private static void AddImageEntry(List<HeapEntry> entries, HeapEntry entry)
+        {
+            entry.ImagePosition = entries.Count;
+            entries.Add(entry);
         }
 
         // Takes the entry from its image's elements and returns that image. The caller writes the element's descriptor, then
@@ -1833,7 +1866,20 @@ internal static unsafe partial class VulkanVideoPresenter
             var image = entry.Image;
             if (image is not null && _heapEntriesByImage.TryGetValue(image, out var entries))
             {
-                entries.Remove(entry);
+                // The image's last element takes the place of this one.
+                var position = entry.ImagePosition;
+                if ((uint)position >= (uint)entries.Count || !ReferenceEquals(entries[position], entry))
+                {
+                    position = entries.IndexOf(entry);
+                }
+
+                if (position >= 0)
+                {
+                    var last = entries[^1];
+                    entries[position] = last;
+                    last.ImagePosition = position;
+                    entries.RemoveAt(entries.Count - 1);
+                }
             }
 
             entry.Image = null;
@@ -1945,6 +1991,15 @@ internal static unsafe partial class VulkanVideoPresenter
             WriteHeapElementClass(entry.Index);
         }
 
+        // Gives the element the view source holds (same array, so same binding) in source's descriptor, which it shares
+        // instead of writing its own.
+        private void ShareHeapImage(HeapEntry entry, HeapEntry source)
+        {
+            var info = new DescriptorImageInfo { ImageView = new ImageView(source.NativeHandle), ImageLayout = ImageLayout.General };
+            WriteHeapDescriptor(entry, source.NativeHandle, info, DescriptorType.SampledImage, _imageDescriptors, source.Descriptor);
+            WriteHeapElementClass(entry.Index);
+        }
+
         // Called for each write the queue records into the descriptor rows (tests count them).
         internal Action? HeapIndexPublishForTest;
 
@@ -1985,12 +2040,16 @@ internal static unsafe partial class VulkanVideoPresenter
             _heapFeedback!.Update((ulong)first * sizeof(uint), CollectionsMarshal.AsSpan(run));
         }
 
-        private void WriteHeapDescriptor(HeapEntry entry, ulong handle, DescriptorImageInfo info, DescriptorType type, DescriptorSlots slots)
+        // A descriptor is written once, for one view, and never again while an element holds it: an element that takes another
+        // view takes another descriptor, and the old one is released after the commands recorded so far, once no element
+        // holds it (elements of one view can share it, DescriptorSlots.Share).
+        private void WriteHeapDescriptor(HeapEntry entry, ulong handle, DescriptorImageInfo info, DescriptorType type, DescriptorSlots slots,
+            uint shared = 0)
         {
             // The next write of an element whose image's backing moved takes the descriptor reserved for it, or gives it back.
             var reserved = entry.RewriteReserved;
             entry.RewriteReserved = false;
-            if (reserved && (handle == 0 || entry.NativeHandle == handle))
+            if (reserved && (handle == 0 || entry.NativeHandle == handle || shared != 0))
             {
                 slots.Unreserve(1);
                 reserved = false;
@@ -2001,7 +2060,12 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
             uint descriptor = 0;
-            if (handle != 0)
+            if (shared != 0)
+            {
+                slots.Share(shared);
+                descriptor = shared;
+            }
+            else if (handle != 0)
             {
                 descriptor = slots.Allocate(reserved);
                 var write = new WriteDescriptorSet
@@ -2031,7 +2095,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var previous = entry.Descriptor;
-            if (previous != 0)
+            if (previous != 0 && slots.Disown(previous))
             {
                 _bufferCache.QueueResourceRetirement(() => slots.Release(previous));
             }
