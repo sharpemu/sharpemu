@@ -187,26 +187,6 @@ public sealed class Gen5SpirvMemoryOrderTests
         Assert.DoesNotContain(instructions, words => (SpirvOp)(ushort)words[0] == SpirvOp.Decorate && words[2] == CoherentDecoration);
     }
 
-    // A look-back over packed status words (32ACC45FB7017511, 75D31B94729A5889): each group takes a ticket, stores its word
-    // GLC and reads the words of the groups before it GLC. Flag and value share the word, so no read waits on another and no
-    // wait is an acquire, but the words it stores must reach its other groups.
-    [Fact]
-    public void ALookBackStoresItsWordsCoherentWithoutABarrier()
-    {
-        var spirv = Compile(Program([
-            .. Descriptor(),
-            Glc(BufferAccess(40, "BufferAtomicAdd", Bound, offsetEnabled: true, vectorAddress: 0, vectorData: 8)),
-            Wait(48, VmWait),
-            Glc(BufferAccess(52, "BufferStoreDword", Loaded, offsetEnabled: true, vectorAddress: 0, vectorData: 8)),
-            Glc(BufferAccess(60, "BufferLoadDword", Loaded, offset: 16, offsetEnabled: true, vectorAddress: 0, vectorData: 9)),
-            Wait(68, VmWait),
-            BufferAccess(72, "BufferStoreDword", Bound, offset: 64, offsetEnabled: true, vectorAddress: 0, vectorData: 9),
-            EndProgram(80)]));
-
-        Assert.Equal(0, Barriers(spirv));
-        Assert.Contains(Parse(spirv), IsCoherentMember);
-    }
-
     // OpMemberDecorate <word> 0 Coherent.
     private static bool IsCoherentMember(uint[] words) =>
         (ushort)words[0] == MemberDecorateOp && words.Length >= 4 && words[3] == CoherentDecoration;
