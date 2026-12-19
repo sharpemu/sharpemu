@@ -489,6 +489,10 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
             ("pk_mul ab -ab", d => Mix("VPkMulF16", d, [ab, ab], Packed(negateLow: 2, negateHigh: 2))),
             ("pk_add ab ab", d => Mix("VPkAddF16", d, [ab, ab], Packed())),
             ("pk_max ab -ab", d => Mix("VPkMaxF16", d, [ab, ab], Packed(negateLow: 2, negateHigh: 2))),
+            ("sdwa add b.hi a to the high half", d => Vop2(0, "VAddF16", d, ab, a) with { Control = Sdwa(5, 5, 4) }),
+            ("sdwa mul a.hi b.lo", d => Vop2(0, "VMulF16", d, ca, bc) with { Control = Sdwa(4, 5, 6) }),
+            ("sdwa sub c a.hi to the high half", d => Vop2(0, "VSubF16", d, c, ca) with { Control = Sdwa(5, 6, 5) }),
+            ("sdwa max b.hi c.lo", d => Vop2(0, "VMaxF16", d, bc, bc) with { Control = Sdwa(4, 6, 4) }),
         ];
         string[] fastMath = ["mul a -0", "add a -0", "pk_add ab 1.0", "add a -a", "sub a a", "subrev -a -a", "max a -a",
             "pk_add -ab ab", "pk_mul ab -ab", "pk_add ab ab", "pk_add ab -ab", "pk_max ab -ab"];
@@ -570,6 +574,10 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
     private static Gen5Vop3Control Modifiers(
         uint absolute = 0, uint negate = 0, uint outputModifier = 0, bool clamp = false, uint select = 0) =>
         new(absolute, negate, outputModifier, clamp, select, null);
+
+    // SDWA word selects (WORD_0 4, WORD_1 5, DWORD 6) with the rest of the destination kept.
+    private static Gen5SdwaControl Sdwa(uint destination, uint source0, uint source1) =>
+        new(destination, 2, source0, source1, false, false, 0, 0, 0, false, null);
 
     private static Gen5ShaderInstruction Vop3With(string opcode, uint destination, Gen5Vop3Control control, params Gen5Operand[] sources) =>
         Vop3(0, opcode, destination, sources) with { Control = control };

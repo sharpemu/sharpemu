@@ -243,6 +243,35 @@ public sealed class Gen5Float16ArithmeticTests
         Assert.DoesNotContain((ushort)SpirvOp.IsNan, opcodes);
     }
 
+    // An SDWA word select only picks the 16 bits an operand reads and the half the result goes to, so with native f16 the SDWA
+    // forms of v_add_f16, v_sub_f16, v_mul_f16 and v_max_f16 are f16 ops as their VOP2 forms are (an f16 accumulate kernel of
+    // Ghost of Yotei has 44 of them); SDWA abs, neg, clamp and output scaling keep the f32 forms.
+    [Theory]
+    [InlineData("VAddF16", SpirvOp.FAdd, 0u, false)]
+    [InlineData("VSubF16", SpirvOp.FSub, 0u, false)]
+    [InlineData("VMulF16", SpirvOp.FMul, 0u, false)]
+    [InlineData("VMaxF16", SpirvOp.ExtInst, 0u, false)]
+    [InlineData("VAddF16", SpirvOp.FAdd, 2u, false)]
+    [InlineData("VMulF16", SpirvOp.FMul, 0u, true)]
+    public void NativeFloat16SdwaWordOpsStayInHalves(string opcode, SpirvOp operation, uint negate, bool clamp)
+    {
+        var instruction = ResourceTestProgram.Vop2(0, opcode, 4, Gen5Operand.Vector(1), Gen5Operand.Vector(2)) with
+        {
+            Control = new Gen5SdwaControl(5, 2, 5, 4, false, false, 0, negate, 0, clamp, null),
+        };
+        var (plan, resources, layout) = ResourceTestProgram.Prepare(
+            ResourceTestProgram.Program(instruction, ResourceTestProgram.EndProgram(8)), userDataCount: 0);
+        var request = new ShaderCompileRequest(plan, resources, layout)
+        {
+            NativeFloat16Conversions = true, ShaderSignedZeroInfNanPreserveFloat32Supported = true,
+        };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var opcodes = ReadOpcodes(shader.Spirv);
+        var native = negate == 0 && !clamp;
+        Assert.Equal(native ? 0 : 3, opcodes.Count(op => op == (ushort)SpirvOp.FConvert));
+        Assert.Equal(1, opcodes.Count(op => op == (ushort)operation));
+    }
+
     private static bool DeclaresCapability(byte[] spirv, SpirvCapability capability)
     {
         for (var offset = 5 * sizeof(uint); offset < spirv.Length;)

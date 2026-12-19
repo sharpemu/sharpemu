@@ -2849,13 +2849,15 @@ public static partial class Gen5SpirvTranslator
         // signed zero and NaN (SignedZeroInfNanPreserve for 32 bits), and the abs and neg modifiers are bit operations: an
         // NVIDIA driver's f16 negation of a NaN can lose its sign, and its compiler folds x + -x of f16 pairs to -0. A maximum or
         // median with a negated operand keeps the f32 forms, whose NaN result takes the sign of the negation or not as the
-        // driver compiles it. Output scaling, SDWA and DPP keep the f32 forms, as does a NaN constant, whose widened
-        // payload the f32 forms compute with (a float inline constant is its half, 1/(2 pi) 0x3118).
+        // driver compiles it. Output scaling, DPP and SDWA abs, neg and clamp keep the f32 forms, as does a NaN constant, whose
+        // widened payload the f32 forms compute with (a float inline constant is its half, 1/(2 pi) 0x3118). An SDWA word select
+        // only picks the 16 bits an operand reads (GetRawSource) and where the half goes, the same for both forms.
         private bool TryGetNativeHalfSources(Gen5ShaderInstruction instruction, int count, bool selects, out uint[] halves)
         {
             halves = new uint[count];
             if (!_request.NativeFloat16Conversions || !_request.ShaderSignedZeroInfNanPreserveFloat32Supported ||
-                instruction.Control is not (null or Gen5Vop3Control { OutputModifier: 0 }) ||
+                instruction.Control is not (null or Gen5Vop3Control { OutputModifier: 0 } or
+                    Gen5SdwaControl { AbsoluteMask: 0, NegateMask: 0, OutputModifier: 0, Clamp: false }) ||
                 (selects && instruction.Control is Gen5Vop3Control { NegateMask: not 0 }))
             {
                 return false;
