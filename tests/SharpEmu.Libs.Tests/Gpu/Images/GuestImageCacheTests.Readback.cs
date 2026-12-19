@@ -561,6 +561,34 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    // A device-address store the write scan reports after the image's write marks the buffer only (the GPU-owned image
+    // gets no flag), yet it is newer: the readback waits for it, as for a raw binding's write.
+    [Fact]
+    public void ScheduledReadback_WaitsWhileALaterDeviceAddressWriteOwnsItsBytes()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var imageAddress = address + 0x6000;
+        harness.Write(imageAddress, Bytes(0x11111111u, 0x22222222u));
+        harness.Images.SetLinearReadback(true);
+        harness.Worker.Run(() => { _ = harness.Cache.ObtainBuffer(address, 0x8000, isWritten: false); });
+        harness.Finish();
+        var request = AsStorage(Color32(imageAddress, 2));
+        var imageIdentifier = harness.Acquire(ref request);
+        Assert.True(harness.Worker.Run(() => harness.Images.TryClearImageFromBuffer(imageAddress, 8, 0x13579bdfu)));
+        harness.Finish();
+        harness.Worker.Run(() => harness.Cache.NoteDeviceAddressWrites(imageAddress, 0x1000));
+        Assert.False(harness.Image(imageIdentifier).RawWriteAfterGpuWrite);
+        Assert.True(harness.Cache.HasGpuDirtyBytes(imageAddress, 8));
+        harness.Worker.Run(() => harness.Images.FlushScheduledReadbacks());
+        harness.Finish();
+        Assert.True(harness.Images.IsReadbackScheduled(imageIdentifier));
+        Assert.Equal(Bytes(0x11111111u, 0x22222222u), harness.ReadBacking(imageAddress, 8));
+        harness.Images.SetLinearReadback(false);
+        harness.Shutdown();
+    }
+
     // Two 32-bit texels in a row of `pitch` texels.
     private static ImageRequest PaddedStorage(ulong address, uint pitch)
     {
