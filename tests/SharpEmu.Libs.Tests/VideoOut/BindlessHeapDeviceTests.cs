@@ -319,6 +319,80 @@ public sealed unsafe class BindlessHeapDeviceTests
         });
     }
 
+    // A replaced heap image's elements are written again together (Ghost of Yotei's village: a depth/R32 pair with ~1.5k
+    // elements, ~4.8 replacements a frame). Their new descriptor indices go to the queue as one write of the adjacent words,
+    // not as one fill and two barriers per element, and the rows hold every element's new descriptor.
+    [Fact]
+    public void RewrittenElementsOfAReplacedImagePublishTheirIndicesInOneWrite()
+    {
+        using var device = HeadlessVulkan.TryCreate(bindlessHeap: true);
+        if (!GatePrerequisites.Ready(device)) return;
+        using var presenter = new PresenterUnderTest(device);
+        var harness = presenter.Harness;
+        const GuestPageProtection access = GuestPageProtection.Read | GuestPageProtection.Write;
+        const int records = 8;
+        var tableAddress = harness.MapBacked(0x10000, access);
+        var texture = harness.MapBacked(0x10000, access);
+        presenter.Run(() =>
+        {
+            if (!CreateHeap(presenter)) return;
+            try
+            {
+                var table = presenter.GetField<BindlessHeapViewTable>("_heapImageViews");
+                var region = table.Acquire(new(false, tableAddress, records, 32), harness.Scheduler.CurrentTick,
+                    harness.Scheduler.CompletedTick, _ => { }, out _)!;
+                presenter.InvokeMethod("ScanWrittenRecords", region, 1L);
+                var words = RegisterWords.Texture(texture, GuestPixelFormat.Bits8_8_8_8UNorm, 4, 4);
+                for (var i = 0; i < records; i++)
+                {
+                    harness.Write(tableAddress + (ulong)(i * 32), MemoryMarshal.AsBytes(words.AsSpan()).ToArray());
+                }
+
+                presenter.InvokeMethod("ScanWrittenRecords", region, 2L);
+                var held = presenter.GetField<System.Collections.IDictionary>("_heapEntriesByImage");
+                var image = Assert.Single(held.Keys.Cast<CachedImage>());
+                var entries = ((System.Collections.IList)held[image]!).Cast<object>().ToArray();
+                Assert.Equal(records, entries.Length);
+                var entryType = entries[0].GetType();
+                foreach (var entry in entries) entryType.GetField("Written")!.SetValue(entry, false);
+                uint Descriptor(object entry) => (uint)entryType.GetField("Descriptor")!.GetValue(entry)!;
+                var before = entries.Select(Descriptor).ToArray();
+                var identifier = (ResourceSlotIdentifier)entryType.GetField("ImageIdentifier")!.GetValue(entries[0])!;
+
+                presenter.InvokeMethod("BeginBatchedGuestCommands");
+                harness.Images.MoveToDeviceMemoryForTest(identifier);
+                var publishes = 0;
+                presenter.SetField("HeapIndexPublishForTest", (Action)(() => publishes++));
+                presenter.InvokeMethod("RefreshChangedHeapImages");
+
+                Assert.Equal(1, publishes);
+                var after = entries.Select(Descriptor).ToArray();
+                Assert.All(after, descriptor => Assert.NotEqual(0u, descriptor));
+                Assert.Empty(after.Intersect(before));
+                var slot = (int)entryType.GetField("Slot")!.GetValue(entries[0])!;
+                var first = entries.Min(entry => (uint)entryType.GetField("Index")!.GetValue(entry)!);
+                using var readback = new GpuBuffer(device.DeviceInfo, harness.Scheduler, GpuBufferUsage.Download, 0, GpuBuffer.AllFlags,
+                    records * 4);
+                var feedback = presenter.GetField<GpuBuffer>("_heapFeedback");
+                readback.CopyFrom(harness.Scheduler.Current, feedback, ((ulong)BindlessHeap.DescriptorRow(slot) + first) * 4, 0,
+                    records * 4, destinationAfter: AccessFlags.HostReadBit);
+                harness.Scheduler.Finish();
+                readback.Invalidate(0, records * 4);
+                var rows = MemoryMarshal.Cast<byte, uint>(readback.Mapped[..(records * 4)]).ToArray();
+                foreach (var entry in entries)
+                {
+                    var index = (uint)entryType.GetField("Index")!.GetValue(entry)!;
+                    Assert.Equal(Descriptor(entry), rows[index - first]);
+                }
+            }
+            finally
+            {
+                harness.Scheduler.Finish();
+                presenter.InvokeMethod("DestroyBindlessHeap");
+            }
+        });
+    }
+
     // The image descriptors the heap holds back for the rewrite of elements whose image's backing moves.
     private static long ReservedImageDescriptors(PresenterUnderTest presenter)
     {

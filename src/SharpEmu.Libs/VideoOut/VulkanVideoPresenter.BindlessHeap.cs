@@ -1900,6 +1900,46 @@ internal static unsafe partial class VulkanVideoPresenter
             WriteHeapElementClass(entry.Index);
         }
 
+        // Called for each write the queue records into the descriptor rows (tests count them).
+        internal Action? HeapIndexPublishForTest;
+
+        // The new indices of the elements one refresh writes again, by row word: the queue gets them together, one write per run
+        // of adjacent words, instead of one fill and two barriers per element. No command that reads set 1 is recorded before
+        // they are published, so the order against draws is the one the fills had.
+        private SortedDictionary<uint, uint>? _heapIndexWords;
+        private bool _heapIndexBatching;
+
+        private void PublishHeapIndexBatch(SortedDictionary<uint, uint> batch)
+        {
+            if (batch.Count == 0)
+            {
+                return;
+            }
+
+            _ = BeginBatchedGuestCommands();
+            var run = new List<uint>(batch.Count);
+            var first = 0u;
+            foreach (var (word, descriptor) in batch)
+            {
+                if (run.Count != 0 && word != first + (uint)run.Count)
+                {
+                    HeapIndexPublishForTest?.Invoke();
+                    _heapFeedback!.Update((ulong)first * sizeof(uint), CollectionsMarshal.AsSpan(run));
+                    run.Clear();
+                }
+
+                if (run.Count == 0)
+                {
+                    first = word;
+                }
+
+                run.Add(descriptor);
+            }
+
+            HeapIndexPublishForTest?.Invoke();
+            _heapFeedback!.Update((ulong)first * sizeof(uint), CollectionsMarshal.AsSpan(run));
+        }
+
         private void WriteHeapDescriptor(HeapEntry entry, ulong handle, DescriptorImageInfo info, DescriptorType type, DescriptorSlots slots)
         {
             // The next write of an element whose image's backing moved takes the descriptor reserved for it, or gives it back.
@@ -1933,8 +1973,18 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             // The queue publishes the new index after earlier draws using the old descriptor.
-            _ = BeginBatchedGuestCommands();
-            _heapFeedback!.Fill(((ulong)BindlessHeap.DescriptorRow(entry.Slot) + entry.Index) * sizeof(uint), sizeof(uint), descriptor);
+            var word = BindlessHeap.DescriptorRow(entry.Slot) + entry.Index;
+            if (_heapIndexBatching)
+            {
+                _heapIndexWords![word] = descriptor;
+            }
+            else
+            {
+                _ = BeginBatchedGuestCommands();
+                HeapIndexPublishForTest?.Invoke();
+                _heapFeedback!.Fill((ulong)word * sizeof(uint), sizeof(uint), descriptor);
+            }
+
             var previous = entry.Descriptor;
             if (previous != 0)
             {
@@ -1995,6 +2045,34 @@ internal static unsafe partial class VulkanVideoPresenter
         // Heap images whose contents, layout or registration changed: a replaced image is found again, a CPU-written one
         // is uploaded again, and each goes back to the general layout. A target of the draw being prepared waits.
         private void RefreshChangedHeapImages()
+        {
+            if (_heapIndexBatching)
+            {
+                RefreshChangedHeapImagesInBatch();
+                return;
+            }
+
+            var words = _heapIndexWords ??= new SortedDictionary<uint, uint>();
+            _heapIndexBatching = true;
+            try
+            {
+                RefreshChangedHeapImagesInBatch();
+            }
+            finally
+            {
+                _heapIndexBatching = false;
+                try
+                {
+                    PublishHeapIndexBatch(words);
+                }
+                finally
+                {
+                    words.Clear();
+                }
+            }
+        }
+
+        private void RefreshChangedHeapImagesInBatch()
         {
             CachedImage[] changed;
             lock (_heapChangedImages)

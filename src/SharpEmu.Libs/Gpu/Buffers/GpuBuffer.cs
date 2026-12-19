@@ -766,6 +766,42 @@ public unsafe class GpuBuffer : IDisposable
             0, null, 1, &after, 0, null, BarrierSource.Fill);
     }
 
+    // Writes words recorded in the command stream at offset, ordered like Fill: after earlier GPU work on the range, before later.
+    public void Update(ulong offset, ReadOnlySpan<uint> words)
+    {
+        const int MaxWords = 65536 / sizeof(uint); // vkCmdUpdateBuffer's limit per command.
+        var size = (ulong)words.Length * sizeof(uint);
+        if ((offset & 3) != 0 || words.IsEmpty)
+        {
+            throw SubmissionScheduler.Fatal("The buffer update range must be aligned to four bytes and not empty.");
+        }
+
+        var command = _scheduler.Current;
+        command.EndRendering();
+        NoteGpuWrite(offset, size, PipelineStageFlags.TransferBit);
+        var vk = _device.Vk;
+        var native = new CommandBuffer(command.TransferHandle);
+        var before = CreateBarrier(offset, size, MemoryAccess, AccessFlags.TransferWriteBit);
+        VulkanSynchronization.PipelineBarrier(vk,
+            native, PipelineStageFlags.AllCommandsBit, PipelineStageFlags.TransferBit, DependencyFlags.ByRegionBit,
+            0, null, 1, &before, 0, null, BarrierSource.Fill);
+        using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
+        {
+            for (var first = 0; first < words.Length; first += MaxWords)
+            {
+                var chunk = words.Slice(first, Math.Min(MaxWords, words.Length - first));
+                fixed (uint* data = chunk)
+                {
+                    vk.CmdUpdateBuffer(native, Handle, offset + (ulong)first * sizeof(uint), (ulong)chunk.Length * sizeof(uint), data);
+                }
+            }
+        }
+        var after = CreateBarrier(offset, size, AccessFlags.TransferWriteBit, MemoryAccess);
+        VulkanSynchronization.PipelineBarrier(vk,
+            native, PipelineStageFlags.TransferBit, PipelineStageFlags.AllCommandsBit, DependencyFlags.ByRegionBit,
+            0, null, 1, &after, 0, null, BarrierSource.Fill);
+    }
+
     private int _foreignReads;
     private int _disposeDeferred;
 
