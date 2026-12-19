@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.VideoOut;
 using SharpEmu.ShaderCompiler.Resources;
 using Xunit;
@@ -11,6 +12,15 @@ namespace SharpEmu.Libs.Tests.VideoOut;
 public sealed class BindlessHeapRunTests
 {
     private const uint ImageBytes = BindlessHeap.ImageRecordBytes;
+
+    [Fact]
+    public void AHeapScanOnlyAcceptsImagesKnownToHaveNoPendingNativeClear()
+    {
+        Assert.True(VulkanVideoPresenter.CanScanHeapImage(NativeColorClearPrediction.Settled));
+        Assert.True(VulkanVideoPresenter.CanScanHeapImage(NativeColorClearPrediction.RegistrationOnly));
+        Assert.False(VulkanVideoPresenter.CanScanHeapImage(NativeColorClearPrediction.ClearCode));
+        Assert.False(VulkanVideoPresenter.CanScanHeapImage(NativeColorClearPrediction.BadView));
+    }
 
     // A record the guest writes is resolved early through the image class of its T#'s own type: 1D, 2D, 2D array, 3D and
     // cube T#s each have one; a 1D-array or multisampled T#, or words too short for a T#, have none.
