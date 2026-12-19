@@ -82,27 +82,84 @@ public sealed class SubmissionSchedulerTests
     [Fact]
     public void DeferredFlushesJoinTheNextSubmissionInOrderAndAWaitSubmitsThem()
     {
-        _device.CompleteOnSubmit = true;
         using var scheduler = NewActiveScheduler(_device, _rendering);
         var worker = scheduler.CreateRecordingBuffer(new RecordingRenderingState());
         scheduler.BeginRecording(worker);
         scheduler.EndRecording(worker);
 
-        Assert.Equal(1UL, scheduler.FlushDeferred([worker]));
-        Assert.Empty(_device.Submits);
-        Assert.Equal(2UL, scheduler.FlushDeferred([]));
-        Assert.Empty(_device.Submits);
+        try
+        {
+            // Tick 1 keeps the GPU busy, so the deferred flushes are held.
+            Assert.Equal(1UL, scheduler.Flush());
+            Assert.Equal(2UL, scheduler.FlushDeferred([worker]));
+            Assert.Equal(3UL, scheduler.FlushDeferred([]));
+            Assert.Single(_device.Submits);
 
-        Assert.Equal(3UL, scheduler.Flush());
-        var submit = Assert.Single(_device.Submits);
-        Assert.Equal(new[] { "b0", "b4", "b1", "b2" }, submit.Buffers.Select(_device.Name));
-        Assert.Equal(3UL, submit.Tick);
+            Assert.Equal(4UL, scheduler.Flush());
+            Assert.Equal(2, _device.Submits.Count);
+            Assert.Equal(new[] { "b1", "b4", "b2", "b3" }, _device.Submits[1].Buffers.Select(_device.Name));
+            Assert.Equal(4UL, _device.Submits[1].Tick);
 
-        Assert.Equal(4UL, scheduler.FlushDeferred([]));
-        scheduler.Wait(4UL);
-        Assert.Equal(2, _device.Submits.Count);
-        Assert.Equal(new[] { "b3" }, _device.Submits[1].Buffers.Select(_device.Name));
-        Assert.Equal(4UL, _device.Submits[1].Tick);
+            var held = scheduler.Current.Handle;
+            Assert.Equal(5UL, scheduler.FlushDeferred([]));
+            Assert.Equal(2, _device.Submits.Count);
+            _device.CompleteOnSubmit = true;
+            scheduler.Wait(5UL);
+            Assert.Equal(3, _device.Submits.Count);
+            Assert.Equal(new[] { held }, _device.Submits[2].Buffers);
+            Assert.Equal(5UL, _device.Submits[2].Tick);
+        }
+        finally
+        {
+            _device.Complete(ulong.MaxValue);
+        }
+    }
+
+    [Fact]
+    public void ADeferredFlushSubmitsAtOnceWhenTheGpuHasNothingLeftToRun()
+    {
+        using var scheduler = NewActiveScheduler(_device, _rendering);
+        var worker = scheduler.CreateRecordingBuffer(new RecordingRenderingState());
+        scheduler.BeginRecording(worker);
+        scheduler.EndRecording(worker);
+
+        try
+        {
+            Assert.Equal(1UL, scheduler.FlushDeferred([worker]));
+            var submit = Assert.Single(_device.Submits);
+            Assert.Equal(new[] { "b0", "b4" }, submit.Buffers.Select(_device.Name));
+            Assert.Equal(1UL, submit.Tick);
+            Assert.Equal(1UL, scheduler.Timeline.LastSubmittedTick);
+        }
+        finally
+        {
+            _device.Complete(ulong.MaxValue);
+        }
+    }
+
+    [Fact]
+    public void DeferredFlushesHoldWhileTheGpuRunsAndGoOutInOrderOnceItRunsDry()
+    {
+        using var scheduler = NewActiveScheduler(_device, _rendering);
+        try
+        {
+            Assert.Equal(1UL, scheduler.Flush());
+            Assert.Equal(2UL, scheduler.FlushDeferred([]));
+            Assert.Equal(3UL, scheduler.FlushDeferred([]));
+            Assert.Single(_device.Submits);
+            var waits = _device.Log.Count(entry => entry.StartsWith("wait", StringComparison.Ordinal));
+
+            _device.Complete(1);
+            Assert.Equal(4UL, scheduler.FlushDeferred([]));
+            Assert.Equal(2, _device.Submits.Count);
+            Assert.Equal(new[] { "b1", "b2", "b3" }, _device.Submits[1].Buffers.Select(_device.Name));
+            Assert.Equal(4UL, _device.Submits[1].Tick);
+            Assert.Equal(waits, _device.Log.Count(entry => entry.StartsWith("wait", StringComparison.Ordinal)));
+        }
+        finally
+        {
+            _device.Complete(ulong.MaxValue);
+        }
     }
 
     [Fact]

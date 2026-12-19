@@ -644,7 +644,6 @@ public sealed class PresenterSubmissionTests
             case "flush": Invoke(presenter, "FlushBatchedGuestCommands"); break;
             case "slice":
                 ((ICommandStreamHost)presenter).FlushSlice();
-                Assert.Empty(device.Submits);
                 scheduler.Wait(1);
                 break;
         }

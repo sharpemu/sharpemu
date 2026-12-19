@@ -23,7 +23,8 @@ public sealed unsafe class BindlessHeapImageRefreshTests
     [InlineData(true)]
     public void AReleasedImageIsFreedOnlyAfterTheLastHeapReaderCompletes(bool deferredSubmission)
     {
-        var device = new FakeTickDevice { CompleteOnSubmit = true };
+        // A deferred flush is held only while the GPU still runs an earlier tick.
+        var device = new FakeTickDevice { CompleteOnSubmit = !deferredSubmission };
         using var scheduler = SchedulingTestSupport.NewActiveScheduler(device);
         using var vk = new Vk(new DescriptorContext());
         var writes = new DescriptorWrites(device);
@@ -58,11 +59,16 @@ public sealed unsafe class BindlessHeapImageRefreshTests
             Set("_heapEntriesByImage", byImage);
             image.DeferredErase = image.Dispose;
 
+            var busy = deferredSubmission ? scheduler.Flush() : 0;
             var readerTick = scheduler.CurrentTick;
             Invoke("BindBindlessHeap", new CommandBuffer(scheduler.Current.Handle), PipelineBindPoint.Compute, default(PipelineLayout));
             if (deferredSubmission)
             {
+                // The reader's tick is held; the earlier tick then completes and its callbacks run.
                 Assert.Equal(readerTick, scheduler.FlushDeferred([]));
+                Assert.True(scheduler.Timeline.LastSubmittedTick < readerTick);
+                device.Complete(busy);
+                scheduler.RunCompletedOperations();
             }
 
             Invoke("SettleHeapImage", image);
@@ -71,6 +77,7 @@ public sealed unsafe class BindlessHeapImageRefreshTests
 
             if (deferredSubmission)
             {
+                device.CompleteOnSubmit = true;
                 scheduler.SubmitDeferred();
                 scheduler.Flush();
             }
@@ -86,6 +93,7 @@ public sealed unsafe class BindlessHeapImageRefreshTests
         }
         finally
         {
+            device.Complete(ulong.MaxValue);
             handle.Free();
         }
     }

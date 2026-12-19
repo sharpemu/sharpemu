@@ -70,6 +70,7 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
     private static readonly HLE.Diagnostics.ThreadCounter _heldTime = new();
     private static readonly HLE.Diagnostics.ThreadCounter _submitsAtLimit = new();
     private static readonly HLE.Diagnostics.ThreadCounter _submitsEnsured = new();
+    private static readonly HLE.Diagnostics.ThreadCounter _submitsDrained = new();
     private static readonly HLE.Diagnostics.ThreadCounter _submitsFolded = new();
     private static readonly HLE.Diagnostics.ThreadCounter _completions = new();
     private static readonly HLE.Diagnostics.ThreadCounter _completionAfterSubmit = new();
@@ -78,7 +79,7 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
     {
         var held = _heldTicks.Take();
         var completions = _completions.Take();
-        return FormattableString.Invariant($"tick_hold=ticks:{held},avg_us:{Microseconds(_heldTime.Take(), held):F1} submits=limit:{_submitsAtLimit.Take()},ensure:{_submitsEnsured.Take()},fold:{_submitsFolded.Take()} ") +
+        return FormattableString.Invariant($"tick_hold=ticks:{held},avg_us:{Microseconds(_heldTime.Take(), held):F1} submits=limit:{_submitsAtLimit.Take()},ensure:{_submitsEnsured.Take()},fold:{_submitsFolded.Take()},drained:{_submitsDrained.Take()} ") +
             FormattableString.Invariant($"completion_callbacks={completions}/after_submit_us:{Microseconds(_completionAfterSubmit.Take(), completions):F1}");
     }
 
@@ -418,9 +419,28 @@ public sealed class SubmissionScheduler : IGpuTickScheduler, IDisposable
             _submitsAtLimit.Increment();
             SubmitDeferred();
         }
+        else if (QueueDrained())
+        {
+            // Holding only saves submit calls while the GPU still has work; once it has run dry the held work is all it can run.
+            _submitsDrained.Increment();
+            SubmitDeferred();
+        }
 
         BeginNextCommandBuffer();
         return tick;
+    }
+
+    // The GPU finished every submitted tick: the cached completed tick first, then one timeline read (no wait).
+    private bool QueueDrained()
+    {
+        var submitted = _timeline.LastSubmittedTick;
+        if (_timeline.CompletedTick >= submitted)
+        {
+            return true;
+        }
+
+        _timeline.RefreshCompletedTick();
+        return _timeline.CompletedTick >= submitted;
     }
 
     public void SubmitDeferred()

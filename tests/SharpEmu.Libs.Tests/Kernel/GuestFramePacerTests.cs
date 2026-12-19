@@ -149,12 +149,15 @@ public sealed class GuestFramePacerTests
     {
         using var harness = new DeferredSignalHarness();
         var scheduler = harness.Scheduler;
+        // A deferred flush is held while the GPU runs an earlier tick; that tick then completes.
+        var busy = scheduler.Flush();
         var first = scheduler.FlushDeferred([]);
+        harness.Device.Complete(busy);
         using var pacer = new GuestFramePacer(() => false, minGuestFps: 4, () => GpuWorkOutstanding(scheduler.Timeline));
 
         Thread.Sleep(300);
         pacer.Poll();
-        Assert.Empty(harness.Device.Submits);
+        Assert.Single(harness.Device.Submits);
         Assert.False(pacer.Holding);
 
         scheduler.SubmitDeferred();
@@ -187,8 +190,8 @@ public sealed class GuestFramePacerTests
         {
             if (deferred)
             {
-                scheduler.FlushDeferred([]);
-                Assert.Throws<SchedulerFatalException>(scheduler.SubmitDeferred);
+                // With the GPU idle a deferred flush submits at once.
+                Assert.Throws<SchedulerFatalException>(() => scheduler.FlushDeferred([]));
             }
             else
             {
