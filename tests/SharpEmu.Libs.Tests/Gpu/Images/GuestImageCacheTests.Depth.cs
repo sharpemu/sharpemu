@@ -215,6 +215,41 @@ public sealed unsafe partial class GuestImageCacheTests
         _vulkan.AssertNoValidationMessages();
     }
 
+    // A plane whose image cannot take the aspect's copy (here: two layers under a one-layer depth) leaves the depth like
+    // any released proxy: its own bytes predate the aspect's writes, so it is not GPU-written and reloads guest memory.
+    [Fact]
+    public void AColorTargetOverAStencilPlaneItCannotCopy_ReloadsGuestMemory()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var stencilAddress = address + 0x10000;
+        byte[] guest = [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11];
+        harness.Write(stencilAddress, guest);
+        var color = AsColorTarget(LinearRequest(stencilAddress, 8, Format.R8Uint, GuestPixelFormat.Bits8UInt,
+            GuestImageType.Color2D, new Extent3D(4, 1, 1), 2, 1, 1));
+        var colorId = harness.Acquire(ref color);
+
+        var depth = AsDepthTarget(LinearRequest(address, 16, Format.R32Sfloat, GuestPixelFormat.Bits32Float,
+            GuestImageType.Color2D, new Extent3D(4, 1, 1), 1, 4, 1), Format.D32SfloatS8Uint);
+        depth.Description.Stencil = new GuestSpan(stencilAddress, 8);
+        depth.View = depth.View with { Aspect = ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit };
+        var depthId = harness.Acquire(ref depth);
+        harness.Worker.Run(() => harness.Images.MarkGpuWritten(depthId));
+        Assert.Equal(depthId, harness.Image(colorId).DepthOwner);
+        Assert.True(harness.Image(colorId).IsGpuModified);
+
+        // The lookup gives the plane back. Nothing it holds is GPU-written (the view's acquire marks the coming draw).
+        Assert.Equal(colorId, harness.Find(ref color));
+        var plane = harness.Image(colorId);
+        Assert.False(plane.DepthOwner.IsValid);
+        Assert.False(plane.IsGpuModified);
+        Assert.Equal(colorId, harness.Acquire(ref color));
+        // Layer 0 (LinearRequest lays out one level of the whole range, so only its first layer maps to guest bytes).
+        Assert.Equal(guest[..4], harness.ReadImageBytes(plane)[..4]);
+        harness.Shutdown();
+    }
+
     [Fact]
     public void StencilAssociation_ReleasesFormerImageWriteProtection()
     {

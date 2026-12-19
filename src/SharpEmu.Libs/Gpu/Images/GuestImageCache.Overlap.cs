@@ -1107,6 +1107,10 @@ public sealed partial class GuestImageCache
         InvalidateLookups(plane.Description.Data.Address, plane.Description.Data.End);
         if (depth is null || plane.IsDefinitelyCpuDirty || plane.IsBufferModified || !CopiesStencilPlane(depth, plane))
         {
+            // As a released proxy (ReleaseStencilProxy): its own bytes predate the aspect's writes, so they reload from
+            // guest memory instead of publishing as GPU-written.
+            plane.ClearGpuModified();
+            plane.MarkBufferModified();
             return;
         }
 
