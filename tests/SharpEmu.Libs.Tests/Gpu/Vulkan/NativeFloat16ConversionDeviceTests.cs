@@ -374,18 +374,20 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
         Assert.True(wrong.Count == 0, string.Join(Environment.NewLine, wrong));
     }
 
-    // Every ordered pair of halves, 2^28 per part in 64 dispatches of 4,096 groups: a in the low half of v1 and b in the high
-    // half. The words are V_ADD_F16, V_SUB_F16, V_MUL_F16 and V_MAX_F16 of (a, b) (VOP3, b through op_sel), then V_PK_ADD_F16,
-    // V_PK_MUL_F16, V_PK_MAX_F16 and V_PK_MIN_F16 of the pairs (a, b) and (b, a). The 16 parts take several minutes on a
-    // desktop GPU, so they run only with SHARPEMU_TEST_EXHAUSTIVE_F16=1; HalfArithmeticModifiersKeepTheirBits always runs.
+    // Every ordered pair of halves, 2^28 per part: a in the low half of v1 and b in the high half. The words are V_ADD_F16,
+    // V_SUB_F16, V_MUL_F16 and V_MAX_F16 of (a, b) (VOP3, b through op_sel), then V_PK_ADD_F16, V_PK_MUL_F16, V_PK_MAX_F16 and
+    // V_PK_MIN_F16 of the pairs (a, b) and (b, a). A part runs in dispatches of 512 groups (one of 4,096 groups outlasted the
+    // Windows driver timeout of a laptop RTX 4070 and lost the device), 64 per kernel pair, as many as a runner has descriptor
+    // sets. The 16 parts take several minutes on a desktop GPU, so they run only with SHARPEMU_TEST_EXHAUSTIVE_F16=1;
+    // HalfArithmeticModifiersKeepTheirBits always runs.
     [Theory]
     [MemberData(nameof(Parts))]
     public void EveryHalfPairComputesAsTheFloatSequence(uint part)
     {
         if (Environment.GetEnvironmentVariable("SHARPEMU_TEST_EXHAUSTIVE_F16") != "1" || !Ready()) return;
-        const uint groups = 4096, count = groups * Lanes, words = 8;
+        const uint groups = 512, count = groups * Lanes, words = 8, dispatches = 64;
         string[] names = ["V_ADD_F16", "V_SUB_F16", "V_MUL_F16", "V_MAX_F16", "V_PK_ADD_F16", "V_PK_MUL_F16", "V_PK_MAX_F16", "V_PK_MIN_F16"];
-        using var pair = new KernelPair(fixture.Vulkan!, Kernel(words,
+        var program = Kernel(words,
         [
             Vop2(0, "VLshlrevB32", 5, Operand(16), Gen5Operand.Vector(1)),
             Vop2(0, "VLshrrevB32", 6, Operand(16), Gen5Operand.Vector(1)),
@@ -394,23 +396,27 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
                 Vop3With(opcode, 10 + (uint)index, Modifiers(select: 2), Gen5Operand.Vector(1), Gen5Operand.Vector(1))),
             .. new[] { "VPkAddF16", "VPkMulF16", "VPkMaxF16", "VPkMinF16" }.Select((opcode, index) =>
                 Mix(opcode, 14 + (uint)index, [Gen5Operand.Vector(1), Gen5Operand.Vector(4)], new Gen5Vop3pControl(0, 3, 0, 0, false))),
-        ]), new byte[count * words * 4], preserveNan: true);
+        ]);
         var unequal = new long[words];
         var differences = new List<string>();
-        for (var dispatch = 0u; dispatch < 64; dispatch++)
+        for (var chunk = 0u; chunk < (1u << 28) / (count * dispatches); chunk++)
         {
-            var first = (part << 28) + dispatch * count;
-            pair.Dispatch(first, groups);
-            var (integer, native) = pair.Read();
-            if (integer.AsSpan().SequenceEqual(native)) continue;
-            for (var word = 0; word < integer.Length / 4; word++)
+            using var pair = new KernelPair(fixture.Vulkan!, program, new byte[count * words * 4], preserveNan: true);
+            for (var dispatch = 0u; dispatch < dispatches; dispatch++)
             {
-                var expected = BinaryPrimitives.ReadUInt32LittleEndian(integer.AsSpan(word * 4));
-                var actual = BinaryPrimitives.ReadUInt32LittleEndian(native.AsSpan(word * 4));
-                if (expected == actual) continue;
-                var bits = first + (uint)(word / words);
-                if (unequal[word % words]++ == 0 || differences.Count < 12)
-                    differences.Add($"{names[word % words]} (0x{bits & 0xFFFF:X4}, 0x{bits >> 16:X4}): f32 forms 0x{expected:X8}, f16 0x{actual:X8}");
+                var first = (part << 28) + (chunk * dispatches + dispatch) * count;
+                pair.Dispatch(first, groups);
+                var (integer, native) = pair.Read();
+                if (integer.AsSpan().SequenceEqual(native)) continue;
+                for (var word = 0; word < integer.Length / 4; word++)
+                {
+                    var expected = BinaryPrimitives.ReadUInt32LittleEndian(integer.AsSpan(word * 4));
+                    var actual = BinaryPrimitives.ReadUInt32LittleEndian(native.AsSpan(word * 4));
+                    if (expected == actual) continue;
+                    var bits = first + (uint)(word / words);
+                    if (unequal[word % words]++ == 0 || differences.Count < 12)
+                        differences.Add($"{names[word % words]} (0x{bits & 0xFFFF:X4}, 0x{bits >> 16:X4}): f32 forms 0x{expected:X8}, f16 0x{actual:X8}");
+                }
             }
         }
 
