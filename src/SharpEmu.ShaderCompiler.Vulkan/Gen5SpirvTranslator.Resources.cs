@@ -829,8 +829,18 @@ public static partial class Gen5SpirvTranslator
         private uint TableBufferLengthPointer(int binding) =>
             _module.AddInstruction(SpirvOp.AccessChain, _privateUintPointer, _tableBufferLengths, UInt((uint)binding));
 
-        private uint TableBufferWordPointer(int binding, uint dwordAddress) =>
-            PhysicalWordPointer(CapturedBufferValue(_bufferBaseValues, binding) ?? Load(_ulongType, TableBufferBasePointer(binding)), dwordAddress);
+        private uint TableBufferWordPointer(int binding, uint dwordAddress)
+        {
+            if (!_usesBufferAtomics && !_usesGlcBufferLoads)
+            {
+                return PhysicalWordPointer(CapturedBufferValue(_bufferBaseValues, binding) ?? Load(_ulongType, TableBufferBasePointer(binding)), dwordAddress);
+            }
+
+            // The words of a table-block buffer are as Coherent as a bound buffer of the same program (DeclareBufferArray).
+            var pointer = CoherentDeviceWordPointer(TableBufferByteAddress(binding, dwordAddress));
+            _physicalPointers.Add(pointer);
+            return pointer;
+        }
 
         private uint TableBufferLength(int binding) =>
             CapturedBufferValue(_bufferLengthValues, binding) ?? Load(_uintType, TableBufferLengthPointer(binding));
@@ -1295,6 +1305,11 @@ public static partial class Gen5SpirvTranslator
             // goes through a word whose member is Coherent, as a coherent buffer_reference block is declared: under the
             // GLSL450 memory model only Coherent memory is made available and visible to other invocations, so the sums a
             // group stores before its status word reach the groups that poll it.
+            return CoherentDeviceWordPointer(pointerValue);
+        }
+
+        private uint CoherentDeviceWordPointer(uint pointerValue)
+        {
             if (_coherentDeviceWordPointer == 0)
             {
                 var word = _module.TypeStruct(_uintType);

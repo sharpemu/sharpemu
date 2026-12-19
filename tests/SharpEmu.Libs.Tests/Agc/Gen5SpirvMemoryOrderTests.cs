@@ -187,6 +187,32 @@ public sealed class Gen5SpirvMemoryOrderTests
         Assert.DoesNotContain(instructions, words => (SpirvOp)(ushort)words[0] == SpirvOp.Decorate && words[2] == CoherentDecoration);
     }
 
+    // A compute program whose V# has record count 0xFFFFFFFF reads its buffers through a table block (device addresses).
+    // Its words stay as Coherent as its bound buffers are: a poll over a table-block buffer must see the other groups'
+    // stores. A program without buffer atomics or GLC loads keeps plain table words.
+    [Fact]
+    public void ATableBlockPollUsesCoherentWords()
+    {
+        var poll = Program(
+            Glc(BufferAccess(0, "BufferLoadDword", Bound, offset: 16, offsetEnabled: true, vectorAddress: 0, vectorData: 8)),
+            Wait(8, VmWait),
+            ReadFirstLane(12, 30, 8),
+            Sopc(16, "SCmpEqU32", Gen5Operand.Scalar(30), Operand(0)),
+            Branch(20, "SCbranchScc1", -6),
+            Glc(BufferAccess(24, "BufferLoadDwordx4", Bound, offsetEnabled: true, vectorAddress: 0, vectorData: 12, dwords: 4)),
+            Wait(32, VmWait),
+            BufferAccess(36, "BufferStoreDwordx4", Bound, offset: 64, offsetEnabled: true, vectorAddress: 0, vectorData: 12, dwords: 4),
+            EndProgram(44));
+        Assert.Contains(Parse(Compile(poll, tableBlock: true)), IsCoherentMember);
+
+        var plain = Program(
+            BufferAccess(0, "BufferLoadDword", Bound, offsetEnabled: true, vectorAddress: 0, vectorData: 8),
+            Wait(8, VmWait),
+            BufferAccess(12, "BufferStoreDword", Bound, offset: 64, offsetEnabled: true, vectorAddress: 0, vectorData: 8),
+            EndProgram(20));
+        Assert.DoesNotContain(Parse(Compile(plain, tableBlock: true)), IsCoherentMember);
+    }
+
     // OpMemberDecorate <word> 0 Coherent.
     private static bool IsCoherentMember(uint[] words) =>
         (ushort)words[0] == MemberDecorateOp && words.Length >= 4 && words[3] == CoherentDecoration;
@@ -230,9 +256,9 @@ public sealed class Gen5SpirvMemoryOrderTests
     private static Gen5ShaderInstruction Wait(uint pc, uint word) =>
         new(pc, word == VsWait ? Gen5ShaderEncoding.Sopk : Gen5ShaderEncoding.Sopp, "SWaitcnt", [word], [], [], null);
 
-    private static byte[] Compile(Gen5ShaderProgram program)
+    private static byte[] Compile(Gen5ShaderProgram program, bool tableBlock = false)
     {
-        var (plan, resources, layout) = Prepare(program);
+        var (plan, resources, layout) = Prepare(program, tableBlock: tableBlock);
         var request = new ShaderCompileRequest(plan, resources, layout) { LocalSizeX = 32, ThreadCountX = 32, WaveSize = 32 };
         // The plan reads this V# through the device descriptor lowering; it marked the scan's (77E40B07A6A92A79, whose
         // record count comes from a buffer load through a longer chain) as a run-time V# of raw accesses, which go through
