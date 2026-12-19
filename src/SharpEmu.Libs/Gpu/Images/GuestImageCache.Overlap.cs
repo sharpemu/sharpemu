@@ -401,6 +401,7 @@ public sealed partial class GuestImageCache
     private void InheritGpuWrite(CachedImage destination, CachedImage source, bool supersedesReadbacks = true)
     {
         MarkImageGpuWrite(destination, supersedesReadbacks: supersedesReadbacks);
+        destination.GpuWriteTick = source.GpuWriteTick;
         if (source.RawWriteAfterGpuWrite)
         {
             destination.MarkRawWriteAfterGpuWrite();

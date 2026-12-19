@@ -523,6 +523,44 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    // A depth image that replaces the color image takes its contents, no newer ones: a raw buffer write between the color
+    // image's last write and the copy stays the newest, and the copy's readback must not take the range from the buffer.
+    [Fact]
+    public void AReplacementKeepsTheWriteTimeOfTheContentsItTook()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var imageAddress = address + 0x6000;
+        harness.Write(imageAddress, Bytes(0x11111111u, 0x22222222u));
+        var request = AsStorage(LinearRequest(imageAddress, 8, Format.R32Sfloat, GuestPixelFormat.Bits32Float,
+            GuestImageType.Color2D, new Extent3D(2, 1, 1), 1, 4, 1));
+        var colorIdentifier = harness.Acquire(ref request);
+        Assert.True(harness.Worker.Run(() => harness.Images.TryClearImageFromBuffer(imageAddress, 8, 0x3f000000u)));
+        harness.Finish();
+        harness.Worker.Run(() =>
+        {
+            Assert.NotNull(harness.Cache.ObtainBuffer(imageAddress, 8, isWritten: true).Buffer);
+            harness.Images.InvalidateMemoryCopiesFromGpu(imageAddress, 8);
+            harness.Cache.FillBuffer(address + 0xa000, 16, 0u, false);
+        });
+        harness.Finish();
+
+        var depth = LinearRequest(imageAddress, 8, Format.D32Sfloat, GuestPixelFormat.Bits32Float,
+            GuestImageType.Color2D, new Extent3D(2, 1, 1), 1, 4, 1);
+        depth.View = depth.View with { Aspect = ImageAspectFlags.DepthBit };
+        var depthIdentifier = harness.Find(ref depth);
+        Assert.NotEqual(colorIdentifier, depthIdentifier);
+        Assert.True(harness.Image(depthIdentifier).IsGpuModified);
+        Assert.True(harness.Cache.HasGpuDirtyBytes(imageAddress, 8));
+
+        var written = harness.Image(depthIdentifier).GpuWriteTick;
+        Assert.False(harness.Worker.Run(() => harness.Cache.GpuBytesWrittenBefore(imageAddress, 8, written)));
+        Assert.False(harness.Worker.Run(() => harness.Images.TryDownloadForTest(depthIdentifier)));
+        Assert.True(harness.Cache.HasGpuDirtyBytes(imageAddress, 8));
+        harness.Shutdown();
+    }
+
     // Two 32-bit texels in a row of `pitch` texels.
     private static ImageRequest PaddedStorage(ulong address, uint pitch)
     {
