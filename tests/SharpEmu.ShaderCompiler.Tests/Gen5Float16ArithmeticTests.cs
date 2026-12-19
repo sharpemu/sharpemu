@@ -222,6 +222,27 @@ public sealed class Gen5Float16ArithmeticTests
         Assert.Equal(0, CountGlslFma(shader.Spirv));
     }
 
+    // A native packed f16 result finds its NaN lanes on the bits (EveryHalfPairComputesAsTheFloatSequence checks them on the
+    // device), without OpIsNan.
+    [Theory]
+    [InlineData("VPkAddF16")]
+    [InlineData("VPkMulF16")]
+    public void NativePackedFloat16ResultQuietsNanLanesOnTheBits(string opcode)
+    {
+        var instruction = new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Vop3p, opcode, [0u, 0u],
+            [Gen5Operand.Vector(1), Gen5Operand.Vector(2)], [Gen5Operand.Vector(4)], new Gen5Vop3pControl(0, 3, 0, 0, false));
+        var (plan, resources, layout) = ResourceTestProgram.Prepare(
+            ResourceTestProgram.Program(instruction, ResourceTestProgram.EndProgram(8)), userDataCount: 0);
+        var request = new ShaderCompileRequest(plan, resources, layout)
+        {
+            NativeFloat16Conversions = true, ShaderSignedZeroInfNanPreserveFloat32Supported = true,
+        };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var opcodes = ReadOpcodes(shader.Spirv);
+        Assert.Equal(1, opcodes.Count(op => op == (ushort)(opcode == "VPkAddF16" ? SpirvOp.FAdd : SpirvOp.FMul)));
+        Assert.DoesNotContain((ushort)SpirvOp.IsNan, opcodes);
+    }
+
     private static bool DeclaresCapability(byte[] spirv, SpirvCapability capability)
     {
         for (var offset = 5 * sizeof(uint); offset < spirv.Length;)

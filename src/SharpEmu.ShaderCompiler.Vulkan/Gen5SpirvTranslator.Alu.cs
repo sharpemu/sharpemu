@@ -2976,7 +2976,9 @@ public static partial class Gen5SpirvTranslator
         }
 
         // The bits of a native f16 pair result: clamped as EmitClampToUnitInterval does, or with each NaN lane made 0x7E00 with
-        // its sign.
+        // its sign. The NaN lanes are found on the bits: a half's magnitude plus 0x3FF carries into its top bit exactly when it
+        // is above infinity's 0x7C00, and that bit minus itself shifted to the half's bottom covers the 15 bits below the sign.
+        // NVIDIA compiles this to fewer instructions than a vector OpIsNan and two selects.
         private uint NativeHalfPairResult(uint value, bool clamp)
         {
             var bool2 = _module.TypeVector(_boolType, 2);
@@ -2987,12 +2989,9 @@ public static partial class Gen5SpirvTranslator
             }
 
             var bits = Bitcast(_uintType, value);
-            var nan = _module.AddInstruction(SpirvOp.IsNan, bool2, value);
-            var lanes = BitwiseOr(
-                SelectU(_module.AddInstruction(SpirvOp.CompositeExtract, _boolType, nan, 0u), UInt(0x0000_FFFF), UInt(0)),
-                SelectU(_module.AddInstruction(SpirvOp.CompositeExtract, _boolType, nan, 1u), UInt(0xFFFF_0000), UInt(0)));
-            var quiet = BitwiseOr(BitwiseAnd(bits, UInt(0x8000_8000)), UInt(0x7E00_7E00));
-            return BitwiseXor(bits, BitwiseAnd(BitwiseXor(bits, quiet), lanes));
+            var nan = BitwiseAnd(IAdd(BitwiseAnd(bits, UInt(0x7FFF_7FFF)), UInt(0x03FF_03FF)), UInt(0x8000_8000));
+            var lanes = _module.AddInstruction(SpirvOp.ISub, _uintType, nan, ShiftRightLogical(nan, UInt(15)));
+            return BitwiseXor(bits, BitwiseAnd(BitwiseXor(bits, UInt(0x7E00_7E00)), lanes));
         }
 
         // A packed source as an f16 pair: op_sel and op_sel_hi pick the half of each lane and neg_lo and neg_hi flip its sign,
