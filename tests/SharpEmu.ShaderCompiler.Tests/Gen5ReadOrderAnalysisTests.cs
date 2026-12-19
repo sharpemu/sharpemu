@@ -30,6 +30,22 @@ public sealed class Gen5ReadOrderAnalysisTests
             .. Sums(28)]));
     }
 
+    // A two-component D16 load fills both halves of its register: the branch decides on the high half.
+    [Fact]
+    public void APackedD16LoadIsFollowedInBothHalves()
+    {
+        Assert.Equal([8u], Waits([
+            Poll(0, "BufferLoadFormatD16Xy"),
+            Wait(8),
+            // v9 = v8's high half (SDWA src0_sel WORD_1).
+            new Gen5ShaderInstruction(12, Gen5ShaderEncoding.Vop1, "VMovB32", [0u, 0u], [Gen5Operand.Vector(8)],
+                [Gen5Operand.Vector(9)], new Gen5SdwaControl(6, 0, 5, 6, false, false, 0, 0, 0, false, null)),
+            ReadFirstLane(20, 30, 9),
+            Sopc(24, "SCmpEqU32", Gen5Operand.Scalar(30), Operand(0)),
+            Branch(28, "SCbranchScc1", -8),
+            .. Sums(32)]));
+    }
+
     // The last arriver (B0C4F2A65D9C3434 pc 1212-1408): a returning atomic counts the arrivals, a lane permute hands each
     // lane its count, and the lane that sees the final count reads what the others published. A permute moves values
     // between lanes and reads no memory: the count is still the atomic's value at the branch, so the wait after the

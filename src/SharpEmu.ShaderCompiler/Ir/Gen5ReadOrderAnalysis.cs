@@ -337,8 +337,8 @@ public static class Gen5ReadOrderAnalysis
     }
 
     // What an instruction writes when it reads a tainted value (generated), and what it overwrites in full (killed): an
-    // SDWA write that keeps the unselected bytes, a D16 load or a SBitset kills only what it replaces, a 16-bit VALU op
-    // (which half it writes is not tracked) kills nothing.
+    // SDWA write that keeps the unselected bytes, a one-component D16 load or a SBitset kills only what it replaces, a
+    // 16-bit VALU op (which half it writes is not tracked) kills nothing.
     private static (List<int> Generated, List<int> Killed) Effects(Gen5ShaderInstruction instruction)
     {
         var generated = new List<int>();
@@ -350,7 +350,7 @@ public static class Gen5ReadOrderAnalysis
         {
             (vectorFirst, vectorBytes) = SdwaBytes(sdwaWrite.DestinationSelect);
         }
-        else if (opcode.Contains("D16", StringComparison.Ordinal))
+        else if (opcode.Contains("D16", StringComparison.Ordinal) && !opcode.Contains("D16Xy", StringComparison.Ordinal))
         {
             (vectorFirst, vectorBytes) = opcode.Contains("Hi", StringComparison.Ordinal) ? (2, 2) : (0, 2);
         }
