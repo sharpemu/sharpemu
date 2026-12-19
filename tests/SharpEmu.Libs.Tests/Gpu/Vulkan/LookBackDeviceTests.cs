@@ -13,39 +13,46 @@ using static SharpEmu.ShaderCompiler.Tests.Resources.ResourceTestProgram;
 
 namespace SharpEmu.Libs.Tests.Gpu.Vulkan;
 
-// A decoupled look-back over packed words with two thread groups, the shape of 32ACC45FB7017511 (the boss scene's TLAS
+// A decoupled look-back over packed words with 64 thread groups, the shape of 32ACC45FB7017511 (the boss scene's TLAS
 // scan, pc 160-1348): each group takes a ticket with a returning GLC atomic, stores its own word GLC (aggregate flag in
-// bits 30-31, value below), then reads the previous group's word GLC in a loop until its flag is set and stores its
-// inclusive word. The second group must see the first group's word. The wait after the loop's read is the acquire
+// bits 30-31, value below), then reads the previous groups' words GLC in a loop until a flag is set and stores its
+// inclusive word. Every group must see the words before it. The wait after the loop's read is the acquire
 // (Gen5ReadOrderAnalysis): without it the boss scene's large trees broke (13433, 4120c35ae), with it they did not (13432).
+// On an RTX 4070 this test also passes without that acquire (4120c35ae, 070723e9d); the module test
+// Gen5SpirvMemoryOrderTests.ALookBackLoopOrdersItsReadOfThePreviousWord is the one that fails there.
 public sealed class LookBackDeviceTests(HeadlessVulkanFixture fixture) : IClassFixture<HeadlessVulkanFixture>
 {
     // Byte offsets in the one bound buffer (V# s[4:7]): ticket counter, the groups' words, their results.
+    private const int Groups = 64;
     private const int Words = 16;
-    private const int Results = 64;
+    private const int Results = Words + 4 * Groups;
     private const uint Timeout = 0xDEAD0000;
 
     [Fact]
-    public void TheSecondGroupSeesTheFirstGroupsWord()
+    public void EachGroupSeesThePreviousGroupsWords()
     {
         var vulkan = fixture.Vulkan;
         if (!GatePrerequisites.Ready(vulkan)) return;
         var (plan, resources, layout) = Prepare(LookBack());
-        var request = new ShaderCompileRequest(plan, resources, layout) { LocalSizeX = 32, ThreadCountX = 32, WaveSize = 32 };
+        var request = new ShaderCompileRequest(plan, resources, layout) { LocalSizeX = 32, ThreadCountX = 32 * Groups, WaveSize = 32 };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
         using var harness = new ImageTestHarness(vulkan);
         using var runner = new LayoutComputeRunner(harness, request, shader.Spirv);
         var registers = new uint[256];
-        registers[6] = Results + 8;
+        registers[6] = Results + 4 * Groups;
         var wrong = new List<string>();
         for (var round = 0; round < 64; round++)
         {
-            var buffer = runner.CreateBuffer(new byte[Results + 8]);
+            var buffer = runner.CreateBuffer(new byte[Results + 4 * Groups]);
             harness.Run(() => runner.Dispatch(registers,
-                new Dictionary<DescriptorBindingKind, GpuBuffer[]> { [DescriptorBindingKind.Buffers] = [buffer] }, 2));
-            var bytes = runner.ReadBack(buffer, Results, 8);
-            var (first, second) = (BinaryPrimitives.ReadUInt32LittleEndian(bytes), BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(4)));
-            if (first != 100 || second != 201) wrong.Add($"round {round}: {first:X8} {second:X8}");
+                new Dictionary<DescriptorBindingKind, GpuBuffer[]> { [DescriptorBindingKind.Buffers] = [buffer] }, Groups));
+            var bytes = runner.ReadBack(buffer, Results, 4 * Groups);
+            for (var group = 0; group < Groups; group++)
+            {
+                var result = BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(4 * group));
+                var expected = (uint)(100 * (group + 1) + group * (group + 1) / 2);
+                if (result != expected) wrong.Add($"round {round} group {group}: {result:X8}, not {expected:X8}");
+            }
         }
 
         Assert.Empty(wrong);
@@ -54,8 +61,10 @@ public sealed class LookBackDeviceTests(HeadlessVulkanFixture fixture) : IClassF
 
     // Group t (its ticket) has the aggregate 100 + t; its inclusive word is the sum of the aggregates up to t. A read that
     // finds no flag polls again (bounded: Timeout is stored instead of the sum after 2^20 polls).
+    // One lane per group (EXEC=1) takes the ticket, so the tickets count the groups.
     internal static Gen5ShaderProgram LookBack() => Program(
-        MoveVector(0, 1, 0),
+        MoveScalar(0, 126, 1),
+        MoveVector(4, 1, 0),
         MoveVector(8, 2, 1),
         // buffer_atomic_add v2, v1, s[4:7], 0 offen glc: the ticket.
         Decode(0xE0C85000, 0x80010201) with { Pc = 16 },

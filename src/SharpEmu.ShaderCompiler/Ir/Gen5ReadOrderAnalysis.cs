@@ -54,8 +54,8 @@ public static class Gen5ReadOrderAnalysis
 
         // Backward: an ordered read can follow the instruction, also the next pass's read of a loop. A look-back that polls the
         // previous group's packed word (32ACC45FB7017511) has only that read behind its decision, and its wait must stay an
-        // acquire: without it the boss scene's large trees broke (13433). Tests: LookBackDeviceTests
-        // .TheSecondGroupSeesTheFirstGroupsWord and Gen5SpirvMemoryOrderTests.ALookBackLoopOrdersItsReadOfThePreviousWord.
+        // acquire: without it the boss scene's large trees broke (13433). Tests: Gen5SpirvMemoryOrderTests
+        // .ALookBackLoopOrdersItsReadOfThePreviousWord and, on a device, LookBackDeviceTests.EachGroupSeesThePreviousGroupsWords.
         var predecessors = new List<int>[count];
         for (var index = 0; index < count; index++) predecessors[index] = [];
         for (var index = 0; index < count; index++) foreach (var next in successors[index]) predecessors[next].Add(index);
