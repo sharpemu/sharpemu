@@ -2173,17 +2173,27 @@ internal static unsafe partial class VulkanVideoPresenter
                     // Elements that hold one T# in one array resolve alike: the first one's lookup (with the replacement or copy
                     // it makes) is what the others would find, so they take its image and view and write their own descriptor.
                     // A replaced image's elements often repeat a few T#s (a depth/R32 pair: ~1.5k elements, one T#).
+                    // A lookup that creates, replaces or removes an image can change what an earlier T# finds, so the
+                    // results kept before it are dropped.
                     var resolvedBy = new Dictionary<RebindKey, HeapEntry>();
+                    var lookupGeneration = _imageCache.LookupGeneration;
                     foreach (var entry in entries.ToArray())
                     {
                         var key = new RebindKey(entry.Slot, entry.Region is { Heap.R128: true }, IsScanOnly(entry), entry.Words);
-                        if (resolvedBy.TryGetValue(key, out var source))
+                        if (lookupGeneration == _imageCache.LookupGeneration && resolvedBy.TryGetValue(key, out var source) &&
+                            source.BackingGeneration == source.Image!.BackingGeneration)
                         {
                             ResolveHeapEntryLike(entry, source);
                             continue;
                         }
 
                         ResolveHeapEntry(entry);
+                        if (lookupGeneration != _imageCache.LookupGeneration)
+                        {
+                            resolvedBy.Clear();
+                            lookupGeneration = _imageCache.LookupGeneration;
+                        }
+
                         if (entry.Resolved && entry.Image is not null && entry.Slot < BindlessHeap.ImageKinds.Length)
                         {
                             resolvedBy[key] = entry;

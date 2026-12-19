@@ -456,6 +456,68 @@ public sealed unsafe class BindlessHeapDeviceTests
         });
     }
 
+    // Two elements hold one T# of two layers and a third, between them, one of three layers of the same memory. When their
+    // image is gone, the first lookup makes a two-layer image and the second replaces it with a three-layer one: the last
+    // element must find that one, not take the replaced image the first lookup returned.
+    [Fact]
+    public void ARepeatedRecordIsLookedUpAgainAfterALookupInBetweenReplacedItsImage()
+    {
+        using var device = HeadlessVulkan.TryCreate(bindlessHeap: true);
+        if (!GatePrerequisites.Ready(device)) return;
+        using var presenter = new PresenterUnderTest(device);
+        var harness = presenter.Harness;
+        const GuestPageProtection access = GuestPageProtection.Read | GuestPageProtection.Write;
+        const int records = 3;
+        var tableAddress = harness.MapBacked(0x10000, access);
+        var texture = harness.MapBacked(0x10000, access);
+        presenter.Run(() =>
+        {
+            if (!CreateHeap(presenter)) return;
+            try
+            {
+                var table = presenter.GetField<BindlessHeapViewTable>("_heapImageViews");
+                var region = table.Acquire(new(false, tableAddress, records, 32), harness.Scheduler.CurrentTick,
+                    harness.Scheduler.CompletedTick, _ => { }, out _)!;
+                presenter.InvokeMethod("ScanWrittenRecords", region, 1L);
+                for (var i = 0; i < records; i++)
+                {
+                    var words = RegisterWords.Texture(texture, GuestPixelFormat.Bits8_8_8_8UNorm, 4, 4, GuestImageType.Color2DArray,
+                        layers: i == 1 ? 3u : 2u);
+                    harness.Write(tableAddress + (ulong)(i * 32), MemoryMarshal.AsBytes(words.AsSpan()).ToArray());
+                }
+
+                presenter.InvokeMethod("ScanWrittenRecords", region, 2L);
+                presenter.InvokeMethod("RefreshChangedHeapImages");
+                var held = presenter.GetField<System.Collections.IDictionary>("_heapEntriesByImage");
+                var image = Assert.Single(held.Keys.Cast<CachedImage>(), candidate => ((System.Collections.IList)held[candidate]!).Count != 0);
+                var list = (System.Collections.IList)held[image]!;
+                Assert.Equal(records, list.Count);
+                var entryType = list[0]!.GetType();
+                var entries = list.Cast<object>().OrderBy(entry => (uint)entryType.GetField("Index")!.GetValue(entry)!).ToArray();
+                for (var i = 0; i < records; i++)
+                {
+                    list[i] = entries[i];
+                    entryType.GetField("Written")!.SetValue(entries[i], false);
+                }
+
+                CachedImage? Held(object entry) => (CachedImage?)entryType.GetField("Image")!.GetValue(entry);
+                presenter.InvokeMethod("BeginBatchedGuestCommands");
+                harness.Images.DeleteImageForTest((ResourceSlotIdentifier)entryType.GetField("ImageIdentifier")!.GetValue(entries[0])!);
+                Assert.False(image.Registered);
+                presenter.InvokeMethod("RefreshChangedHeapImages");
+
+                Assert.True(Held(entries[1])!.Registered);
+                Assert.False(Held(entries[0])!.Registered); // Replaced by the second lookup; the next refresh finds it again.
+                Assert.Same(Held(entries[1]), Held(entries[2]));
+            }
+            finally
+            {
+                harness.Scheduler.Finish();
+                presenter.InvokeMethod("DestroyBindlessHeap");
+            }
+        });
+    }
+
     // The image descriptors the heap holds back for the rewrite of elements whose image's backing moves.
     private static long ReservedImageDescriptors(PresenterUnderTest presenter)
     {
