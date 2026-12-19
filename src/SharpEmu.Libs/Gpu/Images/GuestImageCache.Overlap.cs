@@ -1098,7 +1098,7 @@ public sealed partial class GuestImageCache
         }
 
         record.HoldsSplitStencil = false;
-        record.AssociateDepth(depthImageIdentifier);
+        AssociateStencilProxy(association, record, depthImageIdentifier);
         return association;
     }
 }

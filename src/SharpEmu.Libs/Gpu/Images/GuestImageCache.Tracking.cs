@@ -97,20 +97,14 @@ public sealed partial class GuestImageCache
 
         if (!image.DepthOwner.IsValid)
         {
-            var associations = new List<ResourceSlotIdentifier>();
-            _slots.ForEach((candidate, associated) =>
-            {
-                if (associated.DepthOwner == imageIdentifier)
-                {
-                    associations.Add(candidate);
-                }
-            });
-            foreach (var association in associations)
+            foreach (var association in StencilProxiesOf(imageIdentifier))
             {
                 ReportImageLifetime(_slots[association], "delete-depth-association", deletion: true);
                 // Saves the plane when the caller prepared its buffer; otherwise its bytes are lost like an evicted image's.
                 ReleaseStencilProxy(association, StencilProxyFate.Delete);
             }
+
+            _stencilProxiesByDepth.Remove(imageIdentifier);
         }
 
         if (image.IsGpuModified)

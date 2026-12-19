@@ -54,6 +54,46 @@ public sealed unsafe partial class GuestImageCacheTests
         Assert.Equal(replacement.Description.Extent, harness.Image(replacementAssociation).Description.Extent);
     }
 
+    // A deleted depth finds its stencil proxies without looking at every image the cache holds (Ghost of Yotei's village
+    // holds thousands and deletes images every frame); the proxy goes with the depth.
+    [Fact]
+    public void DeletingADepthLooksOnlyAtItsOwnStencilProxies()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x40000, ReadWrite);
+        var stencilAddress = address + 0x10000;
+        for (var i = 0; i < 32; i++)
+        {
+            var other = LinearRequest(address + 0x20000 + (ulong)i * 0x100, 4, Format.R32Uint, GuestPixelFormat.Bits32UInt,
+                GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 4, 1);
+            harness.Acquire(ref other);
+        }
+
+        var depth = AsDepthTarget(LinearRequest(address, 4, Format.R32Sfloat, GuestPixelFormat.Bits32Float,
+            GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 4, 1), Format.D32SfloatS8Uint);
+        depth.Description.Stencil = new GuestSpan(stencilAddress, 4);
+        depth.View = depth.View with { Aspect = ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit };
+        var depthIdentifier = harness.Find(ref depth);
+        harness.Worker.Run(() => harness.Images.AssociateStencilForTest(depthIdentifier, depth.Description.Stencil));
+        var proxy = harness.Image(harness.ProxyAt(stencilAddress, 4));
+        Assert.Equal(depthIdentifier, proxy.DepthOwner);
+
+        var visits = 0;
+        harness.Images.StencilProxyVisitForTest = () => visits++;
+        harness.Worker.Run(() =>
+        {
+            harness.Image(depthIdentifier).ClearGpuModified();
+            harness.Images.DeleteImageForTest(depthIdentifier);
+        });
+
+        Assert.False(proxy.DepthOwner.IsValid);
+        Assert.False(proxy.Registered);
+        // One look at the one proxy when the planes' buffers are prepared, one when the depth is deleted.
+        Assert.InRange(visits, 1, 2);
+        harness.Shutdown();
+    }
+
     [Fact]
     public void StencilAssociation_ReleasesFormerImageWriteProtection()
     {

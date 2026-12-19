@@ -33,6 +33,53 @@ public sealed partial class GuestImageCache
     // Depths whose eviction waits for their GPU-written planes to reach guest memory; flushed outside the lock.
     private readonly List<ResourceSlotIdentifier> _pendingStencilReleases = new();
 
+    // The proxies made a depth's (AssociateStencilProxy), so a depth finds its own without visiting every slot. A listed
+    // proxy may since be gone or detached: StencilProxiesOf keeps only those whose DepthOwner still names the depth.
+    private readonly Dictionary<ResourceSlotIdentifier, List<ResourceSlotIdentifier>> _stencilProxiesByDepth = new();
+
+    // Called for each listed proxy StencilProxiesOf looks at (tests count them).
+    internal Action? StencilProxyVisitForTest;
+
+    private void AssociateStencilProxy(ResourceSlotIdentifier proxyIdentifier, CachedImage proxy, ResourceSlotIdentifier depthIdentifier)
+    {
+        if (proxy.DepthOwner != depthIdentifier)
+        {
+            _ = StencilProxiesOf(depthIdentifier);
+            if (!_stencilProxiesByDepth.TryGetValue(depthIdentifier, out var proxies))
+            {
+                proxies = [];
+                _stencilProxiesByDepth.Add(depthIdentifier, proxies);
+            }
+
+            proxies.Add(proxyIdentifier);
+        }
+
+        proxy.AssociateDepth(depthIdentifier);
+    }
+
+    // The images whose DepthOwner names the depth, in slot order (the order a visit of every slot finds them in).
+    private ResourceSlotIdentifier[] StencilProxiesOf(ResourceSlotIdentifier depthIdentifier)
+    {
+        if (!_stencilProxiesByDepth.TryGetValue(depthIdentifier, out var proxies))
+        {
+            return [];
+        }
+
+        proxies.RemoveAll(proxy =>
+        {
+            StencilProxyVisitForTest?.Invoke();
+            return _slots.TryGet(proxy)?.DepthOwner != depthIdentifier;
+        });
+        if (proxies.Count == 0)
+        {
+            _stencilProxiesByDepth.Remove(depthIdentifier);
+            return [];
+        }
+
+        proxies.Sort((left, right) => left.Index.CompareTo(right.Index));
+        return [.. proxies];
+    }
+
     // The image that becomes the depth's proxy of the plane: the same range with the depth's extent, or a split stencil
     // as wide as the depth and no taller. The depth image keeps its own plane record. Another image over the same memory,
     // made after that record, holds older bytes of the plane (its own, or the guest's that a new record uploads): adopting
@@ -90,17 +137,13 @@ public sealed partial class GuestImageCache
     // Every proxy a depth owns, whatever its plane.
     private void FindStencilProxiesOf(ResourceSlotIdentifier depthIdentifier, bool downloadOnly, ref List<StencilRelease>? found)
     {
-        List<StencilRelease>? owned = null;
-        _slots.ForEach((identifier, image) =>
+        foreach (var identifier in StencilProxiesOf(depthIdentifier))
         {
-            if (image.DepthOwner == depthIdentifier && (!downloadOnly || NeedsStencilDownload(identifier, image)))
+            var image = _slots[identifier];
+            if (!downloadOnly || NeedsStencilDownload(identifier, image))
             {
-                (owned ??= []).Add(new StencilRelease(identifier, image.Description.Data));
+                (found ??= []).Add(new StencilRelease(identifier, image.Description.Data));
             }
-        });
-        if (owned != null)
-        {
-            (found ??= []).AddRange(owned);
         }
     }
 
