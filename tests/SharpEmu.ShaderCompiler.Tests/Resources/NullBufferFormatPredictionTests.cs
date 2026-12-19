@@ -62,12 +62,13 @@ public sealed class NullBufferFormatPredictionTests
         Assert.Equal(withdrawn.Buffers[1], WithPrediction(true, () => Materialize(Plan(1), [0, 0, 0, 0], siblingRecords: 0)).Buffers[1]);
     }
 
+    // A graphics stage: a compute program's formatted loads read their format at run time (RuntimeBufferFormatTests).
     private static ShaderResourcePlan Plan(uint components)
     {
         var plan = Extract(Program(
             BufferLoad(0, 0, formatted: true),
             BufferLoad(8, 4, dwords: components, formatted: true),
-            EndProgram(16)), userDataCount: 8);
+            EndProgram(16)), userDataCount: 8, stage: ShaderStage.Pixel);
         Assert.Equal(2, plan.Info.Buffers.Count);
         return plan;
     }

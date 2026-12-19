@@ -43,7 +43,7 @@ public sealed class ShaderPrewarmListTests : IDisposable
         });
         guest.Host.ShaderPrewarm = list;
         guest.Host.ImageInt64AtomicsEnabled = imageInt64Atomics;
-        guest.RegisterProgram(CodeAddress, HeaderAddress, PipelineTestGuest.FormatLoadProgram);
+        guest.RegisterProgram(CodeAddress, HeaderAddress, PipelineTestGuest.FormatStoreProgram);
         var userData = PipelineTestGuest.BufferDescriptor(BufferAddress, 4, 64, format);
         var cursor = 0u;
         var options = PipelineTestGuest.ComputeOptions(threadsX: 64);
