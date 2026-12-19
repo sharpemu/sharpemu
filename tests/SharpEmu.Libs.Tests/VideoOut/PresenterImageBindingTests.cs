@@ -412,6 +412,19 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
     }
 
     [Fact]
+    public void DepthReadsCanShareStencilWritesUntilTheSampledAspectChanges()
+    {
+        var stencil = DepthAspectUse.Named(0, ImageAspectFlags.StencilBit);
+        var depth = DepthAspectUse.Named(ImageAspectFlags.DepthBit, 0);
+        var state = DepthAspectRule.Begin(default, stencil);
+        Assert.False(DepthAspectRule.Conflicts(state, depth));
+        state = DepthAspectRule.Join(state, AccessFlags.ShaderReadBit, PipelineStageFlags.FragmentShaderBit, depth);
+        Assert.True(DepthAspectRule.Conflicts(state, DepthAspectUse.Named(0, ImageAspectFlags.DepthBit)));
+        Assert.True(DepthAspectRule.Conflicts(state, DepthAspectUse.Named(ImageAspectFlags.StencilBit, 0)));
+        Assert.False(DepthAspectRule.NoteAttachmentWrites(state, ImageAspectFlags.DepthBit).AspectsKnown);
+    }
+
+    [Fact]
     public void StencilStorage_OfAnotherDepthSurface_ResolvesToTheOwnerOfThatPlane()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
@@ -657,6 +670,7 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
                     recycledTextures = textures;
                     var working = (CachedImage)GetFieldValue(textures.GetValue(textures.Length - 1)!, "CachedImage");
                     workingImages.Add(working);
+                    if (dispatchIndex != 0) Assert.NotSame(workingImages[0], working);
                     Assert.NotSame(attachment, working);
                     Assert.Equal(Format.R8Uint, working.Backing.Format);
                     // A view smaller than the attachment (dynamic resolution) gets a storage image of the view's size.
@@ -698,6 +712,13 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
         });
 
         harness.Finish();
+        presenter.Run(() =>
+        {
+            harness.Scheduler.WaitForAllPriorityOperations();
+            if (!ImageBackingPool.Enabled) return;
+            using var reused = attachment.CreateStencilStorageImage(viewSize, viewSize);
+            Assert.Same(Assert.Single(workingImages, image => image.Backing.Exists), reused);
+        });
         Assert.All(workingImages, image => Assert.False(image.Backing.Exists));
         var stencil = harness.ReadImageBytes(attachment, ImageAspectFlags.StencilBit);
         for (var layer = 0; layer < layers; layer++)

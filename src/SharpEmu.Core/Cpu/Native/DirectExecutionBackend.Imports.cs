@@ -362,6 +362,10 @@ public sealed partial class DirectExecutionBackend
 			return 18446744071562199042uL;
 		}
 		ImportStubEntry importStubEntry = _importEntries[importIndex];
+		if (*(ulong*)(argPackPtr + 24) == CopyReleaseRequest && _copyReleaseReturns.ContainsKey(*(ulong*)(argPackPtr + 96)))
+		{
+			return ReleaseCopyDestination(argPackPtr);
+		}
 		TraceImportAddressProbe(cpuContext, importStubEntry, argPackPtr);
 		using var registerPacketImport = SharpEmu.Libs.Diagnostics.AgcRegisterPacketProfile.MeasureImport(importStubEntry.Nid);
 		if (_perfHleHistogram)

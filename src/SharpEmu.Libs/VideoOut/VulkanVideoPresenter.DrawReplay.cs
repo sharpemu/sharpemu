@@ -142,6 +142,31 @@ internal static unsafe partial class VulkanVideoPresenter
 
         bool IRenderHost.TryReplayDraw(in PipelineHandle pipeline, ReadOnlySpan<uint> vertexUserData, ReadOnlySpan<uint> pixelUserData)
         {
+            if (!DrawReplayHostReady(in pipeline))
+            {
+                return false;
+            }
+
+            if (!_replayHasPush)
+            {
+                return true;
+            }
+
+            var push = stackalloc uint[(int)PushData.DwordCount];
+            var data = new Span<uint>(push, (int)PushData.DwordCount);
+            _replayPushData.CopyTo(data);
+            if (!PatchReplayUserData(data, _replayVertexLayout, _replayVertexBase, vertexUserData) ||
+                !PatchReplayUserData(data, _replayPixelLayout, _replayPixelBase, pixelUserData))
+            {
+                return ReplayHostMiss(8);
+            }
+
+            PushConstantsShadowed(BeginBatchedGuestStateCommands(), _replayLayout, _replayPushStages, push);
+            return true;
+        }
+
+        private bool DrawReplayHostReady(in PipelineHandle pipeline)
+        {
             if (!_replaySealed)
             {
                 return ReplayHostMiss(0);
@@ -159,7 +184,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 return ReplayHostMiss(2);
             }
 
-            if (NativeBindingEpoch.Value != _replayEpoch)
+            if (!NativeBindingEpoch.Matches(_replayEpoch, _worker))
             {
                 return ReplayHostMiss(3);
             }
@@ -192,21 +217,6 @@ internal static unsafe partial class VulkanVideoPresenter
                 return ReplayHostMiss(7);
             }
 
-            if (!_replayHasPush)
-            {
-                return true;
-            }
-
-            var push = stackalloc uint[(int)PushData.DwordCount];
-            var data = new Span<uint>(push, (int)PushData.DwordCount);
-            _replayPushData.CopyTo(data);
-            if (!PatchReplayUserData(data, _replayVertexLayout, _replayVertexBase, vertexUserData) ||
-                !PatchReplayUserData(data, _replayPixelLayout, _replayPixelBase, pixelUserData))
-            {
-                return ReplayHostMiss(8);
-            }
-
-            PushConstantsShadowed(BeginBatchedGuestStateCommands(), _replayLayout, _replayPushStages, push);
             return true;
         }
 
@@ -366,7 +376,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 return DispatchHostMiss(2);
             }
 
-            if (NativeBindingEpoch.Value != _dispatchEpoch)
+            if (!NativeBindingEpoch.Matches(_dispatchEpoch, _worker))
             {
                 return DispatchHostMiss(3);
             }

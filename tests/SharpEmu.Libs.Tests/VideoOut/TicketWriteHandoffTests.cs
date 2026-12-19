@@ -73,12 +73,18 @@ public sealed class TicketWriteHandoffTests
                     gate.EnterWriteLock();
                     try
                     {
+                        // Match the writer's fast-reader exclusion before allowing validation to start.
+                        Set(pending, "_writing", 1);
                         locked.Set();
                         Assert.True(posted.Wait(Timeout));
                         Assert.True(SpinWait.SpinUntil(() => gate.WaitingReadCount != 0, Timeout));
                         Assert.Equal(1, run(long.MaxValue, 1, static () => { }));
                     }
-                    finally { gate.ExitWriteLock(); }
+                    finally
+                    {
+                        Set(pending, "_writing", 0);
+                        gate.ExitWriteLock();
+                    }
                 });
                 var producer = PinnedRaceThreads.Run(0, () =>
                 {

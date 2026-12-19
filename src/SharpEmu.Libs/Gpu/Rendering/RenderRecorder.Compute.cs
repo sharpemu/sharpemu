@@ -71,14 +71,17 @@ internal sealed partial class RenderRecorder
             bool consumed;
             using (VideoOut.RenderPhaseProfile.MeasureDetail(VideoOut.RenderPhaseProfile.Phase.DispatchConsume))
             {
-                consumed = !record.WritesFetchedArguments && TryConsume(record, program);
+                consumed = !record.DeviceCopy && !record.WritesFetchedArguments && TryConsume(record, program);
             }
 
-            var kinds = (record.MetadataClear is not null ? 1 : 0) | (record.ConstantFill is not null ? 2 : 0) | (record.BoundedFill is not null ? 4 : 0) |
-                (record.BoundedCopy is not null ? 8 : 0) | (record.ImageClear is not null ? 16 : 0);
-            if (kinds != 0)
+            if (VideoOut.RenderPhaseProfile.Enabled)
             {
-                Diagnostics.DispatchRunTally.NoteConsume(program.Hash, kinds, consumed);
+                var kinds = (record.MetadataClear is not null ? 1 : 0) | (record.ConstantFill is not null ? 2 : 0) | (record.BoundedFill is not null ? 4 : 0) |
+                    (record.BoundedCopy is not null ? 8 : 0) | (record.ImageClear is not null ? 16 : 0);
+                if (kinds != 0)
+                {
+                    Diagnostics.DispatchRunTally.NoteConsume(program.Hash, kinds, consumed);
+                }
             }
 
             if (consumed)

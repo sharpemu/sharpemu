@@ -94,6 +94,10 @@ public sealed class GuestSpaceOwner : IDisposable
 
     public void ExitAliasAccess() => _views.ExitAliasAccess();
 
+    public bool TryEnterAliasAccess(out int lease) => _views.TryEnterAliasAccess(out lease);
+
+    public void ExitAliasAccess(int lease) => _views.ExitAliasAccess(lease);
+
     public bool TryResolveAlias(ulong address, ulong size, out ulong alias) => _views.TryResolveAlias(address, size, out alias);
 
     public bool TryCopyBacking(ulong destination, ulong source, ulong size) => _views.TryCopyBacking(destination, source, size);

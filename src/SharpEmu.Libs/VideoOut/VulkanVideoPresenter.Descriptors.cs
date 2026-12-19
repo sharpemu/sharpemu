@@ -4,6 +4,7 @@
 namespace SharpEmu.Libs.VideoOut;
 
 using System.IO.Hashing;
+using System.Runtime.InteropServices;
 using SharpEmu.HLE.Diagnostics;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Agc;
@@ -22,6 +23,9 @@ using VkBuffer = Silk.NET.Vulkan.Buffer;
 // This partial binds the resources of one stage: storage buffers, images, samplers and push data.
 internal static unsafe partial class VulkanVideoPresenter
 {
+    [Flags]
+    private enum WindowProof { None = 0, Narrowed = 1, Unknown = 2 }
+
     // The shader bounds a storage binding in whole dwords (OpArrayLength), so the view ends on a dword: a 16-bit element
     // in the binding's last partial dword stays in range. A view that would not fit ends on the dword before, which
     // ArrayLength leaves out as well, so robustBufferAccess2 bounds a dword where ArrayLength does; under four bytes it
@@ -1710,6 +1714,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     if (windowed)
                     {
                         Requests.BdaWindows.AddRange(_bdaWindows);
+                        Requests.FiniteProof |= CollectFiniteWindows(preparation, Requests.FiniteWindows);
                     }
                     else
                     {
@@ -1743,11 +1748,84 @@ internal static unsafe partial class VulkanVideoPresenter
             if (windowed)
             {
                 GuestBufferCache.ClipSpansToWindows(spans, _bdaWindows, _bdaWindowSpans);
-                _bufferCache.PrepareWindowedBda(_bdaWindowSpans, GuestBufferCache.MappingKey(_bdaWindowSpans), _bdaSpanMapping);
+                _finiteWindows.Clear();
+                var proof = CollectFiniteWindows(preparation, _finiteWindows);
+                if (proof == WindowProof.Unknown && BoundedDeviceAddressReads && !preparation.WritesDeviceAddresses &&
+                    preparation.Stages.Count == 1 && preparation.Stages[0] is { CallRecordRanges.Length: 0 } stage &&
+                    stage.Stage.Resources.DeviceAddressRanges is { Length: 2 } ranges)
+                {
+                    _finiteWindows.Clear();
+                    if (ActiveAddressWindows.TryAppend(stage.Program, ranges, stage.Stage.Resources.FlattenedResourceTable,
+                        _finiteWindows, out var narrower, mixed: true) && narrower)
+                        proof = WindowProof.Narrowed;
+                }
+                PrepareWindows(_bdaWindowSpans, _bdaSpanMapping, _finiteWindows, proof);
                 return;
             }
 
             _bufferCache.PrepareBda(spans, _bdaSpanMapping);
+        }
+
+        private readonly List<(ulong Start, ulong End)> _finiteWindows = [];
+        private readonly List<GuestSpan> _finiteMapped = [];
+
+        private static WindowProof CollectFiniteWindows(RenderPreparation preparation, List<(ulong Start, ulong End)> windows)
+        {
+            if (!BoundedDeviceAddressReads || preparation.WritesDeviceAddresses) return WindowProof.Unknown;
+            var proof = WindowProof.None;
+            foreach (var stage in preparation.Stages)
+            {
+                var program = stage.Program;
+                if (!program.UsesDeviceAddresses) continue;
+                var ranges = stage.Stage.Resources.DeviceAddressRanges;
+                if (stage.CallRecordRanges.Length != 0 || program.Plan is not { } plan || ranges.Length != plan.DeviceAddressRanges.Count)
+                    return WindowProof.Unknown;
+                for (var index = 0; index < ranges.Length; index++)
+                {
+                    var range = ranges[index];
+                    if (range.Handle != index || !SnapshotAddressWindows.MatchesBase(program, range, stage.ShaderData, stage.Stage.Resources.FlattenedResourceTable))
+                    {
+                        if (index == 0 && program.Stage == ShaderStageKind.Compute &&
+                            ActiveAddressWindows.TryAppend(program, ranges, stage.Stage.Resources.FlattenedResourceTable, windows, out var narrowed))
+                        {
+                            if (narrowed) proof |= WindowProof.Narrowed;
+                            break;
+                        }
+                        return WindowProof.Unknown;
+                    }
+                    if (!program.DeviceAddressReadsWindowed || range.Size < DeviceAddressRangePlanner.MaxRangeBytes)
+                    {
+                        if (range.Size != 0) windows.Add((range.Base, range.Base + range.Size));
+                        continue;
+                    }
+                    if (FiniteAddressWindows.ForHandle(program.Plan, range.Handle) is { } bands &&
+                        plan.DeviceAddressWindowBytes == program.DeviceAddressWindowBytes)
+                    {
+                        foreach (var band in bands) windows.Add((range.Base + band.Address, range.Base + band.End));
+                        proof |= WindowProof.Narrowed;
+                    }
+                    else if (SnapshotAddressWindows.TryAppend(program, range.Handle,
+                        range.Base, stage.ShaderData, stage.Stage.Resources.FlattenedResourceTable, windows))
+                        proof |= WindowProof.Narrowed;
+                    else windows.Add((range.Base, range.Base + program.DeviceAddressWindowBytes));
+                }
+            }
+            return proof;
+        }
+
+        internal void PrepareWindows(List<GuestSpan> wide, ulong mapping, List<(ulong Start, ulong End)> windows, WindowProof proof)
+        {
+            var key = GuestBufferCache.MappingKey(wide);
+            if (proof == WindowProof.Narrowed && GuestGpuMemoryHook.TraceAddress == 0)
+            {
+                GuestBufferCache.ClipSpansToWindows(wide, windows, _finiteMapped);
+                if (!CollectionsMarshal.AsSpan(wide).SequenceEqual(CollectionsMarshal.AsSpan(_finiteMapped)))
+                {
+                    _bufferCache.PrepareFiniteWindowedBda(wide, key, mapping, _finiteMapped);
+                    return;
+                }
+            }
+            _bufferCache.PrepareWindowedBda(wide, key, mapping);
         }
 
         // Every device-address stage is bounded, with ranges that pass the bounded checks, or windowed, with planned read-only
@@ -2478,7 +2556,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     if (_worker)
                     {
-                        StopBeforePendingMetadataWrite(binding.Request, binding.CachedImage);
+                        StopBeforePendingMetadataWrite(binding.Request, binding.CachedImage, binding.ImageIdentifier);
                         Requests.AddImageUse(binding.ImageIdentifier, binding.CachedImage, binding.Request);
                     }
 

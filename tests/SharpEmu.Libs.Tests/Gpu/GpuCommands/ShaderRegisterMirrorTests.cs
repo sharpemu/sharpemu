@@ -21,6 +21,12 @@ public sealed class ShaderRegisterMirrorTests
         Assert.True(mirror.ContainsKey(0x41));
         Assert.False(mirror.TryGetValue(0x42, out _));
         Assert.Throws<KeyNotFoundException>(() => mirror[0x42]);
+
+        mirror.SetRange(0, new uint[64]);
+        mirror.SetRange(63, [1, 2, 3]);
+        mirror.SetRange(64, [4, 5, 6]);
+        Assert.Equal(68, mirror.Count); // 0..66 plus 0x2FF
+        Assert.Equal(4u, mirror[64]);
     }
 
     [Fact]

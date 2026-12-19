@@ -248,6 +248,16 @@ public static partial class Gen5SpirvTranslator
             StoreS(register + (uint)_laneHalf, word);
         }
 
+        // Replacing both entry ballots with all ones requires a full host subgroup. Paired
+        // compute uses fixed or required 32-lane subgroups and a multiple of 32 in local X.
+        // Emit SPIR-V 1.6 for this case so Vulkan also guarantees every invocation is active.
+        private bool UsesFullPairedSubgroups =>
+            _pairedLanes && (ulong)_localSizeX * _localSizeY * _localSizeZ % (2 * PairedHalfLaneCount) == 0 &&
+            _request.Bindings is not { UsesDispatchThreadLimits: true } &&
+            _request.ThreadCountX == ShaderCompileRequest.UnboundedThreadCount &&
+            _request.ThreadCountY == ShaderCompileRequest.UnboundedThreadCount &&
+            _request.ThreadCountZ == ShaderCompileRequest.UnboundedThreadCount;
+
         private void EmitPairedComputeInitialState()
         {
             var workGroupId = Load(_uvec3Type, _workGroupIdInput);
@@ -257,6 +267,7 @@ public static partial class Gen5SpirvTranslator
                 Load(_uintType, _subgroupIdInput),
                 UInt(2 * PairedHalfLaneCount));
             var guestThreads = checked(_localSizeX * _localSizeY * _localSizeZ);
+            var fullWaves = UsesFullPairedSubgroups;
             var limits = new uint[3];
             var groups = new uint[3];
             for (uint component = 0; component < 3; component++)
@@ -286,6 +297,7 @@ public static partial class Gen5SpirvTranslator
                 for (uint component = 0; component < 3; component++)
                 {
                     StoreV(component, local[component], guardWithExec: false);
+                    if (fullWaves) continue;
                     var global = IAdd(
                         _module.AddInstruction(SpirvOp.IMul, _uintType, groups[component], UInt(sizes[component])),
                         local[component]);
@@ -294,15 +306,17 @@ public static partial class Gen5SpirvTranslator
                         _module.AddInstruction(SpirvOp.ULessThan, _boolType, global, limits[component]));
                 }
 
-                active[half] = inBounds;
+                active[half] = fullWaves ? _module.ConstantBool(true) : inBounds;
             }
 
             SelectLaneHalf(0);
-            var lowerActive = HalfBallot(active[0]);
-            var upperActive = HalfBallot(active[1]);
+            var lowerActive = fullWaves ? UInt(uint.MaxValue) : HalfBallot(active[0]);
+            var upperActive = fullWaves ? UInt(uint.MaxValue) : HalfBallot(active[1]);
             StoreS(126, lowerActive);
             StoreS(127, upperActive);
-            Store(_programActive, _canExpandLaunchMask ? IsNotZero(BitwiseOr(lowerActive, upperActive)) :
+            // Every invocation of a wave reaches its LDS barriers: run the program for the whole wave when any lane is
+            // in bounds, and let EXEC keep the others out.
+            Store(_programActive, _canExpandLaunchMask || UsesLds() ? IsNotZero(BitwiseOr(lowerActive, upperActive)) :
                 _module.AddInstruction(SpirvOp.LogicalOr, _boolType, active[0], active[1]));
 
             if (_request.ComputeSystemRegisters is { } registers)
@@ -433,9 +447,43 @@ public static partial class Gen5SpirvTranslator
 
             public void DeclareResources() { }
             public void DeclareFunctionResources() { }
-            public void BeginBlock() { }
-            public void BeforeInstruction(Gen5ShaderInstruction instruction) { }
-            public void EndBlock() { }
+
+            // The lanes of a guest wave complete their LDS accesses in order, so a lane may read what another lane
+            // of its wave just wrote without a barrier. The invocations of a host subgroup are not in lockstep: as
+            // the emulated lowering does, separate writes from the next reads, reads from the next writes, and end
+            // every block that touched LDS with a barrier. A group of one wave waits for the whole group. LDS atomics are
+            // left unordered against the reads and writes around them, as in the emulated lowering.
+            private int _sharedMemoryPhase;
+
+            public void BeginBlock() => _sharedMemoryPhase = 0;
+
+            public void BeforeInstruction(Gen5ShaderInstruction instruction)
+            {
+                if (instruction.Opcode == "SBarrier")
+                {
+                    _sharedMemoryPhase = 0;
+                    return;
+                }
+
+                var phase = instruction.Control is not Gen5DataShareControl { Gds: false } ? 0
+                    : instruction.Opcode.StartsWith("DsRead", StringComparison.Ordinal) ? 1
+                    : instruction.Opcode.StartsWith("DsWrite", StringComparison.Ordinal) ? 2 : 0;
+                if (phase == 0) return;
+                if (_sharedMemoryPhase != 0 && _sharedMemoryPhase != phase) SharedMemoryBarrier();
+                _sharedMemoryPhase = phase;
+            }
+
+            public void EndBlock()
+            {
+                if (_sharedMemoryPhase != 0) SharedMemoryBarrier();
+            }
+
+            private void SharedMemoryBarrier()
+            {
+                var context = _context;
+                var singleWave = (ulong)context._localSizeX * context._localSizeY * context._localSizeZ <= 2 * PairedHalfLaneCount;
+                context._module.AddStatement(SpirvOp.ControlBarrier, context.UInt(singleWave ? 2u : 3u), context.UInt(2), context.UInt(0x108));
+            }
 
             public void InitializeMasks() =>
                 _context.StoreS64(106, _context._module.Constant64(_context._ulongType, 0));

@@ -1193,6 +1193,43 @@ public sealed class GuestPageTrackerTests : IDisposable
     }
 
     [NativePageProtectionFact]
+    public void QuietProtectionKeepsDirtyBytesAndBacksOffAfterAnotherWrite()
+    {
+        var address = AllocateAligned(Region, Region);
+        _tracker.PrearmTracking = true;
+        _tracker.ForEachUploadRange(address, Page, false, NoRange, NoUpload, preserveCpuWriteHotPages: false);
+        _tracker.MarkCpuDirtyPages(address, 8);
+        Assert.Equal(1, _tracker.ArmQuietPages(0, 1));
+        Assert.True(_tracker.HasCpuDirtyPages(address, Page));
+        Assert.False(IsWritable(address));
+        _tracker.MarkCpuDirtyPages(address, 8);
+        Assert.True(IsWritable(address));
+        Assert.Equal(0, _tracker.ArmQuietPages(0, 1));
+        _tracker.UntrackMemory(address, Region);
+        Release(address, Region);
+    }
+
+    [NativePageProtectionFact]
+    public void SplitProtectionReturnsUnvisitedBlocksAfterUploadFailure()
+    {
+        var address = AllocateAligned(2 * Region, Region);
+        var plan = GuestPageTracker.PlanSweep([new GuestSpan(address, 2 * Region)])!;
+        var coverage = new PageCoverage();
+        coverage.Set(address, 2 * Region, covered: true);
+        using var worker = new GuestPageTracker.WindowProtection(_tracker);
+        Assert.Equal(address / Region + 1, _tracker.FindSweepSplit(plan, coverage));
+        Assert.Throws<InvalidOperationException>(() => worker.Sweep(plan, coverage, (_, _) =>
+        {
+            Assert.False(IsWritable(address + Region));
+            throw new InvalidOperationException("upload failed");
+        }, null));
+        Assert.True(_tracker.HasCpuDirtyPages(address, Region));
+        Assert.True(_tracker.HasCpuDirtyPages(address + Region, Region));
+        _tracker.UntrackMemory(address, 2 * Region);
+        Release(address, 2 * Region);
+    }
+
+    [NativePageProtectionFact]
     public void TheSweepTakesTheDirtyPagesOfABlockAndProtectsThemBeforeItVisitsThem()
     {
         var address = AllocateAligned(Region, Region);

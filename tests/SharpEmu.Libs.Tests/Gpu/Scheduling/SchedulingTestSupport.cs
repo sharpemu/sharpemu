@@ -160,8 +160,11 @@ internal sealed class FakeTickDevice : IGpuTickDevice
         public void EndBuffer(nint buffer, bool hostRead) => owner.EndBuffer(buffer, hostRead);
     }
 
+    public (int End, ulong Tick) ReadbackBoundary { get; private set; }
+
     public bool TrySubmit(ReadOnlySpan<nint> buffers, SubmitBundle bundle, out string failure)
     {
+        ReadbackBoundary = (bundle.ReadbackEnd, bundle.ReadbackTick);
         failure = "VK_ERROR_DEVICE_LOST";
         if (FailSubmit)
         {

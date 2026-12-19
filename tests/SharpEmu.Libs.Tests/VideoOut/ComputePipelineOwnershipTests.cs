@@ -18,6 +18,16 @@ public sealed class ComputePipelineOwnershipTests
     private const BindingFlags Members = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
     private static readonly Type Presenter = typeof(VulkanVideoPresenter).GetNestedType("Presenter", BindingFlags.NonPublic)!;
 
+    [Theory]
+    [InlineData(1, 2, 2)]
+    [InlineData(9, 5, 4)]
+    [InlineData(16, 12, 8)]
+    public void ComputeCompileLimits_KeepHeadroomAndPreserveLinkedAndMetalLimits(int processors, int total, int linked)
+    {
+        Assert.Equal((total, linked), VulkanVideoPresenter.ComputeCompileLimits(processors, nativeDesktop: true));
+        Assert.Equal((linked, linked), VulkanVideoPresenter.ComputeCompileLimits(processors, nativeDesktop: false));
+    }
+
     [Fact]
     public void FailedCompile_RemainsOwnedByPendingCleanup()
     {

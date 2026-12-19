@@ -675,6 +675,13 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                 return true;
             }
 
+            // A speculative rebind of a kept entry refuses where the full lookup below throws. Read as missing
+            // programs, the refusal would record the draw as skipped: ask for the serial resolve instead.
+            if (ShaderProgramCache.SpeculativeResolve)
+            {
+                throw new GpuCommands.SerialResolveRequiredException("speculative graphics rebind");
+            }
+
             ReportShaderSkip(source, rejection);
             return false;
         }
@@ -702,7 +709,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         return true;
     }
 
-    // The vertex tables of the draw and the clip-space transform when clipping is off.
+    // Borrow the pixel input template only when the program, interface and bound targets agree.
     private PixelInputInfo PreparePixelInput(RegisterBanks banks, ShaderSource source, ShaderHeaderEntry header,
         ReadOnlySpan<ColorComponentMap> targetExportMapping, bool depthBound, KeptPixelInput kept, out Gen5PixelOutputBinding[] outputs,
         out uint attributeCount, out bool dropUnwritten, bool ieeeMode, out bool borrowed)
@@ -724,10 +731,16 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             return borrowed ? info : info.WithoutStage();
         }
 
+        // A changed interface stamp can describe the same static inputs. Resolve the targets again and
+        // check the interpolators and controls before borrowing the kept template.
+        var prior = kept.Info?.IeeeMode == ieeeMode && kept.InputEnable == banks.Context.ShaderInterface.PixelInputEnable &&
+            (kept.Key with { InterfaceStamp = key.InterfaceStamp }) == key ? kept.Info : null;
         var resolved = ResolvePixelInput(banks.Context, source, header, targetExportMapping, depthBound, stencilBound, out outputs, out attributeCount,
-            out dropUnwritten, out kept.PackedParameterMask, kept.Outputs);
+            out dropUnwritten, out kept.PackedParameterMask, kept.Outputs, prior);
+        borrowed = ReferenceEquals(resolved, kept.Info);
+        kept.InputEnable = banks.Context.ShaderInterface.PixelInputEnable;
         kept.Key = key;
-        kept.CompileOptions = null;
+        if (!borrowed) kept.CompileOptions = null;
         kept.Info = resolved;
         kept.Outputs = outputs;
         kept.AttributeCount = attributeCount;
@@ -737,7 +750,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 
     private PixelInputInfo ResolvePixelInput(ContextRegisters context, ShaderSource source, ShaderHeaderEntry header,
         ReadOnlySpan<ColorComponentMap> targetExportMapping, bool depthBound, bool stencilBound, out Gen5PixelOutputBinding[] outputs, out uint attributeCount,
-        out bool dropUnwritten, out uint packedParameterMask, Gen5PixelOutputBinding[] priorOutputs)
+        out bool dropUnwritten, out uint packedParameterMask, Gen5PixelOutputBinding[] priorOutputs, PixelInputInfo? prior)
     {
         var shaderInterface = context.ShaderInterface;
         var pixelProgram = _programs.Decode(source);
@@ -761,8 +774,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         Span<byte> outputModes = stackalloc byte[PixelInputInfo.TargetCount];
         Span<ColorComponentMap> outputMappings = stackalloc ColorComponentMap[PixelInputInfo.TargetCount];
         outputs = ResolveBoundTargets(context, targetExportMapping, dropUnwritten ? pixelProgram.PixelColorExportMasks : null, outputModes, outputMappings, priorOutputs);
-        var info = PixelStageInputResolver.Resolve(_context, source.Registered, shaderInterface, outputModes, outputMappings, inputCount,
-            InputSemantics(header), stencilBound);
+        var info = PixelStageInputResolver.ResolveWithPrior(_context, source.Registered, shaderInterface, outputModes, outputMappings, inputCount,
+            InputSemantics(header), stencilBound, ReferenceEquals(outputs, priorOutputs) ? prior : null);
         packedParameterMask = inputs.HasHalfInterpolation
             ? Gen5PixelInputMapping.PackedLocations(pixelProgram, info.InterpolatorSettings.AsSpan(0, (int)info.InputCount))
             : 0;
@@ -1253,7 +1266,9 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                 var rebound = !indirect && Tickets is { } tickets &&
                     tickets.TryTake(kept, compute, dispatchInitiator, dimensionX, dimensionY, dimensionZ) is { } ticket
                     ? TakeComputeTicket(tickets, ticket, kept, entry, compute, dispatchInitiator, dimensionX, dimensionY, dimensionZ)
-                    : RebindComputeProgram(kept, entry, compute, dispatchInitiator, dimensionX, dimensionY, dimensionZ);
+                    : indirect && !ShaderProgramCache.SpeculativeResolve
+                        ? RebindIndirect(kept, entry, compute, dispatchInitiator, dimensionX, dimensionY, dimensionZ)
+                        : RebindComputeProgram(kept, entry, compute, dispatchInitiator, dimensionX, dimensionY, dimensionZ);
                 KeepComputeProgram(kept, rebound, compute, dimensionX, dimensionY, dimensionZ);
                 return WithPrediction(rebound, kept.Kernel, kept.Source, kept.SystemRegisters, compute, dimensionX, dimensionY, dimensionZ, indirect);
             }
@@ -1302,6 +1317,15 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         kept.DimensionX = dimensionX;
         kept.DimensionY = dimensionY;
         kept.DimensionZ = dimensionZ;
+    }
+
+    private ComputeProgram RebindIndirect(KeptComputeProgram kept, ProgramSourceEntry entry, ComputeStageRegisters compute,
+        uint initiator, uint x, uint y, uint z)
+    {
+        var previous = MaterializationProgram.IndirectRebind;
+        MaterializationProgram.IndirectRebind = true;
+        try { return RebindComputeProgram(kept, entry, compute, initiator, x, y, z); }
+        finally { MaterializationProgram.IndirectRebind = previous; }
     }
 
     private ComputeProgram RebindComputeProgram(KeptComputeProgram kept, ProgramSourceEntry entry, ComputeStageRegisters compute, uint dispatchInitiator,
@@ -1389,7 +1413,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             }
         }
 
-        return kept is { Entry: { HasShaderCalls: false } entry, Source: not null } && (!forDeferral || kept.Kernel is null) &&
+        return kept is { Entry: { HasShaderCalls: false } entry, Source: not null } &&
+            (!forDeferral || (kept.Kernel is null && !kept.WorkerRefused)) &&
             SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.CanMaterializeFast(entry.Plan)
             ? kept
             : null;
@@ -1436,7 +1461,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 
     // On the command thread: takes a direct dispatch for a deferred dispatch worker. The kept state is left as the rebind
     // path leaves it, but for the program, which the worker resolves: the program's next dispatch on the command thread
-    // rebinds. An identity recheck turn moves to that dispatch, unless a recheck already waits for one.
+    // rebinds. A pending identity check covers the deferred uses up to the next boundary, which refuses the
+    // deferral so that dispatch resolves on the command thread and runs the check.
     internal bool ClaimDeferral(KeptComputeProgram kept, ComputeStageRegisters compute, uint dimensionX, uint dimensionY, uint dimensionZ,
         uint dispatchInitiator, DeferredDispatchInputs inputs)
     {
@@ -2193,6 +2219,7 @@ internal sealed class KeptComputeProgram
     // The identity recheck turn came while one of the program's dispatches was deferred: its next dispatch on the command
     // thread resolves it from scratch.
     public bool RecheckDue;
+    public volatile bool WorkerRefused;
     public long Registrations;
     public uint DispatchInitiator;
     public bool GpuThreadCounts;
@@ -2297,6 +2324,7 @@ internal sealed class KeptPixelInput
 
     public PixelInputKey Key;
     public PixelInputInfo? Info;
+    public uint InputEnable;
     public Gen5PixelOutputBinding[] Outputs = [];
     public uint AttributeCount;
     public bool DropUnwritten;

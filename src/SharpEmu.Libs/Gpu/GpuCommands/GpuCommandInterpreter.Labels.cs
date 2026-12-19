@@ -299,6 +299,9 @@ public sealed partial class GpuCommandInterpreter
         PublishLabel(new EndOfPipeWrite(kind, SubmitId, destination, clock, eventId, contextId), true);
     }
 
+    // One-based while the interpreter posts the label store on this thread.
+    [ThreadStatic] internal static int PostingLabelQueue;
+
     private void PublishLabel(in EndOfPipeWrite write, bool is64Bit)
     {
         var completion = write with { WaitForGpu = CompletionLabelsRequireGpu };
@@ -310,8 +313,17 @@ public sealed partial class GpuCommandInterpreter
             return;
         }
         if (completion.WaitForGpu) _host.SynchronizeGpu();
-        if (is64Bit) WriteQword(write.Destination, write.Value);
-        else WriteDword(write.Destination, (uint)write.Value);
+        var previous = PostingLabelQueue;
+        PostingLabelQueue = QueueId + 1;
+        try
+        {
+            if (is64Bit) WriteQword(write.Destination, write.Value);
+            else WriteDword(write.Destination, (uint)write.Value);
+        }
+        finally
+        {
+            PostingLabelQueue = previous;
+        }
         // SHARPEMU_END_OF_PIPE_SOFT_WAITS: the label is visible now; the host names the tick its release completes at.
         if (Landings is { } landings && landings.Publish(QueueId, in write) is { } landing)
         {

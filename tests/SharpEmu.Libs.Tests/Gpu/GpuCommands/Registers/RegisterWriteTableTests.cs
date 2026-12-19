@@ -186,6 +186,23 @@ public sealed class RegisterWriteTableTests
     }
 
     [Fact]
+    public void PrivateScalarWritePreservesMarkerAndSharedSnapshots()
+    {
+        var banks = NewBanks();
+        banks.UserDataMarker = UserScalarKind.Region;
+        Assert.True(banks.TryWritePrivateScalars(SpiShaderUserDataGs0, [1, 2]));
+        var stamp = banks.Stamp(RegisterStamp.VertexUserData);
+        Assert.Equal(UserScalarKind.Unknown, banks.UserDataMarker);
+        banks.UserDataMarker = UserScalarKind.Region;
+        Assert.True(banks.TryWritePrivateScalars(SpiShaderUserDataGs0, [1, 2]));
+        Assert.Equal(stamp, banks.Stamp(RegisterStamp.VertexUserData));
+        Assert.False(banks.TryWritePrivateScalars(ComputeUserData0 + 15, [3, 4]));
+        var saved = banks.Snapshot();
+        Assert.False(banks.TryWritePrivateScalars(SpiShaderUserDataGs0, [3]));
+        Assert.Equal(1u, saved.Shader.Vertex.GeometryUserScalars.Values[0]);
+    }
+
+    [Fact]
     public void UserScalars_TakeTheMarkerAndResetIt()
     {
         var banks = NewBanks();

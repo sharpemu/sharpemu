@@ -132,6 +132,37 @@ public sealed class CommandStreamQueueTests
         Assert.Equal(gpuProduced ? 11u : 7u, queue.GetInterpreter(0).Registers.Shader[0x10]);
     }
 
+    [Fact]
+    public void CapturedTableResumesAtTheFirstCompositeEntryAcrossBlocks()
+    {
+        var (host, queue) = NewQueue();
+        var table = StreamRunner.TableAddress;
+        var packet = StreamRunner.Packet(PacketOpcode.SetUserConfigRegisterIndirect,
+            StreamRunner.Low(table), StreamRunner.High(table), 0, 131);
+        uint[] pairs = [.. Enumerable.Repeat(new uint[] { 0x4000_0243, 1 }, 129).SelectMany(p => p),
+            RegisterBankLayout.DepthSizeXy, 0x77, 0x243, 2];
+        static byte[] Bytes(uint[] words) => System.Runtime.InteropServices.MemoryMarshal.AsBytes(words.AsSpan()).ToArray();
+        var wait = WaitEqual(Label, 1);
+        var bytes = Bytes([.. wait, .. packet]);
+        using var block = new SubmittedTableBlock(Graphics, bytes.Length);
+        var data = Bytes(pairs);
+        data.AsSpan().CopyTo(block.Reserve(data.Length));
+        block.Commit(wait.Length, data.Length);
+        var offset = Graphics + (ulong)wait.Length * sizeof(uint);
+        Assert.True(block.Find(offset).SequenceEqual(data));
+        Assert.True(block.Find(offset + 1).IsEmpty);
+        Assert.True(block.Find(Graphics + (ulong)bytes.Length).IsEmpty);
+        host.WriteDword(Label, 0);
+        queue.EnqueueGraphics(Graphics, (uint)(bytes.Length / sizeof(uint)), 8, new SubmittedCommandBuffer(bytes, null) { TableBlock = block });
+        Assert.Equal(SliceResult.BlockedWithoutProgress, queue.ProcessOne());
+        host.WriteDword(Label, 1);
+        queue.RetryBlocked();
+        Assert.Equal(SliceResult.Completed, queue.ProcessOne());
+        Assert.Equal(0x77u, queue.GetInterpreter(0).TypedRegisters.Context.DepthTarget.DepthSizeXy);
+        Assert.Equal(2u, queue.GetInterpreter(0).IndexTypeAndSize);
+        Assert.True(block.Find(offset).IsEmpty);
+    }
+
     private static uint[] ReleaseMemoryInterrupt(ulong label, uint value) =>
         StreamRunner.Packet(
             PacketOpcode.ReleaseMemory,

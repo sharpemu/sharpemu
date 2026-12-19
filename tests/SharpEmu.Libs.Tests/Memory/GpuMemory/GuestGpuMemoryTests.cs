@@ -461,7 +461,7 @@ public sealed class GuestGpuMemoryTests
         _stores.Calls.Clear();
         _stores.ImageHandles = true;
         Assert.True(_memory.TryResolveFault(FaultKind.Write, 0x104010));
-        Assert.Equal(new[] { "buffer.write 104000+4000", "image.write 104010+8" }, _stores.Calls);
+        Assert.Equal(new[] { "buffer.write 104010+8", "image.write 104010+8" }, _stores.Calls);
 
         _stores.Calls.Clear();
         _memory.UnregisterLazyRange(0x100000, 0x10000);

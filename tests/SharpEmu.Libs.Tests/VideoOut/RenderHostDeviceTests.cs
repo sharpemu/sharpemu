@@ -108,6 +108,35 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
             presenter.RenderHost.PrepareMemoryWritingDraw();
             Assert.False(presenter.GetField<bool>("_renderingActive"));
             Assert.False(presenter.GetField<bool>("_globalBarrierAfterRendering"));
+
+            var batches = PresenterUnderTest.RecordingHostType.GetField("BatchBarriers",
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
+            if (!DefersGlobalBarriers || !(bool)batches.GetValue(null)!) return;
+            var current = presenter.Harness.Scheduler.Current;
+            ((ICommandStreamHost)presenter.Instance).EmitGlobalBarrier();
+            presenter.SetField("_worker", true);
+            presenter.SetField("_workerBuffer", current);
+            presenter.SetField("_writerScopes", true);
+            try
+            {
+                // A worker must record the entry barrier. Only the next writer can omit it.
+                var entry = current.RecordedBarriers;
+                for (var i = 0; i < 2; i++)
+                {
+                    presenter.RenderHost.PrepareMemoryWritingDraw();
+                    presenter.RenderHost.BeginRendering(in state);
+                    Assert.Equal(entry + i + 1, current.RecordedBarriers);
+                    presenter.InvokeMethod("RecordGuestCacheFlush");
+                    Assert.False(presenter.GetField<bool>("_renderingActive"));
+                    _ = current.Handle;
+                    Assert.Equal(entry + i + 2, current.RecordedBarriers);
+                }
+            }
+            finally
+            {
+                presenter.SetField("_worker", false);
+                presenter.SetField("_workerBuffer", null!);
+            }
         });
         presenter.Harness.Finish();
         presenter.Harness.Shutdown();
@@ -1043,6 +1072,62 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
         }
 
         using var presenter = new PresenterUnderTest(_vulkan);
+        DrawWithEarlyPixelLibrary(presenter, throughWorkers, rectangle);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void ShaderLibrariesUseBinariesUnlessAFileCacheIsActive(bool shared, bool fileCache)
+    {
+        using var vulkan = HeadlessVulkan.TryCreate(pipelineBinaries: true);
+        if (!GatePrerequisites.Ready(vulkan) || !vulkan.SupportsGraphicsPipelineLibrary) return;
+        vulkan.Vk.GetPhysicalDeviceProperties(vulkan.Physical, out var properties);
+        var directory = Directory.CreateTempSubdirectory("SharpEmuLibrary");
+        PipelineCache cache = default;
+        try
+        {
+            for (var pass = 0; pass < 2; pass++)
+            {
+                using var presenter = new PresenterUnderTest(vulkan);
+                presenter.InvokeMethod("InitializePipelineBinaries", directory.FullName);
+                Assert.NotNull(presenter.GetField<object>("_pipelineBinaries"));
+                presenter.SetField("_pipelineBinarySlowMilliseconds", 0.0);
+                presenter.SetField("_physicalDeviceVendorId", properties.VendorID);
+                if (shared) presenter.SetField("_sharedPipelineBinaryBytes", 1);
+                if (fileCache)
+                {
+                    var info = new PipelineCacheCreateInfo { SType = StructureType.PipelineCacheCreateInfo };
+                    Assert.Equal(Result.Success, vulkan.Vk.CreatePipelineCache(vulkan.Device, in info, null, out cache));
+                    presenter.SetField("_pipelineCachePath", Path.Combine(directory.FullName, "driver.bin"));
+                    presenter.SetField("_pipelineCache", cache);
+                }
+
+                DrawWithEarlyPixelLibrary(presenter, throughWorkers: true, rectangle: false);
+                Assert.Equal(fileCache ? 0 : 2, directory.GetFiles("*.bin").Length);
+                Assert.Equal(!fileCache && pass == 0 ? 2 : 0, presenter.GetField<int>("_pipelineBinaryStores"));
+                Assert.Equal(pass == 1 ? 2 : 0, presenter.GetField<int>("_pipelineBinaryLoads"));
+                if (fileCache)
+                {
+                    Assert.True(presenter.GetField<long>("_pipelineCacheChanges") > 0);
+                    break;
+                }
+                if (!shared) continue;
+                var release = OperatingSystem.IsWindows() && properties.VendorID == 0x10de;
+                Assert.Equal(pass == 1 && release ? 2 : 0, presenter.GetField<int>("_releasedImports"));
+                Assert.False(presenter.GetField<bool>("_disableImportCapture"));
+            }
+        }
+        finally
+        {
+            if (cache.Handle != 0) vulkan.Vk.DestroyPipelineCache(vulkan.Device, cache, null);
+            directory.Delete(recursive: true);
+        }
+    }
+
+    private static void DrawWithEarlyPixelLibrary(PresenterUnderTest presenter, bool throughWorkers, bool rectangle)
+    {
         presenter.SetField("_graphicsPipelineLibraries", true);
         presenter.LoadRenderingCommands();
         var harness = presenter.Harness;

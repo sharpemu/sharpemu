@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.ShaderCompiler.Ir;
+using SharpEmu.ShaderCompiler.Vulkan;
 using Xunit;
 using static SharpEmu.ShaderCompiler.Tests.Resources.ResourceTestProgram;
 
@@ -10,6 +11,7 @@ namespace SharpEmu.ShaderCompiler.Tests;
 public sealed class Gen5WaveLaneLocalAnalysisTests
 {
     private const uint Exec = 126;
+    private static readonly Gen5Operand M0 = Gen5Operand.Scalar(124);
     private static readonly Gen5Operand AllLanes = Gen5Operand.Source(193);
 
     private readonly List<Gen5ShaderInstruction> _instructions = [];
@@ -118,6 +120,69 @@ public sealed class Gen5WaveLaneLocalAnalysisTests
         Add(DataShare(0, "DsWriteB32", false, [Gen5Operand.Vector(2), Gen5Operand.Vector(2)], []));
 
         AssertRefused("LDS");
+    }
+
+    private static Gen5ShaderInstruction Spill(uint pc, uint offset = 0, bool gds = false) =>
+        DataShare(pc, "DsWriteAddtidB32", gds, [M0, Gen5Operand.Vector(2)], [], offset & 255, offset >> 8);
+
+    private static Gen5ShaderInstruction Reload(uint pc, uint offset = 0) =>
+        DataShare(pc, "DsReadAddtidB32", false, [M0], [4], offset & 255, offset >> 8);
+
+    private static bool PrivateSlots(Gen5ShaderProgram program, uint dwords = 128, params uint[] shared) =>
+        Gen5WaveLaneLocalAnalysis.IsLaneLocal(program, shared.ToHashSet(), dwords, out _);
+
+    [Theory]
+    [InlineData(64u, false, true)]
+    [InlineData(64u, true, false)]
+    [InlineData(128u, false, false)]
+    public void OnlyOneCompleteUnremappedWaveCanUsePrivateSlots(uint threads, bool remapGroups, bool eligible)
+    {
+        var (plan, resources, layout) = Prepare(Program(MoveScalar(0, 124, 0), Spill(8), Reload(16), EndProgram(24)));
+        byte[] Compile(bool enable)
+        {
+            var request = new ShaderCompileRequest(plan, resources, layout)
+            {
+                WaveSize = 64, HostComputeSubgroup32 = true, EnableWave64PrivateSpills = enable,
+                LocalDataShareDwords = 64, LocalSizeX = threads, ThreadCountX = threads,
+                ComputeSystemRegisters = remapGroups ? new Gen5ComputeSystemRegisters(null, 2, null, null) : null,
+            };
+            Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+            return shader.Spirv;
+        }
+
+        var enabled = Environment.GetEnvironmentVariable("SHARPEMU_WAVE64_LANE_LOCAL") != "0";
+        Assert.Equal(eligible && enabled, !Compile(false).AsSpan().SequenceEqual(Compile(true)));
+    }
+
+    [Fact]
+    public void PrivateSlotsRequireAnUnclobberedBaseAndDisjointInRangeWords()
+    {
+        var zero = MoveScalar(0, 124, 0);
+        var full = Program(zero, Spill(8), Spill(16, 256), Reload(24), Reload(32, 256), EndProgram(40));
+        Assert.True(PrivateSlots(full));
+        Assert.False(PrivateSlots(full, 127));
+        foreach (uint offset in new uint[] { 1, 4, 512 })
+            Assert.False(PrivateSlots(Program(zero, Spill(8), Reload(16, offset), EndProgram(24))));
+        foreach (var first in new[] { Nop(0), MoveScalarRegister(0, 124, 2), MoveScalar(0, 124, 256) })
+            Assert.False(PrivateSlots(Program(first, Spill(8), EndProgram(16))));
+        Assert.False(PrivateSlots(Program(Branch(0, "SCbranchScc0", 3), MoveScalar(8, 124, 0), Spill(16), EndProgram(24))));
+        foreach (var write in new[] { Sop1(16, "SMovB64", 123, Operand(0)), ScalarLoad(16, 2, 122, 4), MoveScalar(16, 124, 0) })
+            Assert.False(PrivateSlots(Program(zero, Spill(8), write, Reload(24), EndProgram(32))));
+    }
+
+    [Fact]
+    public void PrivateSpillsStillRequireIndependentHalves()
+    {
+        static Gen5ShaderProgram With(params Gen5ShaderInstruction[] tail) =>
+            Program([MoveScalar(0, 124, 0), Spill(8), Reload(16), .. tail, EndProgram(tail[^1].Pc + 8)]);
+        var flat = With(GlobalMemory(24, "FlatLoadDword", 0, 1, 3, 0));
+        Assert.False(PrivateSlots(flat, 128, 24));
+        Assert.False(PrivateSlots(With(DataShareWrite(24, false))));
+        Assert.False(PrivateSlots(With(Spill(24, gds: true))));
+        Assert.False(PrivateSlots(With(ReadLane(24, 20, 4, 45))));
+        Assert.False(PrivateSlots(With(Vopc(24, "VCmpxLeU32", Operand(40), 2), ReadFirstLane(32, 20, 4))));
+        Assert.False(PrivateSlots(With(MoveScalar(24, 20, 5), Vopc(32, "VCmpxLeU32", Operand(40), 4),
+            Branch(40, "SCbranchExecz", 3), MoveScalar(48, 20, 77), Sop1(56, "SMovB64", Exec, AllLanes), MoveVectorFromScalar(64, 4, 20))));
     }
 
     [Fact]

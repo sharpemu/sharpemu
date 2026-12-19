@@ -53,10 +53,10 @@ public sealed unsafe class SharedBackingTransferTests
         using var mapping = new TransferMappings();
         const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
         var access = typeof(SharedBackingViews).GetMethod("TryAccessSingleView", flags)!;
-        var active = typeof(SharedBackingViews).GetField("_activeAccesses", flags)!;
+        object?[] arguments = [mapping.Address, 8UL, 0UL, 0];
         var blocked = typeof(SharedBackingViews).GetField("_copyAccessBlocked", flags)!;
         Assert.True(aliasAccess ? mapping.Store.TryEnterAliasAccess() :
-            (bool)access.Invoke(mapping.Store, [mapping.Address, 8UL, 0UL])!);
+            (bool)access.Invoke(mapping.Store, arguments)!);
         Exception? failure = null;
         using var reserved = new ManualResetEventSlim();
         var transfer = new Thread(() =>
@@ -82,7 +82,7 @@ public sealed unsafe class SharedBackingTransferTests
         {
             // Release the private access lease held by this test. No other lease can enter.
             if (aliasAccess) mapping.Store.ExitAliasAccess();
-            else active.SetValue(mapping.Store, 0);
+            else mapping.Store.ExitAliasAccess((int)arguments[3]!);
             Assert.True(transfer.Join(TimeSpan.FromSeconds(10)));
         }
         Assert.Null(failure);

@@ -156,6 +156,8 @@ public interface IRenderHost
     // True while a command buffer is recording.
     bool IsRecording { get; }
 
+    bool IsRecordingWorker => false;
+
     void RunPendingOperations();
 
     void SetDebugInformation(RecordedOperation operation, ulong submitId, uint argument0, uint argument1, uint argument2, uint argument3, ulong argument4);
@@ -230,6 +232,9 @@ public interface IRenderHost
     // replaceTable: the stage differs from the sealed dispatch only in its flattened resource table, which the replay
     // uploads again and binds by pushing that one descriptor.
     bool TryReplayDispatch(in PipelineHandle pipeline, in ShaderStageResources stage, bool replaceTable) => false;
+
+    bool TryReplayDrawTables(in PipelineHandle pipeline, in ShaderStageResources vertex, in ShaderStageResources pixel, bool pixelActive,
+        bool vertexTable, bool pixelTable) => false;
 
     void RebindBuffers(IPreparedBindings prepared)
     {

@@ -9,6 +9,76 @@ namespace SharpEmu.Libs.Gpu.Buffers;
 
 public readonly record struct BufferSliceUse(ulong Address, ulong Size, bool Written, bool Texel, bool InvalidateImages, GpuBuffer Buffer);
 
+// Built from the sealed worker journal before publication. A write or invalidation ends a run.
+// Each owner covers a superset of its reads. A dirty page or a pending dump in a gap only forces a replay.
+internal sealed class RecordedBufferReadPlan
+{
+    internal readonly record struct Run(int First, int End, int FirstOwner, int EndOwner, ulong BeginAddress, ulong EndAddress);
+    internal readonly record struct Owner(GpuBuffer Buffer, ulong Start, ulong End, bool Texel);
+
+    internal readonly List<Run> Runs = [];
+    internal readonly List<Owner> Owners = [];
+    private readonly Dictionary<GpuBuffer, int> _indices = new(ReferenceEqualityComparer.Instance);
+    private List<BufferSliceUse>? _journal;
+    private int _length;
+
+    internal bool Matches(List<BufferSliceUse> journal) =>
+        ReferenceEquals(_journal, journal) && _length == journal.Count && Runs.Count != 0;
+
+    internal void Clear()
+    {
+        _journal = null;
+        Runs.Clear();
+        Owners.Clear();
+        _indices.Clear();
+    }
+
+    private static bool CanGroup(in BufferSliceUse use) => !use.Written && !use.InvalidateImages &&
+        use.Address != 0 && use.Size != 0 && use.Size <= ulong.MaxValue - use.Address &&
+        use.Buffer is not null && use.Buffer.IsInBounds(use.Address, use.Size);
+
+    internal void Build(List<BufferSliceUse> journal)
+    {
+        Clear();
+        _journal = journal;
+        _length = journal.Count;
+        var uses = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(journal);
+        for (var first = 0; first + 1 < uses.Length;)
+        {
+            if (!CanGroup(uses[first]) || !CanGroup(uses[first + 1]))
+            {
+                first++;
+                continue;
+            }
+            _indices.Clear();
+            var firstOwner = Owners.Count;
+            var beginAddress = ulong.MaxValue;
+            ulong endAddress = 0;
+            var end = first;
+            do
+            {
+                ref readonly var use = ref uses[end++];
+                var finish = use.Address + use.Size;
+                beginAddress = Math.Min(beginAddress, use.Address);
+                endAddress = Math.Max(endAddress, finish);
+                if (_indices.TryGetValue(use.Buffer, out var index))
+                {
+                    var owner = Owners[index];
+                    Owners[index] = new(owner.Buffer, Math.Min(owner.Start, use.Address), Math.Max(owner.End, finish),
+                        owner.Texel || use.Texel);
+                }
+                else
+                {
+                    _indices.Add(use.Buffer, Owners.Count);
+                    Owners.Add(new(use.Buffer, use.Address, finish, use.Texel));
+                }
+            } while (end < uses.Length && CanGroup(uses[end]));
+            Runs.Add(new(first, end, firstOwner, Owners.Count, beginAddress, endAddress));
+            first = end;
+        }
+    }
+}
+
 // A frozen view of the registered buffers for recording threads that run ahead of the stream order,
 // rebuilt by the render thread whenever a registration changed.
 public sealed class BufferSnapshot
@@ -182,6 +252,8 @@ public sealed unsafe partial class GuestBufferCache
         return CanCopyWordRangesOnHost(destination, size, source, sourceSize, snapshot, recordedWriter, out _);
     }
 
+    internal bool HasBufferOwner(GuestSpan range) => FindOwner(range.Address, range.Size) is not null;
+
     public bool ValidateSliceBuffers(List<BufferSliceUse> uses)
     {
         foreach (var use in uses)
@@ -237,7 +309,7 @@ public sealed unsafe partial class GuestBufferCache
     // Only the presenter supplies this proof. Its two read callbacks complete or overlay
     // overlapping dumps. Writes, texel reads and invalidations retain their ordered effects.
     internal int ApplyRecordedBufferUses(List<BufferSliceUse> uses, long serial, long? cleanEpoch,
-        PendingGuestPublications publications)
+        PendingGuestPublications publications, bool graphics = false, RecordedBufferReadPlan? readPlan = null)
     {
         if (!cleanEpoch.HasValue || !HeldSliceUses || ObtainMemoUse != ObtainMemoMode.On)
         {
@@ -247,12 +319,62 @@ public sealed unsafe partial class GuestBufferCache
 
         var held = 0;
         var previousOwner = ResourceSlotIdentifier.Invalid;
-        foreach (var use in uses)
+        var journal = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(uses);
+        var start = 0;
+        if (graphics && readPlan is not null && readPlan.Matches(uses))
+        {
+            foreach (var run in readPlan.Runs)
+            {
+                // Execute earlier writes, uploads and overlays before asking whether this run has any remaining effects.
+                ApplyReadSpan(journal[start..run.First], serial, cleanEpoch.Value, publications, graphics,
+                    ref previousOwner, ref held);
+                if (TrySkipReadRun(readPlan, run, serial, cleanEpoch.Value, publications))
+                {
+                    held += run.End - run.First;
+                    // A full obtain or texel import in the ordinary path would reset this hint.
+                    previousOwner = ResourceSlotIdentifier.Invalid;
+                    start = run.End;
+                }
+                else start = run.First;
+            }
+        }
+        ApplyReadSpan(journal[start..], serial, cleanEpoch.Value, publications, graphics,
+            ref previousOwner, ref held);
+        if (held != 0) _heldSliceUses.Add(held);
+        return held;
+    }
+
+    private bool TrySkipReadRun(RecordedBufferReadPlan plan, in RecordedBufferReadPlan.Run run, long serial, long cleanEpoch,
+        PendingGuestPublications publications)
+    {
+        if (serial != RegistrationSerial) return false;
+        if (!publications.TryGetClearReadSnapshot(run.BeginAddress, run.EndAddress - run.BeginAddress, out var dumps)) return false;
+        var epoch = CpuDirtyEpoch;
+        for (var i = run.FirstOwner; i < run.EndOwner; i++)
+        {
+            var owner = plan.Owners[i];
+            var buffer = owner.Buffer;
+            if (!_registry.UseIsCurrent(buffer.CacheIdentifier, buffer, _retirementPolicy.CurrentTick) || !buffer.ResidencyUseIsCurrent) return false;
+            var size = owner.End - owner.Start;
+            if ((epoch != cleanEpoch || owner.Texel) && _tracker.MayHaveCpuDirtyPages(owner.Start, size)) return false;
+            if (owner.Texel && MayHaveImageBytes(owner.Start, size)) return false;
+        }
+        // Nothing was touched or recorded while proving the run. If a writer arrived during the checks,
+        // start the original path at the first use, including its first touch and its publication callback.
+        if (!publications.ReadSnapshotIsCurrent(dumps)) return false;
+        if (epoch != CpuDirtyEpoch) return false;
+        return true;
+    }
+
+    private void ApplyReadSpan(ReadOnlySpan<BufferSliceUse> uses, long serial, long cleanEpoch, PendingGuestPublications publications,
+        bool graphics, ref ResourceSlotIdentifier previousOwner, ref int held)
+    {
+        foreach (ref readonly var use in uses)
         {
             // A preceding full obtain can merge owners, submit or upload. Recheck at the position of each use.
-            if (use.Written || use.Texel || use.InvalidateImages || serial != RegistrationSerial ||
+            if (use.Written || (use.Texel && !graphics) || use.InvalidateImages || serial != RegistrationSerial ||
                 !use.Buffer.CacheIdentifier.IsValid || !publications.TryGetClearReadSnapshot(use.Address, use.Size, out var readDumps) ||
-                (cleanEpoch.Value != CpuDirtyEpoch && _tracker.MayHaveCpuDirtyPages(use.Address, use.Size)))
+                ((use.Texel || cleanEpoch != CpuDirtyEpoch) && _tracker.MayHaveCpuDirtyPages(use.Address, use.Size)))
             {
                 ApplySliceUse(in use);
                 previousOwner = ResourceSlotIdentifier.Invalid;
@@ -265,6 +387,13 @@ public sealed unsafe partial class GuestBufferCache
                 previousOwner = use.Buffer.CacheIdentifier;
                 TouchBuffer(previousOwner);
             }
+            if (use.Texel)
+            {
+                // The worker's clean epoch covers plain reads only. A texel read checked its pages above
+                // and must still import any current image bytes before overlaying a newly posted dump.
+                _ = RequireImageCache().TrySynchronizeBufferFromImage(use.Buffer, use.Address, use.Size);
+                previousOwner = ResourceSlotIdentifier.Invalid;
+            }
             // A dump may have arrived since the completion check, as in TryHoldSliceUse.
             if (publications.MayNeedNewOverlay(readDumps))
             {
@@ -273,8 +402,6 @@ public sealed unsafe partial class GuestBufferCache
             }
             held++;
         }
-        if (held != 0) _heldSliceUses.Add(held);
-        return held;
     }
 
     public void ApplySliceUse(in BufferSliceUse use)

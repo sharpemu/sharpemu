@@ -330,7 +330,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             target.View = _imageCache.AcquireColorTargetView(target.ImageIdentifier, target.Request, target.Resolution.Proxy, out target.Packed);
             // The view acquisition can end the tick; the transition records into the buffer that is current now.
-            var command = BeginBatchedGuestCommands();
+            var command = BeginBatchedGuestStateCommands();
             var image = _imageCache.GetImage(target.ImageIdentifier);
             target.Image = image;
             if (image.Backing.Samples != target.Resolution.Samples || target.View.Handle == 0)
@@ -1219,7 +1219,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
-            Interlocked.Increment(ref _perfDrawCount);
+            _perfDrawCount.Increment();
             PerfOverlay.RecordDraw();
             EnsureGuestSubmissionCapacity();
             Recording.EndRendering();

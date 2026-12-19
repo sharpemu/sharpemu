@@ -330,8 +330,11 @@ public sealed class GpuCommandInterpreterDrawTests
         Assert.Empty(runner.Host.IndexedDraws);
     }
 
-    [Fact]
-    public void IndexedRunKeepsArgumentOrderAndStopsBeforeAnotherPageOrRegisterWrite()
+    // A run binds the declared index buffer whole, up to the GPU path's bound.
+    [Theory]
+    [InlineData(40u)]
+    [InlineData(0x2A0_0000u)]
+    public void IndexedRunKeepsArgumentOrderAndStopsBeforeAnotherPageOrRegisterWrite(uint indexBufferSize)
     {
         var runner = new StreamRunner();
         runner.Host.ResolvesIndirectDrawOnGpu = true;
@@ -343,7 +346,7 @@ public sealed class GpuCommandInterpreterDrawTests
             SetBase(address, dispatch: false),
             StreamRunner.Packet(PacketOpcode.SetUserConfigRegister, UserConfigRegisterOffset.VgtPrimitiveType, 4),
             StreamRunner.Packet(PacketOpcode.IndexBase, StreamRunner.Low(Indices), StreamRunner.High(Indices)),
-            StreamRunner.Packet(PacketOpcode.IndexBufferSize, 40),
+            StreamRunner.Packet(PacketOpcode.IndexBufferSize, indexBufferSize),
             StreamRunner.Packet(PacketOpcode.DrawIndexIndirect, 0, 0, 0, 2),
             StreamRunner.Packet(PacketOpcode.DrawIndexIndirect, 64, 0, 0, 2),
             StreamRunner.Packet(PacketOpcode.DrawIndexIndirect, 32, 0, 0, 2),

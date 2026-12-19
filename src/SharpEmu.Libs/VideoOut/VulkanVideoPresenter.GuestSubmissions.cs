@@ -110,6 +110,13 @@ internal static unsafe partial class VulkanVideoPresenter
         // _submitTimeline field, which the presenter thread also writes.
         internal ulong FlushBatchedGuestCommands() => FlushGuestBatch(deferSubmit: false);
 
+        internal void SubmitBurst()
+        {
+            if (!_scheduler.SubmitWorkerAvailable) return;
+            if (_batchOpen && _batchDrawCount != 0) FlushGuestBatch(deferSubmit: true);
+            _scheduler.SendBurst();
+        }
+
         private ulong FlushGuestBatch(bool deferSubmit)
         {
             if (!_batchOpen)

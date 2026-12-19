@@ -357,7 +357,7 @@ public sealed partial class GpuCommandInterpreter
         }
 
         var before = TypedRegisters.Context;
-        TypedRegisters.ApplyContextState(ContextStateOperation.Clear);
+        ApplyContextOperation(ContextStateOperation.Clear);
         if (Rendering.ScissorTrace.Instance is { Active: true } trace)
             trace.ContextOperation(SubmitId, QueueId, packet.PacketAddress, $"ClearState(flags=0x{payload[0]:X8})", TypedRegisters, before);
         return 1;
@@ -385,7 +385,7 @@ public sealed partial class GpuCommandInterpreter
 
         var before = TypedRegisters.Context;
         var operation = (ContextStateOperation)payload[0];
-        TypedRegisters.ApplyContextState(operation);
+        ApplyContextOperation(operation);
         if (Rendering.ScissorTrace.Instance is { Active: true } trace)
             trace.ContextOperation(SubmitId, QueueId, packet.PacketAddress, operation.ToString(), TypedRegisters, before);
         return packet.Length - 1;

@@ -391,6 +391,8 @@ public sealed class PageGuard : IDisposable
             GpuMemoryAccessProfile.Operation.HostProtection, GpuMemoryAccessProfile.Operation.FaultHostProtection, size);
         if (GuestGpuMemoryHook.Traces(address, size))
             GuestGpuMemoryHook.Trace(address, size, $"host-protect derived={allowedAccess}");
+        ReadOnlyPageMap.Note(address, size,
+            (allowedAccess & (GuestPageProtection.Read | GuestPageProtection.Write)) == GuestPageProtection.Read);
         if (!_addressSpace.TryProtect(address, size, allowedAccess))
         {
             OnFatal($"Could not change page access at 0x{address:X16}, new=0x{(uint)allowedAccess:X8}.");
@@ -531,9 +533,8 @@ public sealed class PageGuard : IDisposable
 
     private bool ExtendAcrossGap(PageCounts[] pages, ref BlockUpdate update, int start)
     {
-        // A sweep already holds this block and has taken its dirty mask. Bound the extra
-        // permission scan to 512 KiB and prove every intervening page has the final access.
-        var limit = update.Cause == ProtectionCause.SweepReprotect ? 2 * MergeGapPages : MergeGapPages;
+        // Limit reprotection of clean pages between dirty runs during a sweep.
+        var limit = update.Cause == ProtectionCause.SweepReprotect ? 16 : MergeGapPages;
         if (start - update.UniformEnd > limit)
         {
             return false;

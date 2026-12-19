@@ -51,6 +51,8 @@ public class ShaderProgramInfo
     public Pipelines.IShaderFrontend? Frontend { get; init; }
     public uint UserDataBase { get; init; }
     public uint UserDataCount { get; init; }
+    internal Gen5ComputeSystemRegisters? ComputeSystemRegisters { get; init; }
+    internal ShaderResourcePlan? Plan { get; init; }
     public uint ParameterExportMask { get; init; }
     public uint? InputLocationMask { get; init; }
     internal bool PixelProvokingVertexLast { get; init; }
@@ -260,12 +262,14 @@ public sealed class VertexInputInfo
         return copy;
     }
 
-    internal VertexInputInfo CopyWithStage(in ShaderStageResources stage)
+    // Initialize the refreshed input once, without cloning the old stage over it first.
+    internal VertexInputInfo CopyWithStage(in ShaderStageResources stage) => new()
     {
-        var copy = (VertexInputInfo)MemberwiseClone();
-        copy.Stage = stage;
-        return copy;
-    }
+        Tessellation = Tessellation, Buffers = Buffers, Attributes = Attributes, FetchEmbedded = FetchEmbedded,
+        FetchAttributeRegister = FetchAttributeRegister, FetchBufferRegister = FetchBufferRegister, IeeeMode = IeeeMode,
+        ScratchDwords = ScratchDwords, PositionExportControl = PositionExportControl, ClipSpace = ClipSpace,
+        StartInstanceUserData = StartInstanceUserData, BaseVertexUserData = BaseVertexUserData, Stage = stage,
+    };
 }
 
 public sealed record MeshDrawConfiguration
@@ -317,11 +321,11 @@ public sealed class PixelInputInfo
     public uint SystemInputBase { get; init; }
     public uint CustomInterpolationMask { get; init; }
     public uint PerspectiveCenterRegister { get; init; } = NoPerspectiveCenterRegister;
-    public uint[] InterpolatorSettings { get; init; } = new uint[InterpolatorCount];
-    public byte[] TargetOutputModes { get; init; } = new byte[TargetCount];
+    public uint[] InterpolatorSettings { get; init; }
+    public byte[] TargetOutputModes { get; init; }
     // SPI_SHADER_COL_FORMAT of each EXP target.
-    public byte[] TargetExportFormats { get; init; } = new byte[TargetCount];
-    public ColorComponentMap[] TargetExportMappings { get; init; } = new ColorComponentMap[TargetCount];
+    public byte[] TargetExportFormats { get; init; }
+    public ColorComponentMap[] TargetExportMappings { get; init; }
     public bool IeeeMode { get; set; }
     public uint ScratchDwords { get; init; }
     public bool PositionX { get; init; }
@@ -363,6 +367,43 @@ public sealed class PixelInputInfo
 
     public bool PositionXY => PositionX && PositionY;
 
+    // A default input owns fresh arrays. A refreshed input shares the template's arrays
+    // and writes only its new stage.
+    public PixelInputInfo()
+    {
+        InterpolatorSettings = new uint[InterpolatorCount];
+        TargetOutputModes = new byte[TargetCount];
+        TargetExportFormats = new byte[TargetCount];
+        TargetExportMappings = new ColorComponentMap[TargetCount];
+    }
+
+    private PixelInputInfo(PixelInputInfo source, in ShaderStageResources stage)
+    {
+        InputCount = source.InputCount;
+        SystemInputBase = source.SystemInputBase;
+        CustomInterpolationMask = source.CustomInterpolationMask;
+        PerspectiveCenterRegister = source.PerspectiveCenterRegister;
+        InterpolatorSettings = source.InterpolatorSettings;
+        TargetOutputModes = source.TargetOutputModes;
+        TargetExportFormats = source.TargetExportFormats;
+        TargetExportMappings = source.TargetExportMappings;
+        IeeeMode = source.IeeeMode;
+        ScratchDwords = source.ScratchDwords;
+        PositionX = source.PositionX;
+        PositionY = source.PositionY;
+        PositionZ = source.PositionZ;
+        PositionW = source.PositionW;
+        FrontFaceFlags = source.FrontFaceFlags;
+        NoPerspective = source.NoPerspective;
+        KillEnable = source.KillEnable;
+        DepthStencilExportFlags = source.DepthStencilExportFlags;
+        SampleMaskExportEnable = source.SampleMaskExportEnable;
+        SampleShading = source.SampleShading;
+        EarlyDepth = source.EarlyDepth;
+        ExecuteOnNoop = source.ExecuteOnNoop;
+        Stage = stage;
+    }
+
     public PixelInputInfo WithoutStage()
     {
         var copy = (PixelInputInfo)MemberwiseClone();
@@ -370,12 +411,7 @@ public sealed class PixelInputInfo
         return copy;
     }
 
-    internal PixelInputInfo CopyWithStage(in ShaderStageResources stage)
-    {
-        var copy = (PixelInputInfo)MemberwiseClone();
-        copy.Stage = stage;
-        return copy;
-    }
+    internal PixelInputInfo CopyWithStage(in ShaderStageResources stage) => new(this, in stage);
 }
 
 public sealed class ComputeInputInfo

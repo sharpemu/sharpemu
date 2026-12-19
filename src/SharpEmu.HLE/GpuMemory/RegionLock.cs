@@ -68,6 +68,19 @@ public sealed class RegionLock
         }
     }
 
+    internal bool TryEnter()
+    {
+        if (Volatile.Read(ref _held) != 0 || Interlocked.CompareExchange(ref _held, 1, 0) != 0) return false;
+        Volatile.Write(ref _owner, Environment.CurrentManagedThreadId);
+        if (GpuMemoryAccessProfile.Enabled)
+        {
+            _holdOperation = GpuMemoryAccessProfile.GetLockOperation(_category, hold: true);
+            _holdStarted = Stopwatch.GetTimestamp();
+        }
+
+        return true;
+    }
+
     public void Exit()
     {
         if (Volatile.Read(ref _owner) != Environment.CurrentManagedThreadId)

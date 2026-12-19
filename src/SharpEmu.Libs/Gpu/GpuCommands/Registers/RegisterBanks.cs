@@ -11,6 +11,7 @@ public sealed class RegisterBanks
     private ContextRegisters? _savedContext;
     private uint? _savedCompositeDepthSizeXy;
     private static long _writeSerial;
+    private CommandStampBatch? _commandBatch;
     private RegisterStampSet _stamps = InitialStamps();
 
     public RegisterBanks(Func<string, Exception> fatal)
@@ -57,12 +58,39 @@ public sealed class RegisterBanks
     {
         while (stampBits != 0)
         {
-            _stamps[System.Numerics.BitOperations.TrailingZeroCount(stampBits)] = NextSerial();
+            _stamps[System.Numerics.BitOperations.TrailingZeroCount(stampBits)] = _commandBatch?.Next() ?? NextSerial();
             stampBits &= stampBits - 1;
         }
     }
 
     private static ulong NextSerial() => (ulong)Interlocked.Increment(ref _writeSerial);
+
+    // Composite stamps take the maximum within one bank. Reserve disjoint ranges per
+    // slice and discard the tail before another writer can take over the bank.
+    internal sealed class CommandStampBatch
+    {
+        private const int Size = 1024;
+        private ulong _cursor, _limit;
+
+        internal void Begin(RegisterBanks banks)
+        {
+            _cursor = _limit = 0;
+            banks._commandBatch = this;
+        }
+
+        internal ulong Next()
+        {
+            if (_cursor == _limit)
+            {
+                _limit = (ulong)Interlocked.Add(ref _writeSerial, Size);
+                _cursor = _limit - Size;
+            }
+
+            return ++_cursor;
+        }
+    }
+
+    internal void EndCommandStamps() => _commandBatch = null;
 
     private static RegisterStampSet InitialStamps()
     {
@@ -109,6 +137,17 @@ public sealed class RegisterBanks
     // deferred draw takes one per draw, and between draws only a few parts change.
     public RegisterBanks Snapshot() => Snapshot(null);
 
+    // A pooled draw keeps the two shells only. Snapshot overwrites these references before
+    // reuse. The stages and context themselves can still belong to the live bank or a record.
+    internal void ReleaseSnapshotReferences()
+    {
+        Context = null!;
+        UserConfig = null!;
+        Shader.Vertex = null!;
+        Shader.Pixel = null!;
+        Shader.Compute = null!;
+    }
+
     private ulong _lastDrawGeometryData;
     private ulong _lastDrawPixelData;
 
@@ -118,8 +157,12 @@ public sealed class RegisterBanks
     {
         var geometryStamp = Stamp(RegisterStamp.VertexUserData);
         var pixelStamp = Stamp(RegisterStamp.PixelUserData);
-        bool copyVertex = !_vertexShared && !_geometryScalarsShared && _lastDrawGeometryData != geometryStamp;
-        bool copyPixel = !_pixelShared && !_pixelScalarsShared && _lastDrawPixelData != pixelStamp;
+        // Even when successive draws have the same scalar stamp, publishing the live
+        // stage forces a clone on the next write. Use storage the draw already owns.
+        bool copyVertex = !_vertexShared && !_geometryScalarsShared &&
+            (_lastDrawGeometryData != geometryStamp || vertex is not null);
+        bool copyPixel = !_pixelShared && !_pixelScalarsShared &&
+            (_lastDrawPixelData != pixelStamp || pixel is not null);
         _lastDrawGeometryData = geometryStamp;
         _lastDrawPixelData = pixelStamp;
 
@@ -374,6 +417,43 @@ public sealed class RegisterBanks
     private static bool Overlaps(uint first, uint last, uint windowStart) =>
         first < windowStart + UserScalarWindow && last >= windowStart;
 
+    // A packet wholly inside one private user-data bank has one writer and one stamp.
+    internal bool TryWritePrivateScalars(uint offset, ReadOnlySpan<uint> values)
+    {
+        if (values.IsEmpty) return false;
+        uint slot;
+        RegisterStamp stamp;
+        UserScalarRegisters target;
+        if ((slot = offset - ShaderRegisterOffset.SpiShaderUserDataGs0) < RegisterWriters.GraphicsUserScalarCount)
+        {
+            if (_vertexShared || _geometryScalarsShared) return false;
+            target = Shader.Vertex.GeometryUserScalars;
+            stamp = RegisterStamp.VertexUserData;
+        }
+        else if ((slot = offset - ShaderRegisterOffset.SpiShaderUserDataPs0) < RegisterWriters.GraphicsUserScalarCount)
+        {
+            if (_pixelShared || _pixelScalarsShared) return false;
+            target = Shader.Pixel.UserScalars;
+            stamp = RegisterStamp.PixelUserData;
+        }
+        else if ((slot = offset - ShaderRegisterOffset.ComputeUserData0) < RegisterWriters.ComputeUserScalarCount)
+        {
+            if (_computeShared || _computeScalarsShared || values.Length > RegisterWriters.ComputeUserScalarCount - slot) return false;
+            target = Shader.Compute.UserScalars;
+            stamp = RegisterStamp.ComputeUserData;
+        }
+        else return false;
+
+        if (values.Length > RegisterWriters.GraphicsUserScalarCount - slot) return false;
+        if (!RegisterWriters.Matches(target, slot, values, UserDataMarker))
+        {
+            target.SetRange(slot, values, UserDataMarker);
+            MarkWritten(1u << (int)stamp);
+        }
+        UserDataMarker = UserScalarKind.Unknown;
+        return true;
+    }
+
     // The shader bank's offsets: pixel below SPI_SHADER_PGM_LO_VS, the geometry stages up to the
     // compute range, compute from there.
     public void PrepareShaderWrite(uint offset, uint count)
@@ -468,7 +548,10 @@ public sealed class RegisterBanks
         MarkWritten(RegisterStamps.AllBits);
     }
 
-    public void ApplyContextState(ContextStateOperation operation)
+    public void ApplyContextState(ContextStateOperation operation) => ApplyContextState(operation, default);
+
+    // Only the interpreter uses a stamp frame. Its writers detach shared parts before mutation.
+    internal void ApplyContextState(ContextStateOperation operation, Span<ulong> frame)
     {
         var previousViewport = Context.ScreenViewport.Primary;
         switch (operation)
@@ -478,7 +561,7 @@ public sealed class RegisterBanks
                 CompositeDepthSizeXy = null;
                 break;
             case ContextStateOperation.Push:
-                Push();
+                Push(frame);
                 break;
             case ContextStateOperation.Pop:
                 if (_savedContext is null)
@@ -487,12 +570,18 @@ public sealed class RegisterBanks
                 }
 
                 OwnContext(_savedContext);
+                if (!frame.IsEmpty)
+                {
+                    // An earlier draw can still refer to the restored bank.
+                    _contextShared = true;
+                    frame.CopyTo(_stamps[..frame.Length]);
+                }
                 CompositeDepthSizeXy = _savedCompositeDepthSizeXy;
                 _savedContext = null;
                 _savedCompositeDepthSizeXy = null;
                 break;
             case ContextStateOperation.PushClear:
-                Push();
+                Push(frame);
                 OwnContext(new ContextRegisters());
                 CompositeDepthSizeXy = null;
                 break;
@@ -500,7 +589,8 @@ public sealed class RegisterBanks
                 throw Fatal($"The context state operation is unknown: operation={(uint)operation}.");
         }
 
-        MarkWritten(RegisterStamps.ContextBits);
+        if (frame.IsEmpty || operation is ContextStateOperation.Clear or ContextStateOperation.PushClear)
+            MarkWritten(RegisterStamps.ContextBits);
         if (Rendering.RenderTrace.Enabled)
         {
             var currentViewport = Context.ScreenViewport.Primary;
@@ -510,14 +600,15 @@ public sealed class RegisterBanks
         }
     }
 
-    private void Push()
+    private void Push(Span<ulong> frame)
     {
         if (_savedContext is not null)
         {
             throw Fatal("The context state is already pushed.");
         }
 
-        _savedContext = Context.Copy();
+        _savedContext = frame.IsEmpty ? Context.Copy() : ShareContext();
+        _stamps[..frame.Length].CopyTo(frame);
         _savedCompositeDepthSizeXy = CompositeDepthSizeXy;
     }
 }

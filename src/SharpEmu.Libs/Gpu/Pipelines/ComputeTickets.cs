@@ -358,6 +358,7 @@ public sealed class ComputeTickets : IDisposable
     private void RunTicket(Ticket ticket)
     {
         _beginWorker(ticket.Reads);
+        ticket.Reads.TrackCleanMisses = true;
         ShaderProgramCache.SpeculativeResolve = true;
         try
         {

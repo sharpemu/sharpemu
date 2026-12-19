@@ -2672,6 +2672,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 		}
 		_importHandlerTrampolines.Clear();
 		_importHandlerTrampolineByIndex.Clear();
+		_copyReleaseReturns.Clear();
 	}
 
 	private unsafe void CreateTlsHandler()

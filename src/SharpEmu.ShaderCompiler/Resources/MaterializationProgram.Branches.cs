@@ -30,6 +30,8 @@ internal sealed partial class MaterializationProgram
         public uint Generation;
         // Whether a successful clean read is kept for the write guard.
         public bool Recording;
+        public int GuardStart;
+        public ILevelReader? GroupReader;
         public ulong[] Reads = new ulong[16];
         public int ReadCount;
         public bool[] Visited = new bool[16];
@@ -194,6 +196,7 @@ internal sealed partial class MaterializationProgram
             }
             finally
             {
+                scratch.GroupReader = null;
                 _branchScratch = scratch;
             }
 
@@ -238,7 +241,10 @@ internal sealed partial class MaterializationProgram
                 }
             }
 
-            if (_guarded && !GuardHolds(inputs, clean, scratch))
+            if (!_guarded) return;
+            // A failed guard can only add sources. Still probe when reads may complete guest publications.
+            if (!active.AsSpan().Contains(false) && clean.Target is ILevelReader { CanSkipFullGuard: true }) return;
+            if (!GuardHolds(inputs, clean, scratch))
             {
                 Array.Fill(active, true);
             }
@@ -250,8 +256,10 @@ internal sealed partial class MaterializationProgram
         {
             var predicateReads = scratch.Reads.AsSpan(0, scratch.ReadCount);
             scratch.Recording = false;
+            scratch.GroupReader = LevelReader(inputs);
             for (var at = 0; at < _writtenWords.Length; at += 4)
             {
+                scratch.GuardStart = at;
                 for (var word = at; word < at + 4; word++)
                 {
                     if (!Evaluate(_writtenWords[word], inputs, clean, scratch))
@@ -387,6 +395,8 @@ internal sealed partial class MaterializationProgram
                     return true;
             }
 
+            if (scratch.GroupReader is { } group && read.Target == _writtenWords[scratch.GuardStart] &&
+                TryReadGuard(in read, scratch, group, address, baseAddress, high, records, out value)) return true;
             if (!clean(address, out var word))
             {
                 return (baseAddress & ~3ul) == 0;
@@ -398,6 +408,39 @@ internal sealed partial class MaterializationProgram
             }
 
             value = word;
+            return true;
+        }
+
+        // Only the first word of a written descriptor may start a group.
+        // Its operands have just succeeded. The other three must use those
+        // exact registers, pass their own bounds, and follow it in memory.
+        private bool TryReadGuard(in ReadStep first, BranchScratch scratch, ILevelReader reader, ulong address,
+            ulong baseAddress, ulong high, ulong records, out ulong value)
+        {
+            value = 0;
+            var at = scratch.GuardStart;
+            for (var i = 1; i < 4; ++i)
+            {
+                var register = _writtenWords[at + i];
+                ref readonly var node = ref _nodes[register];
+                var next = node.Read;
+                if (node.Kind != BranchNodeKind.Read || scratch.Stamps[register] == scratch.Generation ||
+                    next.Kind != first.Kind || next.Low != first.Low || next.High != first.High ||
+                    next.Offset != first.Offset || next.Records != first.Records || next.Word3 != first.Word3) return false;
+                var offset = next.Offset >= 0 ? (uint)scratch.Values[next.Offset] : next.ConstantOffset;
+                if (RuntimeValueEvaluator.ResolveRawAddress(next.Kind, baseAddress, high, records, next.Immediate, offset,
+                    out var nextAddress) != RuntimeValueEvaluator.RawAddress.Read || nextAddress != address + (uint)i * 4) return false;
+            }
+
+            Span<uint> words = stackalloc uint[4];
+            if (!reader.TryGuard(address, words)) return false;
+            for (var i = 1; i < 4; ++i)
+            {
+                var register = _writtenWords[at + i];
+                scratch.Values[register] = words[i];
+                scratch.Stamps[register] = scratch.Generation;
+            }
+            value = words[0];
             return true;
         }
     }

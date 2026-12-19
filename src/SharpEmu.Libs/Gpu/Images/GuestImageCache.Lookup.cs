@@ -54,8 +54,14 @@ public sealed partial class GuestImageCache
 
     private void InvalidateLookups() => InvalidateLookups(0, ulong.MaxValue);
 
+    // Advance when registration or binding changes can invalidate a recorded image use.
+    private long _stateEpoch;
+    internal long StateEpoch => Volatile.Read(ref _stateEpoch);
+    internal void BumpStateEpoch() => Interlocked.Increment(ref _stateEpoch);
+
     private void InvalidateLookups(ulong begin, ulong end)
     {
+        BumpStateEpoch();
         _lookupGeneration++;
         _lookupEvents[_lookupEventCursor++ & (LookupEventSlots - 1)] = new LookupEvent(_lookupGeneration, begin, end);
         _totalGenerationBumps.Increment();

@@ -188,7 +188,9 @@ public sealed class GuestFramePacerTests
             if (deferred)
             {
                 scheduler.FlushDeferred([]);
-                Assert.Throws<SchedulerFatalException>(scheduler.SubmitDeferred);
+                var failure = Assert.Throws<SchedulerFatalException>(scheduler.SubmitDeferred);
+                Assert.False(GpuWorkOutstanding(scheduler.Timeline));
+                Assert.Equal(failure.Message, Assert.Throws<SchedulerFatalException>(scheduler.Shutdown).Message);
             }
             else
             {

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE.Diagnostics;
+using SharpEmu.HLE.GpuMemory;
 
 namespace SharpEmu.Libs.Gpu.GpuCommands;
 
@@ -33,6 +34,18 @@ public sealed class ResolveReadLog
         (_offsets.LongLength + _lengths.LongLength) * sizeof(int) + _clean.LongLength;
 
     public int Count { get; private set; }
+
+    // A ticket may observe that a clean-only branch probe is unavailable. Its
+    // result is the failed probe itself, never a substitute value for the word.
+    internal bool TrackCleanMisses;
+    internal List<ulong>? CleanMisses { get; private set; }
+
+    internal bool RecordCleanMiss(ulong address)
+    {
+        if (!TrackCleanMisses || CleanMisses is { Count: >= 32 }) return false;
+        (CleanMisses ??= []).Add(address);
+        return true;
+    }
 
     // The GPU-modified version of the buffer cache when the reads began.
     public long Version;
@@ -87,6 +100,22 @@ public sealed class ResolveReadLog
         return _bytes.AsSpan(_offsets[index], _lengths[index]);
     }
 
+    // The reads from start on that never touched a GPU-written page, tested by their page's history bit without loading
+    // their bytes. Stops at a read that is empty, outside tracked space, split across pages or on a GPU-written page.
+    internal int SkipUnwrittenPages(GuestPageTracker tracker, int start)
+    {
+        var i = start;
+        for (; i < Count; i++)
+        {
+            var address = _addresses[i];
+            var size = (ulong)_lengths[i];
+            if (address == 0 || address >= TrackerLayout.SpaceBytes || size == 0 ||
+                address % TrackerLayout.PageBytes + size > TrackerLayout.PageBytes ||
+                tracker.MayHaveGpuWrittenPage(address / TrackerLayout.PageBytes)) break;
+        }
+        return i;
+    }
+
     public void CopyFrom(ResolveReadLog source)
     {
         if (_addresses.Length < source.Count)
@@ -137,6 +166,8 @@ public sealed class ResolveReadLog
 
     public void Clear()
     {
+        TrackCleanMisses = false;
+        CleanMisses?.Clear();
         Count = 0;
         _byteCount = 0;
         if (_bytes.Length > 1 << 20)

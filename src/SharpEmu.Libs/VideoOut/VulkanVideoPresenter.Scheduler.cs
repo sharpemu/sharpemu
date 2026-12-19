@@ -56,14 +56,14 @@ internal static unsafe partial class VulkanVideoPresenter
         private void CreateScheduler()
         {
             var tickDevice = new VulkanTickDevice(_vk, _device, _queue, _queueFamilyIndex, _queueGate,
-                RenderPhaseProfile.Enabled ? _physicalDevice : default);
+                RenderPhaseProfile.Enabled ? _physicalDevice : default) { RepeatableBarrierRecorder = RecordRequestedMemoryBarrier };
             _gpuCommandProfile = tickDevice.CommandProfile;
             _scheduler = new SubmissionScheduler(
                 tickDevice,
                 this,
                 PrepareSubmission,
                 CompleteGuestSubmission,
-                _ => WakeRenderThread());
+                _ => WakeRenderThread()) { CompletionOnlyWakesRenderer = true, SubmissionCallbackOnlyRetiresResources = true };
         }
 
         private void PrepareSubmission(SubmitBundle bundle)
