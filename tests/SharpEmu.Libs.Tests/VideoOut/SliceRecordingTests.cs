@@ -174,6 +174,71 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
     }
 
     [Fact]
+    public void HeapReadingDrawsReachTheJoinerInOrderWithoutRecordingOnAWorker()
+    {
+        var presenter = RuntimeHelpers.GetUninitializedObject(PresenterUnderTest.PresenterType);
+        var translation = (AgcExports.CommandStreamTranslation)RuntimeHelpers.GetUninitializedObject(typeof(AgcExports.CommandStreamTranslation));
+        PresenterUnderTest.PresenterType.GetField("_translation", PresenterUnderTest.InstanceMembers)!.SetValue(presenter, translation);
+        var host = RuntimeHelpers.GetUninitializedObject(PresenterUnderTest.RecordingHostType);
+        SetHostField(host, "_presenter", presenter);
+        SetHostField(host, "_bufferCache", RuntimeHelpers.GetUninitializedObject(typeof(GuestBufferCache)));
+        SetHostField(host, "_failedSliceLookups", new List<ulong>());
+        SetHostField(host, "_arena", new SliceArena(null!, 1));
+        SetHostField(host, "_sliceDescriptors", new SharpEmu.Libs.Gpu.Pipelines.SliceDescriptorHeap(null!, null!));
+        var resolvedWork = typeof(AgcExports.CommandStreamTranslation).GetNestedType("ResolvedDrawWork", BindingFlags.NonPublic)!;
+        var heap = new ShaderProgramInfo { Bindings = new BindingLayout { UsesBindlessHeap = true } };
+        var plain = new ShaderProgramInfo { Bindings = new BindingLayout() };
+        AgcExports.DeferredWork Draw(ShaderProgramInfo vertex, ShaderProgramInfo pixel, bool pixelActive = true,
+            ResolvedDrawKind kind = ResolvedDrawKind.Draw)
+        {
+            var record = new ResolvedDraw { Kind = kind };
+            record.State.PixelActive = pixelActive;
+            record.State.Programs = new GraphicsPrograms(
+                new VertexInputInfo { Stage = new ShaderStageResources(vertex, new ResourceSnapshot()) },
+                new PixelInputInfo { Stage = new ShaderStageResources(pixel, new ResourceSnapshot()) });
+            return (AgcExports.DeferredWork)Activator.CreateInstance(resolvedWork, record)!;
+        }
+
+        // Only a draw that binds a heap-reading stage is refused; an inactive pixel stage or a non-draw binds nothing.
+        Assert.True(AgcExports.CommandStreamTranslation.ReadsBindlessHeap(Draw(heap, plain)));
+        Assert.True(AgcExports.CommandStreamTranslation.ReadsBindlessHeap(Draw(plain, heap)));
+        Assert.False(AgcExports.CommandStreamTranslation.ReadsBindlessHeap(Draw(plain, plain)));
+        Assert.False(AgcExports.CommandStreamTranslation.ReadsBindlessHeap(Draw(plain, heap, pixelActive: false)));
+        Assert.False(AgcExports.CommandStreamTranslation.ReadsBindlessHeap(Draw(heap, heap, kind: ResolvedDrawKind.Skipped)));
+
+        var slice = Activator.CreateInstance(SliceType, nonPublic: true)!;
+        var items = (IList)SliceType.GetField("Items")!.GetValue(slice)!;
+        var itemType = items.GetType().GetGenericArguments()[0];
+        for (var index = 0; index < 8; index++)
+        {
+            var item = Activator.CreateInstance(itemType, nonPublic: true)!;
+            itemType.GetField("Work")!.SetValue(item, Draw(index % 2 == 0 ? heap : plain, index % 2 == 0 ? plain : heap));
+            items.Add(item);
+        }
+
+        PresenterUnderTest.RecordingHostType.GetMethod("RecordSlice", PresenterUnderTest.InstanceMembers)!.Invoke(host, [slice]);
+
+        var segments = SliceType.GetField("Segments")!.GetValue(slice)!;
+        var dequeue = segments.GetType().GetMethod("TryDequeue")!;
+        for (var index = 0; index < items.Count; index++)
+        {
+            object?[] result = [null];
+            Assert.True((bool)dequeue.Invoke(segments, result)!);
+            var segment = result[0]!;
+            Assert.Equal(index, SegmentType.GetField("First")!.GetValue(segment));
+            Assert.Equal(0, SegmentType.GetField("Count")!.GetValue(segment));
+            Assert.Equal("bindless heap", SegmentType.GetField("SerialReason")!.GetValue(segment));
+            Assert.Null(SegmentType.GetField("Buffer")!.GetValue(segment));
+            Assert.False((bool)PresenterUnderTest.PresenterType.GetMethod("JoinSegment", PresenterUnderTest.InstanceMembers)!.Invoke(presenter, [slice, segment])!);
+        }
+
+        Assert.Equal(items.Count, SliceType.GetField("Resume")!.GetValue(slice));
+        Assert.Null(PresenterUnderTest.RecordingHostType.GetField("_workerBuffer", PresenterUnderTest.InstanceMembers)!.GetValue(host));
+        Assert.Empty((IEnumerable)SliceType.GetField("Chunks")!.GetValue(slice)!);
+        Assert.Empty((IEnumerable)segments);
+    }
+
+    [Fact]
     public void DeferredReadinessPropagatesWorkerFailures()
     {
         var translation = (AgcExports.CommandStreamTranslation)RuntimeHelpers.GetUninitializedObject(typeof(AgcExports.CommandStreamTranslation));

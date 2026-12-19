@@ -1365,9 +1365,12 @@ internal static unsafe partial class VulkanVideoPresenter
                     var htileMarkCount = 0;
                     try
                     {
-                        if (!_presenter._translation.CanRecordDeferred(slice.Items[index].Work!))
+                        // An item whose programs read the bindless heap is refused by PrepareBindings on a worker: it goes to
+                        // the render thread before any recording, like an unresolved draw.
+                        var recordable = _presenter._translation.CanRecordDeferred(slice.Items[index].Work!);
+                        if (!recordable || AgcExports.CommandStreamTranslation.ReadsBindlessHeap(slice.Items[index].Work!))
                         {
-                            const string reason = "unresolved draw";
+                            var reason = recordable ? "bindless heap" : "unresolved draw";
                             Interlocked.Increment(ref _serialReasons.GetOrAdd(reason, static _ => new StrongBox<long>()).Value);
                             if (segment is null)
                             {
