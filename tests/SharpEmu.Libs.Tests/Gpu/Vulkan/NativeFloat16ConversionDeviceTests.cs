@@ -137,6 +137,52 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
         output.WriteLine($"{payloadsKept} of 2048 NaN results of V_FMA_MIX_F32 keep the f16 payload");
     }
 
+    // All 2^16 patterns as the f16 sources of V_FMA_MIXLO_F16 and V_FMA_MIXHI_F16 in the shapes the game uses (f32 * f16 + -0,
+    // f32 * f16 + f16, f16 * f32 + -0): their narrowing makes a NaN 0x7E00 with its sign, so the native module widens these
+    // sources without rebuilding the NaN payload. Results: h (low), h (high, from the high half), 2h and h.
+    [Fact]
+    public void EveryHalfThroughTheNarrowingMixKeepsItsBits()
+    {
+        if (!Ready()) return;
+        const uint count = 1u << 16, words = 4;
+        Gen5Operand minusZero = Gen5Operand.Source(128);
+        using var pair = new KernelPair(fixture.Vulkan!, Kernel(words,
+            Vop2(0, "VLshlrevB32", 4, Operand(16), Gen5Operand.Vector(1)),
+            Vop2(0, "VOrB32", 5, Gen5Operand.Vector(1), Gen5Operand.Vector(4)),
+            Mix("VFmaMixloF16", 10, [Gen5Operand.Source(242), Gen5Operand.Vector(1), minusZero], new Gen5Vop3pControl(0, 2, 4, 0, false)),
+            Mix("VFmaMixhiF16", 11, [Gen5Operand.Source(242), Gen5Operand.Vector(5), minusZero], new Gen5Vop3pControl(2, 2, 4, 0, false)),
+            Mix("VFmaMixloF16", 12, [Gen5Operand.Source(242), Gen5Operand.Vector(1), Gen5Operand.Vector(5)], new Gen5Vop3pControl(4, 6, 0, 0, false)),
+            Mix("VFmaMixloF16", 13, [Gen5Operand.Vector(5), Gen5Operand.Source(242), minusZero], new Gen5Vop3pControl(1, 1, 4, 0, false))),
+            new byte[count * words * 4], preserveNan: true);
+        // The only NaN tests left in the native module are the four narrowings'.
+        Assert.Equal(4, CountOpcode(pair.NativeSpirv, (ushort)SpirvOp.IsNan));
+        pair.Dispatch(0, count / Lanes);
+        var (integer, native) = pair.Read();
+        AssertSame(integer, native, word => $"f16 0x{word / words:X4} result {word % words}");
+        var negativeNans = 0;
+        for (var bits = 0u; bits < count; bits++)
+        {
+            uint Word(int index) => BinaryPrimitives.ReadUInt32LittleEndian(native.AsSpan((int)(bits * words + index) * 4));
+            var half = BitConverter.UInt16BitsToHalf((ushort)bits);
+            uint[] results = [Word(0), Word(1) >> 16, Word(2), Word(3)];
+            Assert.True(Word(0) >> 16 == 0 && (Word(1) & 0xFFFF) == 0 && Word(2) >> 16 == 0 && Word(3) >> 16 == 0,
+                $"f16 0x{bits:X4}: the other half changed ({Word(0):X8} {Word(1):X8} {Word(2):X8} {Word(3):X8})");
+            if (Half.IsNaN(half))
+            {
+                Assert.All(results, result => Assert.True(result is 0x7E00 or 0xFE00, $"f16 0x{bits:X4} gave 0x{result:X4}"));
+                negativeNans += results.Count(result => result == 0xFE00);
+                continue;
+            }
+
+            var doubled = BitConverter.HalfToUInt16Bits((Half)((float)half * 2));
+            uint[] expected = [bits, bits, doubled, bits];
+            for (var index = 0; index < 4; index++)
+                Assert.True(results[index] == expected[index], $"f16 0x{bits:X4} result {index}: 0x{results[index]:X4}, not 0x{expected[index]:X4}");
+        }
+
+        output.WriteLine($"{negativeNans} of {4 * 2046} NaN results are 0xFE00");
+    }
+
     // Every ordered triple (a, b, c) of the value set, one 64-byte row each: the inputs, then 13 results.
     [Theory]
     [InlineData(false)]
