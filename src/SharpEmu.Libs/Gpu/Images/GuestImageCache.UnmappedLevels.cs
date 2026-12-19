@@ -130,13 +130,32 @@ public sealed partial class GuestImageCache
             return null;
         }
 
-        var plan = PlanColorTransfer(image, request.Role, TransferDirection.Upload);
+        return FindUnmappedLevels(image.Description.Data.Address, PlanColorTransfer(image, request.Role, TransferDirection.Upload), out heldEnd);
+    }
+
+    // Whether a texture from level 0 whose range is not fully backed is one the guest streamed out: its upload leaves the
+    // unmapped levels out (FindUnmappedLevels) and holds the rest.
+    private bool HoldsStreamedOutLevels(in ImageDescription description)
+    {
+        if (description.TileMode == GuestTileMode.Linear || !HolesWereUnmappedByGuest(description.Data.Address, description.Data.Size))
+        {
+            return false;
+        }
+
+        var hostType = description.Type == GuestImageType.Color3D ? Silk.NET.Vulkan.ImageType.Type3D : Silk.NET.Vulkan.ImageType.Type2D;
+        var hostLevels = Math.Min(description.Resources.Levels, CachedImage.MipChainLevels(hostType, description.HostExtent));
+        var plan = PlanColorTransfer(description, ImageRole.Texture, TransferDirection.Upload, description.Samples, hostLevels);
+        return FindUnmappedLevels(description.Data.Address, plan, out _) != null;
+    }
+
+    private List<GuestSpan>? FindUnmappedLevels(ulong address, ColorTransferPlan plan, out ulong heldEnd)
+    {
+        heldEnd = 0;
         if (!plan.Valid || !plan.Tiled)
         {
             return null;
         }
 
-        var address = image.Description.Data.Address;
         var left = new List<TileTransfer>();
         foreach (var tile in plan.Tiles)
         {

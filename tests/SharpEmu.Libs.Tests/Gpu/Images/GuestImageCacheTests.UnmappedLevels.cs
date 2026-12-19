@@ -120,6 +120,21 @@ public sealed partial class GuestImageCacheTests
         Assert.All(ReadBc4Level(harness, image, 1), value => Assert.Equal(0x5A, value));
     }
 
+    // A heap element or call record of the streamed-out chain is an image of its held levels, as its upload is; a chain
+    // whose level 0 was never mapped holds no mapped texels (its upload fails).
+    [Fact]
+    public void UnmappedLevelZero_HoldsMappedTexelsForTheHeap()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var streamed = YoteiStreamedTexture(MapThenUnmapYoteiTail(harness, 0x5A));
+        Assert.True(harness.Images.HoldsMappedTexels(streamed.Description));
+        Assert.True(harness.Images.CanMakeImageOf(streamed));
+
+        var neverMapped = YoteiStreamedTexture(harness.MapBackedPrefix(YoteiChainSize, YoteiMapped));
+        Assert.False(harness.Images.HoldsMappedTexels(neverMapped.Description));
+    }
+
     // The same shape with pages that were never mapped (no unmap by the guest): a real bug, the upload still fails.
     [Fact]
     public void NeverMappedLevelZero_StillFailsTheUpload()

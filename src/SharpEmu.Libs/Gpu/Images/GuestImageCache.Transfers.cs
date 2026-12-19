@@ -77,9 +77,13 @@ public sealed unsafe partial class GuestImageCache
             ? image.Description.Data.Size
             : GuestReadSize(image.Description, PlanColorTransfer(image, request.Role, TransferDirection.Upload));
 
-    private static ColorTransferPlan PlanColorTransfer(CachedImage image, ImageRole role, TransferDirection direction)
+    private static ColorTransferPlan PlanColorTransfer(CachedImage image, ImageRole role, TransferDirection direction) =>
+        PlanColorTransfer(image.Description, role, direction, image.Backing.Samples, image.Backing.MipLevels);
+
+    // The plan of an image of the description: its host image has hostSamples samples and hostLevels levels.
+    private static ColorTransferPlan PlanColorTransfer(in ImageDescription info, ImageRole role, TransferDirection direction,
+        uint hostSamples, uint hostLevels)
     {
-        ref readonly var info = ref image.Description;
         var format = info.GuestFormat;
         var layers = info.TransferLayers;
         var volume = info.IsVolume;
@@ -96,9 +100,9 @@ public sealed unsafe partial class GuestImageCache
                     owner = "storage image upload";
                     break;
                 case ImageRole.ColorTarget:
-                    if (info.Resources.Layers == 0 || info.Data.Size % info.Resources.Layers != 0 || info.Samples != 1 || image.Backing.Samples != 1)
+                    if (info.Resources.Layers == 0 || info.Data.Size % info.Resources.Layers != 0 || info.Samples != 1 || hostSamples != 1)
                     {
-                        throw InvalidAttachmentUpload(info, image);
+                        throw InvalidAttachmentUpload(info, hostSamples);
                     }
 
                     format = ImageDescription.RenderTargetTransferFormat(info.BytesPerBlock);
@@ -107,10 +111,10 @@ public sealed unsafe partial class GuestImageCache
                     owner = "color target upload";
                     break;
                 case ImageRole.DisplaySurface:
-                    if (info.Resources.Layers == 0 || info.Data.Size % info.Resources.Layers != 0 || info.Samples != 1 || image.Backing.Samples != 1 ||
+                    if (info.Resources.Layers == 0 || info.Data.Size % info.Resources.Layers != 0 || info.Samples != 1 || hostSamples != 1 ||
                         info.Metadata.Compression != DisplayCompression.Uncompressed)
                     {
-                        throw InvalidAttachmentUpload(info, image);
+                        throw InvalidAttachmentUpload(info, hostSamples);
                     }
 
                     format = info.GuestFormat;
@@ -172,7 +176,7 @@ public sealed unsafe partial class GuestImageCache
 
         // Guest levels past the host mip chain (CachedImage.MipChainLevels) have no host level to move:
         // an upload leaves them out, a download leaves their guest bytes as they are.
-        DropLevelsWithoutHostLevel(plan, image.Backing.MipLevels);
+        DropLevelsWithoutHostLevel(plan, hostLevels);
         if (plan.Tiled)
         {
             plan.LinearSize = LinearSizeOf(plan.Tiles);
@@ -245,9 +249,9 @@ public sealed unsafe partial class GuestImageCache
         plan.Tiles.RemoveAll(tile => !offsets.Contains(tile.LinearOffset));
     }
 
-    private static Exception InvalidAttachmentUpload(in ImageDescription info, CachedImage image) =>
+    private static Exception InvalidAttachmentUpload(in ImageDescription info, uint backingSamples) =>
         SubmissionScheduler.Fatal(
-            $"The color-attachment upload is invalid: address=0x{info.Data.Address:X16} size=0x{info.Data.Size:X} layers={info.Resources.Layers} samples={info.Samples} backingSamples={image.Backing.Samples} compression={info.Metadata.Compression}.");
+            $"The color-attachment upload is invalid: address=0x{info.Data.Address:X16} size=0x{info.Data.Size:X} layers={info.Resources.Layers} samples={info.Samples} backingSamples={backingSamples} compression={info.Metadata.Compression}.");
 
     private static ImageDownloadPlan PlanDownload(CachedImage image)
     {

@@ -53,10 +53,12 @@ public sealed partial class GuestImageCache
     // Whether the texels an image of this description reads are mapped. The upload reads the whole range of an image from
     // level 0 (GuestReadSize); a streamed texture (FirstLevel above 0) reads the mapped prefix its resident levels lie in.
     // A descriptor the guest left in a table names memory it may have unmapped since, whole or in part (Rayman Legends
-    // Retold unmaps a texture's 64 KiB pages one by one and keeps its T# in the bindless heap).
+    // Retold unmaps a texture's 64 KiB pages one by one and keeps its T# in the bindless heap). A chain whose largest
+    // levels the guest unmapped whole (UnmappedLevels.cs) uploads the levels it holds.
     public bool HoldsMappedTexels(in ImageDescription description) =>
         IsBackedImageRange(description.Data) &&
-        (description.FirstLevel != 0 || _backing.IsBackedRange(description.Data.Address, description.Data.Size));
+        (description.FirstLevel != 0 || _backing.IsBackedRange(description.Data.Address, description.Data.Size) ||
+         HoldsStreamedOutLevels(description));
 
     private unsafe void MaterializeDccClear(
         ResourceSlotIdentifier imageIdentifier,
