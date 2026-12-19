@@ -41,6 +41,29 @@ public sealed class HostCompileStallTests
     }
 
     [Fact]
+    public void AnActiveWaitIsReportedUntilItEnds()
+    {
+        var stall = new HostCompileStall(LongSleep, Grace, enabled: true);
+        Assert.False(stall.TryGetActiveWait(out _));
+
+        var compile = stall.Begin();
+        Thread.Sleep(20);
+        Assert.True(stall.TryGetActiveWait(out var elapsed));
+        Assert.True(elapsed >= TimeSpan.FromMilliseconds(10), $"elapsed {elapsed.TotalMilliseconds} ms");
+
+        compile.Dispose();
+        Assert.False(stall.TryGetActiveWait(out _));
+    }
+
+    [Fact]
+    public void ADisabledGateReportsNoActiveWait()
+    {
+        var stall = new HostCompileStall(LongSleep, Grace, enabled: false);
+        using var compile = stall.Begin();
+        Assert.False(stall.TryGetActiveWait(out _));
+    }
+
+    [Fact]
     public void ALongSleepReturnsOnlyAfterTheStallAndItsGrace()
     {
         var stall = new HostCompileStall(LongSleep, Grace, enabled: true);

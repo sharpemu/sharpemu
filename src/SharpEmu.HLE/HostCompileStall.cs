@@ -64,6 +64,21 @@ internal sealed class HostCompileStall(TimeSpan longSleep, TimeSpan grace, bool 
         return new Scope(this);
     }
 
+    public bool TryGetActiveWait(out TimeSpan elapsed)
+    {
+        lock (_gate)
+        {
+            if (_active == 0)
+            {
+                elapsed = default;
+                return false;
+            }
+
+            elapsed = Stopwatch.GetElapsedTime(_joinedStart);
+            return true;
+        }
+    }
+
     // Returns once no compile has held a frame for the grace period, or after maxHold (unless it is zero). A sleep shorter
     // than longSleep returns at once.
     public void HoldLongSleep(TimeSpan requested)
