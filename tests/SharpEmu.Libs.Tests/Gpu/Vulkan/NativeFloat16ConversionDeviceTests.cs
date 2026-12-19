@@ -263,6 +263,71 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
         }
     }
 
+    // Inline constant 248 of an f16 operand is the half 0x3118, not the f32 1/(2 pi) 0x3E22F983: the f32 value makes the
+    // multiply-add's product inexact (0x4429 * 248 + 0xA0E0 gave 0x3938, not 0x3939) and moves rounded products and sums.
+    // Each (a, c) is one 32-byte row: the inputs, then V_FMA_F16 (a, 248, c), V_FMA_F16 (248, a, c), V_MUL_F16 (a, 248) and
+    // V_ADD_F16 (248, a). The expected halves are the exact results rounded once (evidence/ushade1/r6/c248_table.py).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void HalfOpsReadOneOverTwoPiAsItsHalf(bool preserveNan)
+    {
+        if (!Ready()) return;
+        (ushort A, ushort C, ushort Fma, ushort Mul, ushort Add)[] cases =
+        [
+            (0x4429, 0xA0E0, 0x3939, 0x394C, 0x4452),
+            (0x44CB, 0x204F, 0x3A2C, 0x3A1B, 0x44F4),
+            (0xF9C8, 0x0E83, 0xEF5D, 0xEF5D, 0xF9C8),
+            (0x3457, 0xA286, 0x27CB, 0x2987, 0x36E3),
+            (0x7004, 0xEB51, 0xE8C2, 0x651D, 0x7004),
+            (0x0FA9, 0x3C00, 0x3C00, 0x04E1, 0x311C),
+            (0xC32D, 0x0000, 0xB892, 0xB892, 0xC2DC),
+            (0x8298, 0x0001, 0x8069, 0x806A, 0x3118),
+            (0xB0FF, 0x8400, 0xA661, 0xA65D, 0x1A40),
+            (0x11AD, 0x3800, 0x3800, 0x073A, 0x311E),
+        ];
+        var program = Program(Numbered(
+        [
+            Vop2(0, "VAddU32", 1, Gen5Operand.Scalar(8), Gen5Operand.Vector(0)),
+            Vop2(0, "VLshlrevB32", 7, Operand(5), Gen5Operand.Vector(1)),
+            BufferAccess(0, "BufferLoadDwordx2", 4, dwords: 2, vectorData: 8, offsetEnabled: true, vectorAddress: 7),
+            .. Enumerable.Range(11, 4).Select(register => MoveVector(0, (uint)register, 0)),
+            Vop3With("VFmaF16", 11, Modifiers(), Gen5Operand.Vector(8), Gen5Operand.Source(248), Gen5Operand.Vector(9)),
+            Vop3With("VFmaF16", 12, Modifiers(), Gen5Operand.Source(248), Gen5Operand.Vector(8), Gen5Operand.Vector(9)),
+            Vop3With("VMulF16", 13, Modifiers(), Gen5Operand.Vector(8), Gen5Operand.Source(248)),
+            Vop2(0, "VAddF16", 14, Gen5Operand.Source(248), Gen5Operand.Vector(8)),
+            BufferAccess(0, "BufferStoreDwordx4", 4, offset: 16, dwords: 4, vectorData: 11, offsetEnabled: true, vectorAddress: 7),
+        ]));
+        const int rowBytes = 32;
+        var rows = new byte[Lanes * rowBytes];
+        for (var row = 0; row < cases.Length; row++)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(rows.AsSpan(row * rowBytes), cases[row].A);
+            BinaryPrimitives.WriteUInt32LittleEndian(rows.AsSpan(row * rowBytes + 4), cases[row].C);
+        }
+
+        using var pair = new KernelPair(fixture.Vulkan!, program, rows, preserveNan);
+        pair.Dispatch(0, 1);
+        var (integer, native) = pair.Read();
+        var wrong = new List<string>();
+        foreach (var (name, results) in new[] { ("integer", integer), ("native", native) })
+        {
+            for (var row = 0; row < cases.Length; row++)
+            {
+                var (a, c, fma, mul, add) = cases[row];
+                ushort[] expected = [fma, fma, mul, add];
+                for (var op = 0; op < 4; op++)
+                {
+                    var actual = BinaryPrimitives.ReadUInt32LittleEndian(results.AsSpan(row * rowBytes + 16 + op * 4));
+                    if (actual != expected[op])
+                        wrong.Add($"{name} (0x{a:X4}, 0x{c:X4}) result {op}: 0x{actual:X8}, expected 0x{expected[op]:X4}");
+                }
+            }
+        }
+
+        Assert.True(wrong.Count == 0, string.Join(Environment.NewLine, wrong));
+    }
+
     // Every ordered pair of halves, 2^28 per part in 64 dispatches of 4,096 groups: a in the low half of v1 and b in the high
     // half. The words are V_ADD_F16, V_SUB_F16, V_MUL_F16 and V_MAX_F16 of (a, b) (VOP3, b through op_sel), then V_PK_ADD_F16,
     // V_PK_MUL_F16, V_PK_MAX_F16 and V_PK_MIN_F16 of the pairs (a, b) and (b, a). The 16 parts take several minutes on a
@@ -309,7 +374,7 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
 
     // Every ordered triple (a, b, c) of the value set, one 256-byte row each: the inputs, then the f16 ops with abs, neg, clamp,
     // op_sel and output modifiers and inline and literal constants, and the packed ops with op_sel, op_sel_hi, neg_lo, neg_hi,
-    // clamp and constants. Among them are the constants and modifiers that keep the f32 forms (1/(2 pi), NaN, omod). Without
+    // clamp and constants. Among them are the constants and modifiers that keep the f32 forms (NaN, omod). Without
     // SignedZeroInfNanPreserve for 32 bits the f32 forms may fold x + -x, x - x, x * -0, x + 0 and an operand's negated copy
     // (fast math), so those results depend on the code around them and are compared only with it. A maximum, minimum or
     // median with a negated operand keeps the f32 forms, whose NaN result after a float negation has the sign the driver

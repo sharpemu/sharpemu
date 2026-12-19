@@ -2840,8 +2840,8 @@ public static partial class Gen5SpirvTranslator
         // signed zero and NaN (SignedZeroInfNanPreserve for 32 bits), and the abs and neg modifiers are bit operations: an
         // NVIDIA driver's f16 negation of a NaN can lose its sign, and its compiler folds x + -x of f16 pairs to -0. A maximum or
         // median with a negated operand keeps the f32 forms, whose NaN result takes the sign of the negation or not as the
-        // driver compiles it. Output scaling, SDWA and DPP keep the f32 forms, as does a constant f16 cannot hold (1/(2 pi))
-        // or a NaN constant, whose widened payload the f32 forms compute with.
+        // driver compiles it. Output scaling, SDWA and DPP keep the f32 forms, as does a NaN constant, whose widened
+        // payload the f32 forms compute with (a float inline constant is its half, 1/(2 pi) 0x3118).
         private bool TryGetNativeHalfSources(Gen5ShaderInstruction instruction, int count, bool selects, out uint[] halves)
         {
             halves = new uint[count];
@@ -2900,6 +2900,7 @@ public static partial class Gen5SpirvTranslator
                 {
                     >= 128 and <= 192 => operand.Value - 128f,
                     >= 193 and <= 208 => 192f - operand.Value,
+                    >= 240 and <= 248 => (float)(Half)BitConverter.UInt32BitsToSingle(inline),
                     _ => BitConverter.UInt32BitsToSingle(inline),
                 };
                 bits = BitConverter.HalfToUInt16Bits((Half)number);
@@ -5302,7 +5303,10 @@ public static partial class Gen5SpirvTranslator
             else if (operand.Kind == Gen5OperandKind.EncodedConstant &&
                      Gen5InlineConstants.TryDecode(operand.Value, out var inline))
             {
-                value = Bitcast(_floatType, UInt(inline));
+                // A float constant of an f16 operand is its half: 1/(2 pi) is 0x3118, not the f32 0x3E22F983.
+                value = operand.Value is >= 240 and <= 248
+                    ? Float((float)(Half)BitConverter.UInt32BitsToSingle(inline))
+                    : Bitcast(_floatType, UInt(inline));
             }
             else
             {
