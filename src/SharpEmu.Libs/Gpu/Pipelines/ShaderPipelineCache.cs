@@ -675,6 +675,13 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                 return true;
             }
 
+            // A speculative rebind of a kept entry refuses where the full lookup below throws. Read as missing
+            // programs, the refusal would record the draw as skipped: ask for the serial resolve instead.
+            if (ShaderProgramCache.SpeculativeResolve)
+            {
+                throw new GpuCommands.SerialResolveRequiredException("speculative graphics rebind");
+            }
+
             ReportShaderSkip(source, rejection);
             return false;
         }

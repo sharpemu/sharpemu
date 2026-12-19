@@ -5,6 +5,7 @@ using System.Buffers.Binary;
 using System.Reflection;
 using SharpEmu.HLE;
 using SharpEmu.Libs.Diagnostics;
+using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Rendering;
@@ -309,6 +310,41 @@ public sealed class KeptStageInputsTests : IDisposable
 
     private GraphicsPrograms Programs(bool pixelActive) =>
         _cache.GetGraphicsPrograms(_banks, [], pixelActive, depthBound: false);
+
+    [Fact]
+    public void SpeculativeGraphicsRebindRequestsRetryForANewPermutation()
+    {
+        _guest.RegisterProgram(PixelAddress, PixelHeader, PipelineTestGuest.FormatLoadProgram, PixelUserDataBlock);
+        void BindBuffer(uint format)
+        {
+            var descriptor = PipelineTestGuest.BufferDescriptor(StreamBase, 16, 4, format);
+            _banks.Shader.Pixel.UserScalars.SetRange(0, descriptor, UserScalarKind.Unknown);
+            _banks.MarkWritten(1u << (int)RegisterStamp.PixelUserData);
+        }
+
+        BindBuffer(BufferDescriptorWords.Format32x4UInt);
+        var first = Programs(pixelActive: true);
+        Assert.True(first.Available);
+        var compilations = _guest.Compiler.Compilations;
+        ShaderProgramCache.SpeculativeResolve = true;
+        try
+        {
+            // A user-data write forces a rebind while the pair's static inputs stay the same.
+            BindBuffer(BufferDescriptorWords.Format32x4UInt);
+            Assert.Equal(first.Pixel, Programs(pixelActive: true).Pixel);
+            BindBuffer(Format32x4Float);
+            Assert.Throws<SerialResolveRequiredException>(() => Programs(pixelActive: true));
+        }
+        finally
+        {
+            ShaderProgramCache.SpeculativeResolve = false;
+        }
+
+        Assert.Equal(compilations, _guest.Compiler.Compilations);
+        var retry = Programs(pixelActive: true);
+        Assert.True(retry.Available);
+        Assert.NotEqual(first.Pixel, retry.Pixel);
+    }
 
     [Fact]
     public void GraphicsPrograms_AreKeptOnceTheirResourcesAreCachedAndNothingIsWritten()
