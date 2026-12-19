@@ -238,7 +238,9 @@ public sealed partial class GuestImageCache
 
         if (source.IsGpuModified)
         {
-            InheritGpuWrite(destination, source);
+            // Over the same bytes the copy moves the source's contents, nothing newer: a readback of the source still to
+            // land carries them too and keeps its pages.
+            InheritGpuWrite(destination, source, supersedesReadbacks: source.Description.Data != destination.Description.Data);
         }
 
         destination.ClearBufferModified();
@@ -392,9 +394,9 @@ public sealed partial class GuestImageCache
     }
 
     // The destination now holds the source's contents: after a raw write over them they are no newer than the buffer's.
-    private void InheritGpuWrite(CachedImage destination, CachedImage source)
+    private void InheritGpuWrite(CachedImage destination, CachedImage source, bool supersedesReadbacks = true)
     {
-        MarkImageGpuWrite(destination);
+        MarkImageGpuWrite(destination, supersedesReadbacks: supersedesReadbacks);
         if (source.RawWriteAfterGpuWrite)
         {
             destination.MarkRawWriteAfterGpuWrite();
@@ -580,6 +582,7 @@ public sealed partial class GuestImageCache
             requested.Data.Size / requested.Resources.Layers == cachedInfo.Data.Size / cachedInfo.Resources.Layers &&
             !requested.HasStencil && !cachedInfo.HasStencil && (!requested.HasMetadata || separateDepthMetadata) && !cachedInfo.HasMetadata;
         RefreshFromGuest(cachedImageIdentifier, RefreshRequest(cached));
+        PublishScheduledReadbackBeforeReplacement(cachedImageIdentifier);
         var replacementInfo = requested;
         if (retainCachedLayout)
         {

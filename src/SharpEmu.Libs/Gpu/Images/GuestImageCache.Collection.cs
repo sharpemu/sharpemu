@@ -155,21 +155,66 @@ public sealed partial class GuestImageCache
         }
     }
 
-    // Publishes every scheduled linear GPU-written image to guest memory.
+    // Publishes every scheduled linear GPU-written image to guest memory. An image that cannot be published now stays
+    // scheduled for the next flush; only one that is gone or no longer GPU-owned leaves the list unpublished.
     public void FlushScheduledReadbacks()
     {
         using var held = _lock.Hold();
+        if (_scheduledReadbacks.Count == 0)
+        {
+            return;
+        }
+
+        _retainedReadbacks.Clear();
         foreach (var imageIdentifier in _scheduledReadbacks)
         {
-            var owner = _slots.TryGet(imageIdentifier);
-            if (owner != null && owner.Registered && owner.IsGpuModified && !HostLayoutTargets.Holds(owner.Description.Data.Address) &&
-                TryDownloadToGuest(imageIdentifier))
+            if (!TryPublishScheduledReadback(imageIdentifier, out var retry) && retry)
             {
-                ReportLinearReadback(owner);
+                _retainedReadbacks.Add(imageIdentifier);
             }
         }
 
         _scheduledReadbacks.Clear();
+        _scheduledReadbacks.UnionWith(_retainedReadbacks);
+    }
+
+    private readonly List<ResourceSlotIdentifier> _retainedReadbacks = new();
+
+    // Caller holds the lock. retry: the image still holds GPU contents the guest has not seen.
+    private bool TryPublishScheduledReadback(ResourceSlotIdentifier imageIdentifier, out bool retry)
+    {
+        retry = false;
+        var owner = _slots.TryGet(imageIdentifier);
+        if (owner is not { Registered: true, IsGpuModified: true } || HostLayoutTargets.Holds(owner.Description.Data.Address))
+        {
+            return false;
+        }
+
+        // A guest store beside the image on one of its edge pages leaves it maybe dirty: its edge hash says whether
+        // its own bytes changed, as collection resolves it.
+        if (owner.IsMaybeCpuDirty && !owner.NeedsMaybeCpuHash)
+        {
+            _ = owner.ResolveMaybeCpuHash(owner.HashGuestEdges());
+        }
+
+        if (!TryDownloadToGuest(imageIdentifier))
+        {
+            retry = true;
+            return false;
+        }
+
+        ReportLinearReadback(owner);
+        return true;
+    }
+
+    // The image's contents move to a replacement that becomes their newer writer, so a readback of the image queued
+    // after that would be superseded: the publication it still owes runs first.
+    private void PublishScheduledReadbackBeforeReplacement(ResourceSlotIdentifier imageIdentifier)
+    {
+        if (_scheduledReadbacks.Remove(imageIdentifier))
+        {
+            _ = TryPublishScheduledReadback(imageIdentifier, out _);
+        }
     }
 
     private const int MaxReportedLinearReadbacks = 16;

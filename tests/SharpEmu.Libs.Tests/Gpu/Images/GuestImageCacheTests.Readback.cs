@@ -286,6 +286,101 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    // A pyramid bank the guest CPU reads: the GPU writes it through a 32-bit color view, a guest store lands beside it on
+    // its first page (the bank starts inside a page), and the flush must still publish it.
+    [Fact]
+    public void ScheduledReadback_PublishesAfterAGuestStoreBesideTheImageOnItsEdgePage()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var imageAddress = address + 0x6c00;
+        harness.Write(imageAddress, Bytes(0x11111111u, 0x22222222u));
+        harness.Images.SetLinearReadback(true);
+        var request = AsStorage(Color32(imageAddress, 2));
+        var imageIdentifier = harness.Acquire(ref request);
+        Assert.True(harness.Images.IsReadbackScheduled(imageIdentifier));
+        Assert.True(harness.Worker.Run(() => harness.Images.TryClearImageFromBuffer(imageAddress, 8, 0x13579bdfu)));
+        Assert.True(harness.WriteFault(address + 0x6000));
+        harness.Write(address + 0x6000, Bytes(0x5a5a5a5au));
+        Assert.True(harness.Image(imageIdentifier).IsMaybeCpuDirty);
+
+        harness.Worker.Run(() => harness.Images.FlushScheduledReadbacks());
+        harness.Finish();
+        harness.Images.SetLinearReadback(false);
+
+        Assert.Equal(Bytes(0x13579bdfu, 0x13579bdfu), harness.Read(imageAddress, 8));
+        Assert.Equal(0x5a5a5a5au, harness.ReadUInt32(address + 0x6000));
+        Assert.False(harness.Images.IsReadbackScheduled(imageIdentifier));
+        harness.Shutdown();
+    }
+
+    // A publication that cannot run at one flush (here a guest store into the image not uploaded yet) is not forgotten:
+    // once the GPU writes the image again, the next flush publishes it without a new storage bind.
+    [Fact]
+    public void ScheduledReadback_StaysScheduledWhileItCannotBePublished()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var imageAddress = address + 0x6000;
+        harness.Write(imageAddress, Bytes(0x11111111u, 0x22222222u));
+        harness.Images.SetLinearReadback(true);
+        var request = AsStorage(Color32(imageAddress, 2));
+        var imageIdentifier = harness.Acquire(ref request);
+        Assert.True(harness.Worker.Run(() => harness.Images.TryClearImageFromBuffer(imageAddress, 8, 0x13579bdfu)));
+        Assert.True(harness.WriteFault(imageAddress));
+        harness.Write(imageAddress, Bytes(0x33333333u));
+        Assert.False(harness.Image(imageIdentifier).SafeToDownload);
+
+        harness.Worker.Run(() => harness.Images.FlushScheduledReadbacks());
+        harness.Finish();
+        Assert.True(harness.Images.IsReadbackScheduled(imageIdentifier));
+        Assert.Equal(0x33333333u, harness.ReadUInt32(imageAddress));
+
+        Assert.True(harness.Worker.Run(() => harness.Images.TryClearImageFromBuffer(imageAddress, 8, 0x2468ace0u)));
+        Assert.True(harness.Image(imageIdentifier).SafeToDownload);
+        harness.Worker.Run(() => harness.Images.FlushScheduledReadbacks());
+        harness.Finish();
+        harness.Images.SetLinearReadback(false);
+
+        Assert.Equal(Bytes(0x2468ace0u, 0x2468ace0u), harness.Read(imageAddress, 8));
+        Assert.False(harness.Images.IsReadbackScheduled(imageIdentifier));
+        harness.Shutdown();
+    }
+
+    // The next frame reads the bank as a depth texture before any flush: the color image is replaced by a depth image
+    // that takes its contents, and the publication the color image owed must still reach guest memory.
+    [Fact]
+    public void ScheduledReadback_PublishesBeforeADepthReadOfTheMemoryReplacesTheImage()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var imageAddress = address + 0x6000;
+        harness.Write(imageAddress, Bytes(0x11111111u, 0x22222222u));
+        harness.Images.SetLinearReadback(true);
+        var request = AsStorage(LinearRequest(imageAddress, 8, Format.R32Sfloat, GuestPixelFormat.Bits32Float,
+            GuestImageType.Color2D, new Extent3D(2, 1, 1), 1, 4, 1));
+        var colorIdentifier = harness.Acquire(ref request);
+        Assert.True(harness.Images.IsReadbackScheduled(colorIdentifier));
+        Assert.True(harness.Worker.Run(() => harness.Images.TryClearImageFromBuffer(imageAddress, 8, 0x3f000000u)));
+
+        var depth = LinearRequest(imageAddress, 8, Format.D32Sfloat, GuestPixelFormat.Bits32Float,
+            GuestImageType.Color2D, new Extent3D(2, 1, 1), 1, 4, 1);
+        depth.View = depth.View with { Aspect = ImageAspectFlags.DepthBit };
+        var depthIdentifier = harness.Find(ref depth);
+        Assert.NotEqual(colorIdentifier, depthIdentifier);
+        Assert.False(harness.Images.Contains(colorIdentifier));
+
+        harness.Worker.Run(() => harness.Images.FlushScheduledReadbacks());
+        harness.Finish();
+        harness.Images.SetLinearReadback(false);
+
+        Assert.Equal(Bytes(0x3f000000u, 0x3f000000u), harness.Read(imageAddress, 8));
+        harness.Shutdown();
+    }
+
     [Fact]
     public void LinearDepthReadback_PreservesPaddingAndStencil()
     {

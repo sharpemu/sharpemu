@@ -1231,7 +1231,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     }
 
     private void MarkImageGpuWrite(CachedImage image, bool packedAttachment = false, uint firstLayer = 0, uint layerCount = uint.MaxValue,
-        bool advanceOrder = true)
+        bool advanceOrder = true, bool supersedesReadbacks = true)
     {
         // A write that makes this image the newer of a kept target pair changes what reads of the memory resolve to, in the
         // lookups and in the bindless heap elements of either image (VulkanVideoPresenter.RefreshChangedHeapImages).
@@ -1243,7 +1243,11 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             return;
         }
 
-        _readbackLandings.NoteGpuWrite(image.Description.Data, image.GpuWriteSequence);
+        if (supersedesReadbacks)
+        {
+            _readbackLandings.NoteGpuWrite(image.Description.Data, image.GpuWriteSequence);
+        }
+
         if (newest)
         {
             InvalidateLookups(image.Description.Data.Address, image.Description.Data.Address + image.Description.Data.Size);
