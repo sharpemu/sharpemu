@@ -54,6 +54,45 @@ public sealed unsafe partial class GuestImageCacheTests
         Assert.Equal(replacement.Description.Extent, harness.Image(replacementAssociation).Description.Extent);
     }
 
+    // A depth with a stencil proxy of its own can become another depth's proxy. Its list of proxies goes with it all the
+    // same: an entry that stayed would never be read again, as a later image in the slot has another identifier.
+    [Fact]
+    public void DeletingADepthThatBecameAProxyDropsItsProxyList()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x40000, ReadWrite);
+        ImageRequest Depth(ulong data, ulong stencil)
+        {
+            var request = AsDepthTarget(LinearRequest(data, 4, Format.R32Sfloat, GuestPixelFormat.Bits32Float,
+                GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 4, 1), Format.D32SfloatS8Uint);
+            request.Description.Stencil = new GuestSpan(stencil, 4);
+            request.View = request.View with { Aspect = ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit };
+            return request;
+        }
+
+        var first = Depth(address, address + 0x10000);
+        var second = Depth(address + 0x20000, address + 0x30000);
+        var firstIdentifier = harness.Find(ref first);
+        var secondIdentifier = harness.Find(ref second);
+        harness.Worker.Run(() => harness.Images.AssociateStencilForTest(firstIdentifier, first.Description.Stencil));
+        var lists = (System.Collections.IDictionary)typeof(GuestImageCache)
+            .GetField("_stencilProxiesByDepth", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .GetValue(harness.Images)!;
+        Assert.True(lists.Contains(firstIdentifier));
+
+        harness.Worker.Run(() =>
+        {
+            var depth = harness.Image(firstIdentifier);
+            depth.AssociateDepth(secondIdentifier);
+            depth.ClearGpuModified();
+            harness.Images.DeleteImageForTest(firstIdentifier);
+        });
+
+        Assert.False(lists.Contains(firstIdentifier));
+        harness.Shutdown();
+    }
+
     // A deleted depth finds its stencil proxies without looking at every image the cache holds (Ghost of Yotei's village
     // holds thousands and deletes images every frame); the proxy goes with the depth.
     [Fact]

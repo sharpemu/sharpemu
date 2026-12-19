@@ -103,9 +103,9 @@ public sealed partial class GuestImageCache
                 // Saves the plane when the caller prepared its buffer; otherwise its bytes are lost like an evicted image's.
                 ReleaseStencilProxy(association, StencilProxyFate.Delete);
             }
-
-            _stencilProxiesByDepth.Remove(imageIdentifier);
         }
+
+        _stencilProxiesByDepth.Remove(imageIdentifier);
 
         if (image.IsGpuModified)
         {
