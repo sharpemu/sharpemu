@@ -3,6 +3,7 @@
 
 using System.Runtime.InteropServices;
 using SharpEmu.HLE.Host;
+using SharpEmu.Logging;
 using SDL;
 using static SDL.SDL3;
 
@@ -10,6 +11,32 @@ namespace SharpEmu.Libs.Pad;
 
 internal static unsafe class SdlGamepadStateReader
 {
+    private static readonly SharpEmuLogger Log = SharpEmuLog.For("Pad");
+
+    public static void AddMappings(InputSettings input)
+    {
+        foreach (var profile in input.Gamepads)
+        {
+            if (profile.SdlMapping is { } mapping && SDL_AddGamepadMapping(mapping) < 0)
+            {
+                Log.Warn($"The controller mapping of {profile.Name} was not applied ({SDL_GetError()}): {mapping}");
+            }
+        }
+    }
+
+    public static void ReplaceMappings(InputSettings previous, InputSettings next)
+    {
+        if (!previous.Gamepads.Select(profile => profile.SdlMapping).SequenceEqual(next.Gamepads.Select(profile => profile.SdlMapping)))
+        {
+            SDL_ReloadGamepadMappings();
+            AddMappings(next);
+        }
+    }
+
+    public static bool SameDeviceChoice(InputSettings previous, InputSettings next) =>
+        string.Equals(previous.Device, next.Device, StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(previous.DevicePath, next.DevicePath, StringComparison.Ordinal);
+
     public static void EnableSonyHidApi()
     {
         fixed (byte* enabled = "1"u8)
@@ -21,8 +48,13 @@ internal static unsafe class SdlGamepadStateReader
         }
     }
 
-    public static SDL_Gamepad* OpenPreferredGamepad()
+    public static SDL_Gamepad* OpenPreferredGamepad(InputSettings? input = null)
     {
+        if (input?.KeyboardOnly == true)
+        {
+            return null;
+        }
+
         using var gamepads = SDL_GetGamepads();
         if (gamepads is null || gamepads.Count == 0)
         {
@@ -30,17 +62,61 @@ internal static unsafe class SdlGamepadStateReader
         }
 
         var selected = gamepads[0];
-        for (var index = 0; index < gamepads.Count; index++)
+        var selectedRank = ChoiceRank(selected, input);
+        for (var index = 1; index < gamepads.Count; index++)
         {
-            var type = SDL_GetRealGamepadTypeForID(gamepads[index]);
-            if (type is SDL_GamepadType.SDL_GAMEPAD_TYPE_PS5 or SDL_GamepadType.SDL_GAMEPAD_TYPE_PS4)
+            var rank = ChoiceRank(gamepads[index], input);
+            if (rank > selectedRank)
             {
                 selected = gamepads[index];
-                break;
+                selectedRank = rank;
             }
         }
 
+        if (input?.Device is not null && selectedRank == 0)
+        {
+            Log.Info($"The chosen controller is not connected; {SDL_GetGamepadNameForID(selected)} is used until it is.");
+        }
+
         return SDL_OpenGamepad(selected);
+    }
+
+    public static bool HasBetterGamepad(SDL_Gamepad* open, InputSettings input)
+    {
+        if (input.Device is null || input.KeyboardOnly)
+        {
+            return false;
+        }
+
+        var openRank = ChoiceRank(SDL_GetGamepadID(open), input);
+        using var gamepads = SDL_GetGamepads();
+        for (var index = 0; gamepads is not null && index < gamepads.Count; index++)
+        {
+            if (ChoiceRank(gamepads[index], input) > openRank)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public static string? GetGuid(SDL_JoystickID id)
+    {
+        var text = stackalloc byte[33];
+        SDL_GUIDToString(SDL_GetJoystickGUIDForID(id), text, 33);
+        var guid = Marshal.PtrToStringUTF8((nint)text);
+        return string.IsNullOrEmpty(guid) || guid.All(character => character == '0') ? null : guid;
+    }
+
+    private static int ChoiceRank(SDL_JoystickID id, InputSettings? input)
+    {
+        if (input?.Device is not { } device || !string.Equals(GetGuid(id), device, StringComparison.OrdinalIgnoreCase))
+        {
+            return 0;
+        }
+
+        return input.DevicePath is { } path && string.Equals(SDL_GetJoystickPathForID(id), path, StringComparison.Ordinal) ? 2 : 1;
     }
 
     // SDL's gamepad buttons and the pad buttons they are, for a state read and a button event alike.
@@ -81,7 +157,7 @@ internal static unsafe class SdlGamepadStateReader
     // A trigger past a quarter of its travel is also its digital button.
     public static bool IsTriggerPressed(byte value) => value > 64;
 
-    public static HostGamepadState Read(SDL_Gamepad* gamepad)
+    public static HostGamepadState Read(SDL_Gamepad* gamepad, StickDeadZones deadZones = default, TouchPadBindings touchPad = default)
     {
         var buttons = HostGamepadButtons.None;
         foreach (var (source, target) in ButtonMap)
@@ -102,15 +178,37 @@ internal static unsafe class SdlGamepadStateReader
             buttons |= HostGamepadButtons.R2;
         }
 
+        if (touchPad.IsBound)
+        {
+            var joystick = SDL_GetGamepadJoystick(gamepad);
+            if (touchPad.Left.IsHeld(joystick))
+            {
+                buttons |= HostGamepadButtons.TouchPadLeft;
+            }
+
+            if (touchPad.Right.IsHeld(joystick))
+            {
+                buttons |= HostGamepadButtons.TouchPadRight;
+            }
+        }
+
         var battery = 0;
         SDL_GetGamepadPowerInfo(gamepad, &battery);
+        var (leftX, leftY) = StickDeadZone.Apply(
+            SDL_GetGamepadAxis(gamepad, SDL_GamepadAxis.SDL_GAMEPAD_AXIS_LEFTX),
+            SDL_GetGamepadAxis(gamepad, SDL_GamepadAxis.SDL_GAMEPAD_AXIS_LEFTY),
+            deadZones.Left);
+        var (rightX, rightY) = StickDeadZone.Apply(
+            SDL_GetGamepadAxis(gamepad, SDL_GamepadAxis.SDL_GAMEPAD_AXIS_RIGHTX),
+            SDL_GetGamepadAxis(gamepad, SDL_GamepadAxis.SDL_GAMEPAD_AXIS_RIGHTY),
+            deadZones.Right);
         return new HostGamepadState(
             Connected: true,
             Buttons: buttons,
-            LeftX: HostWindowInput.ToStickByte(SDL_GetGamepadAxis(gamepad, SDL_GamepadAxis.SDL_GAMEPAD_AXIS_LEFTX)),
-            LeftY: HostWindowInput.ToStickByte(SDL_GetGamepadAxis(gamepad, SDL_GamepadAxis.SDL_GAMEPAD_AXIS_LEFTY)),
-            RightX: HostWindowInput.ToStickByte(SDL_GetGamepadAxis(gamepad, SDL_GamepadAxis.SDL_GAMEPAD_AXIS_RIGHTX)),
-            RightY: HostWindowInput.ToStickByte(SDL_GetGamepadAxis(gamepad, SDL_GamepadAxis.SDL_GAMEPAD_AXIS_RIGHTY)),
+            LeftX: HostWindowInput.ToStickByte(leftX),
+            LeftY: HostWindowInput.ToStickByte(leftY),
+            RightX: HostWindowInput.ToStickByte(rightX),
+            RightY: HostWindowInput.ToStickByte(rightY),
             LeftTrigger: leftTrigger,
             RightTrigger: rightTrigger,
             Type: MapGamepadType(SDL_GetRealGamepadType(gamepad)),
@@ -164,9 +262,15 @@ internal static unsafe class SdlGamepadStateReader
     }
 
     // The state of the gamepad with its motion sensors and touchpad, as the window and the bridge both sample it.
-    public static HostGamepadState ReadFull(SDL_Gamepad* gamepad, TouchContactIds touchIds) =>
-        Read(gamepad) with
+    public static HostGamepadState ReadFull(
+        SDL_Gamepad* gamepad,
+        TouchContactIds touchIds,
+        StickDeadZones deadZones,
+        TouchPadBindings touchPad,
+        byte inputProfile) =>
+        Read(gamepad, deadZones, touchPad) with
         {
+            InputProfile = inputProfile,
             Motion = ReadMotion(gamepad),
             Touch = ReadTouch(gamepad, touchIds),
         };

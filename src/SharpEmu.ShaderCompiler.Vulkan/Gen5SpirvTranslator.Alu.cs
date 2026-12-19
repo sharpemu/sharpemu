@@ -1100,6 +1100,14 @@ public static partial class Gen5SpirvTranslator
                             _intType,
                             Bitcast(_intType, GetRawSource(instruction, 0))));
                     break;
+                case "VFrexpExpI32F32":
+                    result = EmitFrexpExponent(Bitcast(_uintType, GetFloatSource(instruction, 0)));
+                    break;
+                case "VFrexpMantF32":
+                    result = EmitFloatResult(
+                        instruction,
+                        Bitcast(_floatType, EmitFrexpMantissa(Bitcast(_uintType, GetFloatSource(instruction, 0)))));
+                    break;
                 case "VAddI32":
                 case "VAddU32":
                     result = EmitIntegerBinary(instruction, SpirvOp.IAdd);
@@ -1443,6 +1451,22 @@ public static partial class Gen5SpirvTranslator
                             GetRawSource(instruction, 1)),
                         GetRawSource(instruction, 2));
                     break;
+                case "VMsadU8":
+                {
+                    var source = GetRawSource(instruction, 0);
+                    var reference = GetRawSource(instruction, 1);
+                    result = GetRawSource(instruction, 2);
+                    for (uint bit = 0; bit < 32; bit += 8)
+                    {
+                        var value = _module.AddInstruction(SpirvOp.BitFieldUExtract, _uintType, source, UInt(bit), UInt(8));
+                        var referenceByte = _module.AddInstruction(SpirvOp.BitFieldUExtract, _uintType, reference, UInt(bit), UInt(8));
+                        var minimum = Ext(38, _uintType, value, referenceByte);
+                        var maximum = Ext(41, _uintType, value, referenceByte);
+                        var difference = ISubU(maximum, minimum);
+                        result = IAdd(result, SelectU(Equal(referenceByte, 0), UInt(0), difference));
+                    }
+                    break;
+                }
                 case "VSadU32":
                 {
                     var source0 = GetRawSource(instruction, 0);
@@ -3713,7 +3737,8 @@ public static partial class Gen5SpirvTranslator
             }
 
             var left = GetRawSource(instruction, 0);
-            if (instruction.Opcode.EndsWith("SaveexecB32", StringComparison.Ordinal))
+            var writeExec = instruction.Opcode is "SAndn1WrexecB32" or "SAndn2WrexecB32";
+            if (writeExec || instruction.Opcode.EndsWith("SaveexecB32", StringComparison.Ordinal))
             {
                 var oldExec64 = ExecutionWaveMask();
                 var oldExec = _module.AddInstruction(
@@ -3728,8 +3753,8 @@ public static partial class Gen5SpirvTranslator
                     "SOrSaveexecB32" => BitwiseOr(oldExec, left),
                     "SXorSaveexecB32" => _module.AddInstruction(
                         SpirvOp.BitwiseXor, _uintType, oldExec, left),
-                    "SAndn1SaveexecB32" => BitwiseAnd(notLeft, oldExec),
-                    "SAndn2SaveexecB32" => BitwiseAnd(left, notOldExec),
+                    "SAndn1SaveexecB32" or "SAndn1WrexecB32" => BitwiseAnd(notLeft, oldExec),
+                    "SAndn2SaveexecB32" or "SAndn2WrexecB32" => BitwiseAnd(left, notOldExec),
                     "SOrn1SaveexecB32" => BitwiseOr(notLeft, oldExec),
                     "SOrn2SaveexecB32" => BitwiseOr(left, notOldExec),
                     "SNandSaveexecB32" => _module.AddInstruction(
@@ -3752,13 +3777,16 @@ public static partial class Gen5SpirvTranslator
                     return false;
                 }
 
-                StoreS(destination, oldExec);
-                // B32 saveexec is the Wave32 form; EXEC_HI is zero.
-                var newExec64 = _module.AddInstruction(
-                    SpirvOp.UConvert,
-                    _ulongType,
-                    newExec);
-                StoreS64(126, newExec64);
+                StoreS(destination, writeExec ? newExec : oldExec);
+                if (writeExec)
+                {
+                    StoreS(126, newExec);
+                }
+                else
+                {
+                    // B32 saveexec is the Wave32 form; EXEC_HI is zero.
+                    StoreS64(126, Widen(newExec));
+                }
                 Store(_scc, IsNotZero(newExec));
                 return true;
             }
@@ -4410,7 +4438,8 @@ public static partial class Gen5SpirvTranslator
             }
 
             var left = GetRawSource64(instruction, 0);
-            if (instruction.Opcode.EndsWith("SaveexecB64", StringComparison.Ordinal))
+            var writeExec = instruction.Opcode is "SAndn1WrexecB64" or "SAndn2WrexecB64";
+            if (writeExec || instruction.Opcode.EndsWith("SaveexecB64", StringComparison.Ordinal))
             {
                 var oldExec = ExecutionWaveMask();
                 var notLeft = _module.AddInstruction(SpirvOp.Not, _ulongType, left);
@@ -4422,7 +4451,7 @@ public static partial class Gen5SpirvTranslator
                         SpirvOp.BitwiseOr, _ulongType, oldExec, left),
                     "SXorSaveexecB64" => _module.AddInstruction(
                         SpirvOp.BitwiseXor, _ulongType, oldExec, left),
-                    "SAndn2SaveexecB64" => _module.AddInstruction(
+                    "SAndn2SaveexecB64" or "SAndn2WrexecB64" => _module.AddInstruction(
                         SpirvOp.BitwiseAnd,
                         _ulongType,
                         left,
@@ -4430,7 +4459,7 @@ public static partial class Gen5SpirvTranslator
                             SpirvOp.Not,
                             _ulongType,
                             oldExec)),
-                    "SAndn1SaveexecB64" => _module.AddInstruction(
+                    "SAndn1SaveexecB64" or "SAndn1WrexecB64" => _module.AddInstruction(
                         SpirvOp.BitwiseAnd,
                         _ulongType,
                         notLeft,
@@ -4483,7 +4512,7 @@ public static partial class Gen5SpirvTranslator
 
                 newExec = NormalizeExecMask(newExec);
 
-                StoreS64(destination, oldExec);
+                StoreS64(destination, writeExec ? newExec : oldExec);
                 StoreS64(126, newExec);
                 Store(_scc, IsNotZero64(newExec));
                 return true;
@@ -5455,6 +5484,12 @@ public static partial class Gen5SpirvTranslator
                 return _module.Constant64(_ulongType, Gen5InlineConstants.DecodeAperture64(operand.Value));
             }
 
+            if (operand.Kind == Gen5OperandKind.EncodedConstant &&
+                Gen5InlineConstants.TryDecodeFloat64(operand.Value, out var floatingBits))
+            {
+                return _module.Constant64(_ulongType, floatingBits);
+            }
+
             // Scalar inline negative constants are signed immediates. B64
             // consumers sign-extend them, so -1 denotes a full 64-bit mask.
             if (operand.Kind == Gen5OperandKind.EncodedConstant &&
@@ -5573,22 +5608,8 @@ public static partial class Gen5SpirvTranslator
                 return false;
             }
 
-            double? floating = operand.Value switch
+            if (Gen5InlineConstants.TryDecodeFloat64(operand.Value, out bits))
             {
-                240 => 0.5,
-                241 => -0.5,
-                242 => 1.0,
-                243 => -1.0,
-                244 => 2.0,
-                245 => -2.0,
-                246 => 4.0,
-                247 => -4.0,
-                248 => 0.15915494309189535,
-                _ => null,
-            };
-            if (floating is { } constant)
-            {
-                bits = unchecked((ulong)BitConverter.DoubleToInt64Bits(constant));
                 return true;
             }
 
@@ -6519,6 +6540,47 @@ public static partial class Gen5SpirvTranslator
                     BitwiseAnd(current, UInt(0xFFFF_0000)),
                     half);
         }
+
+        // V_FREXP_EXP_I32_F32: the exponent e with x = m * 2^e and |m| in [0.5, 1), from the bits so that
+        // a denormal keeps its own exponent; 0 for zero, infinity and NaN.
+        private uint EmitFrexpExponent(uint bits)
+        {
+            var biased = BitwiseAnd(ShiftRightLogical(bits, UInt(23)), UInt(0xFF));
+            var fraction = BitwiseAnd(bits, UInt(0x7FFFFF));
+            var top = Bitcast(_uintType, Ext(75, _intType, fraction));
+            var denormal = _module.AddInstruction(SpirvOp.ISub, _uintType, top, UInt(148));
+            var normal = _module.AddInstruction(SpirvOp.ISub, _uintType, biased, UInt(126));
+            var exponent = _module.AddInstruction(
+                SpirvOp.Select, _uintType,
+                _module.AddInstruction(SpirvOp.IEqual, _boolType, biased, UInt(0)),
+                denormal,
+                normal);
+            return _module.AddInstruction(SpirvOp.Select, _uintType, FrexpPassesThrough(bits, biased), UInt(0), exponent);
+        }
+
+        // V_FREXP_MANT_F32: the signed mantissa in [0.5, 1); zero, infinity and NaN come back unchanged.
+        private uint EmitFrexpMantissa(uint bits)
+        {
+            var biased = BitwiseAnd(ShiftRightLogical(bits, UInt(23)), UInt(0xFF));
+            var fraction = BitwiseAnd(bits, UInt(0x7FFFFF));
+            var signHalf = BitwiseOr(BitwiseAnd(bits, UInt(0x80000000)), UInt(0x3F000000));
+            var normal = BitwiseOr(BitwiseAnd(bits, UInt(0x807FFFFF)), UInt(0x3F000000));
+            var top = Bitcast(_uintType, Ext(75, _intType, fraction));
+            var shift = _module.AddInstruction(SpirvOp.ISub, _uintType, UInt(23), top);
+            var denormal = BitwiseOr(signHalf, BitwiseAnd(ShiftLeftLogical(fraction, shift), UInt(0x7FFFFF)));
+            var mantissa = _module.AddInstruction(
+                SpirvOp.Select, _uintType,
+                _module.AddInstruction(SpirvOp.IEqual, _boolType, biased, UInt(0)),
+                denormal,
+                normal);
+            return _module.AddInstruction(SpirvOp.Select, _uintType, FrexpPassesThrough(bits, biased), bits, mantissa);
+        }
+
+        private uint FrexpPassesThrough(uint bits, uint biased) =>
+            _module.AddInstruction(
+                SpirvOp.LogicalOr, _boolType,
+                _module.AddInstruction(SpirvOp.IEqual, _boolType, biased, UInt(0xFF)),
+                _module.AddInstruction(SpirvOp.IEqual, _boolType, BitwiseAnd(bits, UInt(0x7FFFFFFF)), UInt(0)));
 
         private uint EmitFloatResult(
             Gen5ShaderInstruction instruction,

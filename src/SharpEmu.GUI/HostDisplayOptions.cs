@@ -21,6 +21,22 @@ internal sealed record HostRefreshRateOption(int Value, string Label)
 
 internal static class HostDisplayOptions
 {
+    private static readonly int[] FpsLimitChoices = [30, 60, 90, 120, 144, 165, 240, 300, 360, 480, 500];
+
+    public static IReadOnlyList<HostRefreshRateOption> BuildFpsLimits(int selectedLimit, string noLimitLabel)
+    {
+        var limits = FpsLimitChoices.ToList();
+        if (selectedLimit > 0 && !limits.Contains(selectedLimit))
+        {
+            limits.Add(selectedLimit);
+            limits.Sort();
+        }
+
+        return new[] { new HostRefreshRateOption(0, noLimitLabel) }
+            .Concat(limits.Select(limit => new HostRefreshRateOption(limit, $"{limit} FPS")))
+            .ToArray();
+    }
+
     public static IReadOnlyList<HostDisplayOption> BuildDisplays(
         IReadOnlyList<HostDisplayInfo> detected,
         int selectedIndex)

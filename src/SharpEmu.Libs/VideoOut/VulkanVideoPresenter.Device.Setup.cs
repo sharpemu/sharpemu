@@ -1316,6 +1316,32 @@ internal static unsafe partial class VulkanVideoPresenter
 
             _supportsPerVertexPixelInputs = _supportsFragmentShaderBarycentric;
 
+            var provokingVertexFeatures = new PhysicalDeviceProvokingVertexFeaturesEXT
+            {
+                SType = StructureType.PhysicalDeviceProvokingVertexFeaturesExt,
+            };
+            if (IsDeviceExtensionAvailable(ProvokingVertexExtensionName))
+            {
+                var query = new PhysicalDeviceFeatures2
+                {
+                    SType = StructureType.PhysicalDeviceFeatures2,
+                    PNext = &provokingVertexFeatures,
+                };
+                _vk.GetPhysicalDeviceFeatures2(_physicalDevice, &query);
+                var provokingVertexProperties = new PhysicalDeviceProvokingVertexPropertiesEXT
+                {
+                    SType = StructureType.PhysicalDeviceProvokingVertexPropertiesExt,
+                };
+                var properties = new PhysicalDeviceProperties2
+                {
+                    SType = StructureType.PhysicalDeviceProperties2,
+                    PNext = &provokingVertexProperties,
+                };
+                _vk.GetPhysicalDeviceProperties2(_physicalDevice, &properties);
+                // Recording may bind both modes while the same rendering scope is open.
+                _supportsLastProvokingVertex = provokingVertexFeatures.ProvokingVertexLast && provokingVertexProperties.ProvokingVertexModePerPipeline;
+            }
+
             var depthClipEnableFeatures = new PhysicalDeviceDepthClipEnableFeaturesEXT
             {
                 SType = StructureType.PhysicalDeviceDepthClipEnableFeaturesExt,
@@ -1475,6 +1501,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var colorWriteEnableExtension = (byte*)SilkMarshal.StringToPtr(ColorWriteEnableExtensionName);
             var depthClipControlExtension = (byte*)SilkMarshal.StringToPtr(DepthClipControlExtensionName);
             var depthClipEnableExtension = (byte*)SilkMarshal.StringToPtr(DepthClipEnableExtensionName);
+            var provokingVertexExtension = (byte*)SilkMarshal.StringToPtr(ProvokingVertexExtensionName);
             // The guest viewport may map depth outside [0, 1], and a float depth buffer keeps those values.
             _supportsDepthRangeUnrestricted = IsDeviceExtensionAvailable(DepthRangeUnrestrictedExtensionName);
             var depthRangeUnrestrictedExtension = (byte*)SilkMarshal.StringToPtr(DepthRangeUnrestrictedExtensionName);
@@ -1550,6 +1577,11 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (_supportsDepthClipEnable)
                 {
                     extensions[extensionCount++] = depthClipEnableExtension;
+                }
+
+                if (_supportsLastProvokingVertex)
+                {
+                    extensions[extensionCount++] = provokingVertexExtension;
                 }
 
                 if (_supportsDepthRangeUnrestricted)
@@ -1784,6 +1816,17 @@ internal static unsafe partial class VulkanVideoPresenter
                     renderingChain = &depthClipEnableFeatures;
                 }
 
+                if (_supportsLastProvokingVertex)
+                {
+                    provokingVertexFeatures = new PhysicalDeviceProvokingVertexFeaturesEXT
+                    {
+                        SType = StructureType.PhysicalDeviceProvokingVertexFeaturesExt,
+                        ProvokingVertexLast = true,
+                        PNext = renderingChain,
+                    };
+                    renderingChain = &provokingVertexFeatures;
+                }
+
                 if (_supportsGuestDepthClamp)
                 {
                     depthClampControlFeatures = new PhysicalDeviceDepthClampControlFeaturesEXT
@@ -2004,6 +2047,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 SilkMarshal.Free((nint)colorWriteEnableExtension);
                 SilkMarshal.Free((nint)depthClipControlExtension);
                 SilkMarshal.Free((nint)depthClipEnableExtension);
+                SilkMarshal.Free((nint)provokingVertexExtension);
                 SilkMarshal.Free((nint)depthRangeUnrestrictedExtension);
                 SilkMarshal.Free((nint)depthClampControlExtension);
                 SilkMarshal.Free((nint)shaderObjectExtension);

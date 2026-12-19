@@ -118,6 +118,10 @@ public sealed partial class DirectExecutionBackend
             {
                 return -1;
             }
+			if (TryCompleteGuestSignalReturn(exceptionRecord, contextRecord, rip))
+			{
+				return -1;
+			}
 			if (MayBeGuestInt41(exceptionRecord) && TryRecoverGuestInt41(exceptionCode, contextRecord, rip))
 			{
 				return -1;
@@ -148,6 +152,10 @@ public sealed partial class DirectExecutionBackend
 			// to a lazily committed or GPU-tracked page is routine, and aborting the worker
 			// there strands the guest allocator lock it may hold.
 			if (TryRecoverAuxiliaryThreadExecuteFault(exceptionRecord, contextRecord, rip))
+			{
+				return -1;
+			}
+			if (TryDeliverGuestSignal(exceptionRecord, contextRecord, rip, rsp))
 			{
 				return -1;
 			}

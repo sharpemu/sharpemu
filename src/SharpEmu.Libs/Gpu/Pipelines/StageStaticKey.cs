@@ -134,6 +134,11 @@ public static class StageStaticKey
         {
             key.Add(TaskLaunchedMark);
         }
+
+        if (info.Geometry.ExportRingItemSize is { } size && size != 4u)
+        {
+            key.Add(size);
+        }
     }
 
     private const uint TaskLaunchedMark = 0x7A5C1A0Du;

@@ -472,6 +472,28 @@ public sealed class KernelBackedMemoryTests
     }
 
     [Fact]
+    public void SparseSpanCoversTheReservationAroundMappedPieces()
+    {
+        using var test = new BackedKernelMemory();
+        const ulong size = 0x400000;
+        var start = test.Reserve(size);
+        test.Allocate(0, 0x20000);
+        Assert.Equal(start, test.Map(0, 0x10000, start));
+        Assert.Equal(start + 0x30000, test.Map(0x10000, 0x10000, start + 0x30000));
+
+        var runs = new List<GuestSpan>();
+        Assert.True(KernelMemoryCompatExports.TryResolveSparseSpan(start, 0x40000, 1UL << 34, runs, out var begin, out var end));
+        Assert.Equal([new GuestSpan(start, 0x10000), new GuestSpan(start + 0x30000, 0x10000)], runs);
+        Assert.True(begin <= start);
+        Assert.True(end >= start + size);
+
+        // A range mapped throughout, one that starts in a hole, and a span over the limit keep their mapped prefix.
+        Assert.False(KernelMemoryCompatExports.TryResolveSparseSpan(start, 0x10000, 1UL << 34, runs, out _, out _));
+        Assert.False(KernelMemoryCompatExports.TryResolveSparseSpan(start + 0x10000, 0x30000, 1UL << 34, runs, out _, out _));
+        Assert.False(KernelMemoryCompatExports.TryResolveSparseSpan(start, 0x40000, 0x100000, runs, out _, out _));
+    }
+
+    [Fact]
     public void AddressSearchUsesTheFullReservationExtent()
     {
         using var test = new BackedKernelMemory();
@@ -501,7 +523,7 @@ public sealed class KernelBackedMemoryTests
         var backing = new AddressSearchRecorder();
         var method = typeof(KernelMemoryCompatExports).GetMethod("TrySelectBackingAddress",
             System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
-        object[] arguments = [backing, start, pageSize, pageSize, 0UL, 0UL, false];
+        object[] arguments = [backing, start, pageSize, pageSize, 0UL, 0UL, false, 0UL];
 
         Assert.True((bool)method.Invoke(null, arguments)!);
 
@@ -534,7 +556,7 @@ public sealed class KernelBackedMemoryTests
         var backing = new AddressSearchRecorder();
         var method = typeof(KernelMemoryCompatExports).GetMethod("TrySelectBackingAddress",
             System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
-        object[] arguments = [backing, 0UL, 0x4000UL, 0x4000UL, 0UL, 0UL, false];
+        object[] arguments = [backing, 0UL, 0x4000UL, 0x4000UL, 0UL, 0UL, false, 0UL];
 
         Assert.True((bool)method.Invoke(null, arguments)!);
         Assert.Equal(!OperatingSystem.IsWindows(), backing.PreferredOwnedReservation);

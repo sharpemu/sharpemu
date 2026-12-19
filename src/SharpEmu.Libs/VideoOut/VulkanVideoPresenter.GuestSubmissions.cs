@@ -146,6 +146,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
+            if (_batchDrawCount != 0 && RenderDocCapture.IsAvailable)
+                RenderDocCapture.NoteGuestRenderingSubmission();
+
             _batchOpen = false;
             var resources = _batchResources.ToArray();
             var retireBuffers = _batchRetireBuffers.Count > 0 ? _batchRetireBuffers.ToArray() : [];

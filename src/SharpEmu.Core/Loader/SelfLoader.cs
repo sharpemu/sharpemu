@@ -215,8 +215,9 @@ public sealed class SelfLoader : ISelfLoader
         var isNextGen = elfHeader.AbiVersion == 2;
         TitleMemoryBudget? memoryBudget = null;
         bool supportsPs5Pro = false;
+        bool homebrew = false;
         var applicationInfo = readParamJson
-            ? TryLoadParamJson(fs, mountRoot, isNextGen, out supportsPs5Pro, out memoryBudget)
+            ? TryLoadParamJson(fs, mountRoot, isNextGen, out supportsPs5Pro, out homebrew, out memoryBudget)
             : default;
 
         if (clearVirtualMemory)
@@ -421,6 +422,7 @@ public sealed class SelfLoader : ISelfLoader
             isNextGen ? memoryBudget ?? TitleMemoryBudget.ForPs5() : null)
         {
             SupportsPs5Pro = supportsPs5Pro,
+            IsHomebrew = homebrew,
         };
     }
 
@@ -429,9 +431,11 @@ public sealed class SelfLoader : ISelfLoader
         string? mountRoot,
         bool isNextGen,
         out bool supportsPs5Pro,
+        out bool homebrew,
         out TitleMemoryBudget? memoryBudget)
     {
         supportsPs5Pro = false;
+        homebrew = false;
         memoryBudget = null;
         if (fs == null)
         {
@@ -460,7 +464,7 @@ public sealed class SelfLoader : ISelfLoader
         }
 
         var applicationInfo = Ps5ParamJsonReader.TryReadPs5Param(
-            fs, foundPath, out supportsPs5Pro, out memoryBudget, readMemoryBudget: isNextGen);
+            fs, foundPath, out supportsPs5Pro, out homebrew, out memoryBudget, readMemoryBudget: isNextGen);
         Console.WriteLine($"[LOADER] Loading param.json at {foundPath}");
         Console.WriteLine(
             $"[LOADER] Title: {applicationInfo.Title ?? "(unknown)"}, " +
@@ -1114,16 +1118,25 @@ public sealed class SelfLoader : ISelfLoader
                 // (st_value + addend); TPOFF64 is that offset expressed relative
                 // to the thread pointer, i.e. minus the aligned block size.
                 var tlsSymbolOffset = AddSigned(symbol.Value, relocation.Addend);
-                if (!GuestTlsTemplate.TryGetStaticOffset(tlsModuleId, out var moduleStaticOffset))
+                if (!GuestTlsTemplate.IsRegistered(tlsModuleId))
                 {
                     Console.Error.WriteLine(
                         $"[LOADER][TLS] Missing PT_TLS registration for module {tlsModuleId}; " +
                         $"cannot apply relocation {relocation.Type} at 0x{targetAddress:X16}.");
                     continue;
                 }
-                var tlsValue = relocation.Type == RelocationTypeTlsTpOff64
-                    ? unchecked(tlsSymbolOffset - moduleStaticOffset)
-                    : tlsSymbolOffset;
+                var tlsValue = tlsSymbolOffset;
+                if (relocation.Type == RelocationTypeTlsTpOff64)
+                {
+                    // Only a module with static TLS has a TP-relative offset (rtld: no space for static TLS).
+                    if (!GuestTlsTemplate.TryGetStaticOffset(tlsModuleId, out var moduleStaticOffset))
+                    {
+                        throw new InvalidOperationException(
+                            $"Module {tlsModuleId} has no static TLS for the TPOFF64 relocation at 0x{targetAddress:X16}: " +
+                            $"its block does not fit the 0x{GuestTlsTemplate.StartupStaticTlsReservation:X} bytes below the thread pointer.");
+                    }
+                    tlsValue = unchecked(tlsSymbolOffset - moduleStaticOffset);
+                }
                 descriptors.Add(new RelocationDescriptor(
                     targetAddress,
                     0,
@@ -2504,17 +2517,13 @@ public sealed class SelfLoader : ISelfLoader
 
     private static ulong ResolveMappedAddressOrFallback(IVirtualMemory virtualMemory, ulong address, ulong imageBase)
     {
-        Console.Error.WriteLine($"[LOADER][TEST] ResolveMappedAddressOrFallback addr=0x{address:X} imageBase=0x{imageBase:X16}");
-
         if (address == 0)
         {
-            Console.Error.WriteLine("[LOADER][TEST] -> return 0 (null)");
             return 0;
         }
 
         if (TryResolveMappedAddress(virtualMemory, address, imageBase, 1, out var resolved))
         {
-            Console.Error.WriteLine($"[LOADER][TEST] -> resolved raw 0x{resolved:X16}");
             return resolved;
         }
 
@@ -2523,18 +2532,15 @@ public sealed class SelfLoader : ISelfLoader
             var rebased = address + imageBase;
             if (TryResolveMappedAddress(virtualMemory, rebased, imageBase, 1, out var resolvedRebased))
             {
-                Console.Error.WriteLine($"[LOADER][TEST] -> resolved rebased 0x{resolvedRebased:X16}");
                 return resolvedRebased;
             }
         }
 
         if (address < 0x10000)
         {
-            Console.Error.WriteLine($"[LOADER][TEST] -> reject small 0x{address:X}");
             return 0;
         }
 
-        Console.Error.WriteLine($"[LOADER][TEST] -> fallback raw 0x{address:X}");
         return address;
     }
 

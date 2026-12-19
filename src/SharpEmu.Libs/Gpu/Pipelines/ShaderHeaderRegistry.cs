@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.IO.Hashing;
 using SharpEmu.HLE;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.ShaderCompiler;
@@ -21,6 +22,7 @@ public sealed record RegisteredShader(
     // table is absent or longer than any stage reads).
     public uint[] InputSemantics { get; init; } = [];
     public bool HasUserData { get; init; }
+    internal bool IsRawProgram { get; init; }
     public bool UserDataReadable { get; init; } = true;
     public uint DirectResourceCount { get; init; }
     // Null when the user data names no direct-resource offsets table.
@@ -69,9 +71,11 @@ internal sealed class ShaderHeaderEntry
     public ulong IdentityHash;
 
     public int IdentityUses;
+
+    public byte[]? RawCode { get; init; }
 }
 
-// Resolves the header the guest registered for a code address; a missing header stops the draw.
+// Resolves the metadata for the code address selected by the guest.
 public sealed class ShaderHeaderRegistry
 {
     private readonly CpuContext _context;
@@ -116,7 +120,7 @@ public sealed class ShaderHeaderRegistry
             ranges.Add((address, code));
         }
         if (_snapshotOf(codeAddress) is not { } snapshot)
-            throw new InvalidDataException("The shader header is not readable.");
+            return [(codeAddress, DecodeRawCode(codeAddress))];
         ReadRange(codeAddress, snapshot.CodeSizeBytes);
         if (_fusedPartsOf(codeAddress) is { } parts)
             ReadRange(parts.ContinuationAddress, parts.ContinuationSizeBytes);
@@ -129,32 +133,102 @@ public sealed class ShaderHeaderRegistry
 
     public RegisteredShader Require(ulong codeAddress, string label, ReadOnlySpan<uint> userData = default) => RequireEntry(codeAddress, label, userData).Shader;
 
-    internal ShaderHeaderEntry RequireEntry(ulong codeAddress, string label, ReadOnlySpan<uint> userData = default)
+    internal ShaderHeaderEntry RequireEntry(ulong codeAddress, string label, ReadOnlySpan<uint> userData = default, bool allowRawCode = false,
+        uint rawScratchDwords = 0)
     {
-        var registrations = Registrations;
-        if (_frontend is not null && _snapshotOf(codeAddress) is null)
-            return new ShaderHeaderEntry(Read(codeAddress, label, userData), registrations);
-
         var slot = (int)(((codeAddress >> 8) ^ (codeAddress >> 16)) & 31);
-        if (Volatile.Read(ref _recent) is { } recent && Volatile.Read(ref recent[slot]) is { } hit &&
-            hit.Shader.CodeAddress == codeAddress && hit.Registrations == registrations)
+        while (true)
         {
-            return hit;
+            var registrations = Registrations;
+            if (_frontend is not null && _snapshotOf(codeAddress) is null)
+                return new ShaderHeaderEntry(Read(codeAddress, label, userData), registrations);
+
+            var recent = Volatile.Read(ref _recent);
+            var hit = recent is null ? null : Volatile.Read(ref recent[slot]);
+            if (hit is not null && hit.Shader.CodeAddress == codeAddress &&
+                CanReuseEntry(hit, codeAddress, registrations, allowRawCode, rawScratchDwords))
+                return hit;
+
+            ShaderHeaderEntry? cached;
+            lock (_entries)
+                _entries.TryGetValue(codeAddress, out cached);
+
+            // Guest memory reads can wait for the render thread, which can be waiting for a shader lookup.
+            var entry = cached;
+            if (entry is null || ReferenceEquals(entry, hit) ||
+                !CanReuseEntry(entry, codeAddress, registrations, allowRawCode, rawScratchDwords))
+            {
+                entry = allowRawCode && _context.TargetGeneration == Generation.Gen5 && _snapshotOf(codeAddress) is null
+                    ? ReadRawCode(codeAddress, label, registrations, rawScratchDwords)
+                    : new ShaderHeaderEntry(Read(codeAddress, label), registrations);
+            }
+
+            lock (_entries)
+            {
+                if (!ReferenceEquals(_entries.GetValueOrDefault(codeAddress), cached) || Registrations != registrations)
+                    continue;
+
+                if (!ReferenceEquals(entry, cached))
+                    _entries[codeAddress] = entry;
+                if (entry.Shader.CodeAddress == codeAddress)
+                {
+                    _recent ??= new ShaderHeaderEntry?[32];
+                    Volatile.Write(ref _recent[slot], entry);
+                }
+                return entry;
+            }
         }
-        lock (_entries)
+    }
+
+    private bool CanReuseEntry(ShaderHeaderEntry entry, ulong codeAddress, long registrations, bool allowRawCode, uint rawScratchDwords) =>
+        entry.Registrations == registrations &&
+        (entry.RawCode is null || (allowRawCode && entry.Shader.ScratchDwords >= rawScratchDwords && MatchesRawCode(codeAddress, entry.RawCode)));
+
+    private bool MatchesRawCode(ulong address, ReadOnlySpan<byte> code)
+    {
+        if (_context.Memory.TryCompare(address, code, out var equal))
+            return equal;
+
+        Span<byte> buffer = stackalloc byte[256];
+        while (!code.IsEmpty)
         {
-            if (!_entries.TryGetValue(codeAddress, out var entry) || entry.Registrations != registrations)
-            {
-                entry = new ShaderHeaderEntry(Read(codeAddress, label), registrations);
-                _entries[codeAddress] = entry;
-            }
-            if (entry.Shader.CodeAddress == codeAddress)
-            {
-                _recent ??= new ShaderHeaderEntry?[32];
-                Volatile.Write(ref _recent[slot], entry);
-            }
-            return entry;
+            var count = Math.Min(code.Length, buffer.Length);
+            var chunk = buffer[..count];
+            if (!_context.Memory.TryRead(address, chunk) || !chunk.SequenceEqual(code[..count]))
+                return false;
+            code = code[count..];
+            address += (uint)count;
         }
+        return true;
+    }
+
+    private ShaderHeaderEntry ReadRawCode(ulong address, string label, long registrations, uint scratchDwords)
+    {
+        byte[] code;
+        try
+        {
+            code = DecodeRawCode(address);
+        }
+        catch (InvalidDataException exception)
+        {
+            throw SubmissionScheduler.Fatal($"The direct shader binary is invalid: label={label} shader=0x{address:X16} error={exception.Message}");
+        }
+
+        var shader = new RegisteredShader(address, 0, (uint)code.Length, scratchDwords, 0, 0, 0) { IsRawProgram = true };
+        return new ShaderHeaderEntry(shader, registrations) { RawCode = code, IdentityHash = XxHash3.HashToUInt64(code) };
+    }
+
+    private byte[] DecodeRawCode(ulong address)
+    {
+        if (!Gen5ShaderTranslator.TryDecodeProgram(_context, address, out var program, out var error))
+            throw new InvalidDataException(error);
+
+        var lastInstruction = program.Instructions[^1];
+        var size = lastInstruction.Pc + (uint)lastInstruction.Words.Count * sizeof(uint);
+        var code = new byte[size];
+        if (!_context.Memory.TryRead(address, code))
+            throw new InvalidDataException($"The direct shader code is unreadable: size=0x{size:X8}.");
+        return code;
     }
 
     private RegisteredShader Read(ulong codeAddress, string label, ReadOnlySpan<uint> userData = default)

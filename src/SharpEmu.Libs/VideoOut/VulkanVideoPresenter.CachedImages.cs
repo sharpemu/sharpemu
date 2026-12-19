@@ -587,7 +587,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 throw SubmissionScheduler.Fatal($"The depth target changed after render-state discovery: address=0x{depth.Resolution.DepthAddress:X16}.");
             }
 
-            depth.View = _imageCache.AcquireDepthTargetView(depth.ImageIdentifier, depth.Request);
+            var useWrites = GetDepthWriteAspects(depth, state);
+            depth.View = _imageCache.AcquireDepthTargetView(depth.ImageIdentifier, depth.Request,
+                new DepthTargetUse(useWrites, state.StencilTestEnable && (ViewFormatRules.DepthAspects(depth.Format) & ImageAspectFlags.StencilBit) != 0));
             var command = BeginBatchedGuestCommands();
             var resolution = depth.Resolution;
             var view = depth.Request.View;

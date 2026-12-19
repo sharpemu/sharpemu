@@ -19,7 +19,7 @@ public sealed partial class GuestImageCache
         if (sourceRequest.Role != ImageRole.ColorTarget || destinationRequest.Role != ImageRole.ColorTarget ||
             from.IsDepth || to.IsDepth || !SameExtent(from.Extent, to.Extent) || from.Resources != to.Resources ||
             from.PixelFormat != to.PixelFormat || from.Samples != 1 || to.Samples != 1 ||
-            from.Data.Size != to.Data.Size || from.Pitch != to.Pitch || from.TileMode != to.TileMode ||
+            from.Data.Size != to.Data.Size || from.Pitch != to.Pitch || !from.SameTiling(to) ||
             (from.Data.Address < to.Data.End && to.Data.Address < from.Data.End))
             return false;
 

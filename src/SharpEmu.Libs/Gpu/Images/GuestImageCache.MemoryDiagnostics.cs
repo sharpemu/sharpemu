@@ -112,7 +112,7 @@ public sealed partial class GuestImageCache
                 ? ImageDescription.IsEmptyRange(image.Description.Data) ? "placeholder" : "pending-release"
                 : image.DepthOwner.IsValid ? "depth-association"
                 : image.IsGpuModified && image.SafeToDownload
-                    ? !CanReadBack(image) ? "dirty-buffer-overlap"
+                    ? !CanReadBack(image) ? image.RawWriteAfterGpuWrite ? "raw-write-after" : "dirty-buffer-overlap"
                     : image.Description.IsTiled ? "tiled-gpu-content"
                     : !pressured ? "gpu-content-no-pressure" : "requires-readback"
                 : "removal-candidate";

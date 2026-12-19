@@ -1183,7 +1183,11 @@ public static partial class Gen5SpirvTranslator
                                 shared.Add(attribute, perVertex);
                                 if (!_perVertexAttributes.Contains(attribute))
                                 {
-                                    _perVertexSourcedAttributes.Add(attribute, IsFlatSlot(attribute));
+                                    var flatSlot = IsFlatSlot(attribute);
+                                    if (_request.PixelProvokingVertexLast && flatSlot)
+                                        throw new NotSupportedException($"Flat attribute {attribute} shares a per-vertex input in last provoking vertex mode.");
+
+                                    _perVertexSourcedAttributes.Add(attribute, flatSlot);
                                 }
                             }
 
@@ -3191,6 +3195,12 @@ public static partial class Gen5SpirvTranslator
                 return TryEmitScalarAlu(instruction, out error);
             }
 
+            if (instruction.Opcode == "SDcacheInv")
+            {
+                // The host has no scalar data cache: a scalar read that follows already observes memory.
+                return true;
+            }
+
             if (instruction.Opcode is "SMemtime" or "SMemrealtime")
             {
                 var clock = ReadShaderClock();
@@ -4100,6 +4110,23 @@ public static partial class Gen5SpirvTranslator
             }
         }
 
+        // The X2 atomics whose 64-bit result is not two independent dword results: a carry or a comparison crosses the
+        // halves, so they need one 64-bit atomic.
+        private static bool TryGetQwordOnlyAtomicOp(string name, out SpirvOp op)
+        {
+            op = name switch
+            {
+                "AddX2" => SpirvOp.AtomicIAdd,
+                "SubX2" => SpirvOp.AtomicISub,
+                "SminX2" => SpirvOp.AtomicSMin,
+                "UminX2" => SpirvOp.AtomicUMin,
+                "SmaxX2" => SpirvOp.AtomicSMax,
+                "UmaxX2" => SpirvOp.AtomicUMax,
+                _ => default,
+            };
+            return op != default;
+        }
+
         // Maps the AMD atomic-op name suffix shared by buffer/image atomics to a SPIR-V opcode.
         // Inc/Dec approximate the AMD wrap-clamp semantics (MEM = tmp >= DATA ? 0 : tmp + 1),
         // which is exact for the common 0xFFFFFFFF clamp operand.
@@ -4216,6 +4243,25 @@ public static partial class Gen5SpirvTranslator
             });
 
             return true;
+        }
+
+        // A store to a 32_32 UINT texel bound through an R64 view: the enabled data dwords are its low and high halves,
+        // and a half without one is written as zero.
+        private void EmitWideImageStore(Gen5ImageControl image, SpirvImageResource resource, uint imageObject, uint coordinates)
+        {
+            var halves = new uint[2];
+            var next = 0u;
+            for (var component = 0; component < halves.Length; component++)
+            {
+                halves[component] = (image.Dmask & (1u << component)) != 0
+                    ? LoadV(image.VectorData + next++)
+                    : UInt(0);
+            }
+
+            var value = BitwiseOr64(Widen(halves[0]), ShiftLeftLogical64(Widen(halves[1]), ULong(32)));
+            var zero = ULong(0);
+            var texel = _module.AddInstruction(SpirvOp.CompositeConstruct, resource.VectorType, value, zero, zero, zero);
+            EmitExecConditional(() => _module.AddStatement(SpirvOp.ImageWrite, imageObject, coordinates, texel));
         }
 
         // The LDS of a vertex or pixel stage is a per-invocation Private array (see DeclareLds). SPIR-V atomics are invalid on
@@ -4506,12 +4552,48 @@ public static partial class Gen5SpirvTranslator
             byteAddress = ApplyGuestBufferByteBias(bindingIndex, byteAddress);
             var dwordAddress = ShiftRightLogical(byteAddress, UInt(2));
 
-            if (instruction.Opcode is "BufferAtomicSwapX2" or "BufferAtomicAndX2" or "BufferAtomicOrX2")
+            if (instruction.Opcode.StartsWith("BufferAtomic", StringComparison.Ordinal) &&
+                TryGetQwordOnlyAtomicOp(instruction.Opcode["BufferAtomic".Length..], out var qwordOp))
+            {
+                if (!_usesBufferQwordAtomics)
+                {
+                    error = $"{instruction.Opcode} needs the device feature shaderBufferInt64Atomics";
+                    return false;
+                }
+
+                EmitExecConditional(() =>
+                {
+                    var inRange = LogicalAnd(
+                        IsBufferWordInRange(bindingIndex, dwordAddress),
+                        IsBufferWordInRange(bindingIndex, IAdd(dwordAddress, UInt(1))));
+                    EmitBufferAtomicInRange(inRange, control.Glc, control.VectorData, 2, () =>
+                    {
+                        // The atomic addresses the naturally aligned qword that holds the pair.
+                        var pointer = _request.Bindings.UsesTableBlock
+                            ? _module.AddInstruction(
+                                SpirvOp.ConvertUToPtr,
+                                _module.TypePointer(SpirvStorageClass.PhysicalStorageBuffer, _ulongType),
+                                And64(TableBufferByteAddress(bindingIndex, dwordAddress), ULong(~7ul)))
+                            : _module.AddInstruction(
+                                SpirvOp.AccessChain,
+                                _storageUlongPointer,
+                                _globalBufferQwords,
+                                UInt((uint)bindingIndex),
+                                UInt(0),
+                                ShiftRightLogical(dwordAddress, UInt(1)));
+                        EmitQwordAtomic(qwordOp, pointer, control);
+                    });
+                });
+                return true;
+            }
+
+            if (instruction.Opcode is "BufferAtomicSwapX2" or "BufferAtomicAndX2" or "BufferAtomicOrX2" or "BufferAtomicXorX2")
             {
                 var atomicOp = instruction.Opcode switch
                 {
                     "BufferAtomicSwapX2" => SpirvOp.AtomicExchange,
                     "BufferAtomicAndX2" => SpirvOp.AtomicAnd,
+                    "BufferAtomicXorX2" => SpirvOp.AtomicXor,
                     _ => SpirvOp.AtomicOr,
                 };
                 EmitExecConditional(() =>
@@ -5137,12 +5219,45 @@ public static partial class Gen5SpirvTranslator
         {
             error = string.Empty;
             var atomicSuffix = instruction.Opcode["BufferAtomic".Length..];
-            if (atomicSuffix is "SwapX2" or "AndX2" or "OrX2")
+            if (TryGetQwordOnlyAtomicOp(atomicSuffix, out var qwordOp))
+            {
+                if (!_request.SupportsBufferInt64Atomics)
+                {
+                    error = $"{instruction.Opcode} needs the device feature shaderBufferInt64Atomics";
+                    return false;
+                }
+
+                EmitExecConditional(() =>
+                {
+                    var valid = IsDeviceBufferByteRangeInRange(size, byteAddress, 2 * sizeof(uint));
+                    // The atomic addresses the naturally aligned qword that holds the pair.
+                    var address = And64(IAdd64(baseAddress, Widen(byteAddress)), ULong(DeviceAddressMask & ~7ul));
+                    EmitBufferAtomicInRange(valid, control.Glc, control.VectorData, 2, () =>
+                    {
+                        var (pointer, mapped) = ResolveDeviceAddress(address);
+                        EmitBufferAtomicInRange(mapped, control.Glc, control.VectorData, 2, () =>
+                        {
+                            EmitQwordAtomic(
+                                qwordOp,
+                                _module.AddInstruction(
+                                    SpirvOp.ConvertUToPtr,
+                                    _module.TypePointer(SpirvStorageClass.PhysicalStorageBuffer, _ulongType),
+                                    pointer),
+                                control);
+                            MarkDeviceAddressWrite(address);
+                        });
+                    });
+                });
+                return true;
+            }
+
+            if (atomicSuffix is "SwapX2" or "AndX2" or "OrX2" or "XorX2")
             {
                 var atomicOp = atomicSuffix switch
                 {
                     "SwapX2" => SpirvOp.AtomicExchange,
                     "AndX2" => SpirvOp.AtomicAnd,
+                    "XorX2" => SpirvOp.AtomicXor,
                     _ => SpirvOp.AtomicOr,
                 };
                 EmitExecConditional(() =>
@@ -7335,9 +7450,9 @@ public static partial class Gen5SpirvTranslator
                     return TryEmitHeapLoad(instruction, image, heapLoad, out error);
                 }
 
-                if (IsHeapVolumeRead(instruction, out var heapVolume))
+                if (IsHeapVolumeRead(instruction, out var heapVolume, out var volumeType))
                 {
-                    return TryEmitHeapVolumeRead(instruction, image, heapVolume, out error);
+                    return TryEmitHeapVolumeRead(instruction, image, heapVolume, volumeType, out error);
                 }
 
                 if (!TryResolveLayoutImage(instruction, image, out resource, out imageObject, out dstSelect, out error))
@@ -7388,9 +7503,9 @@ public static partial class Gen5SpirvTranslator
 
                 EmitConditional(_module.AddInstruction(SpirvOp.IEqual, _boolType, elementClass, UInt(BindlessHeap.ClassCode(numericClass))), () =>
                 {
-                    if (numericClass == ImageNumericClass.Float && IsHeapVolumeRead(instruction, out var heapVolume))
+                    if (numericClass == ImageNumericClass.Float && IsHeapVolumeRead(instruction, out var heapVolume, out var volumeType))
                     {
-                        emitted = TryEmitHeapVolumeRead(instruction, image, heapVolume, out branchError);
+                        emitted = TryEmitHeapVolumeRead(instruction, image, heapVolume, volumeType, out branchError);
                         return;
                     }
 
@@ -7408,9 +7523,10 @@ public static partial class Gen5SpirvTranslator
         // A heap record a 3D read picks can hold a 2D texture, whose 3D element stays null; the hardware then takes the
         // third coordinate as the array layer. Reads that place their operands alike in both shapes (no gradients) try
         // the 3D element and, when it is null, the record's 2D-array element.
-        private bool IsHeapVolumeRead(Gen5ShaderInstruction instruction, out HeapRecordUse heapImage)
+        private bool IsHeapVolumeRead(Gen5ShaderInstruction instruction, out HeapRecordUse heapImage, out uint volumeType)
         {
             heapImage = default;
+            volumeType = 0;
             var opcode = instruction.Opcode;
             var sameOperands = Gen5ShaderTranslator.IsImageLoadOperation(opcode) || opcode.StartsWith("ImageGather4", StringComparison.Ordinal) ||
                 (opcode.StartsWith("ImageSample", StringComparison.Ordinal) && !opcode.Contains("SampleD", StringComparison.Ordinal) &&
@@ -7426,23 +7542,27 @@ public static partial class Gen5SpirvTranslator
             var info = _request.Resources.Info;
             if (entry.Resource >= (uint)info.Images.Count ||
                 ImageDescriptorBinding.ForImage(info.Images[(int)entry.Resource]) is not { } kind ||
-                BindlessHeap.ImageSlot(kind) != BindlessHeap.VolumeSlot || !_imageClasses.ContainsKey(kind))
+                BindlessHeap.ImageSlot(kind) != BindlessHeap.VolumeSlot || !_imageClasses.TryGetValue(kind, out var volumeClass))
             {
                 return false;
             }
 
+            volumeType = volumeClass.ImageType;
             return true;
         }
 
         private bool TryEmitHeapVolumeRead(Gen5ShaderInstruction instruction, Gen5ImageControl image, HeapRecordUse heapImage,
-            out string error)
+            uint volumeType, out string error)
         {
-            // A null element has descriptor index zero in its row. The index answers without an image query, which crashes
-            // NVIDIA's compiler on some 3D images. The mark asks the host for the 3D element, which a branch not taken never would.
-            var index = HeapImageIndex(heapImage, BindlessHeap.VolumeSlot);
-            var descriptor = HeapDescriptorIndex(BindlessHeap.VolumeSlot, index);
-            MarkHeapRecord(BindlessHeap.VolumeSlot, index);
-            var isVolume = _module.AddInstruction(SpirvOp.INotEqual, _boolType, descriptor, UInt(0));
+            // A null descriptor reports a zero size. Each branch builds its sampled image in the block that samples it, so the
+            // query loads the 3D element on its own. The size of level 0 is queried instead of the level count: NVIDIA's
+            // compiler crashes in vkCreateComputePipelines on a level query of a 3D image read from the heap.
+            _module.AddCapability(SpirvCapability.ImageQuery);
+            var (_, volumeImage) = LoadHeapElement(BindlessHeap.VolumeSlot, volumeType, HeapImageIndex(heapImage, BindlessHeap.VolumeSlot));
+            var size = _module.AddInstruction(SpirvOp.ImageQuerySizeLod, ImageIntegerCoordinateType(3), volumeImage, UInt(0));
+            _module.AddDecoration(size, SpirvDecoration.NonUniform);
+            var width = _module.AddInstruction(SpirvOp.CompositeExtract, _intType, size, 0);
+            var isVolume = _module.AddInstruction(SpirvOp.INotEqual, _boolType, Bitcast(_uintType, width), UInt(0));
             var emitted = true;
             var branchError = string.Empty;
             EmitConditional(isVolume, () =>
@@ -7480,11 +7600,22 @@ public static partial class Gen5SpirvTranslator
             out string error)
         {
             error = string.Empty;
+            // A 32_32 texel that a 64-bit atomic uses is bound through an R64 view; a store to the same image writes its
+            // two dwords, the low one first.
             if (resource.ComponentKind == ImageComponentKind.Uint64 &&
                 !instruction.Opcode.StartsWith("ImageAtomic", StringComparison.Ordinal))
             {
-                error = $"{instruction.Opcode} addresses an image that only 64-bit atomics use";
-                return false;
+                if (!resource.IsStorage || image.D16 || instruction.Opcode is not ("ImageStore" or "ImageStoreMip"))
+                {
+                    error = $"{instruction.Opcode} addresses an image that only 64-bit atomics use";
+                    return false;
+                }
+
+                if (!_request.SupportsImageInt64Atomics)
+                {
+                    error = "64-bit images need the device feature shaderImageInt64Atomics";
+                    return false;
+                }
             }
 
             if (instruction.Opcode == "ImageGetResinfo")
@@ -7588,6 +7719,12 @@ public static partial class Gen5SpirvTranslator
                     image,
                     0,
                     coordinateComponentCount);
+                if (resource.ComponentKind == ImageComponentKind.Uint64)
+                {
+                    EmitWideImageStore(image, resource, imageObject, coordinates);
+                    return true;
+                }
+
                 if (resource.SwizzleSlot >= 0)
                 {
                     var mapped = PackImageTexel(resource, RuntimeSwizzleStoreTexel(image, resource));
@@ -11359,7 +11496,9 @@ public static partial class Gen5SpirvTranslator
             var pointer = RelativeVectorPointer(registerIndex, out var active);
             if (!_execKnownFull) active = LogicalAnd(active, Load(_boolType, _exec));
             if (_executingWave != 0) active = LogicalAnd(active, _executingWave);
-            Store(pointer, _module.AddInstruction(SpirvOp.Select, _uintType, active, value, Load(_uintType, pointer)));
+            // A branch, not a select between the value and the element's old value: NVIDIA's compiler (610.88) loses other
+            // constant-index elements of the array after that read-modify-write through a selected index.
+            EmitConditional(active, () => Store(pointer, value));
         }
 
         private uint PackedHalfPointer(uint register) =>

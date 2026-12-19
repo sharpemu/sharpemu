@@ -75,6 +75,19 @@ internal static unsafe partial class VulkanVideoPresenter
                     }
 
                     var waitMilliseconds = gpuWorkInFlight || _batchDrawCount > 0 ? 1 : 8;
+                    // A rendered flip held for its refresh or the frame limit is presented when it falls
+                    // due, not at the next poll.
+                    if (_pendingGuestImagePresentations.Count > 0 &&
+                        _pendingGuestImagePresentations.Peek() is var head &&
+                        IsPresentationRenderedLocked(in head) &&
+                        VideoOutExports.FlipPresentableAt(head.FlipRequestId,
+                            System.Diagnostics.Stopwatch.GetTimestamp()) is { } due)
+                    {
+                        var ticksPerMillisecond = System.Diagnostics.Stopwatch.Frequency / 1000;
+                        var dueIn = (due - System.Diagnostics.Stopwatch.GetTimestamp() + ticksPerMillisecond - 1) /
+                            ticksPerMillisecond;
+                        waitMilliseconds = (int)Math.Clamp(dueIn, 1, waitMilliseconds);
+                    }
 
                     var waitPhase = _commandStream.HasPending
                         ? RenderPhaseProfile.Phase.IdleBlockedCommands

@@ -458,6 +458,10 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             case ResolvedDrawKind.DepthStencilCopy:
                 CopyDepthStencil(record);
                 break;
+            case ResolvedDrawKind.ColorFastClearElimination:
+                // Acquiring a color target applies its pending native fast clear.
+                FindTargets(ref state);
+                break;
             case ResolvedDrawKind.Tessellation:
                 FindTargets(ref state);
                 RecordTessellation(record, ref state);

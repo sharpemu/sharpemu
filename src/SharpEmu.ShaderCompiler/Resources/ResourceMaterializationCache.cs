@@ -2386,6 +2386,7 @@ public sealed partial class ResourceMaterializationCache
         UserData = snapshot.UserData,
         DeviceAddressRanges = snapshot.DeviceAddressRanges,
         MipStatistics = statistics,
+        Heaps = snapshot.Heaps,
         Origin = snapshot.Origin,
     };
 

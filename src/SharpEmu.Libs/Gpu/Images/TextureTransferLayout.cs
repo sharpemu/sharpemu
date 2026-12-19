@@ -26,6 +26,7 @@ public struct TileTransfer
     public uint TiledWidth;
     public uint TiledHeight;
     public uint SurfaceZ;
+    public uint PipeBankXor;
 }
 
 public readonly record struct RenderTargetFormatInfo(Format HostFormat, uint BytesPerElement, ColorComponentMap ExportMapping);
@@ -46,6 +47,7 @@ public sealed class TextureTransferLayout
     public uint Pitch;
     public ulong SliceStride;
     public ulong SourceSliceStride;
+    public uint PipeBankXor;
     public TiledSurfaceLayout Surface = new();
     public TileElementLayout Element;
     public readonly TransferMipLayout[] Mips = new TransferMipLayout[TiledSurfaceLayout.MaxLevels];
@@ -419,6 +421,7 @@ public sealed class TextureTransferLayout
                         BytesPerElement = block.BytesPerElement,
                         LinearOffset = region.BufferOffset,
                         TiledOffset = (ulong)(depthSlice / block.BlockDepth) * surface.BlockSliceSize + mip.Offset,
+                        PipeBankXor = PipeBankXor,
                     };
                     var linearSpan = (ulong)(copyDepth - 1) * linearStride + Mips[level].Size;
                     if (!TrySetSpan(transfer.LinearOffset, linearSpan, ulong.MaxValue, out transfer.LinearSize) ||
@@ -431,7 +434,9 @@ public sealed class TextureTransferLayout
                     transfer.Width = Math.Max((region.ImageExtent.Width + texture.TexelWidth - 1) / texture.TexelWidth, 1);
                     transfer.Height = Math.Max((logicalHeight + texture.TexelHeight - 1) / texture.TexelHeight, 1);
                     transfer.Depth = copyDepth;
-                    transfer.SurfaceZ = block.BlockDepth == 1 ? (uint)region.ImageOffset.Z : 0;
+                    transfer.SurfaceZ = block.BlockDepth == 1 ? (uint)region.ImageOffset.Z
+                        : block.Kind == TileBlockKind.Standard4KB3DXor ? depthSlice
+                        : 0;
                     transfer.Pitch = Math.Max((pitch + texture.TexelWidth - 1) / texture.TexelWidth, 1);
                     transfer.TailX = tail ? mip.TailX : 0;
                     transfer.TailY = tail ? mip.TailY : 0;
@@ -463,6 +468,7 @@ public sealed class TextureTransferLayout
                         Kind = block.Kind,
                         BytesPerElement = block.BytesPerElement,
                         LinearOffset = region.BufferOffset,
+                        PipeBankXor = PipeBankXor,
                     };
                     var sourceStride = SourceSliceStride != 0 ? SourceSliceStride : surface.BlockSliceSize;
                     if (depthSlice > (ulong.MaxValue - mip.Offset) / sourceStride)
@@ -480,7 +486,8 @@ public sealed class TextureTransferLayout
                     transfer.Width = Math.Max((region.ImageExtent.Width + texture.TexelWidth - 1) / texture.TexelWidth, 1);
                     transfer.Height = Math.Max((logicalHeight + texture.TexelHeight - 1) / texture.TexelHeight, 1);
                     transfer.Depth = 1;
-                    transfer.SurfaceZ = block.Kind is TileBlockKind.RenderTarget64KB or TileBlockKind.RenderTarget64KBGen5 or TileBlockKind.Depth64KB
+                    transfer.SurfaceZ = block.Kind is TileBlockKind.RenderTarget64KB or TileBlockKind.RenderTarget64KBGen5 or TileBlockKind.Depth64KB or TileBlockKind.Display4KBXor
+                        or TileBlockKind.Display64KBXor or TileBlockKind.Standard4KBXor
                         ? region.ImageSubresource.BaseArrayLayer
                         : 0;
                     transfer.Pitch = Math.Max((pitch + texture.TexelWidth - 1) / texture.TexelWidth, 1);

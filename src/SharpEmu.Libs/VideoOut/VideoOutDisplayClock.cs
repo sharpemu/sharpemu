@@ -79,6 +79,27 @@ internal sealed class VideoOutDisplayClock(long openedAt, ulong processCounter, 
 
     internal static long RefreshInterval(uint refreshRate) => Math.Max(1, Stopwatch.Frequency / Math.Max(1L, refreshRate));
 
+    // A frame limit is a floor on the time between two flips, whatever the flip mode asks for.
+    internal static long FpsLimitInterval(int fpsLimit) =>
+        fpsLimit > 0 ? Math.Max(1, Stopwatch.Frequency / fpsLimit) : 0;
+
+    // Where the next limited interval starts. A flip that slept to its scheduled time counts from that
+    // time, not from the later moment the thread woke, so the wake-up latency never accumulates into
+    // the frame rate. A flip that ran far past its schedule starts over from now instead of catching up.
+    internal static long FlipAnchor(long now, long? scheduled, long minFlipInterval) =>
+        minFlipInterval > 0 && scheduled is { } at && at <= now && now - at < minFlipInterval ? at : now;
+
+    internal static long NextFlipTimestamp(long openedAt, long lastPresentedAt, long timestamp,
+        uint refreshRate, int flipRate, int flipMode, uint height, int windowTop, int windowBottom, long readyAt,
+        long minFlipInterval)
+    {
+        var next = NextFlipTimestamp(openedAt, lastPresentedAt, timestamp,
+            refreshRate, flipRate, flipMode, height, windowTop, windowBottom, readyAt);
+        return minFlipInterval > 0 && lastPresentedAt >= 0
+            ? Math.Max(next, lastPresentedAt + minFlipInterval)
+            : next;
+    }
+
     internal static long NextFlipTimestamp(long openedAt, long lastPresentedAt, long timestamp,
         uint refreshRate, int flipRate, int flipMode, uint height, int windowTop, int windowBottom, long readyAt)
     {

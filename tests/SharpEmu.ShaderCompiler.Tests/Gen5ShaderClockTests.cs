@@ -53,6 +53,28 @@ public sealed class Gen5ShaderClockTests
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(new ShaderCompileRequest(plan, resources, layout), out _, out error), error);
     }
 
+    // S_DCACHE_INV (SMEM 0x20) invalidates the scalar data cache; it has no operands and leaves the registers alone.
+    [Fact]
+    public void AScalarCacheInvalidateDecodesWithoutOperandsAndCompiles()
+    {
+        var memory = new ShaderMemory();
+        uint[] words = [0xF4800000, 0xFA000000, 0xBF810000];
+        var bytes = new byte[words.Length * sizeof(uint)];
+        for (var index = 0; index < words.Length; index++)
+            BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(index * sizeof(uint)), words[index]);
+        Assert.True(memory.TryWrite(0x1000, bytes));
+
+        Assert.True(Gen5ShaderTranslator.TryDecodeProgram(new CpuContext(memory, Generation.Gen5), 0x1000,
+            out var program, out var error), error);
+        var invalidate = program.Instructions[0];
+        Assert.Equal("SDcacheInv", invalidate.Opcode);
+        Assert.Empty(invalidate.Destinations);
+        Assert.Empty(invalidate.Sources);
+        var (plan, resources, layout) = Prepare(program);
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(new ShaderCompileRequest(plan, resources, layout), out var shader, out error), error);
+        Gen5MipStatisticsTests.ValidateWhenAvailable(shader.Spirv);
+    }
+
     [Fact]
     public void AClockReadUsesTheDeviceClockWhenTheDeviceHasOne()
     {

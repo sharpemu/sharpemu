@@ -31,7 +31,7 @@ public sealed partial class GuestImageCache
     {
         if (cached.Data.Address != requested.Data.Address || cached.Data.Size != requested.Data.Size ||
             !SameExtent(cached.Extent, requested.Extent) || cached.Samples != requested.Samples ||
-            cached.BytesPerBlock != requested.BytesPerBlock || cached.TileMode != requested.TileMode ||
+            cached.BytesPerBlock != requested.BytesPerBlock || !cached.SameTiling(requested) ||
             !ViewFormatRules.AreCompatible(cached.PixelFormat, requested.PixelFormat))
         {
             return false;
@@ -69,7 +69,8 @@ public sealed partial class GuestImageCache
 
     private bool CanReadBack(CachedImage image)
     {
-        if (!image.SafeToDownload)
+        // After a raw write over it, the image's contents are not known to be newer than the buffer's or guest memory's.
+        if (!image.SafeToDownload || image.RawWriteAfterGpuWrite)
         {
             return false;
         }
@@ -237,7 +238,7 @@ public sealed partial class GuestImageCache
 
         if (source.IsGpuModified)
         {
-            MarkImageGpuWrite(destination);
+            InheritGpuWrite(destination, source);
         }
 
         destination.ClearBufferModified();
@@ -313,7 +314,7 @@ public sealed partial class GuestImageCache
 
     private static bool IsSameLayoutAlias(in ImageDescription image, in ImageDescription alias) =>
         !alias.IsDepth && alias.Data == image.Data && SameExtent(alias.Extent, image.Extent) && alias.Type == image.Type &&
-        alias.Samples == image.Samples && alias.BytesPerBlock == image.BytesPerBlock && alias.TileMode == image.TileMode &&
+        alias.Samples == image.Samples && alias.BytesPerBlock == image.BytesPerBlock && alias.SameTiling(image) &&
         alias.Resources == image.Resources && SameMipLayout(alias, image);
 
     // Two sizes of one surface, as a dynamic-resolution title alternates between them. A deeper volume at the same address
@@ -322,7 +323,7 @@ public sealed partial class GuestImageCache
         !candidate.IsDepth && !image.IsVolume && candidate.Data.Address == image.Data.Address && candidate.Data.Size != image.Data.Size &&
         !SameExtent(candidate.Extent, image.Extent) && candidate.Type == image.Type &&
         candidate.Samples == image.Samples && candidate.BytesPerBlock == image.BytesPerBlock &&
-        candidate.TileMode == image.TileMode && candidate.Resources == image.Resources &&
+        candidate.SameTiling(image) && candidate.Resources == image.Resources &&
         candidate.PixelFormat == image.PixelFormat;
 
     // A freshly created size of a surface copies the shared rectangle of the newest
@@ -390,6 +391,16 @@ public sealed partial class GuestImageCache
         return newest;
     }
 
+    // The destination now holds the source's contents: after a raw write over them they are no newer than the buffer's.
+    private void InheritGpuWrite(CachedImage destination, CachedImage source)
+    {
+        MarkImageGpuWrite(destination);
+        if (source.RawWriteAfterGpuWrite)
+        {
+            destination.MarkRawWriteAfterGpuWrite();
+        }
+    }
+
     private void CopyIntoMip(ResourceSlotIdentifier destinationImageIdentifier, ResourceSlotIdentifier sourceImageIdentifier, uint mip, uint layer)
     {
         RefreshCopySource(sourceImageIdentifier);
@@ -411,7 +422,7 @@ public sealed partial class GuestImageCache
         destination.CopyMipFrom(source, mip, layer);
         if (source.IsGpuModified)
         {
-            MarkImageGpuWrite(destination);
+            InheritGpuWrite(destination, source);
         }
     }
 
@@ -484,7 +495,7 @@ public sealed partial class GuestImageCache
             cachedInfo.GuestFormat == GuestPixelFormat.Bits16UNorm && requested.GuestFormat == GuestPixelFormat.Bits16UInt &&
             requested.PixelFormat == Format.R16Uint && cached.Backing.Samples == 1 && requested.Samples == 1 &&
             requested.Data == cachedInfo.Data && SameExtent(requested.Extent, cachedInfo.Extent) && requested.Resources == cachedInfo.Resources &&
-            requested.Type == cachedInfo.Type && requested.Pitch == cachedInfo.Pitch && requested.TileMode == cachedInfo.TileMode &&
+            requested.Type == cachedInfo.Type && requested.Pitch == cachedInfo.Pitch && requested.SameTiling(cachedInfo) &&
             !requested.HasStencil && !cachedInfo.HasStencil && !requested.HasMetadata && !cachedInfo.HasMetadata;
         // A uint sample reads the float's bits. A Vulkan depth view would return a float to the integer sampler.
         var rawD32Texture =
@@ -492,7 +503,7 @@ public sealed partial class GuestImageCache
             cachedInfo.GuestFormat == GuestPixelFormat.Bits32Float && requested.GuestFormat == GuestPixelFormat.Bits32UInt &&
             requested.PixelFormat == Format.R32Uint && cached.Backing.Samples == 1 && requested.Samples == 1 &&
             requested.Data == cachedInfo.Data && SameExtent(requested.Extent, cachedInfo.Extent) && requested.Resources == cachedInfo.Resources &&
-            requested.Type == cachedInfo.Type && requested.Pitch == cachedInfo.Pitch && requested.TileMode == cachedInfo.TileMode &&
+            requested.Type == cachedInfo.Type && requested.Pitch == cachedInfo.Pitch && requested.SameTiling(cachedInfo) &&
             !requested.HasStencil && !cachedInfo.HasStencil && !requested.HasMetadata &&
             (!cachedInfo.HasMetadata || (cachedInfo.Metadata.Kind == MetadataKind.Htile && cachedInfo.Resources == SubresourceCount.Single));
         var recreate = cachedInfo.Resources < requested.Resources;
@@ -520,7 +531,7 @@ public sealed partial class GuestImageCache
                 var depthAspectOnly = !exactFormat && !requested.HasStencil && cachedInfo.HasStencil &&
                     DepthFormatRule.AspectTransferFormat(cached.Backing.Format) == requested.PixelFormat &&
                     requested.GuestFormat == cachedInfo.GuestFormat && requested.Data == cachedInfo.Data &&
-                    requested.Type == cachedInfo.Type && requested.TileMode == cachedInfo.TileMode &&
+                    requested.Type == cachedInfo.Type && requested.SameTiling(cachedInfo) &&
                     requested.Resources == cachedInfo.Resources && requested.Samples == cachedInfo.Samples &&
                     requested.Pitch == cachedInfo.Pitch && SameExtent(requested.Extent, cachedInfo.Extent) &&
                     SameMipLayout(requested, cachedInfo, (int)requested.Resources.Levels);
@@ -562,7 +573,7 @@ public sealed partial class GuestImageCache
             requested.Resources.Levels == 1 && cachedInfo.Resources.Levels == 1 &&
             requested.Resources.Layers != 0 && cachedInfo.Resources.Layers != 0 &&
             requested.Resources.Layers < cachedInfo.Resources.Layers &&
-            requested.Type == cachedInfo.Type && requested.Pitch == cachedInfo.Pitch && requested.TileMode == cachedInfo.TileMode &&
+            requested.Type == cachedInfo.Type && requested.Pitch == cachedInfo.Pitch && requested.SameTiling(cachedInfo) &&
             requested.MipLayout[0].Offset == 0 && cachedInfo.MipLayout[0].Offset == 0 &&
             requested.MipLayout[0].Size == requested.Data.Size && cachedInfo.MipLayout[0].Size == cachedInfo.Data.Size &&
             requested.Data.Size % requested.Resources.Layers == 0 && cachedInfo.Data.Size % cachedInfo.Resources.Layers == 0 &&
@@ -620,6 +631,10 @@ public sealed partial class GuestImageCache
             PrepareCopyTarget(replacement);
             _blit.Reinterpret(cached, replacement);
             TakeGpuOwnership(replacement);
+            if (cached.RawWriteAfterGpuWrite)
+            {
+                replacement.MarkRawWriteAfterGpuWrite();
+            }
         }
         else
         {
@@ -657,6 +672,29 @@ public sealed partial class GuestImageCache
             WatchImage(retainedId);
             TakeGpuOwnership(retained);
             break;
+        }
+    }
+
+    // A depth image bound again with another stencil plane keeps the stencil the GPU wrote to its former plane as an image of
+    // its own, as a depth split does, and lets go of the former plane's association: a view of that plane then finds the kept
+    // image instead of leading to the depth image, whose stencil aspect now holds the other plane.
+    private void DetachMovedStencilPlane(ResourceSlotIdentifier depthId, CachedImage depth, GuestSpan plane)
+    {
+        var former = depth.Description.Stencil;
+        if (!depth.Description.HasStencil || !ImageDescription.IsValidRange(former) || former == plane)
+        {
+            return;
+        }
+
+        PreserveStencilBeforeDepthSplit(depthId, depth);
+        foreach (var id in FindImagesInRange(former.Address, former.Size, pageOverlap: false))
+        {
+            var record = _slots[id];
+            if (record.DepthOwner == depthId && record.Description.Data == former)
+            {
+                ReleaseImage(id);
+                break;
+            }
         }
     }
 
@@ -763,7 +801,7 @@ public sealed partial class GuestImageCache
             // A view of one level and layer that starts where the image does is a view of that subresource (the first layer of a
             // one-level array), as a view of any later one is.
             if (requested.IsBlock != cachedInfo.IsBlock &&
-                (requested.TileMode != cachedInfo.TileMode ||
+                (!requested.SameTiling(cachedInfo) ||
                  !SameMipLayout(requested, cachedInfo, (int)Math.Min(requested.Resources.Levels, cachedInfo.Resources.Levels))))
             {
                 if (requested.FindMatchingMipLevel(cachedInfo) is var viewMip and >= 0)
@@ -776,7 +814,7 @@ public sealed partial class GuestImageCache
                     ParkOrReleaseImage(cachedImageIdentifier);
                 }
 
-                TraceOverlapNoCopy(requested, role, cached, requested.TileMode != cachedInfo.TileMode ? "block class differs and different tile mode" : "block class differs and mip layout differs");
+                TraceOverlapNoCopy(requested, role, cached, !requested.SameTiling(cachedInfo) ? "block class differs and different tile mode" : "block class differs and mip layout differs");
                 return new OverlapResolution(mergedImageIdentifier);
             }
 
@@ -790,7 +828,7 @@ public sealed partial class GuestImageCache
                 return new OverlapResolution(GrowImage(requested, cachedImageIdentifier));
             }
 
-            if (requested.TileMode != cachedInfo.TileMode ||
+            if (!requested.SameTiling(cachedInfo) ||
                 (requested.Resources == cachedInfo.Resources && !SameMipLayout(requested, cachedInfo)))
             {
                 if (safeToDelete)
@@ -798,7 +836,7 @@ public sealed partial class GuestImageCache
                     ParkOrReleaseImage(cachedImageIdentifier);
                 }
 
-                TraceOverlapNoCopy(requested, role, cached, requested.TileMode != cachedInfo.TileMode ? "different tile mode" : "mip layout mismatch");
+                TraceOverlapNoCopy(requested, role, cached, !requested.SameTiling(cachedInfo) ? "different tile mode" : "mip layout mismatch");
                 return new OverlapResolution(mergedImageIdentifier);
             }
 
@@ -1044,6 +1082,40 @@ public sealed partial class GuestImageCache
         CopyWholeImage(replacementImageIdentifier, cachedImageIdentifier);
         ReleaseImage(cachedImageIdentifier);
         return replacementImageIdentifier;
+    }
+
+    private static bool CanHoldStencilPlane(CachedImage image) =>
+        image.Description.PixelFormat is Format.Undefined or Format.R8Uint or Format.R8Unorm;
+
+    private static bool CopiesStencilPlane(CachedImage depth, CachedImage plane) =>
+        plane.Backing.Exists && plane.Backing.Format is Format.R8Uint or Format.R8Unorm &&
+        plane.Backing.ImageType == ImageType.Type2D && depth.Backing.Samples == 1 && plane.Backing.Samples == 1 &&
+        depth.Backing.MipLevels == 1 && plane.Backing.MipLevels == 1 && plane.Backing.Layers == depth.Backing.Layers &&
+        plane.Backing.Extent.Width <= depth.Backing.Extent.Width && plane.Backing.Extent.Height <= depth.Backing.Extent.Height;
+
+    private void ReturnStencilPlaneToColor(ResourceSlotIdentifier planeId)
+    {
+        using var held = _lock.Hold();
+        var plane = _slots[planeId];
+        if (!plane.DepthOwner.IsValid)
+        {
+            return;
+        }
+
+        var depth = _slots.TryGet(plane.DepthOwner);
+        plane.AssociateDepth(ResourceSlotIdentifier.Invalid);
+        InvalidateLookups(plane.Description.Data.Address, plane.Description.Data.End);
+        if (depth is null || plane.IsDefinitelyCpuDirty || plane.IsBufferModified || !CopiesStencilPlane(depth, plane))
+        {
+            return;
+        }
+
+        depth.CopyStencilStorage(plane, _bufferCache.GetTransferRing(GpuBufferUsage.DeviceLocal, plane.Description.Data.Size), writeBack: false);
+        WatchImage(planeId);
+        if (plane.IsGpuModified)
+        {
+            TakeGpuOwnership(plane);
+        }
     }
 
     private ResourceSlotIdentifier AssociateStencilRange(ResourceSlotIdentifier depthImageIdentifier, GuestSpan stencil, bool restoreNativeStencil = false)

@@ -123,6 +123,11 @@ public partial class MainWindow
             ControllerKey(root, Key.Enter);
         }
 
+        if ((pressed & HostGamepadButtons.Square) != 0)
+        {
+            ClearFocusedControllerBinding();
+        }
+
         if ((pressed & HostGamepadButtons.Circle) != 0 && !ControllerKey(root, Key.Escape))
         {
             if (_isGameSettingsOpen)

@@ -63,13 +63,24 @@ public static partial class Gen5SpirvTranslator
                 // The host interpolant represents the completed P1/P2 pair. An independently
                 // observed P1 still needs the first two vertices and the guest barycentric.
                 var custom = interpolation.Attribute < 32 && (_request.PixelCustomInterpolationMask & (1u << (int)interpolation.Attribute)) != 0;
-                var liveFirst = instruction.Opcode == "VInterpP1F32" && (custom || !IsFlatPixelInput(interpolation.Attribute)) &&
+                var flat = IsFlatPixelInput(interpolation.Attribute);
+                var packed = IsPackedPixelAttribute(interpolation.Attribute);
+                // With last-vertex flat shading the guest's P10 holds the flat value.
+                // A native Flat input reads it directly without reconstructing a vertex delta.
+                if (_request.PixelProvokingVertexLast && flat && !custom && !packed &&
+                    instruction.Opcode == "VInterpMovF32" && (instruction.Words[0] & 0xFFu) == 0)
+                    continue;
+
+                var liveFirst = instruction.Opcode == "VInterpP1F32" && (custom || !flat) &&
                     FirstPhaseNeedsVertices(index, interpolation);
                 if (liveFirst && !_request.SupportsPerVertexPixelInputs)
                     throw new NotSupportedException($"A live interpolation first phase requires per-vertex inputs for attribute {interpolation.Attribute}.");
-                if (instruction.Opcode == "VInterpMovF32" || liveFirst || IsPackedPixelAttribute(interpolation.Attribute) ||
+                if (instruction.Opcode == "VInterpMovF32" || liveFirst || packed ||
                     (half && _request.SupportsPerVertexPixelInputs))
                 {
+                    if (_request.PixelProvokingVertexLast && flat)
+                        throw new NotSupportedException($"{instruction.Opcode} requires unsupported explicit per-vertex reads of flat attribute {interpolation.Attribute} in last provoking vertex mode.");
+
                     _perVertexAttributes.Add(interpolation.Attribute);
                 }
             }

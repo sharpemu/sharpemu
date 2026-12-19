@@ -45,9 +45,21 @@ public sealed partial class RenderExecutor
     // GS_W32_EN (bit 22) and VS_W32_EN (bit 23) only select the wave size;
     // graphics stages always compile as wave32, so they do not change the path.
     private const uint VgtShaderStagesWaveSizeBits = (1u << 22) | (1u << 23);
+    private const uint VgtShaderStagesMaxPrimitiveGroupsInWaveMask = 0xFu << 15;
+    private const uint VgtShaderStagesExportStageReal = 2u << 3;
+    private const uint VgtShaderStagesPrimitiveGeneration = 1u << 13;
+    private const uint VgtShaderStagesNggPassthrough = (1u << 25) | VgtShaderStagesPrimitiveGeneration;
 
-    private static bool IsPrimitiveShaderStageMask(uint stages) =>
-        (stages & ~VgtShaderStagesWaveSizeBits) is 0x02002000 or 0x00002000 or 0x00002030;
+    private static bool IsPrimitiveShaderStageMask(uint stages)
+    {
+        var mode = stages & ~VgtShaderStagesWaveSizeBits;
+        // Passthrough assembles the draw's primitives after running its vertex program as the ES.
+        // MAX_PRIMGRP_IN_WAVE controls hardware grouping without changing the shader stages.
+        var passthroughMode = mode & ~VgtShaderStagesMaxPrimitiveGroupsInWaveMask;
+        return mode is 0x00002000 or 0x00002030 ||
+            passthroughMode == VgtShaderStagesNggPassthrough ||
+            passthroughMode == (VgtShaderStagesNggPassthrough | VgtShaderStagesExportStageReal);
+    }
     private const uint MaxOutputPerSubgroupLimit = 0x40;
     private static int _geometryWarningShown;
     private static int _tessellationWarningShown;
@@ -287,6 +299,7 @@ public sealed partial class RenderExecutor
 
         if (ConsumesColorMetadataOperation(banks.Context) || TryResolveDepthStencilCopy(banks.Context, record))
         {
+            ResolveColorFastClearElimination(banks, record);
             TraceDisposition("metadata-operation");
             record.ResetBindings = true;
             Record(record);
@@ -660,6 +673,7 @@ public sealed partial class RenderExecutor
 
         if (ConsumesColorMetadataOperation(banks.Context) || TryResolveDepthStencilCopy(banks.Context, record))
         {
+            ResolveColorFastClearElimination(banks, record);
             TraceDrawTargets(banks, "metadata-operation");
             record.ResetBindings = true;
             Record(record);
@@ -1157,7 +1171,11 @@ public sealed partial class RenderExecutor
     }
 
     private static bool RequiresMeshExecution(uint stages) =>
-        (stages & 0x20u) != 0 || (stages & 0x0200203Fu) == 0x2000u;
+        (stages & 0x20u) != 0 || (stages & 0x0200203Fu) == 0x2000u || IsNggExportPrimitiveShader(stages);
+
+    internal static bool IsNggExportPrimitiveShader(uint stages) =>
+        (stages & ~(VgtShaderStagesWaveSizeBits | VgtShaderStagesMaxPrimitiveGroupsInWaveMask)) ==
+        (VgtShaderStagesPrimitiveGeneration | VgtShaderStagesExportStageReal);
 
     private const uint TessellationStageBits = 0x7u;
 

@@ -27,7 +27,7 @@ namespace SharpEmu.Libs.Pad;
 internal sealed unsafe partial class GamepadBridgeMemory
 {
     public const uint Magic = 0x42475053; // "SPGB"
-    public const uint Version = 2;
+    public const uint Version = 3;
     public const int Size = PcmOffset + PcmSlotCount * PcmSlotStride;
     public const int HeaderSize = 64;
     /// <summary>One byte, <see cref="HostControllerPads"/> flags, published by the launcher.</summary>
@@ -125,22 +125,34 @@ internal sealed unsafe partial class GamepadBridgeMemory
 
     // ---- input (launcher writes, child reads) --------------------------------------------------------------------
 
-    public void WriteInput(in HostGamepadState state, string? name) =>
-        WriteSlot(InputSlot, InputPayload.From(state, name));
+    public void WriteInput(in HostGamepadState state, string? name, string? guid = null) =>
+        WriteSlot(InputSlot, InputPayload.From(state, name, guid));
 
     public void WriteDisconnected() => WriteSlot(InputSlot, default(InputPayload));
 
     /// <summary>The latest state; false when a consistent copy could not be read (the caller keeps its last one).</summary>
     public bool TryReadInput(out HostGamepadState state, out string? name, int attempts = DefaultReadAttempts, Action? afterCopy = null)
     {
+        return TryReadInput(out state, out name, out _, attempts, afterCopy);
+    }
+
+    public bool TryReadInput(
+        out HostGamepadState state,
+        out string? name,
+        out BridgeControllerGuid guid,
+        int attempts = DefaultReadAttempts,
+        Action? afterCopy = null)
+    {
         if (!TryReadSlot<InputPayload>(InputSlot, out var payload, attempts, afterCopy))
         {
             state = default;
             name = null;
+            guid = default;
             return false;
         }
 
         payload.ToState(out state, out name);
+        guid = payload.Guid;
         return true;
     }
 
@@ -237,6 +249,55 @@ internal struct BridgeEvent
         new() { Kind = gyro ? KindGyro : KindAccel, X = x, Y = y, Z = z, TimestampNanoseconds = timestampNanoseconds };
 }
 
+[StructLayout(LayoutKind.Sequential, Pack = 1)]
+internal unsafe struct BridgeControllerGuid : IEquatable<BridgeControllerGuid>
+{
+    public const int Length = 32;
+
+    private fixed byte _text[Length];
+
+    public bool IsEmpty => _text[0] == 0;
+
+    public static BridgeControllerGuid From(string? guid)
+    {
+        var value = default(BridgeControllerGuid);
+        if (GamepadProfile.IsValidGuid(guid))
+        {
+            for (var index = 0; index < Length; index++)
+            {
+                value._text[index] = (byte)guid![index];
+            }
+        }
+
+        return value;
+    }
+
+    public bool Equals(BridgeControllerGuid other)
+    {
+        for (var index = 0; index < Length; index++)
+        {
+            if (_text[index] != other._text[index])
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    public override bool Equals(object? obj) => obj is BridgeControllerGuid other && Equals(other);
+
+    public override int GetHashCode() => _text[0] | (_text[1] << 8) | (_text[2] << 16) | (_text[3] << 24);
+
+    public override string ToString()
+    {
+        fixed (byte* text = _text)
+        {
+            return IsEmpty ? string.Empty : Encoding.ASCII.GetString(text, Length);
+        }
+    }
+}
+
 /// <summary>A blittable copy of <see cref="HostGamepadState"/> and the pad's name.</summary>
 [StructLayout(LayoutKind.Sequential, Pack = 1)]
 internal unsafe struct InputPayload
@@ -248,7 +309,7 @@ internal unsafe struct InputPayload
     public uint Buttons;
     public byte LeftX, LeftY, RightX, RightY, LeftTrigger, RightTrigger;
     public byte MotionAvailable;
-    public byte Reserved;
+    public byte InputProfile;
     public float AccelX, AccelY, AccelZ;
     public float GyroX, GyroY, GyroZ;
     public float OrientationX, OrientationY, OrientationZ, OrientationW;
@@ -258,8 +319,9 @@ internal unsafe struct InputPayload
     public float Touch2X, Touch2Y;
     public byte NameLength;
     public fixed byte Name[GamepadBridgeMemory.MaxNameBytes];
+    public BridgeControllerGuid Guid;
 
-    public static InputPayload From(in HostGamepadState state, string? name)
+    public static InputPayload From(in HostGamepadState state, string? name, string? guid = null)
     {
         var payload = new InputPayload
         {
@@ -267,6 +329,7 @@ internal unsafe struct InputPayload
             Type = (byte)state.Type,
             Connection = (byte)state.Connection,
             Battery = state.BatteryPercent,
+            InputProfile = state.InputProfile,
             Buttons = (uint)state.Buttons,
             LeftX = state.LeftX,
             LeftY = state.LeftY,
@@ -299,6 +362,8 @@ internal unsafe struct InputPayload
             var bytes = new Span<byte>(payload.Name, GamepadBridgeMemory.MaxNameBytes);
             payload.NameLength = (byte)TruncatedUtf8(name, bytes);
         }
+
+        payload.Guid = BridgeControllerGuid.From(guid);
 
         return payload;
     }
@@ -345,7 +410,8 @@ internal unsafe struct InputPayload
             new HostTouchState(
                 new HostTouchPoint(Touch1Active != 0, Touch1Id, Touch1X, Touch1Y),
                 new HostTouchPoint(Touch2Active != 0, Touch2Id, Touch2X, Touch2Y)),
-            Battery);
+            Battery,
+            InputProfile);
         var length = Math.Min((int)NameLength, GamepadBridgeMemory.MaxNameBytes);
         fixed (byte* text = Name)
         {

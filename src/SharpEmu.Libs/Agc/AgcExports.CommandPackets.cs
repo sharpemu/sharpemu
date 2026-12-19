@@ -80,6 +80,45 @@ public static partial class AgcExports
     #pragma warning restore SHEM004
 
     [SysAbiExport(
+        Nid = "s+VGAMDQ0AQ",
+        ExportName = "sceAgcGetDataPacketPayloadRange",
+        Target = Generation.Gen5,
+        LibraryName = "libSceAgc")]
+    public static int GetDataPacketPayloadRange(CpuContext ctx)
+    {
+        var outputAddress = ctx[CpuRegister.Rdi];
+        var commandAddress = ctx[CpuRegister.Rsi];
+        var type = (int)ctx[CpuRegister.Rdx];
+        if (outputAddress == 0 || (outputAddress & 7) != 0 || commandAddress == 0 || (commandAddress & 3) != 0)
+        {
+            return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+        }
+
+        if (!TryReadUInt32(ctx, commandAddress, out var header))
+        {
+            return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+        }
+
+        var count = (header & PayloadAddressCountMask) >> 16;
+        var payloadAddress = commandAddress + 2 * sizeof(uint);
+        var payloadBytes = count * sizeof(uint);
+        if (type == 0)
+        {
+            // The all-ones count denotes a header-only packet in the one-header-dword form.
+            var headerOnly = (header & PayloadAddressCountMask) == PayloadAddressCountMask;
+            payloadAddress = headerOnly ? 0 : commandAddress + sizeof(uint);
+            payloadBytes = headerOnly ? 0 : payloadBytes + sizeof(uint);
+        }
+
+        Span<byte> range = stackalloc byte[2 * sizeof(ulong)];
+        BinaryPrimitives.WriteUInt64LittleEndian(range, payloadAddress);
+        BinaryPrimitives.WriteUInt64LittleEndian(range[sizeof(ulong)..], payloadBytes);
+        return SetReturn(ctx, ctx.Memory.TryWrite(outputAddress, range)
+            ? OrbisGen2Result.ORBIS_GEN2_OK
+            : OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+    }
+
+    [SysAbiExport(
         Nid = "LtTouSCZjHM",
         ExportName = "sceAgcCbNop",
         Target = Generation.Gen5,

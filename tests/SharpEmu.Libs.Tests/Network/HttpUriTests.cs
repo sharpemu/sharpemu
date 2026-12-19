@@ -97,18 +97,18 @@ public sealed class HttpUriTests
     }
 
     [Theory]
-    [InlineData("https://Example.COM", false, 0, "https", null, null, "Example.COM", null, null, null)]
-    [InlineData("https://[2001:db8::1]:65535/a?#", false, 65535, "https", null, null, "[2001:db8::1]", "/a", "?", "#")]
-    [InlineData("http://user@host:0/", false, 0, "http", "user", null, "host", "/", null, null)]
-    [InlineData("http://:@host/path", false, 0, "http", "", "", "host", "/path", null, null)]
-    [InlineData("file:///folder/file", false, 0, "file", null, null, null, "/folder/file", null, null)]
-    [InlineData("mailto:user@example.invalid?subject=test#part", true, 0, "mailto", null, null, null, "user@example.invalid", "?subject=test", "#part")]
-    [InlineData("a+1.-:value", true, 0, "a+1.-", null, null, null, "value", null, null)]
-    [InlineData("", true, 0, "", null, null, "", "", null, null)]
-    [InlineData("HTTP://host/%2f/../café?q=a+b%20c#X", false, 0, "HTTP", null, null, "host", "/%2f/../café", "?q=a+b%20c", "#X")]
+    [InlineData("https://Example.COM", false, 443, "https", "", "", "Example.COM", "", "", "")]
+    [InlineData("https://[2001:db8::1]:65535/a?#", false, 65535, "https", "", "", "[2001:db8::1]", "/a", "?", "#")]
+    [InlineData("http://user@host:0/", false, 0, "http", "user", "", "host", "/", "", "")]
+    [InlineData("http://:@host/path", false, 80, "http", "", "", "host", "/path", "", "")]
+    [InlineData("file:///folder/file", false, 0, "file", "", "", "", "/folder/file", "", "")]
+    [InlineData("mailto:user@example.invalid?subject=test#part", true, 0, "mailto", "", "", "", "user@example.invalid", "?subject=test", "#part")]
+    [InlineData("a+1.-:value", true, 0, "a+1.-", "", "", "", "value", "", "")]
+    [InlineData("", true, 0, "", "", "", "", "", "", "")]
+    [InlineData("HTTP://host/%2f/../café?q=a+b%20c#X", false, 80, "HTTP", "", "", "host", "/%2f/../café", "?q=a+b%20c", "#X")]
     public void Parse_PreservesComponentsWithoutNormalization(
-        string source, bool isOpaque, int port, string? scheme, string? userName, string? password,
-        string? hostName, string? path, string? query, string? fragment)
+        string source, bool isOpaque, int port, string scheme, string userName, string password,
+        string hostName, string path, string query, string fragment)
     {
         var context = CreateContext(source);
         Assert.Equal(0, HttpExports.ParseHttpUri(context));
@@ -120,13 +120,7 @@ public sealed class HttpUriTests
         for (var componentIndex = 0; componentIndex < expectedComponents.Length; componentIndex++)
         {
             var componentAddress = ReadComponentAddress(output, componentIndex);
-            if (expectedComponents[componentIndex] is not { } expectedComponent)
-            {
-                Assert.Equal(0UL, componentAddress);
-                continue;
-            }
-
-            var expectedBytes = Encoding.UTF8.GetBytes(expectedComponent + '\0');
+            var expectedBytes = Encoding.UTF8.GetBytes(expectedComponents[componentIndex] + '\0');
             Assert.Equal(PoolAddress + (ulong)expectedSize, componentAddress);
             Assert.Equal(expectedBytes, ReadBytes(componentAddress, expectedBytes.Length));
             expectedSize += expectedBytes.Length;
@@ -163,7 +157,7 @@ public sealed class HttpUriTests
     [Theory]
     [InlineData(0)]
     [InlineData(1)]
-    [InlineData(15)]
+    [InlineData(20)]
     public void Parse_RejectsShortPoolAndReportsRequiredSize(int capacity)
     {
         var context = CreateContext("https://host/path");
@@ -171,7 +165,7 @@ public sealed class HttpUriTests
         Fill(PoolAddress, 128, 0xA5);
         Fill(OutputAddress, 80, 0xA5);
         Assert.Equal(OutOfMemory, HttpExports.ParseHttpUri(context));
-        Assert.Equal(17UL, ReadSize());
+        Assert.Equal(21UL, ReadSize());
         Assert.All(ReadBytes(PoolAddress, 128), value => Assert.Equal(0xA5, value));
         Assert.All(ReadBytes(OutputAddress, 80), value => Assert.Equal(0xA5, value));
     }
@@ -204,7 +198,7 @@ public sealed class HttpUriTests
     [Theory]
     [InlineData(CpuRegister.Rdi, 79)]
     [InlineData(CpuRegister.Rsi, 0)]
-    [InlineData(CpuRegister.Rdx, 16)]
+    [InlineData(CpuRegister.Rdx, 20)]
     [InlineData(CpuRegister.Rcx, 7)]
     public void Parse_ReportsGuestMemoryFaultForTruncatedRanges(CpuRegister register, int availableBytes)
     {
@@ -323,6 +317,36 @@ public sealed class HttpUriTests
 
         context[CpuRegister.Rcx] = 0;
         Assert.Equal(unchecked((int)0x804311FE), HttpExports.BuildHttpUri(context));
+    }
+
+    [Fact]
+    public void Parse_PopulatesEmptyStringsForAbsentComponentsAndDefaultPorts()
+    {
+        const string Source = "http://gameblob-dog.naughtydog.com/localdata/user.txt";
+        var context = CreateContext(Source);
+        Assert.Equal(0, HttpExports.ParseHttpUri(context));
+
+        var output = ReadBytes(OutputAddress, 80);
+        Assert.Equal(80, BinaryPrimitives.ReadUInt16LittleEndian(output.AsSpan(64)));
+
+        var expectedSize = ReadSize();
+        foreach (var componentIndex in new[] { 1, 2, 5, 6 })
+        {
+            var address = ReadComponentAddress(output, componentIndex);
+            Assert.InRange(address, PoolAddress, PoolAddress + expectedSize - 1);
+            Assert.Equal([0], ReadBytes(address, 1));
+        }
+
+        const ulong BuiltAddress = MemoryBase + 0x7000;
+        context[CpuRegister.Rdi] = BuiltAddress;
+        context[CpuRegister.Rsi] = RequiredSizeAddress;
+        context[CpuRegister.Rdx] = 256;
+        context[CpuRegister.Rcx] = OutputAddress;
+        context[CpuRegister.R8] = 0xFFFF;
+        Assert.Equal(0, HttpExports.BuildHttpUri(context));
+        var expectedBytes = Encoding.Latin1.GetBytes(Source + '\0');
+        Assert.Equal((ulong)expectedBytes.Length, ReadSize());
+        Assert.Equal(expectedBytes, ReadBytes(BuiltAddress, expectedBytes.Length));
     }
 
     private CpuContext CreateContext(string source, Generation generation = Generation.Gen5)

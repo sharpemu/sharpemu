@@ -170,13 +170,19 @@ public sealed class RegisterWriteTableTests
     }
 
     [Fact]
-    public void ColorTargetMetadataConflicts_AreFatal()
+    public void ColorTargetMetadataFlagsAreStoredIndependently()
     {
         var banks = NewBanks();
 
-        Assert.Contains("attrib3", Assert.Throws<InvalidOperationException>(() => WriteContext(banks, CbColor0Attrib3, 1u << 26)).Message);
-        Assert.Contains("dccControl", Assert.Throws<InvalidOperationException>(() => WriteContext(banks, CbColor0DccControl, (1u << 9) | (1u << 20))).Message);
-        Assert.Equal(1u, WriteContext(banks, CbColor0Attrib3, (1u << 26) | (1u << 30)));
+        const uint dccControl = (1u << 9) | (1u << 20);
+        Assert.Equal(1u, WriteContext(banks, CbColor0DccControl, dccControl));
+
+        foreach (var attrib3 in new[] { 1u << 26, 1u << 30, (1u << 26) | (1u << 30) })
+        {
+            Assert.Equal(1u, WriteContext(banks, CbColor0Attrib3, attrib3));
+            Assert.Equal(attrib3, banks.Context.ColorTargets[0].Attrib3);
+            Assert.Equal(dccControl, banks.Context.ColorTargets[0].DccControl);
+        }
     }
 
     [Fact]

@@ -87,6 +87,7 @@ public sealed record LaunchConfiguration(EffectiveLaunchSettings Settings, IRead
         values[SharpEmu.Libs.Overlay.OverlayText.StringsVariable] = EmulatorOverlayText.Strings(launcher);
         values[GnmTrophyPackageReader.KeyEnvironmentName] =
             string.IsNullOrEmpty(launcher.GnmTrophyKey) ? null : launcher.GnmTrophyKey;
+        values[SharpEmu.Libs.Pad.InputSettings.EnvironmentVariable] = launcher.Input.ToEnvironment();
         values["SHARPEMU_BINK_MODE"] = Settings.BinkPlaybackMode.ToLowerInvariant() switch
         {
             "guest" => "guest", "skip" => "skip", _ => "native",
@@ -134,6 +135,7 @@ public sealed record LaunchConfiguration(EffectiveLaunchSettings Settings, IRead
             $"--overlay-mode={settings.OverlayMode.ToLowerInvariant()}",
             $"--overlay-corner={settings.OverlayCorner.ToLowerInvariant()}",
             $"--refresh-rate={settings.RefreshRate.ToString(CultureInfo.InvariantCulture)}",
+            $"--fps-limit={settings.FpsLimit.ToString(CultureInfo.InvariantCulture)}",
             // The GUI mirrors stdout itself; avoid a second file mirror in its child.
             "--no-log-file",
         };

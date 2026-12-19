@@ -210,6 +210,72 @@ public sealed class SaveDataMemoryExportsTests : IDisposable
         Assert.Equal(ParameterError, SaveDataExports.SaveDataSetSaveDataMemory2(Invoke()));
     }
 
+    [Fact]
+    public void V1_SetupSetThenGet_RoundTripsWithDirectRegisterArgs()
+    {
+        _ctx[CpuRegister.Rdi] = unchecked((ulong)UserId);
+        _ctx[CpuRegister.Rsi] = MemorySize;
+        _ctx[CpuRegister.Rdx] = 0;
+        Assert.Equal(0, SaveDataExports.SaveDataSetupSaveDataMemory(_ctx));
+
+        var payload = new byte[] { 0xCA, 0xFE, 0xBA, 0xBE };
+        Assert.True(_ctx.Memory.TryWrite(PayloadAddress, payload));
+
+        _ctx[CpuRegister.Rdi] = unchecked((ulong)UserId);
+        _ctx[CpuRegister.Rsi] = PayloadAddress;
+        _ctx[CpuRegister.Rdx] = (ulong)payload.Length;
+        _ctx[CpuRegister.Rcx] = 0x40;
+        Assert.Equal(0, SaveDataExports.SaveDataSetSaveDataMemory(_ctx));
+
+        _ctx[CpuRegister.Rdi] = unchecked((ulong)UserId);
+        _ctx[CpuRegister.Rsi] = ReadbackAddress;
+        _ctx[CpuRegister.Rdx] = (ulong)payload.Length;
+        _ctx[CpuRegister.Rcx] = 0x40;
+        Assert.Equal(0, SaveDataExports.SaveDataGetSaveDataMemory(_ctx));
+
+        var readback = new byte[payload.Length];
+        Assert.True(_ctx.Memory.TryRead(ReadbackAddress, readback));
+        Assert.Equal(payload, readback);
+    }
+
+    [Fact]
+    public void V1_Setup_ParamPointerWithNegativeLowDword_PersistsParam()
+    {
+        // Low 32 bits are 0x80000000, negative as an int: the pointer must not be read as a slot id.
+        const ulong highBase = 0x1_8000_0000;
+        var memory = new FakeCpuMemory(highBase, 0x1000);
+        var ctx = new CpuContext(memory, Generation.Gen5);
+        var raw = new byte[0x530];
+        "Title"u8.CopyTo(raw.AsSpan(0x00));
+        "Sub"u8.CopyTo(raw.AsSpan(0x80));
+        "Detail"u8.CopyTo(raw.AsSpan(0x100));
+        BinaryPrimitives.WriteUInt32LittleEndian(raw.AsSpan(0x500), 0xA5A5);
+        Assert.True(memory.TryWrite(highBase, raw));
+
+        ctx[CpuRegister.Rdi] = unchecked((ulong)UserId);
+        ctx[CpuRegister.Rsi] = MemorySize;
+        ctx[CpuRegister.Rdx] = highBase;
+        Assert.Equal(0, SaveDataExports.SaveDataSetupSaveDataMemory(ctx));
+
+        var metadata = SaveDataStorage.ReadMetadata(Path.GetDirectoryName(MemoryPath)!);
+        Assert.Equal("Title", metadata.Title);
+        Assert.Equal("Sub", metadata.SubTitle);
+        Assert.Equal("Detail", metadata.Detail);
+        Assert.Equal(0xA5A5u, metadata.UserParam);
+    }
+
+    [Fact]
+    public void V1_Setup_UnmappedParamPointer_ReturnsMemoryFaultWithoutCreatingBackingFile()
+    {
+        _ctx[CpuRegister.Rdi] = unchecked((ulong)UserId);
+        _ctx[CpuRegister.Rsi] = MemorySize;
+        _ctx[CpuRegister.Rdx] = UnmappedAddress;
+        Assert.Equal(
+            (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT,
+            SaveDataExports.SaveDataSetupSaveDataMemory(_ctx));
+        Assert.False(File.Exists(MemoryPath));
+    }
+
     private int Setup(ulong memorySize = MemorySize, ulong resultAddress = SetupResultAddress)
     {
         Span<byte> param = stackalloc byte[0x40];

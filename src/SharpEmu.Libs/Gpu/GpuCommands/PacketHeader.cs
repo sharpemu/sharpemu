@@ -84,6 +84,7 @@ public static class PacketOpcode
     public const uint WaitOnDeCounterDiff = 0x88;
     public const uint GetLodStats = 0x8E;
     public const uint WaitRegisterMemory64 = 0x93;
+    public const uint SetShaderRegisterIndex = 0x9B;
     public const uint SetContextRegisterIndirect = 0x9F;
 }
 

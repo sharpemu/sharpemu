@@ -71,6 +71,7 @@ public sealed unsafe partial class GuestImageCache
             {
                 registration = new SurfaceMetadata { Kind = metadataKind };
                 _surfaceMetadata[metadata.Range.Address] = registration;
+                RefreshHtileRanges(metadata.Range.Address);
                 changed = true;
             }
             changed |= !ReferenceEquals(_slots[imageIdentifier].MetadataRegistration, registration) || registration.SliceCount != layers ||

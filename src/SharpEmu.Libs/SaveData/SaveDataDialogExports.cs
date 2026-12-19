@@ -33,6 +33,11 @@ public static class SaveDataDialogExports
     private const int ErrorArgNull = unchecked((int)0x80B8000D);
 
     private const int ModeList = 1;
+    private const int ModeUserMessage = 2;
+    private const int ModeSystemMessage = 3;
+    private const int ModeProgressBar = 5;
+    private const int ButtonTypeNone = 2;
+    private const int SystemMessageProgress = 5;
     private const int DispTypeSave = 1;
     private const int DispTypeLoad = 2;
     private const int DispTypeDelete = 3;
@@ -54,6 +59,7 @@ public static class SaveDataDialogExports
 
     private static readonly object Gate = new();
     private static int _status;
+    private static bool _awaitsClose;
     private static int _lastMode;
     private static ulong _lastUserData;
     private static int _result;
@@ -115,6 +121,7 @@ public static class SaveDataDialogExports
             _buttonId = ButtonIdOk;
             _dirName = items.FirstDirName ?? string.Empty;
             _slot = items.Slots.Find(slot => slot.DirName == _dirName);
+            _awaitsClose = AwaitsClose(ctx, paramAddress, _lastMode);
             _status = StatusRunning;
 
             if (_lastMode == ModeList && (items.Slots.Count > 0 || items.NewItemTitle is not null))
@@ -133,7 +140,8 @@ public static class SaveDataDialogExports
                     $"[LOADER][INFO] save_data_dialog.list type={dispType} items={_list.Entries.Count} focus={_list.Focus}");
             }
 
-            TraceSaveDataDialog($"open mode={_lastMode} type={dispType} items={items.Slots.Count} userData=0x{_lastUserData:X16}");
+            TraceSaveDataDialog(
+                $"open mode={_lastMode} type={dispType} items={items.Slots.Count} awaitsClose={_awaitsClose} userData=0x{_lastUserData:X16}");
             return ctx.SetReturn(ErrorOk);
         }
     }
@@ -163,7 +171,11 @@ public static class SaveDataDialogExports
 
             if (_list is null)
             {
-                _status = StatusFinished;
+                if (!_awaitsClose)
+                {
+                    _status = StatusFinished;
+                }
+
                 return _status;
             }
 
@@ -272,6 +284,7 @@ public static class SaveDataDialogExports
                 FinishList(ResultUserCanceled, ButtonIdInvalid, string.Empty, null);
             }
 
+            _awaitsClose = false;
             _status = StatusFinished;
             return ctx.SetReturn(ErrorOk);
         }
@@ -297,6 +310,7 @@ public static class SaveDataDialogExports
             }
 
             _status = StatusNone;
+            _awaitsClose = false;
             _lastMode = 0;
             _lastUserData = 0;
             _result = ResultOk;
@@ -336,6 +350,24 @@ public static class SaveDataDialogExports
         _list = null;
         SaveDataListLayer.Instance.Hide();
         SystemDialogInput.Release();
+    }
+
+    private static bool AwaitsClose(CpuContext ctx, ulong paramAddress, int mode) => mode switch
+    {
+        ModeProgressBar => true,
+        ModeUserMessage => TryReadMessageKind(ctx, paramAddress + 0x50, out var buttonType) &&
+                           buttonType == ButtonTypeNone,
+        ModeSystemMessage => TryReadMessageKind(ctx, paramAddress + 0x58, out var messageType) &&
+                             messageType == SystemMessageProgress,
+        _ => false,
+    };
+
+    private static bool TryReadMessageKind(CpuContext ctx, ulong pointerAddress, out int kind)
+    {
+        kind = 0;
+        return ctx.TryReadUInt64(pointerAddress, out var messageAddress) &&
+               messageAddress != 0 &&
+               TryReadInt32(ctx, messageAddress, out kind);
     }
 
     private static DialogItems ReadItems(CpuContext ctx, ulong paramAddress, int dispType)

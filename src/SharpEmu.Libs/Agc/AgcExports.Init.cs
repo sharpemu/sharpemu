@@ -22,7 +22,11 @@ public static partial class AgcExports
     private const int RegisterDefaultsSize = 0x40;
     private const int RegisterDefaultBlockSize = 16 * 8;
 
+    private const ulong ContextDefaultsVersionLimit = 14;
+    private const OrbisGen2Result ContextDefaultsExhaustedResult = unchecked((OrbisGen2Result)0x8A6C0004);
+
     private static readonly object _registerDefaultsGate = new();
+    private static readonly uint?[] _contextDefaultVersions = new uint?[2];
     private static readonly ConditionalWeakTable<object, Dictionary<uint, RegisterDefaultsAllocation>>
         _registerDefaultsAllocations = new();
 
@@ -102,6 +106,65 @@ public static partial class AgcExports
         return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_OK);
     }
     #pragma warning restore SHEM004
+
+    [SysAbiExport(
+        Nid = "kW3GLb7QfPg",
+        ExportName = "sceAgcInit",
+        Target = Generation.Gen5,
+        LibraryName = "libSceAgc")]
+    public static int InitContextDefaults(CpuContext ctx)
+    {
+        var version = ctx[CpuRegister.Rdi];
+        if (version >= ContextDefaultsVersionLimit)
+        {
+            TraceAgc($"agc.init_context_defaults argument=0x{version:X16} ignored");
+            return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_OK);
+        }
+
+        lock (_registerDefaultsGate)
+        {
+            var free = -1;
+            for (var slot = 0; slot < _contextDefaultVersions.Length; slot++)
+            {
+                if (_contextDefaultVersions[slot] == version)
+                {
+                    return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_OK);
+                }
+
+                if (free < 0 && _contextDefaultVersions[slot] is null)
+                {
+                    free = slot;
+                }
+            }
+
+            if (free < 0)
+            {
+                TraceAgc($"agc.init_context_defaults version={version} no free context slot");
+                return SetReturn(ctx, ContextDefaultsExhaustedResult);
+            }
+
+            _contextDefaultVersions[free] = (uint)version;
+        }
+
+        TraceAgc($"agc.init_context_defaults version={version}");
+        return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_OK);
+    }
+
+    [SysAbiExport(
+        Nid = "Wi82ArQtAwg",
+        ExportName = "sceAgcGetRegisterDefaults",
+        Target = Generation.Gen5,
+        LibraryName = "libSceAgc")]
+    public static int GetRegisterDefaults(CpuContext ctx)
+    {
+        if (!TryGetRegisterDefaultsAllocation(ctx, RegisterDefaultsVersion13, out var allocation))
+        {
+            return ReturnPointer(ctx, 0);
+        }
+
+        TraceAgc($"agc.get_register_defaults version={RegisterDefaultsVersion13} address=0x{allocation.Primary:X16}");
+        return ReturnPointer(ctx, allocation.Primary);
+    }
 
     [SysAbiExport(
         Nid = "2JtWUUiYBXs",

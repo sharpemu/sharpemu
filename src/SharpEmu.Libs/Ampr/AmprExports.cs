@@ -800,6 +800,32 @@ public static partial class AmprExports
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
 
+    // A no-op record is the zeroed record a marker also writes; the command processor skips it.
+    [SysAbiExport(
+        Nid = "tNn5WBkta60",
+        ExportName = "sceAmprCommandBufferNop",
+        Target = Generation.Gen5,
+        LibraryName = "libSceAmpr")]
+    public static int CommandBufferNop(CpuContext ctx)
+    {
+        var commandBuffer = ctx[CpuRegister.Rdi];
+        if (commandBuffer == 0)
+        {
+            return SetAmprResult(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+        }
+
+        Span<byte> record = stackalloc byte[(int)MarkerRecordSize];
+        record.Clear();
+        if (!AppendCommandBufferRecord(ctx, commandBuffer, record))
+        {
+            return SetAmprResult(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_BUSY);
+        }
+
+        TraceAmpr(ctx, "nop", commandBuffer, ctx[CpuRegister.Rsi], 0);
+        ctx[CpuRegister.Rax] = 0;
+        return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
     [SysAbiExport(
         Nid = "gzndltBEzWc",
         ExportName = "sceAmprCommandBufferGetNumCommands",
@@ -1930,8 +1956,9 @@ public static partial class AmprExports
     private static bool IsWaitConditionSatisfied(ulong value, ulong reference, uint compare) => compare switch
     {
         0 => value == reference,
-        // Greater or equal: a queue waits for a counter to reach the value a write sets it to.
-        1 => value >= reference,
+        // Strictly greater: a title resets a counter to n and waits for it to pass n, which another buffer signals with n + 1.
+        // A wait for a counter to reach a value uses 4.
+        1 => value > reference,
         2 => value < reference,
         3 => value != reference,
         4 => unchecked((long)(value - reference)) >= 0,

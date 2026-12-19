@@ -30,6 +30,7 @@ public static class ContextRegisterOffset
     public const uint DbStencilReadBase = 0x013;
     public const uint DbZWriteBase = 0x014;
     public const uint DbStencilWriteBase = 0x015;
+    public const uint DbVrsOverrideCntl = 0x019;
     public const uint DbZReadBaseHi = 0x01A;
     public const uint DbStencilReadBaseHi = 0x01B;
     public const uint DbZWriteBaseHi = 0x01C;
@@ -78,6 +79,7 @@ public static class ContextRegisterOffset
     public const uint SpiVsOutConfig = 0x1B1;
     public const uint SpiPsInputEna = 0x1B3;
     public const uint SpiPsInputAddr = 0x1B4;
+    public const uint SpiInterpControl0 = 0x1B5;
     public const uint SpiPsInControl = 0x1B6;
     public const uint SpiBarycCntl = 0x1B8;
     public const uint SpiTmpringSize = 0x1BA;
@@ -85,6 +87,21 @@ public static class ContextRegisterOffset
     public const uint SpiShaderPosFormat = 0x1C3;
     public const uint SpiShaderZFormat = 0x1C4;
     public const uint SpiShaderColFormat = 0x1C5;
+    public const uint PaScTileSteeringOverride = 0x0D7;
+    public const uint PaScLineStipple = 0x283;
+    public const uint PaScLineCntl = 0x2F7;
+    public const uint PaSuOverRasterizationCntl = 0x20A;
+    public const uint PaSuPrimFilterCntl = 0x20B;
+    public const uint PaSuSmallPrimFilterCntl = 0x20C;
+    public const uint PaClNggCntl = 0x20E;
+    public const uint PaClVrsCntl = 0x212;
+    public const uint PaScNggModeCntl = 0x314;
+    public const uint VgtVertexReuseBlockCntl = 0x316;
+    public const uint SxPsDownconvertControl = 0x1D4;
+    public const uint SxPsDownconvert = 0x1D5;
+    public const uint SxBlendOptEpsilon = 0x1D6;
+    public const uint SxBlendOptControl = 0x1D7;
+    public const uint SxMrt0BlendOpt = 0x1D8;
     public const uint CbBlend0Control = 0x1E0;
     public const uint GeMaxOutputPerSubgroup = 0x1FF;
     public const uint DbDepthControl = 0x200;
@@ -147,8 +164,12 @@ public static class ContextRegisterOffset
     public const uint CbColor0Info = 0x31C;
     public const uint CbColor0Attrib = 0x31D;
     public const uint CbColor0DccControl = 0x31E;
+    public const uint CbColor0Pitch = 0x319;
+    public const uint CbColor0Slice = 0x31A;
     public const uint CbColor0Cmask = 0x31F;
+    public const uint CbColor0CmaskSlice = 0x320;
     public const uint CbColor0Fmask = 0x321;
+    public const uint CbColor0FmaskSlice = 0x322;
     public const uint CbColor0ClearWord0 = 0x323;
     public const uint CbColor0ClearWord1 = 0x324;
     public const uint CbColor0DccBase = 0x325;
@@ -163,6 +184,8 @@ public static class ContextRegisterOffset
 // Shader bank offsets the write table covers.
 public static class ShaderRegisterOffset
 {
+    public const uint SpiShaderPgmChksumPs = 0x000;
+    public const uint SpiShaderPgmRsrc4Ps = 0x001;
     public const uint SpiShaderUserDataAddrLoPs = 0x002;
     public const uint SpiShaderUserDataAddrHiPs = 0x003;
     public const uint SpiShaderAuxiliaryTableAddrLoPs = 0x004;
@@ -174,12 +197,19 @@ public static class ShaderRegisterOffset
     public const uint SpiShaderPgmRsrc1Ps = 0x00A;
     public const uint SpiShaderPgmRsrc2Ps = 0x00B;
     public const uint SpiShaderUserDataPs0 = 0x00C;
+    public const uint SpiShaderReqCtrlPs = 0x030;
     public const uint SpiShaderUserAccumPs0 = 0x032;
+    public const uint SpiShaderPgmChksumVs = 0x040;
+    public const uint SpiShaderPgmRsrc4Vs = 0x041;
+    public const uint SpiShaderPgmRsrc3Vs = 0x046;
+    public const uint SpiShaderLateAllocVs = 0x047;
     public const uint SpiShaderPgmLoVs = 0x048;
     public const uint SpiShaderPgmHiVs = 0x049;
     public const uint SpiShaderPgmRsrc1Vs = 0x04A;
     public const uint SpiShaderPgmRsrc2Vs = 0x04B;
     public const uint SpiShaderUserDataVs0 = 0x04C;
+    public const uint SpiShaderReqCtrlVs = 0x070;
+    public const uint SpiShaderUserAccumVs0 = 0x072;
     public const uint SpiShaderPaceIdGs = 0x080;
     public const uint SpiShaderPgmRsrc4Gs = 0x081;
     public const uint SpiShaderUserDataAddrLoGs = 0x082;
@@ -229,21 +259,29 @@ public static class ShaderRegisterOffset
     public const uint ComputePgmRsrc3 = 0x228;
     public const uint ComputeShaderChecksum = 0x22A;
     public const uint ComputeUserData0 = 0x240;
+    public const uint ComputeDispatchTunnel = 0x27D;
 }
 
 // User-config bank offsets the write table covers.
 public static class UserConfigRegisterOffset
 {
+    public const uint CpCoherStartDelay = 0x07B;
     public const uint VgtPrimitiveType = 0x242;
     public const uint VgtIndexType = 0x243;
     public const uint VgtObjectId = 0x248;
+    public const uint GeMinVtxIndx = 0x249;
     public const uint GeIndexOffset = 0x24A;
     public const uint GeMultiPrimIbResetEn = 0x24B;
     public const uint IaMultiVgtParam = 0x258;
+    public const uint GeMaxVtxIndx = 0x259;
+    public const uint VgtInstanceBaseId = 0x25A;
     public const uint GeCntl = 0x25B;
     public const uint GeStereoCntl = 0x25F;
     public const uint ParameterOversubscription = 0x260;
     public const uint GeUserVgprEn = 0x262;
+    public const uint GeVrsRate = 0x263;
+    public const uint PaSuLineStippleValue = 0x280;
+    public const uint PaScLineStippleState = 0x281;
     public const uint TaCsBcBaseAddr = 0x380;
     public const uint TaCsBcBaseAddrHi = 0x381;
     public const uint TextureGradientFactors = 0x383;

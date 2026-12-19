@@ -45,6 +45,20 @@ public sealed class Gen5BytePermutationTests
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out _, out var error), error);
     }
 
+    [Fact]
+    public void MaskedByteSadDecodesAndCompiles()
+    {
+        var instruction = Decode(0xD5710006, 0x04121308);
+        Assert.Equal("VMsadU8", instruction.Opcode);
+        Assert.Equal([Gen5Operand.Vector(8), Gen5Operand.Vector(9), Gen5Operand.Vector(4)], instruction.Sources);
+        var program = Program(MoveVector(0, 8, 0xFF040AFE), MoveVector(4, 9, 0x00070403),
+            MoveVector(8, 4, 0xFFFFFF00), instruction with { Pc = 12 },
+            BufferAccess(20, "BufferStoreDword", 4, vectorData: 6), EndProgram(28));
+        var (plan, resources, layout) = Prepare(program);
+        var request = new ShaderCompileRequest(plan, resources, layout) { LocalSizeX = 1, ThreadCountX = 1 };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out _, out var error), error);
+    }
+
     public static Gen5ShaderProgram CreateReadbackProgram(bool enabled, bool overlapDestination)
     {
         var instruction = Decode(0xD7440006, 0x04101208);

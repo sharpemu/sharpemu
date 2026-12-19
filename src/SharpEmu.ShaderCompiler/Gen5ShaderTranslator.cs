@@ -838,6 +838,8 @@ public static partial class Gen5ShaderTranslator
             0x34 => "SAbsI32",
             0x37 => "SAndn1SaveexecB64",
             0x38 => "SOrn1SaveexecB64",
+            0x39 => "SAndn1WrexecB64",
+            0x3A => "SAndn2WrexecB64",
             0x3B => "SBitreplicateB64B32",
             0x3C => "SAndSaveexecB32",
             0x3D => "SOrSaveexecB32",
@@ -849,6 +851,8 @@ public static partial class Gen5ShaderTranslator
             0x43 => "SXnorSaveexecB32",
             0x44 => "SAndn1SaveexecB32",
             0x45 => "SOrn1SaveexecB32",
+            0x46 => "SAndn1WrexecB32",
+            0x47 => "SAndn2WrexecB32",
             _ => string.Empty,
         };
 
@@ -1085,6 +1089,8 @@ public static partial class Gen5ShaderTranslator
             0x3A => "VFfblB32",
             0x3B => "VFfbhI32",
             0x3E => "VFractF64",
+            0x3F => "VFrexpExpI32F32",
+            0x40 => "VFrexpMantF32",
             0x42 => "VMovreldB32",
             0x43 => "VMovrelsB32",
             0x44 => "VMovrelsdB32",
@@ -1504,6 +1510,7 @@ public static partial class Gen5ShaderTranslator
             0x15B => "VSadHiU8",
             0x15C => "VSadU16",
             0x15D => "VSadU32",
+            0x171 => "VMsadU8",
             0x15E => "VCvtPkU8F32",
             0x148 => "VBfeU32",
             0x149 => "VBfeI32",
@@ -1564,6 +1571,8 @@ public static partial class Gen5ShaderTranslator
             0x1B9 => "VFfbhU32",
             0x1BA => "VFfblB32",
             0x1BB => "VFfbhI32",
+            0x1BF => "VFrexpExpI32F32",
+            0x1C0 => "VFrexpMantF32",
             0x1C2 => "VMovreldB32",
             0x1C3 => "VMovrelsB32",
             0x1C4 => "VMovrelsdB32",
@@ -1981,8 +1990,15 @@ public static partial class Gen5ShaderTranslator
             0x4B => "BufferAtomicXor",
             0x4C => "BufferAtomicInc",
             0x50 => "BufferAtomicSwapX2",
+            0x52 => "BufferAtomicAddX2",
+            0x53 => "BufferAtomicSubX2",
+            0x55 => "BufferAtomicSminX2",
+            0x56 => "BufferAtomicUminX2",
+            0x57 => "BufferAtomicSmaxX2",
+            0x58 => "BufferAtomicUmaxX2",
             0x59 => "BufferAtomicAndX2",
             0x5A => "BufferAtomicOrX2",
+            0x5B => "BufferAtomicXorX2",
             0x71 => "BufferGl0Inv",
             0x72 => "BufferGl1Inv",
             0x80 => "BufferLoadFormatD16X",
@@ -2100,6 +2116,7 @@ public static partial class Gen5ShaderTranslator
             0x0A => "SBufferLoadDwordx4",
             0x0B => "SBufferLoadDwordx8",
             0x0C => "SBufferLoadDwordx16",
+            0x20 => "SDcacheInv",
             0x24 => "SMemtime",
             0x25 => "SMemrealtime",
             _ => string.Empty,
@@ -2660,6 +2677,9 @@ public static partial class Gen5ShaderTranslator
                 destinations = [Gen5Operand.Scalar(clockDestination), Gen5Operand.Scalar(clockDestination + 1)];
                 break;
             }
+            case Gen5ShaderEncoding.Smem when opcode is "SDcacheInv":
+                // A scalar data cache invalidate has no operands.
+                break;
             case Gen5ShaderEncoding.Smem:
             {
                 var extra = words[1];
@@ -3194,7 +3214,8 @@ public static partial class Gen5ShaderTranslator
                     "BufferStoreDwordx2" => 2u,
                     "BufferStoreDwordx3" => 3u,
                     "BufferStoreDwordx4" => 4u,
-                    "BufferAtomicCmpswap" or "BufferAtomicSwapX2" or "BufferAtomicAndX2" or "BufferAtomicOrX2" => 2u,
+                    "BufferAtomicCmpswap" => 2u,
+                    _ when opcode.StartsWith("BufferAtomic", StringComparison.Ordinal) && opcode.EndsWith("X2", StringComparison.Ordinal) => 2u,
                     _ when opcode.StartsWith("BufferAtomic", StringComparison.Ordinal) => 1u,
                     _ => 0u,
                 };

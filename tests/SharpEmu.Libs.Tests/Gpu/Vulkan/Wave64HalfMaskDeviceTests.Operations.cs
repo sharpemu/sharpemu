@@ -9,6 +9,35 @@ namespace SharpEmu.Libs.Tests.Gpu.Vulkan;
 
 public partial class Wave64HalfMaskDeviceTests
 {
+    [Theory]
+    [InlineData("SAndn1WrexecB64", 4u, 4u)]
+    [InlineData("SAndn2WrexecB64", 2u, 2u)]
+    [InlineData("SAndn1WrexecB32", 4u, 5u)]
+    [InlineData("SAndn2WrexecB32", 2u, 5u)]
+    public void WrexecUpdatesTheDestinationExecutionMaskAndScc(string opcode, uint lowMask, uint highMask)
+    {
+        if (!Ready()) return;
+        Lane(rowShift: 6);
+        Add(MoveVector(0, 4, 0));
+        Add(MoveScalar(0, 20, 5));
+        Add(MoveScalar(0, 21, 5));
+        Add(MoveScalar(0, 24, 3));
+        Add(MoveScalar(0, 25, 3));
+        Add(Sopc(0, "SCmpEqU32", Operand(0), Operand(1)));
+        Add(Sop1(0, "SMovB64", Exec, Gen5Operand.Scalar(20)));
+        Add(Sop1(0, opcode, 24, Gen5Operand.Scalar(24)));
+        Add(Sop2(0, "SCselectB32", 26, Gen5Operand.Scalar(24), Operand(0)));
+        Add(Vop1(0, "VMovB32", 4, Gen5Operand.Scalar(26)));
+        Add(Sop1(0, "SMovB64", Exec, AllLanes));
+
+        var result = Run(sizeX: 64, sizeY: 1);
+        for (var lane = 0; lane < 64; lane++)
+        {
+            var mask = lane < 32 ? lowMask : highMask;
+            Assert.Equal((mask & (1u << (lane % 32))) != 0 ? lowMask : 0u, result[lane]);
+        }
+    }
+
     [Fact]
     public void ComplementaryLaneMasksAppendAtOppositeEndsOfAList()
     {

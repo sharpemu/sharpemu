@@ -252,6 +252,24 @@ public sealed class ImageRequestBuildersTests : IClassFixture<HeadlessVulkanFixt
     }
 
     [Fact]
+    public void ColorTarget_Standard256BMatchesTheTextureOfItsMemory()
+    {
+        // The Last of Us Part I renders to 256-byte swizzled targets and samples them back as textures.
+        var resolution = ImageRequestBuilders.ColorTarget(RegisterWords.Color(Base, 60, 60, GuestTileMode.Standard256B), 0xF, 0, false);
+        var texture = ImageRequestBuilders.Texture(
+            RegisterWords.Texture(Base, GuestPixelFormat.Bits8_8_8_8UNorm, 60, 60, GuestImageType.Color2D, GuestTileMode.Standard256B),
+            Sampled2D).Request.Description;
+
+        Assert.NotNull(resolution);
+        var target = resolution.Value.Request.Description;
+        Assert.Equal(GuestTileMode.Standard256B, target.TileMode);
+        Assert.Equal(new Extent3D(60, 60, 1), target.Extent);
+        Assert.Equal(64UL * 64 * 4, target.Data.Size);
+        Assert.Equal(texture.Data.Size, target.Data.Size);
+        Assert.Equal(texture.Pitch, target.Pitch);
+    }
+
+    [Fact]
     public void ColorTarget_LayeredViewCoversEveryLayer()
     {
         var resolution = ImageRequestBuilders.ColorTarget(RegisterWords.Color(Base, 64, 64, sliceMax: 3), 0xF, 0, false);
@@ -264,6 +282,25 @@ public sealed class ImageRequestBuildersTests : IClassFixture<HeadlessVulkanFixt
         Assert.Equal(0u, request.View.BaseLayer);
         Assert.Equal(4u, request.View.LayerCount);
         Assert.Equal(4 * 16384UL, resolution.Value.BackingSize);
+    }
+
+    [Fact]
+    public void ColorTarget_TwoDimensionalViewDoesNotIncludeTrailingSurfaceLayers()
+    {
+        var words = RegisterWords.Color(Base, 1920, 1080, GuestTileMode.RenderTarget, depth: 1);
+        var one = ImageRequestBuilders.ColorTarget(words, 0xF, 0, false)!.Value;
+        var two = ImageRequestBuilders.ColorTarget(words with { View = 1u << 13 }, 0xF, 0, false)!.Value;
+        var later = ImageRequestBuilders.ColorTarget(words with { View = (1u << 13) | 1u }, 0xF, 0, false)!.Value;
+
+        Assert.Equal(new SubresourceCount(1, 1), one.Request.Description.Resources);
+        Assert.Equal(1u, one.Request.View.LayerCount);
+        Assert.Equal(0x870000UL, one.BackingSize);
+        Assert.Equal(new SubresourceCount(1, 2), two.Request.Description.Resources);
+        Assert.Equal(2u, two.Request.View.LayerCount);
+        Assert.Equal(0x10E0000UL, two.BackingSize);
+        Assert.Equal(1u, later.BaseArrayLayer);
+        Assert.Equal(1u, later.Request.View.LayerCount);
+        Assert.Equal(0x10E0000UL, later.BackingSize);
     }
 
     [Fact]
@@ -728,6 +765,18 @@ public sealed class ImageRequestBuildersTests : IClassFixture<HeadlessVulkanFixt
         Assert.Null(ImageRequestBuilders.DepthTarget(RegisterWords.Depth(Base, 64, 64, depthTest: false, depthWrite: false), _vulkan.DeviceInfo));
         var unbound = new DepthTargetWords(0, 0, 0, 0, false, 0, 0, 2, 0, 0, 0, 0, 0);
         Assert.Null(ImageRequestBuilders.DepthTarget(unbound, _vulkan.DeviceInfo));
+    }
+
+    [Theory]
+    [InlineData(0UL, 0u)]
+    [InlineData(Base, 0x003F003Fu)]
+    public void DepthTarget_InvalidFormatsLeaveTheAttachmentUnbound(ulong address, uint size)
+    {
+        using var fatal = new FatalScope();
+        var words = new DepthTargetWords(0x80000180, 0x20000180, 0x03000000, size, true, 0, 0, 2,
+            address, address, address, address, 0);
+
+        Assert.Null(ImageRequestBuilders.DepthTarget(in words, null!));
     }
 
     [Fact]

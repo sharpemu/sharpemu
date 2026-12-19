@@ -39,6 +39,7 @@ public static class Gen5Wave64HalfMaskAnalysis
         "SNandB64", "SNorB64", "SXnorB64",
         "SAndSaveexecB64", "SOrSaveexecB64", "SXorSaveexecB64", "SAndn1SaveexecB64", "SAndn2SaveexecB64",
         "SOrn1SaveexecB64", "SOrn2SaveexecB64", "SNandSaveexecB64", "SNorSaveexecB64", "SXnorSaveexecB64",
+        "SAndn1WrexecB64", "SAndn2WrexecB64",
     };
 
     private static readonly HashSet<string> BitwiseWithoutScc = new(StringComparer.Ordinal)
@@ -56,6 +57,7 @@ public static class Gen5Wave64HalfMaskAnalysis
         "SNotB32", "SAbsI32", "SWqmB32", "SBcnt1I32B32", "SBcnt1I32B64", "SQuadmaskB32", "SQuadmaskB64",
         "SAddU32", "SSubU32", "SAddI32", "SSubI32", "SAddcU32", "SSubbU32",
         "SAndB32", "SOrB32", "SXorB32", "SAndn2B32", "SOrn2B32", "SNandB32", "SNorB32", "SXnorB32",
+        "SAndn1WrexecB32", "SAndn2WrexecB32",
         "SLshlB32", "SLshrB32", "SAshrI32", "SBfeU32", "SBfeI32", "SMinU32", "SMinI32", "SMaxU32", "SMaxI32",
         "SLshlB64", "SLshrB64", "SAshrI64", "SBfeU64", "SBfeI64", "SBfmB64",
     };
@@ -161,6 +163,7 @@ public static class Gen5Wave64HalfMaskAnalysis
         var opcode = instruction.Opcode;
         var half = input.Half;
         var bitwise = IsBitwiseMaskOperation(instruction);
+        var writeExec = opcode.Contains("Wrexec", StringComparison.Ordinal);
         UInt128 needed = 0;
         UInt128 bitwiseInputs = 0;
         for (var index = 0; index < instruction.Sources.Count; index++)
@@ -221,7 +224,7 @@ public static class Gen5Wave64HalfMaskAnalysis
 
         if (bitwise)
         {
-            if (opcode.EndsWith("SaveexecB64", StringComparison.Ordinal))
+            if (writeExec || opcode.EndsWith("SaveexecB64", StringComparison.Ordinal))
             {
                 bitwiseInputs |= Pair(Exec);
             }
@@ -230,6 +233,11 @@ public static class Gen5Wave64HalfMaskAnalysis
             {
                 needed |= bitwiseInputs;
             }
+        }
+        else if (writeExec)
+        {
+            // A low-word update preserves the exact high half of EXEC.
+            needed |= Pair(Exec);
         }
 
         exact = Expand(needed & half);
@@ -270,7 +278,7 @@ public static class Gen5Wave64HalfMaskAnalysis
             var destination = instruction.Destinations[0].Value;
             var outputHalf = (bitwiseInputs & half) != 0;
             half = outputHalf ? half | Pair(destination) : half & ~Pair(destination);
-            if (opcode.EndsWith("SaveexecB64", StringComparison.Ordinal))
+            if (writeExec || opcode.EndsWith("SaveexecB64", StringComparison.Ordinal))
             {
                 half = outputHalf ? half | Pair(Exec) : half & ~Pair(Exec);
             }
@@ -292,7 +300,7 @@ public static class Gen5Wave64HalfMaskAnalysis
                 }
             }
 
-            if (opcode.EndsWith("SaveexecB32", StringComparison.Ordinal))
+            if (writeExec || opcode.EndsWith("SaveexecB32", StringComparison.Ordinal))
             {
                 half &= ~Pair(Exec);
             }

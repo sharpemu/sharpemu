@@ -20,6 +20,44 @@ public sealed partial class GuestImageCache
     public static string TakeDccReport() => FormattableString.Invariant(
         $"[PERF][DCC_SYNC] gpu_syncs={Interlocked.Exchange(ref _dccSyncs, 0)} cleared={Interlocked.Exchange(ref _dccSlicesCleared, 0)} mixed={Interlocked.Exchange(ref _dccSlicesMixed, 0)} undecodable={Interlocked.Exchange(ref _dccSlicesUndecodable, 0)} key_writes={TakeMetadataByteWrites()} key_write_joins={Interlocked.Exchange(ref _metadataByteWriteMatches, 0)} late_skipped={Interlocked.Exchange(ref _dccLateClearsSkipped, 0)}");
 
+    // DCC keys of a sampled one-level image come in whole 4 KiB blocks per slice.
+    private static bool HasDccSliceLayout(GuestSpan range, uint layers)
+    {
+        const ulong metadataBlockSize = 0x1000;
+        return ImageDescription.IsValidRange(range) && range.Address % metadataBlockSize == 0 && layers != 0 &&
+               range.Size % layers == 0 && (range.Size / layers) % metadataBlockSize == 0;
+    }
+
+    // Whether the cache can make an image of a T# without failing: its texels and the compression metadata it enables are
+    // mapped, and DCC keys a sample reads (MaterializeDccClear) have their slice layout. The GPU reads a T# only when a
+    // shader samples it, so words that fail this are no texture to anything that has not seen a shader read them.
+    public bool CanMakeImageOf(in ImageRequest request)
+    {
+        var description = request.Description;
+        if (!HoldsMappedTexels(description))
+        {
+            return false;
+        }
+
+        var metadata = description.Metadata;
+        if (metadata.Kind == MetadataKind.None || metadata.Range.Size == 0)
+        {
+            return true;
+        }
+
+        return IsBackedImageRange(metadata.Range) &&
+               (metadata.Kind != MetadataKind.Dcc || metadata.NativeColorClear || description.Resources.Levels != 1 ||
+                HasDccSliceLayout(metadata.Range, description.TransferLayers));
+    }
+
+    // Whether the texels an image of this description reads are mapped. The upload reads the whole range of an image from
+    // level 0 (GuestReadSize); a streamed texture (FirstLevel above 0) reads the mapped prefix its resident levels lie in.
+    // A descriptor the guest left in a table names memory it may have unmapped since, whole or in part (Rayman Legends
+    // Retold unmaps a texture's 64 KiB pages one by one and keeps its T# in the bindless heap).
+    public bool HoldsMappedTexels(in ImageDescription description) =>
+        IsBackedImageRange(description.Data) &&
+        (description.FirstLevel != 0 || _backing.IsBackedRange(description.Data.Address, description.Data.Size));
+
     private unsafe void MaterializeDccClear(
         ResourceSlotIdentifier imageIdentifier,
         in ImageRequest request,
@@ -50,15 +88,11 @@ public sealed partial class GuestImageCache
 
             _surfaceMetadata.Remove(range.Address);
             NoteMetadataChange(range.Address);
+            RefreshHtileRanges(range.Address);
         }
 
         var layers = description.TransferLayers;
-        const ulong metadataBlockSize = 0x1000;
-        if (!ImageDescription.IsValidRange(range) ||
-            range.Address % metadataBlockSize != 0 ||
-            layers == 0 ||
-            range.Size % layers != 0 ||
-            (range.Size / layers) % metadataBlockSize != 0)
+        if (!HasDccSliceLayout(range, layers))
         {
             throw SubmissionScheduler.Fatal(
                 $"DCC slices must contain aligned 4 KiB blocks: address=0x{range.Address:X16} size=0x{range.Size:X} layers={layers}.");
@@ -338,17 +372,24 @@ public sealed partial class GuestImageCache
     private SurfaceMetadata ReplaceSurfaceMetadata(ulong address, SurfaceMetadata previous, SurfaceMetadata replacement)
     {
         RecordMetadataEvent("replace-other-kind", address);
+        if (previous.Kind == SurfaceMetadataKind.HTile)
+        {
+            _maskedHtileDepthClears.Remove(address);
+            previous.MaskedDepthClear = false;
+        }
         previous.ClearMask = 0;
         previous.FillSize = 0;
         previous.Invalidated = true;
         _surfaceMetadata[address] = replacement;
         NoteMetadataChange(address);
+        RefreshHtileRanges(address);
         return replacement;
     }
 
     private void InvalidateMetadataForCpuWrite(ulong address, ulong size)
     {
         ForgetDccKeyFillsForCpuWrite(address, size);
+        ForgetMaskedHtileDepthClears(address, size);
         if (_surfaceMetadata.Count == 0 || !MayOverlapMetadata(address, size)) return;
         var end = address + size;
         for (var index = FirstPossibleMetadataOverlap(address); index < _surfaceMetadata.Count; index++)
@@ -364,6 +405,7 @@ public sealed partial class GuestImageCache
                 metadata.FillSize = 0;
                 metadata.Invalidated = true;
                 NoteMetadataChange(metadataAddress);
+                RefreshHtileRanges(metadataAddress);
             }
         }
     }
@@ -483,12 +525,14 @@ public sealed partial class GuestImageCache
         Interlocked.Increment(ref _metadataByteWrites);
         if (_lock.IsWriteHeldByCurrentThread)
         {
+            ForgetMaskedHtileDepthClears(address, size);
             NoteDccKeyFill(address, size);
             AppendMetadataEvent(address, size, clearOnly: false);
             return;
         }
 
         using var held = _lock.Hold();
+        ForgetMaskedHtileDepthClears(address, size);
         NoteDccKeyFill(address, size);
         AppendMetadataEvent(address, size, clearOnly: false);
     }
@@ -744,6 +788,65 @@ public sealed partial class GuestImageCache
 
     public bool IsMetadataCleared(ulong address, uint slice) => IsMetadataCleared(address, slice, out _);
 
+    // The native compute dispatch updates HTILE bytes. Keep the corresponding depth clear until the
+    // attachment consumes it, including dispatches that run before the first depth-target bind.
+    private readonly Dictionary<ulong, (ulong Size, float Depth)> _maskedHtileDepthClears = new();
+
+    internal void NoteMaskedHtileDepthClear(ulong address, ulong size, float depth)
+    {
+        using var held = _lock.Hold();
+        ForgetMaskedHtileDepthClears(address, size);
+        IncludeMetadataWriteRange(address, size);
+        _maskedHtileDepthClears[address] = (size, depth);
+        if (_surfaceMetadata.TryGetValue(address, out var metadata) && metadata.Kind == SurfaceMetadataKind.HTile)
+        {
+            ApplyMaskedHtileDepthClear(address, metadata);
+        }
+    }
+
+    private void ApplyMaskedHtileDepthClear(ulong address, SurfaceMetadata metadata)
+    {
+        if (!_maskedHtileDepthClears.TryGetValue(address, out var clear) || metadata.SliceCount != 1 || metadata.RangeSize != clear.Size)
+        {
+            if (metadata.MaskedDepthClear)
+            {
+                ForgetMaskedHtileDepthClears(address, metadata.RangeSize);
+            }
+            return;
+        }
+
+        if (!metadata.MaskedDepthClear || metadata.Invalidated)
+        {
+            metadata.Invalidated = false;
+            metadata.MaskedDepthClear = true;
+            metadata.SetSliceClear(0, true);
+            metadata.DepthClearValue = clear.Depth;
+            metadata.HasDepthClearValue = true;
+            NoteHtileRegistered(address, metadata);
+            NoteMetadataChange(address);
+        }
+    }
+
+    private void ForgetMaskedHtileDepthClears(ulong address, ulong size)
+    {
+        foreach (var (start, clear) in _maskedHtileDepthClears)
+        {
+            if (start >= address + size || address >= start + clear.Size)
+            {
+                continue;
+            }
+
+            // Dictionary.Remove keeps active enumerators valid on the runtime used by SharpEmu.
+            _maskedHtileDepthClears.Remove(start);
+            if (_surfaceMetadata.TryGetValue(start, out var metadata) && metadata.MaskedDepthClear)
+            {
+                metadata.MaskedDepthClear = false;
+                metadata.SetSliceClear(0, false);
+                NoteMetadataChange(start);
+            }
+        }
+    }
+
     public SurfaceMetadataKind? PeekSurfaceMetadataKind(ulong address)
     {
         using var held = _lock.Read();
@@ -792,6 +895,8 @@ public sealed partial class GuestImageCache
             return false;
         }
 
+        _maskedHtileDepthClears.Remove(address);
+        found.MaskedDepthClear = false;
         found.ClearMask = uint.MaxValue;
         NoteMetadataChange(address, clearOnly: true);
         return true;
@@ -974,6 +1079,11 @@ public sealed partial class GuestImageCache
         }
 
         NoteMetadataChange(address, clearOnly: true);
+        if (slice == 0 && found.MaskedDepthClear)
+        {
+            _maskedHtileDepthClears.Remove(address);
+            found.MaskedDepthClear = false;
+        }
         found.SetSliceClear(slice, isClear);
 
         return true;
@@ -1028,7 +1138,13 @@ public sealed partial class GuestImageCache
         }
 
         TakeGpuOwnership(image);
-        NoteMetadataChange(image.Description.Metadata.Range.Address, clearOnly: true);
+        var address = image.Description.Metadata.Range.Address;
+        NoteMetadataChange(address, clearOnly: true);
         metadata.SetSliceClear(0, false);
+        if (metadata.MaskedDepthClear)
+        {
+            _maskedHtileDepthClears.Remove(address);
+            metadata.MaskedDepthClear = false;
+        }
     }
 }

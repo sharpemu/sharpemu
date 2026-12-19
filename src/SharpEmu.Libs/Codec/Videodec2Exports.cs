@@ -351,22 +351,7 @@ public static class Videodec2Exports
             return SetReturn(ctx, VideodecErrorStructSize);
         }
 
-        var picture = new byte[(int)requestedSize];
-        BinaryPrimitives.WriteUInt64LittleEndian(picture, requestedSize);
-        picture[0x08] = 1;
-        BinaryPrimitives.WriteUInt64LittleEndian(picture.AsSpan(0x10), decodedFrame.Pts);
-        BinaryPrimitives.WriteUInt64LittleEndian(picture.AsSpan(0x18), decodedFrame.Dts);
-        BinaryPrimitives.WriteUInt64LittleEndian(picture.AsSpan(0x20), decodedFrame.AttachedData);
-        picture[0x28] = decodedFrame.KeyFrame ? (byte)1 : (byte)0;
-        picture[0x29] = (byte)Math.Min(decodedFrame.Profile, byte.MaxValue);
-        picture[0x2A] = (byte)Math.Min(decodedFrame.Level, byte.MaxValue);
-        BinaryPrimitives.WriteUInt32LittleEndian(
-            picture.AsSpan(0x2C), (decodedFrame.Width + 15u) / 16u - 1u);
-        BinaryPrimitives.WriteUInt32LittleEndian(
-            picture.AsSpan(0x30), (decodedFrame.Height + 15u) / 16u - 1u);
-        picture[0x34] = 1;
-        picture[0x4E] = 1;
-        picture[0x4F] = 5;
+        var picture = BuildAvcPictureInfo(decodedFrame, (int)requestedSize);
         if (!ctx.Memory.TryWrite(firstPictureInfoAddress, picture))
         {
             return SetReturn(ctx, VideodecErrorInvalidArg);
@@ -382,6 +367,28 @@ public static class Videodec2Exports
             $"picture_info buffer=0x{pixelsAddress:X16} " +
             $"pts=0x{decodedFrame.Pts:X16} size={requestedSize}");
         return SetReturn(ctx, Ok);
+    }
+
+    // The AVC picture info (0x68 bytes, or 0x78 with the trailing constraint flags) that Videodec2 and Vdecsw share.
+    internal static byte[] BuildAvcPictureInfo(Videodec2DecodedFrame decodedFrame, int size)
+    {
+        var picture = new byte[size];
+        BinaryPrimitives.WriteUInt64LittleEndian(picture, (ulong)size);
+        picture[0x08] = 1;
+        BinaryPrimitives.WriteUInt64LittleEndian(picture.AsSpan(0x10), decodedFrame.Pts);
+        BinaryPrimitives.WriteUInt64LittleEndian(picture.AsSpan(0x18), decodedFrame.Dts);
+        BinaryPrimitives.WriteUInt64LittleEndian(picture.AsSpan(0x20), decodedFrame.AttachedData);
+        picture[0x28] = decodedFrame.KeyFrame ? (byte)1 : (byte)0;
+        picture[0x29] = (byte)Math.Min(decodedFrame.Profile, byte.MaxValue);
+        picture[0x2A] = (byte)Math.Min(decodedFrame.Level, byte.MaxValue);
+        BinaryPrimitives.WriteUInt32LittleEndian(
+            picture.AsSpan(0x2C), (decodedFrame.Width + 15u) / 16u - 1u);
+        BinaryPrimitives.WriteUInt32LittleEndian(
+            picture.AsSpan(0x30), (decodedFrame.Height + 15u) / 16u - 1u);
+        picture[0x34] = 1;
+        picture[0x4E] = 1;
+        picture[0x4F] = 5;
+        return picture;
     }
 
     private static readonly byte[] NotAccepted = [0];

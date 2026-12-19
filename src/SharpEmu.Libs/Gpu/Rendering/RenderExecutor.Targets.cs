@@ -161,20 +161,29 @@ public sealed partial class RenderExecutor
         resolution.ColorCount = 0;
         for (var slot = 0u; slot < ContextRegisters.ColorTargetCount; slot++)
         {
-            if (slot != 0 && (context.RenderTargetMaskForSlot(slot) == 0 || context.ColorTargets[slot].BaseAddress == 0))
-            {
-                continue;
-            }
-
-            if (ColorTargetResolver.Resolve(context, slot, DrawLayerOffset, ignoreTargetMask: false, out var resolvedSlot) is not { } color)
-            {
-                continue;
-            }
-
-            if (PackedColorTarget.Select(color, _host.FormatSupport) is not { } attachment) continue;
+            if (!TryResolveColorTarget(context, slot, out var attachment, out var resolvedSlot)) continue;
             resolution.Colors[resolution.ColorCount] = attachment;
             resolution.ColorSlots[resolution.ColorCount++] = resolvedSlot;
         }
+    }
+
+    private bool TryResolveColorTarget(ContextRegisters context, uint slot, out ColorTargetResolution attachment, out uint resolvedSlot)
+    {
+        attachment = default;
+        resolvedSlot = 0;
+        if (slot != 0 && (context.RenderTargetMaskForSlot(slot) == 0 || context.ColorTargets[slot].BaseAddress == 0))
+        {
+            return false;
+        }
+
+        if (ColorTargetResolver.Resolve(context, slot, DrawLayerOffset, ignoreTargetMask: false, out resolvedSlot) is not { } color ||
+            PackedColorTarget.Select(color, _host.FormatSupport) is not { } selected)
+        {
+            return false;
+        }
+
+        attachment = selected;
+        return true;
     }
 
     private bool VertexStageWritesMemory(RegisterBanks banks, ref DrawState state)
@@ -218,6 +227,34 @@ public sealed partial class RenderExecutor
         record.ResolveSource = from;
         record.ResolveDestination = to;
         return true;
+    }
+
+    // An eliminate-fast-clear pass writes the clear color into every tile whose CMASK still says cleared. The pass itself
+    // records no draw: acquiring each bound target with a pending native clear applies that clear (ApplyNativeColorClear).
+    private void ResolveColorFastClearElimination(RegisterBanks banks, ResolvedDraw record)
+    {
+        if (banks.Context.ColorControl.Mode != ColorModeEliminateFastClear)
+        {
+            return;
+        }
+
+        var context = banks.Context;
+        ref var state = ref record.State;
+        for (var slot = 0u; slot < ContextRegisters.ColorTargetCount; slot++)
+        {
+            if (!TryResolveColorTarget(context, slot, out var resolution, out var resolvedSlot) ||
+                !resolution.Request.Description.Metadata.NativeColorClear)
+            {
+                continue;
+            }
+
+            state.Colors[(int)state.ColorCount++] = new ColorTargetState(in resolution, resolvedSlot, ResourceSlotIdentifier.Invalid);
+        }
+
+        if (state.ColorCount != 0)
+        {
+            record.Kind = ResolvedDrawKind.ColorFastClearElimination;
+        }
     }
 
     private bool TryResolveDepthStencilCopy(ContextRegisters context, ResolvedDraw record)

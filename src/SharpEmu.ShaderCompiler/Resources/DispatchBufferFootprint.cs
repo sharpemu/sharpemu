@@ -150,8 +150,9 @@ public static partial class DispatchBufferFootprint
     private static bool Scalar(State state, Gen5ShaderInstruction instruction)
     {
         var opcode = instruction.Opcode;
-        var a = instruction.Sources.Count > 0 ? state.Read(instruction.Sources[0]) : Word.Unknown;
-        var b = instruction.Sources.Count > 1 ? state.Read(instruction.Sources[1]) : Word.Unknown;
+        var wide = opcode.EndsWith("B64", StringComparison.Ordinal);
+        var a = instruction.Sources.Count > 0 ? state.Read(instruction.Sources[0], wide) : Word.Unknown;
+        var b = instruction.Sources.Count > 1 ? state.Read(instruction.Sources[1], wide) : Word.Unknown;
         if (instruction.Encoding == Gen5ShaderEncoding.Sopc)
         {
             var comparison = opcode switch
@@ -165,7 +166,7 @@ public static partial class DispatchBufferFootprint
         }
         if (instruction.Destinations is not [{ Kind: Gen5OperandKind.ScalarRegister } destination] || destination.Value >= 127)
             return false;
-        var width = opcode.EndsWith("B64", StringComparison.Ordinal) ? 2 : 1;
+        var width = wide ? 2 : 1;
         var oldCondition = state.Scc;
         // Read every source before writing an overlapping pair.
         var ah = instruction.Sources.Count > 0 ? state.High(instruction.Sources[0]) : Word.Unknown;
@@ -350,11 +351,12 @@ public static partial class DispatchBufferFootprint
             copy.S = (Word[])S.Clone(); copy.V = (Word[])V.Clone();
             return copy;
         }
-        public Word Read(Gen5Operand operand) => operand.Kind switch
+        public Word Read(Gen5Operand operand, bool wide = false) => operand.Kind switch
         {
             Gen5OperandKind.ScalarRegister when operand.Value < 128 => S[operand.Value],
             Gen5OperandKind.VectorRegister when operand.Value < 256 => V[operand.Value],
             Gen5OperandKind.LiteralConstant => Word.Of(operand.Value),
+            Gen5OperandKind.EncodedConstant when wide && Gen5InlineConstants.TryDecodeFloat64(operand.Value, out var bits) => Word.Of((uint)bits),
             Gen5OperandKind.EncodedConstant when Gen5InlineConstants.TryDecode(operand.Value, out var value) => Word.Of(value),
             _ => Word.Unknown,
         };
@@ -363,6 +365,7 @@ public static partial class DispatchBufferFootprint
             Gen5OperandKind.ScalarRegister when operand.Value < 127 => S[operand.Value + 1],
             Gen5OperandKind.EncodedConstant when operand.Value is >= 193 and <= 208 => Word.Of(uint.MaxValue),
             Gen5OperandKind.EncodedConstant when Gen5InlineConstants.IsAperture(operand.Value) => Word.Of((uint)(Gen5InlineConstants.DecodeAperture64(operand.Value) >> 32)),
+            Gen5OperandKind.EncodedConstant when Gen5InlineConstants.TryDecodeFloat64(operand.Value, out var bits) => Word.Of((uint)(bits >> 32)),
             Gen5OperandKind.EncodedConstant or Gen5OperandKind.LiteralConstant => Word.Of(0),
             _ => Word.Unknown,
         };

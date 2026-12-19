@@ -36,14 +36,17 @@ public sealed class GnmVideoOutResolutionTests : IDisposable
     }
 
     [Fact]
-    public void ResolutionExportIsRegisteredOnlyInGnmMode()
+    public void ResolutionExportHasSeparateGnmAndNativeHandlers()
     {
         var export = Assert.Single(GnmExportRegistry.CreateExports(), export => export.Nid == "6kPnj51T62Y");
         Assert.Equal("sceVideoOutGetResolutionStatus", export.Name);
         Assert.Equal("libSceVideoOut", export.LibraryName);
         Assert.Equal(Generation.Gen4, export.Target);
-        Assert.DoesNotContain(SharpEmu.Generated.SysAbiExportRegistry.CreateExports(Generation.Gen5),
+        var native = Assert.Single(SharpEmu.Generated.SysAbiExportRegistry.CreateExports(Generation.Gen5),
             export => export.Nid == "6kPnj51T62Y");
+        Assert.Equal(Generation.Gen5, native.Target);
+        Assert.Equal(typeof(VideoOutExports), native.Function.Method.DeclaringType);
+        Assert.Equal(nameof(VideoOutExports.VideoOutGetResolutionStatus), native.Function.Method.Name);
     }
 
     [Theory]

@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Collections;
 using SharpEmu.HLE;
 using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Gpu.GpuCommands;
@@ -13,6 +14,60 @@ namespace SharpEmu.Libs.Tests.VideoOut;
 
 public sealed partial class ShortSliceTests
 {
+    [Fact]
+    public void SuffixesReleasedByOneWriteReachWorkersInStreamOrder()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var presenter = new PresenterUnderTest(fixture.Vulkan!);
+        presenter.Run(() =>
+        {
+            using var cutter = new Cutter(presenter);
+            cutter.BindToPresenter();
+            var thread = presenter.GetField<object>("_commandThread");
+            var note = thread.GetType().GetMethod("NoteRestAfter")!;
+            cutter.Call(static () => { });
+            cutter.Call(static () => { });
+            for (var group = 0; group < 3; group++)
+            {
+                for (var i = 0; i < 17; i++) cutter.Add(group * 17 + i);
+                cutter.BetweenSegments(static () => { });
+            }
+
+            var slices = cutter.Cut();
+            // Three workers stop at their first draw, in a different order from the stream.
+            foreach (var index in new[] { 1, 0, 2 })
+            {
+                var slice = slices[index].Slice;
+                var type = slice.GetType();
+                Assert.True((bool)type.GetMethod("TryClaim")!.Invoke(slice, null)!);
+                var segmentType = type.GetField("Segments")!.FieldType.GetGenericArguments()[0];
+                var segment = Activator.CreateInstance(segmentType)!;
+                segmentType.GetField("SerialReason")!.SetValue(segment, "pending metadata write");
+                segmentType.GetField("StopsRecording")!.SetValue(segment, true);
+                var segments = type.GetField("Segments")!.GetValue(slice)!;
+                segments.GetType().GetMethod("Enqueue")!.Invoke(segments, [segment]);
+                type.GetField("Resume")!.SetValue(slice, 1);
+                note.Invoke(thread, [slice, 1L]);
+                slices[index].Done.Set();
+            }
+
+            var pool = presenter.GetField<object>("_workers");
+            var queue = (IEnumerable)pool.GetType().GetField("_urgent", PresenterUnderTest.InstanceMembers)!.GetValue(pool)!;
+            Assert.Equal(1, cutter.Run(1));
+            Assert.Empty(queue);
+            Assert.Equal(1, cutter.Run(1));
+            var starts = queue.Cast<object>().Select(slice =>
+            {
+                var items = (IList)slice.GetType().GetField("Items")!.GetValue(slice)!;
+                var item = items[0]!;
+                return ((Marker)item.GetType().GetField("Work")!.GetValue(item)!).Position;
+            });
+            Assert.Equal(new[] { 1, 18, 35 }, starts);
+            Assert.Equal(54, cutter.Run());
+            Assert.Equal(Enumerable.Range(0, 51), cutter.Executed);
+        });
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

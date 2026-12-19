@@ -242,7 +242,8 @@ public static partial class Gen5SpirvTranslator
                 instruction.Opcode is "BufferLoadDwordx2" or "BufferStoreDwordx2" &&
                 instruction.Control is Gen5BufferMemoryControl { Glc: true });
             _usesBufferQwordAtomics = request.SupportsBufferInt64Atomics && request.Program.Instructions.Any(static instruction =>
-                instruction.Opcode is "BufferAtomicSwapX2" or "BufferAtomicAndX2" or "BufferAtomicOrX2");
+                instruction.Opcode.StartsWith("BufferAtomic", StringComparison.Ordinal) &&
+                instruction.Opcode.EndsWith("X2", StringComparison.Ordinal));
             _stage = request.Stage switch
             {
                 ShaderStage.Vertex => Gen5SpirvStage.Vertex,
@@ -256,9 +257,15 @@ public static partial class Gen5SpirvTranslator
             _usesPixelValidMask =
                 _stage == Gen5SpirvStage.Pixel &&
                 request.Program.Instructions.Any(static instruction => instruction.Control is Gen5ExportControl { ValidMask: true });
+            // A pixel wave starts with only its covered lanes in EXEC. A helper invocation's memory atomic has no effect and
+            // returns an undefined value, so a helper kept in the entry EXEC can spin forever in a lock its atomic never takes.
             _pixelExecExcludesHelpers =
                 _stage == Gen5SpirvStage.Pixel && PixelLiveExec &&
-                request.Program.Instructions.Any(static instruction => instruction.Opcode is "DsAppend" or "DsConsume");
+                request.Program.Instructions.Any(static instruction => instruction.Opcode is "DsAppend" or "DsConsume" ||
+                    instruction.Opcode.StartsWith("ImageAtomic", StringComparison.Ordinal) ||
+                    instruction.Opcode.StartsWith("BufferAtomic", StringComparison.Ordinal) ||
+                    instruction.Opcode.StartsWith("GlobalAtomic", StringComparison.Ordinal) ||
+                    instruction.Opcode.StartsWith("FlatAtomic", StringComparison.Ordinal));
             _enableGraphicsSubgroupOperations = _stage is Gen5SpirvStage.Compute or Gen5SpirvStage.Mesh || request.EnableGraphicsSubgroupOperations;
             _graphicsPartialSubgroupLanes = request.GraphicsPartialSubgroupLanes;
             _waveLaneCount = request.WaveSize == 64 ? 64u : 32u;
@@ -1653,6 +1660,9 @@ public static partial class Gen5SpirvTranslator
             }
 
             uint? deviceAddress = null;
+            // The load reads its base and descriptor SGPRs before it writes any destination: s_load_dwordx2 s[8:9], s[8:9]
+            // takes both address dwords from the old pair. The destinations are written once every dword is read.
+            var loaded = new List<(uint Register, uint Value)>(instruction.Destinations.Count);
             for (var component = 0; component < instruction.Destinations.Count; component++)
             {
                 var destination = instruction.Destinations[component];
@@ -1764,7 +1774,12 @@ public static partial class Gen5SpirvTranslator
                     Store(keyScratch, value);
                 }
 
-                StoreS(destination.Value, value);
+                loaded.Add((destination.Value, value));
+            }
+
+            foreach (var (loadedRegister, loadedValue) in loaded)
+            {
+                StoreS(loadedRegister, loadedValue);
             }
 
             return true;

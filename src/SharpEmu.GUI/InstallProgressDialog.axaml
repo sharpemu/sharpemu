@@ -6,7 +6,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
 <local:SheetView xmlns="https://github.com/avaloniaui"
                  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
                  xmlns:local="clr-namespace:SharpEmu.GUI"
-                 x:Class="SharpEmu.GUI.UpscalerInstallDialog"
+                 x:Class="SharpEmu.GUI.InstallProgressDialog"
                  SheetWidth="560">
   <StackPanel Margin="28" Spacing="12">
     <TextBlock x:Name="HeadingText" FontSize="20" FontWeight="Bold" TextWrapping="Wrap" />

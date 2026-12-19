@@ -59,6 +59,20 @@ public sealed class Gen5ShaderAtomicDecodeTests
     }
 
     [Fact]
+    public void BufferAtomicUminX2_UsesTwoDataRegisters()
+    {
+        // BUFFER_ATOMIC_UMIN_X2 v[1:2], off, s[0:3], 128 glc
+        var instruction = DecodeSingle(0xE1584000, 0x80000100);
+
+        Assert.Equal("BufferAtomicUminX2", instruction.Opcode);
+        var control = Assert.IsType<Gen5BufferMemoryControl>(instruction.Control);
+        Assert.Equal(2u, control.DwordCount);
+        Assert.Equal(
+            new[] { Gen5Operand.Vector(1), Gen5Operand.Vector(2) },
+            instruction.Destinations);
+    }
+
+    [Fact]
     public void BufferAtomicOrX2_UsesTwoDataRegisters()
     {
         // BUFFER_ATOMIC_OR_X2 v[1:2], off, s[0:3], 128 glc
@@ -301,6 +315,19 @@ public sealed class Gen5ShaderAtomicDecodeTests
         var instruction = DecodeSingle(0x7E027302);
 
         Assert.Equal("VFfbhU32", instruction.Opcode);
+        Assert.Equal(new[] { Gen5Operand.Vector(2) }, instruction.Sources);
+        Assert.Equal(new[] { Gen5Operand.Vector(1) }, instruction.Destinations);
+    }
+
+    [Theory]
+    [InlineData(0x7E027F02u, "VFrexpExpI32F32")]
+    [InlineData(0x7E028102u, "VFrexpMantF32")]
+    public void VFrexpF32_DecodesVop1Opcodes3FAnd40(uint word, string opcode)
+    {
+        // V_FREXP_EXP_I32_F32 / V_FREXP_MANT_F32 v1, v2 (Rayman Legends compute program 0x5F6FD6866BCFE315).
+        var instruction = DecodeSingle(word);
+
+        Assert.Equal(opcode, instruction.Opcode);
         Assert.Equal(new[] { Gen5Operand.Vector(2) }, instruction.Sources);
         Assert.Equal(new[] { Gen5Operand.Vector(1) }, instruction.Destinations);
     }

@@ -31,12 +31,15 @@ Logs can contain game data. Keep them private.
 
 ## Combined probes
 
-Multiple native modes can run together. When two or more modes are enabled,
-set a separate address pair for each mode. For example, schema-walk mode uses
-`SHARPEMU_TRACE_NATIVE_SCHEMA_WALK_ENTRY_ADDRESS` and
-`SHARPEMU_TRACE_NATIVE_SCHEMA_WALK_RETURN_ADDRESS`. Replace `SCHEMA_WALK`
-with `ASSET_READ`, `OBJECT_REFERENCE`, or `SERIALIZATION` for the other modes.
-The shared ENTRY_ADDRESS and RETURN_ADDRESS settings apply only to a single mode.
+When two or more modes are enabled, set an entry and return address for each
+enabled mode. A single mode uses the shared address variables above.
+
+| Mode | Entry address | Return address |
+| --- | --- | --- |
+| Serialization | `SHARPEMU_TRACE_NATIVE_SERIALIZATION_ENTRY_ADDRESS` | `SHARPEMU_TRACE_NATIVE_SERIALIZATION_RETURN_ADDRESS` |
+| Object reference | `SHARPEMU_TRACE_NATIVE_OBJECT_REFERENCE_ENTRY_ADDRESS` | `SHARPEMU_TRACE_NATIVE_OBJECT_REFERENCE_RETURN_ADDRESS` |
+| Asset read | `SHARPEMU_TRACE_NATIVE_ASSET_READ_ENTRY_ADDRESS` | `SHARPEMU_TRACE_NATIVE_ASSET_READ_RETURN_ADDRESS` |
+| Schema walk | `SHARPEMU_TRACE_NATIVE_SCHEMA_WALK_ENTRY_ADDRESS` | `SHARPEMU_TRACE_NATIVE_SCHEMA_WALK_RETURN_ADDRESS` |
 
 All instructions are checked before any breakpoint is written. Probes at the same
 address share one breakpoint if their displaced instructions agree. Partial

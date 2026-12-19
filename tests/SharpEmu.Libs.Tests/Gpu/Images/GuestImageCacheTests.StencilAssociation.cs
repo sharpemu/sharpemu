@@ -105,6 +105,79 @@ public sealed partial class GuestImageCacheTests
         _vulkan.AssertNoValidationMessages();
     }
 
+    // A depth/stencil target whose draws neither test nor write stencil leaves the plane's memory to the guest. A colour texture
+    // the title keeps there stays its own image, whichever of the two was made first, and its bindings are not led to the depth image.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void StencilAssociation_UnusedStencilLeavesAColorTextureOverThePlaneAlone(bool textureFirst)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var depthAddress = address + 0xc000;
+        var planeAddress = address + 0xd000;
+        byte[] texels = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0, 0xf0, 0xff];
+        harness.Write(depthAddress, Bytes(0.5f, 0.5f, 0.5f, 0.5f));
+        harness.Write(planeAddress, texels);
+
+        var texture = LinearRequest(planeAddress, 16, Format.R8G8B8A8Srgb, GuestPixelFormat.Bits8_8_8_8Srgb,
+            GuestImageType.Color2D, new Extent3D(4, 1, 1), 1, 4, 1);
+        var textureId = textureFirst ? harness.Acquire(ref texture) : default;
+        harness.Finish();
+
+        var depth = AsDepthTarget(LinearRequest(depthAddress, 16, Format.D32SfloatS8Uint,
+            GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new Extent3D(4, 1, 1), 1, 4, 1), Format.D32SfloatS8Uint);
+        depth.Description.Stencil = new GuestSpan(planeAddress, 16);
+        depth.View = depth.View with { Aspect = ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit };
+        var depthId = harness.AcquireDepth(ref depth, new DepthTargetUse(ImageAspectFlags.DepthBit, false));
+        harness.Finish();
+
+        Assert.False(harness.ProxyAt(planeAddress, 16).IsValid);
+        if (!textureFirst) textureId = harness.Acquire(ref texture);
+        var found = harness.Find(ref texture);
+        Assert.Equal(textureId, found);
+        Assert.NotEqual(depthId, found);
+        Assert.False(harness.Image(found).DepthOwner.IsValid);
+        Assert.False(harness.Image(found).Description.IsDepth);
+        Assert.Equal(Format.R8G8B8A8Srgb, harness.Image(found).Backing.Format);
+        var resolution = new TextureRequestResolution(texture, false, Format.R8G8B8A8Srgb, 0);
+        Assert.Equal(found, ImageRequestBuilders.ValidateTextureOwner(harness.Images, found, resolution));
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
+    // Stencil use claims the plane: a stencil test alone reads it, so the record holds the guest's bytes either way.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void StencilAssociation_UsedStencilClaimsThePlane(bool stencilWrite)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var depthAddress = address + 0xc000;
+        var planeAddress = address + 0xd000;
+        byte[] plane = [0x01, 0x02, 0x03, 0x04];
+        harness.Write(depthAddress, Bytes(0.5f, 0.5f, 0.5f, 0.5f));
+        harness.Write(planeAddress, plane);
+
+        var depth = AsDepthTarget(LinearRequest(depthAddress, 16, Format.D32SfloatS8Uint,
+            GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new Extent3D(4, 1, 1), 1, 4, 1), Format.D32SfloatS8Uint);
+        depth.Description.Stencil = new GuestSpan(planeAddress, 4);
+        depth.View = depth.View with { Aspect = ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit };
+        var use = new DepthTargetUse(stencilWrite ? ImageAspectFlags.StencilBit : ImageAspectFlags.None, true);
+        var depthId = harness.AcquireDepth(ref depth, use);
+        harness.Finish();
+
+        var record = harness.ProxyAt(planeAddress, 4);
+        Assert.True(record.IsValid);
+        Assert.Equal(depthId, harness.Image(record).DepthOwner);
+        Assert.Equal(plane, harness.ReadImageBytes(harness.Image(depthId), ImageAspectFlags.StencilBit)[..4]);
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
     // An ordinary image the guest makes over the plane's memory after the depth image took the plane holds the guest's
     // older bytes. Finding the attachment again keeps the depth image's own plane record, so it neither adopts that image
     // nor restores its bytes over the stencil the GPU wrote.
@@ -913,5 +986,44 @@ public sealed partial class GuestImageCacheTests
         Assert.False(harness.Images.TryFindStencilOwner(new GuestSpan(aAddress, 4), out _));
         Assert.Equal(new byte[] { 0x01, 0x02, 0x03, 0x04 }, ReadPlane(harness, aAddress));
         harness.Shutdown();
+    }
+
+    // A depth buffer bound again with another stencil plane keeps the stencil it held for the former plane as an image of
+    // its own: a view of the former plane reads that image, not the depth image whose stencil is now the other plane.
+    [Fact]
+    public void StencilAssociation_KeepsTheFormerPlaneWhenTheStencilMoves()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var depthAddress = address + 0xc000;
+        var aAddress = address + 0xd000;
+        var bAddress = address + 0xe000;
+        byte[] a = [0x08, 0x08, 0x02, 0x00];
+        byte[] b = [0x01, 0x40, 0x41, 0x7f];
+        harness.Write(depthAddress, Bytes(0.75f, 0.75f, 0.75f, 0.75f));
+        harness.Write(aAddress, a);
+        harness.Write(bAddress, b);
+        var depth = AsDepthTarget(LinearRequest(depthAddress, 16, Format.D32SfloatS8Uint,
+            GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new Extent3D(4, 1, 1), 1, 4, 1), Format.D32SfloatS8Uint);
+        depth.View = depth.View with { Aspect = ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit };
+        depth.Description.Stencil = new GuestSpan(aAddress, 4);
+        var depthId = harness.Acquire(ref depth);
+        harness.MarkGpuWritten(depthId);
+
+        depth.Description.Stencil = new GuestSpan(bAddress, 4);
+        Assert.Equal(depthId, harness.Acquire(ref depth));
+        harness.Finish();
+        Assert.Equal(b, harness.ReadImageBytes(harness.Image(depthId), ImageAspectFlags.StencilBit)[..4]);
+        Assert.False(harness.ProxyAt(aAddress, 4).IsValid);
+
+        var former = LinearRequest(aAddress, 4, Format.R8Uint, GuestPixelFormat.Bits8UInt,
+            GuestImageType.Color2D, new Extent3D(4, 1, 1), 1, 1, 1);
+        var formerId = harness.Acquire(ref former);
+        Assert.NotEqual(depthId, formerId);
+        Assert.False(harness.Image(formerId).DepthOwner.IsValid);
+        Assert.Equal(a, harness.ReadImageBytes(harness.Image(formerId)));
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
     }
 }

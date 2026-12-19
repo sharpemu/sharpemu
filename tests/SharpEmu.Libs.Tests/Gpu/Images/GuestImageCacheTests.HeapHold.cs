@@ -131,6 +131,44 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    // The heap's record scan makes an image only of a T# whose texels the upload can read. An image from level 0 reads
+    // its whole range, so a mapped first page is not enough (Rayman Legends Retold: a 512x512 texture whose last half
+    // was unmapped failed its upload); a streamed texture reads only the prefix of its resident levels.
+    [Fact]
+    public void AnImageIsMadeOnlyOfATextureWhoseReadBytesAreMapped()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(65536, ReadWrite);
+
+        Assert.True(harness.Images.CanMakeImageOf(GrowthRequest(address, 1, GuestTileMode.Linear)));
+        var partlyMapped = GrowthRequest(address, 2, GuestTileMode.Linear);
+        Assert.False(harness.Images.CanMakeImageOf(partlyMapped));
+        partlyMapped.Description.FirstLevel = 1;
+        Assert.True(harness.Images.CanMakeImageOf(partlyMapped));
+        harness.Shutdown();
+    }
+
+    // Rayman Legends Retold unmaps a texture's pages one by one and leaves its T# in the bindless heap: a heap element
+    // whose texels are only partly mapped is no image until the guest maps them again.
+    [Fact]
+    public void ATextureWhoseLaterPagesTheGuestUnmapsHoldsNoMappedTexels()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        Assert.True(harness.Granularity <= 65536);
+        var address = harness.MapBacked(2 * 65536, ReadWrite);
+        var texture = GrowthRequest(address, 2, GuestTileMode.Linear);
+        Assert.True(harness.Images.HoldsMappedTexels(texture.Description));
+
+        harness.Gpu.Unregister(address + 65536, 65536);
+        Assert.True(harness.Memory.TryUnmapBacked(address + 65536, 65536));
+        Assert.False(harness.Images.HoldsMappedTexels(texture.Description));
+        texture.Description.FirstLevel = 1;
+        Assert.True(harness.Images.HoldsMappedTexels(texture.Description));
+        harness.Shutdown();
+    }
+
     // An image deleted while the bindless heap names its view keeps its memory through completed ticks and is freed
     // after the tick in which the heap lets go of it; an image the heap does not name is freed after its tick.
     [Fact]

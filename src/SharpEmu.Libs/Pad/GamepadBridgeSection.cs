@@ -36,21 +36,7 @@ internal sealed unsafe class GamepadBridgeSection : IDisposable
     /// <summary>A zeroed, initialized section; its handle is not inheritable until the launcher opens an InheritScope.</summary>
     public static GamepadBridgeSection Create()
     {
-        var attributes = new SecurityAttributes { Size = sizeof(SecurityAttributes), InheritHandle = 0 };
-        var handle = CreateFileMappingW(InvalidHandleValue, ref attributes, PageReadWrite, 0, GamepadBridgeMemory.Size, null);
-        if (handle == 0)
-        {
-            throw new InvalidOperationException($"Could not create the gamepad bridge section (Win32 error {Marshal.GetLastWin32Error()}).");
-        }
-
-        var view = (byte*)MapViewOfFile(handle, FileMapAllAccess, 0, 0, GamepadBridgeMemory.Size);
-        if (view is null)
-        {
-            var error = Marshal.GetLastWin32Error();
-            CloseHandle(handle);
-            throw new InvalidOperationException($"Could not map the gamepad bridge section (Win32 error {error}).");
-        }
-
+        var view = CreateView(GamepadBridgeMemory.Size, "the gamepad bridge section", out var handle);
         var section = new GamepadBridgeSection(handle, view, ownsHandle: true);
         section.Memory.Initialize();
         return section;
@@ -59,7 +45,7 @@ internal sealed unsafe class GamepadBridgeSection : IDisposable
     /// <summary>Maps the section behind an inherited handle; the handle stays the process's own and is not closed.</summary>
     public static GamepadBridgeSection? Open(nint handle)
     {
-        var view = (byte*)MapViewOfFile(handle, FileMapAllAccess, 0, 0, GamepadBridgeMemory.Size);
+        var view = OpenView(handle, GamepadBridgeMemory.Size);
         if (view is null)
         {
             return null;
@@ -77,16 +63,43 @@ internal sealed unsafe class GamepadBridgeSection : IDisposable
 
     public void Dispose()
     {
-        if (_view is not null)
+        Release(_view, _handle);
+        _view = null;
+        _handle = 0;
+    }
+
+    internal static byte* CreateView(int size, string description, out nint handle)
+    {
+        var attributes = new SecurityAttributes { Size = sizeof(SecurityAttributes), InheritHandle = 0 };
+        handle = CreateFileMappingW(InvalidHandleValue, ref attributes, PageReadWrite, 0, (uint)size, null);
+        if (handle == 0)
         {
-            UnmapViewOfFile((nint)_view);
-            _view = null;
+            throw new InvalidOperationException($"Could not create {description} (Win32 error {Marshal.GetLastWin32Error()}).");
         }
 
-        if (_handle != 0)
+        var view = (byte*)MapViewOfFile(handle, FileMapAllAccess, 0, 0, (nuint)size);
+        if (view is null)
         {
-            CloseHandle(_handle);
-            _handle = 0;
+            var error = Marshal.GetLastWin32Error();
+            CloseHandle(handle);
+            throw new InvalidOperationException($"Could not map {description} (Win32 error {error}).");
+        }
+
+        return view;
+    }
+
+    internal static byte* OpenView(nint handle, int size) => (byte*)MapViewOfFile(handle, FileMapAllAccess, 0, 0, (nuint)size);
+
+    internal static void Release(byte* view, nint ownedHandle)
+    {
+        if (view is not null)
+        {
+            UnmapViewOfFile((nint)view);
+        }
+
+        if (ownedHandle != 0)
+        {
+            CloseHandle(ownedHandle);
         }
     }
 

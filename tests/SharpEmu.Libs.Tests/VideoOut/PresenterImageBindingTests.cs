@@ -441,7 +441,8 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
                 var target = new GuestDepthTarget(depthAddress, depthAddress, 64, 64, 3, 0, 1f, false,
                     Registers: RegisterWords.Depth(depthAddress, 64, 64, stencilBase: stencilAddress));
                 var depth = presenter.InvokeMethod("DiscoverDepthTarget", target)!;
-                presenter.InvokeMethod("AcquireDepthAttachment", depth, GuestDepthState.Default);
+                // The bind tests stencil, so the depth target claims the plane (a bind that leaves stencil alone does not).
+                presenter.InvokeMethod("AcquireDepthAttachment", depth, GuestDepthState.Default with { StencilTestEnable = true });
                 return depth;
             }
 
@@ -552,7 +553,8 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
             var target = new GuestDepthTarget(region, region, 64, 64, 3, 0, 1f, false,
                 Registers: RegisterWords.Depth(region, 64, 64, stencilBase: stencilAddress));
             var depth = presenter.InvokeMethod("DiscoverDepthTarget", target)!;
-            presenter.InvokeMethod("AcquireDepthAttachment", depth, GuestDepthState.Default);
+            // The bind tests stencil, so the depth target claims the plane (a bind that leaves stencil alone does not).
+            presenter.InvokeMethod("AcquireDepthAttachment", depth, GuestDepthState.Default with { StencilTestEnable = true });
             image = (CachedImage)GetFieldValue(depth, "Image");
             presenter.RenderHost.ResetBindings();
 
@@ -622,7 +624,8 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
             var target = new GuestDepthTarget(region, region, 64, 64, 3, 0, 1f, false,
                 Registers: RegisterWords.Depth(region, 64, 64, stencilBase: stencilAddress) with { DepthView = (layers - 1) << 13 });
             var depth = presenter.InvokeMethod("DiscoverDepthTarget", target)!;
-            presenter.InvokeMethod("AcquireDepthAttachment", depth, GuestDepthState.Default);
+            // The bind tests stencil, so the depth target claims the plane (a bind that leaves stencil alone does not).
+            presenter.InvokeMethod("AcquireDepthAttachment", depth, GuestDepthState.Default with { StencilTestEnable = true });
             attachment = (CachedImage)GetFieldValue(depth, "Image");
             var range = new ImageSubresourceRange(ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit, 0, 1, 0, layers);
             var initial = new ClearDepthStencilValue(0.25f, 0x37);

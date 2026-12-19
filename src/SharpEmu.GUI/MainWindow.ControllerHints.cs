@@ -33,6 +33,8 @@ public partial class MainWindow
         Launch,
         Choices,
         Trophies,
+        Binding,
+        InputTest,
     }
 
     private void SetGamepadConnected(bool connected, HostGamepadType type = HostGamepadType.Generic)
@@ -84,6 +86,11 @@ public partial class MainWindow
             return HintContext.Choices;
         }
 
+        if (_inputTest is not null)
+        {
+            return HintContext.InputTest;
+        }
+
         if (Sheets.Top is not null)
         {
             return HintContext.Sheet;
@@ -96,8 +103,8 @@ public partial class MainWindow
                 return HintContext.Launch;
             }
 
-            return focused is Button button && button.Classes.Contains("optionsNav")
-                ? HintContext.Menu
+            return focused is Button button && button.Classes.Contains("optionsNav") ? HintContext.Menu
+                : IsControllerBindingFocused(focused) ? HintContext.Binding
                 : HintContext.Content;
         }
 
@@ -145,6 +152,14 @@ public partial class MainWindow
                 items.Add(HintItem(PadSymbol.Cross, Hint("Change")));
                 items.Add(HintItem(PadSymbol.Circle, Hint("Back")));
                 break;
+            case HintContext.Binding:
+                items.Add(HintItem(PadSymbol.Cross, Hint("Change")));
+                items.Add(HintItem(PadSymbol.Square, Hint("Clear")));
+                items.Add(HintItem(PadSymbol.Circle, Hint("Back")));
+                break;
+            case HintContext.InputTest:
+                items.Add(HintItem(PadSymbol.Circle, Hint("HoldToStop")));
+                break;
             case HintContext.Sheet:
                 items.Add(HintItem(PadSymbol.Cross, Hint("Select")));
                 items.Add(HintItem(PadSymbol.Circle, Hint("Close")));
@@ -163,7 +178,7 @@ public partial class MainWindow
                 break;
         }
 
-        if (context is not (HintContext.Choices or HintContext.Sheet))
+        if (context is not (HintContext.Choices or HintContext.Sheet or HintContext.InputTest))
         {
             items.Add(ShoulderHintItem(Hint("SwitchPage")));
         }

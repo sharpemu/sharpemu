@@ -22,6 +22,8 @@ public readonly struct SharpEmuRuntimeOptions
 
     public string? ModsDirectory { get; init; }
 
+    public bool DisableHomebrew { get; init; }
+
     /// <summary>
     /// An optional debugger to attach to guest execution. Flows through to
     /// <see cref="CpuExecutionOptions.DebugHook"/>. Null (the default) runs with

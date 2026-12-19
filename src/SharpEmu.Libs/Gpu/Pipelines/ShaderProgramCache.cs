@@ -49,6 +49,7 @@ public sealed class StageCompileOptions
     public bool PixelPerPixelSampleInputs { get; init; }
     // The sample-0 interpolation of the draw's sample inputs (PixelSampleZero); zero reads them at the pixel center.
     public ulong PixelSampleZeroState { get; init; }
+    internal bool PixelProvokingVertexLast { get; init; }
     public ComputeInputInfo? ComputeInfo { get; init; }
     public Gen5ComputeSystemRegisters? ComputeSystemRegisters { get; init; }
     public DispatchBufferFootprint.Dispatch? ComputeDispatch { get; init; }
@@ -183,6 +184,7 @@ internal sealed class ProgramSourceEntry
     public (ShaderProgram Handle, ShaderStageResources Stage)? PendingPipeline { get; set; }
     public ConstantFill? ConstantFill { get; init; }
     public BoundedFill? BoundedFill { get; init; }
+    public HtileMaskShader? HtileMaskShader { get; init; }
     public BoundedCopy? BoundedCopy { get; init; }
     public HtileMaskedFill? HtileMaskedFill { get; init; }
     public bool StoresUniformValues { get; init; }
@@ -1760,6 +1762,7 @@ internal sealed partial class ShaderProgramCache
     // Marks the static state of a pixel program translated to shade once per pixel (mixed attachment samples).
     private const uint PerPixelSampleInputsIdentity = 0x5050534Du;
     private const uint SampleZeroIdentity = 0x535A4C30u;
+    private const uint LastProvokingVertexIdentity = 0x50564C31u;
 
     private static void BuildStaticState(ShaderStage stage, StageCompileOptions options) => BuildStaticState(stage, options, StaticState);
 
@@ -1791,6 +1794,7 @@ internal sealed partial class ShaderProgramCache
                     state.Add((uint)options.PixelSampleZeroState);
                     state.Add((uint)(options.PixelSampleZeroState >> 32));
                 }
+                if (options.PixelProvokingVertexLast) state.Add(LastProvokingVertexIdentity);
                 break;
             case ShaderStage.Mesh:
                 StageStaticKey.Build(options.MeshInfo ?? throw new ArgumentException("The mesh lookup has no mesh input info."), options.RequiredVertexOutputCount, state);
@@ -1977,6 +1981,7 @@ internal sealed partial class ShaderProgramCache
             HasShaderCalls = program.Instructions.Any(instruction => instruction.Opcode == "SSwappcB64"),
             ConstantFill = source.Stage == ShaderStage.Compute ? ConstantFillDetector.Detect(program) : null,
             BoundedFill = source.Stage == ShaderStage.Compute ? BoundedFillDetector.Detect(program) : null,
+            HtileMaskShader = source.Stage == ShaderStage.Compute && source.Registered.Frontend is null ? HtileMaskShader.Detect(program) : null,
             BoundedCopy = source.Stage == ShaderStage.Compute ? BoundedFillDetector.DetectCopy(program, source.Hash) : null,
             HtileMaskedFill = source.Stage == ShaderStage.Compute ? HtileMaskedFillDetector.Detect(program) : null,
             StoresUniformValues = source.Stage == ShaderStage.Compute && GuardedStoreDetector.StoresOnlyUniformValues(program),
@@ -2162,11 +2167,12 @@ internal sealed partial class ShaderProgramCache
         var usesBufferLengths = source.Registered.Frontend?.RequiresExplicitBufferLengths ?? false;
         var tessellationHull = options.TessellationHull;
         var usesTessellationData = options.Tessellation is not null || tessellationHull is not null;
+        var tableBlocks = UsesComputeTableBlock(plan, _host.TableBlocks);
         _pendingTranslations[source.Hash] = new(entry, plan, specialization, pushDataCursor, Task.Run(() =>
         {
             var resources = ResourceMaterializer.ApplyTo(plan, specialization);
             var layout = AllocateLayout(program, plan, resources, userDataBase, userDataCount, pushDataCursor, info.DispatchThreadDimensions,
-                usesBufferLengths: usesBufferLengths, usesTessellationData: usesTessellationData,
+                usesBufferLengths: usesBufferLengths, usesTessellationData: usesTessellationData, tableBlocks: tableBlocks,
                 usesLocalDataShareSpill: SpillsLocalDataShare(info, tessellationHull, _host.MaxComputeSharedMemoryBytes, wave64Native, subgroup32));
             var request = BuildComputeRequest(plan, resources, layout, info, systemRegisters, sharedInt64Atomics, execGuardElision,
                 signedZeroInfNanPreserve, wave64Native, subgroup32, imageInt64Atomics, bufferInt64Atomics: bufferInt64Atomics,
@@ -2180,9 +2186,26 @@ internal sealed partial class ShaderProgramCache
         throw new ShaderProgramPendingException();
     }
 
-    // Table blocks are for graphics stages: compute programs that read their buffers through them gave wrong results
-    // or stalled, so compute programs keep descriptor buffer bindings.
-    private bool UsesTableBlocks(ShaderStage stage) => UsesTableBlocks(_host, stage);
+    // A native compute program with a full-range V# can require more bytes than a Vulkan storage descriptor can expose.
+    // Use device addresses for that program's bindings. Ordinary compute keeps its descriptor bindings.
+    private static bool UsesComputeTableBlock(ShaderResourcePlan plan, bool supported)
+    {
+        if (!supported || plan.NormalizeBufferDescriptor is not null)
+        {
+            return false;
+        }
+
+        foreach (var buffer in plan.Info.Buffers)
+        {
+            var recordCount = plan.DescriptorSources[(int)buffer.Source].Dwords[2];
+            if (recordCount is { IsConstant: true, ConstantU32: uint.MaxValue })
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     private static bool UsesTableBlocks(IShaderPipelineHost host, ShaderStage stage) =>
         host.TableBlocks && stage is not (ShaderStage.Compute or ShaderStage.Mesh);
@@ -2215,7 +2238,7 @@ internal sealed partial class ShaderProgramCache
                 layout = AllocateLayout(program, plan, resources, source.UserDataBase, (uint)source.UserData.Length, pushDataCursor,
                     source.Stage == ShaderStage.Compute && options.ComputeInfo!.DispatchThreadDimensions,
                     usesMeshDrawParameters: source.Stage == ShaderStage.Mesh, pushDataAtTop: PushDataAtTop(source.Stage),
-                    tableBlocks: UsesTableBlocks(source.Stage),
+                    tableBlocks: source.Stage == ShaderStage.Compute ? UsesComputeTableBlock(plan, _host.TableBlocks) : UsesTableBlocks(_host, source.Stage),
                     usesBufferLengths: source.Registered.Frontend?.RequiresExplicitBufferLengths ?? false,
                     usesTessellationData: options.Tessellation is not null || options.TessellationHull is not null,
                     usesObjectId: source.Stage == ShaderStage.Pixel && options.PixelOutputs.Any(static output => output.ObjectId != Gen5PixelObjectId.None),
@@ -2400,6 +2423,7 @@ internal sealed partial class ShaderProgramCache
                     InputAddress = options.PixelInputAddress,
                     PerPixelSampleInputs = options.PixelPerPixelSampleInputs,
                     SampleZeroState = options.PixelSampleZeroState,
+                    ProvokingVertexLast = options.PixelProvokingVertexLast,
                     Specialization = (snapshot?.CompactImageSpecialization ?? specialization).Clone(),
                     DeviceRecordCounts = plan.DeviceRecordCounts is not null,
                     PreferHeapRecords = plan.PreferredHeapRecords,
@@ -2603,7 +2627,8 @@ internal sealed partial class ShaderProgramCache
                 info.Geometry.ProvokingVertex, info.Geometry.InputPrimitiveCountPerWorkgroup, info.Geometry.InputVertexCountPerWorkgroup,
                 info.Geometry.LocalDataShareDwords, info.Geometry.InputTriangleStrip, info.Execution.DeviceSubgroupLaneCount,
                 info.Geometry.InputPointList, info.Geometry.InputLineList, TaskLaunched: info.Geometry.TaskLaunched,
-                CullsByDegenerateIndices: degenerateCulledPrimitives),
+                CullsByDegenerateIndices: degenerateCulledPrimitives,
+                ExportRingItemSize: info.Geometry.ExportRingItemSize.GetValueOrDefault(4u)),
         };
     }
 
@@ -2640,6 +2665,7 @@ internal sealed partial class ShaderProgramCache
             PixelInputEnable = options.PixelInputEnable,
             PixelPerPixelSampleInputs = options.PixelPerPixelSampleInputs,
             PixelSampleZeroState = options.PixelSampleZeroState,
+            PixelProvokingVertexLast = options.PixelProvokingVertexLast,
             PixelFrontFaceAllBits = info.FrontFaceAllBits,
             PixelCustomInterpolationMask = info.CustomInterpolationMask,
             SupportsPerVertexPixelInputs = host.PerVertexPixelInputsSupported,
@@ -2818,7 +2844,7 @@ internal sealed partial class ShaderProgramCache
             var resources = ResourceMaterializer.ApplyTo(plan, specialization);
             layout = AllocateLayout(program, plan, resources, record.UserDataBase, record.UserDataCount, record.PushDataCursor,
                 record.Info.DispatchThreadDimensions, usesBufferLengths: frontend?.RequiresExplicitBufferLengths ?? false,
-                tableBlocks: tableBlocks, usesLocalDataShareSpill: SpillsLocalDataShare(record.Info, null, maxComputeSharedMemoryBytes,
+                tableBlocks: UsesComputeTableBlock(plan, tableBlocks), usesLocalDataShareSpill: SpillsLocalDataShare(record.Info, null, maxComputeSharedMemoryBytes,
                     hostWave64Supported, hostComputeSubgroup32));
             var request = BuildComputeRequest(plan, resources, layout, record.Info, record.SystemRegisters,
                 sharedInt64Atomics, execGuardElision, signedZeroInfNanPreserve, hostWave64Supported, hostComputeSubgroup32,
@@ -2969,6 +2995,7 @@ internal sealed partial class ShaderProgramCache
                 PixelInputAddress = record.InputAddress,
                 PixelPerPixelSampleInputs = record.PerPixelSampleInputs,
                 PixelSampleZeroState = record.SampleZeroState,
+                PixelProvokingVertexLast = record.ProvokingVertexLast,
             };
             var request = BuildPixelRequest(host, plan, resources, layout, options);
             var state = new List<uint>();
@@ -3202,6 +3229,7 @@ internal sealed partial class ShaderProgramCache
             UserDataCount = (uint)source.UserData.Length,
             ParameterExportMask = entry.Program.ParameterExportMask,
             InputLocationMask = inputLocationMask,
+            PixelProvokingVertexLast = request.PixelProvokingVertexLast,
             PixelColorExportMasks = entry.Program.PixelColorExportMasks,
             VertexOffsetScalarRegister = entry.EmbeddedFetch?.VertexOffsetScalarRegister ?? ShaderProgramInfo.NoScalarRegister,
             InstanceOffsetScalarRegister = entry.EmbeddedFetch?.InstanceOffsetScalarRegister ?? ShaderProgramInfo.NoScalarRegister,
@@ -3214,6 +3242,7 @@ internal sealed partial class ShaderProgramCache
             HasBitwiseExclusiveOr = entry.HasBitwiseExclusiveOr,
             ConstantFill = entry.ConstantFill,
             BoundedFill = entry.BoundedFill,
+            HtileMaskShader = entry.HtileMaskShader,
             BoundedCopy = entry.BoundedCopy,
             HtileMaskedFill = entry.HtileMaskedFill,
             StoresUniformValues = entry.StoresUniformValues,

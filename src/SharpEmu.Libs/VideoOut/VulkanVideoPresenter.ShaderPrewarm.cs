@@ -497,6 +497,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     fmaFloat16: _supportsFmaFloat16,
                     subgroupVotesAsBallots: _subgroupVotesAsBallots,
                     roundingModeRteFloat32: _supportsShaderRoundingModeRteFloat32,
+                    tableBlocks: ((IShaderPipelineHost)this).TableBlocks,
                     frontendOf: Agc.AgcExports.ShaderFrontendForDomain))
             {
                 NoteShaderPrewarmFailure("cs", record.Hash, record.Address, error);
@@ -668,6 +669,11 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private bool PrewarmGraphicsPipeline(PipelinePrewarmItem item, IGuestGpuBackend compiler)
         {
+            if (item.Record.StaticParameters.ProvokingVertexLast && !_supportsLastProvokingVertex)
+            {
+                return true;
+            }
+
             var vertex = PrewarmStageProgram(item.Vertex, compiler);
             var pixel = item.Pixel is { } pixelSource ? PrewarmStageProgram(pixelSource, compiler) : null;
             if (vertex is null || (item.Pixel is not null && pixel is null))

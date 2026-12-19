@@ -243,6 +243,25 @@ public sealed partial class Ngs2MixerTests : IDisposable
     }
 
     [Fact]
+    public void Ps4TitlesQueueBlocksInTheNarrowBlockLayout()
+    {
+        Setup(); Pcm(0, 8192, 16384, 24576);
+        var blocks = new byte[0x40];
+        U32(blocks, 0x00, 2); U32(blocks, 0x04, 4); U32(blocks, 0x08, 1); U32(blocks, 0x0C, 1); U32(blocks, 0x10, 1);
+        U32(blocks, 0x20, 6); U32(blocks, 0x24, 2); U32(blocks, 0x30, 1);
+        Write(Blocks, blocks);
+        Write(Params, Parameter(0x10000001, 32, data =>
+        {
+            U64(data, 8, Samples); U32(data, 20, 2); U64(data, 24, Blocks);
+        }));
+        var ps4 = new CpuContext(_memory, Generation.Gen4);
+        ps4[CpuRegister.Rdi] = _voice; ps4[CpuRegister.Rsi] = Params;
+        Assert.Equal(0, Ngs2Exports.Ngs2VoiceControl(ps4));
+        Play();
+        Assert.Equal(new[] { .5f, .5f, .5f, .5f, .75f, .75f, 0f, 0f }, Render());
+    }
+
+    [Fact]
     public void SamplerStateUsesAlignedCountersAfterTheBaseStateErrorCode()
     {
         Setup(); Pcm(8192, 8192, 8192, 8192, 16384, 16384, 16384, 16384);

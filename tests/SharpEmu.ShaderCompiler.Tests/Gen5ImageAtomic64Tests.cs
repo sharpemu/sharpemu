@@ -62,9 +62,47 @@ public sealed class Gen5ImageAtomic64Tests
         Assert.Contains("shaderImageInt64Atomics", error);
     }
 
-    private static byte[]? Compile(string opcode, uint dmask, ShaderStage stage, bool supportsImageInt64Atomics, out string error)
+    // A store to the texel a 64-bit atomic uses writes its two dwords through the same R64 image.
+    [Theory]
+    [InlineData(ShaderStage.Compute)]
+    [InlineData(ShaderStage.Pixel)]
+    public void AStoreToA64BitAtomicTexelWritesItsR64Image(ShaderStage stage)
     {
-        var program = Program(Image(0, opcode, 0, dmask: dmask, vectorAddress: 1), EndProgram(8));
+        var shader = Compile(
+            stage,
+            supportsImageInt64Atomics: true,
+            out var error,
+            Image(0, "ImageAtomicUmax", 0, dmask: 3u, vectorAddress: 1),
+            Image(8, "ImageStore", 0, dmask: 3u, vectorAddress: 1));
+
+        Assert.True(shader is not null, error);
+        var module = new SpirvModuleInspector(shader!);
+        Assert.Contains((ushort)SpirvOp.AtomicUMax, module.Opcodes);
+        Assert.Contains((ushort)SpirvOp.ImageWrite, module.Opcodes);
+        Assert.Contains((uint)SpirvCapability.Int64ImageExt, module.Capabilities);
+        Gen5MipStatisticsTests.ValidateWhenAvailable(shader!);
+    }
+
+    [Fact]
+    public void AStoreToA64BitAtomicTexelNeedsTheDeviceFeature()
+    {
+        var shader = Compile(
+            ShaderStage.Compute,
+            supportsImageInt64Atomics: false,
+            out var error,
+            Image(0, "ImageStore", 0, dmask: 3u, vectorAddress: 1),
+            Image(8, "ImageAtomicUmax", 0, dmask: 3u, vectorAddress: 1));
+
+        Assert.Null(shader);
+        Assert.Contains("shaderImageInt64Atomics", error);
+    }
+
+    private static byte[]? Compile(string opcode, uint dmask, ShaderStage stage, bool supportsImageInt64Atomics, out string error) =>
+        Compile(stage, supportsImageInt64Atomics, out error, Image(0, opcode, 0, dmask: dmask, vectorAddress: 1));
+
+    private static byte[]? Compile(ShaderStage stage, bool supportsImageInt64Atomics, out string error, params Gen5ShaderInstruction[] instructions)
+    {
+        var program = Program([.. instructions, EndProgram((uint)instructions.Length * 8)]);
         var (plan, resources, layout) = Prepare(program, stage);
         var request = new ShaderCompileRequest(plan, resources, layout)
         {

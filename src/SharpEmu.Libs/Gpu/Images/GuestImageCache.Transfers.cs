@@ -143,6 +143,7 @@ public sealed unsafe partial class GuestImageCache
         var guestLevels = info.FirstLevel + info.Resources.Levels;
         var rowPitch = direction == TransferDirection.Upload && role == ImageRole.Texture ? info.Pitch : 0u;
         plan.Layout = TextureTransferLayout.Compute(format, info.Extent.Width, info.Extent.Height, guestLevels, layers, info.TileMode, info.Data.Size, allowDepthTile, volume, owner, rowPitch);
+        plan.Layout.PipeBankXor = info.PipeBankXor;
         plan.Regions = plan.Layout.BuildCopies();
         if (info.IsDepth)
         {

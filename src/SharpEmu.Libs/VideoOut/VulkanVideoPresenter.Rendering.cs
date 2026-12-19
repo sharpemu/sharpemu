@@ -28,6 +28,7 @@ internal static unsafe partial class VulkanVideoPresenter
     private const string DepthClampControlExtensionName = "VK_EXT_depth_clamp_control";
     private const string DepthClipControlExtensionName = "VK_EXT_depth_clip_control";
     private const string DepthClipEnableExtensionName = "VK_EXT_depth_clip_enable";
+    private const string ProvokingVertexExtensionName = "VK_EXT_provoking_vertex";
     private const string ShaderObjectExtensionName = "VK_EXT_shader_object";
     private const string DepthRangeUnrestrictedExtensionName = "VK_EXT_depth_range_unrestricted";
     private const int DrawsPerBatch = 64;
@@ -50,6 +51,7 @@ internal static unsafe partial class VulkanVideoPresenter
         internal ExtColorWriteEnable? _colorWriteEnableApi;
         internal bool _supportsDepthClipControl;
         internal bool _supportsDepthClipEnable;
+        internal bool _supportsLastProvokingVertex;
         internal bool _supportsDepthRangeUnrestricted;
         internal bool _supportsGuestDepthClamp;
         internal ExtDepthClampControl? _depthClampControlApi;
@@ -297,6 +299,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         bool IRenderHost.SupportsNativeRectangles => _presenter._supportsFillRectangle || _presenter._supportsRectangleGeometry;
         bool IRenderHost.SupportsTessellation => _presenter._supportsTessellation;
+        bool IRenderHost.SupportsLastProvokingVertex => _presenter._supportsLastProvokingVertex;
         bool IRenderHost.SupportsShaderStencilExport => _presenter._supportsShaderStencilExport;
         bool IRenderHost.SupportsMixedAttachmentSamples => _presenter._supportsMixedAttachmentSamples;
 
@@ -345,25 +348,27 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         public ulong ClampMappedSize(ulong address, ulong size)
-            => ClampMappedSize(address, size, null, -1);
+            => ClampMappedSize(address, size, null, -1, out _);
 
         ulong IRenderHost.ClampMappedIndexSize(ulong address, ulong size)
         {
-            var mapped = ClampMappedSize(address, size, null, -1, allowUnmappedStart: true);
+            var mapped = ClampMappedSize(address, size, null, -1, out _, allowUnmappedStart: true);
             // CanRead can stop at a region boundary even when the next region is mapped.
             // Extend through adjacent regions until the first actual gap.
             while (mapped != 0 && mapped < size)
             {
-                var next = ClampMappedSize(address + mapped, size - mapped, null, -1, allowUnmappedStart: true);
+                var next = ClampMappedSize(address + mapped, size - mapped, null, -1, out _, allowUnmappedStart: true);
                 if (next == 0) break;
                 mapped += next;
             }
             return mapped;
         }
 
-        private ulong ClampMappedSize(ulong address, ulong size, PreparedStageBindings? prepared, int bufferIndex,
+        // sparse: the range was kept whole over unmapped pages and binds through a sparse arena (see GuestBufferCache.SparseSpans).
+        private ulong ClampMappedSize(ulong address, ulong size, PreparedStageBindings? prepared, int bufferIndex, out bool sparse,
             bool allowUnmappedStart = false)
         {
+            sparse = false;
             using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.BufferMappedRangeValidation);
             // A whole readable range is the common case and answers for its start too.
             var valid = address != 0 && size != 0 && size <= ulong.MaxValue - address;
@@ -399,7 +404,33 @@ internal static unsafe partial class VulkanVideoPresenter
                 throw SubmissionScheduler.Fatal($"The buffer range starts in unmapped memory: address=0x{address:X16} size=0x{size:X16}.{context}");
             }
 
-            // Keep the readable prefix only; a later mapping must not hide a gap.
+            // A raw read binding over a range mapped in pieces keeps its whole size: it binds one sparse arena where the
+            // mapped pages read their data and the pages between them read zeros (see GuestBufferCache.SparseSpans).
+            // The span comes from the kernel's mapping table, whose lock the render thread takes already; a recording worker
+            // leaves the range to it.
+            var candidate = prepared is not null && IsSparseCandidate(prepared.Resources.Info.Buffers[bufferIndex]);
+            if (candidate && _worker)
+            {
+                throw Serial("partly mapped buffer range", resumable: true);
+            }
+
+            if (candidate && _bufferCache.SparseBindingSize(address, size) is var kept and not 0)
+            {
+                if (RenderTrace.Enabled)
+                {
+                    RenderTrace.Write($"Kept a buffer range over unmapped pages in a sparse arena: address=0x{address:X16} size=0x{size:X16}");
+                }
+
+                sparse = true;
+                return kept;
+            }
+
+            return MappedPrefix(address, size);
+        }
+
+        // The mapped part of a range from its start, whose first byte is mapped; a later mapping must not hide a gap.
+        private ulong MappedPrefix(ulong address, ulong size)
+        {
             var clamped = 1UL;
             var rejectedSize = size;
             while (rejectedSize - clamped > 1)
@@ -422,6 +453,10 @@ internal static unsafe partial class VulkanVideoPresenter
 
             return clamped;
         }
+
+        // Only a storage buffer the shader reads raw: a written range would need its writes tracked across the unmapped pages, and
+        // a formatted one binds a texel view sized by element count.
+        private static bool IsSparseCandidate(SharpEmu.ShaderCompiler.Resources.BufferResource resource) => !resource.Written && !resource.Formatted;
 
         public ResourceSlotIdentifier FindAttachment(ref ImageRequest request, ref Extent2D extent, bool exactFormat)
         {
@@ -550,6 +585,11 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
+        // What the bind does to each aspect, from the draw's depth and stencil state: the stencil plane is claimed only by a bind that
+        // tests or writes stencil.
+        private static DepthTargetUse DepthUseOf(in DepthAttachmentState depth) =>
+            new(depth.Target.State.AttachmentWriteAspects(depth.Target.Target.Format), depth.Target.State.StencilTestEnabled);
+
         DepthAttachmentAcquisition IRenderHost.AcquireDepthAttachment(in DepthAttachmentState depth)
         {
             if (_worker)
@@ -565,8 +605,9 @@ internal static unsafe partial class VulkanVideoPresenter
 
             // The registers tell before the view whether the bind writes, the HTile clear state only after it (the view registers
             // the metadata). A bind that writes neither aspect leaves the write order alone (GuestImageCache.NewerKeptAlias).
-            var writes = depth.Target.State.AttachmentWriteAspects(resolution.Format) != ImageAspectFlags.None;
-            var view = _imageCache.AcquireDepthTargetView(depth.Image, resolution.Request, writes);
+            var use = DepthUseOf(in depth);
+            var writes = use.WritesAnyAspect;
+            var view = _imageCache.AcquireDepthTargetView(depth.Image, resolution.Request, use);
             EnsureBatchedGuestCommands();
             var layer = resolution.Request.View.BaseLayer;
             if (resolution.HasHtile && resolution.DepthClearEnabled && !_imageCache.ClearMetadata(resolution.HtileAddress))
@@ -590,8 +631,41 @@ internal static unsafe partial class VulkanVideoPresenter
                 _imageCache.NoteDepthClearValue(resolution.HtileAddress, depth.Target.State.DepthClearValue);
             }
 
+            if (HtileMarkOf(in depth, writes, out var mark))
+            {
+                _imageCache.MarkHtileStale(mark.Htile, mark.FirstLayer, mark.LayerCount, mark.Image, mark.SliceSize, mark.RangeSize,
+                    mark.DepthClear, mark.StencilClear);
+            }
+
             var image = _imageCache.GetImage(depth.Image);
             return new DepthAttachmentAcquisition(view, image.Backing.Samples, metadataClear);
+        }
+
+        // The host keeps depth uncompressed and writes no HTile; the words of a depth target it renders to are generated from the
+        // image when the guest reads them (GuestImageCache.PublishStaleHtiles). Multisampled targets and mips above 0 are not
+        // maintained and keep whatever the guest left in them.
+        private static bool HtileIsMaintained(in DepthTargetResolution resolution) =>
+            GuestImageCache.HtileIsMaintained(resolution.Samples, resolution.Request.View.BaseLevel) && resolution.HtileSize != 0;
+
+        private static ulong HtileSliceSize(in DepthTargetResolution resolution) =>
+            resolution.HtileSize / Math.Max(1u, resolution.Request.Description.Resources.Layers);
+
+        // What a bind that writes depth leaves stale. The render thread marks it as it records the bind, a worker records the
+        // mark for its segment's join (SliceRequests.HtileMarks): which slices are stale at the worker's time says nothing about
+        // the stream order, so a worker never consults the live state.
+        internal static bool HtileMarkOf(in DepthAttachmentState depth, bool writes, out SliceHtileMark mark)
+        {
+            var resolution = depth.Target.Target;
+            if (!resolution.HasHtile || !writes || !HtileIsMaintained(in resolution))
+            {
+                mark = default;
+                return false;
+            }
+
+            var view = resolution.Request.View;
+            mark = new SliceHtileMark(resolution.HtileAddress, view.BaseLayer, view.LayerCount, depth.Image, HtileSliceSize(in resolution),
+                resolution.HtileSize, depth.Target.State.DepthClearValue, depth.Target.State.StencilClearValue);
+            return true;
         }
 
         // The image transition ends the scope only when it records a barrier.
@@ -2378,6 +2452,23 @@ internal static unsafe partial class VulkanVideoPresenter
                 (Requests.GpuWordCopies ??= []).Add(new(destination, size));
             else if (_imageCache.MayOverlapMetadata(destination, size))
                 _imageCache.NoteMetadataBytesWritten(destination, size);
+        }
+
+        public void PrepareMaskedHtileDepthClear(ulong address, ulong size)
+        {
+            if (_worker)
+                throw Serial("masked HTile clear");
+
+            // The shader reads the old HTile words before replacing the depth bits.
+            _imageCache.PublishStaleHtiles(address, size);
+        }
+
+        public void NoteMaskedHtileDepthClear(ulong address, ulong size, float depth)
+        {
+            if (_worker)
+                throw Serial("masked HTile clear");
+
+            _imageCache.NoteMaskedHtileDepthClear(address, size, depth);
         }
 
         public void NoteWholeWrite(ulong address, ulong size)

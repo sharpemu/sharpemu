@@ -781,6 +781,40 @@ public sealed class Gen5MeshShaderTests
     }
 
     [Theory]
+    [InlineData(2u, false, false, false)]
+    [InlineData(3u, false, false, true)]
+    [InlineData(2u, true, false, true)]
+    [InlineData(2u, false, true, true)]
+    public void MeshBarrierSkipRequiresWorkgroupUniformInputsAndExclusiveEntry(uint countRegister,
+        bool overwriteUserFlag, bool enterFromEarlierBranch, bool usesDispatcher)
+    {
+        var program = ResourceTestProgram.Program(
+            enterFromEarlierBranch ? ResourceTestProgram.Branch(0, "SCbranchExecz", 5) : ResourceTestProgram.Nop(0),
+            overwriteUserFlag ? ResourceTestProgram.ReadFirstLane(4, 12, 5) : ResourceTestProgram.Nop(4),
+            ResourceTestProgram.Sop2(8, "SAndB32", 4, Gen5Operand.Scalar(countRegister), ResourceTestProgram.Operand(0x7C00_0000)),
+            ResourceTestProgram.Sop2(12, "SCselectB32", 5, ResourceTestProgram.Operand(11), ResourceTestProgram.Operand(0)),
+            ResourceTestProgram.Sop2(16, "SAndB32", 5, Gen5Operand.Scalar(12), Gen5Operand.Scalar(5)),
+            ResourceTestProgram.Branch(20, "SCbranchScc0", 2),
+            ResourceTestProgram.MoveScalar(24, 21, 1),
+            new Gen5ShaderInstruction(28, Gen5ShaderEncoding.Sopp, "SBarrier", [0], [], [], null),
+            ResourceTestProgram.MoveScalar(32, 21, 2),
+            ResourceTestProgram.EndProgram(36));
+        var (plan, resources, layout) = ResourceTestProgram.Prepare(program, ShaderStage.Mesh, userDataBase: 8, userDataCount: 8);
+        var request = new ShaderCompileRequest(plan, resources, layout)
+        {
+            WaveSize = 64, LocalSizeX = 128,
+            Mesh = new MeshShaderConfiguration(128, 128, 0, 42, 126, 0, DeviceSubgroupLaneCount: 32),
+        };
+
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var module = new SpirvModuleInspector(shader.Spirv);
+        Assert.Equal(usesDispatcher, module.Opcodes.Contains((ushort)SpirvOp.LoopMerge));
+        Assert.Equal(usesDispatcher, module.Opcodes.Contains((ushort)SpirvOp.AtomicOr));
+        Assert.Contains((ushort)SpirvOp.ControlBarrier, module.Opcodes);
+        ValidateWithInstalledSdk(shader.Spirv);
+    }
+
+    [Theory]
     [InlineData(false, 2)]
     [InlineData(true, 1)]
     public void MeshLoopsUseSeparateRegionsUnlessTheirRangesOverlap(bool overlapping, int expectedLoops)

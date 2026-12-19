@@ -125,7 +125,7 @@ public partial class MainWindow
 
     private async Task InstallUpscalerAsync(SuperResolutionBackend backend)
     {
-        if (_isRunning || !UpscalerInstaller.IsSupported || Sheets.Top is UpscalerInstallDialog)
+        if (_isRunning || !UpscalerInstaller.IsSupported || Sheets.Top is InstallProgressDialog)
         {
             return;
         }
@@ -137,7 +137,9 @@ public partial class MainWindow
             SuperResolutionBackend.Xess => ($"Intel XeSS SDK {XessRuntimeFiles.SdkVersion}", XessDirectory()),
             _ => throw new ArgumentOutOfRangeException(nameof(backend)),
         };
-        if (await Sheets.ShowAsync(new UpscalerInstallDialog(sdk, backend, destination)) is not true)
+        var dialog = new InstallProgressDialog(sdk, destination,
+            (progress, token) => UpscalerInstaller.InstallAsync(backend, destination, progress, token));
+        if (await Sheets.ShowAsync(dialog) is not true)
         {
             return;
         }

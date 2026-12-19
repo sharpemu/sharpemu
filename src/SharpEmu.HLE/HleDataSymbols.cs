@@ -12,6 +12,9 @@ public static class HleDataSymbols
     private const string ProgNameNid = "djxxOmW6-aw";
     private const string LibcNeedFlagNid = "P330P3dFF68";
     private const string LibcInternalNeedFlagNid = "ZT4ODD2Ts9o";
+    private const string EnvironNid = "+2thxYZ4syk";
+    private const string In6AddrAnyNid = "ZRAJo-A-ukc";
+    private const string GuestEnvironmentPrefix = "SHARPEMU_GUEST_ENV_";
     private const int ProgNameMaxBytes = 511;
     // Terminator canaries reserve the low byte as NUL. Keep the process data
     // symbol and every per-thread TLS copy byte-for-byte identical.
@@ -24,6 +27,8 @@ public static class HleDataSymbols
     private static readonly nint _argumentVectorAddress = Allocate(nint.Size * 2);
     private static readonly nint _libcNeedFlagAddress = Allocate(sizeof(uint));
     private static readonly nint _libcInternalNeedFlagAddress = Allocate(sizeof(uint));
+    private static readonly nint _environPointerAddress = Allocate(nint.Size);
+    private static readonly nint _in6AddrAnyAddress = Allocate(16);
     private static int _processArgumentCount;
     private static ulong _processArgumentVector;
 
@@ -48,6 +53,7 @@ public static class HleDataSymbols
         }
 
         ConfigureProcessImageName("eboot.bin");
+        ConfigureGuestEnvironment();
     }
 
     public static IEnumerable<string> EnumerateKnownNids()
@@ -56,6 +62,8 @@ public static class HleDataSymbols
         yield return ProgNameNid;
         yield return LibcNeedFlagNid;
         yield return LibcInternalNeedFlagNid;
+        yield return EnvironNid;
+        yield return In6AddrAnyNid;
     }
 
     public static int ProcessArgumentCount =>
@@ -115,6 +123,8 @@ public static class HleDataSymbols
             ProgNameNid => _progNamePointerAddress,
             LibcNeedFlagNid => _libcNeedFlagAddress,
             LibcInternalNeedFlagNid => _libcInternalNeedFlagAddress,
+            EnvironNid => _environPointerAddress,
+            In6AddrAnyNid => _in6AddrAnyAddress,
             _ => 0,
         };
 
@@ -126,6 +136,47 @@ public static class HleDataSymbols
 
         address = unchecked((ulong)pointer);
         return true;
+    }
+
+    private static void ConfigureGuestEnvironment()
+    {
+        if (_environPointerAddress == 0)
+        {
+            return;
+        }
+
+        var entries = new List<byte[]>();
+        foreach (System.Collections.DictionaryEntry entry in Environment.GetEnvironmentVariables())
+        {
+            if (entry.Key is string key &&
+                key.Length > GuestEnvironmentPrefix.Length &&
+                key.StartsWith(GuestEnvironmentPrefix, StringComparison.Ordinal) &&
+                entry.Value is string value)
+            {
+                entries.Add(Encoding.UTF8.GetBytes($"{key[GuestEnvironmentPrefix.Length..]}={value}\0"));
+            }
+        }
+
+        entries.Sort(static (left, right) => left.AsSpan().SequenceCompareTo(right));
+        var vector = Allocate(nint.Size * (entries.Count + 1));
+        if (vector == 0)
+        {
+            return;
+        }
+
+        for (var i = 0; i < entries.Count; i++)
+        {
+            var text = Allocate(entries[i].Length);
+            if (text == 0)
+            {
+                break;
+            }
+
+            Marshal.Copy(entries[i], 0, text, entries[i].Length);
+            WritePointer(IntPtr.Add(vector, i * nint.Size), text);
+        }
+
+        WritePointer(_environPointerAddress, vector);
     }
 
     private static nint Allocate(int size)

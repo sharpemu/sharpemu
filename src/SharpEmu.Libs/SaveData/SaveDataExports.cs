@@ -43,7 +43,8 @@ public static class SaveDataExports
     // Emulator guard against corrupt or misread sizes, not a platform limit.
     private const ulong SaveDataMemoryMaxSize = 64UL * 1024 * 1024;
     private static readonly object _stateGate = new();
-    private static readonly HashSet<int> _preparedTransactionResources = [];
+    private static readonly Dictionary<int, string> _preparedTransactionResources = [];
+    private const uint UmountModeCommit = 1u << 0;
     private static readonly HashSet<int> _transactionResources = [];
     private static int _nextTransactionResource = 1;
     private static string? _titleId;
@@ -427,14 +428,7 @@ public static class SaveDataExports
                     return SetReturn(ctx, (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
                 }
 
-                var metadata = SaveDataStorage.ReadMetadata(entry.SlotDir) with
-                {
-                    Title = ReadAsciiField(raw.Slice(0x00, 128)),
-                    SubTitle = ReadAsciiField(raw.Slice(0x80, 128)),
-                    Detail = ReadAsciiField(raw.Slice(0x100, 1024)),
-                    UserParam = BinaryPrimitives.ReadUInt32LittleEndian(raw[0x500..]),
-                };
-                SaveDataStorage.WriteMetadata(entry.SlotDir, metadata);
+                var metadata = WriteParamMetadata(entry.SlotDir, raw);
                 TraceSaveData($"set_param mount='{mountPoint}' title='{metadata.Title}'");
                 return SetReturn(ctx, 0);
             }
@@ -767,15 +761,39 @@ public static class SaveDataExports
         return SetReturn(ctx, 0);
     }
 
-    // ---- SaveDataMemory v1 aliases (identical arg layout to the v2 forms) ----
+    // ---- SaveDataMemory v1 (direct register arguments) ----
+    // int sceSaveDataSetupSaveDataMemory(SceUserServiceUserId userId, size_t memorySize, const SceSaveDataParam *param);
+    // param is optional and becomes the memory save's metadata. The Get/Set exports take
+    // (userId, buf, size, offset).
     [SysAbiExport(Nid = "v7AAAMo0Lz4", ExportName = "sceSaveDataSetupSaveDataMemory", Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceSaveData")]
-    public static int SaveDataSetupSaveDataMemory(CpuContext ctx) => SaveDataSetupSaveDataMemory2(ctx);
+    public static int SaveDataSetupSaveDataMemory(CpuContext ctx)
+    {
+        var userId = unchecked((int)ctx[CpuRegister.Rdi]);
+        var memorySize = ctx[CpuRegister.Rsi];
+        var paramAddress = ctx[CpuRegister.Rdx];
+        return SetupSaveDataMemoryCore(ctx, userId, memorySize, resultAddress: 0, "memory-setup", paramAddress);
+    }
 
     [SysAbiExport(Nid = "7Bt5pBC-Aco", ExportName = "sceSaveDataGetSaveDataMemory", Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceSaveData")]
-    public static int SaveDataGetSaveDataMemory(CpuContext ctx) => SaveDataGetSaveDataMemory2(ctx);
+    public static int SaveDataGetSaveDataMemory(CpuContext ctx) =>
+        TransferSaveDataMemoryDirect(ctx, write: false);
 
     [SysAbiExport(Nid = "h3YURzXGSVQ", ExportName = "sceSaveDataSetSaveDataMemory", Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceSaveData")]
-    public static int SaveDataSetSaveDataMemory(CpuContext ctx) => SaveDataSetSaveDataMemory2(ctx);
+    public static int SaveDataSetSaveDataMemory(CpuContext ctx) =>
+        TransferSaveDataMemoryDirect(ctx, write: true);
+
+    private static SaveDataMetadata WriteParamMetadata(string slotDir, ReadOnlySpan<byte> raw)
+    {
+        var metadata = SaveDataStorage.ReadMetadata(slotDir) with
+        {
+            Title = ReadAsciiField(raw.Slice(0x00, 128)),
+            SubTitle = ReadAsciiField(raw.Slice(0x80, 128)),
+            Detail = ReadAsciiField(raw.Slice(0x100, 1024)),
+            UserParam = BinaryPrimitives.ReadUInt32LittleEndian(raw[0x500..]),
+        };
+        SaveDataStorage.WriteMetadata(slotDir, metadata);
+        return metadata;
+    }
 
     private static string ReadAsciiField(ReadOnlySpan<byte> field)
     {
@@ -1173,7 +1191,7 @@ public static class SaveDataExports
                 return SetReturn(ctx, OrbisSaveDataErrorResourceInvalid);
             }
 
-            if (_preparedTransactionResources.Contains(resource))
+            if (_preparedTransactionResources.ContainsKey(resource))
             {
                 return SetReturn(ctx, OrbisSaveDataErrorResourceBusy);
             }
@@ -1197,6 +1215,17 @@ public static class SaveDataExports
         return UmountSaveData(ctx, ctx[CpuRegister.Rsi], mode);
     }
 
+    private static void CommitPreparedResources(string mountPoint)
+    {
+        lock (_stateGate)
+        {
+            foreach (var resource in _preparedTransactionResources.Where(prepared => prepared.Value == mountPoint).Select(prepared => prepared.Key).ToArray())
+            {
+                _preparedTransactionResources.Remove(resource);
+            }
+        }
+    }
+
     private static int UmountSaveData(CpuContext ctx, ulong mountPointAddress, uint mode)
     {
         if (mountPointAddress == 0)
@@ -1216,6 +1245,12 @@ public static class SaveDataExports
 
                 KernelMemoryCompatExports.UnregisterGuestPathMount(mountPoint);
             }
+
+            if ((mode & UmountModeCommit) != 0)
+            {
+                CommitPreparedResources(mountPoint);
+            }
+
             TraceSaveData($"umount mount='{mountPoint}' mode=0x{mode:X}");
             return SetReturn(ctx, 0);
         }
@@ -1765,7 +1800,7 @@ public static class SaveDataExports
                 return ctx.SetReturn(OrbisSaveDataErrorResourceInvalid);
             }
 
-            _preparedTransactionResources.Add(resource);
+            _preparedTransactionResources[resource] = mountPoint;
         }
 
         TraceSaveData($"prepare mount_point={mountPoint} resource={resource} mode=0x{prepareMode:X}");
@@ -1827,9 +1862,28 @@ public static class SaveDataExports
             return ctx.SetReturn((int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
         }
 
+        return SetupSaveDataMemoryCore(ctx, userId, memorySize, resultAddress, "memory-setup2");
+    }
+
+    private static int SetupSaveDataMemoryCore(
+        CpuContext ctx,
+        int userId,
+        ulong memorySize,
+        ulong resultAddress,
+        string traceOp,
+        ulong paramAddress = 0)
+    {
         if (userId < 0 || memorySize == 0 || memorySize > SaveDataMemoryMaxSize)
         {
             return ctx.SetReturn(OrbisSaveDataErrorParameter);
+        }
+
+        // Read the optional param before any setup side effect so a faulted
+        // pointer cannot leave created or grown state behind.
+        var rawParam = paramAddress != 0 ? new byte[SaveDataParamSize] : null;
+        if (rawParam is not null && !ctx.Memory.TryRead(paramAddress, rawParam))
+        {
+            return ctx.SetReturn((int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
         }
 
         try
@@ -1854,8 +1908,13 @@ public static class SaveDataExports
                     stream.SetLength((long)memorySize);
                 }
 
+                if (rawParam is not null)
+                {
+                    WriteParamMetadata(operation.SlotDir, rawParam);
+                }
+
                 lock (_mountGate) _memorySlots.Add(operation.SlotDir);
-                TraceSaveData($"memory-setup2 user={userId} size=0x{memorySize:X} existed=0x{existedSize:X}");
+                TraceSaveData($"{traceOp} user={userId} size=0x{memorySize:X} existed=0x{existedSize:X}");
             }
 
             return ctx.SetReturn(0);
@@ -1929,6 +1988,16 @@ public static class SaveDataExports
         return ctx.SetReturn(0);
     }
 
+    private static int TransferSaveDataMemoryDirect(CpuContext ctx, bool write)
+    {
+        var userId = unchecked((int)ctx[CpuRegister.Rdi]);
+        var bufAddress = ctx[CpuRegister.Rsi];
+        var bufSize = ctx[CpuRegister.Rdx];
+        var offset = ctx[CpuRegister.Rcx];
+        return TransferSaveDataMemoryCore(
+            ctx, userId, hasData: true, bufAddress, bufSize, offset, write, write ? "memory-set" : "memory-get");
+    }
+
     private static int TransferSaveDataMemory(CpuContext ctx, bool write)
     {
         var requestAddress = ctx[CpuRegister.Rdi];
@@ -1943,6 +2012,29 @@ public static class SaveDataExports
             return ctx.SetReturn((int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
         }
 
+        ulong bufAddress = 0;
+        ulong bufSize = 0;
+        ulong offset = 0;
+        if (dataAddress != 0 &&
+            !TryReadMemoryData(ctx, dataAddress, out bufAddress, out bufSize, out offset))
+        {
+            return ctx.SetReturn((int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+        }
+
+        return TransferSaveDataMemoryCore(
+            ctx, userId, hasData: dataAddress != 0, bufAddress, bufSize, offset, write, write ? "memory-set2" : "memory-get2");
+    }
+
+    private static int TransferSaveDataMemoryCore(
+        CpuContext ctx,
+        int userId,
+        bool hasData,
+        ulong bufAddress,
+        ulong bufSize,
+        ulong offset,
+        bool write,
+        string traceOp)
+    {
         if (userId < 0)
         {
             return ctx.SetReturn(OrbisSaveDataErrorParameter);
@@ -1958,14 +2050,9 @@ public static class SaveDataExports
                     return ctx.SetReturn(OrbisSaveDataErrorMemoryNotReady);
                 }
 
-                if (dataAddress == 0)
+                if (!hasData)
                 {
                     return ctx.SetReturn(0);
-                }
-
-                if (!TryReadMemoryData(ctx, dataAddress, out var bufAddress, out var bufSize, out var offset))
-                {
-                    return ctx.SetReturn((int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
                 }
 
                 using var stream = new FileStream(
@@ -2006,8 +2093,7 @@ public static class SaveDataExports
                     ArrayPool<byte>.Shared.Return(buffer);
                 }
 
-                TraceSaveData(
-                    $"memory-{(write ? "set2" : "get2")} user={userId} offset=0x{offset:X} size=0x{bufSize:X}");
+                TraceSaveData($"{traceOp} user={userId} offset=0x{offset:X} size=0x{bufSize:X}");
                 return ctx.SetReturn(0);
             }
         }

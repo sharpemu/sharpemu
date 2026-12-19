@@ -155,6 +155,9 @@ public static class GuestGpuMemoryHook
     public static bool OverlapsRegistered(ulong address, ulong size) =>
         _current != null && IsWithinGpuAddressSpace(address, size) && _current.OverlapsRegistered(address, size);
 
+    public static bool OverlapsLazyRange(ulong address, ulong size) =>
+        _current != null && IsWithinGpuAddressSpace(address, size) && _current.OverlapsLazyRange(address, size);
+
     public static void NoteUnmapped(ulong address, ulong size)
     {
         if (_current == null || !IsWithinGpuAddressSpace(address, size))

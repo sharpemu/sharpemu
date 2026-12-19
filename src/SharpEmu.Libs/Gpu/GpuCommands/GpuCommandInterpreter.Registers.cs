@@ -127,9 +127,22 @@ public sealed partial class GpuCommandInterpreter
         }
     }
 
-    internal uint SetShaderRegisterPacket(in PacketContext packet, ReadOnlySpan<uint> payload)
+    internal uint SetShaderRegisterIndexPacket(in PacketContext packet, ReadOnlySpan<uint> payload)
     {
-        var offset = payload[0];
+        var index = payload[0] >> 28;
+        if (index is not (0 or 3))
+        {
+            throw _host.Fatal($"The shader register index mode is not supported: index={index} raw=0x{payload[0]:X8} address=0x{packet.PacketAddress:X16}.");
+        }
+
+        return WriteShaderRegisters(in packet, payload[0] & 0x0FFF_FFFFu, payload);
+    }
+
+    internal uint SetShaderRegisterPacket(in PacketContext packet, ReadOnlySpan<uint> payload) =>
+        WriteShaderRegisters(in packet, payload[0], payload);
+
+    private uint WriteShaderRegisters(in PacketContext packet, uint offset, ReadOnlySpan<uint> payload)
+    {
         if (offset == RegisterBankLayout.ShaderRegisterNop)
         {
             return 2;

@@ -20,6 +20,65 @@ public sealed class ShaderHeaderRegistryTests : IDisposable
     public void Dispose() => _fatal.Dispose();
 
     [Fact]
+    public void DirectGraphicsCodeTracksChangesAtTheSameAddress()
+    {
+        var guest = new PipelineTestGuest();
+        guest.WriteWords(Code, 0xBF810000, 0xBF810000);
+        var registry = guest.Registry;
+
+        var first = registry.RequireEntry(Code, "vertex", allowRawCode: true);
+        Assert.Equal(4u, first.Shader.CodeSizeBytes);
+        Assert.Same(first, registry.RequireEntry(Code, "vertex", allowRawCode: true));
+
+        guest.WriteWords(Code, 0xBF800000, 0xBF810000);
+        var replacement = registry.RequireEntry(Code, "vertex", allowRawCode: true);
+        Assert.Equal(8u, replacement.Shader.CodeSizeBytes);
+        Assert.Empty(VertexInputResolver.RequireTables(guest.Context, replacement.Shader).InputSemantics);
+        Assert.Throws<SchedulerFatalException>(() => registry.RequireEntry(Code, "compute"));
+    }
+
+    [Fact]
+    public void RawCodeComparisonAllowsAnotherShaderLookup()
+    {
+        const ulong sameSlot = Code + 0x2000;
+        const ulong otherShader = Code + 0x100;
+        var guest = new PipelineTestGuest();
+        guest.WriteWords(Code, PipelineTestGuest.EndProgram);
+        guest.WriteWords(sameSlot, PipelineTestGuest.EndProgram);
+        guest.WriteWords(otherShader, PipelineTestGuest.EndProgram);
+        var memory = new ComparingMemory(guest.Memory);
+        var registry = new ShaderHeaderRegistry(new CpuContext(memory, Generation.Gen5), _ => null, _ => null);
+
+        var original = registry.RequireEntry(Code, "compute", allowRawCode: true);
+        registry.RequireEntry(sameSlot, "same recent slot", allowRawCode: true);
+
+        var comparisons = 0;
+        memory.BeforeCompare = address =>
+        {
+            Assert.Equal(Code, address);
+            comparisons++;
+            return Task.Run(() => registry.RequireEntry(otherShader, "graphics", allowRawCode: true));
+        };
+
+        Assert.Same(original, registry.RequireEntry(Code, "compute", allowRawCode: true));
+        Assert.Equal(1, comparisons);
+    }
+
+    private sealed class ComparingMemory(ICpuMemory inner) : ICpuMemory
+    {
+        public Func<ulong, Task>? BeforeCompare { get; set; }
+
+        public bool TryRead(ulong address, Span<byte> destination) => inner.TryRead(address, destination);
+        public bool TryWrite(ulong address, ReadOnlySpan<byte> source) => inner.TryWrite(address, source);
+
+        public bool TryCompare(ulong address, ReadOnlySpan<byte> expected, out bool equal)
+        {
+            BeforeCompare?.Invoke(address).WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult();
+            return inner.TryCompare(address, expected, out equal);
+        }
+    }
+
+    [Fact]
     public void FrontendHeadersReflectTheCurrentDrawUserDataAtTheSameCodeAddress()
     {
         var guest = new PipelineTestGuest();

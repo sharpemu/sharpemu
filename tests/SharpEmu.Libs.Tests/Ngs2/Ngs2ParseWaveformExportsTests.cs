@@ -129,6 +129,34 @@ public sealed class Ngs2ParseWaveformExportsTests
     }
 
     [Fact]
+    public void ParseWaveformData_PublishesTheNarrowBlockLayoutToAPs4Title()
+    {
+        const int ps4WaveformInfoSize = 0xC8;
+        var memory = new FakeCpuMemory(MemoryBase, 0x2000);
+        var ctx = new CpuContext(memory, Generation.Gen4);
+        Span<byte> paint = stackalloc byte[ps4WaveformInfoSize + 0x10];
+        paint.Fill(0x9C);
+        Assert.True(memory.TryWrite(InfoAddress, paint));
+
+        Assert.Equal(0, Parse(ctx, memory, BuildPcm16Wave(frames: 32, channels: 1, sampleRate: 48000)));
+
+        Span<byte> block = stackalloc byte[0x20];
+        Assert.True(memory.TryRead(InfoAddress + 0x48, block));
+        Assert.Equal(44u, BinaryPrimitives.ReadUInt32LittleEndian(block));
+        Assert.Equal(64u, BinaryPrimitives.ReadUInt32LittleEndian(block[4..]));
+        Assert.Equal(0u, BinaryPrimitives.ReadUInt32LittleEndian(block[8..]));
+        Assert.Equal(0u, BinaryPrimitives.ReadUInt32LittleEndian(block[0x0C..]));
+        Assert.Equal(32u, BinaryPrimitives.ReadUInt32LittleEndian(block[0x10..]));
+        Assert.Equal(0UL, BinaryPrimitives.ReadUInt64LittleEndian(block[0x18..]));
+        Span<byte> tail = stackalloc byte[0x10];
+        Assert.True(memory.TryRead(InfoAddress + ps4WaveformInfoSize, tail));
+        foreach (var value in tail)
+        {
+            Assert.Equal(0x9C, value);
+        }
+    }
+
+    [Fact]
     public void ParseWaveformData_WritesExactlySizeofWaveformInfo()
     {
         var ctx = CreateContext(out var memory);

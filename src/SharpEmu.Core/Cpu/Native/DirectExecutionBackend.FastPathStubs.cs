@@ -3,9 +3,11 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Iced.Intel;
 using SharpEmu.HLE;
+using SharpEmu.Libs.Kernel;
 using SharpEmu.Libs.LibcStdio;
 using static Iced.Intel.AssemblerRegisters;
 
@@ -23,26 +25,41 @@ public sealed unsafe partial class DirectExecutionBackend
 	internal const string GetpctypeStubNid = "sUP1hBaouOw";
 	internal const string StrchrStubNid = "ob5xAW4ln-0";
 	internal const string WcschrStubNid = "Ezzq78ZgHPs";
+	internal const string ClockGettimeStubNid = "lLMT9vJAck0";
+	internal const string KernelClockGettimeStubNid = "QBi7HCK03hw";
+	internal const string SchedYieldStubNid = "6XG4B33N09g";
+	internal const string PosixPthreadYieldStubNid = "B5GmVDKwpn0";
+	internal const string PthreadYieldStubNid = "T72hz6ffq08";
+	internal const string PosixPthreadOnceStubNid = "Z4QosVuAsA0";
+	internal const string PthreadOnceStubNid = "14bOACANTBo";
 	internal const int StringScanStubLimit = 1 << 20;
 	internal const ulong UnixEpochFileTime = 116444736000000000UL;
+	internal const int RealtimeClockId = 0;
+	internal const int ProcessTimeClockId = 15;
+	internal const int PthreadOnceDoneState = 2;
 
 	private static readonly bool FastPathStubsEnabled =
 		!string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_HLE_FAST_PATH"), "0", StringComparison.Ordinal);
 
-	private static readonly nint PreciseSystemTimeAddress = ResolvePreciseSystemTime();
+	private static readonly nint PreciseSystemTimeAddress = ResolveKernel32Export("GetSystemTimePreciseAsFileTime");
+	private static readonly nint PerformanceCounterAddress = ResolveKernel32Export("QueryPerformanceCounter");
+	private static readonly nint SwitchToThreadAddress = ResolveKernel32Export("SwitchToThread");
+	private static readonly nint SleepAddress = ResolveKernel32Export("Sleep");
 
 	internal static bool IsThreadStubImport(string nid) =>
 		nid is PthreadSelfStubNid or PosixPthreadSelfStubNid or PthreadGetspecificStubNid or PosixPthreadGetspecificStubNid or
 			PthreadGetthreadidStubNid or PosixPthreadGetthreadidStubNid;
 
 	internal static bool IsQueryStubImport(string nid) =>
-		nid is GettimeofdayStubNid or GetpctypeStubNid or StrchrStubNid or WcschrStubNid;
+		nid is GettimeofdayStubNid or GetpctypeStubNid or StrchrStubNid or WcschrStubNid or
+			ClockGettimeStubNid or KernelClockGettimeStubNid or SchedYieldStubNid or PosixPthreadYieldStubNid or
+			PthreadYieldStubNid or PosixPthreadOnceStubNid or PthreadOnceStubNid;
 
-	private static nint ResolvePreciseSystemTime() =>
+	private static nint ResolveKernel32Export(string name) =>
 		OperatingSystem.IsWindows() &&
 		RuntimeInformation.ProcessArchitecture == Architecture.X64 &&
 		NativeLibrary.TryLoad("kernel32.dll", out var kernel32) &&
-		NativeLibrary.TryGetExport(kernel32, "GetSystemTimePreciseAsFileTime", out var address)
+		NativeLibrary.TryGetExport(kernel32, name, out var address)
 			? address
 			: 0;
 
@@ -60,6 +77,14 @@ public sealed unsafe partial class DirectExecutionBackend
 		GetpctypeStubNid => EmitGuestConstantStub(unchecked((ulong)LibcStdioExports.CtypeTableAddress)),
 		StrchrStubNid => EmitGuestStrchrStub(fallbackTrampoline),
 		WcschrStubNid => EmitGuestWcschrStub(fallbackTrampoline),
+		ClockGettimeStubNid or KernelClockGettimeStubNid =>
+			PreciseSystemTimeAddress != 0 && PerformanceCounterAddress != 0
+				? EmitGuestClockGettimeStub(PreciseSystemTimeAddress, PerformanceCounterAddress, GuestClockHold.NativeState,
+					KernelRuntimeCompatExports.MonotonicClockOrigin, Stopwatch.Frequency, fallbackTrampoline)
+				: null,
+		SchedYieldStubNid or PosixPthreadYieldStubNid or PthreadYieldStubNid =>
+			SwitchToThreadAddress != 0 && SleepAddress != 0 ? EmitGuestYieldStub(SwitchToThreadAddress, SleepAddress) : null,
+		PosixPthreadOnceStubNid or PthreadOnceStubNid => EmitGuestPthreadOnceStub(fallbackTrampoline),
 		_ => null,
 	};
 
@@ -148,6 +173,116 @@ public sealed unsafe partial class DirectExecutionBackend
 		a.jz(done);
 		a.mov(__qword_ptr[rsi], 0);
 		a.Label(ref done);
+		a.xor(eax, eax);
+		a.ret();
+
+		a.Label(ref slow);
+		EmitGuestStubFallback(a, fallbackTrampoline);
+		return AssembleGuestStub(a);
+	}
+
+	internal static List<byte> EmitGuestClockGettimeStub(nint preciseSystemTime, nint performanceCounter, nint clockState,
+		long monotonicOrigin, long counterFrequency, nint fallbackTrampoline)
+	{
+		const int frame = 56;
+		const int counterSlot = 32;
+		const int sequenceSlot = 40;
+		var a = new Assembler(64);
+		var slow = a.CreateLabel();
+		var slowWithFrame = a.CreateLabel();
+		var realtime = a.CreateLabel();
+		EmitGuestUserPointerCheck(a, rsi, slow);
+		a.test(edi, edi);
+		a.jz(realtime);
+		a.cmp(edi, ProcessTimeClockId);
+		a.je(slow);
+
+		a.sub(rsp, frame);
+		a.mov(r10, (ulong)clockState);
+		a.mov(rax, __qword_ptr[r10 + GuestClockHold.NativeSequenceOffset]);
+		a.test(al, 1);
+		a.jnz(slowWithFrame);
+		a.mov(__qword_ptr[rsp + sequenceSlot], rax);
+		a.cmp(__qword_ptr[r10 + GuestClockHold.NativePausedOffset], 0);
+		a.jne(slowWithFrame);
+		a.lea(rcx, __[rsp + counterSlot]);
+		a.mov(rax, (ulong)performanceCounter);
+		a.call(rax);
+		a.mov(r10, (ulong)clockState);
+		a.mov(rax, __qword_ptr[rsp + counterSlot]);
+		a.sub(rax, __qword_ptr[r10 + GuestClockHold.NativeHeldStopwatchOffset]);
+		a.mov(rcx, __qword_ptr[rsp + sequenceSlot]);
+		a.cmp(rcx, __qword_ptr[r10 + GuestClockHold.NativeSequenceOffset]);
+		a.jne(slowWithFrame);
+		a.add(rsp, frame);
+		a.mov(rcx, unchecked((ulong)monotonicOrigin));
+		a.sub(rax, rcx);
+		a.js(slow);
+		a.mov(rcx, unchecked((ulong)counterFrequency));
+		a.xor(edx, edx);
+		a.div(rcx);
+		a.mov(__qword_ptr[rsi], rax);
+		a.imul(rdx, rdx, 1_000_000_000);
+		a.mov(rax, rdx);
+		a.xor(edx, edx);
+		a.div(rcx);
+		a.mov(__qword_ptr[rsi + 8], rax);
+		a.xor(eax, eax);
+		a.ret();
+
+		a.Label(ref realtime);
+		a.sub(rsp, 40);
+		a.lea(rcx, __[rsp + counterSlot]);
+		a.mov(rax, (ulong)preciseSystemTime);
+		a.call(rax);
+		a.mov(rax, __qword_ptr[rsp + counterSlot]);
+		a.add(rsp, 40);
+		a.mov(rcx, UnixEpochFileTime);
+		a.sub(rax, rcx);
+		a.xor(edx, edx);
+		a.mov(ecx, (uint)TimeSpan.TicksPerSecond);
+		a.div(rcx);
+		a.mov(__qword_ptr[rsi], rax);
+		a.imul(rdx, rdx, (int)TimeSpan.NanosecondsPerTick);
+		a.mov(__qword_ptr[rsi + 8], rdx);
+		a.xor(eax, eax);
+		a.ret();
+
+		a.Label(ref slowWithFrame);
+		a.add(rsp, frame);
+		a.Label(ref slow);
+		EmitGuestStubFallback(a, fallbackTrampoline);
+		return AssembleGuestStub(a);
+	}
+
+	internal static List<byte> EmitGuestYieldStub(nint switchToThread, nint sleep)
+	{
+		var a = new Assembler(64);
+		var done = a.CreateLabel();
+		a.sub(rsp, 40);
+		a.mov(rax, (ulong)switchToThread);
+		a.call(rax);
+		a.test(eax, eax);
+		a.jnz(done);
+		a.xor(ecx, ecx);
+		a.mov(rax, (ulong)sleep);
+		a.call(rax);
+		a.Label(ref done);
+		a.add(rsp, 40);
+		a.xor(eax, eax);
+		a.ret();
+		return AssembleGuestStub(a);
+	}
+
+	internal static List<byte> EmitGuestPthreadOnceStub(nint fallbackTrampoline)
+	{
+		var a = new Assembler(64);
+		var slow = a.CreateLabel();
+		a.test(rsi, rsi);
+		a.jz(slow);
+		EmitGuestUserPointerCheck(a, rdi, slow);
+		a.cmp(__dword_ptr[rdi], PthreadOnceDoneState);
+		a.jne(slow);
 		a.xor(eax, eax);
 		a.ret();
 

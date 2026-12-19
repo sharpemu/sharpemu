@@ -19,7 +19,21 @@ public static partial class AgcExports
         ExportName = "sceAgcCbSetShRegistersDirect",
         Target = Generation.Gen5,
         LibraryName = "libSceAgc")]
-    public static int CbSetShRegistersDirect(CpuContext ctx)
+    public static int CbSetShRegistersDirect(CpuContext ctx) =>
+        CbSetRegistersDirect(ctx, ItSetShReg);
+
+    // A title that sets its uconfig registers through this call issues no draw until they reach the command stream.
+    [SysAbiExport(
+        Nid = "03RZmELWWzw",
+        ExportName = "sceAgcCbSetUcRegistersDirect",
+        Target = Generation.Gen5,
+        LibraryName = "libSceAgc")]
+    public static int CbSetUcRegistersDirect(CpuContext ctx) =>
+        CbSetRegistersDirect(ctx, ItSetUconfigReg);
+
+    // Cb*RegistersDirect(cb, {u32 offset, u32 value}[], count): one SET_*_REG packet per run of consecutive
+    // offsets, in table order. Returns the first packet's address.
+    private static int CbSetRegistersDirect(CpuContext ctx, uint op)
     {
         var commandBufferAddress = ctx[CpuRegister.Rdi];
         var registersAddress = ctx[CpuRegister.Rsi];
@@ -83,7 +97,7 @@ public static partial class AgcExports
             if (!TryAllocateCommandDwords(ctx, commandBufferAddress, length, out var commandAddress))
                 return true;
 
-            packet[0] = Pm4(length, ItSetShReg, 0);
+            packet[0] = Pm4(length, op, 0);
             if (!TryWriteCommandDwords(ctx, commandAddress, packet.AsSpan(0, (int)length)))
                 return false;
 

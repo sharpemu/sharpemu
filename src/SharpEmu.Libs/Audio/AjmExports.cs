@@ -54,7 +54,7 @@ public static class AjmExports
     // A batch runs its jobs in order on one host thread after sceAjmBatchStart, and sceAjmBatchWait collects it, as with the
     // decoder hardware: a title that starts a batch and waits for it later no longer decodes on the thread that queued it.
     // What a job may read from memory the title reuses after adding it (buffer descriptors, parameters) is read when the job
-    // is added. Tests that read a job's result as soon as it is added turn this off; the job then runs when it is added.
+    // is added; its input bytes are read when the batch starts. Tests that read a job's result as soon as it is added turn this off; the job then runs when it is added.
     internal static bool AsyncBatches = true;
     private const int OrbisAjmErrorInProgress = unchecked((int)0x8093000F);
     private static readonly bool TraceEnabled =
@@ -68,7 +68,10 @@ public static class AjmExports
         public ManualResetEventSlim Done { get; } = new(false);
     }
 
-    private static readonly ConcurrentDictionary<ulong, List<Action<CpuContext>>> BuildingBatches = new();
+    // A job of a batch being built: what it reads from guest memory when the batch starts, and the work it then runs.
+    private delegate Action<CpuContext> StagedJob(CpuContext start);
+
+    private static readonly ConcurrentDictionary<ulong, List<StagedJob>> BuildingBatches = new();
     private static readonly ConcurrentDictionary<uint, RunningBatch> RunningBatches = new();
     private static readonly BlockingCollection<RunningBatch> BatchQueue = new(new ConcurrentQueue<RunningBatch>());
     private static readonly Lazy<Thread> BatchThread = new(() =>
@@ -80,19 +83,25 @@ public static class AjmExports
     private static int _asyncJobFaults;
 
     // Runs a job's work now, or adds it to the batch being built when that batch runs on the AJM thread.
-    private static void RunOrDefer(CpuContext ctx, ulong infoAddress, Action<CpuContext> work)
+    private static void RunOrDefer(CpuContext ctx, ulong infoAddress, Action<CpuContext> work) =>
+        RunOrDefer(ctx, infoAddress, _ => work);
+
+    // As above, for a job that reads its input from guest memory. The decoder reads a job's input once the batch is
+    // started, not when the job is added (adding only writes the batch in the title's memory), and the title may reuse
+    // the input buffer once the batch is started: the stage runs on the starting thread, the work on the AJM thread.
+    private static void RunOrDefer(CpuContext ctx, ulong infoAddress, StagedJob job)
     {
         if (BuildingBatches.TryGetValue(infoAddress, out var jobs))
         {
             lock (jobs)
             {
-                jobs.Add(work);
+                jobs.Add(job);
             }
 
             return;
         }
 
-        work(ctx);
+        job(ctx)(ctx);
     }
 
     private static void RunBatches()
@@ -489,7 +498,7 @@ public static class AjmExports
 
         if (AsyncBatches)
         {
-            BuildingBatches[infoAddress] = new List<Action<CpuContext>>();
+            BuildingBatches[infoAddress] = new List<StagedJob>();
         }
         else
         {
@@ -932,17 +941,21 @@ public static class AjmExports
         }
 
         var plan = PrepareDecode(ctx, instanceId, split: true, inputAddress, inputCount, outputAddress, outputCount);
-        RunOrDefer(ctx, infoAddress, c =>
+        RunOrDefer(ctx, infoAddress, start =>
         {
-            var result = ExecuteDecode(c, plan, multipleFrames: true, out _, out _);
-            WriteDecodeStreamResult(c, resultAddress, result, multipleFrames: true);
-            if (TraceEnabled)
+            var input = GatherInput(start, plan);
+            return c =>
             {
-                Trace(
-                    $"batch_job_decode_split instance=0x{instanceId:X8} in=0x{inputAddress:X16}#{inputCount} " +
-                    $"out=0x{outputAddress:X16}#{outputCount} consumed={result.InputConsumed} " +
-                    $"produced={result.OutputWritten} frames={result.Frames} status=0x{result.Status:X8}");
-            }
+                var result = ExecuteDecode(c, plan, input, multipleFrames: true, out _, out _);
+                WriteDecodeStreamResult(c, resultAddress, result, multipleFrames: true);
+                if (TraceEnabled)
+                {
+                    Trace(
+                        $"batch_job_decode_split instance=0x{instanceId:X8} in=0x{inputAddress:X16}#{inputCount} " +
+                        $"out=0x{outputAddress:X16}#{outputCount} consumed={result.InputConsumed} " +
+                        $"produced={result.OutputWritten} frames={result.Frames} status=0x{result.Status:X8}");
+                }
+            };
         });
         return ctx.SetReturn(0);
     }
@@ -1121,52 +1134,47 @@ public static class AjmExports
     private static Atrac9DecodeResult DecodeMp3(
         CpuContext ctx,
         AjmInstanceState instance,
-        ulong inputAddress,
         ulong inputSize,
+        byte[]? input,
         ulong outputAddress,
         ulong outputSize)
     {
         var mp3 = instance.Mp3!;
-        if (inputAddress != 0 &&
-            inputSize is > 0 and <= MaxDecodeBufferBytes &&
+        if (input is { Length: > 0 } &&
             outputAddress != 0 &&
             outputSize is > 0 and <= MaxDecodeBufferBytes)
         {
-            var input = new byte[inputSize];
             var output = new byte[outputSize];
-            if (ctx.Memory.TryRead(inputAddress, input))
+            var decoded = mp3.Decode(input, output, pcm16: instance.PreferPcm16);
+            if (decoded.OutputWritten > 0 &&
+                ctx.Memory.TryWrite(outputAddress, output.AsSpan(0, decoded.OutputWritten)))
             {
-                var decoded = mp3.Decode(input, output, pcm16: instance.PreferPcm16);
-                if (decoded.OutputWritten > 0 &&
-                    ctx.Memory.TryWrite(outputAddress, output.AsSpan(0, decoded.OutputWritten)))
+                // Zero any remainder so stale PCM does not leak into FMOD.
+                if ((ulong)decoded.OutputWritten < outputSize)
                 {
-                    // Zero any remainder so stale PCM does not leak into FMOD.
-                    if ((ulong)decoded.OutputWritten < outputSize)
-                    {
-                        ClearGuestMemory(
-                            ctx,
-                            outputAddress + (ulong)decoded.OutputWritten,
-                            outputSize - (ulong)decoded.OutputWritten);
-                    }
-
-                    return new Atrac9DecodeResult(
-                        0,
-                        decoded.InputConsumed,
-                        decoded.OutputWritten,
-                        mp3.TotalDecodedSamples,
-                        decoded.Frames);
+                    ClearGuestMemory(
+                        ctx,
+                        outputAddress + (ulong)decoded.OutputWritten,
+                        outputSize - (ulong)decoded.OutputWritten);
                 }
 
-                if (decoded.InputConsumed > 0)
-                {
-                    ClearGuestMemory(ctx, outputAddress, outputSize);
-                    return new Atrac9DecodeResult(
-                        0,
-                        decoded.InputConsumed,
-                        0,
-                        mp3.TotalDecodedSamples,
-                        0);
-                }
+                return new Atrac9DecodeResult(
+                    0,
+                    decoded.InputConsumed,
+                    decoded.OutputWritten,
+                    mp3.TotalDecodedSamples,
+                    decoded.Frames);
+            }
+
+            if (decoded.InputConsumed > 0)
+            {
+                ClearGuestMemory(ctx, outputAddress, outputSize);
+                return new Atrac9DecodeResult(
+                    0,
+                    decoded.InputConsumed,
+                    0,
+                    mp3.TotalDecodedSamples,
+                    0);
             }
         }
 
@@ -1249,7 +1257,13 @@ public static class AjmExports
                 }
             }
 
-            var running = new RunningBatch(jobs, ctx.Memory, ctx.TargetGeneration);
+            List<Action<CpuContext>> work;
+            lock (jobs)
+            {
+                work = jobs.ConvertAll(job => job(ctx));
+            }
+
+            var running = new RunningBatch(work, ctx.Memory, ctx.TargetGeneration);
             RunningBatches[batchId] = running;
             _ = BatchThread.Value;
             BatchQueue.Add(running);
@@ -1339,64 +1353,69 @@ public static class AjmExports
             return ctx.SetReturn(OrbisAjmErrorJobCreation);
         }
 
-        RunOrDefer(ctx, infoAddress, c =>
+        RunOrDefer(ctx, infoAddress, start =>
         {
-            Atrac9DecodeResult result;
-            if (!TryGetInstance(instanceId, out var instance))
+            var input = CaptureInput(start, inputAddress, inputSize);
+            return c =>
             {
-                result = new Atrac9DecodeResult(
-                    Atrac9DecodeState.ResultInvalidParameter,
-                    0,
-                    0,
-                    0,
-                    0);
-            }
-            else if (instance.Mp3 is not null)
-            {
-                // GTA V Enhanced streams menu music through AJM MP3 (codec 0).
-                result = DecodeMp3(
-                    c,
-                    instance,
-                    inputAddress,
-                    inputSize,
-                    outputAddress,
-                    outputSize);
-            }
-            else if (instance.Opus is null && (instance.Codec != Atrac9CodecType || instance.Atrac9 is null))
-            {
-                if (outputAddress != 0 &&
-                    outputSize is > 0 and <= MaxDecodeBufferBytes)
+                Atrac9DecodeResult result;
+                if (!TryGetInstance(instanceId, out var instance))
                 {
-                    ClearGuestMemory(c, outputAddress, outputSize);
+                    result = new Atrac9DecodeResult(
+                        Atrac9DecodeState.ResultInvalidParameter,
+                        0,
+                        0,
+                        0,
+                        0);
+                }
+                else if (instance.Mp3 is not null)
+                {
+                    // GTA V Enhanced streams menu music through AJM MP3 (codec 0).
+                    result = DecodeMp3(
+                        c,
+                        instance,
+                        inputSize,
+                        input,
+                        outputAddress,
+                        outputSize);
+                }
+                else if (instance.Opus is null && (instance.Codec != Atrac9CodecType || instance.Atrac9 is null))
+                {
+                    if (outputAddress != 0 &&
+                        outputSize is > 0 and <= MaxDecodeBufferBytes)
+                    {
+                        ClearGuestMemory(c, outputAddress, outputSize);
+                    }
+
+                    result = new Atrac9DecodeResult(
+                        0,
+                        unchecked((int)Math.Min(inputSize, int.MaxValue)),
+                        0,
+                        0,
+                        inputSize != 0 || outputSize != 0 ? 1u : 0u);
+                }
+                else
+                {
+                    result = DecodeAudio(
+                        c,
+                        instance,
+                        inputAddress,
+                        inputSize,
+                        input,
+                        outputAddress,
+                        outputSize,
+                        multipleFrames);
                 }
 
-                result = new Atrac9DecodeResult(
-                    0,
-                    unchecked((int)Math.Min(inputSize, int.MaxValue)),
-                    0,
-                    0,
-                    inputSize != 0 || outputSize != 0 ? 1u : 0u);
-            }
-            else
-            {
-                result = DecodeAudio(
-                    c,
-                    instance,
-                    inputAddress,
-                    inputSize,
-                    outputAddress,
-                    outputSize,
-                    multipleFrames);
-            }
-
-            WriteDecodeStreamResult(c, resultAddress, result, multipleFrames);
-            if (TraceEnabled)
-            {
-                Trace(
-                    $"batch_job_decode instance=0x{instanceId:X8} in=0x{inputAddress:X16}+0x{inputSize:X} " +
-                    $"out=0x{outputAddress:X16}+0x{outputSize:X} consumed={result.InputConsumed} " +
-                    $"produced={result.OutputWritten} frames={result.Frames} status=0x{result.Status:X8}");
-            }
+                WriteDecodeStreamResult(c, resultAddress, result, multipleFrames);
+                if (TraceEnabled)
+                {
+                    Trace(
+                        $"batch_job_decode instance=0x{instanceId:X8} in=0x{inputAddress:X16}+0x{inputSize:X} " +
+                        $"out=0x{outputAddress:X16}+0x{outputSize:X} consumed={result.InputConsumed} " +
+                        $"produced={result.OutputWritten} frames={result.Frames} status=0x{result.Status:X8}");
+                }
+            };
         });
         return ctx.SetReturn(0);
     }
@@ -1440,18 +1459,22 @@ public static class AjmExports
 
         var multipleFrames = (flags & AjmJobRunFlagMultipleFrames) != 0;
         var plan = PrepareDecode(ctx, instanceId, split, inputAddress, inputCountOrSize, outputAddress, outputCountOrSize);
-        RunOrDefer(ctx, infoAddress, c =>
+        RunOrDefer(ctx, infoAddress, start =>
         {
-            var result = ExecuteDecode(c, plan, multipleFrames, out var instance, out var config);
-            WriteRunSideband(c, sidebandAddress, sidebandSize, flags, result, instance, config);
-            if (TraceEnabled)
+            var input = GatherInput(start, plan);
+            return c =>
             {
-                Trace(
-                    $"batch_job_run{(split ? "_split" : string.Empty)} instance=0x{instanceId:X8} flags=0x{flags:X} " +
-                    $"in=0x{inputAddress:X16}#{inputCountOrSize} out=0x{outputAddress:X16}#{outputCountOrSize} " +
-                    $"sideband=0x{sidebandAddress:X16}+0x{sidebandSize:X} consumed={result.InputConsumed} " +
-                    $"produced={result.OutputWritten} frames={result.Frames} status=0x{result.Status:X8}");
-            }
+                var result = ExecuteDecode(c, plan, input, multipleFrames, out var instance, out var config);
+                WriteRunSideband(c, sidebandAddress, sidebandSize, flags, result, instance, config);
+                if (TraceEnabled)
+                {
+                    Trace(
+                        $"batch_job_run{(split ? "_split" : string.Empty)} instance=0x{instanceId:X8} flags=0x{flags:X} " +
+                        $"in=0x{inputAddress:X16}#{inputCountOrSize} out=0x{outputAddress:X16}#{outputCountOrSize} " +
+                        $"sideband=0x{sidebandAddress:X16}+0x{sidebandSize:X} consumed={result.InputConsumed} " +
+                        $"produced={result.OutputWritten} frames={result.Frames} status=0x{result.Status:X8}");
+                }
+            };
         });
 
         if (TraceEnabled)
@@ -1502,6 +1525,7 @@ public static class AjmExports
     private static Atrac9DecodeResult ExecuteDecode(
         CpuContext ctx,
         DecodePlan plan,
+        byte[]? input,
         bool multipleFrames,
         out AjmInstanceState? instance,
         out Atrac9Config? config)
@@ -1519,7 +1543,6 @@ public static class AjmExports
             return new Atrac9DecodeResult(Atrac9DecodeState.ResultInvalidParameter, 0, 0, 0, 0);
         }
 
-        var inputs = plan.Inputs;
         var inputLength = plan.InputLength;
         var outputs = plan.Outputs;
         var outputLength = plan.OutputLength;
@@ -1540,7 +1563,7 @@ public static class AjmExports
         }
 
         config = found.Atrac9?.Config;
-        var result = DecodeScattered(ctx, found, inputs, inputLength, outputs, outputLength, multipleFrames);
+        var result = DecodeScattered(ctx, found, input, inputLength, outputs, outputLength, multipleFrames);
         config ??= found.Atrac9?.Config;
         return result;
     }
@@ -1643,29 +1666,56 @@ public static class AjmExports
         return true;
     }
 
+    // The input bytes of a single-buffer job, or null when the guest range cannot be read. They are taken when the batch
+    // starts: titles refill the same buffer for their next job before they wait on this one's batch.
+    private static byte[]? CaptureInput(CpuContext ctx, ulong inputAddress, ulong inputSize)
+    {
+        if (inputSize == 0 || inputAddress == 0 || inputSize > MaxDecodeBufferBytes)
+        {
+            return inputSize == 0 ? [] : null;
+        }
+
+        var input = new byte[inputSize];
+        return ctx.Memory.TryRead(inputAddress, input) ? input : null;
+    }
+
+    private static byte[]? GatherInput(CpuContext ctx, DecodePlan plan) =>
+        plan.BuffersValid ? GatherInput(ctx, plan.Inputs, plan.InputLength) : null;
+
+    private static byte[]? GatherInput(CpuContext ctx, List<AjmGuestBuffer> inputs, int inputLength)
+    {
+        var input = new byte[inputLength];
+        var gathered = 0;
+        foreach (var buffer in inputs)
+        {
+            if (!ctx.Memory.TryRead(buffer.Address, input.AsSpan(gathered, buffer.Length)))
+            {
+                return null;
+            }
+
+            gathered += buffer.Length;
+        }
+
+        return input;
+    }
+
     private static Atrac9DecodeResult DecodeScattered(
         CpuContext ctx,
         AjmInstanceState instance,
-        List<AjmGuestBuffer> inputs,
+        byte[]? input,
         int inputLength,
         List<AjmGuestBuffer> outputs,
         int outputLength,
         bool multipleFrames)
     {
-        var input = ArrayPool<byte>.Shared.Rent(Math.Max(inputLength, 1));
+        if (input is null)
+        {
+            return new Atrac9DecodeResult(Atrac9DecodeState.ResultInvalidParameter, 0, 0, 0, 0);
+        }
+
         var output = ArrayPool<byte>.Shared.Rent(Math.Max(outputLength, 1));
         try
         {
-            var gathered = 0;
-            foreach (var buffer in inputs)
-            {
-                if (!ctx.Memory.TryRead(buffer.Address, input.AsSpan(gathered, buffer.Length)))
-                {
-                    return new Atrac9DecodeResult(Atrac9DecodeState.ResultInvalidParameter, 0, 0, 0, 0);
-                }
-
-                gathered += buffer.Length;
-            }
 
             var result = instance.Opus is not null
                 ? instance.Opus.Decode(input.AsSpan(0, inputLength), output.AsSpan(0, outputLength), multipleFrames)
@@ -1701,7 +1751,6 @@ public static class AjmExports
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(input);
             ArrayPool<byte>.Shared.Return(output);
         }
     }
@@ -1826,6 +1875,7 @@ public static class AjmExports
         AjmInstanceState instance,
         ulong inputAddress,
         ulong inputSize,
+        byte[]? input,
         ulong outputAddress,
         ulong outputSize,
         bool multipleFrames)
@@ -1845,12 +1895,10 @@ public static class AjmExports
 
         var inputLength = unchecked((int)inputSize);
         var outputLength = unchecked((int)outputSize);
-        var input = ArrayPool<byte>.Shared.Rent(Math.Max(inputLength, 1));
         var output = ArrayPool<byte>.Shared.Rent(Math.Max(outputLength, 1));
         try
         {
-            if (inputLength != 0 &&
-                !ctx.Memory.TryRead(inputAddress, input.AsSpan(0, inputLength)))
+            if (inputLength != 0 && input is null)
             {
                 return new Atrac9DecodeResult(
                     Atrac9DecodeState.ResultInvalidParameter,
@@ -1861,9 +1909,9 @@ public static class AjmExports
             }
 
             var result = instance.Opus is not null
-                ? instance.Opus.Decode(input.AsSpan(0, inputLength), output.AsSpan(0, outputLength), multipleFrames)
+                ? instance.Opus.Decode((input ?? []).AsSpan(0, inputLength), output.AsSpan(0, outputLength), multipleFrames)
                 : instance.Atrac9!.Decode(
-                input.AsSpan(0, inputLength),
+                (input ?? []).AsSpan(0, inputLength),
                 output.AsSpan(0, outputLength),
                 instance.Encoding,
                 requestedChannels: 0,
@@ -1883,7 +1931,6 @@ public static class AjmExports
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(input);
             ArrayPool<byte>.Shared.Return(output);
         }
     }

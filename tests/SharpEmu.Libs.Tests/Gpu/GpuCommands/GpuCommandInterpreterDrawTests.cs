@@ -235,8 +235,11 @@ public sealed class GpuCommandInterpreterDrawTests
         Assert.DoesNotContain(runner.Host.GuestReads, address => address >= Arguments && address < Arguments + 80);
     }
 
-    [Fact]
-    public void IndexedIndirectDraws_LeaveArgumentsOnTheGpuWhenTheHostCan()
+    [Theory]
+    [InlineData(0u)]
+    [InlineData(0x20u)]
+    [InlineData(0x22u)]
+    public void IndexedIndirectDraws_LeaveArgumentsOnTheGpuWhenTheHostCan(uint initiator)
     {
         var runner = new StreamRunner();
         runner.Host.ResolvesIndirectDrawOnGpu = true;
@@ -247,7 +250,7 @@ public sealed class GpuCommandInterpreterDrawTests
             StreamRunner.Packet(PacketOpcode.IndexBase, StreamRunner.Low(Indices), StreamRunner.High(Indices)),
             StreamRunner.Packet(PacketOpcode.IndexType, 0),
             StreamRunner.Packet(PacketOpcode.IndexBufferSize, 40),
-            StreamRunner.Packet(PacketOpcode.DrawIndexIndirect, 16, 0, 0, 0x22));
+            StreamRunner.Packet(PacketOpcode.DrawIndexIndirect, 16, 0, 0, initiator));
 
         var indexed = Assert.Single(runner.Host.IndexedDraws);
         Assert.Equal((40u, Indices, Arguments + 16, DrawOffsetSource.IndirectArguments),
@@ -262,7 +265,7 @@ public sealed class GpuCommandInterpreterDrawTests
         // 8-bit indices are expanded on the CPU, so their counts are read at once.
         runner.Run(
             StreamRunner.Packet(PacketOpcode.IndexType, 2),
-            StreamRunner.Packet(PacketOpcode.DrawIndexIndirect, 16, 0, 0, 0x22));
+            StreamRunner.Packet(PacketOpcode.DrawIndexIndirect, 16, 0, 0, initiator));
         Assert.Equal(0ul, runner.Host.IndexedDraws[1].IndirectArgumentsAddress);
         Assert.Equal(36u, runner.Host.IndexedDraws[1].IndexCount);
     }

@@ -225,6 +225,51 @@ public static partial class KernelMemoryCompatExports
         return slices?.ToArray() ?? [];
     }
 
+    // For a GPU read of [address, address + size) that is not mapped throughout (a buffer over a reserved range the title
+    // maps in pieces): the mapped runs inside the range, and the address span the read can cover. The span joins the table
+    // entries (mappings and reservations) that touch each other around the range, plus the unmapped gaps inside the range
+    // itself. False when the range is mapped throughout, its first byte is not mapped, or the span exceeds the limit.
+    internal static bool TryResolveSparseSpan(ulong address, ulong size, ulong limit, List<GuestSpan> mapped, out ulong begin, out ulong end)
+    {
+        mapped.Clear();
+        begin = end = 0;
+        if (size == 0 || size > ulong.MaxValue - address)
+            return false;
+        var requestEnd = address + size;
+        lock (_memoryGate)
+        {
+            var slices = GetMappingSlices(address, size);
+            if (slices.Length == 0 || slices[0].Address != address || slices[0].IsReserved)
+                return false;
+            if (MappingsCoverRange(slices, address, size) && slices.All(static region => !region.IsReserved))
+                return false;
+
+            foreach (var slice in slices)
+            {
+                if (slice.IsReserved)
+                    continue;
+                if (mapped.Count != 0 && mapped[^1].End == slice.Address)
+                    mapped[^1] = new GuestSpan(mapped[^1].Address, mapped[^1].Size + slice.Length);
+                else
+                    mapped.Add(new GuestSpan(slice.Address, slice.Length));
+            }
+
+            if (!_mappedRegions.TryFindAtOrBelow(address, out var first))
+                return false;
+            begin = first.Address;
+            while (begin != 0 && _mappedRegions.TryFindAtOrBelow(begin - 1, out var previous) &&
+                   previous.Address + previous.Length == begin && requestEnd - previous.Address <= limit)
+                begin = previous.Address;
+
+            end = requestEnd;
+            if (_mappedRegions.TryFindAtOrBelow(requestEnd - 1, out var last) && last.Address + last.Length > end)
+                end = last.Address + last.Length;
+            while (end - begin <= limit && _mappedRegions.TryGetValue(end, out var next) && next.Length != 0)
+                end = next.Address + next.Length;
+            return end - begin <= limit;
+        }
+    }
+
     private static bool MappingsCoverRange(MappedRegion[] regions, ulong address, ulong size)
     {
         var current = address;
@@ -281,7 +326,7 @@ public static partial class KernelMemoryCompatExports
         {
             foreach (var region in regions)
             {
-                if (region.IsReserved && _directMappingTransaction) UnregisterFreeRange(region.Address, region.Length);
+                if (_directMappingTransaction) UnregisterFreeRange(region.Address, region.Length);
                 else GuestGpuMemoryHook.NoteUnmapped(region.Address, region.Length);
             }
         }
@@ -355,7 +400,7 @@ public static partial class KernelMemoryCompatExports
     }
 
     private static bool TrySelectBackingAddress(IGuestBackedSpace space, ulong requested, ulong length,
-        ulong alignment, ulong flags, out ulong address, bool reuseReservation = true)
+        ulong alignment, ulong flags, out ulong address, bool reuseReservation = true, ulong searchBase = 0)
     {
         using var selectionProfile = GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.MappingAddressSelection);
         address = 0;
@@ -373,7 +418,7 @@ public static partial class KernelMemoryCompatExports
             address = requested;
             return true;
         }
-        var desired = requested != 0 ? requested : DefaultMapSearchBase;
+        var desired = requested != 0 ? requested : searchBase != 0 ? searchBase : DefaultMapSearchBase;
         while (true)
         {
             var hintedRegions = reuseReservation && desired == requested && requested != 0
@@ -544,7 +589,7 @@ public static partial class KernelMemoryCompatExports
             if (!selected && space is not null)
             {
                 selected = TrySelectBackingAddress(space, requested, length, alignment, flags,
-                    out address, reuseReservation: false);
+                    out address, reuseReservation: false, searchBase: GuestPlacementBase(ctx));
             }
 
             // A sparse reservation is only a guest mapping-table entry and
@@ -693,6 +738,7 @@ public static partial class KernelMemoryCompatExports
                 regions = GetMappingSlices(start, size);
                 if (!MappingsCoverRange(regions, start, size) || regions.Any(region => region.IsReserved) ||
                     !KernelVirtualRangeAllocator.TryResolveAddressSpace(ctx.Memory, out var space) ||
+                    ((mode & GuestPageProtection.Execute) != 0 && !space.TryAllowExecute(start, size)) ||
                     (!GuestGpuMemoryHook.NoteProtected(start, size, mode) && !space.TryProtect(start, size, mode)))
                     return MemoryAccessDenied;
             }

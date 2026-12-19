@@ -358,6 +358,7 @@ public static partial class ImageRequestBuilders
         var dynamicStorage = storage && shape.DynamicMip;
         var viewLastLevel = !multisampled && !dynamicStorage ? Math.Min(lastLevel, maxMip) : lastLevel;
         var tile = descriptor.TileMode;
+        address = ImageDescription.SplitPipeBankXor(tile, address, out var pipeBankXor);
         var depthTile = tile == GuestTileMode.Depth;
         var msaaTile = depthTile || tile == GuestTileMode.RenderTarget;
         var msaaArray = type == GuestImageType.Color2DMsaaArray;
@@ -479,6 +480,7 @@ public static partial class ImageRequestBuilders
         description.BytesPerBlock = blockBytes != 0 ? blockBytes : GuestPixelFormats.BytesPerElement(format);
         description.Samples = samples;
         description.TileMode = tile;
+        description.PipeBankXor = pipeBankXor;
         if (!shape.R128 && words.Length >= 8 && descriptor.MetadataCompress &&
             tile != GuestTileMode.Depth && !description.IsDepth)
         {

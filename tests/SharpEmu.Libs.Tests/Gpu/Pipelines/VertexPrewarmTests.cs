@@ -77,7 +77,7 @@ public sealed class VertexPrewarmTests : IDisposable
         Specialization = new ResourceSpecialization(),
     };
 
-    private static VertexPrewarmRecord MeshRecord(ShaderCodeCapture code) => new()
+    private static VertexPrewarmRecord MeshRecord(ShaderCodeCapture code, uint? ringItemSize) => new()
     {
         Mesh = true,
         Hash = code.Hash,
@@ -94,6 +94,7 @@ public sealed class VertexPrewarmTests : IDisposable
                 ThreadsPerGroup = 128, InputTriangleStrip = true, InputPrimitiveCountPerWorkgroup = 64,
                 InputVertexCountPerWorkgroup = 192, OutputVertexCapacity = 256, OutputPrimitiveCapacity = 128, ProvokingVertex = 2,
                 WaveSize = 32, IeeeMode = true, ScratchDwords = 7, LocalDataShareDwords = 1024, PositionExportControl = 3,
+                ExportRingItemSize = ringItemSize,
                 ClipSpace = new ClipSpaceTransform(true, 0.5f, -0.5f, 0.25f, 0.75f, 960, 540),
             },
             Execution = new MeshExecutionLimits
@@ -196,16 +197,18 @@ public sealed class VertexPrewarmTests : IDisposable
         Assert.Equal(new[] { 10f, 50f, 100f }, reloaded.LoadedGraphicsPrewarm().Select(static item => item.FirstUse));
     }
 
-    [Fact]
-    public void PixelProgramsAndPreRasterizationStatesLoadInTheOrderTheyWereRecorded()
+    [Theory]
+    [InlineData(null)]
+    [InlineData(1u)]
+    public void PixelProgramsAndPreRasterizationStatesLoadInTheOrderTheyWereRecorded(uint? ringItemSize)
     {
         var pixelCode = Code(0x1111);
         var vertexCode = Code(0x2222);
         var meshCode = Code(0x3333, continuationOffset: 0x40);
         var vertex = VertexRecord(vertexCode, EmbeddedFetchInfo(DataBase, 16, 4));
-        var mesh = MeshRecord(meshCode);
+        var mesh = MeshRecord(meshCode, ringItemSize);
         var first = new PreRasterizationState(0, 2, 1, true, false, true, false);
-        var second = new PreRasterizationState(2, 0, 0, false, true, false, true);
+        var second = new PreRasterizationState(2, 0, 0, false, true, false, true, ProvokingVertexLast: true);
         using (var list = Open())
         {
             list.RecordPixel(pixelCode, PixelRecord(pixelCode, 1));

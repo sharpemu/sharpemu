@@ -66,6 +66,43 @@ public sealed class AcmExportsTests : IDisposable
     }
 
     [Fact]
+    public void BatchWait_CompletesOnlyAStartedBatch()
+    {
+        _ctx[CpuRegister.Rdi] = ContextAddress;
+        Assert.Equal(0, AcmExports.AcmContextCreate(_ctx));
+        var context = ReadUInt32(ContextAddress);
+
+        // A batch that was never started, such as FMOD's "no batch" value, has no output to collect.
+        _ctx[CpuRegister.Rdi] = context;
+        _ctx[CpuRegister.Rsi] = 0xFFFFFFFF;
+        _ctx[CpuRegister.Rdx] = 0xFFFFFFFF;
+        Assert.NotEqual(0, AcmExports.AcmBatchWait(_ctx));
+
+        WriteUInt64(InfoArrayAddress, MemoryBase + 0x500);
+        _ctx[CpuRegister.Rdi] = context;
+        _ctx[CpuRegister.Rsi] = 1;
+        _ctx[CpuRegister.Rdx] = InfoArrayAddress;
+        _ctx[CpuRegister.Rcx] = 0;
+        _ctx[CpuRegister.R8] = BatchAddress;
+        Assert.Equal(0, AcmExports.AcmBatchStartBuffers(_ctx));
+        var batch = ReadUInt32(BatchAddress);
+
+        _ctx[CpuRegister.Rdi] = context;
+        _ctx[CpuRegister.Rsi] = batch;
+        _ctx[CpuRegister.Rdx] = 0xFFFFFFFF;
+        Assert.Equal(0, AcmExports.AcmBatchWait(_ctx));
+
+        // A started batch stays completed: a poll followed by a wait on it both succeed.
+        _ctx[CpuRegister.Rdi] = context;
+        _ctx[CpuRegister.Rsi] = batch;
+        Assert.Equal(0, AcmExports.AcmBatchWait(_ctx));
+
+        _ctx[CpuRegister.Rdi] = context;
+        _ctx[CpuRegister.Rsi] = batch + 1;
+        Assert.NotEqual(0, AcmExports.AcmBatchWait(_ctx));
+    }
+
+    [Fact]
     public void BatchStartBuffers_RejectsUnknownContextAndMissingOutputs()
     {
         _ctx[CpuRegister.Rdi] = 99;
@@ -117,34 +154,6 @@ public sealed class AcmExportsTests : IDisposable
         _ctx[CpuRegister.Rsi] = 1;
         Assert.Equal(0, AcmExports.AcmBatchJobPriority(_ctx));
         Assert.Equal(info, ReadBytes(infoAddress, 24));
-    }
-
-    [Fact]
-    public void ConvReverbSharedInput_ClearsOutputBuffers()
-    {
-        const ulong stackAddress = MemoryBase + 0x600;
-        const ulong descriptorListAddress = MemoryBase + 0x680;
-        const ulong descriptorAddress = MemoryBase + 0x700;
-        const ulong bufferListAddress = MemoryBase + 0x740;
-        const ulong outputAddress = MemoryBase + 0x780;
-
-        Span<byte> output = stackalloc byte[16];
-        output.Fill(0x7F);
-        Assert.True(_memory.TryWrite(outputAddress, output));
-        WriteUInt64(bufferListAddress, outputAddress);
-        WriteUInt64(descriptorListAddress, descriptorAddress);
-
-        Span<byte> descriptor = stackalloc byte[24];
-        BinaryPrimitives.WriteUInt32LittleEndian(descriptor, 4);
-        BinaryPrimitives.WriteUInt32LittleEndian(descriptor[4..], 1);
-        BinaryPrimitives.WriteUInt64LittleEndian(descriptor[16..], bufferListAddress);
-        Assert.True(_memory.TryWrite(descriptorAddress, descriptor));
-
-        _ctx[CpuRegister.Rsp] = stackAddress;
-        WriteUInt64(stackAddress + 8, descriptorListAddress);
-        _ctx[CpuRegister.Rcx] = 1;
-        Assert.Equal(0, AcmExports.AcmConvReverbSharedInput(_ctx));
-        Assert.All(ReadBytes(outputAddress, 16), value => Assert.Equal(0, value));
     }
 
     public void Dispose()

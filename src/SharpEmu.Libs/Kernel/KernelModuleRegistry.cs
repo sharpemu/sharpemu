@@ -19,6 +19,7 @@ public static class KernelModuleRegistry
 
     private static readonly object _gate = new();
     private static readonly Dictionary<int, ModuleEntry> _modulesByHandle = new();
+    private static readonly Dictionary<int, ulong> _starterThreadByHandle = new();
     private static readonly Dictionary<int, Dictionary<string, ulong>> _symbolsByHandle = new();
     private static readonly Dictionary<int, ModuleSegment[]> _segmentsByHandle = new();
     private static readonly Dictionary<string, int> _handleByPath = new(StringComparer.OrdinalIgnoreCase);
@@ -63,6 +64,8 @@ public static class KernelModuleRegistry
         lock (_gate)
         {
             _modulesByHandle.Clear();
+            _starterThreadByHandle.Clear();
+            Monitor.PulseAll(_gate);
             _symbolsByHandle.Clear();
             _segmentsByHandle.Clear();
             _handleByPath.Clear();
@@ -269,17 +272,31 @@ public static class KernelModuleRegistry
     }
 
     /// <summary>
-    /// Atomically claims a module initializer. A module can be observed while
-    /// it is starting (for recursive loader calls), but its DT_INIT routine is
-    /// executed at most once after a successful start.
+    /// Atomically claims a module initializer; its DT_INIT routine is executed
+    /// at most once after a successful start. Another thread asking for a module
+    /// that is starting waits for the result, so it never calls into a module
+    /// whose constructors are still running. The starting thread itself does not
+    /// wait (recursive loader calls).
     /// </summary>
     public static bool TryBeginModuleStart(int handle, out ModuleEntry module)
     {
+        var thread = KernelPthreadState.GetCurrentThreadHandle();
         lock (_gate)
         {
-            if (!_modulesByHandle.TryGetValue(handle, out module))
+            while (true)
             {
-                return false;
+                if (!_modulesByHandle.TryGetValue(handle, out module))
+                {
+                    return false;
+                }
+
+                if (module.StartState != ModuleStartState.Starting ||
+                    _starterThreadByHandle.GetValueOrDefault(handle) == thread)
+                {
+                    break;
+                }
+
+                Monitor.Wait(_gate);
             }
 
             if (module.StartState != ModuleStartState.NotStarted)
@@ -296,6 +313,7 @@ public static class KernelModuleRegistry
 
             module = module with { StartState = ModuleStartState.Starting };
             _modulesByHandle[handle] = module;
+            _starterThreadByHandle[handle] = thread;
             return true;
         }
     }
@@ -314,6 +332,8 @@ public static class KernelModuleRegistry
             {
                 StartState = succeeded ? ModuleStartState.Started : ModuleStartState.NotStarted,
             };
+            _starterThreadByHandle.Remove(handle);
+            Monitor.PulseAll(_gate);
         }
     }
 

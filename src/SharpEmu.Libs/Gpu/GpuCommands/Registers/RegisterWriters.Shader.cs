@@ -23,7 +23,9 @@ internal static partial class RegisterWriters
     private static readonly uint[] IgnoredShaderOffsets =
     [
         SpiShaderPaceIdPs, SpiGraphicsShaderControlPs, SpiShaderPaceIdGs, SpiShaderPgmRsrc4Gs, SpiGraphicsShaderControlGs,
-        SpiShaderPgmChksumHs, SpiShaderPgmRsrc4Hs, SpiGraphicsShaderControlHs,
+        SpiShaderPgmChksumHs, SpiShaderPgmRsrc4Hs, SpiGraphicsShaderControlHs, SpiShaderReqCtrlPs, SpiShaderReqCtrlVs,
+        SpiShaderPgmChksumPs, SpiShaderPgmRsrc4Ps, SpiShaderPgmChksumVs, SpiShaderPgmRsrc4Vs, SpiShaderPgmRsrc3Vs, SpiShaderLateAllocVs,
+        ComputeDispatchTunnel,
     ];
 
     public static void FillShader(RegisterPacketWriter?[] direct, RegisterWriter?[] indirect)
@@ -49,7 +51,7 @@ internal static partial class RegisterWriters
 
         for (var slot = 0u; slot < UserAccumulatorCount; slot++)
         {
-            foreach (var first in new[] { SpiShaderUserAccumPs0, SpiShaderUserAccumEsGs0, SpiShaderUserAccumLsHs0, ComputeUserAccum0 })
+            foreach (var first in new[] { SpiShaderUserAccumPs0, SpiShaderUserAccumVs0, SpiShaderUserAccumEsGs0, SpiShaderUserAccumLsHs0, ComputeUserAccum0 })
             {
                 direct[first + slot] = UserAccumulatorPacket;
                 indirect[first + slot] = UserAccumulatorEntry;
@@ -176,7 +178,8 @@ internal static partial class RegisterWriters
     private static uint UserAccumulatorPacket(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values)
     {
         var count = (uint)values.Length;
-        var inRange = IsUserAccumulatorRange(offset, count, SpiShaderUserAccumPs0) || IsUserAccumulatorRange(offset, count, SpiShaderUserAccumEsGs0) ||
+        var inRange = IsUserAccumulatorRange(offset, count, SpiShaderUserAccumPs0) || IsUserAccumulatorRange(offset, count, SpiShaderUserAccumVs0) ||
+                      IsUserAccumulatorRange(offset, count, SpiShaderUserAccumEsGs0) ||
                       IsUserAccumulatorRange(offset, count, SpiShaderUserAccumLsHs0) || IsUserAccumulatorRange(offset, count, ComputeUserAccum0);
         if (count == 0 || !inRange)
         {
@@ -254,11 +257,13 @@ internal static partial class RegisterWriters
             case ComputeShaderChecksum:
                 compute.ProgramChecksum = value;
                 break;
+            case ComputeTmpringSize:
+                compute.ScratchRingSize = value;
+                break;
             case ComputeStartX:
             case ComputeStartY:
             case ComputeStartZ:
             case ComputeResourceLimits:
-            case ComputeTmpringSize:
             // The CU masks of each shader engine: the host GPU schedules compute work.
             case ComputeStaticThreadMgmtSe0:
             case ComputeStaticThreadMgmtSe1:

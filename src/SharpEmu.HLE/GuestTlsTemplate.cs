@@ -37,7 +37,9 @@ public static class GuestTlsTemplate
         public required ulong MemorySize { get; init; }
         public required ulong Alignment { get; init; }
         public required ulong AlignmentBias { get; init; }
-        public required ulong StaticOffset { get; init; }
+        // Null for a module whose block does not fit the startup reservation: rtld gives such a module no static
+        // TLS, and every thread reaches its block through a dynamic DTV entry (__tls_get_addr).
+        public required ulong? StaticOffset { get; init; }
     }
 
     private sealed class ThreadDtv
@@ -76,7 +78,7 @@ public static class GuestTlsTemplate
             lock (_gate)
             {
                 return _modules.TryGetValue(1, out var module)
-                    ? module.StaticOffset
+                    ? module.StaticOffset ?? 0
                     : 0;
             }
         }
@@ -126,6 +128,10 @@ public static class GuestTlsTemplate
     /// <summary>
     /// Registers one module's PT_TLS template and allocates its Variant II
     /// static offset. Modules must be registered in loader module-ID order.
+    /// A module whose block does not fit the startup static TLS reservation
+    /// gets no static offset (0 is returned): as with rtld's dlopen, threads
+    /// reach its block only through the DTV, and a TPOFF relocation against
+    /// it has no static TLS to name.
     /// </summary>
     public static ulong RegisterModule(
         ulong moduleId,
@@ -161,7 +167,7 @@ public static class GuestTlsTemplate
                     throw new InvalidOperationException($"TLS module {moduleId} was registered with a different template.");
                 }
 
-                return existing.StaticOffset;
+                return existing.StaticOffset ?? 0;
             }
 
             // FreeBSD/AMD64 Variant II: choose the smallest offset satisfying
@@ -171,12 +177,7 @@ public static class GuestTlsTemplate
                 memorySize,
                 normalizedAlignment,
                 alignmentBias);
-            if (staticOffset > StartupStaticTlsReservation)
-            {
-                throw new InvalidOperationException(
-                    $"Static TLS requires 0x{staticOffset:X} bytes, but startup maps only " +
-                    $"0x{StartupStaticTlsReservation:X} bytes below the thread pointer.");
-            }
+            var isStatic = staticOffset <= StartupStaticTlsReservation;
             _modules.Add(moduleId, new ModuleTemplate
             {
                 ModuleId = moduleId,
@@ -184,12 +185,15 @@ public static class GuestTlsTemplate
                 MemorySize = memorySize,
                 Alignment = normalizedAlignment,
                 AlignmentBias = alignmentBias,
-                StaticOffset = staticOffset,
+                StaticOffset = isStatic ? staticOffset : null,
             });
-            _staticTlsSize = staticOffset;
+            if (isStatic)
+            {
+                _staticTlsSize = staticOffset;
+            }
             _maximumAlignment = Math.Max(_maximumAlignment, normalizedAlignment);
             _generation++;
-            return staticOffset;
+            return isStatic ? staticOffset : 0;
         }
     }
 
@@ -209,14 +213,23 @@ public static class GuestTlsTemplate
         }
     }
 
-    /// <summary>Returns the static TP-relative block offset for a module.</summary>
+    /// <summary>Whether a module's PT_TLS template is registered.</summary>
+    public static bool IsRegistered(ulong moduleId)
+    {
+        lock (_gate)
+        {
+            return _modules.ContainsKey(moduleId);
+        }
+    }
+
+    /// <summary>Returns the static TP-relative block offset for a module that has static TLS.</summary>
     public static bool TryGetStaticOffset(ulong moduleId, out ulong staticOffset)
     {
         lock (_gate)
         {
-            if (_modules.TryGetValue(moduleId, out var module))
+            if (_modules.TryGetValue(moduleId, out var module) && module.StaticOffset is { } offset)
             {
-                staticOffset = module.StaticOffset;
+                staticOffset = offset;
                 return true;
             }
         }
@@ -327,9 +340,9 @@ public static class GuestTlsTemplate
         ulong threadPointer,
         ModuleTemplate module)
     {
-        if (threadPointer >= module.StaticOffset)
+        if (module.StaticOffset is { } staticOffset && threadPointer >= staticOffset)
         {
-            var address = threadPointer - module.StaticOffset;
+            var address = threadPointer - staticOffset;
             var zeroImage = module.MemorySize == 0 ? [] : new byte[(int)module.MemorySize];
             if ((zeroImage.Length == 0 || context.Memory.TryWrite(address, zeroImage)) &&
                 (module.InitImage.Length == 0 || context.Memory.TryWrite(address, module.InitImage)))

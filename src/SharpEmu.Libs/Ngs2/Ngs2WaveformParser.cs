@@ -3,6 +3,7 @@
 
 using LibAtrac9;
 using System.Buffers.Binary;
+using SharpEmu.HLE;
 
 namespace SharpEmu.Libs.Ngs2;
 
@@ -25,15 +26,62 @@ internal static class Ngs2WaveformParser
 
     // sizeof(SceNgs2WaveformFormat): 6 x uint32.
     internal const int FormatSize = 0x18;
-    // sizeof(SceNgs2WaveformBlock): uintptr dataOffset, size_t dataSize,
-    // 4 x uint32, uintptr userData.
-    internal const int BlockSize = 0x28;
     // SCE_NGS2_WAVEFORM_INFO_MAX_BLOCKS.
     internal const int MaxBlocks = 4;
     internal const int BlockArrayOffset = 0x48;
-    // sizeof(SceNgs2WaveformInfo): format (0x18) + 12 x uint32 (0x30, the last
-    // one padded to 8) + aBlock[4].
-    internal const int WaveformInfoSize = BlockArrayOffset + (MaxBlocks * BlockSize);
+
+    internal static readonly WaveformBlockLayout Gen5BlockLayout = new(
+        Size: 0x28,
+        WideData: true,
+        NumRepeatsOffset: 0x10,
+        NumSkipSamplesOffset: 0x14,
+        NumSamplesOffset: 0x18,
+        UserDataOffset: 0x20);
+
+    internal static readonly WaveformBlockLayout Gen4BlockLayout = new(
+        Size: 0x20,
+        WideData: false,
+        NumRepeatsOffset: 0x08,
+        NumSkipSamplesOffset: 0x0C,
+        NumSamplesOffset: 0x10,
+        UserDataOffset: 0x18);
+
+    internal static WaveformBlockLayout BlockLayout(Generation generation) =>
+        generation == Generation.Gen5 ? Gen5BlockLayout : Gen4BlockLayout;
+
+    internal readonly record struct WaveformBlockLayout(
+        int Size,
+        bool WideData,
+        int NumRepeatsOffset,
+        int NumSkipSamplesOffset,
+        int NumSamplesOffset,
+        int UserDataOffset)
+    {
+        internal int WaveformInfoSize => BlockArrayOffset + (MaxBlocks * Size);
+
+        internal ulong MaxDataValue => WideData ? ulong.MaxValue : uint.MaxValue;
+
+        internal ulong ReadDataOffset(ReadOnlySpan<byte> block) =>
+            WideData ? BinaryPrimitives.ReadUInt64LittleEndian(block) : BinaryPrimitives.ReadUInt32LittleEndian(block);
+
+        internal ulong ReadDataSize(ReadOnlySpan<byte> block) =>
+            WideData
+                ? BinaryPrimitives.ReadUInt64LittleEndian(block[sizeof(ulong)..])
+                : BinaryPrimitives.ReadUInt32LittleEndian(block[sizeof(uint)..]);
+
+        internal void WriteData(Span<byte> block, ulong dataOffset, ulong dataSize)
+        {
+            if (WideData)
+            {
+                BinaryPrimitives.WriteUInt64LittleEndian(block, dataOffset);
+                BinaryPrimitives.WriteUInt64LittleEndian(block[sizeof(ulong)..], dataSize);
+                return;
+            }
+
+            BinaryPrimitives.WriteUInt32LittleEndian(block, checked((uint)dataOffset));
+            BinaryPrimitives.WriteUInt32LittleEndian(block[sizeof(uint)..], checked((uint)dataSize));
+        }
+    }
 
     // HE-VAG: one 16-byte ADPCM unit carries 28 samples per channel.
     private const int VagUnitBytesPerChannel = 16;
@@ -90,9 +138,9 @@ internal static class Ngs2WaveformParser
     // caller supplied. Exactly WaveformInfoSize bytes are produced; the single
     // block mirrors the whole data chunk, which is what the library reports for a
     // file that carries no explicit block table.
-    internal static void Write(in WaveformInfo info, Span<byte> destination)
+    internal static void Write(in WaveformInfo info, WaveformBlockLayout layout, Span<byte> destination)
     {
-        destination[..WaveformInfoSize].Clear();
+        destination[..layout.WaveformInfoSize].Clear();
         BinaryPrimitives.WriteUInt32LittleEndian(destination[0x00..], info.WaveformType);
         BinaryPrimitives.WriteUInt32LittleEndian(destination[0x04..], info.NumChannels);
         BinaryPrimitives.WriteUInt32LittleEndian(destination[0x08..], info.SampleRate);
@@ -122,11 +170,8 @@ internal static class Ngs2WaveformParser
         // aBlock[0]: dataOffset/dataSize plus the sample span, so a title can feed
         // the block straight back into sceNgs2VoiceControl.
         var block = destination[BlockArrayOffset..];
-        BinaryPrimitives.WriteUInt64LittleEndian(block[0x00..], info.DataOffset);
-        BinaryPrimitives.WriteUInt64LittleEndian(block[0x08..], info.DataSize);
-        BinaryPrimitives.WriteUInt32LittleEndian(block[0x10..], 0);
-        BinaryPrimitives.WriteUInt32LittleEndian(block[0x14..], 0);
-        BinaryPrimitives.WriteUInt32LittleEndian(block[0x18..], info.NumSamples);
+        layout.WriteData(block, info.DataOffset, info.DataSize);
+        BinaryPrimitives.WriteUInt32LittleEndian(block[layout.NumSamplesOffset..], info.NumSamples);
     }
 
     // True when the image starts with a container this parser understands.

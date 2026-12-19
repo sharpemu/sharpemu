@@ -111,16 +111,8 @@ public static partial class ImageRequestBuilders
             }
         }
 
-        var depthAddress = copyMode && writeBuffer ? depthWords.ZWriteBase : depthWords.ZReadBase;
-        var stencilAddress = copyMode && writeBuffer ? depthWords.StencilWriteBase : depthWords.StencilReadBase;
-
-        // The size register is independent state; a zero encoding alone must not produce an attachment.
-        var attachmentUnbound =
-            depthWords.DepthFormat == GuestDepthFormat.Invalid && !hasStencil && depthWords.SamplesLog2 == 0 && !depthWords.ZExpClear && !depthWords.ZPartiallyResident && depthWords.MaxMip == 0 &&
-            !depthWords.StencilExpClear && !depthWords.StencilPartiallyResident && depthWords.SliceStart == 0 && depthWords.SliceMax == 0 && depthWords.ViewMipLevel == 0 &&
-            !depthWords.DepthWriteDisabled && !depthWords.StencilWriteDisabled && depthWords.ZReadBase == 0 && depthWords.ZWriteBase == 0 && depthWords.StencilReadBase == 0 &&
-            depthWords.StencilWriteBase == 0 && depthWords.HtileBase == 0 && !depthWords.HtileAcceleration && depthWords.ShadingRateEncoding == 0 && depthWords.XMax == 0 && depthWords.YMax == 0;
-        if (attachmentUnbound)
+        // The format fields determine whether either plane is bound. Other registers can retain their values.
+        if (depthWords.DepthFormat == GuestDepthFormat.Invalid && !hasStencil)
         {
             if (Rendering.RenderTrace.Enabled)
             {
@@ -129,6 +121,8 @@ public static partial class ImageRequestBuilders
             return null;
         }
 
+        var depthAddress = copyMode && writeBuffer ? depthWords.ZWriteBase : depthWords.ZReadBase;
+        var stencilAddress = copyMode && writeBuffer ? depthWords.StencilWriteBase : depthWords.StencilReadBase;
         var hasHtile = depthWords.HtileAcceleration;
         var unsupportedShadingRate = depthWords.ShadingRateEncoding > 1 || (depthWords.ShadingRateEncoding != 0 && !hasHtile);
         var samples = SampleCount(depthWords.SamplesLog2);

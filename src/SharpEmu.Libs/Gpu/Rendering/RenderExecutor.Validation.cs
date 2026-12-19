@@ -80,9 +80,9 @@ public sealed partial class RenderExecutor
             }
         }
 
-        if (mode.ProvokingVertexLast)
+        if (mode.ProvokingVertexLast && !_host.SupportsLastProvokingVertex)
         {
-            throw _host.Fatal("The last provoking vertex is not supported.");
+            throw _host.Fatal("The last provoking vertex requires VK_EXT_provoking_vertex with provokingVertexLast and provokingVertexModePerPipeline.");
         }
 
         if (mode.PerspectiveCorrectionDisable)

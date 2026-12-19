@@ -69,6 +69,7 @@ internal enum ResolvedDrawKind
     ClearColorTargets,
     MultisampleResolve,
     DepthStencilCopy,
+    ColorFastClearElimination,
     Tessellation,
 }
 
@@ -239,6 +240,7 @@ internal sealed class ResolvedDraw
 internal readonly record struct MetadataBufferProbe(ulong Address, ulong Size, bool Written, bool Read);
 
 internal readonly record struct ConstantFillCandidate(ulong Address, ulong Size, uint Value);
+internal readonly record struct HtileDepthClear(ulong Address, ulong Size, float Depth);
 
 internal readonly record struct BoundedCopyCandidate(ulong Destination, ulong Source, ulong Modulus, ulong Words);
 
@@ -262,6 +264,7 @@ internal sealed class ResolvedDispatch
     public bool MetadataClearHasExclusiveOr;
     public ConstantFillCandidate? ConstantFill;
     public ConstantFillCandidate? BoundedFill;
+    public HtileDepthClear? MaskedHtileClear;
     public BoundedCopyCandidate? BoundedCopy;
     public ComputeImageClear? ImageClear;
     // The HTile range a masked fill clears the depth of (RenderExecutor.DecodeHtileDepthClear).
@@ -290,6 +293,7 @@ internal sealed class ResolvedDispatch
         MetadataClearHasExclusiveOr = false;
         ConstantFill = null;
         BoundedFill = null;
+        MaskedHtileClear = null;
         BoundedCopy = null;
         ImageClear = null;
         HtileDepthClear = null;

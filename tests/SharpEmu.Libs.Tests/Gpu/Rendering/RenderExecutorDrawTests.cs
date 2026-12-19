@@ -657,6 +657,23 @@ public sealed class RenderExecutorDrawTests : IDisposable
     }
 
     [Theory]
+    [InlineData(2, true)]
+    [InlineData(5, false)]
+    [InlineData(6, false)]
+    public void ColorMetadataModes_AcquireATargetWithAPendingFastClearOnlyForEliminateFastClear(byte mode, bool acquires)
+    {
+        var banks = Banks();
+        var words = RegisterWords.Color(ColorBase, 64, 64, GuestTileMode.RenderTarget);
+        banks.Context.ColorTargets[0] = words with { Info = words.Info | (1u << 13), CmaskAddress = ColorBase + 0x40_0000 };
+        banks.Context.ColorControl.Mode = mode;
+        _executor.DrawAuto(1, banks, Auto(3));
+
+        Assert.Equal(acquires, _host.Calls.Contains("find_image 100000000 ColorTarget exact=False -> 1"));
+        Assert.DoesNotContain(_host.Calls, call => call.StartsWith("draw", StringComparison.Ordinal));
+        Assert.Contains("reset_bindings", _host.Calls);
+    }
+
+    [Theory]
     [InlineData(2)]
     [InlineData(5)]
     [InlineData(6)]
@@ -664,7 +681,7 @@ public sealed class RenderExecutorDrawTests : IDisposable
     {
         var banks = Banks(withDepth: true);
         banks.Context.ColorControl.Mode = mode;
-        banks.Context.DepthTarget = banks.Context.DepthTarget with { ZInfo = 0 };
+        banks.Context.DepthTarget = banks.Context.DepthTarget with { ZInfo = 2 };
 
         Assert.False(_executor.DrawHasTargets(banks));
         _executor.DrawIndexed(1, banks, Indexed(3));
@@ -679,11 +696,11 @@ public sealed class RenderExecutorDrawTests : IDisposable
     public void NormalDraws_StillRejectAnUnsupportedDepthFormat()
     {
         var banks = Banks(withDepth: true);
-        banks.Context.DepthTarget = banks.Context.DepthTarget with { ZInfo = 0 };
+        banks.Context.DepthTarget = banks.Context.DepthTarget with { ZInfo = 2 };
 
         var exception = Assert.Throws<SchedulerFatalException>(() => _executor.DrawHasTargets(banks));
 
-        Assert.Contains("zFormat=0 stencil=False", exception.Message);
+        Assert.Contains("zFormat=2 stencil=False", exception.Message);
     }
 
     [Theory]
@@ -813,6 +830,25 @@ public sealed class RenderExecutorDrawTests : IDisposable
         _executor.DrawIndexed(1, banks, Indexed(3));
 
         Assert.Contains(_host.Calls, c => c.StartsWith("draw_indexed", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NggPassthroughWithAnExportStageAndPrimitiveGroupsUsesVertexDraws(bool indexed)
+    {
+        _pipelines.MeshShadersSupported = true;
+        var banks = Banks();
+        banks.Context.ShaderStages = 0x02012010;
+        banks.Context.ShaderInterface.PrimitiveShaderSubgroupControl = 1;
+        banks.Context.ShaderInterface.MaxOutputPerSubgroup = 128;
+        banks.Context.ShaderInterface.GeometryOutputPrimitiveType = 3;
+
+        if (indexed) _executor.DrawIndexed(1, banks, Indexed(6));
+        else _executor.DrawAuto(1, banks, Auto(6));
+
+        Assert.Contains("get_graphics_programs pixelActive=True", _pipelines.Calls);
+        Assert.Contains(_host.Calls, call => call.StartsWith(indexed ? "draw_indexed " : "draw ", StringComparison.Ordinal));
     }
 
     [Theory]

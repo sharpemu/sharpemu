@@ -28,6 +28,7 @@ public static class PadExports
     private const int ExtendedControllerInformationSize = 0x2C;
     private const int PadDataSize = 0x78;
     private const float StandardGravity = 9.80665f;
+    internal const byte ReportedStickDeadZone = 30;
 
     private static readonly ConditionalWeakTable<ICpuMemory, PadSessionRegistry> Sessions = new();
     private static readonly long InputSampleIntervalTicks = Math.Max(1, Stopwatch.Frequency / 1000);
@@ -314,6 +315,8 @@ public static class PadExports
         {
             Console.Error.WriteLine(input.DescribeConnectedGamepad() is { } gamepadName
                 ? $"[LOADER][INFO] Controls: {gamepadName} connected (keyboard fallback also active)."
+                : !KeyboardLayout.Current.IsDefault
+                ? "[LOADER][INFO] Keyboard controls: the layout set in the launcher's Controllers settings, F3 = system menu, F5 = screenshot."
                 : "[LOADER][INFO] Keyboard controls: Arrow keys = D-pad, WASD = left stick, IJKL = right stick, Z/Enter = Cross, X/Esc = Circle, C = Square, V = Triangle, Q = L1, E = R1, R = L2, F = R2, Tab/Backspace = Options, T/Y = left/right touchpad press, F3 = system menu, F5 = screenshot. A DualSense or Xbox controller will be used automatically when plugged in.");
         }
 
@@ -410,8 +413,8 @@ public static class PadExports
         BinaryPrimitives.WriteSingleLittleEndian(information[0x00..], 44.86f);
         BinaryPrimitives.WriteUInt16LittleEndian(information[0x04..], 1920);
         BinaryPrimitives.WriteUInt16LittleEndian(information[0x06..], 943);
-        information[0x08] = 30;
-        information[0x09] = 30;
+        information[0x08] = ReportedStickDeadZone;
+        information[0x09] = ReportedStickDeadZone;
         information[0x0A] = (byte)session.PortType;
         information[0x0B] = session.Connected ? (byte)1 : (byte)0;
         information[0x0C] = session.Connected ? (byte)1 : (byte)0;
@@ -454,8 +457,8 @@ public static class PadExports
         BinaryPrimitives.WriteSingleLittleEndian(information[0x00..], 44.86f);
         BinaryPrimitives.WriteUInt16LittleEndian(information[0x04..], 1920);
         BinaryPrimitives.WriteUInt16LittleEndian(information[0x06..], 943);
-        information[0x08] = 30;
-        information[0x09] = 30;
+        information[0x08] = ReportedStickDeadZone;
+        information[0x09] = ReportedStickDeadZone;
         information[0x0A] = (byte)session.PortType;
         information[0x0B] = session.Connected ? (byte)1 : (byte)0;
         information[0x0C] = session.Connected ? (byte)1 : (byte)0;
@@ -1133,24 +1136,28 @@ public static class PadExports
 
         var input = HostPlatform.Current.Input;
         var acceptsKeyboardInput = input.IsHostWindowFocused();
-        var keyboardButtons = acceptsKeyboardInput ? ReadKeyboardButtons(input) : 0;
+        Span<HostGamepadState> gamepads = stackalloc HostGamepadState[2];
+        var gamepadCount = input.GetGamepadStates(gamepads);
+        var keyboardLayout = KeyboardLayout.Active(gamepadCount > 0 ? gamepads[0].InputProfile : (byte)0);
+        var keyboard = acceptsKeyboardInput ? keyboardLayout.Read(input) : KeyboardPadState.Released;
+        var keyboardButtons = keyboard.Buttons;
         var controllerButtons = 0u;
         var controllerLeftX = (byte)128;
         var controllerLeftY = (byte)128;
         var buttons = keyboardButtons;
-        var leftX = acceptsKeyboardInput ? ReadAnalogStick(input.IsKeyDown(0x41), input.IsKeyDown(0x44)) : (byte)128;
-        var leftY = acceptsKeyboardInput ? ReadAnalogStick(input.IsKeyDown(0x57), input.IsKeyDown(0x53)) : (byte)128;
-        var rightX = acceptsKeyboardInput ? ReadAnalogStick(input.IsKeyDown(0x4A), input.IsKeyDown(0x4C)) : (byte)128;
-        var rightY = acceptsKeyboardInput ? ReadAnalogStick(input.IsKeyDown(0x49), input.IsKeyDown(0x4B)) : (byte)128;
-        var l2 = acceptsKeyboardInput && input.IsKeyDown(0x52) ? (byte)255 : (byte)0;
-        var r2 = acceptsKeyboardInput && input.IsKeyDown(0x46) ? (byte)255 : (byte)0;
+        var leftX = keyboard.LeftX;
+        var leftY = keyboard.LeftY;
+        var rightX = keyboard.RightX;
+        var rightY = keyboard.RightY;
+        var l2 = keyboard.L2;
+        var r2 = keyboard.R2;
+        var touchPadLeft = keyboard.TouchPadLeft;
+        var touchPadRight = keyboard.TouchPadRight;
         var gamepadType = HostGamepadType.Generic;
         var connection = HostGamepadConnection.Unknown;
         var motion = default(HostMotionState);
         var touch = default(HostTouchState);
 
-        Span<HostGamepadState> gamepads = stackalloc HostGamepadState[2];
-        var gamepadCount = input.GetGamepadStates(gamepads);
         for (var index = 0; index < gamepadCount; index++)
         {
             var pad = gamepads[index];
@@ -1167,6 +1174,8 @@ public static class PadExports
             rightY = MergeAxis(pad.RightY, rightY);
             l2 = Math.Max(l2, pad.LeftTrigger);
             r2 = Math.Max(r2, pad.RightTrigger);
+            touchPadLeft |= (pad.Buttons & HostGamepadButtons.TouchPadLeft) != 0;
+            touchPadRight |= (pad.Buttons & HostGamepadButtons.TouchPadRight) != 0;
             if (index == 0)
             {
                 gamepadType = pad.Type;
@@ -1176,9 +1185,15 @@ public static class PadExports
             }
         }
 
-        if (!touch.First.Active && ReadKeyboardTouch(input, acceptsKeyboardInput) is { } keyboardTouch)
+        if (acceptsKeyboardInput && MouseLook.TryRead(now, out var mouseX, out var mouseY))
         {
-            touch = new HostTouchState(keyboardTouch, default);
+            rightX = AddDeflection(rightX, mouseX);
+            rightY = AddDeflection(rightY, mouseY);
+        }
+
+        if (!touch.First.Active && TouchPadPress.Touch(touchPadLeft, touchPadRight) is { } pressedHalf)
+        {
+            touch = new HostTouchState(pressedHalf, default);
         }
 
         if (IsAutoCrossActive())
@@ -1287,7 +1302,7 @@ public static class PadExports
         if ((buttons & HostGamepadButtons.L3) != 0) result |= OrbisPadButton.L3;
         if ((buttons & HostGamepadButtons.R3) != 0) result |= OrbisPadButton.R3;
         if ((buttons & HostGamepadButtons.Options) != 0) result |= OrbisPadButton.Options;
-        if ((buttons & HostGamepadButtons.TouchPad) != 0) result |= OrbisPadButton.TouchPad;
+        if ((buttons & (HostGamepadButtons.TouchPad | HostGamepadButtons.TouchPadLeft | HostGamepadButtons.TouchPadRight)) != 0) result |= OrbisPadButton.TouchPad;
         return result;
     }
 
@@ -1319,49 +1334,11 @@ public static class PadExports
         }
     }
 
-    private static uint ReadKeyboardButtons(IHostInput input)
-    {
-        uint buttons = 0;
-        // D-pad
-        if (input.IsKeyDown(0x25)) buttons |= OrbisPadButton.Left;
-        if (input.IsKeyDown(0x27)) buttons |= OrbisPadButton.Right;
-        if (input.IsKeyDown(0x26)) buttons |= OrbisPadButton.Up;
-        if (input.IsKeyDown(0x28)) buttons |= OrbisPadButton.Down;
-        // Face buttons
-        if (input.IsKeyDown(0x5A) || input.IsKeyDown(0x0D)) buttons |= OrbisPadButton.Cross;    // Z / Enter
-        if (input.IsKeyDown(0x58) || input.IsKeyDown(0x1B)) buttons |= OrbisPadButton.Circle;   // X / Escape
-        if (input.IsKeyDown(0x43)) buttons |= OrbisPadButton.Square;                            // C
-        if (input.IsKeyDown(0x56)) buttons |= OrbisPadButton.Triangle;                          // V
-        // Shoulder buttons
-        if (input.IsKeyDown(0x51)) buttons |= OrbisPadButton.L1;                                // Q
-        if (input.IsKeyDown(0x45)) buttons |= OrbisPadButton.R1;                                // E
-        if (input.IsKeyDown(0x52)) buttons |= OrbisPadButton.L2;                                // R (digital)
-        if (input.IsKeyDown(0x46)) buttons |= OrbisPadButton.R2;                                // F (digital)
-        // Options (Start)
-        if (input.IsKeyDown(0x09) || input.IsKeyDown(0x08)) buttons |= OrbisPadButton.Options;  // Tab / Backspace
-        // Touchpad press on the left or right half
-        if (input.IsKeyDown(0x54) || input.IsKeyDown(0x59)) buttons |= OrbisPadButton.TouchPad; // T / Y
-        return buttons;
-    }
-
-    private static HostTouchPoint? ReadKeyboardTouch(IHostInput input, bool acceptsKeyboardInput)
-    {
-        if (!acceptsKeyboardInput) return null;
-        if (input.IsKeyDown(0x54)) return new HostTouchPoint(true, 0, 0.25f, 0.5f);
-        if (input.IsKeyDown(0x59)) return new HostTouchPoint(true, 0, 0.75f, 0.5f);
-        return null;
-    }
-
-    private static byte ReadAnalogStick(bool negative, bool positive)
-    {
-        if (negative && !positive) return 0;
-        if (positive && !negative) return 255;
-        return 128;
-    }
+    private static byte AddDeflection(byte stick, byte deflection) => (byte)Math.Clamp(stick + deflection - 128, 0, 255);
 
     private static byte MergeAxis(byte controller, byte keyboard)
     {
         const int Deadzone = 10;
-        return Math.Abs(controller - 128) > Deadzone ? controller : keyboard;
+        return keyboard != 128 && Math.Abs(controller - 128) <= Deadzone ? keyboard : controller;
     }
 }

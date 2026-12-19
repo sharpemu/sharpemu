@@ -107,10 +107,20 @@ public static partial class AgcExports
         var buffer = ctx[CpuRegister.Rdi];
         var handle = (int)ctx[CpuRegister.Rsi];
         var index = (int)ctx[CpuRegister.Rdx];
-        if (buffer == 0 || !VideoOutExports.TryGetAgcBufferLabel(ctx, handle, index, out var label))
+        Span<uint> words = stackalloc uint[RenderingWaitPacketDwords];
+        if (buffer == 0 || !TryBuildRenderingWaitPacket(ctx, handle, index, words))
             return ReturnPointer(ctx, 0);
 
-        Span<uint> words = stackalloc uint[32];
+        return ReturnPointer(ctx, TryEmitCommandDwords(ctx, buffer, out var cmd, words) ? cmd : 0);
+    }
+
+    private const int RenderingWaitPacketDwords = 32;
+
+    private static bool TryBuildRenderingWaitPacket(CpuContext ctx, int handle, int index, Span<uint> words)
+    {
+        if (!VideoOutExports.TryGetAgcBufferLabel(ctx, handle, index, out var label))
+            return false;
+
         words.Clear();
         uint tag = 0xcb000000u | ((uint)index & 31);
         words[0] = words[12] = 0xc0017904;
@@ -134,7 +144,47 @@ public static partial class AgcExports
             words[20] = (uint)(before >> 32);
             words[21] = words[22] = uint.MaxValue;
         }
-        return ReturnPointer(ctx, TryEmitCommandDwords(ctx, buffer, out var cmd, words) ? cmd : 0);
+        return true;
+    }
+
+    [SysAbiExport(
+        Nid = "0MtUJ3BpGhE",
+        ExportName = "sceAgcDriverGetWaitRenderingPacketSizeInDwords",
+        Target = Generation.Gen5,
+        LibraryName = "libSceAgcDriver")]
+    public static int DriverGetWaitRenderingPacketSizeInDwords(CpuContext ctx)
+    {
+        ctx[CpuRegister.Rax] = RenderingWaitPacketDwords;
+        return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
+    [SysAbiExport(
+        Nid = "u8BkdHb1+Po",
+        ExportName = "sceAgcDriverWaitUntilSafeForRendering",
+        Target = Generation.Gen5,
+        LibraryName = "libSceAgcDriver")]
+    public static int DriverWaitUntilSafeForRendering(CpuContext ctx)
+    {
+        var cursorAddress = ctx[CpuRegister.Rdi];
+        var capacity = (uint)ctx[CpuRegister.Rsi];
+        var mode = (uint)ctx[CpuRegister.Rdx];
+        var handle = (int)ctx[CpuRegister.Rcx];
+        var index = (int)ctx[CpuRegister.R8];
+        if (cursorAddress == 0 || capacity < RenderingWaitPacketDwords || mode != 0 || index < 0)
+            return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+
+        if (!ctx.TryReadUInt64(cursorAddress, out var target) || target == 0)
+            return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+
+        Span<uint> words = stackalloc uint[RenderingWaitPacketDwords];
+        if (!TryBuildRenderingWaitPacket(ctx, handle, index, words))
+            return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+
+        if (!ctx.Memory.TryWrite(target, System.Runtime.InteropServices.MemoryMarshal.AsBytes(words)) ||
+            !ctx.TryWriteUInt64(cursorAddress, target + RenderingWaitPacketDwords * sizeof(uint)))
+            return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+
+        return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_OK);
     }
 
     [SysAbiExport(

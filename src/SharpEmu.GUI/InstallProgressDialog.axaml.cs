@@ -1,29 +1,31 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-using SharpEmu.Libs.VideoOut.Upscaling;
-
 namespace SharpEmu.GUI;
 
-public partial class UpscalerInstallDialog : SheetView
+public partial class InstallProgressDialog : SheetView
 {
     private readonly CancellationTokenSource _cancellation = new();
     private bool _finished;
 
     internal Task Installation { get; private set; } = Task.CompletedTask;
 
-    public UpscalerInstallDialog()
+    public InstallProgressDialog()
     {
         InitializeComponent();
     }
 
-    internal UpscalerInstallDialog(string sdk, SuperResolutionBackend backend, string destination) : this()
+    internal InstallProgressDialog(string title, string destination,
+        Func<IProgress<int>, CancellationToken, Task> install, string? checkingMessageKey = null) : this()
     {
-        HeadingText.Text = sdk;
+        HeadingText.Text = title;
         DestinationText.Text = destination;
-        StatusText.Text = Localization.Instance.Format("Options.Pssr.Install.Downloading", 0);
+        DownloadProgress.IsIndeterminate = checkingMessageKey is not null;
+        StatusText.Text = checkingMessageKey is null
+            ? Localization.Instance.Format("Options.Pssr.Install.Downloading", 0)
+            : Localization.Instance.Get(checkingMessageKey);
         CloseButton.Click += (_, _) => RequestCancel();
-        Opened += (_, _) => Installation = InstallAsync(backend, destination);
+        Opened += (_, _) => Installation = InstallAsync(install);
         Closed += (_, _) =>
         {
             if (!_finished)
@@ -46,7 +48,7 @@ public partial class UpscalerInstallDialog : SheetView
         }
     }
 
-    private async Task InstallAsync(SuperResolutionBackend backend, string destination)
+    private async Task InstallAsync(Func<IProgress<int>, CancellationToken, Task> install)
     {
         var localization = Localization.Instance;
         var progress = new Progress<int>(percent =>
@@ -66,7 +68,7 @@ public partial class UpscalerInstallDialog : SheetView
         try
         {
             var token = _cancellation.Token;
-            await Task.Run(() => UpscalerInstaller.InstallAsync(backend, destination, progress, token));
+            await Task.Run(() => install(progress, token));
             _finished = true;
             Close(true);
         }

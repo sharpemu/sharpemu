@@ -159,6 +159,24 @@ public sealed class AmprCounterTests
     }
 
     [Fact]
+    public async Task GreaterThanCounterWaitStaysBlockedWhileTheCounterEqualsTheReference()
+    {
+        // A read buffer waits for counter 1 to pass 0 before it reads into memory that a mapping buffer maps and then
+        // signals by writing 1.
+        var reader = new Fixture();
+        Assert.Equal(0, reader.Wait(13, 1, 0, compare: 1, maskOperation: 0, mask: 0));
+        var waiting = Task.Run(reader.Complete);
+
+        Assert.False(await Task.WhenAny(waiting, Task.Delay(150)) == waiting,
+            "the wait completed while the counter still equalled its reference");
+
+        var writer = new Fixture(MemoryBase + 0x500);
+        Assert.Equal(0, writer.Write(13, 1, 1, Op.Store));
+        Assert.Equal(0, writer.Complete());
+        Assert.Equal(0, await waiting.WaitAsync(TimeSpan.FromSeconds(10)));
+    }
+
+    [Fact]
     public void WaitOnCounterComparesOnlyTheAccessedField()
     {
         var f = new Fixture();

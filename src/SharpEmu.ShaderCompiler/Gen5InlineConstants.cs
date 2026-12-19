@@ -53,6 +53,26 @@ public static class Gen5InlineConstants
             ? value
             : throw new ArgumentOutOfRangeException(nameof(encoded));
 
+    // Float selectors supply IEEE double bits to a 64-bit operand, including scalar B64 moves.
+    public static bool TryDecodeFloat64(uint encoded, out ulong value)
+    {
+        var number = encoded switch
+        {
+            240 => 0.5,
+            241 => -0.5,
+            242 => 1.0,
+            243 => -1.0,
+            244 => 2.0,
+            245 => -2.0,
+            246 => 4.0,
+            247 => -4.0,
+            248 => BitConverter.UInt64BitsToDouble(0x3FC4_5F30_6DC9_C882),
+            _ => 0.0,
+        };
+        value = BitConverter.DoubleToUInt64Bits(number);
+        return value != 0;
+    }
+
     public static bool TryDecode(uint encoded, out uint value)
     {
         if (IsAperture(encoded))

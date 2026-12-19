@@ -129,7 +129,7 @@ internal static class UpscalerInstaller
     private static bool HasAllFiles(string directory, IReadOnlyList<string> files) =>
         files.All(name => File.Exists(Path.Combine(directory, name)));
 
-    private static async Task DownloadAsync(HttpClient client, string url, string path, long size, string sha256,
+    internal static async Task DownloadAsync(HttpClient client, string url, string path, long size, string sha256,
         IProgress<int>? progress, long previousBytes, long totalBytes, CancellationToken cancellationToken)
     {
         using var response = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cancellationToken);

@@ -98,6 +98,7 @@ internal sealed class RecordingRenderHost : IRenderHost
     public RenderHostLimits Limits { get; set; } = new(16384, 8192, 16384, 16384);
 
     public bool SupportsNativeRectangles { get; set; }
+    public bool SupportsLastProvokingVertex { get; set; }
 
     public bool SupportsMixedAttachmentSamples { get; set; }
 

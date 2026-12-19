@@ -51,6 +51,10 @@ public enum TileBlockKind : uint
     RenderTarget64KB,
     Depth64KB,
     RenderTarget64KBGen5,
+    Display4KBXor,
+    Display64KBXor,
+    Standard4KBXor,
+    Standard4KB3DXor,
     GcnThin1D,
 }
 
@@ -133,6 +137,10 @@ public static partial class TileGeometry
         new(65536, Thin64KB, 16),
         new(65536, Thin64KB, 8),
         new(65536, Thin64KB, 16),
+        new(4096, Thin4KB, 16),
+        new(65536, Thin64KB, 16),
+        new(4096, Thin4KB, 16),
+        new(4096, Thick4KB, 16),
     ];
 
     private static readonly Log2BlockDimensions[][] MsaaBlocks =
@@ -254,9 +262,12 @@ public static partial class TileGeometry
         switch (block.Kind)
         {
             case TileBlockKind.Standard4KB:
+            case TileBlockKind.Display4KBXor:
+            case TileBlockKind.Standard4KBXor:
                 rule = new MipTailRule(TailThin4KB[index], block.BlockWidth >> 1, block.BlockHeight);
                 return true;
             case TileBlockKind.Standard4KB3D:
+            case TileBlockKind.Standard4KB3DXor:
                 rule = new MipTailRule(TailThick4KB[index], block.BlockWidth, block.BlockHeight >> 1);
                 return true;
             case TileBlockKind.Standard64KB3D:
@@ -272,6 +283,7 @@ public static partial class TileGeometry
             case TileBlockKind.Prt64KB:
             case TileBlockKind.RenderTarget64KB:
             case TileBlockKind.RenderTarget64KBGen5:
+            case TileBlockKind.Display64KBXor:
                 rule = new MipTailRule(TailThin64KB[index], block.BlockWidth >> 1, block.BlockHeight);
                 return true;
             default:
@@ -317,6 +329,15 @@ public static partial class TileGeometry
                 break;
             case GuestTileMode.Prt:
                 kind = volume ? TileBlockKind.Prt64KB3D : TileBlockKind.Prt64KB;
+                break;
+            case GuestTileMode.Display4KBXor when !volume:
+                kind = TileBlockKind.Display4KBXor;
+                break;
+            case GuestTileMode.Display64KBXor when !volume:
+                kind = TileBlockKind.Display64KBXor;
+                break;
+            case GuestTileMode.Standard4KBXor:
+                kind = volume ? TileBlockKind.Standard4KB3DXor : TileBlockKind.Standard4KBXor;
                 break;
             case GuestTileMode.Depth:
                 kind = TileBlockKind.Depth64KB;
@@ -810,6 +831,9 @@ public static partial class TileGeometry
             case GuestTileMode.Standard4KB:
             case GuestTileMode.Standard64KB:
             case GuestTileMode.Prt:
+            case GuestTileMode.Display4KBXor:
+            case GuestTileMode.Display64KBXor:
+            case GuestTileMode.Standard4KBXor:
             case GuestTileMode.Depth:
             case GuestTileMode.RenderTarget:
                 if (TryGetTextureBlockLayout(format, tile, false, out var layout))

@@ -26,6 +26,24 @@ public sealed class ShaderProgramCacheTests : IDisposable
     private const uint Format32x4Uint = 75;
     private const uint Format32x4Float = 77;
 
+    [Theory]
+    [InlineData(64u, false)]
+    [InlineData(uint.MaxValue, true)]
+    public void ComputeUsesBufferDeviceAddressesForFullRangeDescriptors(uint records, bool usesTableBlock)
+    {
+        _guest.Host.TableBlocks = true;
+        // Write the record count to s2 before the buffer access through s0:s3.
+        _guest.RegisterProgram(CodeA, HeaderA, [0xBE8203FF, records, .. PipelineTestGuest.FormatLoadProgram]);
+        var cursor = 0u;
+
+        var program = Compile(CodeA, PipelineTestGuest.BufferDescriptor(DataBase, 4, 64, BufferDescriptorWords.Format32UInt),
+            ref cursor, out var stage);
+
+        Assert.True(program.IsValid);
+        Assert.Equal(usesTableBlock, stage.Program!.Bindings!.UsesTableBlock);
+        Assert.Equal(records, Assert.Single(stage.Resources.Buffers)[2]);
+    }
+
     private sealed class ImageFrontend(bool ordered) : IShaderFrontend
     {
         public ulong CacheDomain => 1;

@@ -377,10 +377,46 @@ public static partial class AgcExports
         LibraryName = "libSceAgcDriver")]
     public static int DriverSetTFRing(CpuContext ctx)
     {
+        lock (_tessellationFactorRingGate)
+        {
+            _tessellationFactorRing = (ctx[CpuRegister.Rdi], (uint)ctx[CpuRegister.Rsi]);
+        }
+
         TraceAgc(
             $"agc.driver_set_tf_ring ring=0x{ctx[CpuRegister.Rdi]:X16} " +
             $"size=0x{(uint)ctx[CpuRegister.Rsi]:X8}");
         return ctx.SetReturn(OrbisGen2Result.ORBIS_GEN2_OK);
+    }
+
+    private const ulong DefaultTessellationFactorRingAddress = 0xFF0000000;
+    private const uint DefaultTessellationFactorRingSize = 0x20000;
+    private static readonly object _tessellationFactorRingGate = new();
+    private static (ulong Address, uint Size) _tessellationFactorRing =
+        (DefaultTessellationFactorRingAddress, DefaultTessellationFactorRingSize);
+
+    [SysAbiExport(
+        Nid = "e-YMQ+2tj9M",
+        ExportName = "sceAgcDriverGetTFRing",
+        Target = Generation.Gen5,
+        LibraryName = "libSceAgcDriver")]
+    public static int DriverGetTFRing(CpuContext ctx)
+    {
+        var addressOutput = ctx[CpuRegister.Rdi];
+        var sizeOutput = ctx[CpuRegister.Rsi];
+        if (addressOutput == 0 || sizeOutput == 0)
+        {
+            return ctx.SetReturn(OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+        }
+
+        (ulong Address, uint Size) ring;
+        lock (_tessellationFactorRingGate)
+        {
+            ring = _tessellationFactorRing;
+        }
+
+        return ctx.TryWriteUInt64(addressOutput, ring.Address) && ctx.TryWriteUInt32(sizeOutput, ring.Size)
+            ? ctx.SetReturn(OrbisGen2Result.ORBIS_GEN2_OK)
+            : ctx.SetReturn(OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
     }
 
     [SysAbiExport(

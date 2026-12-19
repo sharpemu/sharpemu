@@ -32,7 +32,9 @@ internal static class MeshDrawPlanner
         var triangleStrip = userConfig.PrimitiveType == (uint)GuestPrimitiveType.TriangleStrip;
         var pointList = userConfig.PrimitiveType == (uint)GuestPrimitiveType.PointList;
         var lineList = userConfig.PrimitiveType == (uint)GuestPrimitiveType.LineList;
-        if (!fusedGeometry && ((context.ShaderStages & 0x0200203Fu) != 0x2000u || verticesPerPrimitive != 0))
+        var nggExport = RenderExecutor.IsNggExportPrimitiveShader(context.ShaderStages);
+        if (!fusedGeometry && (verticesPerPrimitive != 0 ||
+            ((context.ShaderStages & 0x0200203Fu) != 0x2000u && !nggExport)))
             return null;
         if ((!triangleStrip && !pointList && !lineList && userConfig.PrimitiveType != (uint)GuestPrimitiveType.TriangleList) ||
             ((pointList || lineList) && !fusedGeometry) ||
@@ -98,6 +100,7 @@ internal static class MeshDrawPlanner
                 InputTriangleStrip = triangleStrip,
                 InputPointList = pointList,
                 InputLineList = lineList,
+                ExportRingItemSize = nggExport ? shaderInterface.ExportRingItemSize & 0x7FFFu : null,
                 InputPrimitiveCountPerWorkgroup = inputPrimitiveCountPerWorkgroup,
                 InputVertexCountPerWorkgroup = pointList ? inputPrimitiveCountPerWorkgroup
                     : lineList ? inputPrimitiveCountPerWorkgroup * 2

@@ -51,7 +51,7 @@ public sealed class GameEntry : LibraryTile, INotifyPropertyChanged
     public GameEntry(
         string name, string? titleId, string? version, string path, long sizeBytes,
         string? coverPath, string? backgroundPath, bool compatibilityMode = false,
-        bool supportsPs5Pro = false)
+        bool supportsPs5Pro = false, bool isHomebrew = false)
     {
         _name = name;
         _titleId = titleId;
@@ -59,6 +59,7 @@ public sealed class GameEntry : LibraryTile, INotifyPropertyChanged
         _compatibilityMode = compatibilityMode;
         SupportsPs5Pro = supportsPs5Pro;
         HasProVersion = supportsPs5Pro;
+        IsHomebrew = isHomebrew;
         Path = path;
         _sizeBytes = sizeBytes;
         _coverPath = coverPath;
@@ -170,6 +171,8 @@ public sealed class GameEntry : LibraryTile, INotifyPropertyChanged
 
     public bool HasProVersion { get; private set; }
 
+    public bool IsHomebrew { get; private set; }
+
     internal void SetVersionCount(int count)
     {
         _versionCount = count;
@@ -242,6 +245,13 @@ public sealed class GameEntry : LibraryTile, INotifyPropertyChanged
         if (SupportsPs5Pro != scanned.SupportsPs5Pro)
         {
             SupportsPs5Pro = scanned.SupportsPs5Pro;
+            changes |= GameEntryChanges.Metadata;
+        }
+
+        if (IsHomebrew != scanned.IsHomebrew)
+        {
+            IsHomebrew = scanned.IsHomebrew;
+            RaisePropertyChanged(nameof(IsHomebrew));
             changes |= GameEntryChanges.Metadata;
         }
 
