@@ -1667,11 +1667,6 @@ internal static unsafe partial class VulkanVideoPresenter
             HeapResolved.Increment();
             WriteHeapImage(entry, new ImageView(source.NativeHandle));
             entry.BackingGeneration = source.BackingGeneration;
-            if (HeapPointerStatistics.Enabled && entry.Region is { Heap.PointeeOffset: not null } pointerRegion)
-            {
-                WriteHeapPointerStatsReason(entry, pointerRegion);
-            }
-
             SettleHeapImage(previous);
         }
 
