@@ -547,8 +547,10 @@ public static partial class KernelMemoryCompatExports
         // race a GPU read and unregisters nothing. It runs here instead of queueing behind the GPU
         // worker, which during loading is busy compiling pipelines: Demon's Souls spent seconds per
         // reservation waiting for a queue slot while the change itself took a millisecond.
-        if (onlyAddsOutsideGpuMemory?.Invoke() == true)
-            return RunDirectMappingTransaction(transaction);
+        // The check and the transaction hold the mapping lock together: a mapping placed between them (a batch on the
+        // GPU worker) could otherwise give the GPU a range the transaction then replaces.
+        if (onlyAddsOutsideGpuMemory is not null && TryRunNewMappings(onlyAddsOutsideGpuMemory, transaction, out var direct))
+            return direct;
 
         var result = MemoryFault;
         memory.RunMappingChange(() =>
