@@ -112,7 +112,7 @@ public static partial class Gen5SpirvTranslator
         private readonly Dictionary<uint, Dictionary<uint, uint>> _savedLaneValues = new();
         private readonly bool _usesBufferAtomics;
         // The program loads buffers past its wave's cache (GLC): other thread groups write what it waits for.
-        private readonly bool _usesGlcBufferLoads;
+        private readonly bool _usesGlcBufferAccesses;
         // The program walks a BVH (it has a ray intersection): a device page no buffer backs yet reads as all ones there.
         private readonly bool _walksBvh;
         private readonly bool _usesCoherentBufferPairs;
@@ -2003,6 +2003,8 @@ public static partial class Gen5SpirvTranslator
                 _execKnownFull = IsExecKnownFull(instruction.Pc);
                 _unobservedWrites = _stage == Gen5SpirvStage.Mesh ? default : ObservationPlan()?.UnobservedWrites(instruction.Pc) ?? default;
                 CombineSiteFacts(instruction.Pc);
+                _glcLoad = IsGlcAccess(instruction, "Load");
+                _glcStore = IsGlcAccess(instruction, "Store");
                 var emitted = _pairedMeshLanes
                     ? TryEmitPairedInstruction(instruction, out error,
                         index + 1 < block.EndIndex && IsMeshSharedMemoryRead(instruction) &&
@@ -2012,6 +2014,8 @@ public static partial class Gen5SpirvTranslator
                     : TryEmitInstruction(instruction, out error);
                 _execKnownFull = false;
                 _unobservedWrites = default;
+                _glcLoad = false;
+                _glcStore = false;
                 if (!emitted)
                 {
                     error = $"pc=0x{instruction.Pc:X} {instruction.Opcode}: {error}";
@@ -2783,8 +2787,14 @@ public static partial class Gen5SpirvTranslator
                 return;
             }
 
-            _module.AddStatement(SpirvOp.MemoryBarrier, UInt(1), UInt(0x8 | 0x40 | 0x800));
+            EmitDeviceMemoryBarrier();
         }
+
+        // A device-scope acquire-release over uniform and image memory.
+        private void EmitDeviceMemoryBarrier() =>
+            _module.AddStatement(SpirvOp.MemoryBarrier, UInt(1), UInt(0x8 | 0x40 | 0x800));
+
+        private IReadOnlySet<uint>? _acquireWaits;
 
         // Disable forward structuring to use the dispatcher fallback with a compute prefix.
         private static readonly bool StructuredForwardBlocks = !string.Equals(
@@ -3072,6 +3082,13 @@ public static partial class Gen5SpirvTranslator
             {
                 return TryEmitMeshAllocation(instruction, out error);
             }
+            if (instruction.Opcode == "SWaitcnt" &&
+                (_acquireWaits ??= Ir.Gen5ReadOrderAnalysis.AcquireWaits(_request.Program.Instructions)).Contains(instruction.Pc))
+            {
+                // A read that this wait orders after a GLC load or a returning atomic (Gen5ReadOrderAnalysis): an acquire.
+                EmitDeviceMemoryBarrier();
+            }
+
             if (instruction.Opcode == "SWaitcnt" && instruction.Encoding == Gen5ShaderEncoding.Sopk)
             {
                 EmitVectorStoreCompletion(instruction);
@@ -5679,8 +5696,9 @@ public static partial class Gen5SpirvTranslator
         private uint[] BufferFormatLoadValues(int bindingIndex, uint byteAddress, uint descriptorWord3,
             uint componentCount, Action<uint, uint>? store = null)
         {
+            // A GLC load stays inline: the shared function's loads are plain.
             if (componentCount != 1 || _request.Bindings.UsesTableBlock || _request.Bindings.UsesBufferLengths ||
-                _module.TryGetConstantValue(descriptorWord3, out _))
+                _module.TryGetConstantValue(descriptorWord3, out _) || _glcLoad)
             {
                 return EmitBoundFormatLoadBody(bindingIndex, byteAddress, descriptorWord3, componentCount, store);
             }
@@ -10764,7 +10782,7 @@ public static partial class Gen5SpirvTranslator
             // unbounded. A table-block buffer is read through its device address, which robust access does not bound.
             if (_request.RobustBufferAccess2 && !_request.Bindings.UsesTableBlock)
             {
-                return Load(_uintType, BufferWordPointer(binding, RobustDwordIndex(dwordAddress)), volatileAccess);
+                return Load(_uintType, BufferWordPointer(binding, RobustDwordIndex(dwordAddress)), volatileAccess || _glcLoad);
             }
 
             var inRange = IsBufferWordInRange(binding, dwordAddress);
@@ -10774,7 +10792,7 @@ public static partial class Gen5SpirvTranslator
                 inRange,
                 dwordAddress,
                 UInt(0));
-            var value = Load(_uintType, BufferWordPointer(binding, safeAddress), volatileAccess);
+            var value = Load(_uintType, BufferWordPointer(binding, safeAddress), volatileAccess || _glcLoad);
             return _module.AddInstruction(
                 SpirvOp.Select,
                 _uintType,
@@ -11492,6 +11510,17 @@ public static partial class Gen5SpirvTranslator
         // Set while an instruction that starts with every EXEC lane set is emitted: its vector
         // register writes need no EXEC guard, so the old values need not stay live until them.
         private bool _execKnownFull;
+
+        // Set while a GLC load or store is emitted. A GLC load reads past the wave's cache, so every dword it reads, on each
+        // path (bound or device-address buffer, raw, sub-dword or formatted), is a volatile load made where the guest makes
+        // it: the word may be one another thread group writes (a look-back over other groups' status and sums). A GLC
+        // access through a device address uses a Coherent word (DeviceWordPointer).
+        private bool _glcLoad;
+        private bool _glcStore;
+
+        private static bool IsGlcAccess(Gen5ShaderInstruction instruction, string kind) =>
+            instruction.Control is Gen5BufferMemoryControl { Glc: true } or Gen5GlobalMemoryControl { Glc: true } &&
+            instruction.Opcode.Contains(kind, StringComparison.Ordinal);
 
         private bool IsExecKnownFull(uint pc)
         {

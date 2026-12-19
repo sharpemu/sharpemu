@@ -113,6 +113,8 @@ public sealed class Gen5DeviceBufferFormatStoreTests
         {
             var opcode = (SpirvOp)(ushort)words[offset];
             if (opcode == SpirvOp.ConvertUToPtr) physicalPointers.Add(words[offset + 2]);
+            // A GLC access reads the member of a Coherent word.
+            if (opcode == SpirvOp.AccessChain && physicalPointers.Contains(words[offset + 3])) physicalPointers.Add(words[offset + 2]);
             if (opcode != SpirvOp.Load || !physicalPointers.Contains(words[offset + 3])) continue;
 
             sawPhysicalLoad = true;

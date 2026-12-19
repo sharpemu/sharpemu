@@ -186,6 +186,7 @@ public static partial class Gen5SpirvTranslator
         private uint _samplerPointer;
         private uint _storageUlongPointer;
         private uint _physicalUintPointer;
+        private uint _coherentDeviceWordPointer;
         private uint _privateUlongPointer;
         private uint _tableBlock;
         private uint _tableBufferBases;
@@ -232,8 +233,9 @@ public static partial class Gen5SpirvTranslator
             _usesBufferAtomics = request.Program.Instructions.Any(static instruction =>
                 instruction.Opcode.StartsWith("BufferAtomic", StringComparison.Ordinal) ||
                 instruction.Opcode.StartsWith("GlobalAtomic", StringComparison.Ordinal));
-            _usesGlcBufferLoads = request.Program.Instructions.Any(static instruction =>
-                instruction.Opcode.StartsWith("BufferLoad", StringComparison.Ordinal) &&
+            _usesGlcBufferAccesses = request.Program.Instructions.Any(static instruction =>
+                (instruction.Opcode.StartsWith("BufferLoad", StringComparison.Ordinal) ||
+                 instruction.Opcode.StartsWith("BufferStore", StringComparison.Ordinal)) &&
                 instruction.Control is Gen5BufferMemoryControl { Glc: true });
             _walksBvh = request.Program.Instructions.Any(static instruction =>
                 instruction.Opcode.StartsWith("ImageBvh", StringComparison.Ordinal));
@@ -564,11 +566,12 @@ public static partial class Gen5SpirvTranslator
             _module.AddName(_globalBuffers, "guestBuffers");
             _module.AddDecoration(_globalBuffers, SpirvDecoration.DescriptorSet, 0);
             _module.AddDecoration(_globalBuffers, SpirvDecoration.Binding, bindingNumber);
-            if (_usesBufferAtomics || _usesGlcBufferLoads)
+            if (_usesBufferAtomics || _usesGlcBufferAccesses)
             {
-                // A program with buffer atomics, or with loads past its wave's cache (GLC), communicates through guest memory
-                // with its other thread groups, so its plain loads must see their stores and not a cached line from before
-                // them.
+                // A program with buffer atomics, or with loads or stores past its wave's cache (GLC), communicates through
+                // guest memory with its other thread groups, so its plain loads must see their stores and not a cached line
+                // from before them. Under the GLSL450 memory model only Coherent memory is made available to other
+                // invocations, so a GLC store that a barrier publishes (sums, then a status word) needs it as well.
                 _module.AddDecoration(_globalBuffers, SpirvDecoration.Coherent);
             }
 
@@ -603,7 +606,7 @@ public static partial class Gen5SpirvTranslator
             _module.AddDecoration(_globalBufferPairs, SpirvDecoration.Binding, bindingNumber);
             _module.AddDecoration(_globalBuffers, SpirvDecoration.Aliased);
             _module.AddDecoration(_globalBufferPairs, SpirvDecoration.Aliased);
-            if (_usesBufferAtomics || _usesGlcBufferLoads)
+            if (_usesBufferAtomics || _usesGlcBufferAccesses)
             {
                 _module.AddDecoration(_globalBufferPairs, SpirvDecoration.Coherent);
             }
@@ -1276,8 +1279,28 @@ public static partial class Gen5SpirvTranslator
                     ShiftLeftLogical(UInt(1), BitwiseAnd(page, UInt(31)))));
         }
 
-        private uint DeviceWordPointer(uint pointerValue) =>
-            _module.AddInstruction(SpirvOp.ConvertUToPtr, _physicalUintPointer, pointerValue);
+        private uint DeviceWordPointer(uint pointerValue)
+        {
+            if (!_glcLoad && !_glcStore)
+            {
+                return _module.AddInstruction(SpirvOp.ConvertUToPtr, _physicalUintPointer, pointerValue);
+            }
+
+            // A GLC access goes through a word whose member is Coherent, as a coherent buffer_reference block is declared:
+            // under the GLSL450 memory model only Coherent memory is made available and visible to other invocations, so
+            // the sums a group stores before its status word reach the groups that poll it.
+            if (_coherentDeviceWordPointer == 0)
+            {
+                var word = _module.TypeStruct(_uintType);
+                _module.AddDecoration(word, SpirvDecoration.Block);
+                _module.AddMemberDecoration(word, 0, SpirvDecoration.Offset, 0);
+                _module.AddMemberDecoration(word, 0, SpirvDecoration.Coherent);
+                _coherentDeviceWordPointer = _module.TypePointer(SpirvStorageClass.PhysicalStorageBuffer, word);
+            }
+
+            return _module.AddInstruction(SpirvOp.AccessChain, _physicalUintPointer,
+                _module.AddInstruction(SpirvOp.ConvertUToPtr, _coherentDeviceWordPointer, pointerValue), UInt(0));
+        }
 
         // What an allowed dword of a page the dispatch has not mapped yet reads. In a program that walks a BVH it reads all
         // ones, the null-node value, so walks over links stop. Elsewhere it reads zero. Either value is a placeholder,
@@ -1330,7 +1353,7 @@ public static partial class Gen5SpirvTranslator
 
         // Physical storage buffer loads require Aligned (2); Volatile (1) forces a fresh read of a polled word.
         private uint LoadPhysicalDword(uint pointer, bool volatileAccess) =>
-            _module.AddInstruction(SpirvOp.Load, _uintType, DeviceWordPointer(pointer), volatileAccess ? 3u : 2u, 4u);
+            _module.AddInstruction(SpirvOp.Load, _uintType, DeviceWordPointer(pointer), volatileAccess || _glcLoad ? 3u : 2u, 4u);
 
         private void StoreDeviceDword(uint address64, uint value, uint allowed)
         {
@@ -2429,14 +2452,7 @@ public static partial class Gen5SpirvTranslator
 
             Store(_deviceWordScratch, MissingDeviceWord(inRange));
             EmitConditional(LogicalAnd(inRange, valid), () =>
-                Store(
-                    _deviceWordScratch,
-                    _module.AddInstruction(
-                        SpirvOp.Load,
-                        _uintType,
-                        DeviceWordPointer(pointer),
-                        2u,
-                        4u)));
+                Store(_deviceWordScratch, LoadPhysicalDword(pointer, volatileAccess: false)));
             return Load(_uintType, _deviceWordScratch);
         }
 

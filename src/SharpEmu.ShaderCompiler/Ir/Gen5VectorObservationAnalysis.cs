@@ -420,7 +420,7 @@ public static class Gen5VectorObservationAnalysis
 
     private static bool IsExec(Gen5Operand operand) => operand is { Kind: Gen5OperandKind.ScalarRegister, Value: ExecLow };
 
-    private static int[][]? BuildSuccessors(IReadOnlyList<Gen5ShaderInstruction> instructions)
+    internal static int[][]? BuildSuccessors(IReadOnlyList<Gen5ShaderInstruction> instructions)
     {
         var indexByPc = new Dictionary<uint, int>(instructions.Count);
         for (var index = 0; index < instructions.Count; index++)
