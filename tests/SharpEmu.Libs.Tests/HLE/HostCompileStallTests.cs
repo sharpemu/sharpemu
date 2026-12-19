@@ -56,6 +56,20 @@ public sealed class HostCompileStallTests
     }
 
     [Fact]
+    public void FramesCountAsHeldThroughTheGapsOfAStall()
+    {
+        var stall = new HostCompileStall(LongSleep, Grace, enabled: true);
+        Assert.False(stall.HeldFramesRecently(out _));
+
+        stall.Begin().Dispose();
+        Assert.False(stall.TryGetActiveWait(out _));
+        Assert.True(stall.HeldFramesRecently(out _));
+
+        Thread.Sleep(Grace + TimeSpan.FromMilliseconds(50));
+        Assert.False(stall.HeldFramesRecently(out _));
+    }
+
+    [Fact]
     public void ADisabledGateReportsNoActiveWait()
     {
         var stall = new HostCompileStall(LongSleep, Grace, enabled: false);

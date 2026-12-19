@@ -7482,7 +7482,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 					MarkExecutionProgress();
 					continue;
 				}
-				if (HostCompileStall.Shared.TryGetActiveWait(out var hostCompileWait))
+				if (HostCompileStall.Shared.HeldFramesRecently(out var hostCompileWait))
 				{
 					Console.Error.WriteLine(
 						$"[LOADER][WARN] No import progress for {stallWatchdogSeconds}s while a frame waits for a host shader compile ({hostCompileWait.TotalSeconds:F1}s); continuing.");
