@@ -1061,6 +1061,13 @@ public sealed unsafe partial class GuestImageCache
             return false;
         }
 
+        if (_bufferCache.HasGpuDirtyBytes(range.Address, range.Size) &&
+            !_bufferCache.TakeGpuBytesIntoReadback(range.Address, range.Size, download, offset))
+        {
+            if (download != ring) download.Dispose();
+            return false;
+        }
+
         var ownership = image.ReadbackOwnership;
         foreach (var otherId in FindImagesInRange(range.Address, range.Size, pageOverlap: false, includeParked: true))
         {

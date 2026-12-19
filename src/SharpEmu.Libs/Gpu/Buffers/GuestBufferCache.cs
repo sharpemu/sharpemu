@@ -3528,6 +3528,79 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         return true;
     }
 
+    // The GPU-modified spans over the range, cut to it, with the buffer that owns each; false when one has no single owner.
+    private bool TryCollectGpuModifiedSpans(ulong guestAddress, ulong size, out List<GuestSpan> spans, out GpuBuffer[] owners)
+    {
+        var end = guestAddress + size;
+        spans = _gpuModifiedRanges.GetOverlappingRanges(guestAddress, size);
+        owners = new GpuBuffer[spans.Count];
+        for (var index = 0; index < spans.Count; index++)
+        {
+            var begin = Math.Max(spans[index].Address, guestAddress);
+            var finish = Math.Min(spans[index].Address + spans[index].Size, end);
+            spans[index] = new GuestSpan(begin, finish - begin);
+            if (FindOwner(begin, finish - begin) is not { } owner)
+            {
+                return false;
+            }
+
+            owners[index] = owner;
+        }
+
+        return true;
+    }
+
+    // Whether every GPU-modified byte over the range was last written in a submission before the given tick.
+    public bool GpuBytesWrittenBefore(ulong guestAddress, ulong size, ulong tick)
+    {
+        if (!TryCollectGpuModifiedSpans(guestAddress, size, out var spans, out var owners))
+        {
+            return false;
+        }
+
+        for (var index = 0; index < spans.Count; index++)
+        {
+            if (owners[index].LastGpuWriteTickIn(owners[index].Offset(spans[index].Address), spans[index].Size) >= tick)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    // An image readback over bytes a buffer wrote before the image's last write (GpuBytesWrittenBefore): the staging takes
+    // the buffer's bytes, the image's bytes are copied over them after this, and the buffer gives the range up to the
+    // readback. Guest memory then ends as after the buffer's download followed by the image's. False, with nothing
+    // recorded, when a GPU-modified byte has no single owning buffer.
+    internal bool TakeGpuBytesIntoReadback(ulong guestAddress, ulong size, GpuBuffer staging, ulong stagingOffset)
+    {
+        if (!TryCollectGpuModifiedSpans(guestAddress, size, out var spans, out var owners))
+        {
+            return false;
+        }
+
+        if (spans.Count == 0)
+        {
+            return true;
+        }
+
+        for (var index = 0; index < spans.Count; index++)
+        {
+            var span = spans[index];
+            staging.CopyFrom(_scheduler.Current, owners[index], owners[index].Offset(span.Address), stagingOffset + (span.Address - guestAddress), span.Size);
+        }
+
+        using (WriteGpuModified())
+        {
+            _gpuModifiedRanges.Remove(guestAddress, size);
+        }
+
+        BumpGpuModifiedVersion();
+        ClearGpuDirtyPagesOfRemovedRange(guestAddress, size);
+        return true;
+    }
+
     public static long ReadbacksStarted;
     public static long ReadbacksNoWriter;
     public static long ReadbacksTooLarge;

@@ -123,6 +123,8 @@ public sealed unsafe partial class CachedImage : IDisposable
     public ulong WatchEnd;
     public ResourceSlotIdentifier DepthOwner;
     public ulong LastAccessTick;
+    // The submission tick of the last GPU write that advanced the write order; 0 before one.
+    public ulong GpuWriteTick;
     internal int GuestUploadCount;
     public int RecencyEntryIndex;
     // The frame of the use before the last one (collection ticks), or ulong.MaxValue for none. An image used in each of the

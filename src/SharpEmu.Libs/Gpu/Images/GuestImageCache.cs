@@ -1243,6 +1243,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             return;
         }
 
+        image.GpuWriteTick = _scheduler.CurrentTick;
         if (supersedesReadbacks)
         {
             _readbackLandings.NoteGpuWrite(image.Description.Data, image.GpuWriteSequence);

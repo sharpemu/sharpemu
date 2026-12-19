@@ -67,6 +67,9 @@ public sealed partial class GuestImageCache
         return image.Uses.Storage ? ImageRole.StorageImage : ImageRole.Texture;
     }
 
+    // GPU-written buffer bytes under the image block its readback only while they may be newer than its contents. Bytes
+    // every buffer wrote in a submission before the image's last write are older: the readback takes them under its own
+    // (TakeGpuBytesIntoReadback). A write in the same submission has no order to compare and blocks it.
     private bool CanReadBack(CachedImage image)
     {
         // After a raw write over it, the image's contents are not known to be newer than the buffer's or guest memory's.
@@ -76,7 +79,8 @@ public sealed partial class GuestImageCache
         }
 
         var range = image.Description.Data;
-        return !_bufferCache.HasGpuDirtyBytes(range.Address, range.Size);
+        return !_bufferCache.HasGpuDirtyBytes(range.Address, range.Size) ||
+               _bufferCache.GpuBytesWrittenBefore(range.Address, range.Size, image.GpuWriteTick);
     }
 
     private static void PrepareCopyTarget(CachedImage image)

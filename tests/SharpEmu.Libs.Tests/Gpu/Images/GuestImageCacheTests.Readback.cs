@@ -55,8 +55,43 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    // The buffer's GPU bytes are older than the image's write in a later submission: collection publishes the image over them.
     [Fact]
-    public void GarbageCollector_KeepsGpuContentsWhenBufferOverlapBlocksReadback()
+    public void GarbageCollector_PublishesGpuContentsOverOlderBufferBytes()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        harness.Write(address, Bytes(0x12345678u));
+        var request = AsStorage(Color32(address));
+        var identifier = harness.Acquire(ref request);
+        harness.Worker.Run(() =>
+        {
+            Assert.NotNull(harness.Cache.ObtainBuffer(address, 4, isWritten: true).Buffer);
+        });
+        harness.Finish();
+        Assert.True(harness.Worker.Run(() => harness.Images.TryClearImageFromBuffer(address, 4, 0x2468ace0u)));
+        Assert.True(harness.Cache.HasGpuDirtyBytes(address, 4));
+        Assert.True(harness.Image(identifier).SafeToDownload);
+        harness.Worker.Run(() =>
+        {
+            harness.Images.SetCollectionThresholds(0, 0, ulong.MaxValue, 81);
+            harness.Images.ResetRecency(new[] { identifier }, 81);
+            harness.Images.RunGarbageCollector();
+        });
+        harness.Finish();
+        Assert.False(harness.Images.Contains(identifier));
+        Assert.Equal(0x2468ace0u, BitConverter.ToUInt32(harness.ReadBacking(address, 4)));
+        Assert.False(harness.Cache.HasGpuDirtyBytes(address, 4));
+        harness.Shutdown();
+    }
+
+    // A buffer write after the image's, in the same submission or a later one, can hold newer bytes: collection keeps
+    // the image.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void GarbageCollector_KeepsGpuContentsWhenALaterBufferWriteBlocksReadback(bool laterSubmission)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan);
@@ -64,11 +99,12 @@ public sealed partial class GuestImageCacheTests
         harness.Write(address, Bytes(0x12345678u));
         var request = Color32(address);
         var identifier = harness.Acquire(ref request);
+        harness.MarkGpuWritten(identifier);
+        if (laterSubmission) harness.Finish();
         harness.Worker.Run(() =>
         {
             Assert.NotNull(harness.Cache.ObtainBuffer(address, 4, isWritten: true).Buffer);
         });
-        harness.MarkGpuWritten(identifier);
         Assert.True(harness.Cache.HasGpuDirtyBytes(address, 4));
         Assert.True(harness.Image(identifier).SafeToDownload);
         harness.Worker.Run(() =>
@@ -379,6 +415,122 @@ public sealed partial class GuestImageCacheTests
 
         Assert.Equal(Bytes(0x3f000000u, 0x3f000000u), harness.Read(imageAddress, 8));
         harness.Shutdown();
+    }
+
+    // A dynamic-resolution change: the new size takes the old image's contents through the buffer, which then owns those
+    // bytes. Once the GPU has written the new image the buffer's bytes are the older ones, and every later write of the
+    // image must reach guest memory.
+    [Fact]
+    public void ScheduledReadback_PublishesAfterTheImageTookAnotherSizesContentsThroughTheBuffer()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var imageAddress = address + 0x6000;
+        harness.Write(imageAddress, Bytes(0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u));
+        harness.Images.SetLinearReadback(true);
+        var larger = AsStorage(Color32(imageAddress, 4));
+        var largerIdentifier = harness.Acquire(ref larger);
+        Assert.True(harness.Worker.Run(() => harness.Images.TryClearImageFromBuffer(imageAddress, 16, 0x0badf00du)));
+
+        var smaller = AsStorage(Color32(imageAddress, 2));
+        var smallerIdentifier = harness.Acquire(ref smaller);
+        Assert.NotEqual(largerIdentifier, smallerIdentifier);
+        foreach (var value in new[] { 0x13579bdfu, 0x2468ace0u })
+        {
+            smaller = AsStorage(Color32(imageAddress, 2));
+            Assert.Equal(smallerIdentifier, harness.Acquire(ref smaller));
+            Assert.True(harness.Worker.Run(() => harness.Images.TryClearImageFromBuffer(imageAddress, 8, value)));
+            harness.Worker.Run(() => harness.Images.FlushScheduledReadbacks());
+            harness.Finish();
+            Assert.Equal(Bytes(value, value), harness.Read(imageAddress, 8));
+        }
+
+        harness.Images.SetLinearReadback(false);
+        harness.Shutdown();
+    }
+
+    // The buffer took a GPU write over the image and past it before the image's own writes (the bank of a Hi-Z pyramid
+    // whose memory the GPU wrote as a buffer before a resize): the buffer's bytes are older than each image write, and
+    // every one of those writes reaches guest memory. Bytes the image does not hold (the row's padding) keep the buffer's
+    // bytes, and bytes past the image stay the buffer's.
+    [Theory]
+    [InlineData(2u)]
+    [InlineData(4u)]
+    public void ScheduledReadback_PublishesOverBufferBytesTheGpuWroteBeforeTheImage(uint pitch)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var imageAddress = address + 0x6000;
+        harness.Write(imageAddress, Bytes(0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u, 0x55555555u, 0x66666666u));
+        harness.Images.SetLinearReadback(true);
+        var request = PaddedStorage(imageAddress, pitch);
+        var imageIdentifier = harness.Acquire(ref request);
+        harness.MarkGpuWritten(imageIdentifier);
+        harness.Worker.Run(() => harness.Cache.FillBuffer(imageAddress, 24, 0x0badf00du, false));
+        Assert.True(harness.Cache.HasGpuDirtyBytes(imageAddress, 24));
+        Assert.True(harness.Image(imageIdentifier).IsBufferModified);
+        harness.Finish();
+
+        foreach (var value in new[] { 0x13579bdfu, 0x2468ace0u })
+        {
+            request = PaddedStorage(imageAddress, pitch);
+            Assert.Equal(imageIdentifier, harness.Acquire(ref request));
+            Assert.True(harness.Worker.Run(() => harness.Images.TryClearImageFromBuffer(imageAddress, pitch * 4, value)));
+            Assert.True(harness.Images.IsReadbackScheduled(imageIdentifier));
+            harness.Worker.Run(() => harness.Images.FlushScheduledReadbacks());
+            harness.Finish();
+            Assert.False(harness.Images.IsReadbackScheduled(imageIdentifier));
+            Assert.Equal(Bytes(value, value), harness.ReadBacking(imageAddress, 8));
+            Assert.Equal(pitch == 4 ? Bytes(0x0badf00du, 0x0badf00du) : Bytes(0x33333333u, 0x44444444u), harness.ReadBacking(imageAddress + 8, 8));
+        }
+
+        Assert.False(harness.Cache.HasGpuDirtyBytes(imageAddress, pitch * 4));
+        Assert.True(harness.Cache.HasGpuDirtyBytes(imageAddress + pitch * 4, 24 - pitch * 4));
+        harness.Images.SetLinearReadback(false);
+        harness.Shutdown();
+    }
+
+    // A raw binding's write in a submission after the image's is newer than the image: the readback waits, and the guest
+    // keeps the buffer's bytes as they are published.
+    [Fact]
+    public void ScheduledReadback_WaitsWhileALaterRawWriteOwnsItsBytes()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var imageAddress = address + 0x6000;
+        harness.Write(imageAddress, Bytes(0x11111111u, 0x22222222u));
+        harness.Images.SetLinearReadback(true);
+        var request = AsStorage(Color32(imageAddress, 2));
+        var imageIdentifier = harness.Acquire(ref request);
+        Assert.True(harness.Worker.Run(() => harness.Images.TryClearImageFromBuffer(imageAddress, 8, 0x13579bdfu)));
+        harness.Finish();
+        harness.Worker.Run(() =>
+        {
+            Assert.NotNull(harness.Cache.ObtainBuffer(imageAddress, 8, isWritten: true).Buffer);
+            harness.Images.InvalidateMemoryCopiesFromGpu(imageAddress, 8);
+        });
+        Assert.True(harness.Image(imageIdentifier).RawWriteAfterGpuWrite);
+        Assert.True(harness.Cache.HasGpuDirtyBytes(imageAddress, 8));
+        harness.Worker.Run(() => harness.Images.FlushScheduledReadbacks());
+        harness.Finish();
+        Assert.True(harness.Images.IsReadbackScheduled(imageIdentifier));
+        Assert.Equal(Bytes(0x11111111u, 0x22222222u), harness.ReadBacking(imageAddress, 8));
+        Assert.True(harness.Cache.HasGpuDirtyBytes(imageAddress, 8));
+        harness.Images.SetLinearReadback(false);
+        harness.Shutdown();
+    }
+
+    // Two 32-bit texels in a row of `pitch` texels.
+    private static ImageRequest PaddedStorage(ulong address, uint pitch)
+    {
+        var request = AsStorage(Color32(address, 2));
+        request.Description.Data = new GuestSpan(address, pitch * 4);
+        request.Description.Pitch = pitch;
+        request.Description.MipLayout[0] = new MipLevelLayout { Offset = 0, Size = pitch * 4, Pitch = pitch, Height = 1 };
+        return request;
     }
 
     [Fact]
