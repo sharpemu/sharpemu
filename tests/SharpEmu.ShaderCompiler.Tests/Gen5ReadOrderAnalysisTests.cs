@@ -15,6 +15,21 @@ public sealed class Gen5ReadOrderAnalysisTests
     private const uint Resource = 4;
     private const uint VmWait = 0xBF8C3F70;
 
+    // A poll loop (status GLC at pc 0 into v8, wait at pc 8, back to pc 0 while it reads zero, the sums behind it): a
+    // scalar move between the compare and the branch keeps SCC, so the branch still decides on the polled value.
+    [Fact]
+    public void AScalarMoveBetweenTheCompareAndTheBranchKeepsTheDecision()
+    {
+        Assert.Equal([8u], Waits([
+            Poll(0, "BufferLoadDword"),
+            Wait(8),
+            ReadFirstLane(12, 30, 8),
+            Sopc(16, "SCmpEqU32", Gen5Operand.Scalar(30), Operand(0)),
+            MoveScalar(20, 40, 5),
+            Branch(24, "SCbranchScc1", -7),
+            .. Sums(28)]));
+    }
+
     // The last arriver (B0C4F2A65D9C3434 pc 1212-1408): a returning atomic counts the arrivals, a lane permute hands each
     // lane its count, and the lane that sees the final count reads what the others published. A permute moves values
     // between lanes and reads no memory: the count is still the atomic's value at the branch, so the wait after the
@@ -56,6 +71,9 @@ public sealed class Gen5ReadOrderAnalysisTests
 
     private static uint[] Waits(Gen5ShaderInstruction[] instructions) =>
         Gen5ReadOrderAnalysis.AcquireWaits(instructions).Order().ToArray();
+
+    private static Gen5ShaderInstruction Poll(uint pc, string opcode) =>
+        Glc(BufferAccess(pc, opcode, Resource, offset: 16, offsetEnabled: true, vectorData: 8));
 
     // The sums (GLC, x4), a wait and a store of what was read.
     private static Gen5ShaderInstruction[] Sums(uint pc) =>

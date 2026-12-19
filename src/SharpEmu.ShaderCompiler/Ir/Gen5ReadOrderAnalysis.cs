@@ -396,13 +396,32 @@ public static class Gen5ReadOrderAnalysis
             AddScalar(generated, ExecLow, 2);
         }
 
-        if (instruction.Encoding is Gen5ShaderEncoding.Sop1 or Gen5ShaderEncoding.Sop2 or Gen5ShaderEncoding.Sopc ||
-            (instruction.Encoding == Gen5ShaderEncoding.Sopk && !opcode.StartsWith("SWaitcnt", StringComparison.Ordinal)))
+        if (WritesScc(instruction))
         {
             generated.Add(SccKey);
         }
 
         return (generated, killsAll ? generated : []);
+    }
+
+    // The scalar ALU ops that set SCC: every compare, most SOP2 ops, and of SOP1 and SOPK only the ones listed. A move, a
+    // select, a bit-field mask or a multiply keeps it.
+    private static bool WritesScc(Gen5ShaderInstruction instruction)
+    {
+        var opcode = instruction.Opcode;
+        return instruction.Encoding switch
+        {
+            Gen5ShaderEncoding.Sopc => true,
+            Gen5ShaderEncoding.Sop2 => !(opcode.StartsWith("SCselect", StringComparison.Ordinal) ||
+                opcode.StartsWith("SBfm", StringComparison.Ordinal) || opcode.StartsWith("SMul", StringComparison.Ordinal) ||
+                opcode.StartsWith("SPack", StringComparison.Ordinal) || opcode is "SAddF32" or "SSubF32"),
+            Gen5ShaderEncoding.Sop1 => opcode.StartsWith("SNot", StringComparison.Ordinal) ||
+                opcode.StartsWith("SWqm", StringComparison.Ordinal) || opcode.StartsWith("SBcnt", StringComparison.Ordinal) ||
+                opcode.StartsWith("SQuadmask", StringComparison.Ordinal) || opcode == "SAbsI32" ||
+                opcode.Contains("Saveexec", StringComparison.Ordinal),
+            Gen5ShaderEncoding.Sopk => opcode.StartsWith("SCmpk", StringComparison.Ordinal) || opcode == "SAddkI32",
+            _ => false,
+        };
     }
 
     // DS_PERMUTE, DS_BPERMUTE and DS_SWIZZLE move values between the lanes of the wave through the LDS crossbar and read
