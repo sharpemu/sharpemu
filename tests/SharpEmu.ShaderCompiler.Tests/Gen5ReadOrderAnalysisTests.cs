@@ -46,6 +46,27 @@ public sealed class Gen5ReadOrderAnalysisTests
             .. Sums(32)]));
     }
 
+    // A buffer store's data and a non-returning atomic's operand are read, not written (the decoder lists them as
+    // destinations): the polled value they pass on is still in v8 for the compare.
+    [Theory]
+    [InlineData("BufferStoreDword")]
+    [InlineData("BufferAtomicAdd")]
+    public void AStoreOfThePolledValueKeepsIt(string opcode)
+    {
+        var store = BufferAccess(12, opcode, Resource, offset: 32, offsetEnabled: true, vectorData: 8) with
+        {
+            Destinations = [Gen5Operand.Vector(8)],
+        };
+        Assert.Equal([8u], Waits([
+            Poll(0, "BufferLoadDword"),
+            Wait(8),
+            store,
+            ReadFirstLane(20, 30, 8),
+            Sopc(24, "SCmpEqU32", Gen5Operand.Scalar(30), Operand(0)),
+            Branch(28, "SCbranchScc1", -8),
+            .. Sums(32)]));
+    }
+
     // The last arriver (B0C4F2A65D9C3434 pc 1212-1408): a returning atomic counts the arrivals, a lane permute hands each
     // lane its count, and the lane that sees the final count reads what the others published. A permute moves values
     // between lanes and reads no memory: the count is still the atomic's value at the branch, so the wait after the

@@ -364,19 +364,22 @@ public static class Gen5ReadOrderAnalysis
             killsAll = false;
         }
 
+        // A buffer store's data and a non-returning atomic's operand are listed as destinations but not written.
+        var writesVectors = instruction.Control is not Gen5BufferMemoryControl buffer ||
+            (!opcode.Contains("Store", StringComparison.Ordinal) && (buffer.Glc || !opcode.Contains("Atomic", StringComparison.Ordinal)));
         var width = instruction.DestinationWidth;
         foreach (var destination in instruction.Destinations)
         {
             if (destination.Kind == Gen5OperandKind.ScalarRegister) AddScalar(generated, destination.Value, width);
-            else if (destination.Kind == Gen5OperandKind.VectorRegister)
+            else if (destination.Kind == Gen5OperandKind.VectorRegister && writesVectors)
             {
                 AddVector(generated, destination.Value, opcode[0] == 'V' ? width : 1, vectorFirst, vectorBytes);
             }
         }
 
-        if (instruction.Control is Gen5BufferMemoryControl buffer && !opcode.Contains("Store", StringComparison.Ordinal))
+        if (instruction.Control is Gen5BufferMemoryControl memory && writesVectors)
         {
-            AddVector(generated, buffer.VectorData, Math.Max(buffer.DwordCount, 1), vectorFirst, vectorBytes);
+            AddVector(generated, memory.VectorData, Math.Max(memory.DwordCount, 1), vectorFirst, vectorBytes);
         }
 
         var scalarDestination = instruction.Control switch
