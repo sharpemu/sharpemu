@@ -112,7 +112,7 @@ public static partial class Gen5SpirvTranslator
         private readonly Dictionary<uint, Dictionary<uint, uint>> _savedLaneValues = new();
         private readonly bool _usesBufferAtomics;
         // The program loads buffers past its wave's cache (GLC): other thread groups write what it waits for.
-        private readonly bool _usesGlcBufferAccesses;
+        private readonly bool _usesGlcBufferLoads;
         // The program walks a BVH (it has a ray intersection): a device page no buffer backs yet reads as all ones there.
         private readonly bool _walksBvh;
         private readonly bool _usesCoherentBufferPairs;
@@ -2796,6 +2796,9 @@ public static partial class Gen5SpirvTranslator
 
         private IReadOnlySet<uint>? _acquireWaits;
 
+        // The waits that are acquires (Gen5ReadOrderAnalysis).
+        private IReadOnlySet<uint> AcquireWaits => _acquireWaits ??= Ir.Gen5ReadOrderAnalysis.AcquireWaits(_request.Program.Instructions);
+
         // Disable forward structuring to use the dispatcher fallback with a compute prefix.
         private static readonly bool StructuredForwardBlocks = !string.Equals(
             Environment.GetEnvironmentVariable("SHARPEMU_STRUCTURED_FORWARD_BLOCKS"), "0", StringComparison.Ordinal);
@@ -3082,8 +3085,7 @@ public static partial class Gen5SpirvTranslator
             {
                 return TryEmitMeshAllocation(instruction, out error);
             }
-            if (instruction.Opcode == "SWaitcnt" &&
-                (_acquireWaits ??= Ir.Gen5ReadOrderAnalysis.AcquireWaits(_request.Program.Instructions)).Contains(instruction.Pc))
+            if (instruction.Opcode == "SWaitcnt" && AcquireWaits.Contains(instruction.Pc))
             {
                 // A read that this wait orders after a GLC load or a returning atomic (Gen5ReadOrderAnalysis): an acquire.
                 EmitDeviceMemoryBarrier();
@@ -5696,9 +5698,8 @@ public static partial class Gen5SpirvTranslator
         private uint[] BufferFormatLoadValues(int bindingIndex, uint byteAddress, uint descriptorWord3,
             uint componentCount, Action<uint, uint>? store = null)
         {
-            // A GLC load stays inline: the shared function's loads are plain.
             if (componentCount != 1 || _request.Bindings.UsesTableBlock || _request.Bindings.UsesBufferLengths ||
-                _module.TryGetConstantValue(descriptorWord3, out _) || _glcLoad)
+                _module.TryGetConstantValue(descriptorWord3, out _))
             {
                 return EmitBoundFormatLoadBody(bindingIndex, byteAddress, descriptorWord3, componentCount, store);
             }
@@ -10782,7 +10783,7 @@ public static partial class Gen5SpirvTranslator
             // unbounded. A table-block buffer is read through its device address, which robust access does not bound.
             if (_request.RobustBufferAccess2 && !_request.Bindings.UsesTableBlock)
             {
-                return Load(_uintType, BufferWordPointer(binding, RobustDwordIndex(dwordAddress)), volatileAccess || _glcLoad);
+                return Load(_uintType, BufferWordPointer(binding, RobustDwordIndex(dwordAddress)), volatileAccess);
             }
 
             var inRange = IsBufferWordInRange(binding, dwordAddress);
@@ -10792,7 +10793,7 @@ public static partial class Gen5SpirvTranslator
                 inRange,
                 dwordAddress,
                 UInt(0));
-            var value = Load(_uintType, BufferWordPointer(binding, safeAddress), volatileAccess || _glcLoad);
+            var value = Load(_uintType, BufferWordPointer(binding, safeAddress), volatileAccess);
             return _module.AddInstruction(
                 SpirvOp.Select,
                 _uintType,

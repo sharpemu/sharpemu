@@ -233,9 +233,8 @@ public static partial class Gen5SpirvTranslator
             _usesBufferAtomics = request.Program.Instructions.Any(static instruction =>
                 instruction.Opcode.StartsWith("BufferAtomic", StringComparison.Ordinal) ||
                 instruction.Opcode.StartsWith("GlobalAtomic", StringComparison.Ordinal));
-            _usesGlcBufferAccesses = request.Program.Instructions.Any(static instruction =>
-                (instruction.Opcode.StartsWith("BufferLoad", StringComparison.Ordinal) ||
-                 instruction.Opcode.StartsWith("BufferStore", StringComparison.Ordinal)) &&
+            _usesGlcBufferLoads = request.Program.Instructions.Any(static instruction =>
+                instruction.Opcode.StartsWith("BufferLoad", StringComparison.Ordinal) &&
                 instruction.Control is Gen5BufferMemoryControl { Glc: true });
             _walksBvh = request.Program.Instructions.Any(static instruction =>
                 instruction.Opcode.StartsWith("ImageBvh", StringComparison.Ordinal));
@@ -566,12 +565,11 @@ public static partial class Gen5SpirvTranslator
             _module.AddName(_globalBuffers, "guestBuffers");
             _module.AddDecoration(_globalBuffers, SpirvDecoration.DescriptorSet, 0);
             _module.AddDecoration(_globalBuffers, SpirvDecoration.Binding, bindingNumber);
-            if (_usesBufferAtomics || _usesGlcBufferAccesses)
+            if (_usesBufferAtomics || _usesGlcBufferLoads)
             {
-                // A program with buffer atomics, or with loads or stores past its wave's cache (GLC), communicates through
-                // guest memory with its other thread groups, so its plain loads must see their stores and not a cached line
-                // from before them. Under the GLSL450 memory model only Coherent memory is made available to other
-                // invocations, so a GLC store that a barrier publishes (sums, then a status word) needs it as well.
+                // A program with buffer atomics, or with loads past its wave's cache (GLC), communicates through guest memory
+                // with its other thread groups, so its plain loads must see their stores and not a cached line from before
+                // them.
                 _module.AddDecoration(_globalBuffers, SpirvDecoration.Coherent);
             }
 
@@ -606,7 +604,7 @@ public static partial class Gen5SpirvTranslator
             _module.AddDecoration(_globalBufferPairs, SpirvDecoration.Binding, bindingNumber);
             _module.AddDecoration(_globalBuffers, SpirvDecoration.Aliased);
             _module.AddDecoration(_globalBufferPairs, SpirvDecoration.Aliased);
-            if (_usesBufferAtomics || _usesGlcBufferAccesses)
+            if (_usesBufferAtomics || _usesGlcBufferLoads)
             {
                 _module.AddDecoration(_globalBufferPairs, SpirvDecoration.Coherent);
             }
@@ -1281,14 +1279,15 @@ public static partial class Gen5SpirvTranslator
 
         private uint DeviceWordPointer(uint pointerValue)
         {
-            if (!_glcLoad && !_glcStore)
+            if ((!_glcLoad && !_glcStore) || AcquireWaits.Count == 0)
             {
                 return _module.AddInstruction(SpirvOp.ConvertUToPtr, _physicalUintPointer, pointerValue);
             }
 
-            // A GLC access goes through a word whose member is Coherent, as a coherent buffer_reference block is declared:
-            // under the GLSL450 memory model only Coherent memory is made available and visible to other invocations, so
-            // the sums a group stores before its status word reach the groups that poll it.
+            // In a program that hands data over between its groups (it has an acquire, Gen5ReadOrderAnalysis), a GLC access
+            // goes through a word whose member is Coherent, as a coherent buffer_reference block is declared: under the
+            // GLSL450 memory model only Coherent memory is made available and visible to other invocations, so the sums a
+            // group stores before its status word reach the groups that poll it.
             if (_coherentDeviceWordPointer == 0)
             {
                 var word = _module.TypeStruct(_uintType);

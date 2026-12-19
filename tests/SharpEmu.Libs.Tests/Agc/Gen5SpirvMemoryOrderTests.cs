@@ -14,6 +14,7 @@ namespace SharpEmu.Libs.Tests.Agc;
 // for its stores (S_WAITCNT_VSCNT null, 0) and stores the status GLC; the reader polls the status GLC, waits for its loads
 // (S_WAITCNT VMCNT(0)) and loads the sums GLC. The host program must keep each GLC access fresh and coherent and order the
 // reader's loads at the wait, for a buffer bound by its V# and for one whose V# is read from memory (a device address).
+// Only that hand-over gets the order and the Coherent words: other GLC traffic keeps its module as it was.
 public sealed class Gen5SpirvMemoryOrderTests
 {
     private const uint CoherentDecoration = 23;
@@ -53,13 +54,14 @@ public sealed class Gen5SpirvMemoryOrderTests
     [InlineData("BufferLoadUshort")]
     [InlineData("BufferLoadShortD16")]
     [InlineData("BufferLoadSbyte")]
-    public void GlcSubdwordLoadsAreVolatile(string opcode)
+    public void GlcSubdwordLoadsThroughARuntimeDescriptorAreVolatile(string opcode)
     {
-        var spirv = Compile(Program(
-            Glc(BufferAccess(0, opcode, Bound, offsetEnabled: true, vectorAddress: 0, vectorData: 8)),
-            Wait(8, VmWait),
-            BufferAccess(12, "BufferStoreDword", Bound, offset: 64, offsetEnabled: true, vectorAddress: 0, vectorData: 8),
-            EndProgram(20)));
+        var spirv = Compile(Program([
+            .. Descriptor(),
+            Glc(BufferAccess(40, opcode, Loaded, offsetEnabled: true, vectorAddress: 0, vectorData: 8)),
+            Wait(48, VmWait),
+            BufferAccess(52, "BufferStoreDword", Bound, offset: 64, offsetEnabled: true, vectorAddress: 0, vectorData: 8),
+            EndProgram(60)]));
 
         Assert.True(VolatileLoads(spirv) > 0);
     }
@@ -110,9 +112,68 @@ public sealed class Gen5SpirvMemoryOrderTests
             EndProgram(20)))));
     }
 
-    // The writer's sums reach other groups only from Coherent memory under the GLSL450 memory model.
+    // A word read GLC, checked and written back, then read again: its value decides which lanes store, but no loop waits on
+    // another group and no ticket picks the last one, so nothing is handed over and the wait stays free.
     [Fact]
-    public void GlcStoresAreCoherentForBothBufferKinds()
+    public void AWordCheckedAndWrittenBackGetsNoBarrier()
+    {
+        Assert.Equal(0, Barriers(Compile(Program(
+            Glc(BufferAccess(0, "BufferLoadDword", Bound, offsetEnabled: true, vectorAddress: 0, vectorData: 8)),
+            Wait(8, VmWait),
+            Vopc(12, "VCmpxNeU32", Operand(0), 8),
+            Branch(16, "SCbranchExecz", 2),
+            Glc(BufferAccess(20, "BufferStoreDword", Bound, offsetEnabled: true, vectorAddress: 0, vectorData: 9)),
+            Glc(BufferAccess(28, "BufferLoadDword", Bound, offsetEnabled: true, vectorAddress: 0, vectorData: 10)),
+            Wait(36, VmWait),
+            BufferAccess(40, "BufferStoreDword", Bound, offset: 64, offsetEnabled: true, vectorAddress: 0, vectorData: 10),
+            EndProgram(48)))));
+    }
+
+    // GLC data loads in a loop that a counter ends (the cloth kernels' shape): their values feed arithmetic only.
+    [Fact]
+    public void GlcDataLoadsInACountedLoopGetNoBarrier()
+    {
+        Assert.Equal(0, Barriers(Compile(Program(
+            MoveScalar(0, 10, 4),
+            Glc(BufferAccess(4, "BufferLoadDwordx4", Bound, offsetEnabled: true, vectorAddress: 0, vectorData: 8, dwords: 4)),
+            Wait(12, VmWait),
+            Vop2(16, "VAddF32", 12, Gen5Operand.Vector(8), Gen5Operand.Vector(9)),
+            BufferAccess(20, "BufferStoreDword", Bound, offset: 64, offsetEnabled: true, vectorAddress: 0, vectorData: 12),
+            Sop2(28, "SSubU32", 10, Gen5Operand.Scalar(10), Operand(1)),
+            Sopc(32, "SCmpLgU32", Gen5Operand.Scalar(10), Operand(0)),
+            Branch(36, "SCbranchScc1", -9),
+            EndProgram(40)))));
+    }
+
+    // The last group to take a ticket (a returning atomic) reads what the others published: the wait after the ticket
+    // orders the reads behind the branch it decides.
+    [Fact]
+    public void ATicketOrdersTheReadsBehindItsBranch()
+    {
+        Assert.Equal(1, Barriers(Compile(Program(
+            Glc(BufferAccess(0, "BufferAtomicAdd", Bound, offsetEnabled: true, vectorAddress: 0, vectorData: 8)),
+            Wait(8, VmWait),
+            ReadFirstLane(12, 30, 8),
+            Sopc(16, "SCmpLgU32", Gen5Operand.Scalar(30), Operand(3)),
+            Branch(20, "SCbranchScc1", 5),
+            Glc(BufferAccess(24, "BufferLoadDwordx4", Bound, offset: 16, offsetEnabled: true, vectorAddress: 0, vectorData: 12, dwords: 4)),
+            Wait(32, VmWait),
+            BufferAccess(36, "BufferStoreDwordx4", Bound, offset: 64, offsetEnabled: true, vectorAddress: 0, vectorData: 12, dwords: 4),
+            EndProgram(44)))));
+    }
+
+    // A program that hands data over between its groups reads and writes its device-address GLC words through a Coherent
+    // member: under the GLSL450 memory model only Coherent memory is made available to other groups.
+    [Fact]
+    public void AHandOverProgramUsesCoherentDeviceWords()
+    {
+        Assert.Contains(Parse(Compile(Reader(Loaded, glcSums: true))), IsCoherentMember);
+    }
+
+    // A program without a hand-over keeps its plain device words and buffers, so its module (and its driver cache entry)
+    // stays as it was.
+    [Fact]
+    public void AWriterWithoutAHandOverKeepsPlainWords()
     {
         var writer = Program([
             .. Descriptor(),
@@ -122,11 +183,13 @@ public sealed class Gen5SpirvMemoryOrderTests
             EndProgram(60)]);
         var instructions = Parse(Compile(writer));
 
-        // OpDecorate <bound buffers> Coherent, and OpMemberDecorate <word> 0 Coherent for the device-address word.
-        Assert.Contains(instructions, words => (SpirvOp)(ushort)words[0] == SpirvOp.Decorate && words[2] == CoherentDecoration);
-        Assert.Contains(instructions, words => (ushort)words[0] == MemberDecorateOp && words.Length >= 4 &&
-            words[3] == CoherentDecoration);
+        Assert.DoesNotContain(instructions, IsCoherentMember);
+        Assert.DoesNotContain(instructions, words => (SpirvOp)(ushort)words[0] == SpirvOp.Decorate && words[2] == CoherentDecoration);
     }
+
+    // OpMemberDecorate <word> 0 Coherent.
+    private static bool IsCoherentMember(uint[] words) =>
+        (ushort)words[0] == MemberDecorateOp && words.Length >= 4 && words[3] == CoherentDecoration;
 
     // poll: status GLC, wait VMCNT(0), compare, loop; then the sums (x4) and a store of what was read.
     private static Gen5ShaderProgram Reader(uint resource, bool glcSums)
