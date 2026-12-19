@@ -52,26 +52,22 @@ public static class Gen5ReadOrderAnalysis
             foreach (var next in successors[index]) Reach(next);
         }
 
-        // Backward: an ordered read can follow the instruction.
+        // Backward: an ordered read can follow the instruction in the same pass through each loop that holds it (a path
+        // without a loop's back edge). The next iteration's poll is not behind a decision: it makes the next one.
         var predecessors = new List<int>[count];
         for (var index = 0; index < count; index++) predecessors[index] = [];
         for (var index = 0; index < count; index++) foreach (var next in successors[index]) predecessors[next].Add(index);
+        var backEdges = BackEdges(successors);
         var readAhead = new bool[count];
-        for (var index = 0; index < count; index++)
-        {
-            if (!IsOrderedRead(instructions[index])) continue;
-            foreach (var previous in predecessors[index])
-            {
-                if (!readAhead[previous]) { readAhead[previous] = true; work.Push(previous); }
-            }
-        }
-
+        for (var index = 0; index < count; index++) if (IsOrderedRead(instructions[index])) work.Push(index);
         while (work.Count != 0)
         {
             var index = work.Pop();
             foreach (var previous in predecessors[index])
             {
-                if (!readAhead[previous]) { readAhead[previous] = true; work.Push(previous); }
+                if (readAhead[previous] || backEdges.Contains((previous, index))) continue;
+                readAhead[previous] = true;
+                work.Push(previous);
             }
         }
 
@@ -188,6 +184,16 @@ public static class Gen5ReadOrderAnalysis
         return waits;
     }
 
+    // Each group takes a ticket (a returning atomic), publishes GLC words and reads the GLC words of the groups before it:
+    // a look-back over packed status words (flag and value in one word, so no read waits on another and no wait is an
+    // acquire). What it stores must still reach its other groups.
+    public static bool ReadsWhatItPublishes(IReadOnlyList<Gen5ShaderInstruction> instructions) =>
+        instructions.Any(static instruction => IsOrderedRead(instruction) && instruction.Opcode.Contains("Atomic", StringComparison.Ordinal)) &&
+        instructions.Any(static instruction => IsOrderedRead(instruction) && instruction.Opcode.Contains("Load", StringComparison.Ordinal)) &&
+        instructions.Any(static instruction =>
+            instruction.Control is Gen5BufferMemoryControl { Glc: true } or Gen5GlobalMemoryControl { Glc: true } &&
+            instruction.Opcode.Contains("Store", StringComparison.Ordinal));
+
     // Strongly connected components of the control-flow graph (iterative Tarjan): instructions of one loop share a number.
     private static int[] Components(int[][] successors)
     {
@@ -252,6 +258,41 @@ public static class Gen5ReadOrderAnalysis
         }
 
         return component;
+    }
+
+    // The edges that return to an instruction on the depth-first path (a loop's back edges), from every root.
+    private static HashSet<(int From, int To)> BackEdges(int[][] successors)
+    {
+        var count = successors.Length;
+        var state = new byte[count]; // 0 unvisited, 1 on the path, 2 done
+        var edges = new HashSet<(int, int)>();
+        var frames = new Stack<(int Node, int Edge)>();
+        for (var root = 0; root < count; root++)
+        {
+            if (state[root] != 0) continue;
+            state[root] = 1;
+            frames.Push((root, 0));
+            while (frames.Count != 0)
+            {
+                var (node, edge) = frames.Pop();
+                if (edge == successors[node].Length)
+                {
+                    state[node] = 2;
+                    continue;
+                }
+
+                frames.Push((node, edge + 1));
+                var next = successors[node][edge];
+                if (state[next] == 1) edges.Add((node, next));
+                else if (state[next] == 0)
+                {
+                    state[next] = 1;
+                    frames.Push((next, 0));
+                }
+            }
+        }
+
+        return edges;
     }
 
     // Registers as keys: scalar 0-127, SCC, the four bytes of each vector register from 256.
@@ -334,8 +375,10 @@ public static class Gen5ReadOrderAnalysis
     }
 
     // What an instruction writes when it reads a tainted value (generated), and what it overwrites in full (killed): an
-    // SDWA write that keeps the unselected bytes, a D16 load or a SBitset kills only what it replaces, a 16-bit VALU op
-    // (which half it writes is not tracked) kills nothing.
+    // SDWA write that keeps the unselected bytes, a one-component D16 load or a SBitset kills only what it replaces, a
+    // 16-bit VALU op (which half it writes is not tracked) kills nothing, a DPP write (which keeps the old value in the
+    // lanes whose source row, bank or lane is off) kills no vector register. A write under a partial EXEC still counts as
+    // a full overwrite: the lanes it keeps are not followed (see NOTES, ushade1 round 11).
     private static (List<int> Generated, List<int> Killed) Effects(Gen5ShaderInstruction instruction)
     {
         var generated = new List<int>();
@@ -347,7 +390,7 @@ public static class Gen5ReadOrderAnalysis
         {
             (vectorFirst, vectorBytes) = SdwaBytes(sdwaWrite.DestinationSelect);
         }
-        else if (opcode.Contains("D16", StringComparison.Ordinal))
+        else if (opcode.Contains("D16", StringComparison.Ordinal) && !opcode.Contains("D16Xy", StringComparison.Ordinal))
         {
             (vectorFirst, vectorBytes) = opcode.Contains("Hi", StringComparison.Ordinal) ? (2, 2) : (0, 2);
         }
@@ -361,19 +404,22 @@ public static class Gen5ReadOrderAnalysis
             killsAll = false;
         }
 
+        // A buffer store's data and a non-returning atomic's operand are listed as destinations but not written.
+        var writesVectors = instruction.Control is not Gen5BufferMemoryControl buffer ||
+            (!opcode.Contains("Store", StringComparison.Ordinal) && (buffer.Glc || !opcode.Contains("Atomic", StringComparison.Ordinal)));
         var width = instruction.DestinationWidth;
         foreach (var destination in instruction.Destinations)
         {
             if (destination.Kind == Gen5OperandKind.ScalarRegister) AddScalar(generated, destination.Value, width);
-            else if (destination.Kind == Gen5OperandKind.VectorRegister)
+            else if (destination.Kind == Gen5OperandKind.VectorRegister && writesVectors)
             {
                 AddVector(generated, destination.Value, opcode[0] == 'V' ? width : 1, vectorFirst, vectorBytes);
             }
         }
 
-        if (instruction.Control is Gen5BufferMemoryControl buffer && !opcode.Contains("Store", StringComparison.Ordinal))
+        if (instruction.Control is Gen5BufferMemoryControl memory && writesVectors)
         {
-            AddVector(generated, buffer.VectorData, Math.Max(buffer.DwordCount, 1), vectorFirst, vectorBytes);
+            AddVector(generated, memory.VectorData, Math.Max(memory.DwordCount, 1), vectorFirst, vectorBytes);
         }
 
         var scalarDestination = instruction.Control switch
@@ -393,13 +439,34 @@ public static class Gen5ReadOrderAnalysis
             AddScalar(generated, ExecLow, 2);
         }
 
-        if (instruction.Encoding is Gen5ShaderEncoding.Sop1 or Gen5ShaderEncoding.Sop2 or Gen5ShaderEncoding.Sopc ||
-            (instruction.Encoding == Gen5ShaderEncoding.Sopk && !opcode.StartsWith("SWaitcnt", StringComparison.Ordinal)))
+        if (WritesScc(instruction))
         {
             generated.Add(SccKey);
         }
 
-        return (generated, killsAll ? generated : []);
+        return (generated, !killsAll ? []
+            : instruction.Control is Gen5DppControl ? generated.Where(key => key < VectorKey).ToList()
+            : generated);
+    }
+
+    // The scalar ALU ops that set SCC: every compare, most SOP2 ops, and of SOP1 and SOPK only the ones listed. A move, a
+    // select, a bit-field mask or a multiply keeps it.
+    private static bool WritesScc(Gen5ShaderInstruction instruction)
+    {
+        var opcode = instruction.Opcode;
+        return instruction.Encoding switch
+        {
+            Gen5ShaderEncoding.Sopc => true,
+            Gen5ShaderEncoding.Sop2 => !(opcode.StartsWith("SCselect", StringComparison.Ordinal) ||
+                opcode.StartsWith("SBfm", StringComparison.Ordinal) || opcode.StartsWith("SMul", StringComparison.Ordinal) ||
+                opcode.StartsWith("SPack", StringComparison.Ordinal) || opcode is "SAddF32" or "SSubF32"),
+            Gen5ShaderEncoding.Sop1 => opcode.StartsWith("SNot", StringComparison.Ordinal) ||
+                opcode.StartsWith("SWqm", StringComparison.Ordinal) || opcode.StartsWith("SBcnt", StringComparison.Ordinal) ||
+                opcode.StartsWith("SQuadmask", StringComparison.Ordinal) || opcode == "SAbsI32" ||
+                opcode.Contains("Saveexec", StringComparison.Ordinal),
+            Gen5ShaderEncoding.Sopk => opcode.StartsWith("SCmpk", StringComparison.Ordinal) || opcode == "SAddkI32",
+            _ => false,
+        };
     }
 
     // A GLC load, or an atomic that returns the value before it (GLC), of a buffer or a global address.

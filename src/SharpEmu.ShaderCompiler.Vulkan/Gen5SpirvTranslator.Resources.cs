@@ -1279,15 +1279,16 @@ public static partial class Gen5SpirvTranslator
 
         private uint DeviceWordPointer(uint pointerValue)
         {
-            if ((!_glcLoad && !_glcStore) || AcquireWaits.Count == 0)
+            if ((!_glcLoad && !_glcStore) ||
+                (AcquireWaits.Count == 0 && !(_glcStore && Ir.Gen5ReadOrderAnalysis.ReadsWhatItPublishes(_request.Program.Instructions))))
             {
                 return _module.AddInstruction(SpirvOp.ConvertUToPtr, _physicalUintPointer, pointerValue);
             }
 
-            // In a program that hands data over between its groups (it has an acquire, Gen5ReadOrderAnalysis), a GLC access
-            // goes through a word whose member is Coherent, as a coherent buffer_reference block is declared: under the
-            // GLSL450 memory model only Coherent memory is made available and visible to other invocations, so the sums a
-            // group stores before its status word reach the groups that poll it.
+            // In a program that hands data over between its groups (Gen5ReadOrderAnalysis: it has an acquire, or a look-back
+            // stores the words it reads), a GLC access goes through a word whose member is Coherent, as a coherent
+            // buffer_reference block is declared: under the GLSL450 memory model only Coherent memory is made available and
+            // visible to other invocations, so the sums a group stores before its status word reach the groups that poll it.
             if (_coherentDeviceWordPointer == 0)
             {
                 var word = _module.TypeStruct(_uintType);
