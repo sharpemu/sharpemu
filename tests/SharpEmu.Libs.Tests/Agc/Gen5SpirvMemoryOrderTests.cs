@@ -213,6 +213,19 @@ public sealed class Gen5SpirvMemoryOrderTests
         Assert.DoesNotContain(Parse(Compile(plain, tableBlock: true)), IsCoherentMember);
     }
 
+    // The two-group look-back of LookBackDeviceTests (32ACC45FB7017511's shape): the wait after the loop's GLC read of the
+    // previous group's word is an acquire, a barrier after that read. The device test passes only where the driver loses
+    // the order by itself, so the emitted module is checked here too (13433: without it the boss scene's large trees broke).
+    [Fact]
+    public void ALookBackLoopOrdersItsReadOfThePreviousWord()
+    {
+        var instructions = Parse(Compile(SharpEmu.Libs.Tests.Gpu.Vulkan.LookBackDeviceTests.LookBack()));
+        var poll = instructions.FindIndex(words => (SpirvOp)(ushort)words[0] == SpirvOp.Load && IsVolatile(words));
+
+        Assert.True(poll >= 0, "no volatile read of the previous word");
+        Assert.Contains(instructions.Skip(poll + 1), words => (SpirvOp)(ushort)words[0] == SpirvOp.MemoryBarrier);
+    }
+
     // OpMemberDecorate <word> 0 Coherent.
     private static bool IsCoherentMember(uint[] words) =>
         (ushort)words[0] == MemberDecorateOp && words.Length >= 4 && words[3] == CoherentDecoration;
