@@ -1299,11 +1299,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     public void ProcessFaultBuffer() => _faults.ProcessFaultBuffer();
 
     // Differential uploads of reported pages (see StoreDiffUploads).
-    public long DiffPages => _storeDiff.DiffPages;
-    public long DiffBytes => _storeDiff.DiffBytes;
-    public long DiffEmpty => _storeDiff.DiffEmpty;
     public long ShadowPages => _storeDiff.ShadowPages;
-    public long ShadowCapped => _storeDiff.ShadowCapped;
     public long TrackedPages => _storeDiff.TrackedPages;
 
     // The registered guest memory; a device-address fault inside it brings in the window around the page.

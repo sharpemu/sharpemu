@@ -14,9 +14,6 @@ namespace SharpEmu.Libs.Gpu.Buffers;
 // the CPU changed since the last upload (a shadow of what guest memory held then), and the shader's bytes stay.
 internal sealed class StoreDiffUploads(ICpuMemory guest)
 {
-    // SHARPEMU_STORE_DIFF_UPLOAD=0 keeps the full-page uploads, for A/B.
-    internal static readonly bool Enabled = Environment.GetEnvironmentVariable("SHARPEMU_STORE_DIFF_UPLOAD") != "0";
-
     internal const int PageBytes = 4096;
     internal const int MaxShadows = 32768;
 
@@ -37,15 +34,6 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
     private ulong _trackedMax;
     private int _trackedCount;
 
-    private long _diffPages;
-    private long _diffBytes;
-    private long _diffEmpty;
-    private long _shadowCapped;
-
-    public long DiffPages => Volatile.Read(ref _diffPages);
-    public long DiffBytes => Volatile.Read(ref _diffBytes);
-    public long DiffEmpty => Volatile.Read(ref _diffEmpty);
-    public long ShadowCapped => Volatile.Read(ref _shadowCapped);
     public int TrackedPages => Volatile.Read(ref _trackedCount);
 
     public int ShadowPages
@@ -60,7 +48,7 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
     // Marks every tracker page of the range as one a shader stored to.
     public void Track(ulong address, ulong size)
     {
-        if (!Enabled || size == 0)
+        if (size == 0)
             return;
 
         lock (_lock)
@@ -83,7 +71,7 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
     // The tracker has already cleared the pages' dirty state, so only the choice of bytes changes here.
     public void Apply(ulong bufferAddress, List<BufferCopy> copies, ref ulong totalSize)
     {
-        if (!Enabled || Volatile.Read(ref _trackedCount) == 0 || copies.Count == 0)
+        if (Volatile.Read(ref _trackedCount) == 0 || copies.Count == 0)
             return;
 
         lock (_lock)
@@ -189,10 +177,7 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
         if (!_shadows.TryGetValue(page, out var shadow))
         {
             if (_shadows.Count >= MaxShadows)
-            {
-                Interlocked.Increment(ref _shadowCapped);
                 return false;
-            }
 
             shadow = ArrayPool<byte>.Shared.Rent(PageBytes);
             _snapshot.CopyTo(shadow, 0);
@@ -202,11 +187,6 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
 
         ComputeRuns(shadow.AsSpan(0, PageBytes), _snapshot, _runs);
         _snapshot.CopyTo(shadow, 0);
-        Interlocked.Increment(ref _diffPages);
-        if (_runs.Count == 0)
-            Interlocked.Increment(ref _diffEmpty);
-        foreach (var (_, length) in _runs)
-            Interlocked.Add(ref _diffBytes, length);
         return true;
     }
 
@@ -225,7 +205,7 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
     // chose can be on a shadowed page: a page it uploaded in part has no shadow.
     public void StageFromShadows(ulong bufferAddress, GpuBuffer source, ReadOnlySpan<BufferCopy> regions)
     {
-        if (!Enabled || Volatile.Read(ref _trackedCount) == 0 || !source.IsMapped)
+        if (Volatile.Read(ref _trackedCount) == 0 || !source.IsMapped)
             return;
 
         lock (_lock)
@@ -262,7 +242,7 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
     // shadows' bytes, so its first upload of each page must be whole.
     public void DropShadows(ulong address, ulong size)
     {
-        if (!Enabled || Volatile.Read(ref _trackedCount) == 0 || size == 0)
+        if (Volatile.Read(ref _trackedCount) == 0 || size == 0)
             return;
 
         lock (_lock)
@@ -278,7 +258,7 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
     // Guest memory just received downloaded bytes: they are what the CPU sees now, not a CPU change to upload.
     public void NoteDownloaded(ulong address, ReadOnlySpan<byte> bytes)
     {
-        if (!Enabled || Volatile.Read(ref _trackedCount) == 0 || bytes.IsEmpty)
+        if (Volatile.Read(ref _trackedCount) == 0 || bytes.IsEmpty)
             return;
 
         var end = address + (ulong)bytes.Length;

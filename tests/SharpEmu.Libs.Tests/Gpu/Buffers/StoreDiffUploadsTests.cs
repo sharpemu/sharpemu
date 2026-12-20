@@ -95,8 +95,6 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
 
         Assert.Equal(new byte[] { 2, 2, 2, 2 }, harness.ReadBack(buffer, offset + 0x100, 4));
         Assert.Equal(new byte[] { 0x78, 0x56, 0x34, 0x12 }, harness.ReadBack(buffer, offset + 0x200, 4));
-        Assert.Equal(1, harness.Cache.DiffPages);
-        Assert.Equal(8, harness.Cache.DiffBytes);
         harness.Shutdown();
     }
 
