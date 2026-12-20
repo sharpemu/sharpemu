@@ -105,6 +105,52 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
         harness.Shutdown();
     }
 
+    // A frame's heap moves: a shader stores into a piece of a reported page that still holds the last frame's text, and
+    // the CPU then writes the same text there again. The page is CPU-dirty, but guest memory equals the shadow, so a diff
+    // sends nothing and the buffer keeps the shader's bytes while the text stands (Ghost of Yotei's torn menu letters).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TextTheCpuWritesAgainOverAShaderStoreReachesTheBuffer(bool cpuWroteThePageFirst)
+    {
+        if (_vulkan is null) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var text = address + 0x300;
+        byte[] glyphs = [.. Enumerable.Range(0, 64).Select(index => (byte)(index * 3 + 1))];
+        var (buffer, offset) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+
+        harness.Write(text, glyphs);
+        harness.Cache.InvalidateMemory(text, (ulong)glyphs.Length);
+        harness.Worker.Run(() => harness.Cache.NoteDeviceAddressWrites(address, Page));
+        harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+        Assert.Equal(1, harness.Cache.ShadowPages);
+        Assert.Equal(glyphs, harness.ReadBack(buffer, offset + 0x300, (ulong)glyphs.Length));
+
+        // The shader's store over the text, reported as such; the CPU may already be writing elsewhere in the page.
+        if (cpuWroteThePageFirst)
+        {
+            harness.Cache.InvalidateMemory(address + 0x800, 4);
+            harness.Write(address + 0x800, [9, 9, 9, 9]);
+        }
+
+        harness.Worker.Run(() =>
+        {
+            var staging = harness.Cache.GetUtilityBuffer(GpuBufferUsage.Upload);
+            var source = staging.Copy([.. Enumerable.Repeat((byte)0xEE, 16)], 16);
+            buffer.CopyFrom(harness.Scheduler.Current, staging, source, offset + 0x310, 16, Silk.NET.Vulkan.AccessFlags.HostWriteBit);
+            harness.Cache.NoteDeviceAddressWrites(address + 0x310, 16);
+        });
+
+        // The CPU writes the same text again.
+        harness.Cache.InvalidateMemory(text, (ulong)glyphs.Length);
+        harness.Write(text, glyphs);
+        harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+
+        Assert.Equal(glyphs, harness.ReadBack(buffer, offset + 0x300, (ulong)glyphs.Length));
+        harness.Shutdown();
+    }
+
     // The shadow must describe the buffer. The guest CPU writes an indirect draw record's template, and the diff
     // snapshots it; before the upload stages the page, the guest fills the record (a new allocation) and then writes
     // the same template again. The buffer must end with the template: the second write equals the shadow, so the
