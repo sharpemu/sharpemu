@@ -1272,6 +1272,10 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         return _gpuModifiedRanges.PublishedOverlaps(guestAddress, size);
     }
 
+    // Whether a page of the range may hold a reported shader store that guest memory lacks: such a page is not GPU-dirty
+    // while the CPU owns it, and only the resident buffer has the bytes of both.
+    internal bool MayHoldShaderStores(ulong guestAddress, ulong size) => _storeDiff.AnyTracked(guestAddress, size);
+
     public bool EverGpuWritten(ulong guestAddress, ulong size) => _tracker.MayHaveGpuWrittenPages(guestAddress, size);
     internal GuestPageTracker HistoryTracker => _tracker;
 

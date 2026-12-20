@@ -1206,7 +1206,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 var address = read.Address;
                 var size = read.Reservation.Size;
                 var publicationsChanged = read.PublicationOrdinal != publicationOrdinal;
-                if (_bufferCache.HasGpuDirtyBytes(address, size) ||
+                if (_bufferCache.HasGpuDirtyBytes(address, size) || _bufferCache.MayHoldShaderStores(address, size) ||
                     (read.Texel && _bufferCache.MayHaveImageBytes(address, size)) ||
                     (publicationsChanged && HasOverlappingPublications(address, size, includeLabels: true)))
                 {

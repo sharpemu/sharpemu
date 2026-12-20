@@ -821,6 +821,37 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         harness.Shutdown();
     }
 
+    // A page the CPU wrote stays the CPU's when a shader's store to it is reported, so it never becomes GPU-dirty and guest
+    // memory keeps the bytes the arena copied. Only the resident buffer holds the store.
+    [Fact]
+    public void JoinRefusesAnArenaCopyOfAPageAShaderStoreWasReportedForAfterIt()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var harness = presenter.Harness;
+        var address = harness.MapBacked(0x10000, ImageCacheTestSupport.ReadWrite);
+        using var pool = new SliceArenaPool(harness.Vulkan.DeviceInfo, harness.Scheduler);
+        var arena = new SliceArena(pool, harness.Vulkan.DeviceInfo.NonCoherentAtomSize);
+        SetUpArenaCommandThread(presenter);
+        presenter.Run(() =>
+        {
+            var cache = harness.Cache;
+            var owner = cache.ObtainBuffer(address, 4, false, allowStream: false).Buffer;
+            Assert.True(harness.Store.MarkCpuWrite(address, 4));
+            harness.Write(address, [1, 2, 3, 4]);
+            var snapshot = cache.RefreshSnapshot();
+            var (slice, segment) = NewSegment(presenter, snapshot.Serial);
+            var host = NewArenaRecordingHost(presenter, segment, snapshot, arena);
+            Assert.NotSame(owner, ObtainArenaRead(host, address, 4));
+            Assert.True(ValidateSegment(presenter, slice, segment));
+
+            cache.NoteDeviceAddressWrites(address, TrackerLayout.PageBytes);
+            Assert.False(cache.HasGpuDirtyBytes(address, 4));
+            Assert.False(ValidateSegment(presenter, slice, segment));
+        });
+        harness.Shutdown();
+    }
+
     [Fact]
     public void DirtyPersistentWorkerReadIsUploadedEvenWhenTheEpochStaysStillUntilJoin()
     {
