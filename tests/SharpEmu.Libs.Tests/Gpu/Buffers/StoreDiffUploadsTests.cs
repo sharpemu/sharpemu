@@ -4,6 +4,7 @@
 using SharpEmu.HLE;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Buffers;
+using SharpEmu.Libs.Gpu.Vulkan;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using SharpEmu.Libs.Tests.Gpu.Vulkan;
 using Xunit;
@@ -109,12 +110,14 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
     // the CPU then writes the same text there again. The page is CPU-dirty, but guest memory equals the shadow, so a diff
     // sends nothing and the buffer keeps the shader's bytes while the text stands (Ghost of Yotei's torn menu letters).
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void TextTheCpuWritesAgainOverAShaderStoreReachesTheBuffer(bool cpuWroteThePageFirst)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void TextTheCpuWritesAgainOverAShaderStoreReachesTheBuffer(bool cpuWroteThePageFirst, bool cpuChangesTextBeforeTheMerge)
     {
         if (_vulkan is null) return;
         using var harness = new CacheHarness(_vulkan);
+        harness.Cache.AsyncReadback = new VulkanAsyncReadback(_vulkan.DeviceInfo, harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily);
         var address = harness.MapBacked(0x10000, ReadWrite);
         var text = address + 0x300;
         byte[] glyphs = [.. Enumerable.Range(0, 64).Select(index => (byte)(index * 3 + 1))];
@@ -139,15 +142,54 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
             var staging = harness.Cache.GetUtilityBuffer(GpuBufferUsage.Upload);
             var source = staging.Copy([.. Enumerable.Repeat((byte)0xEE, 16)], 16);
             buffer.CopyFrom(harness.Scheduler.Current, staging, source, offset + 0x310, 16, Silk.NET.Vulkan.AccessFlags.HostWriteBit);
+        });
+
+        // The fault scan reports the store once its submission has completed.
+        harness.Worker.Run(() =>
+        {
+            harness.Scheduler.Finish();
             harness.Cache.NoteDeviceAddressWrites(address + 0x310, 16);
         });
 
-        // The CPU writes the same text again.
-        harness.Cache.InvalidateMemory(text, (ulong)glyphs.Length);
-        harness.Write(text, glyphs);
-        harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+        // A CPU write that lands before the merge may be newer than the shader's bytes: the merge leaves it.
+        byte[] other = [.. glyphs.Select(value => (byte)(value ^ 0x5A))];
+        if (cpuChangesTextBeforeTheMerge)
+        {
+            harness.Cache.InvalidateMemory(text, (ulong)other.Length);
+            harness.Write(text, other);
+        }
 
-        Assert.Equal(glyphs, harness.ReadBack(buffer, offset + 0x300, (ulong)glyphs.Length));
+        harness.Worker.Run(() => harness.Scheduler.Finish());
+        for (var attempt = 0; attempt < 500 && harness.Cache.PendingShaderMerges != 0; attempt++)
+        {
+            harness.Worker.Run(() => harness.Cache.PumpEagerReadbacks());
+            Thread.Sleep(2);
+        }
+
+        Assert.Equal(0, harness.Cache.PendingShaderMerges);
+
+        if (cpuChangesTextBeforeTheMerge)
+        {
+            // The merge left the CPU's newer bytes alone, in guest memory and on their way to the buffer.
+            Assert.Equal(other, harness.Read(text, other.Length));
+            harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+            Assert.Equal(other, harness.ReadBack(buffer, offset + 0x300, (ulong)other.Length));
+        }
+        else
+        {
+            // The CPU writes the same text again.
+            harness.Cache.InvalidateMemory(text, (ulong)glyphs.Length);
+            harness.Write(text, glyphs);
+            harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+            Assert.Equal(glyphs, harness.ReadBack(buffer, offset + 0x300, (ulong)glyphs.Length));
+        }
+
+        harness.Worker.Run(() =>
+        {
+            harness.Cache.Shutdown();
+            harness.Cache.AsyncReadback?.Dispose();
+            harness.Cache.AsyncReadback = null;
+        });
         harness.Shutdown();
     }
 

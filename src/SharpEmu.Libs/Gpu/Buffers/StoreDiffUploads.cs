@@ -270,6 +270,54 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
         }
     }
 
+    // The bytes a merge readback starts from (MergeShaderBytes), or null when the page has no shadow.
+    internal byte[]? CopyShadow(ulong page)
+    {
+        lock (_lock)
+            return _shadows.TryGetValue(page, out var shadow) ? shadow.AsSpan(0, PageBytes).ToArray() : null;
+    }
+
+    // A shader store reported on a page the CPU had written leaves the shader's bytes in the buffer only. Guest memory still
+    // holds what the shadow holds there, so a later CPU write of those same bytes (a frame's text written again) looks like
+    // no change and never reaches the buffer. read is the page read back from the buffer after the report, begin its shadow
+    // when the read started. A unit the shader changed (read differs from begin) that no upload since (shadow) and no CPU
+    // write since (guest memory) changed goes into guest memory and the shadow, as a download would put it; a CPU write of
+    // the old bytes is then a change the next diff sends. Returns the units merged.
+    internal int MergeShaderBytes(ulong page, byte[] begin, ReadOnlySpan<byte> read, Func<ulong, ReadOnlySpan<byte>, bool> writeGuest)
+    {
+        lock (_lock)
+        {
+            if (!_shadows.TryGetValue(page, out var shadow) || !guest.TryRead(page, _snapshot))
+                return 0;
+
+            var merged = 0;
+            var runStart = -1;
+            for (var offset = 0; offset <= PageBytes; offset += 8)
+            {
+                var take = offset < PageBytes &&
+                    MemoryMarshal.Read<ulong>(read[offset..]) != MemoryMarshal.Read<ulong>(begin.AsSpan(offset)) &&
+                    MemoryMarshal.Read<ulong>(shadow.AsSpan(offset)) == MemoryMarshal.Read<ulong>(begin.AsSpan(offset)) &&
+                    MemoryMarshal.Read<ulong>(_snapshot.AsSpan(offset)) == MemoryMarshal.Read<ulong>(begin.AsSpan(offset));
+                if (take)
+                {
+                    if (runStart < 0) runStart = offset;
+                    merged++;
+                    continue;
+                }
+
+                if (runStart < 0)
+                    continue;
+
+                var bytes = read[runStart..offset];
+                if (writeGuest(page + (ulong)runStart, bytes))
+                    bytes.CopyTo(shadow.AsSpan(runStart));
+                runStart = -1;
+            }
+
+            return merged;
+        }
+    }
+
     // Guest memory just received downloaded bytes: they are what the CPU sees now, not a CPU change to upload.
     public void NoteDownloaded(ulong address, ReadOnlySpan<byte> bytes)
     {
