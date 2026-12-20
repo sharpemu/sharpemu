@@ -224,7 +224,7 @@ public sealed partial class GuestImageCacheTests
         var image = harness.Acquire(ref depth);
         var metadata = harness.Image(image).MetadataRegistration!;
         Assert.True(metadata.MaskedDepthClear);
-        Assert.Equal(1f, metadata.DepthClearValue);
+        Assert.False(metadata.HasDepthClearValue);
         Assert.True(harness.Images.IsMetadataCleared(metadataAddress, 0));
         Assert.True(harness.Images.SetMetadataSlice(metadataAddress, 0, false));
         Assert.False(harness.Images.IsMetadataCleared(metadataAddress, 0));

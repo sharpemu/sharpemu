@@ -74,6 +74,40 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    // A rewrite clear replaces a masked clear pending before it: a sample before the next bind reads the value of the last
+    // bind (DB_DEPTH_CLEAR 0.25), as after the rewrite alone, not the masked clear's 1.0. A masked clear alone reads 1.0.
+    [Theory]
+    [InlineData(false, true, 0.25f)]
+    [InlineData(true, true, 0.25f)]
+    [InlineData(true, false, 1f)]
+    public void SampledDepth_TakesARewriteClearWithTheValueOfTheLastBindAfterAMaskedClear(bool maskedBefore, bool rewrite, float expected)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var metadataAddress = address + 0x10000;
+        var depth = HtileDepth(address, metadataAddress, 1);
+        var depthId = harness.Acquire(ref depth);
+        harness.Images.NoteDepthClearValue(metadataAddress, 0.25f);
+        if (maskedBefore)
+        {
+            harness.Images.NoteMaskedHtileDepthClear(metadataAddress, 0x100, 1f);
+            Assert.True(harness.Images.IsMetadataCleared(metadataAddress, 0));
+        }
+
+        if (rewrite)
+        {
+            Assert.True(harness.Images.ClearRewrittenHtile(metadataAddress, 0x100));
+            harness.Images.NoteMetadataBytesWritten(metadataAddress, sizeof(uint));
+        }
+
+        var sampled = SampledDepth(depth);
+        Assert.Equal(depthId, harness.Acquire(ref sampled));
+        Assert.True(harness.Images.TryPrepareTextureViewForSlice(depthId, sampled, out _));
+        Assert.Equal(Bytes(Enumerable.Repeat(expected, 16).ToArray()), harness.ReadImageBytes(harness.Image(depthId), ImageAspectFlags.DepthBit));
+        harness.Shutdown();
+    }
+
     // A layered surface's clear bits are not exact per slice: its pending clear stays for its next depth-target bind.
     [Fact]
     public void SampledDepth_LeavesALayeredSurfacesPendingClearToItsNextBind()

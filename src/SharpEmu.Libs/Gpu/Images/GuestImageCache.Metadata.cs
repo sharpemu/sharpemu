@@ -822,8 +822,6 @@ public sealed partial class GuestImageCache
             metadata.Invalidated = false;
             metadata.MaskedDepthClear = true;
             metadata.SetSliceClear(0, true);
-            metadata.DepthClearValue = clear.Depth;
-            metadata.HasDepthClearValue = true;
             NoteHtileRegistered(address, metadata);
             NoteMetadataChange(address);
         }
@@ -1112,13 +1110,14 @@ public sealed partial class GuestImageCache
 
     // A depth surface the guest cleared through its HTile and then samples before binding it again: the texture unit reads
     // the cleared value through the HTile, so the clear the next depth-target bind would load is made before the sample.
-    // One layer and one level only: a layered surface's clear bits are not exact per slice.
+    // One layer and one level only: a layered surface's clear bits are not exact per slice. A pending masked clear loads its
+    // own value; any other clear the value of the last bind.
     private bool SampleClearsDepth(CachedImage image)
     {
         ref readonly var description = ref image.Description;
         return description.IsDepth && description.Resources.Levels == 1 && description.Resources.Layers == 1 &&
-               image.MetadataRegistration is { Kind: SurfaceMetadataKind.HTile, Invalidated: false, HasDepthClearValue: true } metadata &&
-               metadata.IsSliceClear(0) &&
+               image.MetadataRegistration is { Kind: SurfaceMetadataKind.HTile, Invalidated: false } metadata &&
+               (metadata.HasDepthClearValue || metadata.MaskedDepthClear) && metadata.IsSliceClear(0) &&
                _surfaceMetadata.TryGetValue(description.Metadata.Range.Address, out var registered) && ReferenceEquals(registered, metadata);
     }
 
@@ -1131,18 +1130,19 @@ public sealed partial class GuestImageCache
         }
 
         var metadata = image.MetadataRegistration!;
+        var address = image.Description.Metadata.Range.Address;
         command.EndRendering();
         var native = new CommandBuffer(command.Handle);
         image.Transition(AccessFlags.TransferWriteBit, null, native);
         var range = new ImageSubresourceRange(ImageAspectFlags.DepthBit, 0, 1, 0, 1);
-        var clear = new ClearDepthStencilValue(metadata.DepthClearValue, 0);
+        var clear = new ClearDepthStencilValue(
+            metadata.MaskedDepthClear && _maskedHtileDepthClears.TryGetValue(address, out var masked) ? masked.Depth : metadata.DepthClearValue, 0);
         using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
         {
             _device.Vk.CmdClearDepthStencilImage(native, image.Backing.Handle, ImageLayout.General, &clear, 1, &range);
         }
 
         TakeGpuOwnership(image);
-        var address = image.Description.Metadata.Range.Address;
         NoteMetadataChange(address, clearOnly: true);
         metadata.SetSliceClear(0, false);
         if (metadata.MaskedDepthClear)
