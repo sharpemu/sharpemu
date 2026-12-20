@@ -82,18 +82,25 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
         harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
         Assert.Equal(1, harness.Cache.ShadowPages);
 
-        // A shader stores into the buffer; the CPU changes another dword of the same page.
+        // A shader stores into the buffer; the CPU changes another dword of the same page. The diff promises to send only
+        // the 8-byte unit [0x100, 0x108) that holds the CPU's change (other changed units under 64 bytes away would join
+        // it; there are none): the shader's dwords at 0xFC and 0x108, the units on either side, must survive.
         harness.Worker.Run(() =>
         {
             var staging = harness.Cache.GetUtilityBuffer(GpuBufferUsage.Upload);
-            var source = staging.Copy([0x78, 0x56, 0x34, 0x12], 4);
-            buffer.CopyFrom(harness.Scheduler.Current, staging, source, offset + 0x200, 4, Silk.NET.Vulkan.AccessFlags.HostWriteBit);
+            foreach (var at in new ulong[] { 0xFC, 0x108, 0x200 })
+            {
+                var source = staging.Copy([0x78, 0x56, 0x34, 0x12], 4);
+                buffer.CopyFrom(harness.Scheduler.Current, staging, source, offset + at, 4, Silk.NET.Vulkan.AccessFlags.HostWriteBit);
+            }
         });
         harness.Write(address + 0x100, [2, 2, 2, 2]);
         harness.Cache.InvalidateMemory(address + 0x100, 4);
         harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
 
         Assert.Equal(new byte[] { 2, 2, 2, 2 }, harness.ReadBack(buffer, offset + 0x100, 4));
+        Assert.Equal(new byte[] { 0x78, 0x56, 0x34, 0x12 }, harness.ReadBack(buffer, offset + 0xFC, 4));
+        Assert.Equal(new byte[] { 0x78, 0x56, 0x34, 0x12 }, harness.ReadBack(buffer, offset + 0x108, 4));
         Assert.Equal(new byte[] { 0x78, 0x56, 0x34, 0x12 }, harness.ReadBack(buffer, offset + 0x200, 4));
         harness.Shutdown();
     }

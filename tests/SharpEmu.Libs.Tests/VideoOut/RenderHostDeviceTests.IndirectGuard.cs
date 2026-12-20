@@ -316,8 +316,25 @@ public sealed unsafe partial class RenderHostDeviceTests
         SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.Attach(harness.Gpu);
         try
         {
-            var (failure, guarded, registered, dirty) = presenter.Run(() =>
+            using var download = new GpuBuffer(_vulkan!.DeviceInfo, harness.Scheduler, GpuBufferUsage.Download, 0, GpuBuffer.AllFlags, 16);
+            var (failure, registered, dirty) = presenter.Run(() =>
             {
+                // The guard writes the counts the dispatch runs into its next scratch slot; a sentinel there first shows
+                // that the guard wrote it.
+                var guard = (IndirectGuardPipeline)presenter.InvokeMethod("GetOrCreateIndirectGuardPipeline")!;
+                var scratch = (GpuBuffer)typeof(IndirectGuardPipeline).GetField("_scratch", PresenterUnderTest.InstanceMembers)!.GetValue(guard)!;
+                var slot = (ulong)(int)typeof(IndirectGuardPipeline).GetField("_nextScratchSlot", PresenterUnderTest.InstanceMembers)!.GetValue(guard)! *
+                    IndirectGuardPipeline.SlotBytes;
+                var command = new CommandBuffer(harness.Scheduler.Current.Handle);
+                _vulkan.Vk.CmdFillBuffer(command, scratch.Handle, slot, 12, 0xA5A5A5A5u);
+                var filled = new MemoryBarrier
+                {
+                    SType = StructureType.MemoryBarrier,
+                    SrcAccessMask = AccessFlags.TransferWriteBit,
+                    DstAccessMask = AccessFlags.ShaderReadBit | AccessFlags.ShaderWriteBit,
+                };
+                _vulkan.Vk.CmdPipelineBarrier(command, PipelineStageFlags.TransferBit, PipelineStageFlags.ComputeShaderBit, 0, 1, &filled, 0, null, 0, null);
+
                 // One store of 37 through a pointer to the unmapped range: a planned, written device-address range there.
                 var writer = Program(MoveVector(0, 4, 37), GlobalMemory(4, "GlobalStoreDword", 0, 0, 1, 4), EndProgram(12));
                 var stage = ShortSliceTests.MakeAtomicAddStage(presenter, unmapped, out var module, writer);
@@ -342,16 +359,38 @@ public sealed unsafe partial class RenderHostDeviceTests
                     else
                         executor.Dispatch(1, banks, 1, 1, 1, 0x01u);
                 });
+                if (gpuCounts && failure is null)
+                {
+                    command = new CommandBuffer(harness.Scheduler.Current.Handle);
+                    var written = new MemoryBarrier
+                    {
+                        SType = StructureType.MemoryBarrier,
+                        SrcAccessMask = AccessFlags.ShaderWriteBit,
+                        DstAccessMask = AccessFlags.TransferReadBit,
+                    };
+                    _vulkan.Vk.CmdPipelineBarrier(command, PipelineStageFlags.ComputeShaderBit, PipelineStageFlags.TransferBit, 0, 1, &written, 0, null, 0, null);
+                    var copy = new BufferCopy(slot, 0, 12);
+                    _vulkan.Vk.CmdCopyBuffer(command, scratch.Handle, download.Handle, 1, &copy);
+                    var toHost = new MemoryBarrier
+                    {
+                        SType = StructureType.MemoryBarrier,
+                        SrcAccessMask = AccessFlags.TransferWriteBit,
+                        DstAccessMask = AccessFlags.HostReadBit,
+                    };
+                    _vulkan.Vk.CmdPipelineBarrier(command, PipelineStageFlags.TransferBit, PipelineStageFlags.HostBit, 0, 1, &toHost, 0, null, 0, null);
+                }
+
                 harness.Scheduler.Finish();
-                return (failure, presenter.GetField<IndirectGuardPipeline?>("_indirectGuardPipeline") is not null,
-                    harness.Cache.IsRegionRegistered(unmapped, sizeof(uint)), harness.Cache.HasGpuDirtyBytes(unmapped, sizeof(uint)));
+                return (failure, harness.Cache.IsRegionRegistered(unmapped, sizeof(uint)), harness.Cache.HasGpuDirtyBytes(unmapped, sizeof(uint)));
             });
 
             if (gpuCounts)
             {
                 Assert.Null(failure);
                 Assert.Empty(fatal.Messages);
-                Assert.True(guarded);
+                // The dispatch ran with the counts the guard zeroed (0x81818181 is past every group limit).
+                download.Invalidate(0, 12);
+                Assert.Equal([0u, 0u, 0u], MemoryMarshal.Cast<byte, uint>(download.Mapped[..12]).ToArray());
                 Assert.False(registered);
                 Assert.False(dirty);
             }
