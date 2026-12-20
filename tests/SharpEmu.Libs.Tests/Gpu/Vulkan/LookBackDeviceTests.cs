@@ -17,7 +17,7 @@ namespace SharpEmu.Libs.Tests.Gpu.Vulkan;
 // scan, pc 160-1348): each group takes a ticket with a returning GLC atomic, stores its own word GLC (aggregate flag in
 // bits 30-31, value below), then reads the previous groups' words GLC in a loop until a flag is set and stores its
 // inclusive word. Every group must see the words before it. The wait after the loop's read is the acquire
-// (Gen5ReadOrderAnalysis): without it the boss scene's large trees broke (13433, 4120c35ae), with it they did not (13432).
+// (Gen5ReadOrderAnalysis): without it the boss scene's large trees broke, with it they did not.
 // On an RTX 4070 this test also passes without that acquire (4120c35ae, 070723e9d); the module test
 // Gen5SpirvMemoryOrderTests.ALookBackLoopOrdersItsReadOfThePreviousWord is the one that fails there.
 public sealed class LookBackDeviceTests(HeadlessVulkanFixture fixture) : IClassFixture<HeadlessVulkanFixture>

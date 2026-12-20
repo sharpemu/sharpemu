@@ -175,7 +175,7 @@ public sealed class PrewarmPoolTests
     }
 
     // After the game is released (ShaderPrewarmHoldBudget) the prewarm goes on beside the running game, and one big driver
-    // compile can take gigabytes: four at once beside the game ran India out of memory (7757/7758). Then one item at a time.
+    // compile can take gigabytes: four at once beside the game ran a 32 GB host out of memory. Then one item at a time.
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

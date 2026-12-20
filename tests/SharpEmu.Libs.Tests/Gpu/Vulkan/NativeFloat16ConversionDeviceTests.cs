@@ -312,7 +312,7 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
     // Inline constant 248 of an f16 operand is the half 0x3118, not the f32 1/(2 pi) 0x3E22F983: the f32 value makes the
     // multiply-add's product inexact (0x4429 * 248 + 0xA0E0 gave 0x3938, not 0x3939) and moves rounded products and sums.
     // Each (a, c) is one 32-byte row: the inputs, then V_FMA_F16 (a, 248, c), V_FMA_F16 (248, a, c), V_MUL_F16 (a, 248) and
-    // V_ADD_F16 (248, a). The expected halves are the exact results rounded once (evidence/ushade1/r6/c248_table.py).
+    // V_ADD_F16 (248, a). The expected halves are the exact results rounded once.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

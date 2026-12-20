@@ -181,7 +181,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
     // The game waits for the prewarm at most this long. The prewarm compiles its records in the order sessions first used
     // them, so what is left after the hold is what the game asks for latest or never asked for (a new build's driver
-    // compiles of programs the scene does not run held the game 224 s, 7710); it goes on compiling on its below-normal
+    // compiles of programs the scene does not run held the game 224 s); it goes on compiling on its below-normal
     // threads, and a dispatch that asks for a program still compiling there waits for that compile instead of starting
     // its own (JoinPrewarmedComputePipeline).
     internal static readonly TimeSpan ShaderPrewarmHoldBudget = TimeSpan.FromSeconds(45);
@@ -195,7 +195,7 @@ internal static unsafe partial class VulkanVideoPresenter
     // The prewarm compiles beside the game at most this long after the release, then stops: the records it takes are the
     // ones sessions used soonest, so it covers the load to world entry, where the game itself uses little memory. In the
     // world a background driver compile of a large module holds ~3 GB (a cold first boot sat 2.5-3 GB above the held run
-    // for 10+ min while ~700 records due up to 30 min into earlier sessions compiled one by one, India 7763-7765; a 16 GB
+    // for 10+ min while ~700 records due up to 30 min into earlier sessions compiled one by one; a 16 GB
     // laptop has no such room). What it leaves compiles at its first use, and the next boot's prewarm, not certified
     // complete, takes it from the driver cache or compiles it again.
     internal static readonly TimeSpan ShaderPrewarmBackgroundBudget = TimeSpan.FromSeconds(90);

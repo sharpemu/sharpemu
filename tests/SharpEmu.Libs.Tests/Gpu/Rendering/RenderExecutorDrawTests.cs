@@ -317,7 +317,7 @@ public sealed class RenderExecutorDrawTests : IDisposable
     }
 
     // An index buffer over the GPU path's bound reads its arguments on the CPU; they get the GPU guard's clamps.
-    // Ghost of Yotei (ufree2 7121/7122): fill or torn records drew 2172748161 or 16579847 instances and hung the GPU.
+    // Ghost of Yotei: fill or torn records drew 2172748161 or 16579847 instances and hung the GPU.
     [Theory]
     [InlineData(0x81818181u, 0x81818181u, 0u)]
     [InlineData(6912u, 0x00FCFD07u, 0u)]

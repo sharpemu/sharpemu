@@ -12,7 +12,7 @@ using SharpEmu.Libs.Gpu.Scheduling;
 // follow the deadlines instead of half going to each lane.
 // Once the game runs beside the prewarm (background: the hold ran out, ShaderPrewarmHoldBudget), one item runs at a time:
 // a large module's driver compile takes gigabytes, and four of them beside the game in the world ran a 32 GB host out of
-// memory (India 7757/7758).
+// memory.
 internal sealed class PrewarmPool(Func<bool> stopping, Func<bool>? background = null)
 {
     private readonly object _gate = new();

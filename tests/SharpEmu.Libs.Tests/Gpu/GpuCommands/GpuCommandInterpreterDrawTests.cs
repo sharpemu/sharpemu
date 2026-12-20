@@ -331,8 +331,8 @@ public sealed class GpuCommandInterpreterDrawTests
         Assert.Empty(runner.Host.IndexedDraws);
     }
 
-    // A record read on the CPU gets the clamps the GPU argument guard gives one the GPU reads. Ghost of Yotei (ufree2
-    // 7121): a record still holding the 0x81818181 fill drew 50815752 indices x 2172748161 instances and hung the GPU.
+    // A record read on the CPU gets the clamps the GPU argument guard gives one the GPU reads. Ghost of Yotei:
+    // a record still holding the 0x81818181 fill drew 50815752 indices x 2172748161 instances and hung the GPU.
     [Fact]
     public void IndirectDraws_ReadOnTheCpuGetTheGuardClamps()
     {
