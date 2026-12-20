@@ -27,14 +27,7 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
     private PipelineLayout _layout;
     private Pipeline _pipeline;
     private GpuBuffer? _scratch;
-    // The guard's counts of the records it ran nothing for (SpirvIndirectGuard.Counter*), host-visible: the CPU reads them
-    // when it records the next guard pass, without waiting for the GPU, and reports what grew since (rate-limited).
-    private GpuBuffer? _counters;
     private int _nextScratchSlot;
-    private uint _reportedDispatches;
-    private uint _reportedFirstInstanceDraws;
-    private long _dispatchReports;
-    private long _firstInstanceReports;
 
     public IndirectGuardPipeline(GpuDeviceInfo device, SubmissionScheduler scheduler, KhrPushDescriptor pushDescriptors,
         bool drawIndirectFirstInstance)
@@ -45,8 +38,8 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
         ShaderModule module = default;
         try
         {
-            var bindings = stackalloc DescriptorSetLayoutBinding[3];
-            for (uint index = 0; index < 3; index++)
+            var bindings = stackalloc DescriptorSetLayoutBinding[2];
+            for (uint index = 0; index < 2; index++)
             {
                 bindings[index] = new DescriptorSetLayoutBinding(index, DescriptorType.StorageBuffer, 1, ShaderStageFlags.ComputeBit);
             }
@@ -55,7 +48,7 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
             {
                 SType = StructureType.DescriptorSetLayoutCreateInfo,
                 Flags = DescriptorSetLayoutCreateFlags.PushDescriptorBitKhr,
-                BindingCount = 3,
+                BindingCount = 2,
                 PBindings = bindings,
             };
             Check(device.Vk.CreateDescriptorSetLayout(device.Device, &setInfo, null, out _setLayout));
@@ -102,8 +95,6 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
             }
 
             _scratch = new GpuBuffer(device, scheduler, GpuBufferUsage.DeviceLocal, 0, GpuBuffer.AllFlags, ScratchBufferBytes);
-            _counters = new GpuBuffer(device, scheduler, GpuBufferUsage.Download, 0, GpuBuffer.AllFlags, SpirvIndirectGuard.CounterWords * sizeof(uint));
-            _counters.Write(0, new byte[SpirvIndirectGuard.CounterWords * sizeof(uint)]);
             if (!drawIndirectFirstInstance)
             {
                 Console.Error.WriteLine("[GPU][WARN][INDIRECT_GUARD] The device lacks drawIndirectFirstInstance: an indirect draw the GPU reads " +
@@ -296,16 +287,14 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
         }
 
         var scratch = _scratch!;
-        ReportRejections();
 
         _device.Vk.CmdBindPipeline(command, PipelineBindPoint.Compute, _pipeline);
-        var infos = stackalloc DescriptorBufferInfo[3];
+        var infos = stackalloc DescriptorBufferInfo[2];
         infos[0] = new DescriptorBufferInfo(srcBuffer, srcBase, srcRange);
         infos[1] = new DescriptorBufferInfo(scratch.Handle, 0, scratch.Size);
-        infos[2] = new DescriptorBufferInfo(_counters!.Handle, 0, _counters.Size);
 
-        var writes = stackalloc WriteDescriptorSet[3];
-        for (uint index = 0; index < 3; index++)
+        var writes = stackalloc WriteDescriptorSet[2];
+        for (uint index = 0; index < 2; index++)
         {
             writes[index] = new WriteDescriptorSet
             {
@@ -317,42 +306,8 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
             };
         }
 
-        _pushDescriptors.CmdPushDescriptorSet(command, PipelineBindPoint.Compute, _layout, 0, 3, writes);
+        _pushDescriptors.CmdPushDescriptorSet(command, PipelineBindPoint.Compute, _layout, 0, 2, writes);
     }
-
-    // The counts the GPU has written so far (the guard passes of completed submissions; later ones may not show yet).
-    internal (uint Dispatches, uint FirstInstanceDraws) ReadRejections()
-    {
-        var words = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(
-            _counters!.ReadMapped(0, SpirvIndirectGuard.CounterWords * sizeof(uint)));
-        return (words[(int)SpirvIndirectGuard.CounterDispatches], words[(int)SpirvIndirectGuard.CounterFirstInstanceDraws]);
-    }
-
-    // Reports the records the guard ran nothing for since the last report: the first time each count grows, then each
-    // time it has at least doubled since the last report.
-    private void ReportRejections()
-    {
-        var (dispatches, firstInstanceDraws) = ReadRejections();
-        Report(dispatches, ref _reportedDispatches, ref _dispatchReports,
-            "indirect dispatches whose group counts are past the device's group count ran nothing");
-        Report(firstInstanceDraws, ref _reportedFirstInstanceDraws, ref _firstInstanceReports,
-            "indirect draws that start at a nonzero instance drew nothing (the device lacks drawIndirectFirstInstance)");
-
-        static void Report(uint total, ref uint reported, ref long reports, string what)
-        {
-            var last = Volatile.Read(ref reported);
-            if (total <= last || (last != 0 && total < 2ul * last) || Interlocked.CompareExchange(ref reported, total, last) != last)
-            {
-                return;
-            }
-
-            Interlocked.Increment(ref reports);
-            Console.Error.WriteLine($"[GPU][WARN][INDIRECT_GUARD] {total} {what}.");
-        }
-    }
-
-    // How many reports the guard wrote (tests).
-    internal long RejectionReports => Interlocked.Read(ref _dispatchReports) + Interlocked.Read(ref _firstInstanceReports);
 
     private void EmitPreBarrier(CommandBuffer command, VkBuffer srcBuffer, ulong srcOffset, ulong srcSize, ulong scratchOffset, ulong scratchSize)
     {
@@ -398,9 +353,8 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
 
     private void EmitPostBarrier(CommandBuffer command, ulong scratchOffset, ulong scratchSize)
     {
-        var barriers = stackalloc BufferMemoryBarrier2[2];
         // Guard compute shader write -> Vulkan indirect command processor read.
-        barriers[0] = new BufferMemoryBarrier2
+        var barrier = new BufferMemoryBarrier2
         {
             SType = StructureType.BufferMemoryBarrier2,
             SrcAccessMask = AccessFlags2.ShaderWriteBit,
@@ -411,29 +365,16 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
             Offset = scratchOffset,
             Size = scratchSize,
         };
-        // Guard counter adds -> host reads once the submission completes.
-        barriers[1] = new BufferMemoryBarrier2
-        {
-            SType = StructureType.BufferMemoryBarrier2,
-            SrcAccessMask = AccessFlags2.ShaderWriteBit,
-            DstAccessMask = AccessFlags2.HostReadBit,
-            SrcQueueFamilyIndex = Vk.QueueFamilyIgnored,
-            DstQueueFamilyIndex = Vk.QueueFamilyIgnored,
-            Buffer = _counters!.Handle,
-            Offset = 0,
-            Size = _counters.Size,
-        };
-
         VulkanSynchronization.PipelineBarrier(
             _device.Vk,
             command,
             PipelineStageFlags.ComputeShaderBit,
-            PipelineStageFlags.DrawIndirectBit | PipelineStageFlags.HostBit,
+            PipelineStageFlags.DrawIndirectBit,
             0,
             0,
             null,
-            2,
-            barriers,
+            1,
+            &barrier,
             0,
             null);
     }
@@ -450,8 +391,6 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
     {
         _scratch?.Dispose();
         _scratch = null;
-        _counters?.Dispose();
-        _counters = null;
         if (_pipeline.Handle != 0) _device.Vk.DestroyPipeline(_device.Device, _pipeline, null);
         if (_layout.Handle != 0) _device.Vk.DestroyPipelineLayout(_device.Device, _layout, null);
         if (_setLayout.Handle != 0) _device.Vk.DestroyDescriptorSetLayout(_device.Device, _setLayout, null);

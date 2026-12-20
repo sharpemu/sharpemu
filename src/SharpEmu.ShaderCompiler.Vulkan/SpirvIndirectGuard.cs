@@ -3,9 +3,7 @@
 
 namespace SharpEmu.ShaderCompiler.Vulkan;
 
-// Copies and clamps GPU-written indirect arguments from guest storage (binding 0) to scratch (binding 1), and counts the
-// records it runs nothing for in binding 2 (host-readable, read later without waiting): word CounterDispatches the
-// dispatches whose counts it zeroed, word CounterFirstInstanceDraws the draws it dropped for a nonzero firstInstance.
+// Copies and clamps GPU-written indirect arguments from guest storage (binding 0) to scratch (binding 1).
 public static class SpirvIndirectGuard
 {
     // Push constant layout (9 uint32 words = 36 bytes):
@@ -24,9 +22,6 @@ public static class SpirvIndirectGuard
     public const uint KindDispatch = 0;
     public const uint KindDrawIndexed = 1;
     public const uint KindDrawAuto = 2;
-    public const uint CounterDispatches = 0;
-    public const uint CounterFirstInstanceDraws = 1;
-    public const uint CounterWords = 2;
 
     public static byte[] Create()
     {
@@ -48,7 +43,7 @@ public static class SpirvIndirectGuard
         module.AddMemberDecoration(structure, 0, SpirvDecoration.Offset, 0);
         var bufferPointer = module.TypePointer(SpirvStorageClass.StorageBuffer, structure);
         var wordPointer = module.TypePointer(SpirvStorageClass.StorageBuffer, uintType);
-        var buffers = new uint[3];
+        var buffers = new uint[2];
         for (uint index = 0; index < buffers.Length; index++)
         {
             buffers[index] = module.AddGlobalVariable(bufferPointer, SpirvStorageClass.StorageBuffer);
@@ -92,17 +87,12 @@ public static class SpirvIndirectGuard
         var kind = LoadPush(0);
         var firstInstanceAllowed = Cmp(SpirvOp.INotEqual, LoadPush(5), Constant(0));
 
-        // Adds 1 to a counter when the condition holds (an atomic add of 0 otherwise, so no branch).
-        void Count(uint counter, uint condition) => module.AddInstruction(SpirvOp.AtomicIAdd, uintType, Ptr(2, Constant(counter)),
-            Constant(1), Constant(0), Select(condition, Constant(1), Constant(0)));
-
         // A draw's instance count and firstInstance: without drawIndirectFirstInstance a nonzero firstInstance draws no
-        // instance (counted when it would have drawn some), and firstInstance is always 0.
+        // instance, and firstInstance is always 0.
         (uint Instances, uint First) FirstInstance(uint instances, uint first)
         {
             var blocked = Cmp(SpirvOp.LogicalAnd, module.AddInstruction(SpirvOp.LogicalNot, boolType, firstInstanceAllowed),
                 Cmp(SpirvOp.INotEqual, first, Constant(0)));
-            Count(CounterFirstInstanceDraws, Cmp(SpirvOp.LogicalAnd, blocked, Cmp(SpirvOp.INotEqual, instances, Constant(0))));
             return (Select(blocked, Constant(0), instances), Select(firstInstanceAllowed, first, Constant(0)));
         }
 
@@ -120,7 +110,6 @@ public static class SpirvIndirectGuard
             // Any axis over the device limit invalidates the whole dispatch.
             var over = Or(Or(Cmp(SpirvOp.UGreaterThan, w0, limit0), Cmp(SpirvOp.UGreaterThan, w1, limit1)),
                 Cmp(SpirvOp.UGreaterThan, w2, limit2));
-            Count(CounterDispatches, over);
             Write(1, Op(SpirvOp.IAdd, dstOffset, LoadPush(6)), Select(over, Constant(0), w0));
             Write(1, Op(SpirvOp.IAdd, dstOffset, LoadPush(7)), Select(over, Constant(0), w1));
             Write(1, Op(SpirvOp.IAdd, dstOffset, LoadPush(8)), Select(over, Constant(0), w2));

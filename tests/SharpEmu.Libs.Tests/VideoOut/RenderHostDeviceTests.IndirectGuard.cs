@@ -202,106 +202,6 @@ public sealed unsafe partial class RenderHostDeviceTests
         _vulkan.AssertNoValidationMessages();
     }
 
-    // Review5 #1: the guard counts the dispatches it runs nothing for (counts past the device's group count) in a
-    // host-visible buffer. The CPU reads the count when it records the next guard pass, without waiting for the GPU, and
-    // reports it when it grew; a dispatch that runs is not counted.
-    [Fact]
-    public void IndirectGuardPipeline_CountsTheDispatchesItZeroesAndReportsThemAtTheNextPass()
-    {
-        if (!GatePrerequisites.Ready(_vulkan)) return;
-        Assert.True(_vulkan!.Vk.TryGetDeviceExtension(_vulkan.Instance, _vulkan.Device, out KhrPushDescriptor pushDescriptors));
-        using var worker = new CacheWorker(_vulkan);
-        worker.Run(() =>
-        {
-            var scheduler = worker.Scheduler;
-            scheduler.Begin(new SubmissionContext { QueueName = "indirect-guard-dispatch-count.test", SubmissionId = 1 });
-            using var src = new GpuBuffer(_vulkan.DeviceInfo, scheduler, GpuBufferUsage.DeviceLocal, 0, GpuBuffer.AllFlags, 256);
-            using var pipeline = new IndirectGuardPipeline(_vulkan.DeviceInfo, scheduler, pushDescriptors, drawIndirectFirstInstance: true);
-            try
-            {
-                var command = new CommandBuffer(scheduler.Current.Handle);
-                var overDispatchLimit = checked(_vulkan.DeviceInfo.MaxComputeWorkGroupCount.Z + 1);
-                uint[] input =
-                [
-                    overDispatchLimit, 1u, 1u, // logical X past the physical Z limit
-                    1u, 1u, 1u, // valid
-                ];
-                fixed (uint* ptr = input)
-                {
-                    _vulkan.Vk.CmdUpdateBuffer(command, src.Handle, 0, (ulong)(input.Length * sizeof(uint)), ptr);
-                }
-
-                BufferBinding Source(uint word) => new(src.Handle.Handle, word * sizeof(uint));
-                pipeline.RecordDispatch(command, Source(0), [2, 0, 1]);
-                pipeline.RecordDispatch(command, Source(3), [2, 0, 1]);
-                pipeline.RecordDispatch(command, Source(0), [2, 0, 1]);
-                scheduler.Finish();
-
-                Assert.Equal(2u, pipeline.ReadRejections().Dispatches);
-                Assert.Equal(0, pipeline.RejectionReports);
-
-                // The next pass reads what the completed passes counted and reports it.
-                pipeline.RecordDispatch(new CommandBuffer(scheduler.Current.Handle), Source(3), [2, 0, 1]);
-                Assert.Equal(1, pipeline.RejectionReports);
-            }
-            finally
-            {
-                scheduler.Finish();
-            }
-        });
-        _vulkan.AssertNoValidationMessages();
-    }
-
-    // Review5 #6: without drawIndirectFirstInstance the guard counts the draws it drops for a nonzero first instance (not
-    // one that draws no instance anyway), and the next guard pass reports them; with the feature nothing is dropped.
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void IndirectGuardPipeline_CountsTheDrawsItDropsForANonzeroFirstInstance(bool feature)
-    {
-        if (!GatePrerequisites.Ready(_vulkan)) return;
-        Assert.True(_vulkan!.Vk.TryGetDeviceExtension(_vulkan.Instance, _vulkan.Device, out KhrPushDescriptor pushDescriptors));
-        using var worker = new CacheWorker(_vulkan);
-        worker.Run(() =>
-        {
-            var scheduler = worker.Scheduler;
-            scheduler.Begin(new SubmissionContext { QueueName = "indirect-guard-first-instance-count.test", SubmissionId = 1 });
-            using var src = new GpuBuffer(_vulkan.DeviceInfo, scheduler, GpuBufferUsage.DeviceLocal, 0, GpuBuffer.AllFlags, 256);
-            using var pipeline = new IndirectGuardPipeline(_vulkan.DeviceInfo, scheduler, pushDescriptors, feature);
-            try
-            {
-                var command = new CommandBuffer(scheduler.Current.Handle);
-                uint[] input =
-                [
-                    36u, 2u, 0u, 0u, 5u, // indexed, first instance 5
-                    36u, 0u, 0u, 0u, 5u, // indexed, first instance 5, no instance
-                    36u, 2u, 0u, 0u, 0u, // indexed, first instance 0
-                    3u, 4u, 0u, 7u, // auto, first instance 7
-                ];
-                fixed (uint* ptr = input)
-                {
-                    _vulkan.Vk.CmdUpdateBuffer(command, src.Handle, 0, (ulong)(input.Length * sizeof(uint)), ptr);
-                }
-
-                BufferBinding Source(uint word) => new(src.Handle.Handle, word * sizeof(uint));
-                pipeline.RecordDrawIndexed(command, Source(0), 1024u, [0u, 20u, 40u]);
-                pipeline.RecordDrawAuto(command, Source(15));
-                scheduler.Finish();
-
-                Assert.Equal((0u, feature ? 0u : 2u), pipeline.ReadRejections());
-                Assert.Equal(0, pipeline.RejectionReports);
-
-                pipeline.RecordDrawAuto(new CommandBuffer(scheduler.Current.Handle), Source(15));
-                Assert.Equal(feature ? 0 : 1, pipeline.RejectionReports);
-            }
-            finally
-            {
-                scheduler.Finish();
-            }
-        });
-        _vulkan.AssertNoValidationMessages();
-    }
-
     [Fact]
     public void IndirectDispatch_Poison0x81818181_IsGuardedToZeroAndLaterValidDispatchRuns()
     {
@@ -416,7 +316,7 @@ public sealed unsafe partial class RenderHostDeviceTests
         SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.Attach(harness.Gpu);
         try
         {
-            var (failure, zeroed, registered, dirty) = presenter.Run(() =>
+            var (failure, guarded, registered, dirty) = presenter.Run(() =>
             {
                 // One store of 37 through a pointer to the unmapped range: a planned, written device-address range there.
                 var writer = Program(MoveVector(0, 4, 37), GlobalMemory(4, "GlobalStoreDword", 0, 0, 1, 4), EndProgram(12));
@@ -443,8 +343,7 @@ public sealed unsafe partial class RenderHostDeviceTests
                         executor.Dispatch(1, banks, 1, 1, 1, 0x01u);
                 });
                 harness.Scheduler.Finish();
-                var guard = presenter.GetField<IndirectGuardPipeline?>("_indirectGuardPipeline");
-                return (failure, guard?.ReadRejections().Dispatches ?? 0u,
+                return (failure, presenter.GetField<IndirectGuardPipeline?>("_indirectGuardPipeline") is not null,
                     harness.Cache.IsRegionRegistered(unmapped, sizeof(uint)), harness.Cache.HasGpuDirtyBytes(unmapped, sizeof(uint)));
             });
 
@@ -452,7 +351,7 @@ public sealed unsafe partial class RenderHostDeviceTests
             {
                 Assert.Null(failure);
                 Assert.Empty(fatal.Messages);
-                Assert.Equal(1u, zeroed);
+                Assert.True(guarded);
                 Assert.False(registered);
                 Assert.False(dirty);
             }
