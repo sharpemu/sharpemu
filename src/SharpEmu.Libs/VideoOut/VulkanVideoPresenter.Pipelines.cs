@@ -361,7 +361,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 return true;
             }
 
-            if (IsGpuOwnedForCleanRead(address, sizeof(uint)) || (OnCommandThread && IsPendingOnCommandThread(address, sizeof(uint))))
+            // Pending before owned, as in MayBeCleanReadPage.
+            if ((OnCommandThread && IsPendingOnCommandThread(address, sizeof(uint))) || IsGpuOwnedForCleanRead(address, sizeof(uint)))
             {
                 return false;
             }
@@ -874,13 +875,14 @@ internal static unsafe partial class VulkanVideoPresenter
 
         // A queued fill or copy that has not landed changes the page for every item after it in the stream, so the page reads
         // through the ordered path, which refuses the bytes or waits for the range, as it does for a queued store.
+        // The render thread makes a write GPU-owned before it releases the write's pending mark or retires its queued range:
+        // ownership is tested last, or a write released between the two tests would pass both and the page's old bytes be read.
         private bool MayBeCleanReadPage(ulong page)
         {
             var thread = _commandThread!;
-            return !_bufferCache.MayHaveGpuDirtyPages(page, CleanReadPageBytes) && !thread.HasPendingStores(page, CleanReadPageBytes) &&
-                !thread.HasPendingRange(page, CleanReadPageBytes) &&
+            return !thread.HasPendingStores(page, CleanReadPageBytes) && !thread.HasPendingRange(page, CleanReadPageBytes) &&
                 (_translation.PendingWrites is not { } pending || !pending.MayHavePending(page, CleanReadPageBytes)) &&
-                !thread.HasShadow(page, CleanReadPageBytes);
+                !thread.HasShadow(page, CleanReadPageBytes) && !_bufferCache.MayHaveGpuDirtyPages(page, CleanReadPageBytes);
         }
 
         private void NoteCleanReadPage(ulong address, ulong size)
