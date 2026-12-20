@@ -246,7 +246,7 @@ internal static unsafe partial class VulkanVideoPresenter
     }
 
     private readonly record struct SliceArenaRead(ulong Address, long Sequence, long GpuVersion, long PublicationOrdinal,
-        bool Texel, SliceArenaReservation Reservation);
+        long StoredPages, bool Texel, SliceArenaReservation Reservation);
 
     private sealed class SliceRequests
     {
@@ -1200,20 +1200,31 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             var gpuVersion = _bufferCache.GpuModifiedVersion;
             var publicationOrdinal = GuestPublicationOrdinal;
+            var storedPages = _bufferCache.TrackedPages;
             Span<byte> scratch = stackalloc byte[256];
             foreach (var read in reads)
             {
                 var address = read.Address;
                 var size = read.Reservation.Size;
                 var publicationsChanged = read.PublicationOrdinal != publicationOrdinal;
-                if (_bufferCache.HasGpuDirtyBytes(address, size) || _bufferCache.MayHoldShaderStores(address, size) ||
-                    (read.Texel && _bufferCache.MayHaveImageBytes(address, size)) ||
+                // The copy was taken of pages without a reported store, and a page that had one keeps it, so only a new page
+                // since then needs the look.
+                if ((read.StoredPages != storedPages && _bufferCache.MayHoldShaderStores(address, size)) ||
+                    (read.Texel && _bufferCache.MayHaveImageBytes(address, size)))
+                {
+                    return false;
+                }
+
+                // Most copies are of pages the GPU never wrote, which need no look at its ranges. The version alone does not
+                // tell: a write inside a range already marked leaves it as it is.
+                var gpuWritten = _bufferCache.EverGpuWritten(address, size);
+                if ((gpuWritten && _bufferCache.HasGpuDirtyBytes(address, size)) ||
                     (publicationsChanged && HasOverlappingPublications(address, size, includeLabels: true)))
                 {
                     return false;
                 }
 
-                if (!publicationsChanged && (read.GpuVersion == gpuVersion || !_bufferCache.EverGpuWritten(address, size)))
+                if (!publicationsChanged && (!gpuWritten || read.GpuVersion == gpuVersion))
                 {
                     continue;
                 }
@@ -1877,6 +1888,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             var imageBytes = isTexelBuffer && _bufferCache.MayHaveImageBytes(address, size);
             var gpuVersion = _bufferCache.GpuModifiedVersion;
+            var storedPages = _bufferCache.TrackedPages;
             // The render thread publishes GPU ownership before releasing its pending mark.
             // Observe the mark first so a release cannot hide the write from both checks.
             if (!isWritten && !imageBytes && _presenter._translation.PendingWrites is { } pending &&
@@ -1893,7 +1905,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     {
                         _arena.Commit(in reservation);
                         (Requests.ArenaReads ??= []).Add(new SliceArenaRead(address, _itemSequence, gpuVersion,
-                            publicationOrdinal, isTexelBuffer, reservation));
+                            publicationOrdinal, storedPages, isTexelBuffer, reservation));
                         _streamCopies.Increment();
                         _preparationStreamCopied = true;
                         return (reservation.Chunk.Buffer, reservation.Offset, (size + 3) & ~3UL);
