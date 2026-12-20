@@ -1,11 +1,12 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 namespace SharpEmu.Libs.Acm;
 
@@ -105,58 +106,70 @@ internal static class AcmConvolution
     }
 
     internal static void MultiplyAccumulate(
-        ReadOnlySpan<byte> input,
-        uint inputFormat,
-        ReadOnlySpan<byte> filter,
-        uint filterFormat,
+        ReadOnlySpan<float> input,
+        ReadOnlySpan<float> filter,
         float gain,
         Span<float> accumulator)
     {
         var values = accumulator.Length;
-        if (input.Length != values * BinBytes(inputFormat) / 2 || filter.Length != values * BinBytes(filterFormat) / 2)
+        if (input.Length != values || filter.Length != values)
         {
             throw new ArgumentException("The spectra and the accumulator must hold the same number of bins.");
         }
 
-        var index = 0;
-        if (Vector256.IsHardwareAccelerated)
+        ref var x = ref MemoryMarshal.GetReference(input);
+        ref var h = ref MemoryMarshal.GetReference(filter);
+        ref var acc = ref MemoryMarshal.GetReference(accumulator);
+        nuint index = 0;
+        if (Avx.IsSupported && Fma.IsSupported)
         {
             var scale = Vector256.Create(gain);
-            var imaginarySigns = Vector256.Create(-1f, 1f, -1f, 1f, -1f, 1f, -1f, 1f);
-            var realLanes = Vector256.Create(0, 0, 2, 2, 4, 4, 6, 6);
-            var imaginaryLanes = Vector256.Create(1, 1, 3, 3, 5, 5, 7, 7);
-            var swappedLanes = Vector256.Create(1, 0, 3, 2, 5, 4, 7, 6);
-            for (; index <= values - Vector256<float>.Count; index += Vector256<float>.Count)
+            for (; index + (nuint)Vector256<float>.Count <= (nuint)values; index += (nuint)Vector256<float>.Count)
             {
-                var x = LoadBins(input, inputFormat, index);
-                var h = LoadBins(filter, filterFormat, index) * scale;
-                var sum = Vector256.Create(accumulator.Slice(index, Vector256<float>.Count)) +
-                    (x * Vector256.Shuffle(h, realLanes)) +
-                    (Vector256.Shuffle(x, swappedLanes) * Vector256.Shuffle(h, imaginaryLanes) * imaginarySigns);
-                sum.CopyTo(accumulator.Slice(index, Vector256<float>.Count));
+                var xv = Vector256.LoadUnsafe(ref x, index);
+                var hv = Vector256.LoadUnsafe(ref h, index) * scale;
+                var product = Fma.MultiplyAddSubtract(
+                    xv,
+                    Avx.DuplicateEvenIndexed(hv),
+                    Avx.Permute(xv, 0b10_11_00_01) * Avx.DuplicateOddIndexed(hv));
+                (Vector256.LoadUnsafe(ref acc, index) + product).StoreUnsafe(ref acc, index);
             }
         }
 
-        for (; index < values; index += 2)
+        for (; index < (nuint)values; index += 2)
         {
-            var xReal = ReadValue(input, inputFormat, index);
-            var xImaginary = ReadValue(input, inputFormat, index + 1);
-            var hReal = gain * ReadValue(filter, filterFormat, index);
-            var hImaginary = gain * ReadValue(filter, filterFormat, index + 1);
-            accumulator[index] += (xReal * hReal) - (xImaginary * hImaginary);
-            accumulator[index + 1] += (xImaginary * hReal) + (xReal * hImaginary);
+            var xReal = Unsafe.Add(ref x, index);
+            var xImaginary = Unsafe.Add(ref x, index + 1);
+            var hReal = gain * Unsafe.Add(ref h, index);
+            var hImaginary = gain * Unsafe.Add(ref h, index + 1);
+            Unsafe.Add(ref acc, index) += (xReal * hReal) - (xImaginary * hImaginary);
+            Unsafe.Add(ref acc, index + 1) += (xImaginary * hReal) + (xReal * hImaginary);
         }
     }
 
-    private static Vector256<float> LoadBins(ReadOnlySpan<byte> source, uint format, int index)
+    internal static void ConvertBins(ReadOnlySpan<byte> source, uint format, Span<float> destination)
     {
         if (format == FormatFloat)
         {
-            return Vector256.Create(MemoryMarshal.Cast<byte, float>(source).Slice(index, Vector256<float>.Count));
+            MemoryMarshal.Cast<byte, float>(source).CopyTo(destination);
+            return;
         }
 
-        var halves = Vector128.Create(MemoryMarshal.Cast<byte, ushort>(source).Slice(index, Vector128<ushort>.Count));
-        return HalfToSingle(Vector256.WidenLower(halves.ToVector256Unsafe()));
+        var halves = MemoryMarshal.Cast<byte, ushort>(source);
+        var index = 0;
+        if (Vector256.IsHardwareAccelerated)
+        {
+            for (; index <= halves.Length - Vector128<ushort>.Count; index += Vector128<ushort>.Count)
+            {
+                HalfToSingle(Vector256.WidenLower(Vector128.Create(halves.Slice(index, Vector128<ushort>.Count)).ToVector256Unsafe()))
+                    .CopyTo(destination.Slice(index, Vector256<float>.Count));
+            }
+        }
+
+        for (; index < halves.Length; index++)
+        {
+            destination[index] = (float)BitConverter.UInt16BitsToHalf(halves[index]);
+        }
     }
 
     private static Vector256<float> HalfToSingle(Vector256<uint> half)
@@ -174,11 +187,6 @@ internal static class AcmConvolution
             bits.AsSingle());
         return (magnitude.AsUInt32() | ((half & Vector256.Create(0x8000u)) << 16)).AsSingle();
     }
-
-    private static float ReadValue(ReadOnlySpan<byte> source, uint format, int index) =>
-        format == FormatFloat
-            ? BinaryPrimitives.ReadSingleLittleEndian(source[(index * sizeof(float))..])
-            : (float)BinaryPrimitives.ReadHalfLittleEndian(source[(index * 2)..]);
 
     /// <summary>Writes N interleaved (real, imaginary) bins in the given storage format.</summary>
     internal static void WriteBins(ReadOnlySpan<float> real, ReadOnlySpan<float> imaginary, uint format, Span<byte> destination)
