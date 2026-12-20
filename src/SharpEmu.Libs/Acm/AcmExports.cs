@@ -614,13 +614,19 @@ public static class AcmExports
         public float[] Spectra { get; } = new float[raw.Length * 2 / AcmConvolution.BinBytes(format)];
         public int[] Offsets { get; } = new int[partitionBytes.Length];
         public bool[] NonFinite { get; } = new bool[partitionBytes.Length];
+        public long Bytes => Raw.Length + ((long)Spectra.Length * sizeof(float));
 
         public bool Matches(uint format, ReadOnlySpan<int> partitionBytes) =>
             Format == format && PartitionBytes.AsSpan().SequenceEqual(partitionBytes);
     }
 
     private static readonly ConcurrentDictionary<ulong, HistoryShadow> HistoryShadows = new();
+    // Bounded by size: a title can run more filters in a block than any small entry count, and a cache emptied within a
+    // block misses on every filter of the next one.
+    private const long MaxFilterCacheBytes = 128L << 20;
     private static readonly ConcurrentDictionary<ulong, FilterSpectra> FilterCaches = new();
+    private static long _filterCacheBytes;
+    internal static int CachedFilterCount => FilterCaches.Count;
 
     private static HistoryShadow? GetHistoryShadow(
         CpuContext ctx,
@@ -693,12 +699,23 @@ public static class AcmExports
             byteOffset += partitionBytes[partition];
         }
 
-        if (FilterCaches.Count >= 64)
+        lock (FilterCaches)
         {
-            FilterCaches.Clear();
+            if (FilterCaches.TryRemove(address, out var replaced))
+            {
+                _filterCacheBytes -= replaced.Bytes;
+            }
+
+            if (_filterCacheBytes + filter.Bytes > MaxFilterCacheBytes)
+            {
+                FilterCaches.Clear();
+                _filterCacheBytes = 0;
+            }
+
+            FilterCaches[address] = filter;
+            _filterCacheBytes += filter.Bytes;
         }
 
-        FilterCaches[address] = filter;
         return filter;
     }
 
@@ -924,7 +941,12 @@ public static class AcmExports
         StagedReverbJobs.Clear();
         StartedReverbBatches.Clear();
         HistoryShadows.Clear();
-        FilterCaches.Clear();
+        lock (FilterCaches)
+        {
+            FilterCaches.Clear();
+            _filterCacheBytes = 0;
+        }
+
         Interlocked.Exchange(ref _nextContextHandle, 0);
         Interlocked.Exchange(ref _nextBatchHandle, 0);
     }
