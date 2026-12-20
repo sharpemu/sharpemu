@@ -2180,6 +2180,40 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         harness.Shutdown();
     }
 
+    // A reported page has a store-diff shadow from its last upload. Its clean owner is collected; a new owner over the
+    // page starts from nothing, so its first upload must send the whole page, not only what changed since the shadow.
+    [Fact]
+    public void ANewOwnerOfAReportedPageTakesTheWholePage()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var cache = harness.Cache;
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        harness.Worker.Run(() =>
+        {
+            _ = cache.ObtainBuffer(address, 0x8000, false);
+            harness.Scheduler.Finish();
+        });
+        harness.Write(address + 0x1000, Enumerable.Repeat((byte)0x11, 0x1000).ToArray());
+        Assert.True(harness.Store.MarkCpuWrite(address + 0x1000, 0x1000));
+        harness.Worker.Run(() =>
+        {
+            cache.NoteDeviceAddressWrites(address, 0x8000);
+            var (buffer, offset) = cache.ObtainBuffer(address, 0x8000, false);
+            // An unreported store: the collection may drop it, the new owner must not show it.
+            buffer.Fill(offset + 0x1000, 0x1000, 0x99999999);
+            harness.Scheduler.Finish();
+            cache.SetCollectionThresholds(1, 1);
+            for (var collection = 0; collection < 170; collection++)
+                cache.RunGarbageCollector();
+            harness.Scheduler.Finish();
+            Assert.False(cache.IsRegionRegistered(address + 0x1000, 16));
+        });
+        var (owner, ownerOffset) = harness.Worker.Run(() => cache.ObtainBuffer(address, 0x8000, false));
+        Assert.All(harness.ReadBack(owner, ownerOffset + 0x1000, 0x1000), value => Assert.Equal((byte)0x11, value));
+        harness.Shutdown();
+    }
+
     [Fact]
     public void FirstFaultBitmapClearRunsOnQueueOwner()
     {
