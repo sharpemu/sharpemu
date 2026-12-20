@@ -193,9 +193,12 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
 
     // A shader stored to a reported page; the CPU then changes another dword of it. The page is the CPU's (CPU-dirty, never
     // GPU-dirty), so a small read of the shader's bytes passes the stream-copy gate, and guest memory does not hold them yet.
-    // Through the resident buffer the diff upload keeps them; a guest copy must not bind older bytes than that.
-    [Fact]
-    public void ASmallReadOfAShaderStoreOnAReportedPageBindsTheStoredBytes()
+    // Through the resident buffer the diff upload keeps them; a guest copy must not bind older bytes than that. Reported
+    // alone, the read's page is the highest tracked one.
+    [Theory]
+    [InlineData(StoreDiffUploads.PageBytes)]
+    [InlineData((int)Page)]
+    public void ASmallReadOfAShaderStoreOnAReportedPageBindsTheStoredBytes(int reportedBytes)
     {
         if (_vulkan is null) return;
         using var harness = new CacheHarness(_vulkan);
@@ -203,7 +206,7 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
         var (buffer, offset) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
         harness.Write(address + 0x100, [1, 1, 1, 1]);
         harness.Cache.InvalidateMemory(address + 0x100, 4);
-        harness.Worker.Run(() => harness.Cache.NoteDeviceAddressWrites(address, Page));
+        harness.Worker.Run(() => harness.Cache.NoteDeviceAddressWrites(address, (ulong)reportedBytes));
         harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
 
         byte[] sentinel = [0x78, 0x56, 0x34, 0x12];

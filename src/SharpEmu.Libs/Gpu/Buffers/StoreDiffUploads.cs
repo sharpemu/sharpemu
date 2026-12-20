@@ -48,7 +48,7 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
     // Whether a shader stored to a page of the range through a device address (Track; a page stays tracked).
     internal bool AnyTracked(ulong address, ulong size)
     {
-        if (size == 0 || address + size <= Volatile.Read(ref _trackedMin) || address > Volatile.Read(ref _trackedMax))
+        if (size == 0 || address + size <= Volatile.Read(ref _trackedMin) || address >= Volatile.Read(ref _trackedMax) + PageBytes)
             return false;
         lock (_lock)
         {
