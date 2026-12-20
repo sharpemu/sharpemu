@@ -4,6 +4,7 @@
 namespace SharpEmu.Libs.VideoOut;
 
 using SharpEmu.HLE;
+using SharpEmu.HLE.Host;
 using SharpEmu.Libs.AvPlayer;
 using SharpEmu.Libs.Gpu;
 using SharpEmu.ShaderCompiler;
@@ -159,8 +160,6 @@ internal static unsafe partial class VulkanVideoPresenter
         _guestFlipVersionSequence = 0;
     }
 
-    private static readonly bool _shaderPrewarmWaitDisabled =
-        Environment.GetEnvironmentVariable("SHARPEMU_SHADER_PREWARM_WAIT") == "0";
     private static bool _shaderPrewarmDecided;
     private static bool _shaderPrewarmRunning;
     private static bool _shaderPrewarmReleased;
@@ -179,12 +178,15 @@ internal static unsafe partial class VulkanVideoPresenter
         }
     }
 
-    // The game waits for the prewarm at most this long. The prewarm compiles its records in the order sessions first used
-    // them, so what is left after the hold is what the game asks for latest or never asked for (a new build's driver
-    // compiles of programs the scene does not run held the game 224 s); it goes on compiling on its below-normal
-    // threads, and a dispatch that asks for a program still compiling there waits for that compile instead of starting
-    // its own (JoinPrewarmedComputePipeline).
-    internal static readonly TimeSpan ShaderPrewarmHoldBudget = TimeSpan.FromSeconds(45);
+    // The game waits until every recorded program is built, unless the player starts it earlier from the progress screen.
+    // What is left then goes on compiling on the below-normal threads, and a dispatch that asks for a program still
+    // compiling there waits for that compile instead of starting its own (JoinPrewarmedComputePipeline).
+    // SHARPEMU_SHADER_PREWARM_WAIT=<seconds> limits the wait (0: none), for runs nobody watches.
+    internal static readonly TimeSpan ShaderPrewarmHoldBudget =
+        ShaderPrewarmWaitLimit(Environment.GetEnvironmentVariable("SHARPEMU_SHADER_PREWARM_WAIT"));
+
+    internal static TimeSpan ShaderPrewarmWaitLimit(string? seconds) =>
+        uint.TryParse(seconds, out var limit) ? TimeSpan.FromSeconds(limit) : TimeSpan.MaxValue;
 
     // Whether the game's hold at a prewarm ends: the prewarm was decided and is not running, or the hold used its budget.
     // The game runs while the prewarm goes on: its pool runs one item at a time (PrewarmPool).
@@ -206,12 +208,35 @@ internal static unsafe partial class VulkanVideoPresenter
     internal static bool ShaderPrewarmBackgroundSpent => ShaderPrewarmBackgroundEnds(ShaderPrewarmInBackground,
         System.Diagnostics.Stopwatch.GetElapsedTime(Volatile.Read(ref _shaderPrewarmBackgroundSince)), ShaderPrewarmBackgroundBudget);
 
-    internal static bool ShaderPrewarmHoldEnds(bool released, bool decided, bool running, TimeSpan held, TimeSpan budget) =>
-        released || (decided && !running) || held >= budget;
+    internal static bool ShaderPrewarmHoldEnds(bool released, bool decided, bool running, bool startNow, TimeSpan held, TimeSpan budget) =>
+        released || (decided && !running) || startNow || held >= budget;
+
+    private static bool _shaderPrewarmHolding;
+
+    private static bool ShaderPrewarmKeyDown()
+    {
+        const int enter = 0x0D;
+        var input = HostPlatform.Current.Input;
+        if (input.IsKeyDown(enter))
+        {
+            return true;
+        }
+
+        Span<HostGamepadState> gamepads = new HostGamepadState[4];
+        foreach (ref readonly var gamepad in gamepads[..input.GetGamepadStates(gamepads)])
+        {
+            if ((gamepad.Buttons & HostGamepadButtons.Cross) != 0)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     internal static void WaitForShaderPrewarm(string holder)
     {
-        if (_shaderPrewarmWaitDisabled || Volatile.Read(ref _shaderPrewarmReleased))
+        if (Volatile.Read(ref _shaderPrewarmReleased))
         {
             return;
         }
@@ -219,10 +244,12 @@ internal static unsafe partial class VulkanVideoPresenter
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         var reported = started;
         var reporter = false;
+        var keyDown = true;
+        var startNow = false;
         lock (_gate)
         {
             while (_thread is not null &&
-                   !ShaderPrewarmHoldEnds(_shaderPrewarmReleased, _shaderPrewarmDecided, _shaderPrewarmRunning,
+                   !ShaderPrewarmHoldEnds(_shaderPrewarmReleased, _shaderPrewarmDecided, _shaderPrewarmRunning, startNow,
                        System.Diagnostics.Stopwatch.GetElapsedTime(started), ShaderPrewarmHoldBudget) &&
                    !_closed && _presenterStartupFailure is null &&
                    !HostSessionControl.IsShutdownRequested && !Volatile.Read(ref _presenterCloseRequested))
@@ -231,11 +258,21 @@ internal static unsafe partial class VulkanVideoPresenter
                     Interlocked.Exchange(ref _shaderPrewarmHoldReported, 1) == 0)
                 {
                     reporter = true;
+                    HostPlatform.Current.Input.EnsureStarted();
+                    Volatile.Write(ref _shaderPrewarmHolding, true);
                     Console.Error.WriteLine(
                         $"[LOADER][INFO] Shader prewarm: holding the game at its {holder} until it finishes.");
                 }
 
-                System.Threading.Monitor.Wait(_gate, 1000);
+                System.Threading.Monitor.Wait(_gate, reporter ? 50 : 1000);
+                if (reporter)
+                {
+                    // A key held since the start does not count.
+                    var wasDown = keyDown;
+                    keyDown = ShaderPrewarmKeyDown();
+                    startNow = keyDown && !wasDown;
+                }
+
                 if (reporter && System.Diagnostics.Stopwatch.GetElapsedTime(reported) >= TimeSpan.FromSeconds(5))
                 {
                     reported = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -247,6 +284,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
+        Volatile.Write(ref _shaderPrewarmHolding, false);
         bool stillRunning;
         lock (_gate)
         {
