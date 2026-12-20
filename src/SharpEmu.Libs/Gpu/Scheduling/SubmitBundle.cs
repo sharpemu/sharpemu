@@ -14,6 +14,10 @@ public sealed class SubmitBundle
     public readonly ulong[] SignalSemaphores = new ulong[MaxSemaphores];
     public readonly ulong[] SignalTicks = new ulong[MaxSemaphores];
 
+    // Only a deferred batch with one timeline signal can have a readback boundary.
+    internal int ReadbackEnd;
+    internal ulong ReadbackTick;
+
     public SubmitBundle()
     {
     }
@@ -36,6 +40,8 @@ public sealed class SubmitBundle
     {
         WaitCount = 0;
         SignalCount = 0;
+        ReadbackEnd = 0;
+        ReadbackTick = 0;
     }
 
     public int SignalCount { get; private set; }

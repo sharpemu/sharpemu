@@ -190,8 +190,10 @@ public sealed class GuestFramePacerTests
         {
             if (deferred)
             {
-                // With the GPU idle a deferred flush submits at once.
-                Assert.Throws<SchedulerFatalException>(() => scheduler.FlushDeferred([]));
+                scheduler.FlushDeferred([]);
+                var failure = Assert.Throws<SchedulerFatalException>(scheduler.SubmitDeferred);
+                Assert.False(GpuWorkOutstanding(scheduler.Timeline));
+                Assert.Equal(failure.Message, Assert.Throws<SchedulerFatalException>(scheduler.Shutdown).Message);
             }
             else
             {

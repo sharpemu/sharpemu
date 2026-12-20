@@ -97,6 +97,22 @@ public sealed class TickTimelineTests
     }
 
     [Fact]
+    public void RejectedReadbackBatchLeavesOnlyAcceptedSignalsWaitable()
+    {
+        using var fatal = new FatalScope();
+        var signals = new VulkanAsyncReadback.SubmissionSignals();
+        signals.Submitted(Result.Success, 1);
+        var first = signals.Next(0);
+        var last = signals.Next(1);
+        Assert.Throws<SchedulerFatalException>(() => signals.Submitted(Result.ErrorOutOfDeviceMemory, last, batch: true));
+        Assert.Equal(1UL, signals.Accepted);
+        signals.ThrowIfRejected(1);
+        Assert.Throws<SchedulerFatalException>(() => signals.ThrowIfRejected(first));
+        Assert.Throws<SchedulerFatalException>(() => signals.ThrowIfRejected(last));
+        Assert.Throws<SchedulerFatalException>(() => signals.Next(0));
+    }
+
+    [Fact]
     public void ReadbackPollChecksTheDriverResultEvenWhenTheCounterPassedTheTicket()
     {
         using var fatal = new FatalScope();

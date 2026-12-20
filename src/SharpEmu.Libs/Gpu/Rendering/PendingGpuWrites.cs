@@ -32,6 +32,10 @@ public sealed class PendingGpuWrites
     private readonly Level _fine = new(FineShift);
     private readonly Level _coarse = new(CoarseShift);
     private readonly ReaderWriterLockSlim _gate = new(LockRecursionPolicy.NoRecursion);
+    private const int ReaderStride = 32;
+    private readonly int[] _readers = new int[32 * ReaderStride];
+    private int _writing;
+
     private readonly Dictionary<(ulong Address, ulong Size), Entry> _entries = new();
     private long _everythingSince;
     private int _sweepAt = SweepThreshold;
@@ -69,13 +73,18 @@ public sealed class PendingGpuWrites
         private long _window = compact ? 1 : -1;
         private long _prunedThrough;
 
-        public void NoteSequence(long value, long released)
+        public void NoteSequence(long value, long released, bool locked = false)
         {
             var bits = Volatile.Read(ref _window);
             if (bits >= 0 && released < _first &&
                 value >= _first && value - _first < 63)
             {
                 var bit = 1L << (int)(value - _first);
+                if (locked)
+                {
+                    Volatile.Write(ref _window, bits | bit);
+                    return;
+                }
                 while (bits >= 0)
                 {
                     var found = Interlocked.CompareExchange(ref _window, bits | bit, bits);
@@ -86,7 +95,10 @@ public sealed class PendingGpuWrites
                     bits = found;
                 }
             }
-            lock (this)
+            if (locked) NotePromoted();
+            else lock (this) NotePromoted();
+
+            void NotePromoted()
             {
                 // The common short history needs neither a List nor its backing array.
                 var sequences = _sequences ??= [_first];
@@ -273,6 +285,89 @@ public sealed class PendingGpuWrites
 
     public long Generation => Volatile.Read(ref _generation);
 
+    // A resolved draw's attachment marks, published under one read gate. Only Sweep removes entries, under the
+    // write gate, and it zeros WitnessSequence first, so under the read gate a live cached entry is the
+    // dictionary's entry for its range. A miss falls back to Mark, which handles insertion and oversized ranges.
+    internal sealed class PairTargets(PendingGpuWrites owner)
+    {
+        internal readonly List<PendingMark> Marks = new(RenderingState.ColorAttachmentCapacity + 2);
+        private readonly Entry?[] _entries = new Entry?[RenderingState.ColorAttachmentCapacity + 2];
+
+        private Entry? Find(int index)
+        {
+            var mark = Marks[index];
+            var entry = _entries[index];
+            if (entry is not null && entry.Address == mark.Address && entry.Size == mark.Size &&
+                Volatile.Read(ref entry.WitnessSequence) != 0) return entry;
+            owner._entries.TryGetValue((mark.Address, mark.Size), out entry);
+            return _entries[index] = entry;
+        }
+
+        internal void Publish(long sequence)
+        {
+            var i = 0;
+            var slot = owner.EnterRead();
+            try
+            {
+                for (; i < Marks.Count && Find(i) is { } entry; i++)
+                {
+                    Interlocked.Increment(ref owner._generation);
+                    owner.Remark(entry, sequence, PendingWriteKind.Target);
+                }
+            }
+            finally { owner.ExitRead(slot); }
+            if (i != 0) Interlocked.Add(ref _remarked, i);
+
+            for (; i < Marks.Count; i++)
+                owner.Mark(Marks[i].Address, Marks[i].Size, sequence, PendingWriteKind.Target);
+        }
+    }
+
+    // The sequence history, bucket updates and witness of a mark that renews an existing entry.
+    private void Remark(Entry remarked, long sequence, PendingWriteKind kind)
+    {
+        // A fully indexed range that fits one read is renewed under its own lock: every sequence is retained,
+        // and only a newer witness repeats the bucket updates an older completed write already covered. Every
+        // renewal of such a range takes this path, so its sequence is never stored both ways at once.
+        if (remarked.FullyIndexed && remarked.LastBlock - remarked.FirstBlock < MaxFineBlocksPerRead)
+        {
+            lock (remarked)
+            {
+                var released = Released;
+                remarked.NoteSequence(sequence, released, locked: true);
+                if (remarked.Sequence <= released || sequence < remarked.Oldest)
+                    Volatile.Write(ref remarked.Oldest, sequence);
+                if (sequence > remarked.Sequence) Volatile.Write(ref remarked.Sequence, sequence);
+                remarked.Kind = kind;
+                if (sequence > remarked.WitnessSequence)
+                {
+                    for (var block = remarked.FirstBlock; block <= remarked.LastBlock; block++)
+                        remarked.Level.NoteNewest(Bucket(block), sequence);
+                    Volatile.Write(ref remarked.WitnessSequence, sequence);
+                }
+            }
+            return;
+        }
+        remarked.NoteSequence(sequence, Volatile.Read(ref _released));
+        if (Volatile.Read(ref remarked.Sequence) <= Volatile.Read(ref _released))
+        {
+            Volatile.Write(ref remarked.Oldest, sequence);
+        }
+        else
+        {
+            LowerTo(ref remarked.Oldest, sequence);
+        }
+
+        RaiseTo(ref remarked.Sequence, sequence);
+        remarked.Kind = kind;
+        for (var block = remarked.FirstBlock; block <= remarked.LastBlock; block++)
+        {
+            remarked.Level.NoteNewest(Bucket(block), sequence);
+        }
+
+        RaiseTo(ref remarked.WitnessSequence, sequence);
+    }
+
     public void Mark(ulong address, ulong size, long sequence, PendingWriteKind kind = PendingWriteKind.Other)
     {
         if (size == 0)
@@ -289,61 +384,36 @@ public sealed class PendingGpuWrites
             return;
         }
 
-        _gate.EnterReadLock();
+        var slot = EnterRead();
         try
         {
             if (_entries.TryGetValue((address, size), out var remarked))
             {
-                remarked.NoteSequence(sequence, Volatile.Read(ref _released));
-                if (Volatile.Read(ref remarked.Sequence) <= Volatile.Read(ref _released))
-                {
-                    Volatile.Write(ref remarked.Oldest, sequence);
-                }
-                else
-                {
-                    LowerTo(ref remarked.Oldest, sequence);
-                }
-
-                RaiseTo(ref remarked.Sequence, sequence);
-                remarked.Kind = kind;
-                for (var block = remarked.FirstBlock; block <= remarked.LastBlock; block++)
-                {
-                    remarked.Level.NoteNewest(Bucket(block), sequence);
-                }
-
-                RaiseTo(ref remarked.WitnessSequence, sequence);
+                Remark(remarked, sequence, kind);
                 Interlocked.Increment(ref _remarked);
                 return;
             }
         }
         finally
         {
-            _gate.ExitReadLock();
+            ExitRead(slot);
         }
 
         _gate.EnterWriteLock();
         try
         {
+            // The exchange pairs with reader registration. A racing reader either
+            // observes the closed gate or is counted while the writer drains it.
+            Interlocked.Exchange(ref _writing, 1);
+            for (var i = 0; i < _readers.Length; i += ReaderStride)
+            {
+                var spin = new SpinWait();
+                while (Volatile.Read(ref _readers[i]) != 0) spin.SpinOnce();
+            }
+
             if (_entries.TryGetValue((address, size), out var remarked))
             {
-                remarked.NoteSequence(sequence, Volatile.Read(ref _released));
-                if (Volatile.Read(ref remarked.Sequence) <= Volatile.Read(ref _released))
-                {
-                    Volatile.Write(ref remarked.Oldest, sequence);
-                }
-                else
-                {
-                    LowerTo(ref remarked.Oldest, sequence);
-                }
-
-                RaiseTo(ref remarked.Sequence, sequence);
-                remarked.Kind = kind;
-                for (var block = remarked.FirstBlock; block <= remarked.LastBlock; block++)
-                {
-                    remarked.Level.NoteNewest(Bucket(block), sequence);
-                }
-
-                RaiseTo(ref remarked.WitnessSequence, sequence);
+                Remark(remarked, sequence, kind);
                 Interlocked.Increment(ref _remarked);
                 return;
             }
@@ -379,6 +449,7 @@ public sealed class PendingGpuWrites
         }
         finally
         {
+            Volatile.Write(ref _writing, 0);
             _gate.ExitWriteLock();
         }
     }
@@ -532,7 +603,7 @@ public sealed class PendingGpuWrites
         }
 
         var wideRead = ((address + size - 1) >> FineShift) - (address >> FineShift) >= MaxFineBlocksPerRead || address + size < address;
-        _gate.EnterReadLock();
+        var slot = EnterRead();
         try
         {
             if (wideRead)
@@ -555,13 +626,13 @@ public sealed class PendingGpuWrites
         }
         finally
         {
-            _gate.ExitReadLock();
+            ExitRead(slot);
         }
     }
 
     public PendingWriteKind? KindBetween(ulong address, ulong size, long afterSequence, long beforeSequence)
     {
-        _gate.EnterReadLock();
+        var slot = EnterRead();
         try
         {
             foreach (var entry in _entries.Values)
@@ -578,8 +649,30 @@ public sealed class PendingGpuWrites
         }
         finally
         {
-            _gate.ExitReadLock();
+            ExitRead(slot);
         }
+    }
+
+    private bool TryEnterRead(out int slot)
+    {
+        slot = (Environment.CurrentManagedThreadId & 31) * ReaderStride;
+        Interlocked.Increment(ref _readers[slot]);
+        if (Volatile.Read(ref _writing) == 0) return true;
+        Interlocked.Decrement(ref _readers[slot]);
+        return false;
+    }
+
+    private int EnterRead()
+    {
+        if (TryEnterRead(out var slot)) return slot;
+        _gate.EnterReadLock();
+        return -1;
+    }
+
+    private void ExitRead(int slot)
+    {
+        if (slot < 0) _gate.ExitReadLock();
+        else Interlocked.Decrement(ref _readers[slot]);
     }
 
     // A cached writer saves the bucket scan. Order its verdict against complete insertions and sweeps.
@@ -587,7 +680,7 @@ public sealed class PendingGpuWrites
     {
         var entry = Volatile.Read(ref _lastPending);
         if (size != 0 && entry is not null && entry.Address < address + size && address < entry.Address + entry.Size &&
-            _gate.TryEnterReadLock(0))
+            TryEnterRead(out var slot))
         {
             try
             {
@@ -599,7 +692,7 @@ public sealed class PendingGpuWrites
                     return true;
                 }
             }
-            finally { _gate.ExitReadLock(); }
+            finally { ExitRead(slot); }
         }
         return TryGetPending(address, size, out _, remember: true);
     }
@@ -637,7 +730,7 @@ public sealed class PendingGpuWrites
         }
 
         Entry? match = null;
-        _gate.EnterReadLock();
+        var slot = EnterRead();
         try
         {
             _lockedScans.Increment();
@@ -668,7 +761,7 @@ public sealed class PendingGpuWrites
         }
         finally
         {
-            _gate.ExitReadLock();
+            ExitRead(slot);
         }
 
         if (sequence == 0)

@@ -32,6 +32,7 @@ public sealed partial class GpuCommandInterpreter
     public const uint RingChunkBytes = 0x10000;
 
     private readonly ICommandStreamHost _host;
+    private readonly RegisterBanks.CommandStampBatch _commandStamps = new();
     private PacketHandler?[] _packetHandlers = PacketDispatchTable.Opcodes;
     private readonly List<uint[]> _payloadScratchByDepth = new();
     private readonly List<PacketWindow> _packetWindowsByDepth = new();
@@ -209,6 +210,7 @@ public sealed partial class GpuCommandInterpreter
         IndirectArguments?.Clear();
         Registers.Reset();
         TypedRegisters.Reset();
+        LoadContextDefaults();
         IndexTypeAndSize = 0;
         IndexBufferSize = 0;
         UserDataMarker = 0;
@@ -272,10 +274,16 @@ public sealed partial class GpuCommandInterpreter
         _runs = _host.DispatchRuns;
         try
         {
-            RunPackets(execution, 0);
+            var native = ReferenceEquals(_packetHandlers, PacketDispatchTable.Opcodes);
+            if (native) _commandStamps.Begin(TypedRegisters);
+            var direct = native && QueueId == 0 && !RenderPhaseProfile.Enabled && !Diagnostics.PacketHandlerTally.Enabled &&
+                !commandBytes.IsEmpty &&
+                (ulong)commandBytes.Length == (ulong)dwordCount * sizeof(uint) && address <= ulong.MaxValue - (ulong)commandBytes.Length;
+            RunPackets(execution, 0, direct ? MemoryMarshal.Cast<byte, uint>(commandBytes.Span) : default);
         }
         finally
         {
+            TypedRegisters.EndCommandStamps();
             if (execution.IsEmpty) IndirectArguments?.Clear();
             _execution = null;
             _submittedCommands = default;
@@ -357,7 +365,7 @@ public sealed partial class GpuCommandInterpreter
     private PacketCursorStack RequireExecution() =>
         _execution ?? throw _host.Fatal($"No command stream is running: queue={QueueId}.");
 
-    private void RunPackets(PacketCursorStack execution, int stopDepth)
+    private void RunPackets(PacketCursorStack execution, int stopDepth, ReadOnlySpan<uint> submitted = default)
     {
         while (execution.Depth > stopDepth)
         {
@@ -400,13 +408,22 @@ public sealed partial class GpuCommandInterpreter
 
             var packetAddress = cursor.Address + ((ulong)cursor.Offset * sizeof(uint));
             uint header;
-            PacketWindow? window;
-            using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.CommandPacketRead))
+            ReadOnlySpan<uint> words;
+            // Only the submitted root has immutable bytes. A chain can replace the cursor at the same depth.
+            if (cursorIndex == 0 && cursor.DwordCount == submitted.Length && cursor.Address == _submittedCommandAddress &&
+                !cursor.FollowedChunkAdvance)
             {
-                window = ObtainPacketWindow(cursorIndex, in cursor, packetAddress);
-                header = window is null
-                    ? ReadDword(packetAddress, RenderPhaseProfile.CommandReadKind.Header)
-                    : window.Words[window.IndexOf(packetAddress)];
+                words = submitted[(int)cursor.Offset..];
+                if (RunSubmittedPackets(execution, ref cursor, words)) continue;
+                header = words[0];
+            }
+            else
+            {
+                using var read = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.CommandPacketRead);
+                var window = ObtainPacketWindow(cursorIndex, in cursor, packetAddress);
+                var index = window?.IndexOf(packetAddress) ?? 0;
+                words = window is null ? default : window.Words.AsSpan(index, (int)Math.Min(window.DwordCount - (uint)index, cursor.Remaining));
+                header = words.IsEmpty ? ReadDword(packetAddress, RenderPhaseProfile.CommandReadKind.Header) : words[0];
             }
 
             _packetSerial++;
@@ -470,9 +487,9 @@ public sealed partial class GpuCommandInterpreter
             }
 
             ReadOnlySpan<uint> payload;
-            if (window is not null && window.Holds(packetAddress, length))
+            if (length <= words.Length)
             {
-                payload = window.Words.AsSpan(window.IndexOf(packetAddress) + 1, (int)length - 1);
+                payload = words.Slice(1, (int)length - 1);
             }
             else
             {
@@ -503,8 +520,8 @@ public sealed partial class GpuCommandInterpreter
             var packet = new PacketContext(header & ~1u, packetAddress, offset, remaining, total);
             _packetAddress = packetAddress;
             var consumed = Diagnostics.PacketHandlerTally.Enabled
-                ? DispatchProfiled(handler, in packet, header, window, payload)
-                : DispatchPacket(handler, in packet, header, window, payload);
+                ? DispatchProfiled(handler, in packet, header, words, payload)
+                : DispatchPacket(handler, in packet, header, words, payload);
 
             // The handler closed a run whose member was poisoned; the packets run again from the rollback point.
             if (_rewind is { } rewind)
@@ -547,11 +564,84 @@ public sealed partial class GpuCommandInterpreter
         }
     }
 
-    private uint DispatchPacket(PacketHandler handler, in PacketContext packet, uint header, PacketWindow? window, ReadOnlySpan<uint> payload)
+    private static bool IsInertNop(uint customCode, uint length, ReadOnlySpan<uint> payload) => customCode switch
     {
-        if (header == PacketHeader.Make(5, PacketOpcode.DrawIndexIndirect) && window is not null)
+        PacketCustomCode.Zero => !(length == 17 && payload[0] == VideoOutExports.WaitFlipPadMagic) &&
+            !((payload[0] & 0xFFFF_0000u) == MarkerMagic && MarkerHasSideEffect(payload[0] & 0xFFFu)),
+        PacketCustomCode.PushMarker or PacketCustomCode.PopMarker => true,
+        _ => false,
+    };
+
+    // These handlers cannot change the cursor stack or suspend. Leave predicate checks, run closure
+    // and malformed packets to the general loop, including table reads that could rewind an open run.
+    private bool RunSubmittedPackets(PacketCursorStack execution, ref PacketCursor cursor, ReadOnlySpan<uint> words)
+    {
+        var start = cursor.Offset;
+        while (!words.IsEmpty)
         {
-            var run = TryDrawIndexedRun(in packet, window);
+            var header = words[0];
+            uint consumed = 1;
+            if (header != PacketHeader.FillerHeader && !PacketHeader.IsHeaderOnlyNop(header))
+            {
+                var length = PacketHeader.Length(header);
+                if (length > words.Length || PacketHeader.IsPredicated(header)) break;
+                var opcode = PacketHeader.Opcode(header);
+                var payload = words.Slice(1, (int)length - 1);
+                if (opcode == PacketOpcode.Nop)
+                {
+                    if (!IsInertNop(PacketHeader.CustomCode(header), length, payload)) break;
+                }
+                else if (opcode is PacketOpcode.SetUserConfigRegister or PacketOpcode.SetUserConfigRegisterIndex or
+                    PacketOpcode.SetShaderRegisterIndirect or PacketOpcode.SetContextRegisterIndirect or PacketOpcode.SetUserConfigRegisterIndirect)
+                {
+                    if (_runs is { Active: true } or { IsOpen: true }) break;
+                }
+                else if (opcode is not (PacketOpcode.SetShaderRegister or PacketOpcode.IndexBase or
+                    PacketOpcode.IndexBufferSize or PacketOpcode.IndexType or PacketOpcode.NumInstances or PacketOpcode.SetBase)) break;
+
+                if (_runs is { } runs && !IsRunPacket(header, payload))
+                {
+                    if (runs.Active) break;
+                    runs.BreakChain();
+                }
+
+                if (opcode != PacketOpcode.Nop) _lastWriteLength = 0;
+                _packetAddress = cursor.Address + (ulong)cursor.Offset * sizeof(uint);
+                var packet = new PacketContext(header, _packetAddress, cursor.Offset, cursor.Remaining, cursor.DwordCount);
+                _packetSerial++;
+                consumed = opcode switch
+                {
+                    PacketOpcode.SetShaderRegister => SetShaderRegisterPacket(in packet, payload),
+                    PacketOpcode.SetUserConfigRegister or PacketOpcode.SetUserConfigRegisterIndex => SetUserConfigRegisterPacket(in packet, payload),
+                    PacketOpcode.SetShaderRegisterIndirect => SetShaderRegisterTablePacket(in packet, payload),
+                    PacketOpcode.SetContextRegisterIndirect => SetContextRegisterTablePacket(in packet, payload),
+                    PacketOpcode.SetUserConfigRegisterIndirect => SetUserConfigRegisterTablePacket(in packet, payload),
+                    PacketOpcode.IndexBase => IndexBasePacket(in packet, payload),
+                    PacketOpcode.IndexBufferSize => IndexBufferSizePacket(in packet, payload),
+                    PacketOpcode.IndexType => IndexTypePacket(in packet, payload),
+                    PacketOpcode.NumInstances => SetInstanceCountPacket(in packet, payload),
+                    PacketOpcode.SetBase => SetBasePacket(in packet, payload),
+                    _ => NopPacket(in packet, payload),
+                } + 1;
+                if (consumed > cursor.Remaining)
+                    throw _host.Fatal($"The handler consumed more than the buffer holds: consumed={consumed} remaining={cursor.Remaining} header=0x{header:X8} address=0x{_packetAddress:X16}.");
+            }
+            else _packetSerial++;
+
+            cursor.Offset += consumed;
+            execution.MadeProgress = true;
+            if (_pendingCommands.IsRaised) break;
+            words = words[(int)consumed..];
+        }
+
+        return cursor.Offset != start;
+    }
+
+    private uint DispatchPacket(PacketHandler handler, in PacketContext packet, uint header, ReadOnlySpan<uint> words, ReadOnlySpan<uint> payload)
+    {
+        if (header == PacketHeader.Make(5, PacketOpcode.DrawIndexIndirect) && words.Length >= 10)
+        {
+            var run = TryDrawIndexedRun(in packet, words);
             if (run != 0)
             {
                 _packetSerial += (uint)run - 1;
@@ -561,13 +651,13 @@ public sealed partial class GpuCommandInterpreter
         return handler(this, in packet, payload) + 1;
     }
 
-    private uint DispatchProfiled(PacketHandler handler, in PacketContext packet, uint header, PacketWindow? window, ReadOnlySpan<uint> payload)
+    private uint DispatchProfiled(PacketHandler handler, in PacketContext packet, uint header, ReadOnlySpan<uint> words, ReadOnlySpan<uint> payload)
     {
         var started = Stopwatch.GetTimestamp();
         var waited = Diagnostics.PacketHandlerTally.WaitedTicks;
         uint consumed;
         using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.CommandPacketHandler))
-            consumed = DispatchPacket(handler, in packet, header, window, payload);
+            consumed = DispatchPacket(handler, in packet, header, words, payload);
         if (started != 0)
             Diagnostics.PacketHandlerTally.Note(packet.Opcode, header, Stopwatch.GetTimestamp() - started - (Diagnostics.PacketHandlerTally.WaitedTicks - waited));
         return consumed;
@@ -686,8 +776,6 @@ public sealed partial class GpuCommandInterpreter
 
         public bool Covers(ulong packetAddress, long generation) =>
             Generation == generation && packetAddress >= Address && packetAddress - Address < (ulong)DwordCount * sizeof(uint);
-
-        public bool Holds(ulong packetAddress, uint packetDwords) => (uint)IndexOf(packetAddress) + packetDwords <= DwordCount;
     }
 
     private const ulong PacketWindowPageBytes = 0x1000;

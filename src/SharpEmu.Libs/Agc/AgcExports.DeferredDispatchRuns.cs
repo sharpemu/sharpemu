@@ -32,6 +32,7 @@ public static partial class AgcExports
         public long FrontendImageVersion;
         public ResolvedDispatch? Record;
         // The worker could not resolve the member: the run rolls back to it and the command thread runs it.
+        public Gpu.Pipelines.KeptComputeProgram? Kept;
         public bool Refused;
         public bool Cancelled;
         // 1 once the worker no longer touches the member.
@@ -47,6 +48,7 @@ public static partial class AgcExports
         {
             Inputs.Reset();
             Record = null;
+            Kept = null;
             Refused = false;
             Cancelled = false;
             Resolved = 0;
@@ -109,9 +111,8 @@ public static partial class AgcExports
             runs.Return(deferred);
         }
 
-        private void CompleteDeferredDispatch(DeferredDispatch deferred)
+        private void RecycleDeferredDispatch(DeferredDispatch deferred)
         {
-            _executor!.PendingWrites.Release(deferred.Sequence);
             if (Volatile.Read(ref deferred.Resolved) == 1 && deferred.Record is { } record)
             {
                 _pool!.Return(record);
@@ -308,6 +309,7 @@ public static partial class AgcExports
                 if (tally) Diagnostics.DispatchRunTally.NoteDeferral(Diagnostics.DispatchRunTally.Deferral.Issued);
 
                 var index = _issued;
+                item.Kept = kept;
                 item.ArgumentWindow = _owner._executor!.IndirectArguments;
                 item.WindowGeneration = item.ArgumentWindow?.Generation ?? 0;
                 item.ArgumentReads = item.ArgumentWindow?.WorkerReads ?? [];
@@ -519,6 +521,7 @@ public static partial class AgcExports
                         executor.ResolveDeferredDispatch(item.SubmitId, inputs.Compute, inputs.GroupsX, inputs.GroupsY, inputs.GroupsZ, inputs.Initiator,
                             program, serialOnly: false) is not { } record)
                     {
+                        item.Kept!.WorkerRefused = true;
                         item.Refused = true;
                         return;
                     }

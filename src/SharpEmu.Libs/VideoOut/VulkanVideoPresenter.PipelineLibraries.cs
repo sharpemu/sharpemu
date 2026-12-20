@@ -570,15 +570,24 @@ internal static unsafe partial class VulkanVideoPresenter
             compile.SetResult(created);
         }
 
-        // A part is compiled through the pipeline cache, not from and into pipeline binaries. The vertex input and color
-        // output parts hold no code: the driver gives them an all-zero pipeline key and no binaries, so on the binary path
-        // every one of them waited on the same build gate and looked for a binary that is never stored. The parts with code
-        // reach later pipelines through the cache, which the graphics prewarm fills before the session's draws ask for them.
+        // Keep shader parts across launches even when the pipeline cache is memory-only. Vertex input
+        // and color output contain no code and can share an all-zero driver key. Never capture them.
         private Pipeline CompileGraphicsLibrary(GraphicsPipelineCreateInfo* create, GraphicsPipelineLibraryFlagsEXT part, string label)
         {
             var started = Stopwatch.GetTimestamp();
             var created = default(Pipeline);
-            var result = _vk.CreateGraphicsPipelines(_device, _pipelineCache, 1, create, null, &created);
+            Result result;
+            if (_pipelineBinaries is not null && _pipelineCachePath is null && create->StageCount != 0)
+            {
+                // The capture's flags2 replaces the original flags, including the library bit.
+                result = CreatePipelineWithBinaries(create, &create->PNext, _pipelineCache, &CreateGraphicsPipelineCall,
+                    out created, out _, (PipelineCreateFlags2)create->Flags);
+            }
+            else
+            {
+                result = _vk.CreateGraphicsPipelines(_device, _pipelineCache, 1, create, null, &created);
+            }
+
             var milliseconds = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
             if (result == Result.Success)
             {

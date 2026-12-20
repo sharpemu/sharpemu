@@ -57,9 +57,18 @@ public sealed class ShaderRegisterMirror : IReadOnlyDictionary<uint, uint>
 
     public void SetRange(uint firstOffset, ReadOnlySpan<uint> values)
     {
-        for (var index = 0; index < values.Length; index++)
+        var start = (int)(firstOffset % BitsPerWord);
+        if (!values.IsEmpty && values.Length <= BitsPerWord - start)
         {
-            MarkWritten(firstOffset + (uint)index);
+            ref var word = ref _written[firstOffset / BitsPerWord];
+            var mask = (ulong.MaxValue >> (BitsPerWord - values.Length)) << start;
+            _bankCount += BitOperations.PopCount(mask & ~word);
+            word |= mask;
+        }
+        else
+        {
+            for (var index = 0; index < values.Length; index++)
+                MarkWritten(firstOffset + (uint)index);
         }
 
         values.CopyTo(_values.AsSpan((int)firstOffset, values.Length));

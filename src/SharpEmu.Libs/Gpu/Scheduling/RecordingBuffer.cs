@@ -70,6 +70,14 @@ public sealed class RecordingBuffer
     internal long LastWorkerUse;
     private readonly IRenderingState _rendering;
     private SubmissionContext? _context;
+    private static readonly MemoryBarrierRequest FullMemoryBarrier = new(
+        PipelineStageFlags.AllCommandsBit, PipelineStageFlags.AllCommandsBit,
+        AccessFlags.MemoryWriteBit, AccessFlags.MemoryReadBit | AccessFlags.MemoryWriteBit);
+
+    internal bool HandleRecordedFullBarrier { get; private set; }
+    private bool _firstAccess;
+    private bool _leadingFullBarrier;
+
     private bool _handleWasRequested;
     private MemoryBarrierRequest _pendingBarrier;
     private bool _hasPendingBarrier;
@@ -112,6 +120,15 @@ public sealed class RecordingBuffer
     public long Generation { get; private set; }
 
     internal bool HasPendingCommands => _handleWasRequested || _hasPendingBarrier || _hasDeferredBarrier || _rendering.IsRendering;
+
+    // A presenter slice can end without its own host-read barrier. The scheduler then puts one
+    // shared device-to-host dependency before the timeline signal that covers the slice.
+    internal bool HostReadAtSubmit { get; private set; }
+    internal bool CoversHostReads => Ended && (_hostReadRecorded || HostReadAtSubmit);
+
+    // The segment entry barrier is recorded and no independent request is waiting.
+    internal bool CanOmitScopeRequest => RecordedBarriers != _recordedBarriersAtBegin &&
+        !_hasPendingBarrier && !_hasDeferredBarrier && !_checkedWindow;
 
     // Changes whenever a deferred barrier is recorded or a buffer starts, so a caller can tell whether
     // the work it deferred is still outstanding.
@@ -173,6 +190,7 @@ public sealed class RecordingBuffer
     {
         get
         {
+            HandleRecordedFullBarrier = false;
             if (IsInvalid)
             {
                 throw SubmissionScheduler.Fatal("The command buffer is not recording.");
@@ -277,6 +295,9 @@ public sealed class RecordingBuffer
 
     private void FlushPendingBarrier()
     {
+        var first = _firstAccess;
+        _firstAccess = false;
+        HandleRecordedFullBarrier = false;
         if (!_hasPendingBarrier)
         {
             return;
@@ -290,7 +311,9 @@ public sealed class RecordingBuffer
 
         var recorder = Owner.MemoryBarrierRecorder ??
             throw SubmissionScheduler.Fatal("A memory barrier was requested without a recorder.");
+        HandleRecordedFullBarrier = _pendingBarrier.Covers(FullMemoryBarrier);
         recorder(Buffer, _pendingBarrier);
+        if (first) _leadingFullBarrier = HandleRecordedFullBarrier;
         RecordedBarriers++;
     }
 
@@ -373,24 +396,50 @@ public sealed class RecordingBuffer
         }
 
         _source.BeginBuffer(Buffer);
+        ResetRecordingState();
+    }
+
+    // The next recording emits the full dependency before its first device access.
+    // Keep the host-read barrier at the end of this recording.
+    internal void FoldTailRequest(RecordingBuffer next)
+    {
+        if (_hasPendingBarrier && _pendingBarrier == FullMemoryBarrier && !_hasDeferredBarrier &&
+            !_rendering.IsRendering && !_checkedWindow && next._leadingFullBarrier && next.CoversHostReads)
+            _hasPendingBarrier = false;
+    }
+
+    internal bool TryGetBarrierOnlyRecording(out MemoryBarrierRequest? barrier)
+    {
+        barrier = _hasPendingBarrier ? _pendingBarrier : _hasDeferredBarrier ? _deferredBarrier : null;
+        return !_handleWasRequested && !_rendering.IsRendering && !_checkedWindow && !MayWriteMappedMemory &&
+            !(_hasPendingBarrier && _hasDeferredBarrier) && RecordedBarriers == _recordedBarriersAtBegin;
+    }
+
+    internal void ResetRecordingState()
+    {
+        _firstAccess = true;
+        _leadingFullBarrier = false;
         Ended = false;
         Generation = Interlocked.Increment(ref s_recordingGeneration);
+        HandleRecordedFullBarrier = false;
         _handleWasRequested = false;
         _hasPendingBarrier = false;
         _hasDeferredBarrier = false;
         _checkedWindow = false;
         _recordedBarriersAtBegin = RecordedBarriers;
         _hostReadRecorded = false;
+        HostReadAtSubmit = false;
         MayWriteMappedMemory = false;
         DeferredPromotions = Interlocked.Increment(ref s_promotionGeneration);
         SetDebugInfo((uint)RecordedOperation.Unknown, 0);
     }
 
-    internal void End()
+    internal void End(bool hostRead = true)
     {
         EndRendering();
         _checkedWindow = false;
-        _hostReadRecorded = true;
+        _hostReadRecorded = hostRead;
+        HostReadAtSubmit = !hostRead;
         _source.EndBuffer(Handle, _hostReadRecorded);
         if (Vulkan.GpuSyncProfile.Enabled)
         {

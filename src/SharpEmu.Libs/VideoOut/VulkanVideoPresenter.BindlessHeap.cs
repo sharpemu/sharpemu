@@ -102,6 +102,10 @@ internal static unsafe partial class VulkanVideoPresenter
         return address is not (0 or UnreadableHeapPointer) && memory.TryRead(address, MemoryMarshal.AsBytes(words[..count])) ? count : 0;
     }
 
+    // A scan can read the texels without registering metadata. A pending clear or an unreadable view waits for feedback.
+    internal static bool CanScanHeapImage(NativeColorClearPrediction prediction) =>
+        prediction is NativeColorClearPrediction.Settled or NativeColorClearPrediction.RegistrationOnly;
+
     // The end (exclusive) of the run of sorted record indexes that starts at start: every index in it is below records,
     // the run spans at most HeapRunMaxBytes, and no two neighbors are more than HeapRunGapBytes of records apart.
     internal static int HeapRecordRunEnd(ReadOnlySpan<uint> indexes, int start, uint recordBytes, uint records)
@@ -1832,7 +1836,19 @@ internal static unsafe partial class VulkanVideoPresenter
             var identifier = _imageCache.FindImage(ref request, resolution.ExactFormat);
             resolution = resolution with { Request = request };
             identifier = ImageRequestBuilders.ValidateTextureOwner(_imageCache, identifier, resolution);
-            _imageCache.ApplyNativeColorClear(identifier, resolution.Request);
+
+            // Even a matching image may alias a buffer the guest now writes. Consuming its clear would give the
+            // image ownership of those bytes. Only a shader request can do that, including on a heap refresh.
+            if (!IsScanOnly(entry))
+            {
+                _imageCache.ApplyNativeColorClear(identifier, resolution.Request);
+            }
+            else if (!CanScanHeapImage(_imageCache.PredictNativeColorClear(identifier, resolution.Request)))
+            {
+                HeapWrittenDeferred.Increment();
+                return default;
+            }
+
             var image = _imageCache.GetImage(identifier);
             var viewDescription = resolution.Request.View;
             // Depth-reference sampling needs a depth view; the view has the numeric class the shader reads the element by.

@@ -1,6 +1,9 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Runtime.InteropServices;
+using SharpEmu.HLE.GpuMemory;
+using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.ShaderCompiler;
@@ -17,8 +20,24 @@ internal readonly record struct TargetLayoutStamp(object? Epoch, uint Revision)
         : new(Epoch, Revision + 1);
 }
 
+internal readonly record struct LayoutDepthInputs(DepthTargetWords Target, StencilControlRegisters Operations,
+    StencilMaskRegisters Masks, float Clear, float Min, float Max, byte StencilClear)
+{
+    internal LayoutDepthInputs(ContextRegisters c) : this(c.DepthTarget, c.StencilControl, c.StencilMask,
+        c.DepthClearValue, c.DepthBoundsMin, c.DepthBoundsMax, c.StencilClearValue) { }
+
+    internal bool Matches(in LayoutDepthInputs other) =>
+        MemoryMarshal.AsBytes(new ReadOnlySpan<LayoutDepthInputs>(in this))
+            .SequenceEqual(MemoryMarshal.AsBytes(new ReadOnlySpan<LayoutDepthInputs>(in other)));
+}
+
 internal sealed class DrawResolution
 {
+    public GuestSpan[]? TargetWrites;
+    public int TargetWriteCount = -1;
+    public bool StencilExport, DepthInputsValid;
+    public LayoutDepthInputs DepthInputs;
+
     public ulong ColorStamp;
     public ulong DepthStamp;
     public ulong TargetInterfaceStamp;

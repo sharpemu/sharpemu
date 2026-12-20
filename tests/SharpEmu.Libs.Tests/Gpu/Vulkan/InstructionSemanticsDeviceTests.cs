@@ -186,6 +186,17 @@ public sealed class InstructionSemanticsDeviceTests(HeadlessVulkanFixture fixtur
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public void ReciprocalPreservesTheSignOfFlushedInputs(bool negative)
+    {
+        var sign = negative ? 0x8000_0000u : 0u;
+        Check([Unary(0x2A)], [new(sign, 0, 0, sign | 0x7F80_0000),
+            new(sign | 1, 0, 0, sign | 0x7F80_0000), new(sign | 0x007F_FFFF, 0, 0, sign | 0x7F80_0000),
+            new(sign | 0x0080_0000, 0, 0, sign | 0x7E80_0000), new(sign | 0x7F80_0000, 0, 0, sign)]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public void LogAndExpUseBaseTwoAndFlushSingleDenormals(bool logarithm)
     {
         Row[] rows = logarithm
@@ -215,6 +226,15 @@ public sealed class InstructionSemanticsDeviceTests(HeadlessVulkanFixture fixtur
             : [-125.5f, -126f, -45.4f, -7.75f, -1.5f, -0.023f, 0.018f, 1.75f, 7.91f, 13.67f, 63.5f, 127.5f];
         Check([Unary(logarithm ? 39u : 37u)], values.Select(x => new Row(BitConverter.SingleToUInt32Bits(x), 0, 0,
             BitConverter.SingleToUInt32Bits((float)(logarithm ? Math.Log2(x) : Math.Pow(2, x))))), ulps: 1);
+    }
+
+    [Fact]
+    public void LogarithmHandlesBothSidesOfTheReductionBoundary()
+    {
+        uint[] bits = [0x00800000, 0x3F2AAAAA, 0x3F2AAAAB, 0x3FAAAAAA, 0x3FAAAAAB, 0x7F7FFFFF];
+        Check([Unary(39)], bits.Select(x => new Row(x, 0, 0,
+            BitConverter.SingleToUInt32Bits((float)Math.Log2(BitConverter.UInt32BitsToSingle(x))))), ulps: 1);
+        Check([Unary(39)], [new(0x007FFFFF, 0, 0, 0xFF800000), new(0x7F800001, 0, 0, 0xFFC00000)]);
     }
 
     [Fact]
@@ -317,6 +337,15 @@ public sealed class InstructionSemanticsDeviceTests(HeadlessVulkanFixture fixtur
                 : BitConverter.SingleToUInt32Bits((float)Math.Min(f, 1d - Math.ScaleB(1d, -24)));
         }
         Check([Unary(half ? 95u : 32u)], inputs.Select(x => new Row(x, 0, 0, Fraction(x))), half ? 16 : 32, preserveNan: preserveNan);
+    }
+
+    [Fact]
+    public void FractionOfASquaredFractionKeepsTheFirstClampAndPropagatesNan()
+    {
+        Check([Unary(32) | (1u << 17), 0x10020301, Unary(32)], [
+            new(0xB22BCC77, 0, 0, 0x3F7FFFFE), new(0x80000000, 0, 0, 0),
+            new(0x7FC00000, 0, 0, 0x7FC00000), new(0x7F800000, 0, 0, 0x7FC00000)
+        ], nanWidth: 32, preserveNan: true);
     }
 
     [Theory]

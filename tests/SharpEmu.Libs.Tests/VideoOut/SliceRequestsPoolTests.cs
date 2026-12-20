@@ -7,6 +7,7 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Buffers;
+using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.VideoOut;
 using Xunit;
@@ -38,7 +39,14 @@ public sealed class SliceRequestsPoolTests
                 continue;
             }
 
-            if (value is IEnumerable items)
+            if (value is RecordedBufferReadPlan plan)
+            {
+                Assert.Empty(plan.Runs);
+                Assert.Empty(plan.Owners);
+            }
+            else if (value is byte[] slots)
+                Assert.All(slots, slot => Assert.Equal(0, slot));
+            else if (value is IEnumerable items)
             {
                 Assert.False(items.GetEnumerator().MoveNext(), field.Name);
             }
@@ -63,6 +71,11 @@ public sealed class SliceRequestsPoolTests
         Reset(requests);
         AddBuffers(requests, second, first, second);
         Assert.Equal([second, first], buffers);
+
+        var extra = Enumerable.Range(1, 300).Select(i => first with { Address = (ulong)i }).ToArray();
+        AddBuffers(requests, extra);
+        AddBuffers(requests, extra);
+        Assert.Equal(new[] { second, first }.Concat(extra), buffers);
     }
 
     [Fact]
@@ -117,7 +130,21 @@ public sealed class SliceRequestsPoolTests
     private static void Dirty(object requests, FieldInfo field)
     {
         var type = field.FieldType;
-        if (type == typeof(bool))
+        if (field.GetValue(requests) is byte[] slots)
+            Array.Fill(slots, byte.MaxValue);
+        else if (type == typeof(RecordedBufferReadPlan))
+        {
+            var plan = new RecordedBufferReadPlan();
+            plan.Runs.Add(default);
+            plan.Owners.Add(default);
+            field.SetValue(requests, plan);
+        }
+        else if (type == typeof(SliceImageValidationProof))
+        {
+            var cache = (GuestImageCache)RuntimeHelpers.GetUninitializedObject(typeof(GuestImageCache));
+            field.SetValue(requests, new SliceImageValidationProof(cache));
+        }
+        else if (type == typeof(bool))
         {
             field.SetValue(requests, true);
         }
@@ -125,6 +152,8 @@ public sealed class SliceRequestsPoolTests
         {
             field.SetValue(requests, 7L);
         }
+        else if (type.IsEnum)
+            field.SetValue(requests, Enum.GetValues(type).GetValue(1));
         else if (type == typeof(ulong))
         {
             field.SetValue(requests, 7UL);

@@ -343,6 +343,7 @@ These variables change the GPU path or the Vulkan presenter.
 | `SHARPEMU_WAVE64_HALF_MASKS` | `0` | Disables per-half mask lowering for eligible wave64 mask operations when the shader uses the shared-memory exchange path. Enabled by default. | `Gen5SpirvTranslator.EmulatedWave64Lowering.cs` |
 | `SHARPEMU_WAVE64_LANE_LOCAL` | `0` | Disables splitting eligible lane-local wave64 compute shaders into two independent half waves. Enabled by default. | `Gen5SpirvTranslator.HalfWave64Lowering.cs` |
 | `SHARPEMU_WAVE64_PAIRED` | `0`, `small` or `1` | Controls paired-lane lowering for eligible wave64 compute workgroups on 32-lane host subgroups. `0` disables pairing, `small` pairs workgroups larger than one guest wave, and `1` or unset permits pairing at every size. | `Gen5SpirvTranslator.PairedLanes.cs` |
+| `SHARPEMU_WAVE64_PRIVATE_SPILLS` | `0` | Keeps paired-lane lowering for wave64 compute shaders whose only shared-memory use is private per-lane spill storage. By default those shaders run as two independent half waves. | `ShaderCompileRequest.cs` |
 
 ### Pipeline caches and prewarm
 
@@ -353,7 +354,7 @@ These variables change the GPU path or the Vulkan presenter.
 | `SHARPEMU_GRAPHICS_PREWARM` | `0` | Disables replay of recorded graphics library and vertex, mesh and pixel shader work during shader prewarm. Enabled by default. | `VulkanVideoPresenter.GraphicsPrewarm.cs` |
 | `SHARPEMU_LINKED_COMPILE_WAIT_MS` | integer, default `5000` | Limits the first wait for a linked compute module in milliseconds. Clamped to 0?600,000. `0` skips the wait. A dispatch can be skipped while the module is still compiling. | `RenderExecutor.Compute.cs` |
 | `SHARPEMU_LINKED_KNOWN_SLOW_WAIT_MS` | integer, default `250` | Sets the first-wait budget for a linked compute module already recorded as slow, in milliseconds. Clamped to 0?600,000 and capped by `SHARPEMU_LINKED_COMPILE_WAIT_MS`. | `RenderExecutor.Compute.cs` |
-| `SHARPEMU_PIPELINE_BINARY_MS` | non-negative decimal, default `20` | Sets the minimum pipeline build time in milliseconds for saving Vulkan pipeline binaries. `0` removes the time threshold. | `PipelineBinaryStorePolicy.cs` |
+| `SHARPEMU_PIPELINE_BINARY_MS` | non-negative decimal, default unset | By default, builds under 20 ms queue their Vulkan pipeline binaries for saving and slower builds save immediately. An explicit value sets the minimum build time in milliseconds for saving. `0` saves every build immediately. | `PipelineBinaryStorePolicy.cs` |
 | `SHARPEMU_PREWARM_BINARY_SKIP` | `0` | Disables skipping graphics prewarm entries already covered for the current build when Vulkan pipeline binaries are enabled. The skip is enabled by default. | `VulkanVideoPresenter.ShaderPrewarm.cs` |
 | `SHARPEMU_PREWARM_LINKED` | `background`, `none` or `all` | Controls recorded linked compute programs. `background` is the default and runs them outside the main prewarm wait. `none` leaves them out and `all` includes them in the main prewarm. | `VulkanVideoPresenter.ShaderPrewarm.cs` |
 | `SHARPEMU_SHADER_PREWARM_WAIT` (exposed in GUI) | `0` | Disables the startup wait for shader prewarm. Prewarm can still run in the background. Waiting is enabled by default. | `VulkanVideoPresenter.Present.cs` |

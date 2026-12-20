@@ -14,6 +14,19 @@ namespace SharpEmu.Libs.Tests.Gpu.Scheduling;
 public sealed class PendingGuestPublicationTests
 {
     [Fact]
+    public void RetiredPublicationsInvalidateBothTouchedPages()
+    {
+        var pending = new PendingGuestPublications();
+        var before = pending.Ordinal;
+        var entry = pending.Add(1, 0x1FFC, 8);
+        pending.Publish(entry, static () => { });
+        Assert.True(pending.AddedSince(0x1000, 4, before));
+        Assert.True(pending.AddedSince(0x2000, 4, before));
+        Assert.False(pending.AddedSince(0x3000, 4, before));
+        Assert.False(pending.AddedSince(0x2000, 4, pending.Ordinal));
+    }
+
+    [Fact]
     public void PlainBufferReadTracksLateGpuOverlaysAndPropagatesPublicationFailure()
     {
         var publications = new PendingGuestPublications();

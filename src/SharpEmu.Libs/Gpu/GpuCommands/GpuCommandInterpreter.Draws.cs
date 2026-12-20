@@ -21,18 +21,15 @@ public sealed partial class GpuCommandInterpreter
     private const uint DrawIndirectArgumentsSize = 16;
     private const uint DrawIndexedIndirectArgumentsSize = 20;
 
-    private int TryDrawIndexedRun(in PacketContext packet, PacketWindow window)
+    private int TryDrawIndexedRun(in PacketContext packet, ReadOnlySpan<uint> words)
     {
-        if (packet.Remaining < 10 || !window.Holds(packet.PacketAddress, 10)) return 0;
-        int start = window.IndexOf(packet.PacketAddress);
-        if (window.Words[start + 5] != packet.Header || !SupportsIndirectDrawInitiator(window.Words[start + 4], indexed: true)) return 0;
+        if (words[5] != packet.Header || !SupportsIndirectDrawInitiator(words[4], indexed: true)) return 0;
         if (!_host.ResolvesIndirectDrawOnGpu || IndexTypeAndSize > 1 || IndexBaseAddress == 0 || DrawIndirectArgumentsBase == 0 ||
             IndexedDrawTrace.Enabled || Rendering.RenderTrace.Enabled || Rendering.ScissorTrace.Instance is { Active: true } ||
             !Rendering.RenderExecutor.RunsPlainVertexProgram(TypedRegisters.Context.ShaderStages) ||
             TypedRegisters.UserConfig.PrimitiveType != (uint)Rendering.GuestPrimitiveType.TriangleList)
             return 0;
 
-        var words = window.Words.AsSpan(start, (int)Math.Min(window.DwordCount - (uint)start, packet.Remaining));
         var locations = DrawRegisterLocations.FromPacket(words[2], words[3]);
         int vertex = VertexUserDataIndex(locations.BaseVertex);
         int instance = VertexUserDataIndex(locations.StartInstance);
@@ -49,7 +46,7 @@ public sealed partial class GpuCommandInterpreter
             if (!_indexExtents.TryGetValue(IndexBaseAddress, out var extent)) return 0;
             indexCount = (uint)(extent / IndexElementSize);
         }
-        if (indexCount == 0 || (ulong)indexCount * IndexElementSize > 64ul << 20) return 0;
+        if (indexCount == 0 || (ulong)indexCount * IndexElementSize > Rendering.RenderExecutor.MaxIndirectIndexBufferBytes) return 0;
 
         Span<uint> offsets = stackalloc uint[32];
         ulong first = DrawIndirectArgumentsBase + words[1];

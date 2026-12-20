@@ -410,13 +410,16 @@ public sealed class GuestRedZonePatcherTests
 
     // A switch compiled as 'cmp; ja; lea table; movsxd; add; jmp' often has the spills of its arguments between the bounds check and the table
     // load. The table and its four targets are still known, so the short accesses of the cases can borrow the instructions that follow them.
-    [Fact]
-    public unsafe void PatchesShortAccessesInASwitchWhoseSetupSpillsRegisters()
+    [Theory]
+    [InlineData(null)]
+    [InlineData("4989C1")] // mov r9, rax before overwriting rax with the offset
+    public unsafe void PatchesShortAccessesInASwitchWhoseSetupSpillsRegisters(string? saveBase)
     {
         if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
             return;
 
-        var function = BuildSwitchFunction(spill: [0x48, 0x89, 0x4C, 0x24, 0xD0]);
+        var function = BuildSwitchFunction([0x48, 0x89, 0x4C, 0x24, 0xD0],
+            saveBase is null ? null : Convert.FromHexString(saveBase));
         using var image = PatchedImage.Create(function.Code, [(0x2100, 100u)], (SwitchTableOffset, function.Table));
         if (OperatingSystem.IsWindows())
         {
@@ -439,14 +442,18 @@ public sealed class GuestRedZonePatcherTests
         }
     }
 
-    // A setup instruction that writes the selector keeps the jump unresolved: the targets the table names are no longer the ones reached.
-    [Fact]
-    public void KeepsRefusingASwitchWhoseSetupChangesTheSelector()
+    [Theory]
+    [InlineData(null)]           // changed selector
+    [InlineData("4989D1")]       // unrelated base
+    [InlineData("4189C1")]       // truncated base
+    [InlineData("4989C148FFC0")] // base changed after the copy
+    public void KeepsRefusingASwitchWithAnUnprovenSelectorOrBase(string? saveBase)
     {
         if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
             return;
 
-        var function = BuildSwitchFunction(spill: [0x48, 0x89, 0xD1]);
+        var function = saveBase is null ? BuildSwitchFunction([0x48, 0x89, 0xD1])
+            : BuildSwitchFunction([0x48, 0x89, 0x4C, 0x24, 0xD0], Convert.FromHexString(saveBase));
         using var image = PatchedImage.Create(function.Code, [(0x2100, 100u)], (SwitchTableOffset, function.Table));
         if (OperatingSystem.IsWindows())
         {
@@ -904,17 +911,22 @@ public sealed class GuestRedZonePatcherTests
     private const int SwitchTableOffset = 0x2000;
 
     // switch (ecx) { case 0..3: return *rdx + ecx + 1; default: return 0; } as a jump table, for the Windows argument registers.
-    private static (byte[] Code, byte[] Table) BuildSwitchFunction(byte[] spill)
+    private static (byte[] Code, byte[] Table) BuildSwitchFunction(byte[] spill, byte[]? saveBase = null)
     {
         var code = new List<byte>();
         code.AddRange([0x83, 0xF9, 0x03]);                          // cmp ecx, 3
         var boundsBranch = code.Count;
         code.AddRange([0x77, 0x00]);                                // ja default
         var tableLoad = code.Count;
-        code.AddRange([0x4C, 0x8D, 0x0D, 0, 0, 0, 0]);              // lea r9, [rip + table]
+        code.AddRange(saveBase is null
+            ? [0x4C, 0x8D, 0x0D, 0, 0, 0, 0]  // lea r9, [rip + table]
+            : [0x48, 0x8D, 0x05, 0, 0, 0, 0]); // lea rax, [rip + table]
         code.AddRange([0x48, 0x89, 0x54, 0x24, 0xD8]);              // mov [rsp-0x28], rdx
         code.AddRange(spill);                                       // mov [rsp-0x30], rcx (or a register write)
-        code.AddRange([0x49, 0x63, 0x04, 0x89]);                    // movsxd rax, [r9 + rcx*4]
+        if (saveBase is not null) code.AddRange(saveBase);
+        code.AddRange(saveBase is null
+            ? [0x49, 0x63, 0x04, 0x89]         // movsxd rax, [r9 + rcx*4]
+            : [0x48, 0x63, 0x04, 0x88]);       // movsxd rax, [rax + rcx*4]
         code.AddRange([0x4C, 0x01, 0xC8]);                          // add rax, r9
         code.AddRange([0xFF, 0xE0]);                                // jmp rax
         var caseOffsets = new int[4];

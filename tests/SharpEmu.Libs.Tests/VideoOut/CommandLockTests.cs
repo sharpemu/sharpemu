@@ -79,6 +79,29 @@ public sealed class CommandLockTests(HeadlessVulkanFixture fixture) : IClassFixt
         Assert.Equal(total + 2L, sink.NextSequence);
     }
 
+    // A record marks its writes under the sequence it reads before it is enqueued, behind the lazily posted context.
+    [Fact]
+    public async Task ARecordBehindAPendingSubmissionContextGetsTheSequenceItRead()
+    {
+        var presenter = RuntimeHelpers.GetUninitializedObject(PresenterUnderTest.PresenterType);
+        PresenterUnderTest.PresenterType.GetField("_bufferCache", PresenterUnderTest.InstanceMembers)!.SetValue(
+            presenter, RuntimeHelpers.GetUninitializedObject(typeof(GuestBufferCache)));
+        var type = typeof(VulkanVideoPresenter).GetNestedType("CommandThread", BindingFlags.NonPublic)!;
+        var thread = Activator.CreateInstance(type, [presenter, null, null, (Action<AgcExports.DeferredWork>)(_ => { }), null])!;
+        var sink = (AgcExports.IDeferredWorkSink)thread;
+        var context = type.GetMethod("PostSubmissionContext")!.CreateDelegate<Action<Action, string>>(thread);
+        await Task.Run(() => PresenterUnderTest.AsCommandProducer(thread, () =>
+        {
+            Assert.Equal(1L, sink.NextSequence);
+            context(static () => { }, "test");
+            context(static () => { }, "test");
+            var read = sink.NextSequence;
+            Assert.Equal(2L, read);
+            Assert.Equal(read, sink.EnqueueDeferred(new NumberedDraw(1), true));
+            Assert.Equal(read + 1, sink.NextSequence);
+        }));
+    }
+
     [Fact]
     public async Task ForeignPostsCannotPublishOrRegisterPendingMemory()
     {

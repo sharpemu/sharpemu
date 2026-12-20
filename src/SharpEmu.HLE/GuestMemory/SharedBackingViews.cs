@@ -34,6 +34,8 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
 
     // Single-view accesses in flight; Dispose waits for them before releasing the alias.
     private int _activeAccesses;
+    private const int AccessStride = 32;
+    private readonly int[] _accessSlots = new int[64 * AccessStride];
 
     public SharedBackingViews(IHostViewMemory host, ulong size) : this(host, size, false) { }
 
@@ -69,7 +71,7 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
 
     public bool TryWriteBacking(ulong address, ReadOnlySpan<byte> data)
     {
-        if (TryAccessSingleView(address, (ulong)data.Length, out var target))
+        if (TryAccessSingleView(address, (ulong)data.Length, out var target, out var lease))
         {
             try
             {
@@ -78,7 +80,7 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
             }
             finally
             {
-                Interlocked.Decrement(ref _activeAccesses);
+                ExitAccess(lease);
             }
         }
 
@@ -116,7 +118,7 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
     // The lock-free single-view read only; false (with nothing read) for anything else.
     public bool TryReadSingleView(ulong address, Span<byte> data)
     {
-        if (!TryAccessSingleView(address, (ulong)data.Length, out var source))
+        if (!TryAccessSingleView(address, (ulong)data.Length, out var source, out var lease))
         {
             return false;
         }
@@ -128,13 +130,13 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
         }
         finally
         {
-            Interlocked.Decrement(ref _activeAccesses);
+            ExitAccess(lease);
         }
     }
 
     public bool TryWriteSingleView(ulong address, ReadOnlySpan<byte> data)
     {
-        if (!TryAccessSingleView(address, (ulong)data.Length, out var target))
+        if (!TryAccessSingleView(address, (ulong)data.Length, out var target, out var lease))
         {
             return false;
         }
@@ -146,20 +148,20 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
         }
         finally
         {
-            Interlocked.Decrement(ref _activeAccesses);
+            ExitAccess(lease);
         }
     }
 
     public bool TryCopySingleView(ulong destination, ulong source, ulong size)
     {
-        if (size > int.MaxValue || !TryAccessSingleView(source, size, out var from))
+        if (size > int.MaxValue || !TryAccessSingleView(source, size, out var from, out var sourceLease))
         {
             return false;
         }
 
         try
         {
-            if (!TryAccessSingleView(destination, size, out var to))
+            if (!TryAccessSingleView(destination, size, out var to, out var destinationLease))
             {
                 return false;
             }
@@ -171,18 +173,18 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
             }
             finally
             {
-                Interlocked.Decrement(ref _activeAccesses);
+                ExitAccess(destinationLease);
             }
         }
         finally
         {
-            Interlocked.Decrement(ref _activeAccesses);
+            ExitAccess(sourceLease);
         }
     }
 
     public bool TryReadBacking(ulong address, Span<byte> data)
     {
-        if (TryAccessSingleView(address, (ulong)data.Length, out var source))
+        if (TryAccessSingleView(address, (ulong)data.Length, out var source, out var lease))
         {
             try
             {
@@ -191,7 +193,7 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
             }
             finally
             {
-                Interlocked.Decrement(ref _activeAccesses);
+                ExitAccess(lease);
             }
         }
 
@@ -702,11 +704,8 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
 
         // A lock-free access that found a view before the snapshot emptied still copies
         // through the alias; let it finish before the alias is released.
-        var spin = new SpinWait();
-        while (Volatile.Read(ref _activeAccesses) != 0)
-        {
-            spin.SpinOnce();
-        }
+        Interlocked.Exchange(ref _copyAccessBlocked, 1);
+        WaitForAccesses();
 
         foreach (var view in views)
         {
@@ -822,10 +821,11 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
     }
 
     // Resolves an access that lies inside one view to its alias address and registers
-    // it as in flight; the caller must decrement _activeAccesses when done. Anything
+    // it as in flight. The caller returns its slot with ExitAccess. Anything
     // else (spanning views, unmapped, disposed) is left to the locked path.
-    private bool TryAccessSingleView(ulong address, ulong size, out ulong target)
+    private bool TryAccessSingleView(ulong address, ulong size, out ulong target, out int lease)
     {
+        lease = 0;
         target = 0;
         if (size == 0 || ulong.MaxValue - address < size)
         {
@@ -833,11 +833,11 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
         }
 
         if (Volatile.Read(ref _copyAccessBlocked) != 0) return false;
-        Interlocked.Increment(ref _activeAccesses);
+        lease = EnterAccess();
         // Register before the gate check so a reservation waits for admitted access.
         if (Volatile.Read(ref _copyAccessBlocked) != 0)
         {
-            Interlocked.Decrement(ref _activeAccesses);
+            ExitAccess(lease);
             return false;
         }
         if (TryFindAlias(Volatile.Read(ref _snapshot), address, size, out target))
@@ -845,9 +845,38 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
             return true;
         }
 
-        Interlocked.Decrement(ref _activeAccesses);
+        ExitAccess(lease);
         return false;
     }
+
+    // Common reads and writes update separate cache lines. A slot can be shared
+    // by several threads, so entry and exit still use interlocked operations.
+    private int EnterAccess()
+    {
+        var slot = (Environment.CurrentManagedThreadId & 63) * AccessStride;
+        Interlocked.Increment(ref _accessSlots[slot]);
+        return slot;
+    }
+
+    private void ExitAccess(int slot) => Interlocked.Decrement(ref _accessSlots[slot]);
+
+    private void WaitForAccesses()
+    {
+        var spin = new SpinWait();
+        while (Volatile.Read(ref _activeAccesses) != 0) spin.SpinOnce();
+        for (var i = 0; i < _accessSlots.Length; i += AccessStride)
+            while (Volatile.Read(ref _accessSlots[i]) != 0) spin.SpinOnce();
+    }
+
+    public bool TryEnterAliasAccess(out int lease)
+    {
+        lease = EnterAccess();
+        if (Volatile.Read(ref _copyAccessBlocked) == 0 && !_disposed && _backing != null) return true;
+        ExitAccess(lease);
+        return false;
+    }
+
+    public void ExitAliasAccess(int lease) => ExitAccess(lease);
 
     public object AliasSnapshot => (object?)Volatile.Read(ref _snapshot) ?? EmptySnapshot;
 

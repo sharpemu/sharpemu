@@ -20,6 +20,7 @@ internal sealed unsafe partial class VulkanOcclusionQueries
     private GpuBuffer? _dumpValues;
     private OcclusionSumPipeline? _sumPipeline;
     private uint _nextDumpSlot;
+    private readonly HashSet<Block> _unreduced = new();
 
     public bool HasGpuResults => _gpuDevice is not null;
 
@@ -51,29 +52,48 @@ internal sealed unsafe partial class VulkanOcclusionQueries
     {
         if (_gpuDevice is null) return;
         if (_active) throw SubmissionScheduler.Fatal("An occlusion query must end before reduction.");
-        foreach (var block in _recorded)
+        foreach (var block in _recorded) ReduceBlock(block);
+    }
+
+    private void ReduceBlock(Block block)
+    {
+        if (block.ReducedCount == block.Count) return;
+        var first = block.ReducedCount;
+        var command = new CommandBuffer(_gpuScheduler!.Current.Handle);
+        vulkan.CmdCopyQueryPoolResults(command, block.Pool, block.First + first, block.Count - first, _queryResults!.Handle,
+            first * sizeof(ulong), sizeof(ulong), QueryResultFlags.Result64Bit | QueryResultFlags.ResultWaitBit);
+        while (first < block.Count)
         {
-            if (block.ReducedCount == block.Count) continue;
-            var first = block.ReducedCount;
-            var command = new CommandBuffer(_gpuScheduler!.Current.Handle);
-            vulkan.CmdCopyQueryPoolResults(command, block.Pool, first, block.Count - first, _queryResults!.Handle,
-                first * sizeof(ulong), sizeof(ulong), QueryResultFlags.Result64Bit | QueryResultFlags.ResultWaitBit);
-            while (first < block.Count)
-            {
-                var end = first + 1;
-                while (end < block.Count && block.Queues[end] == block.Queues[first]) end++;
-                _sumPipeline!.Record(_gpuScheduler, _queryResults, first * 2, end - first,
-                    CounterBuffer(block.Queues[first]), 0, accumulate: true);
-                first = end;
-            }
-            block.ReducedCount = block.Count;
+            var end = first + 1;
+            while (end < block.Count && block.Queues[end] == block.Queues[first]) end++;
+            _sumPipeline!.Record(_gpuScheduler, _queryResults, first * 2, end - first,
+                CounterBuffer(block.Queues[first]), 0, accumulate: true);
+            first = end;
         }
+        block.ReducedCount = block.Count;
+    }
+
+    // Before a reset or snapshot, put still-live pools into their original queue counters.
+    // Pools already retired contributed to their own group's HostOnlySum at CPU collection.
+    private void ReduceThroughObservation()
+    {
+        if (_unreduced is { Count: > 0 } blocks)
+        {
+            foreach (var block in blocks)
+            {
+                ReduceBlock(block);
+                block.HasSecondReader = true;
+                _gpuScheduler!.QueueCompletionAction(() => ReleaseQueryReader(block));
+            }
+            blocks.Clear();
+        }
+        ReduceRecordedQueries();
     }
 
     private void ResetGpuCounter(int queueId)
     {
         if (_gpuDevice is null) return;
-        ReduceRecordedQueries();
+        ReduceThroughObservation();
         CounterBuffer(queueId).Fill(0, sizeof(ulong), 0);
     }
 
@@ -81,14 +101,16 @@ internal sealed unsafe partial class VulkanOcclusionQueries
     public ulong RecordGpuDump(int queueId)
     {
         if (_gpuDevice is null) throw SubmissionScheduler.Fatal("Occlusion GPU results are not enabled.");
-        ReduceRecordedQueries();
+        ReduceThroughObservation();
         if (_nextDumpSlot == 0)
         {
             _dumpValues!.Fill(ReadySlotOffset, sizeof(uint), 0);
             _dumpValues.Fill(ReadySlotOffset + sizeof(uint), sizeof(uint), 0x8000_0000u);
         }
         var slot = (ulong)(_nextDumpSlot++ % DumpSlots) * sizeof(ulong);
-        _sumPipeline!.Record(_gpuScheduler!, CounterBuffer(queueId), 0, 1, _dumpValues!, slot, accumulate: false, ready: true);
+        // The shader subtracts resetBase modulo 2^64, then sets the ready bit.
+        _sumPipeline!.Record(_gpuScheduler!, CounterBuffer(queueId), 0, 1, _dumpValues!, slot,
+            accumulate: false, resetBase: unchecked(0UL - GroupOf(queueId).HostOnlySum), ready: true);
         return slot;
     }
 

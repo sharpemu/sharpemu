@@ -170,6 +170,7 @@ public sealed partial class GuestImageCache
             if (image.Binding.IsBound || image.Binding.IsTarget)
             {
                 image.Binding.NeedsRebind = true;
+                BumpStateEpoch();
             }
 
             InvalidateLookups(image.Description.Data.Address, image.Description.Data.End);

@@ -31,4 +31,10 @@ public interface IGpuTickDevice : IGpuCommandBufferSource, IDisposable
     void ReleaseBufferSource(IGpuCommandBufferSource source) => throw new NotSupportedException();
 
     bool TrySubmit(ReadOnlySpan<nint> buffers, SubmitBundle bundle, out string failure);
+
+    // The queue owner finishes recording and any owner-local accounting before the driver call is handed over.
+    void PrepareWorkerSubmit(ReadOnlySpan<nint> buffers) { }
+
+    bool TrySubmitOnWorker(ReadOnlySpan<nint> buffers, SubmitBundle bundle, out string failure) =>
+        TrySubmit(buffers, bundle, out failure);
 }

@@ -33,7 +33,7 @@ public sealed unsafe partial class DirectExecutionBackend
 			return false;
 		}
 
-		var code = TryEmitGuestStub(nid, fallbackTrampoline);
+		var code = TryEmitGuestStub(nid, fallbackTrampoline, out var copyReturn);
 		if (code is null || code.Count > GuestStubAllocationSize)
 		{
 			return false;
@@ -59,13 +59,15 @@ public sealed unsafe partial class DirectExecutionBackend
 
 		FlushInstructionCache(GetCurrentProcess(), memory, (nuint)code.Count);
 		address = (nint)memory;
+		if (copyReturn != 0) _copyReleaseReturns[(ulong)address + (ulong)copyReturn] = 0;
 		_importHandlerTrampolines.Add(address);
 		_guestStubCount++;
 		return true;
 	}
 
-	private List<byte>? TryEmitGuestStub(string nid, nint fallbackTrampoline)
+	private List<byte>? TryEmitGuestStub(string nid, nint fallbackTrampoline, out int copyReturn)
 	{
+		copyReturn = 0;
 		if (_modeGuestStubs?.Invoke(nid, fallbackTrampoline) is { } modeStub)
 		{
 			return modeStub;
@@ -80,7 +82,9 @@ public sealed unsafe partial class DirectExecutionBackend
 
 		if (IsMemoryStubImport(nid))
 		{
-			return MemoryStubsEnabled ? EmitGuestMemoryStub(nid, fallbackTrampoline) : null;
+			if (!MemoryStubsEnabled) return null;
+			return EmitCopyReleasePrefix(EmitGuestMemoryStub(nid, fallbackTrampoline), nid == MemsetStubNid,
+				fallbackTrampoline, SharpEmu.HLE.GpuMemory.ReadOnlyPageMap.Address, out copyReturn);
 		}
 
 		if (IsMutexStubImport(nid))

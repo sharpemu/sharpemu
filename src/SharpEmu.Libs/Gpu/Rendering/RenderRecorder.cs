@@ -28,6 +28,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     private readonly VertexBufferRange[] _vertexRanges = new VertexBufferRange[VertexInputInfo.MaxBuffers];
     private readonly KeptPipeline _pipeline = new();
     private readonly InPlaceDraw _inPlace = new();
+    private DrawState _scratchState = DrawState.Create();
     private long _sequence;
     private static int _meshDrawsOverLimits;
     private static readonly ThreadCounter _inPlaceDraws = new();
@@ -45,6 +46,11 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     private VertexInputBuffer[] _replayVertexBuffers = [];
     private VertexAttributeResource[] _replayVertexAttributes = [];
     private bool _replayPixelActive;
+    private bool _replayCanShareRun;
+
+    private static bool OnlyTableInputsDiffer(int mismatch, in ShaderStageResources current, in ShaderStageResources kept) =>
+        mismatch is 3 or 4 && current.Program?.Bindings is { UsesTableBlock: true, UsesPushData: true } &&
+        StageInputMismatchAfterTable(in current, in kept) < 0;
 
     private static readonly string[] ReplayMissNames =
         ["sequence", "pixel_active", "vertex_program", "vertex_images", "vertex_samplers", "vertex_buffers", "vertex_table", "vertex_extras",
@@ -437,7 +443,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             SetDebugInformation(in record.Debug);
         }
 
-        var state = record.State;
+        ref var state = ref _scratchState;
+        DrawState.CopyBound(ref state, in record.State);
         if (record.Kind != ResolvedDrawKind.Draw)
         {
             _inPlace.Valid = false;
@@ -503,7 +510,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     {
         for (var index = 0; index < state.ColorCount; index++)
         {
-            state.Colors[index] = FindColorTarget(state.Colors[index], exactFormat: false);
+            FindColorTarget(ref state.Colors[index], exactFormat: false);
         }
 
         if (state.DepthResolved)
@@ -518,7 +525,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         }
     }
 
-    private ColorTargetState FindColorTarget(ColorTargetState target, bool exactFormat)
+    private void FindColorTarget(ref ColorTargetState target, bool exactFormat)
     {
         var request = target.Resolution.Request;
         var extent = target.Resolution.Extent;
@@ -528,13 +535,14 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             Request = request, Extent = extent, BaseMipLevel = request.View.BaseLevel, BaseArrayLayer = request.View.BaseLayer,
         };
         _host.BindRenderTarget(target.Image);
-        return target;
     }
 
     private void ResolveMultisample(ResolvedDraw record)
     {
-        var from = FindColorTarget(record.ResolveSource, exactFormat: true);
-        var to = FindColorTarget(record.ResolveDestination, exactFormat: true);
+        var from = record.ResolveSource;
+        var to = record.ResolveDestination;
+        FindColorTarget(ref from, exactFormat: true);
+        FindColorTarget(ref to, exactFormat: true);
         if (!from.Image.IsValid || !to.Image.IsValid)
         {
             return;
@@ -652,6 +660,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
 
         if (meshInput is null && indirectMesh is null && TryReplayDraw(record, ref state, inPlace, vertexInput, pixelInput, in indexSource, in emission, in draw))
         {
+            issuedRun = record.IndirectOffsets is not null;
             return;
         }
 
@@ -835,7 +844,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 $"raster={state.Rendering.Samples} color={(state.Rendering.ColorSamples != 0 ? state.Rendering.ColorSamples : state.Rendering.SubstitutedColorSamples != 0 ? state.Rendering.SubstitutedColorSamples : state.Rendering.Samples)} " +
                 $"colors={state.ColorCount} depth={state.Depth.HasTarget} extent={state.Rendering.Width}x{state.Rendering.Height} " +
                 $"ps=0x{(state.PixelActive ? pixelInput.Stage.Program?.Hash ?? 0 : 0):X16} " +
-                $"ps.sampleInputs={(state.PixelActive && pixelInput is not null && pixelInput.SampleShading)} " +
+                $"ps.sampleInputs={(state.PixelActive && pixelInput.SampleShading)} " +
                 $"eqaa.psIterLog2={eqaa.PixelShaderIterationSamples} eqaa.maxAnchorLog2={eqaa.MaxAnchorSamples} eqaa.maskExportLog2={eqaa.MaskExportSamples} " +
                 $"aa.samplesLog2={aa.SampleCountLog2} aa.exposedLog2={aa.ExposedSamplesLog2} " +
                 $"scModeCntl1=0x{context.ScanModeControl1:X8} psIterSample={(context.ScanModeControl1 >> 16) & 1} " +
@@ -864,7 +873,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 $"colors={state.ColorCount} extent={state.Rendering.Width}x{state.Rendering.Height} " +
                 $"topology={record.Topology} indexed={emission.Indexed} " +
                 $"depthTest={state.Depth.HasTarget} " +
-                (state.PixelActive && pixelInput is not null
+                (state.PixelActive
                     ? $"ps.sampleShading={pixelInput.SampleShading} ps.kill={pixelInput.KillEnable} ps.depthExport={pixelInput.DepthExportEnable} " +
                       $"ps.sampleMaskExport={pixelInput.SampleMaskExportEnable} ps.stencilExport={pixelInput.StencilRefExportEnable} " +
                       $"ps.earlyDepth={pixelInput.EarlyDepth} ps.inputs={pixelInput.InputCount} ps.scratch={pixelInput.ScratchDwords}"
@@ -1014,7 +1023,10 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             KeepTargets(record, ref state);
             if (meshInput is null && indirectMesh is null && imageSnapshot == 0)
             {
-                SealReplay(record, in state, vertexInput, pixelInput);
+                var canShareRun = issuedRun || (record.IndirectOffsets is null && _host.IsRecordingWorker &&
+                    _host.CanShareIndexedBindings(vertexBindings, DrawState.BoundColors(ref state), in state.Depth) &&
+                    (pixelBindings is null || _host.CanShareIndexedBindings(pixelBindings, DrawState.BoundColors(ref state), in state.Depth)));
+                SealReplay(record, in state, vertexInput, pixelInput, canShareRun);
             }
         }
 
@@ -1201,9 +1213,10 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         (ReferenceEquals(vertexInput.Buffers, _replayVertexBuffers) || vertexInput.Buffers.AsSpan().SequenceEqual(_replayVertexBuffers)) &&
         (ReferenceEquals(vertexInput.Attributes, _replayVertexAttributes) || vertexInput.Attributes.AsSpan().SequenceEqual(_replayVertexAttributes));
 
-    private void SealReplay(ResolvedDraw record, in DrawState state, VertexInputInfo vertexInput, PixelInputInfo pixelInput)
+    private void SealReplay(ResolvedDraw record, in DrawState state, VertexInputInfo vertexInput, PixelInputInfo pixelInput, bool canShareRun = false)
     {
         _replayValid = false;
+        _replayCanShareRun = false;
         if (!DrawReplayEnabled)
         {
             return;
@@ -1235,6 +1248,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         _replayVertexAttributes = vertexInput.Attributes;
         _replayPixelActive = state.PixelActive;
         _replaySequence = sequence;
+        _replayCanShareRun = canShareRun;
         _replayValid = true;
         _host.SealDrawReplay();
     }
@@ -1242,9 +1256,16 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     private bool TryReplayDraw(ResolvedDraw record, ref DrawState state, bool inPlace, VertexInputInfo vertexInput, PixelInputInfo pixelInput,
         in IndexSource indexSource, in DrawEmission emission, in DrawCall draw)
     {
-        if (record.IndirectOffsets is not null || (emission.IndirectArgumentsAddress != 0 && _host.GuardsIndirectArguments) ||
+        var tables = _host.IsRecordingWorker;
+        var offsets = record.IndirectOffsets;
+        if ((offsets is not null && !tables) || (emission.IndirectArgumentsAddress != 0 && _host.GuardsIndirectArguments) ||
             !DrawReplayEnabled || !_replayValid || !inPlace || record.Kind != ResolvedDrawKind.Draw || record.WritesMemory ||
             record.WriteStages != PipelineStageFlags.None || record.IndexedTrace is not null || MeshDrawTrace.Active)
+        {
+            return false;
+        }
+
+        if (offsets is not null && (!_replayCanShareRun || emission.IndirectArgumentsAddress == 0 || !emission.Indexed))
         {
             return false;
         }
@@ -1260,14 +1281,23 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             return ReplayMiss(1);
         }
 
+        var vertexTable = false;
         if (StageInputMismatch(vertexInput.Stage, _replayVertex) is var vertexMismatch and >= 0)
         {
-            return ReplayMiss(2 + vertexMismatch);
+            if (!tables || !OnlyTableInputsDiffer(vertexMismatch, vertexInput.Stage, _replayVertex))
+                return ReplayMiss(2 + vertexMismatch);
+            vertexTable = true;
         }
 
+        var pixelTable = false;
         if (state.PixelActive && StageInputMismatch(pixelInput.Stage, _replayPixel) is var pixelMismatch and >= 0)
         {
-            return ReplayMiss(11 + pixelMismatch);
+            if (!tables || !OnlyTableInputsDiffer(pixelMismatch, pixelInput.Stage, _replayPixel))
+            {
+                return ReplayMiss(11 + pixelMismatch);
+            }
+
+            pixelTable = true;
         }
 
         if (!SameVertexInput(vertexInput))
@@ -1284,11 +1314,16 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         var indexBuffer = AcquireIndexBuffer(in indexSource);
         var indirectArguments = emission.IndirectArgumentsAddress != 0
             ? _host.ObtainBuffer(emission.IndirectArgumentsAddress,
+                offsets is not null ? record.IndirectBytes :
                 emission.Indexed ? RenderExecutor.IndexedIndirectArgumentsSize : RenderExecutor.AutoIndirectArgumentsSize, isWritten: false)
             : default;
         var pipeline = ResolvePipeline(record, ref state, vertexInput, state.PixelActive ? pixelInput : null);
-        if (!_host.TryReplayDraw(in pipeline, vertexInput.Stage.Resources.UserData,
-                state.PixelActive ? pixelInput.Stage.Resources.UserData : ReadOnlySpan<uint>.Empty))
+        var replayed = vertexTable || pixelTable
+            ? _host.TryReplayDrawTables(in pipeline, vertexInput.Stage, state.PixelActive ? pixelInput.Stage : default,
+                state.PixelActive, vertexTable, pixelTable)
+            : _host.TryReplayDraw(in pipeline, vertexInput.Stage.Resources.UserData,
+                state.PixelActive ? pixelInput.Stage.Resources.UserData : ReadOnlySpan<uint>.Empty);
+        if (!replayed)
         {
             return ReplayMiss(22);
         }
@@ -1323,7 +1358,12 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             SetDrawDebugPhase(submitId, in draw, 0x500);
         }
 
-        if (emission.IndirectArgumentsAddress != 0 && emission.Indexed)
+        if (offsets is not null)
+        {
+            foreach (var offset in offsets)
+                _host.DrawIndexedIndirect(indirectArguments with { Offset = indirectArguments.Offset + offset });
+        }
+        else if (emission.IndirectArgumentsAddress != 0 && emission.Indexed)
         {
             _host.DrawIndexedIndirect(indirectArguments);
         }

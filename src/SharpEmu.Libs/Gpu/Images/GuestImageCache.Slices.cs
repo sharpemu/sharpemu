@@ -21,6 +21,30 @@ public readonly record struct DepthTargetUse(ImageAspectFlags Writes, bool Stenc
     public bool UsesStencil => StencilTested || WritesStencil;
 }
 
+// Recorded as each distinct image use enters the worker's journal. The slot's generation identifies its
+// occupant, and the cache's state epoch advances on unregistration, erasure, parking, rebind and stencil adoption.
+internal struct SliceImageValidationProof
+{
+    private GuestImageCache? _cache;
+    private long _epoch;
+    private int _count;
+
+    internal SliceImageValidationProof(GuestImageCache cache) => (_cache, _epoch) = (cache, cache.StateEpoch);
+
+    internal void Add(ResourceSlotIdentifier slot, CachedImage? image)
+    {
+        if (_cache is null) return;
+        if (image is not { Registered: true, Parked: false } || image.Binding.NeedsRebind || image.DepthOwner.IsValid ||
+            !ReferenceEquals(image.RegistrationCache, _cache) || image.RegistrationSlot != slot)
+            _cache = null;
+        else
+            _count++;
+    }
+
+    internal readonly bool Holds(GuestImageCache cache, int uses) =>
+        uses != 0 && _count == uses && ReferenceEquals(_cache, cache) && _epoch == cache.StateEpoch;
+}
+
 public readonly record struct ImageSliceUse(ResourceSlotIdentifier Image, CachedImage Expected, ImageRequest Request, DepthTargetUse? Depth = null);
 
 // Lookups and view acquisitions that only read the cache, for recording threads that run ahead of
@@ -579,6 +603,42 @@ public sealed partial class GuestImageCache
         return request.Role != ImageRole.DisplaySurface && DccClearMaterializationIsNoop(image, in request);
     }
 
+    internal bool PendingColorMetadataLookupIsNoop(in ImageSliceUse use, in MetadataDescription recorded)
+    {
+        using var held = _lock.Read();
+        var image = _slots.TryGet(use.Image);
+        if (!ReferenceEquals(image, use.Expected) || image is null || !image.Description.Metadata.SameAs(recorded))
+            return false;
+
+        var request = use.Request;
+        var metadata = request.Description.Metadata;
+        if (metadata.NativeColorClear) return true; // The existing native join checks re-run settlement.
+        if (recorded.NativeColorClear) return false;
+
+        if (metadata.Kind == MetadataKind.Dcc && metadata.Range.Size != 0 && request.Description.Resources.Levels == 1)
+        {
+            // Explicit lookup can unregister the surface or materialize keys with the original layer index.
+            // Only use the recorded view's probe when the backing did not rebase it and has one level.
+            var layers = request.Description.TransferLayers;
+            if (_surfaceMetadata.ContainsKey(metadata.Range.Address) || image.Description.Resources.Levels != 1 ||
+                request.Description.Data.Address != image.Description.Data.Address || layers == 0 ||
+                metadata.Range.Size % layers != 0 || ((metadata.Range.Address | metadata.Range.Size / layers) & 0xfff) != 0)
+                return false;
+        }
+        // Explicit lookup proved there is no registration to consume. Its bytes are checked below.
+        // Other uses keep the conservative tracked-clear check, including a missing registration.
+        else if (recorded.Kind == MetadataKind.Dcc && AnyCoveredSliceClear(recorded.Range.Address, request.View))
+            return false;
+
+        if (request.Role is ImageRole.Texture or ImageRole.StorageImage && recorded.Kind == MetadataKind.Dcc && metadata.Range.Size == 0)
+        {
+            InertDccKeys lastInert = default;
+            if (!SampledDccKeysAreInert(image.Description, request, ref lastInert)) return false;
+        }
+
+        return DccClearMaterializationIsNoop(image, request);
+    }
+
     public bool TryPrepareTextureViewForSlice(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, out ImageView view)
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageAcquire);
@@ -830,9 +890,18 @@ public sealed partial class GuestImageCache
     // depthClears are the depth views whose pending HTILE clear the segment's join applies itself: a depth use of one of them
     // passes when only clear-state events reached its metadata, even with a covered slice still waiting on a clear.
     public bool ValidateSliceImages(List<ImageSliceUse> uses, ulong lookupGeneration, long metadataGeneration,
-        IReadOnlyList<(ResourceSlotIdentifier Image, ImageViewDescription View)>? depthClears = null)
+        IReadOnlyList<(ResourceSlotIdentifier Image, ImageViewDescription View)>? depthClears = null) =>
+        ValidateSliceImages(uses, lookupGeneration, metadataGeneration, depthClears, out var changed) && !changed;
+
+    internal bool ValidateSliceImages(List<ImageSliceUse> uses, ulong lookupGeneration, long metadataGeneration,
+        IReadOnlyList<(ResourceSlotIdentifier Image, ImageViewDescription View)>? depthClears, out bool changedNative,
+        SliceImageValidationProof proof = default)
     {
         using var held = _lock.Read();
+        changedNative = false;
+        if (lookupGeneration == _lookupGeneration && metadataGeneration == _metadataGeneration && proof.Holds(this, uses.Count))
+            return true;
+
         InertDccKeys lastInert = default;
         foreach (var use in uses)
         {
@@ -872,7 +941,9 @@ public sealed partial class GuestImageCache
             if ((requestChanged && !ConsumedClearsOnly(request.Description, request, metadataGeneration, clearApplied, ref lastInert)) ||
                 (imageChanged && !ConsumedClearsOnly(image.Description, request, metadataGeneration, clearApplied, ref lastInert)))
             {
-                return SliceLookupFailed(SliceLookupFailure.MetadataChangedAtJoin, use.Request.Role);
+                if (!request.Description.Metadata.NativeColorClear || (imageChanged && !image.Description.Metadata.NativeColorClear))
+                    return SliceLookupFailed(SliceLookupFailure.MetadataChangedAtJoin, use.Request.Role);
+                changedNative = true;
             }
         }
 

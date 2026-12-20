@@ -138,6 +138,15 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
             Assert.Equal(new[] { 8 }, cutter.Cut().Select(slice => slice.Count));
             Assert.Equal(48, cutter.Run());
             Assert.Equal(Enumerable.Range(0, 48), cutter.Executed);
+
+            // Trimming earlier batches must leave later slices and calls in order.
+            foreach (var i in Enumerable.Range(48, 512)) cutter.Call(() => cutter.Executed.Add(i));
+            for (var i = 560; i < 592; i++) cutter.Add(i);
+            cutter.Call(() => cutter.Executed.Add(592));
+            Assert.Equal(128, cutter.Run(128));
+            Assert.Equal(256, cutter.Run(256));
+            Assert.Equal(161, cutter.Run());
+            Assert.Equal(Enumerable.Range(0, 593), cutter.Executed);
         });
     }
 
@@ -152,7 +161,8 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
         using var presenter = new PresenterUnderTest(fixture.Vulkan!);
         presenter.Run(() =>
         {
-            using var cutter = new Cutter(presenter);
+            // A single lane keeps even the 63-item case below the first wave size.
+            using var cutter = new Cutter(presenter, workers: 1);
             if (earlier) cutter.Call(() => cutter.Executed.Add(-1));
             for (var i = 0; i < items; i++) cutter.Add(i);
             Assert.Equal(eligible ? new[] { items } : [], cutter.Cut().Select(slice => slice.Count));

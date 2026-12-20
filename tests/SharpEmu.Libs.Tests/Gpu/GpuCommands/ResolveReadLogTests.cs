@@ -133,6 +133,13 @@ public sealed class ResolveReadLogTests
         Assert.Equal(1, log.Count);
         log.Bytes(0, out var address);
         Assert.Equal(0x2000UL, address);
+
+        log.TrackCleanMisses = true;
+        for (ulong i = 0; i < 32; i++) Assert.True(log.RecordCleanMiss(4 * i));
+        Assert.False(log.RecordCleanMiss(128));
+        log.ClearForPool();
+        Assert.Empty(log.CleanMisses!);
+        Assert.False(log.RecordCleanMiss(0));
     }
 
     [Fact]

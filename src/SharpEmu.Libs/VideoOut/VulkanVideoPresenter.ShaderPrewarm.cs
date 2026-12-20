@@ -474,6 +474,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 Environment.GetEnvironmentVariable("SHARPEMU_WAVE64_HALF_MASKS"),
                 Environment.GetEnvironmentVariable("SHARPEMU_WAVE64_LANE_LOCAL"),
                 Environment.GetEnvironmentVariable("SHARPEMU_WAVE64_PAIRED"),
+                Environment.GetEnvironmentVariable("SHARPEMU_WAVE64_PRIVATE_SPILLS"),
                 Environment.GetEnvironmentVariable("SHARPEMU_GRAPHICS_PARTIAL_LANES"),
                 Environment.GetEnvironmentVariable("SHARPEMU_SHADER_MAX_STEPS"),
                 Environment.GetEnvironmentVariable("SHARPEMU_STRUCTURED_CF"),
@@ -574,7 +575,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 module = CreateShaderModule(payload);
                 linkedCache = linked ? CreateLinkedPipelineCache(record.Hash) : null;
                 var cache = ResolveGuestPipelineCache(linkedCache?.Cache);
-                pipeline = CompileComputePipeline(_vk, _device, cache, module, pipelineLayout, layout, requiredSubgroupSize, prewarm: !linked);
+                pipeline = CompileComputePipeline(_vk, _device, cache, module, pipelineLayout, layout, requiredSubgroupSize);
                 created = true;
                 if (cache.Handle == _pipelineCache.Handle) MarkPipelineCacheDirty();
                 // A plain record's pipeline waits, with the layouts it was compiled with, for the session's request (a

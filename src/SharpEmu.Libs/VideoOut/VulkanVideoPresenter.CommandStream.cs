@@ -5,6 +5,7 @@ namespace SharpEmu.Libs.VideoOut;
 
 using System.Buffers;
 using SharpEmu.HLE;
+using TrackerLayout = SharpEmu.HLE.GpuMemory.TrackerLayout;
 using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Gpu;
 using SharpEmu.Libs.Gpu.GpuCommands;
@@ -322,9 +323,22 @@ internal static unsafe partial class VulkanVideoPresenter
                 return true;
             }
 
+            if (!published && _guestBacking is { } backing && ReferenceEquals(backing, _guestMemory) &&
+                CompareScannedReads(reads, backing) is { } match)
+            {
+                return match;
+            }
+
             Span<byte> current = stackalloc byte[256];
             for (var index = 0; index < reads.Count; index++)
             {
+                // Without a new publication, reads on pages with no GPU-write history are skipped below anyway.
+                if (!published)
+                {
+                    index = reads.SkipUnwrittenPages(_bufferCache.HistoryTracker, index);
+                    if (index == reads.Count) break;
+                }
+
                 var bytes = reads.Bytes(index, out var address);
                 var size = (ulong)bytes.Length;
                 if (published && HasPendingMemoryPublication(address, size))
@@ -332,7 +346,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     return false;
                 }
 
-                if (!published && !_bufferCache.EverGpuWritten(address, size))
+                if ((!published || !_guestPublications.AddedSince(address, size, reads.Publications)) &&
+                    !_bufferCache.EverGpuWritten(address, size))
                 {
                     continue;
                 }
@@ -360,12 +375,60 @@ internal static unsafe partial class VulkanVideoPresenter
             return true;
         }
 
+        // Compares the reads left by the history scan in place under one backing lease, without copying them. Null
+        // when the lease or an address cannot be resolved: the caller then repeats the ordinary walk.
+        private bool? CompareScannedReads(ResolveReadLog reads, IGuestBackedSpace backing)
+        {
+            var tracker = _bufferCache.HistoryTracker;
+            var index = reads.SkipUnwrittenPages(tracker, 0);
+            if (index == reads.Count) return true;
+            if (!backing.TryEnterBackingAliasAccess(out var lease)) return null;
+            try
+            {
+                do
+                {
+                    var bytes = reads.Bytes(index, out var address);
+                    var size = (ulong)bytes.Length;
+                    if (address == 0 || address >= TrackerLayout.SpaceBytes || size == 0 ||
+                        size > TrackerLayout.SpaceBytes - address) return null;
+                    // The scan stops at a single-page read only when its page has a GPU write; a read that crosses
+                    // pages stops before that test and still needs it.
+                    if (address % TrackerLayout.PageBytes + size <= TrackerLayout.PageBytes ||
+                        _bufferCache.EverGpuWritten(address, size))
+                    {
+                        if (_bufferCache.HasGpuDirtyBytes(address, size)) return false;
+                        if (!backing.TryResolveBackingAlias(address, size, out var alias) || alias == 0) return null;
+                        if (!new ReadOnlySpan<byte>((void*)alias, bytes.Length).SequenceEqual(bytes)) return false;
+                    }
+
+                    index = reads.SkipUnwrittenPages(tracker, index + 1);
+                } while (index < reads.Count);
+                return true;
+            }
+            finally
+            {
+                backing.ExitBackingAliasAccess(lease);
+            }
+        }
+
         SharpEmu.Libs.Gpu.Pipelines.ComputeTickets? ICommandStreamHost.ComputeTickets => _translation.ComputeTicketPool;
 
         // A ticket was requested before the dispatches between its request and its take posted their writes, so a pending GPU
         // write, publication, store or GPU-dirty byte over any range it read refuses it, and every range must read the same now.
         bool ICommandStreamHost.ValidateTicketReads(ResolveReadLog reads)
         {
+            // Repeat the command thread's clean-word test. An intervening
+            // publication, release or mapping change can require a real read.
+            if (reads.CleanMisses is { Count: > 0 } misses)
+            {
+                if (!OnCommandThread) return false;
+                foreach (var address in misses)
+                {
+                    if (HasPendingMemoryPublication(address, sizeof(uint)) || !_guestMemory.CanRead(address, sizeof(uint)) ||
+                        !(IsGpuOwnedForCleanRead(address, sizeof(uint)) || IsPendingOnCommandThread(address, sizeof(uint)))) return false;
+                }
+            }
+
             Span<byte> current = stackalloc byte[256];
             var thread = _commandThread;
             for (var index = 0; index < reads.Count; index++)
@@ -602,14 +665,14 @@ internal static unsafe partial class VulkanVideoPresenter
             using var translationScope = RenderPhaseProfile.MeasureDetail(work.IsDispatch
                 ? RenderPhaseProfile.Phase.CommandDispatchTranslation
                 : RenderPhaseProfile.Phase.CommandDrawTranslation);
-            var started = System.Diagnostics.Stopwatch.GetTimestamp();
+            var started = VideoOutExports.LogFrameRate ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             try
             {
                 _translation.RunDeferred(work);
             }
             finally
             {
-                Interlocked.Add(ref _perfDrawTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
+                if (VideoOutExports.LogFrameRate) Interlocked.Add(ref _perfDrawTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
             }
         }
 
@@ -976,7 +1039,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 _translation.BeginSubmission(queueId, submissionId, geometrySnapshots, _commandStream.GetInterpreter(queueId));
                 // Workers use queue-independent recording buffers. The join binds their
                 // submission context and adopts occlusion queries on the render thread.
-                _commandThread!.PostBetweenSegments(() => BeginSubmissionContext(queueId, submissionId));
+                _commandThread!.PostSubmissionContext(() => BeginSubmissionContext(queueId, submissionId));
                 return;
             }
             BeginSubmissionContext(queueId, submissionId);
@@ -1474,14 +1537,14 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             using var translationScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.CommandDrawTranslation);
-            var started = System.Diagnostics.Stopwatch.GetTimestamp();
+            var started = VideoOutExports.LogFrameRate ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             try
             {
                 _translation.DrawIndexed(submitId, in arguments);
             }
             finally
             {
-                Interlocked.Add(ref _perfDrawTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
+                if (VideoOutExports.LogFrameRate) Interlocked.Add(ref _perfDrawTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
             }
         }
 
@@ -1494,14 +1557,14 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             using var translationScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.CommandDrawTranslation);
-            var started = System.Diagnostics.Stopwatch.GetTimestamp();
+            var started = VideoOutExports.LogFrameRate ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             try
             {
                 _translation.DrawAuto(submitId, in arguments);
             }
             finally
             {
-                Interlocked.Add(ref _perfDrawTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
+                if (VideoOutExports.LogFrameRate) Interlocked.Add(ref _perfDrawTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
             }
         }
 
@@ -1533,14 +1596,14 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
             using var translationScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.CommandDispatchTranslation);
-            var started = System.Diagnostics.Stopwatch.GetTimestamp();
+            var started = VideoOutExports.LogFrameRate ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             try
             {
                 _translation.Dispatch(submitId, groupsX, groupsY, groupsZ, dispatchInitiator, indirectArgumentsAddress);
             }
             finally
             {
-                Interlocked.Add(ref _perfDrawTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
+                if (VideoOutExports.LogFrameRate) Interlocked.Add(ref _perfDrawTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
             }
         }
 

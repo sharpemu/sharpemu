@@ -137,6 +137,32 @@ public sealed class Gen5WaveLoweringTests
         Assert.Contains(1u, indices);
     }
 
+    [Theory]
+    [InlineData(64u, 1u, ShaderCompileRequest.UnboundedThreadCount, true)]
+    [InlineData(128u, 1u, ShaderCompileRequest.UnboundedThreadCount, true)]
+    [InlineData(8u, 8u, ShaderCompileRequest.UnboundedThreadCount, true)]
+    [InlineData(96u, 1u, ShaderCompileRequest.UnboundedThreadCount, false)]
+    [InlineData(64u, 1u, 41u, false)]
+    public void OnlyFullUnboundedPairedWavesOmitBallots(uint x, uint y, uint limit, bool omit)
+    {
+        var (plan, resources, layout) = Prepare(Program(
+            ReadLane(0, 20, 0, 33), Sop1(8, "SBcnt1I32B64", 22, Gen5Operand.Scalar(126)),
+            Vop2(12, "VAddU32", 2, Gen5Operand.Scalar(22), Gen5Operand.Vector(0)),
+            BufferAccess(16, "BufferStoreDword", 4, vectorData: 2, offsetEnabled: true, vectorAddress: 0), EndProgram(24)));
+        var request = new ShaderCompileRequest(plan, resources, layout)
+        {
+            HostComputeSubgroup32 = true, WaveSize = 64, LocalSizeX = x, LocalSizeY = y, ThreadCountX = limit,
+        };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        Assert.Equal(omit ? 0x00010600u : 0x00010500u, BinaryPrimitives.ReadUInt32LittleEndian(shader.Spirv.AsSpan(4)));
+        var module = Parse(shader.Spirv);
+        var size = Assert.Single(module.Instructions, i => i.Op == SpirvOp.ExecutionMode &&
+            i.Operands[1] == (uint)SpirvExecutionMode.LocalSize);
+        Assert.Equal(new uint[] { (x * y + 63) / 64 * 32, 1, 1 }, size.Operands[2..]);
+        var count = module.Count(SpirvOp.GroupNonUniformBallot);
+        Assert.True(omit ? count == 0 : count >= 2);
+    }
+
     [Fact]
     public void OnlyTheEmulatedLoweringDeclaresTheExchange()
     {
@@ -183,6 +209,31 @@ public sealed class Gen5WaveLoweringTests
     {
         var module = Compile(DataShareProgram(false), Lowering.EmulatedWave64, threads: 128);
         Assert.Equal(0, module.Count(SpirvOp.ControlBarrier));
+    }
+
+    // A paired wave runs on one host subgroup whose invocations are not in lockstep. Its LDS write reaches the
+    // next read through a barrier: the whole group's when the group is one wave, otherwise the subgroup's.
+    [Theory]
+    [InlineData(64u, 2u)]
+    [InlineData(128u, 3u)]
+    public void PairedWave64_OrdersSharedMemoryPhasesWithinOneWave(uint threads, uint execution)
+    {
+        var (plan, resources, layout) = Prepare(DataShareProgram(false));
+        var request = new ShaderCompileRequest(plan, resources, layout) { HostComputeSubgroup32 = true, WaveSize = 64, LocalSizeX = threads };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var constants = new Dictionary<uint, uint>();
+        var scopes = new List<uint[]>();
+        for (var offset = 20; offset < shader.Spirv.Length;)
+        {
+            var instruction = BinaryPrimitives.ReadUInt32LittleEndian(shader.Spirv.AsSpan(offset));
+            uint Word(int word) => BinaryPrimitives.ReadUInt32LittleEndian(shader.Spirv.AsSpan(offset + word * 4));
+            if ((instruction & 0xFFFF) == (uint)SpirvOp.Constant && (instruction >> 16) == 4) constants[Word(2)] = Word(3);
+            if ((instruction & 0xFFFF) == (uint)SpirvOp.ControlBarrier) scopes.Add([constants[Word(1)], constants[Word(2)], constants[Word(3)]]);
+            offset += checked((int)(instruction >> 16) * 4);
+        }
+
+        Assert.Equal(2, scopes.Count);
+        Assert.All(scopes, scope => Assert.Equal(new[] { execution, 2u, 0x108u }, scope));
     }
 
     [Fact]

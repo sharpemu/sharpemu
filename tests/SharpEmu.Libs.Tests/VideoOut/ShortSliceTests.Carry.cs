@@ -110,6 +110,7 @@ public sealed partial class ShortSliceTests
             cutter.Add(Dispatch(1, false));
             for (var i = 0; i < 7; i++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
             cutter.Write(args, 7);
+            cutter.AsProducer(() => host.BeginSubmission(0, 16, null));
             cutter.AsProducer(() => host.BeginSubmission(1, 17, null));
             cutter.BetweenSegments(Observe);
             for (var i = 0; i < 7; i++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);

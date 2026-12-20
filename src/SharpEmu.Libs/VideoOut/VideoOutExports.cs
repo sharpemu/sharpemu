@@ -116,6 +116,7 @@ public static partial class VideoOutExports
     private static string _applicationWindowTitle = "VideoOut";
     private static string _selectedGpuName = string.Empty;
     private static string _applicationTitleId = "UNKNOWN";
+    internal static bool LogFrameRate => _logFrameRate;
     private static readonly bool _logFrameRate =
         string.Equals(
             Environment.GetEnvironmentVariable("SHARPEMU_LOG_VIDEOOUT_FPS"),

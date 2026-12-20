@@ -47,6 +47,20 @@ public struct PageMask
 
     public bool None => !Any;
 
+    internal readonly int CountPages()
+    {
+        var pages = 0;
+        for (var i = 0; i < WordCount; i++) pages += BitOperations.PopCount(_words[i]);
+        return pages;
+    }
+
+    // The mask's 64-page groups, one word each.
+    internal const int Groups = WordCount;
+
+    internal readonly ulong Word(int wordIndex) => _words[wordIndex];
+
+    internal void SetWord(int wordIndex, ulong value) => _words[wordIndex] = value;
+
     public bool AnyInRange(int startPage, int endPage)
     {
         if (startPage < 0 || endPage > Bits || startPage >= endPage) return false;
@@ -118,6 +132,17 @@ public struct PageMask
         for (var word = 0; word < WordCount; word++)
         {
             result._words[word] = left._words[word] ^ right._words[word];
+        }
+
+        return result;
+    }
+
+    public static PageMask operator |(in PageMask left, in PageMask right)
+    {
+        var result = default(PageMask);
+        for (var word = 0; word < WordCount; word++)
+        {
+            result._words[word] = left._words[word] | right._words[word];
         }
 
         return result;

@@ -17,12 +17,8 @@ internal static unsafe partial class VulkanVideoPresenter
 {
     private sealed partial class Presenter
     {
-        // Pipelines that take time to build are kept as pipeline binaries (VK_KHR_pipeline_binary), one file per driver
-        // pipeline key. The driver's own shader cache does not keep them: a pipeline that captures its data is built
-        // without a pipeline cache, and NVIDIA's cache has a size limit besides (1 GiB for every Vulkan and OpenGL program
-        // together, storing nothing once it is full). A pipeline whose key has a file is created from its binaries without
-        // compiling. A build that takes the store threshold or longer (PipelineBinaryStorePolicy, 20 ms by default) writes
-        // its file at once, since a forced close saves nothing.
+        // Keep pipeline binaries (VK_KHR_pipeline_binary) in one file per driver pipeline key.
+        // By default, builds under 20 ms queue the file write and slower builds save it immediately.
         // NVIDIA compresses the binaries with the dictionary of the executable's own shader cache file and adds that 2 MiB
         // dictionary to pipeline binaries, so large binaries are kept once, by content, in the shared
         // folder. Once the driver starts a new cache file (a new dictionary), it refuses the old files: those pipelines
@@ -37,25 +33,24 @@ internal static unsafe partial class VulkanVideoPresenter
         private KhrPipelineBinary? _pipelineBinaries;
         private string? _pipelineBinaryDirectory;
         private string _pipelineBinaryGlobalKey = "";
-        private bool _disablePrewarmImportCapture;
-        private int _releasedPrewarmImports;
+        private bool _disableImportCapture;
+        private int _releasedImports;
         private int _pipelineBinaryRefusals;
         private int _pipelineBinaryLoads;
         private int _pipelineBinaryStores;
         private readonly ConcurrentDictionary<string, byte[]> _sharedPipelineBinaries = new();
         private readonly PipelineBuildGate _pipelineBuilds = new();
 
-        // A build at least this long stores its binaries (PipelineBinaryStorePolicy: SHARPEMU_PIPELINE_BINARY_MS, default
-        // 20 ms), and a binary at least this large is shared (tests lower both).
-        private double _pipelineBinarySlowMilliseconds = PipelineBinaryStorePolicy.Milliseconds;
+        private double _pipelineBinarySlowMilliseconds = PipelineBinaryStorePolicy.Current.Milliseconds;
+        private readonly bool _queueFastPipelineBinaries = PipelineBinaryStorePolicy.Current.QueueFastBuilds;
+        private PipelineBinaryWrites? _pipelineBinaryWrites;
         private int _sharedPipelineBinaryBytes = 1 << 20;
 
         private static bool PipelineBinariesRequested() =>
             Environment.GetEnvironmentVariable("SHARPEMU_VK_PIPELINE_CACHE") != "0" &&
             Environment.GetEnvironmentVariable("SHARPEMU_VK_PIPELINE_BINARIES") != "0";
 
-        // Once the device exists: the files go beside the pipeline cache path, under the driver's global key, which a
-        // driver change replaces.
+        // Files live beside the pipeline cache. Each file's signature includes the driver's global key.
         private void InitializePipelineBinaries(string directory)
         {
             if (!_vk.TryGetDeviceExtension(_instance, _device, out KhrPipelineBinary binaries))
@@ -74,9 +69,10 @@ internal static unsafe partial class VulkanVideoPresenter
 
             _pipelineBinaries = binaries;
             _pipelineBinaryDirectory = directory;
+            _pipelineBinaryWrites = new PipelineBinaryWrites(WritePipelineBinary);
             _pipelineBinaryGlobalKey = Convert.ToHexString(new ReadOnlySpan<byte>(globalKey.Key, (int)globalKey.KeySize));
             Console.Error.WriteLine(
-                $"[LOADER][INFO] Vulkan pipeline binaries ready: directory={directory} store_ms={_pipelineBinarySlowMilliseconds}");
+                $"[LOADER][INFO] Vulkan pipeline binaries ready: directory={directory} store_ms={_pipelineBinarySlowMilliseconds} queue_fast={_queueFastPipelineBinaries}");
         }
 
         // The first line of a pipeline's file: the format, the driver's global key and the pipeline key.
@@ -88,11 +84,9 @@ internal static unsafe partial class VulkanVideoPresenter
         private static Result CreateComputePipelineCall(Vk vk, Device device, PipelineCache cache, void* info, Pipeline* pipeline) =>
             vk.CreateComputePipelines(device, cache, 1, (ComputePipelineCreateInfo*)info, null, pipeline);
 
-        // Creates a pipeline from the binaries stored under its driver key, else builds it (capturing its data while
-        // binaries are on) and stores the binaries of a slow build. next is the create info's pNext field. cache is used
-        // only by a build that neither uses nor captures binaries (VUIDs pNext-09616 and pNext-09617). Safe on compile
-        // workers: it reads only state that device setup wrote. One thread at a time creates a key (PipelineBuildGate), so
-        // milliseconds includes any wait for another thread's build of it.
+        // Import by driver key or build and apply the store policy. next is the create info's pNext field.
+        // Only builds without import or capture use cache (VUIDs pNext-09616 and pNext-09617).
+        // PipelineBuildGate serializes builds of a key, so milliseconds includes any wait for that key.
         private Result CreatePipelineWithBinaries(
             void* createInfo,
             void** next,
@@ -100,15 +94,14 @@ internal static unsafe partial class VulkanVideoPresenter
             delegate*<Vk, Device, PipelineCache, void*, Pipeline*, Result> create,
             out Pipeline pipeline,
             out double milliseconds,
-            PipelineCreateFlags2 extraFlags = 0,
-            bool prewarmCompute = false)
+            PipelineCreateFlags2 extraFlags = 0)
         {
             var started = Stopwatch.GetTimestamp();
             var key = PipelineBinaryKey(createInfo);
             var build = key is null ? null : _pipelineBuilds.Begin(Convert.ToHexString(key));
             try
             {
-                var result = LoadOrBuildPipeline(createInfo, next, cache, create, key, out pipeline, extraFlags, prewarmCompute);
+                var result = LoadOrBuildPipeline(createInfo, next, cache, create, key, out pipeline, extraFlags);
                 milliseconds = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
                 return result;
             }
@@ -128,8 +121,7 @@ internal static unsafe partial class VulkanVideoPresenter
             delegate*<Vk, Device, PipelineCache, void*, Pipeline*, Result> create,
             byte[]? key,
             out Pipeline pipeline,
-            PipelineCreateFlags2 extraFlags,
-            bool prewarmCompute)
+            PipelineCreateFlags2 extraFlags)
         {
             var started = Stopwatch.GetTimestamp();
             var original = *next;
@@ -147,10 +139,10 @@ internal static unsafe partial class VulkanVideoPresenter
                         PPipelineBinaries = handles,
                     };
                     *next = &binaryInfo;
-                    if (prewarmCompute && sharedPart && original == null && OperatingSystem.IsWindows() &&
+                    if (sharedPart && OperatingSystem.IsWindows() &&
                         _physicalDeviceVendorId == NvidiaVendorId)
                     {
-                        result = ImportPrewarmedComputePipeline((ComputePipelineCreateInfo*)createInfo, extraFlags, create, &created);
+                        result = ImportSharedPipeline(createInfo, next, extraFlags, create, &created);
                     }
                     else
                     {
@@ -192,9 +184,10 @@ internal static unsafe partial class VulkanVideoPresenter
             *next = original;
             if (key is not null && result == Result.Success)
             {
-                if (Stopwatch.GetElapsedTime(started).TotalMilliseconds >= _pipelineBinarySlowMilliseconds)
+                var fast = Stopwatch.GetElapsedTime(started).TotalMilliseconds < _pipelineBinarySlowMilliseconds;
+                if (!fast || _queueFastPipelineBinaries)
                 {
-                    StorePipelineBinaries(created, key);
+                    StorePipelineBinaries(created, key, defer: fast);
                 }
 
                 ReleasePipelineCapture(created);
@@ -204,29 +197,32 @@ internal static unsafe partial class VulkanVideoPresenter
             return result;
         }
 
-        private Result ImportPrewarmedComputePipeline(
-            ComputePipelineCreateInfo* info, PipelineCreateFlags2 extraFlags,
+        private Result ImportSharedPipeline(
+            void* info, void** next, PipelineCreateFlags2 extraFlags,
             delegate*<Vk, Device, PipelineCache, void*, Pipeline*, Result> create, Pipeline* pipeline)
         {
-            if (!Volatile.Read(ref _disablePrewarmImportCapture))
+            if (!Volatile.Read(ref _disableImportCapture))
             {
                 // NVIDIA can retain a shared compression dictionary per live import. Capture lets the
                 // driver release its copy immediately while the pipeline remains usable.
+                var flags = *(StructureType*)info == StructureType.ComputePipelineCreateInfo
+                    ? ((ComputePipelineCreateInfo*)info)->Flags
+                    : ((GraphicsPipelineCreateInfo*)info)->Flags;
                 var capture = new PipelineCreateFlags2CreateInfoKHR
                 {
                     SType = StructureType.PipelineCreateFlags2CreateInfoKhr,
-                    PNext = info->PNext,
-                    Flags = PipelineCreateFlags2.Vk2CaptureDataBitKhr | extraFlags | (PipelineCreateFlags2)info->Flags,
+                    PNext = *next,
+                    Flags = PipelineCreateFlags2.Vk2CaptureDataBitKhr | extraFlags | (PipelineCreateFlags2)flags,
                 };
-                info->PNext = &capture;
+                *next = &capture;
                 var result = create(_vk, _device, default, info, pipeline);
-                info->PNext = capture.PNext;
+                *next = capture.PNext;
                 if (result == Result.Success)
                 {
                     if (ReleasePipelineCapture(*pipeline) == Result.Success)
-                        Interlocked.Increment(ref _releasedPrewarmImports);
+                        Interlocked.Increment(ref _releasedImports);
                     else
-                        Volatile.Write(ref _disablePrewarmImportCapture, true);
+                        Volatile.Write(ref _disableImportCapture, true);
                     return result;
                 }
 
@@ -234,7 +230,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 // Capture stays on when the binaries themselves are refused.
                 result = create(_vk, _device, default, info, pipeline);
                 if (result == Result.Success)
-                    Volatile.Write(ref _disablePrewarmImportCapture, true);
+                    Volatile.Write(ref _disableImportCapture, true);
                 return result;
             }
 
@@ -278,12 +274,15 @@ internal static unsafe partial class VulkanVideoPresenter
             try
             {
                 var path = PipelineBinaryPath(key);
-                if (!File.Exists(path))
+                if (_pipelineBinaryWrites!.Find(path) is { } pending)
                 {
-                    return null;
+                    file = pending;
                 }
-
-                file = File.ReadAllBytes(path);
+                else
+                {
+                    if (!File.Exists(path)) return null;
+                    file = File.ReadAllBytes(path);
+                }
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
@@ -437,7 +436,7 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         // Writes the binaries of a pipeline created with captured data to its key's file.
-        private void StorePipelineBinaries(Pipeline pipeline, byte[] key)
+        private void StorePipelineBinaries(Pipeline pipeline, byte[] key, bool defer)
         {
             var binaries = _pipelineBinaries!;
             var createInfo = new PipelineBinaryCreateInfoKHR { SType = StructureType.PipelineBinaryCreateInfoKhr, Pipeline = pipeline };
@@ -504,8 +503,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     }
                 }
 
-                WriteFileAtomically(PipelineBinaryPath(key), PipelineCacheSignature.Wrap(PipelineBinarySignature(key), stream.ToArray()));
-                ReportPipelineBinaryCount("stored", Interlocked.Increment(ref _pipelineBinaryStores));
+                _pipelineBinaryWrites!.Store(PipelineBinaryPath(key),
+                    PipelineCacheSignature.Wrap(PipelineBinarySignature(key), stream.ToArray()), defer);
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
@@ -571,6 +570,19 @@ internal static unsafe partial class VulkanVideoPresenter
 
             _sharedPipelineBinaries.TryAdd(name, data);
             return data;
+        }
+
+        private void WritePipelineBinary(string path, byte[] contents)
+        {
+            try
+            {
+                WriteFileAtomically(path, contents);
+                ReportPipelineBinaryCount("stored", Interlocked.Increment(ref _pipelineBinaryStores));
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                Console.Error.WriteLine($"[LOADER][WARN] Vulkan pipeline binaries not saved: {exception.Message}");
+            }
         }
 
         private static void WriteFileAtomically(string path, byte[] contents)

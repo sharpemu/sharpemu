@@ -99,6 +99,13 @@ public sealed partial class RenderExecutor
 
     private void MarkPendingWrites(ResolvedDispatch record) => MarkDispatchWrites(record, record.Sequence, null);
 
+    internal void CollectDrawStageWrites(ResolvedDraw record, List<PendingMark> into)
+    {
+        if (record.Kind != ResolvedDrawKind.Draw || record.State.Programs is not { } programs) return;
+        MarkStageWrites(programs.VertexInput.Stage, 0, into);
+        if (record.State.PixelActive) MarkStageWrites(programs.PixelInput.Stage, 0, into);
+    }
+
     // The marks a dispatch record would make, collected for a deferred dispatch's finalization.
     internal void CollectDispatchWrites(ResolvedDispatch record, List<PendingMark> into) => MarkDispatchWrites(record, 0, into);
 
@@ -148,8 +155,19 @@ public sealed partial class RenderExecutor
         }
     }
 
+    private PendingGpuWrites.PairTargets? _drawTargets;
+
     private void MarkTargets(ResolvedDraw record, long sequence, List<PendingMark>? into)
     {
+        // Collect-only callers must keep their own order relative to indirect argument reads.
+        PendingGpuWrites.PairTargets? batch = null;
+        if (into is null)
+        {
+            batch = _drawTargets ??= new(PendingWrites);
+            into = batch.Marks;
+            into.Clear();
+        }
+
         ref var state = ref record.State;
         for (var index = 0; index < state.ColorCount; index++)
         {
@@ -163,6 +181,8 @@ public sealed partial class RenderExecutor
             if (state.WritesStencil)
                 Mark(state.Depth.Target.Target.Request.Description.Stencil, sequence, PendingWriteKind.Target, into);
         }
+
+        if (batch is { Marks.Count: > 0 }) batch.Publish(sequence);
     }
 
     private void Mark(in GuestSpan data, long sequence, PendingWriteKind kind, List<PendingMark>? into) => MarkRange(data.Address, data.Size, sequence, kind, into);
@@ -224,7 +244,7 @@ public sealed partial class RenderExecutor
         }
     }
 
-    private static bool TryGetImageData(ShaderProgramInfo program, ImageResource image, uint[] words, int imageIndex, out GuestSpan data)
+    internal static bool TryGetImageData(ShaderProgramInfo program, ImageResource image, uint[] words, int imageIndex, out GuestSpan data)
     {
         data = default;
         if (new TextureDescriptorWords(words).BaseAddress == 0)

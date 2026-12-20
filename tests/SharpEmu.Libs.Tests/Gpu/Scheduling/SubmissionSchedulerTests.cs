@@ -163,6 +163,42 @@ public sealed class SubmissionSchedulerTests
     }
 
     [Fact]
+    public void FailedHandoffNeverWaitsOnTheRejectedTick()
+    {
+        using var fatal = new FatalScope();
+        using var scheduler = NewActiveScheduler(_device, _rendering);
+        _device.FailSubmit = true;
+        for (var index = 0; index < 7; index++) scheduler.FlushDeferred([]);
+        var completed = false;
+        scheduler.QueuePriorityCompletionAction(() => completed = true);
+        var tick = scheduler.FlushDeferred([]);
+
+        const string message = "vkQueueSubmit failed for the deferred buffers: VK_ERROR_DEVICE_LOST, tick=8";
+        Assert.Equal(message, Assert.Throws<SchedulerFatalException>(() => scheduler.EnsureSubmitted(tick)).Message);
+        Assert.Equal(message, Assert.Throws<SchedulerFatalException>(() => scheduler.Wait(tick)).Message);
+        Assert.Equal(message, Assert.Throws<SchedulerFatalException>(scheduler.Shutdown).Message);
+        Assert.False(completed);
+        Assert.DoesNotContain("wait 8", _device.Log);
+        Assert.Empty(_device.Submits);
+        Assert.False(scheduler.PriorityWorkerAlive);
+    }
+
+    [Fact]
+    public void AReadbackSignalIncludesAllTrailingBuffersOfItsWriter()
+    {
+        _device.CompleteOnSubmit = true;
+        using var scheduler = NewActiveScheduler(_device, _rendering);
+        var worker = scheduler.CreateRecordingBuffer(new RecordingRenderingState());
+        scheduler.BeginRecording(worker);
+        scheduler.EndRecording(worker);
+        var first = scheduler.FlushDeferred([worker]);
+        var second = scheduler.FlushDeferred([]);
+        scheduler.EnsureReadbackSubmitted(first);
+        Assert.Equal((2, first), _device.ReadbackBoundary);
+        Assert.Equal(second, Assert.Single(_device.Submits).Tick);
+    }
+
+    [Fact]
     public void AnUnendedTrailingBufferIsFatal()
     {
         _device.CompleteOnSubmit = true;

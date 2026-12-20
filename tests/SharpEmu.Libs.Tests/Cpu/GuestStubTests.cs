@@ -3,6 +3,7 @@
 
 using SharpEmu.Core.Cpu.Native;
 using SharpEmu.HLE;
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Tests.Agc;
@@ -665,6 +666,59 @@ public sealed unsafe class GuestStubTests
         {
             NativeMemory.AlignedFree(managedRegion);
             NativeMemory.AlignedFree(stubRegion);
+        }
+    }
+
+    // A watched destination below the tracked space goes to the release trampoline with the stub's arguments, RCX = the
+    // request and R8 = the fill flag. "Done" returns RDI uncopied; another answer or an unwatched page runs the stub.
+    [Theory]
+    [InlineData(DirectExecutionBackend.MemcpyStubNid)]
+    [InlineData(DirectExecutionBackend.MemsetStubNid)]
+    public void TheCopyReleasePrefixAsksAboutWatchedDestinationsAndKeepsTheArguments(string nid)
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        {
+            return;
+        }
+
+        byte* region = null;
+        for (var hint = 0x10_0000_0000UL; region == null && hint < TrackerLayout.SpaceBytes; hint += 0x10_0000_0000UL)
+            region = (byte*)HostMemory.Alloc((void*)hint, 0x3000, HostMemory.MEM_COMMIT | HostMemory.MEM_RESERVE, HostMemory.PAGE_EXECUTE_READWRITE);
+        Assert.True(region != null, "no free pages below the tracked space");
+        // Destination page, source page, trampoline page with its register slots.
+        var fill = nid == DirectExecutionBackend.MemsetStubNid;
+        var destination = (ulong)region + 0x100;
+        var argument = fill ? 0x5AUL : (ulong)region + 0x1000;
+        var slots = (ulong*)(region + 0x2800);
+        var trampoline = (nint)(region + 0x2000);
+        // mov rax, slots; mov [rax], rdi; mov [rax+8], rsi; mov [rax+16], rdx; mov [rax+24], rcx; mov [rax+32], r8; mov rax, [rax+40]; ret
+        byte[] code = [0x48, 0xB8, .. BitConverter.GetBytes((ulong)slots), 0x48, 0x89, 0x38, 0x48, 0x89, 0x70, 0x08,
+            0x48, 0x89, 0x50, 0x10, 0x48, 0x89, 0x48, 0x18, 0x4C, 0x89, 0x40, 0x20, 0x48, 0x8B, 0x40, 0x28, 0xC3];
+        code.CopyTo(new Span<byte>((void*)trampoline, code.Length));
+        new Span<byte>(region + 0x1000, 0x80).Fill(0x5A);
+        var map = ReadOnlyPageMap.Address;
+        try
+        {
+            using var harness = new GuestStubHarness(fallback => DirectExecutionBackend.EmitCopyReleasePrefix(
+                DirectExecutionBackend.EmitGuestMemoryStub(nid, fallback), fill, trampoline, map, out _));
+            foreach (var (watched, answer) in new[] { (false, 0UL), (true, DirectExecutionBackend.CopyRequestDone), (true, DirectExecutionBackend.CopyRequestRunStub) })
+            {
+                ReadOnlyPageMap.Note(destination, 0x80, watched);
+                new Span<byte>(region, 0x1000).Clear();
+                new Span<ulong>(slots, 5).Clear();
+                slots[5] = answer;
+                Assert.Equal(destination, harness.Call(destination, argument, 0x80, 0, 0));
+                harness.Capture.AssertAnsweredKeepingCalleeSaved();
+                Assert.Equal(watched ? new[] { destination, argument, 0x80UL, DirectExecutionBackend.CopyReleaseRequest, fill ? 1UL : 0UL } : new ulong[5],
+                    new ReadOnlySpan<ulong>(slots, 5).ToArray());
+                var expected = answer == DirectExecutionBackend.CopyRequestDone ? (byte)0 : (byte)0x5A;
+                Assert.Equal(-1, new ReadOnlySpan<byte>(region + 0x100, 0x80).IndexOfAnyExcept(expected));
+            }
+        }
+        finally
+        {
+            ReadOnlyPageMap.Note(destination, 0x80, readOnly: false);
+            HostMemory.Free(region, 0, HostMemory.MEM_RELEASE);
         }
     }
 

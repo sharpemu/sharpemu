@@ -67,7 +67,7 @@ public sealed partial class RenderExecutor
     private static int _unmappedIndexReports;
 
     private readonly IRenderHost _host;
-    private readonly DrawResolution _drawResolution = new();
+    private DrawResolution _drawResolution = new();
     private readonly IShaderPipelineProvider _pipelines;
     private readonly IResolvedCommandSink _recorder;
     private readonly RecordPool _pool;
@@ -159,7 +159,9 @@ public sealed partial class RenderExecutor
         return (ulong)arguments.IndexCount * (index32 ? 4ul : 2ul) <= MaxIndirectIndexBufferBytes;
     }
 
-    private const ulong MaxIndirectIndexBufferBytes = 64ul << 20;
+    // A declared index buffer is bound whole, so an indirect draw needs no argument read to bound its indices. Past
+    // this, its draws read their arguments on the CPU.
+    internal const ulong MaxIndirectIndexBufferBytes = 256ul << 20;
 
     // List inputs ignore restart and use the learned index extent as their capacity.
     // Other mesh inputs keep the CPU path.

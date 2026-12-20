@@ -39,10 +39,13 @@ public unsafe class GpuBuffer : IDisposable
     private VkBuffer _handle;
     private DeviceMemory _memory;
     internal GpuResidency.Entry? Residency { get; }
+    private GpuResidency.Role BoundResidencyRole => _slab.HasValue ? GpuResidency.Role.Slab : GpuResidency.Role.BoundBuffer;
+    internal bool ResidencyUseIsCurrent => Residency is null || Usage is GpuBufferUsage.Upload or GpuBufferUsage.Download ||
+        Residency.UseIsCurrent(BoundResidencyRole);
     internal void TouchResidency()
     {
         if (Usage is not (GpuBufferUsage.Upload or GpuBufferUsage.Download))
-            Residency?.Use(_slab.HasValue ? GpuResidency.Role.Slab : GpuResidency.Role.BoundBuffer);
+            Residency?.Use(BoundResidencyRole);
     }
     private readonly ulong _memoryOffset;
     private readonly GpuMemorySlabs.Block? _slab;

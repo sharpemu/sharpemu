@@ -174,7 +174,8 @@ public sealed partial class RenderExecutor
             record.BoundedCopy = DecodeBoundedCopy(input, groupsX, groupsY, groupsZ, dispatchInitiator);
             record.ImageClear = TryDecodeImageClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
             record.HtileDepthClear = DecodeHtileDepthClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
-            if (record.BoundedCopy is { } wordCopy && PostedWordCopyEnabled &&
+            record.DeviceCopy = PostedWordCopyEnabled && record.BoundedCopy is { LargeLinearCopy: true };
+            if (!record.DeviceCopy && record.BoundedCopy is { } wordCopy && PostedWordCopyEnabled &&
                 _host.TryPostWordCopy(wordCopy.Destination, wordCopy.Source, wordCopy.Modulus, wordCopy.Words))
             {
                 record.MetadataClear = null;
@@ -230,11 +231,14 @@ public sealed partial class RenderExecutor
         record.IndirectArgumentsAddress = indirectArgumentsAddress;
         record.GpuThreadCounts = gpuThreadCounts;
         record.HasStorageWrites = hasStorageWrites;
-        var resources = input.Stage.Resources;
-        Diagnostics.DispatchRunTally.NoteResolved(computeProgram.Program.Id, resources.Images, resources.Samplers, program.Bindings?.UsesTableBlock == true,
-            program.Bindings?.Find(ShaderCompiler.Resources.DescriptorBindingKind.GlobalDataShare) is not null,
-            record.MetadataClear is not null || record.ConstantFill is not null || record.BoundedFill is not null || record.BoundedCopy is not null || record.ImageClear is not null,
-            computeProgram.KnownWrite is not null);
+        if (RenderPhaseProfile.Enabled)
+        {
+            var resources = input.Stage.Resources;
+            Diagnostics.DispatchRunTally.NoteResolved(computeProgram.Program.Id, resources.Images, resources.Samplers, program.Bindings?.UsesTableBlock == true,
+                program.Bindings?.Find(ShaderCompiler.Resources.DescriptorBindingKind.GlobalDataShare) is not null,
+                record.MetadataClear is not null || record.ConstantFill is not null || record.BoundedFill is not null || record.BoundedCopy is not null || record.ImageClear is not null,
+                computeProgram.KnownWrite is not null);
+        }
         Record(record);
     }
 

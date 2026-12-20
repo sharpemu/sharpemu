@@ -229,8 +229,75 @@ public sealed class AcmConvReverbTests
         Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT, result);
     }
 
+    [Fact]
+    public void SharedInput_RunsInItsBatchWithTheDescriptorsAndGainsItWasRecordedWith()
+    {
+        var random = new System.Random(11);
+        var spectra = new float[Partitions * BlockSize * 2];
+        for (var i = 0; i < spectra.Length; i++)
+        {
+            spectra[i] = i % (BlockSize * 2) == 1 ? 0f : (float)((random.NextDouble() * 2) - 1);
+        }
+
+        var signal = new float[6 * BlockSize];
+        for (var i = 0; i < signal.Length; i++)
+        {
+            signal[i] = (float)((random.NextDouble() * 2) - 1);
+        }
+
+        var filter = MemoryMarshal.AsBytes(spectra.AsSpan()).ToArray();
+        var (immediateResult, expected) = RunFloatFilter(filter, null, null, signal);
+        var (batchedResult, produced) = RunFloatFilter(filter, null, null, signal, batched: true);
+
+        Assert.Equal(0, immediateResult);
+        Assert.Equal(0, batchedResult);
+        Assert.Equal(expected, produced);
+    }
+
+    [Fact]
+    public void SharedInput_UsesAFilterTheTitleRewritesBetweenBlocks()
+    {
+        var random = new System.Random(5);
+        var spectra = new float[Partitions * BlockSize * 2];
+        for (var i = 0; i < spectra.Length; i++)
+        {
+            spectra[i] = i % (BlockSize * 2) == 1 ? 0f : (float)((random.NextDouble() * 2) - 1);
+        }
+
+        var signal = new float[6 * BlockSize];
+        for (var i = 0; i < signal.Length; i++)
+        {
+            signal[i] = (float)((random.NextDouble() * 2) - 1);
+        }
+
+        var filter = MemoryMarshal.AsBytes(spectra.AsSpan()).ToArray();
+        var (referenceResult, expected) = RunFloatFilter(filter, null, null, signal);
+        var (rewrittenResult, produced) = RunFloatFilter(
+            new byte[filter.Length],
+            null,
+            null,
+            signal,
+            beforeBlock: (index, spectraAddress) =>
+            {
+                if (index == 2)
+                {
+                    Write(spectraAddress, filter);
+                }
+            });
+
+        Assert.Equal(0, referenceResult);
+        Assert.Equal(0, rewrittenResult);
+        Assert.All(produced.AsSpan(0, 2 * BlockSize).ToArray(), sample => Assert.Equal(0f, sample));
+        Assert.Equal(expected.AsSpan(3 * BlockSize).ToArray(), produced.AsSpan(3 * BlockSize).ToArray());
+    }
+
     private (int Result, float[] Output) RunFloatFilter(
-        byte[] filterSpectra, byte[]? sizeRecords, float[]? partitionGains, float[] signal)
+        byte[] filterSpectra,
+        byte[]? sizeRecords,
+        float[]? partitionGains,
+        float[] signal,
+        bool batched = false,
+        Action<int, ulong>? beforeBlock = null)
     {
         const uint format = AcmConvolution.FormatFloat;
         var spectra = Allocate(filterSpectra.Length);
@@ -284,26 +351,63 @@ public sealed class AcmConvReverbTests
         WriteUInt64(impulseDescriptors, impulseDescriptor);
         var outputDescriptors = Allocate(8);
         WriteUInt64(outputDescriptors, outputDescriptor);
+        var outputGains = Allocate(sizeof(float));
+        Write(outputGains, BitConverter.GetBytes(1f));
         var stack = Allocate(0x40);
         WriteUInt64(stack + 8, outputDescriptors);
 
         var produced = new float[signal.Length];
-        var ctx = new CpuContext(_memory, Generation.Gen5);
+        var ctx = new CpuContext(new ComparingMemory(_memory), Generation.Gen5);
         var block = new byte[BlockSize * sizeof(float)];
+        var contextHandle = Allocate(8);
+        var batchInfo = Allocate(24);
+        var batchInfos = Allocate(8);
+        var batchHandle = Allocate(8);
+        if (batched)
+        {
+            ctx[CpuRegister.Rdi] = contextHandle;
+            Assert.Equal(0, AcmExports.AcmContextCreate(ctx));
+            WriteUInt64(batchInfo, Allocate(0x4800));
+            WriteUInt64(batchInfo + 16, 0x4800);
+            WriteUInt64(batchInfos, batchInfo);
+        }
+
         for (var index = 0; index < signal.Length / BlockSize; index++)
         {
+            beforeBlock?.Invoke(index, spectra);
             Write(inputBlock, MemoryMarshal.AsBytes(signal.AsSpan(index * BlockSize, BlockSize)).ToArray());
-            ctx[CpuRegister.Rdi] = 0;
+            WriteUInt64(batchInfo + 8, 0);
+            ctx[CpuRegister.Rdi] = batched ? batchInfo : 0;
             ctx[CpuRegister.Rsi] = 1;
             ctx[CpuRegister.Rdx] = inputDescriptor;
             ctx[CpuRegister.Rcx] = 1;
             ctx[CpuRegister.R8] = impulseDescriptors;
-            ctx[CpuRegister.R9] = 0;
+            ctx[CpuRegister.R9] = outputGains;
             ctx[CpuRegister.Rsp] = stack;
             var result = AcmExports.AcmConvReverbSharedInput(ctx);
             if (result != 0)
             {
                 return (result, produced);
+            }
+
+            if (batched)
+            {
+                WriteUInt64(impulseDescriptors, 0xDEAD_0000);
+                WriteUInt64(outputDescriptors, 0xDEAD_1000);
+                Write(outputGains, BitConverter.GetBytes(float.NaN));
+                ctx[CpuRegister.Rdi] = ReadUInt32(contextHandle);
+                ctx[CpuRegister.Rsi] = 1;
+                ctx[CpuRegister.Rdx] = batchInfos;
+                ctx[CpuRegister.Rcx] = 0;
+                ctx[CpuRegister.R8] = batchHandle;
+                Assert.Equal(0, AcmExports.AcmBatchStartBuffers(ctx));
+                ctx[CpuRegister.Rdi] = ReadUInt32(contextHandle);
+                ctx[CpuRegister.Rsi] = ReadUInt32(batchHandle);
+                ctx[CpuRegister.Rdx] = 0;
+                Assert.Equal(0, AcmExports.AcmBatchWait(ctx));
+                WriteUInt64(impulseDescriptors, impulseDescriptor);
+                WriteUInt64(outputDescriptors, outputDescriptor);
+                Write(outputGains, BitConverter.GetBytes(1f));
             }
 
             Assert.True(_memory.TryRead(outputBlock, block));
@@ -335,6 +439,27 @@ public sealed class AcmConvReverbTests
         var bytes = new byte[4];
         BinaryPrimitives.WriteUInt32LittleEndian(bytes, value);
         Write(address, bytes);
+    }
+
+    private sealed class ComparingMemory(FakeCpuMemory memory) : ICpuMemory
+    {
+        public bool TryRead(ulong virtualAddress, Span<byte> destination) => memory.TryRead(virtualAddress, destination);
+
+        public bool TryWrite(ulong virtualAddress, ReadOnlySpan<byte> source) => memory.TryWrite(virtualAddress, source);
+
+        public bool TryCompare(ulong virtualAddress, ReadOnlySpan<byte> expected, out bool equal)
+        {
+            var actual = new byte[expected.Length];
+            equal = memory.TryRead(virtualAddress, actual) && expected.SequenceEqual(actual);
+            return true;
+        }
+    }
+
+    private uint ReadUInt32(ulong address)
+    {
+        var bytes = new byte[4];
+        Assert.True(_memory.TryRead(address, bytes));
+        return BinaryPrimitives.ReadUInt32LittleEndian(bytes);
     }
 
     private void WriteUInt64(ulong address, ulong value)

@@ -106,6 +106,7 @@ internal static class TranslationDiskCache
         "SHARPEMU_WAVE64_HALF_MASKS",
         "SHARPEMU_WAVE64_LANE_LOCAL",
         "SHARPEMU_WAVE64_PAIRED",
+        "SHARPEMU_WAVE64_PRIVATE_SPILLS",
     ];
     // S_GETPC reads the shader base from push data, so one module serves every load address, and the translator's one
     // other read of the address (ProgramAddress) makes a call's return address, which its control holds in the key,

@@ -95,7 +95,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             var tick = (ulong)CurrentRecording().Generation;
             var epoch = NativeBindingEpoch.Value;
-            if (command.Handle == _shadowCommand && tick == _shadowTick && epoch == _shadowEpoch)
+            if (command.Handle == _shadowCommand && tick == _shadowTick && NativeBindingEpoch.Matches(_shadowEpoch, _worker))
             {
                 return true;
             }

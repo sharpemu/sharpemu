@@ -46,6 +46,14 @@ public interface IGuestBackedSpace
     {
     }
 
+    bool TryEnterBackingAliasAccess(out int lease)
+    {
+        lease = 0;
+        return TryEnterBackingAliasAccess();
+    }
+
+    void ExitBackingAliasAccess(int lease) => ExitBackingAliasAccess();
+
     bool TryResolveBackingAlias(ulong address, ulong size, out ulong alias)
     {
         alias = 0;

@@ -75,6 +75,44 @@ public sealed class GpuCommandInterpreterRegisterTests
         Assert.Contains("centroid priority packet", fatal.Message);
     }
 
+    [Theory]
+    [InlineData(ContextStateOperation.Push)]
+    [InlineData(ContextStateOperation.PushClear)]
+    public void PopRestoresTheSharedBankAndItsWriteStamps(ContextStateOperation operation)
+    {
+        var runner = new StreamRunner();
+        var banks = runner.Interpreter.TypedRegisters;
+        uint[] State(ContextStateOperation op) => StreamRunner.CustomPacket(Nop, PacketCustomCode.ContextState, (uint)op, 0);
+        uint[] Mask(uint value) => StreamRunner.Packet(PacketOpcode.SetContextRegister, ContextRegisterOffset.CbTargetMask, value);
+        runner.Host.WriteWords(Table, Pairs((ContextRegisterOffset.CbTargetMask, 15)));
+        runner.Run(Table5(PacketOpcode.SetContextRegisterIndirect, Table, 1));
+        var (bank, stamp) = (banks.Context, banks.ContextStamp);
+        runner.Run(State(operation));
+        Assert.Equal(operation == ContextStateOperation.Push, stamp == banks.ContextStamp);
+        runner.Run(Mask(1));
+        runner.Run(State(ContextStateOperation.Pop));
+        runner.Run(Table5(PacketOpcode.SetContextRegisterIndirect, Table, 1));
+        Assert.Same(bank, banks.Context);
+        Assert.Equal(stamp, banks.ContextStamp);
+        runner.Run(Mask(2));
+        Assert.Equal(15u, bank.RenderTargetMask);
+    }
+
+    [Fact]
+    public void RepeatedTableWritesStillApplyIgnoredDirectValuesAndClipPlaneChecks()
+    {
+        var runner = new StreamRunner();
+        runner.Run(StreamRunner.Packet(PacketOpcode.SetContextRegister, ContextRegisterOffset.PaScModeCntl1, 0x10000));
+        runner.Host.WriteWords(Table, Pairs((ContextRegisterOffset.PaScModeCntl1, 0x10000)));
+        runner.Run(Table5(PacketOpcode.SetContextRegisterIndirect, Table, 1));
+        Assert.Equal(0x10000u, runner.Interpreter.TypedRegisters.Context.ScanModeControl1);
+
+        runner.Host.WriteWords(Table, Pairs((ContextRegisterOffset.PaClUserClipPlane0X, 0)));
+        runner.Run(Table5(PacketOpcode.SetContextRegisterIndirect, Table, 1));
+        runner.Run(StreamRunner.Packet(PacketOpcode.SetContextRegister, ContextRegisterOffset.PaClClipCntl, 1));
+        Assert.Contains("User clip planes", runner.RunExpectingFatal(Table5(PacketOpcode.SetContextRegisterIndirect, Table, 1)).Message);
+    }
+
     [Fact]
     public void TypedBanks_FollowTheContextStateAndTheReset()
     {
@@ -89,6 +127,12 @@ public sealed class GpuCommandInterpreterRegisterTests
         runner.Run(StreamRunner.CustomPacket(PacketOpcode.Nop, PacketCustomCode.ContextState, (uint)ContextStateOperation.Pop, 0));
         Assert.Equal(0xFu, runner.Interpreter.TypedRegisters.Context.RenderTargetMask);
 
+        var banks = runner.Interpreter.TypedRegisters;
+        var previous = banks.ContextStamp;
+        var other = banks.Clone();
+        other.MarkWritten(RegisterStamps.ContextBits);
+        runner.Run(StreamRunner.Packet(PacketOpcode.SetContextRegister, 0x8E, 2));
+        Assert.True(banks.ContextStamp > other.ContextStamp && other.ContextStamp > previous);
         runner.Interpreter.Reset();
         Assert.Equal(0u, runner.Interpreter.TypedRegisters.Context.RenderTargetMask);
     }

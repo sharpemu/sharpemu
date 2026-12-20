@@ -61,12 +61,14 @@ internal sealed unsafe class VulkanCommandPool : IGpuCommandBufferSource, IDispo
 
     public void Trim() => _vk.TrimCommandPool(_device, _pool, 0);
 
-    public void BeginBuffer(nint buffer)
+    public void BeginBuffer(nint buffer) => BeginBuffer(buffer, CommandBufferUsageFlags.OneTimeSubmitBit);
+
+    internal void BeginBuffer(nint buffer, CommandBufferUsageFlags usage)
     {
         var beginInfo = new CommandBufferBeginInfo
         {
             SType = StructureType.CommandBufferBeginInfo,
-            Flags = CommandBufferUsageFlags.OneTimeSubmitBit,
+            Flags = usage,
         };
         VulkanTickDevice.RequireSuccess(_vk.BeginCommandBuffer(new CommandBuffer(buffer), &beginInfo), "vkBeginCommandBuffer(scheduler)");
         _profile?.BeginBuffer(new CommandBuffer(buffer));
@@ -104,6 +106,53 @@ internal sealed unsafe class VulkanTickDevice : IGpuTickDevice
     private readonly VulkanCommandPool _pool;
     private readonly List<VulkanCommandPool> _pools = new();
     private readonly VkSemaphore _timeline;
+    private readonly Dictionary<(MemoryBarrierRequest? Memory, bool HostRead), nint> _barrierBuffers = new();
+    internal Action<nint, MemoryBarrierRequest>? RepeatableBarrierRecorder { get; init; }
+
+    internal nint GetBarrierBuffer(MemoryBarrierRequest? memory, bool hostRead, Action<nint, MemoryBarrierRequest>? recorder)
+    {
+        // The presenter opts in only its stateless global memory barrier. Timestamp queries,
+        // arbitrary recorder callbacks and unbounded new barrier combinations use ordinary recording.
+        if (CommandProfile is not null || (memory.HasValue && (recorder is null || recorder != RepeatableBarrierRecorder))) return 0;
+        var key = (memory, hostRead);
+        if (_barrierBuffers.TryGetValue(key, out var buffer)) return buffer;
+        if (_barrierBuffers.Count == 16) return 0;
+
+        buffer = _pool.AllocateBuffers(1)[0];
+        try
+        {
+            _pool.BeginBuffer(buffer, CommandBufferUsageFlags.SimultaneousUseBit);
+            if (memory is { } barrier) recorder!(buffer, barrier);
+            _pool.EndBuffer(buffer, hostRead);
+            _barrierBuffers.Add(key, buffer);
+        }
+        catch
+        {
+            _pool.FreeBuffer(buffer);
+            throw;
+        }
+        // The device's main pool owns these immutable primaries until scheduler shutdown drains the queue.
+        return buffer;
+    }
+
+    // Queue owner only. The immutable buffer may occur in several outstanding submissions.
+    private nint _hostReadTail;
+    internal nint HostReadTail()
+    {
+        if (_hostReadTail != 0) return _hostReadTail;
+        var buffer = _pool.AllocateBuffers(1)[0];
+        try
+        {
+            _pool.BeginBuffer(buffer, CommandBufferUsageFlags.SimultaneousUseBit);
+            _pool.EndBuffer(buffer, hostRead: true);
+        }
+        catch
+        {
+            _pool.FreeBuffer(buffer);
+            throw;
+        }
+        return _hostReadTail = buffer;
+    }
 
     public VulkanTickDevice(Vk vk, Device device, Queue queue, uint queueFamilyIndex, object queueGate, PhysicalDevice profilePhysicalDevice = default)
     {
@@ -198,7 +247,21 @@ internal sealed unsafe class VulkanTickDevice : IGpuTickDevice
         return pool;
     }
 
-    public bool TrySubmit(ReadOnlySpan<nint> buffers, SubmitBundle bundle, out string failure)
+    public bool TrySubmit(ReadOnlySpan<nint> buffers, SubmitBundle bundle, out string failure) =>
+        TrySubmit(buffers, bundle, markProfile: true, out failure);
+
+    public void PrepareWorkerSubmit(ReadOnlySpan<nint> buffers)
+    {
+        // These entries belong to the recording thread. A buffer cannot be collected or reused
+        // before its accepted timeline signal completes, even if it is marked here before submit.
+        if (CommandProfile is not { } profile) return;
+        foreach (var buffer in buffers) profile.MarkSubmitted(buffer);
+    }
+
+    public bool TrySubmitOnWorker(ReadOnlySpan<nint> buffers, SubmitBundle bundle, out string failure) =>
+        TrySubmit(buffers, bundle, markProfile: false, out failure);
+
+    private bool TrySubmit(ReadOnlySpan<nint> buffers, SubmitBundle bundle, bool markProfile, out string failure)
     {
         fixed (ulong* waitSemaphores = bundle.WaitSemaphores)
         fixed (ulong* waitTicks = bundle.WaitTicks)
@@ -256,14 +319,25 @@ internal sealed unsafe class VulkanTickDevice : IGpuTickDevice
                 Diagnostics.SubmitSiteTally.Note();
             }
 
-            var result = _vk.QueueSubmit2(_queue, 1, &submitInfo, default);
-            if (result == Result.Success && CommandProfile is { } profile)
+            Result result;
+            if (bundle.ReadbackEnd > 0 && bundle.ReadbackEnd < buffers.Length &&
+                bundle.WaitCount == 0 && bundle.SignalCount == 1 && bundle.ReadbackTick < signalTicks[0])
             {
-                foreach (var buffer in buffers)
-                {
-                    profile.MarkSubmitted(buffer);
-                }
+                var split = stackalloc SubmitInfo2[2];
+                split[0] = split[1] = submitInfo;
+                var writer = signalInfos[0];
+                writer.Value = bundle.ReadbackTick;
+                split[0].PSignalSemaphoreInfos = &writer;
+                split[0].CommandBufferInfoCount = (uint)bundle.ReadbackEnd;
+                split[1].PCommandBufferInfos += bundle.ReadbackEnd;
+                split[1].CommandBufferInfoCount -= (uint)bundle.ReadbackEnd;
+                result = _vk.QueueSubmit2(_queue, 2, split, default);
             }
+            else
+            {
+                result = _vk.QueueSubmit2(_queue, 1, &submitInfo, default);
+            }
+            if (result == Result.Success && markProfile) PrepareWorkerSubmit(buffers);
 
             failure = result.ToString();
             return result == Result.Success;

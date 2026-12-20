@@ -675,7 +675,7 @@ public static partial class Gen5SpirvTranslator
                     ? (uint)_vertexOutputs.Count
                     : (uint)_pixelInputs.Count;
                 profile.Switch(ShaderTranslationProfile.Part.Serialization);
-                shader = new Gen5SpirvShader(_module.Build(spirv16: UsesHalfWaveSubgroups), attributeCount)
+                shader = new Gen5SpirvShader(_module.Build(spirv16: UsesHalfWaveSubgroups || UsesFullPairedSubgroups), attributeCount)
                 {
                     InputLocationMask = _stage == Gen5SpirvStage.Pixel ? _pixelInputLocationMask : null,
                 };
