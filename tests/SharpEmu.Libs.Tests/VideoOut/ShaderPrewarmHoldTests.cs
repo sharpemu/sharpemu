@@ -48,6 +48,7 @@ public sealed class ShaderPrewarmHoldTests
     [Theory]
     [InlineData("45", true)]
     [InlineData("0", true)]
+    [InlineData("1", false)]
     [InlineData("7200", false)]
     [InlineData("", false)]
     public void AnUnattendedRunCanLimitTheHold(string limit, bool ends) => Assert.Equal(ends, Ends(limit: limit));

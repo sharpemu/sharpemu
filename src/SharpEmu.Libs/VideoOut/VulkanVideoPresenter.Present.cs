@@ -181,12 +181,13 @@ internal static unsafe partial class VulkanVideoPresenter
     // The game waits until every recorded program is built, unless the player starts it earlier from the progress screen.
     // What is left then goes on compiling on the below-normal threads, and a dispatch that asks for a program still
     // compiling there waits for that compile instead of starting its own (JoinPrewarmedComputePipeline).
-    // SHARPEMU_SHADER_PREWARM_WAIT=<seconds> limits the wait (0: none), for runs nobody watches.
+    // SHARPEMU_SHADER_PREWARM_WAIT: 0 = no wait, 1 = the whole wait (the launcher's setting passes 0 or 1), more = at most
+    // that many seconds, for runs nobody watches.
     internal static readonly TimeSpan ShaderPrewarmHoldBudget =
         ShaderPrewarmWaitLimit(Environment.GetEnvironmentVariable("SHARPEMU_SHADER_PREWARM_WAIT"));
 
     internal static TimeSpan ShaderPrewarmWaitLimit(string? seconds) =>
-        uint.TryParse(seconds, out var limit) ? TimeSpan.FromSeconds(limit) : TimeSpan.MaxValue;
+        uint.TryParse(seconds, out var limit) && limit != 1 ? TimeSpan.FromSeconds(limit) : TimeSpan.MaxValue;
 
     // Whether the game's hold at a prewarm ends: the prewarm was decided and is not running, or the hold used its budget.
     // The game runs while the prewarm goes on: its pool runs one item at a time (PrewarmPool).
