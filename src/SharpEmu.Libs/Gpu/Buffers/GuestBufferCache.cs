@@ -597,8 +597,6 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     private sealed record ShaderByteMerge(GpuBuffer Buffer, ulong Page, byte[] Begin);
     private readonly List<(VulkanAsyncReadback.Ticket Ticket, ShaderByteMerge[] Pages)> _shaderMerges = new();
     private const int MaxShaderMerges = 4;
-    public static long ShaderBytesMerged;
-
     internal int PendingShaderMerges
     {
         get
@@ -616,7 +614,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         List<ShaderByteMerge>? pages = null;
         for (var page = address & ~(pageBytes - 1); page < end; page += pageBytes)
         {
-            if (accepted.Exists(span => span.Address < page + pageBytes && page < span.Address + span.Size) ||
+            // A page with a read in flight waits for it: two tickets of one page could land out of order.
+            if (accepted.Exists(span => span.Address < page + pageBytes && page < span.Address + span.Size) || ShaderMergePending(page) ||
                 FindOwner(page, pageBytes) is not { } buffer || _storeDiff.CopyShadow(page) is not { } begin)
                 continue;
             (pages ??= []).Add(new ShaderByteMerge(buffer, page, begin));
@@ -626,13 +625,20 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             return;
 
         var pieces = pages.ConvertAll(merge => new ReadbackPiece(merge.Buffer, merge.Buffer.Offset(merge.Page), pageBytes)).ToArray();
-        if (!readback.TryBegin(pieces, _scheduler.Timeline.CompletedTick, out var ticket) || ticket is null)
+        // The read waits for every submitted tick: a later submission may still write the page.
+        if (!readback.TryBegin(pieces, _scheduler.Timeline.LastSubmittedTick, out var ticket) || ticket is null)
             return;
 
         foreach (var merge in pages)
             merge.Buffer.RetainForeignRead();
         lock (_shaderMerges)
             _shaderMerges.Add((ticket, pages.ToArray()));
+    }
+
+    private bool ShaderMergePending(ulong page)
+    {
+        lock (_shaderMerges)
+            return _shaderMerges.Exists(entry => Array.Exists(entry.Pages, merge => merge.Page == page));
     }
 
     private void LandShaderByteMerges(VulkanAsyncReadback readback, bool abandon = false)
@@ -651,8 +657,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 {
                     var merge = pages[piece];
                     if (ReferenceEquals(FindOwner(merge.Page, StoreDiffUploads.PageBytes), merge.Buffer))
-                        Interlocked.Add(ref ShaderBytesMerged,
-                            _storeDiff.MergeShaderBytes(merge.Page, merge.Begin, bytes, _backing.TryWriteBacking));
+                        _storeDiff.MergeShaderBytes(merge.Page, merge.Begin, bytes, _backing.TryWriteBacking);
                 });
                 foreach (var merge in pages)
                     merge.Buffer.ReleaseForeignRead();

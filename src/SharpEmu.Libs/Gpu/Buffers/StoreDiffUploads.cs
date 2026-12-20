@@ -282,15 +282,14 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
     // no change and never reaches the buffer. read is the page read back from the buffer after the report, begin its shadow
     // when the read started. A unit the shader changed (read differs from begin) that no upload since (shadow) and no CPU
     // write since (guest memory) changed goes into guest memory and the shadow, as a download would put it; a CPU write of
-    // the old bytes is then a change the next diff sends. Returns the units merged.
-    internal int MergeShaderBytes(ulong page, byte[] begin, ReadOnlySpan<byte> read, Func<ulong, ReadOnlySpan<byte>, bool> writeGuest)
+    // the old bytes is then a change the next diff sends.
+    internal void MergeShaderBytes(ulong page, byte[] begin, ReadOnlySpan<byte> read, Func<ulong, ReadOnlySpan<byte>, bool> writeGuest)
     {
         lock (_lock)
         {
             if (!_shadows.TryGetValue(page, out var shadow) || !guest.TryRead(page, _snapshot))
-                return 0;
+                return;
 
-            var merged = 0;
             var runStart = -1;
             for (var offset = 0; offset <= PageBytes; offset += 8)
             {
@@ -301,7 +300,6 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
                 if (take)
                 {
                     if (runStart < 0) runStart = offset;
-                    merged++;
                     continue;
                 }
 
@@ -313,8 +311,6 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
                     bytes.CopyTo(shadow.AsSpan(runStart));
                 runStart = -1;
             }
-
-            return merged;
         }
     }
 

@@ -205,20 +205,12 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
         BindAndPushDescriptors(command, srcBuffer, srcBase, srcRange);
 
         var push = stackalloc uint[(int)SpirvIndirectGuard.PushWordCount];
-        push[0] = SpirvIndirectGuard.KindDrawIndexed;
-        push[3] = boundIndexRange;
-        push[4] = IndirectArgumentGuard.MaxInstanceCount;
-        push[5] = _drawIndirectFirstInstance ? 1u : 0u;
-        push[6] = 0;
-        push[7] = 1;
-        push[8] = 2;
-
+        var words = new Span<uint>(push, (int)SpirvIndirectGuard.PushWordCount);
         NativeBindingEpoch.Advance();
         for (var index = 0; index < count; index++)
         {
             var entryOffset = offsets.IsEmpty ? 0u : offsets[index];
-            push[1] = checked((uint)((srcPrefixBytes + entryOffset) / sizeof(uint)));
-            push[2] = checked((uint)((firstSlot + index) * IndirectArgumentGuard.SlotWords));
+            WriteDrawRecord(words, indexed: true, checked((uint)((srcPrefixBytes + entryOffset) / sizeof(uint))), firstSlot + index, boundIndexRange);
             _device.Vk.CmdPushConstants(command, _layout, ShaderStageFlags.ComputeBit, 0, SpirvIndirectGuard.PushWordCount * sizeof(uint), push);
             _device.Vk.CmdDispatch(command, 1, 1, 1);
         }
@@ -247,15 +239,8 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
         BindAndPushDescriptors(command, srcBuffer, srcBase, srcRange);
 
         var push = stackalloc uint[(int)SpirvIndirectGuard.PushWordCount];
-        push[0] = SpirvIndirectGuard.KindDrawAuto;
-        push[1] = checked((uint)(srcPrefixBytes / sizeof(uint)));
-        push[2] = checked((uint)(firstSlot * IndirectArgumentGuard.SlotWords));
-        push[3] = IndirectArgumentGuard.MaxAutoVertexCount;
-        push[4] = IndirectArgumentGuard.MaxInstanceCount;
-        push[5] = _drawIndirectFirstInstance ? 1u : 0u;
-        push[6] = 0;
-        push[7] = 1;
-        push[8] = 2;
+        WriteDrawRecord(new Span<uint>(push, (int)SpirvIndirectGuard.PushWordCount), indexed: false,
+            checked((uint)(srcPrefixBytes / sizeof(uint))), firstSlot, 0);
 
         _device.Vk.CmdPushConstants(command, _layout, ShaderStageFlags.ComputeBit, 0, SpirvIndirectGuard.PushWordCount * sizeof(uint), push);
         NativeBindingEpoch.Advance();
@@ -282,7 +267,8 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
         return firstSlot;
     }
 
-    // The words of one draw record, as the push constants of a single pass; srcWord counts from the batch's src.Offset.
+    // The words of one draw record: the push constants of a single pass or a batch job; srcWord counts from the source's
+    // descriptor base.
     public void WriteDrawRecord(Span<uint> words, bool indexed, uint srcWord, int slot, uint boundIndexRange)
     {
         words[0] = indexed ? SpirvIndirectGuard.KindDrawIndexed : SpirvIndirectGuard.KindDrawAuto;
