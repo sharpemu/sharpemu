@@ -158,7 +158,10 @@ public static partial class Gen5SpirvTranslator
         // exponent sum of 379. For one inverse direction: the biased exponents (255 for infinity and NaN) of a nonzero
         // difference inside that range. Every one for a zero or nonfinite inverse direction, whose product keeps its rounded
         // value; none for a subnormal one, which a device may flush, or one out of range.
-        private (uint Low, uint High) BoxProductRange(uint inverseDirection)
+        // An infinite or NaN difference (only an infinite or NaN operand gives one: operands in range cannot overflow) keeps
+        // its rounded product, infinity or NaN as the exact one, for every inverse direction but a subnormal one, which a
+        // device may flush to zero and turn infinity into NaN. Builders fill unused children with inverted infinite bounds.
+        private (uint Low, uint High, uint Subnormal) BoxProductRange(uint inverseDirection)
         {
             var magnitude = BitwiseAnd(Bitcast(_uintType, inverseDirection), UInt(0x7fffffff));
             var exponent = ShiftRightLogical(magnitude, UInt(23));
@@ -167,15 +170,18 @@ public static partial class Gen5SpirvTranslator
             // With 24 <= ei <= 241 both bounds stay between 24 and 241.
             var low = Ext(41, _uintType, ISubU(UInt(174), Ext(38, _uintType, exponent, UInt(150))), UInt(24));
             var high = Ext(38, _uintType, ISubU(UInt(379), Ext(41, _uintType, exponent, UInt(138))), UInt(241));
-            return (SelectU(special, UInt(0), SelectU(usable, low, UInt(255))), SelectU(special, UInt(255), SelectU(usable, high, UInt(0))));
+            var subnormal = UCmp(SpirvOp.ULessThan, ISubU(magnitude, UInt(1)), UInt(0x007fffff));
+            return (SelectU(special, UInt(0), SelectU(usable, low, UInt(255))), SelectU(special, UInt(255), SelectU(usable, high, UInt(0))),
+                subnormal);
         }
 
-        private uint BoxProductOutOfRange(uint difference, (uint Low, uint High) range)
+        private uint BoxProductOutOfRange(uint difference, (uint Low, uint High, uint Subnormal) range)
         {
             var magnitude = BitwiseAnd(Bitcast(_uintType, difference), UInt(0x7fffffff));
             var exponent = ShiftRightLogical(magnitude, UInt(23));
+            var finite = LogicalOr(UCmp(SpirvOp.ULessThan, exponent, range.Low), UCmp(SpirvOp.UGreaterThan, exponent, range.High));
             return LogicalAnd(LogicalNot(Equal(magnitude, 0)),
-                LogicalOr(UCmp(SpirvOp.ULessThan, exponent, range.Low), UCmp(SpirvOp.UGreaterThan, exponent, range.High)));
+                _module.AddInstruction(SpirvOp.Select, _boolType, Equal(exponent, 255), range.Subnormal, finite));
         }
 
         // The planes of a node with an operand out of range call BoxPlaneDistance in one function, which keeps its integer
