@@ -5808,40 +5808,60 @@ public static partial class Gen5SpirvTranslator
                 value, SelectUInt(selector, 1, one, UInt(0)));
         }
 
-        private readonly Dictionary<int, uint> _boundFormatLoads = [];
+        private readonly Dictionary<(int Binding, uint Components), uint> _boundFormatLoads = [];
 
+        // A run-time format decode is one function per binding and component count, so the module holds each decode once.
+        // The functions, like the masked stores, leave inlining to the driver: NVIDIA compiles a large compute program
+        // that calls no function about twice as fast as one with DontInline calls (the cloth programs, 54 -> 28 s).
         private uint[] BufferFormatLoadValues(int bindingIndex, uint byteAddress, uint descriptorWord3,
             uint componentCount, Action<uint, uint>? store = null)
         {
-            if (componentCount != 1 || _request.Bindings.UsesTableBlock || _request.Bindings.UsesBufferLengths ||
+            if (_request.Bindings.UsesTableBlock || _request.Bindings.UsesBufferLengths ||
                 _module.TryGetConstantValue(descriptorWord3, out _))
             {
                 return EmitBoundFormatLoadBody(bindingIndex, byteAddress, descriptorWord3, componentCount, store);
             }
 
-            if (!_boundFormatLoads.TryGetValue(bindingIndex, out var function))
+            if (!_boundFormatLoads.TryGetValue((bindingIndex, componentCount), out var function))
             {
                 function = _module.AllocateId();
-                _boundFormatLoads.Add(bindingIndex, function);
+                _boundFormatLoads.Add((bindingIndex, componentCount), function);
             }
 
-            var value = _module.AddInstruction(SpirvOp.FunctionCall, _uintType, function, byteAddress, descriptorWord3);
-            store?.Invoke(0, value);
-            return [value];
+            if (componentCount == 1)
+            {
+                var value = _module.AddInstruction(SpirvOp.FunctionCall, _uintType, function, byteAddress, descriptorWord3);
+                store?.Invoke(0, value);
+                return [value];
+            }
+
+            var vector = _module.AddInstruction(SpirvOp.FunctionCall, _uvec4Type, function, byteAddress, descriptorWord3);
+            var values = new uint[componentCount];
+            for (uint destination = 0; destination < componentCount; destination++)
+            {
+                values[destination] = _module.AddInstruction(SpirvOp.CompositeExtract, _uintType, vector, destination);
+                store?.Invoke(destination, values[destination]);
+            }
+
+            return values;
         }
 
         private void EmitBoundFormatLoadFunctions()
         {
-            foreach (var (binding, function) in _boundFormatLoads)
+            foreach (var ((binding, components), function) in _boundFormatLoads)
             {
-                const uint dontInline = 2;
-                _module.BeginFunction(_uintType, _module.TypeFunction(_uintType, _uintType, _uintType), dontInline, function);
-                _module.AddName(function, $"loadFormatX{binding}");
+                var returnType = components == 1 ? _uintType : _uvec4Type;
+                _module.BeginFunction(returnType, _module.TypeFunction(returnType, _uintType, _uintType), 0, function);
+                _module.AddName(function, components == 1 ? $"loadFormatX{binding}" : $"loadFormat{components}x{binding}");
                 var address = _module.AddFunctionParameter(_uintType);
                 var word3 = _module.AddFunctionParameter(_uintType);
                 _module.AddLabel();
-                var word = EmitBoundFormatLoadBody(binding, address, word3, 1)[0];
-                _module.AddStatement(SpirvOp.ReturnValue, word);
+                var words = EmitBoundFormatLoadBody(binding, address, word3, components);
+                var result = components == 1
+                    ? words[0]
+                    : _module.AddInstruction(SpirvOp.CompositeConstruct, _uvec4Type,
+                        [.. words, .. Enumerable.Repeat(UInt(0), 4 - words.Length)]);
+                _module.AddStatement(SpirvOp.ReturnValue, result);
                 _module.EndFunction();
             }
         }
@@ -7169,8 +7189,8 @@ public static partial class Gen5SpirvTranslator
         {
             foreach (var (binding, function) in _maskedStoreFunctions)
             {
-                const uint dontInline = 2;
-                _module.BeginFunction(_voidType, _module.TypeFunction(_voidType, _uintType, _uintType, _uintType), dontInline, function);
+                // The driver may inline it (see EmitBoundFormatLoadFunctions).
+                _module.BeginFunction(_voidType, _module.TypeFunction(_voidType, _uintType, _uintType, _uintType), 0, function);
                 _module.AddName(function, $"storeMaskedWord{binding}");
                 var address = _module.AddFunctionParameter(_uintType);
                 var value = _module.AddFunctionParameter(_uintType);

@@ -81,6 +81,36 @@ public sealed class RuntimeBufferFormatTests
         Assert.NotEqual(Materialize(pixel, Rgba32Float), Materialize(pixel, R32Uint));
     }
 
+    // The decode functions leave inlining to the driver: NVIDIA compiles a large compute program that calls no function
+    // about twice as fast as one with DontInline calls.
+    [Fact]
+    public void RuntimeFormatDecodeFunctionsLeaveInliningToTheDriver()
+    {
+        var plan = Extract(Program(
+            BufferLoad(0, 0, dwords: 1, formatted: true),
+            BufferLoad(8, 0, dwords: 4, formatted: true),
+            BufferStore(16, 4, dwords: 4),
+            EndProgram(24)), userDataCount: 8);
+        var controls = FunctionControls(Compile(plan, Materialize(plan, R32Uint)).Spirv);
+        Assert.Equal(3, controls.Count);
+        Assert.All(controls, control => Assert.Equal(0u, control & 2));
+    }
+
+    private static List<uint> FunctionControls(byte[] spirv)
+    {
+        var words = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(spirv);
+        var controls = new List<uint>();
+        for (var at = 5; at < words.Length; at += (int)(words[at] >> 16))
+        {
+            if ((words[at] & 0xFFFF) == 54)
+            {
+                controls.Add(words[at + 3]);
+            }
+        }
+
+        return controls;
+    }
+
     private static ShaderResourcePlan Plan(ShaderStage stage = ShaderStage.Compute)
     {
         var plan = Extract(Program(
