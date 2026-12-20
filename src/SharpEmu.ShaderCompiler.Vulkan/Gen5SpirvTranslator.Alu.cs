@@ -6273,13 +6273,6 @@ public static partial class Gen5SpirvTranslator
                 var broadcast = BroadcastWaveLane(sourceValue, selectedLane);
                 StoreS(destination, ReadRunningLaneOrSpillSlot(instruction, selectedLane, broadcast));
             }
-            else if (HostSubgroupMayBePartial)
-            {
-                // The selected lane of the invocation's own graphics wave, whatever its EXEC state; a lane
-                // the host never launched reads as the reading lane.
-                var read = ReadGraphicsLane(sourceValue, selectedLane, out _);
-                StoreS(destination, ReadLaneSpillSlot(instruction, selectedLane, read));
-            }
             else if (_subgroupInvocationIdInput != 0 &&
                 _stage is not (Gen5SpirvStage.Compute or Gen5SpirvStage.Mesh) &&
                 _waveLowering is NativeWave32Lowering or NativeWave64Lowering)
@@ -6287,6 +6280,13 @@ public static partial class Gen5SpirvTranslator
                 // The host subgroup holds the whole guest wave: every lane gets the selected lane's value.
                 var broadcast = ShuffleLane(sourceValue, PresentLaneAtOrBelow(selectedLane));
                 StoreS(destination, ReadLaneSpillSlot(instruction, selectedLane, broadcast));
+            }
+            else if (HostSubgroupMayBePartial)
+            {
+                // The selected lane of the invocation's own graphics wave, whatever its EXEC state; a lane
+                // the host never launched reads as the reading lane.
+                var read = ReadGraphicsLane(sourceValue, selectedLane, out _);
+                StoreS(destination, ReadLaneSpillSlot(instruction, selectedLane, read));
             }
             else
             {

@@ -237,6 +237,21 @@ public sealed class Gen5InterpolationParameterTests
         ValidateWhenAvailable(shader.Spirv);
     }
 
+    // Vulkan may reorder per-vertex inputs of strips and fans in last provoking vertex mode, and the pipeline refuses
+    // them there, so a smooth slot keeps the host's interpolation.
+    [Fact]
+    public void LastProvokingVertex_SmoothSlotKeepsHostInterpolation()
+    {
+        var request = Request(0, false, opcode: "VInterpP2F32", inputCntl: 0x1, lastProvokingVertex: true);
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var instructions = Instructions(shader.Spirv);
+        Assert.DoesNotContain(instructions, instruction => instruction.Opcode == SpirvOp.Capability &&
+            instruction.Operands[0] == (uint)SpirvCapability.FragmentBarycentricKhr);
+        Assert.DoesNotContain(instructions, instruction => instruction.Opcode == SpirvOp.Decorate &&
+            instruction.Operands[1] == (uint)SpirvDecoration.PerVertexKhr);
+        ValidateWhenAvailable(shader.Spirv);
+    }
+
     [Fact]
     public void ProvokingVertexMove_UsesAFlatInputWithoutPerVertexSupport()
     {

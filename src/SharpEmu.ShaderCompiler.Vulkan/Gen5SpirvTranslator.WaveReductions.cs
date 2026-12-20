@@ -370,7 +370,8 @@ public static partial class Gen5SpirvTranslator
             var read = LastScalarWrite(block.StartIndex, useIndex, register);
             if (read < 0 || instructions[read] is not { Opcode: "VReadlaneB32" } readlane ||
                 readlane.Sources is not [{ Kind: Gen5OperandKind.VectorRegister } slot, ..] ||
-                !TryGetConstantLane(readlane, out var lane) || !_laneSpillSlots.ContainsKey((slot.Value, lane)))
+                !TryGetConstantLane(readlane, out var lane) || !_laneSpillSlots.ContainsKey((slot.Value, lane)) ||
+                !ReloadsItsSpill(readlane.Pc))
             {
                 return false;
             }

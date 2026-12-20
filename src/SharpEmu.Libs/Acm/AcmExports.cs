@@ -614,7 +614,7 @@ public static class AcmExports
         public float[] Spectra { get; } = new float[raw.Length * 2 / AcmConvolution.BinBytes(format)];
         public int[] Offsets { get; } = new int[partitionBytes.Length];
         public bool[] NonFinite { get; } = new bool[partitionBytes.Length];
-        public long Bytes => Raw.Length + ((long)Spectra.Length * sizeof(float));
+        public long Bytes => Raw.Length + ((long)Spectra.Length * sizeof(float)) + (PartitionBytes.Length * 9L);
 
         public bool Matches(uint format, ReadOnlySpan<int> partitionBytes) =>
             Format == format && PartitionBytes.AsSpan().SequenceEqual(partitionBytes);
@@ -697,6 +697,11 @@ public static class AcmExports
             filter.NonFinite[partition] = !AcmConvolution.IsFiniteSpectrum(
                 raw.AsSpan(byteOffset, partitionBytes[partition]), format);
             byteOffset += partitionBytes[partition];
+        }
+
+        if (filter.Bytes > MaxFilterCacheBytes)
+        {
+            return filter;
         }
 
         lock (FilterCaches)

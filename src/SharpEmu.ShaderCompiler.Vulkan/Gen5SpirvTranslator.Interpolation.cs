@@ -51,8 +51,9 @@ public static partial class Gen5SpirvTranslator
             // V_INTERP_MOV reads one vertex. The f16 forms read one half of each vertex's packed
             // parameter dword, which an interpolated f32 input cannot give, so they read per vertex too.
             // Smooth slots are interpolated in the shader (P0 + I*(P1-P0) + J*(P2-P0)) so equal vertex values
-            // stay exact, as on the guest. Pull-model I/J are not supported, so those shaders keep host interpolation.
-            var softwareSmooth = _request.SupportsPerVertexPixelInputs &&
+            // stay exact, as on the guest. Pull-model I/J are not supported, and last provoking vertex mode may reorder the
+            // per-vertex inputs of strips and fans, so those shaders keep host interpolation.
+            var softwareSmooth = _request.SupportsPerVertexPixelInputs && !_request.PixelProvokingVertexLast &&
                 (_pixelInputAddress & _pixelInputEnable & (1u << 3)) == 0;
             for (var index = 0; index < _request.Program.Instructions.Count; index++)
             {

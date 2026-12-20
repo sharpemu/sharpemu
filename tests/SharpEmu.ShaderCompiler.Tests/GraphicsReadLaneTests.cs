@@ -27,6 +27,26 @@ public sealed class GraphicsReadLaneTests
         var opcodes = Opcodes(shader.Spirv);
         Assert.Contains((ushort)SpirvOp.GroupNonUniformShuffle, opcodes);
         Assert.Contains((ushort)SpirvOp.GroupNonUniformBallot, opcodes);
+        // A lane the host never launched gives every invocation the same present lane's value (found with FindUMsb), not
+        // each its own: the scalar result steers branches.
+        Assert.True(HasExtendedInstruction(shader.Spirv, 75));
+    }
+
+    private static bool HasExtendedInstruction(byte[] spirv, uint number)
+    {
+        for (var offset = 5 * sizeof(uint); offset < spirv.Length;)
+        {
+            var instruction = BinaryPrimitives.ReadUInt32LittleEndian(spirv.AsSpan(offset));
+            if ((ushort)instruction == (ushort)SpirvOp.ExtInst &&
+                BinaryPrimitives.ReadUInt32LittleEndian(spirv.AsSpan(offset + 4 * sizeof(uint))) == number)
+            {
+                return true;
+            }
+
+            offset += checked((int)(instruction >> 16)) * sizeof(uint);
+        }
+
+        return false;
     }
 
     private static HashSet<ushort> Opcodes(byte[] spirv)
