@@ -55,6 +55,29 @@ public sealed class Gen5RayIntersectSpirvTests
         ValidateWithInstalledSdk(spirv);
     }
 
+    // A node test reads its node with 16-byte loads: a triangle (dwords 0-15) and a float16 box (0-15) four each, a float32
+    // box (0-27) seven, and no node dword alone.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NodeTestsReadTheirNodeSixteenBytesAtATime(bool widePointer)
+    {
+        var spirv = Compile(widePointer, false, preserveFloat: true, roundingModeRte: true);
+        var words = new uint[spirv.Length / sizeof(uint)];
+        Buffer.BlockCopy(spirv, 0, words, 0, spirv.Length);
+        var alignedLoads = new Dictionary<uint, int>();
+        for (var offset = 5; offset < words.Length; offset += checked((int)(words[offset] >> 16)))
+        {
+            // OpLoad result type, result, pointer, Aligned (2), alignment.
+            if ((SpirvOp)(words[offset] & 0xFFFF) == SpirvOp.Load && words[offset] >> 16 == 6 && words[offset + 4] == 2)
+                alignedLoads[words[offset + 5]] = alignedLoads.GetValueOrDefault(words[offset + 5]) + 1;
+        }
+
+        Assert.Equal(15, alignedLoads.GetValueOrDefault(16u));
+        Assert.Equal(0, alignedLoads.GetValueOrDefault(4u));
+        ValidateWithInstalledSdk(spirv);
+    }
+
     private static byte[] Compile(bool widePointer, bool halfDirections, bool preserveFloat = false, bool roundingModeRte = false)
     {
         const ulong address = 0x1_0000_0000;
