@@ -479,7 +479,6 @@ internal sealed class RecordingRenderHost : IRenderHost
     public void DispatchLocalDataShareSpillChunk(in SharpEmu.ShaderCompiler.LocalDataShareSpill.Chunk chunk, bool afterPrevious) =>
         Calls.Add($"dispatch_base {chunk.BaseX} {chunk.BaseY} {chunk.BaseZ} {chunk.GroupsX} {chunk.GroupsY} {chunk.GroupsZ}{(afterPrevious ? " after" : "")}");
 
-    public bool TryDispatchIndirect(ulong argumentsAddress, ReadOnlySpan<int> physicalAxisOfLogical) => false;
 
     public void ShaderWriteBarrier(PipelineStageFlags sourceStages) => Calls.Add($"write_barrier {sourceStages}");
 

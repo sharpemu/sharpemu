@@ -232,7 +232,7 @@ internal sealed partial class RenderRecorder
             {
                 _host.DispatchIndirect(guardedDispatch);
             }
-            else if (record.IndirectArgumentsAddress == 0 || !TryDispatchIndirect(record, arguments, input))
+            else
             {
                 var (groupsX, groupsY, groupsZ) = DeviceGroups(input, record);
                 _host.Dispatch(groupsX, groupsY, groupsZ);
@@ -509,11 +509,6 @@ internal sealed partial class RenderRecorder
 
         return false;
     }
-
-    private bool TryDispatchIndirect(ResolvedDispatch record, IIndirectDispatchArguments? arguments, ComputeInputInfo input) =>
-        arguments is not null
-            ? _host.TryDispatchIndirect(arguments, GroupAxisOrder(input))
-            : _host.TryDispatchIndirect(record.IndirectArgumentsAddress, GroupAxisOrder(input));
 
     // The physical groups of a dispatch whose program keeps its LDS in device memory. The executor gives such a dispatch
     // its group counts on the CPU (RenderExecutor.Dispatch reads GPU-written ones), so the host can bind a slot for each

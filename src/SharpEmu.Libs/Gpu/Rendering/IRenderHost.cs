@@ -319,22 +319,14 @@ public interface IRenderHost
     // The device's maxComputeWorkGroupCount per physical axis: a chunk's base plus its groups stays within it.
     (uint X, uint Y, uint Z) MaxComputeWorkGroupCount { get; }
 
-    // Executes a dispatch from three uint32 group counts in guest memory when the backend can
-    // consume the guest buffer directly. Backends without native indirect dispatch return false.
-    bool TryDispatchIndirect(ulong argumentsAddress, ReadOnlySpan<int> physicalAxisOfLogical);
-
     // Registers three uint32 argument words before binding; call Rebind after resource preparation. A backend that
-    // returns null takes the dispatch through TryDispatchIndirect(ulong, ...) or the direct dispatch fallback. Only the GPU
+    // returns null takes the dispatch through GuardIndirectDispatch or the direct dispatch fallback. Only the GPU
     // knows these counts (fetched ones go through PrepareFetchedDispatchArguments), so the dispatch may run no group: the
     // resource preparation that follows does not fail on a range that starts in unmapped memory.
     IIndirectDispatchArguments? PrepareIndirectDispatchArguments(ulong argumentsAddress) => null;
 
     internal IIndirectDispatchArguments PrepareFetchedDispatchArguments(byte[] words) =>
         throw new NotSupportedException("The render host cannot bind fetched indirect arguments.");
-
-    // Records the command from prepared arguments without acquiring more guest resources; the group counts are
-    // permuted to the pipeline's physical axis order as for TryDispatchIndirect(ulong, ...).
-    bool TryDispatchIndirect(IIndirectDispatchArguments arguments, ReadOnlySpan<int> physicalAxisOfLogical) => false;
 
     // True when an indirect dispatch whose guest arguments count threads keeps the counts on the GPU (PrepareThreadDispatch),
     // so the interpreter need not read them back first.

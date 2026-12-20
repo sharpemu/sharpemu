@@ -81,7 +81,7 @@ internal static unsafe partial class VulkanVideoPresenter
             public void Dispose() { }
         }
 
-        // A render worker's arguments: TryDispatchIndirect acquires them from the slice's buffer snapshot.
+        // A render worker's arguments: GuardIndirectDispatch acquires them from the slice's buffer snapshot.
         private sealed class SliceDispatchArguments(ulong address) : IIndirectDispatchArguments
         {
             public ulong Address => address;
