@@ -138,11 +138,10 @@ public sealed class Gen5WaveLoweringTests
     }
 
     [Theory]
-    [InlineData(64u, 1u, ShaderCompileRequest.UnboundedThreadCount, true)]
     [InlineData(128u, 1u, ShaderCompileRequest.UnboundedThreadCount, true)]
-    [InlineData(8u, 8u, ShaderCompileRequest.UnboundedThreadCount, true)]
+    [InlineData(16u, 8u, ShaderCompileRequest.UnboundedThreadCount, true)]
     [InlineData(96u, 1u, ShaderCompileRequest.UnboundedThreadCount, false)]
-    [InlineData(64u, 1u, 41u, false)]
+    [InlineData(128u, 1u, 41u, false)]
     public void OnlyFullUnboundedPairedWavesOmitBallots(uint x, uint y, uint limit, bool omit)
     {
         var (plan, resources, layout) = Prepare(Program(

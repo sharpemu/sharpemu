@@ -483,11 +483,6 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
             _submitsAtLimit.Increment();
             SendDeferredBatch();
         }
-        else if (SubmitWorkerAvailable && QueueDrained())
-        {
-            // Holding only saves submit calls while the GPU still has work; once it has run dry the held work is all it can run.
-            SendDeferredBatch();
-        }
         else if (CompletionOnlyWakesRenderer && _prefixEnd == 0 && _deferredTicks.Count > 1 && SubmitWorkerAvailable &&
                  CompletedTick < tick && tick - CompletedTick <= 16)
         {
@@ -511,19 +506,6 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
             _command.ResetRecordingState();
         }
         return tick;
-    }
-
-    // The GPU finished every submitted tick: the cached completed tick first, then one timeline read (no wait).
-    private bool QueueDrained()
-    {
-        var submitted = _timeline.LastSubmittedTick;
-        if (_timeline.CompletedTick >= submitted)
-        {
-            return true;
-        }
-
-        _timeline.RefreshCompletedTick();
-        return _timeline.CompletedTick >= submitted;
     }
 
     public void SubmitDeferred()

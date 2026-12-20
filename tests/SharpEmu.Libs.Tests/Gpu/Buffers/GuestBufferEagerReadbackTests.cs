@@ -218,30 +218,14 @@ public sealed class GuestBufferEagerReadbackTests(HeadlessVulkanFixture fixture)
             {
                 harness.Cache.PumpEagerReadbacks();
                 Assert.Equal(0, harness.Cache.MappedWindowsCaptured);
-                // A deferred flush holds its tick only while the GPU still runs an earlier one: the writer waits on a gate.
-                var gate = schedule == "reserved tail" ? _vulkan.CreateTimelineSemaphore() : 0;
-                var gated = new SharpEmu.Libs.Gpu.Scheduling.SubmitBundle();
-                if (gate != 0) gated.AddWait(gate);
-                var writer = harness.Scheduler.Flush(gated);
-                if (gate != 0)
-                {
-                    try
-                    {
-                        var reservation = harness.Scheduler.FlushDeferred([]);
-                        Assert.True(harness.Scheduler.Timeline.LastSubmittedTick < reservation);
-                    }
-                    finally
-                    {
-                        var signal = new Silk.NET.Vulkan.SemaphoreSignalInfo
-                        {
-                            SType = Silk.NET.Vulkan.StructureType.SemaphoreSignalInfo, Semaphore = new(gate), Value = 1,
-                        };
-                        Assert.Equal(Silk.NET.Vulkan.Result.Success, _vulkan.Vk.SignalSemaphore(_vulkan.Device, in signal));
-                    }
-                }
+                var writer = harness.Scheduler.Flush();
                 Assert.True(harness.Worker.Device.TryWaitTimeline(writer, out var failure), failure);
-                if (gate != 0) _vulkan.DestroySemaphore(gate);
                 Assert.True(harness.Scheduler.CompletedTick < writer);
+                if (schedule == "reserved tail")
+                {
+                    var reservation = harness.Scheduler.FlushDeferred([]);
+                    Assert.True(harness.Scheduler.Timeline.LastSubmittedTick < reservation);
+                }
                 harness.Cache.PumpEagerReadbacks();
                 Assert.Equal(schedule == "reserved tail" ? 0 : 1, harness.Cache.MappedWindowsCaptured);
                 harness.Cache.OnBatchSubmitted();
