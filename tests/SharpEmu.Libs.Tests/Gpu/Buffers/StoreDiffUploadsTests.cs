@@ -190,5 +190,35 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
         Assert.Equal(template, harness.ReadBack(buffer, offset + 0x100, 20));
         harness.Shutdown();
     }
-}
 
+    // A shader stored to a reported page; the CPU then changes another dword of it. The page is the CPU's (CPU-dirty, never
+    // GPU-dirty), so a small read of the shader's bytes passes the stream-copy gate, and guest memory does not hold them yet.
+    // Through the resident buffer the diff upload keeps them; a guest copy must not bind older bytes than that.
+    [Fact]
+    public void ASmallReadOfAShaderStoreOnAReportedPageBindsTheStoredBytes()
+    {
+        if (_vulkan is null) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var (buffer, offset) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+        harness.Write(address + 0x100, [1, 1, 1, 1]);
+        harness.Cache.InvalidateMemory(address + 0x100, 4);
+        harness.Worker.Run(() => harness.Cache.NoteDeviceAddressWrites(address, Page));
+        harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+
+        byte[] sentinel = [0x78, 0x56, 0x34, 0x12];
+        harness.Worker.Run(() =>
+        {
+            var staging = harness.Cache.GetUtilityBuffer(GpuBufferUsage.Upload);
+            var source = staging.Copy(sentinel, 4);
+            buffer.CopyFrom(harness.Scheduler.Current, staging, source, offset + 0x200, 4, Silk.NET.Vulkan.AccessFlags.HostWriteBit);
+        });
+        harness.Write(address + 0x100, [2, 2, 2, 2]);
+        harness.Cache.InvalidateMemory(address + 0x100, 4);
+        Assert.True(harness.Cache.HasCpuDirtyPages(address, Page));
+
+        var (bound, at) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address + 0x200, 16, isWritten: false));
+        Assert.Equal(sentinel, harness.ReadBack(bound, at, 4));
+        harness.Shutdown();
+    }
+}
