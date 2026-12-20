@@ -211,6 +211,29 @@ internal static unsafe partial class VulkanVideoPresenter
     internal static bool ShaderPrewarmHoldEnds(bool released, bool decided, bool running, bool startNow, TimeSpan held, TimeSpan budget) =>
         released || (decided && !running) || startNow || held >= budget;
 
+    // The start key counts once it was held for a second: a tap meant for another window, or a key held since before the
+    // wait, must not skip the prewarm.
+    internal struct ShaderPrewarmStartKey
+    {
+        internal static readonly TimeSpan HoldTime = TimeSpan.FromSeconds(1);
+        private bool _seenUp;
+        private TimeSpan? _downSince;
+
+        internal bool Update(bool down, TimeSpan now)
+        {
+            if (!down)
+            {
+                _seenUp = true;
+                _downSince = null;
+                return false;
+            }
+
+            if (!_seenUp) return false;
+            _downSince ??= now;
+            return now - _downSince >= HoldTime;
+        }
+    }
+
     private static bool _shaderPrewarmHolding;
 
     private static bool ShaderPrewarmKeyDown()
@@ -244,7 +267,7 @@ internal static unsafe partial class VulkanVideoPresenter
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         var reported = started;
         var reporter = false;
-        var keyDown = true;
+        var startKey = default(ShaderPrewarmStartKey);
         var startNow = false;
         lock (_gate)
         {
@@ -267,10 +290,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 System.Threading.Monitor.Wait(_gate, reporter ? 50 : 1000);
                 if (reporter)
                 {
-                    // A key held since the start does not count.
-                    var wasDown = keyDown;
-                    keyDown = ShaderPrewarmKeyDown();
-                    startNow = keyDown && !wasDown;
+                    startNow = startKey.Update(ShaderPrewarmKeyDown(), System.Diagnostics.Stopwatch.GetElapsedTime(started));
                 }
 
                 if (reporter && System.Diagnostics.Stopwatch.GetElapsedTime(reported) >= TimeSpan.FromSeconds(5))
@@ -306,7 +326,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 : "";
             Console.Error.WriteLine(string.Create(
                 System.Globalization.CultureInfo.InvariantCulture,
-                $"[LOADER][INFO] Shader prewarm: game released after {System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds:F1}s.{background}"));
+                $"[LOADER][INFO] Shader prewarm: game released after {System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds:F1}s{(startNow ? " by the player" : "")}.{background}"));
         }
     }
 

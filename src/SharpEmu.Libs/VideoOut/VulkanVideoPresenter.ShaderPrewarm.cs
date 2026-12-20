@@ -426,7 +426,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 string.Create(System.Globalization.CultureInfo.InvariantCulture,
                     $"{Volatile.Read(ref _shaderPrewarmWorkers)} workers / {Stopwatch.GetElapsedTime(_shaderPrewarmStarted).TotalSeconds:F0} seconds"),
                 .. Volatile.Read(ref _shaderPrewarmHolding)
-                    ? new[] { "The game starts when this is done. Press Enter or Cross to start now." }
+                    ? new[] { "The game starts when this is done. Hold Enter or Cross to start now." }
                     : [],
             ],
             Stopwatch.GetElapsedTime(_shaderPrewarmStarted).TotalSeconds);

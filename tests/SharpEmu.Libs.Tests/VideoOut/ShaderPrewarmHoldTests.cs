@@ -30,6 +30,21 @@ public sealed class ShaderPrewarmHoldTests
         Assert.True(Ends(released: true));
     }
 
+    [Fact]
+    public void OnlyAKeyPressedAndHeldDuringTheWaitStartsTheGame()
+    {
+        var key = default(VulkanVideoPresenter.ShaderPrewarmStartKey);
+        static TimeSpan At(double seconds) => TimeSpan.FromSeconds(seconds);
+        Assert.False(key.Update(true, At(0)));
+        Assert.False(key.Update(true, At(5)));
+        Assert.False(key.Update(false, At(6)));
+        Assert.False(key.Update(true, At(7)));
+        Assert.False(key.Update(false, At(7.5)));
+        Assert.False(key.Update(true, At(8)));
+        Assert.False(key.Update(true, At(8.9)));
+        Assert.True(key.Update(true, At(9)));
+    }
+
     [Theory]
     [InlineData("45", true)]
     [InlineData("0", true)]
