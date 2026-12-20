@@ -206,8 +206,8 @@ internal static unsafe partial class VulkanVideoPresenter
     internal static bool ShaderPrewarmBackgroundSpent => ShaderPrewarmBackgroundEnds(ShaderPrewarmInBackground,
         System.Diagnostics.Stopwatch.GetElapsedTime(Volatile.Read(ref _shaderPrewarmBackgroundSince)), ShaderPrewarmBackgroundBudget);
 
-    internal static bool ShaderPrewarmHoldEnds(bool decided, bool running, TimeSpan held, TimeSpan budget) =>
-        (decided && !running) || held >= budget;
+    internal static bool ShaderPrewarmHoldEnds(bool released, bool decided, bool running, TimeSpan held, TimeSpan budget) =>
+        released || (decided && !running) || held >= budget;
 
     internal static void WaitForShaderPrewarm(string holder)
     {
@@ -222,7 +222,7 @@ internal static unsafe partial class VulkanVideoPresenter
         lock (_gate)
         {
             while (_thread is not null &&
-                   !ShaderPrewarmHoldEnds(_shaderPrewarmDecided, _shaderPrewarmRunning,
+                   !ShaderPrewarmHoldEnds(_shaderPrewarmReleased, _shaderPrewarmDecided, _shaderPrewarmRunning,
                        System.Diagnostics.Stopwatch.GetElapsedTime(started), ShaderPrewarmHoldBudget) &&
                    !_closed && _presenterStartupFailure is null &&
                    !HostSessionControl.IsShutdownRequested && !Volatile.Read(ref _presenterCloseRequested))
@@ -252,11 +252,12 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             // A hold that used its budget releases every later holder as well; the prewarm finishes in the background.
             stillRunning = _shaderPrewarmRunning;
-            if (stillRunning)
+            if (stillRunning && !_shaderPrewarmReleased)
             {
-                Volatile.Write(ref _shaderPrewarmReleased, true);
                 Volatile.Write(ref _shaderPrewarmBackgroundSince, System.Diagnostics.Stopwatch.GetTimestamp());
                 Volatile.Write(ref _shaderPrewarmInBackground, true);
+                Volatile.Write(ref _shaderPrewarmReleased, true);
+                System.Threading.Monitor.PulseAll(_gate);
             }
         }
 

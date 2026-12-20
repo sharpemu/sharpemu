@@ -14,19 +14,23 @@ public sealed class ShaderPrewarmHoldTests
 
     [Fact]
     public void HoldEndsWhenThePrewarmFinishes() =>
-        Assert.True(VulkanVideoPresenter.ShaderPrewarmHoldEnds(decided: true, running: false, TimeSpan.FromSeconds(3), Budget));
+        Assert.True(VulkanVideoPresenter.ShaderPrewarmHoldEnds(released: false, decided: true, running: false, TimeSpan.FromSeconds(3), Budget));
 
     [Fact]
     public void HoldLastsWhileThePrewarmRunsWithinTheBudget() =>
-        Assert.False(VulkanVideoPresenter.ShaderPrewarmHoldEnds(decided: true, running: true, Budget - TimeSpan.FromSeconds(1), Budget));
+        Assert.False(VulkanVideoPresenter.ShaderPrewarmHoldEnds(released: false, decided: true, running: true, Budget - TimeSpan.FromSeconds(1), Budget));
 
     [Fact]
     public void HoldLastsWhileThePrewarmIsUndecidedWithinTheBudget() =>
-        Assert.False(VulkanVideoPresenter.ShaderPrewarmHoldEnds(decided: false, running: false, TimeSpan.FromSeconds(1), Budget));
+        Assert.False(VulkanVideoPresenter.ShaderPrewarmHoldEnds(released: false, decided: false, running: false, TimeSpan.FromSeconds(1), Budget));
 
     [Fact]
     public void HoldEndsAtTheBudgetWhileThePrewarmStillRuns() =>
-        Assert.True(VulkanVideoPresenter.ShaderPrewarmHoldEnds(decided: true, running: true, Budget, Budget));
+        Assert.True(VulkanVideoPresenter.ShaderPrewarmHoldEnds(released: false, decided: true, running: true, Budget, Budget));
+
+    [Fact]
+    public void AReleasedHoldEndsForEveryHolder() =>
+        Assert.True(VulkanVideoPresenter.ShaderPrewarmHoldEnds(released: true, decided: true, running: true, TimeSpan.FromSeconds(1), Budget));
 
     // Long enough for a new translator's whole prewarm (28.7 s on India, 7721), short of the 224 s driver-compile hold.
     [Fact]
