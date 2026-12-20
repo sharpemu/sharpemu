@@ -56,7 +56,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         ["sequence", "pixel_active", "vertex_program", "vertex_images", "vertex_samplers", "vertex_buffers", "vertex_table", "vertex_extras",
          "vertex_ranges", "vertex_heaps", "vertex_mips",
          "pixel_program", "pixel_images", "pixel_samplers", "pixel_buffers", "pixel_table", "pixel_extras", "pixel_ranges", "pixel_heaps", "pixel_mips",
-         "vertex_input", "targets", "host"];
+         "vertex_input", "targets", "host", "guard"];
     private static readonly ThreadCounter[] _replayMisses = Array.ConvertAll(ReplayMissNames, _ => new ThreadCounter());
 
     private static bool ReplayMiss(int reason)
@@ -1258,8 +1258,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     {
         var tables = _host.IsRecordingWorker;
         var offsets = record.IndirectOffsets;
-        if ((offsets is not null && !tables) || (emission.IndirectArgumentsAddress != 0 && _host.GuardsIndirectArguments) ||
-            !DrawReplayEnabled || !_replayValid || !inPlace || record.Kind != ResolvedDrawKind.Draw || record.WritesMemory ||
+        if ((offsets is not null && !tables) || !DrawReplayEnabled || !_replayValid || !inPlace || record.Kind != ResolvedDrawKind.Draw || record.WritesMemory ||
             record.WriteStages != PipelineStageFlags.None || record.IndexedTrace is not null || MeshDrawTrace.Active)
         {
             return false;
@@ -1317,6 +1316,13 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 offsets is not null ? record.IndirectBytes :
                 emission.Indexed ? RenderExecutor.IndexedIndirectArgumentsSize : RenderExecutor.AutoIndirectArgumentsSize, isWritten: false)
             : default;
+        // A guard pass of its own would end the scope whose bindings the replay keeps.
+        var guarded = emission.IndirectArgumentsAddress != 0 && _host.GuardsIndirectArguments;
+        if (guarded && !_host.TryGuardIndirectDrawInScope(indirectArguments, emission.Indexed, draw.Count, offsets, out indirectArguments))
+        {
+            return ReplayMiss(23);
+        }
+
         var pipeline = ResolvePipeline(record, ref state, vertexInput, state.PixelActive ? pixelInput : null);
         var replayed = vertexTable || pixelTable
             ? _host.TryReplayDrawTables(in pipeline, vertexInput.Stage, state.PixelActive ? pixelInput.Stage : default,
@@ -1360,8 +1366,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
 
         if (offsets is not null)
         {
-            foreach (var offset in offsets)
-                _host.DrawIndexedIndirect(indirectArguments with { Offset = indirectArguments.Offset + offset });
+            for (var index = 0; index < offsets.Length; index++)
+                _host.DrawIndexedIndirect(indirectArguments with { Offset = indirectArguments.Offset + (guarded ? (ulong)index * IndirectArgumentGuard.SlotBytes : offsets[index]) });
         }
         else if (emission.IndirectArgumentsAddress != 0 && emission.Indexed)
         {

@@ -17,6 +17,9 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
     public const int ScratchSlotCount = 16384;
     public const ulong SlotBytes = IndirectArgumentGuard.SlotBytes;
     private const ulong ScratchBufferBytes = ScratchSlotCount * SlotBytes;
+    // One batch pass guards up to this many draw records, whose words the host writes before the submission.
+    public const int BatchRecords = 64;
+    public const ulong BatchWordBytes = (SpirvIndirectGuard.BatchHeaderWords + BatchRecords * SpirvIndirectGuard.PushWordCount) * sizeof(uint);
 
     private readonly GpuDeviceInfo _device;
     private readonly KhrPushDescriptor _pushDescriptors;
@@ -26,6 +29,7 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
     private DescriptorSetLayout _setLayout;
     private PipelineLayout _layout;
     private Pipeline _pipeline;
+    private Pipeline _batchPipeline;
     private GpuBuffer? _scratch;
     private int _nextScratchSlot;
 
@@ -35,11 +39,11 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
         _device = device;
         _pushDescriptors = pushDescriptors;
         _drawIndirectFirstInstance = drawIndirectFirstInstance;
-        ShaderModule module = default;
         try
         {
-            var bindings = stackalloc DescriptorSetLayoutBinding[2];
-            for (uint index = 0; index < 2; index++)
+            // Binding 2 (the records of a batch) is read only by the batch pipeline.
+            var bindings = stackalloc DescriptorSetLayoutBinding[3];
+            for (uint index = 0; index < 3; index++)
             {
                 bindings[index] = new DescriptorSetLayoutBinding(index, DescriptorType.StorageBuffer, 1, ShaderStageFlags.ComputeBit);
             }
@@ -48,7 +52,7 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
             {
                 SType = StructureType.DescriptorSetLayoutCreateInfo,
                 Flags = DescriptorSetLayoutCreateFlags.PushDescriptorBitKhr,
-                BindingCount = 2,
+                BindingCount = 3,
                 PBindings = bindings,
             };
             Check(device.Vk.CreateDescriptorSetLayout(device.Device, &setInfo, null, out _setLayout));
@@ -65,34 +69,8 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
             };
             Check(device.Vk.CreatePipelineLayout(device.Device, &layoutInfo, null, out _layout));
 
-            var spirv = SpirvIndirectGuard.Create();
-            fixed (byte* code = spirv)
-            {
-                var moduleInfo = new ShaderModuleCreateInfo
-                {
-                    SType = StructureType.ShaderModuleCreateInfo,
-                    CodeSize = (nuint)spirv.Length,
-                    PCode = (uint*)code,
-                };
-                Check(device.Vk.CreateShaderModule(device.Device, &moduleInfo, null, out module));
-            }
-
-            fixed (byte* entry = "main\0"u8)
-            {
-                var pipelineInfo = new ComputePipelineCreateInfo
-                {
-                    SType = StructureType.ComputePipelineCreateInfo,
-                    Layout = _layout,
-                    Stage = new PipelineShaderStageCreateInfo
-                    {
-                        SType = StructureType.PipelineShaderStageCreateInfo,
-                        Stage = ShaderStageFlags.ComputeBit,
-                        Module = module,
-                        PName = entry,
-                    },
-                };
-                Check(device.Vk.CreateComputePipelines(device.Device, default, 1, &pipelineInfo, null, out _pipeline));
-            }
+            _pipeline = CreatePipeline(SpirvIndirectGuard.Create());
+            _batchPipeline = CreatePipeline(SpirvIndirectGuard.Create(batch: true));
 
             _scratch = new GpuBuffer(device, scheduler, GpuBufferUsage.DeviceLocal, 0, GpuBuffer.AllFlags, ScratchBufferBytes);
             if (!drawIndirectFirstInstance)
@@ -106,12 +84,40 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
             Dispose();
             throw;
         }
-        finally
+    }
+
+    private Pipeline CreatePipeline(byte[] spirv)
+    {
+        ShaderModule module;
+        fixed (byte* code = spirv)
         {
-            if (module.Handle != 0)
+            var moduleInfo = new ShaderModuleCreateInfo
             {
-                device.Vk.DestroyShaderModule(device.Device, module, null);
-            }
+                SType = StructureType.ShaderModuleCreateInfo,
+                CodeSize = (nuint)spirv.Length,
+                PCode = (uint*)code,
+            };
+            Check(_device.Vk.CreateShaderModule(_device.Device, &moduleInfo, null, out module));
+        }
+
+        fixed (byte* entry = "main\0"u8)
+        {
+            var pipelineInfo = new ComputePipelineCreateInfo
+            {
+                SType = StructureType.ComputePipelineCreateInfo,
+                Layout = _layout,
+                Stage = new PipelineShaderStageCreateInfo
+                {
+                    SType = StructureType.PipelineShaderStageCreateInfo,
+                    Stage = ShaderStageFlags.ComputeBit,
+                    Module = module,
+                    PName = entry,
+                },
+            };
+            var result = _device.Vk.CreateComputePipelines(_device.Device, default, 1, &pipelineInfo, null, out var pipeline);
+            _device.Vk.DestroyShaderModule(_device.Device, module, null);
+            Check(result);
+            return pipeline;
         }
     }
 
@@ -259,6 +265,39 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
         return new BufferBinding(_scratch!.Handle.Handle, scratchOffset);
     }
 
+    // One pass for the draw records of a rendering scope, behind the same two barriers as a single pass. The host writes
+    // the record count and their words (WriteDrawRecord) at `words` before the submission; every record reads src inside
+    // [src.Offset, src.Offset + srcRange). Returns the first slot: record i writes slot first + i.
+    public int RecordDrawBatch(CommandBuffer command, BufferBinding src, ulong srcRange, BufferBinding words)
+    {
+        var firstSlot = AllocateScratchSlots(BatchRecords);
+        var scratchOffset = (ulong)firstSlot * SlotBytes;
+        const ulong scratchBytes = BatchRecords * SlotBytes;
+        var srcBuffer = new VkBuffer(src.Handle);
+        EmitPreBarrier(command, srcBuffer, src.Offset, srcRange, scratchOffset, scratchBytes);
+        BindAndPushDescriptors(command, srcBuffer, src.Offset, srcRange, words);
+        NativeBindingEpoch.Advance();
+        _device.Vk.CmdDispatch(command, BatchRecords, 1, 1);
+        EmitPostBarrier(command, scratchOffset, scratchBytes);
+        return firstSlot;
+    }
+
+    // The words of one draw record, as the push constants of a single pass; srcWord counts from the batch's src.Offset.
+    public void WriteDrawRecord(Span<uint> words, bool indexed, uint srcWord, int slot, uint boundIndexRange)
+    {
+        words[0] = indexed ? SpirvIndirectGuard.KindDrawIndexed : SpirvIndirectGuard.KindDrawAuto;
+        words[1] = srcWord;
+        words[2] = checked((uint)(slot * IndirectArgumentGuard.SlotWords));
+        words[3] = indexed ? boundIndexRange : IndirectArgumentGuard.MaxAutoVertexCount;
+        words[4] = IndirectArgumentGuard.MaxInstanceCount;
+        words[5] = _drawIndirectFirstInstance ? 1u : 0u;
+        words[6] = 0;
+        words[7] = 1;
+        words[8] = 2;
+    }
+
+    public BufferBinding ScratchSlot(int slot) => new(_scratch!.Handle.Handle, (ulong)slot * SlotBytes);
+
     private int AllocateScratchSlots(int count)
     {
         if (count <= 0 || count > ScratchSlotCount)
@@ -279,7 +318,8 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
         }
     }
 
-    private void BindAndPushDescriptors(CommandBuffer command, VkBuffer srcBuffer, ulong srcBase, ulong srcRange)
+    private void BindAndPushDescriptors(CommandBuffer command, VkBuffer srcBuffer, ulong srcBase, ulong srcRange,
+        BufferBinding? batchWords = null)
     {
         if (srcRange > _device.MaxStorageBufferRange)
         {
@@ -288,13 +328,18 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
 
         var scratch = _scratch!;
 
-        _device.Vk.CmdBindPipeline(command, PipelineBindPoint.Compute, _pipeline);
-        var infos = stackalloc DescriptorBufferInfo[2];
+        _device.Vk.CmdBindPipeline(command, PipelineBindPoint.Compute, batchWords is null ? _pipeline : _batchPipeline);
+        var infos = stackalloc DescriptorBufferInfo[3];
         infos[0] = new DescriptorBufferInfo(srcBuffer, srcBase, srcRange);
         infos[1] = new DescriptorBufferInfo(scratch.Handle, 0, scratch.Size);
+        var count = 2u;
+        if (batchWords is { } batch)
+        {
+            infos[count++] = new DescriptorBufferInfo(new VkBuffer(batch.Handle), batch.Offset, BatchWordBytes);
+        }
 
-        var writes = stackalloc WriteDescriptorSet[2];
-        for (uint index = 0; index < 2; index++)
+        var writes = stackalloc WriteDescriptorSet[3];
+        for (uint index = 0; index < count; index++)
         {
             writes[index] = new WriteDescriptorSet
             {
@@ -306,7 +351,7 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
             };
         }
 
-        _pushDescriptors.CmdPushDescriptorSet(command, PipelineBindPoint.Compute, _layout, 0, 2, writes);
+        _pushDescriptors.CmdPushDescriptorSet(command, PipelineBindPoint.Compute, _layout, 0, count, writes);
     }
 
     private void EmitPreBarrier(CommandBuffer command, VkBuffer srcBuffer, ulong srcOffset, ulong srcSize, ulong scratchOffset, ulong scratchSize)
@@ -392,9 +437,11 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
         _scratch?.Dispose();
         _scratch = null;
         if (_pipeline.Handle != 0) _device.Vk.DestroyPipeline(_device.Device, _pipeline, null);
+        if (_batchPipeline.Handle != 0) _device.Vk.DestroyPipeline(_device.Device, _batchPipeline, null);
         if (_layout.Handle != 0) _device.Vk.DestroyPipelineLayout(_device.Device, _layout, null);
         if (_setLayout.Handle != 0) _device.Vk.DestroyDescriptorSetLayout(_device.Device, _setLayout, null);
         _pipeline = default;
+        _batchPipeline = default;
         _layout = default;
         _setLayout = default;
     }

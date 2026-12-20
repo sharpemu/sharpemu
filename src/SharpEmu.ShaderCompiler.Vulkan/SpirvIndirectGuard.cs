@@ -22,8 +22,11 @@ public static class SpirvIndirectGuard
     public const uint KindDispatch = 0;
     public const uint KindDrawIndexed = 1;
     public const uint KindDrawAuto = 2;
+    // The batch variant runs one workgroup per record and reads its words from binding 2 instead of the push constants:
+    // word 0 holds the record count, record i starts at word BatchHeaderWords + i * PushWordCount.
+    public const uint BatchHeaderWords = 4;
 
-    public static byte[] Create()
+    public static byte[] Create(bool batch = false)
     {
         var module = new SpirvModuleBuilder();
         module.AddCapability(SpirvCapability.Shader);
@@ -43,7 +46,7 @@ public static class SpirvIndirectGuard
         module.AddMemberDecoration(structure, 0, SpirvDecoration.Offset, 0);
         var bufferPointer = module.TypePointer(SpirvStorageClass.StorageBuffer, structure);
         var wordPointer = module.TypePointer(SpirvStorageClass.StorageBuffer, uintType);
-        var buffers = new uint[2];
+        var buffers = new uint[batch ? 3 : 2];
         for (uint index = 0; index < buffers.Length; index++)
         {
             buffers[index] = module.AddGlobalVariable(bufferPointer, SpirvStorageClass.StorageBuffer);
@@ -62,8 +65,11 @@ public static class SpirvIndirectGuard
         var main = module.BeginFunction(voidType, module.TypeFunction(voidType));
         module.AddLabel();
 
-        uint LoadPush(uint index) => module.AddInstruction(SpirvOp.Load, uintType,
-            module.AddInstruction(SpirvOp.AccessChain, pushWord, push, Constant(0), Constant(index)));
+        uint record = 0;
+        uint LoadPush(uint index) => batch
+            ? Read(2, Op(SpirvOp.IAdd, record, Constant(index)))
+            : module.AddInstruction(SpirvOp.Load, uintType,
+                module.AddInstruction(SpirvOp.AccessChain, pushWord, push, Constant(0), Constant(index)));
         uint Ptr(int buffer, uint index) => module.AddInstruction(SpirvOp.AccessChain, wordPointer, buffers[buffer], Constant(0), index);
         uint Read(int buffer, uint index) => module.AddInstruction(SpirvOp.Load, uintType, Ptr(buffer, index));
         void Write(int buffer, uint index, uint value) => module.AddStatement(SpirvOp.Store, Ptr(buffer, index), value);
@@ -82,6 +88,24 @@ public static class SpirvIndirectGuard
             elseBody();
             module.AddStatement(SpirvOp.Branch, merge);
             module.AddLabel(merge);
+        }
+
+        uint workgroup = 0;
+        uint unused = 0;
+        if (batch)
+        {
+            var vector = module.TypeVector(uintType, 3);
+            workgroup = module.AddGlobalVariable(module.TypePointer(SpirvStorageClass.Input, vector), SpirvStorageClass.Input);
+            module.AddDecoration(workgroup, SpirvDecoration.BuiltIn, (uint)SpirvBuiltIn.WorkgroupId);
+            var index = module.AddInstruction(SpirvOp.CompositeExtract, uintType,
+                module.AddInstruction(SpirvOp.Load, vector, workgroup), 0);
+            var used = module.AllocateId();
+            unused = module.AllocateId();
+            var isUsed = Cmp(SpirvOp.ULessThan, index, Read(2, Constant(0)));
+            module.AddStatement(SpirvOp.SelectionMerge, unused, 0);
+            module.AddStatement(SpirvOp.BranchConditional, isUsed, used, unused);
+            module.AddLabel(used);
+            record = Op(SpirvOp.IAdd, Constant(BatchHeaderWords), Op(SpirvOp.IMul, index, Constant(PushWordCount)));
         }
 
         var kind = LoadPush(0);
@@ -155,9 +179,15 @@ public static class SpirvIndirectGuard
             });
         });
 
+        if (batch)
+        {
+            module.AddStatement(SpirvOp.Branch, unused);
+            module.AddLabel(unused);
+        }
+
         module.AddStatement(SpirvOp.Return);
         module.EndFunction();
-        module.AddEntryPoint(SpirvExecutionModel.GLCompute, main, "main", [.. buffers, push]);
+        module.AddEntryPoint(SpirvExecutionModel.GLCompute, main, "main", batch ? [.. buffers, push, workgroup] : [.. buffers, push]);
         module.AddExecutionMode(main, SpirvExecutionMode.LocalSize, 1, 1, 1);
         return module.Build();
     }

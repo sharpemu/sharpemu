@@ -432,6 +432,24 @@ internal sealed class RecordingRenderHost : IRenderHost
         return new BufferBinding(GuardScratchHandle, offset);
     }
 
+    // Whether a guard fits the open rendering scope (the presenter's batch), and whether a draw may keep its bindings.
+    public bool GuardsInScope { get; set; }
+
+    public bool ReplaysDraws { get; set; }
+
+    public bool TryGuardIndirectDrawInScope(BufferBinding arguments, bool indexed, uint boundIndexRange, ReadOnlySpan<uint> offsets,
+        out BufferBinding guarded)
+    {
+        guarded = default;
+        if (!GuardsInScope) return false;
+        guarded = new BufferBinding(GuardScratchHandle, _guardScratchOffset);
+        _guardScratchOffset += (ulong)(offsets.IsEmpty ? 1 : offsets.Length) * IndirectArgumentGuard.SlotBytes;
+        Calls.Add($"guard_in_scope bound={boundIndexRange} src={arguments.Handle:X}:{arguments.Offset:X}");
+        return true;
+    }
+
+    public bool TryReplayDraw(in PipelineHandle pipeline, ReadOnlySpan<uint> vertexUserData, ReadOnlySpan<uint> pixelUserData) => ReplaysDraws;
+
     public BufferBinding GuardIndirectDraw(BufferBinding arguments)
     {
         var offset = _guardScratchOffset;
@@ -788,7 +806,7 @@ internal static class RenderExecutorFixtures
         return banks;
     }
 
-    public static ShaderProgramInfo Program(ShaderStageKind stage, BufferResourceInfo[]? buffers = null, ImageResourceInfo[]? images = null, uint userDataBase = 0, bool usesDeviceAddresses = false, bool exclusiveOr = false, int vertexOffsetScalar = ShaderProgramInfo.NoScalarRegister, int instanceOffsetScalar = ShaderProgramInfo.NoScalarRegister, uint parameterExportMask = 1) =>
+    public static ShaderProgramInfo Program(ShaderStageKind stage, BufferResourceInfo[]? buffers = null, ImageResourceInfo[]? images = null, uint userDataBase = 0, bool usesDeviceAddresses = false, bool exclusiveOr = false, int vertexOffsetScalar = ShaderProgramInfo.NoScalarRegister, int instanceOffsetScalar = ShaderProgramInfo.NoScalarRegister, uint parameterExportMask = 1, SharpEmu.ShaderCompiler.Resources.BindingLayout? bindings = null) =>
         new()
         {
             Stage = stage,
@@ -797,6 +815,7 @@ internal static class RenderExecutorFixtures
             ParameterExportMask = parameterExportMask,
             Buffers = buffers ?? [],
             Images = images ?? [],
+            Bindings = bindings,
             UsesDeviceAddresses = usesDeviceAddresses,
             HasBitwiseExclusiveOr = exclusiveOr,
             VertexOffsetScalarRegister = vertexOffsetScalar,

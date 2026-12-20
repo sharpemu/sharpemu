@@ -792,10 +792,12 @@ internal static unsafe partial class VulkanVideoPresenter
             if (_worker)
             {
                 var (sliceBuffer, sliceOffset) = ObtainBufferForSlice(address, size, isWritten, isTexelBuffer: false);
+                _lastObtainedBuffer = sliceBuffer;
                 return new BufferBinding(sliceBuffer.Handle.Handle, sliceOffset);
             }
 
             var (buffer, offset) = _bufferCache.ObtainBuffer(address, size, isWritten);
+            _lastObtainedBuffer = buffer;
             return new BufferBinding(buffer.Handle.Handle, offset);
         }
 
@@ -1553,6 +1555,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
+            // A draw guard batch recorded for this draw (no scope open since) goes to the scope it begins.
+            var takesDrawBatch = _drawBatchPending && !_renderingActive;
             EndRendering();
             // A scope whose first draw writes memory never defers a guest flush: a flush inside it ends the scope
             // and orders all preceding draws. After the segment entry barrier it needs no speculative barrier.
@@ -1652,6 +1656,11 @@ internal static unsafe partial class VulkanVideoPresenter
                 _vk.CmdBeginRendering(command, &rendering);
             }
             _renderingScopesBegun++;
+            if (takesDrawBatch)
+            {
+                _drawBatchScope = _renderingScopesBegun;
+            }
+
             _keptTextureSets[0] = null;
             _keptTextureSets[1] = null;
             if (GpuSyncProfile.Enabled)
@@ -1676,6 +1685,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public void EndRendering()
         {
+            _drawBatchPending = false;
+            _drawBatchScope = -1;
             if (!_renderingActive)
             {
                 return;

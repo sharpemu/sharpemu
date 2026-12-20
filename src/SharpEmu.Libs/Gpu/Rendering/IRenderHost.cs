@@ -287,6 +287,14 @@ public interface IRenderHost
     // Clamps and copies one GPU-read non-indexed indirect draw argument struct into a scratch slot before Graphics bindings commit.
     BufferBinding GuardIndirectDraw(BufferBinding arguments) => arguments;
 
+    // Guards the records of one draw without leaving the open rendering scope; false when that needs its own guard pass.
+    bool TryGuardIndirectDrawInScope(BufferBinding arguments, bool indexed, uint boundIndexRange, ReadOnlySpan<uint> offsets,
+        out BufferBinding guarded)
+    {
+        guarded = default;
+        return false;
+    }
+
     void DrawIndexedIndirect(BufferBinding arguments) =>
         throw new NotSupportedException("The render host does not draw from indirect arguments.");
 

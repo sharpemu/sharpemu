@@ -69,6 +69,39 @@ public sealed class IndirectArgumentGuardTests
         Assert.Equal($"draw_indexed_indirect {host.GuardScratchHandle:X}:40", drawCalls[2]);
     }
 
+    // A repeated draw keeps its bindings and draws from a guarded slot when the guard fits the open scope; otherwise it is
+    // recorded in full behind its own guard pass. The guest's record never reaches the draw.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void RenderRecorder_ReplaysAGuardedDrawOnlyFromASlotOfTheOpenScope(bool guardsInScope)
+    {
+        var host = new RecordingRenderHost { GuardsIndirectArguments = true, GuardsInScope = guardsInScope, ReplaysDraws = true, Scope = new DrawScopeToken(1, 1, 1) };
+        ShaderStageResources Stage(ShaderStageKind kind) =>
+            RenderExecutorFixtures.Stage(RenderExecutorFixtures.Program(kind, bindings: new SharpEmu.ShaderCompiler.Resources.BindingLayout()));
+        var executor = new RenderExecutor(host, new FakePipelineProvider
+        {
+            Graphics = RenderExecutorFixtures.Programs(vertexStage: Stage(ShaderStageKind.Vertex), pixelStage: Stage(ShaderStageKind.Pixel)),
+        });
+        var banks = RenderExecutorFixtures.Banks();
+        var args = new SharpEmu.Libs.Gpu.GpuCommands.DrawIndexedArguments(
+            0x1000, 0x27, 24576u, RecordingRenderHost.MemoryBase + 0x40_0000, 0u, 1u, 0, 0,
+            SharpEmu.Libs.Gpu.GpuCommands.DrawOffsetSource.IndirectArguments,
+            IndirectArgumentsAddress: RecordingRenderHost.MemoryBase + 0x60_0000);
+
+        host.ItemSequence = 1;
+        executor.DrawIndexed(1, banks, in args);
+        host.Calls.Clear();
+        host.ItemSequence = 2;
+        executor.DrawIndexed(1, banks, in args);
+
+        Assert.Equal(guardsInScope ? 1 : 0, host.Calls.Count(c => c.StartsWith("guard_in_scope bound=24576 ", StringComparison.Ordinal)));
+        Assert.Equal(guardsInScope ? 0 : 1, host.Calls.Count(c => c.StartsWith("guard_indexed ", StringComparison.Ordinal)));
+        Assert.Equal(guardsInScope ? 0 : 1, host.Calls.Count(c => c.StartsWith("commit Graphics ", StringComparison.Ordinal)));
+        Assert.Equal($"draw_indexed_indirect {host.GuardScratchHandle:X}:20",
+            Assert.Single(host.Calls, c => c.StartsWith("draw_indexed_indirect ", StringComparison.Ordinal)));
+    }
+
     // The guard ends the rendering scope, so the presenter's CanShareIndexedBindings can answer differently before and
     // after it (a packed or mixed-sample attachment the run reads is published). Whichever way the answer changes, every
     // record reaches the draw from the slot the guard wrote for it, once.
