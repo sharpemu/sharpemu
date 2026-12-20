@@ -240,11 +240,11 @@ public sealed class Gen5WaveLaneLocalAnalysisTests
     }
 
     // On a host with 32-lane subgroups the translator runs a lane-local wave64 kernel as two halves that never meet
-    // (local size 64). With a wait for the wave's stores it keeps the wave in one host subgroup (local size 32, two guest
-    // lanes per invocation).
+    // (a two-wave group: local size 128). With a wait for the wave's stores it keeps each wave in one host subgroup
+    // (local size 64, two guest lanes per invocation).
     [Theory]
-    [InlineData(0xBBFD003Fu, 64u)]
-    [InlineData(0xBBFD0000u, 32u)]
+    [InlineData(0xBBFD003Fu, 128u)]
+    [InlineData(0xBBFD0000u, 64u)]
     public void AWaitForTheWavesStores_LeavesTheHalfWaveLowering(uint word, uint localSizeX)
     {
         StoreWaitLoad(word);
@@ -254,7 +254,7 @@ public sealed class Gen5WaveLaneLocalAnalysisTests
         var (plan, resources, layout) = Prepare(Program([.. _instructions]));
         var request = new ShaderCompileRequest(plan, resources, layout)
         {
-            LocalSizeX = 64, ThreadCountX = 64, WaveSize = 64, HostComputeSubgroup32 = true, HostWave64Supported = false,
+            LocalSizeX = 128, ThreadCountX = 128, WaveSize = 64, HostComputeSubgroup32 = true, HostWave64Supported = false,
         };
 
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);

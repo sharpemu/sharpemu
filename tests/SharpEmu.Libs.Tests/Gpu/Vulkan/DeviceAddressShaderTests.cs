@@ -236,10 +236,12 @@ public sealed partial class DeviceAddressShaderTests(HeadlessVulkanFixture fixtu
     {
         var vulkan = fixture.Vulkan;
         if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
-        var run = new Run(vulkan, PartialWaveCall(WaveCountCallBody()), threadCount: threads, localSize: 64, waveSize: 64,
-            subgroup32: pairedLanes);
-        // Paired lanes run a wave64 in 32 invocations, an emulated wave64 in 64.
-        Assert.Equal(pairedLanes ? 32u : 64u, LocalSizeX(run.Spirv));
+        // Paired lanes run each wave64 of a two-wave group in 32 invocations (a one-wave group is emulated), an emulated
+        // wave64 in 64.
+        var run = new Run(vulkan, PartialWaveCall(WaveCountCallBody()), threadCount: threads, localSize: pairedLanes ? 128u : 64u,
+            waveSize: 64, subgroup32: pairedLanes);
+        Assert.Equal(64u, LocalSizeX(run.Spirv));
+        Assert.Equal(pairedLanes, HasName(run.Spirv, "vccUpperHalf"));
         Assert.True(HasOutlinedBody(run.Spirv));
         Assert.True(HasInstruction(run.Spirv, SpirvOp.GroupNonUniformAny));
         run.Dispatch(GuestBase);
@@ -418,6 +420,10 @@ public sealed partial class DeviceAddressShaderTests(HeadlessVulkanFixture fixtu
     private static uint LocalSizeX(uint[] spirv) =>
         Instructions(spirv).Single(instruction =>
             (instruction[0] & 0xFFFF) == (uint)SpirvOp.ExecutionMode && instruction[2] == 17)[3];
+
+    private static bool HasName(uint[] spirv, string name) =>
+        Instructions(spirv).Any(instruction => (instruction[0] & 0xFFFF) == (uint)SpirvOp.Name &&
+            System.Text.Encoding.ASCII.GetString(System.Runtime.InteropServices.MemoryMarshal.AsBytes(instruction.AsSpan(2))).TrimEnd('\0') == name);
 
     private static byte[] Translate(Gen5ShaderProgram program)
     {
