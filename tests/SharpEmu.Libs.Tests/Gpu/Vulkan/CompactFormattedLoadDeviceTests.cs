@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.ShaderCompiler;
@@ -43,7 +44,6 @@ public sealed class CompactFormattedLoadDeviceTests(HeadlessVulkanFixture fixtur
         var compact = Compile(program, compact: true);
         output.WriteLine($"module: {standard.Spirv.Length} B default, {compact.Spirv.Length} B compact");
         Assert.Contains("decodeTypedElement", System.Text.Encoding.ASCII.GetString(compact.Spirv));
-        Assert.DoesNotContain("decodeTypedElement", System.Text.Encoding.ASCII.GetString(standard.Spirv));
 
         (ulong Base, uint Records, bool SecondPage)[] cases =
         [
@@ -115,6 +115,58 @@ public sealed class CompactFormattedLoadDeviceTests(HeadlessVulkanFixture fixtur
         Assert.True(live > 0 && faulted > 0, "the cases read data and record faults");
         Assert.Equal(0, mismatches);
         Assert.Equal(0, onlyDefault);
+    }
+
+    // In the default lowering a formatted read through a run-time V# reads its element's dwords once: the code looks the
+    // element up in the page table twice (its first dword's page and, when the element crosses a page, its last dword's),
+    // not once for each of two dwords of every component (eight).
+    [Theory]
+    [InlineData("BufferLoadFormatXy", 2u)]
+    [InlineData("BufferLoadFormatD16X", 1u)]
+    [InlineData("BufferLoadFormatXyzw", 4u)]
+    public void DefaultLoweringLooksAFormattedElementUpOncePerPage(string opcode, uint dwords)
+    {
+        static Gen5ShaderProgram Read(string? opcode, uint dwords)
+        {
+            var instructions = new List<Gen5ShaderInstruction>
+            {
+                Vop2(0, "VAddU32", 2, Operand((uint)GuestBase), Gen5Operand.Vector(0)),
+                ReadFirstLane(8, 12, 2),
+                MoveScalar(12, 13, (uint)(GuestBase >> 32)),
+                ScalarLoad(16, 12, 20, count: 4),
+                Vop2(24, "VMulU32U24", 5, Operand(7), Gen5Operand.Vector(0)),
+            };
+            if (opcode is not null)
+                instructions.Add(BufferAccess(32, opcode, 20, dwords: dwords, vectorData: 8, offsetEnabled: true, vectorAddress: 5));
+            instructions.Add(EndProgram(40));
+            return Program(instructions.ToArray());
+        }
+
+        var lookups = PageTableLookups(Compile(Read(opcode, dwords), compact: false).Spirv) -
+            PageTableLookups(Compile(Read(null, 0), compact: false).Spirv);
+        Assert.Equal(2, lookups);
+    }
+
+    // OpAccessChain instructions into the page table block.
+    private static int PageTableLookups(byte[] spirv)
+    {
+        var words = new uint[spirv.Length / sizeof(uint)];
+        Buffer.BlockCopy(spirv, 0, words, 0, spirv.Length);
+        uint table = 0;
+        var chains = new List<uint>();
+        for (var offset = 5; offset < words.Length; offset += checked((int)(words[offset] >> 16)))
+        {
+            var op = (SpirvOp)(words[offset] & 0xFFFF);
+            var length = (int)(words[offset] >> 16);
+            if (op == SpirvOp.Name &&
+                System.Text.Encoding.ASCII.GetString(MemoryMarshal.AsBytes(words.AsSpan(offset + 2, length - 2))).TrimEnd('\0') == "deviceAddressPageTable")
+                table = words[offset + 1];
+            else if (op == SpirvOp.AccessChain)
+                chains.Add(words[offset + 3]);
+        }
+
+        Assert.NotEqual(0u, table);
+        return chains.Count(chain => chain == table);
     }
 
     private sealed record Compiled(ShaderResourcePlan Plan, ShaderCompileRequest Request, byte[] Spirv);

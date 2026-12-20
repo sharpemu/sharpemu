@@ -5404,15 +5404,15 @@ public static partial class Gen5SpirvTranslator
             Action<uint, uint>? store = null,
             bool splitDescriptorFormat = false)
         {
-            if (_compactMemoryAccess && !splitDescriptorFormat)
+            if (!splitDescriptorFormat)
             {
-                var compact = CompactDeviceBufferFormatLoadValues(baseAddress, size, byteAddress, descriptorWord3, componentCount);
+                var element = ElementDeviceBufferFormatLoadValues(baseAddress, size, byteAddress, descriptorWord3, componentCount);
                 for (uint destination = 0; destination < componentCount; destination++)
                 {
-                    store?.Invoke(destination, compact[destination]);
+                    store?.Invoke(destination, element[destination]);
                 }
 
-                return compact;
+                return element;
             }
 
             var unifiedFormat = BitwiseAnd(
@@ -5530,8 +5530,8 @@ public static partial class Gen5SpirvTranslator
                 component == 3 ? Gfx10FormatOne(numberFormat) : UInt(0));
         }
 
-        // A compact program's formatted device-buffer load: the element's dwords are read once, as one range.
-        private uint[] CompactDeviceBufferFormatLoadValues(
+        // A formatted device-buffer load: the element's dwords are read once, as one range.
+        private uint[] ElementDeviceBufferFormatLoadValues(
             uint baseAddress,
             uint size,
             uint byteAddress,

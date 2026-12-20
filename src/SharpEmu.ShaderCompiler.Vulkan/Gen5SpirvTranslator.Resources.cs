@@ -1555,8 +1555,7 @@ public static partial class Gen5SpirvTranslator
             return Load(_uintType, _deviceBufferWordScratch);
         }
 
-        // Consecutive dwords of one buffer element or scalar load in a compact program, each with its own bounds check; a
-        // refused dword reads zero.
+        // Consecutive dwords of one buffer element or scalar load, each with its own bounds check; a refused dword reads zero.
         private uint[] LoadDeviceBufferWords(uint baseAddress, uint size64, uint byteOffset, int count, IReadOnlyList<uint>? allowed = null,
             uint bytesInRange = sizeof(uint))
         {
@@ -1572,7 +1571,86 @@ public static partial class Gen5SpirvTranslator
                 inRange[index] = allowed is null ? fits : LogicalAnd(allowed[index], fits);
             }
 
-            return LoadDeviceDwordRange(address, inRange);
+            return _compactMemoryAccess ? LoadDeviceDwordRange(address, inRange) : LoadBranchedDeviceDwordRange(address, inRange);
+        }
+
+        private readonly List<uint> _deviceRangeWordScratch = [];
+        private uint _deviceRangePageScratch;
+
+        // LoadDeviceDwordRange for a program that is not compact: the dwords on the first dword's page share its page-table
+        // lookup and the others the last dword's, and a page is looked up only when an allowed dword lies on it. An allowed
+        // dword reads as LoadDeviceDword reads it; a refused one reads zero and reports no fault.
+        private uint[] LoadBranchedDeviceDwordRange(uint address64, IReadOnlyList<uint> allowed)
+        {
+            var count = allowed.Count;
+            if (_deviceRangePageScratch == 0)
+            {
+                // Each page's pointer, and its mapped flag in a second ulong (0 = not mapped).
+                _deviceRangePageScratch = _module.AddGlobalVariable(
+                    _module.TypePointer(SpirvStorageClass.Private, _module.TypeArray(_ulongType, 4)), SpirvStorageClass.Private);
+                _module.AddName(_deviceRangePageScratch, "deviceRangePages");
+                _interfaces.Add(_deviceRangePageScratch);
+            }
+
+            while (_deviceRangeWordScratch.Count < count)
+            {
+                var scratch = _module.AddGlobalVariable(_privateUintPointer, SpirvStorageClass.Private, UInt(0));
+                _module.AddName(scratch, $"deviceRangeWord{_deviceRangeWordScratch.Count}");
+                _interfaces.Add(scratch);
+                _deviceRangeWordScratch.Add(scratch);
+            }
+
+            var pageSlot = _module.TypePointer(SpirvStorageClass.Private, _ulongType);
+            uint Slot(uint index) => _module.AddInstruction(SpirvOp.AccessChain, pageSlot, _deviceRangePageScratch, UInt(index));
+
+            // Dword i lies in the first dword's page when pageOffset + 4i < PageSize (as LoadDeviceDwordRange tests it).
+            var pageOffset = Narrow(And64(address64, ULong(DeviceAddressPageSize - 1)));
+            var firstPage = new uint[count];
+            var firstAllowed = allowed[0];
+            var lastAllowed = _module.ConstantBool(false);
+            firstPage[0] = _module.ConstantBool(true);
+            for (var index = 1; index < count; index++)
+            {
+                firstPage[index] = _module.AddInstruction(SpirvOp.ULessThan, _boolType,
+                    pageOffset, UInt((uint)DeviceAddressPageSize - (uint)index * sizeof(uint)));
+                firstAllowed = LogicalOr(firstAllowed, LogicalAnd(allowed[index], firstPage[index]));
+                lastAllowed = LogicalOr(lastAllowed, LogicalAnd(allowed[index], LogicalNot(firstPage[index])));
+            }
+
+            // The last page's pointer is moved back to dword 0, as the first page's is.
+            var lastOffset = ULong((ulong)(count - 1) * sizeof(uint));
+            foreach (var (slot, used, address, back) in new[] { (0u, firstAllowed, address64, 0u), (2u, lastAllowed, IAdd64(address64, lastOffset), lastOffset) })
+            {
+                Store(Slot(slot + 1), ULong(0));
+                if (slot != 0 && count == 1) break;
+                EmitConditional(used, () =>
+                {
+                    var (pointer, mapped) = ResolveDeviceAddress(address);
+                    Store(Slot(slot), back == 0 ? pointer : ISub64(pointer, back));
+                    Store(Slot(slot + 1), _module.AddInstruction(SpirvOp.Select, _ulongType, mapped, ULong(1), ULong(0)));
+                });
+            }
+
+            var values = new uint[count];
+            var pages = new[] { Load(_ulongType, Slot(0)), Load(_ulongType, Slot(2)) };
+            var mappedPages = new[] { Load(_ulongType, Slot(1)), Load(_ulongType, Slot(3)) };
+            for (var index = 0; index < count; index++)
+            {
+                var dword = index;
+                var onFirst = firstPage[dword];
+                var mapped = _module.AddInstruction(SpirvOp.INotEqual, _boolType,
+                    count == 1 ? mappedPages[0] : _module.AddInstruction(SpirvOp.Select, _ulongType, onFirst, mappedPages[0], mappedPages[1]),
+                    ULong(0));
+                var pointer = IAdd64(
+                    count == 1 ? pages[0] : _module.AddInstruction(SpirvOp.Select, _ulongType, onFirst, pages[0], pages[1]),
+                    ULong((ulong)dword * sizeof(uint)));
+                Store(_deviceRangeWordScratch[dword], MissingDeviceWord(allowed[dword]));
+                EmitConditional(LogicalAnd(allowed[dword], mapped), () =>
+                    Store(_deviceRangeWordScratch[dword], LoadPhysicalDword(pointer, false)));
+                values[dword] = Load(_uintType, _deviceRangeWordScratch[dword]);
+            }
+
+            return values;
         }
 
         // Consecutive aligned dwords through the page table, in a compact program. A range of at most 16 dwords lies in one

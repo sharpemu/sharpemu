@@ -93,8 +93,8 @@ public sealed class CompactMemoryAccessPolicyTests
         Assert.Equal(expected, CompactMemoryAccessPolicy.Prefers(Extract(CopyProgram(dwords), userDataCount: 0, stage: stage), threshold));
 
     // Ghost of Yotei's vertex program 5CD169FBB55F026F reads ~130 formatted elements through V#s it loads from memory. The
-    // default lowering decodes every buffer format in line at each load: 3.1 MB of SPIR-V, 20 to 40 s of driver compile
-    // that the draw waits for. Compact access reads each element's dwords once and decodes them in a fraction of that.
+    // default lowering decoded every buffer format in line at each load: 3.1 MB of SPIR-V, 20 to 40 s of driver compile
+    // that the draw waited for. Its page-table branches still make it more than twice the compact lowering.
     [Fact]
     public void VertexProgramOfManyDeviceFormattedLoadsTakesCompactLowering()
     {
@@ -121,13 +121,13 @@ public sealed class CompactMemoryAccessPolicyTests
         Assert.NotNull(layout.Find(DescriptorBindingKind.DeviceAddressFallback));
         var compact = Compile(program, compact: true, ShaderStage.Vertex);
         var standard = Compile(program, compact: false, ShaderStage.Vertex);
-        Assert.True(compact.Length * 4 < standard.Length, $"{compact.Length} compact against {standard.Length} default bytes");
+        Assert.True(compact.Length * 2 < standard.Length, $"{compact.Length} compact against {standard.Length} default bytes");
     }
 
     // Ghost of Yotei's compute program F84BC15C66F7B4DB makes ~128 D16 xyzw and x formatted reads through V#s it loads
-    // from memory: ~240 dwords by destination, below the threshold. Lowered by default (every format decoded at each read),
-    // it became 6.3 MB of SPIR-V that the NVIDIA compiler had not finished after 13 minutes. Each such read costs the default
-    // lowering eight device dwords, so the program takes compact access.
+    // from memory: ~240 dwords by destination, below the threshold. Lowered by default when that decoded every format at
+    // each read, it became 6.3 MB of SPIR-V that the NVIDIA compiler had not finished after 13 minutes. Each such read
+    // counts eight device dwords, so the program takes compact access.
     [Fact]
     public void ComputeProgramOfDeviceFormattedReadsBelowThresholdByDestinationTakesCompactLowering()
     {
@@ -161,7 +161,7 @@ public sealed class CompactMemoryAccessPolicyTests
         Assert.NotNull(layout.Find(DescriptorBindingKind.DeviceAddressFallback));
         var compact = Compile(program, compact: true);
         var standard = Compile(program, compact: false);
-        Assert.True(compact.Length * 4 < standard.Length, $"{compact.Length} compact against {standard.Length} default bytes");
+        Assert.True(compact.Length * 2 < standard.Length, $"{compact.Length} compact against {standard.Length} default bytes");
     }
 
     // Before the policy, a large non-linked compute program received the per-dword branch lowering: every global dword
