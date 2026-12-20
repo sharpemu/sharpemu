@@ -41,18 +41,15 @@ public sealed class HostCompileStallTests
     }
 
     [Fact]
-    public void AnActiveWaitIsReportedUntilItEnds()
+    public void AnActiveWaitHoldsFramesFromItsStart()
     {
         var stall = new HostCompileStall(LongSleep, Grace, enabled: true);
-        Assert.False(stall.TryGetActiveWait(out _));
+        Assert.False(stall.HeldFramesRecently(out _));
 
-        var compile = stall.Begin();
+        using var compile = stall.Begin();
         Thread.Sleep(20);
-        Assert.True(stall.TryGetActiveWait(out var elapsed));
+        Assert.True(stall.HeldFramesRecently(out var elapsed));
         Assert.True(elapsed >= TimeSpan.FromMilliseconds(10), $"elapsed {elapsed.TotalMilliseconds} ms");
-
-        compile.Dispose();
-        Assert.False(stall.TryGetActiveWait(out _));
     }
 
     [Fact]
@@ -62,7 +59,6 @@ public sealed class HostCompileStallTests
         Assert.False(stall.HeldFramesRecently(out _));
 
         stall.Begin().Dispose();
-        Assert.False(stall.TryGetActiveWait(out _));
         Assert.True(stall.HeldFramesRecently(out _));
 
         Thread.Sleep(Grace + TimeSpan.FromMilliseconds(50));
@@ -70,11 +66,11 @@ public sealed class HostCompileStallTests
     }
 
     [Fact]
-    public void ADisabledGateReportsNoActiveWait()
+    public void ADisabledGateHoldsNoFrames()
     {
         var stall = new HostCompileStall(LongSleep, Grace, enabled: false);
         using var compile = stall.Begin();
-        Assert.False(stall.TryGetActiveWait(out _));
+        Assert.False(stall.HeldFramesRecently(out _));
     }
 
     [Fact]

@@ -64,21 +64,6 @@ internal sealed class HostCompileStall(TimeSpan longSleep, TimeSpan grace, bool 
         return new Scope(this);
     }
 
-    public bool TryGetActiveWait(out TimeSpan elapsed)
-    {
-        lock (_gate)
-        {
-            if (_active == 0)
-            {
-                elapsed = default;
-                return false;
-            }
-
-            elapsed = Stopwatch.GetElapsedTime(_joinedStart);
-            return true;
-        }
-    }
-
     // Whether the host holds frames, or did within the grace. A stall can be many short waits, with moments between them in
     // which none is active; one look at such a moment must not take the stall for over.
     public bool HeldFramesRecently(out TimeSpan elapsed)

@@ -253,6 +253,11 @@ public sealed class GpuTilerTests : IClassFixture<HeadlessVulkanFixture>
         harness.AssertNoValidationMessages();
     }
 
+    // The source byte a block-expanding detile reads for a tiled offset: every element of a 256-byte block
+    // takes the value of the block's first element, byte for byte (the CPU reference of the tiler shader).
+    private static ulong ExpandedSourceOffset(ulong offset, uint bytesPerElement) =>
+        (offset & ~(ulong)(GpuTiler.ExpandBlockBytes - 1)) + offset % bytesPerElement;
+
     [Theory]
     [InlineData(1u)]
     [InlineData(2u)]
@@ -265,8 +270,8 @@ public sealed class GpuTilerTests : IClassFixture<HeadlessVulkanFixture>
         {
             for (ulong offset = block * 256; offset < (block + 1) * 256; offset++)
             {
-                Assert.Equal(block * 256 + offset % bytes, GpuTiler.ExpandedSourceOffset(offset, bytes));
-                Assert.True(GpuTiler.ExpandedSourceOffset(offset, bytes) < block * 256 + bytes);
+                Assert.Equal(block * 256 + offset % bytes, ExpandedSourceOffset(offset, bytes));
+                Assert.True(ExpandedSourceOffset(offset, bytes) < block * 256 + bytes);
             }
         }
     }
@@ -311,7 +316,7 @@ public sealed class GpuTilerTests : IClassFixture<HeadlessVulkanFixture>
             var expanded = new byte[tilerCase.Tiled.Length];
             for (var index = 0; index < expanded.Length; index++)
             {
-                expanded[index] = tilerCase.Tiled[GpuTiler.ExpandedSourceOffset((ulong)index, transfer.BytesPerElement)];
+                expanded[index] = tilerCase.Tiled[ExpandedSourceOffset((ulong)index, transfer.BytesPerElement)];
             }
 
             var transfers = new[] { transfer };

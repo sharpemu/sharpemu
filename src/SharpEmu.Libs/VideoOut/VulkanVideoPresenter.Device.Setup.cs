@@ -647,8 +647,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 DebugUtilsMessageSeverityFlagsEXT.WarningBitExt => "[VULKAN][WARN]",
                 _ => "[VULKAN][INFO]",
             };
-            var messageId = SilkMarshal.PtrToString((nint)callbackData->PMessageIdName) ?? "unnamed";
-            Console.Error.WriteLine($"{prefix} [{messageId}] {message}");
+            Console.Error.WriteLine($"{prefix} {message}");
 
             if (severity == DebugUtilsMessageSeverityFlagsEXT.ErrorBitExt &&
                 message is not null &&
@@ -1424,8 +1423,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var supportsBufferInt64Atomics = vulkan12Features.ShaderBufferInt64Atomics;
             _nativeFloat16Conversions &= vulkan12Features.ShaderFloat16;
             _supportsFmaFloat16 &= _nativeFloat16Conversions;
-            Console.Error.WriteLine($"[LOADER][INFO] Vulkan native f16 conversions: {(_nativeFloat16Conversions ? "on" : "off")}, " +
-                $"f16 fma: {(_supportsFmaFloat16 ? "on" : "off")}");
+            Console.Error.WriteLine($"[LOADER][INFO] Vulkan native f16 conversions: {(_nativeFloat16Conversions ? "on" : "off")}");
             _supportsShaderLayer = vulkan12Features.ShaderOutputLayer;
             _supportsShaderViewportIndex = vulkan12Features.ShaderOutputViewportIndex;
             _supportsSamplerFilterMinmax = vulkan12Features.SamplerFilterMinmax;

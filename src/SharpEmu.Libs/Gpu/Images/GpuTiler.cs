@@ -503,11 +503,6 @@ public sealed unsafe class GpuTiler : IDisposable
 
     public const uint ExpandBlockBytes = 256;
 
-    // The source byte a block-expanding detile reads for a tiled offset: every element of a 256-byte block
-    // takes the value of the block's first element, byte for byte.
-    public static ulong ExpandedSourceOffset(ulong offset, uint bytesPerElement) =>
-        (offset & ~(ulong)(ExpandBlockBytes - 1)) + offset % bytesPerElement;
-
     // Block expansion masks the source offset relative to the transfer, so the transfer must start on a block
     // boundary and cover whole blocks.
     public static bool CanExpandBlocks(in TileTransfer transfer) =>
