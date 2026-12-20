@@ -907,8 +907,8 @@ public sealed partial class GuestImageCache
     // A dispatch zeroed the ZMask of every dword of these bytes in place (AGC's masked fill; Ghost of Yotei clears the HTile
     // of its shadow maps so, RenderExecutor.DecodeHtileDepthClear). Over the whole HTile of a depth surface without stencil
     // that is a depth clear: the cache keeps no per-tile HTile state, so it records the clear for the next depth-target bind
-    // as a write-only clear does. A fill of part of the HTile (one layer of several) is not taken, nor one of a surface with
-    // stencil.
+    // as a write-only clear does, and replaces a masked clear still pending there (as ClearMetadata does). A fill of part of
+    // the HTile (one layer of several) is not taken, nor one of a surface with stencil.
     public bool ClearRewrittenHtile(ulong address, ulong size)
     {
         if (SubmissionScheduler.ReadOnlyThread)
@@ -924,6 +924,8 @@ public sealed partial class GuestImageCache
         }
 
         RecordMetadataEvent("htile-rewrite-clear", address, size);
+        _maskedHtileDepthClears.Remove(address);
+        found.MaskedDepthClear = false;
         found.ClearMask = uint.MaxValue;
         NoteMetadataChange(address, clearOnly: true);
         return true;

@@ -63,6 +63,36 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    // A rewrite clear is the newest clear of the HTile whether or not a masked clear was pending before it: a later write
+    // of the HTile's bytes (the rewrite's own words reaching guest memory) treats it the same either way.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RewrittenHtile_ClearOutlivesAMaskedClearPendingBeforeIt(bool maskedBefore)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var metadataAddress = address + 0x10000;
+        var depth = AsDepthTarget(LinearRequest(address + 0x4000, 4, Format.D32Sfloat,
+            GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 4, 1), Format.D32Sfloat);
+        depth.Description.Metadata.Kind = MetadataKind.Htile;
+        depth.Description.Metadata.Range = new GuestSpan(metadataAddress, 0x100);
+        depth.Description.HtileClearMask = 0;
+        var depthIdentifier = harness.Acquire(ref depth);
+        harness.Worker.Run(() => harness.Images.AcquireDepthTargetView(depthIdentifier, depth));
+        if (maskedBefore)
+        {
+            harness.Images.NoteMaskedHtileDepthClear(metadataAddress, 0x100, 1f);
+            Assert.True(harness.Images.IsMetadataCleared(metadataAddress, 0));
+        }
+
+        Assert.True(harness.Images.ClearRewrittenHtile(metadataAddress, 0x100));
+        harness.Images.NoteMetadataBytesWritten(metadataAddress, sizeof(uint));
+        Assert.True(harness.Images.IsMetadataCleared(metadataAddress, 0));
+        harness.Shutdown();
+    }
+
     [Theory]
     [InlineData(0x10000ul)]
     [InlineData(0x200000ul)]
