@@ -599,6 +599,40 @@ public sealed partial class GuestImageCacheTests
         return request;
     }
 
+    // A publication refused when a depth read replaces the image (here a raw write after the GPU's, so the image's bytes
+    // are not the newest) is not owed any more: the image is released with its schedule, and guest memory keeps its bytes.
+    [Fact]
+    public void ScheduledReadback_RefusedBeforeADepthReplacementPublishesNothingLater()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var imageAddress = address + 0x6000;
+        harness.Write(imageAddress, Bytes(0x11111111u, 0x22222222u));
+        harness.Images.SetLinearReadback(true);
+        var request = AsStorage(LinearRequest(imageAddress, 8, Format.R32Sfloat, GuestPixelFormat.Bits32Float,
+            GuestImageType.Color2D, new Extent3D(2, 1, 1), 1, 4, 1));
+        var colorIdentifier = harness.Acquire(ref request);
+        Assert.True(harness.Worker.Run(() => harness.Images.TryClearImageFromBuffer(imageAddress, 8, 0x3f000000u)));
+        harness.Worker.Run(() => harness.Image(colorIdentifier).MarkRawWriteAfterGpuWrite());
+        Assert.True(harness.Images.IsReadbackScheduled(colorIdentifier));
+
+        var depth = LinearRequest(imageAddress, 8, Format.D32Sfloat, GuestPixelFormat.Bits32Float,
+            GuestImageType.Color2D, new Extent3D(2, 1, 1), 1, 4, 1);
+        depth.View = depth.View with { Aspect = ImageAspectFlags.DepthBit };
+        var depthIdentifier = harness.Find(ref depth);
+        Assert.NotEqual(colorIdentifier, depthIdentifier);
+        Assert.False(harness.Images.Contains(colorIdentifier));
+        Assert.False(harness.Images.IsReadbackScheduled(depthIdentifier));
+
+        harness.Worker.Run(() => harness.Images.FlushScheduledReadbacks());
+        harness.Finish();
+        harness.Images.SetLinearReadback(false);
+
+        Assert.Equal(Bytes(0x11111111u, 0x22222222u), harness.Read(imageAddress, 8));
+        harness.Shutdown();
+    }
+
     [Fact]
     public void LinearDepthReadback_PreservesPaddingAndStencil()
     {
