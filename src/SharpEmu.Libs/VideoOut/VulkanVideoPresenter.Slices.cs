@@ -246,7 +246,7 @@ internal static unsafe partial class VulkanVideoPresenter
     }
 
     private readonly record struct SliceArenaRead(ulong Address, long Sequence, long GpuVersion, long PublicationOrdinal,
-        long StoredPages, bool Texel, int CopyOffset, int CopySize);
+        long StoredPages, bool Texel, SliceArenaReservation Reservation, int CopyOffset, int CopySize);
 
     private sealed class SliceRequests
     {
@@ -255,9 +255,11 @@ internal static unsafe partial class VulkanVideoPresenter
         private const int MinimumArenaCopyBytes = 4096;
         private byte[] _arenaCopies = [];
 
+        public int ArenaCopyEnd => ArenaReads is { Count: > 0 } reads ? reads[^1].CopyOffset + reads[^1].CopySize : 0;
+
         public Span<byte> ArenaCopySpace(int size, out int offset)
         {
-            offset = ArenaReads is { Count: > 0 } reads ? reads[^1].CopyOffset + reads[^1].CopySize : 0;
+            offset = ArenaCopyEnd;
             var needed = offset + size;
             if (_arenaCopies.Length < needed)
             {
@@ -270,7 +272,8 @@ internal static unsafe partial class VulkanVideoPresenter
             return _arenaCopies.AsSpan(offset, size);
         }
 
-        public ReadOnlySpan<byte> ArenaCopy(in SliceArenaRead read) => _arenaCopies.AsSpan(read.CopyOffset, read.CopySize);
+        public ReadOnlySpan<byte> ArenaCopy(in SliceArenaRead read) =>
+            read.CopySize != 0 ? _arenaCopies.AsSpan(read.CopyOffset, read.CopySize) : read.Reservation.Destination;
 
         private void ReturnArenaCopies()
         {
@@ -1233,7 +1236,7 @@ internal static unsafe partial class VulkanVideoPresenter
             foreach (var read in reads)
             {
                 var address = read.Address;
-                var size = (ulong)read.CopySize;
+                var size = read.Reservation.Size;
                 var publicationsChanged = read.PublicationOrdinal != publicationOrdinal &&
                     _guestPublications.AddedSince(address, size, read.PublicationOrdinal);
                 // The copy was taken of pages without a reported store, and a page that had one keeps it, so only a new page
@@ -1930,13 +1933,15 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
                 else if (_arena!.TryReserve(size, _bufferCache.StreamOffsetAlignment, out var reservation))
                 {
-                    var copied = Requests.ArenaCopySpace((int)size, out var copyOffset);
+                    var hostCopy = _bufferCache.EverGpuWritten(address, size);
+                    var copyOffset = Requests.ArenaCopyEnd;
+                    var copied = hostCopy ? Requests.ArenaCopySpace((int)size, out copyOffset) : reservation.Destination;
                     if (thread.ReadOverlayBefore(address, copied, _itemSequence))
                     {
-                        copied.CopyTo(reservation.Destination);
+                        if (hostCopy) copied.CopyTo(reservation.Destination);
                         _arena.Commit(in reservation);
                         (Requests.ArenaReads ??= []).Add(new SliceArenaRead(address, _itemSequence, gpuVersion,
-                            publicationOrdinal, storedPages, isTexelBuffer, copyOffset, (int)size));
+                            publicationOrdinal, storedPages, isTexelBuffer, reservation, copyOffset, hostCopy ? (int)size : 0));
                         _streamCopies.Increment();
                         _preparationStreamCopied = true;
                         return (reservation.Chunk.Buffer, reservation.Offset, (size + 3) & ~3UL);
