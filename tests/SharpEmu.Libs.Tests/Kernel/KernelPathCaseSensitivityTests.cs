@@ -64,6 +64,23 @@ public sealed class KernelPathCaseSensitivityTests : IDisposable
     }
 
     [Fact]
+    public void Stat_FindsWhatWasCreatedThroughADoubledSlash()
+    {
+        Environment.SetEnvironmentVariable("SHARPEMU_HOSTAPP_DIR", _tempRoot);
+        try
+        {
+            var name = $"made_{Guid.NewGuid():N}";
+            Assert.Equal(-1, PosixStat($"/hostapp/{name}"));
+            Assert.Equal(0, PosixMkdir($"//hostapp/{name}"));
+            Assert.Equal(0, PosixStat($"/hostapp/{name}"));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("SHARPEMU_HOSTAPP_DIR", null);
+        }
+    }
+
+    [Fact]
     public void AprResolve_DistinctlyCasedHostFilesReportTheirOwnSizes()
     {
         if (!HostFsIsCaseSensitive())
@@ -116,14 +133,20 @@ public sealed class KernelPathCaseSensitivityTests : IDisposable
         return !File.Exists(Path.Combine(_tempRoot, name.ToUpperInvariant() + ".TMP"));
     }
 
-    private static int PosixStat(string guestPath)
+    private static int PosixStat(string guestPath) =>
+        CallWithPath(KernelMemoryCompatExports.PosixStat, guestPath, StatAddress);
+
+    private static int PosixMkdir(string guestPath) =>
+        CallWithPath(KernelMemoryCompatExports.PosixMkdir, guestPath, 0x1FF);
+
+    private static int CallWithPath(Func<CpuContext, int> function, string guestPath, ulong secondArgument)
     {
         var memory = new FakeCpuMemory(MemoryBase, 0x1000);
         var context = new CpuContext(memory, Generation.Gen5);
         memory.WriteCString(PathAddress, guestPath);
         context[CpuRegister.Rdi] = PathAddress;
-        context[CpuRegister.Rsi] = StatAddress;
-        return KernelMemoryCompatExports.PosixStat(context);
+        context[CpuRegister.Rsi] = secondArgument;
+        return function(context);
     }
 
     private static ulong AprResolveSize(string guestPath)

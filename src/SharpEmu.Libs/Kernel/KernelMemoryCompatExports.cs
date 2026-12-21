@@ -5357,7 +5357,7 @@ public static partial class KernelMemoryCompatExports
             return guestPath;
         }
 
-        guestPath = ApplyGuestWorkingDirectory(guestPath);
+        guestPath = CollapseLeadingSlashes(ApplyGuestWorkingDirectory(guestPath));
 
         var roots = RootConfigurationToken();
         if (_resolvedGuestPaths.TryGetValue(guestPath, out var memoized) &&
@@ -8133,9 +8133,13 @@ public static partial class KernelMemoryCompatExports
         return IsReadOnlyGuestStatPath(normalized) ? normalized : null;
     }
 
+    // Several slashes at the start of a path are the same as one.
+    private static string CollapseLeadingSlashes(string guestPath) =>
+        guestPath.StartsWith("//", StringComparison.Ordinal) ? "/" + guestPath.TrimStart('/') : guestPath;
+
     private static string? NormalizeGuestStatCachePath(string guestPath)
     {
-        var normalized = guestPath.Replace('\\', '/').TrimEnd('/');
+        var normalized = CollapseLeadingSlashes(guestPath).Replace('\\', '/').TrimEnd('/');
         if (normalized.Length == 0)
         {
             return null;
