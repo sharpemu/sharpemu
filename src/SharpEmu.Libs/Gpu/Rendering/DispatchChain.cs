@@ -227,7 +227,9 @@ internal sealed class DispatchChain
             return;
         }
 
-        if (program.Bindings?.Find(DescriptorBindingKind.GlobalDataShare) is not null)
+        // Consecutive dispatches of programs whose LDS is in device memory use the same slots (LocalDataShareSpill).
+        if (program.Bindings?.Find(DescriptorBindingKind.GlobalDataShare) is not null ||
+            program.Bindings?.Find(DescriptorBindingKind.LocalDataShareSpill) is not null)
         {
             _recordConservative = true;
             _recordUnknownAccesses = true;

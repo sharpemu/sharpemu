@@ -129,8 +129,58 @@ public sealed partial class GuestImageCacheTests
         Assert.True(harness.Images.Contains(exactId));
         Assert.True(harness.Image(exactId).IsGpuModified);
         Assert.False(harness.Image(exactFloatId).IsBufferModified);
-        Assert.False(harness.Image(exactFloatId).IsGpuModified);
+        // The float alias copies the GPU-owned contents of the same-layout integer image.
+        Assert.True(harness.Image(exactFloatId).IsGpuModified);
         Assert.Equal(Bytes(0x3f234567u), harness.ReadImageBytes(harness.Image(exactFloatId)));
+        harness.Shutdown();
+    }
+
+    // One surface read through two formats of the same layout is two cache images. The one
+    // used next copies the newer GPU contents of the other, which guest memory does not hold.
+    [Fact]
+    public void SameLayoutAlias_ReadsTheNewerGpuContentsOfTheOtherFormat()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        harness.Write(address + 0x4000, Bytes(0x11111111u));
+        var integer = Color32(address + 0x4000);
+        var integerId = harness.Acquire(ref integer, exactFormat: true);
+        Assert.True(harness.Worker.Run(() => harness.Images.TryClearImageFromBuffer(address + 0x4000, 4, 0xaabbccddu)));
+
+        var floating = LinearRequest(address + 0x4000, 4, Format.R32Sfloat, GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 4, 1);
+        var floatingId = harness.Acquire(ref floating, exactFormat: true);
+
+        Assert.NotEqual(integerId, floatingId);
+        Assert.Equal(Bytes(0xaabbccddu), harness.ReadImageBytes(harness.Image(floatingId)));
+        Assert.Equal(Bytes(0x11111111u), harness.Read(address + 0x4000, 4));
+        harness.Shutdown();
+    }
+
+    // An alias already holding the newest contents is not copied again.
+    [Fact]
+    public void SameLayoutAlias_DoesNotCopyContentsItAlreadyHolds()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        harness.Write(address + 0x4000, Bytes(0x11111111u));
+        var integer = Color32(address + 0x4000);
+        var integerId = harness.Acquire(ref integer, exactFormat: true);
+        Assert.True(harness.Worker.Run(() => harness.Images.TryClearImageFromBuffer(address + 0x4000, 4, 0xaabbccddu)));
+        var floating = LinearRequest(address + 0x4000, 4, Format.R32Sfloat, GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 4, 1);
+        var floatingId = harness.Acquire(ref floating, exactFormat: true);
+        var floatingContents = harness.Image(floatingId).ContentSequence;
+        var integerContents = harness.Image(integerId).ContentSequence;
+
+        var again = integer;
+        Assert.Equal(integerId, harness.Acquire(ref again, exactFormat: true));
+        var floatingAgain = floating;
+        Assert.Equal(floatingId, harness.Acquire(ref floatingAgain, exactFormat: true));
+
+        Assert.Equal(integerContents, harness.Image(integerId).ContentSequence);
+        Assert.Equal(floatingContents, harness.Image(floatingId).ContentSequence);
+        Assert.Equal(integerContents, floatingContents);
         harness.Shutdown();
     }
 
@@ -519,6 +569,155 @@ public sealed partial class GuestImageCacheTests
         Assert.Equal(0x11111111u, harness.ReadUInt32(address + 0x3FFC));
         harness.Shutdown();
     }
+
+    // A texture made from guest memory before an image of another shape draws into that memory (a transient heap:
+    // Ghost of Yotei's upscaler samples R16F 1080p memory that its dynamic-resolution R8 targets draw each frame)
+    // reads what the GPU wrote there since, frame after frame, as unified memory shows it.
+    [Fact]
+    public unsafe void ATextureOverMemoryAnImageOfAnotherShapeDrawsLater_ReadsEachNewerWrite()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var texture = LinearRequest(address, 0x4000, Format.R32Uint, GuestPixelFormat.Bits32UInt, GuestImageType.Color2D, new Extent3D(128, 32, 1), 1, 4, 1);
+        var textureId = harness.Acquire(ref texture);
+        Assert.All(harness.ReadImageBytes(harness.Image(textureId)).Chunk(4), word => Assert.Equal(Bytes(0u), word));
+
+        var target = AsColorTarget(LinearRequest(address, 0x4000, Format.R32Uint, GuestPixelFormat.Bits32UInt, GuestImageType.Color2D, new Extent3D(64, 64, 1), 1, 4, 1));
+        var targetId = harness.Acquire(ref target);
+        Assert.NotEqual(textureId, targetId);
+        foreach (var value in new[] { 0x11111111u, 0x22222222u })
+        {
+            harness.Worker.Run(() =>
+            {
+                var image = harness.Image(targetId);
+                var command = new CommandBuffer(harness.Scheduler.Current.Handle);
+                image.Transition(AccessFlags.TransferWriteBit, null, command);
+                var range = new ImageSubresourceRange(ImageAspectFlags.ColorBit, 0, 1, 0, 1);
+                var clear = new ClearColorValue { Uint32_0 = value, Uint32_1 = value, Uint32_2 = value, Uint32_3 = value };
+                _vulkan.Vk.CmdClearColorImage(command, image.Backing.Handle, ImageLayout.General, &clear, 1, &range);
+                harness.Images.MarkGpuWritten(targetId);
+            });
+
+            var again = texture;
+            Assert.Equal(textureId, harness.Acquire(ref again));
+            Assert.All(harness.ReadImageBytes(harness.Image(textureId)).Chunk(4), word => Assert.Equal(Bytes(value), word));
+        }
+
+        harness.Shutdown();
+    }
+
+    // The same texture bound again by a memoized shader stage, which reuses the acquired view unless the cache says
+    // the texture changed: an image of another shape that drew into its memory since is such a change.
+    [Fact]
+    public unsafe void AMemoizedTextureOverMemoryAnImageOfAnotherShapeDrawsLater_ReadsEachNewerWrite()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var texture = LinearRequest(address, 0x4000, Format.R32Uint, GuestPixelFormat.Bits32UInt, GuestImageType.Color2D, new Extent3D(128, 32, 1), 1, 4, 1);
+        var textureId = harness.Acquire(ref texture);
+        var target = AsColorTarget(LinearRequest(address, 0x4000, Format.R32Uint, GuestPixelFormat.Bits32UInt, GuestImageType.Color2D, new Extent3D(64, 64, 1), 1, 4, 1));
+        var targetId = harness.Acquire(ref target);
+        Assert.NotEqual(textureId, targetId);
+        foreach (var value in new[] { 0x11111111u, 0x22222222u })
+        {
+            ClearColor(harness, targetId, value);
+            ReuseOrAcquireTexture(harness, textureId, texture);
+            Assert.All(harness.ReadImageBytes(harness.Image(textureId)).Chunk(4), word => Assert.Equal(Bytes(value), word));
+        }
+
+        harness.Shutdown();
+    }
+
+    // The other image may share the texture's extent and pitch and differ only in texel size (Ghost of Yotei's upscaler
+    // samples an R16F 1080p texture over the memory of an R8 1080p target): its bytes are still laid out differently.
+    [Fact]
+    public void AMemoizedTextureOverATargetOfAnotherTexelSize_ReadsEachNewerWrite()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var texture = LinearRequest(address, 0x1000, Format.R16Uint, GuestPixelFormat.Bits16UInt, GuestImageType.Color2D, new Extent3D(64, 32, 1), 1, 2, 1);
+        var textureId = harness.Acquire(ref texture);
+        var target = AsColorTarget(LinearRequest(address, 0x800, Format.R8Uint, GuestPixelFormat.Bits8UInt, GuestImageType.Color2D, new Extent3D(64, 32, 1), 1, 1, 1));
+        var targetId = harness.Acquire(ref target);
+        Assert.NotEqual(textureId, targetId);
+        foreach (var value in new[] { 0x11u, 0x22u })
+        {
+            ClearColor(harness, targetId, value);
+            ReuseOrAcquireTexture(harness, textureId, texture);
+            // The target's 64-byte rows land 256 bytes apart (its linear row alignment); the texture shows them there.
+            var bytes = harness.ReadImageBytes(harness.Image(textureId));
+            for (var row = 0; row < 16; row++)
+            {
+                Assert.All(bytes.Skip(row * 256).Take(64), b => Assert.Equal((byte)value, b));
+            }
+        }
+
+        harness.Shutdown();
+    }
+
+    // A dynamic-resolution title draws one surface at alternating sizes, each its own image, and samples the size of
+    // the moment. A size that already exists takes the shared rectangle of the newer size as a new one does, instead
+    // of the contents from the last time the title used that size (Ghost of Yotei's temporal passes when moving).
+    [Fact]
+    public void AnExistingSizeOfASurfaceReadAfterAnotherSizeDrew_TakesTheNewerSharedRectangle()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x30000, ReadWrite);
+        var large = AsColorTarget(LinearRequest(address, 0x10, Format.R32Uint, GuestPixelFormat.Bits32UInt, GuestImageType.Color2D, new Extent3D(4, 1, 1), 1, 4, 1));
+        var largeId = harness.Acquire(ref large);
+        ClearColor(harness, largeId, 0x11111111u);
+
+        var small = large;
+        small.Description.Data = new GuestSpan(address, 0x8);
+        small.Description.Extent = new Extent3D(2, 1, 1);
+        small.Description.Pitch = 2;
+        small.Description.MipLayout[0] = new MipLevelLayout { Offset = 0, Size = 0x8, Pitch = 2, Height = 1 };
+        var smallId = harness.Acquire(ref small);
+        Assert.NotEqual(largeId, smallId);
+        ClearColor(harness, smallId, 0x33333333u);
+        var sampled = small;
+        sampled.Role = ImageRole.Texture;
+        sampled.View = sampled.View with { Usage = ImageUsageFlags.SampledBit };
+        Assert.Equal(smallId, harness.Acquire(ref sampled));
+        Assert.Equal(Bytes(0x33333333u, 0x33333333u), harness.ReadImageBytes(harness.Image(smallId)));
+
+        var largeAgain = large;
+        Assert.Equal(largeId, harness.Acquire(ref largeAgain));
+        ClearColor(harness, largeId, 0x22222222u);
+        ReuseOrAcquireTexture(harness, smallId, sampled);
+        Assert.Equal(Bytes(0x22222222u, 0x22222222u), harness.ReadImageBytes(harness.Image(smallId)));
+
+        var sampledAgain = sampled;
+        Assert.Equal(smallId, harness.Acquire(ref sampledAgain));
+        Assert.Equal(Bytes(0x22222222u, 0x22222222u), harness.ReadImageBytes(harness.Image(smallId)));
+        harness.Shutdown();
+    }
+
+    // As the presenter binds a memoized stage's texture: the acquired view is reused when the cache allows it.
+    private static void ReuseOrAcquireTexture(CacheHarness harness, ResourceSlotIdentifier imageIdentifier, ImageRequest request) =>
+        harness.Worker.Run(() =>
+        {
+            if (!harness.Images.TryReuseAcquired(imageIdentifier, harness.Image(imageIdentifier).Backing.Handle.Handle))
+            {
+                harness.Images.AcquireTextureView(imageIdentifier, request);
+            }
+        });
+
+    private unsafe void ClearColor(CacheHarness harness, ResourceSlotIdentifier imageIdentifier, uint value) =>
+        harness.Worker.Run(() =>
+        {
+            var image = harness.Image(imageIdentifier);
+            var command = new CommandBuffer(harness.Scheduler.Current.Handle);
+            image.Transition(AccessFlags.TransferWriteBit, null, command);
+            var range = new ImageSubresourceRange(ImageAspectFlags.ColorBit, 0, 1, 0, 1);
+            var clear = new ClearColorValue { Uint32_0 = value, Uint32_1 = value, Uint32_2 = value, Uint32_3 = value };
+            _vulkan.Vk.CmdClearColorImage(command, image.Backing.Handle, ImageLayout.General, &clear, 1, &range);
+            harness.Images.MarkGpuWritten(imageIdentifier);
+        });
 
     [Fact]
     public void FullColorClear_SkipsSourceBufferAndRetainsWriteObservation()

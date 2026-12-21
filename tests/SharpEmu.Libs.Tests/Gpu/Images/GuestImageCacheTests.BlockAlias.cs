@@ -115,6 +115,136 @@ public sealed partial class GuestImageCacheTests
         Assert.True(harness.Image(aliasId).Description.IsBlock);
     }
 
+    // One layer of the array, after the first, seen through an uncompressed view of its blocks (a GPU texture encoder writes
+    // each face of a BC6H probe cube array this way). The view lies inside the array, so it is a view of the array's layer.
+    private static ImageRequest BlockAliasLayer(ulong address, uint layer) =>
+        LinearRequest(address + layer * BlockImageBytes, BlockImageBytes, Format.R16G16B16A16Uint, GuestPixelFormat.Bits16_16_16_16UInt,
+            GuestImageType.Color2D, new Extent3D(16, 16, 1), 1, 8, 1);
+
+    [Fact]
+    public void FindImage_AnUncompressedViewOfALaterLayerOfACompressedArrayViewsThatLayer()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var compressed = CompressedArray(address);
+        var compressedId = harness.Acquire(ref compressed);
+
+        var alias = BlockAliasLayer(address, 2);
+        var aliasId = harness.Acquire(ref alias);
+
+        Assert.Equal(compressedId, aliasId);
+        Assert.Equal(2u, alias.View.BaseLayer);
+        Assert.Equal(Format.R16G16B16A16Uint, alias.View.Format);
+        harness.Shutdown();
+    }
+
+    // The view of the first layer starts where the array does; one layer of it is still that layer of the array, as a view
+    // of any later layer is.
+    [Fact]
+    public void FindImage_AnUncompressedViewOfTheFirstLayerOfACompressedArrayViewsThatLayer()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var compressed = CompressedArray(address);
+        var compressedId = harness.Acquire(ref compressed);
+
+        var alias = BlockAliasLayer(address, 0);
+        var aliasId = harness.Acquire(ref alias);
+
+        Assert.Equal(compressedId, aliasId);
+        Assert.Equal(0u, alias.View.BaseLayer);
+        Assert.Equal(Format.R16G16B16A16Uint, alias.View.Format);
+        harness.Shutdown();
+    }
+
+    // A compressed image cannot be drawn into: a colour target over the blocks of one of its layers keeps its own image.
+    [Fact]
+    public void FindImage_AColorTargetOverTheBlocksOfALayerOfACompressedArrayIsItsOwnImage()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var compressed = CompressedArray(address);
+        var compressedId = harness.Acquire(ref compressed);
+
+        var target = AsColorTarget(BlockAliasLayer(address, 2));
+        var targetId = harness.Acquire(ref target);
+
+        Assert.NotEqual(compressedId, targetId);
+        Assert.False(harness.Image(targetId).Description.IsBlock);
+        Assert.Equal(new Extent3D(16, 16, 1), harness.Image(targetId).Description.Extent);
+        var array = CompressedArray(address);
+        Assert.Equal(compressedId, harness.Find(ref array));
+        Assert.True(harness.Image(compressedId).Description.IsBlock);
+        harness.Shutdown();
+    }
+
+    // The encoder writes the blocks through a storage view. Without storage usage on the compressed image the write keeps
+    // its own image (the separate image the view had before), so the storage view never names an image that cannot store.
+    [Fact]
+    public void FindImage_AStorageViewOfALaterLayerOfACompressedArrayWritesTheArrayWhenItCanStore()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var compressed = CompressedArray(address);
+        var compressedId = harness.Acquire(ref compressed);
+        var canStore = (harness.Image(compressedId).Backing.Usage & ImageUsageFlags.StorageBit) != 0;
+
+        var alias = AsStorage(BlockAliasLayer(address, 3));
+        var aliasId = harness.Acquire(ref alias);
+
+        Assert.Equal(canStore, compressedId == aliasId);
+        if (canStore) Assert.Equal(3u, alias.View.BaseLayer);
+        harness.Shutdown();
+    }
+
+    // The 32x32 level of the chain (8x8 blocks) seen through an uncompressed view: the view is of that level.
+    [Fact]
+    public void FindImage_AnUncompressedViewOfASmallerLevelOfACompressedChainViewsThatLevel()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var texture = MippedCompressedTexture(address);
+        var textureId = harness.Acquire(ref texture);
+
+        var alias = LinearRequest(address, PaddedMipBytes, Format.R16G16B16A16Uint, GuestPixelFormat.Bits16_16_16_16UInt,
+            GuestImageType.Color2D, new Extent3D(8, 8, 1), 1, 8, 1);
+        var aliasId = harness.Acquire(ref alias);
+
+        Assert.Equal(textureId, aliasId);
+        Assert.Equal(1u, alias.View.BaseLevel);
+        harness.Shutdown();
+    }
+
+    // The other order: the encoder's view of a layer was written before the array is requested. The array starts with the
+    // written blocks in that layer, and the view's image goes.
+    [Fact]
+    public void FindImage_ACompressedArrayOverAGpuWrittenViewOfOneOfItsLayersTakesTheBlocks()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var blocks = Enumerable.Range(0, (int)BlockImageBytes).Select(index => (byte)(index * 11 + 1)).ToArray();
+        harness.Write(address + 2 * BlockImageBytes, blocks);
+        var alias = BlockAliasLayer(address, 2);
+        var aliasId = harness.Acquire(ref alias);
+        harness.MarkGpuWritten(aliasId);
+
+        var compressed = CompressedArray(address);
+        var compressedId = harness.Acquire(ref compressed);
+
+        Assert.Equal(new[] { compressedId }, harness.Images.FindImagesInRangeForTest(address, BlockImageBytes * BlockArrayLayers, pageOverlap: false));
+        Assert.True(harness.Image(compressedId).Description.IsBlock);
+        Assert.True(harness.Image(compressedId).IsGpuModified);
+        var layers = harness.ReadImageBytes(harness.Image(compressedId));
+        Assert.Equal(blocks, layers[(int)(2 * BlockImageBytes)..(int)(3 * BlockImageBytes)]);
+        harness.Shutdown();
+    }
+
     [Fact]
     public void SliceColorTargetLookup_LeavesCompressedBackingReplacementToTheRenderThread()
     {

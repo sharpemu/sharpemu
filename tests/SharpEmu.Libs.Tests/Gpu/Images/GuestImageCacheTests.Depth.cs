@@ -54,6 +54,85 @@ public sealed unsafe partial class GuestImageCacheTests
         Assert.Equal(replacement.Description.Extent, harness.Image(replacementAssociation).Description.Extent);
     }
 
+    // A depth with a stencil proxy of its own can become another depth's proxy. Its list of proxies goes with it all the
+    // same: an entry that stayed would never be read again, as a later image in the slot has another identifier.
+    [Fact]
+    public void DeletingADepthThatBecameAProxyDropsItsProxyList()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x40000, ReadWrite);
+        ImageRequest Depth(ulong data, ulong stencil)
+        {
+            var request = AsDepthTarget(LinearRequest(data, 4, Format.R32Sfloat, GuestPixelFormat.Bits32Float,
+                GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 4, 1), Format.D32SfloatS8Uint);
+            request.Description.Stencil = new GuestSpan(stencil, 4);
+            request.View = request.View with { Aspect = ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit };
+            return request;
+        }
+
+        var first = Depth(address, address + 0x10000);
+        var second = Depth(address + 0x20000, address + 0x30000);
+        var firstIdentifier = harness.Find(ref first);
+        var secondIdentifier = harness.Find(ref second);
+        harness.Worker.Run(() => harness.Images.AssociateStencilForTest(firstIdentifier, first.Description.Stencil));
+        var lists = (System.Collections.IDictionary)typeof(GuestImageCache)
+            .GetField("_stencilProxiesByDepth", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .GetValue(harness.Images)!;
+        Assert.True(lists.Contains(firstIdentifier));
+
+        harness.Worker.Run(() =>
+        {
+            var depth = harness.Image(firstIdentifier);
+            depth.AssociateDepth(secondIdentifier);
+            depth.ClearGpuModified();
+            harness.Images.DeleteImageForTest(firstIdentifier);
+        });
+
+        Assert.False(lists.Contains(firstIdentifier));
+        harness.Shutdown();
+    }
+
+    // A deleted depth finds its stencil proxies without looking at every image the cache holds (Ghost of Yotei's village
+    // holds thousands and deletes images every frame); the proxy goes with the depth.
+    [Fact]
+    public void DeletingADepthLooksOnlyAtItsOwnStencilProxies()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x40000, ReadWrite);
+        var stencilAddress = address + 0x10000;
+        for (var i = 0; i < 32; i++)
+        {
+            var other = LinearRequest(address + 0x20000 + (ulong)i * 0x100, 4, Format.R32Uint, GuestPixelFormat.Bits32UInt,
+                GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 4, 1);
+            harness.Acquire(ref other);
+        }
+
+        var depth = AsDepthTarget(LinearRequest(address, 4, Format.R32Sfloat, GuestPixelFormat.Bits32Float,
+            GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 4, 1), Format.D32SfloatS8Uint);
+        depth.Description.Stencil = new GuestSpan(stencilAddress, 4);
+        depth.View = depth.View with { Aspect = ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit };
+        var depthIdentifier = harness.Find(ref depth);
+        harness.Worker.Run(() => harness.Images.AssociateStencilForTest(depthIdentifier, depth.Description.Stencil));
+        var proxy = harness.Image(harness.ProxyAt(stencilAddress, 4));
+        Assert.Equal(depthIdentifier, proxy.DepthOwner);
+
+        var visits = 0;
+        harness.Images.StencilProxyVisitForTest = () => visits++;
+        harness.Worker.Run(() =>
+        {
+            harness.Image(depthIdentifier).ClearGpuModified();
+            harness.Images.DeleteImageForTest(depthIdentifier);
+        });
+
+        Assert.False(proxy.DepthOwner.IsValid);
+        Assert.False(proxy.Registered);
+        // One look at the one proxy when the planes' buffers are prepared, one when the depth is deleted.
+        Assert.InRange(visits, 1, 2);
+        harness.Shutdown();
+    }
+
     [Fact]
     public void ADepthTargetOverTheStencilPlaneOfAnother_StaysUsable()
     {
@@ -136,6 +215,41 @@ public sealed unsafe partial class GuestImageCacheTests
         _vulkan.AssertNoValidationMessages();
     }
 
+    // A plane whose image cannot take the aspect's copy (here: two layers under a one-layer depth) leaves the depth like
+    // any released proxy: its own bytes predate the aspect's writes, so it is not GPU-written and reloads guest memory.
+    [Fact]
+    public void AColorTargetOverAStencilPlaneItCannotCopy_ReloadsGuestMemory()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var stencilAddress = address + 0x10000;
+        byte[] guest = [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11];
+        harness.Write(stencilAddress, guest);
+        var color = AsColorTarget(LinearRequest(stencilAddress, 8, Format.R8Uint, GuestPixelFormat.Bits8UInt,
+            GuestImageType.Color2D, new Extent3D(4, 1, 1), 2, 1, 1));
+        var colorId = harness.Acquire(ref color);
+
+        var depth = AsDepthTarget(LinearRequest(address, 16, Format.R32Sfloat, GuestPixelFormat.Bits32Float,
+            GuestImageType.Color2D, new Extent3D(4, 1, 1), 1, 4, 1), Format.D32SfloatS8Uint);
+        depth.Description.Stencil = new GuestSpan(stencilAddress, 8);
+        depth.View = depth.View with { Aspect = ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit };
+        var depthId = harness.Acquire(ref depth);
+        harness.Worker.Run(() => harness.Images.MarkGpuWritten(depthId));
+        Assert.Equal(depthId, harness.Image(colorId).DepthOwner);
+        Assert.True(harness.Image(colorId).IsGpuModified);
+
+        // The lookup gives the plane back. Nothing it holds is GPU-written (the view's acquire marks the coming draw).
+        Assert.Equal(colorId, harness.Find(ref color));
+        var plane = harness.Image(colorId);
+        Assert.False(plane.DepthOwner.IsValid);
+        Assert.False(plane.IsGpuModified);
+        Assert.Equal(colorId, harness.Acquire(ref color));
+        // Layer 0 (LinearRequest lays out one level of the whole range, so only its first layer maps to guest bytes).
+        Assert.Equal(guest[..4], harness.ReadImageBytes(plane)[..4]);
+        harness.Shutdown();
+    }
+
     [Fact]
     public void StencilAssociation_ReleasesFormerImageWriteProtection()
     {
@@ -215,9 +329,21 @@ public sealed unsafe partial class GuestImageCacheTests
         }
 
         Assert.Equal(protectionCalls, views.Log.Count(operation => operation == FailingHostViews.Op.ChangeAccess));
-        Assert.Equal(HostPageProtection.ReadOnly, harness.Protection(stencilAddress));
-        harness.Write(stencilAddress, [0x05, 0x06, 0x07, 0x08]);
-        Assert.True(harness.WriteFault(stencilAddress));
+        // A new depth owner took the plane from the old one, which wrote it back through the buffer cache:
+        // the buffer owns the GPU-written bytes and the page faults on any guest access.
+        Assert.Equal(changeDepthOwner ? HostPageProtection.NoAccess : HostPageProtection.ReadOnly, harness.Protection(stencilAddress));
+        if (changeDepthOwner)
+        {
+            // The fault publishes the buffer's bytes over guest memory, so it comes before the store.
+            Assert.True(harness.WriteFault(stencilAddress));
+            harness.Write(stencilAddress, [0x05, 0x06, 0x07, 0x08]);
+        }
+        else
+        {
+            harness.Write(stencilAddress, [0x05, 0x06, 0x07, 0x08]);
+            Assert.True(harness.WriteFault(stencilAddress));
+        }
+
         Assert.False(record.IsWatched);
         Assert.True(record.IsDefinitelyCpuDirty);
         Assert.Equal(depthIdentifier, harness.Acquire(ref depth));

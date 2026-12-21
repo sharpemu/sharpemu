@@ -139,6 +139,9 @@ internal sealed unsafe class LayoutComputeRunner : IDisposable
                 var info = new ComputePipelineCreateInfo
                 {
                     SType = StructureType.ComputePipelineCreateInfo,
+                    // As the presenter does: a program whose LDS is in device memory may run in chunks at a group base.
+                    Flags = request.Bindings.Find(DescriptorBindingKind.LocalDataShareSpill) is not null
+                        ? PipelineCreateFlags.CreateDispatchBaseBit : 0,
                     Stage = stage,
                     Layout = _pipelineLayout,
                 };
@@ -233,7 +236,8 @@ internal sealed unsafe class LayoutComputeRunner : IDisposable
         ulong[]? callTargets = null,
         uint[]? bufferStrides = null,
         IReadOnlyList<uint[]>? imageDescriptors = null,
-        uint[]? tessellationData = null, IReadOnlyList<uint[]>? samplerDescriptors = null, IReadOnlyList<uint[]>? bufferDescriptors = null)
+        uint[]? tessellationData = null, IReadOnlyList<uint[]>? samplerDescriptors = null, IReadOnlyList<uint[]>? bufferDescriptors = null,
+        IReadOnlyList<LocalDataShareSpill.Chunk>? chunks = null)
     {
         var vk = _harness.Vk;
         var device = _harness.Device.Device;
@@ -465,6 +469,26 @@ internal sealed unsafe class LayoutComputeRunner : IDisposable
                 throw new InvalidOperationException("The mesh extension is unavailable.");
             drawMesh(command, groupsX, groupsY, groupsZ);
             vk.CmdEndRendering(command);
+        }
+        else if (chunks is not null)
+        {
+            // As RenderRecorder.DispatchLocalDataShareSpill: each chunk after the first waits for the one before.
+            for (var index = 0; index < chunks.Count; index++)
+            {
+                if (index != 0)
+                {
+                    var between = new MemoryBarrier2
+                    {
+                        SType = StructureType.MemoryBarrier2,
+                        SrcAccessMask = AccessFlags2.ShaderReadBit | AccessFlags2.ShaderWriteBit,
+                        DstAccessMask = AccessFlags2.ShaderReadBit | AccessFlags2.ShaderWriteBit,
+                    };
+                    VulkanSynchronization.PipelineBarrier(vk, command, PipelineStages, PipelineStages, 0, 1, &between, 0, null, 0, null);
+                }
+
+                var chunk = chunks[index];
+                vk.CmdDispatchBase(command, chunk.BaseX, chunk.BaseY, chunk.BaseZ, chunk.GroupsX, chunk.GroupsY, chunk.GroupsZ);
+            }
         }
         else vk.CmdDispatch(command, groupsX, groupsY, groupsZ);
         var after = new MemoryBarrier2

@@ -330,13 +330,22 @@ public static partial class KernelMemoryCompatExports
                 else GuestGpuMemoryHook.NoteUnmapped(region.Address, region.Length);
             }
         }
-        foreach (var region in regions)
+        // Mappings that follow each other go in one host call: their views (one view may hold several mappings, see
+        // TryMapDirectGroup) are then each unmapped once instead of cut once per mapping.
+        for (var index = 0; index < regions.Length;)
         {
-            if (region.IsReserved)
+            if (regions[index].IsReserved)
+            {
+                index++;
                 continue;
+            }
+            var first = index;
+            var end = regions[index].Address + regions[index].Length;
+            while (++index < regions.Length && !regions[index].IsReserved && regions[index].Address == end)
+                end += regions[index].Length;
             bool unmapped;
             using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.KernelUnmapBackingCall))
-                unmapped = space.TryUnmapBacked(region.Address, region.Length);
+                unmapped = space.TryUnmapBacked(regions[first].Address, end - regions[first].Address);
             if (!unmapped)
             {
                 using var rollbackProfile = GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.KernelUnmapRollback);
@@ -344,7 +353,8 @@ public static partial class KernelMemoryCompatExports
                 RestoreGpuMappings(regions);
                 return false;
             }
-            removed.Add(region);
+            for (var part = first; part < index; part++)
+                removed.Add(regions[part]);
         }
         return true;
     }
@@ -537,8 +547,10 @@ public static partial class KernelMemoryCompatExports
         // race a GPU read and unregisters nothing. It runs here instead of queueing behind the GPU
         // worker, which during loading is busy compiling pipelines: Demon's Souls spent seconds per
         // reservation waiting for a queue slot while the change itself took a millisecond.
-        if (onlyAddsOutsideGpuMemory?.Invoke() == true)
-            return RunDirectMappingTransaction(transaction);
+        // The check and the transaction hold the mapping lock together: a mapping placed between them (a batch on the
+        // GPU worker) could otherwise give the GPU a range the transaction then replaces.
+        if (onlyAddsOutsideGpuMemory is not null && TryRunNewMappings(onlyAddsOutsideGpuMemory, transaction, out var direct))
+            return direct;
 
         var result = MemoryFault;
         memory.RunMappingChange(() =>

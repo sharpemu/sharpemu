@@ -25,10 +25,10 @@ public static partial class Gen5SpirvTranslator
         private uint LocalDataSlotBase(uint group) => IAdd64(TessellationPointer(Gen5TessellationData.LocalDataRingAddress),
             Widen(_module.AddInstruction(SpirvOp.IMul, _uintType, group, TessellationWord(Gen5TessellationData.LocalDataSlotBytes))));
 
-        private uint LocalDataRingPointer(uint addressWithOffset)
+        private uint LocalDataRingPointer(uint dwordIndex)
         {
             var slotDwords = ShiftRightLogical(TessellationWord(Gen5TessellationData.LocalDataSlotBytes), UInt(2));
-            var index = BitwiseAnd(ShiftRightLogical(addressWithOffset, UInt(2)),
+            var index = BitwiseAnd(dwordIndex,
                 _module.AddInstruction(SpirvOp.ISub, _uintType, slotDwords, UInt(1)));
             var pointer = DeviceWordPointer(IAdd64(Load(_ulongType, _ldsRingBase), Widen(ShiftLeftLogical(index, UInt(2)))));
             _alignedPointers.Add(pointer);

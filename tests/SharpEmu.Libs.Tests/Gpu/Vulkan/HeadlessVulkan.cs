@@ -78,6 +78,10 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
     // ShaderCompileRequest.NativeFloat16Conversions are available.
     public bool NativeFloat16Conversions { get; private init; }
 
+    // As on the presenter's device: VK_KHR_shader_fma shaderFmaFloat16 with NativeFloat16Conversions
+    // (ShaderCompileRequest.SupportsFmaFloat16).
+    public bool SupportsFmaFloat16 { get; private init; }
+
     // As on the presenter's device: shaderRoundingModeRTEFloat32 (ShaderCompileRequest.ShaderRoundingModeRteFloat32Supported).
     public bool ShaderRoundingModeRteFloat32 { get; private init; }
 
@@ -399,6 +403,14 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             floatControls.ShaderDenormPreserveFloat16 && floatControls.ShaderSignedZeroInfNanPreserveFloat16 &&
             floatControls.RoundingModeIndependence == ShaderFloatControlsIndependence.IndependenceAll &&
             floatControls.DenormBehaviorIndependence == ShaderFloatControlsIndependence.IndependenceAll;
+        const string shaderFmaExtension = "VK_KHR_shader_fma";
+        var shaderFmaFeatures = new PhysicalDeviceShaderFmaFeaturesKHR { SType = StructureType.PhysicalDeviceShaderFmaFeaturesKhr };
+        if (nativeFloat16 && HasDeviceExtensions(vk, physical, [shaderFmaExtension]))
+        {
+            var query = new PhysicalDeviceFeatures2 { SType = StructureType.PhysicalDeviceFeatures2, PNext = &shaderFmaFeatures };
+            vk.GetPhysicalDeviceFeatures2(physical, &query);
+        }
+        var fmaFloat16 = nativeFloat16 && (bool)shaderFmaFeatures.ShaderFmaFloat16;
         const string pipelineLibraryExtension = "VK_KHR_pipeline_library";
         const string graphicsPipelineLibraryExtension = "VK_EXT_graphics_pipeline_library";
         var graphicsPipelineLibraryFeatures = new PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT
@@ -531,6 +543,16 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             };
             vulkan13Features.PNext = &float16Features;
         }
+        if (fmaFloat16)
+        {
+            shaderFmaFeatures = new PhysicalDeviceShaderFmaFeaturesKHR
+            {
+                SType = StructureType.PhysicalDeviceShaderFmaFeaturesKhr,
+                ShaderFmaFloat16 = true,
+                PNext = vulkan13Features.PNext,
+            };
+            vulkan13Features.PNext = &shaderFmaFeatures;
+        }
         var robustBufferAccess2 = (bool)robustness2Features.RobustBufferAccess2 && baseFeatures.RobustBufferAccess;
         var indexing = new PhysicalDeviceDescriptorIndexingFeatures { SType = StructureType.PhysicalDeviceDescriptorIndexingFeatures };
         if (bindlessHeap)
@@ -589,6 +611,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             extensionNames.Add(meshExtension);
         }
         if (imageAtomicInt64) extensionNames.Add(imageAtomicInt64Extension);
+        if (fmaFloat16) extensionNames.Add(shaderFmaExtension);
         if (robustBufferAccess2 || nullDescriptor) extensionNames.Add(robustness2Extension);
         if (graphicsPipelineLibrary)
         {
@@ -683,6 +706,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             RobustBufferAccess2 = robustBufferAccess2,
             SupportsNullDescriptor = nullDescriptor,
             NativeFloat16Conversions = nativeFloat16,
+            SupportsFmaFloat16 = fmaFloat16,
             ShaderRoundingModeRteFloat32 = floatControls.ShaderRoundingModeRtefloat32,
             SamplerFilterMinmax = samplerFilterMinmax,
         };
@@ -755,6 +779,8 @@ internal sealed class LoggingTickDevice : IGpuTickDevice
 
     public ulong TimelineHandle => _inner.TimelineHandle;
 
+    public ulong[] LastSubmitWaitTicks { get; private set; } = [];
+
     public string[] Log
     {
         get
@@ -786,6 +812,7 @@ internal sealed class LoggingTickDevice : IGpuTickDevice
 
     public bool TrySubmit(ReadOnlySpan<nint> buffers, SubmitBundle bundle, out string failure)
     {
+        LastSubmitWaitTicks = bundle.WaitTicks.AsSpan(0, bundle.WaitCount).ToArray();
         for (var i = 0; i < bundle.SignalCount; i++)
         {
             if (bundle.SignalSemaphores[i] == TimelineHandle)

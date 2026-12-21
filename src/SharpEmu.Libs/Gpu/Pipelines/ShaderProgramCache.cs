@@ -186,6 +186,7 @@ internal sealed class ProgramSourceEntry
     public BoundedFill? BoundedFill { get; init; }
     public HtileMaskShader? HtileMaskShader { get; init; }
     public BoundedCopy? BoundedCopy { get; init; }
+    public HtileMaskedFill? HtileMaskedFill { get; init; }
     public bool StoresUniformValues { get; init; }
     public EmbeddedVertexFetchPlan? EmbeddedFetch { get; init; }
     public ShaderVertexInput[] VertexInputs { get; init; } = [];
@@ -742,8 +743,9 @@ internal sealed partial class ShaderProgramCache
         using (GuestClockHold.Scope.Begin())
         using (HostCompileStall.Shared.Begin())
         {
-            // A failed link or translation is reported by the next resolve, as it is without the wait.
-            _ = Task.WaitAny(work);
+            // A failed link or translation is reported by the next resolve, as it is without the wait. On the window's
+            // thread the window keeps reading its messages meanwhile.
+            HostWindowPump.Wait(work);
         }
 
         var waited = System.Diagnostics.Stopwatch.GetTimestamp() - started;
@@ -909,10 +911,11 @@ internal sealed partial class ShaderProgramCache
                 }
 
                 if (!materialized &&
-                    (materializationFailure is ResourceMaterializationFailure.IncompatibleImageCandidates or ResourceMaterializationFailure.ImageCapacityExceeded ||
+                    (materializationFailure is ResourceMaterializationFailure.IncompatibleImageCandidates or ResourceMaterializationFailure.ImageCapacityExceeded
+                        or ResourceMaterializationFailure.OversizedImageTable ||
                      materializedPlan.IndirectImages.Count != 0) &&
                     preparation is null && PreferHeapRecords(source, options, entry,
-                        materializationFailure is ResourceMaterializationFailure.IncompatibleImageCandidates or ResourceMaterializationFailure.ImageCapacityExceeded
+                        materializationFailure is ResourceMaterializationFailure.IncompatibleImageCandidates or ResourceMaterializationFailure.ImageCapacityExceeded or ResourceMaterializationFailure.OversizedImageTable
                             ? "its image table selects more images than a draw can bind"
                             : "its image table cannot be enumerated on the host"))
                 {
@@ -924,7 +927,7 @@ internal sealed partial class ShaderProgramCache
                         out materializationFailure, captureIndirectImageFailure);
                 }
 
-                if (!materialized && materializationFailure == ResourceMaterializationFailure.IncompatibleImageCandidates &&
+                if (!materialized && materializationFailure is ResourceMaterializationFailure.IncompatibleImageCandidates or ResourceMaterializationFailure.OversizedImageTable &&
                     !entry.Plan.NullIncompatibleImageCandidates)
                 {
                     // No heap record serves the table, and an image of another kind cannot share its binding. That image
@@ -971,7 +974,8 @@ internal sealed partial class ShaderProgramCache
                     }
 
                     var message = $"The shader resources could not be materialized: stage={source.Label} hash=0x{source.Hash:X16} shader=0x{source.Address:X16} reason={materializationFailure} trail={ResourceMaterializer.FailureTrail()}.";
-                    if (materializationFailure is ResourceMaterializationFailure.IncompatibleImageCandidates or ResourceMaterializationFailure.ImageCapacityExceeded)
+                    if (materializationFailure is ResourceMaterializationFailure.IncompatibleImageCandidates or ResourceMaterializationFailure.ImageCapacityExceeded
+                        or ResourceMaterializationFailure.OversizedImageTable)
                         throw new ShaderProgramRejectedException(message);
                     throw SubmissionScheduler.Fatal(message);
                 }
@@ -1782,6 +1786,7 @@ internal sealed partial class ShaderProgramCache
                     state.Add(output.ExportTarget);
                     state.Add(output.Index);
                     state.Add(output.DualSourceAlpha ? 1u : 0u);
+                    state.Add((uint)output.ObjectId);
                 }
                 if (options.PixelPerPixelSampleInputs) state.Add(PerPixelSampleInputsIdentity);
                 if (options.PixelSampleZeroState != 0)
@@ -1823,8 +1828,9 @@ internal sealed partial class ShaderProgramCache
     }
 
     private ShaderResourcePlan ExtractPlan(ShaderSource source, StageCompileOptions options, Gen5ShaderProgram program,
-        EmbeddedVertexFetchPlan? fetch, bool preferHeapRecords, bool dumpPlanning) =>
-        ShaderResourcePlan.Extract(program, source.Stage, source.Hash, source.UserDataBase, (uint)source.UserData.Length,
+        EmbeddedVertexFetchPlan? fetch, bool preferHeapRecords, bool dumpPlanning)
+    {
+        var plan = ShaderResourcePlan.Extract(program, source.Stage, source.Hash, source.UserDataBase, (uint)source.UserData.Length,
             fetch?.Loads.Select(load => load.Pc).ToHashSet(),
             beforeResourceTracking: dumpPlanning ? resourcePlan => ShaderPlanningDump.WriteGraph(source, resourcePlan) : null,
             // Resource planning must use the guest wave size of shader compilation.
@@ -1841,6 +1847,10 @@ internal sealed partial class ShaderProgramCache
             normalizeImageDescriptor: ImageNormalizer(source.Registered.Frontend),
             imageNormalizationVersion: source.Registered.Frontend?.ImageNormalizationVersion,
             preferHeapRecords: preferHeapRecords);
+        // An image table too large to enumerate is replanned with heap records (see PreferHeapRecords) before it reads as null.
+        plan.ReplanOversizedImageTables = _host.SupportsBindlessHeap;
+        return plan;
+    }
 
     // Whether this draw's indexed image layout differs from the first one the program used; the first draw records its own.
     private static bool IndexedLayoutChanged(ProgramSourceEntry entry, ResourceSpecialization specialization)
@@ -1974,6 +1984,7 @@ internal sealed partial class ShaderProgramCache
             BoundedFill = source.Stage == ShaderStage.Compute ? BoundedFillDetector.Detect(program) : null,
             HtileMaskShader = source.Stage == ShaderStage.Compute && source.Registered.Frontend is null ? HtileMaskShader.Detect(program) : null,
             BoundedCopy = source.Stage == ShaderStage.Compute ? BoundedFillDetector.DetectCopy(program, source.Hash) : null,
+            HtileMaskedFill = source.Stage == ShaderStage.Compute ? HtileMaskedFillDetector.Detect(program) : null,
             StoresUniformValues = source.Stage == ShaderStage.Compute && GuardedStoreDetector.StoresOnlyUniformValues(program),
             EmbeddedFetch = fetch,
             VertexInputs = vertexInputs,
@@ -2149,6 +2160,7 @@ internal sealed partial class ShaderProgramCache
         var bufferInt64Atomics = _host.BufferInt64AtomicsEnabled;
         var robustBufferAccess2 = _host.RobustBufferAccess2Enabled;
         var nativeFloat16 = _host.NativeFloat16Conversions;
+        var fmaFloat16 = _host.SupportsFmaFloat16;
         var subgroupVotesAsBallots = _host.SubgroupVotesAsBallots;
         var nonUniformImages = _host.NonUniformSampledImageIndexingEnabled;
         var roundingModeRte = _host.ShaderRoundingModeRteFloat32Supported;
@@ -2161,12 +2173,13 @@ internal sealed partial class ShaderProgramCache
         {
             var resources = ResourceMaterializer.ApplyTo(plan, specialization);
             var layout = AllocateLayout(program, plan, resources, userDataBase, userDataCount, pushDataCursor, info.DispatchThreadDimensions,
-                usesBufferLengths: usesBufferLengths, usesTessellationData: usesTessellationData, tableBlocks: tableBlocks);
+                usesBufferLengths: usesBufferLengths, usesTessellationData: usesTessellationData, tableBlocks: tableBlocks,
+                usesLocalDataShareSpill: SpillsLocalDataShare(info, tessellationHull, _host.MaxComputeSharedMemoryBytes, wave64Native, subgroup32));
             var request = BuildComputeRequest(plan, resources, layout, info, systemRegisters, sharedInt64Atomics, execGuardElision,
                 signedZeroInfNanPreserve, wave64Native, subgroup32, imageInt64Atomics, bufferInt64Atomics: bufferInt64Atomics,
                 robustBufferAccess2: robustBufferAccess2, nativeFloat16Conversions: nativeFloat16, tessellationHull: tessellationHull,
                 maxComputeSharedMemoryBytes: _host.MaxComputeSharedMemoryBytes, subgroupVotesAsBallots: subgroupVotesAsBallots,
-                nonUniformSampledImageIndexing: nonUniformImages, roundingModeRteFloat32: roundingModeRte);
+                nonUniformSampledImageIndexing: nonUniformImages, roundingModeRteFloat32: roundingModeRte, fmaFloat16: fmaFloat16);
             var translated = TranslationDiskCache.TryTranslate(compiler, request,
                 TranslationDiskCache.Key(key, userDataBase, specialization, pushDataCursor, request), out var compiled, out var error);
             return new DeferredTranslation(resources, layout, request, translated, compiled, error);
@@ -2228,7 +2241,11 @@ internal sealed partial class ShaderProgramCache
                     usesMeshDrawParameters: source.Stage == ShaderStage.Mesh, pushDataAtTop: PushDataAtTop(source.Stage),
                     tableBlocks: source.Stage == ShaderStage.Compute ? UsesComputeTableBlock(plan, _host.TableBlocks) : UsesTableBlocks(_host, source.Stage),
                     usesBufferLengths: source.Registered.Frontend?.RequiresExplicitBufferLengths ?? false,
-                    usesTessellationData: options.Tessellation is not null || options.TessellationHull is not null);
+                    usesTessellationData: options.Tessellation is not null || options.TessellationHull is not null,
+                    usesObjectId: source.Stage == ShaderStage.Pixel && options.PixelOutputs.Any(static output => output.ObjectId != Gen5PixelObjectId.None),
+                    usesLocalDataShareSpill: source.Stage == ShaderStage.Compute &&
+                        SpillsLocalDataShare(options.ComputeInfo!, options.TessellationHull, _host.MaxComputeSharedMemoryBytes,
+                            _host.ComputeWave64SubgroupNative, _host.ComputeRunsOn32LaneSubgroups(options.ComputeInfo!)));
             }
             catch (ResourcePlanException exception)
             {
@@ -2522,6 +2539,7 @@ internal sealed partial class ShaderProgramCache
             ShaderRoundingModeRteFloat32Supported = host.ShaderRoundingModeRteFloat32Supported,
             RobustBufferAccess2 = host.RobustBufferAccess2Enabled,
             NativeFloat16Conversions = host.NativeFloat16Conversions,
+            SupportsFmaFloat16 = host.SupportsFmaFloat16,
             SubgroupVotesAsBallots = host.SubgroupVotesAsBallots,
             RequiredVertexOutputCount = options.RequiredVertexOutputCount,
             PackedParameterMask = options.PackedParameterMask,
@@ -2591,6 +2609,7 @@ internal sealed partial class ShaderProgramCache
             SupportsNonUniformSampledImageIndexing = host.NonUniformSampledImageIndexingEnabled,
             RobustBufferAccess2 = host.RobustBufferAccess2Enabled,
             NativeFloat16Conversions = host.NativeFloat16Conversions,
+            SupportsFmaFloat16 = host.SupportsFmaFloat16,
             SubgroupVotesAsBallots = host.SubgroupVotesAsBallots,
             RequiredVertexOutputCount = options.RequiredVertexOutputCount,
             PositionExportControl = info.Geometry.PositionExportControl,
@@ -2637,6 +2656,7 @@ internal sealed partial class ShaderProgramCache
             ShaderRoundingModeRteFloat32Supported = host.ShaderRoundingModeRteFloat32Supported,
             RobustBufferAccess2 = host.RobustBufferAccess2Enabled,
             NativeFloat16Conversions = host.NativeFloat16Conversions,
+            SupportsFmaFloat16 = host.SupportsFmaFloat16,
             SubgroupVotesAsBallots = host.SubgroupVotesAsBallots,
             PixelOutputs = options.PixelOutputs,
             PixelDepthExportEnable = info.DepthExportEnable,
@@ -2689,7 +2709,7 @@ internal sealed partial class ShaderProgramCache
                     _host.ComputeRunsOn32LaneSubgroups(options.ComputeInfo!), imageInt64Atomics, shaderDeviceClock,
                     bufferInt64Atomics, _host.RobustBufferAccess2Enabled, _host.NativeFloat16Conversions, options.TessellationHull,
                     _host.MaxComputeSharedMemoryBytes, _host.SubgroupVotesAsBallots, _host.NonUniformSampledImageIndexingEnabled,
-                    _host.ShaderRoundingModeRteFloat32Supported);
+                    _host.ShaderRoundingModeRteFloat32Supported, _host.SupportsFmaFloat16);
         }
     }
 
@@ -2699,7 +2719,8 @@ internal sealed partial class ShaderProgramCache
 
     private static BindingLayout AllocateLayout(Gen5ShaderProgram program, ShaderResourcePlan plan, SpecializedResourceInfo resources,
         uint userDataBase, uint userDataCount, uint pushDataCursor, bool usesDispatchThreadLimits, bool usesMeshDrawParameters = false,
-        bool pushDataAtTop = false, bool usesBufferLengths = false, bool usesTessellationData = false, bool tableBlocks = false) =>
+        bool pushDataAtTop = false, bool usesBufferLengths = false, bool usesTessellationData = false, bool tableBlocks = false,
+        bool usesObjectId = false, bool usesLocalDataShareSpill = false) =>
         BindingLayout.Allocate(
             resources.Info,
             BindingLayout.CollectUserDataRegisters(program, userDataBase, userDataCount, plan.Graph.ExcludedUserDataRegisters),
@@ -2713,7 +2734,16 @@ internal sealed partial class ShaderProgramCache
             callTargetCount: BindingLayout.CountCallTargets(program),
             pushDataAtTop: pushDataAtTop,
             usesBufferLengths: usesBufferLengths,
-            usesTessellationData: usesTessellationData, tableBlock: tableBlocks);
+            usesTessellationData: usesTessellationData, tableBlock: tableBlocks, usesObjectId: usesObjectId,
+            usesLocalDataShareSpill: usesLocalDataShareSpill);
+
+    // A compute program whose LDS does not fit the device's shared memory, beside the wave exchange words the translator adds
+    // there, keeps it in device memory (LocalDataShareSpill). A merged hull program keeps its LDS ring path.
+    private static bool SpillsLocalDataShare(ComputeInputInfo info, Gen5TessellationHullInfo? tessellationHull,
+        uint maxComputeSharedMemoryBytes, bool hostWave64Supported, bool hostComputeSubgroup32) =>
+        tessellationHull is null && ShaderCompiler.Vulkan.Gen5SpirvTranslator.ComputeLdsSpills(info.LocalDataShareDwords, info.WaveSize,
+            (ulong)Math.Max(info.ThreadsX, 1) * Math.Max(info.ThreadsY, 1) * Math.Max(info.ThreadsZ, 1),
+            hostWave64Supported, hostComputeSubgroup32, maxComputeSharedMemoryBytes);
 
     private static ShaderCompileRequest BuildComputeRequest(ShaderResourcePlan plan, SpecializedResourceInfo resources, BindingLayout layout,
         ComputeInputInfo info, Gen5ComputeSystemRegisters? systemRegisters, bool sharedInt64Atomics, bool execGuardElision,
@@ -2721,7 +2751,7 @@ internal sealed partial class ShaderProgramCache
         bool imageInt64Atomics = false, bool shaderDeviceClock = false, bool bufferInt64Atomics = false,
         bool robustBufferAccess2 = false, bool nativeFloat16Conversions = false, Gen5TessellationHullInfo? tessellationHull = null,
         uint maxComputeSharedMemoryBytes = ShaderCompileRequest.OfflineComputeSharedMemoryBytes, bool subgroupVotesAsBallots = false,
-        bool nonUniformSampledImageIndexing = false, bool roundingModeRteFloat32 = false) =>
+        bool nonUniformSampledImageIndexing = false, bool roundingModeRteFloat32 = false, bool fmaFloat16 = false) =>
         new(plan, resources, layout)
         {
             WaveSize = info.WaveSize,
@@ -2743,6 +2773,7 @@ internal sealed partial class ShaderProgramCache
             ShaderRoundingModeRteFloat32Supported = roundingModeRteFloat32,
             RobustBufferAccess2 = robustBufferAccess2,
             NativeFloat16Conversions = nativeFloat16Conversions,
+            SupportsFmaFloat16 = fmaFloat16,
             SubgroupVotesAsBallots = subgroupVotesAsBallots,
             ComputeSystemRegisters = systemRegisters,
             LocalDataShareDwords = info.LocalDataShareDwords,
@@ -2758,7 +2789,7 @@ internal sealed partial class ShaderProgramCache
         StableImageDescriptorLimits stableImageLimits = default, bool bufferInt64Atomics = false, bool robustBufferAccess2 = false,
         bool nativeFloat16Conversions = false, bool tableBlocks = false, Func<ulong, IShaderFrontend?>? frontendOf = null,
         uint maxComputeSharedMemoryBytes = ShaderCompileRequest.OfflineComputeSharedMemoryBytes, bool subgroupVotesAsBallots = false,
-        bool nonUniformSampledImageIndexing = false, bool roundingModeRteFloat32 = false)
+        bool nonUniformSampledImageIndexing = false, bool roundingModeRteFloat32 = false, bool fmaFloat16 = false)
     {
         compiled = null;
         layout = null;
@@ -2814,12 +2845,14 @@ internal sealed partial class ShaderProgramCache
             var resources = ResourceMaterializer.ApplyTo(plan, specialization);
             layout = AllocateLayout(program, plan, resources, record.UserDataBase, record.UserDataCount, record.PushDataCursor,
                 record.Info.DispatchThreadDimensions, usesBufferLengths: frontend?.RequiresExplicitBufferLengths ?? false,
-                tableBlocks: UsesComputeTableBlock(plan, tableBlocks));
+                tableBlocks: UsesComputeTableBlock(plan, tableBlocks), usesLocalDataShareSpill: SpillsLocalDataShare(record.Info, null, maxComputeSharedMemoryBytes,
+                    hostWave64Supported, hostComputeSubgroup32));
             var request = BuildComputeRequest(plan, resources, layout, record.Info, record.SystemRegisters,
                 sharedInt64Atomics, execGuardElision, signedZeroInfNanPreserve, hostWave64Supported, hostComputeSubgroup32,
                 imageInt64Atomics, shaderDeviceClock, bufferInt64Atomics, robustBufferAccess2, nativeFloat16Conversions,
                 maxComputeSharedMemoryBytes: maxComputeSharedMemoryBytes, subgroupVotesAsBallots: subgroupVotesAsBallots,
-                nonUniformSampledImageIndexing: nonUniformSampledImageIndexing, roundingModeRteFloat32: roundingModeRteFloat32);
+                nonUniformSampledImageIndexing: nonUniformSampledImageIndexing, roundingModeRteFloat32: roundingModeRteFloat32,
+                fmaFloat16: fmaFloat16);
             // A linked record compiles without the translation cache. Its session looks the program up under the caller's
             // key, which carries the caller's device record count option; the record keeps only whether the linked plan has
             // counts (it never does), so a store under the key rebuilt below would never be read.
@@ -2953,7 +2986,8 @@ internal sealed partial class ShaderProgramCache
 
             layout = AllocateLayout(program, plan, resources, record.UserDataBase, record.UserDataCount, record.PushDataCursor, false,
                 usesBufferLengths: frontend?.RequiresExplicitBufferLengths ?? false,
-                tableBlocks: UsesTableBlocks(host, ShaderStage.Pixel));
+                tableBlocks: UsesTableBlocks(host, ShaderStage.Pixel),
+                usesObjectId: record.Outputs.Any(static output => output.ObjectId != Gen5PixelObjectId.None));
             var options = new StageCompileOptions
             {
                 PixelInfo = record.Info,
@@ -3211,6 +3245,7 @@ internal sealed partial class ShaderProgramCache
             BoundedFill = entry.BoundedFill,
             HtileMaskShader = entry.HtileMaskShader,
             BoundedCopy = entry.BoundedCopy,
+            HtileMaskedFill = entry.HtileMaskedFill,
             StoresUniformValues = entry.StoresUniformValues,
             Buffers = buffers,
             Images = images,

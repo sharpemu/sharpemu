@@ -4157,23 +4157,36 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 		}
 	}
 
-	private bool IsGuestOwnedLazyCommitAddress(ulong address, out string owner)
+	// Runs for every access fault in guest space, including each store to a page a GPU cache watches, so it neither copies
+	// the region list nor formats the owner: the caller formats it only for a traced fault.
+	private bool IsGuestOwnedLazyCommitAddress(ulong address, out (string Kind, ulong Base, ulong Size) owner)
 	{
 		var cpuContext = ActiveCpuContext;
 		if (cpuContext != null && TryGetVirtualMemory(cpuContext, out var virtualMemory))
 		{
 			if (virtualMemory.IsBackedView(address))
 			{
-				owner = string.Empty;
+				owner = default;
 				return false;
 			}
 
-			foreach (var region in virtualMemory.SnapshotRegions())
+			if (virtualMemory is PhysicalVirtualMemory physical)
 			{
-				if (ContainsAddress(region.VirtualAddress, region.MemorySize, address))
+				if (physical.TryGetMappingBounds(address, out var begin, out var end))
 				{
-					owner = $"vmem:0x{region.VirtualAddress:X16}+0x{region.MemorySize:X}";
+					owner = ("vmem", begin, end - begin);
 					return true;
+				}
+			}
+			else
+			{
+				foreach (var region in virtualMemory.SnapshotRegions())
+				{
+					if (ContainsAddress(region.VirtualAddress, region.MemorySize, address))
+					{
+						owner = ("vmem", region.VirtualAddress, region.MemorySize);
+						return true;
+					}
 				}
 			}
 		}
@@ -4184,13 +4197,13 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 			{
 				if (ContainsAddress(range.BaseAddress, range.Size, address))
 				{
-					owner = $"prt:0x{range.BaseAddress:X16}+0x{range.Size:X}";
+					owner = ("prt", range.BaseAddress, range.Size);
 					return true;
 				}
 			}
 		}
 
-		owner = string.Empty;
+		owner = default;
 		return false;
 	}
 
@@ -7470,11 +7483,19 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 					MarkExecutionProgress();
 					continue;
 				}
+				if (HostCompileStall.Shared.HeldFramesRecently(out var hostCompileWait))
+				{
+					Console.Error.WriteLine(
+						$"[LOADER][WARN] No import progress for {stallWatchdogSeconds}s while a frame waits for a host shader compile ({hostCompileWait.TotalSeconds:F1}s); continuing.");
+					Console.Error.Flush();
+					MarkExecutionProgress();
+					continue;
+				}
 				if (Interlocked.Exchange(ref _stallWatchdogTriggered, 1) != 0)
 				{
 					continue;
 				}
-				LastError = $"Execution stalled with no import progress for {stallWatchdogSeconds}s (imports={Volatile.Read(ref _importDispatchCount)}).";
+				LastError = $"Execution stalled with no import progress for {stallWatchdogSeconds}s (imports={Volatile.Read(ref _importDispatchCount)}); no frame was waiting for a host shader compile.";
 				Console.Error.WriteLine("[LOADER][ERROR] " + LastError);
 				LogStallWatchdogSnapshot("ERROR");
 				Console.Error.Flush();

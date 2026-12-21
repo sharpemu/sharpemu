@@ -101,10 +101,19 @@ internal static unsafe partial class VulkanVideoPresenter
         uint IShaderPipelineHost.MaxPushDescriptors => _maxPushDescriptors;
 
         StableImageDescriptorLimits IShaderPipelineHost.ComputeImageDescriptorLimits =>
-            ShaderDescriptorLimits.ComputeImageLimits(_shaderDescriptorLimits) with { FitsAlongsideBindlessHeap = _computeBindingsFitAlongsideHeap };
+            ShaderDescriptorLimits.ComputeImageLimits(_shaderDescriptorLimits) with
+            {
+                FitsAlongsideBindlessHeap = _computeBindingsFitAlongsideHeap,
+                DynamicStorageImageIndexing = _dynamicStorageImageIndexing,
+                NonUniformStorageImageIndexing = _nonUniformStorageImageIndexing,
+            };
 
         StableImageDescriptorLimits IShaderPipelineHost.GraphicsImageDescriptorLimits =>
-            ShaderDescriptorLimits.GraphicsImageLimits(_shaderDescriptorLimits) with { FitsAlongsideBindlessHeap = _graphicsBindingsFitAlongsideHeap };
+            ShaderDescriptorLimits.GraphicsImageLimits(_shaderDescriptorLimits) with
+            {
+                FitsAlongsideBindlessHeap = _graphicsBindingsFitAlongsideHeap,
+                NonUniformStorageImageIndexing = _nonUniformStorageImageIndexing,
+            };
 
         bool IShaderPipelineHost.TryCopyImage(in ImageRequest source, in ImageRequest destination) =>
             _imageCache.TryCopyImage(source, destination);
@@ -200,6 +209,7 @@ internal static unsafe partial class VulkanVideoPresenter
         bool IShaderPipelineHost.ShaderRoundingModeRteFloat32Supported => _supportsShaderRoundingModeRteFloat32;
         bool IShaderPipelineHost.RobustBufferAccess2Enabled => _robustBufferAccess2Enabled;
         bool IShaderPipelineHost.NativeFloat16Conversions => _nativeFloat16Conversions;
+        bool IShaderPipelineHost.SupportsFmaFloat16 => _supportsFmaFloat16;
         bool IShaderPipelineHost.SubgroupVotesAsBallots => _subgroupVotesAsBallots;
 
         private bool _subgroupVotesAsBallots;
@@ -363,7 +373,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 return true;
             }
 
-            if (IsGpuOwnedForCleanRead(address, sizeof(uint)) || (OnCommandThread && IsPendingOnCommandThread(address, sizeof(uint))))
+            // Pending before owned, as in MayBeCleanReadPage.
+            if ((OnCommandThread && IsPendingOnCommandThread(address, sizeof(uint))) || IsGpuOwnedForCleanRead(address, sizeof(uint)))
             {
                 return false;
             }
@@ -909,13 +920,14 @@ internal static unsafe partial class VulkanVideoPresenter
 
         // A queued fill or copy that has not landed changes the page for every item after it in the stream, so the page reads
         // through the ordered path, which refuses the bytes or waits for the range, as it does for a queued store.
+        // The render thread makes a write GPU-owned before it releases the write's pending mark or retires its queued range:
+        // ownership is tested last, or a write released between the two tests would pass both and the page's old bytes be read.
         private bool MayBeCleanReadPage(ulong page)
         {
             var thread = _commandThread!;
-            return !_bufferCache.MayHaveGpuDirtyPages(page, CleanReadPageBytes) && !thread.HasPendingStores(page, CleanReadPageBytes) &&
-                !thread.HasPendingRange(page, CleanReadPageBytes) &&
+            return !thread.HasPendingStores(page, CleanReadPageBytes) && !thread.HasPendingRange(page, CleanReadPageBytes) &&
                 (_translation.PendingWrites is not { } pending || !pending.MayHavePending(page, CleanReadPageBytes)) &&
-                !thread.HasShadow(page, CleanReadPageBytes);
+                !thread.HasShadow(page, CleanReadPageBytes) && !_bufferCache.MayHaveGpuDirtyPages(page, CleanReadPageBytes);
         }
 
         private void NoteCleanReadPage(ulong address, ulong size)
@@ -1527,14 +1539,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
             using var waitScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.GraphicsPipelineDriver);
             using var stall = HostCompileStall.Shared.Begin();
-            try
-            {
-                pending.Compile.Wait();
-            }
-            catch (AggregateException)
-            {
-                // A failed compile throws when its pipeline is taken.
-            }
+            // A failed compile throws when its pipeline is taken.
+            HostWindowPump.Wait(pending.Compile);
         }
 
         public bool TryCreateGraphicsPipeline(GraphicsPipelineDescription description, out PipelineHandle handle)
@@ -2173,6 +2179,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 var pipelineInfo = new ComputePipelineCreateInfo
                 {
                     SType = StructureType.ComputePipelineCreateInfo,
+                    Flags = ComputePipelineFlags(description.Stage.Bindings),
                     Stage = stageInfo,
                     Layout = layout,
                 };
@@ -2464,6 +2471,16 @@ internal static unsafe partial class VulkanVideoPresenter
                     SemaphoreSlim? linkedSlot = null;
                     try
                     {
+                    // The prewarm can still be compiling this program after it released the game (ShaderPrewarmHoldBudget):
+                    // its pipeline is waited for and taken instead of compiled a second time beside it.
+                    if (!started.Linked && JoinPrewarmedComputePipeline(computeModule.Handle, bindings, usesPushDescriptors,
+                            bindlessHeap, requiredSubgroupSize) is { } joined)
+                    {
+                        Interlocked.Exchange(ref started.CompileMilliseconds, (long)Stopwatch.GetElapsedTime(started.StartTimestamp).TotalMilliseconds);
+                        started.CompletedTimestamp = ComputeCompileProfile.Start();
+                        return joined;
+                    }
+
                     // Each compile blocks its thread inside the Metal compiler service,
                     // so the number in flight is bounded instead of one thread per
                     // program the frame happens to touch. Acquire the narrower linked limit
@@ -2487,7 +2504,7 @@ internal static unsafe partial class VulkanVideoPresenter
                         try { cache = ResolveGuestPipelineCache(cacheSource); }
                         finally { ComputeCompileProfile.Record(ComputeCompileProfile.Part.CacheLoad, cacheStart); }
                         var driverStart = ComputeCompileProfile.Start();
-                        try { return CompileComputePipeline(vk, device, cache, computeModule, layout, requiredSubgroupSize); }
+                        try { return CompileComputePipeline(vk, device, cache, computeModule, layout, description.Stage.Bindings, requiredSubgroupSize); }
                         finally { ComputeCompileProfile.Record(ComputeCompileProfile.Part.DriverCompile, driverStart); }
                     }
                     finally
@@ -2546,6 +2563,11 @@ internal static unsafe partial class VulkanVideoPresenter
         private Pipeline PipelineOf(PipelineHandle handle) =>
             _pipelineEntries.TryGetValue(handle.Pipeline, out var entry) ? entry.Pipeline : default;
 
+        // A program whose LDS is in device memory may run in chunks at a group base (DispatchLocalDataShareSpillChunk), so
+        // every pipeline of it, however created, takes the dispatch base flag.
+        private static PipelineCreateFlags ComputePipelineFlags(ShaderCompiler.Resources.BindingLayout? bindings) =>
+            bindings?.Find(DescriptorBindingKind.LocalDataShareSpill) is not null ? PipelineCreateFlags.CreateDispatchBaseBit : 0;
+
         // vkCreateComputePipelines is the only call here; Vulkan synchronises host
         // access to the pipeline cache internally, so several may run at once.
         private Pipeline CompileComputePipeline(
@@ -2554,6 +2576,7 @@ internal static unsafe partial class VulkanVideoPresenter
             PipelineCache cache,
             ShaderModule module,
             PipelineLayout layout,
+            ShaderCompiler.Resources.BindingLayout? bindings,
             uint requiredSubgroupSize)
         {
             var entryPoint = (byte*)SilkMarshal.StringToPtr("main");
@@ -2575,6 +2598,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 var pipelineInfo = new ComputePipelineCreateInfo
                 {
                     SType = StructureType.ComputePipelineCreateInfo,
+                    Flags = ComputePipelineFlags(bindings),
                     Stage = stageInfo,
                     Layout = layout,
                 };
@@ -2638,6 +2662,8 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             _dispatchThreadsPipeline?.Dispose();
             _dispatchThreadsPipeline = null;
+            _indirectGuardPipeline?.Dispose();
+            _indirectGuardPipeline = null;
             _meshIndirectPipeline?.Dispose();
             _meshIndirectPipeline = null;
             foreach (var entry in _pipelineEntries.Values)

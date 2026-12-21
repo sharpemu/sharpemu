@@ -18,7 +18,7 @@ public static partial class Gen5SpirvTranslator
             uint SetField(uint word, uint field, uint offset, uint width) =>
                 _module.AddInstruction(SpirvOp.BitFieldInsert, _uintType, word, field, UInt(offset), UInt(width));
             uint Index(uint word, uint cursor) => IAdd(Field(word, 15, 14), ShiftLeftLogical(cursor, UInt(5)));
-            uint Pointer(uint index) => LdsPointer(ShiftLeftLogical(index, UInt(2)), 0);
+            uint Pointer(uint index) => LdsPointer(index);
             uint Fits(uint index) => UCmp(SpirvOp.ULessThan, index, UInt(_ldsDwordCount));
             uint Sentinel(uint value) => Equal(ShiftRightLogical(value, UInt(3)), 0x1fffffff);
 

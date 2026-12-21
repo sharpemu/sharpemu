@@ -89,7 +89,10 @@ public sealed partial class ResourceTracker
             return false;
 
         uint tableOffset = tableImmediate;
-        var scaled = based;
+        // An image the heap cannot serve (a storage image) has no other plan: its table offset may be computed before a loop
+        // (a loop-invariant phi in the body) and its key bounded by the width of the bit field it is extracted from.
+        var unserved = !HeapServesImage(handle);
+        var scaled = unserved ? Invariant(based) : based;
         if (scaled.Kind == ScalarValueKind.Operation && scaled.Operation == ScalarOperation.IAdd32 && scaled.Operands.Length == 2)
         {
             if (scaled.Operands[1].IsConstant)
@@ -115,7 +118,7 @@ public sealed partial class ResourceTracker
 
         var key = scaled.Operands[0];
         var loadBlock = _graph.ControlFlow.BlockOf(_plan.Memory[reads[0].MemoryIndex].Pc);
-        var bound = BoundBySamplerLoads(DenseKeyBound(key, loadBlock), heapHandle, tableOffset, out var samplerHeapHandle);
+        var bound = BoundBySamplerLoads(DenseKeyBound(key, loadBlock, unserved), heapHandle, tableOffset, out var samplerHeapHandle);
         var waveIndexed = TryCreateWaveIndexedImageSelector(key, reads);
         if (bound == 0 && waveIndexed is null)
         {
@@ -223,27 +226,51 @@ public sealed partial class ResourceTracker
         return bound;
     }
 
-    private uint DenseKeyBound(ScalarValue key, int loadBlock)
+    private uint DenseKeyBound(ScalarValue key, int loadBlock, bool fieldBound)
     {
         if (key.Kind == ScalarValueKind.Operation && key.Operation == ScalarOperation.FindLowestBit32 &&
             _graph.ExcludesNoBitScanResult(key, loadBlock))
             return 32;
 
-        if (!_uses.TryGetValue(key, out var uses))
-            return 0;
-
-        foreach (var use in uses)
+        if (_uses.TryGetValue(key, out var uses))
         {
-            if (use.Kind != ScalarValueKind.Operation || use.Operation != ScalarOperation.ULessThan32 || use.Operands.Length != 2 ||
-                !ReferenceEquals(use.Operands[0], key) || !use.Operands[1].IsConstant)
-                continue;
+            foreach (var use in uses)
+            {
+                if (use.Kind != ScalarValueKind.Operation || use.Operation != ScalarOperation.ULessThan32 || use.Operands.Length != 2 ||
+                    !ReferenceEquals(use.Operands[0], key) || !use.Operands[1].IsConstant)
+                    continue;
 
-            var limit = use.Operands[1].ConstantU32;
-            if (limit is > 0 and <= MaxDenseIndirectImageEntries)
-                return limit;
+                var limit = use.Operands[1].ConstantU32;
+                if (limit is > 0 and <= MaxDenseIndirectImageEntries)
+                    return limit;
+            }
         }
 
-        return 0;
+        var induction = InductionKeyBound(key);
+        return induction != 0 || !fieldBound ? induction : FieldKeyBound(Invariant(key));
+    }
+
+    // A key extracted as a bit field of constant width (s_bfe_u32 word, offset | width << 16) holds at most 2^width values.
+    private static uint FieldKeyBound(ScalarValue key) =>
+        key.Kind == ScalarValueKind.Operation && key.Operation == ScalarOperation.BitFieldUExtract && key.Operands.Length == 3 &&
+        key.Operands[2].IsConstant && key.Operands[2].ConstantU32 is > 0 and < 32 &&
+        1u << (int)key.Operands[2].ConstantU32 <= MaxDenseIndirectImageEntries
+            ? 1u << (int)key.Operands[2].ConstantU32
+            : 0;
+
+    // A counted loop 0, 1, ... N-1 whose key is the induction phi (or an invariant phi
+    // standing for it in an inner loop), bounded by a guard on the phi or its next value.
+    private uint InductionKeyBound(ScalarValue key)
+    {
+        var induction = BufferCandidateTablePlanner.ResolveForwardingPhi(_plan, key);
+        if (!BufferCandidateTablePlanner.TryProveInductionBound(_plan, induction, out var initial, out var step,
+                out var limit, out var inclusive, allowSigned: true) ||
+            step != 1 || !initial.IsConstant || initial.ConstantU32 > int.MaxValue || limit is null || !limit.IsConstant)
+            return 0;
+
+        var count = (ulong)limit.ConstantU32 + (inclusive ? 1u : 0u);
+        // Signed compares are only sound for a non-negative constant limit.
+        return limit.ConstantU32 <= int.MaxValue && count is > 0 and <= MaxDenseIndirectImageEntries ? (uint)count : 0;
     }
 
     // Post-process kernels can select a descriptor per active bit in a scalar mask:

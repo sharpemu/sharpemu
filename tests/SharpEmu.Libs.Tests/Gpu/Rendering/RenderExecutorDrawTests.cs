@@ -316,6 +316,158 @@ public sealed class RenderExecutorDrawTests : IDisposable
         Assert.DoesNotContain(_host.Calls, c => c.StartsWith("draw_indexed_indirect", StringComparison.Ordinal));
     }
 
+    // An index buffer over the GPU path's bound reads its arguments on the CPU; they get the GPU guard's clamps.
+    // Ghost of Yotei: fill or torn records drew 2172748161 or 16579847 instances and hung the GPU.
+    [Theory]
+    [InlineData(0x81818181u, 0x81818181u, 0u)]
+    [InlineData(6912u, 0x00FCFD07u, 0u)]
+    [InlineData(6u, 2u, 0x1000_0000u)]
+    public void IndirectIndexedDrawReadOnTheCpu_GetsTheGuardClamps(uint indexCount, uint instances, uint firstIndex)
+    {
+        WriteIndirectArguments(indexCount, instances, firstIndex, 0, 0);
+        var arguments = Indexed(0x1000_0000, source: DrawOffsetSource.IndirectArguments) with { IndirectArgumentsAddress = IndirectArguments };
+
+        _executor.DrawIndexed(7, Banks(), arguments);
+
+        Assert.Equal(1, _host.GuestReads);
+        Assert.DoesNotContain(_host.Calls, call => call.StartsWith("draw_indexed", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void UnmappedIndexRange_SkipsTheDraw(bool indirect, bool cpuArguments)
+    {
+        var arguments = Indexed(40, source: indirect ? DrawOffsetSource.IndirectArguments : DrawOffsetSource.Packet) with
+        {
+            IndirectArgumentsAddress = indirect ? IndirectArguments : 0,
+        };
+        if (cpuArguments) WriteIndirectArguments(6, 2, 4, 3, 1);
+        var firstIndexAddress = IndexBase + (cpuArguments ? 8ul : 0);
+        _host.ClampOverride = (address, size) => address == firstIndexAddress ? 0 : size;
+
+        _executor.DrawIndexed(7, cpuArguments ? Banks(PrimitiveTriangleStrip) : Banks(), arguments);
+
+        Assert.DoesNotContain(_host.Calls, call => call.StartsWith("draw_indexed", StringComparison.Ordinal));
+        Assert.DoesNotContain(_host.Calls, call => call.StartsWith($"obtain {firstIndexAddress:X} ", StringComparison.Ordinal));
+        Assert.Empty(_pipelines.PipelineRequests);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PartiallyMappedIndexRange_ClampsToCompleteIndices(bool cpuArguments)
+    {
+        var arguments = Indexed(40, source: cpuArguments ? DrawOffsetSource.IndirectArguments : DrawOffsetSource.Packet) with
+        {
+            IndirectArgumentsAddress = cpuArguments ? IndirectArguments : 0,
+        };
+        if (cpuArguments) WriteIndirectArguments(6, 2, 4, 3, 1);
+        var firstIndexAddress = IndexBase + (cpuArguments ? 8ul : 0);
+        _host.ClampOverride = (address, size) => address == firstIndexAddress ? Math.Min(size, 7ul) : size;
+
+        _executor.DrawIndexed(7, cpuArguments ? Banks(PrimitiveTriangleStrip) : Banks(), arguments);
+
+        AssertOrder($"obtain {firstIndexAddress:X} 6 written=False",
+            cpuArguments ? "draw_indexed 3 2 0 3 1" : "draw_indexed 3 1 0 0 0", "reset_bindings");
+    }
+
+    [Fact]
+    public void TargetlessIndirectDraw_ChecksTheCpuSelectedIndexRange()
+    {
+        var banks = Banks();
+        banks.Context.RenderTargetMask = 0;
+        banks.Context.ColorTargets[0] = default;
+        banks.Context.ShaderInterface.DepthShaderControl = new DepthShaderControlRegisters { KillEnable = true };
+        var arguments = Indexed(40, source: DrawOffsetSource.IndirectArguments) with { IndirectArgumentsAddress = IndirectArguments };
+        WriteIndirectArguments(6, 2, 4, 3, 1);
+        _host.ClampOverride = (address, size) => address == IndexBase ? 0 : size;
+
+        _executor.DrawIndexed(7, banks, arguments);
+
+        AssertOrder("obtain 100500008 C written=False", "draw_indexed 6 2 0 3 1", "reset_bindings");
+        Assert.Equal(1, _host.GuestReads);
+    }
+
+    [Fact]
+    public void PartiallyMappedGpuIndirectIndexRange_UsesTheMappedGuardBound()
+    {
+        _host.GuardsIndirectArguments = true;
+        _host.ClampOverride = (address, size) => address == IndexBase ? Math.Min(size, 12ul) : size;
+        var arguments = Indexed(40, source: DrawOffsetSource.IndirectArguments) with { IndirectArgumentsAddress = IndirectArguments };
+
+        _executor.DrawIndexed(7, Banks(), arguments);
+
+        AssertOrder("obtain 100500000 C written=False", "guard_indexed bound=6 ",
+            "draw_indexed_indirect", "reset_bindings");
+        Assert.Equal(0, _host.GuestReads);
+    }
+
+    // Index bytes [IndexBase + mappedStart, IndexBase + mappedEnd) are mapped, the rest of the index range is not.
+    private void MapIndices(ulong mappedStart, ulong mappedEnd) =>
+        _host.ClampOverride = (address, size) => address < IndexBase || address >= IndexBase + 0x1000 ? size
+            : address < IndexBase + mappedStart || address >= IndexBase + mappedEnd ? 0
+            : Math.Min(size, IndexBase + mappedEnd - address);
+
+    [Theory]
+    [InlineData(4u, 2u)]
+    [InlineData(6u, 0u)]
+    public void PartiallyMappedGpuIndirectIndexRange_WithoutAGuardUsesTheMappedCapacity(uint firstIndex, uint count)
+    {
+        MapIndices(0, 12);
+        WriteIndirectArguments(20, 2, firstIndex, 3, 1);
+        var arguments = Indexed(40, source: DrawOffsetSource.IndirectArguments) with { IndirectArgumentsAddress = IndirectArguments };
+
+        _executor.DrawIndexed(7, Banks(), arguments);
+
+        Assert.Equal(1, _host.GuestReads);
+        Assert.DoesNotContain(_host.Calls, call => call.StartsWith("draw_indexed_indirect", StringComparison.Ordinal));
+        if (count == 0)
+            Assert.DoesNotContain(_host.Calls, call => call.StartsWith("draw_indexed ", StringComparison.Ordinal));
+        else
+            AssertOrder("obtain 100500008 4 written=False", $"draw_indexed {count} 2 0 3 1", "reset_bindings");
+    }
+
+    // Review5 #3: the binding's base is unmapped, but the record selects indices 10..15 in a span mapped past the gap. A
+    // record the CPU knows (no GPU work wrote it) is read and draws its own window; one the window does not reach draws
+    // nothing. The guard is not needed for either: the CPU draws the record's counts.
+    [Theory]
+    [InlineData(10u, 6u)]
+    [InlineData(2u, 0u)]
+    public void GpuIndirectRecordTheCpuKnows_DrawsItsMappedWindowPastAGap(uint firstIndex, uint drawn)
+    {
+        _host.GuardsIndirectArguments = true;
+        _host.GpuWrittenRanges = false;
+        MapIndices(16, 80);
+        WriteIndirectArguments(6, 2, firstIndex, 3, 1);
+        var arguments = Indexed(40, source: DrawOffsetSource.IndirectArguments) with { IndirectArgumentsAddress = IndirectArguments };
+
+        _executor.DrawIndexed(7, Banks(), arguments);
+
+        Assert.Equal(1, _host.GuestReads);
+        Assert.DoesNotContain(_host.Calls, call => call.StartsWith("guard_indexed", StringComparison.Ordinal));
+        if (drawn == 0)
+            Assert.DoesNotContain(_host.Calls, call => call.StartsWith("draw_indexed", StringComparison.Ordinal));
+        else
+            AssertOrder($"obtain {IndexBase + firstIndex * 2:X} C written=False", $"draw_indexed {drawn} 2 0 3 1", "reset_bindings");
+    }
+
+    // A record GPU work writes keeps the guard: with the base unmapped its bound is 0 and nothing is read on the CPU
+    // (a window past the gap draws nothing; a known limitation of GPU-written records).
+    [Fact]
+    public void GpuIndirectRecordTheGpuWrites_KeepsTheGuardOverAnUnmappedBase()
+    {
+        _host.GuardsIndirectArguments = true;
+        MapIndices(16, 80);
+        var arguments = Indexed(40, source: DrawOffsetSource.IndirectArguments) with { IndirectArgumentsAddress = IndirectArguments };
+
+        _executor.DrawIndexed(7, Banks(), arguments);
+
+        Assert.Equal(0, _host.GuestReads);
+        Assert.DoesNotContain(_host.Calls, call => call.StartsWith("draw_indexed", StringComparison.Ordinal));
+    }
+
     [Fact]
     public void AutoDraw_RecordsThePhasesAndTheVertexOffsets()
     {

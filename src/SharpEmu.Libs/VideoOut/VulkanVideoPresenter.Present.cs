@@ -4,6 +4,7 @@
 namespace SharpEmu.Libs.VideoOut;
 
 using SharpEmu.HLE;
+using SharpEmu.HLE.Host;
 using SharpEmu.Libs.AvPlayer;
 using SharpEmu.Libs.Gpu;
 using SharpEmu.ShaderCompiler;
@@ -159,8 +160,6 @@ internal static unsafe partial class VulkanVideoPresenter
         _guestFlipVersionSequence = 0;
     }
 
-    private static readonly bool _shaderPrewarmWaitDisabled =
-        Environment.GetEnvironmentVariable("SHARPEMU_SHADER_PREWARM_WAIT") == "0";
     private static bool _shaderPrewarmDecided;
     private static bool _shaderPrewarmRunning;
     private static bool _shaderPrewarmReleased;
@@ -179,9 +178,89 @@ internal static unsafe partial class VulkanVideoPresenter
         }
     }
 
+    // The game waits until every recorded program is built, unless the player starts it earlier from the progress screen.
+    // What is left then goes on compiling on the below-normal threads, and a dispatch that asks for a program still
+    // compiling there waits for that compile instead of starting its own (JoinPrewarmedComputePipeline).
+    // SHARPEMU_SHADER_PREWARM_WAIT: 0 = no wait, 1 = the whole wait (the launcher's setting passes 0 or 1), more = at most
+    // that many seconds, for runs nobody watches.
+    internal static readonly TimeSpan ShaderPrewarmHoldBudget =
+        ShaderPrewarmWaitLimit(Environment.GetEnvironmentVariable("SHARPEMU_SHADER_PREWARM_WAIT"));
+
+    internal static TimeSpan ShaderPrewarmWaitLimit(string? seconds) =>
+        uint.TryParse(seconds, out var limit) && limit != 1 ? TimeSpan.FromSeconds(limit) : TimeSpan.MaxValue;
+
+    // Whether the game's hold at a prewarm ends: the prewarm was decided and is not running, or the hold used its budget.
+    // The game runs while the prewarm goes on: its pool runs one item at a time (PrewarmPool).
+    private static bool _shaderPrewarmInBackground;
+    private static long _shaderPrewarmBackgroundSince;
+    internal static bool ShaderPrewarmInBackground => Volatile.Read(ref _shaderPrewarmInBackground);
+
+    // The prewarm compiles beside the game at most this long after the release, then stops: the records it takes are the
+    // ones sessions used soonest, so it covers the load to world entry, where the game itself uses little memory. In the
+    // world a background driver compile of a large module holds ~3 GB (a cold first boot sat 2.5-3 GB above the held run
+    // for 10+ min while ~700 records due up to 30 min into earlier sessions compiled one by one; a 16 GB
+    // laptop has no such room). What it leaves compiles at its first use, and the next boot's prewarm, not certified
+    // complete, takes it from the driver cache or compiles it again.
+    internal static readonly TimeSpan ShaderPrewarmBackgroundBudget = TimeSpan.FromSeconds(90);
+
+    internal static bool ShaderPrewarmBackgroundEnds(bool background, TimeSpan inBackground, TimeSpan budget) =>
+        background && inBackground >= budget;
+
+    internal static bool ShaderPrewarmBackgroundSpent => ShaderPrewarmBackgroundEnds(ShaderPrewarmInBackground,
+        System.Diagnostics.Stopwatch.GetElapsedTime(Volatile.Read(ref _shaderPrewarmBackgroundSince)), ShaderPrewarmBackgroundBudget);
+
+    internal static bool ShaderPrewarmHoldEnds(bool released, bool decided, bool running, bool startNow, TimeSpan held, TimeSpan budget) =>
+        released || (decided && !running) || startNow || held >= budget;
+
+    // The start key counts once it was held for a second: a tap meant for another window, or a key held since before the
+    // wait, must not skip the prewarm.
+    internal struct ShaderPrewarmStartKey
+    {
+        internal static readonly TimeSpan HoldTime = TimeSpan.FromSeconds(1);
+        private bool _seenUp;
+        private TimeSpan? _downSince;
+
+        internal bool Update(bool down, TimeSpan now)
+        {
+            if (!down)
+            {
+                _seenUp = true;
+                _downSince = null;
+                return false;
+            }
+
+            if (!_seenUp) return false;
+            _downSince ??= now;
+            return now - _downSince >= HoldTime;
+        }
+    }
+
+    private static bool _shaderPrewarmHolding;
+
+    private static bool ShaderPrewarmKeyDown()
+    {
+        const int enter = 0x0D;
+        var input = HostPlatform.Current.Input;
+        if (input.IsKeyDown(enter))
+        {
+            return true;
+        }
+
+        Span<HostGamepadState> gamepads = new HostGamepadState[4];
+        foreach (ref readonly var gamepad in gamepads[..input.GetGamepadStates(gamepads)])
+        {
+            if ((gamepad.Buttons & HostGamepadButtons.Cross) != 0)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     internal static void WaitForShaderPrewarm(string holder)
     {
-        if (_shaderPrewarmWaitDisabled || Volatile.Read(ref _shaderPrewarmReleased))
+        if (Volatile.Read(ref _shaderPrewarmReleased))
         {
             return;
         }
@@ -189,9 +268,13 @@ internal static unsafe partial class VulkanVideoPresenter
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         var reported = started;
         var reporter = false;
+        var startKey = default(ShaderPrewarmStartKey);
+        var startNow = false;
         lock (_gate)
         {
-            while (_thread is not null && (!_shaderPrewarmDecided || _shaderPrewarmRunning) &&
+            while (_thread is not null &&
+                   !ShaderPrewarmHoldEnds(_shaderPrewarmReleased, _shaderPrewarmDecided, _shaderPrewarmRunning, startNow,
+                       System.Diagnostics.Stopwatch.GetElapsedTime(started), ShaderPrewarmHoldBudget) &&
                    !_closed && _presenterStartupFailure is null &&
                    !HostSessionControl.IsShutdownRequested && !Volatile.Read(ref _presenterCloseRequested))
             {
@@ -199,11 +282,18 @@ internal static unsafe partial class VulkanVideoPresenter
                     Interlocked.Exchange(ref _shaderPrewarmHoldReported, 1) == 0)
                 {
                     reporter = true;
+                    HostPlatform.Current.Input.EnsureStarted();
+                    Volatile.Write(ref _shaderPrewarmHolding, true);
                     Console.Error.WriteLine(
                         $"[LOADER][INFO] Shader prewarm: holding the game at its {holder} until it finishes.");
                 }
 
-                System.Threading.Monitor.Wait(_gate, 1000);
+                System.Threading.Monitor.Wait(_gate, reporter ? 50 : 1000);
+                if (reporter)
+                {
+                    startNow = startKey.Update(ShaderPrewarmKeyDown(), System.Diagnostics.Stopwatch.GetElapsedTime(started));
+                }
+
                 if (reporter && System.Diagnostics.Stopwatch.GetElapsedTime(reported) >= TimeSpan.FromSeconds(5))
                 {
                     reported = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -215,11 +305,29 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
+        Volatile.Write(ref _shaderPrewarmHolding, false);
+        bool stillRunning;
+        lock (_gate)
+        {
+            // A hold that used its budget releases every later holder as well; the prewarm finishes in the background.
+            stillRunning = _shaderPrewarmRunning;
+            if (stillRunning && !_shaderPrewarmReleased)
+            {
+                Volatile.Write(ref _shaderPrewarmBackgroundSince, System.Diagnostics.Stopwatch.GetTimestamp());
+                Volatile.Write(ref _shaderPrewarmInBackground, true);
+                Volatile.Write(ref _shaderPrewarmReleased, true);
+                System.Threading.Monitor.PulseAll(_gate);
+            }
+        }
+
         if (reporter)
         {
+            var background = stillRunning
+                ? $" The prewarm goes on in the background: {Volatile.Read(ref _shaderPrewarmProgress)}/{Volatile.Read(ref _shaderPrewarmTotal)}."
+                : "";
             Console.Error.WriteLine(string.Create(
                 System.Globalization.CultureInfo.InvariantCulture,
-                $"[LOADER][INFO] Shader prewarm: game released after {System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds:F1}s."));
+                $"[LOADER][INFO] Shader prewarm: game released after {System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds:F1}s{(startNow ? " by the player" : "")}.{background}"));
         }
     }
 

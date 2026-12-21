@@ -4,6 +4,7 @@
 using System.Runtime.InteropServices;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.Libs.Gpu.Vulkan;
 using Silk.NET.Vulkan;
 
 namespace SharpEmu.Libs.Gpu.Scheduling;
@@ -170,6 +171,7 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
             return _device.QueueGate;
         }
     }
+    internal VulkanAsyncReadback? AsyncReadback { get; set; }
     public ulong CurrentTick => _timeline.CurrentTick;
 
     public ulong CompletedTick => _timeline.CompletedTick;
@@ -407,7 +409,7 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
 
         var bundle = new SubmitBundle();
         _prepareSubmit?.Invoke(bundle);
-        if (bundle.WaitCount != 0 || bundle.SignalCount != 0)
+        if (bundle.WaitCount != 0 || bundle.SignalCount != 0 || AsyncReadback is { HasWriteWait: true })
         {
             return Flush(bundle, trailing);
         }
@@ -954,6 +956,16 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
         }
 
         _prepareSubmit?.Invoke(submit);
+        var readback = AsyncReadback;
+        var waitsForReadback = readback is { HasWriteWait: true };
+        if (waitsForReadback)
+        {
+            // Earlier deferred batches contain no conflicting writes. Submit them on their own,
+            // so a wait on the current batch cannot stall them or a readback's producer tick.
+            SubmitDeferred();
+            readback!.AddWriteWait(submit);
+        }
+
         if (submit.WaitCount > SubmitBundle.MaxSemaphores || submit.SignalCount >= SubmitBundle.MaxSemaphores)
         {
             throw Fatal($"The submission exceeds its capacity: waits={submit.WaitCount} signals={submit.SignalCount}.");
@@ -995,6 +1007,11 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
             if (submitted)
             {
                 _timeline.NoteSubmitted(tick);
+                if (waitsForReadback)
+                {
+                    readback!.NoteWriteWaitSubmitted(tick);
+                }
+
                 var now = System.Diagnostics.Stopwatch.GetTimestamp();
                 NoteReserved(tick, now, submitted: true);
                 if (deferred != 0)

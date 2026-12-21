@@ -16,7 +16,7 @@ public sealed class AcmConvReverbTests
     private const int BlockSize = 256;
     private const int Partitions = 3;
 
-    private readonly FakeCpuMemory _memory = new(MemoryBase, 0x40000);
+    private readonly FakeCpuMemory _memory = new(MemoryBase, 0x200000);
     private ulong _next = MemoryBase + 0x1000;
 
     [Theory]
@@ -289,6 +289,22 @@ public sealed class AcmConvReverbTests
         Assert.Equal(0, rewrittenResult);
         Assert.All(produced.AsSpan(0, 2 * BlockSize).ToArray(), sample => Assert.Equal(0f, sample));
         Assert.Equal(expected.AsSpan(3 * BlockSize).ToArray(), produced.AsSpan(3 * BlockSize).ToArray());
+    }
+
+    // Ghost of Yotei's reverbs use more than 64 filters. A cache emptied at 64 entries missed on every block and allocated
+    // the raw bytes and float copy of each filter again, ~1.4 GB per second.
+    [Fact]
+    public void SharedInput_KeepsEveryFilterOfATitleWithManyReverbs()
+    {
+        const int filters = 70;
+        AcmExports.ResetForTests();
+        var filter = new byte[Partitions * BlockSize * 8];
+        for (var index = 0; index < filters; index++)
+        {
+            Assert.Equal(0, RunFloatFilter(filter, null, null, new float[BlockSize]).Result);
+        }
+
+        Assert.Equal(filters, AcmExports.CachedFilterCount);
     }
 
     private (int Result, float[] Output) RunFloatFilter(

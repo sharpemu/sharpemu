@@ -137,6 +137,52 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
         output.WriteLine($"{payloadsKept} of 2048 NaN results of V_FMA_MIX_F32 keep the f16 payload");
     }
 
+    // All 2^16 patterns as the f16 sources of V_FMA_MIXLO_F16 and V_FMA_MIXHI_F16 in the shapes the game uses (f32 * f16 + -0,
+    // f32 * f16 + f16, f16 * f32 + -0): their narrowing makes a NaN 0x7E00 with its sign, so the native module widens these
+    // sources without rebuilding the NaN payload. Results: h (low), h (high, from the high half), 2h and h.
+    [Fact]
+    public void EveryHalfThroughTheNarrowingMixKeepsItsBits()
+    {
+        if (!Ready()) return;
+        const uint count = 1u << 16, words = 4;
+        Gen5Operand minusZero = Gen5Operand.Source(128);
+        using var pair = new KernelPair(fixture.Vulkan!, Kernel(words,
+            Vop2(0, "VLshlrevB32", 4, Operand(16), Gen5Operand.Vector(1)),
+            Vop2(0, "VOrB32", 5, Gen5Operand.Vector(1), Gen5Operand.Vector(4)),
+            Mix("VFmaMixloF16", 10, [Gen5Operand.Source(242), Gen5Operand.Vector(1), minusZero], new Gen5Vop3pControl(0, 2, 4, 0, false)),
+            Mix("VFmaMixhiF16", 11, [Gen5Operand.Source(242), Gen5Operand.Vector(5), minusZero], new Gen5Vop3pControl(2, 2, 4, 0, false)),
+            Mix("VFmaMixloF16", 12, [Gen5Operand.Source(242), Gen5Operand.Vector(1), Gen5Operand.Vector(5)], new Gen5Vop3pControl(4, 6, 0, 0, false)),
+            Mix("VFmaMixloF16", 13, [Gen5Operand.Vector(5), Gen5Operand.Source(242), minusZero], new Gen5Vop3pControl(1, 1, 4, 0, false))),
+            new byte[count * words * 4], preserveNan: true);
+        // The only NaN tests left in the native module are the four narrowings'.
+        Assert.Equal(4, CountOpcode(pair.NativeSpirv, (ushort)SpirvOp.IsNan));
+        pair.Dispatch(0, count / Lanes);
+        var (integer, native) = pair.Read();
+        AssertSame(integer, native, word => $"f16 0x{word / words:X4} result {word % words}");
+        var negativeNans = 0;
+        for (var bits = 0u; bits < count; bits++)
+        {
+            uint Word(int index) => BinaryPrimitives.ReadUInt32LittleEndian(native.AsSpan((int)(bits * words + index) * 4));
+            var half = BitConverter.UInt16BitsToHalf((ushort)bits);
+            uint[] results = [Word(0), Word(1) >> 16, Word(2), Word(3)];
+            Assert.True(Word(0) >> 16 == 0 && (Word(1) & 0xFFFF) == 0 && Word(2) >> 16 == 0 && Word(3) >> 16 == 0,
+                $"f16 0x{bits:X4}: the other half changed ({Word(0):X8} {Word(1):X8} {Word(2):X8} {Word(3):X8})");
+            if (Half.IsNaN(half))
+            {
+                Assert.All(results, result => Assert.True(result is 0x7E00 or 0xFE00, $"f16 0x{bits:X4} gave 0x{result:X4}"));
+                negativeNans += results.Count(result => result == 0xFE00);
+                continue;
+            }
+
+            var doubled = BitConverter.HalfToUInt16Bits((Half)((float)half * 2));
+            uint[] expected = [bits, bits, doubled, bits];
+            for (var index = 0; index < 4; index++)
+                Assert.True(results[index] == expected[index], $"f16 0x{bits:X4} result {index}: 0x{results[index]:X4}, not 0x{expected[index]:X4}");
+        }
+
+        output.WriteLine($"{negativeNans} of {4 * 2046} NaN results are 0xFE00");
+    }
+
     // Every ordered triple (a, b, c) of the value set, one 64-byte row each: the inputs, then 13 results.
     [Theory]
     [InlineData(false)]
@@ -202,18 +248,146 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
         });
     }
 
-    // Every ordered pair of halves, 2^28 per part in 64 dispatches of 4,096 groups: a in the low half of v1 and b in the high
-    // half. The words are V_ADD_F16, V_SUB_F16, V_MUL_F16 and V_MAX_F16 of (a, b) (VOP3, b through op_sel), then V_PK_ADD_F16,
-    // V_PK_MUL_F16, V_PK_MAX_F16 and V_PK_MIN_F16 of the pairs (a, b) and (b, a). The 16 parts take several minutes on a
-    // desktop GPU, so they run only with SHARPEMU_TEST_EXHAUSTIVE_F16=1; HalfArithmeticModifiersKeepTheirBits always runs.
+    // Multiply-adds whose product is not an f16: rounding the product first gives another half (here 0), so the native f16 Fma
+    // must round once as the round-to-odd form does. Each (a, b, c) is one 32-byte row: the inputs, then V_FMA_F16 and both
+    // lanes of V_PK_FMA_F16 and V_PK_FMAC_F16 on the pairs (a, a), (b, b), (c, c).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void HalfMultiplyAddsRoundOnce(bool preserveNan)
+    {
+        if (!Ready()) return;
+        (ushort A, ushort B, ushort C, ushort Fused)[] cases =
+        [
+            (0x3C01, 0x3C01, 0xBC02, 0x0010), // (1 + 2^-10)^2 - (1 + 2^-9) = 2^-20
+            (0x3BFF, 0x3BFF, 0xBBFE, 0x0004), // (1 - 2^-11)^2 - (1 - 2^-10) = 2^-22
+            (0xBC01, 0x3C01, 0x3C02, 0x8010),
+            (0x4001, 0x4001, 0xC402, 0x0040), // (2 + 2^-9)^2 - (4 + 2^-7) = 2^-18
+            // 99/256 * 331/256 + 1024 = 1024.5 + 2^-16: an f32 Fma loses the 2^-16 and its narrowing ties down to 1024.
+            (0x3630, 0x3D2C, 0x6400, 0x6401),
+            (0xB630, 0x3D2C, 0xE400, 0xE401),
+        ];
+        var program = Program(Numbered(
+        [
+            Vop2(0, "VAddU32", 1, Gen5Operand.Scalar(8), Gen5Operand.Vector(0)),
+            Vop2(0, "VLshlrevB32", 7, Operand(5), Gen5Operand.Vector(1)),
+            BufferAccess(0, "BufferLoadDwordx3", 4, dwords: 3, vectorData: 8, offsetEnabled: true, vectorAddress: 7),
+            .. Enumerable.Range(0, 3).SelectMany(index => new[]
+            {
+                Vop2(0, "VLshlrevB32", 30 + (uint)index, Operand(16), Gen5Operand.Vector(8 + (uint)index)),
+                Vop2(0, "VOrB32", 30 + (uint)index, Gen5Operand.Vector(8 + (uint)index), Gen5Operand.Vector(30 + (uint)index)),
+            }),
+            MoveVector(0, 11, 0),
+            Vop3(0, "VFmaF16", 11, Gen5Operand.Vector(8), Gen5Operand.Vector(9), Gen5Operand.Vector(10)),
+            Mix("VPkFmaF16", 12, [Gen5Operand.Vector(30), Gen5Operand.Vector(31), Gen5Operand.Vector(32)], new Gen5Vop3pControl(0, 7, 0, 0, false)),
+            Vop1(0, "VMovB32", 13, Gen5Operand.Vector(32)),
+            Vop2(0, "VPkFmacF16", 13, Gen5Operand.Vector(30), Gen5Operand.Vector(31)),
+            BufferAccess(0, "BufferStoreDwordx3", 4, offset: 16, dwords: 3, vectorData: 11, offsetEnabled: true, vectorAddress: 7),
+        ]));
+        const int rowBytes = 32;
+        var rows = new byte[Lanes * rowBytes];
+        for (var row = 0; row < cases.Length; row++)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(rows.AsSpan(row * rowBytes), cases[row].A);
+            BinaryPrimitives.WriteUInt32LittleEndian(rows.AsSpan(row * rowBytes + 4), cases[row].B);
+            BinaryPrimitives.WriteUInt32LittleEndian(rows.AsSpan(row * rowBytes + 8), cases[row].C);
+        }
+
+        using var pair = new KernelPair(fixture.Vulkan!, program, rows, preserveNan);
+        pair.Dispatch(0, 1);
+        var (integer, native) = pair.Read();
+        // With shaderFmaFloat16 the multiply-adds are OpFmaKHR (the packed pair's two share one), else the round-to-odd form.
+        Assert.Equal(preserveNan && fixture.Vulkan!.SupportsFmaFloat16 ? 2 : 0, CountOpcode(pair.NativeSpirv, 4427));
+        AssertSame(integer, native, word => $"row {word / (rowBytes / 4)} result {word % (rowBytes / 4) - 4}");
+        for (var row = 0; row < cases.Length; row++)
+        {
+            var fused = cases[row].Fused;
+            var results = native.AsSpan(row * rowBytes + 16, 12);
+            Assert.Equal(fused, BinaryPrimitives.ReadUInt32LittleEndian(results) & 0xFFFF);
+            Assert.Equal(fused | (uint)fused << 16, BinaryPrimitives.ReadUInt32LittleEndian(results[4..]));
+            Assert.Equal(fused | (uint)fused << 16, BinaryPrimitives.ReadUInt32LittleEndian(results[8..]));
+        }
+    }
+
+    // Inline constant 248 of an f16 operand is the half 0x3118, not the f32 1/(2 pi) 0x3E22F983: the f32 value makes the
+    // multiply-add's product inexact (0x4429 * 248 + 0xA0E0 gave 0x3938, not 0x3939) and moves rounded products and sums.
+    // Each (a, c) is one 32-byte row: the inputs, then V_FMA_F16 (a, 248, c), V_FMA_F16 (248, a, c), V_MUL_F16 (a, 248) and
+    // V_ADD_F16 (248, a). The expected halves are the exact results rounded once.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void HalfOpsReadOneOverTwoPiAsItsHalf(bool preserveNan)
+    {
+        if (!Ready()) return;
+        (ushort A, ushort C, ushort Fma, ushort Mul, ushort Add)[] cases =
+        [
+            (0x4429, 0xA0E0, 0x3939, 0x394C, 0x4452),
+            (0x44CB, 0x204F, 0x3A2C, 0x3A1B, 0x44F4),
+            (0xF9C8, 0x0E83, 0xEF5D, 0xEF5D, 0xF9C8),
+            (0x3457, 0xA286, 0x27CB, 0x2987, 0x36E3),
+            (0x7004, 0xEB51, 0xE8C2, 0x651D, 0x7004),
+            (0x0FA9, 0x3C00, 0x3C00, 0x04E1, 0x311C),
+            (0xC32D, 0x0000, 0xB892, 0xB892, 0xC2DC),
+            (0x8298, 0x0001, 0x8069, 0x806A, 0x3118),
+            (0xB0FF, 0x8400, 0xA661, 0xA65D, 0x1A40),
+            (0x11AD, 0x3800, 0x3800, 0x073A, 0x311E),
+        ];
+        var program = Program(Numbered(
+        [
+            Vop2(0, "VAddU32", 1, Gen5Operand.Scalar(8), Gen5Operand.Vector(0)),
+            Vop2(0, "VLshlrevB32", 7, Operand(5), Gen5Operand.Vector(1)),
+            BufferAccess(0, "BufferLoadDwordx2", 4, dwords: 2, vectorData: 8, offsetEnabled: true, vectorAddress: 7),
+            .. Enumerable.Range(11, 4).Select(register => MoveVector(0, (uint)register, 0)),
+            Vop3With("VFmaF16", 11, Modifiers(), Gen5Operand.Vector(8), Gen5Operand.Source(248), Gen5Operand.Vector(9)),
+            Vop3With("VFmaF16", 12, Modifiers(), Gen5Operand.Source(248), Gen5Operand.Vector(8), Gen5Operand.Vector(9)),
+            Vop3With("VMulF16", 13, Modifiers(), Gen5Operand.Vector(8), Gen5Operand.Source(248)),
+            Vop2(0, "VAddF16", 14, Gen5Operand.Source(248), Gen5Operand.Vector(8)),
+            BufferAccess(0, "BufferStoreDwordx4", 4, offset: 16, dwords: 4, vectorData: 11, offsetEnabled: true, vectorAddress: 7),
+        ]));
+        const int rowBytes = 32;
+        var rows = new byte[Lanes * rowBytes];
+        for (var row = 0; row < cases.Length; row++)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(rows.AsSpan(row * rowBytes), cases[row].A);
+            BinaryPrimitives.WriteUInt32LittleEndian(rows.AsSpan(row * rowBytes + 4), cases[row].C);
+        }
+
+        using var pair = new KernelPair(fixture.Vulkan!, program, rows, preserveNan);
+        pair.Dispatch(0, 1);
+        var (integer, native) = pair.Read();
+        var wrong = new List<string>();
+        foreach (var (name, results) in new[] { ("integer", integer), ("native", native) })
+        {
+            for (var row = 0; row < cases.Length; row++)
+            {
+                var (a, c, fma, mul, add) = cases[row];
+                ushort[] expected = [fma, fma, mul, add];
+                for (var op = 0; op < 4; op++)
+                {
+                    var actual = BinaryPrimitives.ReadUInt32LittleEndian(results.AsSpan(row * rowBytes + 16 + op * 4));
+                    if (actual != expected[op])
+                        wrong.Add($"{name} (0x{a:X4}, 0x{c:X4}) result {op}: 0x{actual:X8}, expected 0x{expected[op]:X4}");
+                }
+            }
+        }
+
+        Assert.True(wrong.Count == 0, string.Join(Environment.NewLine, wrong));
+    }
+
+    // Every ordered pair of halves, 2^28 per part: a in the low half of v1 and b in the high half. The words are V_ADD_F16,
+    // V_SUB_F16, V_MUL_F16 and V_MAX_F16 of (a, b) (VOP3, b through op_sel), then V_PK_ADD_F16, V_PK_MUL_F16, V_PK_MAX_F16 and
+    // V_PK_MIN_F16 of the pairs (a, b) and (b, a). A part runs in dispatches of 512 groups (one of 4,096 groups outlasted the
+    // Windows driver timeout of a laptop RTX 4070 and lost the device), 64 per kernel pair, as many as a runner has descriptor
+    // sets. The 16 parts take several minutes on a desktop GPU, so they run only with SHARPEMU_TEST_EXHAUSTIVE_F16=1;
+    // HalfArithmeticModifiersKeepTheirBits always runs.
     [Theory]
     [MemberData(nameof(Parts))]
     public void EveryHalfPairComputesAsTheFloatSequence(uint part)
     {
         if (Environment.GetEnvironmentVariable("SHARPEMU_TEST_EXHAUSTIVE_F16") != "1" || !Ready()) return;
-        const uint groups = 4096, count = groups * Lanes, words = 8;
+        const uint groups = 512, count = groups * Lanes, words = 8, dispatches = 64;
         string[] names = ["V_ADD_F16", "V_SUB_F16", "V_MUL_F16", "V_MAX_F16", "V_PK_ADD_F16", "V_PK_MUL_F16", "V_PK_MAX_F16", "V_PK_MIN_F16"];
-        using var pair = new KernelPair(fixture.Vulkan!, Kernel(words,
+        var program = Kernel(words,
         [
             Vop2(0, "VLshlrevB32", 5, Operand(16), Gen5Operand.Vector(1)),
             Vop2(0, "VLshrrevB32", 6, Operand(16), Gen5Operand.Vector(1)),
@@ -222,23 +396,27 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
                 Vop3With(opcode, 10 + (uint)index, Modifiers(select: 2), Gen5Operand.Vector(1), Gen5Operand.Vector(1))),
             .. new[] { "VPkAddF16", "VPkMulF16", "VPkMaxF16", "VPkMinF16" }.Select((opcode, index) =>
                 Mix(opcode, 14 + (uint)index, [Gen5Operand.Vector(1), Gen5Operand.Vector(4)], new Gen5Vop3pControl(0, 3, 0, 0, false))),
-        ]), new byte[count * words * 4], preserveNan: true);
+        ]);
         var unequal = new long[words];
         var differences = new List<string>();
-        for (var dispatch = 0u; dispatch < 64; dispatch++)
+        for (var chunk = 0u; chunk < (1u << 28) / (count * dispatches); chunk++)
         {
-            var first = (part << 28) + dispatch * count;
-            pair.Dispatch(first, groups);
-            var (integer, native) = pair.Read();
-            if (integer.AsSpan().SequenceEqual(native)) continue;
-            for (var word = 0; word < integer.Length / 4; word++)
+            using var pair = new KernelPair(fixture.Vulkan!, program, new byte[count * words * 4], preserveNan: true);
+            for (var dispatch = 0u; dispatch < dispatches; dispatch++)
             {
-                var expected = BinaryPrimitives.ReadUInt32LittleEndian(integer.AsSpan(word * 4));
-                var actual = BinaryPrimitives.ReadUInt32LittleEndian(native.AsSpan(word * 4));
-                if (expected == actual) continue;
-                var bits = first + (uint)(word / words);
-                if (unequal[word % words]++ == 0 || differences.Count < 12)
-                    differences.Add($"{names[word % words]} (0x{bits & 0xFFFF:X4}, 0x{bits >> 16:X4}): f32 forms 0x{expected:X8}, f16 0x{actual:X8}");
+                var first = (part << 28) + (chunk * dispatches + dispatch) * count;
+                pair.Dispatch(first, groups);
+                var (integer, native) = pair.Read();
+                if (integer.AsSpan().SequenceEqual(native)) continue;
+                for (var word = 0; word < integer.Length / 4; word++)
+                {
+                    var expected = BinaryPrimitives.ReadUInt32LittleEndian(integer.AsSpan(word * 4));
+                    var actual = BinaryPrimitives.ReadUInt32LittleEndian(native.AsSpan(word * 4));
+                    if (expected == actual) continue;
+                    var bits = first + (uint)(word / words);
+                    if (unequal[word % words]++ == 0 || differences.Count < 12)
+                        differences.Add($"{names[word % words]} (0x{bits & 0xFFFF:X4}, 0x{bits >> 16:X4}): f32 forms 0x{expected:X8}, f16 0x{actual:X8}");
+                }
             }
         }
 
@@ -248,7 +426,7 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
 
     // Every ordered triple (a, b, c) of the value set, one 256-byte row each: the inputs, then the f16 ops with abs, neg, clamp,
     // op_sel and output modifiers and inline and literal constants, and the packed ops with op_sel, op_sel_hi, neg_lo, neg_hi,
-    // clamp and constants. Among them are the constants and modifiers that keep the f32 forms (1/(2 pi), NaN, omod). Without
+    // clamp and constants. Among them are the constants and modifiers that keep the f32 forms (NaN, omod). Without
     // SignedZeroInfNanPreserve for 32 bits the f32 forms may fold x + -x, x - x, x * -0, x + 0 and an operand's negated copy
     // (fast math), so those results depend on the code around them and are compared only with it. A maximum, minimum or
     // median with a negated operand keeps the f32 forms, whose NaN result after a float negation has the sign the driver
@@ -317,6 +495,10 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
             ("pk_mul ab -ab", d => Mix("VPkMulF16", d, [ab, ab], Packed(negateLow: 2, negateHigh: 2))),
             ("pk_add ab ab", d => Mix("VPkAddF16", d, [ab, ab], Packed())),
             ("pk_max ab -ab", d => Mix("VPkMaxF16", d, [ab, ab], Packed(negateLow: 2, negateHigh: 2))),
+            ("sdwa add b.hi a to the high half", d => Vop2(0, "VAddF16", d, ab, a) with { Control = Sdwa(5, 5, 4) }),
+            ("sdwa mul a.hi b.lo", d => Vop2(0, "VMulF16", d, ca, bc) with { Control = Sdwa(4, 5, 6) }),
+            ("sdwa sub c a.hi to the high half", d => Vop2(0, "VSubF16", d, c, ca) with { Control = Sdwa(5, 6, 5) }),
+            ("sdwa max b.hi c.lo", d => Vop2(0, "VMaxF16", d, bc, bc) with { Control = Sdwa(4, 6, 4) }),
         ];
         string[] fastMath = ["mul a -0", "add a -0", "pk_add ab 1.0", "add a -a", "sub a a", "subrev -a -a", "max a -a",
             "pk_add -ab ab", "pk_mul ab -ab", "pk_add ab ab", "pk_add ab -ab", "pk_max ab -ab"];
@@ -399,6 +581,10 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
         uint absolute = 0, uint negate = 0, uint outputModifier = 0, bool clamp = false, uint select = 0) =>
         new(absolute, negate, outputModifier, clamp, select, null);
 
+    // SDWA word selects (WORD_0 4, WORD_1 5, DWORD 6) with the rest of the destination kept.
+    private static Gen5SdwaControl Sdwa(uint destination, uint source0, uint source1) =>
+        new(destination, 2, source0, source1, false, false, 0, 0, 0, false, null);
+
     private static Gen5ShaderInstruction Vop3With(string opcode, uint destination, Gen5Vop3Control control, params Gen5Operand[] sources) =>
         Vop3(0, opcode, destination, sources) with { Control = control };
 
@@ -409,6 +595,19 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
         if (vulkan.NativeFloat16Conversions) return true;
         Assert.False(GatePrerequisites.DeviceRequired, "The device lacks shaderFloat16 or the 16-bit float controls.");
         return false;
+    }
+
+    private static int CountOpcode(byte[] spirv, ushort opcode)
+    {
+        var count = 0;
+        for (var offset = 20; offset < spirv.Length;)
+        {
+            var header = BinaryPrimitives.ReadUInt32LittleEndian(spirv.AsSpan(offset));
+            if ((ushort)header == opcode) count++;
+            offset += (int)(header >> 16) * 4;
+        }
+
+        return count;
     }
 
     private static Gen5ShaderInstruction Mix(string opcode, uint destination, Gen5Operand[] sources, Gen5Vop3pControl control) =>
@@ -464,6 +663,9 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
         private readonly (LayoutComputeRunner Runner, GpuBuffer Buffer)[] _kernels;
         private readonly uint _size;
 
+        // The module of the native kernel.
+        public byte[] NativeSpirv { get; private set; } = [];
+
         public KernelPair(HeadlessVulkan vulkan, Gen5ShaderProgram program, byte[] buffer, bool preserveNan)
         {
             _harness = new ImageTestHarness(vulkan);
@@ -475,10 +677,11 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
                 {
                     LocalSizeX = Lanes, WaveSize = 32, ShaderSignedZeroInfNanPreserveFloat32Supported = preserveNan,
                     ComputeSystemRegisters = new Gen5ComputeSystemRegisters(WorkGroupRegister, null, null, null),
-                    NativeFloat16Conversions = native,
+                    NativeFloat16Conversions = native, SupportsFmaFloat16 = native && vulkan.SupportsFmaFloat16,
                 };
                 Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
                 Assert.Equal(native, DeclaresFloat16(shader.Spirv));
+                if (native) NativeSpirv = shader.Spirv;
                 var runner = new LayoutComputeRunner(_harness, request, shader.Spirv);
                 return (runner, runner.CreateBuffer(buffer));
             })];

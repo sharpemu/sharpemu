@@ -59,7 +59,7 @@ public sealed class VulkanPipelineBinaryTests(HeadlessVulkanFixture fixture) : I
             {
                 using var runner = new LayoutComputeRunner(harness, request, shader.Spirv, (module, pipelineLayout, subgroup) =>
                     (Pipeline)presenter.InvokeMethod("CompileComputePipeline", vulkan.Vk, vulkan.Device, default(PipelineCache),
-                        module, pipelineLayout, subgroup)!);
+                        module, pipelineLayout, request.Bindings, subgroup)!);
                 var output = runner.CreateBuffer(256);
                 var bindings = new Dictionary<DescriptorBindingKind, GpuBuffer[]> { [DescriptorBindingKind.Buffers] = [output] };
                 var registers = new uint[256];
@@ -428,7 +428,7 @@ public sealed class VulkanPipelineBinaryTests(HeadlessVulkanFixture fixture) : I
 
         public void Build(PresenterUnderTest presenter)
         {
-            var pipeline = (Pipeline)presenter.InvokeMethod("CompileComputePipeline", _vk, _device, _cache, _module, _layout, 0u)!;
+            var pipeline = (Pipeline)presenter.InvokeMethod("CompileComputePipeline", _vk, _device, _cache, _module, _layout, null, 0u)!;
             Assert.NotEqual(0ul, pipeline.Handle);
             _vk.DestroyPipeline(_device, pipeline, null);
         }

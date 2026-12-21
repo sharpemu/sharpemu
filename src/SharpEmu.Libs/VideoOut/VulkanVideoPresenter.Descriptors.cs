@@ -601,6 +601,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             stage.WriteDispatchThreadLimits(shaderData);
             stage.WriteMeshDrawParameters(shaderData);
+            stage.WriteObjectId(shaderData);
             stage.WriteTessellationData(shaderData);
             stage.WriteCallData(shaderData);
             return shaderData;
@@ -1052,8 +1053,12 @@ internal static unsafe partial class VulkanVideoPresenter
             _presenter.PooledTextures.Enqueue(texture);
         }
 
-        // A float view overrides integer views. Unpaired and movie-only samplers stay unclassified.
-        private static void ClassifySamplerViews(ShaderResourceInfo info, TextureResource[] images, byte[] classes)
+        // A float view overrides integer views (bit 1 integer, bit 2 float); bit 4 marks a paired view whose format cannot be
+        // min/max filtered. Unpaired and movie-only samplers stay unclassified.
+        internal const byte UnfilterableMinmaxView = 4;
+
+        private static void ClassifySamplerViews(ShaderResourceInfo info, TextureResource[] images, byte[] classes,
+            Func<Format, bool> minmaxFilterable)
         {
             Array.Clear(classes);
             if (classes.Length == 0) return;
@@ -1064,13 +1069,17 @@ internal static unsafe partial class VulkanVideoPresenter
                     continue;
                 }
 
-                classes[pair.Sampler] |= ViewFormatRules.IsIntegerFormat(images[pair.Image].Request.View.Format)
-                    ? (byte)1 : (byte)2;
+                var format = images[pair.Image].Request.View.Format;
+                classes[pair.Sampler] |= ViewFormatRules.IsIntegerFormat(format) ? (byte)1 : (byte)2;
+                if (!minmaxFilterable(format))
+                {
+                    classes[pair.Sampler] |= UnfilterableMinmaxView;
+                }
             }
         }
 
         private Sampler ResolveSampler(SamplerResource sampler, uint[] words, ShaderProgramInfo program, int index, ShaderStageResources stage,
-            bool integerView)
+            bool integerView, bool minmaxFilterable)
         {
             if (words.Length < 4)
             {
@@ -1106,7 +1115,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     $"user_data=[{string.Join(",", stage.Resources.UserData.Select(word => $"{word:X8}"))}]");
             }
 
-            return _samplerStore.GetSampler(descriptor, integerView, sampler.DepthCompare);
+            return _samplerStore.GetSampler(descriptor, integerView, sampler.DepthCompare, minmaxFilterable);
         }
 
         // The guest textures the movie path matches; built only while a decoded frame is active.
@@ -1276,11 +1285,12 @@ internal static unsafe partial class VulkanVideoPresenter
             try
             {
                 using var samplerProfile = DescriptorStallProfile.Measure(DescriptorStallProfile.Operation.ResolveSamplers, program.Hash, info.Buffers.Count, info.Images.Count, info.Samplers.Count);
-                ClassifySamplerViews(info, descriptors.Images, samplerClasses);
+                ClassifySamplerViews(info, descriptors.Images, samplerClasses, _presenter._deviceInfo.SupportsMinmaxFiltering);
                 for (var index = 0; index < info.Samplers.Count; index++)
                 {
+                    var classes = samplerClasses[index];
                     descriptors.Samplers[index] = ResolveSampler(info.Samplers[index], snapshot.Samplers[index], program, index, stage,
-                        samplerClasses[index] == 1);
+                        (classes & 3) == 1, (classes & UnfilterableMinmaxView) == 0);
                 }
             }
             finally
@@ -1410,7 +1420,7 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 if ((found && !range.Written) || !range.Planned || range.Size == 0 ||
                     range.Base >= PageOwnerTable.AddressSpaceSize || range.Size > PageOwnerTable.AddressSpaceSize - range.Base ||
-                    (!range.Written && !CanReadDeviceAddressRange(range.Base)))
+                    ((!range.Written || _preparation is { GpuCountedDispatch: true }) && !CanReadDeviceAddressRange(range.Base)))
                 {
                     continue;
                 }
@@ -2398,6 +2408,14 @@ internal static unsafe partial class VulkanVideoPresenter
                     continue;
                 }
 
+                // A dispatch of counts only the GPU knows may run no group (the indirect guard zeroes counts past the device's),
+                // so a range that starts unmapped binds nothing, written or not, instead of failing the dispatch before the GPU
+                // decides whether it runs. The page table drops the loads and stores a running shader makes there.
+                if (_preparation is { GpuCountedDispatch: true } && !CanReadDeviceAddressRange(range.Base))
+                {
+                    continue;
+                }
+
                 if (range.Base >= PageOwnerTable.AddressSpaceSize || range.Size > PageOwnerTable.AddressSpaceSize - range.Base)
                 {
                     throw SubmissionScheduler.Fatal($"A device-address range is outside the cache: handle={range.Handle} base=0x{range.Base:X16} size=0x{range.Size:X} hash=0x{program.Hash:X16}.");
@@ -2932,6 +2950,14 @@ internal static unsafe partial class VulkanVideoPresenter
                                         ? throw Serial("device address fallback", resumable: true)
                                         : _bufferCache.DeviceAddressFallbackBuffer;
                                     bufferInfos[bufferIndex++] = new DescriptorBufferInfo { Buffer = fallback.Handle, Offset = 0, Range = fallback.Size };
+                                    break;
+                                }
+                                case DescriptorBindingKind.LocalDataShareSpill:
+                                {
+                                    // Reserved for this dispatch before its bindings (ReserveLocalDataShareSpill).
+                                    var slots = _bufferCache.LocalDataShareSpill ??
+                                        throw SubmissionScheduler.Fatal($"The LDS slots were not reserved: hash=0x{program.Hash:X16}.");
+                                    bufferInfos[bufferIndex++] = new DescriptorBufferInfo { Buffer = slots.Handle, Offset = 0, Range = slots.Size };
                                     break;
                                 }
                                 case DescriptorBindingKind.DeviceAddressPageTable:

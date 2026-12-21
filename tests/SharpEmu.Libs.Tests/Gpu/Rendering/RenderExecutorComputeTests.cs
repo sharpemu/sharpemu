@@ -621,6 +621,101 @@ public sealed class RenderExecutorComputeTests : IDisposable
         AssertDispatched(4, 1, 1);
     }
 
+    // Ghost of Yotei clears the HTile of each water shadow map with AGC's masked fill (cs 0xB25B01FF1361E795): every
+    // thread stores (old & 0x3F0) | 0 over its four HTile dwords, zeroing the ZMask. The kernel runs; the clear goes to the
+    // next bind of the depth target. Without it the shadow depth was never cleared and the stale casters darkened a band
+    // of the lake (capture 6, ulake3).
+    [Fact]
+    public void HtileDepthClear_RecordsTheShadowMapFillAndStillDispatches()
+    {
+        _host.MetadataAddresses.Add(MetadataAddress);
+        _host.ClearableMetadata.Add(MetadataAddress);
+        _pipelines.Compute = HtileFill(keep: 0x3F0, set: 0, records: 256);
+        _executor.Dispatch(1, Banks(), 4, 1, 1, 0x41);
+
+        Assert.Contains($"clear_rewritten_htile {MetadataAddress:X} 1000", _host.Calls);
+        AssertDispatched(4, 1, 1);
+    }
+
+    // A dispatch that binds the whole HTile and reads and writes it is not a clear unless it is a fill that zeroes every
+    // ZMask over every record (review4 #4): a generic read-modify-write program, a fill that keeps the ZMask (keeps the
+    // depth) or sets it (expands the tiles), and a fill whose groups reach only part of the buffer all run unrecorded.
+    [Theory]
+    [InlineData("generic")]
+    [InlineData("keeps-depth")]
+    [InlineData("sets-zmask")]
+    [InlineData("part")]
+    public void HtileDepthClear_NoOtherRewriteOfTheWholeHtileClearsIt(string kind)
+    {
+        _host.MetadataAddresses.Add(MetadataAddress);
+        _host.ClearableMetadata.Add(MetadataAddress);
+        var readWrite = new BufferResourceInfo(true, true, false, false, false, 4);
+        _pipelines.Compute = kind switch
+        {
+            "generic" => ComputeProgram(Stage(Program(ShaderStageKind.Compute, buffers: [readWrite]), buffers: [BufferDescriptor(MetadataAddress, 16, 256)])),
+            "keeps-depth" => HtileFill(keep: 0xFFFFFFFF, set: 0, records: 256),
+            "sets-zmask" => HtileFill(keep: 0x3F0, set: 0xF, records: 256),
+            _ => HtileFill(keep: 0x3F0, set: 0, records: 512),
+        };
+        _executor.Dispatch(1, Banks(), 4, 1, 1, 0x41);
+
+        Assert.DoesNotContain(_host.Calls, c => c.StartsWith("clear_rewritten_htile", StringComparison.Ordinal));
+        AssertDispatched(4, 1, 1);
+    }
+
+    // A dispatch that counts threads runs that many (review5 #2): 64 threads store 64 of the 256 records, not 64 groups'
+    // worth, so the fill is no clear of the whole HTile.
+    [Fact]
+    public void HtileDepthClear_ADispatchOfThreadCountsCoversOnlyThoseThreads()
+    {
+        _host.MetadataAddresses.Add(MetadataAddress);
+        _host.ClearableMetadata.Add(MetadataAddress);
+        _pipelines.Compute = HtileFill(keep: 0x3F0, set: 0, records: 256);
+        _executor.Dispatch(1, Banks(), 64, 1, 1, 0x61);
+
+        Assert.DoesNotContain(_host.Calls, c => c.StartsWith("clear_rewritten_htile", StringComparison.Ordinal));
+    }
+
+    // The same kernel dispatched with GPU-read counts is not recognized (the CPU does not know them): it runs as written
+    // and records no clear, as before this recognizer existed.
+    [Fact]
+    public void HtileDepthClear_AGpuIndirectDispatchOfTheKernelRunsUnrecognized()
+    {
+        _host.GuardsIndirectArguments = true;
+        _host.MetadataAddresses.Add(MetadataAddress);
+        _host.ClearableMetadata.Add(MetadataAddress);
+        _pipelines.Compute = HtileFill(keep: 0x3F0, set: 0, records: 256);
+        _executor.Dispatch(1, Banks(), 0, 0, 0, 0x41, RecordingRenderHost.MemoryBase + 0x1000);
+
+        Assert.DoesNotContain(_host.Calls, c => c.StartsWith("clear_rewritten_htile", StringComparison.Ordinal));
+        Assert.Contains(_host.Calls, c => c.StartsWith("dispatch_indirect", StringComparison.Ordinal));
+    }
+
+    // The shadow map kernel's shape (HtileMaskedFillDetectorTests.YoteiHtileFill) with its user data: s[0:3] the HTile's
+    // buffer (16-byte records of 32_32_32_32_UINT), s[4:7] set, s[8:11] keep, s12 the group.
+    private static ComputeProgram HtileFill(uint keep, uint set, uint records)
+    {
+        var readWrite = new BufferResourceInfo(true, true, false, false, false, 4);
+        var program = new ShaderProgramInfo
+        {
+            Stage = ShaderStageKind.Compute, Hash = 0xB25B01FF1361E795, Buffers = [readWrite],
+            HtileMaskedFill = new SharpEmu.Libs.Gpu.Pipelines.HtileMaskedFill(12, 0, 8, 4),
+        };
+        var descriptor = BufferDescriptor(MetadataAddress, 16, records);
+        descriptor[3] |= 0xFA8;
+        uint[] userData = [.. descriptor, set, set, set, set, keep, keep, keep, keep];
+        var compute = ComputeProgram(Stage(program, buffers: [descriptor], userData: userData));
+        return new ComputeProgram
+        {
+            Program = compute.Program,
+            Input = new ComputeInputInfo
+            {
+                ThreadsX = 64, ThreadsY = 1, ThreadsZ = 1, GroupIdX = true, ThreadIdCount = 1, WaveSize = 64, WorkgroupRegister = 12,
+                Stage = compute.Input.Stage,
+            },
+        };
+    }
+
     [Fact]
     public void MetadataClear_RefusesAProgramWithBitwiseExclusiveOr()
     {

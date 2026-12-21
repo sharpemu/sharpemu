@@ -16,7 +16,13 @@ public static class Videodec2Exports
 {
     private const int Ok = 0;
 
-    private const ulong MinimumMemoryBytes = 16UL * 1024 * 1024;
+    // Decoding runs in host memory, so the guest's working buffers only need to exist. Games place them in
+    // fixed pools sized for the hardware decoder: a larger figure leaves no room for their frame buffers.
+    private const ulong WorkingMemoryBytes = 1024 * 1024;
+
+    // Frame buffer size reported when the configuration names no usable picture size.
+    private const ulong FallbackFrameBufferBytes = 16UL * 1024 * 1024;
+    private const uint MaxFrameDimension = 8192;
     private const uint FrameBufferAlignment = 0x100;
 
     // Null entry = TryCreate() failed; every export falls back to the stub for that handle.
@@ -40,7 +46,7 @@ public static class Videodec2Exports
     {
         var paramAddress = ctx[CpuRegister.Rdi];
         if (paramAddress == 0 ||
-            !ctx.TryWriteUInt64(paramAddress + 0x08, MinimumMemoryBytes) ||
+            !ctx.TryWriteUInt64(paramAddress + 0x08, WorkingMemoryBytes) ||
             !ctx.TryWriteUInt64(paramAddress + 0x10, 0))
         {
             return SetReturn(ctx, VideodecErrorInvalidArg);
@@ -102,13 +108,13 @@ public static class Videodec2Exports
         var configAddress = ctx[CpuRegister.Rdi];
         var memoryInfoAddress = ctx[CpuRegister.Rsi];
         if (configAddress == 0 || memoryInfoAddress == 0 ||
-            !ctx.TryWriteUInt64(memoryInfoAddress + 0x08, MinimumMemoryBytes) ||
+            !ctx.TryWriteUInt64(memoryInfoAddress + 0x08, WorkingMemoryBytes) ||
             !ctx.TryWriteUInt64(memoryInfoAddress + 0x10, 0) ||
-            !ctx.TryWriteUInt64(memoryInfoAddress + 0x18, MinimumMemoryBytes) ||
+            !ctx.TryWriteUInt64(memoryInfoAddress + 0x18, WorkingMemoryBytes) ||
             !ctx.TryWriteUInt64(memoryInfoAddress + 0x20, 0) ||
-            !ctx.TryWriteUInt64(memoryInfoAddress + 0x28, MinimumMemoryBytes) ||
+            !ctx.TryWriteUInt64(memoryInfoAddress + 0x28, WorkingMemoryBytes) ||
             !ctx.TryWriteUInt64(memoryInfoAddress + 0x30, 0) ||
-            !ctx.TryWriteUInt64(memoryInfoAddress + 0x38, MinimumMemoryBytes) ||
+            !ctx.TryWriteUInt64(memoryInfoAddress + 0x38, FrameBufferBytes(ctx, configAddress)) ||
             !ctx.TryWriteUInt32(memoryInfoAddress + 0x40, FrameBufferAlignment) ||
             !ctx.TryWriteUInt32(memoryInfoAddress + 0x44, 0))
         {
@@ -116,6 +122,21 @@ public static class Videodec2Exports
         }
 
         return SetReturn(ctx, Ok);
+    }
+
+    // The largest frame TryWriteDecodedFrame writes for this configuration: NV12 with a 256-byte pitch.
+    private static ulong FrameBufferBytes(CpuContext ctx, ulong configAddress)
+    {
+        if (!ctx.TryReadUInt32(configAddress + 0x18, out var width) ||
+            !ctx.TryReadUInt32(configAddress + 0x1C, out var height) ||
+            width is 0 or > MaxFrameDimension || height is 0 or > MaxFrameDimension)
+        {
+            return FallbackFrameBufferBytes;
+        }
+
+        ulong pitch = (width + 255u) & ~255u;
+        ulong rows = (height + 15u) & ~15u;
+        return pitch * rows * 3 / 2;
     }
 
     private const ulong DecoderToken = 0x56D2_C0DE_0002UL;

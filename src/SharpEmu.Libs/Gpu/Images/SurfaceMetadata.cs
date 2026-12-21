@@ -79,6 +79,9 @@ public sealed class SurfaceMetadata
     // HTile: the depth clear value (DB_DEPTH_CLEAR) of the surface's last depth-target bind.
     public float DepthClearValue;
     public bool HasDepthClearValue;
+    // HTile: the surface of the last depth-target bind has a stencil plane.
+    public bool HasStencil;
+
     internal bool MaskedDepthClear;
 
     // HTile: what generating the words of the stale slices needs, as of the last bind that rendered to them.

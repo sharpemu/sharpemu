@@ -113,6 +113,107 @@ public sealed class ImageDescriptionTests
         Assert.Equal(-1, Color(Base, 32768, 32, 32, layers: 4).FindMatchingMipLevel(volume));
     }
 
+    private static ImageDescription Tiled4KB(ulong address, GuestPixelFormat guestFormat, Format format, uint width, uint levels, uint layers)
+    {
+        var description = Color(address, 0, width, width, levels, layers);
+        description.GuestFormat = guestFormat;
+        description.PixelFormat = format;
+        description.BytesPerBlock = 16;
+        description.TileMode = GuestTileMode.Standard4KB;
+        ImageRequestBuilders.PopulateTextureMipLayout(ref description);
+        Assert.True(TileGeometry.TryGetTextureSize(guestFormat, width, width, levels, GuestTileMode.Standard4KB, out var slice, null, null));
+        description.Data = new GuestSpan(address, (ulong)slice.Size * layers);
+        return description;
+    }
+
+    // A 256x256 BC6H probe array with 6 levels in 4 KiB blocks: levels 3-5 (8x8, 4x4, 2x2 blocks) share each layer's tail
+    // block, at elements (8,0), (4,8) and (0,12) of its 16x16 16-byte elements, bytes 0x800, 0x600 and 0x500 of it. The game's
+    // BC6H encoder writes a tail level through a one-level R32G32B32A32 image whose element (0,0) is that location.
+    [Theory]
+    [InlineData(3, 8u, 0x800u)]
+    [InlineData(4, 4u, 0x600u)]
+    [InlineData(5, 2u, 0x500u)]
+    public void FindMatchingArraySlice_AnUncompressedViewOfAMipTailLevelStartsAtItsTailLocation(int level, uint blocks, uint tailOffset)
+    {
+        var array = Tiled4KB(Base, GuestPixelFormat.Bc6UFloat, Format.BC6HUfloatBlock, 256, levels: 6, layers: 4);
+        var sliceStride = array.Data.Size / 4;
+        Assert.Equal(0x16000ul, sliceStride);
+
+        var view = Tiled4KB(Base + 2 * sliceStride + tailOffset, GuestPixelFormat.Bits32_32_32_32UInt, Format.R32G32B32A32Uint, blocks, 1, 1);
+        Assert.Equal(level, view.FindMatchingMipLevel(array));
+        Assert.Equal(2, view.FindMatchingArraySlice(array, level));
+
+        // The tail block's first byte is another level's location (or none): an image there is not this level.
+        var atTailStart = Tiled4KB(Base + 2 * sliceStride, GuestPixelFormat.Bits32_32_32_32UInt, Format.R32G32B32A32Uint, blocks, 1, 1);
+        Assert.Equal(-1, atTailStart.FindMatchingArraySlice(array, level));
+    }
+
+    private static ImageDescription TiledRgba8(ulong address, GuestTileMode tileMode, uint width, uint levels, uint layers)
+    {
+        var description = Color(address, 0, width, width, levels, layers);
+        description.TileMode = tileMode;
+        ImageRequestBuilders.PopulateTextureMipLayout(ref description);
+        Assert.True(TileGeometry.TryGetTextureSize(GuestPixelFormat.Bits8_8_8_8UNorm, width, width, levels, tileMode, out var slice, null, null));
+        description.Data = new GuestSpan(address, (ulong)slice.Size * layers);
+        return description;
+    }
+
+    // An image of one tail level alone (its element (i,j) at swizzle(i,j) from its start) is that level of the chain (element
+    // (i,j) at swizzle(tx+i,ty+j) in the tail block) only where the two agree for every element of the level. Tile modes that
+    // fold x and y into shared address bits break that for some levels; there the image is its own, not the level. The last
+    // layer counts too: an image of a tail level ends a whole block after its start, past the layer's tail block.
+    [Theory]
+    [InlineData(GuestTileMode.Standard4KB, 256u, 9u)]
+    [InlineData(GuestTileMode.Standard64KB, 512u, 10u)]
+    [InlineData(GuestTileMode.RenderTarget, 512u, 10u)]
+    [InlineData(GuestTileMode.Prt, 512u, 10u)]
+    [InlineData(GuestTileMode.Standard4KB, 16u, 5u)]
+    [InlineData(GuestTileMode.Standard64KB, 64u, 7u)]
+    public void FindMatchingArraySlice_AnImageOfAMipTailLevelIsThatLevelWhereItsElementsLieWhereTheLevelsDo(GuestTileMode tileMode, uint width, uint levels)
+    {
+        const uint layers = 3;
+        var chain = TiledRgba8(Base, tileMode, width, levels, layers);
+        var sliceStride = chain.Data.Size / layers;
+        Assert.True(TileGeometry.TryGetTiledTextureLayout(
+            new TiledSurfaceDescription(GuestPixelFormat.Bits8_8_8_8UNorm, tileMode, TileSurfaceDimension.Flat2D, width, width, 1, levels), out var surface));
+        Assert.True(surface.FirstTailLevel < levels);
+        var block = surface.Texture.Block;
+
+        var matched = 0;
+        for (var level = (int)surface.FirstTailLevel; level < levels; level++)
+        {
+            var mip = surface.Mips[level];
+            Assert.True(TileGeometry.TryGetBlockOffset(block, mip.TailX, mip.TailY, 0, out var location));
+            var same = true;
+            for (uint y = 0; y < mip.Height && same; y++)
+            {
+                for (uint x = 0; x < mip.Width && same; x++)
+                {
+                    Assert.True(TileGeometry.TryGetBlockOffset(block, mip.TailX + x, mip.TailY + y, 0, out var inChain));
+                    Assert.True(TileGeometry.TryGetBlockOffset(block, x, y, 0, out var inImage));
+                    same = inChain == location + inImage;
+                }
+            }
+
+            for (var layer = 1; layer < layers; layer++)
+            {
+                var image = TiledRgba8(Base + (ulong)layer * sliceStride + location, tileMode, Math.Max(width >> level, 1), 1, 1);
+                Assert.Equal(same ? layer : -1, image.FindMatchingArraySlice(chain, level));
+            }
+
+            matched += same ? 1 : 0;
+        }
+
+        if (tileMode is GuestTileMode.Standard4KB or GuestTileMode.Standard64KB)
+        {
+            Assert.Equal((int)(levels - surface.FirstTailLevel), matched);
+        }
+        else
+        {
+            Assert.True(matched < levels - surface.FirstTailLevel);
+        }
+    }
+
     [Fact]
     public void FindMatchingArraySlice_UsesTheFullMipChainStrideForEachArrayLayer()
     {

@@ -48,7 +48,11 @@ namespace LibAtrac9
             new ChannelConfig(BlockType.Stereo),
             new ChannelConfig(BlockType.Stereo, BlockType.Mono, BlockType.LFE, BlockType.Stereo),
             new ChannelConfig(BlockType.Stereo, BlockType.Mono, BlockType.LFE, BlockType.Stereo, BlockType.Stereo),
-            new ChannelConfig(BlockType.Stereo, BlockType.Stereo)
+            new ChannelConfig(BlockType.Stereo, BlockType.Stereo),
+            // PS5 vibration (DualSense haptics) layouts: index 6 and 7 carry the
+            // same blocks as mono and dual mono.
+            new ChannelConfig(BlockType.Mono),
+            new ChannelConfig(BlockType.Mono, BlockType.Mono)
         };
 
         public static readonly HuffmanCodebook[] HuffmanScaleFactorsUnsigned =

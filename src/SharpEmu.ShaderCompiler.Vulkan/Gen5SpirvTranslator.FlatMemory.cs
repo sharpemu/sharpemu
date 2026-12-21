@@ -59,8 +59,8 @@ public static partial class Gen5SpirvTranslator
             {
                 var offset = _module.AddInstruction(SpirvOp.UConvert, _uintType, address);
                 EmitConditional(shared,
-                    () => EmitFlatLocalDwords(instruction, control, offset, true),
-                    () => EmitFlatLocalDwords(instruction, control, offset, false));
+                    () => EmitFlatSharedDwords(control, offset, instruction.Opcode.StartsWith("FlatStore", StringComparison.Ordinal)),
+                    () => EmitFlatScratchDwords(instruction, control, offset));
             }), () =>
             {
                 // Invalid segments must not alias global memory after address truncation.
@@ -79,9 +79,34 @@ public static partial class Gen5SpirvTranslator
             return success;
         }
 
-        private void EmitFlatLocalDwords(Gen5ShaderInstruction instruction, Gen5GlobalMemoryControl control, uint offset, bool shared)
+        // A FLAT access through the shared aperture is a DS access at the aperture offset: the same bound, checked over the whole
+        // operand as LoadLds does. With an unknown allocation the backing array bounds it. The caller has checked EXEC.
+        private void EmitFlatSharedDwords(Gen5GlobalMemoryControl control, uint offset, bool store)
         {
-            var count = shared ? _ldsDwordCount : _scratchDwordCount;
+            var index = ShiftRightLogical(offset, UInt(2));
+            var dwords = (int)control.DwordCount;
+            var count = _ldsGuestDwords != 0 ? _ldsGuestDwords : _ldsDwordCount;
+            // The operand's last byte must lie inside: a FLAT offset need not be dword aligned, and one at byte 1021 of 1 KiB
+            // has an in-range dword index but ends past the allocation. No array to bound it (the tessellation LDS ring):
+            // reads return 0 and writes are dropped, as before.
+            var operandBytes = control.DwordCount * sizeof(uint);
+            var inRange = count * sizeof(uint) < operandBytes ? _module.ConstantBool(false)
+                : UCmp(SpirvOp.ULessThan, offset, UInt(count * sizeof(uint) - operandBytes + 1));
+            if (store)
+            {
+                var values = Enumerable.Range(0, dwords).Select(dword => LoadV(control.SourceVectorRegister + (uint)dword)).ToArray();
+                EmitConditional(inRange, () => StoreLdsWords(index, values));
+                return;
+            }
+
+            var loaded = LoadLdsWhen(index, dwords, inRange);
+            for (var dword = 0; dword < dwords; dword++)
+                StoreV(control.DestinationVectorRegister + (uint)dword, loaded[dword]);
+        }
+
+        private void EmitFlatScratchDwords(Gen5ShaderInstruction instruction, Gen5GlobalMemoryControl control, uint offset)
+        {
+            var count = _scratchDwordCount;
             var store = instruction.Opcode.StartsWith("FlatStore", StringComparison.Ordinal);
             for (uint index = 0; index < control.DwordCount; index++)
             {
@@ -92,11 +117,10 @@ public static partial class Gen5SpirvTranslator
                 var component = index;
                 EmitConditional(valid, () =>
                 {
-                    var pointer = shared ? LdsPointer(offset, component * 4) : ScratchPointer(offset, component * 4);
+                    var pointer = ScratchPointer(offset, component * 4);
                     if (store)
                     {
-                        var value = LoadV(control.SourceVectorRegister + component);
-                        if (shared) StoreLds(pointer, value); else Store(pointer, value);
+                        Store(pointer, LoadV(control.SourceVectorRegister + component));
                     }
                     else
                     {

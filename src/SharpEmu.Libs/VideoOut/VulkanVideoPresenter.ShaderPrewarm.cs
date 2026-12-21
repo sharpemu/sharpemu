@@ -248,8 +248,31 @@ internal static unsafe partial class VulkanVideoPresenter
             return true;
         }
 
-        // The compute and graphics prewarms share one pool of below-normal threads.
-        private PrewarmPool PrewarmWorkers => _prewarmPool ??= new PrewarmPool(() => _shaderPrewarmStopping);
+        // The compute and graphics prewarms share one pool of below-normal threads. It stops at teardown, or once it has run
+        // beside the game for its budget (ShaderPrewarmBackgroundBudget); teardown finishes the lanes either way.
+        private PrewarmPool PrewarmWorkers => _prewarmPool ??= new PrewarmPool(
+            () => _shaderPrewarmStopping || BackgroundPrewarmSpent(), static () => ShaderPrewarmInBackground);
+
+        private int _shaderPrewarmBackgroundEnded;
+
+        private bool BackgroundPrewarmSpent()
+        {
+            if (!ShaderPrewarmBackgroundSpent)
+            {
+                return false;
+            }
+
+            if (Interlocked.Exchange(ref _shaderPrewarmBackgroundEnded, 1) == 0)
+            {
+                Console.Error.WriteLine(
+                    $"[LOADER][INFO] Shader prewarm: background budget of {ShaderPrewarmBackgroundBudget.TotalSeconds:F0}s spent, " +
+                    $"stopping: compute {Volatile.Read(ref _shaderPrewarmComputeDone)}/{Volatile.Read(ref _shaderPrewarmComputeTotal)} " +
+                    $"graphics {Volatile.Read(ref _shaderPrewarmGraphicsDone)}/{Volatile.Read(ref _shaderPrewarmGraphicsTotal)}. " +
+                    "The rest compile at first use.");
+            }
+
+            return true;
+        }
 
         // The whole pipelines sessions created (RecordGraphics), built again with their stage programs. Each one goes to the
         // device pipeline cache, where the session's creation of the same pipeline finds the driver's compile; the stage
@@ -402,6 +425,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 $"Failed {Volatile.Read(ref _shaderPrewarmFailed) + Volatile.Read(ref _graphicsPrewarmFailed)}",
                 string.Create(System.Globalization.CultureInfo.InvariantCulture,
                     $"{Volatile.Read(ref _shaderPrewarmWorkers)} workers / {Stopwatch.GetElapsedTime(_shaderPrewarmStarted).TotalSeconds:F0} seconds"),
+                .. Volatile.Read(ref _shaderPrewarmHolding)
+                    ? new[] { "The game starts when this is done. Hold Enter or Cross to start now." }
+                    : [],
             ],
             Stopwatch.GetElapsedTime(_shaderPrewarmStarted).TotalSeconds);
 
@@ -441,6 +467,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 _supportsShaderSignedZeroInfNanPreserveFloat32,
                 _supportsShaderRoundingModeRteFloat32,
                 _nativeFloat16Conversions,
+                _supportsFmaFloat16,
                 _subgroupVotesAsBallots,
                 SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.TraceEnabled,
                 Volatile.Read(ref _nativeSubgroupSize),
@@ -451,7 +478,6 @@ internal static unsafe partial class VulkanVideoPresenter
                 Environment.GetEnvironmentVariable("SHARPEMU_WAVE64_LANE_LOCAL"),
                 Environment.GetEnvironmentVariable("SHARPEMU_WAVE64_PAIRED"),
                 Environment.GetEnvironmentVariable("SHARPEMU_WAVE64_PRIVATE_SPILLS"),
-                Environment.GetEnvironmentVariable("SHARPEMU_GRAPHICS_PARTIAL_LANES"),
                 Environment.GetEnvironmentVariable("SHARPEMU_SHADER_MAX_STEPS"),
                 Environment.GetEnvironmentVariable("SHARPEMU_STRUCTURED_CF"),
                 Environment.GetEnvironmentVariable("SHARPEMU_STRUCTURED_FORWARD_BLOCKS"),
@@ -494,6 +520,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     bufferInt64Atomics: BufferInt64AtomicsEnabled,
                     robustBufferAccess2: _robustBufferAccess2Enabled,
                     nativeFloat16Conversions: _nativeFloat16Conversions,
+                    fmaFloat16: _supportsFmaFloat16,
                     subgroupVotesAsBallots: _subgroupVotesAsBallots,
                     roundingModeRteFloat32: _supportsShaderRoundingModeRteFloat32,
                     tableBlocks: ((IShaderPipelineHost)this).TableBlocks,
@@ -550,7 +577,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 module = CreateShaderModule(payload);
                 linkedCache = linked ? CreateLinkedPipelineCache(record.Hash) : null;
                 var cache = ResolveGuestPipelineCache(linkedCache?.Cache);
-                pipeline = CompileComputePipeline(_vk, _device, cache, module, pipelineLayout, requiredSubgroupSize);
+                pipeline = CompileComputePipeline(_vk, _device, cache, module, pipelineLayout, layout, requiredSubgroupSize);
                 created = true;
                 if (cache.Handle == _pipelineCache.Handle) MarkPipelineCacheDirty();
                 // A plain record's pipeline waits, with the layouts it was compiled with, for the session's request (a
@@ -639,6 +666,36 @@ internal static unsafe partial class VulkanVideoPresenter
             return true;
         }
 
+        // The prewarm's pipeline for this module and layout once its compile, if the prewarm is running one, ends; null when
+        // the prewarm builds none. The pipeline keeps to the requester's layouts: the handover key holds the set signature,
+        // heap use and subgroup size, so they are defined the same, and the prewarm's own layouts go.
+        private Pipeline? JoinPrewarmedComputePipeline(ulong module, List<DescriptorSetLayoutBinding> bindings, bool usesPushDescriptors,
+            bool bindlessHeap, uint requiredSubgroupSize)
+        {
+            if (!_shaderModuleCacheIdentities.TryGetValue(module, out var identity) ||
+                !_computePrewarmBuilds.TryGetValue(
+                    ComputeHandoverKey(identity, SetSignature(bindings, usesPushDescriptors), bindlessHeap, requiredSubgroupSize),
+                    out var build))
+            {
+                return null;
+            }
+
+            // On the request's compile thread, off the command stream, as its own compile would run.
+            build.Task.Wait();
+
+            if (!TakePrewarmedComputePipeline(module, bindings, usesPushDescriptors, bindlessHeap, requiredSubgroupSize, out var prewarmed))
+            {
+                return null;
+            }
+
+            Interlocked.Increment(ref _prewarmedComputeJoined);
+            _vk.DestroyPipelineLayout(_device, prewarmed.Layout, null);
+            _vk.DestroyDescriptorSetLayout(_device, prewarmed.SetLayout, null);
+            return prewarmed.Pipeline;
+        }
+
+        private int _prewarmedComputeJoined;
+
         private void DestroyPrewarmedComputePipeline(PrewarmedComputePipeline prewarmed)
         {
             _vk.DestroyPipeline(_device, prewarmed.Pipeline, null);
@@ -662,7 +719,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var taken = Volatile.Read(ref _prewarmedComputeTaken);
             if (taken + unclaimed != 0)
             {
-                Console.Error.WriteLine($"[LOADER][INFO] Prewarmed compute pipelines: taken={taken} unclaimed={unclaimed}");
+                Console.Error.WriteLine($"[LOADER][INFO] Prewarmed compute pipelines: taken={taken} joined={Volatile.Read(ref _prewarmedComputeJoined)} unclaimed={unclaimed}");
             }
         }
 
@@ -819,6 +876,7 @@ internal static unsafe partial class VulkanVideoPresenter
             public bool ShaderRoundingModeRteFloat32Supported => _inner.ShaderRoundingModeRteFloat32Supported;
             public bool RobustBufferAccess2Enabled => _inner.RobustBufferAccess2Enabled;
             public bool NativeFloat16Conversions => _inner.NativeFloat16Conversions;
+            public bool SupportsFmaFloat16 => _inner.SupportsFmaFloat16;
             public bool SubgroupVotesAsBallots => _inner.SubgroupVotesAsBallots;
             public bool ExecGuardElisionEnabled => _inner.ExecGuardElisionEnabled;
             public bool PerVertexPixelInputsSupported => _inner.PerVertexPixelInputsSupported;

@@ -197,6 +197,7 @@ public enum SpirvOp : ushort
     EmitMeshTasksExt = 5294,
     SetMeshOutputsExt = 5295,
     ReadClockKhr = 5056,
+    FmaKhr = 4427,
 }
 
 public enum SpirvCapability : uint
@@ -238,6 +239,7 @@ public enum SpirvCapability : uint
     DrawParameters = 4427,
     ShaderViewportIndexLayerExt = 5254,
     ShaderNonUniform = 5301,
+    StorageImageArrayNonUniformIndexing = 5309,
     RuntimeDescriptorArray = 5302,
     SampledImageArrayNonUniformIndexing = 5307,
     PhysicalStorageBufferAddresses = 5347,
@@ -246,6 +248,7 @@ public enum SpirvCapability : uint
     RoundingModeRte = 4467,
     MeshShadingExt = 5283,
     ShaderClockKhr = 5055,
+    FmaKhr = 6030,
 }
 
 public enum SpirvStorageClass : uint
@@ -345,6 +348,7 @@ public enum SpirvBuiltIn : uint
     BaryCoordNoPerspKhr = 5287,
     FrontFacing = 17,
     HelperInvocation = 23,
+    NumWorkgroups = 24,
     WorkgroupId = 26,
     LocalInvocationId = 27,
     GlobalInvocationId = 28,

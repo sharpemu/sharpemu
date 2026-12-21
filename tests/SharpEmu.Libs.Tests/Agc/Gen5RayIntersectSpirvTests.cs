@@ -55,6 +55,29 @@ public sealed class Gen5RayIntersectSpirvTests
         ValidateWithInstalledSdk(spirv);
     }
 
+    // A node test reads its node with 16-byte loads: a triangle (dwords 0-15) and a float16 box (0-15) four each, a float32
+    // box (0-27) seven, and no node dword alone.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NodeTestsReadTheirNodeSixteenBytesAtATime(bool widePointer)
+    {
+        var spirv = Compile(widePointer, false, preserveFloat: true, roundingModeRte: true);
+        var words = new uint[spirv.Length / sizeof(uint)];
+        Buffer.BlockCopy(spirv, 0, words, 0, spirv.Length);
+        var alignedLoads = new Dictionary<uint, int>();
+        for (var offset = 5; offset < words.Length; offset += checked((int)(words[offset] >> 16)))
+        {
+            // OpLoad result type, result, pointer, Aligned (2), alignment.
+            if ((SpirvOp)(words[offset] & 0xFFFF) == SpirvOp.Load && words[offset] >> 16 == 6 && words[offset + 4] == 2)
+                alignedLoads[words[offset + 5]] = alignedLoads.GetValueOrDefault(words[offset + 5]) + 1;
+        }
+
+        Assert.Equal(15, alignedLoads.GetValueOrDefault(16u));
+        Assert.Equal(0, alignedLoads.GetValueOrDefault(4u));
+        ValidateWithInstalledSdk(spirv);
+    }
+
     private static byte[] Compile(bool widePointer, bool halfDirections, bool preserveFloat = false, bool roundingModeRte = false)
     {
         const ulong address = 0x1_0000_0000;
@@ -265,6 +288,37 @@ public sealed class Gen5RayIntersectSpirvTests
         evaluator.SetFloat("rayBox32Child0Min0", minimum);
         evaluator.SetFloat("rayBox32Child0Max0", maximum);
         Assert.Equal(hit ? 8u : uint.MaxValue, evaluator.Read("rayBox32Output0"));
+    }
+
+    // A builder fills an unused child slot with inverted infinite bounds (minimum +inf, maximum -inf). Their plane distances
+    // are infinite, exact on the native planes, so the node keeps them and the slot misses; only a subnormal inverse
+    // direction, which a device may flush to zero (infinity times zero), still takes the exact sequence.
+    [Theory]
+    [InlineData(false, 1f, false)]
+    [InlineData(false, -0.37f, false)]
+    [InlineData(false, 3.5e-12f, false)]
+    [InlineData(true, 1f, false)]
+    [InlineData(true, -0.37f, false)]
+    [InlineData(false, float.Epsilon, true)]
+    public void InvertedInfiniteChildKeepsNativePlanesAndMisses(bool half, float inverse, bool exact)
+    {
+        var evaluator = Boxes(half);
+        var label = half ? "rayBox16" : "rayBox32";
+        evaluator.SetFloat("rayExtent", 100f);
+        evaluator.Set("rayBoxSort", 0);
+        for (var axis = 0; axis < 3; axis++)
+        {
+            evaluator.SetFloat($"rayOrigin{axis}", inverse < 0 ? 3f : 0.25f);
+            evaluator.SetFloat($"rayInverseDirection{axis}", inverse);
+            evaluator.SetFloat($"{label}Child3Min{axis}", float.PositiveInfinity);
+            evaluator.SetFloat($"{label}Child3Max{axis}", float.NegativeInfinity);
+        }
+        evaluator.Set($"{label}Child3", uint.MaxValue);
+        Assert.Equal(exact ? 1u : 0u, evaluator.Read($"{label}OutOfRange"));
+        Assert.Equal(uint.MaxValue, evaluator.Read($"{label}Output3"));
+        if (inverse != float.Epsilon)
+            for (var child = 0; child < 3; child++)
+                Assert.Equal((uint)child + 8, evaluator.Read($"{label}Output{child}"));
     }
 
     // A child decides by its planes' IEEE values, also on a device that flushes subnormal operands of float comparisons:

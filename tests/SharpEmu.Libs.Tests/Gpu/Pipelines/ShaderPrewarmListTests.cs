@@ -43,7 +43,7 @@ public sealed class ShaderPrewarmListTests : IDisposable
         });
         guest.Host.ShaderPrewarm = list;
         guest.Host.ImageInt64AtomicsEnabled = imageInt64Atomics;
-        guest.RegisterProgram(CodeAddress, HeaderAddress, PipelineTestGuest.FormatLoadProgram);
+        guest.RegisterProgram(CodeAddress, HeaderAddress, PipelineTestGuest.FormatStoreProgram);
         var userData = PipelineTestGuest.BufferDescriptor(BufferAddress, 4, 64, format);
         var cursor = 0u;
         var options = PipelineTestGuest.ComputeOptions(threadsX: 64);
@@ -246,9 +246,9 @@ public sealed class ShaderPrewarmListTests : IDisposable
     public void TheSchemaFingerprintsKeepTheValuesOfTheRecordedLists()
     {
         Assert.Equal(0x02CF5B84u, ShaderPrewarmList.SchemaFingerprint);
-        Assert.Equal(0xA551E1DBu, ShaderPrewarmList.PixelSchemaFingerprint);
+        Assert.Equal(0xD7815680u, ShaderPrewarmList.PixelSchemaFingerprint);
         Assert.Equal(0x4B232CD0u, ShaderPrewarmList.VertexSchemaFingerprint);
-        Assert.Equal(0xE97A53DFu, ShaderPrewarmList.GraphicsSchemaFingerprint);
+        Assert.Equal(0xF8D2BC45u, ShaderPrewarmList.GraphicsSchemaFingerprint);
     }
 
     private sealed class SchemaSample

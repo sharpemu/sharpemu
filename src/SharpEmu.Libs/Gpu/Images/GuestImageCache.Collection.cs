@@ -16,6 +16,17 @@ public sealed partial class GuestImageCache
     // texture it samples once per frame look stale, so it was deleted and uploaded again.
     public void RunGarbageCollector(bool endsFrame)
     {
+        RunLockedGarbageCollector(endsFrame);
+        if (ReleasePendingStencilPlanes())
+        {
+            // The deferred depths no longer hold unsaved planes. The pass resumes the scan that deferred them, so the
+            // budget's scan throttle (ShouldScanImages), which already let that scan run, does not hold it back.
+            RunLockedGarbageCollector(endsFrame: false, resumesScan: true);
+        }
+    }
+
+    private void RunLockedGarbageCollector(bool endsFrame, bool resumesScan = false)
+    {
         using var held = _lock.Hold();
         var tick = endsFrame ? _collectionTick++ : _collectionTick;
         if (endsFrame && SharpEmu.Libs.VideoOut.RenderPhaseProfile.Enabled && tick % 300 == 0)
@@ -27,7 +38,7 @@ public sealed partial class GuestImageCache
             ManageDeviceMemory(tick);
         }
 
-        if ((_device.Residency is not null || _device.DxgiBudget is not null ||
+        if (!resumesScan && (_device.Residency is not null || _device.DxgiBudget is not null ||
              (_device.MemoryBudgetSupported && _device.LocalBudgetHeap != uint.MaxValue))
             && !ShouldScanImages(tick, endsFrame))
             return;
@@ -73,6 +84,14 @@ public sealed partial class GuestImageCache
             if (owner == null || !owner.Registered || owner.DepthOwner.IsValid || owner.HeapChanged != null)
             {
                 if (profile && owner?.DepthOwner.IsValid == true) _collectionAssociations++;
+                continue;
+            }
+
+            // Its planes reach guest memory outside the lock first (the buffer cache cannot be entered here);
+            // the next pass evicts it.
+            if (owner.Description.HasStencil && HasUnsavedStencilPlane(imageIdentifier))
+            {
+                _pendingStencilReleases.Add(imageIdentifier);
                 continue;
             }
 
@@ -136,21 +155,66 @@ public sealed partial class GuestImageCache
         }
     }
 
-    // Publishes every scheduled linear GPU-written image to guest memory.
+    // Publishes every scheduled linear GPU-written image to guest memory. An image that cannot be published now stays
+    // scheduled for the next flush; only one that is gone or no longer GPU-owned leaves the list unpublished.
     public void FlushScheduledReadbacks()
     {
         using var held = _lock.Hold();
+        if (_scheduledReadbacks.Count == 0)
+        {
+            return;
+        }
+
+        _retainedReadbacks.Clear();
         foreach (var imageIdentifier in _scheduledReadbacks)
         {
-            var owner = _slots.TryGet(imageIdentifier);
-            if (owner != null && owner.Registered && owner.IsGpuModified && !HostLayoutTargets.Holds(owner.Description.Data.Address) &&
-                TryDownloadToGuest(imageIdentifier))
+            if (!TryPublishScheduledReadback(imageIdentifier, out var retry) && retry)
             {
-                ReportLinearReadback(owner);
+                _retainedReadbacks.Add(imageIdentifier);
             }
         }
 
         _scheduledReadbacks.Clear();
+        _scheduledReadbacks.UnionWith(_retainedReadbacks);
+    }
+
+    private readonly List<ResourceSlotIdentifier> _retainedReadbacks = new();
+
+    // Caller holds the lock. retry: the image still holds GPU contents the guest has not seen.
+    private bool TryPublishScheduledReadback(ResourceSlotIdentifier imageIdentifier, out bool retry)
+    {
+        retry = false;
+        var owner = _slots.TryGet(imageIdentifier);
+        if (owner is not { Registered: true, IsGpuModified: true } || HostLayoutTargets.Holds(owner.Description.Data.Address))
+        {
+            return false;
+        }
+
+        // A guest store beside the image on one of its edge pages leaves it maybe dirty: its edge hash says whether
+        // its own bytes changed, as collection resolves it.
+        if (owner.IsMaybeCpuDirty && !owner.NeedsMaybeCpuHash)
+        {
+            _ = owner.ResolveMaybeCpuHash(owner.HashGuestEdges());
+        }
+
+        if (!TryDownloadToGuest(imageIdentifier))
+        {
+            retry = true;
+            return false;
+        }
+
+        ReportLinearReadback(owner);
+        return true;
+    }
+
+    // The image's contents move to a replacement that becomes their newer writer, so a readback of the image queued
+    // after that would be superseded: the publication it still owes runs first.
+    private void PublishScheduledReadbackBeforeReplacement(ResourceSlotIdentifier imageIdentifier)
+    {
+        if (_scheduledReadbacks.Remove(imageIdentifier))
+        {
+            _ = TryPublishScheduledReadback(imageIdentifier, out _);
+        }
     }
 
     private const int MaxReportedLinearReadbacks = 16;
@@ -300,8 +364,16 @@ public sealed partial class GuestImageCache
 
     internal void DeleteImageForTest(ResourceSlotIdentifier imageIdentifier)
     {
-        using var held = _lock.Hold();
-        DeleteImage(imageIdentifier);
+        _preparedStencilBuffers = PrepareOwnedStencilBuffers(imageIdentifier);
+        try
+        {
+            using var held = _lock.Hold();
+            DeleteImage(imageIdentifier);
+        }
+        finally
+        {
+            _preparedStencilBuffers = null;
+        }
     }
 
     internal void ScheduleReadbackForTest(ResourceSlotIdentifier imageIdentifier)
@@ -312,8 +384,16 @@ public sealed partial class GuestImageCache
 
     internal void AssociateStencilForTest(ResourceSlotIdentifier depth, HLE.GpuMemory.GuestSpan stencil)
     {
-        using var held = _lock.Hold();
-        AssociateStencilRange(depth, stencil);
+        _preparedStencilBuffers = PrepareStencilBuffers(depth, stencil);
+        try
+        {
+            using var held = _lock.Hold();
+            AssociateStencilRange(depth, stencil);
+        }
+        finally
+        {
+            _preparedStencilBuffers = null;
+        }
     }
 
     internal bool TryDownloadForTest(ResourceSlotIdentifier imageIdentifier) => TryDownloadToGuest(imageIdentifier);

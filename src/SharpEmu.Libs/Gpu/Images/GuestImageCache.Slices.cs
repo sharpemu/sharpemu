@@ -208,7 +208,10 @@ public sealed partial class GuestImageCache
 
             if (!resolved.SupportsViewType(request.View) ||
                 (request.Role == ImageRole.StorageImage && resolved.Description.IsBlock && !request.Description.IsBlock &&
-                 (resolved.Backing.Usage & ImageUsageFlags.StorageBit) == 0))
+                 (resolved.Backing.Usage & ImageUsageFlags.StorageBit) == 0) ||
+                ((viewMip >= 0 || viewLayer >= 0) && resolved.Description.ViewsBlocksOf(request.Description) &&
+                 (request.Description.IsBlock || request.Role is not (ImageRole.Texture or ImageRole.StorageImage) ||
+                  request.View.LevelCount > 1 || request.View.LayerCount > 1)))
             {
                 result = ResourceSlotIdentifier.Invalid;
                 return SliceLookupFailed(SliceLookupFailure.ViewType, request.Role);
@@ -299,6 +302,10 @@ public sealed partial class GuestImageCache
                 result = resolved;
                 mip = resolvedMip;
                 layer = resolvedLayer;
+                if (mip >= 0 || layer >= 0)
+                {
+                    break;
+                }
             }
         }
 
@@ -967,6 +974,24 @@ public sealed partial class GuestImageCache
     public void ApplySliceUse(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, DepthTargetUse? depth = null)
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageAcquire);
+        _preparedStencilBuffers = request.Role == ImageRole.DepthTarget ? PrepareStencilBuffers(imageIdentifier, in request) : null;
+        if (request.Role == ImageRole.Texture)
+        {
+            HandOverNewerImagesToTexture(imageIdentifier);
+        }
+
+        try
+        {
+            ApplySliceUseLocked(imageIdentifier, in request, depth);
+        }
+        finally
+        {
+            _preparedStencilBuffers = null;
+        }
+    }
+
+    private void ApplySliceUseLocked(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, DepthTargetUse? depth)
+    {
         using var held = _lock.Hold();
         var image = _slots.TryGet(imageIdentifier);
         if (image is null)

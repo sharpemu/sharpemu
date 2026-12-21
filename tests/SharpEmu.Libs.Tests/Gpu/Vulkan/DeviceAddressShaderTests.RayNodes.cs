@@ -142,6 +142,25 @@ public sealed partial class DeviceAddressShaderTests
         Assert.Equal(none, IntersectNode(words, half ? 4u : 5u, wide, [0,0,0], [0,0,0], sort: false)[0]);
     }
 
+    // A builder's unused children carry inverted infinite bounds (minimum +inf, maximum -inf). They miss whatever their
+    // pointer, beside a child the ray enters, on the native planes the node now keeps.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void InvertedInfiniteChildrenMiss(bool half)
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan, shaderInt64: true)) return;
+        const uint none = uint.MaxValue;
+        float inf = float.PositiveInfinity;
+        float[] unit = [-1, -1, -1, 1, 1, 1];
+        float[] empty = [inf, inf, inf, -inf, -inf, -inf];
+        var words = BoxWords([8, 16, none, none], [unit, empty, empty, empty], half);
+        Assert.Equal(new uint[] { 8, none, none, none },
+            IntersectNode(words, half ? 4u : 5u, true, [-5, 0.25f, -0.5f], [1, 0.05f, -0.02f], sort: false));
+        Assert.Equal(new uint[] { 8, none, none, none },
+            IntersectNode(words, half ? 4u : 5u, true, [5, 0.25f, -0.5f], [-1, 0.05f, -0.02f], sort: true));
+    }
+
     private static uint[] BoxWords(uint[] children, float[][] bounds, bool half)
     {
         var words = new uint[32];

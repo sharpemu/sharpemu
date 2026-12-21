@@ -112,6 +112,7 @@ internal sealed class ResolvedDraw
     public PrimitiveTopology Topology;
     public bool PrimitiveRestart;
     public GuestPrimitiveType PrimitiveType;
+    public uint ObjectId;
     public DrawEmission Emission;
     public uint[]? IndirectOffsets;
     public uint IndirectBytes;
@@ -212,6 +213,7 @@ internal sealed class ResolvedDraw
         Topology = default;
         PrimitiveRestart = false;
         PrimitiveType = default;
+        ObjectId = 0;
         Emission = default;
         IndirectOffsets = null;
         IndirectBytes = 0;
@@ -295,6 +297,8 @@ internal sealed class ResolvedDispatch
     public BoundedCopyCandidate? BoundedCopy;
     public bool DeviceCopy;
     public ComputeImageClear? ImageClear;
+    // The HTile range a masked fill clears the depth of (RenderExecutor.DecodeHtileDepthClear).
+    public (ulong Address, ulong Size)? HtileDepthClear;
     public bool HasStorageWrites;
     // The guest waits and completion releases the stream passed before this dispatch (RenderExecutor.NoteGuestSync).
     public long GuestSyncs;
@@ -323,6 +327,7 @@ internal sealed class ResolvedDispatch
         BoundedCopy = null;
         DeviceCopy = false;
         ImageClear = null;
+        HtileDepthClear = null;
         HasStorageWrites = false;
     }
 }

@@ -136,6 +136,8 @@ public sealed unsafe partial class CachedImage : IDisposable
     public ulong WatchEnd;
     public ResourceSlotIdentifier DepthOwner;
     public ulong LastAccessTick;
+    // The submission tick of the last GPU write that advanced the write order; 0 before one.
+    public ulong GpuWriteTick;
     internal int GuestUploadCount;
     public int RecencyEntryIndex;
     // The frame of the use before the last one (collection ticks), or ulong.MaxValue for none. An image used in each of the
@@ -442,7 +444,24 @@ public sealed unsafe partial class CachedImage : IDisposable
     // The target of the other kind kept apart over the same memory (GuestImageCache.KeepsTargetAliasApart).
     internal CachedImage? KeptAlias;
 
-    public void AssociateDepth(ResourceSlotIdentifier depthImage) => DepthOwner = depthImage;
+    // For a stencil proxy: the owner depth's write sequence when its aspect was last downloaded into guest-side memory.
+    public long StencilPublishedSequence;
+
+    public void AssociateDepth(ResourceSlotIdentifier depthImage)
+    {
+        if (DepthOwner != depthImage)
+        {
+            StencilPublishedSequence = 0;
+        }
+
+        DepthOwner = depthImage;
+    }
+
+    public void DetachDepth()
+    {
+        DepthOwner = ResourceSlotIdentifier.Invalid;
+        StencilPublishedSequence = 0;
+    }
 
     internal ulong LastCpuWriteAddress { get; private set; }
     internal ulong LastCpuWriteSize { get; private set; }
@@ -607,6 +626,8 @@ public sealed unsafe partial class CachedImage : IDisposable
         if (!packedAttachment) SyncedColor = null;
         _gpuModified = true;
         TouchResidency();
+        // Of two dimension twins, the one written last holds the texture: the other is stale, this one no longer is.
+        DimensionTwinStale = false;
         if (DimensionTwin is { } twin)
         {
             twin.DimensionTwinStale = true;
@@ -617,6 +638,7 @@ public sealed unsafe partial class CachedImage : IDisposable
         {
             var before = GpuWriteSequence;
             GpuWriteSequence = Interlocked.Increment(ref _gpuWriteCounter);
+            ContentSequence = GpuWriteSequence;
             NoteLayerWrite(before, firstLayer, layerCount);
             if (RawWriteAfterGpuWrite && EveryLayerWrittenSinceRawWrite())
             {
@@ -656,6 +678,10 @@ public sealed unsafe partial class CachedImage : IDisposable
 
         written.AsSpan((int)first, (int)Math.Min(count, layers - first)).Fill(GpuWriteSequence);
     }
+
+    // The GPU write the image contents reflect. A copy from a same-layout alias takes the
+    // source's sequence, so the alias is not copied back while neither image is written again.
+    public long ContentSequence { get; set; }
 
     public void ClearGpuModified() => _gpuModified = false;
 

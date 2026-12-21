@@ -427,7 +427,7 @@ public sealed class ResourceTrackerTests
         Image(32, "ImageSample", 8, 24),
         EndProgram(40));
 
-    internal static Gen5ShaderProgram LaneIndexedImageProgram(uint dimension = 1, string opcode = "ImageSample", bool r128 = false) => Program(
+    internal static Gen5ShaderProgram LaneIndexedImageProgram(uint dimension = 1, string opcode = "ImageSample", bool r128 = false, uint loadedWords = 8) => Program(
         // The table V# in s16..s19 and the sampler in s24..s27 come from user data.
         MoveScalarRegister(0, 16, 0),
         MoveScalarRegister(4, 17, 1),
@@ -440,7 +440,7 @@ public sealed class ResourceTrackerTests
         // s106 = readfirstlane(v7) << 5: the byte offset of the T# the first lane asks for.
         ReadFirstLane(32, 106, 7),
         Sop2(36, "SLshlB32", 106, Gen5Operand.Scalar(106), Operand(5)),
-        ScalarBufferLoad(40, 16, destination: 0, count: 8, dynamicOffsetRegister: 106),
+        ScalarBufferLoad(40, 16, destination: 0, count: loadedWords, dynamicOffsetRegister: 106),
         Image(48, opcode, 0, 24, dimension: dimension, r128: r128),
         EndProgram(56));
     // A shader that selects among states with v_cmpx and s_cbranch_execz sets a constant sampler up in the first state's block and samples
@@ -1253,7 +1253,8 @@ public sealed class ResourceTrackerTests
     public void BufferSwizzleSpecialization()
     {
         var program = Program(BufferLoad(4, 0, formatted: true), EndProgram(12));
-        var plan = Extract(program);
+        // A graphics stage keeps the selects in the module; a compute load reads them at run time (RuntimeBufferFormatTests).
+        var plan = Extract(program, stage: ShaderStage.Pixel);
         const uint swizzle = 4 | (5 << 3) | (0 << 6) | (1 << 9);
         uint[] userData = [0, 16 << 16, 1, swizzle | (Format32x2Float << 12) | (1u << 24)];
         var snapshot = new ResourceSnapshot();

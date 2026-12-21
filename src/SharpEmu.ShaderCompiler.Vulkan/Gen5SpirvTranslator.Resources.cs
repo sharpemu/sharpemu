@@ -94,6 +94,11 @@ public static partial class Gen5SpirvTranslator
                 error = "pixel outputs must contain at most eight guest slots in the 0..7 range";
                 return false;
             }
+            if (request.PixelOutputs.Any(output => output.ObjectId != Gen5PixelObjectId.None) != request.Bindings.UsesObjectId)
+            {
+                error = "the object id output and the layout's object id dword must come together";
+                return false;
+            }
 
             // A dual-source second output shares location 0 with index 1; every other output
             // has index 0 and its own location.
@@ -181,6 +186,7 @@ public static partial class Gen5SpirvTranslator
         private uint _samplerPointer;
         private uint _storageUlongPointer;
         private uint _physicalUintPointer;
+        private uint _coherentDeviceWordPointer;
         private uint _privateUlongPointer;
         private uint _tableBlock;
         private uint _tableBufferBases;
@@ -261,7 +267,6 @@ public static partial class Gen5SpirvTranslator
                     instruction.Opcode.StartsWith("GlobalAtomic", StringComparison.Ordinal) ||
                     instruction.Opcode.StartsWith("FlatAtomic", StringComparison.Ordinal));
             _enableGraphicsSubgroupOperations = _stage is Gen5SpirvStage.Compute or Gen5SpirvStage.Mesh || request.EnableGraphicsSubgroupOperations;
-            _graphicsPartialSubgroupLanes = request.GraphicsPartialSubgroupLanes;
             _waveLaneCount = request.WaveSize == 64 ? 64u : 32u;
             _pairedMeshLanes = _stage == Gen5SpirvStage.Mesh && _waveLaneCount == 64 &&
                 request.Mesh?.DeviceSubgroupLaneCount == 32;
@@ -310,7 +315,8 @@ public static partial class Gen5SpirvTranslator
                 _waveLowering = new HalfWave64Lowering(this);
             }
             else if (_stage == Gen5SpirvStage.Compute && request.HostComputeSubgroup32 &&
-                     PairsWave64Lanes(PairedWave64Mode, (ulong)_localSizeX * _localSizeY * _localSizeZ))
+                     (PairsWave64Lanes(PairedWave64Mode, (ulong)_localSizeX * _localSizeY * _localSizeZ) ||
+                      (PairedWave64Mode != "0" && request.Program.Instructions.Any(Ir.Gen5WaveLaneLocalAnalysis.WaitsForTheWavesStores))))
             {
                 _pairedLanes = true;
                 _waveLowering = new PairedWave64Lowering(this);
@@ -321,7 +327,7 @@ public static partial class Gen5SpirvTranslator
             }
             if (_stage == Gen5SpirvStage.Compute)
             {
-                var guestBytes = UsesLds() ? ComputeLdsGuestDwordCount() * sizeof(uint) : 0u;
+                var guestBytes = UsesLds() && !UsesLdsSpill ? ComputeLdsGuestDwordCount() * sizeof(uint) : 0u;
                 var exchangeBytes = _waveLowering is EmulatedWave64Lowering emulated
                     ? emulated.ComputeExchangeDwords * (ulong)sizeof(uint) : 0;
                 if (guestBytes + exchangeBytes > request.MaxComputeSharedMemoryBytes)
@@ -413,6 +419,11 @@ public static partial class Gen5SpirvTranslator
                         break;
                     case DescriptorBindingKind.DeviceAddressFallback:
                         _deviceAddressFallback = DeclareWordBlock("deviceAddressFallback", number);
+                        break;
+                    case DescriptorBindingKind.LocalDataShareSpill:
+                        // Coherent: the lanes of a workgroup exchange values through it as through shared memory.
+                        _ldsSpill = DeclareWordBlock("ldsSpill", number);
+                        _module.AddDecoration(_ldsSpill, SpirvDecoration.Coherent);
                         break;
                     default:
                         DeclareImageClass(binding, number);
@@ -818,8 +829,18 @@ public static partial class Gen5SpirvTranslator
         private uint TableBufferLengthPointer(int binding) =>
             _module.AddInstruction(SpirvOp.AccessChain, _privateUintPointer, _tableBufferLengths, UInt((uint)binding));
 
-        private uint TableBufferWordPointer(int binding, uint dwordAddress) =>
-            PhysicalWordPointer(CapturedBufferValue(_bufferBaseValues, binding) ?? Load(_ulongType, TableBufferBasePointer(binding)), dwordAddress);
+        private uint TableBufferWordPointer(int binding, uint dwordAddress)
+        {
+            if (!_usesBufferAtomics && !_usesGlcBufferLoads)
+            {
+                return PhysicalWordPointer(CapturedBufferValue(_bufferBaseValues, binding) ?? Load(_ulongType, TableBufferBasePointer(binding)), dwordAddress);
+            }
+
+            // The words of a table-block buffer are as Coherent as a bound buffer of the same program (DeclareBufferArray).
+            var pointer = CoherentDeviceWordPointer(TableBufferByteAddress(binding, dwordAddress));
+            _physicalPointers.Add(pointer);
+            return pointer;
+        }
 
         private uint TableBufferLength(int binding) =>
             CapturedBufferValue(_bufferLengthValues, binding) ?? Load(_uintType, TableBufferLengthPointer(binding));
@@ -1223,9 +1244,31 @@ public static partial class Gen5SpirvTranslator
                 var length = _module.AddInstruction(SpirvOp.ArrayLength, _uintType, _faultBuffer, 0);
                 var bitmapWords = ShiftRightLogical(_module.AddInstruction(SpirvOp.ISub, _uintType, length, UInt(32)), UInt(1));
                 var word = IAdd(bitmapWords, ShiftRightLogical(page, UInt(5)));
-                EmitConditional(IsBlockWordInRange(_faultBuffer, word), () =>
-                    _module.AddInstruction(SpirvOp.AtomicOr, _uintType, BlockWordPointer(_faultBuffer, word), UInt(1), UInt(0),
-                        ShiftLeftLogical(UInt(1), BitwiseAnd(page, UInt(31)))));
+                var inRange = IsBlockWordInRange(_faultBuffer, word);
+                // The lanes of a store mostly write one page, so the first lane marks it for every lane on the same page
+                // and only the lanes on other pages mark their own: one atomic per subgroup instead of one per lane.
+                void Mark()
+                {
+                    _module.AddCapability(SpirvCapability.GroupNonUniform);
+                    _module.AddCapability(SpirvCapability.GroupNonUniformBallot);
+                    var firstPage = _module.AddInstruction(SpirvOp.GroupNonUniformBroadcastFirst, _uintType, UInt(3), page);
+                    var marks = LogicalOr(
+                        _module.AddInstruction(SpirvOp.GroupNonUniformElect, _boolType, UInt(3)),
+                        _module.AddInstruction(SpirvOp.INotEqual, _boolType, page, firstPage));
+                    EmitConditional(LogicalAnd(inRange, marks), () =>
+                        _module.AddInstruction(SpirvOp.AtomicOr, _uintType, BlockWordPointer(_faultBuffer, word), UInt(1), UInt(0),
+                            ShiftLeftLogical(UInt(1), BitwiseAnd(page, UInt(31)))));
+                }
+
+                if (_request.Stage != ShaderStage.Pixel)
+                {
+                    Mark();
+                    return;
+                }
+
+                // A helper invocation's stores and atomics have no effect, and it may be the lane a subgroup elects: elected
+                // for a page the other lanes stored to, it would leave that page unmarked. Helpers take no part in the election.
+                EmitConditional(LogicalNot(Load(_boolType, HelperInvocationInput())), Mark);
             });
         }
 
@@ -1251,8 +1294,34 @@ public static partial class Gen5SpirvTranslator
                     ShiftLeftLogical(UInt(1), BitwiseAnd(page, UInt(31)))));
         }
 
-        private uint DeviceWordPointer(uint pointerValue) =>
-            _module.AddInstruction(SpirvOp.ConvertUToPtr, _physicalUintPointer, pointerValue);
+        private uint DeviceWordPointer(uint pointerValue)
+        {
+            if ((!_glcLoad && !_glcStore) || AcquireWaits.Count == 0)
+            {
+                return _module.AddInstruction(SpirvOp.ConvertUToPtr, _physicalUintPointer, pointerValue);
+            }
+
+            // In a program that hands data over between its groups (it has an acquire, Gen5ReadOrderAnalysis), a GLC access
+            // goes through a word whose member is Coherent, as a coherent buffer_reference block is declared: under the
+            // GLSL450 memory model only Coherent memory is made available and visible to other invocations, so the sums a
+            // group stores before its status word reach the groups that poll it.
+            return CoherentDeviceWordPointer(pointerValue);
+        }
+
+        private uint CoherentDeviceWordPointer(uint pointerValue)
+        {
+            if (_coherentDeviceWordPointer == 0)
+            {
+                var word = _module.TypeStruct(_uintType);
+                _module.AddDecoration(word, SpirvDecoration.Block);
+                _module.AddMemberDecoration(word, 0, SpirvDecoration.Offset, 0);
+                _module.AddMemberDecoration(word, 0, SpirvDecoration.Coherent);
+                _coherentDeviceWordPointer = _module.TypePointer(SpirvStorageClass.PhysicalStorageBuffer, word);
+            }
+
+            return _module.AddInstruction(SpirvOp.AccessChain, _physicalUintPointer,
+                _module.AddInstruction(SpirvOp.ConvertUToPtr, _coherentDeviceWordPointer, pointerValue), UInt(0));
+        }
 
         // What an allowed dword of a page the dispatch has not mapped yet reads. In a program that walks a BVH it reads all
         // ones, the null-node value, so walks over links stop. Elsewhere it reads zero. Either value is a placeholder,
@@ -1305,7 +1374,7 @@ public static partial class Gen5SpirvTranslator
 
         // Physical storage buffer loads require Aligned (2); Volatile (1) forces a fresh read of a polled word.
         private uint LoadPhysicalDword(uint pointer, bool volatileAccess) =>
-            _module.AddInstruction(SpirvOp.Load, _uintType, DeviceWordPointer(pointer), volatileAccess ? 3u : 2u, 4u);
+            _module.AddInstruction(SpirvOp.Load, _uintType, DeviceWordPointer(pointer), volatileAccess || _glcLoad ? 3u : 2u, 4u);
 
         private void StoreDeviceDword(uint address64, uint value, uint allowed)
         {
@@ -1463,12 +1532,16 @@ public static partial class Gen5SpirvTranslator
         private uint LoadDeviceBufferWord(uint baseAddress, uint size64, uint byteOffset, bool volatileAccess = false)
             => LoadDeviceBufferWord(baseAddress, size64, byteOffset, _module.ConstantBool(true), volatileAccess);
 
-        private uint LoadDeviceBufferWord(uint baseAddress, uint size64, uint byteOffset, uint accessAllowed, bool volatileAccess = false)
+        // bytesInRange: how many of the dword's first bytes must lie in the buffer for it to be read. A formatted element
+        // is checked on its own bytes, so its dwords need only their first byte (1): an element in the buffer's last,
+        // partial dword reads its bytes. A raw dword needs all four.
+        private uint LoadDeviceBufferWord(uint baseAddress, uint size64, uint byteOffset, uint accessAllowed, bool volatileAccess = false,
+            uint bytesInRange = sizeof(uint))
         {
             var alignedOffset = BitwiseAnd(byteOffset, UInt(~3u));
             var inRange = LogicalAnd(
                 accessAllowed,
-                IsDeviceBufferByteRangeInRange(size64, alignedOffset, sizeof(uint)));
+                IsDeviceBufferByteRangeInRange(size64, alignedOffset, bytesInRange));
             var address = And64(
                 IAdd64(baseAddress, Widen(alignedOffset)),
                 ULong(DeviceAddressMask & ~3ul));
@@ -1482,9 +1555,9 @@ public static partial class Gen5SpirvTranslator
             return Load(_uintType, _deviceBufferWordScratch);
         }
 
-        // Consecutive dwords of one buffer element or scalar load in a compact program, each with its own bounds check; a
-        // refused dword reads zero.
-        private uint[] LoadDeviceBufferWords(uint baseAddress, uint size64, uint byteOffset, int count, IReadOnlyList<uint>? allowed = null)
+        // Consecutive dwords of one buffer element or scalar load, each with its own bounds check; a refused dword reads zero.
+        private uint[] LoadDeviceBufferWords(uint baseAddress, uint size64, uint byteOffset, int count, IReadOnlyList<uint>? allowed = null,
+            uint bytesInRange = sizeof(uint))
         {
             var alignedOffset = BitwiseAnd(byteOffset, UInt(~3u));
             var address = And64(
@@ -1494,11 +1567,90 @@ public static partial class Gen5SpirvTranslator
             for (var index = 0; index < count; index++)
             {
                 var dwordOffset = index == 0 ? alignedOffset : IAdd(alignedOffset, UInt((uint)index * sizeof(uint)));
-                var fits = IsDeviceBufferByteRangeInRange(size64, dwordOffset, sizeof(uint));
+                var fits = IsDeviceBufferByteRangeInRange(size64, dwordOffset, bytesInRange);
                 inRange[index] = allowed is null ? fits : LogicalAnd(allowed[index], fits);
             }
 
-            return LoadDeviceDwordRange(address, inRange);
+            return _compactMemoryAccess ? LoadDeviceDwordRange(address, inRange) : LoadBranchedDeviceDwordRange(address, inRange);
+        }
+
+        private readonly List<uint> _deviceRangeWordScratch = [];
+        private uint _deviceRangePageScratch;
+
+        // LoadDeviceDwordRange for a program that is not compact: the dwords on the first dword's page share its page-table
+        // lookup and the others the last dword's, and a page is looked up only when an allowed dword lies on it. An allowed
+        // dword reads as LoadDeviceDword reads it; a refused one reads zero and reports no fault.
+        private uint[] LoadBranchedDeviceDwordRange(uint address64, IReadOnlyList<uint> allowed)
+        {
+            var count = allowed.Count;
+            if (_deviceRangePageScratch == 0)
+            {
+                // Each page's pointer, and its mapped flag in a second ulong (0 = not mapped).
+                _deviceRangePageScratch = _module.AddGlobalVariable(
+                    _module.TypePointer(SpirvStorageClass.Private, _module.TypeArray(_ulongType, 4)), SpirvStorageClass.Private);
+                _module.AddName(_deviceRangePageScratch, "deviceRangePages");
+                _interfaces.Add(_deviceRangePageScratch);
+            }
+
+            while (_deviceRangeWordScratch.Count < count)
+            {
+                var scratch = _module.AddGlobalVariable(_privateUintPointer, SpirvStorageClass.Private, UInt(0));
+                _module.AddName(scratch, $"deviceRangeWord{_deviceRangeWordScratch.Count}");
+                _interfaces.Add(scratch);
+                _deviceRangeWordScratch.Add(scratch);
+            }
+
+            var pageSlot = _module.TypePointer(SpirvStorageClass.Private, _ulongType);
+            uint Slot(uint index) => _module.AddInstruction(SpirvOp.AccessChain, pageSlot, _deviceRangePageScratch, UInt(index));
+
+            // Dword i lies in the first dword's page when pageOffset + 4i < PageSize (as LoadDeviceDwordRange tests it).
+            var pageOffset = Narrow(And64(address64, ULong(DeviceAddressPageSize - 1)));
+            var firstPage = new uint[count];
+            var firstAllowed = allowed[0];
+            var lastAllowed = _module.ConstantBool(false);
+            firstPage[0] = _module.ConstantBool(true);
+            for (var index = 1; index < count; index++)
+            {
+                firstPage[index] = _module.AddInstruction(SpirvOp.ULessThan, _boolType,
+                    pageOffset, UInt((uint)DeviceAddressPageSize - (uint)index * sizeof(uint)));
+                firstAllowed = LogicalOr(firstAllowed, LogicalAnd(allowed[index], firstPage[index]));
+                lastAllowed = LogicalOr(lastAllowed, LogicalAnd(allowed[index], LogicalNot(firstPage[index])));
+            }
+
+            // The last page's pointer is moved back to dword 0, as the first page's is.
+            var lastOffset = ULong((ulong)(count - 1) * sizeof(uint));
+            foreach (var (slot, used, address, back) in new[] { (0u, firstAllowed, address64, 0u), (2u, lastAllowed, IAdd64(address64, lastOffset), lastOffset) })
+            {
+                Store(Slot(slot + 1), ULong(0));
+                if (slot != 0 && count == 1) break;
+                EmitConditional(used, () =>
+                {
+                    var (pointer, mapped) = ResolveDeviceAddress(address);
+                    Store(Slot(slot), back == 0 ? pointer : ISub64(pointer, back));
+                    Store(Slot(slot + 1), _module.AddInstruction(SpirvOp.Select, _ulongType, mapped, ULong(1), ULong(0)));
+                });
+            }
+
+            var values = new uint[count];
+            var pages = new[] { Load(_ulongType, Slot(0)), Load(_ulongType, Slot(2)) };
+            var mappedPages = new[] { Load(_ulongType, Slot(1)), Load(_ulongType, Slot(3)) };
+            for (var index = 0; index < count; index++)
+            {
+                var dword = index;
+                var onFirst = firstPage[dword];
+                var mapped = _module.AddInstruction(SpirvOp.INotEqual, _boolType,
+                    count == 1 ? mappedPages[0] : _module.AddInstruction(SpirvOp.Select, _ulongType, onFirst, mappedPages[0], mappedPages[1]),
+                    ULong(0));
+                var pointer = IAdd64(
+                    count == 1 ? pages[0] : _module.AddInstruction(SpirvOp.Select, _ulongType, onFirst, pages[0], pages[1]),
+                    ULong((ulong)dword * sizeof(uint)));
+                Store(_deviceRangeWordScratch[dword], MissingDeviceWord(allowed[dword]));
+                EmitConditional(LogicalAnd(allowed[dword], mapped), () =>
+                    Store(_deviceRangeWordScratch[dword], LoadPhysicalDword(pointer, false)));
+                values[dword] = Load(_uintType, _deviceRangeWordScratch[dword]);
+            }
+
+            return values;
         }
 
         // Consecutive aligned dwords through the page table, in a compact program. A range of at most 16 dwords lies in one
@@ -1971,7 +2123,7 @@ public static partial class Gen5SpirvTranslator
 
             var canShare = addressSpace is FlatAddressSpace.Shared or FlatAddressSpace.SharedOrPrivate;
             var canPrivate = addressSpace is FlatAddressSpace.Private or FlatAddressSpace.SharedOrPrivate;
-            if (canShare && _lds == 0)
+            if (canShare && _lds == 0 && _ldsSpillBase == 0)
             {
                 error = "a shared flat aperture access has no LDS storage";
                 return false;
@@ -1993,17 +2145,7 @@ public static partial class Gen5SpirvTranslator
             var isPrivate = _module.AddInstruction(SpirvOp.IEqual, _boolType, aperture,
                 UInt(Gen5InlineConstants.PrivateApertureHigh >> Gen5InlineConstants.ApertureShift));
 
-            void Shared()
-            {
-                for (uint index = 0; index < control.DwordCount; index++)
-                {
-                    var pointer = LdsPointer(offset, index * sizeof(uint));
-                    if (store)
-                        Store(pointer, LoadV(control.SourceVectorRegister + index));
-                    else
-                        StoreV(control.DestinationVectorRegister + index, Load(_uintType, pointer));
-                }
-            }
+            void Shared() => EmitFlatSharedDwords(control, offset, store);
 
             void Private()
             {
@@ -2417,14 +2559,7 @@ public static partial class Gen5SpirvTranslator
 
             Store(_deviceWordScratch, MissingDeviceWord(inRange));
             EmitConditional(LogicalAnd(inRange, valid), () =>
-                Store(
-                    _deviceWordScratch,
-                    _module.AddInstruction(
-                        SpirvOp.Load,
-                        _uintType,
-                        DeviceWordPointer(pointer),
-                        2u,
-                        4u)));
+                Store(_deviceWordScratch, LoadPhysicalDword(pointer, volatileAccess: false)));
             return Load(_uintType, _deviceWordScratch);
         }
 
@@ -2432,8 +2567,10 @@ public static partial class Gen5SpirvTranslator
 
         // An access over several descriptors takes one constant-element case per descriptor:
         // the mip operand selects a per-mip element, the indirect key a candidate.
-        private bool TryGetImageElementCases(Gen5ShaderInstruction instruction, Gen5ImageControl image, out uint selector, out IReadOnlyList<(uint Resource, uint Element)> elements, out string error)
+        private bool TryGetImageElementCases(Gen5ShaderInstruction instruction, Gen5ImageControl image, out uint selector,
+            out IReadOnlyList<(uint Resource, uint Element)> elements, out bool uniformStorageIndex, out string error)
         {
+            uniformStorageIndex = false;
             selector = 0;
             elements = [];
             error = string.Empty;
@@ -2477,7 +2614,7 @@ public static partial class Gen5SpirvTranslator
 
             if (request.IndirectRootByMemoryIndex.TryGetValue(memoryIndex, out var keyMemoryIndex) && imageInfo.IndirectSearchIterations != 0)
             {
-                if (!HasFlattenedTable)
+                if (imageInfo.IndirectSearchIterations != DescriptorConstants.DenseImageTable && !HasFlattenedTable)
                 {
                     error = "indirect image access without a flattened table binding";
                     return false;
@@ -2523,6 +2660,12 @@ public static partial class Gen5SpirvTranslator
                 else
                 {
                     key = _indirectKeyScratch.TryGetValue(keyMemoryIndex, out var scratch) ? Load(_uintType, scratch) : UInt(0);
+                    // A scalar address offset is shared by a guest wave. In a one-wave compute group
+                    // every invocation executing this access uses that offset.
+                    uniformStorageIndex = _stage == Gen5SpirvStage.Compute &&
+                        (ulong)_localSizeX * _localSizeY * _localSizeZ <= _waveLaneCount &&
+                        request.IndirectOffsetKeyMemoryIndices.Contains(keyMemoryIndex) &&
+                        request.Memory[keyMemoryIndex].Kind == MemoryResourceKind.ScalarAddress;
                 }
                 selector = SelectIndirectCandidate(imageInfo, key, (uint)candidateElements.Count);
                 elements = candidateElements;
@@ -2535,14 +2678,17 @@ public static partial class Gen5SpirvTranslator
         // The missing-key fallback occupies element zero and can have a different type from the
         // other candidates. Index each consecutive run with identical sampling semantics independently.
         // The plan (with the bindless heap) or the device (shaderSampledImageArrayNonUniformIndexing) allows the index.
-        private int SampledCandidateRun(IReadOnlyList<(uint Resource, uint Element)> elements, int start)
+        private int ImageCandidateRun(IReadOnlyList<(uint Resource, uint Element)> elements, int start, bool uniformStorageIndex)
         {
             var info = _request.Resources.Info;
             var first = info.Images[(int)elements[start].Resource];
             var kind = ImageDescriptorBinding.ForImage(first);
-            if (!(info.NonUniformImageIndexing || _request.SupportsNonUniformSampledImageIndexing) ||
-                (_mipStatistics != 0 && _stage == Gen5SpirvStage.Pixel) ||
-                kind is null || !_imageClasses.TryGetValue(kind.Value, out var imageClass) || imageClass.IsStorage)
+            if (kind is null || !_imageClasses.TryGetValue(kind.Value, out var imageClass)) return 1;
+            if (imageClass.IsStorage
+                ? first.Atomic || first.MipMode == ImageMipMode.DynamicStorage ||
+                  !(uniformStorageIndex ? _request.DynamicStorageImageIndexing : _request.NonUniformStorageImageIndexing)
+                : !(info.NonUniformImageIndexing || _request.SupportsNonUniformSampledImageIndexing) ||
+                  (_mipStatistics != 0 && _stage == Gen5SpirvStage.Pixel))
                 return 1;
 
             var end = start + 1;
@@ -2551,16 +2697,14 @@ public static partial class Gen5SpirvTranslator
                 var image = info.Images[(int)elements[end].Resource];
                 if (ImageDescriptorBinding.ForImage(image) != kind || image.ConversionFormat != first.ConversionFormat ||
                     image.ShaderSwizzle != first.ShaderSwizzle || image.EmulatedCompareFunction != first.EmulatedCompareFunction ||
-                    image.DepthCompare != first.DepthCompare)
+                    image.DepthCompare != first.DepthCompare || image.RawFormat != first.RawFormat)
                     break;
             }
             return end - start;
         }
 
-        private uint SampledCandidateElement(IReadOnlyList<(uint Resource, uint Element)> elements, int first, int count, uint offset)
+        private uint ImageCandidateElement(IReadOnlyList<(uint Resource, uint Element)> elements, int first, int count, uint offset)
         {
-            _module.AddCapability(SpirvCapability.ShaderNonUniform);
-            _module.AddCapability(SpirvCapability.SampledImageArrayNonUniformIndexing);
             for (var i = 1; i < count; i++)
             {
                 if (elements[first + i].Element == elements[first].Element + (uint)i) continue;
@@ -2591,7 +2735,8 @@ public static partial class Gen5SpirvTranslator
             bool heapVolumeLayers = false,
             ImageNumericClass heapNumericClass = ImageNumericClass.Float,
             int? compareView = null,
-            uint dynamicElement = 0)
+            uint dynamicElement = 0,
+            bool nonUniformElement = false)
         {
             error = string.Empty;
             resource = default;
@@ -2692,7 +2837,7 @@ public static partial class Gen5SpirvTranslator
                 var elementIndex = dynamicElement != 0 ? dynamicElement : UInt(fixedElement?.Element ?? (uint)element);
                 elementPointer = _module.AddInstruction(SpirvOp.AccessChain, imageClass.ElementPointer, imageClass.Variable, elementIndex);
                 imageValue = Load(imageClass.ImageType, elementPointer);
-                if (dynamicElement != 0)
+                if (nonUniformElement)
                 {
                     // The candidate key can differ per lane: the index, the pointer and the image are NonUniform.
                     _module.AddDecoration(dynamicElement, SpirvDecoration.NonUniform);
@@ -2758,7 +2903,7 @@ public static partial class Gen5SpirvTranslator
 
                 objectType = _module.TypeSampledImage(imageClass.ImageType);
                 imageObject = _module.AddInstruction(SpirvOp.SampledImage, objectType, imageValue, sampler);
-                if (fromHeap || dynamicElement != 0)
+                if (fromHeap || nonUniformElement)
                 {
                     _module.AddDecoration(imageObject, SpirvDecoration.NonUniform);
                 }
@@ -2787,7 +2932,7 @@ public static partial class Gen5SpirvTranslator
                 resourceIndex,
                 SwizzleSlot: fromHeap || request.Bindings.StorageImageSwizzleCount == 0 ? -1
                     : RuntimeImageSwizzle.Slot(info.Images, resourceIndex),
-                CompareSampler: entry.Sampler, SamplerValue: sampler, NonUniformImage: fromHeap || dynamicElement != 0);
+                CompareSampler: entry.Sampler, SamplerValue: sampler, NonUniformImage: fromHeap || nonUniformElement);
             dstSelect = imageInfo.ShaderSwizzle;
             return true;
         }
@@ -2868,7 +3013,12 @@ public static partial class Gen5SpirvTranslator
             var belowRecords = _module.AddInstruction(SpirvOp.ULessThan, _boolType, record, records);
             var inView = LogicalAnd(atField, belowRecords);
             ReportHeapRecordRequest(sampler, first, record, records, LogicalAnd(atField, LogicalNot(belowRecords)));
-            return _module.AddInstruction(SpirvOp.Select, _uintType, inView, IAdd(first, record), UInt(BindlessHeap.CallRecordNullIndex));
+            // Whatever the view's words hold, the element stays inside set 1's arrays (a descriptor index past an array is
+            // undefined and can lose the device): an element at or past BindlessHeap.Capacity reads the null element.
+            var element = IAdd(first, record);
+            var inArray = _module.AddInstruction(SpirvOp.IEqual, _boolType,
+                ShiftRightLogical(element, UInt((uint)System.Numerics.BitOperations.Log2(BindlessHeap.Capacity))), UInt(0));
+            return _module.AddInstruction(SpirvOp.Select, _uintType, LogicalAnd(inView, inArray), element, UInt(BindlessHeap.CallRecordNullIndex));
         }
 
         // A lane that reads a record its view has no element for raises the view's requested record count (the feedback word
@@ -2922,13 +3072,16 @@ public static partial class Gen5SpirvTranslator
             return variable;
         }
 
+        // The native descriptor of a set-1 element: zero while the element is null.
+        private uint HeapDescriptorIndex(int slot, uint index) =>
+            Load(_uintType, BlockWordPointer(HeapFeedback(), IAdd(UInt(BindlessHeap.DescriptorRow(slot)), index)));
+
         // Loads one element of a set-1 array; a heap record is marked in the feedback bitset, so the host gives it a view.
         private (uint Pointer, uint Value) LoadHeapElement(int slot, uint elementType, uint index, bool mark = true,
             ImageNumericClass numericClass = ImageNumericClass.Float)
         {
             var array = HeapArray(slot, elementType, numericClass);
-            var word = IAdd(UInt(BindlessHeap.DescriptorRow(slot)), index);
-            var descriptor = Load(_uintType, BlockWordPointer(HeapFeedback(), word));
+            var descriptor = HeapDescriptorIndex(slot, index);
             _module.AddDecoration(descriptor, SpirvDecoration.NonUniform);
             var pointer = _module.AddInstruction(
                 SpirvOp.AccessChain, _module.TypePointer(SpirvStorageClass.UniformConstant, elementType), array, descriptor);
@@ -3253,6 +3406,14 @@ public static partial class Gen5SpirvTranslator
         // result is the candidate-local index, candidate 0 when the key is absent or out of range.
         private uint SelectIndirectCandidate(ImageResource imageInfo, uint key, uint candidateCount)
         {
+            if (imageInfo.IndirectSearchIterations == DescriptorConstants.DenseImageTable)
+            {
+                var relative = _module.AddInstruction(SpirvOp.ISub, _uintType, key, UInt(imageInfo.IndirectMappingOffset));
+                var index = ShiftRightLogical(relative, UInt(5));
+                var valid = LogicalAnd(UCmp(SpirvOp.ULessThan, index, UInt(candidateCount)),
+                    UCmp(SpirvOp.IEqual, BitwiseAnd(relative, UInt(31)), UInt(0)));
+                return SelectU(valid, index, UInt(0));
+            }
             if ((imageInfo.IndirectMappingOffset & DescriptorConstants.IndirectMapPointer) != 0)
             {
                 var pointer = imageInfo.IndirectMappingOffset & ~DescriptorConstants.IndirectMapPointer;
@@ -3357,9 +3518,10 @@ public static partial class Gen5SpirvTranslator
                 case "DsWriteB64":
                     EmitExecConditional(() =>
                     {
-                        var index = GlobalDataShareIndex(GetRawSource(instruction, 0), control.SingleOffsetBytes);
-                        StoreGlobalDataShareWord(index, GetRawSource(instruction, 1));
-                        StoreGlobalDataShareWord(IAdd(index, UInt(1)), GetRawSource(instruction, 2));
+                        // Each dword checks the window on its own, so a pair straddling M0's size keeps only its first.
+                        var address = GetRawSource(instruction, 0);
+                        StoreGlobalDataShareWord(GlobalDataShareIndex(address, control.SingleOffsetBytes), GetRawSource(instruction, 1));
+                        StoreGlobalDataShareWord(GlobalDataShareIndex(address, control.SingleOffsetBytes + sizeof(uint)), GetRawSource(instruction, 2));
                     });
                     return true;
                 case "DsWrite2B64":
@@ -3396,9 +3558,11 @@ public static partial class Gen5SpirvTranslator
                 }
                 case "DsReadB64":
                 {
-                    var index = GlobalDataShareIndex(GetRawSource(instruction, 0), control.SingleOffsetBytes);
-                    StoreV(instruction.Destinations[0].Value, LoadBlockWord(_globalDataShare, index));
-                    StoreV(instruction.Destinations[1].Value, LoadBlockWord(_globalDataShare, IAdd(index, UInt(1))));
+                    var address = GetRawSource(instruction, 0);
+                    var low = LoadBlockWord(_globalDataShare, GlobalDataShareIndex(address, control.SingleOffsetBytes));
+                    var high = LoadBlockWord(_globalDataShare, GlobalDataShareIndex(address, control.SingleOffsetBytes + sizeof(uint)));
+                    StoreV(instruction.Destinations[0].Value, low);
+                    StoreV(instruction.Destinations[1].Value, high);
                     return true;
                 }
                 case "DsRead2B64":
@@ -3444,8 +3608,9 @@ public static partial class Gen5SpirvTranslator
                     var value = GetRawSource(instruction, component + 1);
                     if (control.Gds)
                         StoreGlobalDataShareWord(GlobalDataShareIndex(address, byteOffset), value);
-                    else
-                        StoreLds(LdsPointer(address, byteOffset), value);
+                    else if (component % 2 == 0)
+                        // Each address of the pair is one B64 operand, checked as a whole (see LoadLds).
+                        StoreLds(LdsIndex(address, byteOffset), value, GetRawSource(instruction, component + 2));
                 }
             });
             return true;
@@ -3472,9 +3637,11 @@ public static partial class Gen5SpirvTranslator
                 {
                     var pairOffset = component < 2 ? control.Offset0 : control.Offset1;
                     var byteOffset = pairOffset * offsetStride + (uint)(component % 2) * sizeof(uint);
-                    values[component] = control.Gds
-                        ? LoadBlockWord(_globalDataShare, GlobalDataShareIndex(address, byteOffset))
-                        : Load(_uintType, LdsPointer(address, byteOffset));
+                    if (control.Gds)
+                        values[component] = LoadBlockWord(_globalDataShare, GlobalDataShareIndex(address, byteOffset));
+                    else if (component % 2 == 0)
+                        // Each address of the pair is one B64 operand, checked as a whole (see LoadLds).
+                        LoadLds(LdsIndex(address, byteOffset), 2).CopyTo(values, component);
                 }
                 for (var component = 0; component < values.Length; component++)
                     StoreV(instruction.Destinations[component].Value, values[component], guardWithExec: false);
@@ -3482,7 +3649,18 @@ public static partial class Gen5SpirvTranslator
             return true;
         }
 
-        private uint GlobalDataShareIndex(uint address, uint offsetBytes) =>
+        // A GDS access addresses the window M0 gives: M0[31:16] is its base and M0[15:0] its size in bytes. An access past
+        // the size gets an index outside the buffer, so the store is dropped and the load reads 0.
+        private uint GlobalDataShareIndex(uint address, uint offsetBytes)
+        {
+            var m0 = LoadS(M0ScalarRegister);
+            var relative = offsetBytes == 0 ? address : IAdd(address, UInt(offsetBytes));
+            var inWindow = _module.AddInstruction(SpirvOp.ULessThan, _boolType, relative, BitwiseAnd(m0, UInt(0xFFFF)));
+            var index = GlobalDataShareWordIndex(IAdd(ShiftRightLogical(m0, UInt(16)), relative), 0);
+            return _module.AddInstruction(SpirvOp.Select, _uintType, inWindow, index, UInt(uint.MaxValue));
+        }
+
+        private uint GlobalDataShareWordIndex(uint address, uint offsetBytes) =>
             ShiftRightLogical(offsetBytes == 0 ? address : IAdd(address, UInt(offsetBytes)), UInt(2));
 
         private void StoreGlobalDataShareWord(uint index, uint value) =>
@@ -3585,7 +3763,7 @@ public static partial class Gen5SpirvTranslator
             var m0 = GetRawSource(instruction, 0);
             var baseAddress = ShiftRightLogical(m0, UInt(16));
             var sizeBytes = BitwiseAnd(m0, UInt(0xFFFF));
-            var index = GlobalDataShareIndex(baseAddress, offset);
+            var index = GlobalDataShareWordIndex(baseAddress, offset);
             if (ordered && (control.Offset1 & 4) != 0)
             {
                 index = IAdd(index, BitwiseAnd(m0, UInt(3)));

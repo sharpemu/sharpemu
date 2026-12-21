@@ -758,8 +758,20 @@ public static class Gen5WaveLaneLocalAnalysis
             return "LDS";
         }
 
+        if (WaitsForTheWavesStores(instruction))
+        {
+            return "a wait for the wave's stores";
+        }
+
         return null;
     }
+
+    // s_waitcnt_vscnt null, n below 63 (63 = no wait): vector stores of the wave have completed, so what follows may
+    // load what any of its lanes stored (a merge sort's next pass). Two halves that never meet cannot give it the
+    // other half's stores.
+    public static bool WaitsForTheWavesStores(Gen5ShaderInstruction instruction) =>
+        instruction.Opcode == "SWaitcnt" && instruction.Words.Count != 0 && ((instruction.Words[0] >> 23) & 0x1F) == 0x17 &&
+        ((instruction.Words[0] >> 16) & 0x7F) == 125 && (instruction.Words[0] & 0x3F) != 0x3F;
 
     private static bool LaneLocalDpp(uint control) =>
         control <= 0xFF ||

@@ -126,11 +126,8 @@ public static partial class AgcExports
             Const(0x2000_0000u | VgtIndexType),
             new AgcPacketStubWord(0x400u, [new(AgcStubRegister.Rsi, 0, 3, 0), new(AgcStubRegister.Rdx, 0, 3, 6)]),
         ]),
-        ["l4fM9K-Lyks"] = new(5, 0,                                                                  // sceAgcDcbSetIndexBuffer
-        [
-            Const(Pm4(3, ItIndexBase, 0)), Arg(AgcStubRegister.Rsi), Arg(AgcStubRegister.Rsi, 32),
-            Const(Pm4(2, ItIndexBufferSize, 0)), Arg(AgcStubRegister.Rdx),
-        ]),
+        ["l4fM9K-Lyks"] = new(3, 0,                                                                  // sceAgcDcbSetIndexBuffer
+            [Const(Pm4(3, ItIndexBase, 0)), Arg(AgcStubRegister.Rsi), Arg(AgcStubRegister.Rsi, 32)]),
         ["Yw0jKSqop+E"] = new(7, 0,                                                                  // sceAgcDcbDrawIndexAuto
             [Const(Pm4(7, ItNop, RDrawIndexAuto)), Arg(AgcStubRegister.Rsi), Const(0), Const(0), Const(0), Const(0), Const(0)]),
         ["B+aG9DUnTKA"] = new(5, 0,                                                                  // sceAgcDcbDrawIndexOffset

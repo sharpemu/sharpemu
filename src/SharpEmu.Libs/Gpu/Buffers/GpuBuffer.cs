@@ -445,7 +445,15 @@ public unsafe class GpuBuffer : IDisposable
 
     public long GpuWrites { get; private set; }
 
-    public void NoteGpuWrite(ulong offset, ulong size)
+    // Trimmed views share an allocation at different offsets. Sparse owners share
+    // the arena and already use arena-relative offsets.
+    internal object BackingIdentity => (object?)_backing ?? (object?)_arena ?? this;
+
+    internal ulong BackingOffset(ulong offset) => _memoryOffset + offset;
+
+    public void NoteGpuWrite(ulong offset, ulong size) => NoteGpuWrite(offset, size, PipelineStageFlags.AllCommandsBit);
+
+    internal void NoteGpuWrite(ulong offset, ulong size, PipelineStageFlags stages)
     {
         TouchResidency();
         GpuWrites++;
@@ -465,7 +473,9 @@ public unsafe class GpuBuffer : IDisposable
             return;
         }
 
-        _writeTicks.Assign(offset, Math.Min(size, Size - offset), tick);
+        size = Math.Min(size, Size - offset);
+        _scheduler.AsyncReadback?.OrderWriteAfterReads(this, offset, size, stages);
+        _writeTicks.Assign(offset, size, tick);
         if (_writeTicks.Count >= _writeTickPruneCount)
         {
             if (Volatile.Read(ref _foreignReads) == 0)
@@ -546,7 +556,7 @@ public unsafe class GpuBuffer : IDisposable
         }
 
         command.EndRendering();
-        NoteGpuWrite(destinationOffset, size);
+        NoteGpuWrite(destinationOffset, size, PipelineStageFlags.TransferBit);
         if (IsMapped)
         {
             command.NoteMappedMemoryWrite();
@@ -688,7 +698,7 @@ public unsafe class GpuBuffer : IDisposable
                         while (end < count && ReferenceEquals(_pending[end].Source, pair.Source) && ReferenceEquals(_pending[end].Destination, pair.Destination))
                         {
                             var copy = _pending[end];
-                            copy.Destination.NoteGpuWrite(copy.DestinationOffset, copy.Size);
+                            copy.Destination.NoteGpuWrite(copy.DestinationOffset, copy.Size, PipelineStageFlags.TransferBit);
                             if (copy.Destination.IsMapped)
                             {
                                 command.NoteMappedMemoryWrite();
@@ -742,7 +752,7 @@ public unsafe class GpuBuffer : IDisposable
 
         var command = _scheduler.Current;
         command.EndRendering();
-        NoteGpuWrite(offset, size);
+        NoteGpuWrite(offset, size, PipelineStageFlags.TransferBit);
         var vk = _device.Vk;
         var native = new CommandBuffer(command.TransferHandle);
         var before = CreateBarrier(offset, size, MemoryAccess, AccessFlags.TransferWriteBit);
@@ -752,6 +762,42 @@ public unsafe class GpuBuffer : IDisposable
         using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
         {
             vk.CmdFillBuffer(native, Handle, offset, size, value);
+        }
+        var after = CreateBarrier(offset, size, AccessFlags.TransferWriteBit, MemoryAccess);
+        VulkanSynchronization.PipelineBarrier(vk,
+            native, PipelineStageFlags.TransferBit, PipelineStageFlags.AllCommandsBit, DependencyFlags.ByRegionBit,
+            0, null, 1, &after, 0, null, BarrierSource.Fill);
+    }
+
+    // Writes words recorded in the command stream at offset, ordered like Fill: after earlier GPU work on the range, before later.
+    public void Update(ulong offset, ReadOnlySpan<uint> words)
+    {
+        const int MaxWords = 65536 / sizeof(uint); // vkCmdUpdateBuffer's limit per command.
+        var size = (ulong)words.Length * sizeof(uint);
+        if ((offset & 3) != 0 || words.IsEmpty)
+        {
+            throw SubmissionScheduler.Fatal("The buffer update range must be aligned to four bytes and not empty.");
+        }
+
+        var command = _scheduler.Current;
+        command.EndRendering();
+        NoteGpuWrite(offset, size, PipelineStageFlags.TransferBit);
+        var vk = _device.Vk;
+        var native = new CommandBuffer(command.TransferHandle);
+        var before = CreateBarrier(offset, size, MemoryAccess, AccessFlags.TransferWriteBit);
+        VulkanSynchronization.PipelineBarrier(vk,
+            native, PipelineStageFlags.AllCommandsBit, PipelineStageFlags.TransferBit, DependencyFlags.ByRegionBit,
+            0, null, 1, &before, 0, null, BarrierSource.Fill);
+        using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
+        {
+            for (var first = 0; first < words.Length; first += MaxWords)
+            {
+                var chunk = words.Slice(first, Math.Min(MaxWords, words.Length - first));
+                fixed (uint* data = chunk)
+                {
+                    vk.CmdUpdateBuffer(native, Handle, offset + (ulong)first * sizeof(uint), (ulong)chunk.Length * sizeof(uint), data);
+                }
+            }
         }
         var after = CreateBarrier(offset, size, AccessFlags.TransferWriteBit, MemoryAccess);
         VulkanSynchronization.PipelineBarrier(vk,

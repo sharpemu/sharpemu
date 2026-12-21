@@ -9,6 +9,35 @@ public readonly record struct StableImageDescriptorLimits(
     uint SampledImages, uint StorageImages, uint Samplers, uint StorageBuffers, uint Resources)
 {
     public bool FitsAlongsideBindlessHeap { get; init; }
+    public bool DynamicStorageImageIndexing { get; init; }
+    public bool NonUniformStorageImageIndexing { get; init; }
+
+    internal bool FitsDenseStorageTables(ShaderResourcePlan plan)
+    {
+        var info = plan.Info;
+        if (plan.Stage != ShaderStage.Compute || Resources == 0 || plan.IndirectImages.Count == 0 ||
+            info.UsesBindlessHeap && !FitsAlongsideBindlessHeap || info.UsesCallRecords || info.UsesCallMarks ||
+            Gen5ShaderCallLinker.IsLinked(plan.Graph.Program) || plan.BufferCandidateTables.Count != 0)
+            return false;
+
+        ulong sampled = 0, storage = 0;
+        foreach (var image in info.Images)
+        {
+            var selector = plan.DescriptorSources[(int)image.Source].IndirectImage;
+            if (image.ResourceClass == ImageResourceClass.Sampled && selector is null) sampled++;
+            else if (image.ResourceClass != ImageResourceClass.Storage || image.MipMode == ImageMipMode.DynamicStorage)
+                return false;
+            else if (selector is null) storage++;
+            else if (selector is { Dense: true, WaveIndexed: null, KeyBound: > 1 } && !image.Atomic && !image.RawLoad)
+                storage += selector.KeyBound;
+            else return false;
+        }
+
+        var buffers = (ulong)info.Buffers.Count + 8;
+        var samplers = (ulong)info.Samplers.Count * 4;
+        return sampled <= SampledImages && storage <= StorageImages && samplers <= Samplers &&
+            buffers <= StorageBuffers && sampled + storage + buffers <= Resources;
+    }
 
     internal bool Fits(ShaderResourcePlan plan, bool pairedCompare = false)
     {

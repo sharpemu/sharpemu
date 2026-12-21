@@ -26,7 +26,7 @@ public sealed class GnmMovieExportsTests
         context[CpuRegister.Rdi] = info;
         Assert.Equal(0, Assert.Single(exports, export => export.Nid == "RnDibcGCPKw").Function(context));
         Assert.Equal(0x18UL, Read64(context, info));
-        Assert.Equal(16UL * 1024 * 1024, Read64(context, info + 8));
+        Assert.Equal(1024UL * 1024, Read64(context, info + 8));
         Assert.Equal(0UL, Read64(context, info + 0x10));
         Assert.Equal(0xAABBCCDDEEFF0011UL, Read64(context, info + 0x18));
         var config = Base + 0x200;

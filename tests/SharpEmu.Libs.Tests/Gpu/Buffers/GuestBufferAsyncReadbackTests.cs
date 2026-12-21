@@ -6,6 +6,7 @@ using SharpEmu.Libs.Gpu.Vulkan;
 using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using SharpEmu.Libs.Tests.Gpu.Vulkan;
+using Silk.NET.Vulkan;
 using Xunit;
 using static SharpEmu.Libs.Tests.Gpu.Images.ImageCacheTestSupport;
 
@@ -28,6 +29,82 @@ public sealed class GuestBufferAsyncReadbackTests(HeadlessVulkanFixture fixture)
         harness.Cache.AsyncReadback?.Dispose();
         harness.Cache.AsyncReadback = null;
     });
+
+    [Fact]
+    public unsafe void AnInFlightReadbackOrdersOnlyOverlappingWrites()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        var vulkan = _vulkan;
+        using var harness = new CacheHarness(vulkan);
+        using var fatal = new FatalScope();
+        using var readback = new VulkanAsyncReadback(vulkan.DeviceInfo, harness.Scheduler, vulkan.ReadbackQueue, vulkan.QueueFamily);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+
+        harness.Worker.Run(() =>
+        {
+            var scheduler = harness.Scheduler;
+            var (buffer, offset) = harness.Cache.ObtainBuffer(address, 0x10000, isWritten: false);
+            buffer.Fill(offset, 8, 0x11223344);
+            var writer = scheduler.Flush();
+            scheduler.Wait(writer);
+
+            var gate = vulkan.CreateTimelineSemaphore();
+            VulkanAsyncReadback.Ticket? ticket = null;
+            uint snapshot = 0;
+            try
+            {
+                // Hold the transfer queue before the readback so the test can inspect the actual
+                // graphics submits even on a driver that would otherwise finish the read immediately.
+                var hold = new SemaphoreSubmitInfo
+                {
+                    SType = StructureType.SemaphoreSubmitInfo, Semaphore = new(gate), Value = 1,
+                    StageMask = PipelineStageFlags2.AllCommandsBit,
+                };
+                var submit = new SubmitInfo2
+                {
+                    SType = StructureType.SubmitInfo2, WaitSemaphoreInfoCount = 1, PWaitSemaphoreInfos = &hold,
+                };
+                Assert.Equal(Result.Success, vulkan.Vk.QueueSubmit2(vulkan.ReadbackQueue, 1, &submit, default));
+                Assert.True(readback.TryBegin([new ReadbackPiece(buffer, offset, 4)], writer, out ticket));
+                Assert.False(readback.IsComplete(ticket!));
+
+                buffer.Fill(offset + 4, 4, 0x55667788);
+                var disjoint = scheduler.FlushDeferred([]);
+                scheduler.EnsureSubmitted(disjoint);
+                Assert.Empty(harness.Worker.Device.LastSubmitWaitTicks);
+                if (vulkan.ReadbackQueue.Handle != vulkan.Queue.Handle)
+                {
+                    var timeline = new Silk.NET.Vulkan.Semaphore(scheduler.Timeline.Handle);
+                    var wait = new SemaphoreWaitInfo
+                    {
+                        SType = StructureType.SemaphoreWaitInfo, SemaphoreCount = 1, PSemaphores = &timeline, PValues = &disjoint,
+                    };
+                    Assert.Equal(Result.Success, vulkan.Vk.WaitSemaphores(vulkan.Device, &wait, 5_000_000_000));
+                }
+
+                buffer.Fill(offset, 4, 0x99AABBCC);
+                var overlap = scheduler.FlushDeferred([]);
+                scheduler.EnsureSubmitted(overlap);
+                Assert.Equal(new[] { ticket!.Value }, harness.Worker.Device.LastSubmitWaitTicks);
+                Assert.True(vulkan.ReadSemaphore(scheduler.Timeline.Handle) < overlap);
+            }
+            finally
+            {
+                var signal = new SemaphoreSignalInfo { SType = StructureType.SemaphoreSignalInfo, Semaphore = new(gate), Value = 1 };
+                Assert.Equal(Result.Success, vulkan.Vk.SignalSemaphore(vulkan.Device, &signal));
+                if (ticket is not null)
+                {
+                    readback.Wait(ticket);
+                    readback.Complete(ticket, (_, bytes) => snapshot = BitConverter.ToUInt32(bytes));
+                }
+                scheduler.Finish();
+                vulkan.DestroySemaphore(gate);
+            }
+
+            Assert.Equal(0x11223344u, snapshot);
+        });
+        harness.Shutdown();
+    }
 
     [Fact]
     public void AGuestReadWaitsOffTheQueueThreadAndLandsTheGpuBytes()

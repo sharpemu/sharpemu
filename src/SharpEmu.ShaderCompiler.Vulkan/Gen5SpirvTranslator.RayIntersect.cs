@@ -187,7 +187,7 @@ public static partial class Gen5SpirvTranslator
                 var (pointer, mapped) = ResolveDeviceAddress(nodeAddress);
                 EmitConditional(mapped, () =>
                 {
-                    var values = EmitRayTriangle(new RayNode(pointer, pointer), nodeType, barycentrics, origin, direction);
+                    var values = EmitRayTriangle(LoadRayNode(pointer, pointer, 16), nodeType, barycentrics, origin, direction);
                     for (var component = 0; component < values.Length; component++)
                         Store(result[component], values[component]);
                 });
@@ -199,12 +199,35 @@ public static partial class Gen5SpirvTranslator
                 var second = first;
                 if (!fp16)
                 {
-                    (second, var secondMapped) = ResolveDeviceAddress(IAdd64(nodeAddress, ULong(64)));
-                    mapped = LogicalAnd(mapped, secondMapped);
+                    // The second unit is on the first one's page unless the first ends that page: then it has its own entry.
+                    if (_raySecondUnit == 0)
+                    {
+                        _raySecondUnit = _module.AddGlobalVariable(_module.TypePointer(SpirvStorageClass.Private, _ulongType),
+                            SpirvStorageClass.Private, ULong(0));
+                        _raySecondUnitMapped = _module.AddGlobalVariable(_privateUintPointer, SpirvStorageClass.Private, UInt(0));
+                        _module.AddName(_raySecondUnit, "raySecondUnit");
+                        _module.AddName(_raySecondUnitMapped, "raySecondUnitMapped");
+                        _interfaces.Add(_raySecondUnit);
+                        _interfaces.Add(_raySecondUnitMapped);
+                    }
+
+                    Store(_raySecondUnit, IAdd64(first, ULong(64)));
+                    Store(_raySecondUnitMapped, SelectU(mapped, UInt(1), UInt(0)));
+                    var lastUnit = (uint)DeviceAddressPageSize - 64;
+                    EmitConditional(Equal(BitwiseAnd(Narrow(nodeAddress), UInt(lastUnit)), lastUnit), () =>
+                    {
+                        var (pointer, secondMapped) = ResolveDeviceAddress(IAdd64(nodeAddress, ULong(64)));
+                        Store(_raySecondUnit, pointer);
+                        Store(_raySecondUnitMapped, SelectU(secondMapped, UInt(1), UInt(0)));
+                    });
+                    second = Load(_ulongType, _raySecondUnit);
+                    mapped = LogicalAnd(mapped, IsNotZero(Load(_uintType, _raySecondUnitMapped)));
                 }
                 EmitConditional(mapped, () =>
                 {
-                    var children = EmitRayBoxes(new RayNode(first, second), fp16, boxGrow, boxSort, extent, origin, inverseDirection);
+                    // A float32 node reads its child pointers and 24 bounds (dwords 0-27), a float16 node 16 dwords.
+                    var children = EmitRayBoxes(LoadRayNode(first, second, fp16 ? 16u : 28u), fp16, boxGrow, boxSort, extent,
+                        origin, inverseDirection);
                     for (var component = 0; component < children.Length; component++)
                         Store(result[component], children[component]);
                 });
@@ -246,11 +269,42 @@ public static partial class Gen5SpirvTranslator
         // A node's 64-byte units, each resolved once through the page table. A unit is 64-byte aligned and a page is
         // larger, so one resolution covers every dword of the unit; a float32 box node has a second unit, which can be
         // on the next page. The caller loads only when both are mapped.
-        private readonly record struct RayNode(uint First, uint Second);
+        // Words, when given, holds the node's first dwords already read (LoadRayNode).
+        private readonly record struct RayNode(uint First, uint Second, uint[]? Words = null);
 
         private uint LoadNodeDword(RayNode node, uint dword) =>
-            _module.AddInstruction(SpirvOp.Load, _uintType,
-                DeviceWordPointer(IAdd64(dword < 16 ? node.First : node.Second, ULong(dword % 16 * 4ul))), 2u, 4u);
+            node.Words is { } words && dword < words.Length
+                ? words[dword]
+                : _module.AddInstruction(SpirvOp.Load, _uintType,
+                    DeviceWordPointer(IAdd64(dword < 16 ? node.First : node.Second, ULong(dword % 16 * 4ul))), 2u, 4u);
+
+        // Reads the node's first dwords (a multiple of four) with one 16-byte load per four. A unit is 64-byte aligned in
+        // guest memory, and a page entry is the device address of a page-aligned guest address in a buffer whose device
+        // address is aligned to at least 16 bytes, so every load is aligned. The node test reads the same bytes as with one
+        // load per dword, a quarter of the load instructions. A program whose loads must be coherent keeps the dword loads.
+        private RayNode LoadRayNode(uint first, uint second, uint dwords)
+        {
+            if ((_glcLoad || _glcStore) && AcquireWaits.Count != 0)
+                return new RayNode(first, second);
+
+            if (_physicalUvec4Pointer == 0)
+                _physicalUvec4Pointer = _module.TypePointer(SpirvStorageClass.PhysicalStorageBuffer, _uvec4Type);
+            var words = new uint[dwords];
+            for (var quad = 0u; quad < dwords / 4; quad++)
+            {
+                var unit = quad < 4 ? first : second;
+                var pointer = _module.AddInstruction(SpirvOp.ConvertUToPtr, _physicalUvec4Pointer, IAdd64(unit, ULong(quad % 4 * 16ul)));
+                var vector = _module.AddInstruction(SpirvOp.Load, _uvec4Type, pointer, 2u, 16u);
+                for (var component = 0u; component < 4; component++)
+                    words[quad * 4 + component] = _module.AddInstruction(SpirvOp.CompositeExtract, _uintType, vector, component);
+            }
+
+            return new RayNode(first, second, words);
+        }
+
+        private uint _physicalUvec4Pointer;
+        private uint _raySecondUnit;
+        private uint _raySecondUnitMapped;
 
         private uint LoadNodeFloat(RayNode node, uint dword) =>
             Bitcast(_floatType, LoadNodeDword(node, dword));

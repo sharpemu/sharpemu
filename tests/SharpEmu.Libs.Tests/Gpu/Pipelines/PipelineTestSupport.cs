@@ -59,6 +59,8 @@ internal class FakePipelineHost(ICpuMemory memory) : IShaderPipelineHost
 
     public bool ComputeWave64Supported => true;
 
+    public uint MaxComputeSharedMemoryBytes { get; set; } = ShaderCompileRequest.OfflineComputeSharedMemoryBytes;
+
     public bool GraphicsSubgroupOperationsEnabled => true;
 
     public bool SharedInt64AtomicsEnabled => false;
@@ -361,6 +363,10 @@ internal sealed class PipelineTestGuest
 
     // buffer_load_format_x v0, off, s[0:3], 0 then s_endpgm: one formatted buffer from the user data.
     public static readonly uint[] FormatLoadProgram = [0xE0000000, 0x80000000, 0xBF810000];
+
+    // buffer_store_format_x v0, off, s[0:3], 0 then s_endpgm: a formatted store keeps its buffer's format in the module, so
+    // two formats are two specializations (a compute formatted load reads its format at run time).
+    public static readonly uint[] FormatStoreProgram = [0xE0100000, 0x80000000, 0xBF810000];
 
     private readonly Dictionary<ulong, ulong> _headers = new();
 

@@ -37,6 +37,7 @@ public sealed class InstructionSemanticsDeviceTests(HeadlessVulkanFixture fixtur
         var request = new ShaderCompileRequest(plan, resources, layout)
         {
             LocalSizeX = waveLanes, ThreadCountX = waveLanes, WaveSize = 32, NativeFloat16Conversions = nativeHalf,
+            SupportsFmaFloat16 = nativeHalf && vulkan.SupportsFmaFloat16,
             ShaderSignedZeroInfNanPreserveFloat32Supported = preserveNan,
         };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);

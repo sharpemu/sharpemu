@@ -24,10 +24,11 @@ public static partial class Gen5SpirvTranslator
     {
         private uint _deviceDwordFunction;
 
-        // Whether this program's compact device dword loads go through the shared function.
+        // Whether this program's compact device dword loads go through the shared function. A GLC load's dwords do not: the
+        // function's loads are plain, and a volatile load must stay at the guest instruction.
         private bool UsesSharedDeviceLoads =>
             SharedDeviceLoads && _compactMemoryAccess && _pageTable != 0 && _deviceAddressFaultPage != 0 &&
-            !_request.TraceDeviceAddressFaults;
+            !_request.TraceDeviceAddressFaults && !_glcLoad;
 
         // One dword through the page table, in the shared function: allowed gates the load (a refused dword reads zero),
         // report gates the report of a missing page, as ResolveCompactDeviceAddress's reportFault does.

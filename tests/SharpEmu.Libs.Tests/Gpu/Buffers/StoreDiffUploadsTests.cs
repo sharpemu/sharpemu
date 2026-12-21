@@ -1,0 +1,315 @@
+﻿// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using SharpEmu.HLE;
+using SharpEmu.HLE.GpuMemory;
+using SharpEmu.Libs.Gpu.Buffers;
+using SharpEmu.Libs.Gpu.Vulkan;
+using SharpEmu.Libs.Tests.Gpu.Scheduling;
+using SharpEmu.Libs.Tests.Gpu.Vulkan;
+using Xunit;
+
+namespace SharpEmu.Libs.Tests.Gpu.Buffers;
+
+[Collection(SchedulingStateCollection.Name)]
+public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
+{
+    private const ulong Page = GuestBufferCache.CachingPageSize;
+    private const GuestPageProtection ReadWrite = GuestPageProtection.Read | GuestPageProtection.Write;
+
+    private readonly HeadlessVulkan? _vulkan;
+
+    public StoreDiffUploadsTests(HeadlessVulkanFixture fixture) => _vulkan = fixture.Vulkan;
+
+    private static List<(int Offset, int Length)> Runs(byte[] shadow, byte[] current)
+    {
+        var runs = new List<(int Offset, int Length)>();
+        StoreDiffUploads.ComputeRuns(shadow, current, runs);
+        return runs;
+    }
+
+    [Fact]
+    public void AnIdenticalPageHasNoRuns() =>
+        Assert.Empty(Runs(new byte[4096], new byte[4096]));
+
+    [Fact]
+    public void OneChangedDwordIsOneAlignedRun()
+    {
+        var current = new byte[4096];
+        current[0x105] = 7;
+        Assert.Equal(new (int Offset, int Length)[] { (0x100, 8) }, Runs(new byte[4096], current));
+    }
+
+    [Fact]
+    public void ChangesUnderTheGapMerge_AndFartherOnesStaySeparate()
+    {
+        var near = new byte[4096];
+        near[0x100] = 1;
+        near[0x128] = 1;
+        Assert.Equal(new (int Offset, int Length)[] { (0x100, 0x30) }, Runs(new byte[4096], near));
+
+        var far = new byte[4096];
+        far[0x100] = 1;
+        far[0x100 + 200] = 1;
+        Assert.Equal(new (int Offset, int Length)[] { (0x100, 8), (0x100 + 200 & ~7, 8) }, Runs(new byte[4096], far));
+    }
+
+    [Fact]
+    public void ChangesAtTheFirstAndLastBytesAreRuns()
+    {
+        var current = new byte[4096];
+        current[0] = 1;
+        current[4095] = 1;
+        Assert.Equal(new (int Offset, int Length)[] { (0, 8), (4088, 8) }, Runs(new byte[4096], current));
+    }
+
+    // A page reported as stored keeps the shader's bytes through a later upload: only the dword the CPU changed
+    // reaches the buffer.
+    [Fact]
+    public void AnUploadOfAReportedPageSendsOnlyTheCpuChange()
+    {
+        if (_vulkan is null) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var (buffer, offset) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+
+        // The CPU wrote the page, then the report arrives: the page stays with the CPU and is tracked.
+        harness.Write(address + 0x100, [1, 1, 1, 1]);
+        harness.Cache.InvalidateMemory(address + 0x100, 4);
+        harness.Worker.Run(() => harness.Cache.NoteDeviceAddressWrites(address, Page));
+        Assert.True(harness.Cache.TrackedPages >= 1);
+
+        // The first upload of the tracked page is whole and makes the shadow.
+        harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+        Assert.Equal(1, harness.Cache.ShadowPages);
+
+        // A shader stores into the buffer; the CPU changes another dword of the same page. The diff promises to send only
+        // the 8-byte unit [0x100, 0x108) that holds the CPU's change (other changed units under 64 bytes away would join
+        // it; there are none): the shader's dwords at 0xFC and 0x108, the units on either side, must survive.
+        harness.Worker.Run(() =>
+        {
+            var staging = harness.Cache.GetUtilityBuffer(GpuBufferUsage.Upload);
+            foreach (var at in new ulong[] { 0xFC, 0x108, 0x200 })
+            {
+                var source = staging.Copy([0x78, 0x56, 0x34, 0x12], 4);
+                buffer.CopyFrom(harness.Scheduler.Current, staging, source, offset + at, 4, Silk.NET.Vulkan.AccessFlags.HostWriteBit);
+            }
+        });
+        harness.Write(address + 0x100, [2, 2, 2, 2]);
+        harness.Cache.InvalidateMemory(address + 0x100, 4);
+        harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+
+        Assert.Equal(new byte[] { 2, 2, 2, 2 }, harness.ReadBack(buffer, offset + 0x100, 4));
+        Assert.Equal(new byte[] { 0x78, 0x56, 0x34, 0x12 }, harness.ReadBack(buffer, offset + 0xFC, 4));
+        Assert.Equal(new byte[] { 0x78, 0x56, 0x34, 0x12 }, harness.ReadBack(buffer, offset + 0x108, 4));
+        Assert.Equal(new byte[] { 0x78, 0x56, 0x34, 0x12 }, harness.ReadBack(buffer, offset + 0x200, 4));
+        harness.Shutdown();
+    }
+
+    // A frame's heap moves: a shader stores into a piece of a reported page that still holds the last frame's text, and
+    // the CPU then writes the same text there again. The page is CPU-dirty, but guest memory equals the shadow, so a diff
+    // sends nothing and the buffer keeps the shader's bytes while the text stands (Ghost of Yotei's torn menu letters).
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void TextTheCpuWritesAgainOverAShaderStoreReachesTheBuffer(bool cpuWroteThePageFirst, bool cpuChangesTextBeforeTheMerge)
+    {
+        if (_vulkan is null) return;
+        using var harness = new CacheHarness(_vulkan);
+        harness.Cache.AsyncReadback = new VulkanAsyncReadback(_vulkan.DeviceInfo, harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var text = address + 0x300;
+        byte[] glyphs = [.. Enumerable.Range(0, 64).Select(index => (byte)(index * 3 + 1))];
+        var (buffer, offset) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+
+        harness.Write(text, glyphs);
+        harness.Cache.InvalidateMemory(text, (ulong)glyphs.Length);
+        harness.Worker.Run(() => harness.Cache.NoteDeviceAddressWrites(address, Page));
+        harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+        Assert.Equal(1, harness.Cache.ShadowPages);
+        Assert.Equal(glyphs, harness.ReadBack(buffer, offset + 0x300, (ulong)glyphs.Length));
+
+        // The shader's store over the text, reported as such; the CPU may already be writing elsewhere in the page.
+        if (cpuWroteThePageFirst)
+        {
+            harness.Cache.InvalidateMemory(address + 0x800, 4);
+            harness.Write(address + 0x800, [9, 9, 9, 9]);
+        }
+
+        harness.Worker.Run(() =>
+        {
+            var staging = harness.Cache.GetUtilityBuffer(GpuBufferUsage.Upload);
+            var source = staging.Copy([.. Enumerable.Repeat((byte)0xEE, 16)], 16);
+            buffer.CopyFrom(harness.Scheduler.Current, staging, source, offset + 0x310, 16, Silk.NET.Vulkan.AccessFlags.HostWriteBit);
+        });
+
+        // The fault scan reports the store once its submission has completed.
+        harness.Worker.Run(() =>
+        {
+            harness.Scheduler.Finish();
+            harness.Cache.NoteDeviceAddressWrites(address + 0x310, 16);
+        });
+
+        // A CPU write that lands before the merge may be newer than the shader's bytes: the merge leaves it.
+        byte[] other = [.. glyphs.Select(value => (byte)(value ^ 0x5A))];
+        if (cpuChangesTextBeforeTheMerge)
+        {
+            harness.Cache.InvalidateMemory(text, (ulong)other.Length);
+            harness.Write(text, other);
+        }
+
+        harness.Worker.Run(() => harness.Scheduler.Finish());
+        for (var attempt = 0; attempt < 500 && harness.Cache.PendingShaderMerges != 0; attempt++)
+        {
+            harness.Worker.Run(() => harness.Cache.PumpEagerReadbacks());
+            Thread.Sleep(2);
+        }
+
+        Assert.Equal(0, harness.Cache.PendingShaderMerges);
+
+        if (cpuChangesTextBeforeTheMerge)
+        {
+            // The merge left the CPU's newer bytes alone, in guest memory and on their way to the buffer.
+            Assert.Equal(other, harness.Read(text, other.Length));
+            harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+            Assert.Equal(other, harness.ReadBack(buffer, offset + 0x300, (ulong)other.Length));
+        }
+        else
+        {
+            // The CPU writes the same text again.
+            harness.Cache.InvalidateMemory(text, (ulong)glyphs.Length);
+            harness.Write(text, glyphs);
+            harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+            Assert.Equal(glyphs, harness.ReadBack(buffer, offset + 0x300, (ulong)glyphs.Length));
+        }
+
+        harness.Worker.Run(() =>
+        {
+            harness.Cache.Shutdown();
+            harness.Cache.AsyncReadback?.Dispose();
+            harness.Cache.AsyncReadback = null;
+        });
+        harness.Shutdown();
+    }
+
+    // The shadow must describe the buffer. The guest CPU writes an indirect draw record's template, and the diff
+    // snapshots it; before the upload stages the page, the guest fills the record (a new allocation) and then writes
+    // the same template again. The buffer must end with the template: the second write equals the shadow, so the
+    // diff sends nothing for it, and the buffer keeps whatever the first upload staged.
+    [Fact]
+    public void ABufferHoldsTheShadowedBytesWhenGuestMemoryChangesBeforeStaging()
+    {
+        if (_vulkan is null) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var record = address + 0x100;
+        byte[] previous = [.. Enumerable.Repeat((byte)5, 20)];
+        byte[] template = [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        byte[] fill = [.. Enumerable.Repeat((byte)0x81, 20)];
+        var (buffer, offset) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+
+        // A shader stored to the page; its first tracked upload makes the shadow with the previous record.
+        harness.Write(record, previous);
+        harness.Cache.InvalidateMemory(record, 20);
+        harness.Worker.Run(() => harness.Cache.NoteDeviceAddressWrites(address, Page));
+        harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+        Assert.Equal(1, harness.Cache.ShadowPages);
+
+        // The template is diffed; the fill lands between the diff and the staging.
+        harness.Write(record, template);
+        harness.Cache.InvalidateMemory(record, 20);
+        harness.Cache.StoreDiffAppliedForTest = () =>
+        {
+            harness.Cache.StoreDiffAppliedForTest = null;
+            harness.Write(record, fill);
+        };
+        harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+        Assert.Null(harness.Cache.StoreDiffAppliedForTest);
+
+        // The fill's write fault, then the template again.
+        harness.Cache.InvalidateMemory(record, 20);
+        harness.Write(record, template);
+        harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+
+        Assert.Equal(template, harness.ReadBack(buffer, offset + 0x100, 20));
+        harness.Shutdown();
+    }
+
+    // A shadow describes one owner's buffer. The collector retires an owner and gives its pages back to the CPU;
+    // the next owner of the page starts with memory that holds none of the shadow's bytes, so its first upload must be
+    // whole. Diffed against the old shadow, the record's template (unchanged since) would never reach it.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ANewOwnerOfARetiredPageReceivesTheWholePage(bool reportedPagesDownload)
+    {
+        if (_vulkan is null) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var record = address + 0x100;
+        byte[] template = [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        var (old, oldOffset) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+
+        harness.Write(record, template);
+        harness.Cache.InvalidateMemory(record, 20);
+        // Reported beyond the record's page, the owner holds GPU-written pages and retires through a download.
+        harness.Worker.Run(() => harness.Cache.NoteDeviceAddressWrites(address, reportedPagesDownload ? Page : StoreDiffUploads.PageBytes));
+        harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+        Assert.Equal(1, harness.Cache.ShadowPages);
+
+        // Memory a later buffer may reuse holds the allocator's fill; then the owner retires and the range goes back to
+        // the CPU.
+        harness.Worker.Run(() => old.Fill(oldOffset + 0x100, 0x100, 0x81818181));
+        harness.Cache.SetCollectionThresholds(1, reportedPagesDownload ? 1UL : ulong.MaxValue);
+        harness.Worker.Run(() =>
+        {
+            for (var tick = 0; tick < 161 && harness.Cache.BufferCount != 0; tick++)
+            {
+                harness.Cache.RunGarbageCollector();
+                harness.Scheduler.Finish();
+            }
+        });
+        Assert.Equal(0, harness.Cache.BufferCount);
+        Assert.True(template.AsSpan().SequenceEqual(harness.Read(record, 20)), "guest memory lost the template");
+        harness.Cache.SetCollectionThresholds(ulong.MaxValue, ulong.MaxValue);
+
+        var (buffer, offset) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+        Assert.Equal(template, harness.ReadBack(buffer, offset + 0x100, 20));
+        harness.Shutdown();
+    }
+
+    // A shader stored to a reported page; the CPU then changes another dword of it. The page is the CPU's (CPU-dirty, never
+    // GPU-dirty), so a small read of the shader's bytes passes the stream-copy gate, and guest memory does not hold them yet.
+    // Through the resident buffer the diff upload keeps them; a guest copy must not bind older bytes than that. Reported
+    // alone, the read's page is the highest tracked one.
+    [Theory]
+    [InlineData(StoreDiffUploads.PageBytes)]
+    [InlineData((int)Page)]
+    public void ASmallReadOfAShaderStoreOnAReportedPageBindsTheStoredBytes(int reportedBytes)
+    {
+        if (_vulkan is null) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var (buffer, offset) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+        harness.Write(address + 0x100, [1, 1, 1, 1]);
+        harness.Cache.InvalidateMemory(address + 0x100, 4);
+        harness.Worker.Run(() => harness.Cache.NoteDeviceAddressWrites(address, (ulong)reportedBytes));
+        harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+
+        byte[] sentinel = [0x78, 0x56, 0x34, 0x12];
+        harness.Worker.Run(() =>
+        {
+            var staging = harness.Cache.GetUtilityBuffer(GpuBufferUsage.Upload);
+            var source = staging.Copy(sentinel, 4);
+            buffer.CopyFrom(harness.Scheduler.Current, staging, source, offset + 0x200, 4, Silk.NET.Vulkan.AccessFlags.HostWriteBit);
+        });
+        harness.Write(address + 0x100, [2, 2, 2, 2]);
+        harness.Cache.InvalidateMemory(address + 0x100, 4);
+        Assert.True(harness.Cache.HasCpuDirtyPages(address, Page));
+
+        var (bound, at) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address + 0x200, 16, isWritten: false));
+        Assert.Equal(sentinel, harness.ReadBack(bound, at, 4));
+        harness.Shutdown();
+    }
+}

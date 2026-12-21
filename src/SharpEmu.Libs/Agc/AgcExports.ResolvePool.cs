@@ -67,6 +67,8 @@ public static partial class AgcExports
         private const int Queued = 1, Pool = 2, Slice = 3, Dropped = 4, Returning = 5;
         private int _owner;
 
+        public bool OwnsSnapshotSlot => _ownsSnapshotSlot;
+
         public void Offer() => Volatile.Write(ref _owner, Queued);
 
         public bool TryClaim() => Volatile.Read(ref _owner) == Queued &&
@@ -397,6 +399,27 @@ public static partial class AgcExports
                 (deferred.IndirectOffsets is null || deferred.Record.IndirectOffsets is not null) && ValidateDeferredReads(deferred);
         }
 
+        // A resolved item whose programs read the bindless heap (set 1): only the render thread binds the heap.
+        internal static bool ReadsBindlessHeap(DeferredWork work) => work switch
+        {
+            DeferredDraw { Record: { } draw } => DrawReadsHeap(draw),
+            ResolvedDrawWork resolved => DrawReadsHeap(resolved.Record),
+            DeferredDispatch { Cancelled: false, Record: { } dispatch } => DispatchReadsHeap(dispatch),
+            ResolvedDispatchWork resolved => DispatchReadsHeap(resolved.Record),
+            _ => false,
+        };
+
+        private static bool StageReadsHeap(in ShaderStageResources stage) => stage.Program?.Bindings?.UsesBindlessHeap == true;
+
+        private static bool DrawReadsHeap(ResolvedDraw draw) =>
+            draw.Kind == ResolvedDrawKind.Draw && draw.State.Programs is { Available: true } programs &&
+            (StageReadsHeap(programs.VertexInput.Stage) || (draw.State.PixelActive && StageReadsHeap(programs.PixelInput.Stage)));
+
+        private static bool DispatchReadsHeap(ResolvedDispatch dispatch) =>
+            !dispatch.Skipped && dispatch.Program is { Available: true, Consumed: false } program && dispatch.MetadataClear is null &&
+            dispatch.ConstantFill is null && dispatch.BoundedFill is null && dispatch.BoundedCopy is null && dispatch.ImageClear is null &&
+            StageReadsHeap(program.Input.Stage);
+
         internal long? KnownFrontendImageVersion => _pipelines?.KnownFrontendImageVersion;
 
         // At the stream position of a slice segment: whether a worker-resolved draw or dispatch it recorded still holds.
@@ -413,7 +436,10 @@ public static partial class AgcExports
         private void ReturnDraw(DeferredDraw deferred)
         {
             deferred.Reset();
-            _spareDeferred.Enqueue(deferred);
+            if (deferred.OwnsSnapshotSlot || Volatile.Read(ref _ownedSnapshotSlots) < DeferredDraw.MaxOwnedSnapshots)
+            {
+                _spareDeferred.Enqueue(deferred);
+            }
         }
 
         private void RecycleDeferredDraw(DeferredDraw deferred)

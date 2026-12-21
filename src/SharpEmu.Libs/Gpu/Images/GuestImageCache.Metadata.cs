@@ -53,10 +53,12 @@ public sealed partial class GuestImageCache
     // Whether the texels an image of this description reads are mapped. The upload reads the whole range of an image from
     // level 0 (GuestReadSize); a streamed texture (FirstLevel above 0) reads the mapped prefix its resident levels lie in.
     // A descriptor the guest left in a table names memory it may have unmapped since, whole or in part (Rayman Legends
-    // Retold unmaps a texture's 64 KiB pages one by one and keeps its T# in the bindless heap).
+    // Retold unmaps a texture's 64 KiB pages one by one and keeps its T# in the bindless heap). A chain whose largest
+    // levels the guest unmapped whole (UnmappedLevels.cs) uploads the levels it holds.
     public bool HoldsMappedTexels(in ImageDescription description) =>
         IsBackedImageRange(description.Data) &&
-        (description.FirstLevel != 0 || _backing.IsBackedRange(description.Data.Address, description.Data.Size));
+        (description.FirstLevel != 0 || _backing.IsBackedRange(description.Data.Address, description.Data.Size) ||
+         HoldsStreamedOutLevels(description));
 
     private unsafe void MaterializeDccClear(
         ResourceSlotIdentifier imageIdentifier,
@@ -820,8 +822,6 @@ public sealed partial class GuestImageCache
             metadata.Invalidated = false;
             metadata.MaskedDepthClear = true;
             metadata.SetSliceClear(0, true);
-            metadata.DepthClearValue = clear.Depth;
-            metadata.HasDepthClearValue = true;
             NoteHtileRegistered(address, metadata);
             NoteMetadataChange(address);
         }
@@ -895,6 +895,33 @@ public sealed partial class GuestImageCache
             return false;
         }
 
+        _maskedHtileDepthClears.Remove(address);
+        found.MaskedDepthClear = false;
+        found.ClearMask = uint.MaxValue;
+        NoteMetadataChange(address, clearOnly: true);
+        return true;
+    }
+
+    // A dispatch zeroed the ZMask of every dword of these bytes in place (AGC's masked fill; Ghost of Yotei clears the HTile
+    // of its shadow maps so, RenderExecutor.DecodeHtileDepthClear). Over the whole HTile of a depth surface without stencil
+    // that is a depth clear: the cache keeps no per-tile HTile state, so it records the clear for the next depth-target bind
+    // as a write-only clear does, and replaces a masked clear still pending there (as ClearMetadata does). A fill of part of
+    // the HTile (one layer of several) is not taken, nor one of a surface with stencil.
+    public bool ClearRewrittenHtile(ulong address, ulong size)
+    {
+        if (SubmissionScheduler.ReadOnlyThread)
+        {
+            throw SubmissionScheduler.ReadOnlyViolation("metadata clear");
+        }
+
+        using var held = _lock.Hold();
+        if (!_surfaceMetadata.TryGetValue(address, out var found) || found.Invalidated || found.Kind != SurfaceMetadataKind.HTile ||
+            found.HasStencil || found.RangeSize == 0 || size < found.RangeSize)
+        {
+            return false;
+        }
+
+        RecordMetadataEvent("htile-rewrite-clear", address, size);
         _maskedHtileDepthClears.Remove(address);
         found.MaskedDepthClear = false;
         found.ClearMask = uint.MaxValue;
@@ -1083,13 +1110,14 @@ public sealed partial class GuestImageCache
 
     // A depth surface the guest cleared through its HTile and then samples before binding it again: the texture unit reads
     // the cleared value through the HTile, so the clear the next depth-target bind would load is made before the sample.
-    // One layer and one level only: a layered surface's clear bits are not exact per slice.
+    // One layer and one level only: a layered surface's clear bits are not exact per slice. A pending masked clear loads its
+    // own value; any other clear the value of the last bind.
     private bool SampleClearsDepth(CachedImage image)
     {
         ref readonly var description = ref image.Description;
         return description.IsDepth && description.Resources.Levels == 1 && description.Resources.Layers == 1 &&
-               image.MetadataRegistration is { Kind: SurfaceMetadataKind.HTile, Invalidated: false, HasDepthClearValue: true } metadata &&
-               metadata.IsSliceClear(0) &&
+               image.MetadataRegistration is { Kind: SurfaceMetadataKind.HTile, Invalidated: false } metadata &&
+               (metadata.HasDepthClearValue || metadata.MaskedDepthClear) && metadata.IsSliceClear(0) &&
                _surfaceMetadata.TryGetValue(description.Metadata.Range.Address, out var registered) && ReferenceEquals(registered, metadata);
     }
 
@@ -1102,18 +1130,19 @@ public sealed partial class GuestImageCache
         }
 
         var metadata = image.MetadataRegistration!;
+        var address = image.Description.Metadata.Range.Address;
         command.EndRendering();
         var native = new CommandBuffer(command.Handle);
         image.Transition(AccessFlags.TransferWriteBit, null, native);
         var range = new ImageSubresourceRange(ImageAspectFlags.DepthBit, 0, 1, 0, 1);
-        var clear = new ClearDepthStencilValue(metadata.DepthClearValue, 0);
+        var clear = new ClearDepthStencilValue(
+            metadata.MaskedDepthClear && _maskedHtileDepthClears.TryGetValue(address, out var masked) ? masked.Depth : metadata.DepthClearValue, 0);
         using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
         {
             _device.Vk.CmdClearDepthStencilImage(native, image.Backing.Handle, ImageLayout.General, &clear, 1, &range);
         }
 
         TakeGpuOwnership(image);
-        var address = image.Description.Metadata.Range.Address;
         NoteMetadataChange(address, clearOnly: true);
         metadata.SetSliceClear(0, false);
         if (metadata.MaskedDepthClear)
