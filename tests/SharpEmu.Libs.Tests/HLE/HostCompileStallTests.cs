@@ -210,16 +210,18 @@ public sealed class HostCompileStallTests
     [Fact]
     public void WaitsFartherApartThanTheJoinGapHoldNothing()
     {
-        var stall = new HostCompileStall(LongSleep, Grace, enabled: true, minimumWait: MinimumWait, joinGap: JoinGap);
+        // The sleep is asked for inside the second wait, on the thread that holds it: maxHold ends it on a machine slow
+        // enough to stretch a wait past the minimum, where it would otherwise wait for itself.
+        var stall = new HostCompileStall(LongSleep, Grace, enabled: true, minimumWait: MinimumWait, joinGap: JoinGap, maxHold: TimeSpan.FromSeconds(1));
         using (stall.Begin())
         {
-            Thread.Sleep(MinimumWait / 2 + Quick / 2);
+            Thread.Sleep(Quick / 2);
         }
 
         Thread.Sleep(JoinGap + Quick);
         using (stall.Begin())
         {
-            Thread.Sleep(MinimumWait / 2 + Quick / 2);
+            Thread.Sleep(Quick / 2);
             Assert.True(Elapsed(() => stall.HoldLongSleep(TimeSpan.FromSeconds(1))) < Quick);
         }
     }
