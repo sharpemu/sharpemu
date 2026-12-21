@@ -224,4 +224,62 @@ public sealed class IndirectArgumentGuardTests
         Assert.Contains("axes=0,1,2 ", host.Calls[guardIndex]);
         Assert.Equal($"dispatch_indirect {host.GuardScratchHandle:X}:0", host.Calls[dispatchIndex]);
     }
+
+    [Fact]
+    public void GuardDrawRecord_GivesTheRecordsTheGpuGuardWrites()
+    {
+        const uint vertexLimit = IndirectArgumentGuard.MaxAutoVertexCount;
+        const uint instanceLimit = IndirectArgumentGuard.MaxInstanceCount;
+        uint[][] indexed =
+        [
+            [23576u, instanceLimit, 1000u, unchecked((uint)-7), 2u],
+            [0x81818181u, 3u, 4000u, 11u, 5u],
+            [500u, 0x3F800000u, 30000u, 0u, 0u],
+            [100u, 1u, 24576u, 6u, 3u],
+        ];
+        uint[][] indexedGuarded =
+        [
+            [23576u, instanceLimit, 1000u, unchecked((uint)-7), 2u],
+            [20576u, 3u, 4000u, 11u, 5u],
+            [0u, 0u, 0u, 0u, 0u],
+            [0u, 1u, 0u, 6u, 3u],
+        ];
+        for (var index = 0; index < indexed.Length; index++)
+        {
+            Assert.Equal(indexedGuarded[index], GuardDraw(indexed[index], indexed: true, 24576u, firstInstanceAllowed: true)[..5]);
+        }
+
+        Assert.Equal([vertexLimit, instanceLimit, 12u, 1u], GuardDraw([vertexLimit, instanceLimit, 12u, 1u], indexed: false, 0, true)[..4]);
+        Assert.Equal([0u, 4u, 9u, 2u], GuardDraw([vertexLimit + 1, 4u, 9u, 2u], indexed: false, 0, true)[..4]);
+        Assert.Equal([120u, 0u, 10u, 20u], GuardDraw([120u, instanceLimit + 1, 10u, 20u], indexed: false, 0, true)[..4]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void GuardDrawRecord_KeepsANonzeroFirstInstanceOnlyWithTheFeature(bool feature)
+    {
+        Assert.Equal(feature ? [36u, 2u, 0u, 0u, 5u] : [36u, 0u, 0u, 0u, 0u], GuardDraw([36u, 2u, 0u, 0u, 5u], true, 1024u, feature)[..5]);
+        Assert.Equal([36u, 2u, 0u, 0u, 0u], GuardDraw([36u, 2u, 0u, 0u, 0u], true, 1024u, feature)[..5]);
+        Assert.Equal(feature ? [3u, 4u, 0u, 7u] : [3u, 0u, 0u, 0u], GuardDraw([3u, 4u, 0u, 7u], false, 0, feature)[..4]);
+        Assert.Equal([3u, 4u, 0u, 0u], GuardDraw([3u, 4u, 0u, 0u], false, 0, feature)[..4]);
+    }
+
+    [Fact]
+    public void GuardDispatchRecord_PermutesTheAxesAndRunsNothingPastALimit()
+    {
+        uint[] limits = [65535u, 65535u, 65535u];
+        var physical = new uint[3];
+        IndirectArgumentGuard.GuardDispatchRecord([10u, 20u, 3u], physical, [2, 0, 1], limits);
+        Assert.Equal([20u, 3u, 10u], physical);
+        IndirectArgumentGuard.GuardDispatchRecord([65536u, 1u, 1u], physical, [2, 0, 1], limits);
+        Assert.Equal([0u, 0u, 0u], physical);
+    }
+
+    private static uint[] GuardDraw(uint[] words, bool indexed, uint boundIndexRange, bool firstInstanceAllowed)
+    {
+        var slot = new uint[IndirectArgumentGuard.SlotWords];
+        IndirectArgumentGuard.GuardDrawRecord(words, slot, indexed, boundIndexRange, firstInstanceAllowed);
+        return slot;
+    }
 }
