@@ -1091,6 +1091,54 @@ public static partial class VideoOutExports
         LibraryName = "libSceVideoOutVrrStatus")]
     public static int VideoOutVrrStatus(CpuContext ctx) => ctx.SetReturn(0);
 
+    // Registers an event queue, with a port and user data, for changes of the variable refresh rate status.
+    // The emulated display never turns it on, so the event never fires.
+    [SysAbiExport(
+        Nid = "LibwuIonIBw",
+        ExportName = "VideoOutVrrStatus_LibwuIonIBw",
+        Target = Generation.Gen5,
+        LibraryName = "libSceVideoOutVrrStatus")]
+    public static int VideoOutVrrStatusAddEvent(CpuContext ctx)
+    {
+        if (!TryGetPort(unchecked((int)ctx[CpuRegister.Rsi]), out _))
+        {
+            return OrbisVideoOutErrorInvalidHandle;
+        }
+
+        return KernelEventQueueCompatExports.IsValidEqueue(ctx[CpuRegister.Rdi])
+            ? (int)OrbisGen2Result.ORBIS_GEN2_OK
+            : OrbisVideoOutErrorInvalidEventQueue;
+    }
+
+    // The part of the structure a title was seen to read, not its full size: flags at 0x10 and refresh rates from 0x30.
+    private const int VideoOutVrrRangeSize = 0x38;
+
+    // Describes the variable refresh rate range of the port's output mode. Bit 4 of the flags says that there is one.
+    [SysAbiExport(
+        Nid = "gWT7X8H0bYs",
+        ExportName = "VideoOutVrrStatus_gWT7X8H0bYs",
+        Target = Generation.Gen5,
+        LibraryName = "libSceVideoOutVrrStatus")]
+    public static int VideoOutVrrStatusGetRange(CpuContext ctx)
+    {
+        var rangeAddress = ctx[CpuRegister.Rsi];
+        if (rangeAddress == 0)
+        {
+            return OrbisVideoOutErrorInvalidAddress;
+        }
+
+        if (!TryGetPort(unchecked((int)ctx[CpuRegister.Rdi]), out _))
+        {
+            return OrbisVideoOutErrorInvalidHandle;
+        }
+
+        Span<byte> range = stackalloc byte[VideoOutVrrRangeSize];
+        range.Clear();
+        return ctx.Memory.TryWrite(rangeAddress, range)
+            ? (int)OrbisGen2Result.ORBIS_GEN2_OK
+            : (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+    }
+
     [SysAbiExport(
         Nid = "5tRaBjtdTzY",
         ExportName = "sceVideoOutVrrPegToFixedRate",

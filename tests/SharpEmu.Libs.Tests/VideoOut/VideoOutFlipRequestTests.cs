@@ -554,6 +554,20 @@ public sealed class VideoOutFlipRequestTests : IDisposable
         }
     }
 
+    [Fact]
+    public void VariableRefreshRateRangeIsEmpty()
+    {
+        Assert.True(_memory.TryWrite(StatusAddress, Enumerable.Repeat((byte)0xFF, 0x40).ToArray()));
+        _context[CpuRegister.Rdi] = (ulong)_handle;
+        _context[CpuRegister.Rsi] = StatusAddress;
+        Assert.Equal(0, VideoOutExports.VideoOutVrrStatusGetRange(_context));
+
+        var bytes = new byte[0x40];
+        Assert.True(_memory.TryRead(StatusAddress, bytes));
+        Assert.All(bytes[..0x38], value => Assert.Equal(0, value));
+        Assert.All(bytes[0x38..], value => Assert.Equal(0xFF, value));
+    }
+
     private void AssertOutputModeEvent(ulong queue, ulong expectedMode, ulong userData)
     {
         var timeoutAddress = MemoryBase + 0x400;
