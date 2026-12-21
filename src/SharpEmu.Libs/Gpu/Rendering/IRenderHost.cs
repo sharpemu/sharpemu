@@ -295,6 +295,12 @@ public interface IRenderHost
         return false;
     }
 
+    bool TryGuardKnownIndirectDraw(ulong address, bool indexed, uint boundIndexRange, ReadOnlySpan<uint> offsets, out BufferBinding guarded)
+    {
+        guarded = default;
+        return false;
+    }
+
     void DrawIndexedIndirect(BufferBinding arguments) =>
         throw new NotSupportedException("The render host does not draw from indirect arguments.");
 

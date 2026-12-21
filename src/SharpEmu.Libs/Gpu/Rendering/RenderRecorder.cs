@@ -903,9 +903,13 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         if (meshInput is null && emission.IndirectArgumentsAddress != 0 && _host.GuardsIndirectArguments)
         {
             guarded = true;
-            drawIndirectArguments = emission.Indexed
-                ? _host.GuardIndirectIndexedDraw(indirectArguments, draw.Count, record.IndirectOffsets)
-                : _host.GuardIndirectDraw(indirectArguments);
+            if (!_host.TryGuardKnownIndirectDraw(emission.IndirectArgumentsAddress, emission.Indexed, draw.Count,
+                    emission.Indexed ? record.IndirectOffsets : null, out drawIndirectArguments))
+            {
+                drawIndirectArguments = emission.Indexed
+                    ? _host.GuardIndirectIndexedDraw(indirectArguments, draw.Count, record.IndirectOffsets)
+                    : _host.GuardIndirectDraw(indirectArguments);
+            }
         }
 
         if (record.SetBindDebug)
@@ -1318,7 +1322,11 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             : default;
         // A guard pass of its own would end the scope whose bindings the replay keeps.
         var guarded = emission.IndirectArgumentsAddress != 0 && _host.GuardsIndirectArguments;
-        if (guarded && !_host.TryGuardIndirectDrawInScope(indirectArguments, emission.Indexed, draw.Count, offsets, out indirectArguments))
+        if (guarded && _host.TryGuardKnownIndirectDraw(emission.IndirectArgumentsAddress, emission.Indexed, draw.Count, offsets, out var knownArguments))
+        {
+            indirectArguments = knownArguments;
+        }
+        else if (guarded && !_host.TryGuardIndirectDrawInScope(indirectArguments, emission.Indexed, draw.Count, offsets, out indirectArguments))
         {
             return ReplayMiss(23);
         }

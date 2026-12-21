@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.Libs.Gpu.Buffers;
+using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Gpu.Vulkan;
 using SharpEmu.ShaderCompiler.Vulkan;
@@ -16,6 +17,8 @@ internal static unsafe partial class VulkanVideoPresenter
     {
         private static readonly object IndirectGuardInitGate = new();
         internal IndirectGuardPipeline? _indirectGuardPipeline;
+
+        internal bool DrawIndirectFirstInstance => _drawIndirectFirstInstance;
 
         internal IndirectGuardPipeline GetOrCreateIndirectGuardPipeline()
         {
@@ -52,6 +55,12 @@ internal static unsafe partial class VulkanVideoPresenter
             if (physicalAxisOfLogical is not [0, 1, 2] && _worker)
             {
                 throw Serial("permuted indirect dispatch");
+            }
+
+            if (TryGuardKnownDispatch(arguments, argumentsAddress, physicalAxisOfLogical, out var known))
+            {
+                EndRendering();
+                return known;
             }
 
             BufferBinding src;
@@ -125,6 +134,105 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public bool TryGuardIndirectDrawInScope(BufferBinding arguments, bool indexed, uint boundIndexRange, ReadOnlySpan<uint> offsets,
             out BufferBinding guarded) => TryGuardDrawInBatch(arguments, indexed, boundIndexRange, offsets, out guarded);
+
+        public bool TryGuardKnownIndirectDraw(ulong address, bool indexed, uint boundIndexRange, ReadOnlySpan<uint> offsets,
+            out BufferBinding guarded)
+        {
+            guarded = default;
+            var records = offsets.IsEmpty ? 1 : offsets.Length;
+            var span = DrawArgumentBytes(indexed, offsets);
+            if (address == 0 || (address & 3) != 0 || records > IndirectGuardPipeline.BatchRecords || address > ulong.MaxValue - span ||
+                _presenter._commandThread is not { } thread || MayHoldGpuWrites(address, span))
+            {
+                return false;
+            }
+
+            foreach (var offset in offsets)
+            {
+                if ((offset & 3) != 0) return false;
+            }
+
+            const int slotWords = (int)IndirectArgumentGuard.SlotWords;
+            Span<uint> slots = stackalloc uint[IndirectGuardPipeline.BatchRecords * slotWords];
+            slots = slots[..(records * slotWords)];
+            slots.Clear();
+            Span<uint> words = stackalloc uint[indexed ? 5 : 4];
+            var sequence = ((IRenderHost)this).CurrentItemSequence;
+            var firstInstanceAllowed = _presenter.DrawIndirectFirstInstance;
+            try
+            {
+                for (var index = 0; index < records; index++)
+                {
+                    var recordAddress = address + (offsets.IsEmpty ? 0u : offsets[index]);
+                    if (!thread.ReadOverlayBefore(recordAddress, System.Runtime.InteropServices.MemoryMarshal.AsBytes(words), sequence))
+                    {
+                        return false;
+                    }
+
+                    IndirectArgumentGuard.GuardDrawRecord(words, slots.Slice(index * slotWords, slotWords), indexed, boundIndexRange,
+                        firstInstanceAllowed);
+                }
+            }
+            catch (SerialResolveRequiredException)
+            {
+                return false;
+            }
+
+            return TryUploadGuarded(System.Runtime.InteropServices.MemoryMarshal.AsBytes(slots), out guarded);
+        }
+
+        private bool TryGuardKnownDispatch(IIndirectDispatchArguments? arguments, ulong argumentsAddress, ReadOnlySpan<int> physicalAxisOfLogical,
+            out BufferBinding guarded)
+        {
+            guarded = default;
+            Span<uint> words = stackalloc uint[3];
+            var bytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(words);
+            if (arguments is FetchedDispatchArguments fetched)
+            {
+                if (fetched.Bytes.Length < bytes.Length) return false;
+                fetched.Bytes.AsSpan(0, bytes.Length).CopyTo(bytes);
+            }
+            else
+            {
+                var address = arguments is SliceDispatchArguments slice ? slice.Address : argumentsAddress;
+                if (address == 0 || (address & 3) != 0 || _presenter._commandThread is not { } thread || MayHoldGpuWrites(address, (ulong)bytes.Length))
+                {
+                    return false;
+                }
+
+                try
+                {
+                    if (!thread.ReadOverlayBefore(address, bytes, ((IRenderHost)this).CurrentItemSequence)) return false;
+                }
+                catch (SerialResolveRequiredException)
+                {
+                    return false;
+                }
+            }
+
+            var max = _deviceInfo.MaxComputeWorkGroupCount;
+            Span<uint> physical = stackalloc uint[3];
+            IndirectArgumentGuard.GuardDispatchRecord(words, physical, physicalAxisOfLogical, [max.X, max.Y, max.Z]);
+            return TryUploadGuarded(System.Runtime.InteropServices.MemoryMarshal.AsBytes(physical), out guarded);
+        }
+
+        private bool TryUploadGuarded(ReadOnlySpan<byte> data, out BufferBinding binding)
+        {
+            binding = default;
+            if (_worker)
+            {
+                if (!_arena!.TryUpload(data, sizeof(uint), out var arenaBuffer, out var arenaOffset)) return false;
+                binding = new BufferBinding(arenaBuffer.Handle, arenaOffset);
+                return true;
+            }
+
+            var stream = _preparation is null ? null : _bufferCache.GetTransferRing(GpuBufferUsage.Stream, (ulong)data.Length);
+            if (stream is null || !stream.TryMap((ulong)data.Length, out var offset, sizeof(uint), allowWait: false)) return false;
+            data.CopyTo(stream.Mapped[(int)offset..]);
+            stream.Commit();
+            binding = new BufferBinding(stream.Handle.Handle, offset);
+            return true;
+        }
 
         // The guarded draws of one rendering scope share one guard pass. The draw that must end the scope records a pass for
         // up to BatchRecords records and writes its own; the scope it begins next takes the batch, and the later guarded

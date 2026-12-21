@@ -22,4 +22,38 @@ internal static class IndirectArgumentGuard
         var instanceCapped = words[1] > MaxInstanceCount;
         return new DrawIndexedClampResult(Math.Min(words[0], room), instanceCapped ? 0u : words[1], inRange ? words[2] : 0u, instanceCapped);
     }
+
+    public static void GuardDrawRecord(ReadOnlySpan<uint> words, Span<uint> slot, bool indexed, uint boundIndexRange, bool firstInstanceAllowed)
+    {
+        if (indexed)
+        {
+            var clamped = ClampDrawIndexed(words, boundIndexRange);
+            slot[0] = clamped.IndexCount;
+            slot[1] = !firstInstanceAllowed && words[4] != 0 ? 0u : clamped.InstanceCount;
+            slot[2] = clamped.FirstIndex;
+            slot[3] = words[3];
+            slot[4] = firstInstanceAllowed ? words[4] : 0u;
+            return;
+        }
+
+        slot[0] = words[0] > MaxAutoVertexCount ? 0u : words[0];
+        slot[1] = (!firstInstanceAllowed && words[3] != 0) || words[1] > MaxInstanceCount ? 0u : words[1];
+        slot[2] = words[2];
+        slot[3] = firstInstanceAllowed ? words[3] : 0u;
+    }
+
+    public static void GuardDispatchRecord(ReadOnlySpan<uint> words, Span<uint> physical, ReadOnlySpan<int> physicalAxisOfLogical,
+        ReadOnlySpan<uint> physicalLimits)
+    {
+        var over = false;
+        for (var axis = 0; axis < 3; axis++)
+        {
+            over |= words[axis] > physicalLimits[physicalAxisOfLogical[axis]];
+        }
+
+        for (var axis = 0; axis < 3; axis++)
+        {
+            physical[physicalAxisOfLogical[axis]] = over ? 0u : words[axis];
+        }
+    }
 }

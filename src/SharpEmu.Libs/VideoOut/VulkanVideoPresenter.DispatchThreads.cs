@@ -76,6 +76,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private sealed class FetchedDispatchArguments(RecordingHost host, byte[] bytes) : IIndirectDispatchArguments
         {
+            public byte[] Bytes => bytes;
+
             public BufferBinding Upload() => host.UploadTransient(bytes, (uint)Math.Max(4UL, host._presenter._minStorageBufferOffsetAlignment));
             public void Rebind() { }
             public void Dispose() { }
