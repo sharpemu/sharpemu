@@ -122,7 +122,7 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
     }
 
     public BufferBinding RecordDispatch(
-        CommandBuffer command, BufferBinding src, ReadOnlySpan<int> physicalAxisOfLogical)
+        CommandBuffer command, BufferBinding src, ReadOnlySpan<int> physicalAxisOfLogical, bool argumentsOrdered = false)
     {
         if ((src.Offset & 3) != 0)
         {
@@ -146,7 +146,11 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
         var srcPrefixBytes = src.Offset - srcBase;
         var srcRange = srcPrefixBytes + 12ul;
 
-        EmitPreBarrier(command, srcBuffer, src.Offset, 12ul, scratchOffset, SlotBytes);
+        if (!argumentsOrdered)
+        {
+            EmitPreBarrier(command, srcBuffer, src.Offset, 12ul, scratchOffset, SlotBytes);
+        }
+
         BindAndPushDescriptors(command, srcBuffer, srcBase, srcRange);
 
         var push = stackalloc uint[(int)SpirvIndirectGuard.PushWordCount];

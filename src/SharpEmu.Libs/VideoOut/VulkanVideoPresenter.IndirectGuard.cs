@@ -79,8 +79,9 @@ internal static unsafe partial class VulkanVideoPresenter
 
             EndRendering();
             var command = BeginBatchedGuestCommands();
+            var argumentsOrdered = CurrentRecording().HandleRecordedFullBarrier;
             return _presenter.GetOrCreateIndirectGuardPipeline()
-                .RecordDispatch(command, src, physicalAxisOfLogical);
+                .RecordDispatch(command, src, physicalAxisOfLogical, argumentsOrdered);
         }
 
         public void DispatchIndirect(BufferBinding arguments)
