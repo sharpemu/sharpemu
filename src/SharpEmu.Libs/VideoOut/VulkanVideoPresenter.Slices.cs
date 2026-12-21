@@ -1234,7 +1234,8 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 var address = read.Address;
                 var size = (ulong)read.CopySize;
-                var publicationsChanged = read.PublicationOrdinal != publicationOrdinal;
+                var publicationsChanged = read.PublicationOrdinal != publicationOrdinal &&
+                    _guestPublications.AddedSince(address, size, read.PublicationOrdinal);
                 // The copy was taken of pages without a reported store, and a page that had one keeps it, so only a new page
                 // since then needs the look.
                 if ((read.StoredPages != storedPages && _bufferCache.MayHoldShaderStores(address, size)) ||
