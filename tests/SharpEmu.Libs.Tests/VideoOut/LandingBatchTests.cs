@@ -167,4 +167,29 @@ public sealed class LandingBatchTests(HeadlessVulkanFixture fixture) : IClassFix
         });
         Assert.Equal([Counted, 0x8181_8181_8181_8181, Counted], MemoryMarshal.Cast<byte, ulong>(harness.ReadBack(buffer, offset, 24)).ToArray());
     });
+
+    // A title culls against the linear depth of a pass as soon as it sees the label behind the pass, or its interrupt. The bytes the card
+    // wrote are in guest memory by then.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CutFrameLinearDepthReadAfterCompletionLabelSeesTheGpuWrite(bool interrupt) => Run((presenter, memory) =>
+    {
+        var harness = presenter.Harness;
+        var label = memory + 0x4000;
+        uint[] Seen() => [.. MemoryMarshal.Cast<byte, uint>(harness.ReadBacking(memory, 8)), BitConverter.ToUInt32(harness.ReadBacking(label, 4))];
+        uint[] interrupted = [];
+        var sink = new Sink(() => interrupted = Seen());
+        presenter.SetField("_endOfPipe", new EndOfPipe(sink, sink));
+        harness.Images.SetLinearReadback(true);
+        var request = ImageCacheTestSupport.AsStorage(ImageCacheTestSupport.Color32(memory, 2));
+        var image = harness.Acquire(ref request);
+        Assert.True(harness.Images.IsReadbackScheduled(image));
+        presenter.Run(() => Land(presenter, host =>
+        {
+            Assert.True(harness.Images.TryClearImageFromBuffer(memory, 8, 0x3F000000));
+            Assert.True(host.TryDeferEndOfPipe(0, new(interrupt ? EndOfPipeWriteKind.Interrupt32 : EndOfPipeWriteKind.Write32, 1, label, 7, WaitForGpu: !interrupt)));
+        }));
+        Assert.Equal([0x3F000000u, 0x3F000000u, 7u], interrupt ? interrupted : Seen());
+    });
 }

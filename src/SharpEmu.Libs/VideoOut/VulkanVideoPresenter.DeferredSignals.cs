@@ -374,6 +374,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (hasSignal || write.WaitForGpu)
                 {
                     EnsureBatchedGuestCommands();
+                    // Include scheduled image readbacks in this completion before publishing its label.
+                    _imageCache?.FlushScheduledReadbacks();
                     dependency = _scheduler.CurrentTick;
                 }
                 var isFlip = write.FlipRequestId != 0;
