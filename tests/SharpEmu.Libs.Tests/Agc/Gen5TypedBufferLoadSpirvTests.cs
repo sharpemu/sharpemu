@@ -26,7 +26,8 @@ public sealed class Gen5TypedBufferLoadSpirvTests
     [Fact]
     public void FormattedUntypedLoad_SpecializesOnTheDescriptorFormat()
     {
-        var request = CreateCompileRequest("BufferLoadFormatXyzw", typed: false, typedFormat: 0, dwordCount: 4);
+        // A graphics stage: a compute program's formatted loads read their format at run time (RuntimeBufferFormatTests).
+        var request = CreateCompileRequest("BufferLoadFormatXyzw", typed: false, typedFormat: 0, dwordCount: 4, ShaderStage.Pixel);
         Assert.Equal(77u, Assert.Single(request.Resources.Info.Buffers).DescriptorFormat);
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
 
@@ -112,7 +113,8 @@ public sealed class Gen5TypedBufferLoadSpirvTests
         string opcode,
         bool typed,
         uint typedFormat,
-        uint dwordCount)
+        uint dwordCount,
+        ShaderStage stage = ShaderStage.Compute)
     {
         var load = new Gen5ShaderInstruction(
             0,
@@ -135,7 +137,7 @@ public sealed class Gen5TypedBufferLoadSpirvTests
                 TypedFormat: typedFormat));
         var end = new Gen5ShaderInstruction(8, Gen5ShaderEncoding.Sopp, "SEndpgm", [0xBF810000], [], [], null);
         var program = new Gen5ShaderProgram(0, [load, end]);
-        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, 1, 0, 12);
+        var plan = ShaderResourcePlan.Extract(program, stage, 1, 0, 12);
         uint[] userData = [0, 0, 0, 0, 0, 0, 0, 0, 0x2000, 0, 64, 77u << 12];
         var snapshot = new ResourceSnapshot();
         var specialization = new ResourceSpecialization();
