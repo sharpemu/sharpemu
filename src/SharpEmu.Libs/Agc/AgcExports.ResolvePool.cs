@@ -67,6 +67,8 @@ public static partial class AgcExports
         private const int Queued = 1, Pool = 2, Slice = 3, Dropped = 4, Returning = 5;
         private int _owner;
 
+        public bool OwnsSnapshotSlot => _ownsSnapshotSlot;
+
         public void Offer() => Volatile.Write(ref _owner, Queued);
 
         public bool TryClaim() => Volatile.Read(ref _owner) == Queued &&
@@ -434,7 +436,10 @@ public static partial class AgcExports
         private void ReturnDraw(DeferredDraw deferred)
         {
             deferred.Reset();
-            _spareDeferred.Enqueue(deferred);
+            if (deferred.OwnsSnapshotSlot || Volatile.Read(ref _ownedSnapshotSlots) < DeferredDraw.MaxOwnedSnapshots)
+            {
+                _spareDeferred.Enqueue(deferred);
+            }
         }
 
         private void RecycleDeferredDraw(DeferredDraw deferred)
