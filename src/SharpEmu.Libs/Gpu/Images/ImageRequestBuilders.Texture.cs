@@ -608,6 +608,11 @@ public static partial class ImageRequestBuilders
         var storage = resolution.Request.Role == ImageRole.StorageImage;
         if (image.Description.IsDepth)
         {
+            if (storage && ViewFormatRules.CopiesBetweenDepthAndColor(image.Backing.Format, resolution.Request.Description.PixelFormat))
+            {
+                return imageIdentifier;
+            }
+
             if (storage)
             {
                 throw SubmissionScheduler.Fatal($"A depth target cannot be bound as a storage image: address=0x{image.Description.Data.Address:X16}.");

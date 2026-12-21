@@ -25,6 +25,7 @@ internal sealed unsafe partial class VulkanOcclusionQueries(Vk vulkan, Device de
         public readonly QueryPool Pool = pool;
         public readonly int[] Queues = new int[Capacity];
         public readonly Group?[] Groups = new Group?[Capacity];
+        public readonly long[] Sequences = new long[Capacity];
         public readonly long[] TraceIds = VisibilityResultTrace.Enabled ? new long[Capacity] : [];
         // Only native pool indices move. Queues, groups, trace IDs and reduction buffers stay zero-based.
         public uint First;
@@ -35,7 +36,7 @@ internal sealed unsafe partial class VulkanOcclusionQueries(Vk vulkan, Device de
         // block has an unused suffix known to be reset. Leave room for a short burst.
         internal uint ReusableStart => SubmittedTick != 0 && Count != 0 && Next <= Capacity - 16 ? Next : 0;
         public uint ReducedCount;
-        public bool HasSecondReader;
+        public int LaterReaders;
         // For the fatal report of a result that is not ready: the tick the block's results were read at and whether a
         // render worker recorded it.
         public ulong SubmittedTick;
@@ -46,6 +47,7 @@ internal sealed unsafe partial class VulkanOcclusionQueries(Vk vulkan, Device de
     private readonly Stack<Block> _available = new();
     private readonly Lock _blockGate = new();
     private readonly List<Block> _recorded = new();
+    private readonly List<Block> _inFlight = new();
     private readonly Dictionary<int, ulong> _samples = new();
     private readonly Dictionary<int, Group> _groups = new();
     private Block? _current;
@@ -105,6 +107,7 @@ internal sealed unsafe partial class VulkanOcclusionQueries(Vk vulkan, Device de
         var group = GroupOf(queueId);
         group.Recorded++;
         _current.Groups[_current.Count] = group;
+        _current.Sequences[_current.Count] = group.Recorded;
         vulkan.CmdBeginQuery(command, _current.Pool, _current.Next, QueryControlFlags.PreciseBit);
         _active = true;
         if (VisibilityResultTrace.Enabled)
@@ -174,6 +177,7 @@ internal sealed unsafe partial class VulkanOcclusionQueries(Vk vulkan, Device de
             block.Queues[index] = queueId;
             block.Groups[index] = group;
             group.Recorded++;
+            block.Sequences[index] = group.Recorded;
             if (VisibilityResultTrace.Enabled)
                 block.TraceIds[index] = ++_traceId;
         }
@@ -244,13 +248,14 @@ internal sealed unsafe partial class VulkanOcclusionQueries(Vk vulkan, Device de
 
         foreach (var block in _recorded)
         {
-            if (HasGpuResults && block.ReducedCount < block.Count)
+            if (HasGpuResults && !LazyGpuDumps && block.ReducedCount < block.Count)
             {
                 _unreduced.Add(block);
             }
             for (var index = 0; index < block.Count; index++)
                 if (block.Groups[index] is { } group) group.SubmittedTick = scheduler.CurrentTick;
             var submitted = block;
+            _inFlight.Add(block);
             block.SubmittedTick = scheduler.CurrentTick;
             scheduler.QueueCompletionAction(() => Complete(submitted, scheduler));
         }
@@ -301,6 +306,7 @@ internal sealed unsafe partial class VulkanOcclusionQueries(Vk vulkan, Device de
             if (VisibilityResultTrace.Enabled)
                 VisibilityResultTrace.Occlusion($"complete query={block.TraceIds[index]} queue={queueId} samples={results[index]} cumulative={_samples[queueId]}");
         }
+        _inFlight.Remove(block);
         // The timeline callback runs after all uses of this pool have completed.
         ReleaseQueryReader(block);
     }
@@ -308,7 +314,7 @@ internal sealed unsafe partial class VulkanOcclusionQueries(Vk vulkan, Device de
     // Both callbacks run on the queue owner. The pool may be reset by a worker as soon as it is returned.
     private void ReleaseQueryReader(Block block)
     {
-        if (block.HasSecondReader) block.HasSecondReader = false;
+        if (block.LaterReaders != 0) block.LaterReaders--;
         else ReturnBlock(block);
     }
 
@@ -319,6 +325,7 @@ internal sealed unsafe partial class VulkanOcclusionQueries(Vk vulkan, Device de
             vulkan.DestroyQueryPool(device, block.Pool, null);
         _blocks.Clear();
         _available.Clear();
+        _inFlight.Clear();
         _recorded.Clear();
     }
 }

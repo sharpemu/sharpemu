@@ -664,7 +664,21 @@ public sealed partial class GuestImageCache
     // lose their ownership only after its buffer took the contents of an image it starts at.
     public void InvalidateMemoryFromGpuAfterPublish(ulong address, ulong size) => InvalidateMemoryFromGpu(address, size, publish: false);
 
-    private void InvalidateMemoryFromGpu(ulong address, ulong size, bool publish)
+    public void InvalidateMemoryFromGpuFill(ulong address, ulong size)
+    {
+        if ((PartialPublishMode & PartialPublishFeatures.DenseFills) == 0 || !PartialPublish)
+        {
+            InvalidateMemoryFromGpu(address, size, publish: true);
+            return;
+        }
+
+        using var dense = DenseWrite(address, size);
+        InvalidateMemoryFromGpu(address, size, publish: true, rows: true);
+    }
+
+    void IGuestImageCache.CompleteFilledRows() => CompletePendingRows();
+
+    private void InvalidateMemoryFromGpu(ulong address, ulong size, bool publish, bool rows = false)
     {
         if (SubmissionScheduler.ReadOnlyThread)
         {
@@ -678,7 +692,7 @@ public sealed partial class GuestImageCache
 
         if (publish)
         {
-            PublishPartlyWrittenImages(address, size);
+            PublishPartlyWrittenImages(address, size, rows: rows, dense: rows ? DenseCover(address, size) : default);
         }
 
         using var held = _lock.Hold();
@@ -694,7 +708,7 @@ public sealed partial class GuestImageCache
         foreach (var imageIdentifier in found)
         {
             var image = _slots[imageIdentifier];
-            if (!image.Overlaps(address, size))
+            if (!image.Overlaps(address, size) || ((!publish || rows) && image.IsGpuModified && IsPendingRows(imageIdentifier)))
             {
                 continue;
             }
@@ -704,12 +718,14 @@ public sealed partial class GuestImageCache
                 continue;
             }
 
-            if (image.IsGpuModified)
+            var heldGpuContents = image.IsGpuModified;
+            if (heldGpuContents)
             {
                 image.ClearGpuModified();
             }
 
-            image.MarkBufferModified();
+            image.NoteBufferBytesChanged(address, size);
+            image.MarkBufferModified(ranged: !heldGpuContents);
         }
     }
 
@@ -724,8 +740,8 @@ public sealed partial class GuestImageCache
     [ThreadStatic]
     private static long _lastPublishedBytes;
 
-    private bool PublishPartlyWrittenImages(ulong address, ulong size, bool wholeImages = false, bool exactImages = false,
-        [System.Runtime.CompilerServices.CallerMemberName] string caller = "")
+    private bool PublishPartlyWrittenImages(ulong address, ulong size, bool wholeImages = false, bool exactImages = false, bool rows = false,
+        (ulong Begin, ulong End) dense = default, [System.Runtime.CompilerServices.CallerMemberName] string caller = "")
     {
         if (!_pageOwners.MayHaveGpuWrites(address, size))
         {
@@ -772,6 +788,25 @@ public sealed partial class GuestImageCache
                 range = image.Description.Data;
             }
 
+            var partial = address > range.Address || address + size < range.Address + range.Size;
+            if (rows && partial && PrefersRowsUnderDenseWrite(range, dense) && TryPublishRows(imageIdentifier, address, size, dense))
+            {
+                published = true;
+                continue;
+            }
+
+            if (dense.End > dense.Begin && TryPublishOutsideDenseWrite(imageIdentifier, range, dense))
+            {
+                published = true;
+                continue;
+            }
+
+            if (rows && partial && TryPublishRows(imageIdentifier, address, size, dense))
+            {
+                published = true;
+                continue;
+            }
+
             if (SharpEmu.HLE.BranchPathCounters.Enabled)
                 GuestBufferCache.LastWriteBackRefusal = null;
             if (_bufferCache.ObtainBufferForImageWriteBack(range.Address, range.Size) is not { } buffer)
@@ -811,6 +846,17 @@ public sealed partial class GuestImageCache
 
         _lastPublishedBytes = publishedBytes;
         return published;
+    }
+
+    private void NoteBytesChangedUnderOtherImages(CachedImage image, ulong address, ulong size)
+    {
+        foreach (var otherIdentifier in FindImagesInRange(address, size, pageOverlap: false, includeParked: true))
+        {
+            if (_slots.TryGet(otherIdentifier) is { } other && !ReferenceEquals(other, image))
+            {
+                other.NoteBufferBytesChanged(address, size);
+            }
+        }
     }
 
     // A newer GPU-written image over the same memory that has already handed its bytes to the buffer (or lost
@@ -883,12 +929,12 @@ public sealed partial class GuestImageCache
     // A formatted binding takes the ownership of every image under it once its buffer is obtained, while its
     // shader may write only part of the window. The images it covers whole move their contents into the
     // buffer first as well, so the bytes the shader leaves keep them.
-    public void PublishImagesUnderFormattedWrite(ulong address, ulong size)
+    public void PublishImagesUnderFormattedWrite(ulong address, ulong size, bool computeStage = false)
     {
         PublishStaleHtiles(address, size);
         if (IsValidRange(address, size))
         {
-            PublishPartlyWrittenImages(address, size, wholeImages: true);
+            PublishPartlyWrittenImages(address, size, wholeImages: true, rows: computeStage && PartialPublish, dense: DenseCover(address, size));
         }
     }
 
@@ -925,7 +971,8 @@ public sealed partial class GuestImageCache
                 continue;
             }
 
-            image.MarkBufferModified();
+            image.NoteBufferBytesChanged(address, size);
+            image.MarkBufferModified(ranged: true);
         }
     }
 

@@ -65,8 +65,9 @@ public sealed class Gen5DispatchRequest
 
 public sealed class Gen5DispatchPrediction
 {
-    internal Gen5DispatchPrediction(ulong address, uint[] words, int count, int writtenCount)
+    internal Gen5DispatchPrediction(ulong address, uint[] words, int count, int writtenCount, bool pooled)
     {
+        Pooled = pooled;
         Address = address;
         Buffer = words;
         Count = count;
@@ -83,7 +84,7 @@ public sealed class Gen5DispatchPrediction
 
     public bool Dense => WrittenCount == Count;
 
-    public bool Pooled => Gen5EvaluationWrites.IsPooled(Count);
+    public bool Pooled { get; }
 
     public ReadOnlySpan<uint> Words => Buffer.AsSpan(0, Count);
 }
@@ -162,7 +163,7 @@ public static class Gen5DispatchEvaluator
 
         refusal = baseline.TryBuild(reads, out var address, out var words, out var count);
         return refusal == Gen5EvaluationRefusal.None
-            ? new Gen5DispatchOutcome(refusal, new Gen5DispatchPrediction(address, words, count, baseline.Count), interpreter.LaneOperations, probeRuns)
+            ? new Gen5DispatchOutcome(refusal, new Gen5DispatchPrediction(address, words, count, baseline.Count, Gen5EvaluationWrites.IsPooled(count)), interpreter.LaneOperations, probeRuns)
             : new Gen5DispatchOutcome(refusal, null, interpreter.LaneOperations, probeRuns);
     }
 

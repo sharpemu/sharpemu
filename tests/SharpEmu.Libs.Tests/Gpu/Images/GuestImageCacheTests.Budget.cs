@@ -12,6 +12,26 @@ namespace SharpEmu.Libs.Tests.Gpu.Images;
 public sealed partial class GuestImageCacheTests
 {
     [Fact]
+    public void AStencilStorageImageReusesTheBackingOfTheLastOne()
+    {
+        if (!GatePrerequisites.Ready(_vulkan) || !_vulkan.StorageImageExtendedFormats) return;
+        using var harness = new ImageTestHarness(_vulkan);
+        using var pool = new ImageBackingPool(harness.Device);
+        var description = CachedImageTests.Color2D(64, 64);
+        description.PixelFormat = Format.D32SfloatS8Uint;
+        description.GuestFormat = GuestPixelFormat.Bits32Float;
+        using var depth = new CachedImage(harness.Device, harness.Scheduler, harness.Guest, description, pool);
+        ulong first;
+        using (var storage = depth.CreateStencilStorageImage(64, 64)) first = storage.Backing.Handle.Handle;
+        var allocations = harness.Device.LiveAllocations;
+
+        using var next = depth.CreateStencilStorageImage(64, 64);
+
+        Assert.Equal(first, next.Backing.Handle.Handle);
+        Assert.Equal(allocations, harness.Device.LiveAllocations);
+    }
+
+    [Fact]
     public void CompletedPoolsExpireWithoutBudgetPressureAndRecreateOnDemand()
     {
         if (!GatePrerequisites.Ready(_vulkan) || !ImageBackingPool.Enabled) return;

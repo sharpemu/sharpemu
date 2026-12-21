@@ -299,6 +299,14 @@ public static class ViewFormatRules
             ? swizzle
             : throw UnsupportedColorView("sampled", imageFormat, viewFormat, swizzle);
 
+    // The color formats a depth aspect copies to and from directly (VK_KHR_maintenance8).
+    public static bool CopiesBetweenDepthAndColor(Format depthFormat, Format colorFormat) => (depthFormat, colorFormat) switch
+    {
+        (Format.D16Unorm, Format.R16Unorm or Format.R16SNorm or Format.R16Uint or Format.R16Sint or Format.R16Sfloat) => true,
+        (Format.D32Sfloat or Format.D32SfloatS8Uint, Format.R32Sfloat or Format.R32Uint or Format.R32Sint) => true,
+        _ => false,
+    };
+
     public static bool IsSupportedSampledDepthView(Format imageFormat, Format viewFormat, uint swizzle)
     {
         if (!IsSupportedSampledDepthFormat(imageFormat, viewFormat) || (swizzle & ~0xfffu) != 0)

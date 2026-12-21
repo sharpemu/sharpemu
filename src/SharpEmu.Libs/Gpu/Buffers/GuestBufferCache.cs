@@ -980,7 +980,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             return;
         }
 
-        images.InvalidateMemoryFromGpu(guestAddress, size);
+            images.InvalidateMemoryFromGpuFill(guestAddress, size);
         var bufferIdentifier = FindBuffer(guestAddress, size);
         if (Diagnostics.DccWriterTrace.Enabled)
         {
@@ -989,6 +989,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         var (destination, destinationOffset) = ObtainBuffer(guestAddress, size, true, true, bufferIdentifier);
         destination.Fill(destinationOffset, size, value);
+        images.CompleteFilledRows();
         // An image that takes the fill as its clear holds the bytes; a published fill still writes guest memory, which a
         // later metadata inspection reads.
         if (size >= 0x10000 && images.TryClearImageFromBuffer(guestAddress, size, value) && !publishFill)

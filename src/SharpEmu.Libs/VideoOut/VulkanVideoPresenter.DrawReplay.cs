@@ -70,7 +70,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _replayTextures0 = null;
             _replayTextures1 = null;
             if (!DrawReplayCapture || bindPoint != PipelineBindPoint.Graphics || entry.UsesBindlessHeap || stages.Length is < 1 or > 2 ||
-                _preparation?.StencilStorageImages is not null || _preparationBoundUnreadableBuffer)
+                _preparation is { HasWorkingImages: true } || _preparation?.FeedbackSnapshots is { Count: > 0 } || _preparationBoundUnreadableBuffer)
             {
                 return;
             }
@@ -285,7 +285,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _holdingStorage = false;
             // A replay checks buffer owners, which a map into unowned memory leaves unchanged: a null binding of an unreadable
             // buffer would outlive the map, so such a dispatch is prepared again.
-            if (!DispatchReplayCapture || entry.UsesBindlessHeap || stages.Length != 1 || _preparation?.StencilStorageImages is not null ||
+            if (!DispatchReplayCapture || entry.UsesBindlessHeap || stages.Length != 1 || _preparation is { HasWorkingImages: true } ||
                 _preparationBoundUnreadableBuffer)
             {
                 return;
@@ -419,7 +419,13 @@ internal static unsafe partial class VulkanVideoPresenter
                             return DispatchHostMiss(10);
                         }
 
+                        PublishImagesUnderAccess(held.Resource, held.Address, held.Size, computeStage: true);
                         continue;
+                    }
+
+                    if (SharpEmu.Libs.Gpu.Images.FormattedWriteExact.Bounded)
+                    {
+                        PublishImagesUnderAccess(held.Resource, held.Address, held.Size, computeStage: true);
                     }
 
                     var heldSize = held.Size;

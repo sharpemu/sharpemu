@@ -355,6 +355,10 @@ public interface IRenderHost
     // the same slots, so it first waits for the one before.
     void DispatchLocalDataShareSpillChunk(in ShaderCompiler.LocalDataShareSpill.Chunk chunk, bool afterPrevious);
 
+    void CompletePendingImageRows()
+    {
+    }
+
     // The device's maxComputeWorkGroupCount per physical axis: a chunk's base plus its groups stays within it.
     (uint X, uint Y, uint Z) MaxComputeWorkGroupCount { get; }
 
@@ -431,6 +435,12 @@ public interface IRenderHost
     bool ClearRewrittenHtile(ulong address, ulong size);
 
     bool TryClearImageFromBuffer(ulong address, ulong size, uint packedClear);
+
+    void ClearImagesUnderFill(ulong address, ulong size, uint[] fill) { }
+
+    void BeginBoundedWriteVerification(ulong program, ulong address, ulong size, bool dense) { }
+
+    void EndBoundedWriteVerification() { }
 
     bool TryAbsorbDccFill(ulong address, ulong size, uint fillValue);
 

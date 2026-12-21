@@ -26,7 +26,11 @@ public sealed class Gen5EvaluableProgram
 
     public bool IsEvaluable => Refusal.Length == 0;
 
+    public bool HasStores => Instructions.Length != 0;
+
     internal Gen5LeadingExit.Memo? LeadingExit;
+
+    internal int WriteExtentShape;
 
     public static Gen5EvaluableProgram Get(Gen5ShaderProgram program) =>
         _programs.GetValue(program, static decoded => Create(decoded));
@@ -48,6 +52,7 @@ public sealed class Gen5EvaluableProgram
         var lowered = new Gen5EvalInstruction[instructions.Count];
         var vectorRegisters = 3u;
         var stores = 0;
+        var formattedVectors = false;
         for (var index = 0; index < instructions.Count; index++)
         {
             if (!Gen5EvaluableLowering.TryLower(instructions[index], indexOfPc, out var instruction, out var reason))
@@ -58,6 +63,7 @@ public sealed class Gen5EvaluableProgram
             lowered[index] = instruction;
             vectorRegisters = Math.Max(vectorRegisters, Gen5EvaluableLowering.VectorRegistersUsed(instruction));
             stores += instruction.Op == Gen5EvalOp.BufferStore ? 1 : 0;
+            formattedVectors |= instruction.Formatted && instruction.DwordCount != 1;
         }
 
         if (stores == 0)
@@ -70,7 +76,7 @@ public sealed class Gen5EvaluableProgram
             return Refused("vector registers");
         }
 
-        return new Gen5EvaluableProgram(lowered, vectorRegisters, string.Empty);
+        return new Gen5EvaluableProgram(lowered, vectorRegisters, formattedVectors ? "formatted vector access" : string.Empty);
     }
 
     private static Gen5EvaluableProgram Refused(string reason) => new([], 0, reason);

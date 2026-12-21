@@ -65,13 +65,7 @@ public sealed class Gen5DispatchMemo(int entriesPerProgram = Gen5DispatchMemo.De
 
         public bool Matches(Shape shape, uint[] userData) => Shape == shape && UserData.AsSpan().SequenceEqual(userData);
 
-        public Gen5DispatchPrediction Predict()
-        {
-            var count = Words.Length;
-            var buffer = Gen5EvaluationWrites.IsPooled(count) ? System.Buffers.ArrayPool<uint>.Shared.Rent(count) : new uint[count];
-            Words.CopyTo(buffer, 0);
-            return new Gen5DispatchPrediction(Address, buffer, count, WrittenCount);
-        }
+        public Gen5DispatchPrediction Predict() => new(Address, Words, Words.Length, WrittenCount, pooled: false);
     }
 
     private readonly object _gate = new();

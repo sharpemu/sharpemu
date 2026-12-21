@@ -796,24 +796,48 @@ public sealed partial class GuestImageCache
         }
 
         using var held = _lock.Read();
-        List<ResourceSlotIdentifier>? predicted = null;
-        foreach (var imageIdentifier in CollectImagesInRange(address, size))
+        if (!ImagePageOwnerTable.TryGetPageRange(address, size, out var first, out var lastExclusive))
         {
-            var image = _slots[imageIdentifier];
-            var range = image.Description.Data;
-            if (image.IsGpuModified && !image.DepthOwner.IsValid && image.Overlaps(address, size) &&
-                (wholeImages || (exactImages && address == range.Address && size == range.Size) ||
-                    address > range.Address || address + size < range.Address + range.Size) &&
-                image.SafeToDownload && !image.RawWriteAfterGpuWrite &&
-                (!exactImages || !HasNewerHandedOverImage(imageIdentifier, image)))
+            return false;
+        }
+
+        List<ResourceSlotIdentifier>? predicted = null;
+        for (var page = first; page < lastExclusive; page++)
+        {
+            var owners = _pageOwners.Find(page);
+            if (owners == null)
             {
-                if (!SharpEmu.HLE.BranchPathCounters.Enabled)
+                continue;
+            }
+
+            for (var ownerIndex = 0; ownerIndex < owners.Count; ownerIndex++)
+            {
+                var imageIdentifier = owners[ownerIndex];
+                var image = _slots.TryGet(imageIdentifier);
+                if (image == null || image.Parked)
                 {
-                    return true;
+                    continue;
                 }
 
-                // Diagnostics keep scanning so every image that made the predicate true is named.
-                (predicted ??= []).Add(imageIdentifier);
+                var range = image.Description.Data;
+                if (image.IsGpuModified && !image.DepthOwner.IsValid && image.Overlaps(address, size) &&
+                    (wholeImages || (exactImages && address == range.Address && size == range.Size) ||
+                        address > range.Address || address + size < range.Address + range.Size) &&
+                    image.SafeToDownload && !image.RawWriteAfterGpuWrite &&
+                    (!exactImages || !HasNewerHandedOverImage(imageIdentifier, image)))
+                {
+                    if (!SharpEmu.HLE.BranchPathCounters.Enabled)
+                    {
+                        return true;
+                    }
+
+                    // Diagnostics keep scanning so every image that made the predicate true is named.
+                    predicted ??= [];
+                    if (!predicted.Contains(imageIdentifier))
+                    {
+                        predicted.Add(imageIdentifier);
+                    }
+                }
             }
         }
 

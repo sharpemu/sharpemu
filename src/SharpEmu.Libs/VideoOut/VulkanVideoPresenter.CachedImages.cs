@@ -714,6 +714,11 @@ internal static unsafe partial class VulkanVideoPresenter
                     image = AcquireStencilStorage(binding, image, writeBack: binding.IsStorage);
                     binding.View = image.GetOrCreateView(binding.Request.View with { Aspect = ImageAspectFlags.ColorBit });
                 }
+                else if (binding.IsStorage && image.Description.IsDepth)
+                {
+                    image = AcquireDepthStorage(binding, image);
+                    binding.View = image.GetOrCreateView(binding.Request.View);
+                }
                 else
                 {
                     binding.View = _worker ? AcquireTextureViewForSlice(binding.ImageIdentifier, in binding.Request) : _imageCache.AcquireTextureView(binding.ImageIdentifier, binding.Request);
@@ -753,6 +758,24 @@ internal static unsafe partial class VulkanVideoPresenter
                 FitsStencilPlane(description, attachment) && description.Resources.Levels == 1 &&
                 description.Resources.Layers == attachment.Backing.Layers &&
                 description.Extent.Width == attachment.Backing.Extent.Width && description.Extent.Height == attachment.Backing.Extent.Height;
+        }
+
+        private CachedImage AcquireDepthStorage(TextureResource binding, CachedImage depth)
+        {
+            if (_worker)
+            {
+                throw Serial("depth storage", resumable: true);
+            }
+
+            var images = RequirePreparation().DepthStorageImages ??= new();
+            if (!images.TryGetValue(depth, out var storage))
+            {
+                storage = _imageCache.AcquireDepthStorage(binding.ImageIdentifier, binding.Request);
+                storage.Binding.ShaderWrite = true;
+                images.Add(depth, storage);
+            }
+
+            return storage;
         }
 
         private CachedImage AcquireStencilStorage(TextureResource binding, CachedImage attachment, bool writeBack = true)

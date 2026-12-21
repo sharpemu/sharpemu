@@ -36,10 +36,12 @@ public enum HtileDepthEncoding
 // the 16-bit depth conversions and the BGRA16 channel swap.
 public static class TilerShaders
 {
-    public const int ArgumentCount = 15;
+    public const int ArgumentCount = 16;
 
     // The argument that makes a detile read each 256-byte block of the tiled source as its first element.
     public const uint ExpandBlocksArgument = 14;
+
+    public const uint OriginYArgument = 15;
 
     private enum Axis
     {
@@ -493,7 +495,8 @@ public static class TilerShaders
 
         var tail = builder.AddInstruction(SpirvOp.INotEqual, shaderModule.BooleanType, shaderModule.LoadArgument(12), shaderModule.GetUnsignedConstant(0));
         var swizzleX = builder.AddInstruction(SpirvOp.Select, shaderModule.UintType, tail, shaderModule.Add(px, shaderModule.LoadArgument(10)), px);
-        var swizzleY = builder.AddInstruction(SpirvOp.Select, shaderModule.UintType, tail, shaderModule.Add(py, shaderModule.LoadArgument(11)), py);
+        var surfaceY = shaderModule.Add(py, shaderModule.LoadArgument(OriginYArgument));
+        var swizzleY = builder.AddInstruction(SpirvOp.Select, shaderModule.UintType, tail, shaderModule.Add(py, shaderModule.LoadArgument(11)), surfaceY);
         var blockX = builder.AddInstruction(SpirvOp.Select, shaderModule.UintType, tail, shaderModule.GetUnsignedConstant(0), shaderModule.Divide(px, shaderModule.GetUnsignedConstant(extent.Width)));
         var blockY = builder.AddInstruction(SpirvOp.Select, shaderModule.UintType, tail, shaderModule.GetUnsignedConstant(0), shaderModule.Divide(py, shaderModule.GetUnsignedConstant(extent.Height)));
         var blockZ = builder.AddInstruction(SpirvOp.Select, shaderModule.UintType, tail, shaderModule.GetUnsignedConstant(0), shaderModule.Divide(pz, shaderModule.GetUnsignedConstant(extent.Depth)));

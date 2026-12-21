@@ -51,7 +51,7 @@ public struct DepthConversionLayout
     public ulong TargetSliceStride;
 }
 
-// The 15 dwords every tiler shader reads, as a uniform block or as push constants.
+// The 16 dwords every tiler shader reads, as a uniform block or as push constants.
 [StructLayout(LayoutKind.Sequential, Pack = 4)]
 public struct TileTransferArguments
 {
@@ -71,8 +71,9 @@ public struct TileTransferArguments
     public uint PipeBankXor;
     // Nonzero: a detile reads every 256-byte block of the tiled source as its first element (DCC key 0x10).
     public uint ExpandBlocks;
+    public uint OriginY;
 
-    public const uint Size = 60;
+    public const uint Size = 64;
 }
 
 // Runs the tiling, detiling, depth conversion and channel swap compute passes.
@@ -536,6 +537,7 @@ public sealed unsafe class GpuTiler : IDisposable
                 transfer.Height == 0 || transfer.Depth == 0 || transfer.Pitch < transfer.Width ||
                 groupsX > groupLimit.X || groupsY > groupLimit.Y || transfer.Depth > groupLimit.Z ||
                 (!transfer.Tail && (tiledWidth < transfer.Width || tiledHeight < transfer.Height)) ||
+                (transfer.OriginY != 0 && (transfer.Tail || transfer.OriginY % block.BlockHeight != 0)) ||
                 !IsValidRange(transfer.LinearOffset, transfer.LinearSize, linearCapacity) ||
                 !IsValidRange(transfer.TiledOffset, transfer.TiledSize, tiledCapacity) ||
                 (block.BlockDepth == 1 && transfer.Depth != 1))
@@ -650,6 +652,7 @@ public sealed unsafe class GpuTiler : IDisposable
                     Tail = transfer.Tail ? 1u : 0u,
                     PipeBankXor = transfer.PipeBankXor,
                     ExpandBlocks = expandBlocks ? 1u : 0u,
+                    OriginY = transfer.OriginY,
                 },
             });
         }

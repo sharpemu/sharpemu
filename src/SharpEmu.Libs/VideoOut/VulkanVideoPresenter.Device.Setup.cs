@@ -977,6 +977,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private const string ShaderFmaExtensionName = "VK_KHR_shader_fma";
         private const string UnifiedImageLayoutsExtensionName = "VK_KHR_unified_image_layouts";
         private bool _supportsImageViewMinLod;
+        private bool _supportsMaintenance8;
         // Minimum and maximum sampler reductions (the sampler descriptor's FILTER_MODE).
         private bool _supportsSamplerFilterMinmax;
         private string _deviceConfigurationSignature = "";
@@ -1459,6 +1460,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 vulkan12Features.ShaderOutputViewportIndex && vulkan12Features.ShaderOutputLayer;
             _supportsShaderDrawParameters = drawParametersFeatures.ShaderDrawParameters;
             var supportsMaintenance8 = maintenance8Features.Maintenance8;
+            _supportsMaintenance8 = supportsMaintenance8;
             var supportsRobustBufferAccess2 = robustness2Features.RobustBufferAccess2;
             var supportsRobustImageAccess2 = robustness2Features.RobustImageAccess2;
             var supportsNullDescriptor = robustness2Features.NullDescriptor;
@@ -2116,6 +2118,7 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 StorageImageMultisampleSupported = _storageImageMultisample,
                 ImageViewMinLodSupported = _supportsImageViewMinLod,
+                DepthColorCopySupported = _supportsMaintenance8,
                 SamplerFilterMinmaxSupported = _supportsSamplerFilterMinmax,
                 MemoryBudgetSupported = useMemoryBudget,
                 SparseQueueFamily = _queueFamilyIndex,
@@ -2128,6 +2131,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 _deviceInfo.SharedQueueFamilies = [_queueFamilyIndex, readbackQueueFamily];
                 Console.Error.WriteLine($"[LOADER][INFO] Vulkan async readback queue: family={readbackQueueFamily} (main family={_queueFamilyIndex})");
             }
+
             if (SharpEmu.Libs.Gpu.Vulkan.GpuHangReport.Enabled)
             {
                 var hangQueues = new List<(string, Queue)> { ("graphics", _queue) };

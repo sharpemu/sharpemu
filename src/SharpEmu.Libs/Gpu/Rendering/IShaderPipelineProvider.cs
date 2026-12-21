@@ -72,6 +72,8 @@ public sealed class KnownGpuWrite(ulong address, uint[] buffer, int count, bool 
 
     internal IKnownWriteDemand? Demand { get; init; }
 
+    public bool Dense { get; init; }
+
     public ulong Address { get; } = address;
 
     internal void NoteRead()
@@ -113,12 +115,16 @@ public sealed class KnownGpuWrite(ulong address, uint[] buffer, int count, bool 
     }
 }
 
+public sealed record BoundedGpuWrite(ulong Address, ulong ByteCount, bool Dense, uint[]? Fill);
+
 public sealed record FrontendImageCopy(ImageRequest Source, ImageRequest Destination, Func<ComputeProgram> Fallback);
 
 public sealed class ComputeProgram
 {
     public FrontendImageCopy? ImageCopy { get; init; }
     public KnownGpuWrite? KnownWrite { get; init; }
+
+    public BoundedGpuWrite? BoundedWrite { get; init; }
 
     public ShaderProgram Program { get; init; }
     public ComputeInputInfo Input { get; init; } = new();

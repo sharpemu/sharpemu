@@ -894,6 +894,33 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
     }
 
     [Fact]
+    public void ABoundedWriteLeavesTheWorkerOnlyWhenAnImageMayLieUnderItsBinding()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var harness = presenter.Harness;
+        var address = harness.MapBacked(0x10000, ImageCacheTestSupport.ReadWrite);
+        harness.Write(address, new byte[0x10000]);
+        var host = RuntimeHelpers.GetUninitializedObject(PresenterUnderTest.RecordingHostType);
+        SetHostField(host, "_worker", true);
+        SetHostField(host, "_imageCache", harness.Images);
+        var publish = PresenterUnderTest.RecordingHostType.GetMethod("PublishImagesUnderAccess", PresenterUnderTest.InstanceMembers,
+            [typeof(bool), typeof(bool), typeof(ulong), typeof(ulong), typeof(bool)])!;
+        Exception? Publish()
+        {
+            using var scope = new FormattedWriteExact.DispatchScope(1, 1, 1, 1, true, address, 0x100);
+            return Record.Exception(() => publish.Invoke(host, [true, true, address, 0x8000UL, true]))?.InnerException;
+        }
+
+        Assert.Null(presenter.Run(Publish));
+        var request = ImageCacheTestSupport.LinearRequest(address + 0x4000, 0x4000, Format.R32Uint, GuestPixelFormat.Bits32UInt,
+            GuestImageType.Color2D, new Extent3D(64, 64, 1), 1, 4, 1);
+        harness.Acquire(ref request);
+        Assert.Equal("bounded write", presenter.Run(Publish)!.Message);
+        harness.Shutdown();
+    }
+
+    [Fact]
     public void WorkerBufferUseCacheNeverHandsOutABufferAMergeRetired()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;

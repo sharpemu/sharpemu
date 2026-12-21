@@ -82,17 +82,22 @@ internal sealed unsafe partial class VulkanOcclusionQueries
             foreach (var block in blocks)
             {
                 ReduceBlock(block);
-                block.HasSecondReader = true;
-                _gpuScheduler!.QueueCompletionAction(() => ReleaseQueryReader(block));
+                KeepForLaterReader(block);
             }
             blocks.Clear();
         }
         ReduceRecordedQueries();
     }
 
+    private void KeepForLaterReader(Block block)
+    {
+        block.LaterReaders++;
+        _gpuScheduler!.QueueCompletionAction(() => ReleaseQueryReader(block));
+    }
+
     private void ResetGpuCounter(int queueId)
     {
-        if (_gpuDevice is null) return;
+        if (_gpuDevice is null || LazyGpuDumps) return;
         ReduceThroughObservation();
         CounterBuffer(queueId).Fill(0, sizeof(ulong), 0);
     }
@@ -101,17 +106,116 @@ internal sealed unsafe partial class VulkanOcclusionQueries
     public ulong RecordGpuDump(int queueId)
     {
         if (_gpuDevice is null) throw SubmissionScheduler.Fatal("Occlusion GPU results are not enabled.");
-        ReduceThroughObservation();
+        if (!LazyGpuDumps) ReduceThroughObservation();
         if (_nextDumpSlot == 0)
         {
             _dumpValues!.Fill(ReadySlotOffset, sizeof(uint), 0);
             _dumpValues.Fill(ReadySlotOffset + sizeof(uint), sizeof(uint), 0x8000_0000u);
         }
         var slot = (ulong)(_nextDumpSlot++ % DumpSlots) * sizeof(ulong);
+        if (LazyGpuDumps)
+        {
+            var group = GroupOf(queueId);
+            _lazyDumps[slot] = new LazyDump(group, group.Recorded);
+            _lazyDeferred.Increment();
+            return slot;
+        }
+
         // The shader subtracts resetBase modulo 2^64, then sets the ready bit.
         _sumPipeline!.Record(_gpuScheduler!, CounterBuffer(queueId), 0, 1, _dumpValues!, slot,
             accumulate: false, resetBase: unchecked(0UL - GroupOf(queueId).HostOnlySum), ready: true);
         return slot;
+    }
+
+    internal static bool LazyGpuDumps { get; set; } =
+        !string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_OCCLUSION_LAZY_GPU_DUMPS"), "0", StringComparison.Ordinal);
+
+    private sealed class LazyDump(Group group, long mark)
+    {
+        public readonly Group Group = group;
+        public readonly long Mark = mark;
+        public ulong? Value;
+        public bool Written;
+    }
+
+    private readonly Dictionary<ulong, LazyDump> _lazyDumps = new();
+    private static readonly HLE.Diagnostics.ThreadCounter _lazyDeferred = new();
+    private static readonly HLE.Diagnostics.ThreadCounter _lazyWritten = new();
+
+    public void NoteDumpValue(ulong slot, ulong value)
+    {
+        if (_lazyDumps.TryGetValue(slot, out var dump))
+        {
+            dump.Value = value;
+        }
+    }
+
+    public void EnsureDumpWritten(ulong slot)
+    {
+        if (!LazyGpuDumps || !_lazyDumps.TryGetValue(slot, out var dump) || dump.Written)
+        {
+            return;
+        }
+
+        dump.Written = true;
+        _lazyWritten.Increment();
+        _gpuScheduler!.Current.EndRendering();
+        if (dump.Value is { } known)
+        {
+            WriteDumpConstant(slot, known);
+            return;
+        }
+
+        var group = dump.Group;
+        var runs = new List<(Block Block, uint First, uint Count)>();
+        foreach (var block in _inFlight.Concat(_recorded))
+        {
+            var start = -1;
+            for (var index = 0; index <= (int)block.Count; index++)
+            {
+                var member = index < block.Count && ReferenceEquals(block.Groups[index], group) && block.Sequences[index] <= dump.Mark;
+                if (member && start < 0)
+                {
+                    start = index;
+                }
+                else if (!member && start >= 0)
+                {
+                    runs.Add((block, (uint)start, (uint)(index - start)));
+                    start = -1;
+                }
+            }
+        }
+
+        if (runs.Count == 0)
+        {
+            WriteDumpConstant(slot, group.Sum);
+            return;
+        }
+
+        foreach (var block in _inFlight)
+        {
+            if (runs.Exists(run => ReferenceEquals(run.Block, block)))
+            {
+                KeepForLaterReader(block);
+            }
+        }
+
+        var resetBase = unchecked(0UL - group.Sum);
+        for (var index = 0; index < runs.Count; index++)
+        {
+            var (block, first, count) = runs[index];
+            var command = new CommandBuffer(_gpuScheduler.Current.Handle);
+            vulkan.CmdCopyQueryPoolResults(command, block.Pool, block.First + first, count, _queryResults!.Handle,
+                (ulong)first * sizeof(ulong), sizeof(ulong), QueryResultFlags.Result64Bit | QueryResultFlags.ResultWaitBit);
+            _sumPipeline!.Record(_gpuScheduler, _queryResults, first * 2, count, _dumpValues!, slot, accumulate: index != 0,
+                resetBase: index == 0 ? resetBase : 0, ready: index == runs.Count - 1);
+        }
+    }
+
+    private void WriteDumpConstant(ulong slot, ulong value)
+    {
+        _dumpValues!.Fill(slot, sizeof(uint), (uint)value);
+        _dumpValues.Fill(slot + sizeof(uint), sizeof(uint), (uint)(value >> 32) | 0x8000_0000u);
     }
 
     private void DisposeGpuResults()

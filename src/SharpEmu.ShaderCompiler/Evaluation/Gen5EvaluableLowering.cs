@@ -122,6 +122,11 @@ internal static class Gen5EvaluableLowering
             return TryLowerScalarCompare(instruction, out lowered, out reason);
         }
 
+        if (instruction.Opcode is "BufferLoadFormatXyzw" or "BufferStoreFormatXyzw")
+        {
+            return TryLowerBuffer(instruction, instruction.Opcode == "BufferLoadFormatXyzw" ? Gen5EvalOp.BufferLoad : Gen5EvalOp.BufferStore, -4, out lowered, out reason);
+        }
+
         if (!_opcodes.TryGetValue(instruction.Opcode, out var entry))
         {
             reason = "opcode " + instruction.Opcode;
@@ -517,7 +522,7 @@ internal static class Gen5EvaluableLowering
         }
 
         var formatted = count < 0;
-        var dwords = formatted ? 1u : (uint)count;
+        var dwords = (uint)Math.Abs(count);
         if (control.DwordCount != dwords || control.ScalarResource > 100)
         {
             reason = "buffer operands";
