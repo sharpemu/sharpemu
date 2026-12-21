@@ -33,7 +33,7 @@ public sealed class UserScalarRegisters
     public UserScalarKinds Kinds;
     public uint Count;
 
-    public UserScalarRegisters Copy() => (UserScalarRegisters)MemberwiseClone();
+    public UserScalarRegisters Copy() => new() { Values = Values, Kinds = Kinds, Count = Count };
 
     public ReadOnlySpan<uint> ValueSpan(int count) => ((ReadOnlySpan<uint>)Values)[..count];
 
@@ -226,8 +226,8 @@ public sealed class VertexStageRegisters
     public ulong GeometryUserDataAddress;
     public GeometryResource1 GeometryResource1;
     public GeometryResource2 GeometryResource2;
-    public UserScalarRegisters HullUserScalars = new();
-    public UserScalarRegisters GeometryUserScalars = new();
+    public UserScalarRegisters HullUserScalars;
+    public UserScalarRegisters GeometryUserScalars;
     // The legacy vertex block and the export resources and user scalars are stored, not
     // decoded: the merged export stage runs with the geometry resources.
     public uint ExportResource1;
@@ -235,11 +235,42 @@ public sealed class VertexStageRegisters
     public ulong LegacyVertexAddress;
     public uint LegacyVertexResource1;
     public uint LegacyVertexResource2;
-    public UserScalarRegisters LegacyVertexUserScalars = new();
-    public UserScalarRegisters ExportUserScalars = new();
+    public UserScalarRegisters LegacyVertexUserScalars;
+    public UserScalarRegisters ExportUserScalars;
+
+    public VertexStageRegisters()
+    {
+        HullUserScalars = new();
+        GeometryUserScalars = new();
+        LegacyVertexUserScalars = new();
+        ExportUserScalars = new();
+    }
+
+    private VertexStageRegisters(VertexStageRegisters source)
+    {
+        ExportAddress = source.ExportAddress;
+        LocalAddress = source.LocalAddress;
+        HullAddress = source.HullAddress;
+        HullUserDataAddress = source.HullUserDataAddress;
+        HullResource1 = source.HullResource1;
+        HullResource2 = source.HullResource2;
+        GeometryAddress = source.GeometryAddress;
+        GeometryUserDataAddress = source.GeometryUserDataAddress;
+        GeometryResource1 = source.GeometryResource1;
+        GeometryResource2 = source.GeometryResource2;
+        HullUserScalars = source.HullUserScalars;
+        GeometryUserScalars = source.GeometryUserScalars;
+        ExportResource1 = source.ExportResource1;
+        ExportResource2 = source.ExportResource2;
+        LegacyVertexAddress = source.LegacyVertexAddress;
+        LegacyVertexResource1 = source.LegacyVertexResource1;
+        LegacyVertexResource2 = source.LegacyVertexResource2;
+        LegacyVertexUserScalars = source.LegacyVertexUserScalars;
+        ExportUserScalars = source.ExportUserScalars;
+    }
 
     // The same registers sharing the user scalar sets, which a writer then copies one by one.
-    public VertexStageRegisters ShallowCopy() => (VertexStageRegisters)MemberwiseClone();
+    public VertexStageRegisters ShallowCopy() => new(this);
 
     internal void CopyForDeferredDraw(VertexStageRegisters target)
     {
@@ -266,7 +297,7 @@ public sealed class VertexStageRegisters
 
     public VertexStageRegisters Copy()
     {
-        var copy = (VertexStageRegisters)MemberwiseClone();
+        var copy = new VertexStageRegisters(this);
         copy.HullUserScalars = HullUserScalars.Copy();
         copy.GeometryUserScalars = GeometryUserScalars.Copy();
         copy.LegacyVertexUserScalars = LegacyVertexUserScalars.Copy();
@@ -282,9 +313,21 @@ public sealed class PixelStageRegisters
     public ulong AuxiliaryTableAddress;
     public PixelResource1 Resource1;
     public PixelResource2 Resource2;
-    public UserScalarRegisters UserScalars = new();
+    public UserScalarRegisters UserScalars;
 
-    public PixelStageRegisters ShallowCopy() => (PixelStageRegisters)MemberwiseClone();
+    public PixelStageRegisters() => UserScalars = new();
+
+    private PixelStageRegisters(PixelStageRegisters source)
+    {
+        Address = source.Address;
+        UserDataAddress = source.UserDataAddress;
+        AuxiliaryTableAddress = source.AuxiliaryTableAddress;
+        Resource1 = source.Resource1;
+        Resource2 = source.Resource2;
+        UserScalars = source.UserScalars;
+    }
+
+    public PixelStageRegisters ShallowCopy() => new(this);
 
     internal void CopyForDeferredDraw(PixelStageRegisters target)
     {
@@ -298,7 +341,7 @@ public sealed class PixelStageRegisters
 
     public PixelStageRegisters Copy()
     {
-        var copy = (PixelStageRegisters)MemberwiseClone();
+        var copy = new PixelStageRegisters(this);
         copy.UserScalars = UserScalars.Copy();
         return copy;
     }

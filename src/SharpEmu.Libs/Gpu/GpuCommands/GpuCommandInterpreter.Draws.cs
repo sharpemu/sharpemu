@@ -598,7 +598,8 @@ public sealed partial class GpuCommandInterpreter
         {
             var execution = RequireExecution();
             var depth = execution.Depth - 1;
-            var site = new DeferredIssueSite(SubmitId, depth, execution.At(depth).Address, packet.Offset, _runUndo.Count, UserDataMarker);
+            var site = new DeferredIssueSite(SubmitId, depth, execution.At(depth).Address, packet.Offset, _runUndo.Count, UserDataMarker,
+                packet.Length, DrawIndirectArgumentsBase, DispatchIndirectArgumentsBase);
             var issue = runs.TryIssue(in site, payload[0], payload[1], payload[2], payload[3]);
             if (issue == DeferredIssue.Issued)
             {
@@ -607,7 +608,9 @@ public sealed partial class GpuCommandInterpreter
 
             if ((issue == DeferredIssue.Rewind || runs.IsOpen) && CloseRunInHandler())
             {
-                return 4;
+                {
+                    return 4;
+                }
             }
         }
 
@@ -645,7 +648,11 @@ public sealed partial class GpuCommandInterpreter
                 throw _host.Fatal($"The indirect dispatch arguments address is zero: address=0x{packet.PacketAddress:X16}.");
             }
 
-            DispatchIndirectWithTicket(in packet, argumentsAddress, payload[2]);
+            if (!SettleRunForIndirectDispatch(in packet, argumentsAddress, payload[2]))
+            {
+                DispatchIndirectWithTicket(in packet, argumentsAddress, payload[2]);
+            }
+
             return 3;
         }
 
@@ -654,7 +661,11 @@ public sealed partial class GpuCommandInterpreter
             throw _host.Fatal($"The indirect dispatch header is not supported: header=0x{packet.Header:X8} address=0x{packet.PacketAddress:X16}.");
         }
 
-        DispatchIndirectWithTicket(in packet, DispatchIndirectArguments(payload[0]), payload[1]);
+        if (DispatchIndirectArgumentsBase == 0 || !SettleRunForIndirectDispatch(in packet, DispatchIndirectArgumentsBase + payload[0], payload[1]))
+        {
+            DispatchIndirectWithTicket(in packet, DispatchIndirectArguments(payload[0]), payload[1]);
+        }
+
         return 2;
     }
 
@@ -680,6 +691,38 @@ public sealed partial class GpuCommandInterpreter
         {
             tickets.EndDispatch();
         }
+    }
+
+    private bool SettleRunForIndirectDispatch(in PacketContext packet, ulong argumentsAddress, uint dispatchInitiator)
+    {
+        if (!DeferredIndirectDispatch || _runs is not { } runs)
+        {
+            return false;
+        }
+
+        if (!_host.ResolvesIndirectDispatchOnGpu ||
+            ((dispatchInitiator & DispatchInitiatorUseThreadDimensions) != 0 && !_host.ResolvesIndirectThreadDispatchOnGpu))
+        {
+            runs.BreakChain();
+            return runs.Active && CloseRunInHandler();
+        }
+
+        var execution = RequireExecution();
+        var depth = execution.Depth - 1;
+        var site = new DeferredIssueSite(SubmitId, depth, execution.At(depth).Address, packet.Offset, _runUndo.Count, UserDataMarker,
+            packet.Length, DrawIndirectArgumentsBase, DispatchIndirectArgumentsBase);
+        var issue = runs.TryIssue(in site, 0, 0, 0, dispatchInitiator, argumentsAddress);
+        if (issue == DeferredIssue.Issued)
+        {
+            return true;
+        }
+
+        if (issue == DeferredIssue.Rewind || runs.IsOpen)
+        {
+            return CloseRunInHandler();
+        }
+
+        return false;
     }
 
     internal uint IndexTypePacket(in PacketContext packet, ReadOnlySpan<uint> payload)

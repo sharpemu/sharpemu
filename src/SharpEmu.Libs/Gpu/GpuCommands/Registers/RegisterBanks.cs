@@ -54,6 +54,8 @@ public sealed class RegisterBanks
             Math.Max(_stamps[(int)RegisterStamp.ColorTargets], _stamps[(int)RegisterStamp.DepthTargets]),
             Math.Max(_stamps[(int)RegisterStamp.ShaderInterface], _stamps[(int)RegisterStamp.PipelineState]));
 
+    public static readonly bool SkipsRepeatedValues = Environment.GetEnvironmentVariable("SHARPEMU_SKIP_REPEATED_REGISTERS") != "0";
+
     public void MarkWritten(uint stampBits)
     {
         while (stampBits != 0)

@@ -14,6 +14,7 @@ internal sealed class PendingStorePages
     public const int PageShift = 12;
     public const int LargePages = 16;
     private const int BucketShift = 52;
+    private const int EmptySweepCount = 1024;
 
     private struct DirectPage
     {
@@ -22,7 +23,13 @@ internal sealed class PendingStorePages
     }
     private DirectPage[]? _direct;
 
-    private readonly ConcurrentDictionary<ulong, int> _pages = new();
+    private sealed class PageCount
+    {
+        public int Value;
+    }
+
+    private readonly ConcurrentDictionary<ulong, PageCount> _pages = new();
+    private int _emptyPages;
     private readonly int[] _buckets = new int[1 << (64 - BucketShift)];
     private readonly List<(ulong Address, ulong End)> _large = new();
     private volatile (ulong Address, ulong End)[] _largeSnapshot = [];
@@ -34,7 +41,8 @@ internal sealed class PendingStorePages
 
     public bool HasLarge => _largeSnapshot.Length != 0;
 
-    internal bool IsEmpty => _pages.IsEmpty && _largeSnapshot.Length == 0 && Array.TrueForAll(_buckets, static count => count == 0);
+    internal bool IsEmpty => _pages.All(static page => Volatile.Read(ref page.Value.Value) == 0) && _largeSnapshot.Length == 0 &&
+        Array.TrueForAll(_buckets, static count => count == 0);
 
     // The owner, under its lock; a store is removed with the large flag it was added with.
     public void Add(ulong address, ulong length, bool large) => Note(address, length, large, 1);
@@ -45,6 +53,19 @@ internal sealed class PendingStorePages
     public bool OverlapsLarge(ulong address, ulong end)
     {
         foreach (var range in _large)
+        {
+            if (range.Address < end && address < range.End)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public bool OverlapsLargeAnyThread(ulong address, ulong end)
+    {
+        foreach (var range in _largeSnapshot)
         {
             if (range.Address < end && address < range.End)
             {
@@ -96,18 +117,51 @@ internal sealed class PendingStorePages
             if (delta > 0)
             {
                 Volatile.Write(ref _buckets[bucket], _buckets[bucket] + 1);
-                _pages.AddOrUpdate(page, 1, static (_, count) => count + 1);
+                if (!_pages.TryGetValue(page, out var pageCount))
+                {
+                    _pages.TryAdd(page, new PageCount { Value = 1 });
+                }
+                else
+                {
+                    if (pageCount.Value == 0)
+                    {
+                        _emptyPages--;
+                    }
+
+                    Volatile.Write(ref pageCount.Value, pageCount.Value + 1);
+                }
             }
             else
             {
-                if (_pages.AddOrUpdate(page, -1, static (_, count) => count - 1) == 0)
+                if (!_pages.TryGetValue(page, out var pageCount))
                 {
-                    _pages.TryRemove(new KeyValuePair<ulong, int>(page, 0));
+                    _pages.TryAdd(page, new PageCount { Value = -1 });
+                }
+                else
+                {
+                    Volatile.Write(ref pageCount.Value, pageCount.Value - 1);
+                    if (pageCount.Value == 0 && ++_emptyPages >= EmptySweepCount)
+                    {
+                        SweepEmptyPages();
+                    }
                 }
 
                 Volatile.Write(ref _buckets[bucket], _buckets[bucket] - 1);
             }
         }
+    }
+
+    private void SweepEmptyPages()
+    {
+        foreach (var page in _pages)
+        {
+            if (page.Value.Value == 0)
+            {
+                _pages.TryRemove(page);
+            }
+        }
+
+        _emptyPages = 0;
     }
 
     // Any thread: whether a queued store lands on a page of the range. A store kept as a range is compared by page as well,
@@ -128,7 +182,8 @@ internal sealed class PendingStorePages
             var bucket = Bucket(page);
             if (prefilter && Volatile.Read(ref _buckets[bucket]) == 0) continue;
             var direct = Volatile.Read(ref _direct);
-            if ((direct is not null && Volatile.Read(ref direct[bucket].Tag) == (long)page + 1) || _pages.ContainsKey(page))
+            if ((direct is not null && Volatile.Read(ref direct[bucket].Tag) == (long)page + 1) ||
+                (_pages.TryGetValue(page, out var pageCount) && Volatile.Read(ref pageCount.Value) != 0))
             {
                 return true;
             }

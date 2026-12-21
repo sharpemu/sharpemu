@@ -177,13 +177,25 @@ public static partial class AgcExports
         private readonly Dictionary<(ulong Vertex, ulong Pixel), (bool Writes, long Registrations, bool Group, bool DeviceAddressReader)> _drawWrites = new();
         private (ulong Vertex, ulong Pixel) _learningKey;
 
+        private (ulong Vertex, ulong Pixel) _lastWritesKey;
+        private (bool Writes, long Registrations, bool Group, bool DeviceAddressReader) _lastWrites;
+        private bool _lastWritesKnown;
+
         private static readonly bool DeferDeviceAddressReaders = Environment.GetEnvironmentVariable("SHARPEMU_DEFER_DEVICE_ADDRESS_READERS") != "0";
 
-        private bool DrawKnownNotToWrite(RegisterBanks banks, out bool writer)
+        private bool DrawKnownNotToWrite(RegisterBanks banks, out bool writer) =>
+            DrawKnownNotToWrite((banks.Shader.Vertex.ExportAddress, banks.Shader.Pixel.Address), out writer);
+        private bool DrawKnownNotToWrite((ulong Vertex, ulong Pixel) key, out bool writer)
         {
             writer = false;
-            if (_drawWrites.TryGetValue((banks.Shader.Vertex.ExportAddress, banks.Shader.Pixel.Address), out var known) &&
-                known.Registrations == ShaderHeaderRegistry.Registrations)
+            if (!_lastWritesKnown || key != _lastWritesKey)
+            {
+                _lastWritesKnown = _drawWrites.TryGetValue(key, out _lastWrites);
+                _lastWritesKey = key;
+            }
+
+            var known = _lastWrites;
+            if (_lastWritesKnown && known.Registrations == ShaderHeaderRegistry.Registrations)
             {
                 if (!known.Writes)
                 {
@@ -207,6 +219,7 @@ public static partial class AgcExports
         {
             if (record.Kind == ResolvedDrawKind.Draw && _learningKey != default)
             {
+                _lastWritesKnown = false;
                 var writes = DeferDeviceAddressReaders ? record.WritesGuestMemory : record.WritesMemory;
                 _drawWrites[_learningKey] = (writes, ShaderHeaderRegistry.Registrations,
                     !record.WritesMemory && RenderExecutor.SafeForRun(record.State.Programs.VertexInput.Stage.Program) &&
@@ -544,10 +557,11 @@ public static partial class AgcExports
         {
             private readonly CommandStreamTranslation _owner;
             private readonly Worker[] _workers;
+            private int _pending;
 
             private sealed class Worker
             {
-                public readonly BlockingCollection<DeferredDraw> Queue = new();
+                public readonly WorkQueue<DeferredDraw> Queue = new();
                 public readonly CapturingSink Sink = new();
                 public Thread Thread = null!;
                 public RenderExecutor Executor = null!;
@@ -601,8 +615,14 @@ public static partial class AgcExports
                     }
                 }
 
+                if (RenderPhaseProfile.Enabled) Interlocked.Increment(ref _pending);
                 _workers[route].Queue.Add(work);
                 return route;
+            }
+
+            private void NoteDequeued()
+            {
+                if (RenderPhaseProfile.Enabled) Interlocked.Decrement(ref _pending);
             }
 
             private void Run(Worker worker)
@@ -615,6 +635,7 @@ public static partial class AgcExports
                     if (action != DeferredDraw.QueueAction.Resolve)
                     {
                         if (action == DeferredDraw.QueueAction.Recycle) _owner.ReturnDraw(work);
+                        NoteDequeued();
                         continue;
                     }
 
@@ -625,6 +646,7 @@ public static partial class AgcExports
                         Interlocked.Add(ref _poolAllocated, GC.GetAllocatedBytesForCurrentThread() - allocated);
                     }
 
+                    NoteDequeued();
                     work.Done.Set();
                 }
             }

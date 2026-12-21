@@ -128,7 +128,6 @@ public static partial class AgcExports
             private readonly DirectPrograms? _programs;
             private readonly DirectDescriptors _descriptors = new();
             private int _largeBatches;
-            private readonly PendingGpuWrites.PairTargets _targets;
             private readonly IndexRange[] _indexRanges = new IndexRange[IndexSlots];
             private readonly ulong[] _registerWords = GC.AllocateUninitializedArray<ulong>(ushort.MaxValue + 1, pinned: true);
             private readonly ulong* _registers;
@@ -148,7 +147,6 @@ public static partial class AgcExports
             {
                 _owner = owner;
                 _registers = (ulong*)Marshal.UnsafeAddrOfPinnedArrayElement(_registerWords, 0);
-                _targets = new PendingGpuWrites.PairTargets(owner._executor!.PendingWrites);
                 if (owner._pipelines is { Frontend: not null } pipelines) _programs = new DirectPrograms(pipelines);
             }
 
@@ -454,14 +452,12 @@ public static partial class AgcExports
                 if (batch.Targets != variant.TargetKey)
                 {
                     batch.Targets = variant.TargetKey;
-                    _targets.Marks.Clear();
-                    foreach (var mark in variant.TargetMarks) _targets.Marks.Add(mark);
-                    if (_targets.Marks.Count != 0) _targets.Publish(batch.Sequence);
+                    _owner._executor!.PendingWrites.MarkBatch(variant.TargetMarks, batch.Sequence);
                 }
 
                 if (variant.WriteMarks.Length == 0 || ReferenceEquals(batch.Written, variant)) return;
                 batch.Written = variant;
-                foreach (var mark in variant.WriteMarks) _owner._executor!.PendingWrites.Mark(mark.Address, mark.Size, batch.Sequence, mark.Kind);
+                _owner._executor!.PendingWrites.MarkBatch(variant.WriteMarks, batch.Sequence);
             }
         }
     }

@@ -374,7 +374,7 @@ public sealed partial class RenderExecutor
 
         var draw = new DrawCall("DrawIndexed", RecordedOperation.DrawIndex, arguments.IndexCount, arguments.InstanceCount, arguments.FirstInstance);
         ref var state = ref record.State;
-        state.SetDrawOffsets(arguments.StartInstanceUserData, arguments.BaseVertexUserData);
+        state.Begin(arguments.StartInstanceUserData, arguments.BaseVertexUserData);
         if (!TryResolveDrawTargets(banks, in draw, ref state, record))
         {
             TraceDisposition("no-targets");

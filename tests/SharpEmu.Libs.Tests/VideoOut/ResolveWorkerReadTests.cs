@@ -116,4 +116,74 @@ public sealed class ResolveWorkerReadTests : IClassFixture<HeadlessVulkanFixture
         harness.Shutdown();
     }
 
+    [Fact]
+    public void AHostWriteWithoutAVersionRefusesTheWorkerReadsItChanged()
+    {
+        if (_vulkan is null || !OperatingSystem.IsWindows())
+            return;
+
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var address = StartCleanReads(presenter);
+        var reads = ReadOnWorker(presenter, 5, address + 0x40, out _);
+        Assert.True(((ICommandStreamHost)presenter.Instance).ValidateWorkerReads(reads));
+
+        presenter.Harness.Cache.WriteHostMemory(address + 0x40, BitConverter.GetBytes(0xA5A5A5A5u));
+
+        Assert.False(((ICommandStreamHost)presenter.Instance).ValidateWorkerReads(reads));
+        StopCleanReads(presenter);
+    }
+
+    [Fact]
+    public void AHostWriteElsewhereKeepsTheWorkerReads()
+    {
+        if (_vulkan is null || !OperatingSystem.IsWindows())
+            return;
+
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var address = StartCleanReads(presenter);
+        var other = presenter.Harness.MapBacked(0x10000, ImageCacheTestSupport.ReadWrite);
+        var reads = ReadOnWorker(presenter, 5, address + 0x40, out _);
+
+        presenter.Harness.Cache.WriteHostMemory(other + 0x40, BitConverter.GetBytes(0xA5A5A5A5u));
+
+        Assert.True(((ICommandStreamHost)presenter.Instance).ValidateWorkerReads(reads));
+        StopCleanReads(presenter);
+    }
+
+    private static ulong StartCleanReads(PresenterUnderTest presenter)
+    {
+        var harness = presenter.Harness;
+        var address = harness.MapBacked(0x10000, ImageCacheTestSupport.ReadWrite);
+        Assert.True(harness.Memory.TryWrite(address, Enumerable.Range(0, 0x1000).Select(index => (byte)(index * 7)).ToArray()));
+        var threadType = typeof(VulkanVideoPresenter).GetNestedType("CommandThread", BindingFlags.NonPublic)!;
+        presenter.SetField("_commandThread", Activator.CreateInstance(threadType,
+            presenter.Instance, presenter.GetField<CommandStreamQueue>("_commandStream"), harness.Memory, (Action<AgcExports.DeferredWork>)(_ => { }),
+            (Func<SliceResult>)(() => SliceResult.NoWork))!);
+        presenter.SetField("_translation", RuntimeHelpers.GetUninitializedObject(typeof(AgcExports.CommandStreamTranslation)));
+        return address;
+    }
+
+    private static void StopCleanReads(PresenterUnderTest presenter)
+    {
+        presenter.SetField("_commandThread", null!);
+        presenter.Harness.Shutdown();
+    }
+
+    private static ResolveReadLog ReadOnWorker(PresenterUnderTest presenter, long sequence, ulong address, out byte[] bytes)
+    {
+        var host = (ICommandStreamHost)presenter.Instance;
+        var reads = new ResolveReadLog();
+        bytes = new byte[4];
+        host.BeginWorkerResolve(sequence, reads);
+        try
+        {
+            Assert.True(((IShaderPipelineHost)presenter.Instance).TryReadResidentGuestBytes(address, bytes, false));
+        }
+        finally
+        {
+            host.EndWorkerResolve();
+        }
+
+        return reads;
+    }
 }

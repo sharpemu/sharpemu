@@ -315,6 +315,7 @@ public sealed partial class GpuCommandInterpreter
     }
 
     // Read bounded blocks when the packet executes. Apply entries in table order.
+    [System.Runtime.CompilerServices.SkipLocalsInit]
     private void ApplyRegisterTable(RegisterBank bank, ulong tableAddress, uint count, in PacketContext packet,
         ReadOnlySpan<uint> payload)
     {
@@ -440,6 +441,7 @@ public sealed partial class GpuCommandInterpreter
                     if (skipRepeatedContext && _contextKnown[offset] && _contextValues[offset] == value &&
                         offset is not (RegisterBankLayout.DepthZInfo or RegisterBankLayout.DepthSizeXy))
                     {
+                        SharpEmu.Libs.Diagnostics.RegisterCopyTally.NoteContextEntry(repeated: true);
                         continue;
                     }
 

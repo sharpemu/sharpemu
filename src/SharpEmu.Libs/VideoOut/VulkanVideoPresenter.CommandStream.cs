@@ -341,6 +341,7 @@ internal static unsafe partial class VulkanVideoPresenter
             worker.ForgetDirectPages();
             reads.Version = _bufferCache.GpuModifiedVersion;
             reads.Publications = _guestPublications.Ordinal;
+            reads.HostWrites = _bufferCache.HostWrites.Ordinal;
         }
 
         void ICommandStreamHost.BeginStrictWorkerResolve(long sequence, ResolveReadLog reads)
@@ -365,14 +366,16 @@ internal static unsafe partial class VulkanVideoPresenter
         private bool ValidateWorkerReads(ResolveReadLog reads, long sequence)
         {
             var published = reads.Publications != _guestPublications.Ordinal;
-            if (!published && reads.Version == _bufferCache.GpuModifiedVersion)
+            var hostWrites = _bufferCache.HostWrites;
+            var hostWritten = reads.HostWrites != hostWrites.Ordinal;
+            if (!published && !hostWritten && reads.Version == _bufferCache.GpuModifiedVersion)
             {
                 return true;
             }
 
             var stores = sequence != 0 ? _commandThread : null;
             var first = 0;
-            if (!published && _guestBacking is { } backing && ReferenceEquals(backing, _guestMemory) &&
+            if (!published && !hostWritten && _guestBacking is { } backing && ReferenceEquals(backing, _guestMemory) &&
                 CompareScannedReads(reads, backing, stores, ref first) is { } match)
             {
                 return match;
@@ -381,8 +384,8 @@ internal static unsafe partial class VulkanVideoPresenter
             Span<byte> current = stackalloc byte[256];
             for (var index = first; index < reads.Count; index++)
             {
-                // Without a new publication, reads on pages with no GPU-write history are skipped below anyway.
-                if (!published)
+                // Without a new publication or host write, reads on pages with no GPU-write history are skipped below anyway.
+                if (!published && !hostWritten)
                 {
                     index = reads.SkipUnwrittenPages(_bufferCache.HistoryTracker, index);
                     if (index == reads.Count) break;
@@ -395,7 +398,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     return false;
                 }
 
-                if ((!published || !_guestPublications.AddedSince(address, size, reads.Publications)) &&
+                if (!(published && _guestPublications.AddedSince(address, size, reads.Publications)) &&
+                    !(hostWritten && hostWrites.WrittenSince(address, size, reads.HostWrites)) &&
                     !_bufferCache.EverGpuWritten(address, size))
                 {
                     continue;
@@ -1476,7 +1480,10 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 if (!_guestPublications.HasQueue(queueId) && _translation.TryEndFrameBeforeCapture(handle, index))
                     return PostGpuFlip(handle, index, flipMode, flipArgument);
-                return _commandThread!.Run(() => PrepareFlip(queueId, handle, index, flipMode, flipArgument));
+                var started = Diagnostics.CommandThreadTally.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+                var waited = _commandThread!.Run(() => PrepareFlip(queueId, handle, index, flipMode, flipArgument));
+                if (Diagnostics.CommandThreadTally.Enabled) Diagnostics.CommandThreadTally.NoteFlipWait(System.Diagnostics.Stopwatch.GetTimestamp() - started);
+                return waited;
             }
             EnsureBatchedGuestCommands();
             var publication = _guestPublications.LastRecorded(queueId) is null
@@ -1504,13 +1511,16 @@ internal static unsafe partial class VulkanVideoPresenter
             try
             {
                 request = recordedId != 0 ? recordedId : VideoOutExports.AllocateGpuFlipId(handle, index);
+                int ahead;
                 lock (_gate)
                 {
                     // Failure closes admission before it takes this lock to cancel queued flips.
                     if (_flipCaptureFailure is { } failure)
                         throw new InvalidOperationException("GPU flip capture has failed.", failure);
                     (_uncapturedGpuFlips ??= new()).Add(request);
+                    ahead = _uncapturedGpuFlips.Count;
                 }
+                if (Diagnostics.CommandThreadTally.Enabled) Diagnostics.CommandThreadTally.NotePostedFlip(ahead);
                 _commandThread!.Post(() => CaptureReservedFlip(handle, index, flipMode, flipArgument, request, decision, recordedId != 0));
                 _lastAsyncFlipSequence = _commandThread.NextSequence - 1;
                 return request;

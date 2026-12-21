@@ -67,4 +67,51 @@ public sealed class CommandStreamStoreIndexTests : IClassFixture<HeadlessVulkanF
         Assert.Empty(Stores(thread));
         Assert.Equal(expected, presenter.Harness.Read(address + 0xFC, expected.Length));
     }
+
+    [Fact]
+    public void AReadRacingLandingStoresAlwaysSeesTheNewestStore()
+    {
+        if (_vulkan is null || !OperatingSystem.IsWindows())
+            return;
+
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var address = presenter.Harness.MapBacked(0x40000, GuestPageProtection.Read | GuestPageProtection.Write);
+        var thread = NewThread(presenter);
+        var post = CommandThreadType.GetMethod("PostOwnedWrite")!;
+        var readBefore = CommandThreadType.GetMethod("ReadOverlayBeforeForTest", PresenterUnderTest.InstanceMembers)!;
+        const int StoreCount = 400;
+        PresenterUnderTest.AsCommandProducer(thread, () =>
+        {
+            for (var value = 1; value <= StoreCount; value++)
+            {
+                post.Invoke(thread, [address + 0x100, BitConverter.GetBytes(value), false]);
+                post.Invoke(thread, [address + 0xFFE, BitConverter.GetBytes(value), false]);
+            }
+        });
+
+        var stop = false;
+        var wrong = 0;
+        var reads = 0;
+        var reader = new Thread(() =>
+        {
+            while (!Volatile.Read(ref stop))
+            {
+                var page = BitConverter.ToInt32((byte[])readBefore.Invoke(thread, [address + 0x100, 4, long.MaxValue])!);
+                var straddling = BitConverter.ToInt32((byte[])readBefore.Invoke(thread, [address + 0xFFE, 4, long.MaxValue])!);
+                if (page != StoreCount || straddling != StoreCount)
+                {
+                    Interlocked.Increment(ref wrong);
+                }
+
+                reads++;
+            }
+        });
+        reader.Start();
+        Land(presenter, thread);
+        Volatile.Write(ref stop, true);
+        reader.Join();
+        Assert.Equal(0, wrong);
+        Assert.NotEqual(0, reads);
+        Assert.Empty(Stores(thread));
+    }
 }

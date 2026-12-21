@@ -153,11 +153,15 @@ internal static partial class VulkanVideoPresenter
         // The interpreter's stores the render thread has not applied yet, oldest first; reads on
         // this thread see them over guest memory.
         private readonly object _writeLock = new();
-        private readonly Queue<Item> _pendingWrites = new();
+        private readonly PublishedQueue<Item> _pendingWrites = new();
         private readonly PendingStorePages _storePages = new();
-        private readonly Dictionary<ulong, Queue<Item>> _storesByPage = new();
-        private readonly Stack<Queue<Item>> _spareStoreQueues = new();
+        private readonly ConcurrentDictionary<ulong, PublishedQueue<Item>> _storesByPage = new();
+        private int _storePageQueues;
+        private int _storePageSweepAt = StorePageSweepCount;
         private volatile int _pendingWriteCount;
+        private long _storeVersion;
+        private const int StorePageSweepCount = 4096;
+        private const int LockFreeReadAttempts = 6;
 
         // The destinations of queued fills and copies; a read on this thread that overlaps one waits
         // for the render thread to run it.
@@ -251,13 +255,19 @@ internal static partial class VulkanVideoPresenter
             {
                 if (delta > 0)
                 {
-                    if (!_storesByPage.TryGetValue(page, out var queued))
+                    if (_storesByPage.TryGetValue(page, out var queued))
                     {
-                        queued = _spareStoreQueues.Count != 0 ? _spareStoreQueues.Pop() : new Queue<Item>();
-                        _storesByPage.Add(page, queued);
+                        queued.Enqueue(item);
+                        continue;
                     }
 
+                    queued = new PublishedQueue<Item>();
                     queued.Enqueue(item);
+                    _storesByPage.TryAdd(page, queued);
+                    if (++_storePageQueues >= _storePageSweepAt)
+                    {
+                        SweepStorePageQueues();
+                    }
                 }
                 else if (_storesByPage.TryGetValue(page, out var queued))
                 {
@@ -265,17 +275,21 @@ internal static partial class VulkanVideoPresenter
                     {
                         throw SubmissionScheduler.Fatal("The command stream store index ran out of order.");
                     }
-
-                    if (queued.Count == 0)
-                    {
-                        _storesByPage.Remove(page);
-                        if (_spareStoreQueues.Count < 4096)
-                        {
-                            _spareStoreQueues.Push(queued);
-                        }
-                    }
                 }
             }
+        }
+
+        private void SweepStorePageQueues()
+        {
+            foreach (var entry in _storesByPage)
+            {
+                if (entry.Value.Count == 0 && _storesByPage.TryRemove(entry))
+                {
+                    _storePageQueues--;
+                }
+            }
+
+            _storePageSweepAt = Math.Max(StorePageSweepCount, _storePageQueues * 2);
         }
 
         // Read by the render loop before it waits, so a queued item wakes it.
@@ -752,17 +766,7 @@ internal static partial class VulkanVideoPresenter
                 return _memory.TryRead(address, destination);
             }
 
-            lock (_writeLock)
-            {
-                AwaitLanding(address, destination.Length);
-                if (!_memory.TryRead(address, destination))
-                {
-                    return false;
-                }
-
-                ApplyPendingStoresLocked(address, destination, 0);
-                return true;
-            }
+            return ReadWithPendingStores(address, destination, long.MaxValue);
         }
 
         // Tests: ReadOverlay into a new array.
@@ -772,49 +776,116 @@ internal static partial class VulkanVideoPresenter
             return ReadOverlay(address, bytes) ? bytes : throw new InvalidOperationException("The overlay read failed.");
         }
 
+        internal byte[] ReadOverlayBeforeForTest(ulong address, int length, long sequence)
+        {
+            var bytes = new byte[length];
+            return ReadOverlayBefore(address, bytes, sequence) ? bytes : throw new InvalidOperationException("The overlay read failed.");
+        }
+
         // Guest memory as a draw at this stream position sees it: the queued stores before it applied,
         // none of the later ones. A queued fill or copy before it into the range cannot be read ahead.
         public bool ReadOverlayBefore(ulong address, Span<byte> destination, long sequence)
         {
             var size = (ulong)destination.Length;
-            if (!HasPendingStores(address, size))
-            {
-                if (_pendingRangeCount != 0)
-                {
-                    foreach (var pending in _pendingRangeSnapshot)
-                    {
-                        if (pending.Sequence != 0 && pending.Sequence < sequence && address < pending.Address + pending.RangeSize && pending.Address < address + size)
-                        {
-                            throw new SerialResolveRequiredException("pending range read");
-                        }
-                    }
-                }
+            ThrowIfPendingRangeBefore(address, size, sequence);
+            return HasPendingStores(address, size) ? ReadWithPendingStores(address, destination, sequence) : _memory.TryRead(address, destination);
+        }
 
-                return _memory.TryRead(address, destination);
+        private void ThrowIfPendingRangeBefore(ulong address, ulong size, long sequence)
+        {
+            if (_pendingRangeCount == 0)
+            {
+                return;
             }
+
+            foreach (var pending in _pendingRangeSnapshot)
+            {
+                if (pending.Sequence != 0 && pending.Sequence < sequence && address < pending.Address + pending.RangeSize && pending.Address < address + size)
+                {
+                    throw new SerialResolveRequiredException("pending range read");
+                }
+            }
+        }
+
+        private bool ReadWithPendingStores(ulong address, Span<byte> destination, long beforeSequence)
+        {
+            if (TryReadWithPendingStoresLockFree(address, destination, beforeSequence, out var read))
+            {
+                return read;
+            }
+
             lock (_writeLock)
             {
                 AwaitLanding(address, destination.Length);
-                foreach (var pending in _pendingRanges)
-                {
-                    if (pending.Sequence != 0 && pending.Sequence < sequence && address < pending.Address + pending.RangeSize && pending.Address < address + size)
-                    {
-                        throw new SerialResolveRequiredException("pending range read");
-                    }
-                }
-
                 if (!_memory.TryRead(address, destination))
                 {
                     return false;
                 }
 
-                if (_pendingWriteCount != 0)
-                {
-                    ApplyPendingStoresLocked(address, destination, 0, sequence);
-                }
-
+                ApplyPendingStoresLocked(address, destination, 0, beforeSequence);
                 return true;
             }
+        }
+
+        private bool TryReadWithPendingStoresLockFree(ulong address, Span<byte> destination, long beforeSequence, out bool read)
+        {
+            for (var attempt = 0; attempt < LockFreeReadAttempts; attempt++)
+            {
+                var version = Volatile.Read(ref _storeVersion);
+                if ((version & 1) == 0)
+                {
+                    read = _memory.TryRead(address, destination);
+                    if (!read || TryApplyPendingStoresLockFree(address, destination, beforeSequence))
+                    {
+                        Interlocked.MemoryBarrier();
+                        if (Volatile.Read(ref _storeVersion) == version)
+                        {
+                            return true;
+                        }
+                    }
+                }
+
+                Thread.SpinWait(4 << attempt);
+            }
+
+            read = false;
+            return false;
+        }
+
+        private bool TryApplyPendingStoresLockFree(ulong address, Span<byte> destination, long beforeSequence)
+        {
+            var end = address + (ulong)destination.Length;
+            var page = address >> StorePageShift;
+            PublishedQueue<Item>? queued;
+            if (page == (end - 1) >> StorePageShift && !_storePages.OverlapsLargeAnyThread(address, end))
+            {
+                if (!_storesByPage.TryGetValue(page, out queued))
+                {
+                    return true;
+                }
+            }
+            else
+            {
+                queued = _pendingWrites;
+            }
+
+            var view = queued.Read();
+            if (!view.Consistent)
+            {
+                return false;
+            }
+
+            for (var position = view.Head; position < view.Tail; position++)
+            {
+                if (view.At(position) is not { } write || Volatile.Read(ref write.Data) is not { } data)
+                {
+                    return false;
+                }
+
+                ApplyPendingStore(write, data, address, end, destination, 0, beforeSequence);
+            }
+
+            return true;
         }
 
         private void ApplyPendingStoresLocked(ulong address, Span<byte> destination, long afterSequence, long beforeSequence = long.MaxValue)
@@ -827,7 +898,7 @@ internal static partial class VulkanVideoPresenter
                 {
                     foreach (var write in queued)
                     {
-                        ApplyPendingStore(write, address, end, destination, afterSequence, beforeSequence);
+                        ApplyPendingStore(write, write.Data!, address, end, destination, afterSequence, beforeSequence);
                     }
                 }
 
@@ -836,11 +907,11 @@ internal static partial class VulkanVideoPresenter
 
             foreach (var write in _pendingWrites)
             {
-                ApplyPendingStore(write, address, end, destination, afterSequence, beforeSequence);
+                ApplyPendingStore(write, write.Data!, address, end, destination, afterSequence, beforeSequence);
             }
         }
 
-        private static void ApplyPendingStore(Item write, ulong address, ulong end, Span<byte> destination, long afterSequence, long beforeSequence)
+        private static void ApplyPendingStore(Item write, byte[] data, ulong address, ulong end, Span<byte> destination, long afterSequence, long beforeSequence)
         {
             var writeEnd = write.Address + (ulong)write.Length;
             if (write.Sequence <= afterSequence || write.Address >= end || writeEnd <= address ||
@@ -851,7 +922,7 @@ internal static partial class VulkanVideoPresenter
 
             var start = Math.Max(address, write.Address);
             var stop = Math.Min(end, writeEnd);
-            write.Data.AsSpan((int)(start - write.Address), (int)(stop - start))
+            data.AsSpan((int)(start - write.Address), (int)(stop - start))
                 .CopyTo(destination[(int)(start - address)..]);
         }
 
@@ -1834,38 +1905,67 @@ internal static partial class VulkanVideoPresenter
             }
         }
 
+        internal static readonly bool LandsKernelStoresUnlocked = Environment.GetEnvironmentVariable("SHARPEMU_KERNEL_STORE_LANDING") != "0";
+
         private void ApplyWrite(Item item)
         {
+            var overGpuWhileLanding = false;
             lock (_writeLock)
             {
-                var data = item.Data.AsSpan(0, item.Length);
-                if ((item.RecordedOnGpu && _presenter._bufferCache.TryLandRecordedStore(item.Address, data)) ||
-                    ((item.Kernel || item.Joined) && _presenter.TryApplyKernelWriteOverGpuBytes(item.Address, data)))
+                Interlocked.Increment(ref _storeVersion);
+                var landing = false;
+                try
                 {
-                    RetireStoreLocked(item, true);
-                    return;
+                    var data = item.Data.AsSpan(0, item.Length);
+                    var disjoint = _memory is IGuestBackedSpace { SupportsDisjointPageOffsetAccess: true };
+                    var overGpu = item.Kernel || item.Joined;
+                    if (item.RecordedOnGpu && _presenter._bufferCache.TryLandRecordedStore(item.Address, data))
+                    {
+                        RetireStoreLocked(item, true);
+                        return;
+                    }
+                    overGpuWhileLanding = overGpu && disjoint && LandsKernelStoresUnlocked;
+                    if (overGpu && !overGpuWhileLanding && _presenter.TryApplyKernelWriteOverGpuBytes(item.Address, data))
+                    {
+                        RetireStoreLocked(item, true);
+                        return;
+                    }
+                    if (!disjoint)
+                    {
+                        RetireStoreLocked(item, _presenter.TryLandChangedStoreBytes(item.Address, data) || _memory.TryWrite(item.Address, data));
+                        return;
+                    }
+                    _landingStore = item;
+                    _landingThread = Environment.CurrentManagedThreadId;
+                    landing = true;
                 }
-                if (_memory is not IGuestBackedSpace { SupportsDisjointPageOffsetAccess: true })
+                finally
                 {
-                    RetireStoreLocked(item, _memory.TryWrite(item.Address, data));
-                    return;
+                    if (!landing) Interlocked.Increment(ref _storeVersion);
                 }
-                _landingStore = item;
-                _landingThread = Environment.CurrentManagedThreadId;
             }
 
             bool? written = null;
             try
             {
-                written = _memory.TryWrite(item.Address, item.Data.AsSpan(0, item.Length));
+                var data = item.Data.AsSpan(0, item.Length);
+                written = (overGpuWhileLanding && _presenter.TryApplyKernelWriteOverGpuBytes(item.Address, data)) ||
+                    _presenter.TryLandChangedStoreBytes(item.Address, data) || _memory.TryWrite(item.Address, data);
             }
             finally
             {
                 lock (_writeLock)
                 {
-                    _landingStore = null;
-                    if (_landingWaiters != 0) Monitor.PulseAll(_writeLock);
-                    if (written.HasValue) RetireStoreLocked(item, written.Value);
+                    try
+                    {
+                        _landingStore = null;
+                        if (_landingWaiters != 0) Monitor.PulseAll(_writeLock);
+                        if (written.HasValue) RetireStoreLocked(item, written.Value);
+                    }
+                    finally
+                    {
+                        Interlocked.Increment(ref _storeVersion);
+                    }
                 }
             }
         }
@@ -1900,7 +2000,6 @@ internal static partial class VulkanVideoPresenter
                     $"The command stream cannot write guest memory: address=0x{item.Address:X16} size={item.Length}.");
             }
 
-            // No reader reaches the store once it left the queue and the index under this lock.
             if (item.Pooled)
             {
                 StoreBufferPool.Shared.Return(item.Data!);

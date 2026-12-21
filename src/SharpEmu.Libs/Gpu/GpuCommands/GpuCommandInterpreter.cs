@@ -418,6 +418,10 @@ public sealed partial class GpuCommandInterpreter
                 if (RunSubmittedPackets(execution, ref cursor, words)) continue;
                 header = words[0];
             }
+            else if (!cursor.FollowedChunkAdvance && !(words = SubmittedWordsAt(packetAddress, cursor.Remaining)).IsEmpty)
+            {
+                header = words[0];
+            }
             else
             {
                 using var read = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.CommandPacketRead);
@@ -678,6 +682,9 @@ public sealed partial class GpuCommandInterpreter
             case PacketOpcode.SetShaderRegisterIndirect:
             case PacketOpcode.DispatchDirect:
                 return true;
+            case PacketOpcode.DispatchIndirect:
+            case PacketOpcode.SetBase:
+                return DeferredIndirectDispatch;
             case PacketOpcode.Nop:
                 var custom = PacketHeader.CustomCode(header);
                 if (custom is PacketCustomCode.ShaderRegisterTable or PacketCustomCode.PushMarker or PacketCustomCode.PopMarker)
@@ -703,6 +710,8 @@ public sealed partial class GpuCommandInterpreter
 
     // COMPUTE_DISPATCH_INITIATOR, the first register of the compute range (RegisterBanks.PrepareShaderWrite).
     private const uint RunComputeRangeStart = 0x200;
+
+    internal static readonly bool DeferredIndirectDispatch = Environment.GetEnvironmentVariable("SHARPEMU_DEFERRED_INDIRECT_DISPATCH") != "0";
 
     // Closes the open run; true when a poisoned member rolled the packets back (the caller continues the loop).
     private bool CloseRun(PacketCursorStack execution)
@@ -751,6 +760,12 @@ public sealed partial class GpuCommandInterpreter
         rewind.Compute.CopyTo(TypedRegisters.Shader.Compute);
         TypedRegisters.MarkWritten(RegisterStamps.ShaderBitsFor(RunComputeRangeStart, computeCount));
         UserDataMarker = rewind.UserDataMarker;
+        if (DeferredIndirectDispatch)
+        {
+            DrawIndirectArgumentsBase = rewind.DrawIndirectArgumentsBase;
+            DispatchIndirectArgumentsBase = rewind.DispatchIndirectArgumentsBase;
+        }
+
         cursor.Offset = rewind.Offset;
         cursor.DeferredAdvance = 0;
         _packetWindowGeneration++;
@@ -878,6 +893,23 @@ public sealed partial class GpuCommandInterpreter
                 : "????????";
             Console.Error.WriteLine($"\t{index:X5}{(index == offset ? ":" : " ")} {text}");
         }
+    }
+
+    private ReadOnlySpan<uint> SubmittedWordsAt(ulong address, uint dwords)
+    {
+        if (_submittedCommands.IsEmpty || address < _submittedCommandAddress)
+        {
+            return default;
+        }
+
+        var offset = address - _submittedCommandAddress;
+        var length = (ulong)_submittedCommands.Length;
+        if (offset >= length || (length - offset) / sizeof(uint) < dwords)
+        {
+            return default;
+        }
+
+        return MemoryMarshal.Cast<byte, uint>(_submittedCommands.Span.Slice((int)offset, (int)dwords * sizeof(uint)));
     }
 
     // bufferEnd, when nonzero, ends the command buffer the read starts into: the host may bring the rest of it in with this

@@ -62,6 +62,8 @@ internal static class GpuSyncProfile
     private static long _mergedRequests;
     private static long _renderingScopes;
     private static long _batchFlushes;
+    private static long _submissionCollects;
+    private static long _inFlightWaits;
 
     public static bool Enabled => VideoOut.RenderPhaseProfile.Enabled;
 
@@ -83,6 +85,10 @@ internal static class GpuSyncProfile
     public static void CountRenderingScope() => Interlocked.Increment(ref _renderingScopes);
 
     public static void CountBatchFlush() => Interlocked.Increment(ref _batchFlushes);
+
+    public static void CountSubmissionCollect() => Interlocked.Increment(ref _submissionCollects);
+
+    public static void CountInFlightWait() => Interlocked.Increment(ref _inFlightWaits);
 
     public static void CountNativeState(NativeStateKind kind, bool reused)
     {
@@ -110,5 +116,5 @@ internal static class GpuSyncProfile
     }
 
     public static string TakeReport() => FormattableString.Invariant(
-        $"[PERF][GPU_SYNC] barriers={Interlocked.Exchange(ref _barriers, 0)} draining={Interlocked.Exchange(ref _drainingBarriers, 0)} memory={Interlocked.Exchange(ref _memoryBarriers, 0)} buffer={Interlocked.Exchange(ref _bufferBarriers, 0)} image={Interlocked.Exchange(ref _imageBarriers, 0)} merged_requests={Interlocked.Exchange(ref _mergedRequests, 0)} rendering_scopes={Interlocked.Exchange(ref _renderingScopes, 0)} draw_count_flushes={Interlocked.Exchange(ref _batchFlushes, 0)} {TakeChainReport()} reused {TakeNativeStateReport()}");
+        $"[PERF][GPU_SYNC] barriers={Interlocked.Exchange(ref _barriers, 0)} draining={Interlocked.Exchange(ref _drainingBarriers, 0)} memory={Interlocked.Exchange(ref _memoryBarriers, 0)} buffer={Interlocked.Exchange(ref _bufferBarriers, 0)} image={Interlocked.Exchange(ref _imageBarriers, 0)} merged_requests={Interlocked.Exchange(ref _mergedRequests, 0)} rendering_scopes={Interlocked.Exchange(ref _renderingScopes, 0)} draw_count_flushes={Interlocked.Exchange(ref _batchFlushes, 0)} submission_collects={Interlocked.Exchange(ref _submissionCollects, 0)} in_flight_waits={Interlocked.Exchange(ref _inFlightWaits, 0)} {TakeChainReport()} reused {TakeNativeStateReport()}");
 }

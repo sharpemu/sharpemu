@@ -66,7 +66,7 @@ public sealed class PendingGpuWrites
         public long Oldest = sequence;
         public PendingWriteKind Kind;
         public bool FullyIndexed;
-        private List<long>? _sequences = compact ? null : [sequence];
+        private SortedSequenceList? _sequences = compact ? null : new(sequence);
         // Nonnegative bits describe the complete, unpruned history, relative to the first sequence.
         // Promotion freezes the bits before merging them into the ordered history under its lock.
         private readonly long _first = sequence;
@@ -101,7 +101,7 @@ public sealed class PendingGpuWrites
             void NotePromoted()
             {
                 // The common short history needs neither a List nor its backing array.
-                var sequences = _sequences ??= [_first];
+                var sequences = _sequences ??= new(_first);
                 if (_window >= 0)
                 {
                     var extras = (ulong)Interlocked.Exchange(ref _window, -1) & ~1UL;
@@ -111,15 +111,15 @@ public sealed class PendingGpuWrites
                         extras &= extras - 1;
                     }
                 }
-                if (sequences.Count != 0 && sequences[0] <= released)
+                if (sequences.Count != 0 && sequences.First <= released)
                 {
                     var through = sequences.BinarySearch(released);
                     var count = through >= 0 ? through + 1 : ~through;
                     _prunedThrough = Math.Max(_prunedThrough, sequences[count - 1]);
-                    sequences.RemoveRange(0, count);
+                    sequences.RemoveFirst(count);
                 }
 
-                if (sequences.Count == 0 || value > sequences[^1])
+                if (sequences.Count == 0 || value > sequences.Last)
                 {
                     sequences.Add(value);
                 }
@@ -285,42 +285,106 @@ public sealed class PendingGpuWrites
 
     public long Generation => Volatile.Read(ref _generation);
 
-    // A resolved draw's attachment marks, published under one read gate. Only Sweep removes entries, under the
-    // write gate, and it zeros WitnessSequence first, so under the read gate a live cached entry is the
-    // dictionary's entry for its range. A miss falls back to Mark, which handles insertion and oversized ranges.
-    internal sealed class PairTargets(PendingGpuWrites owner)
-    {
-        internal readonly List<PendingMark> Marks = new(RenderingState.ColorAttachmentCapacity + 2);
-        private readonly Entry?[] _entries = new Entry?[RenderingState.ColorAttachmentCapacity + 2];
+    private const int RemarkSlots = 64;
 
-        private Entry? Find(int index)
+    private sealed class RemarkCache
+    {
+        public readonly PendingGpuWrites?[] Owners = new PendingGpuWrites?[RemarkSlots];
+        public readonly Entry?[] Entries = new Entry?[RemarkSlots];
+    }
+
+    [ThreadStatic]
+    private static RemarkCache? t_remarkCache;
+
+    private static int RemarkSlot(ulong address, ulong size) =>
+        (int)(((address ^ (size * 0x9E3779B97F4A7C15ul)) * 0xBF58476D1CE4E5B9ul) >> 58);
+
+    // Only Sweep removes entries, under the write gate, and it zeros WitnessSequence first, so under the read gate a
+    // live cached entry is the dictionary's entry for its range.
+    private Entry? FindForRemark(in PendingMark mark)
+    {
+        var cache = t_remarkCache ??= new RemarkCache();
+        var slot = RemarkSlot(mark.Address, mark.Size);
+        if (ReferenceEquals(cache.Owners[slot], this) && cache.Entries[slot] is { } cached &&
+            cached.Address == mark.Address && cached.Size == mark.Size && Volatile.Read(ref cached.WitnessSequence) != 0)
         {
-            var mark = Marks[index];
-            var entry = _entries[index];
-            if (entry is not null && entry.Address == mark.Address && entry.Size == mark.Size &&
-                Volatile.Read(ref entry.WitnessSequence) != 0) return entry;
-            owner._entries.TryGetValue((mark.Address, mark.Size), out entry);
-            return _entries[index] = entry;
+            return cached;
         }
 
-        internal void Publish(long sequence)
+        if (!_entries.TryGetValue((mark.Address, mark.Size), out var entry))
         {
-            var i = 0;
-            var slot = owner.EnterRead();
-            try
+            return null;
+        }
+
+        cache.Owners[slot] = this;
+        cache.Entries[slot] = entry;
+        return entry;
+    }
+
+    // Publishes the marks of one resolved command under one read gate. A range without an entry falls back to Mark,
+    // which handles insertion and oversized ranges.
+    public void MarkBatch(ReadOnlySpan<PendingMark> marks, long sequence)
+    {
+        var missing = 0UL;
+        var remarked = 0;
+        var slot = EnterRead();
+        try
+        {
+            for (var index = 0; index < marks.Length; index++)
             {
-                for (; i < Marks.Count && Find(i) is { } entry; i++)
+                ref readonly var mark = ref marks[index];
+                if (mark.Size == 0 || RepeatsEarlierMark(marks, index))
                 {
-                    Interlocked.Increment(ref owner._generation);
-                    owner.Remark(entry, sequence, PendingWriteKind.Target);
+                    continue;
+                }
+
+                if (index < 64 && FindForRemark(in mark) is { } entry)
+                {
+                    Interlocked.Increment(ref _generation);
+                    Remark(entry, sequence, mark.Kind);
+                    if (mark.Kind != PendingWriteKind.Target) Direct.GuestChangeStamps.Note(mark.Address, mark.Size);
+                    remarked++;
+                }
+                else if (index < 64)
+                {
+                    missing |= 1UL << index;
                 }
             }
-            finally { owner.ExitRead(slot); }
-            if (i != 0) Interlocked.Add(ref _remarked, i);
-
-            for (; i < Marks.Count; i++)
-                owner.Mark(Marks[i].Address, Marks[i].Size, sequence, PendingWriteKind.Target);
         }
+        finally
+        {
+            ExitRead(slot);
+        }
+
+        if (remarked != 0) Interlocked.Add(ref _remarked, remarked);
+        for (; missing != 0; missing &= missing - 1)
+        {
+            ref readonly var mark = ref marks[BitOperations.TrailingZeroCount(missing)];
+            Mark(mark.Address, mark.Size, sequence, mark.Kind);
+        }
+
+        for (var index = 64; index < marks.Length; index++)
+        {
+            ref readonly var mark = ref marks[index];
+            if (!RepeatsEarlierMark(marks, index))
+            {
+                Mark(mark.Address, mark.Size, sequence, mark.Kind);
+            }
+        }
+    }
+
+    private static bool RepeatsEarlierMark(ReadOnlySpan<PendingMark> marks, int index)
+    {
+        var mark = marks[index];
+        for (var earlier = 0; earlier < index; earlier++)
+        {
+            if (marks[earlier] == mark)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     // The sequence history, bucket updates and witness of a mark that renews an existing entry.
@@ -798,5 +862,70 @@ public sealed class PendingGpuWrites
         }
 
         return line.ToString();
+    }
+}
+
+internal sealed class SortedSequenceList
+{
+    private long[] _items = new long[8];
+    private int _start;
+    private int _count;
+
+    public SortedSequenceList(long first)
+    {
+        _items[0] = first;
+        _count = 1;
+    }
+
+    public int Count => _count;
+
+    public long First => _items[_start];
+
+    public long Last => _items[_start + _count - 1];
+
+    public long this[int index] => _items[_start + index];
+
+    public int BinarySearch(long value)
+    {
+        var found = Array.BinarySearch(_items, _start, _count, value);
+        return found >= 0 ? found - _start : ~(~found - _start);
+    }
+
+    public void RemoveFirst(int count)
+    {
+        _start += count;
+        _count -= count;
+        if (_count == 0)
+        {
+            _start = 0;
+        }
+    }
+
+    public void Add(long value)
+    {
+        MakeRoom();
+        _items[_start + _count++] = value;
+    }
+
+    public void Insert(int index, long value)
+    {
+        MakeRoom();
+        var at = _start + index;
+        Array.Copy(_items, at, _items, at + 1, _count - index);
+        _items[at] = value;
+        _count++;
+    }
+
+    private void MakeRoom()
+    {
+        if (_start + _count < _items.Length)
+        {
+            return;
+        }
+
+        var target = _count < _items.Length / 2 ? _items : new long[_items.Length * 2];
+        Array.Copy(_items, _start, target, 0, _count);
+        _items = target;
+        _start = 0;
     }
 }

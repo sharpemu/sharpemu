@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Runtime.InteropServices;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.ShaderCompiler.Resources;
@@ -23,8 +24,7 @@ public sealed partial class RenderExecutor
             overlaps |= IndirectArguments!.BeforeShaderWrite(mark.Address, mark.Size);
         var sequence = _recorder.NextSequence();
         if (sequence != 0)
-            foreach (var mark in _argumentWriteRanges)
-                PendingWrites.Mark(mark.Address, mark.Size, sequence, mark.Kind);
+            PendingWrites.MarkBatch(CollectionsMarshal.AsSpan(_argumentWriteRanges), sequence);
         return sequence;
     }
 
@@ -34,7 +34,7 @@ public sealed partial class RenderExecutor
         {
             // A previous record can fail during collection, preservation or sequence allocation.
             _argumentWriteRanges.Clear();
-            MarkPendingWrites(record, _argumentWriteRanges);
+            CollectDrawWrites(record, _argumentWriteRanges);
             record.Sequence = PreserveIndirectReads(out _);
         }
         else
@@ -63,55 +63,74 @@ public sealed partial class RenderExecutor
         _recorder.Record(record);
     }
 
-    private void MarkPendingWrites(ResolvedDraw record, List<PendingMark>? into = null)
+    [ThreadStatic]
+    private static List<PendingMark>? t_markBatch;
+
+    private static List<PendingMark> TakeMarkBatch()
     {
-        var sequence = record.Sequence;
+        var marks = t_markBatch ??= new List<PendingMark>(8);
+        marks.Clear();
+        return marks;
+    }
+
+    private void MarkPendingWrites(ResolvedDraw record)
+    {
+        var marks = TakeMarkBatch();
+        CollectDrawWrites(record, marks);
+        PendingWrites.MarkBatch(CollectionsMarshal.AsSpan(marks), record.Sequence);
+    }
+
+    private void MarkPendingWrites(ResolvedDispatch record)
+    {
+        var marks = TakeMarkBatch();
+        CollectDispatchWrites(record, marks);
+        PendingWrites.MarkBatch(CollectionsMarshal.AsSpan(marks), record.Sequence);
+    }
+
+    private static void CollectDrawWrites(ResolvedDraw record, List<PendingMark> into)
+    {
         switch (record.Kind)
         {
             case ResolvedDrawKind.Draw:
             case ResolvedDrawKind.Tessellation:
-                MarkTargets(record, sequence, into);
-                MarkStageWrites(record.State.Programs.VertexInput.Stage, sequence, into);
+                CollectTargets(record, into);
+                CollectStageWrites(record.State.Programs.VertexInput.Stage, into);
                 if (record.State.Programs.Tessellation is { } tessellation)
                 {
-                    MarkStageWrites(tessellation.Hull.Input.Stage, sequence, into);
+                    CollectStageWrites(tessellation.Hull.Input.Stage, into);
                     if (tessellation.Hull.Input.Stage.Program?.Frontend?.TessellationLocalDataRing is { } ring)
-                        MarkRange(ring.Address, ring.Bytes, sequence, PendingWriteKind.Buffer, into);
+                        CollectRange(ring.Address, ring.Bytes, PendingWriteKind.Buffer, into);
                 }
                 if (record.State.PixelActive)
                 {
-                    MarkStageWrites(record.State.Programs.PixelInput.Stage, sequence, into);
+                    CollectStageWrites(record.State.Programs.PixelInput.Stage, into);
                 }
 
                 break;
             case ResolvedDrawKind.ClearColorTargets:
             case ResolvedDrawKind.ColorFastClearElimination:
-                MarkTargets(record, sequence, into);
+                CollectTargets(record, into);
                 break;
             case ResolvedDrawKind.MultisampleResolve:
-                Mark(record.ResolveDestination.Resolution.Request.Description.Data, sequence, PendingWriteKind.Target, into);
+                Collect(record.ResolveDestination.Resolution.Request.Description.Data, PendingWriteKind.Target, into);
                 break;
             case ResolvedDrawKind.DepthStencilCopy:
-                Mark(record.CopyWrite.Description.Data, sequence, PendingWriteKind.Target, into);
+                Collect(record.CopyWrite.Description.Data, PendingWriteKind.Target, into);
                 break;
         }
     }
 
-    private void MarkPendingWrites(ResolvedDispatch record) => MarkDispatchWrites(record, record.Sequence, null);
-
-    internal void CollectDrawTargets(ResolvedDraw record, List<PendingMark> into) => MarkTargets(record, 0, into);
+    internal static void CollectDrawTargets(ResolvedDraw record, List<PendingMark> into) => CollectTargets(record, into);
 
     internal void CollectDrawStageWrites(ResolvedDraw record, List<PendingMark> into)
     {
         if (record.Kind != ResolvedDrawKind.Draw || record.State.Programs is not { } programs) return;
-        MarkStageWrites(programs.VertexInput.Stage, 0, into);
-        if (record.State.PixelActive) MarkStageWrites(programs.PixelInput.Stage, 0, into);
+        CollectStageWrites(programs.VertexInput.Stage, into);
+        if (record.State.PixelActive) CollectStageWrites(programs.PixelInput.Stage, into);
     }
 
     // The marks a dispatch record would make, collected for a deferred dispatch's finalization.
-    internal void CollectDispatchWrites(ResolvedDispatch record, List<PendingMark> into) => MarkDispatchWrites(record, 0, into);
-
-    private void MarkDispatchWrites(ResolvedDispatch record, long sequence, List<PendingMark>? into)
+    internal static void CollectDispatchWrites(ResolvedDispatch record, List<PendingMark> into)
     {
         if (record.Skipped)
         {
@@ -120,76 +139,59 @@ public sealed partial class RenderExecutor
 
         if (record.Program.ImageCopy is { } imageCopy)
         {
-            MarkRange(imageCopy.Destination.Description.Data.Address, imageCopy.Destination.Description.Data.Size, sequence, PendingWriteKind.Target, into);
+            CollectRange(imageCopy.Destination.Description.Data.Address, imageCopy.Destination.Description.Data.Size, PendingWriteKind.Target, into);
             return;
         }
-        MarkStageWrites(record.Program.Input.Stage, sequence, into);
+        CollectStageWrites(record.Program.Input.Stage, into);
         if (record.ConstantFill is { } fill)
         {
-            MarkRange(fill.Address, fill.Size, sequence, PendingWriteKind.Fill, into);
+            CollectRange(fill.Address, fill.Size, PendingWriteKind.Fill, into);
         }
 
         if (record.BoundedFill is { } bounded)
         {
-            MarkRange(bounded.Address, bounded.Size, sequence, PendingWriteKind.Fill, into);
+            CollectRange(bounded.Address, bounded.Size, PendingWriteKind.Fill, into);
         }
 
         if (record.BoundedCopy is { } copy)
         {
-            MarkRange(copy.Destination, copy.Words * sizeof(uint), sequence, PendingWriteKind.Copy, into);
+            CollectRange(copy.Destination, copy.Words * sizeof(uint), PendingWriteKind.Copy, into);
         }
 
         if (record.ImageClear is { } clear)
         {
-            MarkRange(clear.Descriptor.Address, clear.Size, sequence, PendingWriteKind.Fill, into);
+            CollectRange(clear.Descriptor.Address, clear.Size, PendingWriteKind.Fill, into);
         }
     }
 
-    private void MarkRange(ulong address, ulong size, long sequence, PendingWriteKind kind, List<PendingMark>? into)
+    private static void CollectRange(ulong address, ulong size, PendingWriteKind kind, List<PendingMark> into)
     {
-        if (into is null)
-        {
-            PendingWrites.Mark(address, size, sequence, kind);
-        }
-        else if (size != 0)
+        if (size != 0)
         {
             into.Add(new PendingMark(address, size, kind));
         }
     }
 
-    private PendingGpuWrites.PairTargets? _drawTargets;
-
-    private void MarkTargets(ResolvedDraw record, long sequence, List<PendingMark>? into)
+    private static void CollectTargets(ResolvedDraw record, List<PendingMark> into)
     {
-        // Collect-only callers must keep their own order relative to indirect argument reads.
-        PendingGpuWrites.PairTargets? batch = null;
-        if (into is null)
-        {
-            batch = _drawTargets ??= new(PendingWrites);
-            into = batch.Marks;
-            into.Clear();
-        }
-
         ref var state = ref record.State;
         for (var index = 0; index < state.ColorCount; index++)
         {
-            Mark(state.Colors[index].Resolution.Request.Description.Data, sequence, PendingWriteKind.Target, into);
+            Collect(state.Colors[index].Resolution.Request.Description.Data, PendingWriteKind.Target, into);
         }
 
         if (state.Depth.HasTarget)
         {
             // A read-only depth bind can still consume an HTile load clear.
-            Mark(state.Depth.Target.Target.Request.Description.Data, sequence, PendingWriteKind.Target, into);
+            Collect(state.Depth.Target.Target.Request.Description.Data, PendingWriteKind.Target, into);
             if (state.WritesStencil)
-                Mark(state.Depth.Target.Target.Request.Description.Stencil, sequence, PendingWriteKind.Target, into);
+                Collect(state.Depth.Target.Target.Request.Description.Stencil, PendingWriteKind.Target, into);
         }
-
-        if (batch is { Marks.Count: > 0 }) batch.Publish(sequence);
     }
 
-    private void Mark(in GuestSpan data, long sequence, PendingWriteKind kind, List<PendingMark>? into) => MarkRange(data.Address, data.Size, sequence, kind, into);
+    private static void Collect(in GuestSpan data, PendingWriteKind kind, List<PendingMark> into) => CollectRange(data.Address, data.Size, kind, into);
 
-    private void MarkStageWrites(in ShaderStageResources stage, long sequence, List<PendingMark>? into = null)
+    private static void CollectStageWrites(in ShaderStageResources stage, List<PendingMark> into)
     {
         if (stage.Program is not { } program)
         {
@@ -208,7 +210,7 @@ public sealed partial class RenderExecutor
             var descriptor = BufferDescriptorWords.From(buffers[index]);
             if (descriptor.Address != 0 && descriptor.Footprint() is { } footprint)
             {
-                MarkRange(descriptor.Address, footprint, sequence, PendingWriteKind.Buffer, into);
+                CollectRange(descriptor.Address, footprint, PendingWriteKind.Buffer, into);
             }
         }
 
@@ -224,7 +226,7 @@ public sealed partial class RenderExecutor
 
             if (shapes is not null && index < shapes.Count && TryGetImageData(program, shapes[index], images[index], index, out var data))
             {
-                MarkRange(data.Address, data.Size, sequence, PendingWriteKind.Image, into);
+                CollectRange(data.Address, data.Size, PendingWriteKind.Image, into);
             }
         }
 
@@ -232,7 +234,7 @@ public sealed partial class RenderExecutor
         {
             if (range.Written)
             {
-                MarkRange(range.Base, range.Size, sequence, PendingWriteKind.Range, into);
+                CollectRange(range.Base, range.Size, PendingWriteKind.Range, into);
             }
         }
 
@@ -241,7 +243,7 @@ public sealed partial class RenderExecutor
         {
             if (range.Written)
             {
-                MarkRange(range.Base, range.Size, sequence, PendingWriteKind.Range, into);
+                CollectRange(range.Base, range.Size, PendingWriteKind.Range, into);
             }
         }
     }

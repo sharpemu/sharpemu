@@ -5,6 +5,7 @@ namespace SharpEmu.Libs.VideoOut;
 
 using SharpEmu.Libs.Gpu;
 using SharpEmu.Libs.Gpu.Scheduling;
+using SharpEmu.Libs.Gpu.Vulkan;
 using Silk.NET.Vulkan;
 using VkBuffer = Silk.NET.Vulkan.Buffer;
 
@@ -169,11 +170,11 @@ internal static unsafe partial class VulkanVideoPresenter
                     retireBuffers));
         }
 
-        // Collecting completed submissions polls the GPU timeline twice and may wait for the priority
+        // Collecting completed submissions polls the GPU timeline and may wait for the priority
         // worker. Every draw used to pay that; completed work only frees resources and runs deferred
-        // callbacks, so a collection a few hundred microseconds later changes nothing but how long
+        // callbacks, so a collection up to a millisecond later changes nothing but how long
         // those resources stay reserved. A full in-flight queue still collects, and waits, at once.
-        private static readonly long CollectIntervalTicks = System.Diagnostics.Stopwatch.Frequency / 4000;
+        private static readonly long CollectIntervalTicks = System.Diagnostics.Stopwatch.Frequency / 1000;
         private long _lastCollectTicks;
 
         internal void EnsureGuestSubmissionCapacity(bool collectNow = false)
@@ -186,9 +187,11 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             _lastCollectTicks = now;
+            GpuSyncProfile.CountSubmissionCollect();
             CollectCompletedGuestSubmissions(waitForOldest: false);
             if (_pendingGuestSubmissions.Count >= MaxInFlightGuestSubmissions)
             {
+                GpuSyncProfile.CountInFlightWait();
                 CollectCompletedGuestSubmissions(waitForOldest: true);
             }
         }
@@ -209,8 +212,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 _scheduler.Wait(oldest.Tick);
             }
 
+            _scheduler.Timeline.RefreshCompletedTick();
             while (_pendingGuestSubmissions.TryPeek(out var submission) &&
-                   _scheduler.IsTickComplete(submission.Tick))
+                   _scheduler.IsTickKnownComplete(submission.Tick))
             {
                 _pendingGuestSubmissions.Dequeue();
                 RetireGuestSubmission(submission);
@@ -220,7 +224,7 @@ internal static unsafe partial class VulkanVideoPresenter
             // Deferred tick work (buffer erases, one-shot uploads, fault parses) runs here.
             if (_scheduler.Active)
             {
-                _scheduler.RunCompletedOperations();
+                _scheduler.RunKnownCompletedOperations();
             }
 
             _commandStream.NotifyCompletedGpuTick(_scheduler.Timeline.CompletedTick);

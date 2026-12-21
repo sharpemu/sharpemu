@@ -27,6 +27,9 @@ public static partial class AgcExports
         public int Depth;
         public ulong CursorAddress;
         public uint PacketOffset;
+        public uint PacketDwords;
+        public ulong DrawIndirectArgumentsBase;
+        public ulong DispatchIndirectArgumentsBase;
         public int RawUndoMark;
         public uint UserDataMarker;
         public long FrontendImageVersion;
@@ -37,6 +40,8 @@ public static partial class AgcExports
         public bool Cancelled;
         // 1 once the worker no longer touches the member.
         public int Resolved;
+        public int Checked;
+        public int Run;
         public IndirectArgumentWindow? ArgumentWindow;
         public long WindowGeneration;
         public IndirectArgumentWindow.Read[] ArgumentReads = [];
@@ -52,6 +57,7 @@ public static partial class AgcExports
             Refused = false;
             Cancelled = false;
             Resolved = 0;
+            Checked = DeferredDispatchCheck.Pending;
             FrontendImageVersion = 0;
             ArgumentWindow = null;
             ArgumentReads = [];
@@ -61,10 +67,20 @@ public static partial class AgcExports
         }
     }
 
+    internal static class DeferredDispatchCheck
+    {
+        public const int Pending = 0;
+        public const int Holds = 1;
+        public const int Fails = 2;
+    }
+
     internal sealed partial class CommandStreamTranslation
     {
         // Six workers, but never more than half the logical processors.
-        private static readonly int DeferredDispatchWorkers = Math.Clamp(Environment.ProcessorCount / 2, 1, 6);
+        private static readonly int DeferredDispatchWorkers =
+            int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_DEFERRED_DISPATCH_WORKERS"), out var workers) && workers >= 1
+                ? Math.Min(workers, 16)
+                : Math.Clamp(Environment.ProcessorCount / 2, 1, 6);
 
         private DeferredDispatchRuns? _dispatchRuns;
 
@@ -101,7 +117,8 @@ public static partial class AgcExports
 
         private void RecycleDispatch(DeferredDispatch deferred)
         {
-            if (Volatile.Read(ref deferred.Resolved) != 1 || _dispatchRuns is not { } runs)
+            if (Volatile.Read(ref deferred.Resolved) != 1 || _dispatchRuns is not { } runs ||
+                (DeferredDispatchRuns.ChecksOnWorkers && Volatile.Read(ref deferred.Checked) < DeferredDispatchCheck.Holds))
             {
                 // The worker may still hold a cancelled member; the collector takes it.
                 return;
@@ -162,7 +179,7 @@ public static partial class AgcExports
             }
 
             var record = executor.ResolveDeferredDispatch(deferred.SubmitId, inputs.Compute, inputs.GroupsX, inputs.GroupsY, inputs.GroupsZ, inputs.Initiator,
-                program, serialOnly: true) ?? throw _host.Fatal("The serial resolve of a deferred dispatch produced no record.");
+                program, serialOnly: true, inputs.IndirectArgumentsAddress, inputs.GpuThreadCounts) ?? throw _host.Fatal("The serial resolve of a deferred dispatch produced no record.");
             record.Sequence = deferred.Sequence;
             record.GuestSyncs = deferred.GuestSyncs;
             return record;
@@ -180,7 +197,13 @@ public static partial class AgcExports
         {
             private const int Capacity = 1024;
             private const int TableCapacity = 4096;
-            private const uint DispatchPacketDwords = 5;
+
+            internal static readonly bool StartsMixedRuns = Environment.GetEnvironmentVariable("SHARPEMU_MIXED_DISPATCH_RUNS") != "0";
+
+            internal static readonly bool ChecksOnWorkers = Environment.GetEnvironmentVariable("SHARPEMU_PARALLEL_RUN_VALIDATION") != "0";
+
+            private static readonly int RunStart =
+                int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_DISPATCH_RUN_START"), out var start) && start >= 1 ? start : 3;
 
             private readonly CommandStreamTranslation _owner;
             private readonly Thread[] _threads;
@@ -195,10 +218,16 @@ public static partial class AgcExports
             private readonly DeferredDispatch?[] _items = new DeferredDispatch?[Capacity];
             private int _issued;
             private int _cursor;
+            private int _prefix;
+            private int _checkNext;
+            private int _settling;
+            private int _run;
             private int _poison = int.MaxValue;
             private DeferredRewind? _rewind;
             private readonly (ulong Address, ulong Size, int Member)[] _tables = new (ulong, ulong, int)[TableCapacity];
             private int _tableCount;
+            private ulong _tableLow = ulong.MaxValue;
+            private ulong _tableHigh;
             private readonly object _finalize = new();
             private readonly ManualResetEventSlim _drained = new(true);
 
@@ -208,6 +237,7 @@ public static partial class AgcExports
             private KeptComputeProgram? _lastKept;
             private int _sameCount;
             private readonly (uint X, uint Y, uint Z) _maxComputeWorkGroupCount;
+            private int _chain;
 
             public DeferredDispatchRuns(CommandStreamTranslation owner, IRenderHost host, int workers)
             {
@@ -235,11 +265,16 @@ public static partial class AgcExports
 
             public void BreakChain()
             {
+                if (_chain != 0)
+                {
+                    _chain = 0;
+                }
+
                 _lastKept = null;
                 _sameCount = 0;
             }
 
-            public DeferredIssue TryIssue(in DeferredIssueSite site, uint groupsX, uint groupsY, uint groupsZ, uint initiator)
+            public DeferredIssue TryIssue(in DeferredIssueSite site, uint groupsX, uint groupsY, uint groupsZ, uint initiator, ulong indirectArgumentsAddress = 0)
             {
                 var tally = VideoOut.RenderPhaseProfile.Enabled;
                 if (Volatile.Read(ref _poison) != int.MaxValue)
@@ -256,16 +291,19 @@ public static partial class AgcExports
 
                 var state = _owner.RequireCurrent();
                 var compute = _owner.RequireTypedRegisters(state).Shader.Compute;
-                // Group counts past the device's run nothing; Dispatch rejects them before the program is resolved.
-                if (compute.Address == 0 || RenderExecutor.IsEmptyDirectDispatch(compute, initiator, groupsX, groupsY, groupsZ) ||
-                    RenderExecutor.ExceedsDeviceGroups(compute, initiator, groupsX, groupsY, groupsZ, _maxComputeWorkGroupCount))
+                var indirect = indirectArgumentsAddress != 0;
+                var gpuThreadCounts = indirect && _owner._executor!.GpuThreadCountsFor(initiator, indirectArgumentsAddress);
+                if (compute.Address == 0 || (indirect
+                    ? !GpuCommandInterpreter.DeferredIndirectDispatch || (!gpuThreadCounts && RenderExecutor.UsesThreadDimensions(initiator))
+                    : RenderExecutor.IsEmptyDirectDispatch(compute, initiator, groupsX, groupsY, groupsZ) ||
+                      RenderExecutor.ExceedsDeviceGroups(compute, initiator, groupsX, groupsY, groupsZ, _maxComputeWorkGroupCount)))
                 {
                     BreakChain();
                     if (tally) Diagnostics.DispatchRunTally.NoteDeferral(Diagnostics.DispatchRunTally.Deferral.Empty);
                     return DeferredIssue.NotEligible;
                 }
 
-                var kept = _owner._pipelines!.FindDeferrableKept(compute, initiator);
+                var kept = _owner._pipelines!.FindDeferrableKept(compute, initiator, gpuThreadCounts);
                 if (kept is null)
                 {
                     BreakChain();
@@ -275,7 +313,16 @@ public static partial class AgcExports
 
                 // An open run takes any deferrable dispatch; only a run's start needs three of one program in a row.
                 var joins = _issued != 0;
-                if (!ReferenceEquals(kept, _lastKept))
+                _chain++;
+                if (StartsMixedRuns)
+                {
+                    _lastKept = kept;
+                    if (++_sameCount < RunStart && !joins)
+                    {
+                        return DeferredIssue.NotEligible;
+                    }
+                }
+                else if (!ReferenceEquals(kept, _lastKept))
                 {
                     _lastKept = kept;
                     _sameCount = 1;
@@ -298,7 +345,7 @@ public static partial class AgcExports
                 }
 
                 var item = _spare.TryDequeue(out var spare) ? spare : new DeferredDispatch();
-                if (!_owner._pipelines.ClaimDeferral(kept, compute, groupsX, groupsY, groupsZ, initiator, item.Inputs))
+                if (!_owner._pipelines.ClaimDeferral(kept, compute, groupsX, groupsY, groupsZ, initiator, item.Inputs, indirectArgumentsAddress))
                 {
                     item.Reset();
                     _spare.Enqueue(item);
@@ -316,12 +363,16 @@ public static partial class AgcExports
                 item.SubmitId = site.SubmitId;
                 item.GuestSyncs = _owner._executor!.GuestSyncs;
                 item.Index = index;
+                item.Run = _run;
                 item.TableMark = _tableCount;
                 item.Depth = site.Depth;
                 item.CursorAddress = site.CursorAddress;
                 item.PacketOffset = site.PacketOffset;
                 item.RawUndoMark = site.RawUndoMark;
                 item.UserDataMarker = site.UserDataMarker;
+                item.PacketDwords = site.PacketDwords;
+                item.DrawIndirectArgumentsBase = site.DrawIndirectArgumentsBase;
+                item.DispatchIndirectArgumentsBase = site.DispatchIndirectArgumentsBase;
                 state.FrameDispatchCount++;
                 item.Sequence = _owner.Sink!.EnqueueDeferred(item, isDraw: false);
                 if (index == 0)
@@ -354,6 +405,16 @@ public static partial class AgcExports
                 if (count == TableCapacity)
                 {
                     return false;
+                }
+
+                if (address < _tableLow)
+                {
+                    Volatile.Write(ref _tableLow, address);
+                }
+
+                if (address + size > _tableHigh)
+                {
+                    Volatile.Write(ref _tableHigh, address + size);
                 }
 
                 _tables[count] = (address, size, member);
@@ -396,10 +457,15 @@ public static partial class AgcExports
                         if (Volatile.Read(ref _cursor) != issued)
                         {
                             // The barrier finalizes what is ready itself, so a member no worker finalized cannot stall the run.
-                            lock (_finalize)
+                            do
                             {
-                                AdvanceLocked();
+                                lock (_finalize)
+                                {
+                                    PublishLocked();
+                                    AdvanceLocked();
+                                }
                             }
+                            while (ChecksOnWorkers && CheckReady() != 0);
 
                             if (Volatile.Read(ref _cursor) != issued)
                             {
@@ -409,13 +475,24 @@ public static partial class AgcExports
                     }
                 }
 
+                Interlocked.Increment(ref _run);
+                var settled = new SpinWait();
+                while (Volatile.Read(ref _settling) != 0)
+                {
+                    settled.SpinOnce(sleep1Threshold: -1);
+                }
+
                 DeferredRewind? rewind;
                 lock (_finalize)
                 {
                     rewind = _poison != int.MaxValue ? _rewind : null;
                     Array.Clear(_items, 0, issued);
                     _cursor = 0;
+                    _prefix = 0;
+                    _checkNext = 0;
                     _tableCount = 0;
+                    _tableLow = ulong.MaxValue;
+                    _tableHigh = 0;
                     _poison = int.MaxValue;
                     _rewind = null;
                     Volatile.Write(ref _issued, 0);
@@ -471,6 +548,19 @@ public static partial class AgcExports
                     Resolve(executor, item);
                 }
 
+                if (ChecksOnWorkers)
+                {
+                    Interlocked.Increment(ref _settling);
+                    Interlocked.Exchange(ref item.Resolved, 1);
+                    if (item.Run == Volatile.Read(ref _run))
+                    {
+                        Settle();
+                    }
+
+                    Interlocked.Decrement(ref _settling);
+                    return;
+                }
+
                 // A full fence: a failed TryEnter below takes no lock, and the holder's last look at the head must see this
                 // store.
                 Interlocked.Exchange(ref item.Resolved, 1);
@@ -495,6 +585,90 @@ public static partial class AgcExports
                 }
             }
 
+            private void Settle()
+            {
+                for (;;)
+                {
+                    var entered = Monitor.TryEnter(_finalize);
+                    if (entered)
+                    {
+                        try
+                        {
+                            PublishLocked();
+                            AdvanceLocked();
+                        }
+                        finally
+                        {
+                            Monitor.Exit(_finalize);
+                        }
+
+                        Interlocked.MemoryBarrier();
+                    }
+
+                    if (CheckReady() == 0 && (!entered || (!HeadReady() && !PublishReady())))
+                    {
+                        return;
+                    }
+                }
+            }
+
+            private bool PublishReady()
+            {
+                var prefix = Volatile.Read(ref _prefix);
+                return prefix < Volatile.Read(ref _issued) && _items[prefix] is { } head && Volatile.Read(ref head.Resolved) != 0;
+            }
+
+            private void PublishLocked()
+            {
+                if (!ChecksOnWorkers)
+                {
+                    return;
+                }
+
+                var issued = Volatile.Read(ref _issued);
+                var pending = _owner._executor!.PendingWrites;
+                var prefix = _prefix;
+                while (prefix < issued)
+                {
+                    var item = _items[prefix]!;
+                    if (Volatile.Read(ref item.Resolved) == 0)
+                    {
+                        break;
+                    }
+
+                    if (prefix < _poison && !item.Refused && !Volatile.Read(ref item.Cancelled))
+                    {
+                        PublishMarks(item, pending);
+                    }
+
+                    Volatile.Write(ref _prefix, ++prefix);
+                }
+            }
+
+            private int CheckReady()
+            {
+                var pending = _owner._executor!.PendingWrites;
+                var checkedMembers = 0;
+                for (;;)
+                {
+                    var next = Volatile.Read(ref _checkNext);
+                    if (next >= Volatile.Read(ref _prefix))
+                    {
+                        return checkedMembers;
+                    }
+
+                    if (Interlocked.CompareExchange(ref _checkNext, next + 1, next) != next)
+                    {
+                        continue;
+                    }
+
+                    var item = _items[next]!;
+                    var holds = next < Volatile.Read(ref _poison) && !Volatile.Read(ref item.Cancelled) && !item.Refused && ReadsHold(item, pending);
+                    Interlocked.Exchange(ref item.Checked, holds ? DeferredDispatchCheck.Holds : DeferredDispatchCheck.Fails);
+                    checkedMembers++;
+                }
+            }
+
             // A member at the cursor the finalizer can take now.
             private bool HeadReady()
             {
@@ -504,7 +678,8 @@ public static partial class AgcExports
                     return false;
                 }
 
-                return cursor >= Volatile.Read(ref _poison) || (_items[cursor] is { } head && Volatile.Read(ref head.Resolved) != 0);
+                return cursor >= Volatile.Read(ref _poison) || (_items[cursor] is { } head &&
+                    (ChecksOnWorkers ? Volatile.Read(ref head.Checked) >= DeferredDispatchCheck.Holds : Volatile.Read(ref head.Resolved) != 0));
             }
 
             private void Resolve(RenderExecutor executor, DeferredDispatch item)
@@ -519,7 +694,7 @@ public static partial class AgcExports
                     var inputs = item.Inputs;
                     if (!pipelines.RunDeferredRebind(inputs, out var program) ||
                         executor.ResolveDeferredDispatch(item.SubmitId, inputs.Compute, inputs.GroupsX, inputs.GroupsY, inputs.GroupsZ, inputs.Initiator,
-                            program, serialOnly: false) is not { } record)
+                            program, serialOnly: false, inputs.IndirectArgumentsAddress, inputs.GpuThreadCounts) is not { } record)
                     {
                         item.Kept!.WorkerRefused = true;
                         item.Refused = true;
@@ -528,7 +703,7 @@ public static partial class AgcExports
 
                     record.Sequence = item.Sequence;
                     record.GuestSyncs = item.GuestSyncs;
-                    executor.CollectDispatchWrites(record, item.Marks);
+                    RenderExecutor.CollectDispatchWrites(record, item.Marks);
                     item.Record = record;
                     foreach (var read in item.ArgumentReads)
                     {
@@ -568,12 +743,28 @@ public static partial class AgcExports
                         continue;
                     }
 
-                    if (Volatile.Read(ref item.Resolved) == 0)
+                    bool holds;
+                    if (ChecksOnWorkers)
                     {
-                        break;
+                        var check = Volatile.Read(ref item.Checked);
+                        if (check < DeferredDispatchCheck.Holds)
+                        {
+                            break;
+                        }
+
+                        holds = check == DeferredDispatchCheck.Holds;
+                    }
+                    else
+                    {
+                        if (Volatile.Read(ref item.Resolved) == 0)
+                        {
+                            break;
+                        }
+
+                        holds = !item.Refused && ReadsHold(item, pending);
                     }
 
-                    if (item.Refused || !ReadsHold(item, pending))
+                    if (!holds)
                     {
                         PoisonAt(_cursor, table: false);
                         Cancel(item);
@@ -581,21 +772,23 @@ public static partial class AgcExports
                         continue;
                     }
 
-                    foreach (var mark in item.Marks)
+                    if (!ChecksOnWorkers)
                     {
-                        item.ArgumentWindow?.NoteWrite(mark.Address, mark.Size, item.WindowGeneration);
-                        pending.Mark(mark.Address, mark.Size, item.Sequence, mark.Kind);
+                        PublishMarks(item, pending);
                     }
 
                     Interlocked.MemoryBarrier();
                     var tables = Volatile.Read(ref _tableCount);
-                    for (var index = item.TableMark; index < tables; index++)
+                    if (tables > item.TableMark && Overlaps(item.Marks, Volatile.Read(ref _tableLow), Volatile.Read(ref _tableHigh) - Volatile.Read(ref _tableLow)))
                     {
-                        var (address, size, member) = _tables[index];
-                        if (member > item.Index && Overlaps(item.Marks, address, size))
+                        for (var index = item.TableMark; index < tables; index++)
                         {
-                            PoisonAt(member, table: true);
-                            break;
+                            var (address, size, member) = _tables[index];
+                            if (member > item.Index && Overlaps(item.Marks, address, size))
+                            {
+                                PoisonAt(member, table: true);
+                                break;
+                            }
                         }
                     }
 
@@ -607,6 +800,19 @@ public static partial class AgcExports
                 {
                     _drained.Set();
                 }
+            }
+
+            private static void PublishMarks(DeferredDispatch item, PendingGpuWrites pending)
+            {
+                if (item.ArgumentWindow is { } window)
+                {
+                    foreach (var mark in item.Marks)
+                    {
+                        window.NoteWrite(mark.Address, mark.Size, item.WindowGeneration);
+                    }
+                }
+
+                pending.MarkBatch(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(item.Marks), item.Sequence);
             }
 
             // The member's reads against the marks before it: the marks of the run's earlier members stay pending until the
@@ -656,10 +862,12 @@ public static partial class AgcExports
                 {
                     Depth = source.Depth,
                     CursorAddress = source.CursorAddress,
-                    Offset = table ? source.PacketOffset + DispatchPacketDwords : source.PacketOffset,
+                    Offset = table ? source.PacketOffset + source.PacketDwords : source.PacketOffset,
                     Compute = source.Inputs.Compute.Copy(),
                     RawUndoMark = source.RawUndoMark,
                     UserDataMarker = source.UserDataMarker,
+                    DrawIndirectArgumentsBase = source.DrawIndirectArgumentsBase,
+                    DispatchIndirectArgumentsBase = source.DispatchIndirectArgumentsBase,
                 };
                 Volatile.Write(ref _poison, member);
             }

@@ -67,9 +67,9 @@ public static class RegisterWriteTable
     public static uint WriteUserConfigPacket(RegisterBanks banks, in PacketContext packet, uint offset, ReadOnlySpan<uint> values)
     {
         if (values.Length == 1 && !Rendering.RenderTrace.Enabled &&
-            TryWriteWithoutConfigCopy(banks, offset, values[0]))
+            TryWriteWithoutConfigCopy(banks, offset, values[0], out var changed))
         {
-            banks.MarkWritten(RegisterStamps.UserConfigBits);
+            MarkUserConfigWrite(banks, changed);
             return 1;
         }
         banks.PrepareUserConfigWrite();
@@ -81,6 +81,7 @@ public static class RegisterWriteTable
 
     public static void WriteContextEntry(RegisterBanks banks, uint offset, uint value, ulong tableAddress)
     {
+        SharpEmu.Libs.Diagnostics.RegisterCopyTally.NoteContextEntry(repeated: false);
         if (!Rendering.RenderTrace.Enabled && offset switch
         {
             ContextRegisterOffset.SpiPsInputEna => banks.Context.ShaderInterface.PixelInputEnable == value,
@@ -128,6 +129,15 @@ public static class RegisterWriteTable
 
     public static void WriteShaderEntry(RegisterBanks banks, uint offset, uint value, ulong tableAddress)
     {
+        if (RegisterBanks.SkipsRepeatedValues && !Rendering.RenderTrace.Enabled &&
+            RegisterWriters.SameUserScalarPacket(banks, offset, new ReadOnlySpan<uint>(in value)))
+        {
+            banks.UserDataMarker = UserScalarKind.Unknown;
+            SharpEmu.Libs.Diagnostics.RegisterCopyTally.NoteShaderEntry(repeated: true);
+            return;
+        }
+
+        SharpEmu.Libs.Diagnostics.RegisterCopyTally.NoteShaderEntry(repeated: false);
         banks.PrepareShaderWrite(offset, 1);
         WriteEntry(banks, offset, value, ShaderIndirect, "shader", tableAddress);
         banks.MarkWritten(RegisterStamps.ShaderBitsFor(offset, 1));
@@ -150,9 +160,9 @@ public static class RegisterWriteTable
         PacketContext packet = default, uint entryIndex = 0, uint entryCount = 0, uint rawOffset = 0,
         ReadOnlySpan<uint> payload = default)
     {
-        if (!Rendering.RenderTrace.Enabled && TryWriteWithoutConfigCopy(banks, offset, value))
+        if (!Rendering.RenderTrace.Enabled && TryWriteWithoutConfigCopy(banks, offset, value, out var changed))
         {
-            banks.MarkWritten(RegisterStamps.UserConfigBits);
+            MarkUserConfigWrite(banks, changed);
             return;
         }
         banks.PrepareUserConfigWrite();
@@ -168,11 +178,23 @@ public static class RegisterWriteTable
         banks.MarkWritten(RegisterStamps.UserConfigBits);
     }
 
-    private static bool TryWriteWithoutConfigCopy(RegisterBanks banks, uint offset, uint value)
+    private static void MarkUserConfigWrite(RegisterBanks banks, bool changed)
     {
+        if (changed || !RegisterBanks.SkipsRepeatedValues)
+        {
+            banks.MarkWritten(RegisterStamps.UserConfigBits);
+        }
+
+        SharpEmu.Libs.Diagnostics.RegisterCopyTally.NoteRepeatedUserConfig();
+    }
+
+    private static bool TryWriteWithoutConfigCopy(RegisterBanks banks, uint offset, uint value, out bool changed)
+    {
+        changed = false;
         if (offset == UserConfigRegisterOffset.VgtIndexType)
         {
             // The index type is a value on the live shell, independent of the shared bank.
+            changed = banks.IndexTypeAndSize != (value & 3u);
             banks.IndexTypeAndSize = value & 3u;
             return true;
         }

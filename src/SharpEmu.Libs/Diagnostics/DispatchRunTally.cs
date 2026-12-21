@@ -16,6 +16,8 @@ public static class DispatchRunTally
         Count,
     }
 
+    private static readonly bool Enabled = VideoOut.RenderPhaseProfile.Enabled;
+
     public enum Deferral
     {
         Issued,
@@ -91,6 +93,11 @@ public static class DispatchRunTally
     public static void NoteDispatch(object queue, ulong address, uint threadsX, uint threadsY, uint threadsZ, uint localDataShare,
         ReadOnlySpan<uint> userData, uint groupsX, uint groupsY, uint groupsZ, bool indirect)
     {
+        if (!Enabled)
+        {
+            return;
+        }
+
         _dispatches++;
         if (indirect)
         {
@@ -154,7 +161,7 @@ public static class DispatchRunTally
 
     public static void NoteResolved(ulong programId, uint[][] images, uint[][] samplers, bool tableBlock, bool globalDataShare, bool consumeCandidate, bool knownWrite)
     {
-        if (!_memberPending)
+        if (!Enabled || !_memberPending)
         {
             return;
         }
@@ -193,6 +200,11 @@ public static class DispatchRunTally
 
     public static void NoteConsume(ulong programHash, int kinds, bool consumed)
     {
+        if (!Enabled)
+        {
+            return;
+        }
+
         for (var kind = 0; kind < ConsumeKindNames.Length; kind++)
         {
             if ((kinds & (1 << kind)) != 0)
@@ -237,7 +249,7 @@ public static class DispatchRunTally
 
     private static void Break(End reason)
     {
-        if (_length != 0 && _pendingEnd == End.Program)
+        if (Enabled && _length != 0 && _pendingEnd == End.Program)
         {
             _pendingEnd = reason;
         }

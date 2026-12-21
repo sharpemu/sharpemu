@@ -18,7 +18,7 @@ public interface IDeferredDispatchRuns
     // A run is open, or deferral is held off after a rollback until the next barrier.
     bool Active { get; }
 
-    DeferredIssue TryIssue(in DeferredIssueSite site, uint groupsX, uint groupsY, uint groupsZ, uint initiator);
+    DeferredIssue TryIssue(in DeferredIssueSite site, uint groupsX, uint groupsY, uint groupsZ, uint initiator, ulong indirectArgumentsAddress = 0);
 
     // Waits until every member issued is finalized or cancelled, closes the run, and returns the rollback a poisoned member
     // asks for, or null. Without an open run it only ends the hold-off of a rollback.
@@ -49,7 +49,8 @@ public enum DeferredIssue
 
 // Where a member was issued: the cursor (depth and buffer), the dispatch packet's offset, the raw-mirror undo log length and
 // the user-data marker at issue.
-public readonly record struct DeferredIssueSite(ulong SubmitId, int Depth, ulong CursorAddress, uint PacketOffset, int RawUndoMark, uint UserDataMarker);
+public readonly record struct DeferredIssueSite(ulong SubmitId, int Depth, ulong CursorAddress, uint PacketOffset, int RawUndoMark, uint UserDataMarker,
+    uint PacketDwords = 5, ulong DrawIndirectArgumentsBase = 0, ulong DispatchIndirectArgumentsBase = 0);
 
 public sealed class DeferredRewind
 {
@@ -59,4 +60,6 @@ public sealed class DeferredRewind
     public ComputeStageRegisters Compute = null!;
     public int RawUndoMark;
     public uint UserDataMarker;
+    public ulong DrawIndirectArgumentsBase;
+    public ulong DispatchIndirectArgumentsBase;
 }
