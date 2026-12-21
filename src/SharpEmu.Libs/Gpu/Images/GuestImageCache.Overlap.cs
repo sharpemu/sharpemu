@@ -257,7 +257,7 @@ public sealed partial class GuestImageCache
     private void SynchronizeAliases(ResourceSlotIdentifier imageIdentifier)
     {
         var image = _slots[imageIdentifier];
-        if (image.Description.IsDepth || ImageDescription.IsEmptyRange(image.Description.Data))
+        if (image.Description.IsDepth || ImageDescription.IsEmptyRange(image.Description.Data) || !SharesStartWithAnotherImage(image))
         {
             return;
         }
@@ -266,7 +266,7 @@ public sealed partial class GuestImageCache
         var newestContents = image.ContentSequence;
         var newestStencil = ResourceSlotIdentifier.Invalid;
         var newestStencilContents = newestContents;
-        foreach (var aliasIdentifier in FindImagesInRange(image.Description.Data.Address, image.Description.Data.Size, pageOverlap: false))
+        foreach (var aliasIdentifier in FindImagesInRange(image.Description.Data.Address, 1, pageOverlap: false))
         {
             // A depth image's stencil plane of exactly this span, which the GPU wrote after this
             // image last changed, is newer than the image (the guest memory under both is stale).

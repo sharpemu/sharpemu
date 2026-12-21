@@ -302,7 +302,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         GuestSpan range;
         using (var held = _lock.Hold())
         {
-            if (_slots.TryGet(imageIdentifier) is not { } image)
+            if (_slots.TryGet(imageIdentifier) is not { } image || !SharesStartWithAnotherImage(image))
             {
                 return;
             }
@@ -333,7 +333,11 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
 
     // Whether a texture use must first take what another image drew into its memory (HandOverNewerImagesToTexture).
     private bool HasNewerImageContents(ResourceSlotIdentifier imageIdentifier, CachedImage image) =>
-        image.Registered && (FindNewerResizedSibling(imageIdentifier).IsValid || HasNewerImageOfAnotherShape(imageIdentifier, image));
+        image.Registered && SharesStartWithAnotherImage(image) &&
+        (FindNewerResizedSibling(imageIdentifier).IsValid || HasNewerImageOfAnotherShape(imageIdentifier, image));
+
+    private bool SharesStartWithAnotherImage(CachedImage image) =>
+        _registeredStarts.TryGetValue(image.Description.Data.Address, out var registered) && registered > (image.Registered ? 1 : 0);
 
     // Another extent, pitch, texel size or tiling lays the same bytes out differently. Ghost of Yotei's upscaler samples
     // an R16F 1080p Standard256B texture over the memory of an R8 1080p render target, the same extent and pitch.
