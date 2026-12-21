@@ -137,6 +137,21 @@ public sealed class AvPlayerAbiTests
     }
 
     [Fact]
+    public void DeliveredAudioEndsWhenEveryBlockReadHasPlayedOut()
+    {
+        // Eight blocks of 21.3 ms read together at 0.2 s play until 0.371 s.
+        var ended = -1.0;
+        for (var block = 0; block < 8; block++)
+        {
+            ended = AvPlayerExports.NoteAudioRead(ended, clockSeconds: 0.2);
+        }
+        Assert.Equal(0.371, ended, 3);
+
+        Assert.Equal(0.521, AvPlayerExports.NoteAudioRead(ended, clockSeconds: 0.5), 3);
+        Assert.Equal(0.3, AvPlayerExports.NoteAudioEnd(ended, clockSeconds: 0.3));
+    }
+
+    [Fact]
     public void DefaultVideoOnlySyncUsesTheInternalClock()
     {
         Assert.Equal(
