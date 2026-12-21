@@ -307,6 +307,7 @@ public static partial class AgcExports
         public SubmittedDcbState Graphics { get; } = new();
         // The submit-time geometry prepass shadow; only the prepass reads or writes it.
         public SubmittedDcbState GeometryCapture { get; } = new();
+        public DeferredPrepassQueue Prepass { get; } = new();
         public Dictionary<uint, SubmittedDcbState> ComputeQueues { get; } = new();
         public Dictionary<uint, string> ResourceOwners { get; } = new();
         public Dictionary<uint, RegisteredAgcResource> RegisteredResources { get; } = new();

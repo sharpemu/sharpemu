@@ -1,12 +1,14 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using Iced.Intel;
 using SharpEmu.Core.Cpu.Native;
 using SharpEmu.HLE;
 using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Tests.Agc;
 using System.Runtime.InteropServices;
 using Xunit;
+using static Iced.Intel.AssemblerRegisters;
 
 namespace SharpEmu.Libs.Tests.Cpu;
 
@@ -28,8 +30,211 @@ public sealed unsafe class AgcPacketStubTests
         {
             "pFLArOT53+w", "LHFXRrlTPD8", "w4-d0n60hdo", "-HOOCn0JY48", "ZvwO9euwYzc", "hvUfkUIQcOE", "tSBxhAPyytQ",
             "8N2tmT3jmC8", "GIIW2J37e70", "l4fM9K-Lyks", "Yw0jKSqop+E", "B+aG9DUnTKA", "q88lQ+GP5Yk", "k3GhuSNmBLU",
-            IndexIndirectNid, DrawIndirectNid,
+            IndexIndirectNid, DrawIndirectNid, "RmaJwLtc8rY", "j3EtxFkSIhQ", "CtB+A9-VxO0",
         }.Select(nid => new object[] { nid });
+
+    public static IEnumerable<object[]> BuilderNids() =>
+        new[]
+        {
+            "LtTouSCZjHM", "wr23dPKyWc0", "aJf+j5yntiU", "cFazmnXpJOE", "VmW0Tdpy420", "htn36gPnBk4",
+            "57labkp+rSQ", "KT-hTp-Ch14", "i1jyy49AjXU", "eZ4+17OQz4Q", "qj7QZpgr9Uw",
+        }.Select(nid => new object[] { nid });
+
+    private const int BuilderDataOffset = 0xC00;
+    private const int BuilderStackOffset = 0xE00;
+
+    [Theory]
+    [MemberData(nameof(BuilderNids))]
+    public void TheBuilderStubWritesWhatTheExportWritesAndDeclinesWhereTheExportRefuses(string nid)
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        {
+            return;
+        }
+
+        Assert.True(AgcExports.TryGetBuilderStub(nid, out var kind));
+        Assert.True(DirectExecutionBackend.IsAgcStubImport(nid));
+        Assert.True(DirectExecutionBackend.EmitGuestAgcStub(nid, 0x10000).Count <= DirectExecutionBackend.GuestStubAllocationSize);
+        using var harness = new StackArgumentHarness(fallback => DirectExecutionBackend.EmitGuestAgcBuilderStub(kind, fallback));
+        var manager = new ModuleManager();
+        manager.RegisterExports(SharpEmu.Generated.SysAbiExportRegistry.CreateExports(Generation.Gen5));
+        var random = new System.Random(unchecked(StableSeed(nid) ^ 0x3C71));
+        ulong Garbage(int bits) => random.Next(3) == 0 ? (ulong)random.NextInt64() << bits : 0;
+        ulong Small(int limit, int bits) => (ulong)random.Next(limit) | Garbage(bits);
+        ulong Wide() => random.Next(4) switch
+        {
+            0 => 0,
+            1 => (ulong)random.NextInt64(0, 1L << 40) & ~0xFFUL,
+            2 => (ulong)random.NextInt64(0, 1L << 40),
+            _ => (ulong)random.NextInt64() | ((ulong)random.Next(2) << 63),
+        };
+        ulong AcquireSize() => random.Next(6) switch
+        {
+            0 => 0,
+            1 => ulong.MaxValue,
+            2 => (ulong)random.Next(1, 0x400),
+            3 => 1UL << 40,
+            4 => (ulong)random.NextInt64(0, 1L << 41),
+            _ => (ulong)random.NextInt64(),
+        };
+
+        var stubRan = 0;
+        for (var iteration = 0; iteration < 2000; iteration++)
+        {
+            var reserved = (uint)random.Next(3) * 3;
+            var room = random.Next(6) switch
+            {
+                0 => 0x40,
+                1 => 0x44,
+                2 => 0x80,
+                3 => 0x700,
+                4 => 0,
+                _ => -64,
+            };
+            var registers = new ulong[6];
+            var stack = new ulong[6];
+            for (var index = 0; index < 6; index++)
+            {
+                registers[index] = Small(8, 8);
+                stack[index] = Small(8, 8);
+            }
+
+            var dataPointer = false;
+            switch (kind)
+            {
+                case AgcBuilderStub.CbNop:
+                    registers[1] = random.Next(5) switch
+                    {
+                        0 => (ulong)random.Next(0, 4) | Garbage(32),
+                        1 when room >= 0 => AgcExports.BuilderMaximumNopDwords + (ulong)random.Next(2),
+                        _ => (ulong)random.Next(1, 0x60) | Garbage(32),
+                    };
+                    break;
+                case AgcBuilderStub.CbReleaseMem:
+                    registers[1] = (ulong)random.NextInt64();
+                    registers[2] = random.Next(2) == 0 ? Garbage(16) : (ulong)random.NextInt64();
+                    registers[3] = Small(3, 8);
+                    registers[4] = (ulong)random.NextInt64();
+                    registers[5] = random.Next(3) == 0 ? (ulong)random.Next(0, 16) : Wide();
+                    stack[0] = Small(5, 8);
+                    stack[1] = (ulong)random.NextInt64();
+                    stack[2] = random.Next(3) == 0 ? Small(2, 16) : Garbage(16);
+                    stack[3] = Small(4, 16);
+                    stack[4] = Small(8, 8);
+                    stack[5] = (ulong)random.NextInt64();
+                    break;
+                case AgcBuilderStub.DcbEventWrite:
+                case AgcBuilderStub.AcbEventWrite:
+                    registers[1] = random.Next(4) == 0 ? 0x38 + (ulong)random.Next(2) | Garbage(8) : Small(0x48, 8);
+                    registers[2] = Wide();
+                    break;
+                case AgcBuilderStub.DcbWaitRegMem:
+                    registers[1] = Small(3, 8);
+                    registers[2] = Small(9, 8);
+                    registers[3] = (ulong)(random.Next(3) == 0 ? random.Next(6) : new[] { 0, 1, 4 }[random.Next(3)]) | Garbage(8);
+                    registers[4] = Small(5, 8);
+                    registers[5] = Wide();
+                    stack[0] = (ulong)random.NextInt64();
+                    stack[1] = (ulong)random.NextInt64();
+                    stack[2] = (ulong)random.NextInt64();
+                    break;
+                case AgcBuilderStub.AcbWaitRegMem:
+                    registers[1] = Small(3, 8);
+                    registers[2] = Small(9, 8);
+                    registers[3] = Small(5, 8);
+                    registers[4] = Wide();
+                    registers[5] = (ulong)random.NextInt64();
+                    stack[0] = (ulong)random.NextInt64();
+                    stack[1] = (ulong)random.NextInt64();
+                    break;
+                case AgcBuilderStub.DcbAcquireMem:
+                    registers[1] = Small(3, 8);
+                    registers[2] = (ulong)random.NextInt64();
+                    registers[3] = (ulong)random.NextInt64();
+                    registers[4] = Wide();
+                    registers[5] = AcquireSize();
+                    stack[0] = (ulong)random.NextInt64();
+                    break;
+                case AgcBuilderStub.AcbAcquireMem:
+                    registers[1] = (ulong)random.NextInt64();
+                    registers[2] = Wide();
+                    registers[3] = AcquireSize();
+                    registers[4] = (ulong)random.NextInt64();
+                    break;
+                case AgcBuilderStub.WriteData:
+                    registers[1] = (ulong)random.NextInt64();
+                    registers[2] = (ulong)random.NextInt64();
+                    registers[3] = (ulong)random.NextInt64();
+                    dataPointer = random.Next(12) != 0;
+                    registers[4] = random.Next(2) == 0 ? 0 : (ulong)random.Next(1, 0x10000);
+                    registers[5] = random.Next(8) == 0
+                        ? AgcExports.BuilderWriteDataMaximumDwords + (ulong)random.Next(1, 3) | Garbage(32)
+                        : (ulong)random.Next(0, 41) | Garbage(32);
+                    stack[0] = (ulong)random.NextInt64();
+                    stack[1] = (ulong)random.NextInt64();
+                    break;
+                case AgcBuilderStub.ContextState:
+                    registers[1] = (ulong)random.Next(6) | Garbage(32);
+                    break;
+            }
+
+            var nullBuffer = random.Next(25) == 0;
+            using var managedBlock = new Block();
+            using var stubBlock = new Block();
+            managedBlock.Reset(reserved, room, random.Next(1 << 30));
+            for (var index = 0; index < stack.Length; index++)
+            {
+                *(ulong*)(managedBlock.Pointer + BuilderStackOffset + 8 + index * 8) = stack[index];
+            }
+
+            stubBlock.Reset(reserved, room, 0);
+            stubBlock.CopyFrom(managedBlock);
+
+            var context = new CpuContext(new RawMemory(managedBlock), Generation.Gen5);
+            context[CpuRegister.Rdi] = nullBuffer ? 0UL : (ulong)managedBlock.Pointer;
+            context[CpuRegister.Rsi] = registers[1];
+            context[CpuRegister.Rdx] = registers[2];
+            context[CpuRegister.Rcx] = registers[3];
+            context[CpuRegister.R8] = dataPointer ? (ulong)(managedBlock.Pointer + BuilderDataOffset) : registers[4];
+            context[CpuRegister.R9] = registers[5];
+            context[CpuRegister.Rsp] = (ulong)(managedBlock.Pointer + BuilderStackOffset);
+            managedBlock.Rebase();
+            var previousScheduler = GuestThreadExecution.Scheduler;
+            GuestThreadExecution.Scheduler = null;
+            try
+            {
+                manager.Dispatch(nid, context);
+            }
+            finally
+            {
+                GuestThreadExecution.Scheduler = previousScheduler;
+            }
+
+            var exportBuilt = !nullBuffer && context[CpuRegister.Rax] != 0;
+            stubBlock.Rebase();
+            var pristine = stubBlock.Normalized();
+            registers[0] = nullBuffer ? 0UL : (ulong)stubBlock.Pointer;
+            if (dataPointer)
+            {
+                registers[4] = (ulong)(stubBlock.Pointer + BuilderDataOffset);
+            }
+
+            var stubRax = harness.Call(registers, stack);
+            if (stubRax == Sentinel)
+            {
+                Assert.False(exportBuilt, $"{nid}: the stub declined (room={room} reserved={reserved}) where the export built the packet");
+                Assert.Equal(pristine, stubBlock.Normalized());
+                continue;
+            }
+
+            stubRan++;
+            Assert.True(exportBuilt, $"{nid}: the stub built a packet where the export refused (room={room} reserved={reserved})");
+            Assert.Equal(context[CpuRegister.Rax] - (ulong)managedBlock.Pointer, stubRax - (ulong)stubBlock.Pointer);
+            Assert.Equal(managedBlock.Normalized(), stubBlock.Normalized());
+        }
+
+        Assert.True(stubRan > 100, $"{nid}: the stub took the fast path only {stubRan} times");
+    }
 
     // sceAgcDcbDrawIndexIndirect / sceAgcDcbDrawIndirect: rdx is a draw modifier whose slots the stub decodes.
     private const string IndexIndirectNid = "t1vNu082-jM";
@@ -150,6 +355,94 @@ public sealed unsafe class AgcPacketStubTests
         }
 
         Assert.True(stubRan > 100, $"{nid}: the stub took the fast path only {stubRan} times");
+    }
+
+    [Fact]
+    public void TheInterpolantMappingStubWritesTheTableTheExportWrites()
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        {
+            return;
+        }
+
+        const string Nid = "HV4j+E0MBHE";
+        const int Table = 0x100;
+        const int PixelHeader = 0x300;
+        const int GeometryHeader = 0x380;
+        const int Inputs = 0x400;
+        const int Outputs = 0x500;
+        Assert.True(DirectExecutionBackend.IsAgcStubImport(Nid));
+        Assert.True(DirectExecutionBackend.EmitGuestAgcStub(Nid, 0x10000).Count <= DirectExecutionBackend.GuestStubAllocationSize);
+        using var harness = new GuestStubTests.GuestStubHarness(fallback => DirectExecutionBackend.EmitGuestAgcStub(Nid, fallback));
+        var manager = new ModuleManager();
+        manager.RegisterExports(SharpEmu.Generated.SysAbiExportRegistry.CreateExports(Generation.Gen5));
+        var random = new System.Random(0x1E7A);
+        var stubRan = 0;
+        for (var iteration = 0; iteration < 3000; iteration++)
+        {
+            var inputCount = random.Next(4) == 0 ? (uint)random.Next(0, 3) : (uint)random.Next(1, 41);
+            var outputCount = (ushort)random.Next(0, 64);
+            var pixel = random.Next(12) != 0;
+            var geometry = random.Next(12) != 0;
+            var inputsNull = random.Next(12) == 0;
+            var outputsNull = random.Next(12) == 0;
+            uint Word() => ((uint)random.Next() << 8 & 0xFFFF_FF00u) | (uint)random.Next(0, 24);
+            using var managedBlock = new Block();
+            using var stubBlock = new Block();
+            managedBlock.Reset(0, 0, random.Next(1 << 30));
+            stubBlock.Reset(0, 0, 0);
+            stubBlock.CopyFrom(managedBlock);
+            for (var index = 0; index < 48; index++)
+            {
+                var inputWord = Word();
+                var outputWord = Word();
+                foreach (var block in new[] { managedBlock, stubBlock })
+                {
+                    *(uint*)(block.Pointer + Inputs + index * 4) = inputWord;
+                    *(uint*)(block.Pointer + Outputs + index * 4) = outputWord;
+                }
+            }
+
+            foreach (var block in new[] { managedBlock, stubBlock })
+            {
+                *(ulong*)(block.Pointer + PixelHeader + AgcExports.InterpolantStubInputsOffset) = inputsNull ? 0 : (ulong)(block.Pointer + Inputs);
+                *(uint*)(block.Pointer + PixelHeader + AgcExports.InterpolantStubInputCountOffset) = inputCount;
+                *(ulong*)(block.Pointer + GeometryHeader + AgcExports.InterpolantStubOutputsOffset) = outputsNull ? 0 : (ulong)(block.Pointer + Outputs);
+                *(ushort*)(block.Pointer + GeometryHeader + AgcExports.InterpolantStubOutputCountOffset) = Math.Min(outputCount, (ushort)48);
+            }
+
+            var context = new CpuContext(new RawMemory(managedBlock), Generation.Gen5);
+            context[CpuRegister.Rdi] = (ulong)(managedBlock.Pointer + Table);
+            context[CpuRegister.Rsi] = geometry ? (ulong)(managedBlock.Pointer + GeometryHeader) : 0;
+            context[CpuRegister.Rdx] = pixel ? (ulong)(managedBlock.Pointer + PixelHeader) : 0;
+            manager.Dispatch(Nid, context);
+            var managedResult = context[CpuRegister.Rax];
+            var pristine = new ReadOnlySpan<byte>(stubBlock.Pointer, BlockBytes).ToArray();
+            var stubResult = harness.Call(
+                (ulong)(stubBlock.Pointer + Table),
+                geometry ? (ulong)(stubBlock.Pointer + GeometryHeader) : 0,
+                pixel ? (ulong)(stubBlock.Pointer + PixelHeader) : 0,
+                0,
+                0);
+            var stubBytes = new ReadOnlySpan<byte>(stubBlock.Pointer, BlockBytes).ToArray();
+            if (stubResult == Sentinel)
+            {
+                Assert.NotEqual(0UL, managedResult);
+                Assert.Equal(pristine, stubBytes);
+                continue;
+            }
+
+            stubRan++;
+            Assert.Equal(0UL, managedResult);
+            Assert.Equal(0UL, stubResult);
+            Assert.Equal(
+                new ReadOnlySpan<byte>(managedBlock.Pointer + Table, 256).ToArray(),
+                new ReadOnlySpan<byte>(stubBlock.Pointer + Table, 256).ToArray());
+            Assert.Equal(pristine.AsSpan(0, Table).ToArray(), stubBytes.AsSpan(0, Table).ToArray());
+            Assert.Equal(pristine.AsSpan(Table + 256).ToArray(), stubBytes.AsSpan(Table + 256).ToArray());
+        }
+
+        Assert.True(stubRan > 2000, $"the stub took the fast path only {stubRan} times");
     }
 
     private const int ValuesOffset = 0xC00;
@@ -991,5 +1284,84 @@ public sealed unsafe class AgcPacketStubTests
                 _page[offset + i] = code[i];
             }
         }
+    }
+
+    internal sealed class StackArgumentHarness : IDisposable
+    {
+        private const int PageBytes = 0x2000;
+        private const int StubOffset = 0x200;
+        private const int AdapterOffset = 0x1800;
+        private readonly byte* _page;
+        private readonly delegate* unmanaged<ulong*, ulong> _entry;
+
+        public StackArgumentHarness(Func<nint, List<byte>> emit)
+        {
+            _page = (byte*)HostMemory.Alloc(null, PageBytes, HostMemory.MEM_COMMIT | HostMemory.MEM_RESERVE, HostMemory.PAGE_EXECUTE_READWRITE);
+            Assert.True(_page != null);
+            _page[0x100] = 0x48;
+            _page[0x101] = 0xB8;
+            *(ulong*)(_page + 0x102) = Sentinel;
+            _page[0x10A] = 0xC3;
+            var stub = emit((nint)(_page + 0x100));
+            Assert.True(StubOffset + stub.Count <= AdapterOffset);
+            for (var i = 0; i < stub.Count; i++)
+            {
+                _page[StubOffset + i] = stub[i];
+            }
+
+            var a = new Assembler(64);
+            a.push(rdi);
+            a.push(rsi);
+            a.push(rbx);
+            a.mov(rbx, OperatingSystem.IsWindows() ? rcx : rdi);
+            a.sub(rsp, 64);
+            for (var index = 0; index < 6; index++)
+            {
+                a.mov(rax, __qword_ptr[rbx + 48 + index * 8]);
+                a.mov(__qword_ptr[rsp + index * 8], rax);
+            }
+
+            var registers = new[]
+            {
+                rdi, rsi, rdx,
+                rcx, r8, r9,
+            };
+            for (var index = 0; index < registers.Length; index++)
+            {
+                a.mov(registers[index], __qword_ptr[rbx + index * 8]);
+            }
+
+            a.mov(rax, (ulong)(_page + StubOffset));
+            a.call(rax);
+            a.add(rsp, 64);
+            a.pop(rbx);
+            a.pop(rsi);
+            a.pop(rdi);
+            a.ret();
+            var adapter = DirectExecutionBackend.AssembleGuestStub(a);
+            Assert.True(AdapterOffset + adapter.Count <= PageBytes);
+            for (var i = 0; i < adapter.Count; i++)
+            {
+                _page[AdapterOffset + i] = adapter[i];
+            }
+
+            Assert.True(HostMemory.Protect(_page, PageBytes, HostMemory.PAGE_EXECUTE_READ, out _));
+            HostMemory.FlushInstructionCache(_page, PageBytes);
+            _entry = (delegate* unmanaged<ulong*, ulong>)(_page + AdapterOffset);
+        }
+
+        public ulong Call(ulong[] registers, ulong[] stack)
+        {
+            var arguments = stackalloc ulong[12];
+            for (var index = 0; index < 6; index++)
+            {
+                arguments[index] = registers[index];
+                arguments[6 + index] = stack[index];
+            }
+
+            return _entry(arguments);
+        }
+
+        public void Dispose() => HostMemory.Free(_page, 0, HostMemory.MEM_RELEASE);
     }
 }

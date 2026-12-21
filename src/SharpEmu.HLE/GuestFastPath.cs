@@ -75,6 +75,7 @@ public static unsafe class GuestFastPath
     private static readonly object BlocksGate = new();
 
     private static Action<nint>? _publishBlock;
+    private static Func<ulong, ulong>? _threadIdOf;
     private static volatile bool _enabled;
 
     [ThreadStatic]
@@ -82,6 +83,9 @@ public static unsafe class GuestFastPath
 
     [ThreadStatic]
     private static ulong _hostThreadHandle;
+
+    [ThreadStatic]
+    private static ulong _hostThreadId;
 
     [ThreadStatic]
     private static ulong _cachedTableHandle;
@@ -112,8 +116,17 @@ public static unsafe class GuestFastPath
 
         if (_hostThreadHandle != 0)
         {
-            BindHostThread(_hostThreadHandle);
+            BindHostThread(_hostThreadHandle, _hostThreadId);
         }
+    }
+
+    public static void UseThreadIds(Func<ulong, ulong> threadIdOf) =>
+        _threadIdOf = threadIdOf ?? throw new ArgumentNullException(nameof(threadIdOf));
+
+    private static void ClearIdentity(nint block)
+    {
+        *(ulong*)(block + BlockOwnerHandleOffset) = 0;
+        *(ulong*)(block + BlockThreadUniqueIdOffset) = 0;
     }
 
     /// <summary>Disarms every stub by clearing the calling thread's block; used by tests.</summary>
@@ -124,9 +137,8 @@ public static unsafe class GuestFastPath
         if (block != 0)
         {
             *(ulong*)(block + BlockSelfHandleOffset) = 0;
-            *(ulong*)(block + BlockThreadUniqueIdOffset) = 0;
-            *(ulong*)(block + BlockOwnerHandleOffset) = 0;
             *(nint*)(block + BlockTlsValuesOffset) = 0;
+            ClearIdentity(block);
         }
     }
 
@@ -152,10 +164,10 @@ public static unsafe class GuestFastPath
         // Clear the self handle first so a stub can never answer with a handle
         // that no longer owns this host thread.
         *(ulong*)(block + BlockSelfHandleOffset) = 0;
-        *(ulong*)(block + BlockThreadUniqueIdOffset) = 0;
-        *(ulong*)(block + BlockOwnerHandleOffset) = 0;
+        ClearIdentity(block);
         var tlsHandle = guestThreadHandle != 0 ? guestThreadHandle : _hostThreadHandle;
         *(nint*)(block + BlockTlsValuesOffset) = tlsHandle == 0 ? 0 : GetOrCreateTable(tlsHandle);
+        *(ulong*)(block + BlockThreadUniqueIdOffset) = guestThreadHandle != 0 ? _threadIdOf?.Invoke(guestThreadHandle) ?? 0 : _hostThreadId;
         *(ulong*)(block + BlockOwnerHandleOffset) = tlsHandle;
         *(ulong*)(block + BlockSelfHandleOffset) = guestThreadHandle;
     }
@@ -166,7 +178,7 @@ public static unsafe class GuestFastPath
     /// pthread_getspecific can be answered on threads the guest scheduler does
     /// not own (the primary execution thread among them).
     /// </summary>
-    public static void BindHostThread(ulong hostThreadHandle)
+    public static void BindHostThread(ulong hostThreadHandle, ulong hostThreadId)
     {
         if (hostThreadHandle == 0)
         {
@@ -174,6 +186,7 @@ public static unsafe class GuestFastPath
         }
 
         _hostThreadHandle = hostThreadHandle;
+        _hostThreadId = hostThreadId;
         if (!_enabled)
         {
             return;
@@ -186,12 +199,9 @@ public static unsafe class GuestFastPath
             return;
         }
 
-        if (*(ulong*)(block + BlockOwnerHandleOffset) != hostThreadHandle)
-        {
-            *(ulong*)(block + BlockThreadUniqueIdOffset) = 0;
-        }
-
+        ClearIdentity(block);
         *(nint*)(block + BlockTlsValuesOffset) = GetOrCreateTable(hostThreadHandle);
+        *(ulong*)(block + BlockThreadUniqueIdOffset) = hostThreadId;
         *(ulong*)(block + BlockOwnerHandleOffset) = hostThreadHandle;
     }
 
@@ -213,13 +223,13 @@ public static unsafe class GuestFastPath
     public static void UnbindCurrentThread()
     {
         _hostThreadHandle = 0;
+        _hostThreadId = 0;
         var block = _block;
         if (block != 0)
         {
             *(ulong*)(block + BlockSelfHandleOffset) = 0;
-            *(ulong*)(block + BlockThreadUniqueIdOffset) = 0;
-            *(ulong*)(block + BlockOwnerHandleOffset) = 0;
             *(nint*)(block + BlockTlsValuesOffset) = 0;
+            ClearIdentity(block);
         }
     }
 
@@ -427,6 +437,11 @@ public static unsafe class GuestFastPath
         }
 
         var block = _block;
+        if (block != 0 && *(ulong*)(block + BlockOwnerHandleOffset) == threadHandle)
+        {
+            ClearIdentity(block);
+        }
+
         if (block != 0 && *(ulong*)(block + BlockSelfHandleOffset) == threadHandle)
         {
             *(ulong*)(block + BlockSelfHandleOffset) = 0;

@@ -1,6 +1,8 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.Libs.Gpu.GpuCommands;
+
 namespace SharpEmu.Libs.Agc;
 
 /// <summary>The x86-64 register encodings an <see cref="AgcPacketStubPart"/> may read (SysV integer arguments 2-5).</summary>
@@ -157,7 +159,79 @@ public static partial class AgcExports
             Const(Pm4(5, ItDispatchDirect, 0)), Arg(AgcStubRegister.Rsi), Arg(AgcStubRegister.Rdx), Arg(AgcStubRegister.Rcx),
             Arg(AgcStubRegister.R8, 0, 0xA038u, 0, 0x41u),
         ]),
+        ["RmaJwLtc8rY"] = new(4, 0,
+        [
+            Arg(AgcStubRegister.Rsi, 0, 0x7FFF_FFFFu, 1, Pm4(4, ItSetBase, 0)), Const(1),
+            Arg(AgcStubRegister.Rdx, 0, ~7u), Arg(AgcStubRegister.Rdx, 32),
+        ]),
+        ["j3EtxFkSIhQ"] = new(4, 0,
+        [
+            Const(Pm4(4, ItDispatchIndirect, 0)), Arg(AgcStubRegister.Rsi), Arg(AgcStubRegister.Rsi, 32),
+            Arg(AgcStubRegister.Rdx, 0, 0xA038u, 0, 0x41u),
+        ]),
+        ["CtB+A9-VxO0"] = new(3, 0,
+            [Const(Pm4(3, ItDispatchIndirect, 0)), Arg(AgcStubRegister.Rsi), Arg(AgcStubRegister.Rdx, 0, 0xA038u, 0, 0x41u)]),
     };
+
+    private static readonly Dictionary<string, AgcBuilderStub> BuilderStubs = new()
+    {
+        ["LtTouSCZjHM"] = AgcBuilderStub.CbNop,
+        ["wr23dPKyWc0"] = AgcBuilderStub.CbReleaseMem,
+        ["aJf+j5yntiU"] = AgcBuilderStub.DcbEventWrite,
+        ["cFazmnXpJOE"] = AgcBuilderStub.AcbEventWrite,
+        ["VmW0Tdpy420"] = AgcBuilderStub.DcbWaitRegMem,
+        ["htn36gPnBk4"] = AgcBuilderStub.AcbWaitRegMem,
+        ["57labkp+rSQ"] = AgcBuilderStub.DcbAcquireMem,
+        ["KT-hTp-Ch14"] = AgcBuilderStub.AcbAcquireMem,
+        ["i1jyy49AjXU"] = AgcBuilderStub.WriteData,
+        ["eZ4+17OQz4Q"] = AgcBuilderStub.WriteData,
+        ["qj7QZpgr9Uw"] = AgcBuilderStub.ContextState,
+        ["HV4j+E0MBHE"] = AgcBuilderStub.InterpolantMapping,
+    };
+
+    internal const uint InterpolantStubFirstRegister = SpiPsInputCntl0;
+    internal const int InterpolantStubRegisters = InterpolantRegisterCount;
+    internal const int InterpolantStubInputsOffset = (int)ShaderInputSemanticsOffset;
+    internal const int InterpolantStubInputCountOffset = (int)ShaderNumInputSemanticsOffset;
+    internal const int InterpolantStubOutputsOffset = (int)ShaderOutputSemanticsOffset;
+    internal const int InterpolantStubOutputCountOffset = (int)ShaderNumOutputSemanticsOffset;
+
+    public static bool TryGetBuilderStub(string nid, out AgcBuilderStub kind) =>
+        BuilderStubs.TryGetValue(nid, out kind);
+
+    internal const uint BuilderMaximumNopDwords = MaximumNopDwords;
+    internal const uint BuilderType2Filler = Type2FillerHeader;
+    internal static readonly uint BuilderNopHeader = Pm4(2, ItNop, RZero);
+    internal static readonly uint BuilderReleaseMemHeader = Pm4(8, ItNop, RReleaseMem);
+    internal static readonly uint BuilderEventWriteHeader = Pm4(2, ItEventWrite, 0);
+    internal static readonly uint BuilderEventWriteAddressHeader = Pm4(4, ItEventWrite, 0);
+    internal static readonly uint BuilderWaitMem32Header = Pm4(7, ItNop, RWaitMem32);
+    internal static readonly uint BuilderWaitMem64Header = Pm4(9, ItNop, RWaitMem64);
+    internal static readonly uint BuilderWaitPadHeader = Pm4(WaitOnAddressPadDwords, ItNop, RZero);
+    internal const uint BuilderWaitPadDwords = WaitOnAddressPadDwords;
+    internal static readonly uint BuilderAcquireMemHeader = Pm4(8, ItNop, RAcquireMem);
+    internal static readonly uint BuilderWriteDataHeader = Pm4(2, ItNop, RWriteData);
+    internal const uint BuilderWriteDataMaximumDwords = 0x3FFD;
+
+    internal static uint[] BuilderContextStateDwords(ContextStateOperation operation)
+    {
+        uint[] sizes = operation switch
+        {
+            ContextStateOperation.Clear => [5],
+            ContextStateOperation.Push => [5, 8, 9, 3, 2],
+            ContextStateOperation.Pop => [3, 5, 8, 9, 2],
+            _ => [5, 8, 9, 3, 2, 5],
+        };
+        var dwords = new uint[sizes.Sum(size => (int)size)];
+        var offset = 0;
+        foreach (var size in sizes)
+        {
+            dwords[offset] = Pm4(size, PacketOpcode.Nop, offset == 0 ? PacketCustomCode.ContextState : 0);
+            offset += (int)size;
+        }
+
+        return dwords;
+    }
 
     /// <summary>The packet stub for a builder import, when it has one.</summary>
     public static bool TryGetPacketStubSpec(string nid, out AgcPacketStubSpec spec) =>
@@ -264,6 +338,21 @@ public static partial class AgcExports
                 return false;
         }
     }
+}
+
+public enum AgcBuilderStub : byte
+{
+    CbNop,
+    CbReleaseMem,
+    DcbEventWrite,
+    AcbEventWrite,
+    DcbWaitRegMem,
+    AcbWaitRegMem,
+    DcbAcquireMem,
+    AcbAcquireMem,
+    WriteData,
+    ContextState,
+    InterpolantMapping,
 }
 
 public enum AgcVariablePacketStub

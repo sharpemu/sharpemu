@@ -32,6 +32,7 @@ internal sealed class GuestWriteReservations
     private Claim _directClaim;
     private long _directId;
     private int _sleepers;
+    private readonly List<(ulong Start, ulong End)> _waiting = [];
     private long _nextClaim;
     private long _nextCpuAttempt;
 
@@ -368,6 +369,7 @@ internal sealed class GuestWriteReservations
         if (ReservedOverlap(start, end) || (cpu && GpuOverlap(start, end, thread)))
         {
             Interlocked.Increment(ref _sleepers);
+            _waiting.Add((start, end));
             try
             {
                 // Pair the waiter publication with direct retirement. Either it will pulse us
@@ -375,7 +377,12 @@ internal sealed class GuestWriteReservations
                 if (ReservedOverlap(start, end) || (cpu && GpuOverlap(start, end, thread)))
                     Monitor.Wait(_gate, 10);
             }
-            finally { Interlocked.Decrement(ref _sleepers); }
+            finally
+            {
+                _waiting.Remove((start, end));
+                Interlocked.Decrement(ref _sleepers);
+            }
+
             return;
         }
 
@@ -586,8 +593,8 @@ internal sealed class GuestWriteReservations
                 {
                     AddLockedReserved(attempt.Start, attempt.End, -1);
                     t_lockedReserved?.Remove(this);
+                    PulseWaiters(attempt.Start, attempt.End);
                 }
-                Monitor.PulseAll(_gate);
                 return;
             }
         }
@@ -597,11 +604,12 @@ internal sealed class GuestWriteReservations
     {
         // The negative id holds the range stable until its slot counts are released.
         if (Interlocked.CompareExchange(ref _directId, -id, id) != id) return;
-        var walk = new SlotWalk(_directClaim.Start, _directClaim.End);
+        var (start, end) = (_directClaim.Start, _directClaim.End);
+        var walk = new SlotWalk(start, end);
         while (walk.Next(out var slot)) Interlocked.Decrement(ref _slots[slot].Claims);
         Interlocked.Exchange(ref _directId, 0);
         if (Volatile.Read(ref _sleepers) != 0)
-            lock (_gate) Monitor.PulseAll(_gate);
+            lock (_gate) PulseWaiters(start, end);
     }
 
     private void ReleaseGpu(long id)
@@ -618,6 +626,18 @@ internal sealed class GuestWriteReservations
                 {
                     Interlocked.Decrement(ref _slots[slot].Claims);
                 }
+                PulseWaiters(claim.Start, claim.End);
+                return;
+            }
+        }
+    }
+
+    private void PulseWaiters(ulong start, ulong end)
+    {
+        foreach (var (waitStart, waitEnd) in _waiting)
+        {
+            if (Overlaps(start, end, waitStart, waitEnd))
+            {
                 Monitor.PulseAll(_gate);
                 return;
             }

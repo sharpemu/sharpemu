@@ -39,6 +39,20 @@ internal static unsafe partial class HostHighResolutionSleep
         while (Stopwatch.GetTimestamp() < deadline);
     }
 
+    public static void YieldMicroseconds(ulong microseconds)
+    {
+        var ticks = (long)Math.Min(microseconds, 1_000_000UL) * Stopwatch.Frequency / 1_000_000;
+        var deadline = Stopwatch.GetTimestamp() + Math.Max(ticks, 1);
+        do
+        {
+            if (!Thread.Yield())
+            {
+                Thread.SpinWait(8);
+            }
+        }
+        while (Stopwatch.GetTimestamp() < deadline);
+    }
+
     public static void SleepMicroseconds(ulong microseconds) =>
         Sleep100ns(microseconds > long.MaxValue / 10 ? long.MaxValue : (long)microseconds * 10, allowSpinning: true);
 

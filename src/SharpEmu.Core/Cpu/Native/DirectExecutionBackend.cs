@@ -2272,6 +2272,9 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 		return true;
 	}
 
+	private static readonly bool MappedTransferTargetCheck =
+		Environment.GetEnvironmentVariable("SHARPEMU_MAPPED_TRANSFER_TARGET_CHECK") != "0";
+
 	internal static bool TryValidateGuestContextTransferTarget(
 		ICpuMemory memory,
 		in GuestCpuContinuation target,
@@ -2284,7 +2287,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 		}
 
 		Span<byte> ripProbe = stackalloc byte[1];
-		if (!memory.TryRead(target.Rip, ripProbe))
+		if (!(MappedTransferTargetCheck && memory.CanRead(target.Rip, 1)) && !memory.TryRead(target.Rip, ripProbe))
 		{
 			error =
 				$"guest context transfer target rip=0x{target.Rip:X16} is not mapped guest memory " +

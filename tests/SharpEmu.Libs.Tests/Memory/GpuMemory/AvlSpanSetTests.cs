@@ -27,6 +27,31 @@ public sealed class AvlSpanSetTests
         Assert.False(set.PublishedOverlaps(220, 1));
     }
 
+    [Fact]
+    public void EditsBetweenPublicationsReuseTheNodesTheyMade()
+    {
+        var set = new AvlSpanSet();
+        for (ulong span = 0; span < 256; span++) set.Add(span * 0x2000, 0x1000);
+        set.PublishChanges();
+        void Churn(int count)
+        {
+            for (var index = 0; index < count; index++)
+            {
+                var address = (ulong)(index % 256) * 0x2000 + 0x1800;
+                set.Add(address, 0x100);
+                set.Remove(address, 0x100);
+            }
+        }
+
+        var allocated = AllocationMeasurement.SteadyState(() => Churn(256), () => Churn(256));
+
+        Assert.True(allocated < 256 * 2 * 64, FormattableString.Invariant($"allocated={allocated}"));
+        Assert.False(set.PublishedOverlaps(0x1800, 0x100));
+        Assert.True(set.PublishedOverlaps(0x2000 * 255, 1));
+        Assert.True(set.Contains(0x2000 * 255, 0x1000));
+        Assert.False(set.Overlaps(0x1800, 0x100));
+    }
+
     // A snapshot built from the last one's spans outside the changed extent holds exactly the set's spans, after single and
     // batched changes, merges, splits and clears.
     [Theory]

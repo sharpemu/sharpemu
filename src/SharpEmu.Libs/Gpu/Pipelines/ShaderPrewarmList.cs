@@ -432,6 +432,9 @@ internal sealed partial class ShaderPrewarmList : IDisposable
     private readonly List<(ulong Identity, GraphicsPrewarmRecord Record)> _loadedGraphics = [];
     private readonly ConcurrentDictionary<ulong, ulong> _stageByModule = new();
     private bool _failed;
+    private bool _keepsPipelineRecords = true;
+
+    internal static bool PipelineKeysOnly { get; set; } = Environment.GetEnvironmentVariable("SHARPEMU_PREWARM_PIPELINE_KEYS_ONLY") != "0";
 
     private ShaderPrewarmList(FileStream file, FileStream extension, string stampPath, string progressPath, string extensionProgressPath)
     {
@@ -449,6 +452,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
     public int LoadedComputeCount => _loadedComputes.Count;
     public int LoadedPixelCount => _loadedPixels.Count;
     public int LoadedPipelineCount => _loadedGraphics.Count;
+    internal int LoadedStageCount => _loadedStages.Count;
     public string StampPath => _stampPath;
 
     // The main list's coverage; with pipelines also the pipeline file's, for a prewarm that builds whole pipelines.
@@ -459,7 +463,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
     public static string CacheStamp(string coverageStamp, ReadOnlySpan<byte> cache) =>
         $"{coverageStamp}|cache-v1|{Convert.ToHexString(SHA256.HashData(cache))}";
 
-    public static ShaderPrewarmList? Open(string directory)
+    public static ShaderPrewarmList? Open(string directory, bool buildsWholePipelines = true)
     {
         try
         {
@@ -478,7 +482,10 @@ internal sealed partial class ShaderPrewarmList : IDisposable
             }
 
             var list = new ShaderPrewarmList(file, extension, Path.Combine(directory, StampFileName), Path.Combine(directory, ProgressFileName),
-                Path.Combine(directory, ExtensionProgressFileName));
+                Path.Combine(directory, ExtensionProgressFileName))
+            {
+                _keepsPipelineRecords = buildsWholePipelines || !PipelineKeysOnly,
+            };
             try
             {
                 list.Load();
@@ -1116,7 +1123,11 @@ internal sealed partial class ShaderPrewarmList : IDisposable
                 {
                     var code = DeserializeCode(payload);
                     _graphicsCodes.Add(code.Key);
-                    _loadedGraphicsCodes[code.Key] = code;
+                    if (_keepsPipelineRecords)
+                    {
+                        _loadedGraphicsCodes[code.Key] = code;
+                    }
+
                     return true;
                 }
 
@@ -1126,7 +1137,11 @@ internal sealed partial class ShaderPrewarmList : IDisposable
                     if (_stages.Add(identity))
                     {
                         var stage = DeserializeStage(payload);
-                        _loadedStages[identity] = stage;
+                        if (_keepsPipelineRecords)
+                        {
+                            _loadedStages[identity] = stage;
+                        }
+
                         NoteHeapRecords(stage.PreferHeapRecords, stage.CodeKey.Hash, stage.CodeKey.CodeSize, stage.CodeKey.ContinuationAddressOffset);
                     }
 
@@ -1136,7 +1151,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
                 case GraphicsKind:
                 {
                     var identity = XxHash3.HashToUInt64(payload);
-                    if (_graphics.Add(identity))
+                    if (_graphics.Add(identity) && _keepsPipelineRecords)
                     {
                         _loadedGraphics.Add((identity, DeserializeGraphics(payload)));
                     }

@@ -81,7 +81,7 @@ public static partial class AgcExports
 
             var block = commandLength >= 512 ? new SubmittedTableBlock(commandAddress, commandLength) : null;
             var registerTables = CaptureSubmittedTables(ctx, commandAddress, commandBytes.AsSpan(0, commandLength), block);
-            var snapshots = CaptureSubmittedGeometry(ctx, gpuState, commandAddress, dwordCount, commandBytes, block);
+            var snapshots = CaptureOrDeferSubmittedGeometry(ctx, gpuState, commandAddress, dwordCount, commandBytes.AsSpan(0, commandLength), commandBytes, block);
             SubmissionFlowProfile.RecordGuest(SubmissionFlowProfile.EventKind.GeometryCaptureFinished,
                 0, gpuState.SubmissionSequence + 1, commandAddress, dwordCount);
             if (profileEnabled)
@@ -202,15 +202,27 @@ public static partial class AgcExports
             }
 
             // Match the next interpreter reset. Keep the persistent index base and instance count.
-            var capture = gpuState.GeometryCapture;
-            capture.ShRegisters.Clear();
-            capture.IndexSize = 0;
-            capture.IndexBufferCount = 0;
-            capture.IndirectArgsAddress = 0;
+            if (_orderedSuspendReset)
+            {
+                gpuState.Prepass.EnqueueReset(gpuState);
+            }
+            else
+            {
+                DrainDeferredPrepass(gpuState);
+                ResetGeometryCapture(gpuState.GeometryCapture);
+            }
         }
 
         ctx[CpuRegister.Rax] = 0;
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
+    private static void ResetGeometryCapture(SubmittedDcbState capture)
+    {
+        capture.ShRegisters.Clear();
+        capture.IndexSize = 0;
+        capture.IndexBufferCount = 0;
+        capture.IndirectArgsAddress = 0;
     }
 
     public static void WaitForAcceptedCommandStreams() =>
@@ -335,7 +347,7 @@ public static partial class AgcExports
 
                 SubmissionFlowProfile.RecordGuest(SubmissionFlowProfile.EventKind.GeometryCaptureStarted,
                     0, gpuState.SubmissionSequence + 1, commandAddress, dwordCount);
-                var snapshots = CaptureSubmittedGeometry(ctx, gpuState, commandAddress, dwordCount);
+                var snapshots = CaptureOrDeferSubmittedGeometry(ctx, gpuState, commandAddress, dwordCount, default);
                 SubmissionFlowProfile.RecordGuest(SubmissionFlowProfile.EventKind.GeometryCaptureFinished,
                     0, gpuState.SubmissionSequence + 1, commandAddress, dwordCount);
                 if (!TrySubmitCommandStream(

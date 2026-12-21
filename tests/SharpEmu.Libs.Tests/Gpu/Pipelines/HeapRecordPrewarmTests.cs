@@ -306,6 +306,33 @@ public sealed class HeapRecordPrewarmTests : IDisposable
         Assert.False(reloaded.PrefersHeapRecords(code.Hash + 1, code.CodeSize, 0));
     }
 
+    [Fact]
+    public void ADeviceThatBuildsNoWholePipelinesKeepsOnlyTheKeysOfTheirRecords()
+    {
+        var code = Capture(0x57A7);
+        var record = new StagePrewarmRecord
+        {
+            Stage = ShaderStage.Pixel,
+            CodeKey = code.Key,
+            Registered = new RegisteredShader(code.Address, 0, code.CodeSize, 0, 0, 0, 0),
+            Hash = code.Hash,
+            UserDataBase = 0,
+            UserDataCount = 4,
+            PushDataCursor = 0,
+            Options = PixelOptions(),
+            Specialization = new ResourceSpecialization(),
+            PreferHeapRecords = true,
+        };
+        using (var list = Open()) list.RecordStage(code, module: 1, record);
+
+        using var reloaded = ShaderPrewarmList.Open(_directory, buildsWholePipelines: false) ?? throw new InvalidOperationException("The list did not open.");
+        Assert.Equal(0, reloaded.LoadedStageCount);
+        Assert.True(reloaded.PrefersHeapRecords(code.Hash, code.CodeSize, 0));
+        var recorded = Directory.GetFiles(_directory).Sum(static file => new FileInfo(file).Length);
+        reloaded.RecordStage(code, module: 1, record);
+        Assert.Equal(recorded, Directory.GetFiles(_directory).Sum(static file => new FileInfo(file).Length));
+    }
+
     // Draws the material table pixel program once for each table size and returns the host and the error stream. Indexed
     // graphics tables bind exactly the draw's candidates, so each size is its own layout.
     private (PipelineTestGuest Guest, string Log) DrawTables(ShaderPrewarmList list, params uint[] materialCounts)

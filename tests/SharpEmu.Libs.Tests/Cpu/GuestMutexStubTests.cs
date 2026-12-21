@@ -178,7 +178,7 @@ public sealed unsafe class GuestMutexStubTests
     }
 
     [Fact]
-    public void ARecursiveHoldIsReleasedLevelByLevel()
+    public void AHostThreadHoldsARecursiveMutexLevelByLevelInTheStubs()
     {
         if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
         {
@@ -191,18 +191,187 @@ public sealed unsafe class GuestMutexStubTests
             return;
         }
 
-        var self = fixture.BindCurrentThread();
-        var mutex = fixture.CreateMutex(RecursiveType);
-        Assert.Equal(0UL, fixture.Lock.Call(mutex, 0, 0, 0, 0));
-        Assert.Equal(Sentinel, fixture.Lock.Call(mutex, 0, 0, 0, 0));
-        Assert.Equal(0, fixture.Dispatch(MutexLockNid, mutex));
-        Assert.Equal(2, Recursion(mutex));
-        Assert.Equal(Sentinel, fixture.Unlock.Call(mutex, 0, 0, 0, 0));
-        Assert.Equal(0, fixture.Dispatch(MutexUnlockNid, mutex));
-        Assert.Equal(1, Recursion(mutex));
-        Assert.Equal(self, Owner(mutex));
-        Assert.Equal(0UL, fixture.Unlock.Call(mutex, 0, 0, 0, 0));
-        Assert.Equal(0UL, Owner(mutex));
+        Exception? failure = null;
+        GuestFastPath.Enable(block => TlsSetValue(fixture.TlsIndex, block));
+        try
+        {
+            var host = new Thread(() =>
+            {
+                try
+                {
+                    var self = KernelPthreadState.GetCurrentThreadHandle();
+                    var mutex = fixture.CreateMutex(RecursiveType);
+                    Assert.Equal(0UL, fixture.Lock.Call(mutex, 0, 0, 0, 0));
+                    Assert.Equal(self, Owner(mutex));
+                    Assert.Equal(0UL, fixture.Lock.Call(mutex, 0, 0, 0, 0));
+                    Assert.Equal(0, fixture.Dispatch(MutexLockNid, mutex));
+                    Assert.Equal(3, Recursion(mutex));
+                    Assert.Equal(0UL, fixture.Unlock.Call(mutex, 0, 0, 0, 0));
+                    Assert.Equal(0, fixture.Dispatch(MutexUnlockNid, mutex));
+                    Assert.Equal(1, Recursion(mutex));
+                    Assert.Equal(self, Owner(mutex));
+                    Assert.Equal(0UL, fixture.Unlock.Call(mutex, 0, 0, 0, 0));
+                    Assert.Equal(0UL, Owner(mutex));
+                    Assert.Equal(0, Recursion(mutex));
+                    var plain = fixture.CreateMutex();
+                    Assert.Equal(0UL, fixture.Lock.Call(plain, 0, 0, 0, 0));
+                    Assert.Equal(Sentinel, fixture.Lock.Call(plain, 0, 0, 0, 0));
+                    Assert.Equal(0UL, fixture.Unlock.Call(plain, 0, 0, 0, 0));
+                }
+                catch (Exception exception)
+                {
+                    failure = exception;
+                }
+                finally
+                {
+                    GuestFastPath.UnbindCurrentThread();
+                }
+            });
+            host.Start();
+            Assert.True(host.Join(10_000));
+        }
+        finally
+        {
+            GuestFastPath.Disable();
+        }
+
+        Assert.Null(failure);
+    }
+
+    [Theory]
+    [InlineData(DirectExecutionBackend.MutexTrylockStubNid)]
+    [InlineData(DirectExecutionBackend.PosixMutexTrylockStubNid)]
+    public void TheTrylockStubAnswersWhatItsExportAnswers(string nid)
+    {
+        if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        {
+            return;
+        }
+
+        using var fixture = new Fixture();
+        if (!fixture.Usable)
+        {
+            return;
+        }
+
+        var index = Math.Min(fixture.TlsIndex, DirectExecutionBackend.WindowsTlsMaximumSlots - 1);
+        using var trylock = new GuestStubTests.GuestStubHarness(fallback => DirectExecutionBackend.EmitGuestMutexStub(nid, index, fallback));
+        fixture.BindCurrentThread();
+        (ulong Result, ulong Owner, int Recursion) Managed(ulong mutex)
+        {
+            var context = fixture.Context();
+            context[CpuRegister.Rdi] = mutex;
+            fixture.Manager.Dispatch(nid, context);
+            return (context[CpuRegister.Rax], Owner(mutex), Recursion(mutex));
+        }
+
+        (ulong Result, ulong Owner, int Recursion) Stub(ulong mutex) => (trylock.Call(mutex, 0, 0, 0, 0), Owner(mutex), Recursion(mutex));
+
+        foreach (var type in new ulong[] { 0, RecursiveType })
+        {
+            var managedMutex = fixture.CreateMutex(type);
+            var stubMutex = fixture.CreateMutex(type);
+            for (var attempt = 0; attempt < 3; attempt++)
+            {
+                var expected = Managed(managedMutex);
+                var actual = Stub(stubMutex);
+                Assert.NotEqual(Sentinel, actual.Result);
+                Assert.Equal(expected, actual);
+            }
+        }
+
+        var heldManaged = fixture.CreateMutex();
+        var heldStub = fixture.CreateMutex();
+        var locked = new ManualResetEventSlim();
+        var release = new ManualResetEventSlim();
+        var holder = new Thread(() =>
+        {
+            fixture.BindCurrentThread();
+            Assert.Equal(0, fixture.Dispatch(MutexLockNid, heldManaged));
+            Assert.Equal(0, fixture.Dispatch(MutexLockNid, heldStub));
+            locked.Set();
+            release.Wait();
+            Assert.Equal(0, fixture.Dispatch(MutexUnlockNid, heldManaged));
+            Assert.Equal(0, fixture.Dispatch(MutexUnlockNid, heldStub));
+        });
+        holder.Start();
+        Assert.True(locked.Wait(10_000));
+        var otherExpected = Managed(heldManaged);
+        var otherActual = Stub(heldStub);
+        release.Set();
+        Assert.True(holder.Join(10_000));
+        Assert.Equal(otherExpected.Result, otherActual.Result);
+        Assert.NotEqual(0UL, otherActual.Result);
+    }
+
+    [Fact]
+    public void TheThreadIdStubAnswersWhatTheExportAnswersOnHostAndGuestThreads()
+    {
+        if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        {
+            return;
+        }
+
+        using var fixture = new Fixture();
+        if (!fixture.Usable)
+        {
+            return;
+        }
+
+        var index = Math.Min(fixture.TlsIndex, DirectExecutionBackend.WindowsTlsMaximumSlots - 1);
+        using var threadId = new GuestStubTests.GuestStubHarness(fallback => DirectExecutionBackend.EmitGuestPthreadGetthreadidStub(index, fallback));
+        Exception? failure = null;
+        GuestFastPath.Enable(block => TlsSetValue(fixture.TlsIndex, block));
+        try
+        {
+            var host = new Thread(() =>
+            {
+                try
+                {
+                    ulong Managed()
+                    {
+                        var context = fixture.Context();
+                        fixture.Manager.Dispatch(DirectExecutionBackend.PthreadGetthreadidStubNid, context);
+                        return context[CpuRegister.Rax];
+                    }
+
+                    var hostId = Managed();
+                    Assert.Equal(hostId, threadId.Call(0, 0, 0, 0, 0));
+                    var previous = GuestThreadExecution.EnterGuestThread(0x7FFF_1234_5000UL);
+                    try
+                    {
+                        var stubFirst = threadId.Call(0, 0, 0, 0, 0);
+                        var guestId = Managed();
+                        Assert.True(stubFirst == Sentinel || stubFirst == guestId);
+                        Assert.NotEqual(hostId, guestId);
+                        Assert.Equal(guestId, threadId.Call(0, 0, 0, 0, 0));
+                    }
+                    finally
+                    {
+                        GuestThreadExecution.RestoreGuestThread(previous);
+                    }
+
+                    Assert.Equal(hostId, threadId.Call(0, 0, 0, 0, 0));
+                    Assert.Equal(hostId, Managed());
+                }
+                catch (Exception exception)
+                {
+                    failure = exception;
+                }
+                finally
+                {
+                    GuestFastPath.UnbindCurrentThread();
+                }
+            });
+            host.Start();
+            Assert.True(host.Join(10_000));
+        }
+        finally
+        {
+            GuestFastPath.Disable();
+        }
+
+        Assert.Null(failure);
     }
 
     [Fact]

@@ -579,7 +579,7 @@ public static partial class AgcExports
         // wrote garbage into the label the packet was meant to clear.
         if (commandBufferAddress == 0 ||
             dataAddress == 0 ||
-            dwordCount > 0x3FFD)
+            dwordCount > BuilderWriteDataMaximumDwords)
         {
             return ReturnPointer(ctx, 0);
         }

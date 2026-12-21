@@ -56,7 +56,7 @@ public sealed class StagePreparationRetirementTests
         var textureType = typeof(VulkanVideoPresenter).GetNestedType("TextureResource", BindingFlags.NonPublic)!;
         var texture = Activator.CreateInstance(textureType)!;
         Set(texture, "ImageIdentifier", id);
-        Set(texture, "Request", new ImageRequest { Description = image.Description });
+        Call(texture, "ReplaceRequest", new ImageRequest { Description = image.Description });
         var stage = Activator.CreateInstance(hostType.GetNestedType("PreparedStageBindings", BindingFlags.NonPublic)!)!;
         var descriptors = stage.GetType().GetProperty("Descriptors", Members)!.GetValue(stage)!;
         var textures = Array.CreateInstance(textureType, 1);
@@ -138,7 +138,7 @@ public sealed class StagePreparationRetirementTests
         Set(texture, "CachedImage", image);
         Set(texture, "Image", image.Backing.Handle);
         Set(texture, "View", new ImageView(99));
-        Set(texture, "Request", request);
+        Call(texture, "ReplaceRequest", request);
 
         var stage = NewNested(host, "PreparedStageBindings");
         var descriptors = stage.GetType().GetProperty("Descriptors", Members)!.GetValue(stage)!;

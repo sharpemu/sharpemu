@@ -340,6 +340,31 @@ internal sealed unsafe partial class WindowsHostViews : IHostViewMemory
 
     private static ulong AlignDown(ulong value, ulong alignment) => value - value % alignment;
 
+    public bool TryQueryResident(ulong address, Span<bool> resident)
+    {
+        const int MaximumPages = 4096;
+        if (resident.Length > MaximumPages) return false;
+        var entries = stackalloc WorkingSetExEntry[resident.Length];
+        for (var index = 0; index < resident.Length; index++)
+        {
+            entries[index] = new WorkingSetExEntry { Address = address + (ulong)index * PageSize };
+        }
+
+        if (!QueryWorkingSetEx(GetCurrentProcess(), entries, (uint)(resident.Length * sizeof(WorkingSetExEntry)))) return false;
+        for (var index = 0; index < resident.Length; index++)
+        {
+            resident[index] = (entries[index].Attributes & 1) != 0;
+        }
+
+        return true;
+    }
+
+    public bool ReleaseFromWorkingSet(ulong address, ulong size)
+    {
+        const int ERROR_NOT_LOCKED = 158;
+        return VirtualUnlock((void*)address, (nuint)size) || Marshal.GetLastPInvokeError() == ERROR_NOT_LOCKED;
+    }
+
     private static void ReleaseBackingObject(HostBackingObject backing)
     {
         UnmapViewOfFile((void*)backing.AliasBase);
@@ -440,6 +465,21 @@ internal sealed unsafe partial class WindowsHostViews : IHostViewMemory
 
     [LibraryImport("kernel32.dll")]
     private static partial void GetSystemInfo(out SystemInfo info);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "K32QueryWorkingSetEx", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool QueryWorkingSetEx(void* process, WorkingSetExEntry* entries, uint size);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool VirtualUnlock(void* address, nuint size);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WorkingSetExEntry
+    {
+        public ulong Address;
+        public ulong Attributes;
+    }
 
     [LibraryImport("kernel32.dll")]
     private static partial void* GetCurrentProcess();

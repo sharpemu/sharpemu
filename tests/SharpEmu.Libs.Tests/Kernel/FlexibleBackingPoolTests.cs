@@ -23,6 +23,15 @@ public sealed class FlexibleBackingPoolTests
     }
 
     [Fact]
+    public void FirstMappingOfNeverMappedBackingSkipsTheClear()
+    {
+        var pool = new FlexibleBackingPool(0, Page * 2);
+        var space = new RecordingSpace();
+        Assert.True(pool.TryMap(space, Page, Page, GuestPageProtection.Write, out _));
+        Assert.Equal(new[] { "map" }, space.Calls);
+    }
+
+    [Fact]
     public void FragmentedFreeRangesProduceSeparateZeroedViews()
     {
         var pool = new FlexibleBackingPool(0, Page * 3);

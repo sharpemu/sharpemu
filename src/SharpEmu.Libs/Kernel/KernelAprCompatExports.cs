@@ -12,6 +12,7 @@ namespace SharpEmu.Libs.Kernel;
 public static class KernelAprCompatExports
 {
     private static readonly ConcurrentDictionary<uint, AprSubmission> _submittedCommandBuffers = new();
+    internal static int SubmittedCommandBufferCount => _submittedCommandBuffers.Count;
     private static int _nextSubmissionId;
     private static int _aprWaitTraceCount;
     private static readonly bool _traceApr =
@@ -138,13 +139,11 @@ public static class KernelAprCompatExports
             AmprExports.AmprEngine.Apr,
             unchecked((uint)priority),
             onQueuedCompletion: null,
-            out var execution);
+            out _);
         if (completionResult != (int)OrbisGen2Result.ORBIS_GEN2_OK)
         {
             return completionResult;
         }
-        _submittedCommandBuffers[submissionId] =
-            new AprSubmission(commandBuffer, priority, 0, execution!);
 
         TraceApr(ctx, "submit", submissionId, commandBuffer, priority, 0);
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;

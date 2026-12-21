@@ -60,8 +60,12 @@ public static class KernelPthreadCompatExports
     internal const int NativeMutexOwnerOffset = 0xC0;
     internal const int NativeMutexRecursionOffset = 0xC8;
     internal const int NativeMutexMagicOffset = 0xD0;
+    internal const int NativeMutexTypeOffset = 0xD8;
+    internal const int NativeMutexRecursiveType = MutexTypeRecursive;
     internal const ulong NativeMutexMagic = 0x5845_544D_5545_4D53UL;
     internal const ulong NativeMutexWaitersBit = 1UL << 63;
+    internal const int NativeMutexBusy = (int)OrbisGen2Result.ORBIS_GEN2_ERROR_BUSY;
+    internal const int NativeMutexPosixBusy = (int)OrbisGen2Result.ORBIS_GEN2_ERROR_BUSY & 0xFFFF;
 
     private static volatile bool _nativeMutexWords;
 
@@ -70,7 +74,11 @@ public static class KernelPthreadCompatExports
 
     internal static bool NativeThreadStubsAllowed => !_tracePthreads;
 
-    internal static void EnableNativeMutexWords() => _nativeMutexWords = true;
+    internal static void EnableNativeMutexWords()
+    {
+        GuestFastPath.UseThreadIds(KernelPthreadState.KnownThreadUniqueId);
+        _nativeMutexWords = true;
+    }
 
     private sealed unsafe class PthreadMutexState
     {
@@ -113,7 +121,7 @@ public static class KernelPthreadCompatExports
         }
 
         public int QueuedWaiterCount => Volatile.Read(ref _queuedWaiterCount);
-        public int Type { get; set; } = MutexTypeErrorCheck;
+        public int Type { get; init; } = MutexTypeErrorCheck;
         public int Protocol { get; set; }
         public LinkedList<PthreadMutexWaiter> Waiters { get; } = new();
 
@@ -215,6 +223,7 @@ public static class KernelPthreadCompatExports
             _nativeObject = objectAddress;
             _nativeRecursion = recursion;
             _nativeOwner = owner;
+            Volatile.Write(ref *(int*)(objectAddress + NativeMutexTypeOffset), Type);
             Volatile.Write(ref *(ulong*)(objectAddress + NativeMutexMagicOffset), NativeMutexMagic);
         }
 

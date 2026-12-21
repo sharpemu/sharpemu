@@ -129,6 +129,160 @@ public sealed class AgcGeometrySnapshotValidationTests
         Assert.Equal(interpreterRegisters.OrderBy(static entry => entry.Key), capturedRegisters.OrderBy(static entry => entry.Key));
     }
 
+    [Fact]
+    public void ADeferredPrepassReadsTheChainsAndTablesAsTheyWereAtTheSubmit()
+    {
+        const ulong ChainAddress = BaseAddress + 0x2000;
+        const ulong TableAddress = BaseAddress + 0x3000;
+        const ulong SubmissionAddress = BaseAddress + 0x40;
+        const uint ItIndirectBuffer = 0x3F;
+        const uint ItSetShaderRegisterIndirect = 0x63;
+        var memory = new FakeCpuMemory(BaseAddress, MemorySize);
+        void Write(ulong address, params uint[] words)
+        {
+            Span<byte> bytes = stackalloc byte[sizeof(uint)];
+            for (var index = 0; index < words.Length; index++)
+            {
+                BinaryPrimitives.WriteUInt32LittleEndian(bytes, words[index]);
+                Assert.True(memory.TryWrite(address + ((ulong)index * sizeof(uint)), bytes));
+            }
+        }
+
+        Write(TableAddress, 0x4A, 3, 0x4B, 4);
+        uint[] chain =
+        [
+            .. SetShaderRegister(0x49, 2),
+            Pm4Header(5, ItSetShaderRegisterIndirect), unchecked((uint)TableAddress), (uint)(TableAddress >> 32), 0x8000_0000u, 2,
+        ];
+        Write(ChainAddress, chain);
+        uint[] top =
+        [
+            .. SetShaderRegister(0x48, 1),
+            Pm4Header(4, ItIndirectBuffer), unchecked((uint)ChainAddress), (uint)(ChainAddress >> 32), (uint)chain.Length,
+        ];
+        Write(CommandAddress, top);
+        var context = new CpuContext(memory, Generation.Gen5);
+        context[CpuRegister.Rdi] = SubmissionAddress;
+        Assert.True(context.TryWriteUInt64(SubmissionAddress, CommandAddress));
+        Write(SubmissionAddress + 8, (uint)top.Length);
+        var deferredBefore = AgcExports.DeferredPrepassWalksForTests;
+        Assert.Equal(0, AgcExports.DriverSubmitDcb(context));
+        Write(ChainAddress, SetShaderRegister(0x49, 9));
+        Write(TableAddress, 0x4A, 7, 0x4B, 8);
+
+        var capturedRegisters = AgcExports.GetGeometryCaptureRegistersForTests(memory);
+        Assert.True(AgcExports.DeferredPrepassWalksForTests > deferredBefore);
+        Assert.Equal(
+            new Dictionary<uint, uint> { [0x48] = 1, [0x49] = 2, [0x4A] = 3, [0x4B] = 4 }.OrderBy(static entry => entry.Key),
+            capturedRegisters.OrderBy(static entry => entry.Key));
+    }
+
+    [Fact]
+    public void ADeferredPrepassHandsItsCaptureToTheNextSubmission()
+    {
+        const ulong SubmissionAddress = BaseAddress + 0x40;
+        var memory = new FakeCpuMemory(BaseAddress, MemorySize);
+        var top = SetShaderRegister(0x48, 1);
+        Span<byte> bytes = stackalloc byte[sizeof(uint)];
+        for (var index = 0; index < top.Length; index++)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(bytes, top[index]);
+            Assert.True(memory.TryWrite(CommandAddress + ((ulong)index * sizeof(uint)), bytes));
+        }
+
+        var context = new CpuContext(memory, Generation.Gen5);
+        Assert.True(context.TryWriteUInt64(SubmissionAddress, CommandAddress));
+        Assert.True(context.TryWriteUInt32(SubmissionAddress + 8, (uint)top.Length));
+        void Submit()
+        {
+            context[CpuRegister.Rdi] = SubmissionAddress;
+            Assert.Equal(0, AgcExports.DriverSubmitDcb(context));
+            _ = AgcExports.GetGeometryCaptureRegistersForTests(memory);
+        }
+
+        Submit();
+        var created = AgcExports.CreatedPrepassCapturesForTests;
+        Submit();
+        Submit();
+
+        Assert.Equal(created, AgcExports.CreatedPrepassCapturesForTests);
+    }
+
+    [Fact]
+    public void ADeferredPrepassWithThousandsOfTablesHandsItsCaptureToTheNextSubmission()
+    {
+        const int TableCount = 5000;
+        const uint ItNop = 0x10;
+        const uint ShaderRegistersIndirect = 0x11;
+        const ulong TableBase = BaseAddress + 0x2_0000;
+        var memory = new FakeCpuMemory(BaseAddress, 0x4_0000);
+        var bytes = new byte[sizeof(uint)];
+        void Write(ulong address, uint value)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(bytes, value);
+            Assert.True(memory.TryWrite(address, bytes));
+        }
+
+        for (var table = 0; table < TableCount; table++)
+        {
+            var tableAddress = TableBase + ((ulong)table * 8);
+            Write(tableAddress, 0x48);
+            Write(tableAddress + 4, (uint)table);
+            var packetAddress = CommandAddress + ((ulong)table * 16);
+            Write(packetAddress, Pm4Header(4, ItNop) | (ShaderRegistersIndirect << 2));
+            Write(packetAddress + 4, 1);
+            Write(packetAddress + 8, unchecked((uint)tableAddress));
+            Write(packetAddress + 12, (uint)(tableAddress >> 32));
+        }
+
+        var context = SubmissionContext(memory, TableCount * 4);
+        void Submit()
+        {
+            context[CpuRegister.Rdi] = BaseAddress + 0x40;
+            Assert.Equal(0, AgcExports.DriverSubmitDcb(context));
+            Assert.Equal((uint)(TableCount - 1), AgcExports.GetGeometryCaptureRegistersForTests(memory)[0x48]);
+        }
+
+        Submit();
+        var created = AgcExports.CreatedPrepassCapturesForTests;
+        Submit();
+        Submit();
+
+        Assert.Equal(created, AgcExports.CreatedPrepassCapturesForTests);
+    }
+
+    private static CpuContext SubmissionContext(FakeCpuMemory memory, uint dwords)
+    {
+        const ulong SubmissionAddress = BaseAddress + 0x40;
+        var context = new CpuContext(memory, Generation.Gen5);
+        context[CpuRegister.Rdi] = SubmissionAddress;
+        Assert.True(context.TryWriteUInt64(SubmissionAddress, CommandAddress));
+        Assert.True(context.TryWriteUInt32(SubmissionAddress + 8, dwords));
+        return context;
+    }
+
+    [Fact]
+    public async Task ASuspendPointDoesNotWaitForTheGeometryWalksQueuedBeforeIt()
+    {
+        var (memory, dwords, _) = WriteStream(SetShaderRegister(0x48, 1));
+        var context = SubmissionContext(memory, dwords);
+        using var hold = new ManualResetEventSlim(false);
+        AgcExports.HoldPrepassWalksForTests(memory, hold);
+        try
+        {
+            Assert.Equal(0, AgcExports.DriverSubmitDcb(context));
+            var suspend = Task.Run(() => AgcExports.SuspendPoint(context));
+            Assert.Equal(0, await suspend.WaitAsync(TimeSpan.FromSeconds(30)));
+        }
+        finally
+        {
+            AgcExports.HoldPrepassWalksForTests(memory, null);
+            hold.Set();
+        }
+
+        Assert.Empty(AgcExports.GetGeometryCaptureRegistersForTests(memory));
+    }
+
     // The prepass applied the register write; the interpreter skipped it through the predicate.
     [Fact]
     public void RegisterWriteSkippedByConditionalExecute_RejectsTheSnapshot()

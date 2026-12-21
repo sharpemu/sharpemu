@@ -66,6 +66,44 @@ public sealed class AudioOut2PcmSnapshotTests : IDisposable
         Assert.Null(AudioOut2Exports.TakePortPcmSnapshotForTests(secondPort));
     }
 
+    [Fact]
+    public void PortSetAttributes_ReusesTheSnapshotTheMixerHasPlayed()
+    {
+        AudioOut2Exports.SetStreamFactoryForTests(_ => new RecordingAudioStream());
+        var context = CreateContext(grainSamples: 64);
+        var port = CreateSigned16StereoPort(context, FirstPortOutAddress);
+        WritePcmAttribute();
+        Assert.True(_memory.TryWrite(SharedPcmAddress, StereoPcm(1000, -1000)));
+        void Push()
+        {
+            _ctx[CpuRegister.Rdi] = context;
+            _ctx[CpuRegister.Rsi] = 1;
+            Assert.Equal(0, AudioOut2Exports.AudioOut2ContextPush(_ctx));
+        }
+
+        for (var grain = 0; grain < 16; grain++)
+        {
+            SetPcmAttribute(port);
+            Push();
+        }
+
+        var allocated = 0L;
+        for (var grain = 0; grain < 16; grain++)
+        {
+            _ctx[CpuRegister.Rdi] = port;
+            _ctx[CpuRegister.Rsi] = AttributeAddress;
+            _ctx[CpuRegister.Rdx] = 1;
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            var result = AudioOut2Exports.AudioOut2PortSetAttributes(_ctx);
+            allocated += GC.GetAllocatedBytesForCurrentThread() - before;
+            Assert.Equal(0, result);
+            Assert.Equal(StereoPcm(1000, -1000), AudioOut2Exports.GetPortPcmSnapshotForTests(port));
+            Push();
+        }
+
+        Assert.True(allocated < 64 * 2 * sizeof(short), FormattableString.Invariant($"allocated={allocated}"));
+    }
+
     [Theory]
     [InlineData((ushort)0x0100)]
     [InlineData((ushort)6)]

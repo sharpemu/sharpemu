@@ -73,6 +73,8 @@ public sealed class GuestSpaceOwner : IDisposable
 
     public ulong AliasBase => _views.AliasBase;
 
+    public void StartAliasTrim() => _views.StartAliasTrim();
+
     public ulong BackingSize => _views.Size;
 
     public bool TryClearBacking(ulong offset, ulong size) => _views.Clear(offset, size);

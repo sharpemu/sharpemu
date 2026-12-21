@@ -6,18 +6,49 @@ namespace SharpEmu.HLE.GpuMemory;
 // Callers serialize access. The tree does not change range ownership or locking.
 public sealed class AvlSpanSet
 {
-    private sealed class Node(ulong start, ulong end, Node? left = null, Node? right = null)
+    private sealed class Node
     {
-        public readonly ulong Start = start;
-        public readonly ulong End = end;
-        public readonly Node? Left = left;
-        public readonly Node? Right = right;
-        public readonly int Height = Math.Max(left?.Height ?? 0, right?.Height ?? 0) + 1;
-        public readonly int Count = (left?.Count ?? 0) + (right?.Count ?? 0) + 1;
+        public readonly ulong Start;
+        public readonly ulong End;
+        public readonly long Epoch;
+        public Node? Left;
+        public Node? Right;
+        public int Height;
+        public int Count;
 
-        public Node WithLeft(Node? child) => new(Start, End, child, Right);
-        public Node WithRight(Node? child) => new(Start, End, Left, child);
+        public Node(ulong start, ulong end, Node? left, Node? right, long epoch)
+        {
+            Start = start;
+            End = end;
+            Epoch = epoch;
+            SetChildren(left, right);
+        }
+
+        public void SetChildren(Node? left, Node? right)
+        {
+            Left = left;
+            Right = right;
+            Height = Math.Max(left?.Height ?? 0, right?.Height ?? 0) + 1;
+            Count = (left?.Count ?? 0) + (right?.Count ?? 0) + 1;
+        }
     }
+
+    private long _epoch = 1;
+
+    private Node WithChildren(Node node, Node? left, Node? right)
+    {
+        if (node.Epoch == _epoch)
+        {
+            node.SetChildren(left, right);
+            return node;
+        }
+
+        return new Node(node.Start, node.End, left, right, _epoch);
+    }
+
+    private Node WithLeft(Node node, Node? child) => WithChildren(node, child, node.Right);
+
+    private Node WithRight(Node node, Node? child) => WithChildren(node, node.Left, child);
 
     // A new snapshot copies the last one's spans outside the extent of every span removed or inserted since, and walks the
     // tree only inside it. SHARPEMU_SPAN_SNAPSHOT_SPLICE=0 walks the whole tree.
@@ -27,7 +58,11 @@ public sealed class AvlSpanSet
     private Node? _published;
 
     // A GPU write may edit several ranges before other threads are allowed to observe them.
-    public void PublishChanges() => Volatile.Write(ref _published, _root);
+    public void PublishChanges()
+    {
+        Volatile.Write(ref _published, _root);
+        _epoch++;
+    }
 
     public bool PublishedOverlaps(ulong address, ulong size) => Overlaps(Volatile.Read(ref _published), address, size);
 
@@ -265,52 +300,55 @@ public sealed class AvlSpanSet
     }
 
     private static int Height(Node? node) => node?.Height ?? 0;
-    private static Node RotateRight(Node node)
+    private Node RotateRight(Node node)
     {
         var left = node.Left!;
-        return left.WithRight(node.WithLeft(left.Right));
+        var moved = WithLeft(node, left.Right);
+        return WithRight(left, moved);
     }
 
-    private static Node RotateLeft(Node node)
+    private Node RotateLeft(Node node)
     {
         var right = node.Right!;
-        return right.WithLeft(node.WithRight(right.Left));
+        var moved = WithRight(node, right.Left);
+        return WithLeft(right, moved);
     }
 
-    private static Node Balance(Node node)
+    private Node Balance(Node node)
     {
         var difference = Height(node.Left) - Height(node.Right);
         if (difference > 1)
         {
-            if (Height(node.Left!.Left) < Height(node.Left.Right)) node = node.WithLeft(RotateLeft(node.Left));
+            if (Height(node.Left!.Left) < Height(node.Left.Right)) node = WithLeft(node, RotateLeft(node.Left));
             return RotateRight(node);
         }
         if (difference < -1)
         {
-            if (Height(node.Right!.Right) < Height(node.Right.Left)) node = node.WithRight(RotateRight(node.Right));
+            if (Height(node.Right!.Right) < Height(node.Right.Left)) node = WithRight(node, RotateRight(node.Right));
             return RotateLeft(node);
         }
         return node;
     }
 
-    private static Node Insert(Node? node, ulong start, ulong end)
+    private Node Insert(Node? node, ulong start, ulong end)
     {
-        if (node is null) return new Node(start, end);
-        if (start < node.Start) return Balance(node.WithLeft(Insert(node.Left, start, end)));
-        if (start > node.Start) return Balance(node.WithRight(Insert(node.Right, start, end)));
-        return new Node(start, end, node.Left, node.Right);
+        if (node is null) return new Node(start, end, null, null, _epoch);
+        if (start < node.Start) return Balance(WithLeft(node, Insert(node.Left, start, end)));
+        if (start > node.Start) return Balance(WithRight(node, Insert(node.Right, start, end)));
+        return new Node(start, end, node.Left, node.Right, _epoch);
     }
 
-    private static Node? Delete(Node? node, ulong start)
+    private Node? Delete(Node? node, ulong start)
     {
         if (node is null) return null;
-        if (start < node.Start) return Balance(node.WithLeft(Delete(node.Left, start)));
-        if (start > node.Start) return Balance(node.WithRight(Delete(node.Right, start)));
+        if (start < node.Start) return Balance(WithLeft(node, Delete(node.Left, start)));
+        if (start > node.Start) return Balance(WithRight(node, Delete(node.Right, start)));
         if (node.Left is null) return node.Right;
         if (node.Right is null) return node.Left;
         var successor = node.Right;
         while (successor.Left is not null) successor = successor.Left;
-        return Balance(new Node(successor.Start, successor.End, node.Left, Delete(node.Right, successor.Start)));
+        var right = Delete(node.Right, successor.Start);
+        return Balance(new Node(successor.Start, successor.End, node.Left, right, _epoch));
     }
 
     private static void ValidateRange(ulong address, ulong size)
