@@ -371,6 +371,12 @@ internal sealed partial class ShaderProgramCache
         }
 
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (ResourceMaterializer.TryProveUnchanged(stage.Resources))
+        {
+            MaterializationTally.Note(MaterializationTally.Outcome.KeptProven, System.Diagnostics.Stopwatch.GetTimestamp() - started, stage.Resources);
+            return true;
+        }
+
         var fast = ResourceMaterializer.RevalidateFast(stage.Resources);
         var current = fast ?? (Materializations is { } materializations && materializations.Revalidate(stage.Resources, _readResidentGuestBytes));
         var outcome = current ? MaterializationTally.Outcome.KeptRevalidated
@@ -398,6 +404,8 @@ internal sealed partial class ShaderProgramCache
 
     private static readonly bool PrefetchEnabled = Environment.GetEnvironmentVariable("SHARPEMU_RESOURCE_PREFETCH") != "0";
 
+    private readonly ResourceProofReader? _proveReads;
+
     // An image or sampler descriptor loaded at an index the host cannot evaluate (a bindless heap entry) reads as a null
     // descriptor, so the draw or dispatch that uses it still runs. SHARPEMU_BINDLESS_NULL=0 skips that work instead; it is
     // read whenever a program is planned.
@@ -422,7 +430,8 @@ internal sealed partial class ShaderProgramCache
         _readCleanGuestWord = host.TryReadCleanGuestWord;
         _readResidentGuestBytes = host.TryReadResidentGuestBytes;
         _prefetchResidentGuestBytes = PrefetchEnabled ? _readResidentGuestBytes : null;
-        _functions = new ShaderFunctionCache(host.TryReadResidentGuestBytes);
+        _proveReads = host.ProofReader;
+        _functions = new ShaderFunctionCache(_readResidentGuestBytes);
     }
 
     private ImageDescriptorNormalizer? ImageNormalizer(IShaderFrontend? frontend)
@@ -1368,7 +1377,7 @@ internal sealed partial class ShaderProgramCache
             OriginPlan = plan, UserData = source.UserData, ShaderBase = source.Address,
             ReadMemory = _readGuestWord, PrepareWordReads = _prepareGuestWordReads, ReadCleanMemory = _readCleanGuestWord,
             ReadResidentMemory = _prefetchResidentGuestBytes, IsRangeMapped = _isRangeMapped,
-            ComputeState = ComputeStateOf(source, options),
+            ComputeState = ComputeStateOf(source, options), ProveReads = _proveReads,
             TraceImageCandidate = SharpEmu.Libs.Gpu.Images.ImageClearTrace.Enabled ? TraceCandidates(source.Hash) : null,
         };
         if (keep) Volatile.Write(ref last, inputs);

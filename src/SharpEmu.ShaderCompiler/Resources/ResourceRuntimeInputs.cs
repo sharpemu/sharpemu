@@ -35,6 +35,8 @@ public sealed class ResourceRuntimeInputs
 
     public bool ReadsClean { get; init; }
 
+    public ResourceProofReader? ProveReads { get; init; }
+
     // Told the words a level of a materialization program reads through ReadMemory before it reads them; it belongs to
     // that reader, so inputs with another reader drop it.
     public GuestWordReadsPreparer? PrepareWordReads { get; init; }
@@ -43,7 +45,7 @@ public sealed class ResourceRuntimeInputs
     {
         UserData = UserData, ShaderBase = ShaderBase, ReadMemory = ReadMemory, ReadCleanMemory = ReadCleanMemory,
         ComputeState = state, IsRangeMapped = IsRangeMapped, TraceImageCandidate = TraceImageCandidate,
-        TablePhase = TablePhase, ReadResidentMemory = ReadResidentMemory, ReadsClean = ReadsClean, PrepareWordReads = PrepareWordReads,
+        TablePhase = TablePhase, ReadResidentMemory = ReadResidentMemory, ReadsClean = ReadsClean, ProveReads = ProveReads, PrepareWordReads = PrepareWordReads,
     };
 
     public ResourceRuntimeInputs WithReader(GuestWordReader? reader) => new()
@@ -58,6 +60,7 @@ public sealed class ResourceRuntimeInputs
         TablePhase = TablePhase,
         ReadResidentMemory = ReadResidentMemory,
         ReadsClean = ReadsClean || ReferenceEquals(reader, ReadCleanMemory),
+        ProveReads = ProveReads,
         PrepareWordReads = ReferenceEquals(reader, ReadMemory) ? PrepareWordReads : null,
     };
 
@@ -97,6 +100,7 @@ public sealed class ResourceRuntimeInputs
             TablePhase = TablePhase,
             ReadResidentMemory = ReadResidentMemory,
             ReadsClean = ReadsClean,
+            ProveReads = ProveReads,
             PrepareWordReads = PrepareWordReads,
         };
     }

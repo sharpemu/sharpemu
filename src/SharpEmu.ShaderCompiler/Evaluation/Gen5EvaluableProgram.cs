@@ -26,6 +26,8 @@ public sealed class Gen5EvaluableProgram
 
     public bool IsEvaluable => Refusal.Length == 0;
 
+    internal Gen5LeadingExit.Memo? LeadingExit;
+
     public static Gen5EvaluableProgram Get(Gen5ShaderProgram program) =>
         _programs.GetValue(program, static decoded => Create(decoded));
 

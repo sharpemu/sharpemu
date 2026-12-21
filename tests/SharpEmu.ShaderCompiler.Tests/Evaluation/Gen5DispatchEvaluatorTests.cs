@@ -150,6 +150,99 @@ public sealed class Gen5DispatchEvaluatorTests
     }
 
     [Theory]
+    [InlineData("104")]
+    [InlineData("107")]
+    public void AnOverLaunchedCopy_RunsOnlyTheGroupsBeforeItsCount(string name)
+    {
+        var source = Enumerable.Range(0, 256).Select(index => 0x1000u + (uint)index).ToArray();
+        var memory = CopyMemory(100, 7, source);
+        var program = Gen5EvaluableProgram.Create(Decode(Kernel(name)));
+        var request = new Gen5DispatchRequest
+        {
+            UserData = CopyUserData(256, 512),
+            SystemRegisters = new Gen5ComputeSystemRegisters(12, null, null, null),
+            ThreadsX = 64,
+            GroupsX = 20000,
+            WaveSize = 64,
+            LaneOperationBudget = 1024 * 1024,
+        };
+
+        Assert.Equal(Gen5EvaluationRefusal.None, Gen5DispatchEvaluator.Precheck(program, request, out _));
+        var outcome = Gen5DispatchEvaluator.Evaluate(program, request, memory);
+
+        Assert.Equal(Gen5EvaluationRefusal.None, outcome.Refusal);
+        var prediction = Assert.IsType<Gen5DispatchPrediction>(outcome.Prediction);
+        Assert.Equal(100, prediction.Count);
+        for (var index = 0u; index < 100; index++)
+        {
+            Assert.Equal(source[ModuloIndex(index, 7)], prediction.Words[(int)index]);
+        }
+
+        Assert.True(outcome.LaneOperations <= 3 * 2 * 64 * program.Instructions.Length, $"lane operations {outcome.LaneOperations}");
+    }
+
+    [Fact]
+    public void TheLeadingExit_IsAnalysedOnceForTheSameSystemRegisters()
+    {
+        var program = Gen5EvaluableProgram.Create(Decode(ModuloKernel104));
+        Gen5DispatchRequest Request(uint groupRegister) => new()
+        {
+            UserData = CopyUserData(256, 512),
+            SystemRegisters = new Gen5ComputeSystemRegisters(groupRegister, null, null, null),
+            ThreadsX = 64,
+            GroupsX = 20000,
+            WaveSize = 64,
+        };
+
+        var request = Request(12);
+        var exit = Gen5LeadingExit.Find(program, request);
+        Assert.NotNull(exit);
+        var least = long.MaxValue;
+        for (var round = 0; round < 4; round++)
+        {
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            for (var call = 0; call < 64; call++)
+            {
+                Assert.Same(exit, Gen5LeadingExit.Find(program, request));
+            }
+
+            least = Math.Min(least, GC.GetAllocatedBytesForCurrentThread() - before);
+        }
+
+        Assert.Equal(0, least);
+        Assert.NotSame(exit, Gen5LeadingExit.Find(program, Request(13)));
+        Assert.Equal(exit, Gen5LeadingExit.Find(program, request));
+    }
+
+    [Fact]
+    public void ACopyWhoseCountCoversTheLaunch_StillRunsEveryGroup()
+    {
+        var source = Enumerable.Range(0, 256).Select(index => 0x1000u + (uint)index).ToArray();
+        var memory = CopyMemory(1000, 0, source);
+        var program = Gen5EvaluableProgram.Create(Decode(ModuloKernel107));
+
+        var outcome = Gen5DispatchEvaluator.Evaluate(program, CopyRequest(CopyUserData(256, 512), 3), memory);
+
+        var prediction = Assert.IsType<Gen5DispatchPrediction>(outcome.Prediction);
+        Assert.Equal(192, prediction.Count);
+        Assert.Equal(source[191], prediction.Words[191]);
+    }
+
+    [Theory]
+    [InlineData(0u, 100u, false, 1000u, 2u)]
+    [InlineData(0u, 128u, false, 1000u, 2u)]
+    [InlineData(0u, 128u, true, 1000u, 3u)]
+    [InlineData(500u, 100u, false, 1000u, 1u)]
+    [InlineData(0u, 100000u, false, 1000u, 1000u)]
+    [InlineData(0xFFFF_0000u, 0xFFFF_FFFFu, false, 4096u, 4096u)]
+    public void TheLeadingExit_CountsTheGroupsWhoseFirstLaneIsBelowTheBound(uint first, uint bound, bool inclusive, uint groups, uint expected)
+    {
+        var exit = new Gen5LeadingExit(0, true, inclusive, 64, 1);
+
+        Assert.Equal(expected, exit.ActiveGroups(first, bound, groups, 64));
+    }
+
+    [Theory]
     [InlineData(64u, 4096L, 1_000_000L, Gen5EvaluationRefusal.None)]
     [InlineData(65u, 4096L, 1_000_000L, Gen5EvaluationRefusal.ThreadLimit)]
     [InlineData(64u, 1_000_000L, 4096L, Gen5EvaluationRefusal.LaneLimit)]

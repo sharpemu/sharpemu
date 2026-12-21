@@ -337,6 +337,50 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
         }
     }
 
+    [Fact]
+    public void ALargeProgramStoresEveryBufferFormatInOneTranslation()
+    {
+        var vk = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vk)) return;
+        using var harness = new ImageTestHarness(vk);
+        foreach (var format in (uint[])[0, 5, 13, 20, 22, 29, 56, 62, 71, 77])
+        {
+            var registers = UserData();
+            registers[ResultRegister] = 0x1000;
+            registers[ResultRegister + 3] = format << 12 | 0xFAC;
+            var own = Words(BufferFormatProgram(0), shared: false);
+            Assert.Equal(own, Words(BufferFormatProgram(SharedTranslationPolicy.LargeProgramInstructions), shared: true));
+
+            uint[] Words(Gen5ShaderProgram program, bool shared)
+            {
+                using var run = new Run(vk, program, registers, 1, harness: harness, imageLimits: new(64, 32, 32, 64, 256));
+                Assert.Equal(shared ? 1u : 0u, run.Request.Bindings.BufferFormatCount);
+                Assert.Equal(shared ? 0u : format, run.Resources.Info.Buffers[0].DescriptorFormat);
+                run.Dispatch([], _ => { });
+                return [.. Enumerable.Range(0, (int)ResultBytes / 4).Select(run.ResultWord)];
+            }
+        }
+        harness.AssertNoValidationMessages();
+    }
+
+    private static Gen5ShaderProgram BufferFormatProgram(int padding)
+    {
+        var pc = 0u;
+        uint Next() => (pc += 8) - 8;
+        var instructions = new List<Gen5ShaderInstruction> { MoveVector(Next(), 4, 0x11223344) };
+        for (var offset = 0; offset < ResultBytes; offset += 4)
+            instructions.Add(BufferAccess(Next(), "BufferStoreDword", ResultRegister, offset, vectorData: 4));
+        foreach (var (register, value) in new (uint, uint)[] { (4, 0x3E800000), (5, 0xBF000000), (6, 37), (7, 0x3F800000) })
+            instructions.Add(MoveVector(Next(), register, value));
+        instructions.Add(BufferAccess(Next(), "BufferStoreFormatXyzw", ResultRegister, 0, 4, vectorData: 4));
+        instructions.Add(BufferAccess(Next(), "BufferStoreFormatX", ResultRegister, 16, vectorData: 5));
+        instructions.Add(BufferAccess(Next(), "BufferStoreFormatD16X", ResultRegister, 24, vectorData: 4));
+        for (var index = 0; index < padding; index++)
+            instructions.Add(MoveVector(Next(), 20, (uint)index));
+        instructions.Add(EndProgram(Next()));
+        return Program([.. instructions]);
+    }
+
     [Theory]
     [InlineData(0x3C00u, 0x00003C00u, 0x3F800000u)]
     [InlineData(0xBC00u, 0xFFFFBC00u, 0xBF800000u)]

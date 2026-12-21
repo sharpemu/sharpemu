@@ -38,6 +38,10 @@ internal sealed partial class Gen5WaveInterpreter
     private Gen5EvaluationWrites _writes = null!;
     private Gen5FloatVariant _variant;
     private Gen5EvaluationRefusal _refusal;
+    private Gen5LeadingExit? _leadingExit;
+    private bool _leadingExitResolved;
+    private uint _activeGroupsX;
+    private uint _currentGroupX;
 
     public long LaneOperations { get; private set; }
 
@@ -64,12 +68,16 @@ internal sealed partial class Gen5WaveInterpreter
         var request = _request;
         var groupThreads = (int)(request.ThreadsX * request.ThreadsY * request.ThreadsZ);
         var wavesPerGroup = (groupThreads + _width - 1) / _width;
+        _leadingExit = Gen5LeadingExit.Find(_program, request);
+        _leadingExitResolved = false;
+        _activeGroupsX = request.GroupsX;
         for (var groupZ = 0u; groupZ < request.GroupsZ; groupZ++)
         {
             for (var groupY = 0u; groupY < request.GroupsY; groupY++)
             {
-                for (var groupX = 0u; groupX < request.GroupsX; groupX++)
+                for (var groupX = 0u; groupX < request.GroupsX && groupX < _activeGroupsX; groupX++)
                 {
+                    _currentGroupX = groupX;
                     for (var wave = 0; wave < wavesPerGroup; wave++, _wave++)
                     {
                         if (!StartWave(groupX, groupY, groupZ, wave, groupThreads))
@@ -273,6 +281,11 @@ internal sealed partial class Gen5WaveInterpreter
 
                     break;
                 case Gen5EvalOp.VectorCompare:
+                    if (_leadingExit is { } exit && !_leadingExitResolved && index == exit.CompareIndex)
+                    {
+                        ResolveLeadingExit(exit, instruction);
+                    }
+
                     if (!ExecuteCompare(instruction))
                     {
                         return false;
@@ -307,6 +320,22 @@ internal sealed partial class Gen5WaveInterpreter
         }
 
         return true;
+    }
+
+    // In the first wave of the first group only: its first lane shows the index's value at group 0 and thread 0.
+    private void ResolveLeadingExit(Gen5LeadingExit exit, Gen5EvalInstruction compare)
+    {
+        _leadingExitResolved = true;
+        if (_currentGroupX != 0 || _wave != 0 || !TryExecMask(out var exec) || (exec & 1) == 0 ||
+            !TryReadSource(compare.Source0, 0, exec, floatConstant: false, out var a) ||
+            !TryReadSource(compare.Source1, 1, exec, floatConstant: false, out var b))
+        {
+            return;
+        }
+
+        var index = exit.IndexIsSource0 ? _vectors[a] : _vectors[b];
+        var bound = exit.IndexIsSource0 ? _vectors[b] : _vectors[a];
+        _activeGroupsX = exit.ActiveGroups(index, bound, _request.GroupsX, _request.ThreadsX);
     }
 
     private bool Refuse(Gen5EvaluationRefusal refusal)

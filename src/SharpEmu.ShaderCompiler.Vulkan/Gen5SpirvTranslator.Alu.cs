@@ -5022,14 +5022,23 @@ public static partial class Gen5SpirvTranslator
                 return shuffled;
             }
 
-            var activeWord = _module.AddInstruction(
-                SpirvOp.Select,
-                _uintType,
-                Load(_boolType, _exec),
-                UInt(1),
-                UInt(0));
-            var sourceActive = IsNotZero(
-                ShuffleLane(activeWord, targetLane));
+            uint sourceActive;
+            if (ReadsLanesThroughBallot)
+            {
+                sourceActive = IsSubgroupLaneReadable(targetLane);
+            }
+            else
+            {
+                var activeWord = _module.AddInstruction(
+                    SpirvOp.Select,
+                    _uintType,
+                    Load(_boolType, _exec),
+                    UInt(1),
+                    UInt(0));
+                sourceActive = IsNotZero(
+                    ShuffleLane(activeWord, targetLane));
+            }
+
             return _module.AddInstruction(
                 SpirvOp.Select,
                 _uintType,
@@ -5085,7 +5094,7 @@ public static partial class Gen5SpirvTranslator
         private void GetDppSource(Gen5DppControl control, out uint safeTarget, out uint valid)
         {
             GetDppSourceLane(control, out var targetLane, out var inRange);
-            if (!_pairedMeshLanes && _waveLowering is NativeWave32Lowering && _subgroupInvocationIdInput != 0)
+            if (!_pairedMeshLanes && (_waveLowering is NativeWave32Lowering || ReadsLanesThroughBallot) && _subgroupInvocationIdInput != 0)
             {
                 // A ballot names the lanes that can be read: an invocation missing from the host subgroup (a fragment warp
                 // that is not full) is never shuffled from, and without FI neither is a lane the guest has inactive.
@@ -6502,16 +6511,16 @@ public static partial class Gen5SpirvTranslator
                 UInt(NativeLaneMask));
             var hasSource = _module.AddInstruction(SpirvOp.LogicalOr, _boolType, targetPresent, hasCandidate);
             var shuffled = ShuffleLane(value, sourceLane);
-            var activeWord = _module.AddInstruction(
-                SpirvOp.Select,
-                _uintType,
-                Load(_boolType, _exec),
-                UInt(1),
-                UInt(0));
-            var fetched = fetchInactive
-                ? shuffled
-                : _module.AddInstruction(
-                    SpirvOp.Select, _uintType, IsNotZero(ShuffleLane(activeWord, sourceLane)), shuffled, InactiveSource());
+            if (fetchInactive)
+            {
+                return _module.AddInstruction(SpirvOp.Select, _uintType, hasSource, shuffled, value);
+            }
+
+            var sourceActive = ReadsLanesThroughBallot
+                ? IsSubgroupLaneReadable(sourceLane)
+                : IsNotZero(ShuffleLane(
+                    _module.AddInstruction(SpirvOp.Select, _uintType, Load(_boolType, _exec), UInt(1), UInt(0)), sourceLane));
+            var fetched = _module.AddInstruction(SpirvOp.Select, _uintType, sourceActive, shuffled, InactiveSource());
             return _module.AddInstruction(SpirvOp.Select, _uintType, hasSource, fetched, value);
         }
 

@@ -112,15 +112,17 @@ public sealed class RawReadPrefetchTests
         var (plan, _, _) = Prepare(FlattenedReadReuseTests.RepeatedReadProgram(4), userDataCount: 9);
         var program = Assert.IsType<MaterializationProgram>(plan.MaterializationProgram);
         var addresses = new List<ulong>();
+        var spans = new List<(ulong Address, int Bytes)>();
         var inputs = new ResourceRuntimeInputs
         {
             UserData = [0xFFFF_FFFCu, 0xFFFF, 0, 0, 0, 0, 0, 0, 0],
             ReadMemory = (ulong address, out uint word) => { addresses.Add(address); word = 1; return true; },
-            ReadResidentMemory = (_, _, _) => throw new InvalidOperationException("Only one word is addressable."),
+            ReadResidentMemory = (address, bytes, _) => { spans.Add((address, bytes.Length)); bytes.Fill(1); return true; },
             PrepareWordReads = _ => throw new InvalidOperationException("Only one word is addressable."),
         };
         Assert.False(program.TryRun(plan, inputs, 0, out _, out _, out _, out _));
-        Assert.Equal([0xFFFF_FFFF_FFFCuL], addresses);
+        Assert.Equal([0xFFFF_FFFF_FFFCuL], addresses.Concat(spans.Select(span => span.Address)));
+        Assert.All(spans, span => Assert.Equal(sizeof(uint), span.Bytes));
     }
 
     [Fact]

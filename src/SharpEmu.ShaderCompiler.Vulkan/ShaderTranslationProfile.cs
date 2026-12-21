@@ -15,6 +15,24 @@ public static class ShaderTranslationProfile
     private static long _instructions;
     private static long _blocks;
 
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> FlowForms = new();
+
+    internal static void RecordFlow(string form, string reason, int instructions, int blocks)
+    {
+        if (!Enabled) return;
+        FlowForms.AddOrUpdate(form + "/" + WithoutAddresses(reason), instructions, (_, total) => total + instructions);
+        LastFlow = $"{form} instructions={instructions} blocks={blocks} reason={reason}";
+    }
+
+    [ThreadStatic]
+    internal static string? LastFlow;
+
+    private static string WithoutAddresses(string reason)
+    {
+        var at = reason.IndexOf(" at 0x", StringComparison.Ordinal);
+        return at < 0 ? reason : reason[..at];
+    }
+
     internal static void RecordBlocks(int instructions, int blocks)
     {
         if (!Enabled) return;
@@ -62,6 +80,8 @@ public static class ShaderTranslationProfile
             var ticks = Interlocked.Read(ref Ticks[index]);
             if (calls != 0) parts.Add($"{(Part)index}={ticks * 1000.0 / Stopwatch.Frequency:F3}ms/n{calls}");
         }
+        foreach (var (form, instructions) in FlowForms.OrderByDescending(static pair => pair.Value))
+            parts.Add($"flow[{form}]={instructions}");
         if (parts.Count != 0)
             Console.Error.WriteLine($"[PERF][SHADER_TRANSLATION] cumulative=1 all_compile_threads=1 includes_prewarm=1 " +
                 $"instructions={Interlocked.Read(ref _instructions)} blocks={Interlocked.Read(ref _blocks)} {string.Join(" ", parts)}");
