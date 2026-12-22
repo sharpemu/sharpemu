@@ -183,6 +183,71 @@ public sealed class GuestBufferArenaTests : IClassFixture<HeadlessVulkanFixture>
     }
 
     [Fact]
+    public void LargeRangesAcrossNeighbouringMappingsShareOneArena()
+    {
+        if (!Ready()) return;
+        using var harness = new CacheHarness(_vulkan!);
+        var cache = harness.Cache;
+        cache.LargeBufferSize = Large;
+        const ulong mapping = 4 * Mib;
+        var address = harness.MapBackedNeighbours(mapping, 3);
+        Assert.True(harness.Memory.TryGetMappingBounds(address, out var mappingBegin, out var mappingEnd));
+        Assert.Equal((address, address + mapping), (mappingBegin, mappingEnd));
+        var pattern = Pattern(3 * mapping);
+        harness.Write(address, pattern);
+
+        // The first range starts in the middle mapping and ends in the last one; the second starts in the first mapping and
+        // overlaps it.
+        var high = harness.Worker.Run(() => cache.ObtainBuffer(address + 7 * Mib, 4 * Mib, isWritten: false, allowStream: false).Buffer);
+        Assert.True(high.IsArenaBacked);
+        var bound = SparseGuestArena.BoundBytes;
+        var all = harness.Worker.Run(() => cache.ObtainBuffer(address + Mib, 11 * Mib, isWritten: false, allowStream: false).Buffer);
+        Assert.True(all.IsArenaBacked);
+        Assert.Equal(high.Handle.Handle, all.Handle.Handle);
+        // The bytes both ranges cover are bound once.
+        Assert.True(SparseGuestArena.BoundBytes - bound < 11 * (long)Mib, $"bound 0x{SparseGuestArena.BoundBytes - bound:X} more bytes");
+        foreach (var probe in new[] { Mib, mapping - 4096, mapping, 2 * mapping - 4096, 2 * mapping, 3 * mapping - 4096 })
+        {
+            Assert.Equal(pattern[(int)probe..(int)(probe + 4096)], harness.ReadBack(all, all.Offset(address + probe), 4096));
+        }
+
+        harness.Shutdown();
+    }
+
+    [Fact]
+    public void AnArenaStopsAtAGapBetweenMappings()
+    {
+        if (!Ready()) return;
+        using var harness = new CacheHarness(_vulkan!);
+        var cache = harness.Cache;
+        cache.LargeBufferSize = Large;
+        const ulong mapping = 4 * Mib;
+        var address = harness.MapBackedNeighbours(mapping, 3);
+        harness.Gpu.Unregister(address + 2 * mapping, mapping);
+        Assert.True(harness.Memory.TryUnmapBacked(address + 2 * mapping, mapping));
+
+        var buffer = harness.Worker.Run(() => cache.ObtainBuffer(address + Mib, 6 * Mib, isWritten: false, allowStream: false).Buffer);
+        Assert.True(buffer.IsArenaBacked);
+        Assert.Equal(address, buffer.Arena!.Base);
+        Assert.Equal(2 * mapping, buffer.Arena.Size);
+        harness.Shutdown();
+    }
+
+    [Fact]
+    public void ARangeInsideOneMappingKeepsThatMappingsArena()
+    {
+        if (!Ready()) return;
+        using var harness = new CacheHarness(_vulkan!);
+        var cache = harness.Cache;
+        cache.LargeBufferSize = Large;
+        const ulong mapping = 4 * Mib;
+        var address = harness.MapBackedNeighbours(mapping, 2);
+        var buffer = harness.Worker.Run(() => cache.ObtainBuffer(address, Large, isWritten: false, allowStream: false).Buffer);
+        Assert.Equal((address, mapping), (buffer.Arena!.Base, buffer.Arena.Size));
+        harness.Shutdown();
+    }
+
+    [Fact]
     public void WithoutSparseBindingTheTrimStaysTheFallback()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;

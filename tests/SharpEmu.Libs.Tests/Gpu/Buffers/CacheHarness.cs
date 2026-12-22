@@ -205,6 +205,22 @@ internal sealed class CacheHarness : IDisposable
         return address;
     }
 
+    // Backed mappings that touch each other, each its own guest mapping.
+    public ulong MapBackedNeighbours(ulong size, int count)
+    {
+        size = HostViewTestSupport.AlignUp(size, _views.Granularity);
+        Assert.True(Memory.TryHoldRangeAtOrAbove(GuestBase, size * (ulong)count, _views.Granularity, out var first));
+        for (var index = 0UL; index < (ulong)count; index++)
+        {
+            Assert.True(Memory.TryMapBacked(first + index * size, size, _nextBackingOffset, GuestPageProtection.Read | GuestPageProtection.Write, out _));
+            _nextBackingOffset += size;
+            Gpu.Register(first + index * size, size, GuestPageProtection.Read | GuestPageProtection.Write);
+        }
+
+        Worker.Run(static () => { });
+        return first;
+    }
+
     // A held range whose first `backed` bytes are mapped and registered; the rest stays a bare hole,
     // as a streamed texture maps only the resident start of its chain.
     public ulong MapBackedPrefix(ulong size, ulong backed)

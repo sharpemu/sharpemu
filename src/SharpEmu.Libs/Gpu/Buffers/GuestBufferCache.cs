@@ -4252,7 +4252,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     // The arena that holds the merged range, or null when the range stays in a standalone buffer: no arena in the mapping
     // and the range is below LargeBufferSize, the mapping is unknown or has no arena the device can make, or the range runs
-    // out of the arena (a buffer that straddles two mappings).
+    // out of the arena (past the mappings ArenaSpan can join).
     private SparseGuestArena? ObtainArena(ulong begin, ulong end, ulong mappingBegin, ulong mappingEnd)
     {
         // Only a large range goes to the arena. A small one that overlaps an arena buffer already merged to its size; one that
@@ -4269,7 +4269,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             return null;
         }
 
-        var created = SparseGuestArena.TryCreate(_device, _scheduler, mappingBegin, mappingEnd);
+        var span = ArenaSpan(begin, end, mappingBegin, mappingEnd);
+        var created = SparseGuestArena.TryCreate(_device, _scheduler, span.Begin, span.End);
         if (created is null || !created.Contains(begin, end) || OverlapsArena(created.Base, created.Base + created.Size))
         {
             created?.Release();
@@ -4279,9 +4280,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             return null;
         }
 
-        _arenas[mappingBegin] = created;
+        _arenas[span.Begin] = created;
         Console.Error.WriteLine(
-            $"[GPU][INFO] Sparse arena for the mapping 0x{mappingBegin:X}-0x{mappingEnd:X}: size=0x{created.Size:X} device_address=0x{created.DeviceAddress:X}");
+            $"[GPU][INFO] Sparse arena for the mapping 0x{span.Begin:X}-0x{span.End:X}: size=0x{created.Size:X} device_address=0x{created.DeviceAddress:X}");
         return created;
     }
 
