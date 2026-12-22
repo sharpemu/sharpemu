@@ -166,10 +166,12 @@ public sealed partial class GuestImageCache
                 TakeNewerStencilPlaneRecord(candidate, request, ref result);
             }
 
-            if (result.IsValid)
+            if (result.IsValid && _slots[result].DepthOwner.IsValid)
             {
                 return true;
             }
+
+            result = ResourceSlotIdentifier.Invalid;
         }
 
         if (request.Role == ImageRole.ColorTarget && request.Description.DccSliceSize is var targetSliceSize and not 0 &&
