@@ -36,7 +36,9 @@ public sealed class ComputeTickets : IDisposable
 
     public static readonly bool CoversIndirect = Environment.GetEnvironmentVariable("SHARPEMU_INDIRECT_TICKETS") != "0";
 
-    public static readonly bool ScansPastWaits = Environment.GetEnvironmentVariable("SHARPEMU_TICKETS_PAST_WAITS") != "0";
+    private static readonly bool PastWaits = Environment.GetEnvironmentVariable("SHARPEMU_TICKETS_PAST_WAITS") != "0";
+
+    public static bool ScansPastWaits => PastWaits && !SharpEmu.HLE.Diagnostics.LiveComparison.IsActive(SharpEmu.HLE.Diagnostics.LiveComparison.NoTicketsPastWaits);
 
     internal const int ScanStopAtEnd = 256 + (int)PacketCustomCode.Count;
     internal const int ScanStopAtRun = ScanStopAtEnd + 1;

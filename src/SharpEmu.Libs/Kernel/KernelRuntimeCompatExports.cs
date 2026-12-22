@@ -103,6 +103,11 @@ public static partial class KernelRuntimeCompatExports
     public static int KernelUsleep(CpuContext ctx)
     {
         var micros = ctx[CpuRegister.Rdi];
+        if (micros == 2500 && SharpEmu.HLE.Diagnostics.LiveComparison.IsActive(SharpEmu.HLE.Diagnostics.LiveComparison.ShortNap))
+        {
+            micros = UsleepSpinLimitMicroseconds + 1;
+        }
+
         var requested = TimeSpan.FromMicroseconds(micros);
         TraceUsleepSpin(ctx, micros);
         if (micros == 0)

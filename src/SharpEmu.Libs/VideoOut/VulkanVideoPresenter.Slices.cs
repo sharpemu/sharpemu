@@ -678,12 +678,13 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 var host = new RecordingHost(presenter, worker: true);
                 _hosts[index] = host;
-                _threads[index] = new Thread(() => Run(host)) { IsBackground = true, Name = $"SharpEmu render worker {index}" };
+                var lane = index;
+                _threads[index] = new Thread(() => Run(host, lane)) { IsBackground = true, Name = $"SharpEmu render worker {index}" };
                 _threads[index].Start();
             }
         }
 
-        public int Count => _threads.Length;
+        public int Count => SharpEmu.HLE.Diagnostics.LiveComparison.IsActive(SharpEmu.HLE.Diagnostics.LiveComparison.FourWorkers) ? Math.Min(4, _threads.Length) : _threads.Length;
 
         public void Dispatch(RenderSlice slice, bool urgent)
         {
@@ -691,13 +692,18 @@ internal static unsafe partial class VulkanVideoPresenter
             _available.Release();
         }
 
-        private void Run(RecordingHost host)
+        private void Run(RecordingHost host, int lane)
         {
             SharpEmu.HLE.Host.HostLaneReservation.ApplyToHostWorkerThread();
             RenderPhaseProfile.AttachResolveWorker();
             SubmissionScheduler.MarkReadOnlyThread(static operation => new SerialRequiredException("unguarded " + operation));
             while (true)
             {
+                while (lane >= Count && !_stopping)
+                {
+                    Thread.Sleep(20);
+                }
+
                 if (_presenter._commandThread is { Backlog: > 0 } thread)
                 {
                     try
@@ -825,6 +831,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _descriptorPoolStock ??= new DescriptorPoolStock(_deviceInfo);
             _spareSliceRequests ??= new ConcurrentQueue<SliceRequests>();
             _workers = new RenderWorkerPool(this, RenderWorkerCount);
+            SharpEmu.HLE.Diagnostics.LiveComparison.Start();
             Console.Error.WriteLine($"[LOADER][INFO] Render workers: {RenderWorkerCount} {CommandThread.DescribeQueue()}");
         }
 

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Runtime.InteropServices;
+using SharpEmu.HLE.Diagnostics;
 
 namespace SharpEmu.HLE.Host;
 
@@ -10,6 +11,8 @@ public static unsafe class HostLaneReservation
     private const int RelationProcessorCore = 0;
     private const int ThreadPriorityHighest = 2;
     private const int ThreadPriorityAboveNormal = 1;
+    private const int ThreadPriorityNormal = 0;
+    private const uint ThreadSetAndQueryInformation = 0x0060;
     private const int LanesForTwoCores = 12;
 
     public static readonly ulong ReservedMask;
@@ -92,6 +95,11 @@ public static unsafe class HostLaneReservation
         var thread = GetCurrentThread();
         _ = SetThreadAffinityMask(thread, (nuint)(GuestMask | FrontEndMask));
         _ = SetThreadPriority(thread, ThreadPriorityAboveNormal);
+        if (LiveComparison.Enabled && OpenThread(ThreadSetAndQueryInformation, false, GetCurrentThreadId()) is var handle and not 0)
+        {
+            LiveComparison.Changed += () => _ = SetThreadPriority(handle,
+                LiveComparison.IsActive(LiveComparison.NormalPriority) ? ThreadPriorityNormal : ThreadPriorityAboveNormal);
+        }
     }
 
     private static List<ulong> SelectCores(int count)
@@ -157,6 +165,12 @@ public static unsafe class HostLaneReservation
 
     [DllImport("kernel32.dll")]
     private static extern nint GetCurrentThread();
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentThreadId();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern nint OpenThread(uint access, [MarshalAs(UnmanagedType.Bool)] bool inherit, uint threadId);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern nuint SetThreadAffinityMask(nint thread, nuint mask);

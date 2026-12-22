@@ -1249,7 +1249,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     internal bool MirrorsDeviceCopy(ulong destination, ulong source, ulong size, BufferSnapshot? snapshot = null, bool recordedWriter = false)
     {
-        if (!MirrorDeviceCopies || !IsValidRange(destination, size) || !IsValidRange(source, size))
+        if (!MirrorDeviceCopies || SharpEmu.HLE.Diagnostics.LiveComparison.IsActive(SharpEmu.HLE.Diagnostics.LiveComparison.NoCopyMirror) || !IsValidRange(destination, size) || !IsValidRange(source, size))
         {
             return false;
         }

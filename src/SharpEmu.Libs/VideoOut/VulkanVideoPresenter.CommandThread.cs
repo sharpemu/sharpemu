@@ -585,7 +585,7 @@ internal static partial class VulkanVideoPresenter
 
         public void NoteDeviceCopy(ulong destination, ulong source, ulong bytes, long sequence)
         {
-            if (ForwardDeviceCopies && bytes is not 0 and <= int.MaxValue)
+            if (ForwardDeviceCopies && !SharpEmu.HLE.Diagnostics.LiveComparison.IsActive(SharpEmu.HLE.Diagnostics.LiveComparison.NoCopyMirror) && bytes is not 0 and <= int.MaxValue)
             {
                 AddShadow(new Shadow { Address = destination, Length = (int)bytes, Sequence = sequence, CopySource = source, Source = ShadowSource.DeviceCopy });
             }
@@ -1237,7 +1237,7 @@ internal static partial class VulkanVideoPresenter
         private static readonly bool SliceStores = Environment.GetEnvironmentVariable("SHARPEMU_SLICE_STORES") != "0";
 
         private static bool JoinsSlice(Item item) =>
-            SliceStores && item.Kind == Kind.Write && !item.Large && !item.Pooled && item.Length is > 0 and <= MaxSliceStoreBytes;
+            SliceStores && !SharpEmu.HLE.Diagnostics.LiveComparison.IsActive(SharpEmu.HLE.Diagnostics.LiveComparison.NoSliceStores) && item.Kind == Kind.Write && !item.Large && !item.Pooled && item.Length is > 0 and <= MaxSliceStoreBytes;
 
         private RenderSlice? FlushCutting(int slicesAhead = 0, int workers = 0, string endLabel = "Tail")
         {

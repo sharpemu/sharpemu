@@ -1878,6 +1878,11 @@ public static partial class VideoOutExports
 
     private static void ReportFrameRate(bool presented)
     {
+        if (presented)
+        {
+            SharpEmu.HLE.Diagnostics.LiveComparison.NoteFrame();
+        }
+
         if (!_logFrameRate)
         {
             return;

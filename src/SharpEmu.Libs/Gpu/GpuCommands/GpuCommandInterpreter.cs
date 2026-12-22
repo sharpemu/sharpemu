@@ -277,7 +277,7 @@ public sealed partial class GpuCommandInterpreter
             var native = ReferenceEquals(_packetHandlers, PacketDispatchTable.Opcodes);
             if (native) _commandStamps.Begin(TypedRegisters);
             var direct = native && QueueId == 0 && !RenderPhaseProfile.Enabled && !Diagnostics.PacketHandlerTally.Enabled &&
-                !commandBytes.IsEmpty &&
+                !SharpEmu.HLE.Diagnostics.LiveComparison.IsActive(SharpEmu.HLE.Diagnostics.LiveComparison.NoDirectPackets) && !commandBytes.IsEmpty &&
                 (ulong)commandBytes.Length == (ulong)dwordCount * sizeof(uint) && address <= ulong.MaxValue - (ulong)commandBytes.Length;
             RunPackets(execution, 0, direct ? MemoryMarshal.Cast<byte, uint>(commandBytes.Span) : default);
         }
