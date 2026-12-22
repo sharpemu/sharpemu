@@ -1375,6 +1375,59 @@ public sealed unsafe class BindlessHeapDeviceTests
     }
 
     [Fact]
+    public void ALongPointerTableThatRepeatsOneSamplerHasEveryRecordInItsFirstCommand()
+    {
+        using var device = HeadlessVulkan.TryCreate(bindlessHeap: true);
+        if (!GatePrerequisites.Ready(device)) return;
+        using var presenter = new PresenterUnderTest(device);
+        var harness = presenter.Harness;
+        const GuestPageProtection access = GuestPageProtection.Read | GuestPageProtection.Write;
+        const uint records = 1700;
+        var firstTable = harness.MapBacked(0x10000, access);
+        var secondTable = harness.MapBacked(0x10000, access);
+        var descriptor = harness.MapBacked(0x10000, access);
+        harness.Write(descriptor, MemoryMarshal.AsBytes<uint>([0x92, 0x00FFF000, 0x05000000, 0]).ToArray());
+        foreach (var table in new[] { firstTable, secondTable })
+        {
+            harness.Write(table, MemoryMarshal.AsBytes(Enumerable.Repeat(descriptor, (int)records).ToArray().AsSpan()).ToArray());
+        }
+
+        presenter.Run(() =>
+        {
+            if (!CreateHeap(presenter)) return;
+            try
+            {
+                var write = PresenterUnderTest.PresenterType.GetMethod("WriteHeapViews", PresenterUnderTest.InstanceMembers)!
+                    .CreateDelegate<HeapViewWriter>(presenter.Instance);
+                Span<uint> view = stackalloc uint[(int)HeapView.DwordCount];
+                var heap = new BindlessHeapDescriptor(true, firstTable, records, 8, PointeeOffset: 0);
+                write([heap], view);
+                var first = view[0] & HeapView.ElementMask;
+                var region = presenter.GetField<BindlessHeapViewTable>("_heapSamplerViews").Find(first)!;
+                presenter.InvokeMethod("AddHeapEntry", BindlessHeap.SamplerSlot, first + 7, region, false);
+
+                write([heap with { Base = secondTable }], view);
+                var second = view[0] & HeapView.ElementMask;
+                Assert.NotEqual(first, second);
+                var held = presenter.GetField<System.Collections.IDictionary>("_heapEntries");
+                for (var record = 0u; record < records; record++)
+                {
+                    Assert.True(held.Contains((BindlessHeap.SamplerSlot, second + record)), $"record {record} has no sampler");
+                }
+
+                // They share one native descriptor: a device may offer few samplers.
+                Assert.Single(held.Values.Cast<object>().Where(entry => (uint)entry.GetType().GetField("Index")!.GetValue(entry)! >= second)
+                    .Select(entry => (uint)entry.GetType().GetField("Descriptor")!.GetValue(entry)!).Distinct());
+            }
+            finally
+            {
+                harness.Scheduler.Finish();
+                presenter.InvokeMethod("DestroyBindlessHeap");
+            }
+        });
+    }
+
+    [Fact]
     public void AShortPointerViewResolvesItsPrefixBeforeFeedbackWhileTheSharedTailStaysLive()
     {
         using var device = HeadlessVulkan.TryCreate(bindlessHeap: true);

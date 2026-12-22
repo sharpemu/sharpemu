@@ -981,6 +981,8 @@ internal static unsafe partial class VulkanVideoPresenter
                             KeepHeapImages(entries, _imageCache.CollectionTick);
                         }
                     }
+
+                    if (heap.Sampler) ResolveRepeatedHeapSamplers(region);
                 }
             }
         }
@@ -1329,13 +1331,39 @@ internal static unsafe partial class VulkanVideoPresenter
             region.ResolvedSlots = slots;
         }
 
+        // Whether every record of the view has an entry in each array the shaders read it through (none before a first mark).
+        private static bool HoldsEveryHeapRecord(BindlessHeapViewTable.Region region) =>
+            region.Slots == 0 || ((region.Slots & ~region.ResolvedSlots) == 0 && region.View.Records <= region.ResolvedRecords);
+
+        // The samplers of such a table: no frame scan reads them.
+        private void ResolveRepeatedHeapSamplers(BindlessHeapViewTable.Region region)
+        {
+            if (region.Heap.PointeeOffset is null || region.View.Records <= EagerHeapRecords || HoldsEveryHeapRecord(region))
+            {
+                return;
+            }
+
+            var size = (int)region.Heap.DescriptorBytes;
+            var descriptors = new byte[region.View.Records * size];
+            for (var record = 0; record < region.View.Records; record++)
+            {
+                var words = MemoryMarshal.Cast<byte, uint>(descriptors.AsSpan(record * size, size));
+                if (ReadHeapDescriptor(HeapMemory, region, (uint)record, words) == 0)
+                {
+                    words.Clear();
+                }
+            }
+
+            ResolveRepeatedHeapRecords(region, descriptors, size);
+        }
+
         // A longer table whose pointers lead to few descriptors (one record per object, all naming the frame's depth
         // pyramid) needs no more images than a small view, so it is resolved whole too. The guest builds such a table anew
         // each frame, in another run: a record no shader had marked in that run read null for its first frame there.
         private void ResolveRepeatedHeapRecords(BindlessHeapViewTable.Region region, ReadOnlySpan<byte> descriptors, int size)
         {
             var records = region.View.Records;
-            if (region.Slots == 0 || ((region.Slots & ~region.ResolvedSlots) == 0 && records <= region.ResolvedRecords))
+            if (HoldsEveryHeapRecord(region))
             {
                 return;
             }
@@ -1898,13 +1926,28 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private void ResolveHeapEntryOnce(HeapEntry entry)
         {
-            if (_heapLookups is not { } lookups || entry.Slot >= BindlessHeap.ImageKinds.Length)
+            if (_heapLookups is not { } lookups)
             {
                 ResolveHeapEntry(entry);
                 return;
             }
 
             var key = new RebindKey(entry.Slot, entry.Region is { Heap.R128: true }, IsScanOnly(entry), entry.Words);
+            if (entry.Slot >= BindlessHeap.ImageKinds.Length)
+            {
+                if (lookups.ResolvedBy.TryGetValue(key, out var held) && held.NativeHandle != 0 && held.Words.AsSpan().SequenceEqual(entry.Words))
+                {
+                    var info = new DescriptorImageInfo { Sampler = new Sampler(held.NativeHandle) };
+                    WriteHeapDescriptor(entry, held.NativeHandle, info, DescriptorType.Sampler, _samplerDescriptors, held.Descriptor);
+                    entry.Resolved = true;
+                    return;
+                }
+
+                ResolveHeapEntry(entry);
+                lookups.ResolvedBy[key] = entry;
+                return;
+            }
+
             if (lookups.Generation == _imageCache.LookupGeneration && lookups.ResolvedBy.TryGetValue(key, out var source) &&
                 source is { Resolved: true, Image: { } image } && source.BackingGeneration == image.BackingGeneration &&
                 source.Words.AsSpan().SequenceEqual(entry.Words))
