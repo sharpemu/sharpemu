@@ -758,7 +758,7 @@ internal static unsafe partial class VulkanVideoPresenter
         internal static readonly int RenderWorkerCount =
             int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_RENDER_WORKERS"), out var workers) && workers >= 0
                 ? workers
-                : Math.Clamp(Environment.ProcessorCount / 4, 1, 6);
+                : Environment.ProcessorCount >= 16 ? 6 : Math.Clamp(Environment.ProcessorCount / 4, 1, 6);
 
         private RenderWorkerPool? _workers;
         internal readonly PendingNativeClears _pendingNativeClears = new();
