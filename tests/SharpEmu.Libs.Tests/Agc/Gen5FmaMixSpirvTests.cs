@@ -34,7 +34,7 @@ public sealed class Gen5FmaMixSpirvTests
         if (native)
         {
             Assert.Contains(EnumerateInstructions(spirv), i => i.Op == (ushort)SpirvOp.FConvert);
-            Assert.Equal(!preserve, EnumerateInstructions(spirv).Any(i => i.Op == (ushort)SpirvOp.IsNan));
+            Assert.DoesNotContain(EnumerateInstructions(spirv), i => i.Op == (ushort)SpirvOp.IsNan);
         }
 
         Assert.True(
