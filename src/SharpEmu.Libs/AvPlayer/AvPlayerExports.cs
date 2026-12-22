@@ -463,7 +463,8 @@ public static class AvPlayerExports
         public ulong AudioBufferBase { get; set; }
         public int NextAudioBuffer { get; set; }
         public long NextAudioFrameIndex { get; set; }
-        // The playback clock when the audio stream ran out; negative while it has not.
+        // The playback clock when the delivered audio ends: its last block has played out, or a read
+        // found the stream at its end. Negative before the first read.
         public double AudioEndedSeconds { get; set; } = -1;
         public byte[]? FallbackPresentationPixels { get; set; }
         public uint FallbackPresentationWidth { get; set; }
@@ -1172,6 +1173,9 @@ public static class AvPlayerExports
                 player.NextAudioFrameIndex * AudioSamplesPerFrame * 1000L /
                 AudioSampleRate));
             player.NextAudioFrameIndex++;
+            player.AudioEndedSeconds = NoteAudioRead(
+                player.AudioEndedSeconds,
+                player.PlaybackClock.Elapsed.TotalSeconds);
             Span<byte> info = stackalloc byte[FrameInfoSize];
             info.Clear();
             BinaryPrimitives.WriteUInt64LittleEndian(info[0..], bufferAddress);
@@ -2854,8 +2858,9 @@ public static class AvPlayerExports
         mode is AvSyncModeDefault or AvSyncModeNone;
 
     // Delivered audio is the video clock while there is audio. Past its last block the clock runs
-    // on at real time: a clip whose video outlasts its audio, even by part of one block, would
-    // otherwise wait on the stopped clock and never read the end of its video.
+    // on at real time: a clip whose video outlasts its audio, even by part of one block, or a title
+    // that waits for the next frame before it reads more audio, would otherwise wait on the stopped
+    // clock forever.
     internal static long CalculateExpectedDefaultSyncVideoFrame(
         bool hasAudio,
         long deliveredAudioFrameCount,
@@ -2870,9 +2875,13 @@ public static class AvPlayerExports
         return Math.Max(0, (long)Math.Floor(clockSeconds * Math.Max(1, framesPerSecond)));
     }
 
-    // The clock value of the first read that found the audio stream at its end.
+    // A block plays from its read, or once the blocks read before it have played out.
+    internal static double NoteAudioRead(double audioEndedSeconds, double clockSeconds) =>
+        Math.Max(audioEndedSeconds, clockSeconds) + AudioSamplesPerFrame / (double)AudioSampleRate;
+
+    // The first read that finds the stream at its end ends the audio, even while earlier blocks play.
     internal static double NoteAudioEnd(double audioEndedSeconds, double clockSeconds) =>
-        audioEndedSeconds < 0 ? Math.Max(0, clockSeconds) : audioEndedSeconds;
+        audioEndedSeconds < 0 ? Math.Max(0, clockSeconds) : Math.Min(audioEndedSeconds, clockSeconds);
 
     internal static double SecondsSinceAudioEnded(double audioEndedSeconds, double clockSeconds) =>
         audioEndedSeconds < 0 ? 0 : Math.Max(0, clockSeconds - audioEndedSeconds);

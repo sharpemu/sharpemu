@@ -70,6 +70,16 @@ public sealed class AvPlayerPlaybackTests
     }
 
     [Fact]
+    public void VideoRunsOnWhenNoMoreAudioIsRead()
+    {
+        using var playback = new DecodedPlayback(0, 4, 0, 1);
+        playback.Resume();
+        Assert.Equal(1, playback.ReadAudio());
+        Assert.Equal(1, playback.ReadVideo());
+        Assert.True(SpinWait.SpinUntil(() => playback.ReadVideo() == 1, TimeSpan.FromSeconds(5)));
+    }
+
+    [Fact]
     public void PauseKeepsPendingFramesUntilResume()
     {
         using var playback = new DecodedPlayback(0, 3, 2, 1);
