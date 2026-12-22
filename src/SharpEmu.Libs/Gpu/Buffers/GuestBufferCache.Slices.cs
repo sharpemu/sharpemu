@@ -255,6 +255,47 @@ public sealed unsafe partial class GuestBufferCache
 
     internal bool HasBufferOwner(GuestSpan range) => FindOwner(range.Address, range.Size) is not null;
 
+    internal bool HoldsSliceStore(GpuBuffer buffer, ulong address, ulong size)
+    {
+        var identifier = _registry.FindContainingBuffer(address, size);
+        if (!ReferenceEquals(_registry.TryGetRegisteredBuffer(identifier), buffer) || !buffer.IsInBounds(address, size))
+        {
+            return false;
+        }
+
+        TouchBuffer(identifier);
+        return true;
+    }
+
+    internal bool TryLandRecordedStore(ulong address, ReadOnlySpan<byte> data)
+    {
+        var size = (ulong)data.Length;
+        if (_storeDiff.AnyTracked(address, size))
+        {
+            return false;
+        }
+
+        CompleteGuestPublications?.Invoke(address, size, PublicationAccess.Write);
+        using var claim = ReserveGpuWrite(address, size);
+        if (!_backing.TryWriteBacking(address, data))
+        {
+            return false;
+        }
+
+        if (_tracker.MayHaveGpuDirtyPages(address, size) && HasGpuDirtyBytes(address, size))
+        {
+            using (WriteGpuModified())
+            {
+                _gpuModifiedRanges.Remove(address, size);
+            }
+
+            BumpGpuModifiedVersion();
+            ClearGpuDirtyPagesOfRemovedRange(address, size);
+        }
+
+        return true;
+    }
+
     public bool ValidateSliceBuffers(List<BufferSliceUse> uses)
     {
         foreach (var use in uses)

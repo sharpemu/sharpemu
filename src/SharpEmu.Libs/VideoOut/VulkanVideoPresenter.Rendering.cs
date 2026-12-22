@@ -528,18 +528,28 @@ internal static unsafe partial class VulkanVideoPresenter
                 return found;
             }
 
-            var address = request.Description.Data.Address;
-            var repeated = StopRepeatedLookupFailures && _failedSliceLookups.Contains(address);
-            if (!repeated)
+            throw FailedLookup(request.Description.Data.Address, "image lookup", "repeated image lookup");
+        }
+
+        private SerialRequiredException FailedLookup(ulong address, string reason, string repeatedReason)
+        {
+            if (StopRepeatedLookupFailures)
             {
-                _failedSliceLookups.Add(address);
+                foreach (var (failed, sequence) in _failedSliceLookups)
+                {
+                    if (failed == address)
+                    {
+                        return new SerialRequiredException(repeatedReason, resumable: false, restAfter: sequence);
+                    }
+                }
             }
 
-            throw Serial(repeated ? "repeated image lookup" : "image lookup", resumable: !repeated);
+            _failedSliceLookups.Add((address, _itemSequence));
+            return Serial(reason, resumable: true);
         }
 
         private static readonly bool StopRepeatedLookupFailures = Environment.GetEnvironmentVariable("SHARPEMU_STOP_REPEATED_LOOKUP_FAILURES") != "0";
-        private readonly List<ulong> _failedSliceLookups = new();
+        private readonly List<(ulong Address, long Sequence)> _failedSliceLookups = new();
 
         public void ResetBindings()
         {
@@ -2396,6 +2406,24 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public bool TryPostWordCopy(ulong destination, ulong source, ulong sourceWords, ulong words) =>
             !_worker && _presenter.TryPostWordCopy(destination, source, sourceWords, words);
+
+        public bool MirrorsDeviceCopy(ulong destination, ulong source, ulong size)
+        {
+            if (_presenter.HasPendingMemoryPublication(source, size))
+            {
+                return false;
+            }
+
+            if (_worker)
+            {
+                return _bufferCache.MirrorsDeviceCopy(destination, source, size, _buffers, Requests.WritesDeviceAddresses)
+                    ? throw Serial("device copy", resumable: true) : false;
+            }
+
+            return _bufferCache.MirrorsDeviceCopy(destination, source, size);
+        }
+
+        public void MirrorDeviceCopy(ulong destination, ulong source, ulong size) => _bufferCache.MirrorDeviceCopy(destination, source, size);
 
         public void NoteGpuWordCopy(ulong destination, ulong size)
         {

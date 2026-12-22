@@ -136,7 +136,7 @@ public static partial class AgcExports
     private static long _poolAllocated;
     private static readonly ConcurrentDictionary<string, long> _deferredSerialReasons = new();
 
-    private static readonly long[] _workerShadowSources = new long[3];
+    private static readonly long[] _workerShadowSources = new long[4];
 
     internal static void NoteWorkerShadowRead(int source)
     {
@@ -431,7 +431,7 @@ public static partial class AgcExports
         };
 
         private bool ValidateDeferredReads(DeferredDraw deferred) =>
-            deferred.FrontendImageVersion == _pipelines!.FrontendImageVersion && _host.ValidateWorkerReads(deferred.Reads);
+            deferred.FrontendImageVersion == _pipelines!.FrontendImageVersion && _host.ValidateWorkerReads(deferred.Reads, deferred.Sequence);
 
         private void ReturnDraw(DeferredDraw deferred)
         {

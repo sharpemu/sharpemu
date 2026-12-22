@@ -74,7 +74,7 @@ internal static class CommandThreadTally
         Interlocked.Add(ref _roundTripTicks, ticks);
     }
 
-    private static readonly long[] _shadowSources = new long[3];
+    private static readonly long[] _shadowSources = new long[4];
 
     public static void NoteShadowRead(int source)
     {
@@ -94,6 +94,6 @@ internal static class CommandThreadTally
         "range_hits=" + string.Join(",", RangeHitNames.Select((name, index) => name + ":" + Interlocked.Exchange(ref _rangeHits[index], 0).ToString(System.Globalization.CultureInfo.InvariantCulture))) + " " +
         FormattableString.Invariant($"small_fills={Interlocked.Exchange(ref _smallFills, 0)} small_copies={Interlocked.Exchange(ref _smallCopies, 0)} ") +
         FormattableString.Invariant($"round_trips={Interlocked.Exchange(ref _roundTrips, 0)} round_trip_ms={Ms(ref _roundTripTicks)} shadow_reads={Interlocked.Exchange(ref _shadowReads, 0)} ") +
-        FormattableString.Invariant($"shadow_sources=dispatch:{Interlocked.Exchange(ref _shadowSources[0], 0)},fill:{Interlocked.Exchange(ref _shadowSources[1], 0)},copy:{Interlocked.Exchange(ref _shadowSources[2], 0)} ") +
+        FormattableString.Invariant($"shadow_sources=dispatch:{Interlocked.Exchange(ref _shadowSources[0], 0)},fill:{Interlocked.Exchange(ref _shadowSources[1], 0)},copy:{Interlocked.Exchange(ref _shadowSources[2], 0)},device_copy:{Interlocked.Exchange(ref _shadowSources[3], 0)} ") +
         FormattableString.Invariant($"alloc_mb={Interlocked.Exchange(ref _allocated, 0) / 1048576.0:F0}");
 }

@@ -59,7 +59,7 @@ internal static class ItemCostTally
                     continue;
                 }
 
-                stages.Add(stage == Joined
+                stages.Add(stage == Joined && ticks == 0
                     ? StageNames[stage] + ":" + count.ToString(System.Globalization.CultureInfo.InvariantCulture)
                     : StageNames[stage] + ":" + FormattableString.Invariant($"{count}/{ticks * 1_000_000.0 / Stopwatch.Frequency / count:F2}us"));
             }

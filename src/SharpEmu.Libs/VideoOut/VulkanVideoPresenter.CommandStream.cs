@@ -315,7 +315,11 @@ internal static unsafe partial class VulkanVideoPresenter
             worker.Reads = null!;
         }
 
-        bool ICommandStreamHost.ValidateWorkerReads(ResolveReadLog reads)
+        bool ICommandStreamHost.ValidateWorkerReads(ResolveReadLog reads) => ValidateWorkerReads(reads, 0);
+
+        bool ICommandStreamHost.ValidateWorkerReads(ResolveReadLog reads, long sequence) => ValidateWorkerReads(reads, sequence);
+
+        private bool ValidateWorkerReads(ResolveReadLog reads, long sequence)
         {
             var published = reads.Publications != _guestPublications.Ordinal;
             if (!published && reads.Version == _bufferCache.GpuModifiedVersion)
@@ -323,14 +327,16 @@ internal static unsafe partial class VulkanVideoPresenter
                 return true;
             }
 
+            var stores = sequence != 0 ? _commandThread : null;
+            var first = 0;
             if (!published && _guestBacking is { } backing && ReferenceEquals(backing, _guestMemory) &&
-                CompareScannedReads(reads, backing) is { } match)
+                CompareScannedReads(reads, backing, stores, ref first) is { } match)
             {
                 return match;
             }
 
             Span<byte> current = stackalloc byte[256];
-            for (var index = 0; index < reads.Count; index++)
+            for (var index = first; index < reads.Count; index++)
             {
                 // Without a new publication, reads on pages with no GPU-write history are skipped below anyway.
                 if (!published)
@@ -361,10 +367,17 @@ internal static unsafe partial class VulkanVideoPresenter
                 try
                 {
                     var now = rented is null ? current[..bytes.Length] : rented.AsSpan(0, bytes.Length);
-                    if (!_guestMemory.TryRead(address, now) || !now.SequenceEqual(bytes))
+                    var read = stores is not null && stores.HasPendingStores(address, size)
+                        ? stores.ReadOverlayBefore(address, now, sequence)
+                        : _guestMemory.TryRead(address, now);
+                    if (!read || !now.SequenceEqual(bytes))
                     {
                         return false;
                     }
+                }
+                catch (SerialResolveRequiredException)
+                {
+                    return false;
                 }
                 finally
                 {
@@ -377,10 +390,10 @@ internal static unsafe partial class VulkanVideoPresenter
 
         // Compares the reads left by the history scan in place under one backing lease, without copying them. Null
         // when the lease or an address cannot be resolved: the caller then repeats the ordinary walk.
-        private bool? CompareScannedReads(ResolveReadLog reads, IGuestBackedSpace backing)
+        private bool? CompareScannedReads(ResolveReadLog reads, IGuestBackedSpace backing, CommandThread? stores, ref int index)
         {
             var tracker = _bufferCache.HistoryTracker;
-            var index = reads.SkipUnwrittenPages(tracker, 0);
+            index = reads.SkipUnwrittenPages(tracker, 0);
             if (index == reads.Count) return true;
             if (!backing.TryEnterBackingAliasAccess(out var lease)) return null;
             try
@@ -397,6 +410,7 @@ internal static unsafe partial class VulkanVideoPresenter
                         _bufferCache.EverGpuWritten(address, size))
                     {
                         if (_bufferCache.HasGpuDirtyBytes(address, size)) return false;
+                        if (stores is not null && stores.HasPendingStores(address, size)) return null;
                         if (!backing.TryResolveBackingAlias(address, size, out var alias) || alias == 0) return null;
                         if (!new ReadOnlySpan<byte>((void*)alias, bytes.Length).SequenceEqual(bytes)) return false;
                     }

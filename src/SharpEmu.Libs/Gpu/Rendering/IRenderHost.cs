@@ -421,6 +421,8 @@ public interface IRenderHost
     bool TryPostWordCopy(ulong destination, ulong source, ulong sourceWords, ulong words) => false;
 
     void NoteGpuWordCopy(ulong destination, ulong size) { }
+    bool MirrorsDeviceCopy(ulong destination, ulong source, ulong size) => false;
+    void MirrorDeviceCopy(ulong destination, ulong source, ulong size) { }
     void PrepareMaskedHtileDepthClear(ulong address, ulong size) { }
     void NoteMaskedHtileDepthClear(ulong address, ulong size, float depth) { }
 

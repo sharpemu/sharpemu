@@ -53,6 +53,8 @@ public static partial class AgcExports
 
         void NoteKnownWrite(KnownGpuWrite known, long sequence);
 
+        void NoteDeviceCopy(ulong destination, ulong source, ulong bytes, long sequence);
+
         void NoteMetadataWrite(long sequence, ulong address, ulong size);
     }
 
@@ -317,6 +319,10 @@ public static partial class AgcExports
                     record.Program.KnownWrite is { } known)
                 {
                     sink.NoteKnownWrite(known, record.Sequence);
+                }
+                else if (!record.Skipped && record.DeviceCopy && record.BoundedCopy is { } copy)
+                {
+                    sink.NoteDeviceCopy(copy.Destination, copy.Source, copy.Words * sizeof(uint), record.Sequence);
                 }
 
                 owner._executor!.StartComputePipeline(record);

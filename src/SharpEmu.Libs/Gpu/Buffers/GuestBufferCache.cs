@@ -1238,6 +1238,74 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
     }
 
+    private static readonly bool MirrorDeviceCopies = Environment.GetEnvironmentVariable("SHARPEMU_MIRROR_DEVICE_COPIES") != "0";
+    private const int MirrorChunkBytes = 256 * 1024;
+    private static long _mirroredCopies;
+    private static long _mirroredBytes;
+    private static long _mirrorTicks;
+
+    internal static string TakeMirrorReport() => FormattableString.Invariant(
+        $"mirrored_copies={Interlocked.Exchange(ref _mirroredCopies, 0)}/{Interlocked.Exchange(ref _mirroredBytes, 0)}B/{Interlocked.Exchange(ref _mirrorTicks, 0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency:F1}ms");
+
+    internal bool MirrorsDeviceCopy(ulong destination, ulong source, ulong size, BufferSnapshot? snapshot = null, bool recordedWriter = false)
+    {
+        if (!MirrorDeviceCopies || !IsValidRange(destination, size) || !IsValidRange(source, size))
+        {
+            return false;
+        }
+
+        var images = RequireImageCache();
+        return !MayHaveUnpublishedDeviceWrite(source, size, snapshot, recordedWriter) && !HasGpuDirtyBytes(source, size) &&
+            !MayHoldShaderStores(source, size) && !images.QueryRegion(source, size).GpuImageBytes &&
+            !images.MayOverlapMetadata(destination, size) && !images.QueryRegion(destination, size).ImageBytes;
+    }
+
+    internal void MirrorDeviceCopy(ulong destination, ulong source, ulong size)
+    {
+        if (SubmissionScheduler.ReadOnlyThread)
+        {
+            throw SubmissionScheduler.ReadOnlyViolation("device copy mirror");
+        }
+
+        if (FindOwner(destination, size) is null || !_gpuModifiedRanges.Contains(destination, size))
+        {
+            return;
+        }
+
+        var started = RenderPhaseProfile.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        using var managedWriteClaim = ReserveGpuWrite(destination, size);
+        var chunk = System.Buffers.ArrayPool<byte>.Shared.Rent(MirrorChunkBytes);
+        try
+        {
+            for (ulong offset = 0; offset < size;)
+            {
+                var bytes = chunk.AsSpan(0, (int)Math.Min(size - offset, MirrorChunkBytes));
+                if (!_backing.TryReadBacking(source + offset, bytes) || !_backing.TryWriteBacking(destination + offset, bytes))
+                {
+                    return;
+                }
+
+                _storeDiff.NoteDownloaded(destination + offset, bytes);
+                offset += (ulong)bytes.Length;
+            }
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(chunk);
+        }
+
+        using (WriteGpuModified())
+        {
+            _gpuModifiedRanges.Remove(destination, size);
+        }
+
+        BumpGpuModifiedVersion();
+        ClearGpuDirtyPagesOfRemovedRange(destination, size);
+        Interlocked.Increment(ref _mirroredCopies);
+        Interlocked.Add(ref _mirroredBytes, (long)size);
+        if (started != 0) Interlocked.Add(ref _mirrorTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
+    }
+
     public void CopyBuffer(ulong dstVaddr, ulong srcVaddr, ulong size, bool dstGds, bool srcGds)
     {
         if (!dstGds) CompleteGuestPublications?.Invoke(dstVaddr, size, PublicationAccess.Write);

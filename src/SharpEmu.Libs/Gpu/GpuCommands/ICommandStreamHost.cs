@@ -158,6 +158,8 @@ public interface ICommandStreamHost
     // At the stream position of the draw: whether the bytes a worker read are what it would read now.
     bool ValidateWorkerReads(ResolveReadLog reads) => true;
 
+    bool ValidateWorkerReads(ResolveReadLog reads, long sequence) => ValidateWorkerReads(reads);
+
     // As BeginWorkerResolve, but a read the worker cannot serve and log refuses the resolve (SerialResolveRequiredException):
     // a deferred dispatch member rolls back to the command thread instead.
     void BeginStrictWorkerResolve(long sequence, ResolveReadLog reads) => BeginWorkerResolve(sequence, reads);

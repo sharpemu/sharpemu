@@ -396,6 +396,15 @@ internal static unsafe partial class VulkanVideoPresenter
              (_bufferCache.MayHaveGpuDirtyPages(address, size) && _bufferCache.HasGpuDirtyPages(address, size)) ||
              _imageCache.HasGpuModifiedImageBytes(address, size));
 
+        internal bool TryReadDeviceCopySource(ulong address, Span<byte> destination)
+        {
+            var size = (ulong)destination.Length;
+            return !HasPendingMemoryPublication(address, size) && _guestMemory.CanRead(address, size) &&
+                !(_translation.PendingWrites is { } pending && pending.HasPending(address, size)) &&
+                !IsGpuOwnedForCleanRead(address, size) && !_bufferCache.MayHoldShaderStores(address, size) &&
+                _guestMemory.TryRead(address, destination);
+        }
+
         private bool IsGpuOwnedForCleanRead(ulong address, ulong size) =>
             (_bufferCache.MayHaveGpuDirtyPages(address, size) && _bufferCache.HasGpuDirtyPages(address, size)) ||
             _bufferCache.HasGpuDirtyBytes(address, size) ||

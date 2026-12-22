@@ -905,7 +905,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     {
                         if (!_imageCache.CompleteLookupIsNoopForSlice(imageIdentifier, resolution.Request))
                         {
-                            throw Serial("dcc lookup");
+                            throw FailedLookup(resolution.Request.Description.Data.Address, "dcc lookup", "repeated dcc lookup");
                         }
                     }
                     else
@@ -1707,6 +1707,12 @@ internal static unsafe partial class VulkanVideoPresenter
             var windowed = !bounded && ReadsOnlyWindowedRanges(preparation) && CollectWindows(preparation, _bdaWindows);
             if (_worker)
             {
+                if (_segmentStores.Count != 0 &&
+                    (preparation.WritesDeviceAddresses || (!bounded && DeviceAddressesReachUnbackedStores(windowed))))
+                {
+                    throw Serial("slice store bda", resumable: true);
+                }
+
                 if ((bounded || !windowed) &&
                     (!ReferenceEquals(_plannedBuffers, _buffers) || !ReferenceEquals(_plannedSpans, spans)))
                 {
@@ -1774,6 +1780,24 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             _bufferCache.PrepareBda(spans, _bdaSpanMapping);
+        }
+
+        private bool DeviceAddressesReachUnbackedStores(bool windowed)
+        {
+            if (!windowed)
+            {
+                return OverlapsSegmentStore(0, ulong.MaxValue, unbackedOnly: true);
+            }
+
+            foreach (var (start, end) in _bdaWindows)
+            {
+                if (OverlapsSegmentStore(start, end - start, unbackedOnly: true))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         private readonly List<(ulong Start, ulong End)> _finiteWindows = [];
