@@ -930,6 +930,48 @@ public sealed partial class GuestImageCacheTests
         _vulkan.AssertNoValidationMessages();
     }
 
+    // A title that changes its render size keeps the depth buffers of both sizes over one stencil plane: a view that fits
+    // both planes reads the one written last.
+    [Fact]
+    public void AStencilViewOfDepthsOfTwoSizes_ReadsTheOneWrittenLast()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var plane = address + 0xd000;
+        var large = PlaneDepth(address + 0xa000, plane, new Extent3D(8, 1, 1));
+        var small = PlaneDepth(address + 0xb000, plane);
+        ImageRequest View() => LinearRequest(plane, 4, Format.R8Uint, GuestPixelFormat.Bits8UInt,
+            GuestImageType.Color2D, new Extent3D(4, 1, 1), 1, 1, 1);
+        ResourceSlotIdentifier Owner()
+        {
+            var serial = View();
+            var found = harness.Images.FindImage(ref serial, false);
+            var slice = View();
+            Assert.True(harness.Images.TryFindImageForSlice(ref slice, false, out var foundForSlice));
+            Assert.Equal(found, foundForSlice);
+            return harness.Image(found).DepthOwner;
+        }
+
+        var largeId = harness.Acquire(ref large);
+        ClearStencilPlane(harness, largeId, 0x11);
+        Assert.Equal(largeId, Owner());
+
+        var smallId = harness.Acquire(ref small);
+        Assert.NotEqual(largeId, smallId);
+        ClearStencilPlane(harness, smallId, 0x22);
+        Assert.Equal(smallId, Owner());
+
+        // The larger depth is drawn again: a binding that remembers the smaller one's record looks it up anew.
+        var generation = harness.Images.LookupGeneration;
+        Assert.Equal(largeId, harness.Acquire(ref large));
+        ClearStencilPlane(harness, largeId, 0x33);
+        Assert.NotEqual(generation, harness.Images.LookupGeneration);
+        Assert.Equal(largeId, Owner());
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
     [Fact]
     public void StencilRelease_FindStencilOwnerFollowsTheProxy()
     {
