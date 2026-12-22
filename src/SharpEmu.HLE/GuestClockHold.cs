@@ -41,6 +41,9 @@ public static unsafe class GuestClockHold
     private static long _discardedThrough;
     private static ulong _pausedAtTsc;
     private static ulong _heldTsc;
+    // Guest reads of the process time counter in the current pause, one tick each. Resume keeps them on the guest clock, so
+    // it never steps back.
+    private static long _heldTscReads;
     private static Func<ulong> _rawTsc = static () => unchecked((ulong)Stopwatch.GetTimestamp());
 
     internal static readonly nint NativeState = AllocateNativeState();
@@ -104,6 +107,7 @@ public static unsafe class GuestClockHold
             Interlocked.Increment(ref _generation);
             Volatile.Write(ref _pausedAtStopwatch, Stopwatch.GetTimestamp());
             Volatile.Write(ref _pausedAtTsc, _rawTsc());
+            Volatile.Write(ref _heldTscReads, 0);
             Volatile.Write(ref _paused, 1);
             Interlocked.Increment(ref _sequence);
             PublishNativeState();
@@ -123,8 +127,8 @@ public static unsafe class GuestClockHold
             PublishNativeState();
             var pausedAt = Volatile.Read(ref _pausedAtStopwatch);
             Volatile.Write(ref _heldStopwatch, Volatile.Read(ref _heldStopwatch) + Math.Max(0, nowStopwatch - pausedAt));
-            var pausedAtTsc = Volatile.Read(ref _pausedAtTsc);
-            Volatile.Write(ref _heldTsc, Volatile.Read(ref _heldTsc) + (nowTsc > pausedAtTsc ? nowTsc - pausedAtTsc : 0));
+            var passedTsc = Volatile.Read(ref _pausedAtTsc) + (ulong)Volatile.Read(ref _heldTscReads);
+            Volatile.Write(ref _heldTsc, Volatile.Read(ref _heldTsc) + (nowTsc > passedTsc ? nowTsc - passedTsc : 0));
             Volatile.Write(ref _paused, 0);
             Volatile.Write(ref _generation, unchecked(_generation + 1));
             Interlocked.Increment(ref _sequence);
@@ -215,14 +219,26 @@ public static unsafe class GuestClockHold
     }
 
     // The raw TSC reading on the guest clock: the process time counts it.
-    public static ulong GuestTsc()
+    public static ulong GuestTsc() => GuestTsc(guestRead: false);
+
+    // The same reading for a guest call. A console never returns one counter value twice, and a title that divides by the
+    // difference of two reads faults on it, so each guest read in a pause moves the clock one tick.
+    public static ulong ReadGuestTsc() => GuestTsc(guestRead: true);
+
+    private static ulong GuestTsc(bool guestRead)
     {
         for (;;)
         {
             var sequence = Volatile.Read(ref _sequence);
             if ((sequence & 1) != 0) continue;
             var paused = Volatile.Read(ref _paused) != 0;
-            var value = paused ? Volatile.Read(ref _pausedAtTsc) : _rawTsc();
+            var value = _rawTsc();
+            if (paused)
+            {
+                var reads = guestRead ? Interlocked.Increment(ref _heldTscReads) : Volatile.Read(ref _heldTscReads);
+                value = Volatile.Read(ref _pausedAtTsc) + (ulong)reads;
+            }
+
             var held = Volatile.Read(ref _heldTsc);
             if (Volatile.Read(ref _sequence) != sequence) continue;
             return value > held ? value - held : 0;
