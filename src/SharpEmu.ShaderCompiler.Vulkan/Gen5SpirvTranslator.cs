@@ -5618,15 +5618,39 @@ public static partial class Gen5SpirvTranslator
                 var address = _module.AddFunctionParameter(_uintType);
                 var word3 = _module.AddFunctionParameter(_uintType);
                 _module.AddLabel();
-                var words = EmitBoundFormatLoadBody(binding, address, word3, components);
-                var result = components == 1
-                    ? words[0]
-                    : _module.AddInstruction(SpirvOp.CompositeConstruct, _uvec4Type,
-                        [.. words, .. Enumerable.Repeat(UInt(0), 4 - words.Length)]);
-                _module.AddStatement(SpirvOp.ReturnValue, result);
+                foreach (var known in CommonVertexFormats(components))
+                {
+                    // The format and the selectors of the components the load has.
+                    var mask = 0x7F000u | ((1u << (int)(3 * components)) - 1);
+                    var knownLabel = _module.AllocateId();
+                    var otherLabel = _module.AllocateId();
+                    var isKnown = Equal(BitwiseAnd(word3, UInt(mask)), known & mask);
+                    _module.AddStatement(SpirvOp.SelectionMerge, otherLabel, 0);
+                    _module.AddStatement(SpirvOp.BranchConditional, isKnown, knownLabel, otherLabel);
+                    _module.AddLabel(knownLabel);
+                    ReturnBoundFormatLoad(EmitBoundFormatLoadBody(binding, address, UInt(known), components));
+                    _module.AddLabel(otherLabel);
+                }
+
+                ReturnBoundFormatLoad(EmitBoundFormatLoadBody(binding, address, word3, components));
                 _module.EndFunction();
             }
+
+            void ReturnBoundFormatLoad(uint[] words) => _module.AddStatement(SpirvOp.ReturnValue, words.Length == 1
+                ? words[0]
+                : _module.AddInstruction(SpirvOp.CompositeConstruct, _uvec4Type, [.. words, .. Enumerable.Repeat(UInt(0), 4 - words.Length)]));
         }
+
+        // Word 3 (DATA_FORMAT and DST_SEL) of the vertex formats a run-time decode tests for before the general decode: a known
+        // format decodes in a few instructions, the general one in several hundred. RTX 3080, the Ghost of Yotei cloth solver
+        // (cs C2A548AAAE05D492): -22 % GPU time.
+        private static uint[] CommonVertexFormats(uint components) => components switch
+        {
+            2 => [0x0E22C],          // 8_8_UNORM
+            3 => [0x4A3AC],          // 32_32_32_FLOAT
+            4 => [0x46FAC, 0x38FAC], // 16_16_16_16_SINT, 8_8_8_8_UNORM
+            _ => [],
+        };
 
         private uint[] EmitBoundFormatLoadBody(
             int bindingIndex,
