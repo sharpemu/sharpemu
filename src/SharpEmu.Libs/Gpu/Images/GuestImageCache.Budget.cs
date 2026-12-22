@@ -43,8 +43,7 @@ public sealed partial class GuestImageCache
                 // Completions may already cover the shortage. Recheck the driver on the next sample.
                 var pending = (ulong)Volatile.Read(ref _pendingBudgetBytes);
                 target -= Math.Min(target, pending);
-                target = Math.Min(target, 64 * MiB);
-                var freed = target != 0 ? ReleaseIdleMemory(heap, target, now - 100, 16) : 0;
+                var freed = target != 0 ? ReleaseIdleMemory(heap, target, now - 100, 512) : 0;
                 if (freed < target)
                     RetireColdTextures(heap, target - freed, tick);
             }
@@ -91,12 +90,14 @@ public sealed partial class GuestImageCache
 
     internal ulong RetireColdTextures(uint heap, ulong target, ulong tick)
     {
-        const ulong minimumAge = 16;
+        // A load can bring in hundreds of MiB within a few submissions, and memory over the budget pages for seconds.
+        const ulong minimumAge = 4;
+        const int maximumCandidates = 1000;
         if (tick < minimumAge || target == 0)
             return 0;
-        _budgetCandidates ??= new(20);
+        _budgetCandidates ??= [];
         _budgetCandidates.Clear();
-        _recencyQueue.CollectNextBudgetCandidates(tick - minimumAge, 20, _budgetCandidates);
+        _recencyQueue.CollectNextBudgetCandidates(tick - minimumAge, maximumCandidates, _budgetCandidates);
         ulong scheduled = 0;
         foreach (var id in _budgetCandidates)
         {

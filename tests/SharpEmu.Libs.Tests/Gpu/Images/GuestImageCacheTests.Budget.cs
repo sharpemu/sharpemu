@@ -130,6 +130,31 @@ public sealed partial class GuestImageCacheTests
     }
 
     [Fact]
+    public void BudgetRetirementCoversAShortageOfManySmallTextures()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        const int count = 40;
+        var address = harness.MapBacked(count * 0x4000, ReadWrite);
+        var textures = new SharpEmu.Libs.Gpu.Buffers.ResourceSlotIdentifier[count];
+        for (var index = 0; index < count; index++)
+        {
+            var request = Color32(address + (ulong)index * 0x4000);
+            textures[index] = harness.Acquire(ref request);
+        }
+
+        harness.Worker.Run(() =>
+        {
+            var cache = harness.Images;
+            var backing = harness.Image(textures[0]).Backing;
+            cache.ResetRecency(textures, 100);
+            Assert.Equal(count * backing.AllocationSize, cache.RetireColdTextures(backing.MemoryHeap, ulong.MaxValue, 5));
+        });
+        harness.Finish();
+        _vulkan.AssertNoValidationMessages();
+    }
+
+    [Fact]
     public void BudgetRetirementStopsAtTheTargetAndPreservesOwners()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
