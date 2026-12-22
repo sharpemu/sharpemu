@@ -240,7 +240,8 @@ public sealed partial class GuestImageCache
 
     public void NoteDestroyedImageReclaim() => Interlocked.Increment(ref _destroyedImageReclaims);
 
-    public bool HoldsManyDestroyedImages => (ulong)Math.Max(0, Volatile.Read(ref _pendingDestroyBytes)) >= _memoryPressureBytes;
+    public bool HoldsManyDestroyedImages => (ulong)Math.Max(0, Volatile.Read(ref _pendingDestroyBytes)) >=
+        (_nearBudget ? Math.Min(256 * MiB, _memoryPressureBytes) : _memoryPressureBytes);
 
     // Test seams: thresholds, the recency order and the private state the tests inspect.
     internal void SetCollectionThresholds(ulong trigger, ulong pressure, ulong critical, ulong tick)

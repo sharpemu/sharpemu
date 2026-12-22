@@ -37,9 +37,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             if (_imageCache.HoldsManyDestroyedImages && _scheduler.CurrentTick > 1 && !_scheduler.InsideTickCallback)
             {
-                _imageCache.NoteDestroyedImageReclaim();
-                _scheduler.Wait(_scheduler.CurrentTick - 1);
-                _scheduler.RunCompletedOperations();
+                ReclaimDestroyedImages();
             }
 
             using (RenderPhaseProfile.Measure(RenderPhaseProfile.Phase.BufferCollect))
@@ -52,6 +50,13 @@ internal static unsafe partial class VulkanVideoPresenter
                 _meshIndexGroups?.Update();
                 _meshLocalDataPool?.TouchResidency();
             }
+        }
+
+        internal void ReclaimDestroyedImages()
+        {
+            _imageCache.NoteDestroyedImageReclaim();
+            _scheduler.Wait(_scheduler.CurrentTick - 1);
+            _scheduler.RunCompletedOperations();
         }
 
         private void WaitForRenderWork()

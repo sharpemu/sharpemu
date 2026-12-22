@@ -1034,6 +1034,14 @@ internal static unsafe partial class VulkanVideoPresenter
                 FlushBatchedGuestCommands();
             }
 
+            // A replaced image keeps its memory until its batch completes. A load can replace more than the card holds in one batch.
+            if (_imageCache.HoldsManyDestroyedImages && _presenter._batchDrawCount != 0 && !_scheduler.InsideTickCallback)
+            {
+                EndRendering();
+                FlushBatchedGuestCommands();
+                _presenter.ReclaimDestroyedImages();
+            }
+
             EnsureGuestSubmissionCapacity();
             EnsureBatchedGuestCommands();
             _preparation = (_sparePreparation ??= new RenderPreparation(this)).Open(_bufferCache.GetTransferRing(GpuBufferUsage.Stream, 0).RetainUpcomingAllocations());
