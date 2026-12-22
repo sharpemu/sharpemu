@@ -109,6 +109,42 @@ public sealed class KernelRuntimeCompatExportsTests
         }
     }
 
+    // A frame timer divides the counter's frequency by the difference of two reads: equal reads divide by zero.
+    [Fact]
+    public void TheProcessTimeCounterNeverReturnsOneValueTwiceAcrossHolds()
+    {
+        var context = new CpuContext(new FakeCpuMemory(MemoryBase, 1), Generation.Gen5);
+        var previous = Read();
+        for (var hold = 0; hold < 3; hold++)
+        {
+            GuestClockHold.Pause();
+            try
+            {
+                for (var read = 0; read < 1000; read++)
+                    AssertLater();
+            }
+            finally
+            {
+                GuestClockHold.Resume();
+            }
+
+            AssertLater();
+        }
+
+        ulong Read()
+        {
+            Assert.Equal(0, KernelRuntimeCompatExports.KernelGetProcessTimeCounter(context));
+            return context[CpuRegister.Rax];
+        }
+
+        void AssertLater()
+        {
+            var now = Read();
+            Assert.True(now > previous, $"the counter read {now} after {previous}");
+            previous = now;
+        }
+    }
+
     // A one-second sleep that begins during a hold with 300 ms remaining must wait for one full second of guest
     // time to elapse. At least 1.3 seconds of wall time pass.
     [Fact]

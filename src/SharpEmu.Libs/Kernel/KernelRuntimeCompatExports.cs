@@ -468,15 +468,13 @@ public static partial class KernelRuntimeCompatExports
         LibraryName = "libKernel")]
     public static int KernelGetProcessTimeCounter(CpuContext ctx)
     {
-        ctx[CpuRegister.Rax] = ReadProcessTimeCounter();
+        ctx[CpuRegister.Rax] = SinceProcessStart(GuestClockHold.ReadGuestTsc());
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
 
-    internal static ulong ReadProcessTimeCounter()
-    {
-        var now = GuestClockHold.GuestTsc();
-        return now >= _processTimeOrigin ? now - _processTimeOrigin : 0;
-    }
+    internal static ulong ReadProcessTimeCounter() => SinceProcessStart(GuestClockHold.GuestTsc());
+
+    private static ulong SinceProcessStart(ulong now) => now >= _processTimeOrigin ? now - _processTimeOrigin : 0;
 
     [SysAbiExport(
         Nid = "BNowx2l588E",
