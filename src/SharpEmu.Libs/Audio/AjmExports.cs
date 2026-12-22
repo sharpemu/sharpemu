@@ -106,6 +106,7 @@ public static class AjmExports
 
     private static void RunBatches()
     {
+        SharpEmu.HLE.Host.HostLaneReservation.ApplyToGuestThread();
         foreach (var batch in BatchQueue.GetConsumingEnumerable())
         {
             var context = new CpuContext(batch.Memory, batch.Generation);
