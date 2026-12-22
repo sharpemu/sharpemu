@@ -104,7 +104,7 @@ Or command line;
 Windows PowerShell:
 
 ```powershell
-.\SharpEmu.exe "C:\path\to\game\eboot.bin" --log-to-file
+.\SharpEmu.exe "C:\path\to\game\eboot.bin" --log-file
 ```
 
 Linux:
@@ -112,7 +112,7 @@ Linux:
 ```bash
 chmod +x ./SharpEmu
 
-./SharpEmu "/path/to/game/eboot.bin" --log-to-file
+./SharpEmu "/path/to/game/eboot.bin" --log-file
 ```
 
 SharpEmu supports environment variables that can be configured from the GUI. Undocumented variables are listed here: [docs/sharpemu-gui-undocumented-env-vars.md](docs/sharpemu-gui-undocumented-env-vars.md)
