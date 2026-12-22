@@ -31,10 +31,12 @@ public sealed partial class GpuCommandInterpreter
         }
     }
 
-    // SHARPEMU_COMPUTE_TICKETS: requests a ticket for each direct dispatch that follows this one in its buffer, with the
-    // compute registers predicted on a shadow copy. Shader register writes and tables, events, write-data packets and inert
-    // NOPs pass; any other packet ends the scan, so nothing between two scanned dispatches changes a register the prediction
-    // does not follow. A wrong prediction only costs the ticket: the dispatch compares the real registers before it takes
+    private bool TicketsCoverIndirect => ComputeTickets.CoversIndirect && _host.ResolvesIndirectDispatchOnGpu;
+
+    // SHARPEMU_COMPUTE_TICKETS: requests a ticket for each dispatch that follows this one in its buffer, with the
+    // compute registers predicted on a shadow copy. Shader register writes and tables, events, waits, releases, memory writes
+    // and inert NOPs pass; any other packet ends the scan, so nothing between two scanned dispatches changes a register the
+    // prediction does not follow. A wrong prediction only costs the ticket: the dispatch compares the real registers before it takes
     // one, and the bytes the ticket read before it uses one.
     private void ScanComputeTickets(ComputeTickets tickets, in PacketContext packet, ulong requestedThrough)
     {
@@ -76,6 +78,7 @@ public sealed partial class GpuCommandInterpreter
         var runStops = _runs is { StopsTicketScan: true };
         var runAddress = TypedRegisters.Shader.Compute.Address;
         var runLength = 1;
+        var coversIndirect = TicketsCoverIndirect;
         while (position < available)
         {
             if (!EnsureTicketWords(start, words, ref read, position + 1, available))
@@ -158,18 +161,23 @@ public sealed partial class GpuCommandInterpreter
                     // property no register write reads.
                     if (MarkerHasSideEffect(payload[0] & 0xFFFu))
                     {
-                        return true;
+                        return ComputeTickets.NoteScanStop(256 + (int)custom);
                     }
                 }
                 else if (!(custom is PacketCustomCode.Zero or PacketCustomCode.PushMarker or PacketCustomCode.PopMarker or PacketCustomCode.AcquireMemory or
-                    PacketCustomCode.WriteData))
+                    PacketCustomCode.WriteData ||
+                    (ComputeTickets.ScansPastWaits && custom is PacketCustomCode.WaitMemory32 or PacketCustomCode.WaitMemory64 or
+                        PacketCustomCode.ReleaseMemory or PacketCustomCode.DmaData)))
                 {
                     // An acquire is a GPU ordering point and a write-data writes memory only: neither changes a register, and a
                     // ticket checks its reads when it is taken.
-                    return true;
+                    return ComputeTickets.NoteScanStop(256 + (int)custom);
                 }
             }
-            else if (opcode is PacketOpcode.EventWrite or PacketOpcode.WriteData)
+            else if (opcode is PacketOpcode.EventWrite or PacketOpcode.WriteData ||
+                (ComputeTickets.ScansPastWaits && opcode is PacketOpcode.WaitRegisterMemory or PacketOpcode.WaitRegisterMemory64 or
+                    PacketOpcode.ReleaseMemory or PacketOpcode.EventWriteEndOfPipe or PacketOpcode.EventWriteEndOfShader or
+                    PacketOpcode.AcquireMemory or PacketOpcode.DmaData))
             {
                 // Events order GPU work and change no register; a dispatch's ticket checks its reads when it is taken.
             }
@@ -182,7 +190,7 @@ public sealed partial class GpuCommandInterpreter
                     runAddress = compute;
                     if (runLength >= 3 && _runs!.WouldDefer(shadow.Shader.Compute, payload[3]))
                     {
-                        return true;
+                        return ComputeTickets.NoteScanStop(ComputeTickets.ScanStopAtRun);
                     }
                 }
 
@@ -196,15 +204,30 @@ public sealed partial class GpuCommandInterpreter
                     }
                 }
             }
+            else if (coversIndirect && (header == PacketHeader.Make(4, PacketOpcode.DispatchIndirect) || header == PacketHeader.Make(3, PacketOpcode.DispatchIndirect)))
+            {
+                runAddress = 0;
+                runLength = 0;
+                var initiator = payload[^1];
+                if (address > requestedThrough && (initiator & DispatchInitiatorUseThreadDimensions) == 0)
+                {
+                    tickets.Request(this, address, shadow.Shader.Compute, 0, 0, 0, initiator);
+                    found[count++] = address;
+                    if (count == found.Length || tickets.LeadCount >= ComputeTickets.MaxLead)
+                    {
+                        return false;
+                    }
+                }
+            }
             else
             {
-                return true;
+                return ComputeTickets.NoteScanStop((int)opcode);
             }
 
             position += length;
         }
 
-        return (uint)position >= remaining;
+        return (uint)position >= remaining && ComputeTickets.NoteScanStop(ComputeTickets.ScanStopAtEnd);
     }
 
     // Reads the command words up to needed, in chunks, so a scan that stops early reads little.
