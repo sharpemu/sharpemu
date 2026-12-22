@@ -12,10 +12,11 @@ using static SharpEmu.ShaderCompiler.Tests.Resources.ResourceTestProgram;
 
 namespace SharpEmu.Libs.Tests.Gpu.Vulkan;
 
-// V_MIN, V_MAX, V_MIN3, V_MAX3 and V_MED3 give the same bits in a module that declares SignedZeroInfNanPreserve as in one
-// that does not, over every ordered triple of a value set (NaN payloads of both signs, quiet and signaling, zeros,
-// subnormals, infinities, normals); GLSL NMin and NMax did not (two NaNs, subnormals). A NaN operand gives the RDNA2 result
-// (IEEE mode off): a NaN S0 gives S1, a NaN S1 gives S0, so two NaNs give S1.
+// V_MIN, V_MAX, V_MIN3, V_MAX3 and V_MED3 give the same number in a module that declares SignedZeroInfNanPreserve (NMin and
+// NMax) as in one that does not (NaN tests on the bits), over every ordered triple of a value set (NaN payloads of both
+// signs, quiet and signaling, zeros, subnormals, infinities, normals). Two things are left to the device: which NaN comes
+// out when every operand is one, and whether a subnormal is flushed. A single NaN operand gives the other one (RDNA2, IEEE
+// mode off).
 public sealed class FloatMinMaxLoweringDeviceTests(HeadlessVulkanFixture fixture) : IClassFixture<HeadlessVulkanFixture>
 {
     private const int RowBytes = 32;
@@ -61,15 +62,15 @@ public sealed class FloatMinMaxLoweringDeviceTests(HeadlessVulkanFixture fixture
             var (a, b, c) = (Word(rows, row, 0), Word(rows, row, 1), Word(rows, row, 2));
             for (var output = 0; output < 5; output++)
             {
-                Assert.True(Word(bitTests, row, 3 + output) == Word(preserving, row, 3 + output),
+                Assert.True(SameNumber(Word(bitTests, row, 3 + output), Word(preserving, row, 3 + output), 0x7F80_0000, 0x0080_0000),
                     $"output {output} of ({a:X8}, {b:X8}, {c:X8}): bit tests {Word(bitTests, row, 3 + output):X8}, " +
                     $"NaN-preserving {Word(preserving, row, 3 + output):X8}");
             }
 
             if (IsNan(a) || IsNan(b))
             {
-                Assert.Equal(Minimum(a, b), Word(preserving, row, 3));
-                Assert.Equal(Maximum(a, b), Word(preserving, row, 4));
+                Assert.True(SameNumber(Minimum(a, b), Word(preserving, row, 3), 0x7F80_0000, 0x0080_0000));
+                Assert.True(SameNumber(Maximum(a, b), Word(preserving, row, 4), 0x7F80_0000, 0x0080_0000));
             }
         }
     }
@@ -126,7 +127,42 @@ public sealed class FloatMinMaxLoweringDeviceTests(HeadlessVulkanFixture fixture
         var rows = Rows(Float16Values);
         var bitTests = Run(vulkan, program, rows, preserveNan: false);
         var preserving = Run(vulkan, program, rows, preserveNan: true);
-        Assert.Equal(bitTests, preserving);
+        for (var row = 0; row < rows.Length / RowBytes; row++)
+        {
+            for (var word = 3; word < 6; word++)
+            {
+                var (expected, actual) = (Word(bitTests, row, word), Word(preserving, row, word));
+                Assert.True(SameNumber(expected, actual, 0x7C00, 0x0400), $"row {row} word {word}: {expected:X8}, {actual:X8}");
+            }
+        }
+    }
+
+    // The device's own NaN rule replaces the tests: one instruction per V_MIN or V_MAX.
+    [Theory]
+    [InlineData("VMinF32")]
+    [InlineData("VMaxF32")]
+    public void ANanPreservingModuleTestsNoOperandForNan(string opcode)
+    {
+        const uint opIsNan = 156;
+        var program = Program(
+            Vop2(0, opcode, 11, Gen5Operand.Vector(0), Gen5Operand.Vector(1)),
+            BufferAccess(4, "BufferStoreDword", 4, vectorData: 11, offsetEnabled: true, vectorAddress: 2),
+            EndProgram(12));
+        var (_, spirv) = Compile(program, preserveNan: true);
+        var words = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(spirv);
+        for (var index = 5; index < words.Length; index += (int)(words[index] >> 16))
+        {
+            Assert.NotEqual(opIsNan, words[index] & 0xFFFF);
+        }
+    }
+
+    private static bool SameNumber(uint expected, uint actual, uint infinity, uint smallestNormal)
+    {
+        var magnitude = infinity | (infinity - 1);
+        var (left, right) = (expected & magnitude, actual & magnitude);
+        if (left > infinity || right > infinity) return left > infinity && right > infinity;
+        return expected == actual || (left < smallestNormal && right < smallestNormal && (left == 0 || right == 0) &&
+            (expected & ~magnitude) == (actual & ~magnitude));
     }
 
     private static bool IsNan(uint bits) => (bits & 0x7FFF_FFFF) > 0x7F80_0000;
@@ -159,7 +195,7 @@ public sealed class FloatMinMaxLoweringDeviceTests(HeadlessVulkanFixture fixture
         return rows;
     }
 
-    private static byte[] Run(HeadlessVulkan vulkan, Gen5ShaderProgram program, byte[] rows, bool preserveNan, bool preserveDenormals = false)
+    private static (ShaderCompileRequest Request, byte[] Spirv) Compile(Gen5ShaderProgram program, bool preserveNan, bool preserveDenormals = false)
     {
         var (plan, resources, layout) = Prepare(program);
         var request = new ShaderCompileRequest(plan, resources, layout)
@@ -168,8 +204,14 @@ public sealed class FloatMinMaxLoweringDeviceTests(HeadlessVulkanFixture fixture
             PreserveFloat32Denormals = preserveDenormals,
         };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        return (request, shader.Spirv);
+    }
+
+    private static byte[] Run(HeadlessVulkan vulkan, Gen5ShaderProgram program, byte[] rows, bool preserveNan, bool preserveDenormals = false)
+    {
+        var (request, spirv) = Compile(program, preserveNan, preserveDenormals);
         using var harness = new ImageTestHarness(vulkan);
-        using var runner = new LayoutComputeRunner(harness, request, shader.Spirv);
+        using var runner = new LayoutComputeRunner(harness, request, spirv);
         var buffer = runner.CreateBuffer(rows);
         var registers = new uint[256];
         registers[6] = (uint)rows.Length;

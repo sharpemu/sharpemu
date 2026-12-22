@@ -2612,25 +2612,13 @@ public static partial class Gen5SpirvTranslator
         {
             type = type == 0 ? _floatType : type;
             boolType = boolType == 0 ? _boolType : boolType;
-            var compare = _module.AddInstruction(
-                isMax ? SpirvOp.FOrdGreaterThan : SpirvOp.FOrdLessThan,
-                boolType,
-                left,
-                right);
-            var numeric = _module.AddInstruction(
-                SpirvOp.Select, type, compare, left, right);
             // For equal operands only signed zero can differ in bits. Combine the sign for each tied half.
             var tiedBits = isMax
                 ? BitwiseAnd(Bitcast(_uintType, left), Bitcast(_uintType, right))
                 : BitwiseOr(Bitcast(_uintType, left), Bitcast(_uintType, right));
-            numeric = _module.AddInstruction(SpirvOp.Select, type,
+            var numeric = NanIgnoringMinMax(isMax ? 40u : 37u, left, right, type);
+            return _module.AddInstruction(SpirvOp.Select, type,
                 _module.AddInstruction(SpirvOp.FOrdEqual, boolType, left, right), Bitcast(type, tiedBits), numeric);
-            var leftNan = _module.AddInstruction(SpirvOp.IsNan, boolType, left);
-            var rightNan = _module.AddInstruction(SpirvOp.IsNan, boolType, right);
-            var withRight = _module.AddInstruction(
-                SpirvOp.Select, type, rightNan, left, numeric);
-            return _module.AddInstruction(
-                SpirvOp.Select, type, leftNan, right, withRight);
         }
 
         private uint ReadModifiedHalfBits(Gen5ShaderInstruction instruction, int sourceIndex)
@@ -5798,15 +5786,23 @@ public static partial class Gen5SpirvTranslator
         private uint NanIgnoringMinMax(uint operation, uint left, uint right, uint type = 0)
         {
             type = type == 0 ? _floatType : type;
+            if (KeepsNan(type)) return Ext(NumberMinMax(operation), type, left, right);
             var result = Ext(operation, type, left, right);
-            result = _module.AddInstruction(SpirvOp.Select, type, IsNan(right, type), left, result);
-            return _module.AddInstruction(SpirvOp.Select, type, IsNan(left, type), right, result);
+            result = _module.AddInstruction(SpirvOp.Select, type, IsNanBits(right), left, result);
+            return _module.AddInstruction(SpirvOp.Select, type, IsNanBits(left), right, result);
         }
+
+        // NMin (79) and NMax (80) return the other operand when one is NaN, as the guest does; FMin (37) and FMax (40) leave
+        // that undefined.
+        private static uint NumberMinMax(uint operation) => operation == 37 ? 79u : 80u;
+
+        private bool KeepsNan(uint type) =>
+            _request.ShaderSignedZeroInfNanPreserveFloat32Supported || (type != 0 && (type == _halfType || type == _half2Type));
 
         // A module that declares SignedZeroInfNanPreserve keeps OpIsNan exact; without it a driver may assume no NaN, and
         // the test reads the bits. A native f16 value is under the 16-bit float controls.
         private uint IsNan(uint value, uint type = 0) =>
-            _request.ShaderSignedZeroInfNanPreserveFloat32Supported || (type != 0 && type == _halfType)
+            KeepsNan(type)
                 ? _module.AddInstruction(SpirvOp.IsNan, _boolType, value)
                 : IsNanBits(value);
 
