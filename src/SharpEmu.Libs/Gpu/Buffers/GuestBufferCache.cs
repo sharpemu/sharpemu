@@ -5178,15 +5178,20 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     }
 
     // Sparse arenas by the begin of the guest mapping they cover. Created the first time a merged range in the mapping
-    // reaches LargeBufferSize; a device without sparse binding keeps standalone buffers and the trim below.
+    // reaches ArenaBufferSize; a device without sparse binding keeps standalone buffers and the trim below.
     private readonly Dictionary<ulong, SparseGuestArena> _arenas = [];
     private readonly HashSet<ulong> _arenasRefused = [];
+
+    // A range of this size grows in place, in the arena. A standalone buffer grows by a copy into a larger one, and both
+    // copies stay allocated until the GPU is done with the old one: near the memory budget that pushes other memory out.
+    private const ulong DefaultArenaBufferSize = 256UL << 20;
+    internal ulong ArenaBufferSize => Math.Min(LargeBufferSize, DefaultArenaBufferSize);
 
     // Off, every large buffer takes the trim path below (what a device without sparse binding does).
     internal bool SparseArenasEnabled { get; set; } = true;
 
     // The arena that holds the merged range, or null when the range stays in a standalone buffer: no arena in the mapping
-    // and the range is below LargeBufferSize, the mapping is unknown or has no arena the device can make, or the range runs
+    // and the range is below ArenaBufferSize, the mapping is unknown or has no arena the device can make, or the range runs
     // out of the arena (past the mappings ArenaSpan can join).
     private SparseGuestArena? ObtainArena(ulong begin, ulong end, ulong mappingBegin, ulong mappingEnd)
     {
@@ -5195,10 +5200,10 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         // The arena may be the mapping's or the one over a partly mapped span that holds the mapping (see SparseSpans).
         if (FindArena(begin, end) is { } existing)
         {
-            return end - begin >= LargeBufferSize ? existing : null;
+            return end - begin >= ArenaBufferSize ? existing : null;
         }
 
-        if (end - begin < LargeBufferSize || _arenasRefused.Contains(mappingBegin) || _arenas.ContainsKey(mappingBegin) ||
+        if (end - begin < ArenaBufferSize || _arenasRefused.Contains(mappingBegin) || _arenas.ContainsKey(mappingBegin) ||
             OverlapsArena(mappingBegin, mappingEnd))
         {
             return null;
