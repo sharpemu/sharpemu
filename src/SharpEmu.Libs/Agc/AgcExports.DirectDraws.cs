@@ -24,13 +24,13 @@ public static partial class AgcExports
         private const double DirectIdleMicroseconds = 15;
         private DirectDrawProducer? _directDraws;
         private DirectCandidate? _directCandidate;
-        private bool _nativeCommands;
+        private long _directSubmissions;
 
         private bool TryDirectDraw(ulong submitId, RegisterBanks banks, SubmittedDcbState state, bool indexed, in DrawIndexedArguments indexedArguments,
             in DrawAutoArguments autoArguments, uint[]? offsets, out DirectCandidate? candidate)
         {
             candidate = null;
-            if (!DirectDrawsEnabled || !Producing || !_nativeCommands || _currentQueueId != 0 || state.CurrentIndexSnapshot is not null ||
+            if (!DirectDrawsEnabled || !Producing || _currentQueueId != 0 || state.CurrentIndexSnapshot is not null ||
                 state.CurrentVertexSnapshot is not null || LiveComparison.IsActive(LiveComparison.NoDirectDraws)) return false;
             var producer = _directDraws ??= new DirectDrawProducer(this);
             return producer.TryDraw(submitId, banks, indexed, in indexedArguments, in autoArguments, offsets, out candidate);
@@ -125,6 +125,8 @@ public static partial class AgcExports
             private readonly Dictionary<DirectKey, DirectState> _states = new();
             private readonly ConcurrentQueue<DirectBatch> _spare = new();
             private readonly ConcurrentQueue<DirectBatch> _spareSmall = new();
+            private readonly DirectPrograms? _programs;
+            private readonly DirectDescriptors _descriptors = new();
             private int _largeBatches;
             private readonly PendingGpuWrites.PairTargets _targets;
             private readonly IndexRange[] _indexRanges = new IndexRange[IndexSlots];
@@ -147,6 +149,7 @@ public static partial class AgcExports
                 _owner = owner;
                 _registers = (ulong*)Marshal.UnsafeAddrOfPinnedArrayElement(_registerWords, 0);
                 _targets = new PendingGpuWrites.PairTargets(owner._executor!.PendingWrites);
+                if (owner._pipelines is { Frontend: not null } pipelines) _programs = new DirectPrograms(pipelines);
             }
 
             internal void Recycle(DirectBatch batch, int consumed, bool reusable)
@@ -168,7 +171,7 @@ public static partial class AgcExports
                 return _batch = spare;
             }
 
-            private DirectState FindState(RegisterBanks banks, ulong drawClass)
+            private DirectState? FindState(RegisterBanks banks, ulong drawClass)
             {
                 var changed = false;
                 var registrations = ShaderHeaderRegistry.Registrations;
@@ -207,15 +210,35 @@ public static partial class AgcExports
                     changed = true;
                 }
 
+                if (_programs is { } programs)
+                {
+                    if (!programs.TryIdentify(banks.Shader, _owner._host.DirectOrder + _owner._directSubmissions, out var replaced))
+                    {
+                        _last = null;
+                        return null;
+                    }
+
+                    changed |= replaced;
+                }
+
                 if (!changed && _lastClass == drawClass && _last is { } last) return last;
                 var digest = new DirectDigest(_contextKey);
                 digest.Add(_programKey.Low, _programKey.High);
                 digest.Add(_userKey.Low, _userKey.High);
                 digest.Add(drawClass, 0);
+                if (_programs is not null) digest.Add(_programs.VertexHash, _programs.PixelHash);
                 var key = digest.Key;
                 if (_states.Count >= MaximumStates) _states.Clear();
                 ref var state = ref CollectionsMarshal.GetValueRefOrAddDefault(_states, key, out var known);
-                if (!known) state = new DirectState(key, (drawClass & (1ul << 26)) != 0, banks.Shader.Vertex.GeometryResource2.UserScalarCount == 0, banks.Shader.Pixel.Resource2.UserScalarCount == 0);
+                if (!known)
+                {
+                    state = new DirectState(key, (drawClass & (1ul << 26)) != 0, banks.Shader.Vertex.GeometryResource2.UserScalarCount == 0, banks.Shader.Pixel.Resource2.UserScalarCount == 0)
+                    {
+                        VertexProgram = _programs?.VertexHash ?? 0,
+                        PixelProgram = _programs?.PixelHash ?? 0,
+                    };
+                }
+
                 _lastClass = drawClass;
                 return _last = state!;
             }
@@ -286,7 +309,12 @@ public static partial class AgcExports
                     return false;
                 }
 
-                var state = FindState(banks, drawClass);
+                if (FindState(banks, drawClass) is not { } state)
+                {
+                    DirectDrawTally.Unreadable.Increment();
+                    return false;
+                }
+
                 if (state.Phase != DirectState.Ready)
                 {
                     if (state.Phase == DirectState.Unknown)
@@ -307,6 +335,17 @@ public static partial class AgcExports
                 }
 
                 var digest = new DirectDigest(state.Key);
+                if (_programs is not null)
+                {
+                    var converted = _descriptors.TryNormalize(state.Vertex!, words, ref digest) && (state.Pixel is not { } sampled || _descriptors.TryNormalize(sampled, words, ref digest));
+                    state.NoteConversion(converted);
+                    if (!converted)
+                    {
+                        DirectDrawTally.Unconverted.Increment();
+                        return false;
+                    }
+                }
+
                 digest.AddDescriptors(state.Vertex!.Table, words);
                 if (state.Pixel is { } pixel) digest.AddDescriptors(pixel.Table, words + pixel.WordOffset);
                 var key = digest.Key;

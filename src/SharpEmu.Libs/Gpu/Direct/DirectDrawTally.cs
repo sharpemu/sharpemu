@@ -15,6 +15,7 @@ internal static class DirectDrawTally
     internal static readonly ThreadCounter Refused = new();
     internal static readonly ThreadCounter Unreadable = new();
     internal static readonly ThreadCounter Unmapped = new();
+    internal static readonly ThreadCounter Unconverted = new();
     internal static readonly ThreadCounter Recorded = new();
     internal static readonly ThreadCounter Spliced = new();
 
@@ -24,6 +25,6 @@ internal static class DirectDrawTally
 
     internal static string TakeReport() =>
         FormattableString.Invariant($"draws={Direct.Take()}/{Draws.Take()} batches={Batches.Take()} unlearned={Unlearned.Take()} refused={Refused.Take()} ") +
-        FormattableString.Invariant($"unreadable={Unreadable.Take()} unmapped={Unmapped.Take()} recorded={Recorded.Take()} spliced={Spliced.Take()} refusals=") +
+        FormattableString.Invariant($"unreadable={Unreadable.Take()} unmapped={Unmapped.Take()} unconverted={Unconverted.Take()} recorded={Recorded.Take()} spliced={Spliced.Take()} refusals=") +
         string.Join(",", _refusals.OrderByDescending(static pair => pair.Value).Select(static pair => FormattableString.Invariant($"{pair.Key}:{pair.Value}")));
 }

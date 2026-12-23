@@ -46,6 +46,8 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
 
     internal static void AdvanceEpoch() => Interlocked.Increment(ref _epoch);
 
+    internal static long CurrentEpoch => Volatile.Read(ref _epoch);
+
     public bool TryDetile(ReadOnlySpan<uint> words, uint width, uint height, uint pitch, uint layers, uint levels,
         bool pow2, GuestPixelFormat format, out ulong destination, out string failure, bool deferPreparation = false,
         bool allowPreparation = true, uint sourceLayers = 0)

@@ -5,6 +5,7 @@ using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Agc;
+using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.ShaderCompiler.Resources;
@@ -13,10 +14,13 @@ using ResourceSnapshot = SharpEmu.ShaderCompiler.Resources.ResourceSnapshot;
 
 namespace SharpEmu.Libs.Gpu.Direct;
 
-internal sealed class DirectStage(DirectTable table, ulong shaderBase, int userDataWords, int wordOffset)
+internal sealed class DirectStage(DirectTable table, ShaderStageResources source, int userDataWords, int wordOffset)
 {
     internal readonly DirectTable Table = table;
-    internal readonly ulong ShaderBase = shaderBase;
+    internal readonly ulong ShaderBase = source.ShaderBase;
+    internal readonly IShaderFrontend? Frontend = source.Program!.Frontend;
+    internal readonly ShaderStage Stage = source.Program.Plan!.Stage;
+    internal readonly ulong Hash = source.Program.Plan.Hash;
     internal readonly int UserDataWords = userDataWords;
     internal readonly int WordOffset = wordOffset;
     internal int UserDataOffset => WordOffset + Table.WordCount;
@@ -28,6 +32,8 @@ internal sealed class DirectState(DirectKey key, bool indirect, bool vertexUndec
     internal const int Unknown = 0;
     internal const int Ready = 1;
     internal const int Refused = 2;
+    private const int FailedConversionCost = 4;
+    private const int MaximumConversionCost = 4096;
 
     internal readonly DirectKey Key = key;
     internal readonly bool Indirect = indirect;
@@ -36,10 +42,25 @@ internal sealed class DirectState(DirectKey key, bool indirect, bool vertexUndec
     internal int WordCount;
     internal string? Refusal;
     internal DirectVariant? Last;
+    internal ulong VertexProgram;
+    internal ulong PixelProgram;
     private int _phase;
     private int _skipped;
+    private int _conversionCost;
 
     internal bool Skips() => Interlocked.Increment(ref _skipped) <= 32;
+
+    internal bool RanPrograms(ResolvedDraw record)
+    {
+        if (VertexProgram == 0 || record.State.Programs is not { Available: true } programs) return true;
+        return programs.VertexInput.Stage.Program?.Hash == VertexProgram && (!record.State.PixelActive || programs.PixelInput.Stage.Program?.Hash == PixelProgram);
+    }
+
+    internal void NoteConversion(bool converted)
+    {
+        _conversionCost = Math.Max(0, _conversionCost + (converted ? -1 : FailedConversionCost));
+        if (_conversionCost > MaximumConversionCost) Refuse("unprepared_images");
+    }
 
     internal int Phase => Volatile.Read(ref _phase);
 
@@ -72,13 +93,13 @@ internal sealed class DirectState(DirectKey key, bool indirect, bool vertexUndec
         if (state.PixelActive && DirectDraws.TableOf(state.Programs.PixelInput.Stage, out pixel) is { } pixelRefusal) return "pixel_" + pixelRefusal;
         var words = DirectDraws.UserDataWordsOf(state.Programs.VertexInput.Stage, vertex!);
         if (words > state.Programs.VertexInput.Stage.Resources.UserData.Length || (words != 0 && vertexUndeclared)) return "vertex_user_data";
-        Vertex = new DirectStage(vertex!, state.Programs.VertexInput.Stage.ShaderBase, words, 0);
+        Vertex = new DirectStage(vertex!, state.Programs.VertexInput.Stage, words, 0);
         WordCount = Vertex.EndOffset;
         if (pixel is not null)
         {
             words = DirectDraws.UserDataWordsOf(state.Programs.PixelInput.Stage, pixel);
             if (words > state.Programs.PixelInput.Stage.Resources.UserData.Length || (words != 0 && pixelUndeclared)) return "pixel_user_data";
-            Pixel = new DirectStage(pixel, state.Programs.PixelInput.Stage.ShaderBase, words, WordCount);
+            Pixel = new DirectStage(pixel, state.Programs.PixelInput.Stage, words, WordCount);
             WordCount = Pixel.EndOffset;
         }
 
@@ -273,7 +294,6 @@ internal static unsafe class DirectDraws
         if (layout.UsesBindlessHeap || layout.HeapViewCount != 0) return "heap";
         if (layout.UsesObjectId || layout.UsesMeshDrawParameters || layout.UsesTessellationData || layout.UsesDispatchThreadLimits) return "parameters";
         if (layout.MipStatisticsCount != 0) return "mip_statistics";
-        if (program.Frontend is { RequiresOrderedImagePreparation: true }) return "frontend";
         if (Array.Exists(program.Buffers, static buffer => buffer.Written)) return "written_buffer";
         foreach (var descriptor in layout.Descriptors)
         {
@@ -289,6 +309,14 @@ internal static unsafe class DirectDraws
         if (record is null) return;
         var state = candidate.State;
         if (record.Kind == ResolvedDrawKind.Skipped && state.Skips()) return;
+        if (!state.RanPrograms(record))
+        {
+            if (state.Skips()) return;
+            state.Refuse("programs_changed");
+            DirectDrawTally.NoteRefusal(state.Refusal!);
+            return;
+        }
+
         if (state.Phase == DirectState.Unknown)
         {
             state.Learn(record);

@@ -66,6 +66,19 @@ public static class ShaderIdentity
     // Runtime-linked fetch code is not covered by the entry shader's declared hash.
     public static ulong ComputeContent(ICpuMemory memory, ReadOnlySpan<(ulong Address, uint SizeBytes)> ranges, string label)
     {
+        if (!TryComputeContent(memory, ranges, out var content, out var unreadable))
+        {
+            throw Scheduling.SubmissionScheduler.Fatal($"The shader code is unreadable: label={label} shader=0x{unreadable.Address:X16} size=0x{unreadable.SizeBytes:X8}.");
+        }
+
+        return content;
+    }
+
+    internal static bool TryComputeContent(ICpuMemory memory, ReadOnlySpan<(ulong Address, uint SizeBytes)> ranges, out ulong content,
+        out (ulong Address, uint SizeBytes) unreadable)
+    {
+        content = 0;
+        unreadable = default;
 
         // Shaders without a declared hash are rehashed on every draw, so the hasher and
         // the code buffer are reused per thread instead of allocated per call.
@@ -82,13 +95,15 @@ public static class ShaderIdentity
             var code = buffer.AsSpan(0, (int)sizeBytes);
             if (!memory.TryRead(address, code))
             {
-                throw Scheduling.SubmissionScheduler.Fatal($"The shader code is unreadable: label={label} shader=0x{address:X16} size=0x{sizeBytes:X8}.");
+                unreadable = (address, sizeBytes);
+                return false;
             }
 
             hash.Append(code);
         }
 
-        return hash.GetCurrentHashAsUInt64();
+        content = hash.GetCurrentHashAsUInt64();
+        return true;
     }
 
     [ThreadStatic]

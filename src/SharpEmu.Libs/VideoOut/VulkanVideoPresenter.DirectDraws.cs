@@ -102,6 +102,8 @@ internal static unsafe partial class VulkanVideoPresenter
             internal ulong VertexHandle;
             internal ulong PixelHandle;
             internal StrandHole Unstrandable;
+            internal IShaderFrontend? Frontend;
+            internal uint[][] PreparedTextures = [];
 
             internal static TextureResource[] CopyTextures(TextureResource[] source)
             {
@@ -264,6 +266,8 @@ internal static unsafe partial class VulkanVideoPresenter
         private DrawScopeToken _directScope;
         private long _directImageMarks;
         private long _directImageState;
+        private long _directPreparedVersion;
+        private IShaderFrontend? _directFrontend;
         private bool _directSlow;
         private bool _directUploads;
         private long _directTargetsScope = -1;
@@ -392,9 +396,12 @@ internal static unsafe partial class VulkanVideoPresenter
             var scope = DrawScope;
             var marks = CachedImage.BufferModificationMarks;
             var state = _imageCache.StateEpoch;
+            var prepared = _directFrontend?.PreparedTextureVersion ?? 0;
             ref var last = ref _directEpochs;
-            if (scope != _directScope || now.Observations != last.Observations || now.Lookups != last.Lookups || marks != _directImageMarks || state != _directImageState)
+            if (scope != _directScope || now.Observations != last.Observations || now.Lookups != last.Lookups || marks != _directImageMarks || state != _directImageState ||
+                prepared != _directPreparedVersion || (_directFrontend is not null && now.Writes != last.Writes))
             {
+                _directPreparedVersion = prepared;
                 _directScope = scope;
                 _directImageMarks = marks;
                 _directImageState = state;
@@ -472,9 +479,28 @@ internal static unsafe partial class VulkanVideoPresenter
             var images = new List<CachedImage>();
             var stores = new HashSet<CachedImage>();
             var clears = new List<(ResourceSlotIdentifier, ImageRequest)>();
+            var preparedTextures = new List<uint[]>();
             foreach (var prepared in stages)
             {
                 var stage = (PreparedStageBindings)prepared;
+                if (stage.Program.Frontend is { RequiresOrderedImagePreparation: true } frontend)
+                {
+                    var resources = StageOf(stage.Program) == ShaderStage.Pixel ? template.State.Programs.PixelInput.Stage.Resources : template.State.Programs.VertexInput.Stage.Resources;
+                    foreach (var words in resources.Images)
+                    {
+                        if (!words.AsSpan().ContainsAnyExcept(0u)) continue;
+                        if (!frontend.IsTexturePrepared(words, ordered: true, out _, out var sourceBytes))
+                        {
+                            RefuseDirect(variant, "texture_preparation", always: false);
+                            return;
+                        }
+
+                        if (sourceBytes != 0) preparedTextures.Add(words);
+                    }
+
+                    recipe.Frontend = _directFrontend = frontend;
+                }
+
                 if (stage.Descriptors.GlobalDataShare.Buffer.Handle != 0)
                 {
                     RefuseDirect(variant, "data_share", always: true);
@@ -541,6 +567,7 @@ internal static unsafe partial class VulkanVideoPresenter
             recipe.ImageBackings = [.. images.Select(static image => image.BackingGeneration)];
             recipe.ImageStores = [.. images.Select(stores.Contains)];
             recipe.ColorClears = [.. clears];
+            recipe.PreparedTextures = [.. preparedTextures];
             if (depthImage is not null)
             {
                 recipe.Depth = _boundDepth;
@@ -646,6 +673,11 @@ internal static unsafe partial class VulkanVideoPresenter
                 (recipe.Generation != _directEpochs.Lookups && !_imageCache.TryTouchRememberedSet(recipe.Remembered, ref recipe.Generation)))
             {
                 return false;
+            }
+
+            foreach (var words in recipe.PreparedTextures)
+            {
+                if (!recipe.Frontend!.IsTexturePrepared(words, ordered: true, out _, out _)) return false;
             }
 
             foreach (ref readonly var clear in recipe.ColorClears.AsSpan())
@@ -1044,6 +1076,14 @@ internal static unsafe partial class VulkanVideoPresenter
         private bool ValidateDirectImages(DirectRecipe recipe, DirectVariant variant, bool opening)
         {
             _directCommandValid = false;
+            if (recipe.PreparedTextures.Length != 0) EnsureBatchedGuestCommands();
+            foreach (var words in recipe.PreparedTextures)
+            {
+                if (recipe.Frontend!.PrepareTexture(words)) continue;
+                variant.Recipe = null;
+                return MissDirect(DirectMiss.Images);
+            }
+
             if (recipe.Remembered.Length != 0 && !_imageCache.TryTouchRememberedSet(recipe.Remembered, ref recipe.Generation))
             {
                 variant.Recipe = null;

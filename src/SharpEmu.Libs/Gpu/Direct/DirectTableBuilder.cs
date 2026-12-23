@@ -70,7 +70,6 @@ internal sealed class DirectTableBuilder
     {
         if (!ResourceMaterializer.CanMaterializeFast(_plan)) return "materialization";
         if (_plan.WrittenRangeCount != 0) return "written_ranges";
-        if (_plan.NormalizeBufferDescriptor is not null || _plan.NormalizeImageDescriptor is not null) return "normalized_descriptors";
         SourceWords = new int[_plan.MaterializationSources.Count][];
         for (var index = 0; index < SourceWords.Length; index++)
         {

@@ -60,6 +60,7 @@ public sealed partial class GcnShaderFrontend : IShaderFrontend
     public bool SupportsParallelResolution => true;
     public bool RetainsTargetlessDraws => false;
     public BufferDescriptorNormalizer NormalizeBufferDescriptor => GcnBufferDescriptor.Normalize;
+    public bool TryNormalizeBuffer(Span<uint> words) => GcnBufferDescriptor.TryNormalize(words);
     public Func<long> ImageNormalizationVersion => NormalizationVersion;
     public ImageDescriptorNormalizer NormalizeImageDescriptor => _normalizeImageDescriptor;
 
@@ -70,6 +71,8 @@ public sealed partial class GcnShaderFrontend : IShaderFrontend
         ulong shaderHash, int imageIndex) => GcnImageDescriptor.ResolveTexture(words, shape, shaderHash, imageIndex);
 
     public bool PrepareTexture(ReadOnlySpan<uint> words) => _imageDetiler?.Prepare(words) ?? true;
+
+    public long PreparedTextureVersion => GcnSampledImageDetiler.CurrentEpoch;
 
     public bool IsTexturePrepared(ReadOnlySpan<uint> words, bool ordered, out ulong source, out ulong sourceBytes)
     {
@@ -124,6 +127,8 @@ public sealed partial class GcnShaderFrontend : IShaderFrontend
             Console.Error.WriteLine($"[GNMMODE][TRACE] VS fetch decode failed shader=0x{codeAddress:X} target=0x{fetch:X}: {failure}");
         return default;
     }
+
+    public bool TakesContinuationFromUserData(CpuContext context, ulong codeAddress) => CallsFetchShader(context.Memory, codeAddress);
 
     private static readonly Func<long> NormalizationVersion = () => GcnImageDescriptor.NormalizationVersion;
 

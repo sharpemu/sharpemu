@@ -555,7 +555,7 @@ public static partial class AgcExports
             state.ActiveVertexSnapshots = snapshots?.VertexSnapshots;
             _current = state;
             _currentQueueId = queueId;
-            _nativeCommands = interpreter.RunsNativeCommands;
+            _directSubmissions++;
             _host.NoteDirectSubmission();
         }
 

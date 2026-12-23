@@ -87,6 +87,7 @@ public sealed class ShaderHeaderRegistry
     private static long _registrations;
 
     public bool HasFrontend => _frontend is not null;
+    internal IShaderFrontend? Frontend => _frontend;
     internal bool SupportsParallelResolution => _frontend?.SupportsParallelResolution ?? true;
     internal long? FrontendImageVersion => _frontend is null ? 0L : _frontend.ImageNormalizationVersion?.Invoke();
 
@@ -177,6 +178,21 @@ public sealed class ShaderHeaderRegistry
                 }
                 return entry;
             }
+        }
+    }
+
+    internal bool TryReadFrontendShader(ulong codeAddress, string label, ReadOnlySpan<uint> userData, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out RegisteredShader? shader)
+    {
+        shader = null;
+        if (_frontend is null || _snapshotOf(codeAddress) is not null) return false;
+        try
+        {
+            shader = _frontend.ReadShader(_context, codeAddress, label, userData) with { Frontend = _frontend };
+            return true;
+        }
+        catch (InvalidDataException)
+        {
+            return false;
         }
     }
 
