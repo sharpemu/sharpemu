@@ -26,8 +26,8 @@ internal sealed class DispatchChain
     // so a dispatch that took none before takes none now. There, the barrier is dropped when buffer overlaps between
     // shader accesses are all that asks for it: the guest orders compute dispatches only with its own wait and cache
     // events, which end the chain, so on the GPU these dispatches run concurrently and it does not rely on their order.
-    // The barrier stays when the dispatches before it used what the emulator itself must order (images, indirect
-    // arguments the host reads, accesses of unknown extent), when the dispatch reads its arguments from bytes written
+    // The barrier stays when the dispatches before it used what the emulator itself must order (an image one of them or
+    // this one writes, unguarded indirect arguments, accesses of unknown extent), when the dispatch reads its arguments from bytes written
     // since the last barrier, or when the guest waited or released a completion since the last barrier (it may rely on
     // the order across those). A dropped barrier leaves the earlier dispatches unordered against every later one, and no
     // later barrier makes up for it, with one exception: the first dispatch behind a guest wait or release takes the
@@ -37,6 +37,7 @@ internal sealed class DispatchChain
     private bool _unknownAccesses;
     private bool _indirect;
     private bool _recordUnknownAccesses;
+    private bool _recordArgumentsGuarded;
     private bool _dropped;
     private bool _guestSynced;
     private long _guestSyncs;
@@ -47,6 +48,8 @@ internal sealed class DispatchChain
     private readonly List<GuestSpan> _recordRead = new();
     private readonly List<GuestSpan> _recordWritten = new();
     private readonly List<GuestSpan> _recordAtomic = new();
+    private readonly List<GuestSpan> _writtenSinceGuard = new();
+    private bool _unknownSinceGuard = true;
     private bool _open;
     private bool _conservative;
     private bool _readImages;
@@ -62,8 +65,9 @@ internal sealed class DispatchChain
     // The chain's distinct spans (tests).
     internal int SpanCount => _read.Count + _written.Count + _atomic.Count;
 
-    public bool NeedsHazardBarrier(ResolvedDispatch record, in ShaderStageResources stage, long promotions)
+    public bool NeedsHazardBarrier(ResolvedDispatch record, in ShaderStageResources stage, long promotions, bool argumentsGuarded = false)
     {
+        _recordArgumentsGuarded = argumentsGuarded;
         if (_open && promotions != _promotions)
         {
             Reset();
@@ -86,12 +90,12 @@ internal sealed class DispatchChain
             return record.HasStorageWrites;
         }
 
+        var images = (_recordReadsImages && _wroteImages) || (_recordWritesImages && (_wroteImages || _readImages));
         if (_conservative || _recordConservative || _read.Count > MaxSpans || _written.Count > MaxSpans || _atomic.Count > MaxSpans)
         {
-            return EndSegment(ChainDecision.Conservative);
+            return EndSegment(ChainDecision.Conservative, images);
         }
 
-        var images = (_recordReadsImages && _wroteImages) || (_recordWritesImages && (_wroteImages || _readImages));
         // An atomic access against a plain one is ordered like any other read and write.
         var readAfterWrite = Overlaps(_recordRead, _written) || Overlaps(_recordRead, _atomic) || Overlaps(_recordAtomic, _written);
         var writeAfterRead = Overlaps(_recordWritten, _read) || Overlaps(_recordWritten, _atomic) || Overlaps(_recordAtomic, _read);
@@ -109,7 +113,7 @@ internal sealed class DispatchChain
             }
         }
 
-        return EndSegment(ChainDecision.Overlap);
+        return EndSegment(ChainDecision.Overlap, images);
     }
 
     // The rule before takes no barrier here. The barrier taken for a guest wait orders every dispatch in front of it, so
@@ -125,9 +129,9 @@ internal sealed class DispatchChain
         return orderAcrossGuestSync;
     }
 
-    private bool EndSegment(ChainDecision decision)
+    private bool EndSegment(ChainDecision decision, bool images)
     {
-        var keep = _guestSynced || _unknownAccesses || _recordUnknownAccesses || _readImages || _wroteImages || _indirect || _unordered.Count > MaxSpans ||
+        var keep = _guestSynced || _unknownAccesses || _recordUnknownAccesses || images || _indirect || _unordered.Count > MaxSpans ||
             Overlaps(_recordArguments, _written) || Overlaps(_recordArguments, _atomic) || Overlaps(_recordArguments, _unordered);
         _dropped = !keep;
         if (keep)
@@ -141,12 +145,52 @@ internal sealed class DispatchChain
         }
 
         GpuSyncProfile.CountChain(keep ? decision : ChainDecision.Skipped);
+        var (readImages, wroteImages) = (_readImages && !keep, _wroteImages && !keep);
         EndSegment();
+        _readImages = readImages;
+        _wroteImages = wroteImages;
         return keep;
+    }
+
+    public bool HoldsGuardedArguments(ulong address, ulong size)
+    {
+        if (_unknownSinceGuard)
+        {
+            return false;
+        }
+
+        foreach (var span in _writtenSinceGuard)
+        {
+            if (span.Address < address + size && address < span.End)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    public void NoteGuardPass()
+    {
+        _writtenSinceGuard.Clear();
+        _unknownSinceGuard = false;
+    }
+
+    private void NoteWritesSinceGuard()
+    {
+        if (_unknownSinceGuard)
+        {
+            return;
+        }
+
+        AddMerged(_writtenSinceGuard, _recordWritten);
+        AddMerged(_writtenSinceGuard, _recordAtomic);
+        _unknownSinceGuard = _recordUnknownAccesses || _writtenSinceGuard.Count > MaxSpans;
     }
 
     public void Commit(bool deferred, long promotions)
     {
+        NoteWritesSinceGuard();
         if (!deferred)
         {
             Reset();
@@ -170,7 +214,7 @@ internal sealed class DispatchChain
         _wroteImages |= _recordWritesImages;
         _conservative |= _recordConservative;
         _unknownAccesses |= _recordUnknownAccesses;
-        _indirect |= _recordArguments.Count != 0;
+        _indirect |= _recordArguments.Count != 0 && !_recordArgumentsGuarded;
         _open = true;
         _promotions = promotions;
     }
