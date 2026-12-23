@@ -197,7 +197,7 @@ internal sealed partial class RenderRecorder
         }
 
         if (record.MaskedHtileClear is { } htile)
-            _host.NoteMaskedHtileDepthClear(htile.Address, htile.Size, htile.Depth);
+            _host.NoteMaskedHtileDepthClear(htile.Address, htile.Size, htile.Depth, htile.Stencil);
 
         _host.ResetBindings();
     }
@@ -440,7 +440,7 @@ internal sealed partial class RenderRecorder
     private bool TryConsume(ResolvedDispatch record, ShaderProgramInfo program)
     {
         if (record.MetadataClear is { } probes &&
-            TryClearMetadata(probes, record.MetadataClearHasExclusiveOr, program.Frontend is not null && program.StoresUniformValues))
+            TryClearMetadata(record, probes, program.Frontend is not null && program.StoresUniformValues))
         {
             return true;
         }
@@ -531,7 +531,14 @@ internal sealed partial class RenderRecorder
         return false;
     }
 
-    private bool TryClearMetadata(MetadataBufferProbe[] probes, bool hasExclusiveOr, bool readsOnlyGuardStores)
+    // The word the dispatch fills the buffer at the address with, where its decode knows it.
+    private static uint? FilledWord(ResolvedDispatch record, ulong address) =>
+        record.ConstantFill is { } constant && constant.Address == address ? constant.Value
+        : record.BoundedFill is { } bounded && bounded.Address == address ? bounded.Value
+        : record.ImageClear is { } clear && clear.Descriptor.Address == address ? clear.PackedClear
+        : null;
+
+    private bool TryClearMetadata(ResolvedDispatch record, MetadataBufferProbe[] probes, bool readsOnlyGuardStores)
     {
         foreach (var probe in probes)
         {
@@ -541,7 +548,7 @@ internal sealed partial class RenderRecorder
             }
         }
 
-        if (hasExclusiveOr)
+        if (record.MetadataClearHasExclusiveOr)
         {
             return false;
         }
@@ -558,7 +565,7 @@ internal sealed partial class RenderRecorder
 
         foreach (var probe in probes)
         {
-            if (probe.Written && _host.ClearMetadata(probe.Address))
+            if (probe.Written && _host.ClearMetadata(probe.Address, FilledWord(record, probe.Address)))
             {
                 return true;
             }

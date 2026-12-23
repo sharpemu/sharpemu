@@ -270,7 +270,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         if (state.Depth.HasTarget)
         {
             state.Depth.View = kept.DepthView;
-            state.Depth.MetadataClear = false;
+            state.Depth.MetadataClear = state.Depth.StencilMetadataClear = false;
             _host.KeepDepthAttachment(in state.Depth);
         }
 
@@ -371,7 +371,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             }
 
             ref var depth = ref state.Rendering.DepthStencilAttachment;
-            depth = depth with { DepthClear = state.Depth.Target.State.DepthClearEnabled };
+            depth = depth with { DepthClear = state.Depth.Target.State.DepthClearEnabled, StencilClear = state.Depth.Target.State.StencilClearEnabled };
         }
 
         _host.BeginRendering(in state.Rendering);
@@ -1741,6 +1741,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             var acquired = _host.AcquireDepthAttachment(in depth);
             depth.View = acquired.View;
             depth.MetadataClear = acquired.MetadataClear;
+            depth.StencilMetadataClear = acquired.StencilMetadataClear;
             if (acquired.View.Handle == 0 || acquired.Samples != target.Samples)
             {
                 throw _host.Fatal($"The depth attachment does not match its target: imageSamples={acquired.Samples} targetSamples={target.Samples} view=0x{acquired.View.Handle:X}.");
@@ -1789,7 +1790,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 HasDepth: (aspects & ImageAspectFlags.DepthBit) != 0,
                 DepthClear: depth.LoadClear,
                 HasStencil: (aspects & ImageAspectFlags.StencilBit) != 0,
-                StencilClear: depth.Target.State.StencilClearEnabled);
+                StencilClear: depth.LoadStencilClear);
         }
 
         if (state.ColorCount == 0 && !state.Depth.HasTarget)

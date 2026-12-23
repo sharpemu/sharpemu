@@ -145,4 +145,40 @@ public sealed unsafe partial class RenderHostDeviceTests
         scene.Pass(depth);
         scene.AssertLayers(depth, texel => Assert.NotEqual(0.25f, texel), texel => Assert.Equal(0.25f, texel));
     }
+
+    // An HTile that holds stencil clears each plane by its own field of the words. After a fill whose stencil field (bits 9:8) is 0
+    // the plane reads as DB_STENCIL_CLEAR (5 here), from the first pass that uses stencil. Another field, an HTile without stencil
+    // (TILE_STENCIL_DISABLE) and DEPTH_CLEAR_ENABLE alone leave the plane as it is (2).
+    [Theory]
+    [InlineData(0xFFFC00F0u, 0u, (byte)5)]
+    [InlineData(0xFFFC03F0u, 0u, (byte)2)]
+    [InlineData(0xFFFC00F0u, 1u << 29, (byte)2)]
+    [InlineData(null, 0u, (byte)2)]
+    public void AnHtileClearReachesTheStencilItsWordsClear(uint? word, uint stencilInfo, byte expected)
+    {
+        if (!Ready()) return;
+        using var scene = new DepthScene(_vulkan, stencil: true);
+        // The stencil test always passes and keeps the plane.
+        var depth = scene.Depth with { StencilInfo = scene.Depth.StencilInfo | stencilInfo, DepthControl = 0x2 | (7u << 4) };
+        var withStencil = depth with { DepthControl = depth.DepthControl | 1u | (7u << 8) };
+        void AssertStencil(byte value) => Assert.All(
+            scene.Harness.ReadImageBytes(scene.Image(depth), ImageAspectFlags.StencilBit)[..(int)(Size * Size)], stencil => Assert.Equal(value, stencil));
+
+        scene.Pass(withStencil);
+        var image = scene.Image(depth);
+        scene.Presenter.Run(() =>
+        {
+            scene.Presenter.RenderHost.EndRendering();
+            image.Transition(AccessFlags.TransferWriteBit, null, scene.Presenter.Command);
+            var range = new ImageSubresourceRange(ImageAspectFlags.StencilBit, 0, 1, 0, 1);
+            var two = new ClearDepthStencilValue(0f, 2);
+            _vulkan.Vk.CmdClearDepthStencilImage(scene.Presenter.Command, image.Backing.Handle, ImageLayout.General, &two, 1, &range);
+        });
+        if (word is { } value) scene.FillHtile(1, value);
+        var clear = word is null ? 1u : 0u;
+        scene.Pass(depth with { RenderControl = clear });
+        AssertStencil(2);
+        scene.Pass(withStencil with { RenderControl = clear });
+        AssertStencil(expected);
+    }
 }

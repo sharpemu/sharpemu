@@ -569,6 +569,7 @@ public sealed partial class GuestImageCache
         cached.Backing.ImageType == ImageType.Type2D && cached.Backing.Samples == 1 && cached.Backing.MipLevels == 1 &&
         // A store must supersede the old clear. A copy can consume only a known, single-layer clear.
         (cached.MetadataRegistration is not { Kind: SurfaceMetadataKind.HTile, Invalidated: false } htile ||
+            (cached.Description.Resources.Layers <= 32 && (htile.ClearMask & SliceBits(0, cached.Description.Resources.Layers)) == 0) ||
             (cached.Description.Resources.Layers == 1 && SampleClearsDepth(cached))) &&
         ViewFormatRules.CopiesBetweenDepthAndColor(cached.Backing.Format, requested.PixelFormat) &&
         requested.Data == cached.Description.Data && SameExtent(requested.Extent, cached.Description.Extent) &&

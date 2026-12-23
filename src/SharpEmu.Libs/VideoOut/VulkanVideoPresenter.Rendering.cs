@@ -668,13 +668,16 @@ internal static unsafe partial class VulkanVideoPresenter
             var view = _imageCache.AcquireDepthTargetView(depth.Image, resolution.Request, use);
             EnsureBatchedGuestCommands();
             var layer = resolution.Request.View.BaseLayer;
+            var layers = resolution.Request.View.LayerCount;
             var metadataClear = resolution.HasHtile && _imageCache.IsMetadataCleared(resolution.HtileAddress, layer);
             if (metadataClear || resolution.HasHtile && depth.Target.State.DepthClearEnabled)
             {
-                ConsumeHtileClears(resolution.HtileAddress, layer, resolution.Request.View.LayerCount);
+                ConsumeHtileClears(resolution.HtileAddress, layer, layers);
             }
 
-            if (metadataClear && !writes)
+            // The stencil clear waits for a bind that uses stencil: only that one claims the plane.
+            var stencilClear = LoadsHtileStencil(in depth) && _imageCache.ConsumeStencilClear(resolution.HtileAddress, layer, layers);
+            if ((metadataClear || stencilClear) && !writes)
             {
                 _imageCache.MarkDepthTargetCleared(depth.Image);
             }
@@ -691,8 +694,12 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var image = _imageCache.GetImage(depth.Image);
-            return new DepthAttachmentAcquisition(view, image.Backing.Samples, metadataClear);
+            return new DepthAttachmentAcquisition(view, image.Backing.Samples, metadataClear, stencilClear);
         }
+
+        // Whether the bind reads stencil through an HTile that holds it (DB_STENCIL_INFO.TILE_STENCIL_DISABLE 0).
+        private static bool LoadsHtileStencil(in DepthAttachmentState depth) =>
+            depth.Target.Target is { HasHtile: true, Request.Description.Metadata.StencilCompressed: true } && DepthUseOf(in depth).UsesStencil;
 
         // The host keeps depth uncompressed and writes no HTile; the words of a depth target it renders to are generated from the
         // image when the guest reads them (GuestImageCache.PublishStaleHtiles). Multisampled targets and mips above 0 are not
@@ -2394,7 +2401,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public bool IsMetadata(ulong address) => _imageCache.IsMetadata(address);
 
-        public bool ClearMetadata(ulong address)
+        public bool ClearMetadata(ulong address, uint? word)
         {
             if (_worker)
             {
@@ -2402,7 +2409,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             EnsureBatchedGuestCommands();
-            return _imageCache.ClearMetadata(address);
+            return _imageCache.ClearMetadata(address, word);
         }
 
         public bool ClearRewrittenHtile(ulong address, ulong size)
@@ -2537,12 +2544,12 @@ internal static unsafe partial class VulkanVideoPresenter
             _imageCache.PublishStaleHtiles(address, size);
         }
 
-        public void NoteMaskedHtileDepthClear(ulong address, ulong size, float depth)
+        public void NoteMaskedHtileDepthClear(ulong address, ulong size, float depth, bool stencil)
         {
             if (_worker)
                 throw Serial("masked HTile clear");
 
-            _imageCache.NoteMaskedHtileDepthClear(address, size, depth);
+            _imageCache.NoteMaskedHtileDepthClear(address, size, depth, stencil);
         }
 
         public void NoteWholeWrite(ulong address, ulong size)

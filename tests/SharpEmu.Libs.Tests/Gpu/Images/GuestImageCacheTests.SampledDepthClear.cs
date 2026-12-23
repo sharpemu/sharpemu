@@ -117,6 +117,45 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    // The word of the last HTile fill decides whether its clear covers the stencil (bits 9:8 are 0), an unknown word does not, and
+    // the stencil half ends slice by slice, apart from the depth half. A masked clear covers it when it writes that field.
+    [Fact]
+    public void AnHtileClearKeepsItsStencilHalfApart()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var layered = address + 0x10000;
+        var images = harness.Images;
+        var depth = HtileDepth(address, layered, 3);
+        harness.Acquire(ref depth);
+        Assert.True(images.IsMetadataCleared(layered, 0));
+        Assert.False(images.IsStencilClearPending(layered, 0));
+
+        Assert.True(images.ClearMetadata(layered, 0xFFFC00F0));
+        Assert.True(images.SetMetadataSlice(layered, 0, false));
+        Assert.True(images.ConsumeStencilClear(layered, 0, 2));
+        Assert.False(images.ConsumeStencilClear(layered, 1, 1));
+        Assert.True(images.IsStencilClearPending(layered, 2));
+        Assert.True(images.ClearMetadata(layered, 0xFFFC03F0));
+        Assert.False(images.IsStencilClearPending(layered, 2));
+        Assert.True(images.ClearMetadata(layered, 0));
+        Assert.True(images.ClearMetadata(layered));
+        Assert.False(images.IsStencilClearPending(layered, 2));
+
+        var single = address + 0x18000;
+        var one = HtileDepth(address + 0x8000, single, 1);
+        images.NoteMaskedHtileDepthClear(single, 0x100, 1f, stencil: true);
+        harness.Acquire(ref one);
+        Assert.True(images.IsStencilClearPending(single, 0));
+        Assert.True(images.SetMetadataSlice(single, 0, false));
+        Assert.True(images.ConsumeStencilClear(single, 0, 1));
+        images.NoteMaskedHtileDepthClear(single, 0x100, 1f, stencil: false);
+        Assert.True(images.IsMetadataCleared(single, 0));
+        Assert.False(images.IsStencilClearPending(single, 0));
+        harness.Shutdown();
+    }
+
     // A rewrite clear replaces a masked clear pending before it: a sample before the next bind reads the value of the last
     // bind (DB_DEPTH_CLEAR 0.25), as after the rewrite alone, not the masked clear's 1.0. A masked clear alone reads 1.0.
     [Theory]

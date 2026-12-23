@@ -328,6 +328,57 @@ public sealed class PresenterHtilePublicationTests : IClassFixture<HeadlessVulka
         presenter.Harness.Shutdown();
     }
 
+    // The render thread loads the stencil half of an HTile clear. A worker hands back a draw that uses stencil while one is pending,
+    // and the join refuses its segment when one arrived after the worker recorded it.
+    [Fact]
+    public void AWorkersStencilBind_LeavesAPendingHtileStencilClearToTheRenderThread()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var (address, htile) = Prepare(presenter, out var depth);
+        depth.Description.Stencil = new GuestSpan(address + 0x4000, Width * Height);
+        depth.Description.PixelFormat = Format.D32SfloatS8Uint;
+        depth.Description.Metadata.StencilCompressed = true;
+        depth.View = depth.View with { Format = Format.D32SfloatS8Uint, Aspect = ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit };
+        presenter.Run(() =>
+        {
+            var images = presenter.Harness.Images;
+            DepthAttachmentState StencilBind(bool tested)
+            {
+                var attachment = Bind(presenter, depth, address, htile, writes: false);
+                attachment.Target = attachment.Target with { State = attachment.Target.State with { StencilTestEnabled = tested } };
+                return attachment;
+            }
+
+            void ClearStencil()
+            {
+                Assert.True(images.ClearMetadata(htile, 0x000000F0));
+                Assert.True(images.SetMetadataSlice(htile, 0, false));
+            }
+
+            var bind = StencilBind(tested: true);
+            _ = presenter.RenderHost.AcquireDepthAttachment(in bind);
+            var untested = StencilBind(tested: false);
+            foreach (var worker in new[] { untested, bind })
+            {
+                var host = WorkerHost(presenter, out var requests);
+                _ = ((IRenderHost)host).AcquireDepthAttachment(in untested);
+                _ = ((IRenderHost)host).AcquireDepthAttachment(in worker);
+                Assert.True((bool)presenter.InvokeMethod("DepthClearsAppliable", requests)!);
+                ClearStencil();
+                Assert.Equal(!worker.Target.State.StencilTestEnabled, (bool)presenter.InvokeMethod("DepthClearsAppliable", requests)!);
+                Assert.True(images.ConsumeStencilClear(htile, 0, 1));
+            }
+
+            ClearStencil();
+            var late = WorkerHost(presenter, out _);
+            _ = ((IRenderHost)late).AcquireDepthAttachment(in untested);
+            Assert.Equal("stencil clear", Assert.Throws<SerialRequiredException>(() => ((IRenderHost)late).AcquireDepthAttachment(in bind)).Message);
+        });
+        presenter.Harness.Finish();
+        presenter.Harness.Shutdown();
+    }
+
     // The bug: the slice looked stale to the worker because a read before it in the stream had not been recorded yet, so the
     // worker marked nothing, the read cleared the slice, and the joined geometry left it clear. The worker records its mark
     // whatever the live state says, and a bind that writes nothing records none.

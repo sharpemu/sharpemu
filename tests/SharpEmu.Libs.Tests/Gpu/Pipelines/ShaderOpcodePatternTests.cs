@@ -90,15 +90,15 @@ public sealed class ShaderOpcodePatternTests
             Stage = new ShaderStageResources(new ShaderProgramInfo { HtileMaskShader = shader, UserDataCount = 6 },
                 new ResourceSnapshot { UserData = userData }),
         };
-        Assert.Equal(new HtileDepthClear(htile, 0x30000, 1f), RenderExecutor.DecodeMaskedHtileClear(input, 192, 1, 1, 0));
+        Assert.Equal(new HtileDepthClear(htile, 0x30000, 1f, Stencil: true), RenderExecutor.DecodeMaskedHtileClear(input, 192, 1, 1, 0));
         Assert.Null(RenderExecutor.DecodeMaskedHtileClear(input, 191, 1, 1, 0));
         Assert.Null(RenderExecutor.DecodeMaskedHtileClear(input, 192, 2, 1, 0));
         userData[5] = 0xff0;
         Assert.Null(RenderExecutor.DecodeMaskedHtileClear(input, 2304, 1, 1, 0));
         userData[4] = 0xfffc0000;
-        Assert.Equal(new HtileDepthClear(htile, 0x240000, 1f), RenderExecutor.DecodeMaskedHtileClear(input, 2304, 1, 1, 0));
+        Assert.Equal(new HtileDepthClear(htile, 0x240000, 1f, Stencil: false), RenderExecutor.DecodeMaskedHtileClear(input, 2304, 1, 1, 0));
         userData[4] = 0;
-        Assert.Equal(new HtileDepthClear(htile, 0x240000, 0f), RenderExecutor.DecodeMaskedHtileClear(input, 2304, 1, 1, 0));
+        Assert.Equal(new HtileDepthClear(htile, 0x240000, 0f, Stencil: false), RenderExecutor.DecodeMaskedHtileClear(input, 2304, 1, 1, 0));
         userData[5] = uint.MaxValue;
         Assert.Null(RenderExecutor.DecodeMaskedHtileClear(input, 192, 1, 1, 0));
 

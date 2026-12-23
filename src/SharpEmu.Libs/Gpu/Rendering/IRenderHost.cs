@@ -43,7 +43,7 @@ public readonly record struct ColorAttachmentAcquisition(
     internal CachedImage? Backing { get; init; }
 }
 
-public readonly record struct DepthAttachmentAcquisition(ImageView View, uint Samples, bool MetadataClear);
+public readonly record struct DepthAttachmentAcquisition(ImageView View, uint Samples, bool MetadataClear, bool StencilMetadataClear = false);
 
 public readonly record struct ScissorRectangle(int Left, int Top, int Right, int Bottom)
 {
@@ -434,7 +434,8 @@ public interface IRenderHost
     // clear of it does. A small buffer that merely starts where a surface's metadata once lived does not.
     bool CoversMetadata(ulong address, ulong size) => IsMetadata(address);
 
-    bool ClearMetadata(ulong address);
+    // The word is the one a fill writes, when it is known.
+    bool ClearMetadata(ulong address, uint? word = null);
 
     // A dispatch read and rewrote these bytes in place: a registered HTile they cover is cleared.
     bool ClearRewrittenHtile(ulong address, ulong size);
@@ -459,7 +460,7 @@ public interface IRenderHost
     bool MirrorsDeviceCopy(ulong destination, ulong source, ulong size) => false;
     void MirrorDeviceCopy(ulong destination, ulong source, ulong size) { }
     void PrepareMaskedHtileDepthClear(ulong address, ulong size) { }
-    void NoteMaskedHtileDepthClear(ulong address, ulong size, float depth) { }
+    void NoteMaskedHtileDepthClear(ulong address, ulong size, float depth, bool stencil) { }
 
     // A dispatch proven to write every byte of the range (a compute fill or copy the host did not take) is about to run: the
     // images entirely inside the range take its bytes, those with GPU writes of their own too.

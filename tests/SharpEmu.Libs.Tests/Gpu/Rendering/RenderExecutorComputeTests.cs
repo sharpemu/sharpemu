@@ -801,6 +801,40 @@ public sealed class RenderExecutorComputeTests : IDisposable
         };
     }
 
+    // A dispatch taken as a metadata clear hands over the word it fills with, when its decode knows it: the stencil half of an
+    // HTile clear depends on the word.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void MetadataClear_CarriesTheWordOfAFillItKnows(bool decoded)
+    {
+        _host.MetadataAddresses.Add(MetadataAddress);
+        _host.ClearableMetadata.Add(MetadataAddress);
+        static SharpEmu.Libs.Gpu.Pipelines.FillWord User(uint register) =>
+            new(SharpEmu.Libs.Gpu.Pipelines.FillWordSource.UserData, register, 0, 0);
+        var program = new ShaderProgramInfo
+        {
+            Stage = ShaderStageKind.Compute, Hash = 0xF112, Buffers = [new BufferResourceInfo(false, true, false, false, false, 4)],
+            BoundedFill = decoded
+                ? new SharpEmu.Libs.Gpu.Pipelines.BoundedFill(8, User(4), null, 0xFFFC00F0, null, [User(0), User(1), User(2), User(3)], true)
+                : null,
+        };
+        var destination = BufferDescriptor(MetadataAddress, 4, 0x400, format: Format32UInt);
+        _pipelines.Compute = new ComputeProgram
+        {
+            Program = new ShaderProgram(0x33),
+            Input = new ComputeInputInfo
+            {
+                ThreadsX = 64, ThreadsY = 1, ThreadsZ = 1, GroupIdX = true, ThreadIdCount = 1, WaveSize = 64, WorkgroupRegister = 8,
+                Stage = Stage(program, buffers: [destination], userData: [.. destination, 0x400]),
+            },
+        };
+        _executor.Dispatch(1, Banks(), 16, 1, 1, 0x41);
+
+        Assert.Equal(decoded ? 0xFFFC00F0u : null, Assert.Single(_host.MetadataClearWords));
+        AssertNotDispatched();
+    }
+
     [Fact]
     public void BoundedFillOverDccMetadata_BecomesAFillAndRecordsNothing()
     {

@@ -561,6 +561,8 @@ internal static unsafe partial class VulkanVideoPresenter
         public uint BaseLayer;
         public uint ClearWord;
         public bool AfterHeapRead;
+        // A draw of the segment reads stencil through the HTile: a stencil clear pending at the join goes to the render thread.
+        public bool LoadsStencil;
         public bool HasArea;
         public uint Width;
         public uint Height;
@@ -1559,6 +1561,11 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             foreach (var entry in requests.DepthClears)
             {
+                if (entry.LoadsStencil && _imageCache.IsStencilClearPending(entry.Htile, entry.BaseLayer))
+                {
+                    return false;
+                }
+
                 if (!_imageCache.IsMetadataCleared(entry.Htile, entry.BaseLayer))
                 {
                     continue;
@@ -2631,6 +2638,12 @@ internal static unsafe partial class VulkanVideoPresenter
                 pending = true;
             }
 
+            var loadsStencil = LoadsHtileStencil(in depth);
+            if (loadsStencil && _imageCache.IsStencilClearPending(resolution.HtileAddress, layer))
+            {
+                throw Serial("stencil clear");
+            }
+
             // Marking the HTile stale changes image cache state, so the join does it in stream order. Whether the slices look stale
             // now says nothing: a read the render thread has yet to record may clear them before this segment's bind.
             if (HtileMarkOf(in depth, depth.Target.State.AttachmentWriteAspects(resolution.Format) != ImageAspectFlags.None, out var mark))
@@ -2647,6 +2660,11 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (pending && !HasDepthClear(depth.Image, resolution.Request.View))
                 {
                     throw Serial("depth clear");
+                }
+
+                if (loadsStencil)
+                {
+                    NoteStencilLoad(depth.Image, resolution.Request.View);
                 }
 
                 return new DepthAttachmentAcquisition(keptView, keptImage.Backing.Samples, false);
@@ -2676,7 +2694,20 @@ internal static unsafe partial class VulkanVideoPresenter
                 Requests.DepthClearKeys.Add((depth.Image, resolution.Request.View));
             }
 
+            if (loadsStencil)
+            {
+                NoteStencilLoad(depth.Image, resolution.Request.View);
+            }
+
             return new DepthAttachmentAcquisition(view, image.Backing.Samples, false);
+        }
+
+        private void NoteStencilLoad(ResourceSlotIdentifier image, in ImageViewDescription view)
+        {
+            foreach (var entry in Requests.DepthClears)
+            {
+                entry.LoadsStencil |= entry.Image == image && entry.View == view;
+            }
         }
 
         private bool HasDepthClear(ResourceSlotIdentifier image, in ImageViewDescription view)

@@ -31,6 +31,7 @@ public struct DepthAttachmentState
     public ResourceSlotIdentifier Image;
     public ImageView View;
     public bool MetadataClear;
+    public bool StencilMetadataClear;
 
     public DepthAttachmentState(in DepthTargetState target, ResourceSlotIdentifier image)
     {
@@ -38,6 +39,7 @@ public struct DepthAttachmentState
         Image = image;
         View = default;
         MetadataClear = false;
+        StencilMetadataClear = false;
     }
 
     public readonly bool HasTarget => Target.Target.Format != Format.Undefined;
@@ -45,6 +47,8 @@ public struct DepthAttachmentState
     // The attachment loads a clear when the registers or the metadata say so.
     public readonly bool LoadClear => Target.State.DepthClearEnabled || MetadataClear;
 
+    public readonly bool LoadStencilClear => Target.State.StencilClearEnabled || StencilMetadataClear;
+
     // The aspects and layout follow the load clear, so a metadata clear counts as a write.
-    public readonly DepthStencilState LoadState => Target.State with { DepthClearEnabled = LoadClear };
+    public readonly DepthStencilState LoadState => Target.State with { DepthClearEnabled = LoadClear, StencilClearEnabled = LoadStencilClear };
 }

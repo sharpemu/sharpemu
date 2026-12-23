@@ -829,17 +829,60 @@ public sealed partial class GuestImageCache
 
     public bool IsMetadataCleared(ulong address, uint slice) => IsMetadataCleared(address, slice, out _);
 
+    // The stencil memory field of an HTile word: 0 reads as the stencil clear value.
+    private const uint HtileStencilField = 0x300;
+
+    private static uint SliceBits(uint first, uint count) =>
+        first >= 32 ? 0 : (uint)(((1UL << (int)Math.Min(count, 32)) - 1) << (int)first);
+
+    // The stencil half of a pending HTile clear. It is kept apart from the depth half: a bind that leaves stencil alone loads the
+    // depth clear only.
+    internal bool IsStencilClearPending(ulong address, uint slice)
+    {
+        using var held = _lock.Read();
+        return _surfaceMetadata.TryGetValue(address, out var found) && found is { Kind: SurfaceMetadataKind.HTile, Invalidated: false } &&
+               (found.StencilClearMask & SliceBits(slice, 1)) != 0;
+    }
+
+    // Ends the pending stencil clear of the slices a pass renders; true when the first of them had one.
+    internal bool ConsumeStencilClear(ulong address, uint firstSlice, uint count)
+    {
+        if (SubmissionScheduler.ReadOnlyThread)
+        {
+            throw SubmissionScheduler.ReadOnlyViolation("stencil clear");
+        }
+
+        using var held = _lock.Hold();
+        if (!_surfaceMetadata.TryGetValue(address, out var found) || found is not { Kind: SurfaceMetadataKind.HTile, Invalidated: false } ||
+            (found.StencilClearMask & SliceBits(firstSlice, count)) == 0)
+        {
+            return false;
+        }
+
+        NoteMetadataChange(address, clearOnly: true);
+        var pending = (found.StencilClearMask & SliceBits(firstSlice, 1)) != 0;
+        found.StencilClearMask &= ~SliceBits(firstSlice, count);
+        return pending;
+    }
+
     // The native compute dispatch updates HTILE bytes. Keep the corresponding depth clear until the
     // attachment consumes it, including dispatches that run before the first depth-target bind.
-    private readonly Dictionary<ulong, (ulong Size, float Depth)> _maskedHtileDepthClears = new();
+    private readonly Dictionary<ulong, (ulong Size, float Depth, bool Stencil)> _maskedHtileDepthClears = new();
 
-    internal void NoteMaskedHtileDepthClear(ulong address, ulong size, float depth)
+    internal void NoteMaskedHtileDepthClear(ulong address, ulong size, float depth, bool stencil = false)
     {
         using var held = _lock.Hold();
+        _surfaceMetadata.TryGetValue(address, out var metadata);
+        // A clear of the depth alone keeps the stencil bits of the words, so a stencil clear that no bind has used stays pending.
+        if (_maskedHtileDepthClears.TryGetValue(address, out var earlier) && earlier.Size == size)
+        {
+            stencil |= metadata is { MaskedDepthClear: true } ? (metadata.StencilClearMask & 1) != 0 : earlier.Stencil;
+        }
+
         ForgetMaskedHtileDepthClears(address, size);
         IncludeMetadataWriteRange(address, size);
-        _maskedHtileDepthClears[address] = (size, depth);
-        if (_surfaceMetadata.TryGetValue(address, out var metadata) && metadata.Kind == SurfaceMetadataKind.HTile)
+        _maskedHtileDepthClears[address] = (size, depth, stencil);
+        if (metadata is { Kind: SurfaceMetadataKind.HTile })
         {
             ApplyMaskedHtileDepthClear(address, metadata);
         }
@@ -861,6 +904,7 @@ public sealed partial class GuestImageCache
             metadata.Invalidated = false;
             metadata.MaskedDepthClear = true;
             metadata.SetSliceClear(0, true);
+            if (clear.Stencil) metadata.StencilClearMask |= 1;
             NoteHtileRegistered(address, metadata);
             NoteMetadataChange(address);
         }
@@ -881,6 +925,7 @@ public sealed partial class GuestImageCache
             {
                 metadata.MaskedDepthClear = false;
                 metadata.SetSliceClear(0, false);
+                metadata.StencilClearMask &= ~1u;
                 NoteMetadataChange(start);
             }
         }
@@ -918,8 +963,9 @@ public sealed partial class GuestImageCache
         return false;
     }
 
-    // A broad clear applies to CMask, FMask and HTile; DCC needs a validated fill value.
-    public bool ClearMetadata(ulong address)
+    // A broad clear applies to CMask, FMask and HTile; DCC needs a validated fill value. The word of the fill, when known, says
+    // whether an HTile clear covers the stencil.
+    public bool ClearMetadata(ulong address, uint? word = null)
     {
         if (SubmissionScheduler.ReadOnlyThread)
         {
@@ -937,6 +983,7 @@ public sealed partial class GuestImageCache
         _maskedHtileDepthClears.Remove(address);
         found.MaskedDepthClear = false;
         found.ClearMask = uint.MaxValue;
+        if (word is { } value && (value & HtileStencilField) == 0) found.StencilClearMask = uint.MaxValue;
         NoteMetadataChange(address, clearOnly: true);
         return true;
     }

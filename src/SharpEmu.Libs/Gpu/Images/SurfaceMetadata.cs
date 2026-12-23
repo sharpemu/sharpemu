@@ -34,6 +34,7 @@ public sealed class SurfaceMetadata
         {
             _clearMask = value;
             _staleMask = 0;
+            StencilClearMask = 0;
             _upperSlicesClear = value == uint.MaxValue;
             _upperSliceExceptions.Clear();
         }
@@ -60,6 +61,10 @@ public sealed class SurfaceMetadata
             _upperSliceExceptions.Add(slice);
         }
     }
+
+    // HTile: the slices below 32 whose words the last fill left with a stencil field (bits 9:8) of 0. Where the HTile holds
+    // stencil, the plane reads as the stencil clear value; the first bind that uses stencil loads it.
+    internal uint StencilClearMask;
 
     internal uint StaleMask => _staleMask;
 

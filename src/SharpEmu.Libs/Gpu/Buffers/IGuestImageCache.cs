@@ -11,7 +11,7 @@ public interface IGuestImageCache
 {
     ImageRegionInfo QueryRegion(ulong address, ulong size);
 
-    bool ClearMetadata(ulong address);
+    bool ClearMetadata(ulong address, uint? word = null);
 
     bool MayOverlapMetadata(ulong address, ulong size);
 
