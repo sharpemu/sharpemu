@@ -524,7 +524,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     subgroupVotesAsBallots: _subgroupVotesAsBallots,
                     roundingModeRteFloat32: _supportsShaderRoundingModeRteFloat32,
                     tableBlocks: ((IShaderPipelineHost)this).TableBlocks,
-                    frontendOf: Agc.AgcExports.ShaderFrontendForDomain))
+                    frontendOf: Agc.AgcExports.ShaderFrontendForDomain,
+                    prepared: Volatile.Read(ref _shaderPrewarmList)?.Prepared))
             {
                 NoteShaderPrewarmFailure("cs", record.Hash, record.Address, error);
                 return false;
@@ -947,7 +948,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 $"ms={Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} " +
                 $"runtime_compute_modules={runtime.Count} matched={matched} " +
                 $"translations_loaded={TranslationDiskCache.Loads} translations_missed={TranslationDiskCache.Misses} " +
-                $"translations_joined={TranslationDiskCache.Joins}");
+                $"translations_joined={TranslationDiskCache.Joins} prepared={list.Prepared.Count} " +
+                $"prepared_mb={list.Prepared.RetainedBytes >> 20}");
         }
 
         private void NoteRuntimeComputeModule(string identity)
