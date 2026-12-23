@@ -254,6 +254,20 @@ public partial class Wave64HalfMaskDeviceTests
         }
     }
 
+    // A 32-bit mask takes the single precision bits of an inline constant: 0x3F800000 enables lanes 23 to 29.
+    [Fact]
+    public void AMaskFromAFloatConstantEnablesItsLanes()
+    {
+        if (!Ready()) return;
+        Lane();
+        Add(MoveVector(0, 4, 7));
+        Add(Sop1(0, "SMovB32", Exec, Gen5Operand.Source(242)));
+        Add(MoveVector(0, 4, 8));
+        Add(Sop1(0, "SMovB32", Exec, AllLanes));
+        var lanes = Run(sizeX: 32, sizeY: 1, waveSize: 32);
+        for (var lane = 0; lane < lanes.Length; lane++) Assert.Equal(lane is >= 23 and <= 29 ? 8u : 7u, lanes[lane]);
+    }
+
     // V_READFIRSTLANE takes lane zero of an empty mask, and V_FFBL wrote no lane then: the offset is 3, not 1.
     [Fact]
     public void ARelativeReadFollowsTheIndexThatNoLaneWrote()

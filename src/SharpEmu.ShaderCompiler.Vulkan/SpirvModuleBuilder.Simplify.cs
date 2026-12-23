@@ -844,7 +844,8 @@ public sealed partial class SpirvModuleBuilder
     private static bool IsSubgroupOperation(SpirvOp opcode) => opcode is
         SpirvOp.GroupNonUniformElect or SpirvOp.GroupNonUniformAll or SpirvOp.GroupNonUniformAny or
         SpirvOp.GroupNonUniformAllEqual or SpirvOp.GroupNonUniformBroadcast or SpirvOp.GroupNonUniformBroadcastFirst or
-        SpirvOp.GroupNonUniformBallot or SpirvOp.GroupNonUniformBallotBitCount or SpirvOp.GroupNonUniformShuffle or
+        SpirvOp.GroupNonUniformBallot or SpirvOp.GroupNonUniformBallotBitExtract or SpirvOp.GroupNonUniformBallotBitCount or
+        SpirvOp.GroupNonUniformShuffle or
         SpirvOp.GroupNonUniformQuadBroadcast or SpirvOp.GroupNonUniformQuadSwap or
         SpirvOp.GroupNonUniformShuffleXor or SpirvOp.GroupNonUniformShuffleUp or SpirvOp.GroupNonUniformShuffleDown or
         SpirvOp.GroupNonUniformUMin;

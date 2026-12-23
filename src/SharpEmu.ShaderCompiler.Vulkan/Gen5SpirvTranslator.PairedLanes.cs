@@ -617,10 +617,11 @@ public static partial class Gen5SpirvTranslator
                 IAdd(Load(_uintType, _subgroupInvocationIdInput), UInt((uint)_logicalHalf * 32)));
         }
 
-        private uint ExecutionWaveMask() => _pairedMeshLanes ? LoadS64(126) : _waveLowering.CurrentExecMask();
+        private uint ExecutionWaveMask() => _pairedMeshLanes ? LoadS64(126) : ReadsMaskWords ? Widen(LoadS(126)) : _waveLowering.CurrentExecMask();
 
         private uint WaveMaskHasLanes(uint register) => _pairedMeshLanes
             ? IsNotZero64(LoadS64(register))
+            : ReadsMaskWords ? IsNotZero(LoadS(register))
             : WaveMaskAny(register, register == 126 ? _exec : _vcc);
 
         private uint ShufflePairedValue(uint low, uint high, uint lane)

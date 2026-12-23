@@ -155,7 +155,7 @@ public static partial class Gen5SpirvTranslator
                 case "VCndmaskB32":
                 {
                     var condition = instruction.Sources.Count > 2
-                        ? IsCurrentLaneSet(GetRawSource64(instruction, 2))
+                        ? LaneFlag(instruction, 2)
                         : Load(_boolType, _vcc);
                     result = _module.AddInstruction(
                         SpirvOp.Select,
@@ -6177,7 +6177,7 @@ public static partial class Gen5SpirvTranslator
             var left = GetRawSource(instruction, 0);
             var right = GetRawSource(instruction, 1);
             var carryMask = instruction.Sources.Count > 2
-                ? IsCurrentLaneSet(GetRawSource64(instruction, 2))
+                ? LaneFlag(instruction, 2)
                 : Load(_boolType, _vcc);
             var carryIn = _module.AddInstruction(
                 SpirvOp.Select,
@@ -6203,7 +6203,7 @@ public static partial class Gen5SpirvTranslator
             var left = GetRawSource(instruction, reverse ? 1 : 0);
             var right = GetRawSource(instruction, reverse ? 0 : 1);
             var borrowMask = instruction.Sources.Count > 2
-                ? IsCurrentLaneSet(GetRawSource64(instruction, 2))
+                ? LaneFlag(instruction, 2)
                 : Load(_boolType, _vcc);
             var borrowIn = _module.AddInstruction(
                 SpirvOp.Select,

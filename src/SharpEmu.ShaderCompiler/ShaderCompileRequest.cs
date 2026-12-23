@@ -415,6 +415,9 @@ public sealed class ShaderCompileRequest
     // The device has subgroup quad operations in compute programs, where a sample that names no level takes it from its quad.
     public bool ComputeSubgroupQuad { get; init; }
 
+    // The device keeps the lanes of a subgroup together as the source has them (VK_KHR_shader_maximal_reconvergence).
+    public bool MaximalReconvergence { get; init; }
+
     // The device has 16-bit floats (shaderFloat16) and float controls that can give them alone round-to-nearest-even, kept
     // denormals and kept signed zero, infinity and NaN, so an f16 value widens and narrows with OpFConvert as the guest
     // converts it.

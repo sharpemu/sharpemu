@@ -434,6 +434,7 @@ public static partial class Gen5SpirvTranslator
                 InitializeStorageBlockLengths();
                 InitializeDeviceAddressFallback();
                 EmitInitialState();
+                InitializeLaneFlags();
                 EmitLdsSpillBase();
                 profile.Switch(ShaderTranslationProfile.Part.Emission);
                 var structuredReason = "structuring off";
@@ -620,6 +621,11 @@ public static partial class Gen5SpirvTranslator
                 {
                     _module.AddCapability(SpirvCapability.RoundingModeRte);
                     _module.AddExecutionMode(main, SpirvExecutionMode.RoundingModeRte, 32);
+                }
+                if (UsesLaneFlags)
+                {
+                    _module.AddExtension("SPV_KHR_maximal_reconvergence");
+                    _module.AddExecutionMode(main, SpirvExecutionMode.MaximallyReconvergesKhr);
                 }
                 if (_halfType != 0)
                 {
@@ -853,6 +859,7 @@ public static partial class Gen5SpirvTranslator
                 _waveLowering.DeclareResources();
                 DeclareStageInterface();
                 DeclarePairedMeshRegisters();
+                DeclareLaneFlags(Flag);
                 return;
             }
         }
@@ -1987,6 +1994,7 @@ public static partial class Gen5SpirvTranslator
             {
                 var instruction = _request.Program.Instructions[index];
                 if (_stage != Gen5SpirvStage.Mesh) _waveLowering.BeforeInstruction(instruction);
+                MakeLaneFlags(instruction);
                 if (IsBranch(instruction.Opcode) || instruction.Opcode == "SEndpgm")
                 {
                     continue;
@@ -10912,7 +10920,13 @@ public static partial class Gen5SpirvTranslator
         {
             if (_executingWave != 0) value = GuardCooperativeUint(value, LoadS(register));
             Store(ScalarPointer(register), value);
-            if (_pairedMeshLanes && register is 106 or 107 or 126 or 127)
+            var mask = _waveLaneCount == 32 ? register : register & ~1u;
+            if (HasFlag(_keptLaneFlags, mask))
+            {
+                Store(_laneFlags[mask], _madeLaneFlags.TryGetValue(mask, out var made) ? made
+                    : _waveLaneCount == 32 ? IsCurrentLaneSet(Widen(value)) : IsLaneSetInMaskRegisters(mask));
+            }
+            else if (_pairedMeshLanes && register is 106 or 107 or 126 or 127)
             {
                 UpdatePairedMeshPredicate(register, value);
             }
@@ -11587,6 +11601,7 @@ public static partial class Gen5SpirvTranslator
                 conditions[_logicalHalf] = condition;
                 return;
             }
+            if (HasFlag(_keptLaneFlags, register)) _madeLaneFlags[register] = condition;
             _waveLowering.StoreWaveMask(register, condition);
         }
 

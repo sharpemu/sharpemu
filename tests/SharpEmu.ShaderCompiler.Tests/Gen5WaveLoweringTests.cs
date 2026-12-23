@@ -162,6 +162,25 @@ public sealed class Gen5WaveLoweringTests
         Assert.True(omit ? count == 0 : count >= 2);
     }
 
+    // Whichever register holds a mask, a lane that selects by it reads its own bit from a flag.
+    [Theory]
+    [InlineData(20u, 32u)]
+    [InlineData(106u, 32u)]
+    [InlineData(107u, 32u)]
+    [InlineData(20u, 64u)]
+    public void AMaskReadPerLane_HasAFlagUnderMaximalReconvergence(uint mask, uint wave)
+    {
+        var (plan, resources, layout) = Prepare(Program(
+            new(0, Gen5ShaderEncoding.Vop3, "VCmpLtU32", [0u, 0u], [Gen5Operand.Vector(0), Gen5Operand.Vector(1)], [Gen5Operand.Scalar(mask)],
+                new Gen5Vop3Control(0, 0, 0, false, 0, mask)),
+            Vop3(8, "VCndmaskB32", 2, Gen5Operand.Vector(0), Gen5Operand.Vector(1), Gen5Operand.Scalar(mask)),
+            BufferAccess(16, "BufferStoreDword", 4, vectorData: 2, offsetEnabled: true, vectorAddress: 0), EndProgram(24)));
+        var request = new ShaderCompileRequest(plan, resources, layout) { WaveSize = wave, LocalSizeX = wave, HostComputeSubgroup32 = wave == 64, MaximalReconvergence = true };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        Assert.Contains(Parse(shader.Spirv).Instructions, instruction => instruction.Op == SpirvOp.ExecutionMode &&
+            instruction.Operands[1] == (uint)SpirvExecutionMode.MaximallyReconvergesKhr);
+    }
+
     [Fact]
     public void OnlyTheEmulatedLoweringDeclaresTheExchange()
     {

@@ -300,6 +300,7 @@ public enum SpirvExecutionMode : uint
     DenormPreserve = 4459,
     SignedZeroInfNanPreserve = 4461,
     RoundingModeRte = 4462,
+    MaximallyReconvergesKhr = 6023,
     OutputVertices = 26,
     OutputPrimitivesExt = 5270,
     OutputTrianglesExt = 5298,
