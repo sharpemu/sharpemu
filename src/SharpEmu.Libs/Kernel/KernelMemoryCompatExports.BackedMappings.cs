@@ -37,6 +37,7 @@ public static partial class KernelMemoryCompatExports
                 return false;
 
             // Keep mappings stable while copying resident bytes and clearing reserved gaps.
+            var pieces = new List<SparseReadPiece>();
             var filled = 0;
             foreach (var region in GetMappingSlices(address, size))
             {
@@ -44,8 +45,7 @@ public static partial class KernelMemoryCompatExports
                     continue;
                 if (backing.IsBackedRange(region.Address, region.Length))
                 {
-                    if (!TryReadAfterGap(backing, address, region.Address, region.Length, destination, ref filled))
-                        return false;
+                    AddSparsePieces(pieces, (int)(region.Address - address), (int)region.Length, ref filled);
                     continue;
                 }
 
@@ -53,25 +53,71 @@ public static partial class KernelMemoryCompatExports
                 for (var chunk = region.Address; chunk < regionEnd;)
                 {
                     var next = Math.Min(regionEnd, (chunk & ~(PrtResidencyProbeBytes - 1)) + PrtResidencyProbeBytes);
-                    if (backing.IsBackedRange(chunk, next - chunk) &&
-                        !TryReadAfterGap(backing, address, chunk, next - chunk, destination, ref filled))
-                        return false;
+                    if (backing.IsBackedRange(chunk, next - chunk))
+                        AddSparsePieces(pieces, (int)(chunk - address), (int)(next - chunk), ref filled);
                     chunk = next;
                 }
             }
 
-            destination[filled..].Clear();
-            return true;
+            AddSparsePieces(pieces, destination.Length, 0, ref filled);
+            return TryRunSparsePieces(backing, address, destination, pieces);
         }
     }
 
-    private static bool TryReadAfterGap(IGuestBackedSpace backing, ulong baseAddress, ulong address, ulong length,
-        Span<byte> destination, ref int filled)
+    private const int SparseReadPieceBytes = 256 * 1024;
+    private const int ParallelSparseReadBytes = 1024 * 1024;
+    private static readonly ParallelOptions SparseReadOptions = new()
     {
-        var begin = (int)(address - baseAddress);
-        destination[filled..begin].Clear();
-        filled = begin + (int)length;
-        return backing.TryReadBacking(address, destination[begin..filled]);
+        MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount / 4, 1, 4),
+    };
+
+    private readonly record struct SparseReadPiece(int Offset, int Length, bool Backed);
+
+    private static void AddSparsePieces(List<SparseReadPiece> pieces, int begin, int length, ref int filled)
+    {
+        Split(pieces, filled, begin, backed: false);
+        Split(pieces, begin, begin + length, backed: true);
+        filled = begin + length;
+
+        static void Split(List<SparseReadPiece> pieces, int from, int to, bool backed)
+        {
+            for (; from < to; from += SparseReadPieceBytes)
+                pieces.Add(new SparseReadPiece(from, Math.Min(SparseReadPieceBytes, to - from), backed));
+        }
+    }
+
+    private static unsafe bool TryRunSparsePieces(IGuestBackedSpace backing, ulong address, Span<byte> destination, List<SparseReadPiece> pieces)
+    {
+        fixed (byte* pointer = destination)
+        {
+            if (destination.Length < ParallelSparseReadBytes)
+            {
+                foreach (var piece in pieces)
+                {
+                    if (!TryRunSparsePiece(backing, address, pointer, piece))
+                        return false;
+                }
+
+                return true;
+            }
+
+            var target = (nint)pointer;
+            return Parallel.For(0, pieces.Count, SparseReadOptions, (index, state) =>
+            {
+                if (!TryRunSparsePiece(backing, address, (byte*)target, pieces[index]))
+                    state.Stop();
+            }).IsCompleted;
+        }
+    }
+
+    private static unsafe bool TryRunSparsePiece(IGuestBackedSpace backing, ulong address, byte* destination, SparseReadPiece piece)
+    {
+        var target = new Span<byte>(destination + piece.Offset, piece.Length);
+        if (piece.Backed)
+            return backing.TryReadBacking(address + (ulong)piece.Offset, target);
+
+        target.Clear();
+        return true;
     }
 
     private const ulong PrtResidencyProbeBytes = 0x4000;

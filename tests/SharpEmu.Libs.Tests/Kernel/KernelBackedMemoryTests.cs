@@ -317,6 +317,38 @@ public sealed class KernelBackedMemoryTests
     }
 
     [Fact]
+    public void LargeSparseImageReadPlacesEveryPieceAndClearsTheGaps()
+    {
+        using var test = new BackedKernelMemory();
+        const int size = 0x400000;
+        const int first = 0xD0000;
+        const int second = 0x2B0000;
+        var address = SharpEmu.Libs.Tests.Memory.HostViews.HostViewTestSupport.ProbeGuestAddress(test.Host, size);
+        test.Reserve(size, address);
+        test.Allocate(0, first + 0x90000);
+        test.Map(0, first, address);
+        test.Map(first, 0x90000, address + second);
+        SetPrtAperture(test, address, size);
+        try
+        {
+            var expected = new byte[size];
+            new System.Random(5).NextBytes(expected.AsSpan(0, first));
+            new System.Random(6).NextBytes(expected.AsSpan(second, 0x90000));
+            Assert.True(test.Memory.TryWriteBacking(address, expected.AsSpan(0, first)));
+            Assert.True(test.Memory.TryWriteBacking(address + second, expected.AsSpan(second, 0x90000)));
+            var result = Enumerable.Repeat((byte)0xFF, size).ToArray();
+
+            Assert.True(KernelMemoryCompatExports.TryReadPrtBacking(test.Memory, address, result));
+
+            Assert.True(expected.AsSpan().SequenceEqual(result));
+        }
+        finally
+        {
+            SetPrtAperture(test, address, 0);
+        }
+    }
+
+    [Fact]
     public void SparseImageReadZeroesUnresidentApertureRangesAndRejectsOutsideIt()
     {
         using var test = new BackedKernelMemory();
