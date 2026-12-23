@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 
 namespace SharpEmu.HLE.Diagnostics;
 
@@ -28,6 +29,8 @@ public static class LiveComparison
     private static long _firstFrame;
     private static long _lastFrame;
     private static int _frames;
+    private static double _firstBusy;
+    private static double _lastBusy;
 
     public static event Action? Changed;
 
@@ -59,11 +62,23 @@ public static class LiveComparison
             if (_frames++ == 0)
             {
                 _firstFrame = now;
+                _firstBusy = BusyMilliseconds();
             }
 
             _lastFrame = now;
+            _lastBusy = BusyMilliseconds();
         }
     }
+
+    private static double BusyMilliseconds() =>
+        OperatingSystem.IsWindows() && GetThreadTimes(GetCurrentThread(), out _, out _, out var kernel, out var user) ? (kernel + user) / 1e4 : 0;
+
+    [DllImport("kernel32")]
+    private static extern nint GetCurrentThread();
+
+    [DllImport("kernel32")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetThreadTimes(nint thread, out long creation, out long exit, out long kernel, out long user);
 
     private static string[] Parse(string? value)
     {
@@ -108,7 +123,7 @@ public static class LiveComparison
         lock (_gate)
         {
             var fps = _frames > 1 ? (_frames - 1) * (double)Stopwatch.Frequency / (_lastFrame - _firstFrame) : 0;
-            Console.Error.WriteLine(FormattableString.Invariant($"[PERF][COMPARE] round={round} variant={variant} fps={fps:F2} frames={_frames}"));
+            Console.Error.WriteLine(FormattableString.Invariant($"[PERF][COMPARE] round={round} variant={variant} fps={fps:F2} frames={_frames} render_ms={(_frames > 1 ? (_lastBusy - _firstBusy) / (_frames - 1) : 0):F2}"));
         }
     }
 }
