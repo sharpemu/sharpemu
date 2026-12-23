@@ -45,7 +45,8 @@ public sealed partial class GuestImageCache
                 target -= Math.Min(target, pending);
                 var freed = target != 0 ? ReleaseIdleMemory(heap, target, now - 100, 512) : 0;
                 if (freed < target)
-                    RetireColdTextures(heap, target - freed, tick);
+                    freed += RetireColdTextures(heap, target - freed, tick);
+                _idleTargetShortfall = target - Math.Min(target, freed);
             }
         }
 

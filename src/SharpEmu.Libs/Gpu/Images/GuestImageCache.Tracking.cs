@@ -288,6 +288,11 @@ public sealed partial class GuestImageCache
         image.TouchResidency();
         if (image.Registered)
         {
+            if (image.MovedOutIdle && _systemMemoryImages.Add(image.RegistrationSlot))
+            {
+                _nextMigrationTick = 0;
+            }
+
             // The first use in a frame keeps the frame of the use before it: an image used in each of the two frames before
             // the current one is a recurring alias (UsedThisFrameForOverlap).
             var lastUse = _recencyQueue.GetLastUseTick(image.RecencyEntryIndex);

@@ -150,6 +150,8 @@ public sealed unsafe partial class CachedImage : IDisposable
     // The frame of the use before the last one (collection ticks), or ulong.MaxValue for none. An image used in each of the
     // two frames before the current one is a recurring alias, which an overlapping request keeps registered.
     public ulong PreviousUseTick = ulong.MaxValue;
+    // The budget moved the unused image to system memory; its next use brings it back.
+    internal bool MovedOutIdle;
     public bool Parked;
     public ulong ParkedTick;
 
@@ -160,7 +162,7 @@ public sealed unsafe partial class CachedImage : IDisposable
 
     public CachedImage(GpuDeviceInfo device, SubmissionScheduler scheduler, IGuestBackedSpace guestBacking, in ImageDescription description,
         ImageBackingPool? pool = null, Action? reportAllocationFailure = null, bool multisampleStorage = false,
-        bool deviceLocalOnly = false)
+        bool deviceLocalOnly = false, bool systemMemoryOnly = false)
     {
         _device = device;
         _scheduler = scheduler;
@@ -218,7 +220,7 @@ public sealed unsafe partial class CachedImage : IDisposable
         // Device-local memory first. When it is exhausted, any other type the image allows: system memory the device reads
         // over the bus is slow but keeps the run going, as GpuBuffer.RankMemoryTypes does for buffers.
         var lastPass = deviceLocalOnly ? 1 : 0;
-        for (var deviceLocalPass = 1; deviceLocalPass >= lastPass && allocated != Result.Success; deviceLocalPass--)
+        for (var deviceLocalPass = systemMemoryOnly ? 0 : 1; deviceLocalPass >= lastPass && allocated != Result.Success; deviceLocalPass--)
         {
             for (uint index = 0; index < device.MemoryTypeCount; index++)
             {
@@ -237,8 +239,11 @@ public sealed unsafe partial class CachedImage : IDisposable
                     if (!deviceLocal)
                     {
                         Backing.InSystemMemory = true;
-                        device.NoteDeviceLocalExhausted();
-                        ReportSystemMemoryImage(create, requirements.Size, index);
+                        if (!systemMemoryOnly)
+                        {
+                            device.NoteDeviceLocalExhausted();
+                            ReportSystemMemoryImage(create, requirements.Size, index);
+                        }
                     }
 
                     break;
@@ -246,7 +251,7 @@ public sealed unsafe partial class CachedImage : IDisposable
             }
         }
 
-        if (deviceLocalOnly && allocated != Result.Success)
+        if ((deviceLocalOnly || systemMemoryOnly) && allocated != Result.Success)
         {
             vk.DestroyImage(device.Device, Backing.Handle, null);
             Backing.Handle = default;

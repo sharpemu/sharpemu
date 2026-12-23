@@ -14,6 +14,8 @@ public sealed partial class GuestImageCache
     private const ulong MigrationDelayFrames = 4;
     private const ulong MigrationRetryFrames = 30;
     private const int MaxDeviceMemoryReports = 24;
+    private const ulong IdleTargetFrames = 30;
+    private const ulong IdleTargetBytesPerFrame = 256 * MiB;
 
     private enum MigrationOutcome
     {
@@ -35,6 +37,8 @@ public sealed partial class GuestImageCache
     private ulong _budgetUsage;
     private ulong _budget;
     private ulong _migratedSinceBudget;
+    private ulong _idleTargetShortfall;
+    private ulong _movedOutBytes;
 
     public int SystemMemoryImageCount => _systemMemoryImages.Count;
 
@@ -43,6 +47,7 @@ public sealed partial class GuestImageCache
 
     private void ManageDeviceMemory(ulong tick)
     {
+        MoveIdleTargetsOut(tick);
         var exhaustions = _device.DeviceLocalExhaustions;
         if (exhaustions != _observedExhaustions)
         {
@@ -140,7 +145,8 @@ public sealed partial class GuestImageCache
                 return MigrationOutcome.Progress;
             }
 
-            if (free != long.MaxValue && free - (long)size < MigrationHeadroomBytes)
+            // A moved-out target is in use again: it comes back even near the budget, which then moves an unused one.
+            if (!image.MovedOutIdle && free != long.MaxValue && free - (long)size < MigrationHeadroomBytes)
             {
                 waiting = true;
                 continue;
@@ -183,6 +189,7 @@ public sealed partial class GuestImageCache
                 RetireAfterCurrentTick(replacement);
             }
 
+            image.MovedOutIdle = false;
             _systemMemoryImages.Remove(imageIdentifier);
             moved += size;
             if (free != long.MaxValue)
@@ -199,6 +206,57 @@ public sealed partial class GuestImageCache
             : MigrationOutcome.Progress;
     }
 
+    // Near the budget Windows moves memory to system memory by itself, often textures the frame reads, and brings it back late.
+    // Render targets the title stopped using cannot be deleted (only the GPU has their contents), so they make room instead.
+    private void MoveIdleTargetsOut(ulong tick)
+    {
+        var shortfall = Math.Min(_idleTargetShortfall, IdleTargetBytesPerFrame);
+        if (shortfall == 0 || tick < IdleTargetFrames || !_scheduler.Active || _scheduler.Current.IsInvalid)
+        {
+            return;
+        }
+
+        var moved = 0UL;
+        _recencyQueue.ForEachItemAtOrBeforeTick(tick - IdleTargetFrames, imageIdentifier =>
+        {
+            var image = _slots.TryGet(imageIdentifier);
+            if (image is not { Registered: true, Parked: false, IsGpuModified: true, HeapChanged: null } || image.Backing.InSystemMemory ||
+                image.Binding.IsBound || image.Binding.IsTarget || image.Uses.VideoOut || !CanMoveBacking(image))
+            {
+                return false;
+            }
+
+            moved += MoveOut(image);
+            return moved >= shortfall;
+        });
+
+        _idleTargetShortfall -= Math.Min(_idleTargetShortfall, moved == 0 ? _idleTargetShortfall : moved);
+        if (moved != 0)
+        {
+            _movedOutBytes += moved;
+            ReportDeviceMemory($"Unused render targets moved to system memory: bytes={moved} total={_movedOutBytes}" + DescribeDeviceMemory());
+        }
+    }
+
+    // Returns the device-local bytes that are free once the GPU has copied the contents.
+    private ulong MoveOut(CachedImage image)
+    {
+        var replacement = new CachedImage(_device, _scheduler, _backing, image.Description, systemMemoryOnly: true);
+        if (!replacement.Backing.Exists)
+        {
+            replacement.Dispose();
+            return 0;
+        }
+
+        var size = image.Backing.AllocationSize;
+        replacement.CopyFrom(image);
+        image.ExchangeBacking(replacement);
+        image.MovedOutIdle = true;
+        InvalidateLookups(image.Description.Data.Address, image.Description.Data.End);
+        RetireAfterCurrentTick(replacement);
+        return size;
+    }
+
     // Moves the image to a new device-local backing as the budget moves an image placed in system memory.
     internal void MoveToDeviceMemoryForTest(ResourceSlotIdentifier imageIdentifier)
     {
@@ -206,6 +264,19 @@ public sealed partial class GuestImageCache
         _slots[imageIdentifier].Backing.InSystemMemory = true;
         _systemMemoryImages.Add(imageIdentifier);
         _ = MigrateSystemMemoryImages(long.MaxValue);
+    }
+
+    internal void MoveIdleTargetsOutForTest(ulong shortfall, ulong tick)
+    {
+        using var held = _lock.Hold();
+        _idleTargetShortfall = shortfall;
+        MoveIdleTargetsOut(tick);
+    }
+
+    internal void ManageDeviceMemoryForTest(ulong tick)
+    {
+        using var held = _lock.Hold();
+        ManageDeviceMemory(tick);
     }
 
     private static bool CanMoveBacking(CachedImage image) =>

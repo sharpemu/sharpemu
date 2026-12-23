@@ -154,6 +154,49 @@ public sealed partial class GuestImageCacheTests
         _vulkan.AssertNoValidationMessages();
     }
 
+    // Near the budget a target the title stopped using makes room for what the frame reads: only the GPU has its contents,
+    // so it moves to system memory, and its next use brings it back.
+    [Fact]
+    public void AnUnusedTargetMovesToSystemMemoryAndReturnsOnItsNextUse()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var idleRequest = AsColorTarget(Color32(address));
+        var usedRequest = AsColorTarget(Color32(address + 0x4000));
+        var cleanRequest = Color32(address + 0x8000);
+        var idle = harness.Find(ref idleRequest);
+        var used = harness.Find(ref usedRequest);
+        var clean = harness.Acquire(ref cleanRequest);
+        ClearColor(harness, idle, 0x12345678);
+        ClearColor(harness, used, 0x9ABCDEF0);
+        var image = harness.Image(idle);   // looking it up again would count as a use
+        harness.Finish();
+
+        harness.Worker.Run(() =>
+        {
+            harness.Images.ResetRecency([idle, clean], 100);
+            harness.Images.MoveIdleTargetsOutForTest(ulong.MaxValue, 100);
+        });
+        harness.Finish();
+        Assert.True(image.Backing.InSystemMemory);
+        Assert.False(harness.Image(used).Backing.InSystemMemory);
+        Assert.False(harness.Image(clean).Backing.InSystemMemory);
+
+        // It stays there while nothing uses it.
+        harness.Worker.Run(() => harness.Images.ManageDeviceMemoryForTest(101));
+        Assert.True(image.Backing.InSystemMemory);
+
+        Assert.Equal(Bytes(0x12345678u), harness.ReadImageBytes(image));
+        Assert.Equal(idle, harness.Find(ref idleRequest));
+        harness.Worker.Run(() => harness.Images.ManageDeviceMemoryForTest(102));
+        harness.Finish();
+        Assert.False(image.Backing.InSystemMemory);
+        Assert.True(image.IsGpuModified);
+        Assert.Equal(Bytes(0x12345678u), harness.ReadImageBytes(image));
+        _vulkan.AssertNoValidationMessages();
+    }
+
     [Fact]
     public void BudgetRetirementStopsAtTheTargetAndPreservesOwners()
     {
