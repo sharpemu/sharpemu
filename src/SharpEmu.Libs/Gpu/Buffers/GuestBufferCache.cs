@@ -1274,24 +1274,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         var started = RenderPhaseProfile.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         using var managedWriteClaim = ReserveGpuWrite(destination, size);
-        var chunk = System.Buffers.ArrayPool<byte>.Shared.Rent(MirrorChunkBytes);
-        try
+        if (!TryMirrorAliases(destination, source, size) && !TryMirrorBounced(destination, source, size))
         {
-            for (ulong offset = 0; offset < size;)
-            {
-                var bytes = chunk.AsSpan(0, (int)Math.Min(size - offset, MirrorChunkBytes));
-                if (!_backing.TryReadBacking(source + offset, bytes) || !_backing.TryWriteBacking(destination + offset, bytes))
-                {
-                    return;
-                }
-
-                _storeDiff.NoteDownloaded(destination + offset, bytes);
-                offset += (ulong)bytes.Length;
-            }
-        }
-        finally
-        {
-            System.Buffers.ArrayPool<byte>.Shared.Return(chunk);
+            return;
         }
 
         using (WriteGpuModified())
@@ -1304,6 +1289,52 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         Interlocked.Increment(ref _mirroredCopies);
         Interlocked.Add(ref _mirroredBytes, (long)size);
         if (started != 0) Interlocked.Add(ref _mirrorTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
+    }
+
+    private unsafe bool TryMirrorAliases(ulong destination, ulong source, ulong size)
+    {
+        if (size > int.MaxValue || (destination < source + size && source < destination + size) || !_backing.TryEnterBackingAliasAccess(out var lease)) return false;
+        try
+        {
+            if (!_backing.TryResolveBackingAlias(source, size, out var from) || !_backing.TryResolveBackingAlias(destination, size, out var to) ||
+                (to < from + size && from < to + size))
+            {
+                return false;
+            }
+
+            System.Buffer.MemoryCopy((void*)from, (void*)to, size, size);
+            _storeDiff.NoteDownloaded(destination, new ReadOnlySpan<byte>((void*)to, (int)size));
+            return true;
+        }
+        finally
+        {
+            _backing.ExitBackingAliasAccess(lease);
+        }
+    }
+
+    private bool TryMirrorBounced(ulong destination, ulong source, ulong size)
+    {
+        var chunk = System.Buffers.ArrayPool<byte>.Shared.Rent(MirrorChunkBytes);
+        try
+        {
+            for (ulong offset = 0; offset < size;)
+            {
+                var bytes = chunk.AsSpan(0, (int)Math.Min(size - offset, MirrorChunkBytes));
+                if (!_backing.TryReadBacking(source + offset, bytes) || !_backing.TryWriteBacking(destination + offset, bytes))
+                {
+                    return false;
+                }
+
+                _storeDiff.NoteDownloaded(destination + offset, bytes);
+                offset += (ulong)bytes.Length;
+            }
+
+            return true;
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(chunk);
+        }
     }
 
     public void CopyBuffer(ulong dstVaddr, ulong srcVaddr, ulong size, bool dstGds, bool srcGds)
