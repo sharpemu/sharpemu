@@ -1542,9 +1542,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // Uploads every mapped range before a BDA draw; the fault pass runs at the next collection.
     // Every device-address program prepares all GPU-mapped memory; visiting each registered
     // buffer per dispatch cost ~17 % of the Demon's Souls render thread. The same work is done
-    // in two cheaper parts: the recency touch, a no-op after the first one in a retirement tick,
-    // runs once per tick (and when the mapping changes; new buffers register with the current
-    // tick), and uploads only visit buffers in blocks the tracker does not know to be clean.
+    // in two cheaper parts: the recency touch only notes the spans until the collector looks at
+    // the buffers' age (new buffers register with the current tick), and uploads only visit
+    // buffers in blocks the tracker does not know to be clean.
     // Hot pages stay dirty and writable, so every preparation still re-uploads them.
     // A program whose device-address reads reach only its handles' windows prepares just the mapped spans inside them. Each
     // set of prepared spans keeps its own state: the mapped spans one, reset when their key changes, and the windowed spans
@@ -1554,7 +1554,10 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         public bool InUse;
         public ulong Mapping;
         public ulong FullMapping;
-        public ulong TouchTick = ulong.MaxValue;
+        public ulong NotedTick;
+        public ulong AppliedTick;
+        public GuestSpan[]? TouchSpans;
+        public bool TouchPending;
         public bool Swept;
         public long Epoch = -1;
         public long Registrations = -1;
@@ -1567,7 +1570,10 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             InUse = true;
             Mapping = mapping;
             FullMapping = fullMapping;
-            TouchTick = ulong.MaxValue;
+            NotedTick = 0;
+            AppliedTick = 0;
+            TouchSpans = null;
+            TouchPending = false;
             Swept = false;
             Epoch = -1;
             Registrations = -1;
@@ -1586,6 +1592,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     {
         if (!_bdaFull.InUse || _bdaFull.Mapping != mapping)
         {
+            ApplyTouches(_bdaFull);
             _bdaFull.Reset(mapping, mapping);
         }
 
@@ -1604,6 +1611,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         var fresh = _bdaWindowStates[_bdaWindowNext];
         _bdaWindowNext = (_bdaWindowNext + 1) % BdaWindowStateCount;
+        ApplyTouches(fresh);
         fresh.Reset(mapping, fullMapping);
         return fresh;
     }
@@ -2012,33 +2020,42 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // A sweep that stages more bytes stages each buffer on its own; tests lower it.
     internal ulong SweepStagingLimit { get; set; } = ulong.MaxValue;
 
-    private static readonly ulong BdaTouchInterval =
-        ulong.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_BDA_TOUCH_INTERVAL"), out var interval) ? Math.Clamp(interval, 1UL, 64UL) : 16UL;
+    private const long ResidencyTouchFrames = 32;
+    private long _residencyTouchFrame;
 
     private void TouchDeviceAddressBuffers(IReadOnlyList<GuestSpan> spans, BdaSweepState state)
     {
-        var tick = _retirementPolicy.CurrentTick;
-        if (state.TouchTick != ulong.MaxValue && tick >= state.TouchTick && tick - state.TouchTick < BdaTouchInterval) return;
-        var snapshot = Snapshot;
-        if (snapshot.Serial == RegistrationSerial && snapshot.TryGetTouches(spans, out var owners))
+        state.TouchSpans ??= [.. spans];
+        state.NotedTick = _retirementPolicy.CurrentTick;
+        state.TouchPending = true;
+    }
+
+    private void ApplyDeviceAddressTouches(ulong latestAppliedTick = ulong.MaxValue)
+    {
+        ApplyTouches(_bdaFull, latestAppliedTick);
+        foreach (var state in _bdaWindowStates) ApplyTouches(state, latestAppliedTick);
+    }
+
+    private void ApplyTouches(BdaSweepState state, ulong latestAppliedTick = ulong.MaxValue)
+    {
+        if (!state.TouchPending || state.AppliedTick > latestAppliedTick) return;
+        state.TouchPending = false;
+        state.AppliedTick = state.NotedTick;
+        if (_device.Residency is not null)
         {
-            foreach (var owner in owners) TouchBuffer(owner);
+            foreach (var span in state.TouchSpans!) TouchResidencyInRange(span.Address, span.Size);
         }
-        else
-        {
-            for (var index = 0; index < spans.Count; index++)
-                TouchBuffersInRange(spans[index].Address, spans[index].Size);
-        }
-        state.TouchTick = tick;
+
+        _registry.MarkRangesUsed(state.TouchSpans!, state.NotedTick);
         Interlocked.Increment(ref BdaTouches);
     }
 
-    private void TouchBuffersInRange(ulong guestAddress, ulong size)
+    private void TouchResidencyInRange(ulong guestAddress, ulong size)
     {
         var end = guestAddress + size;
         var index = _registry.FindFirstOverlappingIndex(guestAddress);
         for (; index < _registry.RegisteredCount && _registry.GetRegisteredAddress(index) < end; index++)
-            TouchBuffer(_registry.GetRegisteredIdentifier(index));
+            _registry.GetBuffer(_registry.GetRegisteredIdentifier(index)).TouchResidency();
     }
 
     // The upload half of SynchronizeBuffersInRange, for a range that may hold CPU-dirty pages.
@@ -2289,6 +2306,12 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         using var foreignRead = _device.Slabs.BeginForeignRead();
         MaintainTransferRings();
         ProcessPendingFaultBuffer();
+        if (_device.Residency is { } residency && residency.Frame - _residencyTouchFrame >= ResidencyTouchFrames)
+        {
+            _residencyTouchFrame = residency.Frame;
+            ApplyDeviceAddressTouches();
+        }
+
         if (!_retirementPolicy.TryBeginCollection(_registry.RegisteredBytes, out var retirement))
         {
             return;
@@ -2296,6 +2319,10 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         var dirtyBuffers = new List<ResourceSlotIdentifier>();
         var copies = new List<DownloadPiece>();
+        if (!_registry.HasRetirementCandidate(retirement.LatestEligibleTick))
+            return;
+
+        ApplyDeviceAddressTouches(retirement.LatestEligibleTick);
         if (!_registry.HasRetirementCandidate(retirement.LatestEligibleTick))
             return;
 
