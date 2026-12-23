@@ -54,6 +54,10 @@ public readonly record struct SubresourceCount(uint Levels, uint Layers) : IComp
 {
     public static SubresourceCount Single => new(1, 1);
 
+    // Whether an image of these counts holds every level and every layer of the other. The order below does not tell: more levels
+    // go before more layers.
+    public bool Covers(SubresourceCount other) => Levels >= other.Levels && Layers >= other.Layers;
+
     // Levels order first, then layers.
     public int CompareTo(SubresourceCount other) => Levels != other.Levels ? Levels.CompareTo(other.Levels) : Layers.CompareTo(other.Layers);
 

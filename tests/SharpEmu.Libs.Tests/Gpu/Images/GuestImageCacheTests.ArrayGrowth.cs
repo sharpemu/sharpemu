@@ -104,6 +104,49 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    // An array of one level takes the memory of a chain of five levels the GPU wrote, in its format or in another one of the same
+    // texels. Neither holds the other, so the array gets an image of its own with every layer. Its second layer lies where level 0
+    // of the chain does, behind the block of the smaller levels, and holds what the GPU wrote there, before the array was made or since.
+    [Theory]
+    [InlineData(GuestPixelFormat.Bits32_32_32_32Float)]
+    [InlineData(GuestPixelFormat.Bits32_32_32_32UInt)]
+    [InlineData(GuestPixelFormat.Bits32_32_32_32Float, true)]
+    public void AnArrayOverAChainOfLevelsGetsItsOwnImage(GuestPixelFormat format, bool target = false)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var fatal = new FatalScope();
+        using var harness = new CacheHarness(_vulkan);
+        const uint layers = 6;
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var bytes = Enumerable.Range(0, 0x10000).Select(value => (byte)(value * 37 + (value >> 8))).ToArray();
+        harness.Write(address, bytes);
+        harness.Write(address + 0x10000, bytes);
+        var chain = ImageRequestBuilders.Texture(RegisterWords.Texture(address, GuestPixelFormat.Bits32_32_32_32Float, 16, 16,
+            tile: GuestTileMode.Standard4KB, lastLevel: 4, maxMip: 4), StreamedShape).Request;
+        var chainId = harness.Acquire(ref chain);
+        harness.MarkGpuWritten(chainId);
+        harness.Write(address, new byte[0x2000]);
+
+        ImageRequest Array(ulong at) => ImageRequestBuilders.Texture(RegisterWords.Texture(at, format, 16, 16, GuestImageType.Color2DArray,
+            GuestTileMode.Standard4KB, layers: layers), StreamedShape with { Arrayed = true }).Request;
+        var request = target ? AsColorTarget(Array(address)) : Array(address);
+        var imageId = harness.Acquire(ref request);
+        var image = harness.Image(imageId);
+        Assert.Equal(new SubresourceCount(1, layers), image.Description.Resources);
+        var reference = Array(address + 0x10000);
+        Assert.Equal(harness.ReadImageBytes(harness.Image(harness.Acquire(ref reference)))[0x1000..], harness.ReadImageBytes(image)[0x1000..]);
+
+        if (!target)
+        {
+            ClearColor(harness, chainId, 0x11111111u);
+            ReuseOrAcquireTexture(harness, imageId, request);
+            Assert.All(harness.ReadImageBytes(image)[0x1000..0x2000].Chunk(4), word => Assert.Equal(Bytes(0x11111111u), word));
+        }
+
+        Assert.Empty(fatal.Messages);
+        harness.Shutdown();
+    }
+
     [Fact]
     public void ArrayGrowth_RejectsUnprovenLayouts()
     {

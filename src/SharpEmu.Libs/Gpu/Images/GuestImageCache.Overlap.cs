@@ -498,6 +498,34 @@ public sealed partial class GuestImageCache
         return true;
     }
 
+    // Whether an image lacks levels or layers of the request. A depth image that took over another one keeps the larger counts of
+    // the two in their order (ResolveDepthOverlap).
+    private static bool LacksSubresources(in ImageDescription image, in ImageDescription requested) =>
+        image.IsDepth ? image.Resources < requested.Resources : !image.Resources.Covers(requested.Resources);
+
+    // Whether the memory of a cached texture now holds another texture that its image cannot serve. A narrower one in rows of the
+    // same pitch would show the padding of its rows. In one with another number of levels the smaller levels lie first, so the
+    // levels both have lie elsewhere. An image the GPU wrote last keeps serving its aliases, and the resident levels of a streamed
+    // chain are matched by their guest levels.
+    private static bool HoldsAnotherTexture(in ImageDescription requested, ImageRole role, CachedImage cached)
+    {
+        ref readonly var held = ref cached.Description;
+        if (role != ImageRole.Texture || (cached.IsGpuModified && !cached.IsDefinitelyCpuDirty && !cached.IsBufferModified) ||
+            requested.FirstLevel != 0 || held.FirstLevel != 0)
+        {
+            return false;
+        }
+
+        if (requested.IsBlock == held.IsBlock && requested.Extent.Width < held.Extent.Width) return true;
+        if (requested.Resources.Levels == held.Resources.Levels) return false;
+
+        // The levels of a tail block all have the block's offset. Level 0 of a small chain lies inside it, not at its start as the
+        // only level of a texture does.
+        ref readonly var chain = ref requested.Resources.Levels > held.Resources.Levels ? ref requested : ref held;
+        var shared = (int)Math.Min(requested.Resources.Levels, held.Resources.Levels);
+        return !SameMipLayout(requested, held, shared) || (shared == 1 && chain.MipLayout[0].Offset == chain.MipLayout[1].Offset);
+    }
+
     private static bool DepthOverlapRecreates(in ImageDescription requested, ImageRole role, CachedImage cached, bool exactFormat)
     {
         ref readonly var cachedInfo = ref cached.Description;
@@ -923,7 +951,7 @@ public sealed partial class GuestImageCache
                 return new OverlapResolution(GrowImage(requested, cachedImageIdentifier));
             }
 
-            if (!requested.SameTiling(cachedInfo) ||
+            if (!requested.SameTiling(cachedInfo) || HoldsAnotherTexture(requested, role, cached) ||
                 (requested.Resources == cachedInfo.Resources && !SameMipLayout(requested, cachedInfo)))
             {
                 if (safeToDelete)
@@ -931,7 +959,7 @@ public sealed partial class GuestImageCache
                     ParkOrReleaseImage(cachedImageIdentifier);
                 }
 
-                TraceOverlapNoCopy(requested, role, cached, !requested.SameTiling(cachedInfo) ? "different tile mode" : "mip layout mismatch");
+                TraceOverlapNoCopy(requested, role, cached, !requested.SameTiling(cachedInfo) ? "different tile mode" : "another mip layout or width");
                 return new OverlapResolution(mergedImageIdentifier);
             }
 
@@ -954,6 +982,18 @@ public sealed partial class GuestImageCache
                 !SameExtent(requested.Extent, cachedInfo.Extent))
             {
                 return new OverlapResolution(ResourceSlotIdentifier.Invalid);
+            }
+
+            // The memory holds another resource.
+            if (requested.Type == cachedInfo.Type && LieApart(requested.Resources, cachedInfo.Resources))
+            {
+                if (safeToDelete)
+                {
+                    ParkOrReleaseImage(cachedImageIdentifier);
+                }
+
+                TraceOverlapNoCopy(requested, role, cached, "more levels versus more layers");
+                return new OverlapResolution(mergedImageIdentifier);
             }
 
             // The GPU wrote the first layers of an array through a view of another format of the same texels (the faces of a cube

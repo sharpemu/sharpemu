@@ -186,4 +186,79 @@ public sealed unsafe partial class GuestImageCacheTests
     [InlineData(GuestTileMode.Standard64KB)]
     [InlineData(GuestTileMode.Standard4KB)]
     public void MipTailBlock_OfASingleLayerChainIsMerged(GuestTileMode mode) => MergeTailBlockOfLayer(mode, 1, 0);
+
+    // Two textures of one size but other level counts take turns at one address. The smaller levels lie first, so level 0 of a chain
+    // does not lie where a texture of one level has it: it moves within its block (8 texels wide) or to the next one (16 wide). Each
+    // texture reads what the memory holds in its own layout, and a recording worker finds no image of the other one.
+    [Theory]
+    [InlineData(8u, 5u, 1u)]
+    [InlineData(16u, 5u, 1u)]
+    [InlineData(16u, 1u, 5u)]
+    public void ATextureWithOtherLevelsAtTheSameAddressReadsItsOwnLayout(uint width, uint first, uint second)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        uint[] counts = [first, second, first];
+        const int size = 0x10000;
+        var address = harness.MapBacked((ulong)(size * (counts.Length + 1)), ReadWrite);
+        for (var index = 0; index < counts.Length; index++)
+        {
+            var levels = counts[index];
+            ImageRequest Request(ulong at) => ImageRequestBuilders.Texture(RegisterWords.Texture(at, GuestPixelFormat.Bits32_32_32_32Float,
+                width, 16, tile: GuestTileMode.Standard4KB, lastLevel: levels - 1, maxMip: levels - 1), StreamedShape).Request;
+            var bytes = Enumerable.Range(index * 11, size).Select(value => (byte)(value * 37 + (value >> 8))).ToArray();
+            for (ulong offset = 0; offset < size; offset += 4096) harness.WriteFault(address + offset);
+            harness.Write(address, bytes);
+            var untouched = address + (ulong)(size * (index + 1));
+            harness.Write(untouched, bytes);
+
+            var worker = Request(address);
+            var foundByWorker = harness.Images.TryFindImageForSlice(ref worker, false, out var workerImage);
+            var request = Request(address);
+            var image = harness.Acquire(ref request);
+            var reference = Request(untouched);
+            Assert.Equal(harness.ReadImageBytes(harness.Image(harness.Acquire(ref reference))), harness.ReadImageBytes(harness.Image(image)));
+            Assert.Equal(levels, harness.Image(image).Description.Resources.Levels);
+            if (foundByWorker) Assert.Equal(image, workerImage);
+        }
+
+        harness.Shutdown();
+    }
+
+    // A texture narrower than the one before it at its address, in rows of the same pitch, has an image of its own width, which a
+    // recording worker does not mix up with the wide one either. An image the GPU wrote keeps serving the narrower view.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ANarrowerTextureInRowsOfTheSamePitchReadsItsOwnTexels(bool written)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        const int size = 0x10000;
+        var address = harness.MapBacked(2 * size, ReadWrite);
+        var bytes = Enumerable.Range(0, size).Select(value => (byte)(value * 37 + (value >> 8))).ToArray();
+        harness.Write(address, [.. bytes, .. bytes]);
+        static ImageRequest Request(ulong at, uint width) => ImageRequestBuilders.Texture(RegisterWords.Texture(at,
+            GuestPixelFormat.Bits8_8_8_8UNorm, width, 64, tile: GuestTileMode.Standard64KB), StreamedShape).Request;
+        var wide = Request(address, 64);
+        var wideImage = harness.Acquire(ref wide);
+        if (written) harness.MarkGpuWritten(wideImage);
+
+        var worker = Request(address, 60);
+        var foundByWorker = harness.Images.TryFindImageForSlice(ref worker, false, out var workerImage);
+        var narrow = Request(address, 60);
+        var narrowImage = harness.Acquire(ref narrow);
+        if (foundByWorker) Assert.Equal(narrowImage, workerImage);
+        Assert.Equal(written, narrowImage == wideImage);
+        if (!written)
+        {
+            var reference = Request(address + size, 60);
+            Assert.Equal(harness.ReadImageBytes(harness.Image(harness.Acquire(ref reference))), harness.ReadImageBytes(harness.Image(narrowImage)));
+            Assert.Equal(60u, harness.Image(narrowImage).Backing.Extent.Width);
+        }
+
+        var again = Request(address, 64);
+        Assert.Equal(wideImage, harness.Acquire(ref again));
+        harness.Shutdown();
+    }
 }

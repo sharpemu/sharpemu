@@ -344,7 +344,10 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     // an R16F 1080p Standard256B texture over the memory of an R8 1080p render target, the same extent and pitch.
     private static bool HasAnotherLayout(in ImageDescription image, in ImageDescription other) =>
         other.Extent.Width != image.Extent.Width || other.Extent.Height != image.Extent.Height || other.Pitch != image.Pitch ||
-        other.BytesPerBlock != image.BytesPerBlock || !other.SameTiling(image);
+        other.BytesPerBlock != image.BytesPerBlock || !other.SameTiling(image) || LieApart(image.Resources, other.Resources);
+
+    // One has more levels and the other more layers, so the levels lie elsewhere.
+    private static bool LieApart(SubresourceCount left, SubresourceCount right) => !left.Covers(right) && !right.Covers(left);
 
     // Whether this guest-content texture shares its start address with a GPU-written image of another layout, the
     // overlap a new image takes over at its creation (LookUpImage); same-layout aliases and resize siblings keep their own
@@ -430,6 +433,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         {
             var cached = _slots[imageIdentifier];
             if (HasSameBacking(cached.Description, request.Description, exactFormat) &&
+                !HoldsAnotherTexture(request.Description, request.Role, cached) &&
                 (!result.IsValid || cached.SupportsViewType(request.View) || !_slots[result].SupportsViewType(request.View)))
             {
                 result = imageIdentifier;
@@ -488,7 +492,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             {
                 result = ResourceSlotIdentifier.Invalid;
             }
-            else if (resolved.Description.Resources < request.Description.Resources ||
+            else if (LacksSubresources(resolved.Description, request.Description) ||
                      resolved.Description.FirstLevel > request.Description.FirstLevel ||
                      resolved.Description.FirstLevel + resolved.Description.Resources.Levels <
                      request.Description.FirstLevel + request.Description.Resources.Levels)
@@ -623,7 +627,8 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
                         overlapped.Description.Data.Address == inserted.Description.Data.Address &&
                         (overlapped.Description.Extent.Width != inserted.Description.Extent.Width ||
                          overlapped.Description.Extent.Height != inserted.Description.Extent.Height ||
-                         overlapped.Description.Pitch != inserted.Description.Pitch))
+                         overlapped.Description.Pitch != inserted.Description.Pitch ||
+                         LieApart(overlapped.Description.Resources, inserted.Description.Resources)))
                     {
                         _insertedOverGpuImages = result;
                         break;

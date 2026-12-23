@@ -186,7 +186,8 @@ public sealed partial class GuestImageCache
             var candidates = CollectImagesInRange(request.Description.Data.Address, request.Description.Data.Size);
             foreach (var candidate in candidates)
             {
-                if (HasSameBacking(_slots[candidate].Description, request.Description, exactFormat))
+                if (HasSameBacking(_slots[candidate].Description, request.Description, exactFormat) &&
+                    !HoldsAnotherTexture(request.Description, request.Role, _slots[candidate]))
                 {
                     result = candidate;
                 }
@@ -206,7 +207,7 @@ public sealed partial class GuestImageCache
                 return SliceLookupFailed(SliceLookupFailure.Format, request.Role);
             }
 
-            if (resolved.Description.Resources < request.Description.Resources ||
+            if (LacksSubresources(resolved.Description, request.Description) ||
                 resolved.Description.FirstLevel > request.Description.FirstLevel ||
                 resolved.Description.FirstLevel + resolved.Description.Resources.Levels <
                     request.Description.FirstLevel + request.Description.Resources.Levels)
@@ -384,7 +385,8 @@ public sealed partial class GuestImageCache
                 return false;
             }
 
-            if (!requested.SameTiling(cachedInfo) || (requested.Resources == cachedInfo.Resources && !SameMipLayout(requested, cachedInfo)))
+            if (!requested.SameTiling(cachedInfo) || HoldsAnotherTexture(requested, role, cached) ||
+                (requested.Resources == cachedInfo.Resources && !SameMipLayout(requested, cachedInfo)))
             {
                 if (safeToDelete)
                 {
