@@ -587,7 +587,7 @@ public sealed unsafe partial class GuestImageCache
             var sourceStarted = measureUpload ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             dataImported = true;
             long sourceFinished;
-            if (firstLayer == 0 && TryUploadChangedPieces(image, request))
+            if (firstLayer == 0 && (TryUploadLayers(image, request) || TryUploadChangedPieces(image, request)))
             {
                 sourceFinished = measureUpload ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             }

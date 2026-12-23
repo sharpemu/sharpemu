@@ -84,7 +84,8 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             var lines = new List<string>();
             _slots.ForEach((identifier, image) =>
             {
-                if (!image.IsWatched || image.WatchBegin >= pageEnd || image.WatchEnd <= page)
+                if (!image.IsWatched || image.WatchBegin >= pageEnd || image.WatchEnd <= page ||
+                    (image.UnwatchedLayers is { Any: true } unwatched && unwatched.Contains(image.LayersIn(page, 1).First)))
                 {
                     return;
                 }

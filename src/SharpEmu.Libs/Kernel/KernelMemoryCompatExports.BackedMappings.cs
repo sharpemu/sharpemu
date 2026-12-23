@@ -64,6 +64,26 @@ public static partial class KernelMemoryCompatExports
         }
     }
 
+    internal static bool IsPrtBacking(IGuestBackedSpace backing, ulong address, ulong size) =>
+        ReferenceEquals(backing, Volatile.Read(ref _backingOwner)) && KernelRuntimeCompatExports.ContainsPrtRange(address, size);
+
+    internal static bool TryGetPrtMappings(IGuestBackedSpace backing, ulong address, ulong size, List<GuestSpan> mapped)
+    {
+        lock (_memoryGate)
+        {
+            if (!IsPrtBacking(backing, address, size))
+                return false;
+
+            foreach (var region in GetMappingSlices(address, size))
+            {
+                if (!region.IsReserved)
+                    mapped.Add(new GuestSpan(region.Address, region.Length));
+            }
+
+            return true;
+        }
+    }
+
     private const int SparseReadPieceBytes = 256 * 1024;
     private const int ParallelSparseReadBytes = 1024 * 1024;
     private static readonly ParallelOptions SparseReadOptions = new()
