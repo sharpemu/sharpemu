@@ -1,7 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using SharpEmu.HLE;
 
 namespace SharpEmu.Libs.Agc;
@@ -19,149 +19,102 @@ public static partial class AgcExports
         uint operation,
         uint register)
     {
-        if (operation is ItSetShReg or ItSetContextReg or ItSetUconfigReg or ItSetUconfigRegIndex)
+        if (operation is ItSetShReg or ItSetUconfigReg or ItSetUconfigRegIndex)
         {
-            if (packetLength < 3 ||
-                !TryReadPacketUInt32(ctx, packetAddress + sizeof(uint), out var startRegister))
+            if (packetLength < 3 || !TryReadPacketUInt32(ctx, packetAddress + 4, out var start))
             {
                 return;
             }
 
             if (operation == ItSetUconfigRegIndex)
             {
-                startRegister &= 0x0FFF_FFFFu;
+                start &= 0x0FFF_FFFFu;
             }
 
-            var directBank = operation switch
-            {
-                ItSetShReg => RShRegsIndirect,
-                ItSetContextReg => RCxRegsIndirect,
-                _ => RUcRegsIndirect,
-            };
             for (uint index = 0; index < packetLength - 2; index++)
             {
-                if (!TryReadPacketUInt32(
-                        ctx,
-                        packetAddress + 8 + ((ulong)index * sizeof(uint)),
-                        out var value))
+                if (!TryReadPacketUInt32(ctx, packetAddress + 8 + (ulong)index * 4, out var value))
                 {
                     return;
                 }
 
-                SetSubmittedRegister(state, directBank, startRegister + index, value);
-                if (operation == ItSetContextReg &&
-                    startRegister + index is DbZInfo or DbDepthSizeXy)
-                {
-                    // A standalone attachment or extent write supersedes the
-                    // extent carried by an earlier composite binding packet.
-                    state.CompositeDepthSizeXy = null;
-                }
-                if (operation is ItSetUconfigReg or ItSetUconfigRegIndex)
-                {
-                    ApplyUcIndexTypeIfNeeded(state, startRegister + index, value);
-                }
-
-                if (operation == ItSetContextReg)
-                {
-                }
+                SetSubmittedRegister(state, operation == ItSetShReg, start + index, value);
             }
 
             return;
         }
 
-        uint registerCount;
-        ulong registersAddress;
-        uint indirectRegister;
-        if (operation is ItSetContextRegIndirect or ItSetShRegIndirect or ItSetUconfigRegIndirect)
+        ulong address;
+        uint count;
+        if (operation is ItSetShRegIndirect or ItSetUconfigRegIndirect)
         {
-            if (packetLength < 5 ||
-                !TryReadPacketUInt64(ctx, packetAddress + 4, out registersAddress) ||
-                !TryReadPacketUInt32(ctx, packetAddress + 16, out registerCount))
+            if (packetLength < 5 || !TryReadPacketUInt64(ctx, packetAddress + 4, out address) || !TryReadPacketUInt32(ctx, packetAddress + 16, out count))
             {
                 return;
             }
 
-            registersAddress &= ~0x3UL;
-            registerCount &= 0x3FFFu;
-            indirectRegister = operation switch
-            {
-                ItSetContextRegIndirect => RCxRegsIndirect,
-                ItSetShRegIndirect => RShRegsIndirect,
-                _ => RUcRegsIndirect,
-            };
+            address &= ~3UL;
+            count &= 0x3FFFu;
         }
-        else if (operation == ItNop &&
-                 register is RCxRegsIndirect or RShRegsIndirect or RUcRegsIndirect &&
-                 packetLength >= 4 &&
-                 TryReadPacketUInt32(ctx, packetAddress + sizeof(uint), out registerCount) &&
-                 TryReadPacketUInt64(ctx, packetAddress + 8, out registersAddress))
-        {
-            // Accept command buffers produced by older builds. New packets use
-            // the native five-dword SET_*_REG_INDIRECT encoding above.
-            indirectRegister = register;
-        }
-        else
+        else if (operation != ItNop || register is not (RShRegsIndirect or RUcRegsIndirect) || packetLength < 4 ||
+            !TryReadPacketUInt32(ctx, packetAddress + 4, out count) || !TryReadPacketUInt64(ctx, packetAddress + 8, out address))
         {
             return;
         }
 
-        var tableBytes = checked((int)registerCount * 8);
-        var table = tableBytes <= IndirectTableStackBytes ? stackalloc byte[tableBytes] : new byte[tableBytes];
-        var tableRead = tableBytes != 0 && ctx.Memory.TryRead(registersAddress, table);
-        for (uint index = 0; index < registerCount; index++)
+        var shaderBank = operation == ItSetShRegIndirect || operation == ItNop && register == RShRegsIndirect;
+        var bytes = checked((int)count * 8);
+        var table = _capturedTables is { } tables && operation != ItNop ? tables.Find(packetAddress) : default;
+        if (table.Length == bytes)
         {
-            var entryAddress = registersAddress + ((ulong)index * 8);
-            uint registerOffset;
-            uint value;
-            if (tableRead)
-            {
-                registerOffset = BinaryPrimitives.ReadUInt32LittleEndian(table.Slice((int)index * 8));
-                value = BinaryPrimitives.ReadUInt32LittleEndian(table.Slice((int)index * 8 + 4));
-            }
-            else if (!TryReadPacketUInt32(ctx, entryAddress, out registerOffset) ||
-                !TryReadPacketUInt32(ctx, entryAddress + sizeof(uint), out value))
+            ApplySubmittedRegisterTable(state, shaderBank, table);
+            return;
+        }
+
+        Span<byte> copy = bytes <= IndirectTableStackBytes ? stackalloc byte[bytes] : new byte[bytes];
+        if (bytes != 0 && ctx.Memory.TryRead(address, copy))
+        {
+            ApplySubmittedRegisterTable(state, shaderBank, copy);
+            return;
+        }
+
+        for (uint index = 0; index < count; index++)
+        {
+            if (!TryReadPacketUInt32(ctx, address + (ulong)index * 8, out var offset) ||
+                !TryReadPacketUInt32(ctx, address + (ulong)index * 8 + 4, out var value))
             {
                 return;
             }
 
-            // Offset zero is a valid context-register index, not a terminator.
-            // Preserve it to prevent stale depth and render-control state.
-            registerOffset &= ~0x7000_0000u;
-            if (indirectRegister == RUcRegsIndirect && registerOffset == DbDepthSizeXy)
-            {
-                // Apply recognized depth extents to the draw state.
-                // Do not retain an old context-register value.
-                state.CxRegisters[registerOffset] = value;
-                state.CompositeDepthSizeXy = null;
-                continue;
-            }
-
-            SetSubmittedRegister(state, indirectRegister, registerOffset, value);
-            if (indirectRegister == RCxRegsIndirect)
-            {
-            }
-            if (indirectRegister == RUcRegsIndirect)
-            {
-                ApplyUcIndexTypeIfNeeded(state, registerOffset, value);
-            }
+            SetSubmittedRegister(state, shaderBank, offset & ~0x7000_0000u, value);
         }
     }
 
-    private static void SetSubmittedRegister(SubmittedDcbState state, uint bank, uint offset, uint value)
+    private static void ApplySubmittedRegisterTable(SubmittedDcbState state, bool shaderBank, ReadOnlySpan<byte> table)
     {
-        switch (bank)
+        var words = MemoryMarshal.Cast<byte, uint>(table);
+        for (var index = 0; index + 1 < words.Length; index += 2)
         {
-            case RShRegsIndirect:
-                state.ShRegisters[offset] = value;
-                break;
-            case RCxRegsIndirect:
-                state.CxRegisters[offset] = value;
-                break;
-            default:
-                state.UcRegisters[offset] = value;
-                break;
+            SetSubmittedRegister(state, shaderBank, words[index] & ~0x7000_0000u, words[index + 1]);
         }
     }
+
+    private static void SetSubmittedRegister(SubmittedDcbState state, bool shaderBank, uint offset, uint value)
+    {
+        if (!shaderBank)
+        {
+            ApplyUcIndexTypeIfNeeded(state, offset, value);
+        }
+        else if (IsCapturedShaderRegister(offset))
+        {
+            state.ShRegisters[offset] = value;
+        }
+    }
+
+    private static bool IsCapturedShaderRegister(uint offset) =>
+        offset is >= SpiShaderPgmLoVs and < VsUserDataRegister + UserDataRegisterWindowLength or
+            >= SpiShaderPgmLoGs and < GsUserDataRegister + UserDataRegisterWindowLength or
+            >= SpiShaderPgmLoEs and < EsUserDataRegister + UserDataRegisterWindowLength;
 
     private static void ApplySubmittedCompositeDepthExtent(
         CpuContext ctx,

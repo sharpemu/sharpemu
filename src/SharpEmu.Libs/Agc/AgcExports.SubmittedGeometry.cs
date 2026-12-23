@@ -93,6 +93,8 @@ public static partial class AgcExports
     [ThreadStatic] private static byte[]? _dcbWindow;
     [ThreadStatic] private static ulong _dcbWindowBase;
     [ThreadStatic] private static int _dcbWindowBytes;
+    [ThreadStatic] private static byte[]? _capturedCommands;
+    [ThreadStatic] private static SubmittedTableBlock? _capturedTables;
 
     private static bool TryReadPacketUInt32(CpuContext ctx, ulong address, out uint value)
     {
@@ -124,17 +126,29 @@ public static partial class AgcExports
         CpuContext ctx,
         SubmittedGpuState gpuState,
         ulong commandAddress,
-        uint dwordCount)
+        uint dwordCount,
+        byte[]? commandBytes = null,
+        SubmittedTableBlock? tables = null)
     {
-        var indexSnapshots = CaptureSubmittedIndexPackets(
-            ctx,
-            gpuState.GeometryCapture,
-            commandAddress,
-            dwordCount,
-            out var vertexSnapshots);
-        return indexSnapshots is null && vertexSnapshots is null
-            ? null
-            : new SubmittedGeometrySnapshots(indexSnapshots, vertexSnapshots);
+        _capturedCommands = commandBytes;
+        _capturedTables = tables;
+        try
+        {
+            var indexSnapshots = CaptureSubmittedIndexPackets(
+                ctx,
+                gpuState.GeometryCapture,
+                commandAddress,
+                dwordCount,
+                out var vertexSnapshots);
+            return indexSnapshots is null && vertexSnapshots is null
+                ? null
+                : new SubmittedGeometrySnapshots(indexSnapshots, vertexSnapshots);
+        }
+        finally
+        {
+            _capturedCommands = null;
+            _capturedTables = null;
+        }
     }
 
     private static Dictionary<ulong, SubmittedIndexSnapshot>? CaptureSubmittedIndexPackets(
@@ -268,13 +282,14 @@ public static partial class AgcExports
         }
 
         var windowBytes = (ulong)dwordCount * sizeof(uint) <= MaximumDcbWindowBytes ? (int)dwordCount * sizeof(uint) : 0;
-        var window = windowBytes != 0 ? System.Buffers.ArrayPool<byte>.Shared.Rent(windowBytes) : null;
+        var captured = depth == 0 ? _capturedCommands : null;
+        var window = captured is null && windowBytes != 0 ? System.Buffers.ArrayPool<byte>.Shared.Rent(windowBytes) : null;
         var previousWindow = _dcbWindow;
         var previousWindowBase = _dcbWindowBase;
         var previousWindowBytes = _dcbWindowBytes;
-        if (window is not null && ctx.Memory.TryRead(commandAddress, window.AsSpan(0, windowBytes)))
+        if (captured is not null || window is not null && ctx.Memory.TryRead(commandAddress, window.AsSpan(0, windowBytes)))
         {
-            _dcbWindow = window;
+            _dcbWindow = captured ?? window;
             _dcbWindowBase = commandAddress;
             _dcbWindowBytes = windowBytes;
         }
@@ -310,6 +325,12 @@ public static partial class AgcExports
 
                 var opcode = (header >> 8) & 0xFFu;
                 var register = (header >> 2) & 0x3Fu;
+                if (!AffectsGeometryCapture(opcode))
+                {
+                    offset += length;
+                    continue;
+                }
+
                 if (opcode == ItIndexType && length >= 2 &&
                     TryReadPacketUInt32(ctx, packetAddress + 4, out var packetIndexSize))
                 {
@@ -437,9 +458,7 @@ public static partial class AgcExports
     {
         if (opcode == ItNop && register is RDrawReset or RAcbReset or PacketCustomCode.DispatchReset && length >= 2)
         {
-            captureState.CxRegisters.Clear();
             captureState.ShRegisters.Clear();
-            captureState.UcRegisters.Clear();
             captureState.IndexBufferAddress = 0;
             captureState.IndexBufferCount = 0;
             captureState.IndexSize = 0;
@@ -480,6 +499,10 @@ public static partial class AgcExports
     internal static bool NeedsGeometryRegisterUpdate(uint opcode, uint register) =>
         opcode is not (ItSetContextReg or ItSetContextRegIndirect) &&
         !(opcode == ItNop && register == RCxRegsIndirect);
+
+    private static bool AffectsGeometryCapture(uint opcode) => opcode is
+        ItNop or ItIndexType or ItIndexBase or ItIndexBufferSize or ItNumInstances or ItDrawIndexOffset2 or ItDrawIndex2 or ItDrawIndexAuto or
+        ItIndirectBuffer or ItSetShReg or ItSetUconfigReg or ItSetUconfigRegIndex or ItSetShRegIndirect or ItSetUconfigRegIndirect;
 
     private static void TryCaptureSubmittedVertexSnapshot(
         CpuContext ctx,

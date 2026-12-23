@@ -81,7 +81,7 @@ public static partial class AgcExports
 
             var block = commandLength >= 512 ? new SubmittedTableBlock(commandAddress, commandLength) : null;
             var registerTables = CaptureSubmittedTables(ctx, commandAddress, commandBytes.AsSpan(0, commandLength), block);
-            var snapshots = CaptureSubmittedGeometry(ctx, gpuState, commandAddress, dwordCount);
+            var snapshots = CaptureSubmittedGeometry(ctx, gpuState, commandAddress, dwordCount, commandBytes, block);
             SubmissionFlowProfile.RecordGuest(SubmissionFlowProfile.EventKind.GeometryCaptureFinished,
                 0, gpuState.SubmissionSequence + 1, commandAddress, dwordCount);
             if (profileEnabled)
@@ -203,9 +203,7 @@ public static partial class AgcExports
 
             // Match the next interpreter reset. Keep the persistent index base and instance count.
             var capture = gpuState.GeometryCapture;
-            capture.CxRegisters.Clear();
             capture.ShRegisters.Clear();
-            capture.UcRegisters.Clear();
             capture.IndexSize = 0;
             capture.IndexBufferCount = 0;
             capture.IndirectArgsAddress = 0;
