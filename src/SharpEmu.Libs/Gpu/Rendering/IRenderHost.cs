@@ -179,6 +179,8 @@ public interface IRenderHost
 
     void BindRenderTarget(ResourceSlotIdentifier image);
 
+    bool HoldsImage(ResourceSlotIdentifier image) => true;
+
     void ResetBindings();
 
     // Finds the image again when it changed, makes the view and resolves a metadata clear.

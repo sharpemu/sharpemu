@@ -325,8 +325,9 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     private void KeepTargets(ResolvedDraw record, ref DrawState state)
     {
         var kept = _inPlace;
-        kept.Token = _host.DrawScope;
-        kept.Valid = kept.Token.IsActive;
+        var token = _host.DrawScope;
+        kept.Valid = token.IsActive && (token == kept.Token || HoldsFoundTargets());
+        kept.Token = token;
         kept.ContextStamp = record.ContextStamp;
         kept.DynamicStamp = record.DynamicStamp;
         kept.TargetVersion = record.TargetVersion;
@@ -342,6 +343,17 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
 
         kept.DepthView = state.Depth.View;
         kept.Rendering = state.Rendering;
+    }
+
+    private bool HoldsFoundTargets()
+    {
+        var kept = _inPlace;
+        for (var index = 0; index < kept.FoundCount; index++)
+        {
+            if (!_host.HoldsImage(kept.Found[index])) return false;
+        }
+
+        return !kept.DepthResolved || _host.HoldsImage(kept.FoundDepth);
     }
 
     private void BeginDrawRendering(ref DrawState state, bool reusedAttachments)
