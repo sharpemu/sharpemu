@@ -734,6 +734,8 @@ public sealed unsafe partial class CachedImage : IDisposable
 
     internal bool HasReadbackWindow { get; private set; }
 
+    internal ulong LastLinearWriteFrame { get; set; }
+
     internal ulong ReadbackUntilFrame
     {
         get => _readbackUntilFrame;

@@ -476,6 +476,8 @@ public sealed partial class GuestImageCache
 
     private const ulong CpuReadbackFrames = 1;
     private const ulong SmallReadbackBytes = 256;
+    // Longer than the pause of a bank in a ring of per-frame banks, which writes on.
+    private const ulong ReadbackRestartFrames = 3;
 
     // A thread of the guest reads a linear image as it lies. Of the tiled ones it reads the few texels of a result, such as the light of a captured sky.
     private static bool MayReadOnCpu(CachedImage image)
@@ -492,10 +494,14 @@ public sealed partial class GuestImageCache
             return;
         }
 
-        if (cpuWritten || !image.HasReadbackWindow)
+        // An image the GPU takes up again after a pause starts over like a new one: the guest must not read the bytes
+        // from before the pause.
+        if (cpuWritten || !image.HasReadbackWindow || _collectionTick - image.LastLinearWriteFrame > ReadbackRestartFrames)
         {
             image.ReadbackUntilFrame = _collectionTick + CpuReadbackFrames;
         }
+
+        image.LastLinearWriteFrame = _collectionTick;
 
         if (image.Description.IsTiled || image.Description.Data.Size <= SmallReadbackBytes || _collectionTick <= image.ReadbackUntilFrame)
         {

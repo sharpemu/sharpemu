@@ -364,6 +364,40 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    // A depth pyramid of one render size: a shot at another size pauses it, and the guest CPU culls against it again as
+    // soon as its size is back. An image the GPU writes in every frame still stops being read back.
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(8, true)]
+    public void LinearReadback_StartsOverWhenTheGpuTakesUpAPausedImage(int pausedFrames, bool readBack)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var request = AsStorage(Color32(address, 128));
+        harness.Images.SetLinearReadback(true);
+        var identifier = WriteFrame(0x13579bdfu);
+        Assert.Equal(0x13579bdfu, harness.ReadUInt32(address));
+        for (var frame = 0; frame < 3; frame++) WriteFrame(0x2468ace0u);
+        for (var frame = 0; frame < pausedFrames; frame++) harness.Worker.Run(() => harness.Images.RunGarbageCollector());
+
+        Assert.Equal(identifier, WriteFrame(0x55aa55aau));
+        Assert.Equal(readBack, harness.ReadUInt32(address) == 0x55aa55aau);
+        harness.Images.SetLinearReadback(false);
+        harness.Shutdown();
+
+        ResourceSlotIdentifier WriteFrame(uint value)
+        {
+            var written = harness.Acquire(ref request);
+            Assert.True(harness.Worker.Run(() =>
+                harness.Images.TryClearImageFromBuffer(address, request.Description.Data.Size, value)));
+            harness.Worker.Run(() => harness.Images.FlushScheduledReadbacks());
+            harness.Finish();
+            harness.Worker.Run(() => harness.Images.RunGarbageCollector());
+            return written;
+        }
+    }
+
     // A pyramid bank the guest CPU reads: the GPU writes it through a 32-bit color view, a guest store lands beside it on
     // its first page (the bank starts inside a page), and the flush must still publish it.
     [Fact]
