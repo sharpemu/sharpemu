@@ -37,14 +37,14 @@ public static partial class KernelMemoryCompatExports
                 return false;
 
             // Keep mappings stable while copying resident bytes and clearing reserved gaps.
-            destination.Clear();
+            var filled = 0;
             foreach (var region in GetMappingSlices(address, size))
             {
                 if (region.IsReserved)
                     continue;
                 if (backing.IsBackedRange(region.Address, region.Length))
                 {
-                    if (!backing.TryReadBacking(region.Address, destination.Slice((int)(region.Address - address), (int)region.Length)))
+                    if (!TryReadAfterGap(backing, address, region.Address, region.Length, destination, ref filled))
                         return false;
                     continue;
                 }
@@ -54,13 +54,24 @@ public static partial class KernelMemoryCompatExports
                 {
                     var next = Math.Min(regionEnd, (chunk & ~(PrtResidencyProbeBytes - 1)) + PrtResidencyProbeBytes);
                     if (backing.IsBackedRange(chunk, next - chunk) &&
-                        !backing.TryReadBacking(chunk, destination.Slice((int)(chunk - address), (int)(next - chunk))))
+                        !TryReadAfterGap(backing, address, chunk, next - chunk, destination, ref filled))
                         return false;
                     chunk = next;
                 }
             }
+
+            destination[filled..].Clear();
             return true;
         }
+    }
+
+    private static bool TryReadAfterGap(IGuestBackedSpace backing, ulong baseAddress, ulong address, ulong length,
+        Span<byte> destination, ref int filled)
+    {
+        var begin = (int)(address - baseAddress);
+        destination[filled..begin].Clear();
+        filled = begin + (int)length;
+        return backing.TryReadBacking(address, destination[begin..filled]);
     }
 
     private const ulong PrtResidencyProbeBytes = 0x4000;
