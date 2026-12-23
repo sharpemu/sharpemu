@@ -711,8 +711,35 @@ public sealed partial class GuestImageCache
         if (cachedInfo.HasStencil && !requested.HasStencil && requested.IsDepth)
             PreserveStencilBeforeDepthSplit(cachedImageIdentifier, cached);
 
+        MoveHtileRegistration(cached, replacementImageIdentifier);
         ReleaseImage(cachedImageIdentifier);
         return replacementImageIdentifier;
+    }
+
+    // An HTile record belongs to the surface, not to the image that stands for it: a clear the guest wrote into the HTile and
+    // no bind has consumed yet must reach the depth image that takes over, or the next pass tests against the depth before it.
+    // The words a read still has to generate come from that image too, which holds the same depth.
+    private void MoveHtileRegistration(CachedImage source, ResourceSlotIdentifier replacementIdentifier)
+    {
+        var replacement = _slots[replacementIdentifier];
+        var address = source.Description.Metadata.Range.Address;
+        if (!source.Description.IsDepth || !replacement.Description.IsDepth ||
+            (replacement.Description.HasMetadata && replacement.Description.Metadata.Range.Address != address) ||
+            source.MetadataRegistration is not { Kind: SurfaceMetadataKind.HTile } registration ||
+            !_surfaceMetadata.TryGetValue(address, out var registered) || !ReferenceEquals(registered, registration))
+        {
+            return;
+        }
+
+        if (!replacement.Description.HasMetadata)
+        {
+            replacement.Description.Metadata = source.Description.Metadata;
+            replacement.Description.Metadata.StencilCompressed &= replacement.Description.HasStencil;
+        }
+
+        registration.StaleImage = replacementIdentifier;
+        replacement.MetadataRegistration = registration;
+        source.MetadataRegistration = null;
     }
 
     private void PreserveStencilBeforeDepthSplit(ResourceSlotIdentifier depthId, CachedImage depth)

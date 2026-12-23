@@ -137,6 +137,33 @@ public sealed class PresenterHtilePublicationTests : IClassFixture<HeadlessVulka
         presenter.Harness.Shutdown();
     }
 
+    // The surface is found with its stencil plane before anything reads the words of the depth-only bind: they come from the
+    // image that took over.
+    [Fact]
+    public void ARead_AfterItsDepthImageWasReplaced_PublishesWordsFromTheReplacement()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var (address, htile) = Prepare(presenter, out var depth);
+        presenter.Run(() =>
+        {
+            var images = presenter.Harness.Images;
+            var attachment = Bind(presenter, depth, address, htile, writes: true);
+            _ = presenter.RenderHost.AcquireDepthAttachment(in attachment);
+            var combined = depth;
+            combined.Description.Stencil = new GuestSpan(address + 0x4000, Width * Height);
+            combined.Description.PixelFormat = Format.D32SfloatS8Uint;
+            combined.View = combined.View with { Format = Format.D32SfloatS8Uint, Aspect = ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit };
+            Assert.NotEqual(attachment.Image, images.FindImage(ref combined));
+            images.PublishImagesUnderRawRead(htile, HtileBytes);
+        });
+
+        var words = ReadHtile(presenter, htile);
+        Assert.Equal(ExpectedWord(0, 0, clear: true, 1f), Word(words, 0, 0));
+        Assert.Equal(ExpectedWord(0.25f, 0.5f, clear: false, 1f), Word(words, 3, 0));
+        presenter.Harness.Shutdown();
+    }
+
     // A bind that writes nothing leaves the words to the guest: no read generates any.
     [Fact]
     public void ARead_OfTheHtileOfADepthTargetBoundWithoutWrites_LeavesTheGuestsWords()

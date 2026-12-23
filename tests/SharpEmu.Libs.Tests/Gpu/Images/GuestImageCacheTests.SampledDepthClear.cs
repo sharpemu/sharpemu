@@ -74,6 +74,49 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    // The guest clears a surface through its HTile and binds it with its stencil plane next: the image that takes over from the
+    // depth-only one still loads the clear.
+    [Fact]
+    public void APendingHtileClearSurvivesTheReplacementOfItsDepthImage()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x40000, ReadWrite);
+        var metadataAddress = address + 0x10000;
+        var depthOnly = HtileDepth(address, metadataAddress, 1);
+        var combined = depthOnly;
+        combined.Description.Stencil = new GuestSpan(address + 0x20000, 0x10000);
+        combined.Description.PixelFormat = Format.D32SfloatS8Uint;
+        combined.View = combined.View with { Format = Format.D32SfloatS8Uint, Aspect = ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit };
+        var depthOnlyId = harness.Acquire(ref depthOnly);
+        harness.Images.SetMetadataSlice(metadataAddress, 0, false);
+        Assert.True(harness.Images.ClearMetadata(metadataAddress));
+        Assert.NotEqual(depthOnlyId, harness.Acquire(ref combined));
+        Assert.True(harness.Images.IsMetadataCleared(metadataAddress, 0));
+        harness.Shutdown();
+    }
+
+    // A color image that takes the surface over writes its memory after the clear: the next depth bind loads those writes and
+    // does not clear them.
+    [Fact]
+    public void APendingHtileClearEndsWithAColorImageOverItsDepthSurface()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var metadataAddress = address + 0x10000;
+        var depth = HtileDepth(address, metadataAddress, 1);
+        var depthId = harness.Acquire(ref depth);
+        Assert.True(harness.Images.ClearMetadata(metadataAddress));
+        var storage = AsStorage(LinearRequest(address, 64, Format.R32Sfloat, GuestPixelFormat.Bits32Float,
+            GuestImageType.Color2D, new Extent3D(4, 4, 1), 1, 4, 1));
+        Assert.NotEqual(depthId, harness.Acquire(ref storage));
+        harness.Acquire(ref depth);
+        Assert.True(harness.Images.IsMetadata(metadataAddress));
+        Assert.False(harness.Images.IsMetadataCleared(metadataAddress, 0));
+        harness.Shutdown();
+    }
+
     // A rewrite clear replaces a masked clear pending before it: a sample before the next bind reads the value of the last
     // bind (DB_DEPTH_CLEAR 0.25), as after the rewrite alone, not the masked clear's 1.0. A masked clear alone reads 1.0.
     [Theory]
