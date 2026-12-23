@@ -85,7 +85,6 @@ internal unsafe ref struct DirectDigest
         Put(ref at, context.BlendControls);
         Put(ref at, context.BlendColor);
         Put(ref at, context.ColorTargets);
-        Put(ref at, context.ColorClearWord1);
         Put(ref at, context.Clip);
         Put(ref at, context.ColorControl);
         Put(ref at, context.DepthRenderOverride);

@@ -54,6 +54,33 @@ public sealed partial class GuestImageCacheTests
     }
 
     [Fact]
+    public void DccClearSetsAnIntegerStorageImageToItsLargestValueAtEveryUse()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var metadata = address + 0x10000;
+        var request = AsStorage(LinearRequest(address, 4, Format.R32Uint, GuestPixelFormat.Bits32UInt,
+            GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 4, 1));
+        request.Description.Metadata.Kind = MetadataKind.Dcc;
+        request.Description.Metadata.Range = new GuestSpan(metadata, 4096);
+        request.Description.Metadata.NativeColorClear = true;
+        request.Description.Metadata.ColorAlphaOnLeastSignificantBits = true;
+        var id = harness.Find(ref request);
+
+        // A draw that keeps its images does not look them up again: the clear of a later fill must reach the image without that.
+        foreach (var (key, value) in new[] { (0x80808080u, uint.MaxValue), (0u, 0u), (0x80808080u, uint.MaxValue) })
+        {
+            harness.Worker.Run(() => harness.Cache.FillDccMetadata(metadata, 4096, key));
+            harness.Worker.Run(() => harness.Images.ApplyNativeColorClear(id, request));
+            Assert.Equal(value, BitConverter.ToUInt32(harness.ReadImageBytes(harness.Image(id))));
+            Assert.Equal(uint.MaxValue, harness.ReadUInt32(metadata));
+        }
+
+        harness.Shutdown();
+    }
+
+    [Fact]
     public void PackedColorDccClearWritesGuestOrderToTheTitleImage()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
@@ -80,6 +107,65 @@ public sealed partial class GuestImageCacheTests
         Assert.Equal(expected, harness.ReadImageBytes(harness.Image(aliasId)));
         harness.Shutdown();
         _vulkan.AssertNoValidationMessages();
+    }
+
+    // A clear to the color of the clear registers (CMASK 0, DCC key 0x20) leaves the registers' bits in every pixel of the target.
+    [Fact]
+    public void RegisterColorClearWritesTheBitsOfTheClearWords()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        const uint size = 64, clearWord0 = 0x3C003801, clearWord1 = 0x3A003900;
+        (ChannelLayout Layout, ChannelType[] Types)[] targets =
+        [
+            (ChannelLayout.Bits8, [ChannelType.UNorm, ChannelType.SNorm, ChannelType.UInt, ChannelType.SInt, ChannelType.Srgb]),
+            (ChannelLayout.Bits8_8, [ChannelType.UNorm, ChannelType.SNorm, ChannelType.UInt, ChannelType.SInt, ChannelType.Srgb]),
+            (ChannelLayout.Bits8_8_8_8, [ChannelType.UNorm, ChannelType.SNorm, ChannelType.UInt, ChannelType.SInt, ChannelType.Srgb]),
+            (ChannelLayout.Bits16, [ChannelType.UNorm, ChannelType.SNorm, ChannelType.UInt, ChannelType.SInt, ChannelType.Float]),
+            (ChannelLayout.Bits16_16, [ChannelType.UNorm, ChannelType.SNorm, ChannelType.UInt, ChannelType.SInt, ChannelType.Float]),
+            (ChannelLayout.Bits16_16_16_16, [ChannelType.UNorm, ChannelType.SNorm, ChannelType.UInt, ChannelType.SInt, ChannelType.Float]),
+            (ChannelLayout.Bits32, [ChannelType.UInt, ChannelType.SInt, ChannelType.Float]),
+            (ChannelLayout.Bits32_32, [ChannelType.UInt, ChannelType.SInt, ChannelType.Float]),
+            (ChannelLayout.Bits32_32_32_32, [ChannelType.UInt, ChannelType.SInt, ChannelType.Float]),
+            (ChannelLayout.Bits11_11_10, [ChannelType.Float]),
+            (ChannelLayout.Bits10_10_10_2, [ChannelType.UNorm, ChannelType.UInt]),
+            (ChannelLayout.Bits5_6_5, [ChannelType.UNorm]),
+            (ChannelLayout.Bits5_5_5_1, [ChannelType.UNorm]),
+        ];
+        foreach (var (layout, types) in targets)
+        {
+            foreach (var type in types)
+            {
+                foreach (var dcc in new[] { false, true })
+                {
+                    var address = harness.MapBacked(0x20000, ReadWrite);
+                    var metadata = address + 0x10000;
+                    var words = RegisterWords.Color(address, size, size, GuestTileMode.RenderTarget, layout: layout, type: type) with
+                    {
+                        CmaskAddress = metadata, DccAddress = dcc ? metadata : 0, ClearWord0 = clearWord0, ClearWord1 = clearWord1,
+                    };
+                    words = words with { Info = words.Info | (dcc ? 1u << 28 : 1u << 13) };
+                    var request = ImageRequestBuilders.ColorTarget(words, 0xF, 0, false)!.Value.Request;
+                    harness.Write(address, Enumerable.Repeat((byte)0x55, 0x10000).ToArray());
+                    harness.Write(metadata, Enumerable.Repeat(dcc ? (byte)0x20 : (byte)0, 0x10000).ToArray());
+                    var identifier = harness.Find(ref request);
+                    harness.Worker.Run(() =>
+                    {
+                        harness.Images.ApplyNativeColorClear(identifier, request);
+                        harness.Images.AcquireColorTargetView(identifier, request);
+                    });
+                    var pixels = harness.ReadImageBytes(harness.Image(identifier));
+                    byte[] pixel = request.Description.BytesPerBlock == 16
+                        ? Bytes(clearWord0, clearWord0, clearWord0, clearWord1)
+                        : Bytes(clearWord0, clearWord1).Take((int)request.Description.BytesPerBlock).ToArray();
+                    Assert.True(pixel.AsSpan().SequenceEqual(pixels.AsSpan(0, pixel.Length)) &&
+                        pixels.AsSpan(pixel.Length, (int)(size * size - 1) * pixel.Length).SequenceEqual(pixels.AsSpan(0, (int)(size * size - 1) * pixel.Length)),
+                        $"{layout} {type} dcc={dcc}: {Convert.ToHexString(pixels, 0, pixel.Length)}, expected {Convert.ToHexString(pixel)}");
+                }
+            }
+        }
+
+        harness.Shutdown();
     }
 
     [Theory]

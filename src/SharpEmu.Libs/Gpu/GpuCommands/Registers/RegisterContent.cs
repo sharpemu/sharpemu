@@ -12,7 +12,7 @@ internal static class RegisterContent
         if (ReferenceEquals(a, b)) return true;
         return Bits(a.LineWidth) == Bits(b.LineWidth) && a.PrimitiveResetIndex == b.PrimitiveResetIndex && a.DepthCountControl == b.DepthCountControl &&
             SameArray(a.BlendControls, b.BlendControls) && Same(in a.BlendColor, in b.BlendColor) && SameArray(a.ColorTargets, b.ColorTargets) &&
-            SameArray(a.ColorClearWord1, b.ColorClearWord1) && a.RenderTargetMask == b.RenderTargetMask && SameViewports(a.ScreenViewport, b.ScreenViewport) &&
+            a.RenderTargetMask == b.RenderTargetMask && SameViewports(a.ScreenViewport, b.ScreenViewport) &&
             Same(in a.Clip, in b.Clip) && Same(in a.ColorControl, in b.ColorControl) && Same(in a.DepthRenderOverride, in b.DepthRenderOverride) &&
             a.ScanModeControl1 == b.ScanModeControl1 && Same(in a.ScanMode, in b.ScanMode) && SameSampleLocations(a.SampleLocations, b.SampleLocations) &&
             Same(in a.AntialiasingConfig, in b.AntialiasingConfig) && a.ShaderStages == b.ShaderStages && Same(in a.DepthTarget, in b.DepthTarget) &&

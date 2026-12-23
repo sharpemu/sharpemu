@@ -151,7 +151,7 @@ public sealed class RenderExecutorAdaptationTests : IDisposable
     public void MetadataClearQuad_WithANonZeroClearWord_Draws()
     {
         var banks = MetadataQuadBanks();
-        banks.Context.ColorClearWord1[0] = 1;
+        banks.Context.ColorTargets[0] = banks.Context.ColorTargets[0] with { ClearWord1 = 1 };
         _executor.DrawAuto(1, banks, Auto(4));
 
         Assert.Contains(_host.Calls, call => call.StartsWith("draw 4", StringComparison.Ordinal));

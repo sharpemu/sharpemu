@@ -48,6 +48,20 @@ public sealed class NativeColorClearTests
         Assert.False(NativeColorClear.TryDecode(0, Format.Undefined, alphaLow, out _));
     }
 
+    [Theory]
+    [InlineData(Format.R32Uint, 0x80, true, uint.MaxValue, uint.MaxValue, uint.MaxValue, uint.MaxValue)]
+    [InlineData(Format.R32Uint, 0x80, false, 0u, uint.MaxValue, uint.MaxValue, 0u)]
+    [InlineData(Format.R32Sint, 0xc0, true, 0x7fffffffu, 0x7fffffffu, 0x7fffffffu, 0x7fffffffu)]
+    [InlineData(Format.R16G16Uint, 0x80, false, 0xffffu, 0u, 0xffffu, 0u)]
+    [InlineData(Format.R8G8B8A8Sint, 0x80, false, 0x7fu, 0x7fu, 0x7fu, 0u)]
+    [InlineData(Format.R8G8B8A8Uint, 0x40, true, 0xffu, 0u, 0u, 0u)]
+    public void NativeColorClear_SetsIntegerChannelsToTheirLargestValue(Format format, byte code, bool alphaLow,
+        uint red, uint green, uint blue, uint alpha)
+    {
+        Assert.True(NativeColorClear.TryDecode(code, format, alphaLow, out var color));
+        Assert.Equal((red, green, blue, alpha), (color.Uint32_0, color.Uint32_1, color.Uint32_2, color.Uint32_3));
+    }
+
     [Fact]
     public void BlockFirstElementKey_IsRecognizedOnlyForDcc()
     {

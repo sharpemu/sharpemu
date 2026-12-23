@@ -55,9 +55,11 @@ internal static class NativeColorClear
         var last = alphaOnLeastSignificantBits ? rgb : alpha;
         ClearColorValue? decoded = format switch
         {
-            Format.R8Unorm or Format.R16Unorm or Format.R16Sfloat or Format.R32Sfloat =>
+            Format.R8Unorm or Format.R16Unorm or Format.R16Sfloat or Format.R32Sfloat or
+                Format.R8Uint or Format.R8Sint or Format.R16Uint or Format.R16Sint or Format.R32Uint or Format.R32Sint =>
                 new ClearColorValue(last, rgb, rgb, last),
-            Format.R8G8Unorm or Format.R16G16Unorm or Format.R16G16Sfloat or Format.R32G32Sfloat =>
+            Format.R8G8Unorm or Format.R16G16Unorm or Format.R16G16Sfloat or Format.R32G32Sfloat or
+                Format.R8G8Uint or Format.R8G8Sint or Format.R16G16Uint or Format.R16G16Sint or Format.R32G32Uint or Format.R32G32Sint =>
                 new ClearColorValue(first, last, rgb, last),
             Format.B8G8R8A8Unorm or Format.B8G8R8A8Srgb or Format.A2R10G10B10UnormPack32 or
                 Format.A1R5G5B5UnormPack16 or Format.R5G6B5UnormPack16 =>
@@ -65,12 +67,35 @@ internal static class NativeColorClear
             Format.R4G4B4A4UnormPack16 or Format.R5G5B5A1UnormPack16 => new ClearColorValue(last, rgb, rgb, first),
             Format.R8G8B8A8Unorm or Format.R8G8B8A8Srgb or Format.A2B10G10R10UnormPack32 or
                 Format.R16G16B16A16Unorm or Format.R16G16B16A16Sfloat or Format.R32G32B32A32Sfloat or
-                Format.B10G11R11UfloatPack32 or Format.E5B9G9R9UfloatPack32 => new ClearColorValue(first, rgb, rgb, last),
+                Format.B10G11R11UfloatPack32 or Format.E5B9G9R9UfloatPack32 or
+                Format.R8G8B8A8Uint or Format.R8G8B8A8Sint or Format.R16G16B16A16Uint or Format.R16G16B16A16Sint or
+                Format.R32G32B32A32Uint or Format.R32G32B32A32Sint => new ClearColorValue(first, rgb, rgb, last),
             _ => null,
         };
         color = decoded.GetValueOrDefault();
+        if (LargestInteger(format) is var largest and not 0)
+        {
+            color = new ClearColorValue
+            {
+                Uint32_0 = color.Float32_0 != 0 ? largest : 0, Uint32_1 = color.Float32_1 != 0 ? largest : 0,
+                Uint32_2 = color.Float32_2 != 0 ? largest : 0, Uint32_3 = color.Float32_3 != 0 ? largest : 0,
+            };
+        }
+
         return decoded.HasValue;
     }
+
+    // What the 1 of a clear code stands for in an integer channel; 0 for the other formats.
+    private static uint LargestInteger(Format format) => format switch
+    {
+        Format.R8Uint or Format.R8G8Uint or Format.R8G8B8A8Uint => byte.MaxValue,
+        Format.R8Sint or Format.R8G8Sint or Format.R8G8B8A8Sint => (uint)sbyte.MaxValue,
+        Format.R16Uint or Format.R16G16Uint or Format.R16G16B16A16Uint => ushort.MaxValue,
+        Format.R16Sint or Format.R16G16Sint or Format.R16G16B16A16Sint => (uint)short.MaxValue,
+        Format.R32Uint or Format.R32G32Uint or Format.R32G32B32A32Uint => uint.MaxValue,
+        Format.R32Sint or Format.R32G32Sint or Format.R32G32B32A32Sint => int.MaxValue,
+        _ => 0,
+    };
 
     internal static bool IsUniform(ReadOnlySpan<byte> bytes, byte code) => !bytes.IsEmpty && bytes.IndexOfAnyExcept(code) < 0;
 }

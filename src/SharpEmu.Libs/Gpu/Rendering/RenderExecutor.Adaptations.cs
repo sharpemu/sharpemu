@@ -133,7 +133,7 @@ public sealed partial class RenderExecutor
 
         var slot = state.Colors[0].Slot;
         var words = context.ColorTargets[slot];
-        return words.DccEnabled && words.ClearWord0 == 0 && context.ColorClearWord1[slot] == 0;
+        return words.DccEnabled && words.ClearWords == 0;
     }
 
     // The quad covers the clip volume when its positions span [-1, 1] on both axes.

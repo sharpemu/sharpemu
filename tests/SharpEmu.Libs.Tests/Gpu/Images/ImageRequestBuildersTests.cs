@@ -176,7 +176,7 @@ public sealed class ImageRequestBuildersTests : IClassFixture<HeadlessVulkanFixt
     public void CompressedTexture_PreservesGenericDccAndNativeClearScopes(GuestImageType type, uint layers, bool nativeClear)
     {
         const ulong metadata = 0x1_2000_0000;
-        var format = nativeClear ? GuestPixelFormat.Bits8_8_8_8UNorm : GuestPixelFormat.Bits8_8_8_8UInt;
+        var format = nativeClear ? GuestPixelFormat.Bits8_8_8_8UNorm : GuestPixelFormat.Bits10_10_10_2UInt;
         var words = RegisterWords.Texture(Base, format, 32, 32, type, GuestTileMode.RenderTarget, layers: layers);
         words[6] |= (1u << 21) | (uint)(((metadata >> 8) & 0xFF) << 24);
         words[7] = (uint)(metadata >> 16);

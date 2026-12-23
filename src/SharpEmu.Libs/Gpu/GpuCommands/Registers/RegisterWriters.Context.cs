@@ -980,8 +980,11 @@ internal static partial class RegisterWriters
         target = target with { ClearWord0 = value };
     }
 
-    private static void ColorClearWord1Entry(RegisterBanks banks, uint offset, uint value) =>
-        banks.ColorClearWord1ForWrite[(offset - CbColor0ClearWord1) / ColorSlotStride] = value;
+    private static void ColorClearWord1Entry(RegisterBanks banks, uint offset, uint value)
+    {
+        ref var target = ref ColorTarget(banks, offset, CbColor0ClearWord1, ColorSlotStride);
+        target = target with { ClearWord1 = value };
+    }
 
     private static void ColorDccBaseLowEntry(RegisterBanks banks, uint offset, uint value)
     {

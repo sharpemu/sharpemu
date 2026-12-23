@@ -32,7 +32,7 @@ internal static class RegisterWords
         var attrib = (samplesLog2 << 12) | (fragmentsLog2 << 15);
         var attrib2 = (height - 1) | ((width - 1) << 14) | (maxMip << 28);
         var attrib3 = depth | ((uint)tile << 14) | (dimension << 24);
-        return new ColorTargetWords(address, view, info, attrib, attrib2, attrib3, 0, 0, 0, 0, 0);
+        return new ColorTargetWords(address, view, info, attrib, attrib2, attrib3, 0, 0, 0, 0, 0, 0);
     }
 
     public static DepthTargetWords Depth(

@@ -368,6 +368,37 @@ public sealed class ImageDescriptionTests
         Assert.All(fatal.Messages, message => Assert.Contains("overlap range is invalid", message));
     }
 
+    // The clear registers hold one pixel in the target's own format: 8 and 16 bits at the bottom of the first word, 64 bits over
+    // both words, and of a 128-bit pixel one value for red, green and blue and the alpha. The expected channels are raw bits.
+    [Theory]
+    [InlineData(Format.R8Unorm, 0xFFFFFF00_FFFFFF00UL, 0u, 0u, 0u, 0u)]
+    [InlineData(Format.R8G8Sint, 0xFFFFFFFF_FFFF7F80UL, 0xFFFFFF80u, 0x7Fu, 0u, 0u)]
+    [InlineData(Format.R8G8B8A8SNorm, 0x00000000_7F810080UL, 0xBF800000u, 0u, 0xBF800000u, 0x3F800000u)]
+    [InlineData(Format.R16Sfloat, 0xFFFFFFFF_FFFF3800UL, 0x3F000000u, 0u, 0u, 0u)]
+    [InlineData(Format.R16G16Uint, 0xFFFFFFFF_80017FFFUL, 0x7FFFu, 0x8001u, 0u, 0u)]
+    [InlineData(Format.R16G16B16A16Sfloat, 0x40003800_BC003C00UL, 0x3F800000u, 0xBF800000u, 0x3F000000u, 0x40000000u)]
+    [InlineData(Format.R16G16B16A16Unorm, 0xFFFF0000_0000FFFFUL, 0x3F800000u, 0u, 0u, 0x3F800000u)]
+    [InlineData(Format.R5G6B5UnormPack16, 0xFFFFFFFF_FFFFF81FUL, 0x3F800000u, 0u, 0x3F800000u, 0x3F800000u)]
+    [InlineData(Format.A1R5G5B5UnormPack16, 0xFFFFFFFF_FFFF03E0UL, 0u, 0x3F800000u, 0u, 0u)]
+    [InlineData(Format.B10G11R11UfloatPack32, 0xFFFFFFFF_801E0380UL, 0x3F000000u, 0x3F800000u, 0x40000000u, 0x3F800000u)]
+    [InlineData(Format.A2B10G10R10UintPack32, 0xFFFFFFFF_C0300801UL, 1u, 2u, 3u, 3u)]
+    [InlineData(Format.R32G32Uint, 0x89ABCDEF_01234567UL, 0x01234567u, 0x89ABCDEFu, 0u, 0u)]
+    [InlineData(Format.R32G32B32A32Sfloat, 0x3F800000_3F000000UL, 0x3F000000u, 0x3F000000u, 0x3F000000u, 0x3F800000u)]
+    public void RegisterClears_DecodeThePixelOfTheTarget(Format format, ulong words, uint red, uint green, uint blue, uint alpha)
+    {
+        Assert.True(PackedClearValue.TryDecodeRegisterColor(format, words, out var clear));
+        Assert.Equal((red, green, blue, alpha), (clear.Uint32_0, clear.Uint32_1, clear.Uint32_2, clear.Uint32_3));
+    }
+
+    // A fill repeats its word over texels of any size, so the bytes of one pixel of the registers say nothing about it.
+    [Theory]
+    [InlineData(Format.R8Unorm)]
+    [InlineData(Format.R8G8Uint)]
+    [InlineData(Format.R16Sfloat)]
+    [InlineData(Format.R32G32Sfloat)]
+    public void BufferFillsDoNotUseTheRegisterFormOfAClear(Format format) =>
+        Assert.False(PackedClearValue.TryDecodeBufferColor(format, 0x3C003800, out _));
+
     [Theory]
     [InlineData(Format.R16G16Sfloat)]
     [InlineData(Format.R16G16B16A16Sfloat)]

@@ -194,7 +194,7 @@ public sealed partial class GuestImageCacheTests
         const uint slice = 4096;
         harness.Write(keys, Enumerable.Repeat((byte)0xff, (int)slice).ToArray());
         harness.Write(at, Enumerable.Repeat((byte)0xad, 65536).ToArray());
-        var words = RegisterWords.Texture(at, GuestPixelFormat.Bits32UInt, 1, 1, tile: GuestTileMode.RenderTarget);
+        var words = RegisterWords.Texture(at, GuestPixelFormat.Bits10_10_10_2UInt, 1, 1, tile: GuestTileMode.RenderTarget);
         words[6] |= 1u << 21 | (uint)(((keys >> 8) & 255) << 24);
         words[7] = (uint)(keys >> 16);
         var shape = new ShaderImageShape(false, false, false, false, false, TextureNumericClass.Uint);

@@ -165,7 +165,7 @@ public sealed class RegisterWriteTableTests
         Assert.Equal(0x1200_ABCD_EF00ul, target.BaseAddress);
         Assert.Equal(63u, target.Width);
         Assert.Equal(31u, target.Height);
-        Assert.Equal(0x77u, banks.Context.ColorClearWord1[slot]);
+        Assert.Equal(0x77u, target.ClearWord1);
         Assert.Equal(0ul, banks.Context.ColorTargets[0].BaseAddress);
     }
 

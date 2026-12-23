@@ -383,7 +383,6 @@ public sealed class ContextRegisters
     public BlendRegisters[] BlendControls = NewBlendControls();
     public BlendColorRegisters BlendColor;
     public ColorTargetWords[] ColorTargets = new ColorTargetWords[ColorTargetCount];
-    public uint[] ColorClearWord1 = new uint[ColorTargetCount];
     public uint RenderTargetMask;
     // PA_SC_MODE_CNTL_1, raw (diagnostic: PS_ITER_SAMPLE, bit 16, turns on per-sample shading for DB_EQAA.PS_ITER_SAMPLES).
     public uint ScanModeControl1;
@@ -424,7 +423,6 @@ public sealed class ContextRegisters
         var copy = (ContextRegisters)MemberwiseClone();
         copy.BlendControls = (BlendRegisters[])BlendControls.Clone();
         copy.ColorTargets = (ColorTargetWords[])ColorTargets.Clone();
-        copy.ColorClearWord1 = (uint[])ColorClearWord1.Clone();
         copy.ScreenViewport = ScreenViewport.Copy();
         copy.SampleLocations = SampleLocations.Copy();
         copy.ShaderInterface = ShaderInterface.Copy();
