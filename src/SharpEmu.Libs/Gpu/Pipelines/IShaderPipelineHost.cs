@@ -141,6 +141,9 @@ internal interface IShaderPipelineHost
     // Subgroup quad operations in compute programs (ShaderCompileRequest.ComputeSubgroupQuad).
     bool ComputeSubgroupQuad => false;
 
+    // The device was created with VK_KHR_shader_maximal_reconvergence (ShaderCompileRequest.MaximalReconvergence).
+    bool MaximalReconvergence => false;
+
     // Wave-wide tests compile as ballot compares instead of subgroup votes (ShaderCompileRequest.SubgroupVotesAsBallots).
     bool SubgroupVotesAsBallots => false;
     bool ExecGuardElisionEnabled => true;

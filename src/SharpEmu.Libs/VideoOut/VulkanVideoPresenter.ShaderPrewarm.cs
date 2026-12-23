@@ -471,6 +471,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 _nativeFloat16Conversions,
                 _supportsFmaFloat16,
                 _computeSubgroupQuad,
+                _maximalReconvergence,
                 _subgroupVotesAsBallots,
                 SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.TraceEnabled,
                 Volatile.Read(ref _nativeSubgroupSize),
@@ -527,6 +528,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     nativeFloat16Conversions: _nativeFloat16Conversions,
                     fmaFloat16: _supportsFmaFloat16,
                     subgroupQuad: _computeSubgroupQuad,
+                    maximalReconvergence: _maximalReconvergence,
                     subgroupVotesAsBallots: _subgroupVotesAsBallots,
                     roundingModeRteFloat32: _supportsShaderRoundingModeRteFloat32,
                     tableBlocks: ((IShaderPipelineHost)this).TableBlocks,
@@ -886,6 +888,7 @@ internal static unsafe partial class VulkanVideoPresenter
             public bool NativeFloat16Conversions => _inner.NativeFloat16Conversions;
             public bool SupportsFmaFloat16 => _inner.SupportsFmaFloat16;
             public bool ComputeSubgroupQuad => _inner.ComputeSubgroupQuad;
+            public bool MaximalReconvergence => _inner.MaximalReconvergence;
             public bool SubgroupVotesAsBallots => _inner.SubgroupVotesAsBallots;
             public bool ExecGuardElisionEnabled => _inner.ExecGuardElisionEnabled;
             public bool PerVertexPixelInputsSupported => _inner.PerVertexPixelInputsSupported;

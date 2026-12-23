@@ -125,7 +125,7 @@ public partial class Wave64HalfMaskDeviceTests(HeadlessVulkanFixture fixture) : 
         {
             LocalSizeX = sizeX, LocalSizeY = sizeY, ThreadCountX = fixedThreadsX ?? sizeX, ThreadCountY = fixedThreadsY ?? sizeY,
             WaveSize = waveSize, LocalDataShareDwords = localDataShareDwords, HostComputeSubgroup32 = HostSubgroup32,
-            EnableWave64PrivateSpills = privateSpills, SubgroupVotesAsBallots = HalvesCooperate,
+            EnableWave64PrivateSpills = privateSpills, MaximalReconvergence = fixture.Vulkan.MaximalReconvergence, SubgroupVotesAsBallots = HalvesCooperate,
             MaxComputeSharedMemoryBytes = Math.Min(maxSharedMemoryBytes, fixture.Vulkan.DeviceInfo.MaxComputeSharedMemoryBytes),
         };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);

@@ -97,6 +97,9 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
     // (ShaderCompileRequest.SupportsFmaFloat16).
     public bool SupportsFmaFloat16 { get; private init; }
 
+    // As on the presenter's device (ShaderCompileRequest.MaximalReconvergence).
+    public bool MaximalReconvergence { get; private init; }
+
     // As on the presenter's device: shaderRoundingModeRTEFloat32 (ShaderCompileRequest.ShaderRoundingModeRteFloat32Supported).
     public bool ShaderRoundingModeRteFloat32 { get; private init; }
 
@@ -428,6 +431,17 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             vk.GetPhysicalDeviceFeatures2(physical, &query);
         }
         var fmaFloat16 = nativeFloat16 && (bool)shaderFmaFeatures.ShaderFmaFloat16;
+        const string maximalReconvergenceExtension = "VK_KHR_shader_maximal_reconvergence";
+        var maximalReconvergenceFeatures = new PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR
+        {
+            SType = StructureType.PhysicalDeviceShaderMaximalReconvergenceFeaturesKhr,
+        };
+        if (HasDeviceExtensions(vk, physical, [maximalReconvergenceExtension]))
+        {
+            var query = new PhysicalDeviceFeatures2 { SType = StructureType.PhysicalDeviceFeatures2, PNext = &maximalReconvergenceFeatures };
+            vk.GetPhysicalDeviceFeatures2(physical, &query);
+        }
+        var maximalReconvergence = (bool)maximalReconvergenceFeatures.ShaderMaximalReconvergence;
         const string pipelineLibraryExtension = "VK_KHR_pipeline_library";
         const string graphicsPipelineLibraryExtension = "VK_EXT_graphics_pipeline_library";
         var graphicsPipelineLibraryFeatures = new PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT
@@ -578,6 +592,11 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             };
             vulkan13Features.PNext = &shaderFmaFeatures;
         }
+        if (maximalReconvergence)
+        {
+            maximalReconvergenceFeatures.PNext = vulkan13Features.PNext;
+            vulkan13Features.PNext = &maximalReconvergenceFeatures;
+        }
         var robustBufferAccess2 = (bool)robustness2Features.RobustBufferAccess2 && baseFeatures.RobustBufferAccess;
         var indexing = new PhysicalDeviceDescriptorIndexingFeatures { SType = StructureType.PhysicalDeviceDescriptorIndexingFeatures };
         if (bindlessHeap)
@@ -656,6 +675,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
         }
         if (imageAtomicInt64) extensionNames.Add(imageAtomicInt64Extension);
         if (fmaFloat16) extensionNames.Add(shaderFmaExtension);
+        if (maximalReconvergence) extensionNames.Add(maximalReconvergenceExtension);
         if (robustBufferAccess2 || nullDescriptor) extensionNames.Add(robustness2Extension);
         if (graphicsPipelineLibrary)
         {
@@ -763,6 +783,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             SupportsNullDescriptor = nullDescriptor,
             NativeFloat16Conversions = nativeFloat16,
             SupportsFmaFloat16 = fmaFloat16,
+            MaximalReconvergence = maximalReconvergence,
             ShaderRoundingModeRteFloat32 = floatControls.ShaderRoundingModeRtefloat32,
             SamplerFilterMinmax = samplerFilterMinmax,
             DepthColorCopy = depthColorCopy,

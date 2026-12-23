@@ -2235,6 +2235,7 @@ internal sealed partial class ShaderProgramCache
         var nativeFloat16 = _host.NativeFloat16Conversions;
         var fmaFloat16 = _host.SupportsFmaFloat16;
         var subgroupQuad = _host.ComputeSubgroupQuad;
+        var maximalReconvergence = _host.MaximalReconvergence;
         var subgroupVotesAsBallots = _host.SubgroupVotesAsBallots;
         var nonUniformImages = _host.NonUniformSampledImageIndexingEnabled;
         var roundingModeRte = _host.ShaderRoundingModeRteFloat32Supported;
@@ -2254,7 +2255,7 @@ internal sealed partial class ShaderProgramCache
                 robustBufferAccess2: robustBufferAccess2, nativeFloat16Conversions: nativeFloat16, tessellationHull: tessellationHull,
                 maxComputeSharedMemoryBytes: _host.MaxComputeSharedMemoryBytes, subgroupVotesAsBallots: subgroupVotesAsBallots,
                 nonUniformSampledImageIndexing: nonUniformImages, roundingModeRteFloat32: roundingModeRte,
-                fmaFloat16: fmaFloat16, subgroupQuad: subgroupQuad);
+                fmaFloat16: fmaFloat16, subgroupQuad: subgroupQuad, maximalReconvergence: maximalReconvergence);
             var translated = TranslationDiskCache.TryTranslate(compiler, request,
                 TranslationDiskCache.Key(key, userDataBase, specialization, pushDataCursor, request), out var compiled, out var error);
             return new DeferredTranslation(resources, layout, request, translated, compiled, error);
@@ -2849,7 +2850,7 @@ internal sealed partial class ShaderProgramCache
                     _host.ComputeRunsOn32LaneSubgroups(options.ComputeInfo!), imageInt64Atomics, shaderDeviceClock,
                     bufferInt64Atomics, _host.RobustBufferAccess2Enabled, _host.NativeFloat16Conversions, options.TessellationHull,
                     _host.MaxComputeSharedMemoryBytes, _host.SubgroupVotesAsBallots, _host.NonUniformSampledImageIndexingEnabled,
-                    _host.ShaderRoundingModeRteFloat32Supported, _host.SupportsFmaFloat16, _host.ComputeSubgroupQuad);
+                    _host.ShaderRoundingModeRteFloat32Supported, _host.SupportsFmaFloat16, _host.ComputeSubgroupQuad, _host.MaximalReconvergence);
         }
     }
 
@@ -2892,7 +2893,7 @@ internal sealed partial class ShaderProgramCache
         bool robustBufferAccess2 = false, bool nativeFloat16Conversions = false, Gen5TessellationHullInfo? tessellationHull = null,
         uint maxComputeSharedMemoryBytes = ShaderCompileRequest.OfflineComputeSharedMemoryBytes, bool subgroupVotesAsBallots = false,
         bool nonUniformSampledImageIndexing = false, bool roundingModeRteFloat32 = false, bool fmaFloat16 = false,
-        bool subgroupQuad = false) =>
+        bool subgroupQuad = false, bool maximalReconvergence = false) =>
         new(plan, resources, layout)
         {
             WaveSize = info.WaveSize,
@@ -2916,6 +2917,7 @@ internal sealed partial class ShaderProgramCache
             NativeFloat16Conversions = nativeFloat16Conversions,
             SupportsFmaFloat16 = fmaFloat16,
             ComputeSubgroupQuad = subgroupQuad,
+            MaximalReconvergence = maximalReconvergence && hostComputeSubgroup32,
             SubgroupVotesAsBallots = subgroupVotesAsBallots,
             ComputeSystemRegisters = systemRegisters,
             LocalDataShareDwords = info.LocalDataShareDwords,
@@ -2932,7 +2934,7 @@ internal sealed partial class ShaderProgramCache
         bool nativeFloat16Conversions = false, bool tableBlocks = false, Func<ulong, IShaderFrontend?>? frontendOf = null,
         uint maxComputeSharedMemoryBytes = ShaderCompileRequest.OfflineComputeSharedMemoryBytes, bool subgroupVotesAsBallots = false,
         bool nonUniformSampledImageIndexing = false, bool roundingModeRteFloat32 = false, bool fmaFloat16 = false,
-        PreparedComputePrograms? prepared = null, bool subgroupQuad = false)
+        PreparedComputePrograms? prepared = null, bool subgroupQuad = false, bool maximalReconvergence = false)
     {
         compiled = null;
         layout = null;
@@ -3001,7 +3003,7 @@ internal sealed partial class ShaderProgramCache
                 imageInt64Atomics, shaderDeviceClock, bufferInt64Atomics, robustBufferAccess2, nativeFloat16Conversions,
                 maxComputeSharedMemoryBytes: maxComputeSharedMemoryBytes, subgroupVotesAsBallots: subgroupVotesAsBallots,
                 nonUniformSampledImageIndexing: nonUniformSampledImageIndexing, roundingModeRteFloat32: roundingModeRteFloat32,
-                fmaFloat16: fmaFloat16, subgroupQuad: subgroupQuad);
+                fmaFloat16: fmaFloat16, subgroupQuad: subgroupQuad, maximalReconvergence: maximalReconvergence);
             // A linked record compiles without the translation cache. Its session looks the program up under the caller's
             // key, which carries the caller's device record count option; the record keeps only whether the linked plan has
             // counts (it never does), so a store under the key rebuilt below would never be read.

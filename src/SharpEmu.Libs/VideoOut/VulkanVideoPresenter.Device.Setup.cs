@@ -59,6 +59,8 @@ internal static unsafe partial class VulkanVideoPresenter
         private bool _nativeFloat16Conversions;
         // VK_KHR_shader_fma shaderFmaFloat16, enabled with NativeFloat16Conversions (ShaderCompileRequest.SupportsFmaFloat16).
         private bool _supportsFmaFloat16;
+        // VK_KHR_shader_maximal_reconvergence (ShaderCompileRequest.MaximalReconvergence).
+        private bool _maximalReconvergence;
         private bool _supportsPipelineBinaries;
         private uint _maxColorAttachments;
         private bool _storageImageMultisample;
@@ -996,6 +998,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private const string ShaderImageAtomicInt64ExtensionName = "VK_EXT_shader_image_atomic_int64";
         private const string ShaderClockExtensionName = "VK_KHR_shader_clock";
         private const string ShaderFmaExtensionName = "VK_KHR_shader_fma";
+        private const string MaximalReconvergenceExtensionName = "VK_KHR_shader_maximal_reconvergence";
         private const string UnifiedImageLayoutsExtensionName = "VK_KHR_unified_image_layouts";
         private bool _supportsImageViewMinLod;
         private bool _supportsMaintenance8;
@@ -1353,6 +1356,21 @@ internal static unsafe partial class VulkanVideoPresenter
                 _vk.GetPhysicalDeviceFeatures2(_physicalDevice, &shaderFmaQuery);
                 _supportsFmaFloat16 = shaderFmaFeatures.ShaderFmaFloat16;
             }
+
+            var maximalReconvergenceFeatures = new PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR
+            {
+                SType = StructureType.PhysicalDeviceShaderMaximalReconvergenceFeaturesKhr,
+            };
+            if (IsDeviceExtensionAvailable(MaximalReconvergenceExtensionName))
+            {
+                var maximalReconvergenceQuery = new PhysicalDeviceFeatures2
+                {
+                    SType = StructureType.PhysicalDeviceFeatures2,
+                    PNext = &maximalReconvergenceFeatures,
+                };
+                _vk.GetPhysicalDeviceFeatures2(_physicalDevice, &maximalReconvergenceQuery);
+                _maximalReconvergence = maximalReconvergenceFeatures.ShaderMaximalReconvergence;
+            }
             if (!supportsImageInt64Atomics)
             {
                 Console.Error.WriteLine(
@@ -1591,6 +1609,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var unifiedImageLayoutsExtension = (byte*)SilkMarshal.StringToPtr(UnifiedImageLayoutsExtensionName);
             var shaderClockExtension = (byte*)SilkMarshal.StringToPtr(ShaderClockExtensionName);
             var shaderFmaExtension = (byte*)SilkMarshal.StringToPtr(ShaderFmaExtensionName);
+            var maximalReconvergenceExtension = (byte*)SilkMarshal.StringToPtr(MaximalReconvergenceExtensionName);
             var pipelineBinaryExtension = (byte*)SilkMarshal.StringToPtr(PipelineBinaryExtensionName);
             var pipelineLibraryExtension = (byte*)SilkMarshal.StringToPtr(PipelineLibraryExtensionName);
             var graphicsPipelineLibraryExtension = (byte*)SilkMarshal.StringToPtr(GraphicsPipelineLibraryExtensionName);
@@ -1729,6 +1748,11 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (_supportsFmaFloat16)
                 {
                     extensions[extensionCount++] = shaderFmaExtension;
+                }
+
+                if (_maximalReconvergence)
+                {
+                    extensions[extensionCount++] = maximalReconvergenceExtension;
                 }
 
                 if (supportsRobustness2)
@@ -1907,6 +1931,11 @@ internal static unsafe partial class VulkanVideoPresenter
                         PNext = renderingChain,
                     };
                     renderingChain = &shaderFmaFeatures;
+                }
+                if (_maximalReconvergence)
+                {
+                    maximalReconvergenceFeatures.PNext = renderingChain;
+                    renderingChain = &maximalReconvergenceFeatures;
                 }
                 if (_supportsDepthClipEnable)
                 {
@@ -2143,6 +2172,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 SilkMarshal.Free((nint)imageAtomicInt64Extension);
                 SilkMarshal.Free((nint)shaderClockExtension);
                 SilkMarshal.Free((nint)shaderFmaExtension);
+                SilkMarshal.Free((nint)maximalReconvergenceExtension);
                 SilkMarshal.Free((nint)pipelineBinaryExtension);
                 SilkMarshal.Free((nint)pipelineLibraryExtension);
                 SilkMarshal.Free((nint)graphicsPipelineLibraryExtension);
