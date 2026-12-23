@@ -487,7 +487,8 @@ public static partial class ImageRequestBuilders
             : storage && shape.NumericClass == TextureNumericClass.Uint && GuestImageFormat.IsPacked16Unorm((uint)format)
                 ? Format.R16Uint
                 : ViewFormatRules.SrgbStorageFormat(pixelFormat);
-        var viewFormat = storage && storageViewFormat != Format.Undefined ? storageViewFormat : pixelFormat;
+        var viewFormat = !storage ? GuestPixelFormats.SampledViewFormat(format, pixelFormat)
+            : storageViewFormat != Format.Undefined ? storageViewFormat : pixelFormat;
         var blockBytes = GuestPixelFormats.BlockCompressedBytes(format);
         var description = ImageDescription.Create();
         description.Data = new GuestSpan(address, size.Size);

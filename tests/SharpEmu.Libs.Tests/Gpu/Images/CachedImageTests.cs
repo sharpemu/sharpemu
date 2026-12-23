@@ -555,6 +555,10 @@ public sealed class CachedImageTests : IClassFixture<HeadlessVulkanFixture>
         Assert.Equal(cached.Description, actualDepthView);
         Assert.Equal(depthView, depth.GetOrCreateView(depthRequest, out var reusedDepthView));
         Assert.Equal(actualDepthView, reusedDepthView);
+        // A stencil plane holds no encoded values.
+        var stencil = harness.CreateImage(Color2D(16, 16, format: Format.D32SfloatS8Uint));
+        var stencilView = stencil.GetOrCreateView(ImageViewDescription.Default with { Format = Format.R8Unorm });
+        Assert.Equal(stencilView, stencil.GetOrCreateView(ImageViewDescription.Default with { Format = Format.R8Srgb }));
 
         var volume = harness.CreateImage(Volume(16, 16, 8));
         var slice = volume.GetOrCreateView(ImageViewDescription.Default with { Format = Format.R8G8B8A8Unorm, Type = ImageViewType.Type2DArray, BaseLayer = 2, LayerCount = 4 });

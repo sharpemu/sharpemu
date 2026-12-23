@@ -46,7 +46,7 @@ public sealed partial class GuestImageCache
             return false;
         var destination = _slots[destinationId];
         destination.CopyFrom(source);
-        destination.Uses.RenderTarget = true;
+        NoteTargetUse(destination);
         WatchImage(destinationId);
         TakeGpuOwnership(destination);
         return true;

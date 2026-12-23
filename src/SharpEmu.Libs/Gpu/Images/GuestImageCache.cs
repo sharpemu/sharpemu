@@ -922,13 +922,26 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         finally { if (image.Registered) _totalUsedMemory += image.ColorProxyBytes - before; }
     }
 
+    // A texture reads the stored values of a one- or two-channel image from its first use as a target on (CachedImage.GetOrCreateView),
+    // so the views kept from before are looked up again.
+    private void NoteTargetUse(CachedImage image)
+    {
+        if (!image.Uses.RenderTarget && image.Backing.Format is Format.R8Unorm or Format.R8G8Unorm)
+        {
+            InvalidateLookups(image.Description.Data.Address, image.Description.Data.End);
+            image.HeapChanged?.Invoke(image);
+        }
+
+        image.Uses.RenderTarget = true;
+    }
+
     private void AcquireColorTargetCore(ResourceSlotIdentifier imageIdentifier, CachedImage image, in ImageRequest request, bool packedAttachment = false)
     {
         // A view of some layers writes those layers alone (CachedImage.LayerWriteSequence).
         var (firstLayer, layerCount) = image.Description.IsVolume ? (0u, uint.MaxValue) : (request.View.BaseLayer, request.View.LayerCount);
         SynchronizeAliases(imageIdentifier);
         MarkImageGpuWrite(image, packedAttachment, firstLayer, layerCount, by: "color");
-        image.Uses.RenderTarget = true;
+        NoteTargetUse(image);
         TraceVolumeState("color-acquire", image, request);
         var cpuWritten = RefreshFromGuest(imageIdentifier, request);
         TraceMetadataBinding(request);

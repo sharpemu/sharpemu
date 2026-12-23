@@ -122,6 +122,49 @@ public sealed unsafe partial class RenderHostDeviceTests
         return module.Build();
     }
 
+    // The one- and two-channel sRGB texture formats decode as they are read: 0x80 is 0.216 linear, so the inverting draw writes
+    // 0xC8. A device without the format reads the stored value (0x7F), and so does a texture over an image the game draws to: a
+    // target in these formats is written without the encoding.
+    [Theory]
+    [InlineData(GuestPixelFormat.Bits8Srgb, ChannelLayout.Bits8, Format.R8Srgb)]
+    [InlineData(GuestPixelFormat.Bits8_8Srgb, ChannelLayout.Bits8_8, Format.R8G8Srgb)]
+    public void NarrowSrgbTexture_DecodesWhereTheDeviceCan(GuestPixelFormat format, ChannelLayout layout, Format host)
+    {
+        if (!Ready()) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        presenter.LoadRenderingCommands();
+        var harness = presenter.Harness;
+        var vertices = harness.MapBacked(0x10000, ReadWrite);
+        harness.Write(vertices, Triangle(-1f, -1f, 3f, -1f, -1f, 3f));
+        var target = RegisterWords.Color(harness.MapBacked(0x10000, ReadWrite), Size, Size);
+        var texture = harness.MapBacked(0x10000, ReadWrite);
+        harness.Write(texture, Enumerable.Repeat((byte)0x80, 0x10000).ToArray());
+
+        RenderExecutor Executor(ulong firstProgramId, byte[] fragment, ShaderStageResources? resources) =>
+            new(presenter.RenderHost, new FixedProgramProvider((SharpEmu.Libs.Gpu.Pipelines.IShaderPipelineHost)presenter.Instance, vertices,
+                interpolationShader: fragment, vertexShader: CreatePositionVertexShader(), firstProgramId: firstProgramId) { FragmentResources = resources });
+
+        var reader = Executor(1, CreateInvertingFragment(), new ShaderStageResources(
+            FixedProgramProvider.EmptyProgram(ShaderStageKind.Pixel, 0x5F, new ShaderResourceInfo { Images = [FloatSampledImage] }),
+            new ResourceSnapshot { Images = [RegisterWords.Texture(texture, format, Size, Size)] }));
+        byte Read()
+        {
+            presenter.Run(() => reader.DrawAuto(1, Banks(target), Draw()));
+            presenter.Run(() => presenter.InvokeMethod("FlushBatchedGuestCommands"));
+            return harness.ReadImageBytes(TargetImage(presenter, target))[0];
+        }
+
+        var decodes = (_vulkan.DeviceInfo.GetFormatProperties(host).OptimalTilingFeatures & FormatFeatureFlags.SampledImageFilterLinearBit) != 0;
+        // The later draws keep the view of an earlier one.
+        for (var draw = 0; draw < 4; draw++) Assert.Equal(decodes ? 0xC8 : 0x7F, Read());
+
+        const float half = 0x80 / 255f;
+        var writer = Executor(3, SpirvFixedShaders.CreateSolidFragment(half, half, half, half), null);
+        presenter.Run(() => writer.DrawAuto(1, Banks(RegisterWords.Color(texture, Size, Size, layout: layout, type: ChannelType.Srgb)), Draw()));
+        Assert.Equal(0x7F, Read());
+        harness.Shutdown();
+    }
+
     private bool ProxiesPackedTargets()
     {
         if (!Ready()) return false;

@@ -25,9 +25,10 @@ public struct ImageRequest
     internal bool TraceMetadataCompress;
     internal bool TraceWriteCompress;
 
-    // A shader can access a color texel through an integer storage view. DCC describes the original texel.
+    // A shader can access a color texel through an integer storage view, or decode it in a narrow sRGB one. DCC describes the
+    // original texel.
     internal readonly Format ColorMetadataFormat =>
-        Role == ImageRole.StorageImage ? Description.PixelFormat : View.Format;
+        Role == ImageRole.StorageImage || View.Format is Format.R8Srgb or Format.R8G8Srgb ? Description.PixelFormat : View.Format;
 
     public ImageRequest(in ImageDescription description, in ImageViewDescription view, ImageRole role)
     {

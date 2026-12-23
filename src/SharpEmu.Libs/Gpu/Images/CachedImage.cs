@@ -967,6 +967,15 @@ public sealed unsafe partial class CachedImage : IDisposable
         normalized = requested;
         var isStorage = (normalized.Usage & ImageUsageFlags.StorageBit) != 0;
         var imageAspect = ViewFormatRules.FullAspects(image.Format);
+        // A device that cannot filter a narrow sRGB format reads the stored UNORM values. So does a view of a stencil plane, and of
+        // an image that was a color target: a target in such a format is written without the encoding a decode would undo.
+        if (normalized.Format is Format.R8Srgb or Format.R8G8Srgb &&
+            ((imageAspect & ImageAspectFlags.ColorBit) == 0 || Uses.RenderTarget ||
+             (_device.GetFormatProperties(normalized.Format).OptimalTilingFeatures & FormatFeatureFlags.SampledImageFilterLinearBit) == 0))
+        {
+            normalized = normalized with { Format = normalized.Format == Format.R8Srgb ? Format.R8Unorm : Format.R8G8Unorm };
+        }
+
         if ((imageAspect & ImageAspectFlags.DepthBit) != 0 && ViewFormatRules.IsDepthCompatible(normalized.Format))
         {
             normalized = normalized with { Format = image.Format, Aspect = ImageAspectFlags.DepthBit };
