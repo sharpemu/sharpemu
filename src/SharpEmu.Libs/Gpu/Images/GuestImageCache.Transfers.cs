@@ -720,6 +720,7 @@ public sealed unsafe partial class GuestImageCache
             return false;
         }
 
+        image.HtileClear = default;
         PopulateFromGuest(imageIdentifier, request, "refresh");
         return cpuWritten;
     }

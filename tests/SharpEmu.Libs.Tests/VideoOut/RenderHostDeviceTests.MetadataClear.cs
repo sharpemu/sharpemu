@@ -11,10 +11,12 @@ using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Rendering;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using SharpEmu.Libs.Tests.Gpu.Vulkan;
+using SharpEmu.ShaderCompiler.Resources;
 using SharpEmu.ShaderCompiler.Vulkan;
 using Silk.NET.Vulkan;
 using Xunit;
 using static SharpEmu.Libs.Tests.Gpu.Images.ImageCacheTestSupport;
+using ResourceSnapshot = SharpEmu.ShaderCompiler.Resources.ResourceSnapshot;
 
 namespace SharpEmu.Libs.Tests.VideoOut;
 
@@ -129,6 +131,58 @@ public sealed unsafe partial class RenderHostDeviceTests
             _fatal.Dispose();
             _vulkan.AssertNoValidationMessages();
         }
+    }
+
+    // The pass after a fill of the HTile of three layers renders the first one alone. A texture read through the HTile finds the clear
+    // value (0.75) in the other two and the drawn depth (0) in the first. Read without it, or where the fill did not cover every layer,
+    // each shows its memory, where passes before drew 0. The draws that read are the same before and after the fill, so they come with
+    // the views they had. A surface of one layer reads as cleared, too.
+    [Theory]
+    [InlineData(3u, true, true, (byte)64)]
+    [InlineData(3u, true, false, (byte)255)]
+    [InlineData(3u, false, true, (byte)255)]
+    [InlineData(1u, true, true, (byte)64)]
+    public void SampledDepth_ReadsTheClearOfTheLayersNoPassRendered(uint layers, bool wholeFill, bool throughHtile, byte expected)
+    {
+        if (!Ready()) return;
+        using var scene = new DepthScene(_vulkan);
+        void Pass(uint layer) => scene.Pass(scene.Depth with { DepthView = layer | (layer << 13) });
+        RenderExecutor Reader(uint layer)
+        {
+            var words = RegisterWords.Texture(scene.Surface, GuestPixelFormat.Bits32Float, Size, Size, GuestImageType.Color2DArray,
+                GuestTileMode.Depth, layers: layers, baseArray: layer);
+            words[3] = (words[3] & ~0xFFFu) | ViewFormatRules.PackDestinationSelect(4, 0, 0, 1);
+            if (throughHtile)
+            {
+                words[6] = (1u << 21) | ((uint)(scene.Depth.HtileBase >> 8) << 24);
+                words[7] = (uint)(scene.Depth.HtileBase >> 16);
+            }
+
+            return scene.Executor(CreateInvertingFragment(), 3 + 2 * layer, new ShaderStageResources(
+                FixedProgramProvider.EmptyProgram(ShaderStageKind.Pixel, 0x60 + layer, new ShaderResourceInfo { Images = [FloatSampledImage] }),
+                new ResourceSnapshot { Images = [words] }));
+        }
+
+        var readers = Enumerable.Range(0, (int)layers).Select(layer => Reader((uint)layer)).ToArray();
+        // One minus the layer's depth.
+        byte Read(uint layer)
+        {
+            scene.Presenter.Run(() => readers[layer].DrawAuto(1, Banks(scene.Target), Draw()));
+            scene.Presenter.Run(() => scene.Presenter.InvokeMethod("FlushBatchedGuestCommands"));
+            return scene.Harness.ReadImageBytes(TargetImage(scene.Presenter, scene.Target))[0];
+        }
+
+        for (uint layer = 0; layer < layers; layer++) Pass(layer);
+        // The host remembers a draw's resources at the second one and keeps their views from the third on.
+        for (uint draw = 0; draw < 3 * layers; draw++) Assert.Equal(255, Read(draw % layers));
+        scene.FillHtile(wholeFill ? layers : 1, 0xFFFFFFF0);
+        if (layers > 1) Pass(0);
+        // A direct draw asks the image.
+        var image = scene.Harness.Images.GetImage(Assert.Single(scene.Harness.ImagesInRange(scene.Surface, 0x8000)));
+        Assert.Equal(wholeFill, image.MayClearDepthBeforeSample);
+        if (layers > 1) Assert.Equal(255, Read(0));
+        Assert.Equal(expected, Read(layers - 1));
+        if (wholeFill) Assert.Equal(expected, Read(layers / 2));
     }
 
     // A pass renders the layers all its targets have. The clear it loads, from the registers or from the HTile, leaves the other layers

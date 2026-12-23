@@ -586,7 +586,10 @@ public static partial class ImageRequestBuilders
             return NullTextureResolution(shape);
         }
 
-        var request = new ImageRequest(description, view, storage ? ImageRole.StorageImage : ImageRole.Texture);
+        var request = new ImageRequest(description, view, storage ? ImageRole.StorageImage : ImageRole.Texture)
+        {
+            MetadataAddress = !storage && !shape.R128 && descriptor.MetadataCompress ? descriptor.MetadataAddress << 8 : 0,
+        };
         if (ImageClearTrace.Enabled && volume)
         {
             request.TraceTextureMetadataAddress = descriptor.MetadataAddress << 8;

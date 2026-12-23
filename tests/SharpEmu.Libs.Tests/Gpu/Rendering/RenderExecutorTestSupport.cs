@@ -593,13 +593,13 @@ internal sealed class RecordingRenderHost : IRenderHost
 
     public bool CoversMetadata(ulong address, ulong size) => MetadataHost?.CoversMetadata(address, size) ?? IsMetadata(address);
 
-    public readonly List<uint?> MetadataClearWords = [];
+    public readonly List<(uint? Word, ulong Size)> MetadataClearWords = [];
 
-    public bool ClearMetadata(ulong address, uint? word)
+    public bool ClearMetadata(ulong address, uint? word, ulong size)
     {
         Calls.Add($"clear_metadata {address:X}");
-        MetadataClearWords.Add(word);
-        return MetadataHost?.ClearMetadata(address, word) ?? ClearableMetadata.Contains(address);
+        MetadataClearWords.Add((word, size));
+        return MetadataHost?.ClearMetadata(address, word, size) ?? ClearableMetadata.Contains(address);
     }
 
     public bool ClearRewrittenHtile(ulong address, ulong size)

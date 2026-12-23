@@ -531,12 +531,14 @@ internal sealed partial class RenderRecorder
         return false;
     }
 
-    // The word the dispatch fills the buffer at the address with, where its decode knows it.
-    private static uint? FilledWord(ResolvedDispatch record, ulong address) =>
-        record.ConstantFill is { } constant && constant.Address == address ? constant.Value
-        : record.BoundedFill is { } bounded && bounded.Address == address ? bounded.Value
-        : record.ImageClear is { } clear && clear.Descriptor.Address == address ? clear.PackedClear
-        : null;
+    // The word the dispatch fills the buffer at the address with, and the bytes it fills, where its decode knows them.
+    private static (uint? Word, ulong Size) FillAt(ResolvedDispatch record, ulong address)
+    {
+        if (record.ConstantFill is { } constant && constant.Address == address) return (constant.Value, constant.Size);
+        if (record.BoundedFill is { } bounded && bounded.Address == address) return (bounded.Value, bounded.Size);
+        if (record.ImageClear is { } clear && clear.Descriptor.Address == address) return (clear.PackedClear, clear.Size);
+        return (null, 0);
+    }
 
     private bool TryClearMetadata(ResolvedDispatch record, MetadataBufferProbe[] probes, bool readsOnlyGuardStores)
     {
@@ -565,7 +567,8 @@ internal sealed partial class RenderRecorder
 
         foreach (var probe in probes)
         {
-            if (probe.Written && _host.ClearMetadata(probe.Address, FilledWord(record, probe.Address)))
+            var (word, size) = FillAt(record, probe.Address);
+            if (probe.Written && _host.ClearMetadata(probe.Address, word, size))
             {
                 return true;
             }

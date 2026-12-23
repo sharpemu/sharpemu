@@ -801,8 +801,8 @@ public sealed class RenderExecutorComputeTests : IDisposable
         };
     }
 
-    // A dispatch taken as a metadata clear hands over the word it fills with, when its decode knows it: the stencil half of an
-    // HTile clear depends on the word.
+    // A dispatch taken as a metadata clear hands over the word it fills with and the size of the fill, when its decode knows them:
+    // the stencil half of an HTile clear depends on the word, and which layers it clears on the size.
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -831,7 +831,7 @@ public sealed class RenderExecutorComputeTests : IDisposable
         };
         _executor.Dispatch(1, Banks(), 16, 1, 1, 0x41);
 
-        Assert.Equal(decoded ? 0xFFFC00F0u : null, Assert.Single(_host.MetadataClearWords));
+        Assert.Equal(decoded ? (0xFFFC00F0u, 0x1000ul) : (null, 0ul), Assert.Single(_host.MetadataClearWords));
         AssertNotDispatched();
     }
 

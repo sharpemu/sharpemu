@@ -857,9 +857,11 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         {
             case ImageRole.Texture:
                 image.DepthStorageCopies = 0;
-                if (hasData && SampleClearsDepth(image))
+                var sampled = SliceBits(request.View.BaseLayer, request.View.LayerCount);
+                image.NoteSampledLayers(sampled);
+                if (hasData && SampleClearsDepth(image, request.MetadataAddress, sampled))
                 {
-                    ClearDepthBeforeSample(image);
+                    ClearDepthBeforeSample(image, sampled);
                 }
 
                 break;
@@ -1040,6 +1042,11 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         }
 
         SynchronizeAliases(imageIdentifier);
+        if (image.HtileClear.Sequence != image.ContentSequence)
+        {
+            image.HtileClear = default;
+        }
+
         MarkImageGpuWrite(image, advanceOrder: writes, by: "depth");
         image.Uses.DepthTarget = true;
         image.DepthStorageCopies = 0;
@@ -1081,6 +1088,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             metadata.SliceCount = image.Description.Resources.Layers;
             metadata.RangeSize = Math.Max(metadata.RangeSize, request.Description.Metadata.Range.Size);
             metadata.HasStencil = request.Description.HasStencil;
+            metadata.StartsImage = request.Description.Data.Address == image.Description.Data.Address;
             ApplyMaskedHtileDepthClear(address, metadata);
             image.MetadataRegistration = metadata;
             NoteHtileRegistered(address, metadata);
@@ -1102,6 +1110,8 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         }
 
         TakeGpuOwnership(image, advanceOrder: writes);
+        image.HtileClear.Layers &= ~SliceBits(request.View.BaseLayer, request.View.LayerCount);
+        image.HtileClear.Sequence = image.ContentSequence;
     }
 
     // GFX10 packs the mips smaller than half a swizzle block into one block at the start of the chain.

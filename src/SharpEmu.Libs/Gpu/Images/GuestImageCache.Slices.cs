@@ -615,11 +615,12 @@ public sealed partial class GuestImageCache
         return image is null || (!image.Registered && !ImageDescription.IsEmptyRange(image.Description.Data)) || image.Binding.NeedsRebind;
     }
 
-    public bool CanReuseAcquiredForSlice(ResourceSlotIdentifier imageIdentifier, ulong backing)
+    public bool CanReuseAcquiredForSlice(ResourceSlotIdentifier imageIdentifier, ulong backing, ulong textureMetadata = 0)
     {
         using var held = _lock.Read();
         return _slots.TryGet(imageIdentifier) is { Registered: true, Parked: false } image && !image.DepthOwner.IsValid &&
-               !image.Binding.NeedsRebind && !image.IsCpuDirty && !image.IsBufferModified && image.Backing.Handle.Handle == backing;
+               !image.Binding.NeedsRebind && !image.IsCpuDirty && !image.IsBufferModified && image.Backing.Handle.Handle == backing &&
+               !SampleClearsDepth(image, textureMetadata);
     }
 
     public bool TryRememberedForSlice(ResourceSlotIdentifier imageIdentifier, ref ulong generation, ulong begin, ulong end)
@@ -740,9 +741,11 @@ public sealed partial class GuestImageCache
         }
 
         // A sample that would record the pending HTile clear first is the render thread's (AcquireTextureCore).
-        if (hasData && request.Role == ImageRole.Texture && SampleClearsDepth(image))
+        if (hasData && request.Role == ImageRole.Texture)
         {
-            return false;
+            var sampled = SliceBits(request.View.BaseLayer, request.View.LayerCount);
+            image.NoteSampledLayers(sampled);
+            if (SampleClearsDepth(image, request.MetadataAddress, sampled)) return false;
         }
 
         view = image.GetOrCreateView(request.View);

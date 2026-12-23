@@ -1115,7 +1115,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         var images = RequireImageCache();
         if (ImageClearTrace.Enabled) images.TraceGuestWrite("command-fill", guestAddress, size, value);
         images.TraceMetadataFill(guestAddress, size, value);
-        _ = images.ClearMetadata(guestAddress, value);
+        _ = images.ClearMetadata(guestAddress, value, size);
         var region = images.QueryRegion(guestAddress, size);
         if (!HasGpuDirtyBytes(guestAddress, size) && !region.GpuImageBytes)
         {

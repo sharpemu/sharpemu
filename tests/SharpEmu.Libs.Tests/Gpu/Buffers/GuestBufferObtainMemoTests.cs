@@ -443,7 +443,7 @@ public sealed class GuestBufferObtainMemoTests(HeadlessVulkanFixture fixture) : 
 
         public ImageRegionInfo QueryRegion(ulong address, ulong size) => default;
 
-        public bool ClearMetadata(ulong address, uint? word) => false;
+        public bool ClearMetadata(ulong address, uint? word, ulong size) => false;
 
         public bool MayOverlapMetadata(ulong address, ulong size) => false;
 

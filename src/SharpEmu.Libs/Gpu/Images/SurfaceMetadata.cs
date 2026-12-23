@@ -86,6 +86,8 @@ public sealed class SurfaceMetadata
     public bool HasDepthClearValue;
     // HTile: the surface of the last depth-target bind has a stencil plane.
     public bool HasStencil;
+    // HTile: its first slice is the first layer of the image of the last depth-target bind.
+    public bool StartsImage;
 
     internal bool MaskedDepthClear;
 

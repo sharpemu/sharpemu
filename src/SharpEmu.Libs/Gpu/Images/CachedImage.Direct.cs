@@ -39,9 +39,11 @@ public sealed unsafe partial class CachedImage
         return BackingGeneration == backingGeneration && backing.SubresourceStates is null && backing.State.RepeatsGuestStorageAccess(ImageAccessState.GuestStorageAccess, guest: true);
     }
 
-    private bool MayClearDepthBeforeSample =>
+    // Whether a sample may find a depth clear pending (GuestImageCache.SampleClearsDepth).
+    internal bool MayClearDepthBeforeSample =>
         Description.IsDepth && MetadataRegistration is { Kind: SurfaceMetadataKind.HTile, Invalidated: false } metadata &&
-        (metadata.HasDepthClearValue || metadata.MaskedDepthClear) && metadata.IsSliceClear(0);
+        (metadata.HasDepthClearValue || metadata.MaskedDepthClear) &&
+        (Description.Resources.Layers == 1 ? metadata.IsSliceClear(0) : (HtileClear.Layers & SampledLayers) != 0 && HtileClear.Sequence == ContentSequence);
 
     private bool HoldsSampledContents(int backingGeneration) =>
         !_cpuDirty && !_maybeCpuDirty && !_bufferModified && !Parked && !Binding.NeedsRebind && !DepthOwner.IsValid &&

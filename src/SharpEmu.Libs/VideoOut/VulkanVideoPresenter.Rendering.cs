@@ -2401,7 +2401,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public bool IsMetadata(ulong address) => _imageCache.IsMetadata(address);
 
-        public bool ClearMetadata(ulong address, uint? word)
+        public bool ClearMetadata(ulong address, uint? word, ulong size)
         {
             if (_worker)
             {
@@ -2409,7 +2409,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             EnsureBatchedGuestCommands();
-            return _imageCache.ClearMetadata(address, word);
+            return _imageCache.ClearMetadata(address, word, size);
         }
 
         public bool ClearRewrittenHtile(ulong address, ulong size)

@@ -25,6 +25,9 @@ public struct ImageRequest
     internal bool TraceMetadataCompress;
     internal bool TraceWriteCompress;
 
+    // The metadata (DCC or HTile) a texture is read through: its descriptor's address with compression enabled, or 0.
+    internal ulong MetadataAddress;
+
     // A shader can access a color texel through an integer storage view, or decode it in a narrow sRGB one. DCC describes the
     // original texel.
     internal readonly Format ColorMetadataFormat =>

@@ -434,8 +434,8 @@ public interface IRenderHost
     // clear of it does. A small buffer that merely starts where a surface's metadata once lived does not.
     bool CoversMetadata(ulong address, ulong size) => IsMetadata(address);
 
-    // The word is the one a fill writes, when it is known.
-    bool ClearMetadata(ulong address, uint? word = null);
+    // The word and the size are those of the fill, when they are known.
+    bool ClearMetadata(ulong address, uint? word = null, ulong size = 0);
 
     // A dispatch read and rewrote these bytes in place: a registered HTile they cover is cleared.
     bool ClearRewrittenHtile(ulong address, ulong size);

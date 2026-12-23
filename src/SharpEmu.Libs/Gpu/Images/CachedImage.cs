@@ -708,6 +708,19 @@ public sealed unsafe partial class CachedImage : IDisposable
     // source's sequence, so the alias is not copied back while neither image is written again.
     public long ContentSequence { get; set; }
 
+    // Layered depth: the layers (a bit each) the last fill of the whole HTile cleared and no pass has rendered since. They hold
+    // while ContentSequence is the one noted with them: any other write of the image ends them (GuestImageCache.SampleClearsDepth).
+    internal (ulong Htile, uint Layers, long Sequence) HtileClear;
+
+    // The layers of the views that texture reads of layered depth have had. A draw that keeps such a view asks for a pending clear of these alone.
+    internal uint SampledLayers;
+
+    // Workers share the field, and nothing changes after the first read of a view.
+    internal void NoteSampledLayers(uint layers)
+    {
+        if (Description.Resources.Layers > 1 && Description.IsDepth && (SampledLayers & layers) != layers) Interlocked.Or(ref SampledLayers, layers);
+    }
+
     public void ClearGpuModified() => _gpuModified = false;
 
     private ulong _readbackUntilFrame;

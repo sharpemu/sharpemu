@@ -95,13 +95,13 @@ public sealed partial class GuestImageCache
     }
 
     // What a remembered lookup still does on reuse: the image counts as used now. False when the
-    // image is gone, or when the texture must first take what another image drew into its memory.
-    public bool TryReuseAcquired(ResourceSlotIdentifier imageIdentifier, ulong backing)
+    // image is gone, or when the texture must first take what another image drew into its memory or a clear of its HTile.
+    public bool TryReuseAcquired(ResourceSlotIdentifier imageIdentifier, ulong backing, ulong textureMetadata = 0)
     {
         using var held = _lock.Hold();
         if (_slots.TryGet(imageIdentifier) is not { Registered: true, Parked: false } image || image.DepthOwner.IsValid ||
             image.Binding.NeedsRebind || image.IsCpuDirty || image.IsBufferModified || image.Backing.Handle.Handle != backing ||
-            HasNewerImageContents(imageIdentifier, image))
+            HasNewerImageContents(imageIdentifier, image) || SampleClearsDepth(image, textureMetadata))
         {
             return false;
         }

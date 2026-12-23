@@ -1292,7 +1292,7 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 if (stage.Repeats is { } repeats && repeats[index] >= 0) continue;
                 var texture = stage.Textures[index];
-                if (!texture.IsStorage && _imageCache.TryReuseAcquired(texture.ImageIdentifier, texture.Image.Handle)) continue;
+                if (!texture.IsStorage && _imageCache.TryReuseAcquired(texture.ImageIdentifier, texture.Image.Handle, texture.Request.MetadataAddress)) continue;
                 if (texture.MipViews.Length == 0)
                 {
                     if (_imageCache.AcquireTextureView(texture.ImageIdentifier, texture.Request).Handle != texture.View.Handle) return false;
