@@ -71,6 +71,39 @@ public sealed partial class GuestImageCacheTests
         _vulkan.AssertNoValidationMessages();
     }
 
+    // A program writes the first layer of an array through a raw integer view, and the array is read in its own format later. It
+    // starts with the layer the GPU wrote; the other layers come from guest memory.
+    [Fact]
+    public unsafe void ArrayGrowth_KeepsALayerWrittenInAnotherFormat()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(6 * 65536, ReadWrite);
+        harness.Write(address, Enumerable.Repeat((byte)0x33, 6 * 65536).ToArray());
+        var face = AsStorage(GrowthRequest(address, 1, GuestTileMode.RenderTarget));
+        var faceId = harness.Acquire(ref face);
+        harness.Worker.Run(() =>
+        {
+            var image = harness.Image(faceId);
+            var command = new CommandBuffer(harness.Scheduler.Current.Handle);
+            image.Transition(AccessFlags.TransferWriteBit, null, command);
+            var clear = new ClearColorValue { Uint32_0 = 0x77777777 };
+            var range = new ImageSubresourceRange(ImageAspectFlags.ColorBit, 0, 1, 0, 1);
+            harness.Vulkan.Vk.CmdClearColorImage(command, image.Backing.Handle, ImageLayout.General, &clear, 1, &range);
+        });
+        harness.MarkGpuWritten(faceId);
+
+        var cube = GrowthRequest(address, 6, GuestTileMode.RenderTarget);
+        cube.Description.PixelFormat = Format.B10G11R11UfloatPack32;
+        cube.Description.GuestFormat = GuestPixelFormat.Bits11_11_10Float;
+        cube.View = cube.View with { Format = Format.B10G11R11UfloatPack32 };
+        var pixels = harness.ReadImageBytes(harness.Image(harness.Acquire(ref cube)));
+        Assert.Equal(6 * 65536, pixels.Length);
+        Assert.All(pixels[..65536], value => Assert.Equal(0x77, value));
+        Assert.All(pixels[65536..], value => Assert.Equal(0x33, value));
+        harness.Shutdown();
+    }
+
     [Fact]
     public void ArrayGrowth_RejectsUnprovenLayouts()
     {

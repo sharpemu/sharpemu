@@ -956,6 +956,16 @@ public sealed partial class GuestImageCache
                 return new OverlapResolution(ResourceSlotIdentifier.Invalid);
             }
 
+            // The GPU wrote the first layers of an array through a view of another format of the same texels (the faces of a cube
+            // through a raw integer view). The whole array keeps them, as an array of the same format does below.
+            if (!exactFormat && !mergedImageIdentifier.IsValid && cached.IsGpuModified && !cachedInfo.IsBlock &&
+                requested.PixelFormat != cachedInfo.PixelFormat && ViewFormatRules.AreCompatible(cachedInfo.PixelFormat, requested.PixelFormat) &&
+                requested.Type == cachedInfo.Type && SameExtent(requested.Extent, cachedInfo.Extent) &&
+                requested.Resources.Levels == cachedInfo.Resources.Levels && requested.Resources.Layers > cachedInfo.Resources.Layers)
+            {
+                return new OverlapResolution(GrowImage(requested, cachedImageIdentifier));
+            }
+
             if (requested.PixelFormat != cachedInfo.PixelFormat || requested.Data.Size <= cachedInfo.Data.Size)
             {
                 var resultImageIdentifier = mergedImageIdentifier.IsValid ? mergedImageIdentifier : cachedImageIdentifier;
