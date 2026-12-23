@@ -11,7 +11,6 @@ public static class LiveComparison
     public const string NoSliceStores = "no_stores";
     public const string NoCopyMirror = "no_copy_mirror";
     public const string NoTicketsPastWaits = "no_past_waits";
-    public const string FourWorkers = "workers4";
     public const string NormalPriority = "priority";
     public const string NoDirectPackets = "no_direct_packets";
     public const string NoDirectTables = "no_direct_tables";
@@ -20,7 +19,7 @@ public static class LiveComparison
     private const int SettleMilliseconds = 1000;
 
     private static readonly string[] _known =
-        [ShortNap, NoSliceStores, NoCopyMirror, NoTicketsPastWaits, FourWorkers, NormalPriority, NoDirectPackets, NoDirectTables];
+        [ShortNap, NoSliceStores, NoCopyMirror, NoTicketsPastWaits, NormalPriority, NoDirectPackets, NoDirectTables];
     private static readonly string[] _variants = Parse(Environment.GetEnvironmentVariable("SHARPEMU_COMPARE"));
     public static readonly bool Enabled = _variants.Length != 0;
 
