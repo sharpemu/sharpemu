@@ -82,6 +82,65 @@ public sealed class ComputePrewarmTranslationCacheTests : IDisposable
         Assert.Single(CacheEntries());
     }
 
+    [Fact]
+    public void ASessionTakesThePreparedProgramOnce()
+    {
+        var (record, code) = RecordedComputeProgram();
+        TranslationDiskCache.UseGameFolder(Path.Combine(_directory, "translations"), "test-stamp");
+        using var list = ShaderPrewarmList.Open(_directory) ?? throw new InvalidOperationException("The list did not reopen.");
+        Assert.True(ShaderProgramCache.TryCompilePrewarm(record, code, new FakeShaderCompiler(Translate), false, true, false,
+            out _, out _, out var error, prepared: list.Prepared), error);
+        Assert.Equal(1, list.Prepared.Count);
+        Session(list);
+
+        Assert.Equal(0, list.Prepared.Count);
+        Assert.Equal(0, list.Prepared.RetainedBytes);
+        Assert.Single(CacheEntries());
+        Session(list);
+        Assert.Single(CacheEntries());
+    }
+
+    [Fact]
+    public void ProgramsPastTheByteLimitAreNotKept()
+    {
+        var (record, code) = RecordedComputeProgram();
+        TranslationDiskCache.UseGameFolder(Path.Combine(_directory, "translations"), "test-stamp");
+        var prepared = new PreparedComputePrograms(retainedByteLimit: 1);
+
+        Assert.True(ShaderProgramCache.TryCompilePrewarm(record, code, new FakeShaderCompiler(Translate), false, true, false,
+            out _, out _, out var error, prepared: prepared), error);
+
+        Assert.Equal(0, prepared.Count);
+        Assert.Equal(0, prepared.RetainedBytes);
+    }
+
+    [Fact]
+    public void ASessionWithOtherThreadCountsLeavesThePreparedProgram()
+    {
+        var (record, code) = RecordedComputeProgram();
+        TranslationDiskCache.UseGameFolder(Path.Combine(_directory, "translations"), "test-stamp");
+        using var list = ShaderPrewarmList.Open(_directory) ?? throw new InvalidOperationException("The list did not reopen.");
+        Assert.True(ShaderProgramCache.TryCompilePrewarm(record, code, new FakeShaderCompiler(Translate), false, true, false,
+            out _, out _, out var error, prepared: list.Prepared), error);
+
+        Session(list, threadsX: 32);
+
+        Assert.Equal(1, list.Prepared.Count);
+        Assert.Equal(2, CacheEntries().Length);
+    }
+
+    private static void Session(ShaderPrewarmList list, uint threadsX = 64)
+    {
+        var guest = new PipelineTestGuest(Translate);
+        guest.Host.ShaderPrewarm = list;
+        guest.RegisterProgram(CodeAddress, HeaderAddress, PipelineTestGuest.FormatLoadProgram);
+        var cursor = 0u;
+        guest.Programs.GetOrCompile(
+            guest.Source(CodeAddress, ShaderStage.Compute,
+                PipelineTestGuest.BufferDescriptor(BufferAddress, 4, 64, BufferDescriptorWords.Format32UInt)),
+            PipelineTestGuest.ComputeOptions(threadsX: threadsX), ref cursor, out _);
+    }
+
     private const ulong LinkedCaller = PipelineTestGuest.MemoryBase + 0x1000;
     private const ulong LinkedTable = PipelineTestGuest.MemoryBase + 0x10000;
     private const ulong LinkedCallee = PipelineTestGuest.MemoryBase + 0x20000;

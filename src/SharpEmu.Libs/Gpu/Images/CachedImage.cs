@@ -165,6 +165,12 @@ public sealed unsafe partial class CachedImage : IDisposable
         Description = description;
         Description.Validate();
         _cpuDirty = !ImageDescription.IsEmptyRange(Description.Data) && Description.Metadata.Compression == DisplayCompression.Uncompressed;
+        if (HoldsSeparateLayers(Description))
+        {
+            DirtyLayers = new LayerSet(Description.Resources.Layers);
+            UnwatchedLayers = new LayerSet(Description.Resources.Layers);
+        }
+
         if (Description.PixelFormat == Format.Undefined)
         {
             return;
@@ -485,6 +491,7 @@ public sealed unsafe partial class CachedImage : IDisposable
             _cpuDirty = true;
             _maybeCpuDirty = false;
             _maybeHashValid = false;
+            DirtyLayers?.Clear();
         }
         else if (GuestRangeOverlap.Pages(held.Address, held.Size, address, size))
         {
@@ -494,6 +501,8 @@ public sealed unsafe partial class CachedImage : IDisposable
             {
                 _maybeCpuDirty = true;
             }
+
+            DirtyLayers?.Clear();
         }
         else
         {
@@ -516,6 +525,7 @@ public sealed unsafe partial class CachedImage : IDisposable
             _maybeCpuDirty = true;
         }
 
+        DirtyLayers?.Clear();
         HeapChanged?.Invoke(this);
     }
 
@@ -555,6 +565,7 @@ public sealed unsafe partial class CachedImage : IDisposable
         _cpuDirty = false;
         _maybeCpuDirty = false;
         _maybeHashValid = false;
+        DirtyLayers?.Clear();
         LastCpuWriteAddress = 0;
         LastCpuWriteSize = 0;
     }

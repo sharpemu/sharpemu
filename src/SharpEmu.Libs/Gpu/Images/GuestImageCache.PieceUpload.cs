@@ -8,11 +8,12 @@ using Silk.NET.Vulkan;
 
 namespace SharpEmu.Libs.Gpu.Images;
 
-// Large layered textures are pools the game streams into one slot at a time. One CPU write
-// makes the whole image dirty, and re-uploading a 256-layer BC3 array (~350 MB) cost
-// ~570 ms of GPU detiling from host memory in Demon's Souls. Each (level, layer) piece's
-// guest bytes are hashed before an upload, so a later refresh transfers only the pieces
-// whose bytes changed.
+// Large layered textures are pools the game streams into one slot at a time, and re-uploading a
+// 256-layer BC3 array (~350 MB) cost ~570 ms of GPU detiling from host memory in Demon's Souls.
+// Writes to an array whose layers are whole pages are tracked per layer (GuestImageCache.Layers).
+// For the others one CPU write makes the whole image dirty: each (level, layer) piece's guest
+// bytes are hashed before an upload, so a later refresh transfers only the pieces whose bytes
+// changed.
 public sealed partial class GuestImageCache
 {
     private const ulong PieceHashMinimumImageSize = 16UL << 20;
@@ -26,7 +27,7 @@ public sealed partial class GuestImageCache
     {
         ref readonly var info = ref image.Description;
         if (request.Role is not (ImageRole.Texture or ImageRole.StorageImage) || image.DepthOwner.IsValid || info.IsVolume || info.IsDepth ||
-            info.Data.Size < PieceHashMinimumImageSize)
+            image.TracksLayers || info.Data.Size < PieceHashMinimumImageSize)
         {
             return null;
         }

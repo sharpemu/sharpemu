@@ -860,6 +860,18 @@ public sealed unsafe class GpuTiler : IDisposable
 
     public TilerBufferSpan GetScratchBuffer(ulong size) => AllocateScratch((size + 3) & ~3UL);
 
+    public TilerBufferSpan GetZeroBuffer(ulong size)
+    {
+        var scratch = GetScratchBuffer(size);
+        _scheduler.EndRendering();
+        var command = new CommandBuffer(_scheduler.Current.Handle);
+        var barrier = Barrier(scratch.Buffer, scratch.Offset, scratch.Size, AccessFlags.MemoryWriteBit | AccessFlags.HostWriteBit, AccessFlags.TransferWriteBit);
+        VulkanSynchronization.PipelineBarrier(_device.Vk, command, PipelineStageFlags.AllCommandsBit | PipelineStageFlags.HostBit, PipelineStageFlags.TransferBit,
+            0, 0, null, 1, &barrier, 0, null, BarrierSource.Tiler);
+        _device.Vk.CmdFillBuffer(command, scratch.Buffer, scratch.Offset, scratch.Size, 0);
+        return scratch;
+    }
+
     private StorageBinding BindStorage(TilerBufferSpan buffer, ulong size)
     {
         var alignment = StorageAlignment;

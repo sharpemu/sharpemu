@@ -45,6 +45,7 @@ public static partial class AmprExports
     private const uint WriteAddressRecordType = 3;
     private static readonly ConcurrentDictionary<ulong, CommandBufferState> _commandBuffers = new();
     private static readonly ConcurrentDictionary<ulong, ulong> _commandBufferAliases = new();
+    private static readonly ConcurrentDictionary<ulong, ulong> _aliasedBuffers = new();
     private static readonly bool _traceAmpr =
         string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_LOG_AMPR"), "1", StringComparison.Ordinal);
     private static readonly bool _traceAmprReads =
@@ -1460,17 +1461,19 @@ public static partial class AmprExports
 
     private static void RegisterCommandBufferAlias(ulong commandBuffer, ulong buffer)
     {
-        foreach (var alias in _commandBufferAliases)
-        {
-            if (alias.Value == commandBuffer)
-            {
-                _commandBufferAliases.TryRemove(alias.Key, out _);
-            }
-        }
-
+        RemoveAliasOf(commandBuffer);
         if (buffer != 0 && buffer != commandBuffer)
         {
             _commandBufferAliases[buffer] = commandBuffer;
+            _aliasedBuffers[commandBuffer] = buffer;
+        }
+    }
+
+    private static void RemoveAliasOf(ulong commandBuffer)
+    {
+        if (_aliasedBuffers.TryRemove(commandBuffer, out var buffer))
+        {
+            _commandBufferAliases.TryRemove(new KeyValuePair<ulong, ulong>(buffer, commandBuffer));
         }
     }
 
@@ -1490,12 +1493,10 @@ public static partial class AmprExports
     private static void RemoveCommandBufferState(ulong commandBuffer)
     {
         _commandBuffers.TryRemove(commandBuffer, out _);
-        foreach (var alias in _commandBufferAliases)
+        RemoveAliasOf(commandBuffer);
+        if (_commandBufferAliases.TryRemove(commandBuffer, out var owner))
         {
-            if (alias.Key == commandBuffer || alias.Value == commandBuffer)
-            {
-                _commandBufferAliases.TryRemove(alias.Key, out _);
-            }
+            _aliasedBuffers.TryRemove(new KeyValuePair<ulong, ulong>(owner, commandBuffer));
         }
     }
 
@@ -2073,6 +2074,11 @@ public static partial class AmprExports
 
     private static void TryPreindexApp0()
     {
+        if (AmprFileRegistry.IsApp0Indexed)
+        {
+            return;
+        }
+
         var app0Root = KernelMemoryCompatExports.ResolveGuestPath("$/");
         if (!string.IsNullOrEmpty(app0Root))
         {

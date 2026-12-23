@@ -444,6 +444,8 @@ internal sealed partial class ShaderPrewarmList : IDisposable
 
     private string _loadedCoverage = string.Empty;
 
+    public PreparedComputePrograms Prepared { get; } = new();
+
     public int LoadedComputeCount => _loadedComputes.Count;
     public int LoadedPixelCount => _loadedPixels.Count;
     public int LoadedPipelineCount => _loadedGraphics.Count;
