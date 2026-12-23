@@ -833,9 +833,13 @@ public sealed partial class GuestImageCache
 
     public bool IsMetadataCleared(ulong address, uint slice) => IsMetadataCleared(address, slice, out _);
 
-    // The stencil memory and depth fields of an HTile word: 0 reads as the clear value.
+    // The stencil memory and depth fields of an HTile word: 0 reads as the clear value. So does a depth field of 13, an expanded tile
+    // that holds the clear value. 15 is an expanded tile, which shows the depth in memory, and the others are the plane counts of a
+    // compressed one.
     private const uint HtileStencilField = 0x300;
     private const uint HtileDepthField = 0xF;
+
+    private static bool HtileReadsAsClear(uint word) => (word & HtileDepthField) is 0 or 13;
 
     private static uint SliceBits(uint first, uint count) =>
         first >= 32 ? 0 : (uint)(((1UL << (int)Math.Min(count, 32)) - 1) << (int)first);
@@ -989,6 +993,7 @@ public sealed partial class GuestImageCache
 
     // A broad clear applies to CMask, FMask and HTile; DCC needs a validated fill value. The word of the fill, when known, says
     // whether an HTile clear covers the stencil, and with the size which layers a sample finds cleared (NoteLayeredHtileClear).
+    // An HTile fill with another word than a cleared one is no clear but a store like any other, and ends the clears it covers.
     public bool ClearMetadata(ulong address, uint? word = null, ulong size = 0)
     {
         if (SubmissionScheduler.ReadOnlyThread)
@@ -1004,13 +1009,39 @@ public sealed partial class GuestImageCache
             return false;
         }
 
+        if (found.Kind == SurfaceMetadataKind.HTile && word is { } stored && !HtileReadsAsClear(stored))
+        {
+            EndHtileClears(address, size, stored, found);
+            return false;
+        }
+
         _maskedHtileDepthClears.Remove(address);
         found.MaskedDepthClear = false;
         found.ClearMask = uint.MaxValue;
         if (word is { } value && (value & HtileStencilField) == 0) found.StencilClearMask = uint.MaxValue;
-        if (word is { } cleared && (cleared & HtileDepthField) == 0) NoteLayeredHtileClear(address, size, found);
+        if (word is { } cleared && HtileReadsAsClear(cleared)) NoteLayeredHtileClear(address, size, found);
         NoteMetadataChange(address, clearOnly: true);
         return true;
+    }
+
+    // The slices a fill covers whole show the depth they hold from now on: neither a bind nor a sample clears them, and their words
+    // are the guest's. The stencil field of the word still decides about their stencil.
+    private void EndHtileClears(ulong address, ulong size, uint word, SurfaceMetadata metadata)
+    {
+        var slices = metadata.StaleSliceSize != 0 ? size / metadata.StaleSliceSize : size >= metadata.RangeSize ? metadata.SliceCount : 0;
+        if (slices == 0) return;
+        for (uint slice = 0; slice < Math.Min(slices, metadata.SliceCount); slice++)
+        {
+            metadata.SetSliceClear(slice, false);
+        }
+
+        var covered = SliceBits(0, (uint)Math.Min(slices, 32));
+        metadata.ClearStale(covered);
+        metadata.StencilClearMask = (word & HtileStencilField) == 0 ? metadata.StencilClearMask | covered : metadata.StencilClearMask & ~covered;
+        _maskedHtileDepthClears.Remove(address);
+        metadata.MaskedDepthClear = false;
+        if (_slots.TryGet(metadata.StaleImage) is { } image && image.HtileClear.Htile == address) image.HtileClear.Layers &= ~covered;
+        NoteMetadataChange(address, clearOnly: true);
     }
 
     // The registration's clear bits are not exact per layer: a fill of one slice sets them all, and a pass over a layer through the

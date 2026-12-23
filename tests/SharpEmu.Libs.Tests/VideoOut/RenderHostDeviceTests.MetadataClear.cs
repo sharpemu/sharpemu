@@ -136,13 +136,14 @@ public sealed unsafe partial class RenderHostDeviceTests
     // The pass after a fill of the HTile of three layers renders the first one alone. A texture read through the HTile finds the clear
     // value (0.75) in the other two and the drawn depth (0) in the first. Read without it, or where the fill did not cover every layer,
     // each shows its memory, where passes before drew 0. The draws that read are the same before and after the fill, so they come with
-    // the views they had. A surface of one layer reads as cleared, too.
+    // the views they had. A surface of one layer reads as cleared, too. A later fill with expanded words ends the clear.
     [Theory]
-    [InlineData(3u, true, true, (byte)64)]
-    [InlineData(3u, true, false, (byte)255)]
-    [InlineData(3u, false, true, (byte)255)]
-    [InlineData(1u, true, true, (byte)64)]
-    public void SampledDepth_ReadsTheClearOfTheLayersNoPassRendered(uint layers, bool wholeFill, bool throughHtile, byte expected)
+    [InlineData(3u, true, true, false, (byte)64)]
+    [InlineData(3u, true, false, false, (byte)255)]
+    [InlineData(3u, false, true, false, (byte)255)]
+    [InlineData(1u, true, true, false, (byte)64)]
+    [InlineData(3u, true, true, true, (byte)255)]
+    public void SampledDepth_ReadsTheClearOfTheLayersNoPassRendered(uint layers, bool wholeFill, bool throughHtile, bool expanded, byte expected)
     {
         if (!Ready()) return;
         using var scene = new DepthScene(_vulkan);
@@ -176,10 +177,11 @@ public sealed unsafe partial class RenderHostDeviceTests
         // The host remembers a draw's resources at the second one and keeps their views from the third on.
         for (uint draw = 0; draw < 3 * layers; draw++) Assert.Equal(255, Read(draw % layers));
         scene.FillHtile(wholeFill ? layers : 1, 0xFFFFFFF0);
+        if (expanded) scene.FillHtile(layers, uint.MaxValue);
         if (layers > 1) Pass(0);
         // A direct draw asks the image.
         var image = scene.Harness.Images.GetImage(Assert.Single(scene.Harness.ImagesInRange(scene.Surface, 0x8000)));
-        Assert.Equal(wholeFill, image.MayClearDepthBeforeSample);
+        Assert.Equal(wholeFill && !expanded, image.MayClearDepthBeforeSample);
         if (layers > 1) Assert.Equal(255, Read(0));
         Assert.Equal(expected, Read(layers - 1));
         if (wholeFill) Assert.Equal(expected, Read(layers / 2));
@@ -198,6 +200,28 @@ public sealed unsafe partial class RenderHostDeviceTests
         if (!throughHtile) depth = depth with { ZInfo = depth.ZInfo & ~(1u << 29), HtileBase = 0, RenderControl = 1 };
         scene.Pass(depth);
         scene.AssertLayers(depth, texel => Assert.NotEqual(0.25f, texel), texel => Assert.Equal(0.25f, texel));
+    }
+
+    // The words of an HTile fill say whether it clears the depth: a depth field (ZMASK, bits 3:0) of 0 is a cleared tile, 13 an expanded
+    // one that holds the clear value (0.75 here). A fill with expanded words (15), with or without stencil, keeps what a pass drew (0)
+    // and the memory of a layer no pass rendered (0.25). A layer the fill does not reach still loads the clear a new surface starts with.
+    [Theory]
+    [InlineData(0xFFFFFFFFu, 2u, 0f, 0.25f)]
+    [InlineData(0xFFFFF30Fu, 2u, 0f, 0.25f)]
+    [InlineData(0xFFFFFFFFu, 1u, 0f, 0.75f)]
+    [InlineData(0xFFFFFFF0u, 2u, 0.75f, 0.75f)]
+    [InlineData(0xFFFFFFFDu, 2u, 0.75f, 0.75f)]
+    public void AnHtileFill_ClearsTheDepthOnlyWithWordsThatReadAsClear(uint word, uint layers, float first, float second)
+    {
+        if (!Ready()) return;
+        using var scene = new DepthScene(_vulkan);
+        // The color target has one layer, so this pass over a view of both renders the first.
+        scene.Pass(scene.Depth with { DepthView = 1u << 13 });
+        scene.FillHtile(layers, word);
+        var tests = scene.Depth with { DepthControl = scene.Depth.DepthControl & ~4u };
+        scene.Pass(tests);
+        scene.Pass(tests with { DepthView = 1 | (1u << 13) });
+        scene.AssertLayers(scene.Depth with { DepthView = 1u << 13 }, texel => Assert.Equal(first, texel), texel => Assert.Equal(second, texel));
     }
 
     // An HTile that holds stencil clears each plane by its own field of the words. After a fill whose stencil field (bits 9:8) is 0

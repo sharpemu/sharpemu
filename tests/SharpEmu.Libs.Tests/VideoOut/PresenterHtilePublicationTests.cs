@@ -184,10 +184,12 @@ public sealed class PresenterHtilePublicationTests : IClassFixture<HeadlessVulka
         presenter.Harness.Shutdown();
     }
 
-    // The staleness is the host's alone: a guest fill of the HTile after the writing bind (a metadata clear) is what a read
-    // finds, and nothing is generated over it.
-    [Fact]
-    public void AGuestFill_OfTheHtileAfterAWritingBind_EndsItsStaleness()
+    // The staleness is the host's alone: a guest fill of the HTile after the writing bind (a metadata clear, or expanded words) is
+    // what a read finds, and nothing is generated over it.
+    [Theory]
+    [InlineData(0xFFFFFFF0u)]
+    [InlineData(0xFFFFFFFFu)]
+    public void AGuestFill_OfTheHtileAfterAWritingBind_EndsItsStaleness(uint word)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var presenter = new PresenterUnderTest(_vulkan);
@@ -197,14 +199,14 @@ public sealed class PresenterHtilePublicationTests : IClassFixture<HeadlessVulka
             var attachment = Bind(presenter, depth, address, htile, writes: true);
             _ = presenter.RenderHost.AcquireDepthAttachment(in attachment);
             Assert.True(presenter.Harness.Images.HasStaleHtile(htile, HtileBytes));
-            presenter.Harness.Cache.FillBuffer(htile, HtileBytes, 0xFFFFFFF0u, isGds: false);
+            presenter.Harness.Cache.FillBuffer(htile, HtileBytes, word, isGds: false);
             Assert.False(presenter.Harness.Images.HasStaleHtile(htile, HtileBytes));
             presenter.Harness.Images.PublishImagesUnderRawRead(htile, HtileBytes);
         });
 
         var words = ReadHtile(presenter, htile);
-        Assert.Equal(0xFFFFFFF0u, Word(words, 3, 0));
-        Assert.Equal(0xFFFFFFF0u, Word(words, 1, 1));
+        Assert.Equal(word, Word(words, 3, 0));
+        Assert.Equal(word, Word(words, 1, 1));
         presenter.Harness.Shutdown();
     }
 

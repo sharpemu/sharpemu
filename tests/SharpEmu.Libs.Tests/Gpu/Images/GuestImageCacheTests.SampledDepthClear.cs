@@ -118,7 +118,8 @@ public sealed partial class GuestImageCacheTests
     }
 
     // The word of the last HTile fill decides whether its clear covers the stencil (bits 9:8 are 0), an unknown word does not, and
-    // the stencil half ends slice by slice, apart from the depth half. A masked clear covers it when it writes that field.
+    // the stencil half ends slice by slice, apart from the depth half. A masked clear covers it when it writes that field. A fill that
+    // expands the depth is no clear of the metadata, whatever it does to the stencil.
     [Fact]
     public void AnHtileClearKeepsItsStencilHalfApart()
     {
@@ -142,6 +143,10 @@ public sealed partial class GuestImageCacheTests
         Assert.True(images.ClearMetadata(layered, 0));
         Assert.True(images.ClearMetadata(layered));
         Assert.False(images.IsStencilClearPending(layered, 2));
+        Assert.True(images.IsMetadataCleared(layered, 2));
+        Assert.False(images.ClearMetadata(layered, 0xFFFFF00F, depth.Description.Metadata.Range.Size));
+        Assert.False(images.IsMetadataCleared(layered, 2));
+        Assert.True(images.IsStencilClearPending(layered, 2));
 
         var single = address + 0x18000;
         var one = HtileDepth(address + 0x8000, single, 1);
