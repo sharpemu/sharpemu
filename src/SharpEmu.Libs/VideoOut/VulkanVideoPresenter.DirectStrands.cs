@@ -1,0 +1,925 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using SharpEmu.HLE.Diagnostics;
+using SharpEmu.Libs.Diagnostics;
+using SharpEmu.Libs.Gpu.Buffers;
+using SharpEmu.Libs.Gpu.Direct;
+using SharpEmu.Libs.Gpu.GpuCommands;
+using SharpEmu.Libs.Gpu.Images;
+using SharpEmu.Libs.Gpu.Pipelines;
+using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.Libs.Gpu.Scheduling;
+using SharpEmu.Libs.Gpu.Vulkan;
+using SharpEmu.ShaderCompiler.Resources;
+using Silk.NET.Vulkan;
+
+namespace SharpEmu.Libs.VideoOut;
+
+internal static unsafe partial class VulkanVideoPresenter
+{
+    private enum StrandHole
+    {
+        None,
+        Recipe,
+        Depth,
+        Samples,
+        PushSet,
+        Sets,
+        Arguments,
+        Indices,
+        Table,
+        Short,
+        Count,
+    }
+
+    private enum StrandMiss
+    {
+        Recipe,
+        Sets,
+        Targets,
+        Buffers,
+        Indices,
+        Images,
+        Unstable,
+        Passed,
+        Count,
+    }
+
+    private struct StrandBuffer
+    {
+        public Vector128<uint> Key;
+        public Vector128<uint> Record;
+        public int Slot;
+        public int Uses;
+        public short Draw;
+        public short Index;
+        public bool Pixel;
+    }
+
+    private struct StrandUse
+    {
+        public nint Target;
+        public int Next;
+    }
+
+    private struct StrandRecipe
+    {
+        public object Recipe;
+        public DirectVariant Variant;
+        public ulong VertexSet;
+        public ulong PixelSet;
+    }
+
+    private struct StrandIndices
+    {
+        public GpuBuffer Buffer;
+        public ulong Begin;
+        public ulong End;
+    }
+
+    private struct StrandPiece
+    {
+        public CommandBuffer Commands;
+        public int First;
+        public int Draws;
+        public int Records;
+        public int Lead;
+        public int Targets;
+        public uint DepthCountControl;
+        public ImageAspectFlags DepthWritten;
+        public ImageAspectFlags SampledDepth;
+        public bool Stores;
+        public int FirstBuffer;
+        public int EndBuffer;
+        public int FirstRecipe;
+        public int EndRecipe;
+        public int FirstIndices;
+        public int EndIndices;
+    }
+
+    private readonly struct StrandSlab(GpuBuffer buffer, byte* memory, ulong address)
+    {
+        public readonly GpuBuffer Buffer = buffer;
+        public readonly byte* Memory = memory;
+        public readonly ulong Address = address;
+    }
+
+    private sealed class StrandStore
+    {
+        internal const ulong Held = ulong.MaxValue;
+        internal readonly List<CommandBuffer> Commands = new();
+        internal readonly List<StrandSlab> Slabs = new();
+        internal ulong Tick;
+    }
+
+    private sealed class RecordedStrand
+    {
+        internal readonly StrandPiece[] Pieces = new StrandPiece[DirectStrand.Draws];
+        internal StrandBuffer[] Buffers = new StrandBuffer[1024];
+        internal StrandUse[] Uses = new StrandUse[2048];
+        internal StrandRecipe[] Recipes = new StrandRecipe[DirectStrand.Draws];
+        internal StrandIndices[] Indices = new StrandIndices[DirectStrand.Draws];
+        internal StrandStore Store = null!;
+        internal ConcurrentQueue<RecordedStrand> Owner = null!;
+        internal int PieceCount;
+        internal int BufferCount;
+        internal int UseCount;
+        internal int RecipeCount;
+        internal int IndexCount;
+        internal int Next;
+        internal ulong Tick;
+
+        internal void Reset(StrandStore store, ConcurrentQueue<RecordedStrand> owner)
+        {
+            Store = store;
+            Owner = owner;
+            PieceCount = 0;
+            BufferCount = 0;
+            UseCount = 0;
+            RecipeCount = 0;
+            IndexCount = 0;
+            Next = 0;
+            Tick = 0;
+        }
+
+        internal void Release()
+        {
+            Array.Clear(Recipes, 0, RecipeCount);
+            Array.Clear(Indices, 0, IndexCount);
+            Volatile.Write(ref Store.Tick, Tick);
+            Owner.Enqueue(this);
+        }
+    }
+
+    private sealed partial class Presenter
+    {
+        private readonly ConcurrentQueue<RecordingHost.StrandRecorder> _strandRecorders = new();
+
+        private bool RecordsStrands => _supportsSecondaryScopes && _workers is not null;
+
+        internal RenderingFlags ScopeContents => RecordsStrands ? RenderingFlags.ContentsSecondaryCommandBuffersBit | RenderingFlags.ContentsInlineBitKhr : 0;
+
+        public bool RecordsDirectStrands => RecordsStrands && !_deviceLost && !LiveComparison.IsActive(LiveComparison.NoDirectStrands);
+
+        public void DispatchDirectStrand(DirectStrand strand) => _workers!.Dispatch(strand);
+
+        public bool ReleaseDirectStrands(DirectBatch batch) => Recording.ReleaseStrands(batch);
+
+        internal uint* DirectBufferTable => Recording.DirectBufferTable;
+
+        internal uint GraphicsQueueFamily => _queueFamilyIndex;
+
+        internal RecordingHost.StrandRecorder CreateStrandRecorder(RecordingHost host)
+        {
+            var recorder = new RecordingHost.StrandRecorder(host);
+            _strandRecorders.Enqueue(recorder);
+            return recorder;
+        }
+
+        private void DisposeDirect()
+        {
+            while (_strandRecorders.TryDequeue(out var recorder)) recorder.Dispose();
+            _recording?.DisposeDirect();
+            _directMemory?.Dispose();
+            _directMemory = null;
+        }
+    }
+
+    private sealed partial class RecordingHost
+    {
+        private const double StrandWaitMicroseconds = 300;
+        private const int StrandImagePasses = 4;
+
+        private static readonly ThreadCounter[] _strandHoles = NewThreadCounters((int)StrandHole.Count);
+        private static readonly ThreadCounter[] _strandMisses = NewThreadCounters((int)StrandMiss.Count);
+        private StrandRecorder? _strandRecorder;
+
+        internal uint* DirectBufferTable => (uint*)_directBuffers;
+
+        internal void RecordStrand(DirectStrand strand) => (_strandRecorder ??= _presenter.CreateStrandRecorder(this)).Record(strand);
+
+        internal bool ReleaseStrands(DirectBatch batch)
+        {
+            var reusable = true;
+            var strands = batch.Strands;
+            for (var index = 0; index < strands.Length; index++)
+            {
+                if (strands[index] is not { } strand) continue;
+                strands[index] = null;
+                if (strand.TryTake()) continue;
+                if (strand.TryAbandon())
+                {
+                    reusable = false;
+                    continue;
+                }
+
+                if (strand.Record is RecordedStrand record) record.Release();
+            }
+
+            return reusable;
+        }
+
+        private RecordedStrand? FindStrand(DirectBatch batch, int index)
+        {
+            if (batch.Strands[index / DirectStrand.Draws] is not { } strand) return null;
+            if (strand.TryTake()) return null;
+            if (strand.IsRunning)
+            {
+                if (index != strand.Begin) return null;
+                var limit = Stopwatch.GetTimestamp() + (long)(StrandWaitMicroseconds * Stopwatch.Frequency / 1e6);
+                while (strand.IsRunning && Stopwatch.GetTimestamp() < limit) Thread.SpinWait(8);
+            }
+
+            return strand.Record as RecordedStrand;
+        }
+
+        private bool TrySpliceNext(DirectBatch batch, RecordedStrand strand, ref int index, ref int records)
+        {
+            while (strand.Next < strand.PieceCount)
+            {
+                ref var piece = ref strand.Pieces[strand.Next];
+                if (piece.First > index) return false;
+                strand.Next++;
+                if (piece.First < index)
+                {
+                    MissStrand(StrandMiss.Passed);
+                    continue;
+                }
+
+                if (!TrySplice(batch, strand, ref piece)) return false;
+                index += piece.Draws;
+                records += piece.Records;
+                DirectDrawTally.Spliced.Add(piece.Draws);
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool MissStrand(StrandMiss reason)
+        {
+            _strandMisses[(int)reason].Increment();
+            return false;
+        }
+
+        private bool MissSplice(StrandMiss reason, DirectVariant lead, bool opening)
+        {
+            AbandonDirect(lead, opening);
+            return MissStrand(reason);
+        }
+
+        private bool TrySplice(DirectBatch batch, RecordedStrand strand, ref StrandPiece piece)
+        {
+            var recipes = strand.Recipes.AsSpan(piece.FirstRecipe, piece.EndRecipe - piece.FirstRecipe);
+            foreach (ref readonly var used in recipes)
+            {
+                if (!ReferenceEquals(used.Variant.Recipe, used.Recipe)) return MissStrand(StrandMiss.Recipe);
+            }
+
+            if (!KeepsStrandSets(recipes)) return MissStrand(StrandMiss.Sets);
+            var tick = _scheduler.CurrentTick;
+            var lead = batch.Draws[piece.Lead].Variant;
+            var leading = Unsafe.As<DirectRecipe>(lead.Recipe!);
+            var opening = !(_renderingActive && OpenDirectTargets() == piece.Targets && (piece.DepthWritten & ~_scopeDepthWrites) == 0);
+            if (opening && !TryAcquireDirectTargets(leading, lead)) return MissStrand(StrandMiss.Targets);
+            var validated = false;
+            var passes = 0;
+            for (var attempt = 0; ; attempt++)
+            {
+                if (attempt == DirectAttempts || passes == StrandImagePasses) return MissSplice(StrandMiss.Unstable, lead, opening);
+                var epoch = _directTransientEpoch;
+                var proven = TryProveStrandBuffers(batch, strand, in piece);
+                var indexed = proven && TryProveStrandIndices(strand, in piece);
+                if (_directUploads)
+                {
+                    _directUploads = false;
+                    _bufferCache.EndUploadBatch();
+                }
+
+                if (!indexed) return MissSplice(proven ? StrandMiss.Indices : StrandMiss.Buffers, lead, opening);
+                if (_directSlow)
+                {
+                    RefreshDirectEpochs();
+                    if (_directTransientEpoch != epoch) continue;
+                }
+
+                passes++;
+                var settled = true;
+                foreach (ref readonly var used in recipes)
+                {
+                    var recipe = Unsafe.As<DirectRecipe>(used.Recipe);
+                    var first = opening && !validated && ReferenceEquals(recipe, leading);
+                    if (!first && (DirectImagesHold(recipe) || DirectImagesReady(recipe))) continue;
+                    if (!ValidateDirectImages(recipe, used.Variant, opening)) return MissSplice(StrandMiss.Images, lead, opening);
+                    validated |= first;
+                    settled = false;
+                    RefreshDirectEpochs();
+                    NoteDirectImages(recipe);
+                }
+
+                if (settled) break;
+            }
+
+            SetOcclusionCounting(piece.DepthCountControl);
+            if (piece.Stores && _globalBarrierAfterRendering) EndRendering(ScopeBreak.DeferredFlush);
+            if (opening || !_renderingActive)
+            {
+                _nextDrawWritesMemory = piece.Stores;
+                if (opening)
+                {
+                    BeginRendering(in _directRendering);
+                    _directRecorder!.KeepDirectTargets(lead.Template);
+                    ResetBindings();
+                }
+                else
+                {
+                    var depthWrites = piece.SampledDepth != 0 ? piece.DepthWritten : _scopeDepthWrites | piece.DepthWritten;
+                    BeginRendering(in leading.Rendering);
+                    _scopeDepthWrites = depthWrites;
+                }
+
+                _directTargetsScope = _renderingScopesBegun;
+                _directTargets = piece.Targets;
+                RefreshDirectEpochs();
+                foreach (ref readonly var used in recipes) NoteDirectImages(Unsafe.As<DirectRecipe>(used.Recipe));
+            }
+
+            NoteDirectDepthWrites(leading);
+            if (piece.Stores)
+            {
+                _renderingWritesMemory = true;
+                NoteShaderMayWriteMappedMemory();
+            }
+
+            var commands = piece.Commands;
+            var target = BeginBatchedGuestCommands();
+            if (_scheduler.CurrentTick != tick && !KeepsStrandSets(recipes)) throw SubmissionScheduler.Fatal("A descriptor set of draws recorded apart was replaced before they ran.");
+            _vk.CmdExecuteCommands(target, 1, &commands);
+            strand.Tick = _scheduler.CurrentTick;
+            ForgetRecordedState();
+            return true;
+        }
+
+        private bool KeepsStrandSets(ReadOnlySpan<StrandRecipe> recipes)
+        {
+            foreach (ref readonly var used in recipes)
+            {
+                var recipe = Unsafe.As<DirectRecipe>(used.Recipe);
+                if ((recipe.VertexWrites != 0 && !recipe.Entry.UsesPushDescriptors && !_directSets!.Keeps(recipe.VertexSet, recipe.VertexImagesOnly, used.VertexSet)) ||
+                    (recipe.PixelWrites != 0 && !_directSets!.Keeps(recipe.PixelSet, recipe.PixelImagesOnly, used.PixelSet))) return false;
+            }
+
+            return true;
+        }
+
+        private void ForgetRecordedState()
+        {
+            _shadowCommand = 0;
+            _shadowIndexValid = false;
+            _shadowPushLayout = default;
+            _lastDynamicStateBuffer = default;
+            _directCommandValid = false;
+            _directBound = null;
+            _directLast = null;
+            _directDynamic = 0;
+        }
+
+        private bool TryProveStrandBuffers(DirectBatch batch, RecordedStrand strand, in StrandPiece piece)
+        {
+            var epoch = _directBufferEpoch;
+            var transient = _directTransientEpoch;
+            var buffers = strand.Buffers;
+            for (var index = piece.FirstBuffer; index < piece.EndBuffer; index++)
+            {
+                ref var used = ref buffers[index];
+                var entry = _directBuffers + used.Slot;
+                Vector128<uint> record;
+                if ((entry->Epoch == epoch || entry->Epoch == transient) && entry->Key == used.Key) record = entry->Record;
+                else
+                {
+                    var key = used.Key;
+                    var recipe = Unsafe.As<DirectRecipe>(batch.Draws[used.Draw].Variant.Recipe!);
+                    if (!TryResolveDirectBuffer(entry, used.Slot, key, (uint*)&key, used.Pixel ? recipe.Pixel! : recipe.Vertex, used.Index, out record)) return false;
+                }
+
+                if (record == used.Record) continue;
+                used.Record = record;
+                for (var use = used.Uses; use >= 0; use = strand.Uses[use].Next) record.Store((uint*)strand.Uses[use].Target);
+            }
+
+            return true;
+        }
+
+        private bool TryProveStrandIndices(RecordedStrand strand, in StrandPiece piece)
+        {
+            for (var index = piece.FirstIndices; index < piece.EndIndices; index++)
+            {
+                ref var used = ref strand.Indices[index];
+                if (!ReferenceEquals(ObtainDirectIndices(used.Begin, used.End - used.Begin).Buffer, used.Buffer)) return false;
+            }
+
+            return true;
+        }
+
+        internal sealed class StrandRecorder : IDisposable
+        {
+            private const int KeyBits = 12;
+            private const int MaximumBuffers = 1 << (KeyBits - 1);
+            private const uint SlabBytes = 16 * 1024;
+            private const ulong MemoryBytes = 4UL << 20;
+            private const int MinimumPiece = 4;
+
+            private readonly RecordingHost _host;
+            private readonly Vk _vk;
+            private readonly int _reader;
+            private readonly CommandPool _pool;
+            private readonly Queue<StrandStore> _stores = new();
+            private readonly ConcurrentQueue<RecordedStrand> _spare = new();
+            private readonly List<GpuBuffer> _memory = new();
+            private ulong _memoryUsed = MemoryBytes;
+            private readonly long[] _keys = new long[1 << KeyBits];
+            private long _serial;
+
+            private RecordedStrand _record = null!;
+            private BufferSnapshot _snapshot = null!;
+            private DirectBuffer* _known;
+            private bool _open;
+            private CommandBuffer _command;
+            private ulong _pipeline;
+            private ulong _layout;
+            private int _vertexSet;
+            private int _pixelSet;
+            private int _dynamic;
+            private DynamicDrawState _dynamicState;
+            private ulong _indexBuffer;
+            private IndexType _indexType;
+            private int _slab;
+            private uint _slabUsed;
+
+            internal StrandRecorder(RecordingHost host)
+            {
+                _host = host;
+                _vk = host._vk;
+                _reader = host._scheduler.HandleReaders.Register();
+                host._directPush = (uint*)NativeMemory.AlignedAlloc(PushData.ByteSize, 64);
+                host._directArguments = (uint*)NativeMemory.AlignedAlloc(DirectArgumentRecords * IndirectArgumentGuard.SlotWords * sizeof(uint), 64);
+                var info = new CommandPoolCreateInfo
+                {
+                    SType = StructureType.CommandPoolCreateInfo,
+                    Flags = CommandPoolCreateFlags.ResetCommandBufferBit | CommandPoolCreateFlags.TransientBit,
+                    QueueFamilyIndex = host._presenter.GraphicsQueueFamily,
+                };
+                CommandPool pool;
+                Check(_vk.CreateCommandPool(host._device, &info, null, &pool), "vkCreateCommandPool");
+                _pool = pool;
+            }
+
+            private static void Check(Result result, string operation)
+            {
+                if (result != Result.Success) throw SubmissionScheduler.Fatal($"{operation} failed while recording draws apart: {result}.");
+            }
+
+            public void Dispose()
+            {
+                _vk.DestroyCommandPool(_host._device, _pool, null);
+                foreach (var buffer in _memory) buffer.Dispose();
+                _memory.Clear();
+                NativeMemory.AlignedFree(_host._directPush);
+                NativeMemory.AlignedFree(_host._directArguments);
+                _host._directPush = null;
+                _host._directArguments = null;
+            }
+
+            internal void Record(DirectStrand strand)
+            {
+                if (!strand.TryStart()) return;
+                if (!_spare.TryDequeue(out var record)) record = new RecordedStrand();
+                record.Reset(RentStore(), _spare);
+                _record = record;
+                _host._scheduler.HandleReaders.Enter(_reader);
+                try
+                {
+                    RecordDraws(strand.Batch, strand.Begin, strand.End);
+                }
+                catch (Exception exception)
+                {
+                    record.PieceCount = 0;
+                    _host._presenter._commandThread?.ReportFailure(exception);
+                    Presenter.WakeRenderThread();
+                }
+                finally
+                {
+                    _host._scheduler.HandleReaders.Exit(_reader);
+                }
+
+                if (!strand.TryFinish(record)) record.Release();
+            }
+
+            private StrandStore RentStore()
+            {
+                StrandStore store;
+                if (_stores.TryPeek(out var oldest) && Volatile.Read(ref oldest.Tick) is var tick && tick != StrandStore.Held && _host._scheduler.Timeline.IsTickComplete(tick)) store = _stores.Dequeue();
+                else store = new StrandStore();
+                store.Tick = StrandStore.Held;
+                _stores.Enqueue(store);
+                return store;
+            }
+
+            private void RecordDraws(DirectBatch batch, int begin, int end)
+            {
+                _snapshot = _host._bufferCache.Snapshot;
+                _known = (DirectBuffer*)_host._presenter.DirectBufferTable;
+                if (_known == null) return;
+                _open = false;
+                _slab = -1;
+                _slabUsed = SlabBytes;
+                for (var index = begin; index < end; index++)
+                {
+                    var hole = TryRecord(batch, index);
+                    if (hole == StrandHole.None) continue;
+                    _strandHoles[(int)hole].Increment();
+                    Finish();
+                }
+
+                Finish();
+            }
+
+            private StrandHole TryRecord(DirectBatch batch, int index)
+            {
+                ref readonly var draw = ref batch.Draws[index];
+                if (draw.Variant.Recipe is not DirectRecipe recipe || ReferenceEquals(recipe, DirectRecipe.Refused)) return StrandHole.Recipe;
+                if (recipe.Unstrandable != StrandHole.None) return recipe.Unstrandable;
+                var vertexSet = Volatile.Read(ref recipe.VertexHandle);
+                var pixelSet = Volatile.Read(ref recipe.PixelHandle);
+                var pushes = recipe.VertexWrites != 0 && recipe.Entry.UsesPushDescriptors;
+                if ((recipe.VertexWrites != 0 && !pushes && vertexSet == 0) || (recipe.PixelWrites != 0 && pixelSet == 0) || (pushes && !KeepsImages(recipe))) return StrandHole.Sets;
+                var records = 1;
+                if (draw.Arguments != 0 && (!_host.TryReadDirectArguments(recipe, in draw, batch.Sequence, out records) || records < 0)) return StrandHole.Arguments;
+                GpuBuffer? indices = null;
+                var firstIndex = 0u;
+                var copied = false;
+                if (recipe.Indexed && !TryFindIndices(recipe, in draw, out indices, out firstIndex))
+                {
+                    if (!TryCopyIndices(recipe, in draw, batch.Sequence, out indices, out firstIndex)) return StrandHole.Indices;
+                    copied = true;
+                }
+
+                uint* vertexBlock = null;
+                uint* pixelBlock = null;
+                ulong vertexTable = 0;
+                ulong pixelTable = 0;
+                if ((recipe.Vertex.TableDword >= 0 && !TryReserve(recipe.Vertex.BlockBytes, out vertexBlock, out vertexTable)) ||
+                    (recipe.Pixel is { TableDword: >= 0 } reserved && !TryReserve(reserved.BlockBytes, out pixelBlock, out pixelTable))) return StrandHole.Table;
+
+                var buffers = (vertexBlock == null ? 0 : recipe.Vertex.BufferCount) + (pixelBlock == null ? 0 : recipe.Pixel!.BufferCount);
+                if (_open && !Continues(recipe, index, buffers)) Finish();
+                if (!_open) Begin(recipe, index);
+                ref var piece = ref _record.Pieces[_record.PieceCount];
+                AddRecipe(ref piece, recipe, draw.Variant, vertexSet, pixelSet);
+                if (!copied && indices is not null) AddIndices(ref piece, indices, draw.IndexAddress, (ulong)draw.Count << (recipe.IndexType == IndexType.Uint16 ? 1 : 2));
+                var words = batch.Words + draw.Words;
+                if (vertexBlock != null) WriteStage(recipe.Vertex, words, vertexBlock, index, pixel: false);
+                if (pixelBlock != null) WriteStage(recipe.Pixel!, words, pixelBlock, index, pixel: true);
+                Bind(recipe, vertexSet, pixelSet);
+                if (recipe.HasPush) _host.PushDirectData(_command, recipe, words, vertexTable, pixelTable);
+                Emit(recipe, in draw, indices, firstIndex, records);
+                piece.Stores |= recipe.Stores;
+                piece.Draws++;
+                piece.Records += records;
+                return StrandHole.None;
+            }
+
+            private static bool KeepsImages(DirectRecipe recipe)
+            {
+                for (var index = 0; index < recipe.Images.Length; index++)
+                    if (!recipe.Images[index].KeepsBacking(recipe.ImageBackings[index])) return false;
+                return true;
+            }
+
+            private bool Continues(DirectRecipe recipe, int index, int buffers)
+            {
+                ref var piece = ref _record.Pieces[_record.PieceCount];
+                if (piece.Targets != recipe.Targets || piece.DepthCountControl != recipe.DynamicState.DepthCountControl || _record.BufferCount - piece.FirstBuffer + buffers > MaximumBuffers) return false;
+                if (((piece.SampledDepth | recipe.SampledDepth) & (piece.DepthWritten | recipe.DepthWritten)) != 0) return false;
+                if ((recipe.DepthWritten & ~piece.DepthWritten) != 0)
+                {
+                    if ((piece.DepthWritten & ~recipe.DepthWritten) != 0) return false;
+                    piece.DepthWritten = recipe.DepthWritten;
+                    piece.Lead = index;
+                }
+
+                piece.SampledDepth |= recipe.SampledDepth;
+                return true;
+            }
+
+            private void Begin(DirectRecipe recipe, int index)
+            {
+                var commands = _record.Store.Commands;
+                if (_record.PieceCount == commands.Count)
+                {
+                    var allocation = new CommandBufferAllocateInfo
+                    {
+                        SType = StructureType.CommandBufferAllocateInfo,
+                        CommandPool = _pool,
+                        Level = CommandBufferLevel.Secondary,
+                        CommandBufferCount = 1,
+                    };
+                    CommandBuffer allocated;
+                    Check(_vk.AllocateCommandBuffers(_host._device, &allocation, &allocated), "vkAllocateCommandBuffers");
+                    commands.Add(allocated);
+                }
+
+                _command = commands[_record.PieceCount];
+                _record.Pieces[_record.PieceCount] = new StrandPiece
+                {
+                    Commands = _command,
+                    First = index,
+                    Lead = index,
+                    Targets = recipe.Targets,
+                    DepthCountControl = recipe.DynamicState.DepthCountControl,
+                    DepthWritten = recipe.DepthWritten,
+                    SampledDepth = recipe.SampledDepth,
+                    FirstBuffer = _record.BufferCount,
+                    FirstRecipe = _record.RecipeCount,
+                    FirstIndices = _record.IndexCount,
+                };
+                ref readonly var rendering = ref recipe.Rendering;
+                var formats = stackalloc Format[RenderingState.ColorAttachmentCapacity];
+                for (var color = 0; color < rendering.ColorAttachmentCount; color++)
+                {
+                    ref readonly var attachment = ref Unsafe.Add(ref Unsafe.As<RenderingColorAttachments, RenderingAttachment>(ref Unsafe.AsRef(in rendering.ColorAttachments)), color);
+                    formats[color] = attachment.View.Handle != 0 ? attachment.Format : Format.Undefined;
+                }
+
+                var scope = new CommandBufferInheritanceRenderingInfo
+                {
+                    SType = StructureType.CommandBufferInheritanceRenderingInfo,
+                    Flags = RenderingFlags.ContentsInlineBitKhr,
+                    ColorAttachmentCount = rendering.ColorAttachmentCount,
+                    PColorAttachmentFormats = formats,
+                    DepthAttachmentFormat = rendering.DepthFormat,
+                    StencilAttachmentFormat = rendering.StencilFormat,
+                    RasterizationSamples = ImageDescription.VulkanSampleCount(Math.Max(1, rendering.Samples)),
+                };
+                var inheritance = new CommandBufferInheritanceInfo
+                {
+                    SType = StructureType.CommandBufferInheritanceInfo,
+                    PNext = &scope,
+                    OcclusionQueryEnable = true,
+                    QueryFlags = _host._presenter._supportsPreciseOcclusion ? QueryControlFlags.PreciseBit : 0,
+                };
+                var info = new CommandBufferBeginInfo
+                {
+                    SType = StructureType.CommandBufferBeginInfo,
+                    Flags = CommandBufferUsageFlags.OneTimeSubmitBit | CommandBufferUsageFlags.RenderPassContinueBit,
+                    PInheritanceInfo = &inheritance,
+                };
+                Check(_vk.BeginCommandBuffer(_command, &info), "vkBeginCommandBuffer");
+                _open = true;
+                _serial++;
+                _pipeline = 0;
+                _layout = 0;
+                _vertexSet = 0;
+                _pixelSet = 0;
+                _dynamic = 0;
+                _indexBuffer = 0;
+            }
+
+            private void Finish()
+            {
+                if (!_open) return;
+                _open = false;
+                Check(_vk.EndCommandBuffer(_command), "vkEndCommandBuffer");
+                ref var piece = ref _record.Pieces[_record.PieceCount];
+                if (piece.Draws < MinimumPiece)
+                {
+                    _strandHoles[(int)StrandHole.Short].Add(piece.Draws);
+                    _record.BufferCount = piece.FirstBuffer;
+                    _record.RecipeCount = piece.FirstRecipe;
+                    _record.IndexCount = piece.FirstIndices;
+                    return;
+                }
+
+                piece.EndBuffer = _record.BufferCount;
+                piece.EndRecipe = _record.RecipeCount;
+                piece.EndIndices = _record.IndexCount;
+                _record.PieceCount++;
+            }
+
+            private void AddRecipe(ref StrandPiece piece, DirectRecipe recipe, DirectVariant variant, ulong vertexSet, ulong pixelSet)
+            {
+                var recipes = _record.Recipes;
+                for (var index = _record.RecipeCount - 1; index >= piece.FirstRecipe; index--)
+                    if (ReferenceEquals(recipes[index].Recipe, recipe)) return;
+                recipes[_record.RecipeCount++] = new StrandRecipe { Recipe = recipe, Variant = variant, VertexSet = vertexSet, PixelSet = pixelSet };
+            }
+
+            private void AddIndices(ref StrandPiece piece, GpuBuffer buffer, ulong address, ulong size)
+            {
+                var indices = _record.Indices;
+                for (var index = _record.IndexCount - 1; index >= piece.FirstIndices; index--)
+                {
+                    ref var known = ref indices[index];
+                    if (!ReferenceEquals(known.Buffer, buffer) || known.Begin >> DirectRangeShift != address >> DirectRangeShift) continue;
+                    known.Begin = Math.Min(known.Begin, address);
+                    known.End = Math.Max(known.End, address + size);
+                    return;
+                }
+
+                indices[_record.IndexCount++] = new StrandIndices { Buffer = buffer, Begin = address, End = address + size };
+            }
+
+            private bool TryFindIndices(DirectRecipe recipe, in DirectDraw draw, out GpuBuffer? buffer, out uint firstIndex)
+            {
+                var shift = recipe.IndexType == IndexType.Uint16 ? 1 : 2;
+                firstIndex = 0;
+                var size = (ulong)draw.Count << shift;
+                if (!_snapshot.TryFind(draw.IndexAddress, size, out buffer, out _) || buffer is GpuRingBuffer || !buffer.CacheIdentifier.IsValid || _host._bufferCache.MayHaveCpuDirtyPages(draw.IndexAddress, size)) return false;
+                var offset = buffer.Offset(draw.IndexAddress);
+                firstIndex = (uint)(offset >> shift);
+                return (offset & ((1ul << shift) - 1)) == 0 && offset >> shift <= uint.MaxValue;
+            }
+
+            private bool TryCopyIndices(DirectRecipe recipe, in DirectDraw draw, long sequence, out GpuBuffer? buffer, out uint firstIndex)
+            {
+                buffer = null;
+                firstIndex = 0;
+                var shift = recipe.IndexType == IndexType.Uint16 ? 1 : 2;
+                var size = (ulong)draw.Count << shift;
+                var cache = _host._bufferCache;
+                if (size == 0 || size > SlabBytes || (draw.IndexAddress & ((1ul << shift) - 1)) != 0 ||
+                    _host.MayHoldGpuWrites(draw.IndexAddress, size) || cache.MayHoldShaderStores(draw.IndexAddress, size) ||
+                    _host._imageCache.QueryRegion(draw.IndexAddress, size).GpuImageBytes || !TryReserve((uint)size, out var block, out var address)) return false;
+                try
+                {
+                    if (!_host._presenter._commandThread!.ReadOverlayBefore(draw.IndexAddress, new Span<byte>(block, (int)size), sequence)) return false;
+                }
+                catch (SerialResolveRequiredException)
+                {
+                    return false;
+                }
+
+                buffer = _record.Store.Slabs[_slab].Buffer;
+                firstIndex = (uint)((address - buffer.DeviceAddress) >> shift);
+                return true;
+            }
+
+            private bool TryReserve(uint bytes, out uint* block, out ulong address)
+            {
+                block = null;
+                address = 0;
+                bytes = (bytes + TableBlockAlignment - 1) & ~(TableBlockAlignment - 1);
+                if (bytes > SlabBytes) return false;
+                var slabs = _record.Store.Slabs;
+                if (_slabUsed + bytes > SlabBytes)
+                {
+                    if (++_slab == slabs.Count && !TryAddSlab(slabs))
+                    {
+                        _slab--;
+                        return false;
+                    }
+
+                    _slabUsed = 0;
+                }
+
+                var slab = slabs[_slab];
+                block = (uint*)(slab.Memory + _slabUsed);
+                address = slab.Address + _slabUsed;
+                _slabUsed += bytes;
+                return true;
+            }
+
+            private bool TryAddSlab(List<StrandSlab> slabs)
+            {
+                if (_memoryUsed + SlabBytes > MemoryBytes)
+                {
+                    if (_memory.Count != 0 && !_memory[^1].IsCoherent) return false;
+                    _memory.Add(new GpuBuffer(_host._deviceInfo, _host._scheduler, GpuBufferUsage.Stream, 0, GpuBuffer.AddressedFlags, MemoryBytes));
+                    _memoryUsed = _memory[^1].IsCoherent ? 0 : MemoryBytes;
+                    if (_memoryUsed != 0) return false;
+                }
+
+                var buffer = _memory[^1];
+                slabs.Add(new StrandSlab(buffer, (byte*)Unsafe.AsPointer(ref buffer.Mapped[(int)_memoryUsed]), buffer.DeviceAddress + _memoryUsed));
+                _memoryUsed += SlabBytes;
+                return true;
+            }
+
+            private void WriteStage(DirectRecipeStage stage, uint* words, uint* block, int draw, bool pixel)
+            {
+                block[0] = (uint)stage.FlattenedWords;
+                var target = block + BindingLayout.TableBlockHeaderDwords;
+                var descriptor = words + stage.WordOffset;
+                var record = _record;
+                if (record.UseCount + stage.BufferCount > record.Uses.Length) Array.Resize(ref record.Uses, record.Uses.Length * 2);
+                if (record.BufferCount + stage.BufferCount > record.Buffers.Length) Array.Resize(ref record.Buffers, record.Buffers.Length * 2);
+                for (var index = 0; index < stage.BufferCount; index++, descriptor += 4, target += BindingLayout.TableBufferDwords)
+                {
+                    ref var buffer = ref record.Buffers[FindBuffer(descriptor, draw, index, pixel)];
+                    buffer.Record.Store(target);
+                    record.Uses[record.UseCount] = new StrandUse { Target = (nint)target, Next = buffer.Uses };
+                    buffer.Uses = record.UseCount++;
+                }
+
+                Unsafe.CopyBlock(block + stage.FlattenedTarget, words + stage.FlattenedSource, (uint)stage.FlattenedWords * sizeof(uint));
+            }
+
+            private int FindBuffer(uint* descriptor, int draw, int index, bool pixel)
+            {
+                const int mask = (1 << KeyBits) - 1;
+                var key = Vector128.Load(descriptor);
+                var slot = (int)((*(ulong*)descriptor * 0x9E37_79B9_7F4A_7C15ul ^ *(ulong*)(descriptor + 2) * 0xC2B2_AE3D_27D4_EB4Ful) >> (64 - DirectBufferBits));
+                var buffers = _record.Buffers;
+                for (var probe = slot & mask; ; probe = (probe + 1) & mask)
+                {
+                    var held = _keys[probe];
+                    if (held >> 32 == _serial)
+                    {
+                        if (buffers[(int)held].Key == key) return (int)held;
+                        continue;
+                    }
+
+                    var added = _record.BufferCount++;
+                    _keys[probe] = _serial << 32 | (uint)added;
+                    var known = _known + slot;
+                    buffers[added] = new StrandBuffer { Key = key, Record = known->Key == key ? known->Record : default, Slot = slot, Uses = -1, Draw = (short)draw, Index = (short)index, Pixel = pixel };
+                    return added;
+                }
+            }
+
+            private void Bind(DirectRecipe recipe, ulong vertexSet, ulong pixelSet)
+            {
+                if (_dynamic != recipe.Dynamic)
+                {
+                    _host.EmitDynamicState(_command, in recipe.DynamicState, in _dynamicState, _dynamic != 0);
+                    _dynamicState = recipe.DynamicState;
+                    _dynamic = recipe.Dynamic;
+                }
+
+                var entry = recipe.Entry;
+                var pipeline = entry.Pipeline;
+                if (pipeline.Handle != _pipeline)
+                {
+                    _vk.CmdBindPipeline(_command, PipelineBindPoint.Graphics, pipeline);
+                    _pipeline = pipeline.Handle;
+                }
+
+                if (entry.Layout.Handle != _layout)
+                {
+                    _layout = entry.Layout.Handle;
+                    _vertexSet = 0;
+                    _pixelSet = 0;
+                }
+
+                if (recipe.VertexWrites != 0 && _vertexSet != recipe.VertexSet)
+                {
+                    var set = new DescriptorSet(vertexSet);
+                    if (entry.UsesPushDescriptors) _host._presenter._pushDescriptorApi.CmdPushDescriptorSet(_command, PipelineBindPoint.Graphics, entry.Layout, 0, (uint)recipe.VertexWrites, recipe.Writes);
+                    else _vk.CmdBindDescriptorSets(_command, PipelineBindPoint.Graphics, entry.Layout, 0, 1, &set, 0, null);
+                    _vertexSet = recipe.VertexSet;
+                }
+
+                if (recipe.PixelWrites != 0 && _pixelSet != recipe.PixelSet)
+                {
+                    var set = new DescriptorSet(pixelSet);
+                    _vk.CmdBindDescriptorSets(_command, PipelineBindPoint.Graphics, entry.Layout, Presenter.PixelDescriptorSet, 1, &set, 0, null);
+                    _pixelSet = recipe.PixelSet;
+                }
+            }
+
+            private void Emit(DirectRecipe recipe, in DirectDraw draw, GpuBuffer? indices, uint firstIndex, int records)
+            {
+                var arguments = _host._directArguments;
+                if (indices is null)
+                {
+                    if (draw.Arguments == 0) _vk.CmdDraw(_command, draw.Count, draw.Instances, draw.FirstVertex, draw.FirstInstance);
+                    else _vk.CmdDraw(_command, arguments[0], arguments[1], arguments[2], arguments[3]);
+                    return;
+                }
+
+                var handle = indices.Handle;
+                if (handle.Handle != _indexBuffer || recipe.IndexType != _indexType)
+                {
+                    _vk.CmdBindIndexBuffer(_command, handle, 0, recipe.IndexType);
+                    _indexBuffer = handle.Handle;
+                    _indexType = recipe.IndexType;
+                }
+
+                if (draw.Arguments == 0)
+                {
+                    _vk.CmdDrawIndexed(_command, draw.Count, draw.Instances, firstIndex, draw.VertexOffset, draw.FirstInstance);
+                    return;
+                }
+
+                for (var record = 0; record < records; record++, arguments += IndirectArgumentGuard.SlotWords)
+                    if (arguments[0] != 0 && arguments[1] != 0) _vk.CmdDrawIndexed(_command, arguments[0], arguments[1], firstIndex + arguments[2], (int)arguments[3], arguments[4]);
+            }
+        }
+    }
+}

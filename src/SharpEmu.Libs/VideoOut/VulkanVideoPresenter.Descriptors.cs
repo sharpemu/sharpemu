@@ -3110,6 +3110,11 @@ internal static unsafe partial class VulkanVideoPresenter
                     CommitDescriptorSet(command, bindPoint, entry, Presenter.PixelDescriptorSet, entry.PixelSetLayout, in entry.PixelDemand,
                         push: false, writes[vertexWrites..writeIndex]);
                 }
+
+                if (_directCapture is not null && bindPoint == PipelineBindPoint.Graphics)
+                {
+                    CaptureDirectRecipe(entry, stages, writes[..writeIndex], vertexWrites, pushData, hasPushData, replayPushStages);
+                }
             }
 
             var spare = _worker ? null : _presenter._spareSubmissionResources ??= new Stack<SubmissionUploadResources>();

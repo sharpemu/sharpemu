@@ -694,6 +694,7 @@ internal static unsafe partial class VulkanVideoPresenter
             if (_imageCache.PeekImage(depth.Image) is { } image)
             {
                 var written = depth.LoadState.AttachmentWriteAspects(depth.Target.Target.Format);
+                NoteDepthAspectWrites(written);
                 if (_worker)
                 {
                     _hazards!.NoteAttachmentWrites(image, written);
@@ -748,6 +749,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _hasBoundDepth = true;
             _boundDepth = depth;
             _boundDepthLoadState = depth.LoadState;
+            NoteDepthAspectWrites(writeAspects);
         }
 
         public BufferBinding NullBuffer => new(NullBufferHandle.Handle, 0);
@@ -1270,7 +1272,15 @@ internal static unsafe partial class VulkanVideoPresenter
             // only what changed since the last draw in this command buffer is set again.
             var known = command.Handle == _lastDynamicStateBuffer.Handle && CurrentRecording().Generation == _lastDynamicStateTick &&
                 GraphicsDynamicStateEpoch.Value == _lastDynamicStateEpoch;
-            ref readonly var last = ref _lastDynamicState;
+            EmitDynamicState(command, in state, in _lastDynamicState, known);
+            _lastDynamicState = state;
+            _lastDynamicStateBuffer = command;
+            _lastDynamicStateTick = CurrentRecording().Generation;
+            _lastDynamicStateEpoch = GraphicsDynamicStateEpoch.Value;
+        }
+
+        private void EmitDynamicState(CommandBuffer command, in DynamicDrawState state, in DynamicDrawState last, bool known)
+        {
             if (!known || state.ViewportX != last.ViewportX || state.ViewportY != last.ViewportY ||
                 state.ViewportWidth != last.ViewportWidth || state.ViewportHeight != last.ViewportHeight ||
                 state.ViewportMinDepth != last.ViewportMinDepth || state.ViewportMaxDepth != last.ViewportMaxDepth)
@@ -1453,11 +1463,6 @@ internal static unsafe partial class VulkanVideoPresenter
                     colorWriteEnable.CmdSetColorWriteEnable(command, state.ColorWriteCount, enables);
                 }
             }
-
-            _lastDynamicState = state;
-            _lastDynamicStateBuffer = command;
-            _lastDynamicStateTick = CurrentRecording().Generation;
-            _lastDynamicStateEpoch = GraphicsDynamicStateEpoch.Value;
         }
 
 
@@ -1561,8 +1566,10 @@ internal static unsafe partial class VulkanVideoPresenter
                 NoteDepthClearArea(segment.Requests, in state);
             }
 
+            var depthWrites = _hasBoundDepth ? _boundDepthLoadState.AttachmentWriteAspects(_boundDepth.Target.Target.Format) : ImageAspectFlags.None;
             if (_renderingActive && _renderingState == state)
             {
+                _scopeDepthWrites |= depthWrites;
                 _renderingWritesMemory |= _nextDrawWritesMemory;
                 _nextDrawWritesMemory = false;
                 KeepCommittedTextureSets();
@@ -1653,6 +1660,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var rendering = new RenderingInfo
             {
                 SType = StructureType.RenderingInfo,
+                Flags = _worker ? 0 : _presenter.ScopeContents,
                 RenderArea = new Rect2D(new Offset2D(0, 0), new Extent2D(state.Width, state.Height)),
                 LayerCount = state.Layers,
                 ColorAttachmentCount = state.ColorAttachmentCount,
@@ -1684,6 +1692,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             _renderingActive = true;
             _renderingState = state;
+            _scopeDepthWrites = depthWrites;
             _mixedScope = mixed;
             KeepCommittedTextureSets();
         }

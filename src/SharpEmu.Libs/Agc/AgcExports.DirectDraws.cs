@@ -1,0 +1,429 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
+using SharpEmu.HLE.Diagnostics;
+using SharpEmu.HLE.GpuMemory;
+using SharpEmu.Libs.Gpu.Direct;
+using SharpEmu.Libs.Gpu.GpuCommands;
+using SharpEmu.Libs.Gpu.GpuCommands.Registers;
+using SharpEmu.Libs.Gpu.Pipelines;
+using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.Libs.VideoOut;
+
+namespace SharpEmu.Libs.Agc;
+
+public static partial class AgcExports
+{
+    internal static readonly bool DirectDrawsEnabled = Environment.GetEnvironmentVariable("SHARPEMU_DIRECT_DRAWS") != "0" &&
+        !RenderTrace.Enabled && !IndexedDrawTrace.Enabled;
+
+    internal sealed partial class CommandStreamTranslation
+    {
+        private const double DirectIdleMicroseconds = 15;
+        private DirectDrawProducer? _directDraws;
+        private DirectCandidate? _directCandidate;
+        private bool _nativeCommands;
+
+        private bool TryDirectDraw(ulong submitId, RegisterBanks banks, SubmittedDcbState state, bool indexed, in DrawIndexedArguments indexedArguments,
+            in DrawAutoArguments autoArguments, uint[]? offsets, out DirectCandidate? candidate)
+        {
+            candidate = null;
+            if (!DirectDrawsEnabled || !Producing || !_nativeCommands || _currentQueueId != 0 || state.CurrentIndexSnapshot is not null ||
+                state.CurrentVertexSnapshot is not null || LiveComparison.IsActive(LiveComparison.NoDirectDraws)) return false;
+            var producer = _directDraws ??= new DirectDrawProducer(this);
+            return producer.TryDraw(submitId, banks, indexed, in indexedArguments, in autoArguments, offsets, out candidate);
+        }
+
+        private bool TryDirectRun(ulong submitId, RegisterBanks banks, SubmittedDcbState state, in DrawIndexedArguments first, ReadOnlySpan<uint> offsets,
+            out DirectCandidate? candidate)
+        {
+            candidate = null;
+            if (!DirectDrawsEnabled || _executor is null || state.ActiveVertexSnapshots is { Count: > 0 } || state.ActiveIndexSnapshots is { Count: > 0 } ||
+                !TryDirectDraw(submitId, banks, state, true, in first, default, offsets.ToArray(), out candidate)) return false;
+            if (RenderPhaseProfile.Enabled) Diagnostics.DispatchRunTally.NoteDraw();
+            RecordIndexedDrawState(in first);
+            RecordKnownColorTargets(state, banks);
+            state.FrameDrawCount += (uint)offsets.Length;
+            state.SawIndexedDraw = true;
+            state.CurrentIndexSnapshot = null;
+            state.CurrentVertexSnapshot = null;
+            return true;
+        }
+
+        private void CompleteDirect(ref DirectCandidate? pending, ResolvedDraw? record, RenderExecutor executor)
+        {
+            if (pending is not { } candidate) return;
+            pending = null;
+            DirectDraws.Complete(candidate, record, executor);
+        }
+
+        private unsafe void RunDirectBatch(DirectBatch batch)
+        {
+            var index = 0;
+            var recorded = 0;
+            do
+            {
+                for (var published = batch.Published; index < published;)
+                {
+                    Volatile.Write(ref batch.Reached, index + 1);
+                    var fast = _host.RecordDirect(batch, index, Math.Min(published, (index | (DirectStrand.Draws - 1)) + 1), _recorder!);
+                    if (fast > 0)
+                    {
+                        index += fast;
+                        _host.RunBetweenDirectDraws();
+                        continue;
+                    }
+
+                    if ((++recorded & 15) == 0) _host.RunBetweenDirectDraws();
+                    ref readonly var draw = ref batch.Draws[index++];
+                    var record = _pool!.RentDraw();
+                    DirectDraws.Fill(record, in draw, batch.Words + draw.Words);
+                    _host.BeginDirectCapture(draw.Variant);
+                    try
+                    {
+                        _recorder!.Record(record);
+                    }
+                    finally
+                    {
+                        _host.EndDirectCapture();
+                    }
+                }
+            }
+            while (!FinishesDirect(batch, index));
+            _executor!.PendingWrites.Release(batch.Sequence);
+            _directDraws!.Recycle(batch, index, _host.ReleaseDirectStrands(batch));
+        }
+
+        private static bool FinishesDirect(DirectBatch batch, int consumed)
+        {
+            if (batch.State == consumed << 1)
+            {
+                var started = System.Diagnostics.Stopwatch.GetTimestamp();
+                while (batch.State == consumed << 1 && System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMicroseconds < DirectIdleMicroseconds) Thread.SpinWait(8);
+            }
+
+            return batch.TryFinish(consumed);
+        }
+
+        private sealed unsafe class DirectDrawProducer
+        {
+            private const int IndexSlots = 4096;
+            private const int MaximumStates = 32768;
+            private const int MaximumLargeBatches = 256;
+            private const int MaximumSpareBatches = 64;
+
+            private struct IndexRange
+            {
+                public ulong Address;
+                public ulong Size;
+                public long Version;
+            }
+
+            private readonly CommandStreamTranslation _owner;
+            private readonly Dictionary<DirectKey, DirectState> _states = new();
+            private readonly ConcurrentQueue<DirectBatch> _spare = new();
+            private readonly ConcurrentQueue<DirectBatch> _spareSmall = new();
+            private int _largeBatches;
+            private readonly PendingGpuWrites.PairTargets _targets;
+            private readonly IndexRange[] _indexRanges = new IndexRange[IndexSlots];
+            private readonly ulong[] _registerWords = GC.AllocateUninitializedArray<ulong>(ushort.MaxValue + 1, pinned: true);
+            private readonly ulong* _registers;
+            private DirectBatch? _batch;
+            private bool _enqueued;
+            private RegisterStampSet _stamps;
+            private long _registrations = -1;
+            private DirectKey _contextKey;
+            private DirectKey _programKey;
+            private DirectKey _userKey;
+            private uint? _depthSize;
+            private bool _hasContext;
+            private DirectState? _last;
+            private ulong _lastClass;
+
+            internal DirectDrawProducer(CommandStreamTranslation owner)
+            {
+                _owner = owner;
+                _registers = (ulong*)Marshal.UnsafeAddrOfPinnedArrayElement(_registerWords, 0);
+                _targets = new PendingGpuWrites.PairTargets(owner._executor!.PendingWrites);
+            }
+
+            internal void Recycle(DirectBatch batch, int consumed, bool reusable)
+            {
+                if (!batch.Small) Interlocked.Decrement(ref _largeBatches);
+                if (!reusable) return;
+                Array.Clear(batch.Draws, 0, consumed);
+                var spare = batch.Small ? _spareSmall : _spare;
+                if (spare.Count < MaximumSpareBatches) spare.Enqueue(batch);
+            }
+
+            private DirectBatch NextBatch(int words)
+            {
+                _enqueued = false;
+                var small = words <= DirectBatch.SmallWords && Volatile.Read(ref _largeBatches) >= MaximumLargeBatches;
+                if (!small) Interlocked.Increment(ref _largeBatches);
+                if ((small ? _spareSmall : _spare).TryDequeue(out var spare)) spare.Reset();
+                else spare = new DirectBatch(small);
+                return _batch = spare;
+            }
+
+            private DirectState FindState(RegisterBanks banks, ulong drawClass)
+            {
+                var changed = false;
+                var registrations = ShaderHeaderRegistry.Registrations;
+                if (registrations != _registrations)
+                {
+                    _states.Clear();
+                    DirectDraws.Forget();
+                    _registrations = registrations;
+                    _stamps[(int)RegisterStamp.ShaderPrograms] = 0;
+                }
+
+                if (!_hasContext || banks.Stamp(RegisterStamp.ColorTargets) != _stamps[(int)RegisterStamp.ColorTargets] ||
+                    banks.Stamp(RegisterStamp.DepthTargets) != _stamps[(int)RegisterStamp.DepthTargets] ||
+                    banks.Stamp(RegisterStamp.ShaderInterface) != _stamps[(int)RegisterStamp.ShaderInterface] ||
+                    banks.Stamp(RegisterStamp.PipelineState) != _stamps[(int)RegisterStamp.PipelineState] ||
+                    banks.Stamp(RegisterStamp.ContextDynamic) != _stamps[(int)RegisterStamp.ContextDynamic] || banks.CompositeDepthSizeXy != _depthSize)
+                {
+                    for (var stamp = RegisterStamp.ColorTargets; stamp <= RegisterStamp.ContextDynamic; stamp++) _stamps[(int)stamp] = banks.Stamp(stamp);
+                    _depthSize = banks.CompositeDepthSizeXy;
+                    _contextKey = DirectDigest.OfContext(banks.Context, _depthSize);
+                    _hasContext = true;
+                    changed = true;
+                }
+
+                if (banks.Stamp(RegisterStamp.ShaderPrograms) != _stamps[(int)RegisterStamp.ShaderPrograms])
+                {
+                    _stamps[(int)RegisterStamp.ShaderPrograms] = banks.Stamp(RegisterStamp.ShaderPrograms);
+                    _programKey = DirectDigest.OfPrograms(banks.Shader, registrations);
+                    changed = true;
+                }
+
+                if (banks.Stamp(RegisterStamp.UserConfig) != _stamps[(int)RegisterStamp.UserConfig])
+                {
+                    _stamps[(int)RegisterStamp.UserConfig] = banks.Stamp(RegisterStamp.UserConfig);
+                    _userKey = DirectDigest.OfUserConfig(banks.UserConfig);
+                    changed = true;
+                }
+
+                if (!changed && _lastClass == drawClass && _last is { } last) return last;
+                var digest = new DirectDigest(_contextKey);
+                digest.Add(_programKey.Low, _programKey.High);
+                digest.Add(_userKey.Low, _userKey.High);
+                digest.Add(drawClass, 0);
+                var key = digest.Key;
+                if (_states.Count >= MaximumStates) _states.Clear();
+                ref var state = ref CollectionsMarshal.GetValueRefOrAddDefault(_states, key, out var known);
+                if (!known) state = new DirectState(key, (drawClass & (1ul << 26)) != 0, banks.Shader.Vertex.GeometryResource2.UserScalarCount == 0, banks.Shader.Pixel.Resource2.UserScalarCount == 0);
+                _lastClass = drawClass;
+                return _last = state!;
+            }
+
+            private bool IndicesMapped(ulong address, ulong size)
+            {
+                if (address == 0) return false;
+                var version = GuestGpuMemoryHook.Current?.SpanVersion ?? 0;
+                ref var range = ref _indexRanges[(int)(((address >> 1) * 0x9E37_79B9_7F4A_7C15ul ^ size * 0xC2B2_AE3D_27D4_EB4Ful) >> 52)];
+                if (range.Address == address && range.Size == size && range.Version == version) return true;
+                if (_owner._host.RenderHost!.ClampMappedIndexSize(address, size) != size) return false;
+                range = new IndexRange { Address = address, Size = size, Version = version };
+                return true;
+            }
+
+            internal bool TryDraw(ulong submitId, RegisterBanks banks, bool indexed, in DrawIndexedArguments indexedArguments, in DrawAutoArguments autoArguments,
+                uint[]? offsets, out DirectCandidate? candidate)
+            {
+                candidate = null;
+                DirectDrawTally.Draws.Increment();
+                var draw = new DirectDraw { SubmitId = submitId, Offsets = offsets, ObjectId = banks.UserConfig.ObjectId };
+                DrawOffsetSource source;
+                ulong drawClass;
+                if (indexed)
+                {
+                    if (indexedArguments.IndexCount == 0 || indexedArguments.InstanceCount == 0 || indexedArguments.IndexTypeAndSize > 1) return false;
+                    source = indexedArguments.OffsetSource;
+                    draw.PacketAddress = indexedArguments.PacketAddress;
+                    draw.IndexAddress = indexedArguments.IndexAddress;
+                    draw.Arguments = indexedArguments.IndirectArgumentsAddress;
+                    draw.Count = indexedArguments.IndexCount;
+                    draw.Instances = indexedArguments.InstanceCount;
+                    draw.VertexOffset = indexedArguments.BaseVertex;
+                    draw.FirstInstance = indexedArguments.FirstInstance;
+                    drawClass = 1 | (ulong)(uint)(indexedArguments.StartInstanceUserData + 1) << 8 | (ulong)(uint)(indexedArguments.BaseVertexUserData + 1) << 16 |
+                        (indexedArguments.BaseVertexInRegister ? 1ul << 24 : 0) | (indexedArguments.FirstInstanceInRegister ? 1ul << 25 : 0) |
+                        (ulong)indexedArguments.IndexTypeAndSize << 32;
+                }
+                else
+                {
+                    if (autoArguments.IndirectArgumentsAddress == 0 && (autoArguments.VertexCount == 0 || autoArguments.InstanceCount == 0)) return false;
+                    source = autoArguments.OffsetSource;
+                    draw.PacketAddress = autoArguments.PacketAddress;
+                    draw.Arguments = autoArguments.IndirectArgumentsAddress;
+                    draw.Count = autoArguments.VertexCount;
+                    draw.Instances = autoArguments.InstanceCount;
+                    draw.FirstVertex = autoArguments.FirstVertex;
+                    draw.FirstInstance = autoArguments.FirstInstance;
+                    drawClass = (ulong)(uint)(autoArguments.StartInstanceUserData + 1) << 8 | (ulong)(uint)(autoArguments.BaseVertexUserData + 1) << 16 |
+                        (autoArguments.FirstVertexInRegister ? 1ul << 24 : 0) | (autoArguments.FirstInstanceInRegister ? 1ul << 25 : 0);
+                }
+
+                if (draw.Arguments != 0) drawClass |= 1ul << 26;
+                if (source == DrawOffsetSource.IndirectArguments) drawClass |= 1ul << 27;
+                else
+                {
+                    if (draw.FirstInstance != 0) return false;
+                    if (indexed) draw.VertexOffset += (int)banks.UserConfig.IndexOffset;
+                    else draw.FirstVertex += banks.UserConfig.IndexOffset;
+                }
+
+                if (draw.Arguments == 0 && draw.Count == 4 && (GuestPrimitiveType)banks.UserConfig.PrimitiveType == GuestPrimitiveType.TriangleStrip) return false;
+                var indexBytes = (indexedArguments.IndexTypeAndSize == 0 ? 2ul : 4ul) * draw.Count;
+                if (indexed ? !IndicesMapped(draw.IndexAddress, indexBytes) || (draw.Arguments != 0 && indexBytes > RenderExecutor.MaxIndirectIndexBufferBytes)
+                    : draw.Arguments != 0 && ((draw.Arguments & 3) != 0 || !IndicesMapped(draw.Arguments, RenderExecutor.AutoIndirectArgumentsSize)))
+                {
+                    DirectDrawTally.Unmapped.Increment();
+                    return false;
+                }
+
+                var state = FindState(banks, drawClass);
+                if (state.Phase != DirectState.Ready)
+                {
+                    if (state.Phase == DirectState.Unknown)
+                    {
+                        DirectDrawTally.Unlearned.Increment();
+                        candidate = new DirectCandidate(state, default, null);
+                    }
+                    else DirectDrawTally.Refused.Increment();
+                    return false;
+                }
+
+                var batch = WritableBatch(state.WordCount);
+                var words = batch.Words + batch.Used;
+                if (!Evaluate(state, banks, words))
+                {
+                    DirectDrawTally.Unreadable.Increment();
+                    return false;
+                }
+
+                var digest = new DirectDigest(state.Key);
+                digest.AddDescriptors(state.Vertex!.Table, words);
+                if (state.Pixel is { } pixel) digest.AddDescriptors(pixel.Table, words + pixel.WordOffset);
+                var key = digest.Key;
+                var variant = state.Last;
+                if (variant is null || variant.Key != key)
+                {
+                    variant = DirectDraws.Find(key);
+                    if (variant is null)
+                    {
+                        DirectDrawTally.Unlearned.Increment();
+                        candidate = new DirectCandidate(state, key, new ReadOnlySpan<uint>(words, state.WordCount).ToArray());
+                        return false;
+                    }
+
+                    state.Last = variant;
+                }
+
+                if (variant.Refused)
+                {
+                    DirectDrawTally.Refused.Increment();
+                    return false;
+                }
+
+                if (offsets is not null && !variant.Groupable) return false;
+                if (_owner.IndirectArguments is { } window)
+                {
+                    if (!window.BeforeTargetWrites(variant.TargetSpans, offsets is null ? 0 : draw.Arguments) && offsets is not null) return false;
+                    foreach (var mark in variant.WriteMarks) window.BeforeShaderWrite(mark.Address, mark.Size);
+                }
+
+                draw.Variant = variant;
+                Append(batch, ref draw, words);
+                DirectDrawTally.Direct.Increment();
+                return true;
+            }
+
+            private DirectBatch WritableBatch(int words)
+            {
+                if (_batch is { Open: true } batch && batch.Fits(words)) return batch;
+                if (_batch is { } full) Close(full);
+                return NextBatch(words);
+            }
+
+            private void Close(DirectBatch batch)
+            {
+                var host = _owner._host;
+                if (batch.Close(host.RecordsDirectStrands) is { } strand) host.DispatchDirectStrand(strand);
+            }
+
+            private bool Evaluate(DirectState state, RegisterBanks banks, uint* words)
+            {
+                var vertex = state.Vertex!;
+                var scalars = banks.Shader.Vertex.GeometryUserScalars.ValueSpan(vertex.UserDataWords);
+                if (!_owner._host.TryEvaluateDirect(vertex.Table, scalars, vertex.ShaderBase, words, _registers)) return false;
+                scalars.CopyTo(new Span<uint>(words + vertex.UserDataOffset, vertex.UserDataWords));
+                if (state.Pixel is not { } pixel) return true;
+                scalars = banks.Shader.Pixel.UserScalars.ValueSpan(pixel.UserDataWords);
+                if (!_owner._host.TryEvaluateDirect(pixel.Table, scalars, pixel.ShaderBase, words + pixel.WordOffset, _registers)) return false;
+                scalars.CopyTo(new Span<uint>(words + pixel.UserDataOffset, pixel.UserDataWords));
+                return true;
+            }
+
+            private void Append(DirectBatch batch, ref DirectDraw draw, uint* words)
+            {
+                var count = draw.Variant.State.WordCount;
+                var sink = _owner.Sink!;
+                var order = _owner._host.DirectOrder;
+                if (_enqueued)
+                {
+                    if (sink.NextSequence == batch.Sequence + 1 && order == batch.Order)
+                    {
+                        Mark(batch, draw.Variant);
+                        draw.Words = batch.Used;
+                        batch.Draws[batch.Count] = draw;
+                        batch.Used += count;
+                        var next = batch.Count + 1;
+                        var begin = next - DirectStrand.Draws;
+                        var host = _owner._host;
+                        var strand = next % DirectStrand.Draws == 0 && Volatile.Read(ref batch.Reached) <= begin && host.RecordsDirectStrands ? batch.Split(begin, next) : null;
+                        if (batch.TryPublish())
+                        {
+                            if (strand is not null) host.DispatchDirectStrand(strand);
+                            return;
+                        }
+                    }
+
+                    Close(batch);
+                    batch = NextBatch(count);
+                    Buffer.MemoryCopy(words, batch.Words, count * sizeof(uint), count * sizeof(uint));
+                }
+
+                batch.Sequence = sink.NextSequence;
+                batch.Order = order;
+                Mark(batch, draw.Variant);
+                draw.Words = batch.Used;
+                batch.Draws[batch.Count] = draw;
+                batch.Used += count;
+                batch.TryPublish();
+                _enqueued = true;
+                DirectDrawTally.Batches.Increment();
+                if (sink.EnqueueDeferred(batch, isDraw: false) != batch.Sequence) throw _owner._host.Fatal("A direct draw batch was queued out of order.");
+            }
+
+            private void Mark(DirectBatch batch, DirectVariant variant)
+            {
+                if (batch.Targets != variant.TargetKey)
+                {
+                    batch.Targets = variant.TargetKey;
+                    _targets.Marks.Clear();
+                    foreach (var mark in variant.TargetMarks) _targets.Marks.Add(mark);
+                    if (_targets.Marks.Count != 0) _targets.Publish(batch.Sequence);
+                }
+
+                if (variant.WriteMarks.Length == 0 || ReferenceEquals(batch.Written, variant)) return;
+                batch.Written = variant;
+                foreach (var mark in variant.WriteMarks) _owner._executor!.PendingWrites.Mark(mark.Address, mark.Size, batch.Sequence, mark.Kind);
+            }
+        }
+    }
+}

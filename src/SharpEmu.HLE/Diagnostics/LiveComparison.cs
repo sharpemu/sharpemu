@@ -14,12 +14,14 @@ public static class LiveComparison
     public const string NormalPriority = "priority";
     public const string NoDirectPackets = "no_direct_packets";
     public const string NoDirectTables = "no_direct_tables";
+    public const string NoDirectDraws = "no_direct_draws";
+    public const string NoDirectStrands = "no_direct_strands";
     private const string Baseline = "base";
     private const int SlotMilliseconds = 5000;
     private const int SettleMilliseconds = 1000;
 
     private static readonly string[] _known =
-        [NoSliceStores, NoCopyMirror, NoTicketsPastWaits, NormalPriority, NoDirectPackets, NoDirectTables];
+        [NoSliceStores, NoCopyMirror, NoTicketsPastWaits, NormalPriority, NoDirectPackets, NoDirectTables, NoDirectDraws, NoDirectStrands];
     private static readonly string[] _variants = Parse(Environment.GetEnvironmentVariable("SHARPEMU_COMPARE"));
     public static readonly bool Enabled = _variants.Length != 0;
 

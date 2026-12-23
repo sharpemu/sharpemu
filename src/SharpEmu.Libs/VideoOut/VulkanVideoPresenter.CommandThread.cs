@@ -43,6 +43,7 @@ internal static partial class VulkanVideoPresenter
             Deferred,
             Call,
             Write,
+            Direct,
         }
 
         internal enum RangeKind : byte
@@ -313,7 +314,7 @@ internal static partial class VulkanVideoPresenter
             }
             else item = new Item();
 
-            item.Kind = Kind.Deferred;
+            item.Kind = work is Gpu.Direct.DirectBatch ? Kind.Direct : Kind.Deferred;
             item.IsDraw = isDraw;
             item.Graphics = _presenter._translation?.PostingGraphics == true;
             item.Work = work;
@@ -438,6 +439,7 @@ internal static partial class VulkanVideoPresenter
                 _pendingWriteCount = _pendingWrites.Count;
             }
 
+            Gpu.Direct.GuestChangeStamps.Note(address, (ulong)length);
             EnqueueOwned(item);
         }
 
@@ -458,6 +460,8 @@ internal static partial class VulkanVideoPresenter
                     _pendingRangeCount = _pendingRanges.Count;
                     _pendingRangeSnapshot = _pendingRanges.ToArray();
                 }
+
+                Gpu.Direct.GuestChangeStamps.Note(address, size);
             }
 
             EnqueueOwned(item);
@@ -608,6 +612,7 @@ internal static partial class VulkanVideoPresenter
             }
 
             Interlocked.Increment(ref _shadowGeneration);
+            Gpu.Direct.GuestChangeStamps.Note(shadow.Address, (ulong)shadow.Length);
         }
 
         private bool TryReadDeviceCopy(Shadow shadow, ulong address, Span<byte> destination)
@@ -880,9 +885,24 @@ internal static partial class VulkanVideoPresenter
             }
         }
 
+        private Gpu.Direct.DirectBatch? _openBatch;
+        private long _openSequence;
+
         private void EnqueueOne(Item item)
         {
             ThrowIfFailed();
+            if (_openBatch is { } open)
+            {
+                _openBatch = null;
+                if (open.Sequence == _openSequence && open.Close(_presenter.RecordsDirectStrands) is { } strand) _presenter.DispatchDirectStrand(strand);
+            }
+
+            if (item.Kind == Kind.Direct)
+            {
+                _openBatch = (Gpu.Direct.DirectBatch)item.Work!;
+                _openSequence = _openBatch.Sequence;
+            }
+
             if (Outstanding >= MaxOutstanding)
             {
                 WaitForSpace();
@@ -1738,6 +1758,8 @@ internal static partial class VulkanVideoPresenter
         // they run, or before the prologue of the segment that records them, as an item the stream posts does.
         public void NoteOrderPoint() => Interlocked.Increment(ref _orderPoints);
 
+        internal long OrderPoints => Volatile.Read(ref _orderPoints);
+
         private void ObserveOrderPoint(long orderPoint)
         {
             if (orderPoint > _observedOrderPoints)
@@ -1762,6 +1784,7 @@ internal static partial class VulkanVideoPresenter
                 switch (item.Kind)
                 {
                     case Kind.Deferred:
+                    case Kind.Direct:
                         _runDeferred(item.Work!);
                         break;
                     case Kind.Call:

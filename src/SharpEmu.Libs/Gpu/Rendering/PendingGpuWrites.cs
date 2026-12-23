@@ -370,6 +370,12 @@ public sealed class PendingGpuWrites
 
     public void Mark(ulong address, ulong size, long sequence, PendingWriteKind kind = PendingWriteKind.Other)
     {
+        Record(address, size, sequence, kind);
+        if (kind != PendingWriteKind.Target) Direct.GuestChangeStamps.Note(address, size);
+    }
+
+    private void Record(ulong address, ulong size, long sequence, PendingWriteKind kind)
+    {
         if (size == 0)
         {
             return;
@@ -489,6 +495,7 @@ public sealed class PendingGpuWrites
         Interlocked.Increment(ref _generation);
         RaiseTo(ref _everythingSince, sequence);
         Interlocked.Increment(ref _markedEverything);
+        Direct.GuestChangeStamps.Note(0, ulong.MaxValue);
     }
 
     public void Release(long sequence)

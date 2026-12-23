@@ -36,6 +36,8 @@ internal static unsafe partial class VulkanVideoPresenter
             return _occlusionQueries = queries;
         }
 
+        internal bool HasPendingDumps => _guestPublications.PendingDumps.Length != 0;
+
         internal bool HasOverlappingPublications(ulong address, ulong size, bool includeLabels) =>
             _guestPublications.HasOverlap(address, size, includeLabels);
 

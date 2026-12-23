@@ -667,6 +667,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     private void TrackWrittenRange(GpuBuffer buffer, ulong address, ulong size)
     {
+        WrittenRangeMarks++;
         if (!_gpuModifiedRanges.Contains(address, size))
         {
             using (WriteGpuModified())

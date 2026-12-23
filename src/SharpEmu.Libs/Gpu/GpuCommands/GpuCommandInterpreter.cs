@@ -71,7 +71,8 @@ public sealed partial class GpuCommandInterpreter
     }
 
     private readonly IndirectArgumentWindow _indirectArguments;
-    internal IndirectArgumentWindow? IndirectArguments => ReferenceEquals(_packetHandlers, PacketDispatchTable.Opcodes) &&
+    internal bool RunsNativeCommands => ReferenceEquals(_packetHandlers, PacketDispatchTable.Opcodes);
+    internal IndirectArgumentWindow? IndirectArguments => RunsNativeCommands &&
         _host.IndirectArgumentWrites is not null ? _indirectArguments : null;
 
     public int QueueId { get; }
@@ -274,7 +275,7 @@ public sealed partial class GpuCommandInterpreter
         _runs = _host.DispatchRuns;
         try
         {
-            var native = ReferenceEquals(_packetHandlers, PacketDispatchTable.Opcodes);
+            var native = RunsNativeCommands;
             if (native) _commandStamps.Begin(TypedRegisters);
             var direct = native && QueueId == 0 && !RenderPhaseProfile.Enabled && !Diagnostics.PacketHandlerTally.Enabled &&
                 !SharpEmu.HLE.Diagnostics.LiveComparison.IsActive(SharpEmu.HLE.Diagnostics.LiveComparison.NoDirectPackets) && !commandBytes.IsEmpty &&

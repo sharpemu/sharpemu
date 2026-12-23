@@ -215,6 +215,17 @@ public sealed partial class GuestPageTracker
 
     public long CpuDirtyEpoch => _cpuDirtySummary.Epoch;
 
+    public long CpuModificationEpoch(ulong vaddr, ulong size)
+    {
+        if (size == 0 || size - 1 > ulong.MaxValue - vaddr)
+        {
+            return 0;
+        }
+
+        var block = vaddr / BlockBytes;
+        return block == (vaddr + size - 1) / BlockBytes && block < TrackerLayout.BlockCount ? _cpuDirtySummary.BlockEpoch(block) : 0;
+    }
+
     public bool HasGpuDirtyPages(ulong vaddr, ulong size)
     {
         if (IsOutsideTrackedSpace(vaddr, size))

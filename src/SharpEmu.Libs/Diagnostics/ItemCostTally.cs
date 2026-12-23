@@ -14,13 +14,14 @@ internal static class ItemCostTally
     public const int ResolvedDraw = 3;
     public const int Other = 4;
     public const int Barrier = 5;
+    public const int DirectBatch = 6;
 
     public const int Resolve = 0;
     public const int Record = 1;
     public const int Inline = 2;
     public const int Joined = 3;
 
-    private static readonly string[] KindNames = ["dispatch", "indirect_draw", "direct_draw", "resolved_draw", "other", "barrier"];
+    private static readonly string[] KindNames = ["dispatch", "indirect_draw", "direct_draw", "resolved_draw", "other", "barrier", "direct_batch"];
     private static readonly string[] StageNames = ["resolve", "record", "inline", "joined"];
     private static readonly ThreadCounter[] Counts = NewCounters();
     private static readonly ThreadCounter[] Ticks = NewCounters();

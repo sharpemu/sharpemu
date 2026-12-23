@@ -1,0 +1,460 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
+using SharpEmu.HLE.GpuMemory;
+using SharpEmu.Libs.Agc;
+using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.Libs.Gpu.Scheduling;
+using SharpEmu.ShaderCompiler.Resources;
+using Silk.NET.Vulkan;
+using ResourceSnapshot = SharpEmu.ShaderCompiler.Resources.ResourceSnapshot;
+
+namespace SharpEmu.Libs.Gpu.Direct;
+
+internal sealed class DirectStage(DirectTable table, ulong shaderBase, int userDataWords, int wordOffset)
+{
+    internal readonly DirectTable Table = table;
+    internal readonly ulong ShaderBase = shaderBase;
+    internal readonly int UserDataWords = userDataWords;
+    internal readonly int WordOffset = wordOffset;
+    internal int UserDataOffset => WordOffset + Table.WordCount;
+    internal int EndOffset => WordOffset + Table.WordCount + UserDataWords;
+}
+
+internal sealed class DirectState(DirectKey key, bool indirect, bool vertexUndeclared, bool pixelUndeclared)
+{
+    internal const int Unknown = 0;
+    internal const int Ready = 1;
+    internal const int Refused = 2;
+
+    internal readonly DirectKey Key = key;
+    internal readonly bool Indirect = indirect;
+    internal DirectStage? Vertex;
+    internal DirectStage? Pixel;
+    internal int WordCount;
+    internal string? Refusal;
+    internal DirectVariant? Last;
+    private int _phase;
+    private int _skipped;
+
+    internal bool Skips() => Interlocked.Increment(ref _skipped) <= 32;
+
+    internal int Phase => Volatile.Read(ref _phase);
+
+    internal void Refuse(string reason)
+    {
+        lock (this)
+        {
+            Refusal = reason;
+            Volatile.Write(ref _phase, Refused);
+        }
+    }
+
+    internal void Learn(ResolvedDraw record)
+    {
+        lock (this)
+        {
+            if (_phase != Unknown) return;
+            var reason = DirectDraws.Refuses(record, Indirect);
+            if (reason is null) reason = Build(record);
+            Refusal = reason;
+            Volatile.Write(ref _phase, reason is null ? Ready : Refused);
+        }
+    }
+
+    private string? Build(ResolvedDraw record)
+    {
+        ref readonly var state = ref record.State;
+        if (DirectDraws.TableOf(state.Programs.VertexInput.Stage, out var vertex) is { } vertexRefusal) return "vertex_" + vertexRefusal;
+        DirectTable? pixel = null;
+        if (state.PixelActive && DirectDraws.TableOf(state.Programs.PixelInput.Stage, out pixel) is { } pixelRefusal) return "pixel_" + pixelRefusal;
+        var words = DirectDraws.UserDataWordsOf(state.Programs.VertexInput.Stage, vertex!);
+        if (words > state.Programs.VertexInput.Stage.Resources.UserData.Length || (words != 0 && vertexUndeclared)) return "vertex_user_data";
+        Vertex = new DirectStage(vertex!, state.Programs.VertexInput.Stage.ShaderBase, words, 0);
+        WordCount = Vertex.EndOffset;
+        if (pixel is not null)
+        {
+            words = DirectDraws.UserDataWordsOf(state.Programs.PixelInput.Stage, pixel);
+            if (words > state.Programs.PixelInput.Stage.Resources.UserData.Length || (words != 0 && pixelUndeclared)) return "pixel_user_data";
+            Pixel = new DirectStage(pixel, state.Programs.PixelInput.Stage.ShaderBase, words, WordCount);
+            WordCount = Pixel.EndOffset;
+        }
+
+        WordCount = (WordCount + 7) & ~7;
+        return WordCount > DirectBatch.MaximumDrawWords ? "size" : null;
+    }
+}
+
+internal sealed class DirectVariant(DirectState state, DirectKey key)
+{
+    internal readonly DirectState State = state;
+    internal readonly DirectKey Key = key;
+    internal readonly ResolvedDraw Template = new();
+    internal PendingMark[] TargetMarks = [];
+    internal PendingMark[] WriteMarks = [];
+    internal GuestSpan[] TargetSpans = [];
+    internal DirectKey TargetKey;
+    internal bool Writes;
+    internal bool Groupable;
+    internal object? Recipe;
+    internal int FailedCaptures;
+    internal volatile bool Refused;
+}
+
+internal sealed class DirectCandidate(DirectState state, DirectKey variant, uint[]? words)
+{
+    internal readonly DirectState State = state;
+    internal readonly DirectKey Variant = variant;
+    internal readonly uint[]? Words = words;
+}
+
+internal struct DirectDraw
+{
+    public DirectVariant Variant;
+    public uint[]? Offsets;
+    public ulong SubmitId;
+    public ulong PacketAddress;
+    public ulong IndexAddress;
+    public ulong Arguments;
+    public int Words;
+    public uint Count;
+    public uint Instances;
+    public int VertexOffset;
+    public uint FirstVertex;
+    public uint FirstInstance;
+    public uint ObjectId;
+}
+
+internal sealed unsafe record DirectBatch : AgcExports.DeferredWork
+{
+    internal const int MaximumDraws = 512;
+    internal const int MaximumDrawWords = 16384;
+    internal const int SmallDraws = 16;
+    internal const int SmallWords = 1 << 12;
+    private const int ArenaWords = 1 << 17;
+
+    internal readonly bool Small;
+    internal readonly DirectDraw[] Draws;
+    internal readonly DirectStrand?[] Strands;
+    private readonly uint[] _arena;
+    private readonly int _capacity;
+    private readonly nint _words;
+    internal uint* Words => (uint*)_words;
+    internal long Sequence;
+    internal long Order;
+    internal int Count;
+    internal int Used;
+    internal DirectKey Targets;
+    internal DirectVariant? Written;
+    internal int Reached;
+    private int _state;
+
+    internal DirectBatch(bool small = false)
+    {
+        Small = small;
+        Draws = new DirectDraw[small ? SmallDraws : MaximumDraws];
+        Strands = new DirectStrand?[small ? 1 : MaximumDraws / DirectStrand.Draws];
+        _capacity = small ? SmallWords : ArenaWords;
+        _arena = GC.AllocateUninitializedArray<uint>(_capacity + 16, pinned: true);
+        var address = (ulong)Unsafe.AsPointer(ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(_arena));
+        _words = (nint)((address + 63) & ~63ul);
+    }
+
+    public override int CostKind => Diagnostics.ItemCostTally.DirectBatch;
+
+    internal bool Fits(int words) => Count < Draws.Length && Used + words <= _capacity;
+
+    internal bool Open => (Volatile.Read(ref _state) & 1) == 0;
+
+    internal int Published => Volatile.Read(ref _state) >> 1;
+
+    internal int State => Volatile.Read(ref _state);
+
+    internal bool TryPublish()
+    {
+        if (Interlocked.CompareExchange(ref _state, (Count + 1) << 1, Count << 1) != Count << 1) return false;
+        Count++;
+        return true;
+    }
+
+    internal DirectStrand Split(int begin, int end) => Strands[begin / DirectStrand.Draws] = new DirectStrand(this, begin, end);
+
+    internal DirectStrand? Close(bool strands)
+    {
+        if (!Open) return null;
+        var begin = Count & -DirectStrand.Draws;
+        var strand = strands && Count - begin >= DirectStrand.MinimumDraws && Volatile.Read(ref Reached) <= begin ? Split(begin, Count) : null;
+        return (Interlocked.Or(ref _state, 1) & 1) == 0 ? strand : null;
+    }
+
+    internal bool TryFinish(int consumed)
+    {
+        var state = Volatile.Read(ref _state);
+        return state >> 1 == consumed && ((state & 1) != 0 || Interlocked.CompareExchange(ref _state, state | 1, state) == state);
+    }
+
+    internal void Reset()
+    {
+        Sequence = 0;
+        Count = 0;
+        Used = 0;
+        Targets = default;
+        Written = null;
+        Reached = 0;
+        Array.Clear(Strands);
+        Volatile.Write(ref _state, 0);
+    }
+}
+
+internal static unsafe class DirectDraws
+{
+    private const int MaximumVariants = 32768;
+
+    private static readonly ConditionalWeakTable<ShaderResourcePlan, Lowered> _tables = new();
+    private static readonly ConcurrentDictionary<DirectKey, DirectVariant> _variants = new();
+
+    private sealed record Lowered(DirectTable? Table, string Refusal);
+
+    internal static DirectVariant? Find(DirectKey key) => _variants.TryGetValue(key, out var variant) ? variant : null;
+
+    internal static void Forget() => _variants.Clear();
+
+    internal static string? TableOf(in ShaderStageResources stage, out DirectTable? table)
+    {
+        table = null;
+        if (stage.Program is not { Plan: { } plan }) return "no_plan";
+        var lowered = _tables.GetValue(plan, static key =>
+        {
+            var created = DirectTable.Create(key, out var refusal);
+            return new Lowered(created, refusal);
+        });
+        table = lowered.Table;
+        if (table is null) return lowered.Refusal;
+        var resources = stage.Resources;
+        return resources.Buffers.Length != table.BufferCount || resources.Images.Length != table.ImageCount || resources.Samplers.Length != table.SamplerCount ||
+            resources.FlattenedResourceTable.Length != table.TableWords ? "shape" : null;
+    }
+
+    internal static int UserDataWordsOf(in ShaderStageResources stage, DirectTable table)
+    {
+        var words = table.UserDataWords;
+        var program = stage.Program!;
+        foreach (var register in program.Bindings!.UserDataRegisters) words = Math.Max(words, checked((int)(register - program.UserDataBase)) + 1);
+        return words;
+    }
+
+    internal static string? Refuses(ResolvedDraw record, bool indirect)
+    {
+        if (record.Kind != ResolvedDrawKind.Draw) return "kind_" + record.Kind;
+        if ((record.Emission.IndirectArgumentsAddress != 0) != indirect) return "cpu_arguments";
+        ref readonly var state = ref record.State;
+        var programs = state.Programs;
+        if (programs is not { Available: true }) return "programs";
+        if (programs.MeshInput is not null || programs.Tessellation is not null || programs.VertexInput.Tessellation is not null) return "geometry";
+        if (programs.SolidClear is not null || record.Index.HostData is not null) return "adapted";
+        if (programs.VertexInput.Buffers.Length != 0 || programs.VertexInput.Attributes.Length != 0 || programs.VertexInput.FetchEmbedded) return "vertex_input";
+        if (state.ColorCount == 0 && !state.Depth.HasTarget) return "targetless";
+        if (record.IndexedTrace is not null) return "trace";
+        var vertex = programs.VertexInput.Stage;
+        if (RefusesStage(in vertex) is { } vertexReason) return "vertex_" + vertexReason;
+        if (!state.PixelActive) return null;
+        var pixel = programs.PixelInput.Stage;
+        if (vertex.Program!.Buffers.Length == 0 && vertex.Program.Images.Length == 0 && pixel.Program is { Buffers.Length: 0, Images.Length: 0 }) return "fill";
+        return RefusesStage(in pixel) is { } pixelReason ? "pixel_" + pixelReason : null;
+    }
+
+    private static string? RefusesStage(in ShaderStageResources stage)
+    {
+        if (stage.Program is not { Bindings: { } layout } program) return "program";
+        if (program.UsesDeviceAddresses) return "device_addresses";
+        if (program.CallRecordCallees.Count != 0 || layout.CallArgumentCount != 0 || layout.CallTargetCount != 0) return "calls";
+        if (layout.UsesBindlessHeap || layout.HeapViewCount != 0) return "heap";
+        if (layout.UsesObjectId || layout.UsesMeshDrawParameters || layout.UsesTessellationData || layout.UsesDispatchThreadLimits) return "parameters";
+        if (layout.MipStatisticsCount != 0) return "mip_statistics";
+        if (program.Frontend is { RequiresOrderedImagePreparation: true }) return "frontend";
+        if (Array.Exists(program.Buffers, static buffer => buffer.Written)) return "written_buffer";
+        foreach (var descriptor in layout.Descriptors)
+        {
+            if (ImageDescriptorBinding.ResourceClass(descriptor.Kind) == ShaderCompiler.Resources.ImageResourceClass.None && descriptor.Kind != DescriptorBindingKind.Samplers)
+                return "binding_" + descriptor.Kind;
+        }
+
+        return null;
+    }
+
+    internal static void Complete(DirectCandidate candidate, ResolvedDraw? record, RenderExecutor executor)
+    {
+        if (record is null) return;
+        var state = candidate.State;
+        if (record.Kind == ResolvedDrawKind.Skipped && state.Skips()) return;
+        if (state.Phase == DirectState.Unknown)
+        {
+            state.Learn(record);
+            if (state.Phase == DirectState.Refused) DirectDrawTally.NoteRefusal(state.Refusal!);
+            return;
+        }
+
+        if (state.Phase != DirectState.Ready || candidate.Words is not { } words || _variants.ContainsKey(candidate.Variant)) return;
+        if (Refuses(record, state.Indirect) is { } reason)
+        {
+            state.Refuse(reason);
+            DirectDrawTally.NoteRefusal(reason);
+            return;
+        }
+
+        fixed (uint* pointer = words)
+        {
+            if (Mismatch(state, pointer, record) is { } mismatch)
+            {
+                DirectDrawTally.NoteRefusal("mismatch_" + mismatch);
+                return;
+            }
+        }
+
+        var variant = new DirectVariant(state, candidate.Variant);
+        variant.Template.CopyFrom(record);
+        variant.Template.IndirectOffsets = null;
+        var marks = new List<PendingMark>();
+        executor.CollectDrawTargets(record, marks);
+        variant.TargetMarks = [.. marks];
+        variant.TargetSpans = [.. marks.Select(static mark => new GuestSpan(mark.Address, mark.Size))];
+        var digest = new DirectDigest(default);
+        foreach (var mark in marks) digest.Add(mark.Address, mark.Size);
+        variant.TargetKey = digest.Key;
+        marks.Clear();
+        executor.CollectDrawStageWrites(record, marks);
+        variant.WriteMarks = [.. marks];
+        variant.Writes = record.WritesMemory || record.WriteStages != PipelineStageFlags.None || marks.Count != 0;
+        variant.Groupable = !variant.Writes && RenderExecutor.SafeForRun(record.State.Programs.VertexInput.Stage.Program) &&
+            (!record.State.PixelActive || RenderExecutor.SafeForRun(record.State.Programs.PixelInput.Stage.Program));
+        if (_variants.Count >= MaximumVariants) _variants.Clear();
+        _variants.TryAdd(candidate.Variant, variant);
+    }
+
+    internal static string? Mismatch(DirectState state, uint* words, ResolvedDraw record)
+    {
+        ref readonly var draw = ref record.State;
+        if (draw.PixelActive != (state.Pixel is not null)) return "pixel_active";
+        if (StageMismatch(state.Vertex!, words, draw.Programs.VertexInput.Stage) is { } vertex) return "vertex_" + vertex;
+        return state.Pixel is { } stage && StageMismatch(stage, words, draw.Programs.PixelInput.Stage) is { } pixel ? "pixel_" + pixel : null;
+    }
+
+    private static string? StageMismatch(DirectStage stage, uint* words, in ShaderStageResources expected)
+    {
+        var table = stage.Table;
+        var resources = expected.Resources;
+        words += stage.WordOffset;
+        if (expected.ShaderBase != stage.ShaderBase || resources.Buffers.Length != table.BufferCount || resources.Images.Length != table.ImageCount ||
+            resources.Samplers.Length != table.SamplerCount || resources.FlattenedResourceTable.Length != table.TableWords ||
+            resources.UserData.Length < stage.UserDataWords) return "shape";
+        if (!resources.UserData.AsSpan(0, stage.UserDataWords).SequenceEqual(new ReadOnlySpan<uint>(words + table.WordCount, stage.UserDataWords))) return "user_data";
+        if (!resources.FlattenedResourceTable.AsSpan().SequenceEqual(new ReadOnlySpan<uint>(words + table.DescriptorWords, table.TableWords))) return "flattened";
+        var offsets = table.SourceOffsets;
+        for (var index = 0; index < table.BufferCount; index++)
+        {
+            var descriptor = new ReadOnlySpan<uint>(words + offsets[index], 4);
+            var bound = resources.Buffers[index].AsSpan();
+            if ((descriptor[3] >> 30) != 0 ? bound.ContainsAnyExcept(0u) : !bound.SequenceEqual(descriptor)) return "buffer";
+        }
+
+        for (var index = 0; index < table.ImageCount; index++)
+        {
+            var at = offsets[table.BufferCount + index];
+            var length = offsets[table.BufferCount + index + 1] - at;
+            var bound = resources.Images[index].AsSpan();
+            if (!bound.ContainsAnyExcept(0u)) continue;
+            if (bound.Length != length) return "image_length";
+            for (var word = 0; word < length; word++)
+            {
+                var mask = word == 5 ? ResourceSnapshot.MipStatisticsEnableWordMask : word == 6 ? ResourceSnapshot.MipStatisticsSlotWordMask : 0u;
+                if (((bound[word] ^ words[at + word]) & ~mask) != 0) return "image";
+            }
+        }
+
+        for (var index = 0; index < table.SamplerCount; index++)
+        {
+            var at = offsets[table.BufferCount + table.ImageCount + index];
+            var length = offsets[table.BufferCount + table.ImageCount + index + 1] - at;
+            if (!resources.Samplers[index].AsSpan().SequenceEqual(new ReadOnlySpan<uint>(words + at, length))) return "sampler";
+        }
+
+        return null;
+    }
+
+    internal static void Fill(ResolvedDraw record, in DirectDraw draw, uint* words)
+    {
+        var variant = draw.Variant;
+        var template = variant.Template;
+        record.CopyFrom(template);
+        record.Sequence = 0;
+        record.SubmitId = draw.SubmitId;
+        record.PacketAddress = draw.PacketAddress;
+        record.ObjectId = draw.ObjectId;
+        var indexed = template.Emission.Indexed;
+        record.Debug = indexed
+            ? new DebugInformation(RecordedOperation.DrawIndex, draw.SubmitId, draw.Count, 0, 1, draw.Instances, draw.IndexAddress)
+            : new DebugInformation(RecordedOperation.DrawIndexAuto, draw.SubmitId, draw.Count, 0, draw.FirstVertex, draw.Instances, draw.FirstInstance);
+        record.Draw = template.Draw with { Count = draw.Count, InstanceCount = draw.Instances, FirstInstance = draw.FirstInstance };
+        if (indexed)
+        {
+            var size = (template.Index.Type == IndexType.Uint16 ? 2ul : 4ul) * draw.Count;
+            record.Index = template.Index with { Address = draw.IndexAddress, Size = size };
+        }
+
+        record.Emission = new DrawEmission(indexed, draw.VertexOffset, draw.FirstVertex, draw.FirstInstance, draw.Arguments);
+        record.IndirectOffsets = draw.Offsets;
+        record.IndirectBytes = 0;
+        if (draw.Offsets is { } offsets)
+        {
+            foreach (var offset in offsets) record.IndirectBytes = Math.Max(record.IndirectBytes, offset + 20u);
+        }
+
+        var programs = template.State.Programs;
+        var state = variant.State;
+        record.State.Programs = new GraphicsPrograms(
+            programs.VertexInput.CopyWithStage(StageOf(state.Vertex!, words, programs.VertexInput.Stage)),
+            state.Pixel is { } pixel ? programs.PixelInput.CopyWithStage(StageOf(pixel, words, programs.PixelInput.Stage)) : programs.PixelInput)
+        {
+            Vertex = programs.Vertex,
+            Pixel = programs.Pixel,
+            DisableBlending = programs.DisableBlending,
+            DropUnwrittenColorTargets = programs.DropUnwrittenColorTargets,
+        };
+    }
+
+    private static ShaderStageResources StageOf(DirectStage stage, uint* words, in ShaderStageResources template)
+    {
+        var table = stage.Table;
+        var offsets = table.SourceOffsets;
+        words += stage.WordOffset;
+        var buffers = new uint[table.BufferCount][];
+        for (var index = 0; index < buffers.Length; index++)
+        {
+            var descriptor = words + offsets[index];
+            buffers[index] = (descriptor[3] >> 30) != 0 ? new uint[4] : [descriptor[0], descriptor[1], descriptor[2], descriptor[3]];
+        }
+
+        var statistics = new uint[table.ImageCount];
+        for (var index = 0; index < statistics.Length; index++)
+        {
+            var at = offsets[table.BufferCount + index];
+            statistics[index] = offsets[table.BufferCount + index + 1] - at == 8 && template.Resources.Images[index].AsSpan().ContainsAnyExcept(0u)
+                ? ResourceSnapshot.MipStatisticsOf(words[at + 5], words[at + 6]) : ResourceSnapshot.NoMipStatistics;
+        }
+
+        return template with
+        {
+            Resources = new ResourceSnapshot
+            {
+                Buffers = buffers,
+                Images = template.Resources.Images,
+                Samplers = template.Resources.Samplers,
+                FlattenedResourceTable = new ReadOnlySpan<uint>(words + table.DescriptorWords, table.TableWords).ToArray(),
+                UserData = new ReadOnlySpan<uint>(words + table.WordCount, stage.UserDataWords).ToArray(),
+                MipStatistics = statistics,
+            },
+        };
+    }
+}

@@ -110,6 +110,36 @@ public interface ICommandStreamHost
     internal IndirectArgumentWrites? IndirectArgumentWrites => null;
     internal bool TryReadIndirectBacking(ulong address, Span<byte> bytes) => false;
 
+    internal unsafe bool TryEvaluateDirect(Direct.DirectTable table, ReadOnlySpan<uint> userData, ulong shaderBase, uint* output, ulong* registers) => false;
+
+    internal long DirectOrder => 0;
+
+    internal void NoteDirectSubmission()
+    {
+    }
+
+    internal void RunBetweenDirectDraws()
+    {
+    }
+
+    internal int RecordDirect(Direct.DirectBatch batch, int index, int end, RenderRecorder recorder) => 0;
+
+    internal bool RecordsDirectStrands => false;
+
+    internal void DispatchDirectStrand(Direct.DirectStrand strand)
+    {
+    }
+
+    internal bool ReleaseDirectStrands(Direct.DirectBatch batch) => true;
+
+    internal void BeginDirectCapture(Direct.DirectVariant variant)
+    {
+    }
+
+    internal void EndDirectCapture()
+    {
+    }
+
     IRenderHost? RenderHost => this as IRenderHost;
 
     bool TryRecordLodStatistics(ulong destination, uint size) => false;

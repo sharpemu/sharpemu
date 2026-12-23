@@ -663,6 +663,7 @@ internal static unsafe partial class VulkanVideoPresenter
     {
         private readonly ConcurrentQueue<RenderSlice> _queue = new();
         private readonly ConcurrentQueue<RenderSlice> _urgent = new();
+        private readonly ConcurrentQueue<Gpu.Direct.DirectStrand> _strands = new();
         private readonly SemaphoreSlim _available = new(0);
         private volatile bool _stopping;
         private readonly Thread[] _threads;
@@ -691,6 +692,12 @@ internal static unsafe partial class VulkanVideoPresenter
             _available.Release();
         }
 
+        public void Dispatch(Gpu.Direct.DirectStrand strand)
+        {
+            _strands.Enqueue(strand);
+            _available.Release();
+        }
+
         private void Run(RecordingHost host)
         {
             SharpEmu.HLE.Host.HostLaneReservation.ApplyToHostWorkerThread();
@@ -714,7 +721,13 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
 
                 if (!host.WaitForWork(_available)) continue;
-                if (!_urgent.TryDequeue(out var slice) && !_queue.TryDequeue(out slice))
+                if (!_urgent.TryDequeue(out var slice) && _strands.TryDequeue(out var strand))
+                {
+                    host.RecordStrand(strand);
+                    continue;
+                }
+
+                if (slice is null && !_queue.TryDequeue(out slice))
                 {
                     if (_stopping)
                     {
