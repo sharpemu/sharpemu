@@ -1532,6 +1532,84 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
         harness.Shutdown();
     }
 
+    // Binds layers of a three-layer depth array with an HTile, which starts without a pending clear.
+    private static DepthAttachmentState BindDepthLayers(PresenterUnderTest presenter, ulong address, uint firstLayer, uint layerCount, bool clear = false)
+    {
+        var request = AsDepthTarget(LinearRequest(address, 3 * 256, Format.D32Sfloat, GuestPixelFormat.Bits32Float,
+            GuestImageType.Color2D, new Extent3D(64, 1, 1), 3, 4, 1), Format.D32Sfloat);
+        request.Description.Metadata.Kind = MetadataKind.Htile;
+        request.Description.Metadata.Range = new GuestSpan(address + 0x10000, 0x300);
+        request.Description.HtileClearMask = 0;
+        request.View = request.View with { BaseLayer = firstLayer, LayerCount = layerCount };
+        var identifier = presenter.Harness.Images.FindImage(ref request);
+        var resolution = new DepthTargetResolution(request, Format.D32Sfloat, 64, 1, 1, HasStencil: false, HasHtile: true,
+            address, 3 * 256, 0, 0, address + 0x10000, 0x300, DepthClearEnabled: clear, StencilClearEnabled: false,
+            DepthWriteDisabled: false, StencilWriteDisabled: true);
+        var state = new DepthStencilState(clear, 0f, true, true, CompareOp.LessOrEqual, false, 0f, 1f, false, 0, false,
+            StencilOperations.Default, default, StencilOperations.Default, default);
+        return new DepthAttachmentState(new DepthTargetState(resolution, state), identifier);
+    }
+
+    private static bool LoadsHtileClear(PresenterUnderTest presenter, ulong address, uint firstLayer, uint layerCount, bool clear = false)
+    {
+        var state = BindDepthLayers(presenter, address, firstLayer, layerCount, clear);
+        return presenter.RenderHost.AcquireDepthAttachment(in state).MetadataClear;
+    }
+
+    // Both explicit and metadata clears end on the rendered layers alone.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [InlineData(false, true)]
+    public void DepthTarget_AnHtileClearEndsForEveryLayerItsPassRenders(bool atTheJoin, bool explicitClear = false)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        presenter.LoadRenderingCommands();
+        var harness = presenter.Harness;
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        presenter.Run(() =>
+        {
+            if (explicitClear)
+            {
+                _ = LoadsHtileClear(presenter, address, 0, 1, clear: true);
+                Assert.False(LoadsHtileClear(presenter, address, 1, 1));
+            }
+            else Assert.False(LoadsHtileClear(presenter, address, 0, 3));
+
+            Assert.True(harness.Images.ClearMetadata(address + 0x10000));
+            if (explicitClear) _ = LoadsHtileClear(presenter, address, 0, 2, clear: true);
+            else if (atTheJoin)
+            {
+                var bind = BindDepthLayers(presenter, address, 0, 3);
+                var type = typeof(VulkanVideoPresenter).GetNestedType("SliceDepthClear", BindingFlags.NonPublic)!;
+                var clear = Activator.CreateInstance(type)!;
+                void Set(string name, object value) => type.GetField(name)!.SetValue(clear, value);
+                Set("Image", bind.Image);
+                Set("Expected", harness.Image(bind.Image));
+                Set("View", bind.Target.Target.Request.View);
+                Set("NativeView", harness.Image(bind.Image).GetOrCreateView(bind.Target.Target.Request.View));
+                Set("Htile", bind.Target.Target.HtileAddress);
+                Set("HasArea", true);
+                Set("Width", 64u);
+                Set("Height", 1u);
+                Set("Layers", 2u);
+                var clears = (IList)Activator.CreateInstance(typeof(List<>).MakeGenericType(type))!;
+                clears.Add(clear);
+                presenter.InvokeMethod("ApplySliceDepthClears", clears);
+            }
+            else
+            {
+                Assert.True(LoadsHtileClear(presenter, address, 0, 2));
+            }
+
+            Assert.False(LoadsHtileClear(presenter, address, 1, 1));
+            Assert.True(LoadsHtileClear(presenter, address, 2, 1));
+        });
+        harness.Finish();
+        harness.Shutdown();
+    }
+
     [Fact]
     public void StorageBinding_SelectsTheInstructionMipAboveTheDescriptorBase()
     {

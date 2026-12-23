@@ -267,7 +267,7 @@ internal sealed class RecordingRenderHost : IRenderHost
     public DepthAttachmentAcquisition AcquireDepthAttachment(in DepthAttachmentState depth)
     {
         var target = depth.Target.Target;
-        Calls.Add($"acquire_depth {target.DepthAddress:X} image={depth.Image.Index} clear={depth.Target.State.DepthClearEnabled}");
+        Calls.Add($"acquire_depth {target.DepthAddress:X} image={depth.Image.Index} clear={depth.Target.State.DepthClearEnabled} layers={target.Request.View.LayerCount}");
         return new DepthAttachmentAcquisition(
             new ImageView(0x2000 + depth.Image.Index),
             ImageSamples.TryGetValue(target.DepthAddress, out var samples) ? samples : target.Samples,

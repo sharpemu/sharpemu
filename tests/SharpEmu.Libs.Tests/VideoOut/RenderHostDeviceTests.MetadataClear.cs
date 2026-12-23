@@ -1,11 +1,17 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Runtime.InteropServices;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Images;
+using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.Libs.Tests.Gpu.Buffers;
+using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Rendering;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
+using SharpEmu.Libs.Tests.Gpu.Vulkan;
+using SharpEmu.ShaderCompiler.Vulkan;
 using Silk.NET.Vulkan;
 using Xunit;
 using static SharpEmu.Libs.Tests.Gpu.Images.ImageCacheTestSupport;
@@ -55,5 +61,88 @@ public sealed unsafe partial class RenderHostDeviceTests
         Assert.DoesNotContain("create_compute_pipeline", pipelines.Calls);
         Assert.True(harness.Images.IsMetadataCleared(metadataAddress, 0));
         harness.Shutdown();
+    }
+
+    // Passes draw a triangle at depth 0 over a target and over layers of a depth surface, whose HTile has 0x8000 bytes a layer.
+    private sealed class DepthScene : IDisposable
+    {
+        public readonly PresenterUnderTest Presenter;
+        public readonly ColorTargetWords Target;
+        public readonly ulong Surface;
+        public readonly DepthTargetWords Depth;
+        private readonly FatalScope _fatal = new();
+        private readonly HeadlessVulkan _vulkan;
+        private readonly ulong _vertices;
+        private readonly RenderExecutor _passes;
+
+        public DepthScene(HeadlessVulkan vulkan, bool stencil = false)
+        {
+            _vulkan = vulkan;
+            Presenter = new PresenterUnderTest(vulkan);
+            Presenter.LoadRenderingCommands();
+            _vertices = Harness.MapBacked(0x10000, ReadWrite);
+            Harness.Write(_vertices, Triangle(-1f, -1f, 3f, -1f, -1f, 3f));
+            Target = RegisterWords.Color(Harness.MapBacked(0x10000, ReadWrite), Size, Size);
+            Surface = Harness.MapBacked(0x50000, ReadWrite);
+            // The memory of every layer holds 0.25.
+            Harness.Write(Surface, MemoryMarshal.AsBytes(Enumerable.Repeat(0.25f, 0x30000 / sizeof(float)).ToArray().AsSpan()).ToArray());
+            Depth = RegisterWords.Depth(Surface, Size, Size, stencilBase: stencil ? Surface + 0x10000 : 0);
+            Depth = Depth with { ZInfo = Depth.ZInfo | (1u << 29), HtileBase = Surface + 0x30000 };
+            _passes = Executor(SpirvFixedShaders.CreateSolidFragment(0f, 0f, 0f, 1f));
+        }
+
+        public CacheHarness Harness => Presenter.Harness;
+
+        public RenderExecutor Executor(byte[] fragment, ulong firstProgramId = 1, ShaderStageResources? resources = null) =>
+            new(Presenter.RenderHost, new FixedProgramProvider((IShaderPipelineHost)Presenter.Instance, _vertices, interpolationShader: fragment,
+                vertexShader: CreatePositionVertexShader(), firstProgramId: firstProgramId) { FragmentResources = resources });
+
+        // Clears load the depth 0.75 and the stencil 5.
+        public void Pass(DepthTargetWords depth)
+        {
+            var banks = Banks(Target);
+            (banks.Context.DepthClearValue, banks.Context.StencilClearValue, banks.Context.DepthTarget) = (0.75f, 5, depth);
+            Presenter.Run(() => _passes.DrawAuto(1, banks, Draw()));
+        }
+
+        public void FillHtile(uint layers, uint word) => Presenter.Run(() => Harness.Cache.FillBuffer(Depth.HtileBase, layers * 0x8000, word, isGds: false));
+
+        public CachedImage Image(DepthTargetWords depth) => Presenter.Run(() =>
+        {
+            var request = ImageRequestBuilders.DepthTarget(depth, _vulkan.DeviceInfo)!.Value.Request;
+            return Harness.Images.GetImage(Harness.Images.FindImage(ref request));
+        });
+
+        // Every texel of the two layers.
+        public void AssertLayers(DepthTargetWords depth, Action<float> first, Action<float> second)
+        {
+            var texels = MemoryMarshal.Cast<byte, float>(Harness.ReadImageBytes(Image(depth), ImageAspectFlags.DepthBit)).ToArray();
+            Assert.Equal(2 * Size * Size, (uint)texels.Length);
+            Assert.All(texels[..(int)(Size * Size)], first);
+            Assert.All(texels[(int)(Size * Size)..], second);
+        }
+
+        public void Dispose()
+        {
+            Harness.Shutdown();
+            Presenter.Dispose();
+            _fatal.Dispose();
+            _vulkan.AssertNoValidationMessages();
+        }
+    }
+
+    // A pass renders the layers all its targets have. The clear it loads, from the registers or from the HTile, leaves the other layers
+    // of its depth view alone.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ADepthClearLeavesTheLayersTheColorTargetLacksAlone(bool throughHtile)
+    {
+        if (!Ready()) return;
+        using var scene = new DepthScene(_vulkan);
+        var depth = scene.Depth with { DepthView = 1u << 13 };
+        if (!throughHtile) depth = depth with { ZInfo = depth.ZInfo & ~(1u << 29), HtileBase = 0, RenderControl = 1 };
+        scene.Pass(depth);
+        scene.AssertLayers(depth, texel => Assert.NotEqual(0.25f, texel), texel => Assert.Equal(0.25f, texel));
     }
 }

@@ -615,18 +615,14 @@ internal static unsafe partial class VulkanVideoPresenter
 
                 depth.QueuedMetadataClear = false;
             }
-            if (resolution.HasHtile && resolution.DepthClearEnabled && !_imageCache.ClearMetadata(resolution.HtileAddress))
-            {
-                throw SubmissionScheduler.Fatal($"The HTile metadata could not be acquired for a depth clear: htile=0x{resolution.HtileAddress:X16}.");
-            }
 
             var metadataClear = resolution.HasHtile && _imageCache.IsMetadataCleared(resolution.HtileAddress, view.BaseLayer);
             depth.ClearDepth = resolution.DepthClearEnabled || metadataClear;
             depth.ClearStencil = resolution.StencilClearEnabled;
             depth.ClearStencilValue = state.StencilClearValue;
-            if (metadataClear && !_imageCache.SetMetadataSlice(resolution.HtileAddress, view.BaseLayer, false))
+            if (resolution.HasHtile && depth.ClearDepth)
             {
-                throw SubmissionScheduler.Fatal($"The HTile clear state could not be consumed: htile=0x{resolution.HtileAddress:X16} layer={view.BaseLayer}.");
+                ConsumeHtileClears(resolution.HtileAddress, view.BaseLayer, view.LayerCount);
             }
 
             var image = _imageCache.GetImage(depth.ImageIdentifier);

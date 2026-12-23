@@ -636,6 +636,18 @@ internal static unsafe partial class VulkanVideoPresenter
         private static DepthTargetUse DepthUseOf(in DepthAttachmentState depth) =>
             new(depth.Target.State.AttachmentWriteAspects(depth.Target.Target.Format), depth.Target.State.StencilTestEnabled);
 
+        // The clear a pass loads covers every layer it renders, so none of them keeps an HTile clear for its next bind.
+        private void ConsumeHtileClears(ulong htile, uint firstLayer, uint layerCount)
+        {
+            for (var layer = firstLayer; layer < firstLayer + layerCount; layer++)
+            {
+                if (_imageCache.IsMetadataCleared(htile, layer) && !_imageCache.SetMetadataSlice(htile, layer, false))
+                {
+                    throw SubmissionScheduler.Fatal($"The HTile clear state could not be consumed: htile=0x{htile:X16} layer={layer}.");
+                }
+            }
+        }
+
         DepthAttachmentAcquisition IRenderHost.AcquireDepthAttachment(in DepthAttachmentState depth)
         {
             if (_worker)
@@ -656,15 +668,10 @@ internal static unsafe partial class VulkanVideoPresenter
             var view = _imageCache.AcquireDepthTargetView(depth.Image, resolution.Request, use);
             EnsureBatchedGuestCommands();
             var layer = resolution.Request.View.BaseLayer;
-            if (resolution.HasHtile && resolution.DepthClearEnabled && !_imageCache.ClearMetadata(resolution.HtileAddress))
-            {
-                throw SubmissionScheduler.Fatal($"The HTile metadata could not be acquired for a depth clear: htile=0x{resolution.HtileAddress:X16}.");
-            }
-
             var metadataClear = resolution.HasHtile && _imageCache.IsMetadataCleared(resolution.HtileAddress, layer);
-            if (metadataClear && !_imageCache.SetMetadataSlice(resolution.HtileAddress, layer, false))
+            if (metadataClear || resolution.HasHtile && depth.Target.State.DepthClearEnabled)
             {
-                throw SubmissionScheduler.Fatal($"The HTile clear state could not be consumed: htile=0x{resolution.HtileAddress:X16} layer={layer}.");
+                ConsumeHtileClears(resolution.HtileAddress, layer, resolution.Request.View.LayerCount);
             }
 
             if (metadataClear && !writes)

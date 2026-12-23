@@ -1728,6 +1728,16 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         {
             ref var depth = ref state.Depth;
             var target = depth.Target.Target;
+            // The pass renders the layers all its targets have, so its depth view has no others: a driver can clear every layer of the
+            // view (AMD's does), and the depth and the pending clear of a layer the color targets lack stay as they are.
+            if (rendering.Layers < target.Request.View.LayerCount)
+            {
+                var request = target.Request;
+                request.View = request.View with { LayerCount = rendering.Layers };
+                target = target with { Request = request };
+                depth.Target = depth.Target with { Target = target };
+            }
+
             var acquired = _host.AcquireDepthAttachment(in depth);
             depth.View = acquired.View;
             depth.MetadataClear = acquired.MetadataClear;

@@ -192,7 +192,7 @@ public interface IRenderHost
     // Finds the image again when it changed, makes the view and resolves a metadata clear.
     ColorAttachmentAcquisition AcquireColorAttachment(in ColorTargetState target);
 
-    // Makes the view and consumes the metadata clear state; the transition follows in a second call.
+    // Makes the view and consumes the metadata clear state of its layers; the transition follows in a second call.
     DepthAttachmentAcquisition AcquireDepthAttachment(in DepthAttachmentState depth);
 
     void TransitionDepthAttachment(in DepthAttachmentState depth, ImageAspectFlags writeAspects);

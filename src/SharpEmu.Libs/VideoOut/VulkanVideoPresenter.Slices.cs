@@ -2726,8 +2726,8 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         // The render thread records a segment's pending depth clears ahead of it, as the first acquisition of each view would:
-        // it consumes the base layer's HTILE clear state and clears the area of the view's first rendering with the draw's
-        // value. Stencil is not touched.
+        // it consumes the HTILE clear state of the layers that rendering has and clears its area with the draw's value. Stencil
+        // is not touched.
         internal void ApplySliceHtileMarks(List<SliceHtileMark> marks)
         {
             foreach (var mark in marks)
@@ -2752,11 +2752,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     throw SubmissionScheduler.Fatal($"A slice depth clear has no rendering area: htile=0x{entry.Htile:X16}.");
                 }
 
-                if (!_imageCache.SetMetadataSlice(entry.Htile, entry.BaseLayer, false))
-                {
-                    throw SubmissionScheduler.Fatal($"The HTile clear state could not be consumed: htile=0x{entry.Htile:X16} layer={entry.BaseLayer}.");
-                }
-
+                ConsumeHtileClears(entry.Htile, entry.BaseLayer, entry.Layers);
                 EndRendering();
                 var command = BeginBatchedGuestCommands();
                 var view = entry.View;
