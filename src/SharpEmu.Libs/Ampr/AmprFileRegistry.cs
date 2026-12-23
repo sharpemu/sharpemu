@@ -51,6 +51,8 @@ internal static class AmprFileRegistry
     private static string? _indexingApp0Root;
     private static int _preloadStarted;
 
+    public static bool IsApp0Indexed => Volatile.Read(ref _indexedApp0Root) is not null;
+
     public static uint Register(string guestPath, string hostPath)
     {
         var resolvedPathKey = Path.GetFullPath(hostPath);
