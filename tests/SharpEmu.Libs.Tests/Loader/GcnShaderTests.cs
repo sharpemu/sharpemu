@@ -759,6 +759,43 @@ public sealed class GcnShaderTests
     }
 
     [Fact]
+    public void InPlaceBufferNormalizationMatchesTheAllocatingOne()
+    {
+        var random = new System.Random(0x6C4E);
+        var (accepted, rejected) = (0, 0);
+        for (var index = 0; index < 20000; index++)
+        {
+            uint[] words = [(uint)random.NextInt64(1L << 32), (uint)random.NextInt64(1L << 32), (uint)random.NextInt64(1L << 32), (uint)random.NextInt64(1L << 32)];
+            if ((index & 1) != 0) words[1] &= 0x7FFFFFFF;
+            if ((index & 2) != 0) words[3] &= 0x3FFFFFFF;
+            if (index % 10 == 0) words[3] = (words[3] & ~GcnStorageImageLowering.ProjectionMask) | GcnStorageImageLowering.ProjectionMarker;
+            uint[]? expected = null;
+            try
+            {
+                expected = GcnBufferDescriptor.Normalize(words);
+            }
+            catch (InvalidDataException)
+            {
+            }
+
+            var converted = words.ToArray();
+            Assert.Equal(expected is not null, GcnBufferDescriptor.TryNormalize(converted));
+            if (expected is null)
+            {
+                rejected++;
+                continue;
+            }
+
+            accepted++;
+            Assert.Equal(expected, converted);
+        }
+
+        Assert.NotEqual(0, accepted);
+        Assert.NotEqual(0, rejected);
+        Assert.False(GcnBufferDescriptor.TryNormalize(new uint[8]));
+    }
+
+    [Fact]
     public void LegacyBufferFormatWithoutAnExactEquivalentIsRejected()
     {
         Assert.Throws<InvalidDataException>(() => GcnBufferDescriptor.Normalize([0, 0, 4, (1u << 15) | (6u << 12)]));

@@ -239,7 +239,7 @@ public sealed partial class GuestImageCacheTests
         Set("_worker", true);
         Set("_imageCache", harness.Images);
         Set("_bufferCache", harness.Cache);
-        Set("_failedSliceLookups", new List<ulong>());
+        Set("_failedSliceLookups", new List<(ulong, long)>());
         Set("_segment", segment);
         var find = hostType.GetMethod("FindImage", PresenterUnderTest.InstanceMembers)!;
         Assert.Equal(image, find.Invoke(host, [target, false]));
