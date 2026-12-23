@@ -1116,6 +1116,10 @@ internal static unsafe partial class VulkanVideoPresenter
                     TransitionImage(image, AccessFlags.ShaderReadBit | attachmentAccess, range, command,
                         depth: overlaps ? DepthAspectUse.Named(sampledAspects, writes) : default);
                 }
+                else if (imageBinding.ShaderWrite && imageBinding.ForceGeneral && !imageBinding.IsTarget && !image.Description.IsDepth)
+                {
+                    TransitionImage(image, ImageAccessState.GuestStorageAccess, null, command, guest: true);
+                }
                 else if ((imageBinding.ForceGeneral || imageBinding.IsTarget) && !image.Description.IsDepth)
                 {
                     var storageAccess = imageBinding.ShaderWrite ? AccessFlags.ShaderWriteBit : 0;

@@ -145,7 +145,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     {
         restoreMask = uint.MaxValue;
         var kept = _inPlace;
-        if (!kept.Valid || !token.IsActive || token != kept.Token || ImageClearTrace.Enabled || state.PixelActive != kept.PixelActive ||
+        if (!kept.Valid || !token.IsActive || token != kept.Token || ImageClearTrace.Enabled ||
             state.ColorCount != kept.FoundCount || state.DepthResolved != kept.DepthResolved)
         {
             return false;
@@ -153,7 +153,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
 
         if (!InPlaceByTargets)
         {
-            return record.ContextStamp == kept.ContextStamp && record.DynamicStamp == kept.DynamicStamp && record.TargetVersion == kept.TargetVersion &&
+            return state.PixelActive == kept.PixelActive &&
+                record.ContextStamp == kept.ContextStamp && record.DynamicStamp == kept.DynamicStamp && record.TargetVersion == kept.TargetVersion &&
                 state.Programs.Vertex.Id == kept.VertexProgram && state.Programs.Pixel.Id == kept.PixelProgram;
         }
 
