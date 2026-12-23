@@ -118,6 +118,39 @@ public sealed unsafe partial class GuestBufferCache
         return null;
     }
 
+    // The guest range the arena for [begin, end) covers: the mapping that holds the range, or, when the range runs out of it,
+    // that mapping joined with the backed ones that touch it. It joins past the range too, up to SparseSpanLimit, because
+    // arenas never grow or overlap: a later range that runs further would otherwise need a standalone copy. It stops at a gap
+    // and at another arena.
+    private (ulong Begin, ulong End) ArenaSpan(ulong begin, ulong end, ulong mappingBegin, ulong mappingEnd)
+    {
+        if (begin >= (mappingBegin & ~(CachingPageSize - 1)) && end <= mappingEnd)
+        {
+            return (mappingBegin, mappingEnd);
+        }
+
+        var (first, last) = (mappingBegin, mappingEnd);
+        // The part the range needs comes first, so the limit cannot spend itself on the other side.
+        JoinMappings(ref first, ref last, begin, end);
+        JoinMappings(ref first, ref last, 0, ulong.MaxValue);
+        return (first, last);
+    }
+
+    private void JoinMappings(ref ulong first, ref ulong last, ulong begin, ulong end)
+    {
+        while (last < end && _backing.TryGetMappingBounds(last, out var nextBegin, out var nextEnd) && nextBegin == last &&
+               nextEnd - first <= SparseSpanLimit && _backing.IsBackedView(nextBegin) && !OverlapsArena(nextBegin, nextEnd))
+        {
+            last = nextEnd;
+        }
+
+        while (first > begin && _backing.TryGetMappingBounds(first - 1, out var previousBegin, out var previousEnd) && previousEnd == first &&
+               last - previousBegin <= SparseSpanLimit && _backing.IsBackedView(previousBegin) && !OverlapsArena(previousBegin, previousEnd))
+        {
+            first = previousBegin;
+        }
+    }
+
     // Arenas never overlap: a guest byte lives in at most one of them.
     private bool OverlapsArena(ulong begin, ulong end)
     {
