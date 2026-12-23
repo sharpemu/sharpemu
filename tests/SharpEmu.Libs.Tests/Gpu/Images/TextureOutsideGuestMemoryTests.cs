@@ -84,6 +84,15 @@ public sealed class TextureOutsideGuestMemoryTests
             Assert.Throws<TextureDescriptorRejectedException>(() => description.Validate());
     }
 
+    [Fact]
+    public void AFormatWithoutAHostFormatIsRejectedInsideTheRejectionScope()
+    {
+        var words = RegisterWords.Texture(0x2_0000_0000, GuestPixelFormat.Fmask64S16F8, 256, 256);
+
+        using (ImageRequestBuilders.RejectInvalidDescriptors())
+            Assert.Throws<TextureDescriptorRejectedException>(() => ImageRequestBuilders.Texture(words, Shape));
+    }
+
     // Horizon Zero Dawn streams with MIN_LOD (4.8 fixed point) while BASE_LEVEL stays 0: the levels under it are unmapped.
     private static ImageRequest StreamedTexture(uint minLod, uint maxMip = 12) =>
         ImageRequestBuilders.Texture(
