@@ -35,6 +35,7 @@ public enum ScopeBreak
     GuestFlush,
     DeferredFlush,
     GlobalDataShare,
+    SliceStore,
     Count,
 }
 
@@ -62,6 +63,8 @@ internal static class BarrierTally
     public static readonly ThreadCounter HostReadSkipped = new();
     public static readonly ThreadCounter ReadReadBarriers = new();
     public static readonly ThreadCounter AttachmentRepeats = new();
+    public static readonly ThreadCounter DispatchGuardPasses = new();
+    public static readonly ThreadCounter DispatchGuardsShared = new();
 
     private static ThreadCounter[] NewCounters(int count)
     {
@@ -144,6 +147,7 @@ internal static class BarrierTally
             FormattableString.Invariant($"discarded=buffers:{DiscardedBuffers.Take()},barriers:{DiscardedBarriers.Take()},avoided:{DiscardAvoided.Take()} ") +
             FormattableString.Invariant($"idle_requests={IdleRequests.Take()} prologue_uploads={PrologueUploads.Take()}/pairs:{PrologueUploadPairs.Take()} ") +
             FormattableString.Invariant($"host_read=recorded:{HostReadRecorded.Take()},skipped:{HostReadSkipped.Take()} ") +
-            FormattableString.Invariant($"read_read={ReadReadBarriers.Take()} attachment_repeats={AttachmentRepeats.Take()}");
+            FormattableString.Invariant($"read_read={ReadReadBarriers.Take()} attachment_repeats={AttachmentRepeats.Take()} ") +
+            FormattableString.Invariant($"dispatch_guards=passes:{DispatchGuardPasses.Take()},shared:{DispatchGuardsShared.Take()}");
     }
 }

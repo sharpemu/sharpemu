@@ -145,7 +145,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     {
         restoreMask = uint.MaxValue;
         var kept = _inPlace;
-        if (!kept.Valid || !token.IsActive || token != kept.Token || ImageClearTrace.Enabled || state.PixelActive != kept.PixelActive ||
+        if (!kept.Valid || !token.IsActive || token != kept.Token || ImageClearTrace.Enabled ||
             state.ColorCount != kept.FoundCount || state.DepthResolved != kept.DepthResolved)
         {
             return false;
@@ -153,7 +153,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
 
         if (!InPlaceByTargets)
         {
-            return record.ContextStamp == kept.ContextStamp && record.DynamicStamp == kept.DynamicStamp && record.TargetVersion == kept.TargetVersion &&
+            return state.PixelActive == kept.PixelActive &&
+                record.ContextStamp == kept.ContextStamp && record.DynamicStamp == kept.DynamicStamp && record.TargetVersion == kept.TargetVersion &&
                 state.Programs.Vertex.Id == kept.VertexProgram && state.Programs.Pixel.Id == kept.PixelProgram;
         }
 
@@ -325,8 +326,9 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     private void KeepTargets(ResolvedDraw record, ref DrawState state)
     {
         var kept = _inPlace;
-        kept.Token = _host.DrawScope;
-        kept.Valid = kept.Token.IsActive;
+        var token = _host.DrawScope;
+        kept.Valid = token.IsActive && (token == kept.Token || HoldsFoundTargets());
+        kept.Token = token;
         kept.ContextStamp = record.ContextStamp;
         kept.DynamicStamp = record.DynamicStamp;
         kept.TargetVersion = record.TargetVersion;
@@ -342,6 +344,17 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
 
         kept.DepthView = state.Depth.View;
         kept.Rendering = state.Rendering;
+    }
+
+    private bool HoldsFoundTargets()
+    {
+        var kept = _inPlace;
+        for (var index = 0; index < kept.FoundCount; index++)
+        {
+            if (!_host.HoldsImage(kept.Found[index])) return false;
+        }
+
+        return !kept.DepthResolved || _host.HoldsImage(kept.FoundDepth);
     }
 
     private void BeginDrawRendering(ref DrawState state, bool reusedAttachments)

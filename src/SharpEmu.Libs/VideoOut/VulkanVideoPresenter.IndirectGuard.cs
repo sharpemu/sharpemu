@@ -4,6 +4,7 @@
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.Libs.Gpu.Vulkan;
 using SharpEmu.ShaderCompiler.Vulkan;
 using Silk.NET.Vulkan;
@@ -49,7 +50,14 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public BufferBinding GuardIndirectDispatch(
             IIndirectDispatchArguments? arguments, ulong argumentsAddress,
-            ReadOnlySpan<int> physicalAxisOfLogical)
+            ReadOnlySpan<int> physicalAxisOfLogical) => GuardIndirectDispatch(arguments, argumentsAddress, physicalAxisOfLogical, null);
+
+        BufferBinding IRenderHost.GuardIndirectDispatch(IIndirectDispatchArguments? arguments, ulong argumentsAddress,
+            ReadOnlySpan<int> physicalAxisOfLogical, DispatchChain chain) =>
+            GuardIndirectDispatch(arguments, argumentsAddress, physicalAxisOfLogical, chain);
+
+        private BufferBinding GuardIndirectDispatch(IIndirectDispatchArguments? arguments, ulong argumentsAddress,
+            ReadOnlySpan<int> physicalAxisOfLogical, DispatchChain? chain)
         {
             using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawRecording);
             if (physicalAxisOfLogical is not [0, 1, 2] && _worker)
@@ -64,21 +72,33 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             BufferBinding src;
+            GpuBuffer? source;
+            var address = arguments is SliceDispatchArguments slice ? slice.Address : argumentsAddress;
             if (arguments is PreparedDispatchArguments or FetchedDispatchArguments)
             {
+                source = (arguments as PreparedDispatchArguments)?.Source;
                 src = DispatchArgumentBinding(arguments);
             }
             else
             {
-                var address = arguments is SliceDispatchArguments slice ? slice.Address : argumentsAddress;
-                var (obtainedBuffer, offset) = _worker
+                (source, var offset) = _worker
                     ? ObtainBufferForSlice(address, 3u * sizeof(uint), isWritten: false, isTexelBuffer: false)
                     : _bufferCache.ObtainBuffer(address, 3u * sizeof(uint), false);
-                src = new BufferBinding(obtainedBuffer.Handle.Handle, offset);
+                src = new BufferBinding(source.Handle.Handle, offset);
             }
 
             EndRendering();
+            if (chain is not null && TryGuardDispatchInBatch(src, address, physicalAxisOfLogical, chain, out var batched))
+            {
+                return batched;
+            }
+
             var command = BeginBatchedGuestCommands();
+            if (chain is not null && source is not null && TryOpenDispatchBatch(command, source, src, physicalAxisOfLogical, chain, out batched))
+            {
+                return batched;
+            }
+
             var argumentsOrdered = CurrentRecording().HandleRecordedFullBarrier;
             return _presenter.GetOrCreateIndirectGuardPipeline()
                 .RecordDispatch(command, src, physicalAxisOfLogical, argumentsOrdered);
@@ -252,6 +272,108 @@ internal static unsafe partial class VulkanVideoPresenter
         // The buffer ObtainBuffer returned last: its size bounds the batch's argument window.
         private GpuBuffer? _lastObtainedBuffer;
 
+        private IndirectGuardPipeline? _dispatchBatchPipeline;
+        private RecordingBuffer? _dispatchBatchRecording;
+        private long _dispatchBatchGeneration;
+        private long _dispatchBatchAccesses;
+        private ulong _dispatchBatchSource;
+        private ulong _dispatchBatchBase;
+        private ulong _dispatchBatchEnd;
+        private int _dispatchBatchFirstSlot;
+        private int _dispatchBatchRecords;
+        private GpuBuffer? _dispatchBatchWords;
+        private ulong _dispatchBatchWordsOffset;
+        private const ulong DispatchArgumentBytes = 3u * sizeof(uint);
+
+        private bool TryGuardDispatchInBatch(BufferBinding src, ulong address, ReadOnlySpan<int> physicalAxisOfLogical, DispatchChain chain,
+            out BufferBinding guarded)
+        {
+            guarded = default;
+            var recording = CurrentRecording();
+            if (_dispatchBatchRecording != recording || _dispatchBatchGeneration != recording.Generation ||
+                _dispatchBatchAccesses != recording.NativeAccesses || _dispatchBatchRecords == IndirectGuardPipeline.BatchRecords ||
+                src.Handle != _dispatchBatchSource || (src.Offset & 3) != 0 || src.Offset < _dispatchBatchBase ||
+                src.Offset + DispatchArgumentBytes > _dispatchBatchEnd || !chain.HoldsGuardedArguments(address, DispatchArgumentBytes))
+            {
+                return false;
+            }
+
+            guarded = WriteDispatchRecord(src, physicalAxisOfLogical);
+            if (GpuSyncProfile.Enabled) BarrierTally.DispatchGuardsShared.Increment();
+            return true;
+        }
+
+        private bool TryOpenDispatchBatch(CommandBuffer command, GpuBuffer source, BufferBinding src, ReadOnlySpan<int> physicalAxisOfLogical,
+            DispatchChain chain, out BufferBinding guarded)
+        {
+            guarded = default;
+            var alignment = _deviceInfo.MinStorageBufferOffsetAlignment;
+            var limit = _deviceInfo.MaxStorageBufferRange & ~3u;
+            var begin = source.Size <= limit ? 0 : src.Offset / alignment * alignment;
+            var end = begin + Math.Min(limit, (source.Size - begin) & ~3ul);
+            if ((src.Offset & 3) != 0 || src.Offset + DispatchArgumentBytes > end || !TryReserveBatchWords(out var words, out var wordsOffset))
+            {
+                return false;
+            }
+
+            var pipeline = _presenter.GetOrCreateIndirectGuardPipeline();
+            words.Mapped.Slice((int)wordsOffset, sizeof(uint)).Clear();
+            _dispatchBatchFirstSlot = pipeline.RecordDispatchBatch(command, new BufferBinding(src.Handle, begin), end - begin,
+                new BufferBinding(words.Handle.Handle, wordsOffset));
+            var recording = CurrentRecording();
+            _dispatchBatchPipeline = pipeline;
+            _dispatchBatchRecording = recording;
+            _dispatchBatchGeneration = recording.Generation;
+            _dispatchBatchAccesses = recording.NativeAccesses;
+            _dispatchBatchSource = src.Handle;
+            _dispatchBatchBase = begin;
+            _dispatchBatchEnd = end;
+            _dispatchBatchWords = words;
+            _dispatchBatchWordsOffset = wordsOffset;
+            _dispatchBatchRecords = 0;
+            chain.NoteGuardPass();
+            if (GpuSyncProfile.Enabled) BarrierTally.DispatchGuardPasses.Increment();
+            guarded = WriteDispatchRecord(src, physicalAxisOfLogical);
+            return true;
+        }
+
+        private BufferBinding WriteDispatchRecord(BufferBinding src, ReadOnlySpan<int> physicalAxisOfLogical)
+        {
+            var words = _dispatchBatchWords!;
+            var region = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(
+                words.Mapped.Slice((int)_dispatchBatchWordsOffset, (int)IndirectGuardPipeline.BatchWordBytes));
+            var record = _dispatchBatchRecords++;
+            var slot = _dispatchBatchFirstSlot + record;
+            _dispatchBatchPipeline!.WriteDispatchRecord(
+                region.Slice((int)(SpirvIndirectGuard.BatchHeaderWords + record * SpirvIndirectGuard.PushWordCount), (int)SpirvIndirectGuard.PushWordCount),
+                checked((uint)((src.Offset - _dispatchBatchBase) / sizeof(uint))), slot, physicalAxisOfLogical);
+            region[0] = (uint)_dispatchBatchRecords;
+            words.Flush(_dispatchBatchWordsOffset, BatchWordsReservation);
+            return _dispatchBatchPipeline.ScratchSlot(slot);
+        }
+
+        private const ulong BatchWordsReservation = (IndirectGuardPipeline.BatchWordBytes + 255) & ~255ul;
+
+        private bool TryReserveBatchWords(out GpuBuffer words, out ulong offset)
+        {
+            words = null!;
+            offset = 0;
+            var alignment = _deviceInfo.MinStorageBufferOffsetAlignment;
+            if (_worker)
+            {
+                if (!_arena!.TryReserve(BatchWordsReservation, alignment, out var reservation)) return false;
+                words = reservation.Chunk.Buffer;
+                offset = reservation.Offset;
+                return true;
+            }
+
+            var stream = _preparation is null ? null : _bufferCache.GetTransferRing(GpuBufferUsage.Stream, BatchWordsReservation);
+            if (stream is null || !stream.TryMap(BatchWordsReservation, out offset, alignment, allowWait: false)) return false;
+            stream.Commit();
+            words = stream;
+            return true;
+        }
+
         private static ulong DrawArgumentBytes(bool indexed, ReadOnlySpan<uint> offsets)
         {
             var recordBytes = indexed ? 20ul : 16ul;
@@ -315,22 +437,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 return false;
             }
 
-            const ulong wordsBytes = (IndirectGuardPipeline.BatchWordBytes + 255) & ~255ul;
-            GpuBuffer words;
-            ulong wordsOffset;
-            if (_worker)
-            {
-                if (!_arena!.TryReserve(wordsBytes, alignment, out var reservation)) return false;
-                words = reservation.Chunk.Buffer;
-                wordsOffset = reservation.Offset;
-            }
-            else
-            {
-                var stream = _preparation is null ? null : _bufferCache.GetTransferRing(GpuBufferUsage.Stream, wordsBytes);
-                if (stream is null || !stream.TryMap(wordsBytes, out wordsOffset, alignment, allowWait: false)) return false;
-                stream.Commit();
-                words = stream;
-            }
+            if (!TryReserveBatchWords(out var words, out var wordsOffset)) return false;
 
             _drawBatchPipeline = pipeline;
             _drawBatchSource = arguments.Handle;
@@ -366,7 +473,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             region[0] = (uint)_drawBatchRecords;
-            words.Flush(_drawBatchWordsOffset, (IndirectGuardPipeline.BatchWordBytes + 255) & ~255ul);
+            words.Flush(_drawBatchWordsOffset, BatchWordsReservation);
             return _drawBatchPipeline!.ScratchSlot(_drawBatchFirstSlot + first);
         }
     }

@@ -103,45 +103,6 @@ public sealed class BufferSnapshot
 
     public int Count => _addresses.Length;
 
-    // Recording workers can resolve the immutable mapping to an ordered list of owners.
-    // A newer registry snapshot owns a different plan. A mutable caller must still match every span.
-    private sealed record TouchPlan(GuestSpan[] Spans, ResourceSlotIdentifier[] Owners);
-    private TouchPlan? _touchPlan;
-
-    internal void PrepareTouches(List<GuestSpan> spans)
-    {
-        if (TryGetTouches(spans, out _)) return;
-        var copy = spans.ToArray();
-        var owners = new List<ResourceSlotIdentifier>();
-        var index = 0;
-        ulong previousEnd = 0;
-        foreach (var span in copy)
-        {
-            if (!span.IsValid || span.Size == 0 || span.Address < previousEnd) return;
-            previousEnd = span.End;
-            while (index < Count && _ends[index] <= span.Address) index++;
-            for (var next = index; next < Count && _addresses[next] < span.End; next++)
-            {
-                if (owners.Count == 0 || owners[^1] != _identifiers[next])
-                    owners.Add(_identifiers[next]);
-            }
-        }
-        Volatile.Write(ref _touchPlan, new TouchPlan(copy, owners.ToArray()));
-    }
-
-    internal bool TryGetTouches(IReadOnlyList<GuestSpan> spans, out ResourceSlotIdentifier[] owners)
-    {
-        var plan = Volatile.Read(ref _touchPlan);
-        if (plan is not null && spans is List<GuestSpan> list &&
-            System.Runtime.InteropServices.CollectionsMarshal.AsSpan(list).SequenceEqual(plan.Spans))
-        {
-            owners = plan.Owners;
-            return true;
-        }
-        owners = [];
-        return false;
-    }
-
     internal bool Overlaps(ulong address, ulong size)
     {
         var index = Array.BinarySearch(_ends, address);
@@ -254,6 +215,47 @@ public sealed unsafe partial class GuestBufferCache
     }
 
     internal bool HasBufferOwner(GuestSpan range) => FindOwner(range.Address, range.Size) is not null;
+
+    internal bool HoldsSliceStore(GpuBuffer buffer, ulong address, ulong size)
+    {
+        var identifier = _registry.FindContainingBuffer(address, size);
+        if (!ReferenceEquals(_registry.TryGetRegisteredBuffer(identifier), buffer) || !buffer.IsInBounds(address, size))
+        {
+            return false;
+        }
+
+        TouchBuffer(identifier);
+        return true;
+    }
+
+    internal bool TryLandRecordedStore(ulong address, ReadOnlySpan<byte> data)
+    {
+        var size = (ulong)data.Length;
+        if (_storeDiff.AnyTracked(address, size))
+        {
+            return false;
+        }
+
+        CompleteGuestPublications?.Invoke(address, size, PublicationAccess.Write);
+        using var claim = ReserveGpuWrite(address, size);
+        if (!_backing.TryWriteBacking(address, data))
+        {
+            return false;
+        }
+
+        if (_tracker.MayHaveGpuDirtyPages(address, size) && HasGpuDirtyBytes(address, size))
+        {
+            using (WriteGpuModified())
+            {
+                _gpuModifiedRanges.Remove(address, size);
+            }
+
+            BumpGpuModifiedVersion();
+            ClearGpuDirtyPagesOfRemovedRange(address, size);
+        }
+
+        return true;
+    }
 
     public bool ValidateSliceBuffers(List<BufferSliceUse> uses)
     {

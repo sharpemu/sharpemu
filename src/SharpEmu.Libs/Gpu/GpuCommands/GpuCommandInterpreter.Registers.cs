@@ -365,7 +365,8 @@ public sealed partial class GpuCommandInterpreter
         if ((ulong)retained.Length != (ulong)count * entryBytes) retained = default;
         uint first = 0;
         if (!retained.IsEmpty && BitConverter.IsLittleEndian && ReferenceEquals(_packetHandlers, PacketDispatchTable.Opcodes) &&
-            !RenderPhaseProfile.Enabled && !TraceRegisterTables && !RenderTrace.Enabled && _runs is not { IsOpen: true } &&
+            !RenderPhaseProfile.Enabled && !SharpEmu.HLE.Diagnostics.LiveComparison.IsActive(SharpEmu.HLE.Diagnostics.LiveComparison.NoDirectTables) &&
+            !TraceRegisterTables && !RenderTrace.Enabled && _runs is not { IsOpen: true } &&
             (bank != RegisterBank.Context || skipRepeatedContext))
         {
             first = ApplySubmittedPairs(bank, MemoryMarshal.Cast<byte, ulong>(retained), tableAddress, packet, payload);

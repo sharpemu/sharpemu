@@ -43,6 +43,7 @@ internal static partial class VulkanVideoPresenter
             Deferred,
             Call,
             Write,
+            Direct,
         }
 
         internal enum RangeKind : byte
@@ -67,6 +68,8 @@ internal static partial class VulkanVideoPresenter
             public int Length;
             public bool Kernel;
             public bool WordCopy;
+            public bool Joined;
+            public bool RecordedOnGpu;
             // A store over more than PendingStorePages.LargePages pages, kept as one range in the page index.
             public bool Large;
             // Data came from StoreBufferPool.Shared and returns there once the store lands.
@@ -89,6 +92,7 @@ internal static partial class VulkanVideoPresenter
             Dispatch,
             Fill,
             Copy,
+            DeviceCopy,
         }
 
         private sealed class Shadow
@@ -96,7 +100,8 @@ internal static partial class VulkanVideoPresenter
             public ulong Address;
             public int Length;
             public long Sequence;
-            public KnownGpuWrite Known = null!;
+            public KnownGpuWrite? Known;
+            public ulong CopySource;
             public ShadowSource Source;
         }
 
@@ -309,7 +314,7 @@ internal static partial class VulkanVideoPresenter
             }
             else item = new Item();
 
-            item.Kind = Kind.Deferred;
+            item.Kind = work is Gpu.Direct.DirectBatch ? Kind.Direct : Kind.Deferred;
             item.IsDraw = isDraw;
             item.Graphics = _presenter._translation?.PostingGraphics == true;
             item.Work = work;
@@ -418,6 +423,8 @@ internal static partial class VulkanVideoPresenter
                 Kind = Kind.Write, Address = address, Data = data, Length = length, Kernel = kernel, Pooled = pooled, WordCopy = wordCopy,
                 Large = PendingStorePages.IsLarge(address, (ulong)length),
                 Label = wordCopy ? "WordCopy" : kernel ? "KernelStore" : "Store",
+                Graphics = _presenter._translation?.PostingGraphics == true,
+                OrderPoint = Volatile.Read(ref _orderPoints),
             };
             var queue = GpuCommandInterpreter.PostingLabelQueue - 1;
             if ((uint)queue < CommandStreamQueue.QueueCount && !kernel && !wordCopy)
@@ -432,6 +439,7 @@ internal static partial class VulkanVideoPresenter
                 _pendingWriteCount = _pendingWrites.Count;
             }
 
+            Gpu.Direct.GuestChangeStamps.Note(address, (ulong)length);
             EnqueueOwned(item);
         }
 
@@ -452,6 +460,8 @@ internal static partial class VulkanVideoPresenter
                     _pendingRangeCount = _pendingRanges.Count;
                     _pendingRangeSnapshot = _pendingRanges.ToArray();
                 }
+
+                Gpu.Direct.GuestChangeStamps.Note(address, size);
             }
 
             EnqueueOwned(item);
@@ -574,7 +584,20 @@ internal static partial class VulkanVideoPresenter
 
         public void NoteKnownWrite(KnownGpuWrite known, long sequence) => NoteKnownWrite(known, sequence, ShadowSource.Dispatch);
 
-        public void NoteKnownWrite(KnownGpuWrite known, long sequence, ShadowSource source)
+        public void NoteKnownWrite(KnownGpuWrite known, long sequence, ShadowSource source) =>
+            AddShadow(new Shadow { Address = known.Address, Length = known.ByteCount, Sequence = sequence, Known = known, Source = source });
+
+        public void NoteDeviceCopy(ulong destination, ulong source, ulong bytes, long sequence)
+        {
+            if (ForwardDeviceCopies && !SharpEmu.HLE.Diagnostics.LiveComparison.IsActive(SharpEmu.HLE.Diagnostics.LiveComparison.NoCopyMirror) && bytes is not 0 and <= int.MaxValue)
+            {
+                AddShadow(new Shadow { Address = destination, Length = (int)bytes, Sequence = sequence, CopySource = source, Source = ShadowSource.DeviceCopy });
+            }
+        }
+
+        private static readonly bool ForwardDeviceCopies = Environment.GetEnvironmentVariable("SHARPEMU_FORWARD_DEVICE_COPIES") != "0";
+
+        private void AddShadow(Shadow shadow)
         {
             lock (_writeLock)
             {
@@ -583,12 +606,35 @@ internal static partial class VulkanVideoPresenter
                     SweepShadows();
                 }
 
-                _shadows.Add(new Shadow { Address = known.Address, Length = known.ByteCount, Sequence = sequence, Known = known, Source = source });
+                _shadows.Add(shadow);
                 _shadowSnapshot = _shadows.ToArray();
                 _shadowBounds = BoundsOf(_shadows);
             }
 
             Interlocked.Increment(ref _shadowGeneration);
+            Gpu.Direct.GuestChangeStamps.Note(shadow.Address, (ulong)shadow.Length);
+        }
+
+        private bool TryReadDeviceCopy(Shadow shadow, ulong address, Span<byte> destination)
+        {
+            var source = shadow.CopySource + (address - shadow.Address);
+            var size = (ulong)destination.Length;
+            if (HasPendingStores(source, size) || HasPendingRange(source, size) || HasShadowBefore(source, size, shadow.Sequence) ||
+                !_presenter.TryReadDeviceCopySource(source, destination))
+            {
+                return false;
+            }
+
+            lock (_writeLock)
+            {
+                if (Volatile.Read(ref _executed) >= shadow.Sequence)
+                {
+                    return false;
+                }
+
+                ApplyPendingStoresLocked(address, destination, shadow.Sequence);
+                return true;
+            }
         }
 
         private void SweepShadows()
@@ -650,6 +696,7 @@ internal static partial class VulkanVideoPresenter
             }
 
             var end = address + (ulong)destination.Length;
+            Shadow? copy = null;
             lock (_writeLock)
             {
                 var executed = Volatile.Read(ref _executed);
@@ -662,12 +709,23 @@ internal static partial class VulkanVideoPresenter
                         continue;
                     }
 
-                    if (address < shadow.Address || end > shadowEnd || !shadow.Known.TryCopyWords((int)(address - shadow.Address), destination))
+                    if (address < shadow.Address || end > shadowEnd)
                     {
                         return false;
                     }
 
-                    shadow.Known.NoteRead();
+                    if (shadow.Known is not { } known)
+                    {
+                        copy = shadow;
+                        break;
+                    }
+
+                    if (!known.TryCopyWords((int)(address - shadow.Address), destination))
+                    {
+                        return false;
+                    }
+
+                    known.NoteRead();
                     sequence = shadow.Sequence;
                     source = shadow.Source;
                     ApplyPendingStoresLocked(address, destination, shadow.Sequence, beforeSequence);
@@ -675,7 +733,14 @@ internal static partial class VulkanVideoPresenter
                 }
             }
 
-            return false;
+            if (copy is null || !IsProducerThread || !TryReadDeviceCopy(copy, address, destination))
+            {
+                return false;
+            }
+
+            sequence = copy.Sequence;
+            source = copy.Source;
+            return true;
         }
 
         // Guest memory as the stream sees it: with its own stores applied, queued or not.
@@ -820,9 +885,24 @@ internal static partial class VulkanVideoPresenter
             }
         }
 
+        private Gpu.Direct.DirectBatch? _openBatch;
+        private long _openSequence;
+
         private void EnqueueOne(Item item)
         {
             ThrowIfFailed();
+            if (_openBatch is { } open)
+            {
+                _openBatch = null;
+                if (open.Sequence == _openSequence && open.Close(_presenter.RecordsDirectStrands) is { } strand) _presenter.DispatchDirectStrand(strand);
+            }
+
+            if (item.Kind == Kind.Direct)
+            {
+                _openBatch = (Gpu.Direct.DirectBatch)item.Work!;
+                _openSequence = _openBatch.Sequence;
+            }
+
             if (Outstanding >= MaxOutstanding)
             {
                 WaitForSpace();
@@ -1013,14 +1093,14 @@ internal static partial class VulkanVideoPresenter
                         return FinishBatch(ran);
                     }
 
-                    if (_presenter.SlicesEnabled && _cutting.Items.Count >= 2 * RestChunkItems)
+                    if (_presenter.SlicesEnabled && _cutting.Deferred >= 2 * RestChunkItems)
                     {
                         SplitTail();
                         Presenter.NoteTail(_producerState);
                     }
-                    else if (FlushCutting())
+                    else if (FlushCutting() is { } tail)
                     {
-                        _units[^1].Slice!.Origin = 1;
+                        tail.Origin = 1;
                         Presenter.NoteTail(_producerState);
                     }
 
@@ -1089,9 +1169,16 @@ internal static partial class VulkanVideoPresenter
 
                 var item = _draining[_drainIndex];
                 _draining[_drainIndex++] = null!;
-                if (slicing && item.Kind == Kind.Deferred)
+                if (slicing && (item.Kind == Kind.Deferred || JoinsSlice(item)))
                 {
-                    (_cutting ??= new RenderSlice()).Items.Add(item);
+                    var cutting = _cutting ??= new RenderSlice();
+                    cutting.Items.Add(item);
+                    if (item.Kind == Kind.Write && ++cutting.Stores < SliceItems)
+                    {
+                        continue;
+                    }
+
+                    var deferred = cutting.Deferred;
                     // Give the first wave to separate workers. Once each lane has a slice, use full
                     // slices again to amortize validation, prologue recording and submission.
                     var target = _partnerSize != 0 ? _partnerSize : slicesAhead < workers ? waveSize : SliceItems;
@@ -1100,15 +1187,21 @@ internal static partial class VulkanVideoPresenter
                     // Observe comparable heads, then give the two halves to independent lanes.
                     var half = target / 2;
                     var split = false;
-                    if (_cutting.Items.Count == half && slicesAhead == 0 && workers > 1 &&
+                    if (deferred == half && slicesAhead == 0 && workers > 1 &&
                         _partnerSize == 0 &&
-                        _cutting.Items[0].Sequence - _executed - 1 < half)
+                        cutting.Items[0].Sequence - _executed - 1 < half)
                     {
-                        _cutting.WatchHead = true;
+                        cutting.WatchHead = true;
                         split = _recentHeadMisses != 0;
                     }
-                    if (split || _cutting.Items.Count >= target)
+                    if (split || deferred >= target || cutting.Stores >= SliceItems)
                     {
+                        if (deferred == 0)
+                        {
+                            FlushCutting();
+                            continue;
+                        }
+
                         CloseSlice();
                         if (split)
                         {
@@ -1122,12 +1215,12 @@ internal static partial class VulkanVideoPresenter
 
                 _partnerSize = 0;
                 var label = item.Label ?? (item.Kind == Kind.Write ? "Write" : "Call");
-                if (_cutting is not null && FlushCutting(slicesAhead, workers, label))
+                if (_cutting is not null && FlushCutting(slicesAhead, workers, label) is not null)
                 {
                     slicesAhead++;
                     // Decide admission from the pure deferred prefix, exactly as for an ordinary
                     // cut. The observation never reaches a worker or promotes a short run.
-                    if (item.Kind == Kind.Write || item.CarryableCall)
+                    if ((item.Kind == Kind.Write || item.CarryableCall) && _units[^1].Slice is not null)
                     {
                         _units[^1].Item = item;
                         _lastCutLabel = label;
@@ -1143,7 +1236,7 @@ internal static partial class VulkanVideoPresenter
             // a free lane while the render thread consumes older units. Keep larger tails
             // eligible for the balanced split in RunBatch.
             if (slicesAhead < workers && _unitHead < _units.Count &&
-                _cutting?.Items.Count is >= RestChunkItems and < 2 * RestChunkItems)
+                _cutting?.Deferred is >= RestChunkItems and < 2 * RestChunkItems)
             {
                 CloseSlice();
             }
@@ -1159,21 +1252,26 @@ internal static partial class VulkanVideoPresenter
             return _draining.Count != 0;
         }
 
-        private bool FlushCutting(int slicesAhead = 0, int workers = 0, string endLabel = "Tail")
+        private const int MaxSliceStoreBytes = 65536;
+
+        private static readonly bool SliceStores = Environment.GetEnvironmentVariable("SHARPEMU_SLICE_STORES") != "0";
+
+        private static bool JoinsSlice(Item item) =>
+            SliceStores && !SharpEmu.HLE.Diagnostics.LiveComparison.IsActive(SharpEmu.HLE.Diagnostics.LiveComparison.NoSliceStores) && item.Kind == Kind.Write && !item.Large && !item.Pooled && item.Length is > 0 and <= MaxSliceStoreBytes;
+
+        private RenderSlice? FlushCutting(int slicesAhead = 0, int workers = 0, string endLabel = "Tail")
         {
             var slice = _cutting!;
-            if (slice.Items.Count >= MinimumSliceItems)
+            if (slice.Deferred >= MinimumSliceItems)
             {
-                CloseSlice();
-                return true;
+                return CloseSlice();
             }
 
             // Each unjoined slice occupies at most one lane. Only start a short one when
             // there is spare capacity and earlier work to overlap. FIFO keeps older slices first.
             if (slicesAhead < workers && _unitHead < _units.Count && WorthRecordingShortGroup(slice))
             {
-                CloseSlice();
-                return true;
+                return CloseSlice();
             }
 
             _cutting = null;
@@ -1188,7 +1286,7 @@ internal static partial class VulkanVideoPresenter
                 Presenter.NoteInlineGroup(_lastCutLabel ?? "Start", endLabel, slice.Items);
             }
 
-            return false;
+            return null;
         }
 
         private static bool WorthRecordingShortGroup(RenderSlice slice)
@@ -1198,8 +1296,8 @@ internal static partial class VulkanVideoPresenter
             var weight = 0;
             foreach (var item in slice.Items)
             {
-                if (item.Work is AgcExports.GlobalBarrierWork) continue;
-                weight += item.Work!.IsDispatch ? 1 : 2;
+                if (item.Work is null or AgcExports.GlobalBarrierWork) continue;
+                weight += item.Work.IsDispatch ? 1 : 2;
                 if (weight >= 4) return true;
             }
             return false;
@@ -1224,14 +1322,28 @@ internal static partial class VulkanVideoPresenter
             }
         }
 
-        private void CloseSlice()
+        private RenderSlice CloseSlice()
         {
             _partnerSize = 0;
             var slice = _cutting!;
             _cutting = null;
             _units.Add(new Unit { Slice = slice });
+            var items = slice.Items;
+            var kept = items.Count;
+            while (items[kept - 1].Kind == Kind.Write)
+            {
+                kept--;
+            }
+
+            for (var position = kept; position < items.Count; position++)
+            {
+                _units.Add(new Unit { Item = items[position] });
+            }
+
+            items.RemoveRange(kept, items.Count - kept);
             _queuedSlices++;
             _presenter.DispatchSlice(slice);
+            return slice;
         }
 
         private readonly record struct Finished(List<Item> Items, int First, int End);
@@ -1245,20 +1357,37 @@ internal static partial class VulkanVideoPresenter
             var translation = _presenter._translation;
             if (Volatile.Read(ref _waitingForSequence) != long.MaxValue)
             {
+                var landed = 0;
                 for (var i = segment.First; i < end; i++)
                 {
                     var item = slice.Items[i];
-                    translation.ReleaseJoined(AgcExports.CommandStreamTranslation.ReleaseSequence(item.Work!));
-                    translation.RecycleJoined(item.Work!);
+                    if (item.Work is not { } work)
+                    {
+                        LandSliceStore(item, segment.Requests.Stores[landed++]);
+                        CompleteItem(item);
+                        continue;
+                    }
+
+                    translation.ReleaseJoined(AgcExports.CommandStreamTranslation.ReleaseSequence(work));
+                    translation.RecycleJoined(work);
                     CompleteItem(item);
                     if (RenderPhaseProfile.Enabled)
-                        Diagnostics.ItemCostTally.Note(item.Work!.CostKind, Diagnostics.ItemCostTally.Joined, 0);
+                        Diagnostics.ItemCostTally.Note(work.CostKind, Diagnostics.ItemCostTally.Joined, 0);
                 }
                 return;
             }
 
             // Pending writes retire monotonically. Publish the last item only after releasing the whole prefix.
             translation.ReleaseJoined(segment.ReleaseTo);
+            if (segment.Requests.Stores.Count != 0)
+            {
+                var landed = 0;
+                for (var i = segment.First; i < end; i++)
+                {
+                    if (slice.Items[i].Kind == Kind.Write) LandSliceStore(slice.Items[i], segment.Requests.Stores[landed++]);
+                }
+            }
+
             var last = slice.Items[end - 1];
             Volatile.Write(ref _executed, last.Sequence);
             var backlog = Interlocked.Add(ref _backlog, segment.Count);
@@ -1266,7 +1395,9 @@ internal static partial class VulkanVideoPresenter
             if (RenderPhaseProfile.Enabled)
             {
                 for (var i = segment.First; i < end; i++)
-                    Diagnostics.ItemCostTally.Note(slice.Items[i].Work!.CostKind, Diagnostics.ItemCostTally.Joined, 0);
+                {
+                    if (slice.Items[i].Work is { } work) Diagnostics.ItemCostTally.Note(work.CostKind, Diagnostics.ItemCostTally.Joined, 0);
+                }
             }
 
             // Only unordered record returns remain. Bound the queue even if every worker stays busy.
@@ -1282,6 +1413,15 @@ internal static partial class VulkanVideoPresenter
             }
         }
 
+        private void LandSliceStore(Item store, in SliceStore recorded)
+        {
+            var started = RenderPhaseProfile.Enabled ? Stopwatch.GetTimestamp() : 0;
+            store.Joined = true;
+            store.RecordedOnGpu = recorded.Buffer is not null;
+            Execute(store);
+            NoteItemCost(store, Diagnostics.ItemCostTally.Joined, started);
+        }
+
         public int RecycleFinished(SemaphoreSlim? available, int limit)
         {
             if (!_finished.TryDequeue(out var batch)) return 0;
@@ -1290,7 +1430,7 @@ internal static partial class VulkanVideoPresenter
             {
                 while (position < batch.End && position - batch.First < limit)
                 {
-                    _presenter._translation.RecycleJoined(batch.Items[position++].Work!);
+                    if (batch.Items[position++].Work is { } work) _presenter._translation.RecycleJoined(work);
                     if (available is not null && available.CurrentCount != 0) break;
                 }
             }
@@ -1618,6 +1758,8 @@ internal static partial class VulkanVideoPresenter
         // they run, or before the prologue of the segment that records them, as an item the stream posts does.
         public void NoteOrderPoint() => Interlocked.Increment(ref _orderPoints);
 
+        internal long OrderPoints => Volatile.Read(ref _orderPoints);
+
         private void ObserveOrderPoint(long orderPoint)
         {
             if (orderPoint > _observedOrderPoints)
@@ -1642,6 +1784,7 @@ internal static partial class VulkanVideoPresenter
                 switch (item.Kind)
                 {
                     case Kind.Deferred:
+                    case Kind.Direct:
                         _runDeferred(item.Work!);
                         break;
                     case Kind.Call:
@@ -1696,7 +1839,8 @@ internal static partial class VulkanVideoPresenter
             lock (_writeLock)
             {
                 var data = item.Data.AsSpan(0, item.Length);
-                if (item.Kernel && _presenter.TryApplyKernelWriteOverGpuBytes(item.Address, data))
+                if ((item.RecordedOnGpu && _presenter._bufferCache.TryLandRecordedStore(item.Address, data)) ||
+                    ((item.Kernel || item.Joined) && _presenter.TryApplyKernelWriteOverGpuBytes(item.Address, data)))
                 {
                     RetireStoreLocked(item, true);
                     return;

@@ -1,0 +1,158 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using SharpEmu.HLE;
+using SharpEmu.Libs.Gpu.Direct;
+using SharpEmu.Libs.Gpu.GpuCommands;
+using SharpEmu.Libs.Gpu.Pipelines;
+using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.ShaderCompiler;
+using SharpEmu.ShaderCompiler.Resources;
+using Xunit;
+using ResourceSnapshot = SharpEmu.ShaderCompiler.Resources.ResourceSnapshot;
+using static SharpEmu.ShaderCompiler.Tests.Resources.ResourceTestProgram;
+
+namespace SharpEmu.Libs.Tests.Gpu.Direct;
+
+public sealed unsafe class DirectDescriptorsTests
+{
+    private const ulong Hash = 0xD530;
+    private const uint RefusedFormat = 0x40;
+
+    private readonly ConvertingFrontend _frontend = new();
+    private readonly DirectDescriptors _descriptors = new();
+    private readonly ulong[] _registers = GC.AllocateArray<ulong>(ushort.MaxValue + 1, pinned: true);
+    private readonly uint[] _userData = GC.AllocateArray<uint>(16, pinned: true);
+    private readonly uint[] _words = GC.AllocateArray<uint>(64, pinned: true);
+    private readonly ShaderResourcePlan _plan;
+    private readonly DirectStage _stage;
+
+    public DirectDescriptorsTests()
+    {
+        _plan = ShaderResourcePlan.Extract(Program(BufferLoad(0, 0), Image(8, "ImageLoad", 8), EndProgram(16)), ShaderStage.Vertex, Hash, 0, 16,
+            normalizeBufferDescriptor: _frontend.NormalizeBufferDescriptor, normalizeImageDescriptor: _frontend.NormalizeImageDescriptor);
+        var table = DirectTable.Create(_plan, out var refusal);
+        Assert.Equal("", refusal);
+        _stage = new DirectStage(table!, new ShaderStageResources(new ShaderProgramInfo { Plan = _plan, Frontend = _frontend, Hash = Hash }, new ResourceSnapshot()), 0, 0);
+        new uint[] { 0x1000, 0x1234, 256, 0x10, 0, 0, 0, 0, 0x2000, 1, 2, 3, 4, 0, 0, 0 }.CopyTo(_userData, 0);
+    }
+
+    [Fact]
+    public void ConvertedWordsEqualTheMaterializedDescriptors()
+    {
+        Assert.True(TryConvert(out _));
+        var snapshot = new ResourceSnapshot();
+        var specialization = new ResourceSpecialization();
+        Assert.True(ResourceMaterializer.Materialize(_plan, new ResourceRuntimeInputs { UserData = _userData }, ref snapshot, ref specialization));
+        Assert.Equal(Assert.Single(snapshot.Buffers), _words[..4]);
+        Assert.Equal(Assert.Single(snapshot.Images), _words[4..12]);
+        Assert.Equal(new uint[] { 0x1000, 0x34, 256, 0x11 }, _words[..4]);
+    }
+
+    [Fact]
+    public void ImageConversionsAreKeptUntilTheirVersionChanges()
+    {
+        Assert.True(TryConvert(out var first));
+        var words = _words.ToArray();
+        Assert.True(TryConvert(out var repeated));
+        Assert.Equal(1, _frontend.Conversions);
+        Assert.Equal(first, repeated);
+        Assert.Equal(words, _words);
+
+        _frontend.Version++;
+        _frontend.Format = 21;
+        Assert.True(TryConvert(out var replaced));
+        Assert.Equal(2, _frontend.Conversions);
+        Assert.NotEqual(first, replaced);
+    }
+
+    [Fact]
+    public void WordsTheConversionDropsStillDistinguishDraws()
+    {
+        Assert.True(TryConvert(out var first));
+        var words = _words.ToArray();
+        _userData[12]++;
+        Assert.True(TryConvert(out var other));
+        Assert.Equal(words, _words);
+        Assert.NotEqual(first, other);
+    }
+
+    [Fact]
+    public void DescriptorsTheCommandThreadCannotConvertAreRefused()
+    {
+        _frontend.Prepared = false;
+        Assert.False(TryConvert(out _));
+        _frontend.Prepared = true;
+        Assert.True(TryConvert(out _));
+        _userData[3] |= RefusedFormat;
+        Assert.False(TryConvert(out _));
+    }
+
+    [Fact]
+    public void AbsentImagesNeedNoConversion()
+    {
+        _userData.AsSpan(8).Clear();
+        _frontend.Prepared = false;
+        Assert.True(TryConvert(out _));
+        Assert.False(_words.AsSpan(4, 8).ContainsAnyExcept(0u));
+    }
+
+    [Fact]
+    public void AStateThatKeepsFailingItsConversionsIsRefused()
+    {
+        var state = new DirectState(default, false, false, false);
+        for (var index = 0; index < 100_000; index++) state.NoteConversion(index % 5 != 0);
+        Assert.Equal(DirectState.Unknown, state.Phase);
+        for (var index = 0; index < 2000; index++) state.NoteConversion(false);
+        Assert.Equal(DirectState.Refused, state.Phase);
+    }
+
+    private bool TryConvert(out DirectKey key)
+    {
+        var memory = new NoMemory();
+        fixed (uint* userData = _userData, words = _words)
+        fixed (ulong* registers = _registers)
+        {
+            Assert.True(_stage.Table.TryEvaluate(ref memory, userData, _userData.Length, 0, words, registers));
+            var digest = new DirectDigest(default);
+            var converted = _descriptors.TryNormalize(_stage, words, ref digest);
+            if (converted) digest.AddDescriptors(_stage.Table, words);
+            key = digest.Key;
+            return converted;
+        }
+    }
+
+    private struct NoMemory : IDirectTableMemory
+    {
+        public readonly byte* Resolve(ulong address, uint bytes) => null;
+    }
+
+    private sealed class ConvertingFrontend : IShaderFrontend
+    {
+        public long Version;
+        public uint Format = 22;
+        public int Conversions;
+        public bool Prepared = true;
+
+        public ulong CacheDomain => 1;
+
+        public BufferDescriptorNormalizer NormalizeBufferDescriptor => static words =>
+            (words[3] & RefusedFormat) != 0 ? throw new InvalidDataException("test") : [words[0], words[1] & 0xFFFF00FF, words[2], words[3] | 1];
+
+        public ImageDescriptorNormalizer NormalizeImageDescriptor => (words, _, _, _) => [words[0], Format << 20, 0, 0xFACu | (9u << 28), 0, 0, 0, 0];
+
+        public Func<long> ImageNormalizationVersion => () => Version;
+
+        public uint[] NormalizeImageForResolution(ReadOnlySpan<uint> words, ShaderStage stage, ulong shaderHash, string source, bool allowPreparation)
+        {
+            Assert.False(allowPreparation);
+            Assert.Equal(Hash, shaderHash);
+            Conversions++;
+            return Prepared ? NormalizeImageDescriptor(words, stage, shaderHash, source) : throw new SerialResolveRequiredException("test");
+        }
+
+        public RegisteredShader ReadShader(CpuContext context, ulong codeAddress, string label, ReadOnlySpan<uint> userData = default) => throw new NotSupportedException();
+
+        public bool TryDecode(CpuContext context, RegisteredShader shader, out Gen5ShaderProgram program, out string error) => throw new NotSupportedException();
+    }
+}

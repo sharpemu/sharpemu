@@ -27,6 +27,7 @@ internal sealed class GpuResidency(Action<DeviceMemory, float> setPriority)
     private readonly Lock _gate = new();
     private readonly Dictionary<DeviceMemory, Entry> _entries = new();
     private long _frame;
+    internal long Frame => Volatile.Read(ref _frame);
 
     internal sealed class Entry(GpuResidency owner, DeviceMemory memory, Role role, Band applied)
     {

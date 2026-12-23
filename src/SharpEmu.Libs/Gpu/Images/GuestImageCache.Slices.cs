@@ -81,6 +81,8 @@ public sealed partial class GuestImageCache
         DepthStencil,
         DepthStencilAssociation,
         TargetAlias,
+        GoneAtJoin,
+        UnregisteredAtJoin,
     }
 
     private static readonly string[] SliceLookupFailureNames =
@@ -88,7 +90,7 @@ public sealed partial class GuestImageCache
         "display", "target_dcc_sync", "no_candidate", "format", "resources", "view_type", "unregistered", "texture_metadata", "texture_dcc_sync", "dcc_clear",
         "null_image", "depth_recreate", "grow", "park", "unresolved", "changed_at_join", "metadata_changed_at_join",
         "depth_unregistered", "depth_owner", "depth_rebind", "depth_metadata_address", "depth_metadata_size", "depth_metadata_kind", "depth_metadata_compression", "depth_metadata_unregistered", "depth_stencil", "depth_stencil_association",
-        "target_alias",
+        "target_alias", "gone_at_join", "unregistered_at_join",
     ];
     private static readonly string[] SliceLookupRoleNames = ["texture", "storage", "color", "depth", "display"];
     private static readonly long[] SliceLookupFailures = new long[SliceLookupFailureNames.Length];
@@ -908,7 +910,7 @@ public sealed partial class GuestImageCache
             var image = _slots.TryGet(use.Image);
             if (!ReferenceEquals(image, use.Expected) || image is null)
             {
-                return false;
+                return SliceLookupFailed(SliceLookupFailure.GoneAtJoin, use.Request.Role);
             }
 
             if (ImageDescription.IsEmptyRange(image.Description.Data))
@@ -918,7 +920,7 @@ public sealed partial class GuestImageCache
 
             if (!image.Registered || image.Parked || image.Binding.NeedsRebind || image.DepthOwner.IsValid)
             {
-                return false;
+                return SliceLookupFailed(SliceLookupFailure.UnregisteredAtJoin, use.Request.Role);
             }
 
             var range = UnionRange(use.Request.Description.Data, image.Description.Data);

@@ -1267,10 +1267,10 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             if (kept.Entry is { } entry && !kept.RecheckDue && ++kept.Rebinds % IdentityRecheckPeriod != 0)
             {
                 _computeRebound.Increment();
-                // A direct dispatch takes the rebind a compute ticket worker made ahead of it, while the ticket still holds.
-                var rebound = !indirect && Tickets is { } tickets &&
+                // A dispatch takes the rebind a compute ticket worker made ahead of it, while the ticket still holds.
+                var rebound = (!indirect || ComputeTickets.CoversIndirect) && Tickets is { } tickets &&
                     tickets.TryTake(kept, compute, dispatchInitiator, dimensionX, dimensionY, dimensionZ) is { } ticket
-                    ? TakeComputeTicket(tickets, ticket, kept, entry, compute, dispatchInitiator, dimensionX, dimensionY, dimensionZ)
+                    ? TakeComputeTicket(tickets, ticket, kept, entry, compute, dispatchInitiator, dimensionX, dimensionY, dimensionZ, indirect)
                     : indirect && !ShaderProgramCache.SpeculativeResolve
                         ? RebindIndirect(kept, entry, compute, dispatchInitiator, dimensionX, dimensionY, dimensionZ)
                         : RebindComputeProgram(kept, entry, compute, dispatchInitiator, dimensionX, dimensionY, dimensionZ);
@@ -1516,11 +1516,12 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         SameComputeShape(ticket.Compute, compute) && SameUserScalars(ticket.Compute.UserScalars, compute.UserScalars, compute.UserScalarCount);
 
     private ComputeProgram TakeComputeTicket(ComputeTickets tickets, ComputeTickets.Ticket ticket, KeptComputeProgram kept, ProgramSourceEntry entry,
-        ComputeStageRegisters compute, uint dispatchInitiator, uint dimensionX, uint dimensionY, uint dimensionZ)
+        ComputeStageRegisters compute, uint dispatchInitiator, uint dimensionX, uint dimensionY, uint dimensionZ, bool indirect)
     {
         var program = ticket.Program!;
         var source = ticket.Source!;
         tickets.Recycle(ticket);
+        if (indirect) Interlocked.Increment(ref tickets.ServedIndirect);
         if (!tickets.Verify)
         {
             kept.Source = source;

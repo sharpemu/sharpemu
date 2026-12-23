@@ -667,6 +667,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     private void TrackWrittenRange(GpuBuffer buffer, ulong address, ulong size)
     {
+        WrittenRangeMarks++;
         if (!_gpuModifiedRanges.Contains(address, size))
         {
             using (WriteGpuModified())
@@ -1238,6 +1239,105 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
     }
 
+    private static readonly bool MirrorDeviceCopies = Environment.GetEnvironmentVariable("SHARPEMU_MIRROR_DEVICE_COPIES") != "0";
+    private const int MirrorChunkBytes = 256 * 1024;
+    private static long _mirroredCopies;
+    private static long _mirroredBytes;
+    private static long _mirrorTicks;
+
+    internal static string TakeMirrorReport() => FormattableString.Invariant(
+        $"mirrored_copies={Interlocked.Exchange(ref _mirroredCopies, 0)}/{Interlocked.Exchange(ref _mirroredBytes, 0)}B/{Interlocked.Exchange(ref _mirrorTicks, 0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency:F1}ms");
+
+    internal bool MirrorsDeviceCopy(ulong destination, ulong source, ulong size, BufferSnapshot? snapshot = null, bool recordedWriter = false)
+    {
+        if (!MirrorDeviceCopies || SharpEmu.HLE.Diagnostics.LiveComparison.IsActive(SharpEmu.HLE.Diagnostics.LiveComparison.NoCopyMirror) || !IsValidRange(destination, size) || !IsValidRange(source, size))
+        {
+            return false;
+        }
+
+        var images = RequireImageCache();
+        return !MayHaveUnpublishedDeviceWrite(source, size, snapshot, recordedWriter) && !HasGpuDirtyBytes(source, size) &&
+            !MayHoldShaderStores(source, size) && !images.QueryRegion(source, size).GpuImageBytes &&
+            !images.MayOverlapMetadata(destination, size) && !images.QueryRegion(destination, size).ImageBytes;
+    }
+
+    internal void MirrorDeviceCopy(ulong destination, ulong source, ulong size)
+    {
+        if (SubmissionScheduler.ReadOnlyThread)
+        {
+            throw SubmissionScheduler.ReadOnlyViolation("device copy mirror");
+        }
+
+        if (FindOwner(destination, size) is null || !_gpuModifiedRanges.Contains(destination, size))
+        {
+            return;
+        }
+
+        var started = RenderPhaseProfile.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        using var managedWriteClaim = ReserveGpuWrite(destination, size);
+        if (!TryMirrorAliases(destination, source, size) && !TryMirrorBounced(destination, source, size))
+        {
+            return;
+        }
+
+        using (WriteGpuModified())
+        {
+            _gpuModifiedRanges.Remove(destination, size);
+        }
+
+        BumpGpuModifiedVersion();
+        ClearGpuDirtyPagesOfRemovedRange(destination, size);
+        Interlocked.Increment(ref _mirroredCopies);
+        Interlocked.Add(ref _mirroredBytes, (long)size);
+        if (started != 0) Interlocked.Add(ref _mirrorTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
+    }
+
+    private unsafe bool TryMirrorAliases(ulong destination, ulong source, ulong size)
+    {
+        if (size > int.MaxValue || (destination < source + size && source < destination + size) || !_backing.TryEnterBackingAliasAccess(out var lease)) return false;
+        try
+        {
+            if (!_backing.TryResolveBackingAlias(source, size, out var from) || !_backing.TryResolveBackingAlias(destination, size, out var to) ||
+                (to < from + size && from < to + size))
+            {
+                return false;
+            }
+
+            System.Buffer.MemoryCopy((void*)from, (void*)to, size, size);
+            _storeDiff.NoteDownloaded(destination, new ReadOnlySpan<byte>((void*)to, (int)size));
+            return true;
+        }
+        finally
+        {
+            _backing.ExitBackingAliasAccess(lease);
+        }
+    }
+
+    private bool TryMirrorBounced(ulong destination, ulong source, ulong size)
+    {
+        var chunk = System.Buffers.ArrayPool<byte>.Shared.Rent(MirrorChunkBytes);
+        try
+        {
+            for (ulong offset = 0; offset < size;)
+            {
+                var bytes = chunk.AsSpan(0, (int)Math.Min(size - offset, MirrorChunkBytes));
+                if (!_backing.TryReadBacking(source + offset, bytes) || !_backing.TryWriteBacking(destination + offset, bytes))
+                {
+                    return false;
+                }
+
+                _storeDiff.NoteDownloaded(destination + offset, bytes);
+                offset += (ulong)bytes.Length;
+            }
+
+            return true;
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(chunk);
+        }
+    }
+
     public void CopyBuffer(ulong dstVaddr, ulong srcVaddr, ulong size, bool dstGds, bool srcGds)
     {
         if (!dstGds) CompleteGuestPublications?.Invoke(dstVaddr, size, PublicationAccess.Write);
@@ -1474,9 +1574,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // Uploads every mapped range before a BDA draw; the fault pass runs at the next collection.
     // Every device-address program prepares all GPU-mapped memory; visiting each registered
     // buffer per dispatch cost ~17 % of the Demon's Souls render thread. The same work is done
-    // in two cheaper parts: the recency touch, a no-op after the first one in a retirement tick,
-    // runs once per tick (and when the mapping changes; new buffers register with the current
-    // tick), and uploads only visit buffers in blocks the tracker does not know to be clean.
+    // in two cheaper parts: the recency touch only notes the spans until the collector looks at
+    // the buffers' age (new buffers register with the current tick), and uploads only visit
+    // buffers in blocks the tracker does not know to be clean.
     // Hot pages stay dirty and writable, so every preparation still re-uploads them.
     // A program whose device-address reads reach only its handles' windows prepares just the mapped spans inside them. Each
     // set of prepared spans keeps its own state: the mapped spans one, reset when their key changes, and the windowed spans
@@ -1486,7 +1586,10 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         public bool InUse;
         public ulong Mapping;
         public ulong FullMapping;
-        public ulong TouchTick = ulong.MaxValue;
+        public ulong NotedTick;
+        public ulong AppliedTick;
+        public GuestSpan[]? TouchSpans;
+        public bool TouchPending;
         public bool Swept;
         public long Epoch = -1;
         public long Registrations = -1;
@@ -1499,7 +1602,10 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             InUse = true;
             Mapping = mapping;
             FullMapping = fullMapping;
-            TouchTick = ulong.MaxValue;
+            NotedTick = 0;
+            AppliedTick = 0;
+            TouchSpans = null;
+            TouchPending = false;
             Swept = false;
             Epoch = -1;
             Registrations = -1;
@@ -1518,6 +1624,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     {
         if (!_bdaFull.InUse || _bdaFull.Mapping != mapping)
         {
+            ApplyTouches(_bdaFull);
             _bdaFull.Reset(mapping, mapping);
         }
 
@@ -1536,6 +1643,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         var fresh = _bdaWindowStates[_bdaWindowNext];
         _bdaWindowNext = (_bdaWindowNext + 1) % BdaWindowStateCount;
+        ApplyTouches(fresh);
         fresh.Reset(mapping, fullMapping);
         return fresh;
     }
@@ -1944,33 +2052,42 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // A sweep that stages more bytes stages each buffer on its own; tests lower it.
     internal ulong SweepStagingLimit { get; set; } = ulong.MaxValue;
 
-    private static readonly ulong BdaTouchInterval =
-        ulong.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_BDA_TOUCH_INTERVAL"), out var interval) ? Math.Clamp(interval, 1UL, 64UL) : 16UL;
+    private const long ResidencyTouchFrames = 32;
+    private long _residencyTouchFrame;
 
     private void TouchDeviceAddressBuffers(IReadOnlyList<GuestSpan> spans, BdaSweepState state)
     {
-        var tick = _retirementPolicy.CurrentTick;
-        if (state.TouchTick != ulong.MaxValue && tick >= state.TouchTick && tick - state.TouchTick < BdaTouchInterval) return;
-        var snapshot = Snapshot;
-        if (snapshot.Serial == RegistrationSerial && snapshot.TryGetTouches(spans, out var owners))
+        state.TouchSpans ??= [.. spans];
+        state.NotedTick = _retirementPolicy.CurrentTick;
+        state.TouchPending = true;
+    }
+
+    private void ApplyDeviceAddressTouches(ulong latestAppliedTick = ulong.MaxValue)
+    {
+        ApplyTouches(_bdaFull, latestAppliedTick);
+        foreach (var state in _bdaWindowStates) ApplyTouches(state, latestAppliedTick);
+    }
+
+    private void ApplyTouches(BdaSweepState state, ulong latestAppliedTick = ulong.MaxValue)
+    {
+        if (!state.TouchPending || state.AppliedTick > latestAppliedTick) return;
+        state.TouchPending = false;
+        state.AppliedTick = state.NotedTick;
+        if (_device.Residency is not null)
         {
-            foreach (var owner in owners) TouchBuffer(owner);
+            foreach (var span in state.TouchSpans!) TouchResidencyInRange(span.Address, span.Size);
         }
-        else
-        {
-            for (var index = 0; index < spans.Count; index++)
-                TouchBuffersInRange(spans[index].Address, spans[index].Size);
-        }
-        state.TouchTick = tick;
+
+        _registry.MarkRangesUsed(state.TouchSpans!, state.NotedTick);
         Interlocked.Increment(ref BdaTouches);
     }
 
-    private void TouchBuffersInRange(ulong guestAddress, ulong size)
+    private void TouchResidencyInRange(ulong guestAddress, ulong size)
     {
         var end = guestAddress + size;
         var index = _registry.FindFirstOverlappingIndex(guestAddress);
         for (; index < _registry.RegisteredCount && _registry.GetRegisteredAddress(index) < end; index++)
-            TouchBuffer(_registry.GetRegisteredIdentifier(index));
+            _registry.GetBuffer(_registry.GetRegisteredIdentifier(index)).TouchResidency();
     }
 
     // The upload half of SynchronizeBuffersInRange, for a range that may hold CPU-dirty pages.
@@ -2221,6 +2338,12 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         using var foreignRead = _device.Slabs.BeginForeignRead();
         MaintainTransferRings();
         ProcessPendingFaultBuffer();
+        if (_device.Residency is { } residency && residency.Frame - _residencyTouchFrame >= ResidencyTouchFrames)
+        {
+            _residencyTouchFrame = residency.Frame;
+            ApplyDeviceAddressTouches();
+        }
+
         if (!_retirementPolicy.TryBeginCollection(_registry.RegisteredBytes, out var retirement))
         {
             return;
@@ -2228,6 +2351,10 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         var dirtyBuffers = new List<ResourceSlotIdentifier>();
         var copies = new List<DownloadPiece>();
+        if (!_registry.HasRetirementCandidate(retirement.LatestEligibleTick))
+            return;
+
+        ApplyDeviceAddressTouches(retirement.LatestEligibleTick);
         if (!_registry.HasRetirementCandidate(retirement.LatestEligibleTick))
             return;
 

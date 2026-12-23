@@ -118,6 +118,8 @@ internal sealed partial class RenderRecorder
         }
 
         NoteWholeWrites(record);
+        var mirrors = record.DeviceCopy && record.BoundedCopy is { } mirrored &&
+            _host.MirrorsDeviceCopy(mirrored.Destination, mirrored.Source, mirrored.Words * sizeof(uint));
         _host.EndRendering();
         if (record.MaskedHtileClear is { } pendingHtile)
             _host.PrepareMaskedHtileDepthClear(pendingHtile.Address, pendingHtile.Size);
@@ -164,7 +166,10 @@ internal sealed partial class RenderRecorder
         }
 
         if (record.BoundedCopy is { } wordCopy)
+        {
             _host.NoteGpuWordCopy(wordCopy.Destination, wordCopy.Words * sizeof(uint));
+            if (mirrors) _host.MirrorDeviceCopy(wordCopy.Destination, wordCopy.Source, wordCopy.Words * sizeof(uint));
+        }
 
         if (record.MaskedHtileClear is { } htile)
             _host.NoteMaskedHtileDepthClear(htile.Address, htile.Size, htile.Depth);
@@ -211,14 +216,14 @@ internal sealed partial class RenderRecorder
                 ? _host.PrepareThreadDispatch(arguments ?? throw _host.Fatal("GPU thread counts have no prepared arguments."),
                     bindings, [input.ThreadsX, input.ThreadsY, input.ThreadsZ], GroupAxisOrder(input))
                 : null;
+            var chain = _dispatchChain ??= new DispatchChain();
             var guardedDispatch = threadDispatch is null && record.IndirectArgumentsAddress != 0 && _host.GuardsIndirectArguments
-                ? _host.GuardIndirectDispatch(arguments, record.IndirectArgumentsAddress, GroupAxisOrder(input))
+                ? _host.GuardIndirectDispatch(arguments, record.IndirectArgumentsAddress, GroupAxisOrder(input), chain)
                 : default;
             Span<IPreparedBindings> stages = [bindings];
             _host.CommitBindings(PipelineBindPoint.Compute, in pipeline, stages);
-            var chain = _dispatchChain ??= new DispatchChain();
             var stage = input.Stage;
-            if (chain.NeedsHazardBarrier(record, in stage, _host.DeferredBarrierPromotions))
+            if (chain.NeedsHazardBarrier(record, in stage, _host.DeferredBarrierPromotions, argumentsGuarded: guardedDispatch.Handle != 0))
             {
                 _host.ShaderWriteHazardBarrier();
             }
@@ -249,7 +254,6 @@ internal sealed partial class RenderRecorder
             if (record.IndirectArgumentsAddress == 0 && computeProgram.KnownWrite is { } known)
             {
                 _host.NoteKnownGpuContents(known.Address, known.Words);
-                known.Release();
             }
 
             if (DispatchReplayEnabled && record.IndirectArgumentsAddress == 0 && !record.GpuThreadCounts && threadDispatch is null && imageSnapshot == 0 &&
@@ -363,7 +367,6 @@ internal sealed partial class RenderRecorder
         if (computeProgram.KnownWrite is { } known)
         {
             _host.NoteKnownGpuContents(known.Address, known.Words);
-            known.Release();
         }
 
         _dispatchReplayStage = stage;
@@ -445,7 +448,6 @@ internal sealed partial class RenderRecorder
 
             if (consumed)
             {
-                record.Program.KnownWrite?.Release();
                 return true;
             }
 

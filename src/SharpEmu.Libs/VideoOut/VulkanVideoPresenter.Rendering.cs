@@ -528,18 +528,28 @@ internal static unsafe partial class VulkanVideoPresenter
                 return found;
             }
 
-            var address = request.Description.Data.Address;
-            var repeated = StopRepeatedLookupFailures && _failedSliceLookups.Contains(address);
-            if (!repeated)
+            throw FailedLookup(request.Description.Data.Address, "image lookup", "repeated image lookup");
+        }
+
+        private SerialRequiredException FailedLookup(ulong address, string reason, string repeatedReason)
+        {
+            if (StopRepeatedLookupFailures)
             {
-                _failedSliceLookups.Add(address);
+                foreach (var (failed, sequence) in _failedSliceLookups)
+                {
+                    if (failed == address)
+                    {
+                        return new SerialRequiredException(repeatedReason, resumable: false, restAfter: sequence);
+                    }
+                }
             }
 
-            throw Serial(repeated ? "repeated image lookup" : "image lookup", resumable: !repeated);
+            _failedSliceLookups.Add((address, _itemSequence));
+            return Serial(reason, resumable: true);
         }
 
         private static readonly bool StopRepeatedLookupFailures = Environment.GetEnvironmentVariable("SHARPEMU_STOP_REPEATED_LOOKUP_FAILURES") != "0";
-        private readonly List<ulong> _failedSliceLookups = new();
+        private readonly List<(ulong Address, long Sequence)> _failedSliceLookups = new();
 
         public void ResetBindings()
         {
@@ -684,6 +694,7 @@ internal static unsafe partial class VulkanVideoPresenter
             if (_imageCache.PeekImage(depth.Image) is { } image)
             {
                 var written = depth.LoadState.AttachmentWriteAspects(depth.Target.Target.Format);
+                NoteDepthAspectWrites(written);
                 if (_worker)
                 {
                     _hazards!.NoteAttachmentWrites(image, written);
@@ -738,6 +749,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _hasBoundDepth = true;
             _boundDepth = depth;
             _boundDepthLoadState = depth.LoadState;
+            NoteDepthAspectWrites(writeAspects);
         }
 
         public BufferBinding NullBuffer => new(NullBufferHandle.Handle, 0);
@@ -1106,6 +1118,10 @@ internal static unsafe partial class VulkanVideoPresenter
                     TransitionImage(image, AccessFlags.ShaderReadBit | attachmentAccess, range, command,
                         depth: overlaps ? DepthAspectUse.Named(sampledAspects, writes) : default);
                 }
+                else if (imageBinding.ShaderWrite && imageBinding.ForceGeneral && !imageBinding.IsTarget && !image.Description.IsDepth)
+                {
+                    TransitionImage(image, ImageAccessState.GuestStorageAccess, null, command, guest: true);
+                }
                 else if ((imageBinding.ForceGeneral || imageBinding.IsTarget) && !image.Description.IsDepth)
                 {
                     var storageAccess = imageBinding.ShaderWrite ? AccessFlags.ShaderWriteBit : 0;
@@ -1256,7 +1272,15 @@ internal static unsafe partial class VulkanVideoPresenter
             // only what changed since the last draw in this command buffer is set again.
             var known = command.Handle == _lastDynamicStateBuffer.Handle && CurrentRecording().Generation == _lastDynamicStateTick &&
                 GraphicsDynamicStateEpoch.Value == _lastDynamicStateEpoch;
-            ref readonly var last = ref _lastDynamicState;
+            EmitDynamicState(command, in state, in _lastDynamicState, known);
+            _lastDynamicState = state;
+            _lastDynamicStateBuffer = command;
+            _lastDynamicStateTick = CurrentRecording().Generation;
+            _lastDynamicStateEpoch = GraphicsDynamicStateEpoch.Value;
+        }
+
+        private void EmitDynamicState(CommandBuffer command, in DynamicDrawState state, in DynamicDrawState last, bool known)
+        {
             if (!known || state.ViewportX != last.ViewportX || state.ViewportY != last.ViewportY ||
                 state.ViewportWidth != last.ViewportWidth || state.ViewportHeight != last.ViewportHeight ||
                 state.ViewportMinDepth != last.ViewportMinDepth || state.ViewportMaxDepth != last.ViewportMaxDepth)
@@ -1439,11 +1463,6 @@ internal static unsafe partial class VulkanVideoPresenter
                     colorWriteEnable.CmdSetColorWriteEnable(command, state.ColorWriteCount, enables);
                 }
             }
-
-            _lastDynamicState = state;
-            _lastDynamicStateBuffer = command;
-            _lastDynamicStateTick = CurrentRecording().Generation;
-            _lastDynamicStateEpoch = GraphicsDynamicStateEpoch.Value;
         }
 
 
@@ -1547,8 +1566,10 @@ internal static unsafe partial class VulkanVideoPresenter
                 NoteDepthClearArea(segment.Requests, in state);
             }
 
+            var depthWrites = _hasBoundDepth ? _boundDepthLoadState.AttachmentWriteAspects(_boundDepth.Target.Target.Format) : ImageAspectFlags.None;
             if (_renderingActive && _renderingState == state)
             {
+                _scopeDepthWrites |= depthWrites;
                 _renderingWritesMemory |= _nextDrawWritesMemory;
                 _nextDrawWritesMemory = false;
                 KeepCommittedTextureSets();
@@ -1639,6 +1660,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var rendering = new RenderingInfo
             {
                 SType = StructureType.RenderingInfo,
+                Flags = _worker ? 0 : _presenter.ScopeContents,
                 RenderArea = new Rect2D(new Offset2D(0, 0), new Extent2D(state.Width, state.Height)),
                 LayerCount = state.Layers,
                 ColorAttachmentCount = state.ColorAttachmentCount,
@@ -1670,6 +1692,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             _renderingActive = true;
             _renderingState = state;
+            _scopeDepthWrites = depthWrites;
             _mixedScope = mixed;
             KeepCommittedTextureSets();
         }
@@ -2396,6 +2419,24 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public bool TryPostWordCopy(ulong destination, ulong source, ulong sourceWords, ulong words) =>
             !_worker && _presenter.TryPostWordCopy(destination, source, sourceWords, words);
+
+        public bool MirrorsDeviceCopy(ulong destination, ulong source, ulong size)
+        {
+            if (_presenter.HasPendingMemoryPublication(source, size))
+            {
+                return false;
+            }
+
+            if (_worker)
+            {
+                return _bufferCache.MirrorsDeviceCopy(destination, source, size, _buffers, Requests.WritesDeviceAddresses)
+                    ? throw Serial("device copy", resumable: true) : false;
+            }
+
+            return _bufferCache.MirrorsDeviceCopy(destination, source, size);
+        }
+
+        public void MirrorDeviceCopy(ulong destination, ulong source, ulong size) => _bufferCache.MirrorDeviceCopy(destination, source, size);
 
         public void NoteGpuWordCopy(ulong destination, ulong size)
         {

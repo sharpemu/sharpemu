@@ -90,7 +90,7 @@ public static partial class AgcExports
         }
 
         private bool ValidateDispatchReads(DeferredDispatch deferred) =>
-            deferred.FrontendImageVersion == _pipelines!.FrontendImageVersion && _host.ValidateWorkerReads(deferred.Reads);
+            deferred.FrontendImageVersion == _pipelines!.FrontendImageVersion && _host.ValidateWorkerReads(deferred.Reads, deferred.Sequence);
 
         // On a render worker: a cancelled member records nothing; a valid one records the worker's record while its reads hold.
         private bool CanRecordDeferredDispatch(DeferredDispatch deferred)

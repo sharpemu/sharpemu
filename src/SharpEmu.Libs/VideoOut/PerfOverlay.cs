@@ -134,6 +134,8 @@ public static class PerfOverlay
     /// <summary>Called per translated draw/dispatch executed.</summary>
     public static void RecordDraw() => _drawsInWindow.Increment();
 
+    internal static void RecordDraws(int count) => _drawsInWindow.Add(count);
+
     public static void SetGuestCacheStatistics(ulong bufferBytes, ulong imageBytes, int liveDeviceAllocations, int peakDeviceAllocations)
     {
         Interlocked.Exchange(ref _guestBufferCacheBytes, checked((long)bufferBytes));

@@ -24,7 +24,7 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
     }
 
     private readonly record struct TickWork(Action Callback, ulong Tick, bool MemoryPublication = false, bool Presentation = false,
-        bool PriorityAction = false);
+        bool PriorityAction = false, long ReaderStamp = 0);
     private readonly record struct ParkedWork(Action Callback, long Generation, ulong Tick = 0, bool MemoryPublication = false);
     private readonly record struct SubmissionTraceEntry(ulong Tick, uint Op, ulong SubmitId,
         uint Arg0, uint Arg1, uint Arg2, uint Arg3, ulong Arg4);
@@ -42,6 +42,7 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
     private readonly Queue<TickWork> _priority = new();
     private readonly Queue<ParkedWork> _parked = new();
     private long _cutGeneration;
+    internal readonly HandleReaders HandleReaders = new();
     private readonly SortedSet<long> _unjoinedCuts = new();
     private readonly object _operationLock = new();
     private readonly Thread _priorityThread;
@@ -690,7 +691,10 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
                 finally { _publishingMemory = false; }
             }
             else
+            {
+                HandleReaders.AwaitBefore(operation.ReaderStamp);
                 RunDeferredCallback(operation.Callback);
+            }
         }
     }
 
@@ -723,7 +727,7 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
     {
         var tick = parked.MemoryPublication ? parked.Tick : CurrentTick;
         _pendingTailTick = _pending.Count == 0 ? tick : Math.Max(_pendingTailTick, tick);
-        _pending.Enqueue(new TickWork(parked.Callback, tick, parked.MemoryPublication));
+        _pending.Enqueue(new TickWork(parked.Callback, tick, parked.MemoryPublication, ReaderStamp: HandleReaders.Stamp));
     }
 
     public void QueueCompletionAction(Action operation)
@@ -739,7 +743,7 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
                 }
                 else
                 {
-                    _pending.Enqueue(new TickWork(operation, CurrentTick));
+                    _pending.Enqueue(new TickWork(operation, CurrentTick, ReaderStamp: HandleReaders.Stamp));
                     _pendingTailTick = CurrentTick;
                 }
 

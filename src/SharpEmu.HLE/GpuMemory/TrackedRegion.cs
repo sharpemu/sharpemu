@@ -50,7 +50,7 @@ public sealed class TrackedRegion
         _writable.Fill();
         _readable.Fill();
         _summary?.Set(BaseAddress / BlockBytes, dirty: true);
-        _summary?.NoteDirtied();
+        _summary?.NoteDirtied(BaseAddress / BlockBytes);
     }
 
     public RegionLock Lock { get; } = new();
@@ -474,7 +474,7 @@ public sealed class TrackedRegion
         {
             if (_summary is not null && (_cpuDirty & changed).Any)
             {
-                _summary.NoteDirtied();
+                _summary.NoteDirtied(BaseAddress / BlockBytes);
             }
 
             _publishedCpuDirty = _cpuDirty;

@@ -48,6 +48,9 @@ public readonly record struct ImageAccessState(PipelineStageFlags Stage, AccessF
     public ImageAspectFlags WrittenAspects { get; init; }
 
     public ImageAccessState WithoutAspects() => this with { AspectsKnown = false, SampledAspects = 0, WrittenAspects = 0 };
+
+    internal bool SamplesWithoutBarrier =>
+        Layout == ImageLayout.General && !AspectsKnown && (Access & AccessFlags.ShaderReadBit) != 0 && OnlyReadsOutsideAttachments(Access);
 }
 
 public struct ImageUses
@@ -639,6 +642,7 @@ public sealed unsafe partial class CachedImage : IDisposable
             var before = GpuWriteSequence;
             GpuWriteSequence = Interlocked.Increment(ref _gpuWriteCounter);
             ContentSequence = GpuWriteSequence;
+            NoteWriter();
             NoteLayerWrite(before, firstLayer, layerCount);
             if (RawWriteAfterGpuWrite && EveryLayerWrittenSinceRawWrite())
             {
@@ -706,7 +710,15 @@ public sealed unsafe partial class CachedImage : IDisposable
 
     public void MarkBufferHoldsGpuContents() => _bufferHoldsGpuContents = true;
 
-    public void MarkBufferModified() => _bufferModified = true;
+    private static long _bufferModificationMarks;
+
+    internal static long BufferModificationMarks => Volatile.Read(ref _bufferModificationMarks);
+
+    public void MarkBufferModified()
+    {
+        _bufferModified = true;
+        Interlocked.Increment(ref _bufferModificationMarks);
+    }
 
     public void ClearBufferModified() => _bufferModified = false;
 

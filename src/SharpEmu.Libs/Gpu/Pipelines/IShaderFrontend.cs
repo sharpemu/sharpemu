@@ -21,6 +21,18 @@ public interface IShaderFrontend
     bool SupportsParallelResolution => true;
     bool RetainsTargetlessDraws => true;
     BufferDescriptorNormalizer? NormalizeBufferDescriptor => null;
+    bool TryNormalizeBuffer(Span<uint> words)
+    {
+        if (NormalizeBufferDescriptor is not { } normalize) return true;
+        try
+        {
+            return normalize(words).AsSpan().TryCopyTo(words);
+        }
+        catch (InvalidDataException)
+        {
+            return false;
+        }
+    }
     ImageDescriptorNormalizer? NormalizeImageDescriptor => null;
     uint[] NormalizeImageForResolution(ReadOnlySpan<uint> words, ShaderStage stage, ulong shaderHash, string source, bool allowPreparation)
     {
@@ -32,6 +44,7 @@ public interface IShaderFrontend
     TextureRequestResolution ResolveTexture(ReadOnlySpan<uint> words, in ShaderImageShape shape,
         ulong shaderHash, int imageIndex) => ImageRequestBuilders.Texture(words, shape, shaderHash, imageIndex);
     bool PrepareTexture(ReadOnlySpan<uint> words) => true;
+    long PreparedTextureVersion => 0;
     bool IsTexturePrepared(ReadOnlySpan<uint> words, bool ordered, out ulong source, out ulong sourceBytes)
     {
         source = sourceBytes = 0;
@@ -45,6 +58,7 @@ public interface IShaderFrontend
         return false;
     }
     RegisteredShader ReadShader(CpuContext context, ulong codeAddress, string label, ReadOnlySpan<uint> userData = default);
+    bool TakesContinuationFromUserData(CpuContext context, ulong codeAddress) => false;
     RegisteredShader? ReadMergedHull(CpuContext context, ulong localAddress, ulong hullAddress, ReadOnlySpan<uint> userData) => null;
     (ulong Address, ulong Bytes) TessellationLocalDataRing => default;
     bool TryDecode(CpuContext context, RegisteredShader shader, out Gen5ShaderProgram program, out string error);

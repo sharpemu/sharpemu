@@ -135,8 +135,6 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
             throw SubmissionScheduler.Fatal("The indirect dispatch guard axis mapping is invalid.");
         }
 
-        var max = _device.MaxComputeWorkGroupCount;
-        ReadOnlySpan<uint> physicalLimits = [max.X, max.Y, max.Z];
         var firstSlot = AllocateScratchSlots(1);
         var scratchOffset = (ulong)firstSlot * SlotBytes;
 
@@ -154,15 +152,8 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
         BindAndPushDescriptors(command, srcBuffer, srcBase, srcRange);
 
         var push = stackalloc uint[(int)SpirvIndirectGuard.PushWordCount];
-        push[0] = SpirvIndirectGuard.KindDispatch;
-        push[1] = checked((uint)(srcPrefixBytes / sizeof(uint)));
-        push[2] = checked((uint)(firstSlot * IndirectArgumentGuard.SlotWords));
-        push[3] = physicalLimits[physicalAxisOfLogical[0]];
-        push[4] = physicalLimits[physicalAxisOfLogical[1]];
-        push[5] = physicalLimits[physicalAxisOfLogical[2]];
-        push[6] = (uint)physicalAxisOfLogical[0];
-        push[7] = (uint)physicalAxisOfLogical[1];
-        push[8] = (uint)physicalAxisOfLogical[2];
+        WriteDispatchRecord(new Span<uint>(push, (int)SpirvIndirectGuard.PushWordCount), checked((uint)(srcPrefixBytes / sizeof(uint))), firstSlot,
+            physicalAxisOfLogical);
 
         _device.Vk.CmdPushConstants(command, _layout, ShaderStageFlags.ComputeBit, 0, SpirvIndirectGuard.PushWordCount * sizeof(uint), push);
         NativeBindingEpoch.Advance();
@@ -257,7 +248,13 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
     // One pass for the draw records of a rendering scope, behind the same two barriers as a single pass. The host writes
     // the record count and their words (WriteDrawRecord) at `words` before the submission; every record reads src inside
     // [src.Offset, src.Offset + srcRange). Returns the first slot: record i writes slot first + i.
-    public int RecordDrawBatch(CommandBuffer command, BufferBinding src, ulong srcRange, BufferBinding words)
+    public int RecordDrawBatch(CommandBuffer command, BufferBinding src, ulong srcRange, BufferBinding words) =>
+        RecordBatch(command, src, srcRange, words, PipelineStageFlags.DrawIndirectBit);
+
+    public int RecordDispatchBatch(CommandBuffer command, BufferBinding src, ulong srcRange, BufferBinding words) =>
+        RecordBatch(command, src, srcRange, words, PipelineStageFlags.DrawIndirectBit | PipelineStageFlags.ComputeShaderBit);
+
+    private int RecordBatch(CommandBuffer command, BufferBinding src, ulong srcRange, BufferBinding words, PipelineStageFlags orderedStages)
     {
         var firstSlot = AllocateScratchSlots(BatchRecords);
         var scratchOffset = (ulong)firstSlot * SlotBytes;
@@ -267,7 +264,7 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
         BindAndPushDescriptors(command, srcBuffer, src.Offset, srcRange, words);
         NativeBindingEpoch.Advance();
         _device.Vk.CmdDispatch(command, BatchRecords, 1, 1);
-        EmitPostBarrier(command, scratchOffset, scratchBytes);
+        EmitPostBarrier(command, scratchOffset, scratchBytes, orderedStages);
         return firstSlot;
     }
 
@@ -284,6 +281,20 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
         words[6] = 0;
         words[7] = 1;
         words[8] = 2;
+    }
+
+    public void WriteDispatchRecord(Span<uint> words, uint srcWord, int slot, ReadOnlySpan<int> physicalAxisOfLogical)
+    {
+        var max = _device.MaxComputeWorkGroupCount;
+        ReadOnlySpan<uint> physicalLimits = [max.X, max.Y, max.Z];
+        words[0] = SpirvIndirectGuard.KindDispatch;
+        words[1] = srcWord;
+        words[2] = checked((uint)(slot * IndirectArgumentGuard.SlotWords));
+        for (var axis = 0; axis < 3; axis++)
+        {
+            words[3 + axis] = physicalLimits[physicalAxisOfLogical[axis]];
+            words[6 + axis] = (uint)physicalAxisOfLogical[axis];
+        }
     }
 
     public BufferBinding ScratchSlot(int slot) => new(_scratch!.Handle.Handle, (ulong)slot * SlotBytes);
@@ -386,7 +397,8 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
             null);
     }
 
-    private void EmitPostBarrier(CommandBuffer command, ulong scratchOffset, ulong scratchSize)
+    private void EmitPostBarrier(CommandBuffer command, ulong scratchOffset, ulong scratchSize,
+        PipelineStageFlags orderedStages = PipelineStageFlags.DrawIndirectBit)
     {
         // Guard compute shader write -> Vulkan indirect command processor read.
         var barrier = new BufferMemoryBarrier2
@@ -404,7 +416,7 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
             _device.Vk,
             command,
             PipelineStageFlags.ComputeShaderBit,
-            PipelineStageFlags.DrawIndirectBit,
+            orderedStages,
             0,
             0,
             null,

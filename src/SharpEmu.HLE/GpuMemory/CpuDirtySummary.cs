@@ -12,11 +12,14 @@ public sealed class CpuDirtySummary
 {
     private const int WordBits = 64;
     private readonly long[] _words = new long[(TrackerLayout.BlockCount + WordBits - 1) / WordBits];
+    private readonly long[] _blockEpochs = new long[TrackerLayout.BlockCount];
     private long _epoch;
 
     public long Epoch => Volatile.Read(ref _epoch);
 
-    public void NoteDirtied() => Interlocked.Increment(ref _epoch);
+    public void NoteDirtied(ulong block) => Volatile.Write(ref _blockEpochs[block], Interlocked.Increment(ref _epoch));
+
+    public long BlockEpoch(ulong block) => Volatile.Read(ref _blockEpochs[block]) + 1;
 
     public void Set(ulong block, bool dirty)
     {

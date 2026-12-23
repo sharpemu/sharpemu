@@ -53,6 +53,8 @@ public static partial class AgcExports
 
         void NoteKnownWrite(KnownGpuWrite known, long sequence);
 
+        void NoteDeviceCopy(ulong destination, ulong source, ulong bytes, long sequence);
+
         void NoteMetadataWrite(long sequence, ulong address, ulong size);
     }
 
@@ -294,6 +296,7 @@ public static partial class AgcExports
             public void Record(ResolvedDraw record)
             {
                 owner.LearnDrawWrites(record);
+                owner.CompleteDirect(ref owner._directCandidate, record, owner._executor!);
                 if (owner.Producing)
                 {
                     owner.Sink!.EnqueueDeferred(new ResolvedDrawWork(record), isDraw: true);
@@ -317,6 +320,10 @@ public static partial class AgcExports
                     record.Program.KnownWrite is { } known)
                 {
                     sink.NoteKnownWrite(known, record.Sequence);
+                }
+                else if (!record.Skipped && record.DeviceCopy && record.BoundedCopy is { } copy)
+                {
+                    sink.NoteDeviceCopy(copy.Destination, copy.Source, copy.Words * sizeof(uint), record.Sequence);
                 }
 
                 owner._executor!.StartComputePipeline(record);
@@ -373,6 +380,12 @@ public static partial class AgcExports
             if (work is DeferredDispatch dispatch)
             {
                 JoinDeferredDispatch(dispatch);
+                return;
+            }
+
+            if (work is Gpu.Direct.DirectBatch batch)
+            {
+                RunDirectBatch(batch);
                 return;
             }
 
@@ -454,6 +467,13 @@ public static partial class AgcExports
             RecordKnownColorTargets(state, banks);
             state.FrameDrawCount++;
             state.SawIndexedDraw |= indexed;
+            if (TryDirectDraw(submitId, banks, state, indexed, in indexedArguments, in autoArguments, null, out var candidate))
+            {
+                state.CurrentIndexSnapshot = null;
+                state.CurrentVertexSnapshot = null;
+                return true;
+            }
+
             PendingMark[]? predicted = null;
             HeldWriterTemplates.Template? template = null;
             if (_resolvePool is { } pool && Producing && _executor.DrawHasTargets(banks) &&
@@ -469,14 +489,16 @@ public static partial class AgcExports
                 if (predicted is not null)
                     foreach (var mark in predicted) IndirectArguments!.BeforeShaderWrite(mark.Address, mark.Size);
                 var deferStarted = DcbParseProfile.Begin();
-                DeferDraw(pool, submitId, banks, indexed, in indexedArguments, in autoArguments, predicted: predicted, template: template);
+                DeferDraw(pool, submitId, banks, indexed, in indexedArguments, in autoArguments, predicted: predicted, template: template, candidate: candidate);
                 DcbParseProfile.RecordDraw(deferStarted);
                 state.CurrentIndexSnapshot = null;
                 state.CurrentVertexSnapshot = null;
                 return true;
             }
 
+            _directCandidate = candidate;
             RunExecutorDraw(submitId, state, banks, indexed, in indexedArguments, in autoArguments);
+            _directCandidate = null;
             return true;
         }
 
@@ -533,6 +555,8 @@ public static partial class AgcExports
             state.ActiveVertexSnapshots = snapshots?.VertexSnapshots;
             _current = state;
             _currentQueueId = queueId;
+            _directSubmissions++;
+            _host.NoteDirectSubmission();
         }
 
         private SubmittedDcbState GetQueueState(int queueId)
@@ -582,6 +606,7 @@ public static partial class AgcExports
         {
             var state = RequireCurrent();
             var banks = RequireTypedRegisters(state);
+            if (TryDirectRun(submitId, banks, state, in first, offsets, out var candidate)) return true;
             if (_resolvePool is not { } pool || _executor is null || !Producing ||
                 state.ActiveVertexSnapshots is { Count: > 0 } || state.ActiveIndexSnapshots is { Count: > 0 } ||
                 !_drawWrites.TryGetValue((banks.Shader.Vertex.ExportAddress, banks.Shader.Pixel.Address), out var known) ||
@@ -591,7 +616,7 @@ public static partial class AgcExports
             RecordIndexedDrawState(in first);
             RecordKnownColorTargets(state, banks);
             var run = offsets.ToArray();
-            DeferDraw(pool, submitId, banks, true, in first, default, run);
+            DeferDraw(pool, submitId, banks, true, in first, default, run, candidate: candidate);
             state.FrameDrawCount += (uint)run.Length;
             state.SawIndexedDraw = true;
             state.CurrentIndexSnapshot = null;

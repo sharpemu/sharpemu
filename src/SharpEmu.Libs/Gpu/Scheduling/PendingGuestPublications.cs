@@ -114,6 +114,7 @@ internal sealed class PendingGuestPublications
     private void Index(Entry entry, int delta)
     {
         if (entry.Size == 0) return;
+        Direct.GuestChangeStamps.Note(entry.Address, entry.Size);
         var last = (entry.Address + entry.Size - 1) >> PageShift;
         for (var page = entry.Address >> PageShift; page <= last; page++)
         {

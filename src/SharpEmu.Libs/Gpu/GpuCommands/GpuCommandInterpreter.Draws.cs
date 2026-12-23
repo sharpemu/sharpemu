@@ -424,14 +424,14 @@ public sealed partial class GpuCommandInterpreter
     internal void DispatchDirect(uint groupsX, uint groupsY, uint groupsZ, uint dispatchInitiator, ulong indirectArgumentsAddress = 0) =>
         _host.DispatchDirect(SubmitId, groupsX, groupsY, groupsZ, dispatchInitiator, indirectArgumentsAddress);
 
-    internal void DispatchIndirect(uint dataOffset, uint dispatchInitiator)
+    private ulong DispatchIndirectArguments(uint dataOffset)
     {
         if (DispatchIndirectArgumentsBase == 0)
         {
             throw _host.Fatal($"The indirect dispatch arguments base is zero: offset=0x{dataOffset:X}.");
         }
 
-        DispatchIndirectAt(DispatchIndirectArgumentsBase + dataOffset, dispatchInitiator);
+        return DispatchIndirectArgumentsBase + dataOffset;
     }
 
     private const uint DispatchInitiatorUseThreadDimensions = 1u << 5;
@@ -645,7 +645,7 @@ public sealed partial class GpuCommandInterpreter
                 throw _host.Fatal($"The indirect dispatch arguments address is zero: address=0x{packet.PacketAddress:X16}.");
             }
 
-            DispatchIndirectAt(argumentsAddress, payload[2]);
+            DispatchIndirectWithTicket(in packet, argumentsAddress, payload[2]);
             return 3;
         }
 
@@ -654,8 +654,32 @@ public sealed partial class GpuCommandInterpreter
             throw _host.Fatal($"The indirect dispatch header is not supported: header=0x{packet.Header:X8} address=0x{packet.PacketAddress:X16}.");
         }
 
-        DispatchIndirect(payload[0], payload[1]);
+        DispatchIndirectWithTicket(in packet, DispatchIndirectArguments(payload[0]), payload[1]);
         return 2;
+    }
+
+    private void DispatchIndirectWithTicket(in PacketContext packet, ulong argumentsAddress, uint dispatchInitiator)
+    {
+        if (!TicketsCoverIndirect || _host.ComputeTickets is not { } tickets)
+        {
+            DispatchIndirectAt(argumentsAddress, dispatchInitiator);
+            return;
+        }
+
+        if (tickets.NeedsScan(this, packet.PacketAddress, out var requestedThrough))
+        {
+            ScanComputeTickets(tickets, in packet, requestedThrough);
+        }
+
+        tickets.BeginDispatch(this, packet.PacketAddress);
+        try
+        {
+            DispatchIndirectAt(argumentsAddress, dispatchInitiator);
+        }
+        finally
+        {
+            tickets.EndDispatch();
+        }
     }
 
     internal uint IndexTypePacket(in PacketContext packet, ReadOnlySpan<uint> payload)

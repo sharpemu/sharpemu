@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Numerics;
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Scheduling;
 
 namespace SharpEmu.Libs.Gpu.Buffers;
@@ -228,6 +229,25 @@ internal sealed class GuestBufferRegistry<TBuffer> : IDisposable where TBuffer :
         entry.LastUseTick = tick;
         _recency.Remove(entry.RecencyNode!);
         _recency.AddLast(entry.RecencyNode!);
+    }
+
+    public void MarkRangesUsed(ReadOnlySpan<GuestSpan> spans, ulong tick)
+    {
+        LinkedListNode<Entry>? newer = null;
+        for (var node = _recency.Last; node is not null && node.Value.LastUseTick > tick; node = node.Previous) newer = node;
+        foreach (var span in spans)
+        {
+            var end = span.Address + span.Size;
+            for (var index = FindFirstOverlappingIndex(span.Address); index < _registered.Count && _registered.Keys[index] < end; index++)
+            {
+                var entry = _registered.Values[index];
+                if (entry.LastUseTick >= tick) continue;
+                entry.LastUseTick = tick;
+                _recency.Remove(entry.RecencyNode!);
+                if (newer is null) _recency.AddLast(entry.RecencyNode!);
+                else _recency.AddBefore(newer, entry.RecencyNode!);
+            }
+        }
     }
 
     internal bool UseIsCurrent(ResourceSlotIdentifier identifier, TBuffer buffer, ulong tick) =>

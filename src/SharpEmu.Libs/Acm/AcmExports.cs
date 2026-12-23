@@ -869,6 +869,7 @@ public static class AcmExports
 
     private static void RunReverbBatches()
     {
+        SharpEmu.HLE.Host.HostLaneReservation.ApplyToGuestThread();
         foreach (var batch in ReverbBatchQueue.GetConsumingEnumerable())
         {
             TryRunReverbBatch(batch);

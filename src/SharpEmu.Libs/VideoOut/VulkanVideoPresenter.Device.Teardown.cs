@@ -49,6 +49,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _pipelineBinaryWrites?.Finish();
             DestroyBindlessHeap();
             DestroyCallMarks();
+            DisposeDirect();
             _descriptorHeap.Dispose();
             _descriptorPoolStock?.Dispose();
             _descriptorPoolStock = null;

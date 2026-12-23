@@ -99,6 +99,8 @@ public sealed partial class RenderExecutor
 
     private void MarkPendingWrites(ResolvedDispatch record) => MarkDispatchWrites(record, record.Sequence, null);
 
+    internal void CollectDrawTargets(ResolvedDraw record, List<PendingMark> into) => MarkTargets(record, 0, into);
+
     internal void CollectDrawStageWrites(ResolvedDraw record, List<PendingMark> into)
     {
         if (record.Kind != ResolvedDrawKind.Draw || record.State.Programs is not { } programs) return;

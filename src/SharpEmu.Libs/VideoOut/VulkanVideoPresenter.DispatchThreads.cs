@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Gpu.Scheduling;
 
@@ -120,6 +121,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 _input = replacement;
                 previous?.Dispose();
             }
+
+            public GpuBuffer? Source => _input?.Buffer;
 
             public BufferBinding Use()
             {

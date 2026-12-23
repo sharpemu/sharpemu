@@ -27,6 +27,7 @@ internal sealed class RecordPool
 
     public void Return(ResolvedDispatch record)
     {
+        record.Program?.KnownWrite?.Release();
         if (_dispatches.Count < Capacity)
         {
             record.Reset();

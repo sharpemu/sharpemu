@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using Xunit;
@@ -237,6 +238,38 @@ public sealed class GuestBufferRegistryTests
         Assert.Equal(0, registry.RegisteredCount);
         Assert.Equal(0UL, registry.RegisteredBytes);
         Assert.False(registry.FindContainingBuffer(0, 1).IsValid);
+    }
+
+    [Fact]
+    public void LateRangeUseKeepsTheRecencyOrder()
+    {
+        using var fatal = new FatalScope();
+        using var registry = new GuestBufferRegistry<TestBuffer>(16, 4096);
+        var buffers = new ResourceSlotIdentifier[5];
+        for (var index = 0; index < buffers.Length; index++)
+        {
+            buffers[index] = registry.AllocateBuffer(new TestBuffer(), (ulong)(index + 1) * 16, 16);
+            registry.RegisterBuffer(buffers[index], (ulong)index * 10);
+        }
+
+        registry.MarkRangesUsed([new GuestSpan(16, 32), new GuestSpan(80, 16)], 25);
+
+        List<ResourceSlotIdentifier> Candidates(ulong latestTick)
+        {
+            var visited = new List<ResourceSlotIdentifier>();
+            registry.VisitRetirementCandidates(latestTick, identifier => { visited.Add(identifier); return false; });
+            return visited;
+        }
+
+        Assert.Equal([buffers[2]], Candidates(24));
+        Assert.Equal([buffers[2], buffers[0], buffers[1]], Candidates(25));
+        Assert.Equal([buffers[2], buffers[0], buffers[1], buffers[3]], Candidates(39));
+        Assert.Equal([buffers[2], buffers[0], buffers[1], buffers[3], buffers[4]], Candidates(40));
+
+        registry.MarkRangesUsed([new GuestSpan(48, 16)], 50);
+        registry.MarkBufferUsed(buffers[0], 50);
+        Assert.Equal([buffers[1], buffers[3], buffers[4], buffers[2], buffers[0]], Candidates(50));
+        Assert.Throws<SchedulerFatalException>(() => registry.MarkBufferUsed(buffers[1], 49));
     }
 
     [Fact]
