@@ -3183,7 +3183,10 @@ public partial class MainWindow : Window
             return;
         }
 
-        Launch(game.Path, game.Name, game.TitleId, consoleModelOverride: proMode ? "PS5Pro" : null);
+        if (await OfferRecommendedPatchesAsync(game))
+        {
+            Launch(game.Path, game.Name, game.TitleId, consoleModelOverride: proMode ? "PS5Pro" : null);
+        }
     }
 
     private Task<GameEntry?> SelectGameVersionAsync(GameEntry game) =>

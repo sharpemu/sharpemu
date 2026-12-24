@@ -22,6 +22,7 @@ public sealed partial record GamePatch(
     string AppVersion, string Executable, IReadOnlyList<GamePatchWrite> Writes, string? Error)
 {
     public string PatchVersion { get; init; } = string.Empty;
+    public bool Recommended { get; init; }
     public bool IsPatternVersion => string.Equals(AppVersion, "mask", StringComparison.OrdinalIgnoreCase);
 
     public bool MatchesVersion(string? version) =>

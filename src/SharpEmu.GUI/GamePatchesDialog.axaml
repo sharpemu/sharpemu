@@ -72,6 +72,8 @@ SPDX-License-Identifier: GPL-2.0-or-later
                             AutomationProperties.Name="{Binding Patch.Name}" />
                   <StackPanel Grid.Column="2" Spacing="5">
                     <TextBlock Text="{Binding Patch.Name}" FontWeight="SemiBold" TextWrapping="Wrap" />
+                    <TextBlock Text="{Binding RecommendedText}" IsVisible="{Binding Patch.Recommended}"
+                               FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource AccentBrush}" />
                     <TextBlock Text="{Binding Patch.Author}" Foreground="{StaticResource SecondaryTextBrush}" TextWrapping="Wrap" />
                     <StackPanel Orientation="Horizontal" Spacing="12">
                       <TextBlock Text="{Binding TargetVersionText}" Foreground="{StaticResource MutedBrush}" />

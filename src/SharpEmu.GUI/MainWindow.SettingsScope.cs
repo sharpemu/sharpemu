@@ -247,6 +247,11 @@ public partial class MainWindow
         }
 
         _lastOneOffVariables = result.Entries;
+        if (!await OfferRecommendedPatchesAsync(game))
+        {
+            return;
+        }
+
         if (!result.SaveToGame)
         {
             Launch(game.Path, game.Name, game.TitleId, result.Entries);

@@ -1,0 +1,51 @@
+<!--
+Copyright (C) 2026 SharpEmu Emulator Project
+SPDX-License-Identifier: GPL-2.0-or-later
+-->
+
+<local:SheetView xmlns="https://github.com/avaloniaui"
+                 xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                 xmlns:local="clr-namespace:SharpEmu.GUI"
+                 x:Class="SharpEmu.GUI.RecommendedPatchesDialog"
+                 SheetWidth="680">
+  <local:SheetView.Styles>
+    <Style Selector="TextBlock.patchNote">
+      <Setter Property="FontSize" Value="13" />
+      <Setter Property="Foreground" Value="{StaticResource SecondaryTextBrush}" />
+      <Setter Property="TextWrapping" Value="Wrap" />
+    </Style>
+  </local:SheetView.Styles>
+
+  <Grid Margin="32,28" RowDefinitions="Auto,Auto,*,Auto" MaxHeight="640">
+    <StackPanel Spacing="6">
+      <TextBlock Classes="sheetTitle"
+                 Text="{Binding [Library.Patches.Offer.Title], Source={x:Static local:Localization.Instance}}" />
+      <TextBlock x:Name="GameNameText"
+                 FontSize="16"
+                 Foreground="{StaticResource SecondaryTextBrush}"
+                 TextWrapping="Wrap" />
+    </StackPanel>
+
+    <TextBlock Grid.Row="1"
+               Margin="0,14,0,0"
+               Text="{Binding [Library.Patches.Offer.Description], Source={x:Static local:Localization.Instance}}"
+               Foreground="{StaticResource MutedBrush}"
+               TextWrapping="Wrap" />
+
+    <ScrollViewer Grid.Row="2"
+                  Margin="0,20,0,0"
+                  MaxHeight="380"
+                  HorizontalScrollBarVisibility="Disabled">
+      <StackPanel x:Name="PatchList" Spacing="14" Margin="0,0,14,0" />
+    </ScrollViewer>
+
+    <Grid Grid.Row="3" Margin="0,24,0,0" ColumnDefinitions="Auto,*,Auto,Auto">
+      <Button x:Name="CancelButton" Classes="ghost"
+              Content="{Binding [Common.Cancel], Source={x:Static local:Localization.Instance}}" />
+      <Button x:Name="SkipButton" Grid.Column="2" Classes="ghost" Margin="0,0,10,0"
+              Content="{Binding [Library.Patches.Offer.Skip], Source={x:Static local:Localization.Instance}}" />
+      <Button x:Name="EnableButton" Grid.Column="3" Classes="accent"
+              Content="{Binding [Library.Patches.Offer.Enable], Source={x:Static local:Localization.Instance}}" />
+    </Grid>
+  </Grid>
+</local:SheetView>

@@ -34,6 +34,7 @@ internal sealed class GamePatchOption : INotifyPropertyChanged
     public bool HasStatus => Status.Length > 0;
     public string AppVersionText => Patch.IsPatternVersion ? Localization.Instance.Get("Library.Patches.PatternVersion") : Patch.AppVersion;
     public string TargetVersionText => Patch.IsPatternVersion ? AppVersionText : Localization.Instance.Format("Library.Patches.TargetVersion", Patch.AppVersion);
+    public string RecommendedText => Localization.Instance.Get("Library.Patches.Recommended");
     public string Note => Patch.Note.Replace("\\n", "\n");
 
     public bool IsChecked

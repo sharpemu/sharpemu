@@ -66,8 +66,11 @@ public sealed class GamePatchRepository
                 string.Equals(id.Value.Trim(), titleId, StringComparison.OrdinalIgnoreCase)) != true)
             return [];
 
+        var recommended = root.Elements("Recommended")
+            .Select(entry => ((string?)entry.Attribute("Name"), (string?)entry.Attribute("AppVer"))).ToHashSet();
         return root.Elements("Metadata").Select(metadata => GamePatch.Parse(Path.GetFileName(fileName), metadata))
-            .DistinctBy(patch => patch.Id).ToArray();
+            .DistinctBy(patch => patch.Id)
+            .Select(patch => patch with { Recommended = recommended.Contains((patch.Name, patch.AppVersion)) }).ToArray();
     }
 
     public HashSet<string> LoadEnabled(string titleId)
