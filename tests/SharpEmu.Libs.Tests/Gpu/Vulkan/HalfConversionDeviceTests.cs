@@ -64,6 +64,44 @@ public sealed class HalfConversionDeviceTests(HeadlessVulkanFixture fixture) : I
         Assert.Equal("dword 00000003, high word 0003BEEF", $"dword {actual[0]:X8}, high word {actual[1]:X8}");
     }
 
+    // V_CVT_PKRTZ_F16_F32 rounds toward zero over the whole half range: normals, the 2^-24 steps below 2^-14, the last value before
+    // each boundary, finite values beyond 65504, infinities and NaN (whose payload is the device's).
+    [Fact]
+    public void PackingRoundsTowardZeroInEveryRange()
+    {
+        (uint Bits, uint Half)[] cases =
+        [
+            (0x00000000, 0x0000), (0x80000000, 0x8000), (0x00000001, 0x0000), (0x80400000, 0x8000),
+            (0x337FFFFF, 0x0000), (0x33800000, 0x0001), (0x33FFFFFF, 0x0001), (0xB4000000, 0x8002),
+            (0x387FC000, 0x03FF), (0x387FFFFF, 0x03FF), (0x38800000, 0x0400), (0x38801FFF, 0x0400),
+            (0x3F7FFFFF, 0x3BFF), (0xBF801FFF, 0xBC00), (0x3F803FFF, 0x3C01), (0x477FE000, 0x7BFF),
+            (0x477FFFFF, 0x7BFF), (0x47800000, 0x7BFF), (0xFF7FFFFF, 0xFBFF), (0x7F800000, 0x7C00),
+            (0xFF800000, 0xFC00), (0x7FC00000, 0x7E00),
+        ];
+        var program = new List<Gen5ShaderInstruction>();
+        for (var index = 0; index < cases.Length; index++)
+        {
+            program.Add(MoveVector(0, 40, cases[index].Bits));
+            program.Add(MoveVector(0, 41, cases[cases.Length - 1 - index].Bits));
+            program.Add(Vop2(0, "VCvtPkrtzF16F32", 44, Gen5Operand.Vector(40), Gen5Operand.Vector(41)));
+            program.Add(Store(44, index));
+        }
+
+        var actual = Run(cases.Length, [.. program]);
+        if (actual is null) return;
+        for (var index = 0; index < cases.Length; index++)
+        {
+            Check(cases[index], actual[index] & 0xFFFF);
+            Check(cases[cases.Length - 1 - index], actual[index] >> 16);
+        }
+
+        static void Check((uint Bits, uint Half) expected, uint half)
+        {
+            if ((expected.Half & 0x7FFF) > 0x7C00) Assert.True((half & 0x7FFF) > 0x7C00, $"{expected.Bits:X8} -> {half:X4}");
+            else Assert.Equal($"{expected.Bits:X8} -> {expected.Half:X4}", $"{expected.Bits:X8} -> {half:X4}");
+        }
+    }
+
     // The sequence of the probe lookup: v44 = (f16 5.75, f16 9.25), x converted in place, then y converted from the high half of v44 into the high half of v45.
     [Fact]
     public void AConversionInPlaceLeavesTheHighHalfForTheNextRead()
