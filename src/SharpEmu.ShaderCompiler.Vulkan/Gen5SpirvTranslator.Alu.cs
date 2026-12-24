@@ -3820,6 +3820,10 @@ public static partial class Gen5SpirvTranslator
                     Store(_scc, IsNotZero(result));
                     return true;
                 }
+                case "SSextI32I16":
+                    result = Bitcast(_uintType, _module.AddInstruction(
+                        SpirvOp.BitFieldSExtract, _intType, Bitcast(_intType, left), UInt(0), UInt(16)));
+                    break;
                 case "SWqmB32":
                 {
                     var quadAny = BitwiseAnd(

@@ -225,7 +225,7 @@ public static class Gen5WaveLaneLocalAnalysis
     private static readonly HashSet<string> SccKeepers = new(StringComparer.Ordinal)
     {
         "SMovB32", "SMovB64", "SMovkI32", "SCselectB32", "SCselectB64", "SBrevB32", "SBrevB64", "SFF1I32B32", "SFF1I32B64",
-        "SFlbitI32B32", "SFlbitI32B64", "SBitset0B32", "SBitset1B32", "SBitset0B64", "SBitset1B64",
+        "SFlbitI32B32", "SFlbitI32B64", "SSextI32I16", "SBitset0B32", "SBitset1B32", "SBitset0B64", "SBitset1B64",
         "SMulI32", "SMulHiU32", "SMulHiI32", "SMulkI32", "SBfmB32", "SBfmB64",
         "SPackLlB32B16", "SPackLhB32B16", "SPackHhB32B16", "SGetpcB64",
     };

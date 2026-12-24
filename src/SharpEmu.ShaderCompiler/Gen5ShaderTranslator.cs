@@ -818,6 +818,7 @@ public static partial class Gen5ShaderTranslator
             0x14 => "SFF1I32B64",
             0x15 => "SFlbitI32B32",
             0x16 => "SFlbitI32B64",
+            0x1A => "SSextI32I16",
             0x1B => "SBitset0B32",
             0x1C => "SBitset0B64",
             0x1D => "SBitset1B32",
