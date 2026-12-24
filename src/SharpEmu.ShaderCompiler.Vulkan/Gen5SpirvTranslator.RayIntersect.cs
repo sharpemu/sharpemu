@@ -160,6 +160,7 @@ public static partial class Gen5SpirvTranslator
             _module.AddName(descriptorTypeValid, "rayDescriptorTypeValid");
             // Check the last byte before any node load, including the second box unit.
             var fullBox = _module.AddInstruction(SpirvOp.IEqual, _boolType, nodeType, UInt(NodeTypeBoxFloat32));
+            _module.AddName(fullBox, "rayBoxWide");
             var lastByte = IAdd64(nodeAddress,
                 _module.AddInstruction(SpirvOp.Select, _ulongType, fullBox, ULong(127), ULong(63)));
             var addressValid = _module.AddInstruction(SpirvOp.ULessThan, _boolType, lastByte, ULong(1UL << 48));
@@ -172,8 +173,7 @@ public static partial class Gen5SpirvTranslator
             var valid = LogicalAnd(present, inRange);
             var isTriangle = LogicalAnd(valid, _module.AddInstruction(SpirvOp.ULessThanEqual, _boolType, nodeType, UInt(LastTriangleNodeType)));
             var isBox16 = LogicalAnd(valid, _module.AddInstruction(SpirvOp.IEqual, _boolType, nodeType, UInt(NodeTypeBoxFloat16)));
-            var isBox32 = LogicalAnd(LogicalAnd(present, wideInRange),
-                _module.AddInstruction(SpirvOp.IEqual, _boolType, nodeType, UInt(NodeTypeBoxFloat32)));
+            var isBox32 = LogicalAnd(LogicalAnd(present, wideInRange), fullBox);
 
             // User nodes and out-of-range nodes do not load node memory.
             foreach (var variable in result)
@@ -192,49 +192,29 @@ public static partial class Gen5SpirvTranslator
                         Store(result[component], values[component]);
                 });
             });
-            // Each box format reads only its own node bytes.
-            void EmitBoxes(bool fp16)
+            EmitConditional(LogicalOr(isBox16, isBox32), () =>
             {
                 var (first, mapped) = ResolveDeviceAddress(nodeAddress);
-                var second = first;
-                if (!fp16)
+                // Only a float32 box at the end of a page needs another lookup.
+                var adjacent = IAdd64(first, ULong(64));
+                var lastUnit = (uint)DeviceAddressPageSize - 64;
+                var before = _module.CurrentBlock;
+                uint nextPage = 0, nextMapped = 0, after = 0;
+                EmitConditional(LogicalAnd(fullBox, Equal(BitwiseAnd(Narrow(nodeAddress), UInt(lastUnit)), lastUnit)), () =>
                 {
-                    // The second unit is on the first one's page unless the first ends that page: then it has its own entry.
-                    if (_raySecondUnit == 0)
-                    {
-                        _raySecondUnit = _module.AddGlobalVariable(_module.TypePointer(SpirvStorageClass.Private, _ulongType),
-                            SpirvStorageClass.Private, ULong(0));
-                        _raySecondUnitMapped = _module.AddGlobalVariable(_privateUintPointer, SpirvStorageClass.Private, UInt(0));
-                        _module.AddName(_raySecondUnit, "raySecondUnit");
-                        _module.AddName(_raySecondUnitMapped, "raySecondUnitMapped");
-                        _interfaces.Add(_raySecondUnit);
-                        _interfaces.Add(_raySecondUnitMapped);
-                    }
-
-                    Store(_raySecondUnit, IAdd64(first, ULong(64)));
-                    Store(_raySecondUnitMapped, SelectU(mapped, UInt(1), UInt(0)));
-                    var lastUnit = (uint)DeviceAddressPageSize - 64;
-                    EmitConditional(Equal(BitwiseAnd(Narrow(nodeAddress), UInt(lastUnit)), lastUnit), () =>
-                    {
-                        var (pointer, secondMapped) = ResolveDeviceAddress(IAdd64(nodeAddress, ULong(64)));
-                        Store(_raySecondUnit, pointer);
-                        Store(_raySecondUnitMapped, SelectU(secondMapped, UInt(1), UInt(0)));
-                    });
-                    second = Load(_ulongType, _raySecondUnit);
-                    mapped = LogicalAnd(mapped, IsNotZero(Load(_uintType, _raySecondUnitMapped)));
-                }
-                EmitConditional(mapped, () =>
+                    (nextPage, nextMapped) = ResolveDeviceAddress(IAdd64(nodeAddress, ULong(64)));
+                    after = _module.CurrentBlock;
+                });
+                var second = _module.AddInstruction(SpirvOp.Phi, _ulongType, adjacent, before, nextPage, after);
+                var secondMapped = _module.AddInstruction(SpirvOp.Phi, _boolType, mapped, before, nextMapped, after);
+                EmitConditional(LogicalAnd(mapped, secondMapped), () =>
                 {
-                    // A float32 node reads its child pointers and 24 bounds (dwords 0-27), a float16 node 16 dwords.
-                    var children = EmitRayBoxes(LoadRayNode(first, second, fp16 ? 16u : 28u), fp16, boxGrow, boxSort, extent,
+                    var children = EmitRayBoxes(LoadRayNode(first, second, 16), fullBox, boxGrow, boxSort, extent,
                         origin, inverseDirection);
                     for (var component = 0; component < children.Length; component++)
                         Store(result[component], children[component]);
                 });
-            }
-
-            EmitConditional(isBox16, () => EmitBoxes(fp16: true));
-            EmitConditional(isBox32, () => EmitBoxes(fp16: false));
+            });
 
             var values = new uint[Gen5RayIntersectControl.ResultDwords];
             for (var component = 0; component < values.Length; component++)
@@ -282,7 +262,7 @@ public static partial class Gen5SpirvTranslator
         // guest memory, and a page entry is the device address of a page-aligned guest address in a buffer whose device
         // address is aligned to at least 16 bytes, so every load is aligned. The node test reads the same bytes as with one
         // load per dword, a quarter of the load instructions. A program whose loads must be coherent keeps the dword loads.
-        private RayNode LoadRayNode(uint first, uint second, uint dwords)
+        private RayNode LoadRayNode(uint first, uint second, uint dwords, uint[]? prefix = null)
         {
             if ((_glcLoad || _glcStore) && AcquireWaits.Count != 0)
                 return new RayNode(first, second);
@@ -290,7 +270,8 @@ public static partial class Gen5SpirvTranslator
             if (_physicalUvec4Pointer == 0)
                 _physicalUvec4Pointer = _module.TypePointer(SpirvStorageClass.PhysicalStorageBuffer, _uvec4Type);
             var words = new uint[dwords];
-            for (var quad = 0u; quad < dwords / 4; quad++)
+            prefix?.CopyTo(words, 0);
+            for (var quad = (uint)(prefix?.Length ?? 0) / 4; quad < dwords / 4; quad++)
             {
                 var unit = quad < 4 ? first : second;
                 var pointer = _module.AddInstruction(SpirvOp.ConvertUToPtr, _physicalUvec4Pointer, IAdd64(unit, ULong(quad % 4 * 16ul)));
@@ -303,8 +284,6 @@ public static partial class Gen5SpirvTranslator
         }
 
         private uint _physicalUvec4Pointer;
-        private uint _raySecondUnit;
-        private uint _raySecondUnitMapped;
 
         private uint LoadNodeFloat(RayNode node, uint dword) =>
             Bitcast(_floatType, LoadNodeDword(node, dword));
@@ -433,127 +412,87 @@ public static partial class Gen5SpirvTranslator
             return result;
         }
 
-        // Grow only the exit distance. The ray extent remains an exclusive limit.
-        private uint[] EmitRayBoxes(RayNode nodeAddress, bool fp16, uint boxGrow, uint boxSort, uint extent,
+        // Both formats start with four pointers. Decode the 24 bounds before joining the two paths so the box
+        // arithmetic is emitted once. Only a float32 box reads dwords 16-27.
+        private uint[] LoadBoxBounds(RayNode node, uint wide)
+        {
+            uint[] ReadBounds(RayNode source, bool half)
+            {
+                var bits = new uint[24];
+                for (var index = 0u; index < bits.Length; index++)
+                {
+                    var bound = index % 6;
+                    bits[index] = BoxBoundBits(source, half, index);
+                    _module.AddName(bits[index], $"rayBox{(half ? 16 : 32)}Child{index / 6}{(bound < 3 ? "Min" : "Max")}{bound % 3}");
+                }
+
+                return bits;
+            }
+
+            uint[] floats = [], halves = [];
+            uint floatBlock = 0, halfBlock = 0;
+            EmitConditional(wide, () =>
+            {
+                floats = ReadBounds(LoadRayNode(node.First, node.Second, 28, node.Words), half: false);
+                floatBlock = _module.CurrentBlock;
+            }, () =>
+            {
+                halves = ReadBounds(node, half: true);
+                halfBlock = _module.CurrentBlock;
+            });
+            for (var index = 0; index < floats.Length; index++)
+                floats[index] = _module.AddInstruction(SpirvOp.Phi, _uintType, floats[index], floatBlock, halves[index], halfBlock);
+            return floats;
+        }
+
+        private uint[] EmitRayBoxes(RayNode node, uint wide, uint boxGrow, uint boxSort, uint extent,
             IReadOnlyList<uint> origin, IReadOnlyList<uint> inverseDirection)
         {
-            var label = fp16 ? "rayBox16" : "rayBox32";
             _module.AddName(boxGrow, "rayBoxGrow");
             _module.AddName(boxSort, "rayBoxSort");
-            // The decisions read the extent's bits (BoxChildren).
             var extentBits = Bitcast(_uintType, extent);
             _module.AddName(extentBits, "rayExtent");
             for (var axis = 0; axis < 3; axis++)
                 _module.AddName(inverseDirection[axis], $"rayInverseDirection{axis}");
             var pointers = new uint[4];
-            var bounds = new uint[4, 6];
+            var bounds = LoadBoxBounds(node, wide);
             for (var child = 0u; child < 4; child++)
             {
-                pointers[child] = LoadNodeDword(nodeAddress, child);
-                _module.AddName(pointers[child], $"{label}Child{child}");
-                for (var bound = 0u; bound < 6; bound++)
-                {
-                    bounds[child, bound] = BoxBoundBits(nodeAddress, fp16, child, bound);
-                    _module.AddName(bounds[child, bound], $"{label}Child{child}{(bound < 3 ? "Min" : "Max")}{bound % 3}");
-                }
+                pointers[child] = LoadNodeDword(node, child);
+                _module.AddName(pointers[child], $"rayBoxChild{child}");
             }
 
-            // The native planes need the device's infinities and NaNs (SignedZeroInfNanPreserve) and round-to-nearest-even
-            // float operations, which the module then declares (RoundingModeRTE). Without them every plane calls the integer
-            // sequence.
-            var planes = new uint[4, 6];
-            if (!_request.ShaderSignedZeroInfNanPreserveFloat32Supported || !_request.ShaderRoundingModeRteFloat32Supported)
-            {
-                for (var child = 0; child < 4; child++)
-                    for (var bound = 0; bound < 6; bound++)
-                        planes[child, bound] = BoxPlaneDistanceCall(bounds[child, bound], origin[bound % 3], inverseDirection[bound % 3]);
-                return NamedBoxOutputs(label, BoxChildren(pointers, planes, boxGrow, boxSort, extentBits, inverseDirection));
-            }
-
-            _boxRoundingModeRte = true;
-            var ranges = inverseDirection.Select(BoxProductRange).ToArray();
-            var outOfRange = Any(origin.Select(value => BoxOperandOutOfRange(Bitcast(_uintType, value))).ToArray());
-            for (var child = 0; child < 4; child++)
-            {
-                for (var bound = 0; bound < 6; bound++)
-                {
-                    var axis = bound % 3;
-                    planes[child, bound] = BoxPlaneDistanceRounded(bounds[child, bound], origin[axis], inverseDirection[axis],
-                        out var difference);
-                    outOfRange = LogicalOr(outOfRange, BoxProductOutOfRange(difference, ranges[axis]));
-                    // A half bound converts to zero, a magnitude in [2^-24, 65504], infinity or NaN.
-                    if (!fp16) outOfRange = LogicalOr(outOfRange, BoxOperandOutOfRange(bounds[child, bound]));
-                }
-            }
-
-            // A node with an operand out of range takes every plane from the integer sequence, then both share one decision.
-            _module.AddName(planes[0, 0], $"{label}Plane");
-            _module.AddName(outOfRange, $"{label}OutOfRange");
-            var exactLabel = _module.AllocateId();
-            var roundedLabel = _module.AllocateId();
-            var mergeLabel = _module.AllocateId();
-            _module.AddStatement(SpirvOp.SelectionMerge, mergeLabel, 0);
-            _module.AddStatement(SpirvOp.BranchConditional, outOfRange, exactLabel, roundedLabel);
-            _module.AddLabel(exactLabel);
-            var exactPlanes = new uint[4, 6];
-            for (var child = 0; child < 4; child++)
-                for (var bound = 0; bound < 6; bound++)
-                    exactPlanes[child, bound] = BoxPlaneDistanceCall(bounds[child, bound], origin[bound % 3], inverseDirection[bound % 3]);
-            _module.AddName(exactPlanes[0, 0], $"{label}ExactPlane");
-            _module.AddStatement(SpirvOp.Branch, mergeLabel);
-            _module.AddLabel(roundedLabel);
-            _module.AddStatement(SpirvOp.Branch, mergeLabel);
-            _module.AddLabel(mergeLabel);
-            var selected = new uint[4, 6];
-            for (var child = 0; child < 4; child++)
-                for (var bound = 0; bound < 6; bound++)
-                    selected[child, bound] = _module.AddInstruction(SpirvOp.Phi, _floatType, exactPlanes[child, bound], exactLabel,
-                        planes[child, bound], roundedLabel);
-            return NamedBoxOutputs(label, BoxChildren(pointers, selected, boxGrow, boxSort, extentBits, inverseDirection));
-        }
-
-        private uint[] NamedBoxOutputs(string label, uint[] children)
-        {
-            for (var child = 0; child < children.Length; child++)
-                _module.AddName(children[child], $"{label}Output{child}");
-            return children;
-        }
-
-        // The children a node returns for its plane distances (child, then minimum 0-2 and maximum 3-5). Every decision
-        // reads the planes' bits as IEEE values: a device may flush subnormal operands of float comparisons, and an exact
-        // plane can be subnormal.
-        private uint[] BoxChildren(uint[] pointers, uint[,] planes, uint boxGrow, uint boxSort, uint extentBits,
-            IReadOnlyList<uint> inverseDirection)
-        {
-            var children = new uint[4];
-            var keys = new uint[4];
             var positive = inverseDirection.Select(value => NotNegativeBits(Bitcast(_uintType, value))).ToArray();
-            for (var child = 0u; child < 4; child++)
-            {
-                var pointer = pointers[child];
-                uint enter = 0, leave = 0;
-                for (var axis = 0u; axis < 3; axis++)
-                {
-                    var planeMin = Bitcast(_uintType, planes[child, axis]);
-                    var planeMax = Bitcast(_uintType, planes[child, axis + 3]);
-                    var near = SelectU(positive[axis], planeMin, planeMax);
-                    var far = SelectU(positive[axis], planeMax, planeMin);
-                    // gfx1030 reductions ignore an individual NaN plane (including 0 * infinity).
-                    enter = axis == 0 ? near : BoxMaxNumber(enter, near);
-                    leave = axis == 0 ? far : BoxMinNumber(leave, far);
-                }
+            uint[] Exact() => ExactBoxKeys(pointers, ExactBoxPlanes(bounds, origin, inverseDirection), positive, boxGrow, extentBits);
 
-                var nan = LogicalOr(IsNanBits(enter), IsNanBits(leave));
-                // Normalize negative zero before adding ULPs and saturate at infinity.
-                var exitBits = SelectU(IsZeroBits(leave), UInt(0), leave);
-                var grownExit = Ext(38, _uintType, IAdd(exitBits, boxGrow), UInt(0x7F80_0000));
-                var hit = LogicalAnd(LogicalNot(nan), LogicalAnd(NotNegativeBits(leave), LogicalAnd(
-                    OrderedLess(enter, extentBits), LogicalNot(OrderedLess(grownExit, enter)))));
-                children[child] = SelectU(hit, pointer, UInt(InvalidNode));
-                // An empty slot can have intersecting bounds. It must sort behind every real hit. A hit's key is its entry,
-                // at least zero, so the keys order as unsigned integers.
-                keys[child] = SelectU(Equal(children[child], InvalidNode), UInt(0x7F80_0000),
-                    SelectU(UCmp(SpirvOp.ULessThan, enter, UInt(0x8000_0000)), enter, UInt(0)));
+            uint[] keys;
+            if (_request.ShaderSignedZeroInfNanPreserveFloat32Supported && _request.ShaderRoundingModeRteFloat32Supported)
+            {
+                _boxRoundingModeRte = true;
+                var (rounded, open) = RoundedBoxKeys(pointers, bounds, positive, extent, origin, inverseDirection);
+                _module.AddName(open, "rayBoxOpen");
+                var before = _module.CurrentBlock;
+                var after = 0u;
+                uint[] exact = [];
+                EmitConditional(open, () =>
+                {
+                    exact = Exact();
+                    after = _module.CurrentBlock;
+                });
+                keys = rounded;
+                for (var child = 0; child < keys.Length; child++)
+                    keys[child] = _module.AddInstruction(SpirvOp.Phi, _uintType, keys[child], before, exact[child], after);
+            }
+            else
+            {
+                keys = Exact();
+            }
+
+            var children = new uint[4];
+            for (var child = 0; child < children.Length; child++)
+            {
+                _module.AddName(keys[child], $"rayBoxKey{child}");
+                children[child] = SelectU(Equal(keys[child], 0x7F80_0000), UInt(InvalidNode), pointers[child]);
             }
 
             // Misses sort after finite hits. Equal depths do not swap.
@@ -567,17 +506,52 @@ public static partial class Gen5SpirvTranslator
             }
 
             for (var child = 0; child < 4; child++)
+            {
                 children[child] = SelectU(boxSort, sorted[child], children[child]);
+                _module.AddName(children[child], $"rayBoxOutput{child}");
+            }
+
             return children;
+        }
+
+        // Compare IEEE bits so even subnormal planes survive on flushing devices. Grow only the exit. The exclusive
+        // extent means a hit always has a finite key, even with an infinite extent.
+        private uint[] ExactBoxKeys(uint[] pointers, uint[] planes, uint[] positive, uint boxGrow, uint extentBits)
+        {
+            var keys = new uint[4];
+            for (var child = 0; child < keys.Length; child++)
+            {
+                uint enter = 0, leave = 0;
+                for (var axis = 0; axis < 3; axis++)
+                {
+                    var planeMin = planes[child * 6 + axis];
+                    var planeMax = planes[child * 6 + axis + 3];
+                    var near = SelectU(positive[axis], planeMin, planeMax);
+                    var far = SelectU(positive[axis], planeMax, planeMin);
+                    // gfx1030 reductions ignore an individual NaN plane (including 0 * infinity).
+                    enter = axis == 0 ? near : BoxMaxNumber(enter, near);
+                    leave = axis == 0 ? far : BoxMinNumber(leave, far);
+                }
+
+                // The hit key and grown exit are nonnegative, so their unsigned bits are ordered.
+                var key = SelectU(UCmp(SpirvOp.ULessThan, enter, UInt(0x8000_0000)), enter, UInt(0));
+                var exit = SelectU(IsZeroBits(leave), UInt(0), leave);
+                var grownExit = Ext(38, _uintType, IAdd(exit, boxGrow), UInt(0x7F80_0000));
+                var hit = LogicalAnd(NotNegativeBits(leave), LogicalAnd(OrderedLess(enter, extentBits),
+                    UCmp(SpirvOp.ULessThanEqual, key, grownExit)));
+                var valid = UCmp(SpirvOp.INotEqual, pointers[child], UInt(InvalidNode));
+                keys[child] = SelectU(LogicalAnd(hit, valid), key, UInt(0x7F80_0000));
+            }
+
+            return keys;
         }
 
         // Bound 0-2 is the minimum, 3-5 the maximum of one child box.
         private uint BoxBound(RayNode nodeAddress, bool fp16, uint child, uint bound) =>
-            Bitcast(_floatType, BoxBoundBits(nodeAddress, fp16, child, bound));
+            Bitcast(_floatType, BoxBoundBits(nodeAddress, fp16, child * 6 + bound));
 
-        private uint BoxBoundBits(RayNode nodeAddress, bool fp16, uint child, uint bound)
+        private uint BoxBoundBits(RayNode nodeAddress, bool fp16, uint index)
         {
-            var index = child * 6 + bound;
             if (!fp16)
                 return LoadNodeDword(nodeAddress, BoxBoundsDword + index);
 
@@ -594,8 +568,8 @@ public static partial class Gen5SpirvTranslator
         private uint IsZeroBits(uint bits) => Equal(BitwiseAnd(bits, UInt(0x7fffffff)), 0);
 
         // An ordered comparison with zero: not NaN, and positive or a zero of either sign.
-        private uint NotNegativeBits(uint bits) => LogicalAnd(LogicalNot(IsNanBits(bits)),
-            LogicalOr(UCmp(SpirvOp.ULessThan, bits, UInt(0x8000_0000)), IsZeroBits(bits)));
+        private uint NotNegativeBits(uint bits) =>
+            LogicalOr(UCmp(SpirvOp.ULessThanEqual, bits, UInt(0x7F80_0000)), Equal(bits, 0x8000_0000));
 
         // Ordered less-than of two float bit patterns: false with a NaN, zeros of both signs equal.
         private uint OrderedLess(uint left, uint right) => LogicalAnd(LogicalNot(LogicalOr(IsNanBits(left), IsNanBits(right))),

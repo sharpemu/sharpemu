@@ -6,17 +6,16 @@ using SharpEmu.ShaderCompiler.Vulkan;
 
 namespace SharpEmu.Libs.Tests.Agc;
 
-// Evaluate the emitted scalar math, not device memory access. Of the control flow, a phi takes the value of the side its
-// two-way branch takes, and a call evaluates the returned value of a function without branches. With flushSubnormals,
-// float arithmetic and comparisons read and give subnormals as zero, as a device may.
+// Evaluate the emitted scalar math, including selection merges and the box loop, without device memory access.
+// With flushSubnormals, float arithmetic and comparisons read and give subnormals as zero, as a device may.
 internal sealed class RayExpressionEvaluator
 {
     private readonly Dictionary<string, uint> _names;
     private readonly Dictionary<uint, (SpirvOp Opcode, uint[] Operands)> _expressions = [];
     private readonly Dictionary<uint, uint> _inputs = [];
-    private readonly Dictionary<uint, List<uint>> _parameters = [];
-    private readonly Dictionary<uint, uint> _returns = [];
-    private readonly List<(uint Condition, uint WhenTrue, uint WhenFalse)> _branches = [];
+    private readonly Dictionary<uint, uint> _phiBlocks = [];
+    private readonly HashSet<uint> _loopHeaders = [];
+    private readonly Dictionary<uint, (uint Condition, uint WhenTrue, uint WhenFalse)> _branches = [];
     private readonly bool _flushSubnormals;
 
     public RayExpressionEvaluator(byte[] spirv, bool flushSubnormals = false)
@@ -25,21 +24,21 @@ internal sealed class RayExpressionEvaluator
         _names = new SpirvModuleInspector(spirv).Names.ToDictionary(pair => pair.Value, pair => pair.Key);
         var words = new uint[spirv.Length / 4];
         Buffer.BlockCopy(spirv, 0, words, 0, spirv.Length);
-        var function = 0u;
+        var block = 0u;
         for (var offset = 5; offset < words.Length;)
         {
             var count = checked((int)(words[offset] >> 16));
             var opcode = (SpirvOp)(words[offset] & 0xFFFF);
             if (IsExpression(opcode))
                 _expressions.Add(words[offset + 2], (opcode, words[(offset + 3)..(offset + count)]));
-            else if (opcode == SpirvOp.Function)
-                _parameters[function = words[offset + 2]] = [];
-            else if (opcode == SpirvOp.FunctionParameter)
-                _parameters[function].Add(words[offset + 2]);
-            else if (opcode == SpirvOp.ReturnValue)
-                _returns[function] = words[offset + 1];
+            if (opcode == SpirvOp.Label)
+                block = words[offset + 1];
+            else if (opcode == SpirvOp.Phi)
+                _phiBlocks.Add(words[offset + 2], block);
+            else if (opcode == SpirvOp.LoopMerge)
+                _loopHeaders.Add(block);
             else if (opcode == SpirvOp.BranchConditional)
-                _branches.Add((words[offset + 1], words[offset + 2], words[offset + 3]));
+                _branches.Add(block, (words[offset + 1], words[offset + 2], words[offset + 3]));
             offset += count;
         }
     }
@@ -69,18 +68,21 @@ internal sealed class RayExpressionEvaluator
         uint Arithmetic(float value) => Bits(Flush(value));
         uint Phi()
         {
-            var (condition, whenTrue, whenFalse) = _branches.Single(branch => args.Length == 4 &&
-                new[] { branch.WhenTrue, branch.WhenFalse }.Order().SequenceEqual(new[] { args[1], args[3] }.Order()));
+            var block = _phiBlocks[id];
+            if (_loopHeaders.Contains(block))
+            {
+                RunLoop(block, cache);
+                return cache[id];
+            }
+
+            // A conditional with no else takes its first value directly from the branching block.
+            if (_branches.TryGetValue(args[1], out var branch) && branch.WhenFalse == block)
+                return Evaluate(Evaluate(branch.Condition, cache) != 0 ? args[2] : args[0], cache);
+            var (condition, whenTrue, whenFalse) = _branches.Values.Single(branch =>
+                branch.WhenTrue == args[1] && branch.WhenFalse == args[3] ||
+                branch.WhenTrue == args[3] && branch.WhenFalse == args[1]);
             var taken = Evaluate(condition, cache) != 0 ? whenTrue : whenFalse;
             return Evaluate(taken == args[1] ? args[0] : args[2], cache);
-        }
-        uint Call()
-        {
-            var parameters = _parameters[args[0]];
-            var bound = new Dictionary<uint, uint>();
-            for (var index = 0; index < parameters.Count; index++)
-                bound[parameters[index]] = U(index + 1);
-            return Evaluate(_returns[args[0]], bound);
         }
         uint ProductWord()
         {
@@ -115,7 +117,7 @@ internal sealed class RayExpressionEvaluator
             SpirvOp.FSub => Arithmetic(F(0) - F(1)),
             SpirvOp.FMul => Arithmetic(F(0) * F(1)),
             SpirvOp.Phi => Phi(),
-            SpirvOp.FunctionCall => Call(),
+            SpirvOp.IMul => unchecked(U(0) * U(1)),
             SpirvOp.FNegate => U(0) ^ 0x8000_0000,
             SpirvOp.IsNan => Boolean(float.IsNaN(F(0))),
             SpirvOp.IEqual => Boolean(U(0) == U(1)),
@@ -140,12 +142,39 @@ internal sealed class RayExpressionEvaluator
                 50 => Arithmetic(MathF.FusedMultiplyAdd(F(2), F(3), F(4))),
                 45 => (uint)Math.Clamp((int)U(2), (int)U(3), (int)U(4)),
                 75 => (uint)(31 - System.Numerics.BitOperations.LeadingZeroCount(U(2))),
+                79 => Bits(float.MinNumber(F(2), F(3))),
+                80 => Bits(float.MaxNumber(F(2), F(3))),
                 _ => throw new InvalidOperationException($"Unsupported GLSL instruction {args[1]}."),
             },
             _ => throw new InvalidOperationException($"Unsupported scalar instruction {opcode}."),
         };
-        cache.Add(id, result);
+        cache[id] = result;
         return result;
+    }
+
+    // The box loop tests its condition at the header and has a single back edge. Its phis advance in parallel.
+    private void RunLoop(uint header, Dictionary<uint, uint> cache)
+    {
+        var phis = _phiBlocks.Where(pair => pair.Value == header).Select(pair => pair.Key).ToArray();
+        var values = phis.Select(phi => Evaluate(_expressions[phi].Operands[0], cache)).ToArray();
+        var round = new Dictionary<uint, uint>();
+        for (var step = 0; step <= 24; step++)
+        {
+            round.Clear();
+            for (var index = 0; index < phis.Length; index++)
+                round[phis[index]] = values[index];
+            if (Evaluate(_branches[header].Condition, round) == 0)
+            {
+                foreach (var phi in phis)
+                    cache[phi] = round[phi];
+                return;
+            }
+
+            for (var index = 0; index < phis.Length; index++)
+                values[index] = Evaluate(_expressions[phis[index]].Operands[2], round);
+        }
+
+        throw new InvalidOperationException("The box loop did not exit after 24 planes.");
     }
 
     private static bool IsExpression(SpirvOp opcode) => opcode is
@@ -156,7 +185,7 @@ internal sealed class RayExpressionEvaluator
         SpirvOp.ShiftRightLogical or SpirvOp.ShiftRightArithmetic or SpirvOp.ULessThanEqual or
         SpirvOp.FAdd or SpirvOp.FSub or SpirvOp.FMul or SpirvOp.FNegate or
         SpirvOp.IsNan or SpirvOp.IEqual or SpirvOp.INotEqual or SpirvOp.FOrdEqual or SpirvOp.FOrdNotEqual or
-        SpirvOp.Phi or SpirvOp.FunctionCall or
+        SpirvOp.Phi or SpirvOp.IMul or
         SpirvOp.FOrdLessThan or SpirvOp.FOrdGreaterThan or SpirvOp.FOrdLessThanEqual or
         SpirvOp.FOrdGreaterThanEqual or SpirvOp.LogicalAnd or SpirvOp.LogicalOr or
         SpirvOp.LogicalNot or SpirvOp.LogicalNotEqual or SpirvOp.ExtInst;
