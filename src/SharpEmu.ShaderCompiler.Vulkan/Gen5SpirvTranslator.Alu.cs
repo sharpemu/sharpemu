@@ -4233,6 +4233,11 @@ public static partial class Gen5SpirvTranslator
                             result = IAdd(
                                 ShiftLeftLogical(left, UInt(shift)),
                                 right);
+                            Store(_scc, _module.AddInstruction(
+                                SpirvOp.LogicalOr,
+                                _boolType,
+                                IsNotZero(ShiftRightLogical(left, UInt(32 - shift))),
+                                UCmp(SpirvOp.ULessThan, result, right)));
                             break;
                         }
                         case "SPackLlB32B16":
@@ -4668,7 +4673,6 @@ public static partial class Gen5SpirvTranslator
                     _module.Constant64(_ulongType, 1));
                 var maskValue = ShiftLeftLogical64(lowMask, offset);
                 StoreS64(destination, maskValue);
-                Store(_scc, IsNotZero64(maskValue));
                 return true;
             }
 
@@ -4802,7 +4806,8 @@ public static partial class Gen5SpirvTranslator
                 "SOrn2B64" or
                 "SNandB64" or
                 "SNorB64" or
-                "SXnorB64")
+                "SXnorB64" or
+                "SWqmB64")
             {
                 Store(_scc, IsNotZero64(value));
             }

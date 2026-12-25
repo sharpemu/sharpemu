@@ -297,6 +297,32 @@ public sealed class InstructionSemanticsDeviceTests(HeadlessVulkanFixture fixtur
     }
 
     [Fact]
+    public void ScalarBitFieldMask64KeepsTheCondition()
+    {
+        // s_cmp_eq_u32 s8, 1; s_bfm_b64 s[12:13], 12, 44; s_cselect_b32 s2, 1, 0
+        Check([0xBF068108, 0x928CAC8C, 0x85028081, 0x7E000202], [new(0, 0, 0, 0), new(1, 0, 0, 1)]);
+    }
+
+    [Fact]
+    public void ScalarWholeQuadMask64SetsTheCondition()
+    {
+        // s_cmp_eq_u32 s10, 1; s_wqm_b64 s[12:13], s[8:9]; s_cselect_b32 s2, 1, 0
+        Check([0xBF06810A, 0xBE8C0A08, 0x85028081, 0x7E000202],
+            [new(0, 0, 1, 0), new(1, 0, 0, 1), new(0, 0x100, 0, 1)]);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public void ScalarShiftAddSetsTheCarry(int shift)
+    {
+        // s_lshlN_add_u32 s12, s8, s9; s_cselect_b32 s2, 1, 0
+        uint[] values = [0, 1, 0x0FFFFFFF, 0x7FFFFFFF, 0x80000000, uint.MaxValue];
+        Check([0x970C0908 + ((uint)(shift - 1) << 23), 0x85028081, 0x7E000202], from a in values from b in values
+            select new Row(a, b, 0, ((ulong)a << shift) + b > uint.MaxValue ? 1u : 0u));
+    }
+
+    [Fact]
     public void ScalarConditionalMovePreservesTheOldWordOnFalse()
     {
         Check([0xBF068108, 0xBE8A0509, 0x7E00020A],

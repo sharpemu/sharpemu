@@ -465,6 +465,17 @@ public sealed class Gen5DispatchEvaluatorTests
         }
     }
 
+    [Theory]
+    [InlineData(0u, 0u)]
+    [InlineData(0x7FFFFFFFu, 1u)]
+    [InlineData(0x80000000u, 1u)]
+    public void ShiftAddSetsCarryFromBothOperations(uint value, uint carry)
+    {
+        var lanes = Lanes(RunLanes(64, Sop2(0, "SLshl1AddU32", 20, Operand(value), Operand(2)),
+            Vop1(0, "VMovB32", 4, Gen5Operand.Source(253))));
+        Assert.All(lanes, lane => Assert.Equal(carry, lane));
+    }
+
     [Fact]
     public void AnUndefinedRegister_IsRefused()
     {
