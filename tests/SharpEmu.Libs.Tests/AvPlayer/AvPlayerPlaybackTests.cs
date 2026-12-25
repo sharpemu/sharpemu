@@ -53,6 +53,49 @@ public sealed class AvPlayerPlaybackTests
     }
 
     [Fact]
+    public void ALoopingVideoTellsTheGuestThatItStartsOver()
+    {
+        var previousScheduler = GuestThreadExecution.Scheduler;
+        var scheduler = DispatchProxy.Create<IGuestThreadScheduler, GuestCallRecorder>();
+        GuestThreadExecution.Scheduler = scheduler;
+        try
+        {
+            using var playback = new DecodedPlayback(0, 1, 0, 1, looping: true);
+            playback.SetSynchronizationMode(1);
+            playback.SetState("EventCallback", 0x10_0000UL);
+            playback.SetState("EventDataBuffer", DecodedPlayback.EventDataAddress);
+
+            Assert.Equal(1, playback.ReadVideo());
+            Assert.Empty(((GuestCallRecorder)(object)scheduler).Events);
+            Assert.Equal(0, playback.ReadVideo());
+
+            Assert.Equal([(0x20UL, DecodedPlayback.EventDataAddress)], ((GuestCallRecorder)(object)scheduler).Events);
+            Assert.Equal(0x806A00A1u, playback.ReadEventData());
+        }
+        finally
+        {
+            GuestThreadExecution.Scheduler = previousScheduler;
+        }
+    }
+
+    public class GuestCallRecorder : DispatchProxy
+    {
+        public List<(ulong EventId, ulong EventData)> Events { get; } = [];
+
+        protected override object? Invoke(MethodInfo? method, object?[]? arguments)
+        {
+            if (method!.Name != nameof(IGuestThreadScheduler.TryCallGuestFunction))
+            {
+                throw new NotSupportedException(method.Name);
+            }
+
+            Events.Add(((ulong)arguments![3]!, (ulong)arguments[5]!));
+            arguments[9] = 0UL;
+            return true;
+        }
+    }
+
+    [Fact]
     public void VideoWaitsForAudioUnlessSynchronizationIsDisabled()
     {
         using var playback = new DecodedPlayback(0, 4, 0, 2);
@@ -122,6 +165,7 @@ public sealed class AvPlayerPlaybackTests
         private const ulong Handle = 0xA0_0000_2300;
         private const ulong MemoryAddress = 0x1_0000_0000;
         private const ulong InfoAddress = MemoryAddress + 0x100;
+        public const ulong EventDataAddress = MemoryAddress + 0xF000;
         private const int FrameByteCount = 16 * 16 * 3 / 2;
         private const BindingFlags PrivateStatic = BindingFlags.NonPublic | BindingFlags.Static;
         private const BindingFlags PrivateInstance = BindingFlags.NonPublic | BindingFlags.Instance;
@@ -171,6 +215,13 @@ public sealed class AvPlayerPlaybackTests
             SetState("VideoDecoder", decoder);
             _decoderWorker = (Thread)queueType.GetField("_worker", PrivateInstance)!.GetValue(decoder)!;
             Assert.True(_decoderWorker.Join(TimeSpan.FromSeconds(5)), "The test decoder did not finish.");
+        }
+
+        public uint ReadEventData()
+        {
+            Span<byte> data = stackalloc byte[sizeof(uint)];
+            Assert.True(_memory.TryRead(EventDataAddress, data));
+            return BinaryPrimitives.ReadUInt32LittleEndian(data);
         }
 
         public bool ReachedVideoEnd =>

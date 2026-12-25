@@ -19,6 +19,7 @@ public static class AvPlayerExports
 {
     private const int InvalidParameters = unchecked((int)0x806A0001);
     private const int OperationFailed = unchecked((int)0x806A0002);
+    private const int WarningLoopingBack = unchecked((int)0x806A00A1);
     private const int WarningJumpComplete = unchecked((int)0x806A00A3);
     private const int DefaultFrameBufferCount = 2;
     private const int MinimumFrameBufferCount = 2;
@@ -1784,6 +1785,19 @@ public static class AvPlayerExports
 
     private static int GetVideoData(CpuContext ctx, bool extended)
     {
+        var result = GetVideoData(ctx, extended, out var loopedPlayer);
+        if (loopedPlayer is null)
+        {
+            return result;
+        }
+
+        NotifyWarning(ctx, loopedPlayer, WarningLoopingBack);
+        return SetReturn(ctx, 0);
+    }
+
+    private static int GetVideoData(CpuContext ctx, bool extended, out PlayerState? loopedPlayer)
+    {
+        loopedPlayer = null;
         var infoAddress = ctx[CpuRegister.Rsi];
         lock (StateGate)
         {
@@ -1870,6 +1884,7 @@ public static class AvPlayerExports
             }
             if (frameResult == VideoFrameReadResult.End)
             {
+                loopedPlayer = player.Looping ? player : null;
                 return FinishStream(ctx, player);
             }
 
