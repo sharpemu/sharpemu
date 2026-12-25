@@ -13,6 +13,11 @@ internal sealed class ViewRecordTree : IEnumerable<ViewRecord>
         internal readonly Node? Left = left;
         internal readonly Node? Right = right;
         internal readonly int Height = 1 + Math.Max(left?.Height ?? 0, right?.Height ?? 0);
+        internal readonly ulong Begin = left?.Begin ?? range.Address;
+        internal readonly ulong End = right?.End ?? range.Address + range.Size;
+        // The views of the subtree leave no hole between Begin and End.
+        internal readonly bool Solid = (left is null || (left.Solid && left.End == range.Address)) &&
+            (right is null || (right.Solid && right.Begin == range.Address + range.Size));
     }
 
     private Node? _root;
@@ -62,6 +67,7 @@ internal sealed class ViewRecordTree : IEnumerable<ViewRecord>
     {
         while (node != null)
         {
+            if (node.Solid && start >= node.Begin && end <= node.End) return true;
             var begin = node.Range.Address;
             if (end <= begin)
             {
