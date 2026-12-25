@@ -64,7 +64,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var milliseconds = Interlocked.Add(ref _optimizedPipelineMilliseconds, (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds);
             if (_optimizedPipelineBuilds is { Queued: 0 } || count % 100 == 0)
             {
-                PipelineLog.Info($"Optimized pipelines replaced linked ones: count={count} build_ms={milliseconds} queued={_optimizedPipelineBuilds?.Queued ?? 0}");
+                PipelineLog.Debug($"Optimized pipelines replaced linked ones: count={count} build_ms={milliseconds} queued={_optimizedPipelineBuilds?.Queued ?? 0}");
             }
         }
     }
