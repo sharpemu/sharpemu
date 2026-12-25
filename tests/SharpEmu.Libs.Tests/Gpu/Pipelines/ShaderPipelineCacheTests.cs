@@ -702,6 +702,42 @@ public sealed class ShaderPipelineCacheTests : IDisposable
     public void MergedTessellationMask_DoesNotTakeOverOtherGraphicsPaths(uint mask, bool expected) =>
         Assert.Equal(expected, ShaderPipelineCache.IsMergedTessellationMask(mask));
 
+    // Reading a hull's words can wait for the render thread, and the render thread creates pipelines meanwhile.
+    [Fact]
+    public void AnotherThreadReachesThePipelinesWhileAHullIsPrepared()
+    {
+        var guest = new PipelineTestGuest();
+        ShaderPipelineCache? cache = null;
+        var reached = false;
+        var compiler = new FakeShaderCompiler(request =>
+        {
+            if (request.TessellationHull is not null)
+            {
+                var other = Task.Run(() => { _ = cache!.GetComputePipelineCompletion(new ShaderProgram(1)); });
+                reached = other.Wait(TimeSpan.FromSeconds(10));
+            }
+
+            return [];
+        });
+        var hull = PipelineTestGuest.MemoryBase + 0x1000;
+        var domain = PipelineTestGuest.MemoryBase + 0x2000;
+        guest.RegisterProgram(hull, PipelineTestGuest.MemoryBase + 0x8000, SharpEmu.ShaderCompiler.Tests.Gen5TessellationTests.CombinedHullWords);
+        guest.RegisterProgram(domain, PipelineTestGuest.MemoryBase + 0x8100, PipelineTestGuest.EndProgram);
+        cache = new ShaderPipelineCache(guest.Context, guest.Host, compiler, guest.Registry);
+        var banks = Banks(withPixel: false);
+        banks.Shader.Vertex.ExportAddress = domain;
+        banks.Shader.Vertex.LocalAddress = hull;
+        banks.Shader.Vertex.HullAddress = 0;
+        banks.Shader.Vertex.HullResource2 = HullResource2.Decode(0x00400090);
+        banks.Shader.Vertex.HullUserScalars.Set(2, 256, UserScalarKind.Unknown);
+        banks.Context.ShaderStages = 0x0200210D;
+        banks.Context.ShaderInterface.TessellationFactorParameter = 2u | (3u << 5);
+        banks.Context.ShaderInterface.LocalHullConfiguration = 32u | (2u << 8) | (4u << 14);
+
+        Assert.True(cache.GetGraphicsPrograms(banks, [], pixelActive: false, depthBound: false).Available);
+        Assert.True(reached);
+    }
+
     // A game can bind a complete hull binary as the local program and never
     // fuses two halves, so no continuation is registered and SPI_SHADER_PGM_LO_HS stays zero.
     [Fact]

@@ -559,19 +559,23 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         TessellationDrawPrograms? tessellationPrograms = null;
         if (tessellated)
         {
+            // Outside the gate, as the other stages: reading the hull's words can wait for the render thread, which takes the gate
+            // to create a pipeline.
+            tessellationPrograms = PrepareTessellationHull(vertex, shaderInterface, tessellation!.Value);
+            (ShaderProgram Vertex, ShaderProgram Control) bridge;
             lock (_pipelineGate)
             {
-                tessellationPrograms = PrepareTessellationHull(vertex, shaderInterface, tessellation!.Value);
-                var bridge = _programs.GetTessellationBridge(vertexStage.Program!.Bindings!, tessellation.Value.Domain);
-                vertexInfo = new VertexInputInfo
-                {
-                    PositionExportControl = vertexInfo.PositionExportControl,
-                    FloatMode = vertexInfo.FloatMode,
-                    Stage = vertexStage,
-                    Tessellation = new(bridge.Control, vertexProgram, tessellationPrograms.HullConfiguration.InputControlPoints),
-                };
-                vertexProgram = bridge.Vertex;
+                bridge = _programs.GetTessellationBridge(vertexStage.Program!.Bindings!, tessellation.Value.Domain);
             }
+
+            vertexInfo = new VertexInputInfo
+            {
+                PositionExportControl = vertexInfo.PositionExportControl,
+                FloatMode = vertexInfo.FloatMode,
+                Stage = vertexStage,
+                Tessellation = new(bridge.Control, vertexProgram, tessellationPrograms.HullConfiguration.InputControlPoints),
+            };
+            vertexProgram = bridge.Vertex;
         }
 
         SolidColorClear? solidClear = null;
