@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
@@ -215,14 +216,43 @@ public sealed unsafe partial class RenderHostDeviceTests
         harness.Shutdown();
     }
 
+    // Repeats a draw whose target and pipeline exist: a worker records it, so none is left to the render thread.
+    private static void RecordOnAWorker(PresenterUnderTest presenter, IShaderPipelineProvider provider, Action<RenderExecutor> issue) =>
+        presenter.Run(() =>
+        {
+            var host = (ICommandStreamHost)presenter.Instance;
+            presenter.SetField("_translation", AgcExports.CreateCommandStreamTranslation(host.Memory, host));
+            var sink = new SliceDrawSink();
+            var executor = new RenderExecutor(presenter.RenderHost, provider, sink);
+            var work = typeof(AgcExports.CommandStreamTranslation).GetNestedType("ResolvedDrawWork", System.Reflection.BindingFlags.NonPublic)!;
+            var inline = 0;
+            using var cutter = new ShortSliceTests.Cutter(presenter, record: _ => inline++);
+            cutter.BindToPresenter();
+            for (var index = 0; index < 8; index++)
+            {
+                issue(executor);
+                cutter.Add((AgcExports.DeferredWork)Activator.CreateInstance(work, sink.Draw)!);
+            }
+
+            cutter.AsProducer(host.FlushSlice);
+            Assert.True(Assert.Single(cutter.Cut()).Done.Wait(TimeSpan.FromSeconds(10)));
+            cutter.Run();
+            presenter.Harness.Scheduler.Finish();
+            presenter.SetField("_commandThread", null!);
+            Assert.Equal(0, inline);
+        });
+
     private sealed class MeshFrameProgramProvider(IShaderPipelineHost host, uint waveSize, bool taskLaunched = false, bool culled = false,
         bool degenerateCulling = false, uint? coveringInstance = null, bool indexed = false, bool indexGroups = false) : IShaderPipelineProvider
     {
+        private GraphicsPrograms? _programs;
+
         public bool MeshShadersSupported => true;
 
         public GraphicsPrograms GetMeshGraphicsPrograms(RegisterBanks banks, UserConfigRegisters userConfig,
             ReadOnlySpan<ColorComponentMap> targetExportMapping, bool pixelActive, bool depthBound)
         {
+            if (_programs is not null) return _programs;
             var groupPrimitives = coveringInstance is null ? 1u : 2u;
             var instructions = new List<Gen5ShaderInstruction>();
             void Add(Gen5ShaderInstruction instruction) => instructions.Add(instruction with { Pc = (uint)instructions.Count * 8 });
@@ -289,7 +319,7 @@ public sealed unsafe partial class RenderHostDeviceTests
                 Stage = ShaderStageKind.Mesh, Hash = 1, Resources = resources, Bindings = layout,
                 MeshTask = taskLaunched ? new MeshTaskLaunchInfo(groupPrimitives, false, PackInstances: true, Indexed: indexed) : null,
             };
-            return new GraphicsPrograms
+            return _programs = new GraphicsPrograms
             {
                 Vertex = meshProgram, Pixel = pixelProgram,
                 VertexInput = new VertexInputInfo { Stage = new ShaderStageResources(meshInfo, new() { UserData = [] }) },

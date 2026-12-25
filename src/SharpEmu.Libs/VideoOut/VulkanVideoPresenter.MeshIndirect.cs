@@ -26,7 +26,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public IIndirectMeshDraw PrepareIndirectMeshDraw(in IndirectMeshDrawRequest request)
         {
-            if (_worker)
+            if (_worker && !request.TaskLaunched)
             {
                 throw Serial("indirect mesh draw", resumable: true);
             }
@@ -76,28 +76,35 @@ internal static unsafe partial class VulkanVideoPresenter
             if ((request.ArgumentsAddress & 3) != 0)
                 throw SubmissionScheduler.Fatal($"A task-launched mesh draw's arguments are not dword aligned: 0x{request.ArgumentsAddress:X16}.");
             var argumentBytes = request.Automatic ? 16 : 20;
-            var arguments = RetainMeshInput(request.ArgumentsAddress, (ulong)argumentBytes);
+            var (buffer, offset) = ObtainTaskInput(request.ArgumentsAddress, (ulong)argumentBytes, out var arguments);
             RetainedMeshInput? indices = null;
             try
             {
+                var indexAddress = 0UL;
                 if (!request.Automatic)
                 {
-                    indices = RetainMeshIndices(in request);
+                    var start = request.IndexAddress & ~3ul;
+                    var size = (request.IndexAddress - start + (ulong)request.IndexCapacity * request.IndexElementSize + 3) & ~3ul;
+                    var (indexBuffer, indexOffset) = ObtainTaskInput(start, size, out indices, requiresDeviceAddress: true);
+                    if (!indexBuffer.HasDeviceAddress)
+                    {
+                        throw _worker
+                            ? Serial("indirect mesh draw", resumable: true)
+                            : SubmissionScheduler.Fatal($"The index buffer of a task-launched mesh draw has no device address: 0x{request.IndexAddress:X16}.");
+                    }
+
+                    indexAddress = indexBuffer.DeviceAddress + indexOffset + (request.IndexAddress & 3);
                 }
 
-                var draw = new TaskLaunchedMesh(this, arguments, indices, request.ArgumentsAddress);
-                if (indices is not null)
+                var draw = new TaskLaunchedMesh(this, arguments, indices, request.ArgumentsAddress, request.Automatic);
+                if (!request.Automatic) draw.SetIndices(indexAddress, request.IndexCapacity, request.IndexElementSize);
+                if (buffer.HasDeviceAddress)
                 {
-                    draw.SetIndices(indices.Buffer.DeviceAddress + indices.Offset + (request.IndexAddress & 3), request.IndexCapacity, request.IndexElementSize);
+                    draw.SetAddress(buffer.DeviceAddress + offset);
                 }
-
-                if (arguments.Buffer.HasDeviceAddress)
+                else if (buffer.Mapped.Length >= checked((int)offset) + argumentBytes)
                 {
-                    draw.SetAddress(arguments.Buffer.DeviceAddress + arguments.Offset);
-                }
-                else if (arguments.Buffer.Mapped.Length >= checked((int)arguments.Offset) + argumentBytes)
-                {
-                    draw.SetInline(arguments.Buffer.Mapped.Slice((int)arguments.Offset, argumentBytes));
+                    draw.SetInline(buffer.Mapped.Slice((int)offset, argumentBytes));
                 }
                 else
                 {
@@ -109,35 +116,29 @@ internal static unsafe partial class VulkanVideoPresenter
             catch
             {
                 indices?.Dispose();
-                arguments.Dispose();
+                arguments?.Dispose();
                 throw;
             }
         }
 
-        private RetainedMeshInput RetainMeshIndices(in IndirectMeshDrawRequest request)
+        // The join retains the buffers for a worker's reads. Only the recording thread retains its own.
+        private (GpuBuffer Buffer, ulong Offset) ObtainTaskInput(ulong address, ulong size, out RetainedMeshInput? retained,
+            bool requiresDeviceAddress = false)
         {
-            var start = request.IndexAddress & ~3ul;
-            var size = (request.IndexAddress - start + (ulong)request.IndexCapacity * request.IndexElementSize + 3) & ~3ul;
-            var indices = RetainMeshInput(start, size, requiresDeviceAddress: true);
-            if (indices.Buffer.HasDeviceAddress)
-            {
-                return indices;
-            }
-
-            indices.Dispose();
-            throw _worker
-                ? Serial("indirect mesh draw", resumable: true)
-                : SubmissionScheduler.Fatal($"The index buffer of a task-launched mesh draw has no device address: 0x{request.IndexAddress:X16}.");
+            retained = _worker ? null : RetainMeshInput(address, size, requiresDeviceAddress);
+            return retained is null
+                ? ObtainBufferForSlice(address, size, isWritten: false, isTexelBuffer: false)
+                : (retained.Buffer, retained.Offset);
         }
 
         // The task stage leaves out a draw over the device group limits and clamps a range past the vertices, as the
         // conversion does. It reports neither: the host never reads a word the GPU may still write, and the draw records
         // inside the rendering, where no barrier to the host can follow it (push words 2-3 stay 0). With meshtask listed
         // the conversion runs and reports them.
-        private sealed class TaskLaunchedMesh(RecordingHost owner, RetainedMeshInput arguments, RetainedMeshInput? indices, ulong argumentsAddress)
+        private sealed class TaskLaunchedMesh(RecordingHost owner, RetainedMeshInput? arguments, RetainedMeshInput? indices, ulong argumentsAddress, bool automatic)
             : IIndirectMeshDraw
         {
-            private readonly uint[] _words = new uint[indices is null
+            private readonly uint[] _words = new uint[automatic
                 ? SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.PushWordCount
                 : SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.IndexedPushWordCount];
             private bool _drawn;
@@ -193,8 +194,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 owner._presenter._cmdDrawMeshTasks(command, 1, 1, 1);
                 _drawn = true;
                 // The buffers stay retained until the GPU has read them.
-                owner._scheduler.QueueCompletionAction(ReleaseInputs);
-                owner._presenter._occlusionQueries?.TraceDraw();
+                if (arguments is not null) owner._scheduler.QueueCompletionAction(ReleaseInputs);
+                owner.TraceOcclusionDraw();
                 if (MeshDrawTrace.Active) MeshDrawTrace.RecordedCommand((ulong)command.Handle);
                 owner._gpuCommandProfile?.WriteMarker(command, VulkanCommandProfile.IntervalKind.MeshDraw,
                     pipeline.Id, 1, 1, 1,
@@ -212,7 +213,7 @@ internal static unsafe partial class VulkanVideoPresenter
             private void ReleaseInputs()
             {
                 indices?.Dispose();
-                arguments.Dispose();
+                arguments?.Dispose();
             }
 
             public override string ToString() => $"task-launched mesh draw arguments=0x{argumentsAddress:X16}";
