@@ -831,6 +831,49 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         harness.Shutdown();
     }
 
+    [Fact]
+    public void JoinComparesAnArenaCopyOnlyAfterItsOwnGpuRangesChange()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var harness = presenter.Harness;
+        var address = harness.MapBacked(0x40000, ImageCacheTestSupport.ReadWrite);
+        using var pool = new SliceArenaPool(harness.Vulkan.DeviceInfo, harness.Scheduler);
+        var arena = new SliceArena(pool, harness.Vulkan.DeviceInfo.NonCoherentAtomSize);
+        SetUpArenaCommandThread(presenter);
+        var compared = PresenterUnderTest.PresenterType.GetProperty("ArenaReadsCompared", BindingFlags.Static | BindingFlags.NonPublic)!;
+        long Compared() => (long)compared.GetValue(null)!;
+        presenter.Run(() =>
+        {
+            var cache = harness.Cache;
+            void WriteOnGpu(ulong target, uint value)
+            {
+                cache.ObtainBuffer(target, 4, true);
+                cache.NoteKnownGpuContents(target, [value]);
+                harness.Scheduler.Finish();
+                Assert.False(cache.HasGpuDirtyBytes(target, 4));
+            }
+
+            WriteOnGpu(address, 0x04030201);
+            WriteOnGpu(address + 0x20000, 1);
+            Assert.True(cache.EverGpuWritten(address, 4));
+            Assert.True(harness.Store.MarkCpuWrite(address, 4));
+            var snapshot = cache.RefreshSnapshot();
+            var (slice, segment) = NewSegment(presenter, snapshot.Serial);
+            ObtainArenaRead(NewArenaRecordingHost(presenter, segment, snapshot, arena), address, 4);
+            Compared();
+
+            WriteOnGpu(address + 0x20000, 2);
+            Assert.True(ValidateSegment(presenter, slice, segment));
+            Assert.Equal(0, Compared());
+
+            WriteOnGpu(address, 0xAABBCCDD);
+            Assert.False(ValidateSegment(presenter, slice, segment));
+            Assert.Equal(1, Compared());
+        });
+        harness.Shutdown();
+    }
+
     // A page the CPU wrote stays the CPU's when a shader's store to it is reported, so it never becomes GPU-dirty and guest
     // memory keeps the bytes the arena copied. Only the resident buffer holds the store.
     [Fact]

@@ -250,7 +250,7 @@ public sealed unsafe partial class GuestBufferCache
                 _gpuModifiedRanges.Remove(address, size);
             }
 
-            BumpGpuModifiedVersion();
+            BumpGpuModifiedVersion(address, size);
             ClearGpuDirtyPagesOfRemovedRange(address, size);
         }
 

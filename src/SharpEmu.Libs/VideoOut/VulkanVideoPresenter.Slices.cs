@@ -155,7 +155,7 @@ internal static unsafe partial class VulkanVideoPresenter
         FormattableString.Invariant($"stream_copies={_streamCopies.Take()} stream_fallbacks={_streamFallbacks.Take()} slice_stores={_sliceStores.Take()}/gpu:{_sliceStoreUpdates.Take()}/runs:{_sliceStoreRuns.Take()} ") +
         FormattableString.Invariant($"worker_busy_ms={_workerBusyTicks.Take() * 1000.0 / System.Diagnostics.Stopwatch.Frequency:F1} worker_items={_workerItems.Take()} inline_ms={_inlineTicks.Take() * 1000.0 / System.Diagnostics.Stopwatch.Frequency:F1} ") +
         FormattableString.Invariant($"join_ms={Ticks(_joinTicks):F1} validate_ms={Ticks(_validateTicks):F1} ") +
-        FormattableString.Invariant($"validate_kind_ms=images:{Ticks(_validateImageTicks):F1},buffers:{Ticks(_validateBufferTicks):F1},deferred:{Ticks(_validateDeferredTicks):F1} validate_skipped=buffers:{_validateBuffersSkipped.Take()},deferred:{_validateDeferredSkipped.Take()} ") +
+        FormattableString.Invariant($"validate_kind_ms=images:{Ticks(_validateImageTicks):F1},buffers:{Ticks(_validateBufferTicks):F1},deferred:{Ticks(_validateDeferredTicks):F1} validate_skipped=buffers:{_validateBuffersSkipped.Take()},deferred:{_validateDeferredSkipped.Take()} arena_reads_compared={Presenter.ArenaReadsCompared} ") +
         FormattableString.Invariant($"prologue_ms={Ticks(_prologueTicks):F1} stolen_origin=ahead:{_stolenByOrigin[0].Take()},tail:{_stolenByOrigin[1].Take()},rest:{_stolenByOrigin[2].Take()} ") +
         FormattableString.Invariant($"stolen_age=lt100us:{_stolenByAge[0].Take()},lt1ms:{_stolenByAge[1].Take()},ge1ms:{_stolenByAge[2].Take()} ") +
         FormattableString.Invariant($"wait_origin_ms=ahead:{Ticks(_waitByOrigin[0]):F1},tail:{Ticks(_waitByOrigin[1]):F1},rest:{Ticks(_waitByOrigin[2]):F1} ") +
@@ -248,7 +248,7 @@ internal static unsafe partial class VulkanVideoPresenter
         return string.Join(",", reasons.OrderByDescending(reason => reason.Count).Select(reason => reason.Key.Replace(' ', '_') + ":" + reason.Count.ToString(System.Globalization.CultureInfo.InvariantCulture)));
     }
 
-    private readonly record struct SliceArenaRead(ulong Address, long Sequence, long GpuVersion, long PublicationOrdinal,
+    private readonly record struct SliceArenaRead(ulong Address, long Sequence, long GpuVersion, long GpuRangeChange, long PublicationOrdinal,
         long StoredPages, bool Texel, SliceArenaReservation Reservation, int CopyOffset, int CopySize);
 
     private sealed class SliceRequests
@@ -1319,6 +1319,11 @@ internal static unsafe partial class VulkanVideoPresenter
         internal bool HoldsImageBytes(ulong address, ulong size) =>
             _bufferCache.MayHaveImageBytes(address, size) && _imageCache.QueryRegion(address, size).ImageBytes;
 
+        private static readonly bool ArenaRangeStamps = Environment.GetEnvironmentVariable("SHARPEMU_ARENA_RANGE_STAMPS") != "0";
+        private static readonly ThreadCounter _arenaReadsCompared = new();
+
+        internal static long ArenaReadsCompared => _arenaReadsCompared.Take();
+
         private bool ValidateSliceArenaReads(SliceRequests requests, List<SliceArenaRead> reads)
         {
             var gpuVersion = _bufferCache.GpuModifiedVersion;
@@ -1348,13 +1353,15 @@ internal static unsafe partial class VulkanVideoPresenter
                     return false;
                 }
 
-                if (!publicationsChanged && (!gpuWritten || read.GpuVersion == gpuVersion))
+                if (!publicationsChanged && (!gpuWritten || read.GpuVersion == gpuVersion ||
+                    (ArenaRangeStamps && !_bufferCache.GpuRangeChanges.WrittenSince(address, size, read.GpuRangeChange))))
                 {
                     continue;
                 }
 
                 // A write may already have landed in guest backing. Compare the bytes at the draw's
                 // stream position.
+                _arenaReadsCompared.Increment();
                 var bytes = requests.ArenaCopy(read);
                 var rented = bytes.Length > scratch.Length ? ArrayPool<byte>.Shared.Rent(bytes.Length) : null;
                 try
@@ -2125,6 +2132,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             var imageBytes = isTexelBuffer && _bufferCache.MayHaveImageBytes(address, size);
             var gpuVersion = _bufferCache.GpuModifiedVersion;
+            var gpuRangeChange = _bufferCache.GpuRangeChanges.Ordinal;
             var storedPages = _bufferCache.TrackedPages;
             // The render thread publishes GPU ownership before releasing its pending mark.
             // Observe the mark first so a release cannot hide the write from both checks.
@@ -2145,7 +2153,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     {
                         if (hostCopy) copied.CopyTo(reservation.Destination);
                         _arena.Commit(in reservation);
-                        (Requests.ArenaReads ??= []).Add(new SliceArenaRead(address, _itemSequence, gpuVersion,
+                        (Requests.ArenaReads ??= []).Add(new SliceArenaRead(address, _itemSequence, gpuVersion, gpuRangeChange,
                             publicationOrdinal, storedPages, isTexelBuffer, reservation, copyOffset, hostCopy ? (int)size : 0));
                         _streamCopies.Increment();
                         _preparationStreamCopied = true;

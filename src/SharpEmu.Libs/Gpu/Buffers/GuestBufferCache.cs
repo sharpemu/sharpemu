@@ -275,7 +275,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 _gpuModifiedRanges.Remove(address, size);
             }
 
-            BumpGpuModifiedVersion();
+            BumpGpuModifiedVersion(address, size);
             ClearGpuDirtyPagesOfRemovedRange(address, size);
         }
 
@@ -675,7 +675,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 _gpuModifiedRanges.Add(address, size);
             }
 
-            BumpGpuModifiedVersion();
+            BumpGpuModifiedVersion(address, size);
         }
 
         NoteHotWindowWrite(buffer, address, size);
@@ -1004,7 +1004,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 _gpuModifiedRanges.Remove(guestAddress, size);
             }
 
-            BumpGpuModifiedVersion();
+            BumpGpuModifiedVersion(guestAddress, size);
             ClearGpuDirtyPagesOfRemovedRange(guestAddress, size);
         }
     }
@@ -1289,7 +1289,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             _gpuModifiedRanges.Remove(destination, size);
         }
 
-        BumpGpuModifiedVersion();
+        BumpGpuModifiedVersion(destination, size);
         ClearGpuDirtyPagesOfRemovedRange(destination, size);
         Interlocked.Increment(ref _mirroredCopies);
         Interlocked.Add(ref _mirroredBytes, (long)size);
@@ -1464,8 +1464,12 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     private static long _gpuVersionBumps;
 
-    private void BumpGpuModifiedVersion()
+    // The changes of the GPU-modified ranges, by where they happened.
+    internal HostWriteStamps GpuRangeChanges { get; } = new();
+
+    private void BumpGpuModifiedVersion(ulong address, ulong size)
     {
+        GpuRangeChanges.Note(address, size);
         Interlocked.Increment(ref _gpuModifiedVersion);
         Interlocked.Increment(ref _gpuVersionBumps);
     }
@@ -3368,7 +3372,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                         _gpuModifiedRanges.Remove(copies[index].Address, copies[index].Size);
                     }
 
-                    BumpGpuModifiedVersion();
+                    BumpGpuModifiedVersion(copies[index].Address, copies[index].Size);
                 }
             }
 
@@ -3811,7 +3815,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             HostWrites.Note(address, size);
             using (WriteGpuModified())
                 _gpuModifiedRanges.Remove(address, size);
-            BumpGpuModifiedVersion();
+            BumpGpuModifiedVersion(address, size);
             ClearGpuDirtyPagesOfRemovedRange(address, size);
             Interlocked.Increment(ref _reportedKnownApplied);
         });
@@ -3851,7 +3855,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             _gpuModifiedRanges.Remove(guestAddress, size);
         }
 
-        BumpGpuModifiedVersion();
+        BumpGpuModifiedVersion(guestAddress, size);
         ClearGpuDirtyPagesOfRemovedRange(guestAddress, size);
         return true;
     }
@@ -3924,7 +3928,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             _gpuModifiedRanges.Remove(guestAddress, size);
         }
 
-        BumpGpuModifiedVersion();
+        BumpGpuModifiedVersion(guestAddress, size);
         ClearGpuDirtyPagesOfRemovedRange(guestAddress, size);
         return true;
     }
@@ -4168,7 +4172,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             _storeDiff.NoteDownloaded(address, bytes);
             using (WriteGpuModified())
                 _gpuModifiedRanges.Remove(address, size);
-            BumpGpuModifiedVersion();
+            BumpGpuModifiedVersion(address, size);
             ClearGpuDirtyPagesOfRemovedRange(address, size);
             return true;
         }
