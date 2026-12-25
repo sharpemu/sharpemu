@@ -196,10 +196,10 @@ internal static unsafe partial class VulkanVideoPresenter
                 ? streamline.AcquireNextImageProxy(_device, swapchain, timeout, semaphore, default, imageIndex)
                 : _swapchainApi.AcquireNextImage(_device, swapchain, timeout, semaphore, default, imageIndex);
 
-        private Result QueuePresentThroughHooks(PresentInfoKHR* presentInfo) =>
+        private Result QueuePresentThroughHooks(Queue queue, PresentInfoKHR* presentInfo) =>
             _streamline is { HasSwapchainProxies: true } streamline
-                ? streamline.QueuePresentProxy(_queue, presentInfo)
-                : _swapchainApi.QueuePresent(_queue, presentInfo);
+                ? streamline.QueuePresentProxy(queue, presentInfo)
+                : _swapchainApi.QueuePresent(queue, presentInfo);
     }
 
     private sealed partial class RecordingHost

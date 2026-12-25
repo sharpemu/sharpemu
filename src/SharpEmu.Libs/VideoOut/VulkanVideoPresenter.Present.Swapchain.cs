@@ -484,6 +484,8 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             _swapchainRecreateDeferred = false;
+            AwaitQueuedPresent();
+            _queuedPresent = null;
             Console.Error.WriteLine(
                 $"[LOADER][INFO] Vulkan VideoOut recreating swapchain after {operation}: {result}");
             _scheduler?.WaitForHandedOffSubmissions();

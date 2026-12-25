@@ -907,6 +907,20 @@ internal static unsafe partial class VulkanVideoPresenter
         private uint? _readbackQueueFamilyIndex;
         private Queue _readbackQueue;
 
+        private bool SupportsPresentQueue()
+        {
+            if (!OperatingSystem.IsWindows() || _streamline is not null)
+            {
+                return false;
+            }
+
+            uint count = 0;
+            _vk.GetPhysicalDeviceQueueFamilyProperties(_physicalDevice, &count, null);
+            var families = stackalloc QueueFamilyProperties[(int)count];
+            _vk.GetPhysicalDeviceQueueFamilyProperties(_physicalDevice, &count, families);
+            return families[_queueFamilyIndex].QueueCount > 1;
+        }
+
         private uint? SelectReadbackQueueFamily()
         {
             if (string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_ASYNC_READBACK"), "0", StringComparison.Ordinal))
@@ -1007,13 +1021,15 @@ internal static unsafe partial class VulkanVideoPresenter
         private void CreateDevice()
         {
             var priority = 1.0f;
+            var graphicsPriorities = stackalloc float[2] { 1.0f, 1.0f };
+            var presentsOnOwnQueue = SupportsPresentQueue();
             var queueInfos = stackalloc DeviceQueueCreateInfo[2];
             queueInfos[0] = new DeviceQueueCreateInfo
             {
                 SType = StructureType.DeviceQueueCreateInfo,
                 QueueFamilyIndex = _queueFamilyIndex,
-                QueueCount = 1,
-                PQueuePriorities = &priority,
+                QueueCount = presentsOnOwnQueue ? 2u : 1u,
+                PQueuePriorities = graphicsPriorities,
             };
             var queueInfoCount = 1u;
             _readbackQueueFamilyIndex = SelectReadbackQueueFamily();
@@ -2113,6 +2129,11 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             _vk.GetDeviceQueue(_device, _queueFamilyIndex, 0, out _queue);
+            if (presentsOnOwnQueue)
+            {
+                _vk.GetDeviceQueue(_device, _queueFamilyIndex, 1, out _presentQueue);
+            }
+
             BeginStreamlineAttach();
             _deviceInfo = new GpuDeviceInfo(_vk, _physicalDevice, _device)
             {

@@ -17,6 +17,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
+            StopPresentWorker();
             ShutdownScheduler();
             _occlusionQueries?.Dispose();
             _lodStatistics?.Dispose();

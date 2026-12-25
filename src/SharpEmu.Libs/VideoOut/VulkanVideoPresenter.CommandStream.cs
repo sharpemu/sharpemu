@@ -776,6 +776,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
                 if (yieldForPresentation)
                 {
+                    if (_queuedPresent is { Completed: true, NeedsAttention: true }) break;
                     lock (_gate)
                     {
                         if (HasReadyPresentationLocked()) break;
@@ -2092,6 +2093,11 @@ internal static unsafe partial class VulkanVideoPresenter
         // True when a guest frame can be shown now; the wait loop wakes for it.
         private bool HasReadyPresentationLocked()
         {
+            if (PresentOutstanding)
+            {
+                return false;
+            }
+
             if (_pendingGuestImagePresentations.Count > 0)
             {
                 var pending = _pendingGuestImagePresentations.Peek();
