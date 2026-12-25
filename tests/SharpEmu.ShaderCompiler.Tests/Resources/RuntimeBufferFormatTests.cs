@@ -69,14 +69,14 @@ public sealed class RuntimeBufferFormatTests
         Assert.Equal(Materialize(plan, R32Uint), ResourceMaterializer.CanonicalPrewarm(plan, recorded));
     }
 
-    // Formatted stores and graphics stages keep the format in the module: a store converts through its own code per
-    // format, and a vertex or mesh stage's loads feed fixed-function or specialized paths.
     [Fact]
-    public void FormattedStoresAndGraphicsStagesKeepTheirFormat()
+    public void SmallFormattedStoresAndGraphicsStagesKeepTheirFormat()
     {
         var stored = Extract(Program(BufferStore(0, 0, dwords: 4, formatted: true), EndProgram(8)), userDataCount: 8,
             runtimeBufferFormats: true);
         Assert.Equal(-1, Assert.Single(stored.Info.Buffers).FormatSlot);
+        // An unbound output can have the default format even in a specialized program.
+        Assert.False(ResourceMaterializer.RecordsRetiredRuntimeFormat(stored, ResourceSpecialization.Default(stored.Info)));
 
         var pixel = Plan(ShaderStage.Pixel);
         Assert.Equal(-1, pixel.Info.Buffers[0].FormatSlot);
@@ -96,6 +96,19 @@ public sealed class RuntimeBufferFormatTests
         var controls = FunctionControls(Compile(plan, Materialize(plan, R32Uint)).Spirv);
         Assert.Equal(3, controls.Count);
         Assert.All(controls, control => Assert.Equal(0u, control & 2));
+    }
+
+    // Thousands of stores can convert the same way. Each brings its own address and registers, and the conversion is in the module once,
+    // out of line from the third on.
+    [Theory]
+    [InlineData(2, 0u)]
+    [InlineData(3, 2u)]
+    public void StoresOfOneBindingAndWidthShareTheConversion(int stores, uint control)
+    {
+        var plan = Extract(Program([.. Enumerable.Range(0, stores).Select(i => BufferStore((uint)i * 8, 0, i * 4, formatted: true)), EndProgram((uint)stores * 8)]), userDataCount: 4);
+        SharedTranslationPolicy.AssignFormatSlots(plan.Info);
+        // main, the shared conversion and the write it shares with every other store of the binding
+        Assert.Equal([0u, control, 0u], FunctionControls(Compile(plan, ResourceSpecialization.Default(plan.Info)).Spirv));
     }
 
     internal static List<uint> FunctionControls(byte[] spirv)
@@ -168,6 +181,10 @@ public sealed class RuntimeBufferFormatTests
         uint[] stored = [0x3000, 0, 64, (22u << 12) | 0xFAC];
         var specialization = Materialize(plan, Rgba32Float, stored);
         Assert.Equal(specialization, Materialize(plan, R32Uint, stored));
+        Assert.Equal(specialization, Materialize(plan, R32Uint, new uint[4]));
+        foreach (var format in (uint[])[5, 13, 20])
+            Assert.Equal(specialization, Materialize(plan, R32Uint, [0x2000, 0, 64, format << 12 | 0x204]));
+        Assert.NotEqual(specialization, Materialize(plan, R32Uint, [0x2000, 0, 64, 127u << 12 | 0x204]));
         var resources = ResourceMaterializer.ApplyTo(plan, specialization);
         var layout = BindingLayout.Allocate(resources.Info, [], false, false, false);
         var data = new uint[layout.ShaderDataDwordCount];

@@ -2814,11 +2814,10 @@ public static partial class ResourceMaterializer
         // A record written with a run-time format baked in translates the module the session now uses.
         for (var index = 0; index < Math.Min(plan.Info.Buffers.Count, canonical.Buffers.Count); index++)
         {
-            var unformatted = new BufferSpecialization(DescriptorConstants.InvalidFormat, DescriptorConstants.IdentityDestinationSelect);
-            if (canonical.Buffers[index] == unformatted || !HasRuntimeFormat(plan.Info.Buffers[index], canonical.Buffers[index].DescriptorFormat))
+            if (canonical.Buffers[index] == RuntimeBufferFormat || !HasRuntimeFormat(plan.Info.Buffers[index], canonical.Buffers[index].DescriptorFormat))
                 continue;
             if (ReferenceEquals(canonical, specialization)) canonical = canonical.Clone();
-            canonical.Buffers[index] = unformatted;
+            canonical.Buffers[index] = RuntimeBufferFormat;
         }
         if (CanUseIndependentBindings(plan, canonical))
         {
@@ -2841,11 +2840,10 @@ public static partial class ResourceMaterializer
             return false;
         }
 
-        var unformatted = new BufferSpecialization(DescriptorConstants.InvalidFormat, DescriptorConstants.IdentityDestinationSelect);
         for (var index = 0; index < Math.Min(plan.Info.Buffers.Count, specialization.Buffers.Count); index++)
         {
             if (plan.Info.Buffers[index] is { Formatted: true, Written: false, FormatSlot: < 0 } &&
-                specialization.Buffers[index] == unformatted)
+                specialization.Buffers[index] == RuntimeBufferFormat)
             {
                 return true;
             }

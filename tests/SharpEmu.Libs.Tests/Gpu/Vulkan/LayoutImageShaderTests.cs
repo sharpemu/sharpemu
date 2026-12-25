@@ -374,6 +374,7 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
             instructions.Add(MoveVector(Next(), register, value));
         instructions.Add(BufferAccess(Next(), "BufferStoreFormatXyzw", ResultRegister, 0, 4, vectorData: 4));
         instructions.Add(BufferAccess(Next(), "BufferStoreFormatX", ResultRegister, 16, vectorData: 5));
+        instructions.Add(BufferAccess(Next(), "BufferStoreFormatX", ResultRegister, 20, vectorData: 6));
         instructions.Add(BufferAccess(Next(), "BufferStoreFormatD16X", ResultRegister, 24, vectorData: 4));
         for (var index = 0; index < padding; index++)
             instructions.Add(MoveVector(Next(), 20, (uint)index));
