@@ -211,13 +211,14 @@ internal static class ResourceTestProgram
 
     public static ShaderCompileRequest Request(Gen5ShaderProgram program, ShaderStage stage = ShaderStage.Compute, uint userDataBase = 0, uint userDataCount = 64, uint pushDataStartDword = 0,
         bool bindlessNullDescriptors = false, bool bindlessHeap = false, bool callRecords = false, bool callMarks = false,
-        bool scalarDataOnDevice = false, bool tableBlock = false)
+        bool scalarDataOnDevice = false, bool tableBlock = false, uint waveSize = 32)
     {
         var (plan, resources, layout) = Prepare(program, stage, userDataBase, userDataCount, pushDataStartDword,
             bindlessNullDescriptors: bindlessNullDescriptors, bindlessHeap: bindlessHeap, callRecords: callRecords, callMarks: callMarks,
             scalarDataOnDevice: scalarDataOnDevice, tableBlock: tableBlock);
         return new ShaderCompileRequest(plan, resources, layout)
         {
+            WaveSize = waveSize,
             PixelOutputs = stage == ShaderStage.Pixel ? [new Gen5PixelOutputBinding(0, 0, Gen5PixelOutputKind.Float)] : [],
         };
     }

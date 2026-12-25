@@ -88,22 +88,25 @@ public sealed class Gen5DataShareLaneSlotTests
         Assert.DoesNotContain("lds", names);
     }
 
-    [Fact]
-    public void SlotsCloserThanALaneSpanKeepTheLdsArray()
+    [Theory]
+    [InlineData(0x04u, 32u, true)]
+    [InlineData(0x80u, 32u, false)]
+    [InlineData(0x80u, 64u, true)]
+    public void SlotsCloserThanTheLanesOfAWaveKeepTheLdsArray(uint second, uint waveSize, bool array)
     {
         uint[] words =
         [
             SetM0ToZero,
             0x7E1402FF, 0x3F800000,
             0xDAC00000, 0x00000A00,
-            0xDAC00004, 0x00000A00,
+            0xDAC00000 | second, 0x00000A00,
             0xDAC40000, 0x04000000,
             0xBF810000,
         ];
-        var names = CompileNames(Decode(words), ShaderStage.Pixel);
+        var names = CompileNames(Decode(words), ShaderStage.Pixel, waveSize);
 
-        Assert.Contains("lds", names);
-        Assert.DoesNotContain(names, name => name.StartsWith("ldsLane", StringComparison.Ordinal));
+        Assert.Equal(array, names.Contains("lds"));
+        Assert.Equal(!array, names.Exists(name => name.StartsWith("ldsLane", StringComparison.Ordinal)));
     }
 
     [Fact]
@@ -123,9 +126,9 @@ public sealed class Gen5DataShareLaneSlotTests
         0xBF810000,
     ]);
 
-    private static List<string> CompileNames(Gen5ShaderProgram program, ShaderStage stage)
+    private static List<string> CompileNames(Gen5ShaderProgram program, ShaderStage stage, uint waveSize = 32)
     {
-        Assert.True(Gen5SpirvTranslator.TryCompileProgram(Request(program, stage), out var shader, out var error), error);
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(Request(program, stage, waveSize: waveSize), out var shader, out var error), error);
         var words = new uint[shader.Spirv.Length / sizeof(uint)];
         for (var index = 0; index < words.Length; index++)
             words[index] = BinaryPrimitives.ReadUInt32LittleEndian(shader.Spirv.AsSpan(index * sizeof(uint)));
