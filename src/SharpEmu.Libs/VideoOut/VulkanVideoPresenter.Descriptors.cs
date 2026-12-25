@@ -198,6 +198,7 @@ internal static unsafe partial class VulkanVideoPresenter
             public uint[] CallRecordWords { get; set; } = [];
 
             public DeviceAddressRange[] CallRecordRanges { get; set; } = [];
+            public DeviceAddressRange[] DeviceAddressRanges { get; set; } = [];
 
             public TextureResource[] Textures => Descriptors.Images;
 
@@ -1387,11 +1388,6 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
-        private static IEnumerable<DeviceAddressRange> DeviceAddressRangesOf(PreparedStageBindings prepared) =>
-            prepared.CallRecordRanges.Length == 0
-                ? prepared.Stage.Resources.DeviceAddressRanges
-                : prepared.Stage.Resources.DeviceAddressRanges.Concat(prepared.CallRecordRanges);
-
         private const int FoundRangeSetSlots = 16;
         private (DeviceAddressRange[]? Ranges, long RegionStamp, long Spans)[]? _foundRangeSets;
         private int _foundRangeSetNext;
@@ -1401,6 +1397,7 @@ internal static unsafe partial class VulkanVideoPresenter
             DeviceAddressRange[] ranges = prepared.CallRecordRanges.Length == 0
                 ? prepared.Stage.Resources.DeviceAddressRanges
                 : [.. prepared.Stage.Resources.DeviceAddressRanges, .. prepared.CallRecordRanges];
+            prepared.DeviceAddressRanges = ranges;
             if (ranges.Length == 0)
             {
                 return;
@@ -1898,7 +1895,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     return false;
                 }
 
-                foreach (var range in DeviceAddressRangesOf(stage))
+                foreach (var range in stage.DeviceAddressRanges)
                 {
                     if (!range.Planned || range.Written || (!windowedStage && range.Size > ShaderCompiler.Resources.DeviceAddressRangePlanner.MaxRangeBytes))
                     {
@@ -1929,7 +1926,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
 
                 var bytes = stage.Program.DeviceAddressWindowBytes;
-                foreach (var range in DeviceAddressRangesOf(stage))
+                foreach (var range in stage.DeviceAddressRanges)
                 {
                     if (range.Size < ShaderCompiler.Resources.DeviceAddressRangePlanner.MaxRangeBytes)
                     {
@@ -1966,7 +1963,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     return false;
                 }
 
-                foreach (var range in DeviceAddressRangesOf(stage))
+                foreach (var range in stage.DeviceAddressRanges)
                 {
                     if (!range.Planned || range.Written || range.Size > ShaderCompiler.Resources.DeviceAddressRangePlanner.MaxRangeBytes)
                     {
@@ -2441,7 +2438,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private void ObtainDeviceAddressRanges(PreparedStageBindings prepared)
         {
             var program = prepared.Program;
-            foreach (var range in DeviceAddressRangesOf(prepared))
+            foreach (var range in prepared.DeviceAddressRanges)
             {
                 if (!range.Planned)
                 {

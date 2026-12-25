@@ -24,7 +24,7 @@ public sealed unsafe partial class RenderHostDeviceTests
         {
             var named = harness.MapBacked(0x10000, ReadWrite);
             var program = FixedProgramProvider.EmptyProgram(ShaderStageKind.Compute, 0xCA11);
-            var stage = new ShaderStageResources(program, new ResourceSnapshot());
+            var stage = new ShaderStageResources(program, new ResourceSnapshot { DeviceAddressRanges = [default] });
             presenter.Run(() =>
             {
                 // The pooled stage last served a program whose call records named a written range.
@@ -39,7 +39,12 @@ public sealed unsafe partial class RenderHostDeviceTests
                 Assert.Same(used, prepared);
                 Assert.Empty((uint[])type.GetProperty("CallRecordWords")!.GetValue(prepared)!);
                 Assert.Empty((DeviceAddressRange[])type.GetProperty("CallRecordRanges")!.GetValue(prepared)!);
-                presenter.RenderHost.BindResources(prepared);
+                var host = presenter.RenderHost;
+                host.BindResources(prepared);
+                host.RebindBuffers(prepared);
+                var before = GC.GetAllocatedBytesForCurrentThread();
+                host.RebindBuffers(prepared);
+                Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
                 Assert.False(harness.Cache.IsRegionRegistered(named, 0x1000));
                 Assert.False(harness.Cache.HasGpuDirtyBytes(named, 0x1000));
             });
