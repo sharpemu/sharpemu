@@ -345,6 +345,16 @@ public sealed class InstructionSemanticsDeviceTests(HeadlessVulkanFixture fixtur
     }
 
     [Fact]
+    public void CubeMajorAxisKeepsItsSign()
+    {
+        static uint Bits(float value) => BitConverter.SingleToUInt32Bits(value);
+        Check(Ternary(0x147), [new(Bits(-3), Bits(1), Bits(2), Bits(-6)), new(Bits(3), Bits(1), Bits(2), Bits(6)),
+            new(Bits(1), Bits(-5), Bits(2), Bits(-10)), new(Bits(1), Bits(2), Bits(-2), Bits(-4)), new(Bits(-2), Bits(2), Bits(1), Bits(4))]);
+        // Beside a NaN neither y nor z is the largest.
+        Check(Ternary(0x147), [new(Bits(1), 0x7FC0_0000, Bits(-2), Bits(2))], preserveNan: true);
+    }
+
+    [Fact]
     public void ScalarConditionalMovePreservesTheOldWordOnFalse()
     {
         Check([0xBF068108, 0xBE8A0509, 0x7E00020A],

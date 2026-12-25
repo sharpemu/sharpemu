@@ -5977,28 +5977,22 @@ public static partial class Gen5SpirvTranslator
             var ax = Ext(4, _floatType, x);
             var ay = Ext(4, _floatType, y);
             var az = Ext(4, _floatType, z);
-            var amaxXY = Ext(40, _floatType, ax, ay);
-            var amax = Ext(40, _floatType, az, amaxXY);
-            var ma = _module.AddInstruction(
-                SpirvOp.FMul,
-                _floatType,
-                Float(2),
-                amax);
-            if (coordinate == CubeCoordinate.Ma)
-            {
-                return EmitFloatResult(instruction, ma);
-            }
-
-            var isZMax = _module.AddInstruction(
-                SpirvOp.FOrdGreaterThanEqual,
-                _boolType,
-                az,
-                amaxXY);
+            var isZMax = LogicalAnd(
+                _module.AddInstruction(SpirvOp.FOrdGreaterThanEqual, _boolType, az, ax),
+                _module.AddInstruction(SpirvOp.FOrdGreaterThanEqual, _boolType, az, ay));
             var yGreaterOrEqualX = _module.AddInstruction(
                 SpirvOp.FOrdGreaterThanEqual,
                 _boolType,
                 ay,
                 ax);
+            if (coordinate == CubeCoordinate.Ma)
+            {
+                // The major axis keeps its sign.
+                var major = _module.AddInstruction(SpirvOp.Select, _floatType, isZMax, z,
+                    _module.AddInstruction(SpirvOp.Select, _floatType, yGreaterOrEqualX, y, x));
+                return EmitFloatResult(instruction, _module.AddInstruction(SpirvOp.FMul, _floatType, Float(2), major));
+            }
+
             var isYMax = _module.AddInstruction(
                 SpirvOp.LogicalAnd,
                 _boolType,
