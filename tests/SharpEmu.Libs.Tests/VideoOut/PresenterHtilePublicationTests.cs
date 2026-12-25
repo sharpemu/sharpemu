@@ -203,6 +203,12 @@ public sealed class PresenterHtilePublicationTests : IClassFixture<HeadlessVulka
             Assert.True(images.WouldPublishImagesUnderWrite(htile, HtileBytes, wholeImages: false, exactImages: true));
             Assert.False(images.OverlapsRegisteredHtile(address, 0x1000));
             Assert.False(images.OverlapsRegisteredHtile(htile + HtileBytes, 0x100));
+
+            _ = presenter.RenderHost.AcquireDepthAttachment(in attachment);
+            Assert.True(images.HasStaleHtile(htile, HtileBytes));
+            presenter.Harness.Image(attachment.Image).ClearGpuModified();
+            images.DeleteImageForTest(attachment.Image);
+            Assert.False(images.HasStaleHtile(htile, HtileBytes));
         });
         presenter.Harness.Finish();
         presenter.Harness.Shutdown();

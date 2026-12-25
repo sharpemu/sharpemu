@@ -18,7 +18,6 @@ public sealed partial class GuestImageCache
         float DepthClear, byte StencilClear);
 
     // The registrations with stale slices, by HTile address; the count is read without the lock as the fast path of every read.
-    // An entry can outlive its registration: PublishStaleHtiles drops it.
     private readonly Dictionary<ulong, SurfaceMetadata> _staleHtiles = new();
     private int _staleHtileCount;
 
@@ -107,6 +106,15 @@ public sealed partial class GuestImageCache
         }
 
         Volatile.Write(ref _htileRanges, ranges?.ToArray() ?? []);
+        foreach (var (address, metadata) in _staleHtiles)
+        {
+            if (metadata.Invalidated || !_surfaceMetadata.TryGetValue(address, out var registered) || !ReferenceEquals(registered, metadata))
+            {
+                _staleHtiles.Remove(address);
+            }
+        }
+
+        Volatile.Write(ref _staleHtileCount, _staleHtiles.Count);
     }
 
     // Whether the range touches a registered HTile, stale or not: a worker reading it goes serial, and the render thread decides
@@ -179,7 +187,7 @@ public sealed partial class GuestImageCache
             return;
         }
 
-        if (Volatile.Read(ref _staleHtileCount) == 0 || !IsValidRange(address, size))
+        if (Volatile.Read(ref _staleHtileCount) == 0 || !IsValidRange(address, size) || !OverlapsRegisteredHtile(address, size))
         {
             return;
         }
@@ -190,13 +198,6 @@ public sealed partial class GuestImageCache
             List<ulong>? gone = null;
             foreach (var (htileAddress, metadata) in _staleHtiles)
             {
-                if (!_surfaceMetadata.TryGetValue(htileAddress, out var registered) || !ReferenceEquals(registered, metadata) ||
-                    metadata.Kind != SurfaceMetadataKind.HTile || metadata.Invalidated || metadata.StaleMask == 0)
-                {
-                    (gone ??= []).Add(htileAddress);
-                    continue;
-                }
-
                 var slices = StaleSlicesIn(htileAddress, metadata, address, size);
                 if (slices == 0)
                 {
