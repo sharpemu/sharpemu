@@ -3571,13 +3571,18 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         var readback = AsyncReadback ?? throw SubmissionScheduler.Fatal("The pending readback lost its queue.");
         try
         {
+            // The programs this readback waited for have run. Their reports are older than its bytes, so they land first, and what
+            // they release needs no copy.
+            _ = _scheduler.RefreshCompletedTick();
+            LandReports();
             var copies = pending.Copies;
-            var current = new bool[copies.Count];
+            // The parts of each piece that are still GPU-owned.
+            var owned = new List<GuestSpan>[copies.Count];
             var published = 0;
             for (var index = 0; index < copies.Count; index++)
             {
-                current[index] = IsPieceCurrent(pending, index);
-                if (current[index])
+                owned[index] = IsPieceCurrent(pending, index) ? _gpuModifiedRanges.GetOverlappingRanges(copies[index].Address, copies[index].Size) : [];
+                if (owned[index].Count != 0)
                 {
                     published++;
                 }
@@ -3585,47 +3590,30 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
             readback.Complete(pending.Ticket, published == 0 ? null : (index, bytes) =>
             {
-                if (!current[index])
+                foreach (var span in owned[index])
                 {
-                    return;
-                }
-
-                if (!_backing.TryWriteBacking(copies[index].Address, bytes))
-                {
-                    throw SubmissionScheduler.Fatal($"Could not write the required direct backing: addr=0x{copies[index].Address:X16} size=0x{(ulong)bytes.Length:X16}");
-                }
-
-                _storeDiff.NoteDownloaded(copies[index].Address, bytes);
-            });
-            for (var index = 0; index < copies.Count; index++)
-            {
-                if (current[index])
-                {
-                    using (WriteGpuModified())
+                    var part = bytes.Slice((int)(span.Address - copies[index].Address), (int)span.Size);
+                    if (!_backing.TryWriteBacking(span.Address, part))
                     {
-                        _gpuModifiedRanges.Remove(copies[index].Address, copies[index].Size);
+                        throw SubmissionScheduler.Fatal($"Could not write the required direct backing: addr=0x{span.Address:X16} size=0x{span.Size:X16}");
                     }
 
                     BumpGpuModifiedVersion(copies[index].Address, copies[index].Size);
+                    _storeDiff.NoteDownloaded(span.Address, part);
                 }
+            });
+            var landed = owned.SelectMany(static spans => spans).ToList();
+            using (WriteGpuModified())
+            {
+                foreach (var span in landed) _gpuModifiedRanges.Remove(span.Address, span.Size);
             }
 
-            for (var index = 0; index < copies.Count; index++)
+            foreach (var span in landed)
             {
-                if (current[index])
-                {
-                    ClearGpuDirtyPagesOfRemovedRange(copies[index].Address, copies[index].Size);
-                }
-            }
-
-            // The programs this readback waited for have run. Their reports are older than its bytes, so they land first.
-            _ = _scheduler.RefreshCompletedTick();
-            LandReports();
-            for (var index = 0; index < copies.Count; index++)
-            {
+                BumpGpuModifiedVersion(span.Address, span.Size);
+                ClearGpuDirtyPagesOfRemovedRange(span.Address, span.Size);
                 // Only a later scan tells of stores through device addresses (BdaFaultProcessor), so a page that had one stays out.
-                if (current[index] && !_storeDiff.AnyTracked(copies[index].Address, copies[index].Size))
-                    _readBack.Add(copies[index].Address, copies[index].Size);
+                if (!_storeDiff.AnyTracked(span.Address, span.Size)) _readBack.Add(span.Address, span.Size);
             }
 
             var stale = copies.Count - published;
@@ -3695,7 +3683,6 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     {
         var copy = pending.Copies[index];
         return copy.Buffer.LastGpuWriteTickIn(copy.SourceOffset, copy.Size) == pending.WriteTicks[index] &&
-               _gpuModifiedRanges.Contains(copy.Address, copy.Size) &&
                ReferenceEquals(FindOwner(copy.Address, copy.Size), copy.Buffer);
     }
 

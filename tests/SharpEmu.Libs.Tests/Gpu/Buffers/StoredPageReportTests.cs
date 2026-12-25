@@ -227,6 +227,14 @@ public sealed class StoredPageReportTests(HeadlessVulkanFixture fixture) : IClas
             // Such a store can come again, and only the scan behind it tells.
             Assert.True(cache.DownloadToCpu(heap.Address + 0x1_2000, 4));
         }
+
+        // Of a window that is read behind a running program only the stored pages are copied: what lies in another one stays.
+        heap.Dispatch(0x4_0000, 0x5FFC, 8);
+        heap.Harness.Write(heap.Address + 0x3000, BitConverter.GetBytes(9));
+        heap.Expect(0x3000, 9);
+        Assert.True(cache.DownloadToCpu(heap.Address + 0x5000, 4));
+        Assert.False(heap.IsCards(0x3000) || heap.IsCards(0x5000));
+        heap.CheckFreePages();
     }
 
     // An upload makes bytes the same in both copies. What gets into the buffer behind it does not, and guest memory never hears of it: a program that
