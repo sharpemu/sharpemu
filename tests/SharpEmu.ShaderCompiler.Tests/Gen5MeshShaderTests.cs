@@ -759,7 +759,10 @@ public sealed class Gen5MeshShaderTests
                 [Gen5Operand.Vector(0)], [2]));
         instructions.Add(new Gen5ShaderInstruction((uint)(16 + readCount * 8),
             Gen5ShaderEncoding.Sopp, "SBarrier", [0], [], [], null));
-        instructions.Add(ResourceTestProgram.EndProgram((uint)(20 + readCount * 8)));
+        var pc = (uint)(20 + readCount * 8);
+        instructions.Add(ResourceTestProgram.Branch(pc, "SCbranchScc1", 2));
+        instructions.Add(ResourceTestProgram.DataShare(pc + 4, "DsReadB32", false, [Gen5Operand.Vector(0)], [3]));
+        instructions.Add(ResourceTestProgram.EndProgram(pc + 12));
         var program = ResourceTestProgram.Program(instructions.ToArray());
         var (plan, resources, layout) = ResourceTestProgram.Prepare(program, ShaderStage.Mesh);
         var request = new ShaderCompileRequest(plan, resources, layout)

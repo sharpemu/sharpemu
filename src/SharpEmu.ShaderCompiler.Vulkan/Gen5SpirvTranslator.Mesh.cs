@@ -41,6 +41,8 @@ public static partial class Gen5SpirvTranslator
         private uint _meshAnyActive;
         private uint _meshTaskPayload;
         private bool _directMeshBlocks;
+        private int _meshReadStart;
+        private bool _structuredMesh;
         private readonly List<(int Start, int End)> _meshLoopRegions = [];
         private bool _convergedMeshDispatch;
         private uint _meshBlockActive;
@@ -236,16 +238,21 @@ public static partial class Gen5SpirvTranslator
             for (var index = 0; index < blocks.Count; index++)
             {
                 barrierPhases[index] = phase;
-                if (instructions[blocks[index].EndIndex - 1].Opcode == "SBarrier") phase++;
+                if (instructions[blocks[index].EndIndex - 1].Opcode == "SBarrier")
+                {
+                    phase++;
+                    _meshReadStart = index + 1;
+                }
             }
 
             for (var index = 0; index < blocks.Count; index++)
             {
                 var terminator = instructions[blocks[index].EndIndex - 1];
+                if (index < _meshReadStart && terminator.Opcode == "SEndpgm") _meshReadStart = blocks.Count;
                 if (!IsBranch(terminator.Opcode)) continue;
-                if (!TryGetBranchTargetPc(terminator, out var target)) return false;
-                if (IsExitBranchTarget(instructions, target)) continue;
-                if (!TryFindBlock(blocks, target, out var destination)) return false;
+                if (!TryResolveBranchBlock(blocks, terminator, out var destination)) return false;
+                if (index < _meshReadStart && destination >= _meshReadStart) _meshReadStart = blocks.Count;
+                if (destination == blocks.Count) continue;
                 if (barrierPhases[destination] != barrierPhases[index] &&
                     (destination <= index || !IsUniformMeshBarrierSkip(blocks, index, destination))) return false;
                 if (destination <= index)
@@ -328,6 +335,23 @@ public static partial class Gen5SpirvTranslator
                 EndMeshBarrierLoop(region.Start, region.End);
                 cursor = region.End;
             }
+
+            // With no further LDS writes, waves can branch independently after the last barrier.
+            if (_pairedMeshLanes && cursor == 0 && _meshReadStart + 1 < blocks.Count && StructuredControlFlow &&
+                !_request.Program.Instructions.Skip(blocks[_meshReadStart].StartIndex).Any(static instruction =>
+                    instruction.Opcode.StartsWith("FlatStore", StringComparison.Ordinal) ||
+                    instruction.Control is Gen5DataShareControl { Gds: false } && !IsMeshSharedMemoryRead(instruction)))
+            {
+                var structured = TryStructureRange(blocks, _meshReadStart, blocks.Count, blocks.Count, emit: false, out _);
+                _pendingSkips.Clear();
+                if (structured)
+                {
+                    if (!TryEmitDirectMeshRange(blocks, 0, _meshReadStart, out error)) return false;
+                    _structuredMesh = true;
+                    return TryStructureRange(blocks, _meshReadStart, blocks.Count, blocks.Count, emit: true, out error);
+                }
+            }
+
             if (!TryEmitDirectMeshRange(blocks, cursor, blocks.Count, out error)) return false;
             Store(_programActive, _module.ConstantBool(false));
             return true;
@@ -539,6 +563,7 @@ public static partial class Gen5SpirvTranslator
 
         private void SynchronizePairedMeshMemory()
         {
+            if (_structuredMesh) return;
             // Rejoin skipped waves before the barrier. Keep their register state unchanged.
             if (_directMeshBlocks || _convergedMeshDispatch)
             {
