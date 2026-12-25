@@ -298,19 +298,30 @@ public sealed class RenderExecutorPendingWritesTests : IDisposable
         Assert.False(_pending.TryGetPending(0x7_FFFF_0000, 4, out _));
     }
 
-    // Where a callee stores through its call record is known once the dispatch is recorded.
-    [Fact]
-    public void AStoreThroughACallRecordIsPendingUntilItsItemRan()
+    // The call records of a program place its stores once it is recorded. Those through descriptors it finds at run time are placed by a report of the GPU.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AnIndirectDrawCanSkipZeroCountsOnlyAfterPendingStoresLand(bool reported)
     {
-        _pipelines.Compute = ComputeProgram(new ShaderStageResources(new ShaderProgramInfo
-        {
-            Stage = ShaderStageKind.Compute,
-            CallRecordCallees = [new([], [new(0, Written: true)], 16)],
-        }, new ResourceSnapshot()));
+        Assert.False(_executor.DrawsNothing(WrittenBuffer));
+        _host.GpuWrittenRanges = false;
+        Assert.True(_executor.DrawsNothing(WrittenBuffer));
+
+        _pipelines.Compute = ComputeProgram(Stage(reported
+            ? new ShaderProgramInfo { Stage = ShaderStageKind.Compute, UsesDeviceAddresses = true, WritesDeviceAddresses = true }
+            : new ShaderProgramInfo { Stage = ShaderStageKind.Compute, CallRecordCallees = [new([], [new(0, Written: true)], 16)] }));
         _executor.Dispatch(1, Banks(), 1, 1, 1, 0x41);
         Assert.True(_pending.HasUnplaced);
+        Assert.False(_executor.DrawsNothing(WrittenBuffer));
+        _host.HasUnreportedStores = reported;
         _pending.Release(Assert.Single(_sink.Dispatches).Sequence);
         Assert.False(_pending.HasUnplaced);
+        Assert.Equal(!reported, _executor.DrawsNothing(WrittenBuffer));
+        _host.HasUnreportedStores = false;
+        Assert.True(_executor.DrawsNothing(WrittenBuffer));
+        Assert.True(_host.GuestMemory.TryWrite(WrittenBuffer, [3, 0, 0, 0, 1, 0, 0, 0]));
+        Assert.False(_executor.DrawsNothing(WrittenBuffer));
     }
 
     [Fact]

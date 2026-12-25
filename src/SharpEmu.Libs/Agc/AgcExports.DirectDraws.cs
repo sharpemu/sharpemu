@@ -343,6 +343,13 @@ public static partial class AgcExports
                     return false;
                 }
 
+                // The first draw of a state goes on even so: its pipeline is made for it.
+                if (draw.Arguments != 0 && offsets is null && state.Phase != DirectState.Unknown &&
+                    _owner._executor!.DrawsNothing(draw.Arguments))
+                {
+                    return true;
+                }
+
                 if (state.Phase != DirectState.Ready)
                 {
                     if (state.Phase == DirectState.Unknown)

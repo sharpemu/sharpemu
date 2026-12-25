@@ -1217,6 +1217,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     internal void NoteDeviceAddressWriter() => _faults.NoteDeviceAddressWriter();
 
+    internal bool HasUnreportedStores => _faults.HasUnpublishedWrites;
+
     private bool MayHaveUnpublishedDeviceWrite(ulong address, ulong size, BufferSnapshot? snapshot = null, bool recordedWriter = false) =>
         (recordedWriter || _faults.HasUnpublishedWrites) &&
         (snapshot?.Overlaps(address, size) ?? _registry.HasOverlap(address, size));

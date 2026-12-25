@@ -405,6 +405,8 @@ internal sealed class RecordingRenderHost : IRenderHost
 
     public bool MayHoldGpuWrites(ulong address, ulong size) => GpuWrittenRanges;
 
+    public bool HasUnreportedStores { get; set; }
+
     public bool ShareIndexedBindings { get; set; }
 
     // The answer CanShareIndexedBindings gives once an indexed guard pass ran: the presenter's guard ends the rendering

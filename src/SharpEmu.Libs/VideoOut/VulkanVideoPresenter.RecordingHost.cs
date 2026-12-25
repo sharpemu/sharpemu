@@ -78,6 +78,8 @@ internal static unsafe partial class VulkanVideoPresenter
             _presenter._translation.PendingWrites is { HasUnplaced: true } ||
             ((ICommandStreamHost)_presenter).HasGpuWrittenCommandData(address, size) || _bufferCache.MayHoldShaderStores(address, size);
 
+        public bool HasUnreportedStores => _bufferCache.HasUnreportedStores;
+
         public Exception Fatal(string message) => ((ICommandStreamHost)_presenter).Fatal(message);
 
         public void TraceDrawTarget(string disposition, ulong address, ulong pixelShaderAddress, ulong vertexShaderAddress) =>

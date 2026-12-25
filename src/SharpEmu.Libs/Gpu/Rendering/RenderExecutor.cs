@@ -202,6 +202,16 @@ public sealed partial class RenderExecutor
         DrawIndexedCore(submitId, banks, in resolved);
     }
 
+    // Whether an indirect draw has a zero among its two counts, and the CPU knows it. A store is queued, then reported, then the memory holds a
+    // GPU write: asked in this order, none is missed.
+    internal bool DrawsNothing(ulong argumentsAddress)
+    {
+        Span<uint> counts = stackalloc uint[2];
+        var bytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(counts);
+        return !PendingWrites.HasUnplaced && !_host.HasUnreportedStores && !_host.MayHoldGpuWrites(argumentsAddress, (ulong)bytes.Length) &&
+            _host.TryReadGuest(argumentsAddress, bytes) && counts.Contains(0u);
+    }
+
     // The draw the indirect arguments in guest memory describe.
     private bool TryReadCpuArguments(in DrawIndexedArguments arguments, out DrawIndexedArguments resolved)
     {

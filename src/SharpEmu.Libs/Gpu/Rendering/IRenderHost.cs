@@ -174,6 +174,9 @@ public interface IRenderHost
     // guest bytes are the ones the GPU would read, so the CPU can read them now without waiting for the GPU.
     bool MayHoldGpuWrites(ulong address, ulong size) => true;
 
+    // Whether a recorded program stored through addresses that the GPU has yet to report.
+    bool HasUnreportedStores => false;
+
     ResourceSlotIdentifier FindImage(ref ImageRequest request, bool exactFormat);
     ResourceSlotIdentifier FindAttachment(ref ImageRequest request, ref Extent2D extent, bool exactFormat);
 
