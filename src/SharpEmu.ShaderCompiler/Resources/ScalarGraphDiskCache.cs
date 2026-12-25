@@ -119,8 +119,9 @@ internal static class ScalarGraphDiskCache
     internal static string Key(Gen5ShaderProgram program, uint userDataBase, uint userDataCount,
         IReadOnlySet<uint>? fixedFunctionVertexLoads, uint waveSize, ulong excludedUserDataRegisters = 0, int dynamicUserData = -1)
     {
-        using var stream = new MemoryStream();
-        using (var writer = new BinaryWriter(stream, Encoding.UTF8, true))
+        using var hash = SHA256.Create();
+        var stream = new CryptoStream(Stream.Null, hash, CryptoStreamMode.Write);
+        using (var writer = new BinaryWriter(new BufferedStream(stream), Encoding.UTF8))
         {
             writer.Write(Version);
             writer.Write(typeof(ScalarValueGraph).Module.ModuleVersionId.ToByteArray());
@@ -146,7 +147,7 @@ internal static class ScalarGraphDiskCache
                 writer.Write(instruction.Control is { } control ? JsonSerializer.Serialize(control, control.GetType()) : "");
             }
         }
-        return Convert.ToHexString(SHA256.HashData(stream.GetBuffer().AsSpan(0, (int)stream.Length)));
+        return Convert.ToHexString(hash.Hash!);
     }
 
     // An entry's snapshot, inflated (at most MaxEntryBytes; the reader needs a seekable stream) into chunks below the large

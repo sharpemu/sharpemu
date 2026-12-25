@@ -207,5 +207,12 @@ public sealed class ScalarGraphDiskCacheTests
         Assert.NotEqual(key, Key(Program(instruction with { Opcode = "SBufferLoadDword" }, EndProgram(8))));
         Assert.NotEqual(key, Key(Program(instruction with { Control = new Gen5ScalarMemoryControl(1, 32, null) }, EndProgram(8))));
         Assert.Equal(key, Key(program with { Address = program.Address + 4096 }));
+
+        const int length = 4096;
+        var large = Program([.. Enumerable.Range(0, length).Select(i => Nop((uint)i * 4)), EndProgram(length * 4)]);
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var largeKey = Key(large);
+        Assert.InRange(GC.GetAllocatedBytesForCurrentThread() - before, 0, length * 96);
+        Assert.NotEqual(key, largeKey);
     }
 }
