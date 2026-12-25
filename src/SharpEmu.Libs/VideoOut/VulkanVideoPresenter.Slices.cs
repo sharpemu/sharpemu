@@ -1219,6 +1219,12 @@ internal static unsafe partial class VulkanVideoPresenter
                 var range = request.Description.Metadata.Range;
                 if (_bufferCache.HasGpuDirtyBytes(range.Address, range.Size) || !_imageCache.NativeColorClearSettled(image, request))
                 {
+                    if (!changedNative && ReappliesUnsettledColors)
+                    {
+                        changedNative = true;
+                        (_changedColors ??= []).Clear();
+                    }
+
                     if (changedNative)
                     {
                         var colors = _changedColors!;
@@ -1372,6 +1378,7 @@ internal static unsafe partial class VulkanVideoPresenter
             return true;
         }
 
+        private static readonly bool ReappliesUnsettledColors = Environment.GetEnvironmentVariable("SHARPEMU_JOIN_UNSETTLED_COLORS") != "0";
         private List<(ResourceSlotIdentifier Image, ImageRequest Request)>? _changedColors;
 
         // Validate every entry before making any change. A clear may move to the prologue
