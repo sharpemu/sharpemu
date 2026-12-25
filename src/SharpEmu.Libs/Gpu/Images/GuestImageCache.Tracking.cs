@@ -273,6 +273,16 @@ public sealed partial class GuestImageCache
         }
     }
 
+    internal void TouchHeapImage(ResourceSlotIdentifier slot, CachedImage image)
+    {
+        // A replaced image can still occupy its slot until the last heap descriptor retires.
+        if ((image.Registered && image.RegistrationSlot == slot && ReferenceEquals(image.RegistrationCache, this)) ||
+            (TryGetImage(slot, out var current) && ReferenceEquals(current, image)))
+        {
+            TouchImage(image);
+        }
+    }
+
     private void TouchImage(CachedImage image)
     {
         image.TouchResidency();

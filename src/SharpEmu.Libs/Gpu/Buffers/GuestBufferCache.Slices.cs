@@ -325,7 +325,7 @@ public sealed unsafe partial class GuestBufferCache
         var previousOwner = ResourceSlotIdentifier.Invalid;
         var journal = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(uses);
         var start = 0;
-        if (graphics && readPlan is not null && readPlan.Matches(uses))
+        if (readPlan is not null && readPlan.Matches(uses))
         {
             foreach (var run in readPlan.Runs)
             {
@@ -354,19 +354,26 @@ public sealed unsafe partial class GuestBufferCache
         if (serial != RegistrationSerial) return false;
         if (!publications.IsClearOfDumps(run.BeginAddress, run.EndAddress - run.BeginAddress, out var dumpVersion)) return false;
         var epoch = CpuDirtyEpoch;
+        var touch = false;
         for (var i = run.FirstOwner; i < run.EndOwner; i++)
         {
             var owner = plan.Owners[i];
             var buffer = owner.Buffer;
-            if (!_registry.UseIsCurrent(buffer.CacheIdentifier, buffer, _retirementPolicy.CurrentTick) || !buffer.ResidencyUseIsCurrent) return false;
+            if (!_registry.UseIsCurrent(buffer.CacheIdentifier, buffer, _retirementPolicy.CurrentTick) || !buffer.ResidencyUseIsCurrent)
+            {
+                if (!ReferenceEquals(_registry.TryGetRegisteredBuffer(buffer.CacheIdentifier), buffer)) return false;
+                touch = true;
+            }
             var size = owner.End - owner.Start;
             if ((epoch != cleanEpoch || owner.Texel) && _tracker.MayHaveCpuDirtyPages(owner.Start, size)) return false;
-            if (owner.Texel && MayHaveImageBytes(owner.Start, size)) return false;
+            if (owner.Texel && MayHaveImageBytes(owner.Start, size) && RequireImageCache().QueryRegion(owner.Start, size).ImageBytes) return false;
         }
         // Nothing was touched or recorded while proving the run. If a writer arrived during the checks,
         // start the original path at the first use, including its first touch and its publication callback.
         if (!publications.DumpsUnchangedSince(dumpVersion)) return false;
         if (epoch != CpuDirtyEpoch) return false;
+        if (touch)
+            for (var i = run.FirstOwner; i < run.EndOwner; i++) TouchBuffer(plan.Owners[i].Buffer.CacheIdentifier);
         return true;
     }
 

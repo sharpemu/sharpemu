@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Runtime.InteropServices;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.Libs.VideoOut;
@@ -999,7 +1000,7 @@ public sealed partial class GuestImageCache
             return true;
 
         InertDccKeys lastInert = default;
-        foreach (var use in uses)
+        foreach (ref readonly var use in CollectionsMarshal.AsSpan(uses))
         {
             var image = _slots.TryGet(use.Image);
             if (!ReferenceEquals(image, use.Expected) || image is null)
@@ -1069,6 +1070,30 @@ public sealed partial class GuestImageCache
         }
 
         return false;
+    }
+
+    // Stop at the first use that can refresh texels, including a mip tail at the start of another layer.
+    internal int TouchSliceTextures(ReadOnlySpan<ImageSliceUse> uses)
+    {
+        if (uses.IsEmpty || uses[0].Request.Role != ImageRole.Texture || ImageClearTrace.Enabled) return 0;
+        using var held = _lock.Hold();
+        var tick = _scheduler.CurrentTick;
+        var count = 0;
+        foreach (ref readonly var use in uses)
+        {
+            if (use.Request.Role != ImageRole.Texture || _slots.TryGet(use.Image) is not { } image) break;
+            ref readonly var info = ref image.Description;
+            var watched = image.WatchedRange;
+            if (!ImageDescription.IsEmptyRange(info.Data) &&
+                (!image.Registered || info.IsDepth || image.IsCpuDirty || image.IsBufferModified ||
+                 image.UnwatchedLayers is { Any: true } || image.WatchBegin != watched.Address || image.WatchEnd != watched.End ||
+                 SharesStartWithAnotherImage(image) || (info.Resources.Levels > 1 && info.Resources.Layers > 1))) break;
+
+            image.LastAccessTick = tick;
+            TouchImage(image);
+            count++;
+        }
+        return count;
     }
 
     // Applies in stream order what a slice's recording thread only read: recency, refreshes from

@@ -1681,10 +1681,14 @@ internal static unsafe partial class VulkanVideoPresenter
                 BarrierTally.PrologueUploadPairs.Add(_bufferCache.UploadBarrierPairs - pairsBefore);
             }
 
-            foreach (var use in requests.Images)
+            var images = CollectionsMarshal.AsSpan(requests.Images);
+            while (!images.IsEmpty)
             {
-                var request = use.Request;
-                _imageCache.ApplySliceUse(use.Image, in request, use.Depth);
+                images = images[_imageCache.TouchSliceTextures(images)..];
+                if (images.IsEmpty) break;
+                ref readonly var use = ref images[0];
+                _imageCache.ApplySliceUse(use.Image, use.Request, use.Depth);
+                images = images[1..];
             }
 
             // The segment's depth binds mark their HTile here, in stream order: a read the render thread records later publishes them.
@@ -2104,7 +2108,7 @@ internal static unsafe partial class VulkanVideoPresenter
             segment.Buffer = _workerBuffer;
             segment.DrawCount = _sliceDrawCount;
             var requests = segment.Requests;
-            if (segment.Count != 0 && requests.Graphics && requests.Buffers.Count >= 2)
+            if (segment.Count != 0 && requests.Buffers.Count >= 2)
                 (requests.BufferReadPlan ??= new()).Build(requests.Buffers);
             slice.Segments.Enqueue(segment);
             slice.Progress.Set();

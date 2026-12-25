@@ -582,6 +582,9 @@ public sealed partial class GuestImageCacheTests
         var texture = LinearRequest(address, 0x4000, Format.R32Uint, GuestPixelFormat.Bits32UInt, GuestImageType.Color2D, new Extent3D(128, 32, 1), 1, 4, 1);
         var textureId = harness.Acquire(ref texture);
         Assert.All(harness.ReadImageBytes(harness.Image(textureId)).Chunk(4), word => Assert.Equal(Bytes(0u), word));
+        var use = new ImageSliceUse(textureId, harness.Image(textureId), texture);
+        int Touch() => harness.Worker.Run(() => harness.Images.TouchSliceTextures([use, use]));
+        Assert.Equal(2, Touch());
 
         var target = AsColorTarget(LinearRequest(address, 0x4000, Format.R32Uint, GuestPixelFormat.Bits32UInt, GuestImageType.Color2D, new Extent3D(64, 64, 1), 1, 4, 1));
         var targetId = harness.Acquire(ref target);
@@ -599,6 +602,7 @@ public sealed partial class GuestImageCacheTests
                 harness.Images.MarkGpuWritten(targetId);
             });
 
+            Assert.Equal(0, Touch());
             var again = texture;
             Assert.Equal(textureId, harness.Acquire(ref again));
             Assert.All(harness.ReadImageBytes(harness.Image(textureId)).Chunk(4), word => Assert.Equal(Bytes(value), word));

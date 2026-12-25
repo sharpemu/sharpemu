@@ -1549,21 +1549,16 @@ internal static unsafe partial class VulkanVideoPresenter
             // A call record entry is named by its words, which never change; its image stays in use.
             foreach (var entry in _callRecordEntries.Values)
             {
-                if (entry.Image is { } image && _imageCache.TryGetImage(entry.ImageIdentifier, out var found) && ReferenceEquals(found, image))
-                {
-                    _ = _imageCache.GetImage(entry.ImageIdentifier);
-                }
+                if (entry.Image is { } image) _imageCache.TouchHeapImage(entry.ImageIdentifier, image);
             }
         }
 
         // True when the entry's words changed and it was resolved again.
         private bool RevalidateHeapEntry(HeapEntry entry, scoped ReadOnlySpan<uint> words)
         {
-            if (_heapRevalidationTouches && entry.Image is { } image && _imageCache.TryGetImage(entry.ImageIdentifier, out var found) &&
-                ReferenceEquals(found, image))
+            if (_heapRevalidationTouches && entry.Image is { } image)
             {
-                // Keeps the image the heap reads from the cache's collection of unused images.
-                _ = _imageCache.GetImage(entry.ImageIdentifier);
+                _imageCache.TouchHeapImage(entry.ImageIdentifier, image);
             }
 
             // An R128 T# is its four words; the rest of the T# is zero.
